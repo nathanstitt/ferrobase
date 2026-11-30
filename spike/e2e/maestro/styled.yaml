@@ -1,0 +1,13 @@
+# Run: maestro test -e APP_ID=org.ferrobase.spike.fixture spike/e2e/maestro/styled.yaml
+# The screenshot (styled.png in the working directory) shows whether the Tailwind classes applied:
+# a red square with round corners, 96 points wide, and bold text.
+appId: ${APP_ID}
+---
+- launchApp:
+    clearState: true
+- tapOn:
+    id: "go-styled"
+- assertVisible:
+    id: "styled-box"
+- assertVisible: "Styled"
+- takeScreenshot: styled

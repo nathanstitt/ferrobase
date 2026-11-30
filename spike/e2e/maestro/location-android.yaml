@@ -1,0 +1,17 @@
+# Run: maestro test -e APP_ID=org.ferrobase.spike.fixture spike/e2e/maestro/location-android.yaml
+# Maestro uses a different permission value for each platform ("inuse" on iOS, "allow" on Android)
+# and does not substitute variables there, so each platform has its own file.
+appId: ${APP_ID}
+---
+- launchApp:
+    clearState: true
+    permissions:
+        location: allow
+- setLocation:
+    latitude: 52.37
+    longitude: 4.9
+- tapOn:
+    id: "go-location"
+- tapOn:
+    id: "location-button"
+- assertVisible: ".*:52\\.37,4\\.90"

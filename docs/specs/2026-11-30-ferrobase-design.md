@@ -1,7 +1,9 @@
 # Ferrobase: overall design
 
 Date: 2026-11-30
-Status: draft for review (revised after the design interview of 2026-11-30)
+Status: draft for review (revised after the design interview and after the spike, both 2026-11-30)
+
+Spike results: `spike/answers/SUMMARY.md` on the branch `spike`. Each statement below that the spike proved or changed has "(spike Qn)".
 
 ## 1. Goal
 
@@ -14,14 +16,14 @@ The first users are new (greenfield) apps of the same kind as tinycld. tinycld d
 - **One download.** One binary gives everything: server, build pipeline, CLI, docs, test server.
 - **Friendly for AI agents.** A coding agent can build an app or a package, and an agent can operate an instance, with no human-only step. See section 9.
 - **Zero-downtime restarts.** A binary upgrade or restart does not refuse connections. See section 8.
-- **Styling-agnostic.** The server does not select a styling system, but the build must support Tailwind with uniwind.
+- **Styling.** The core does not depend on a styling system. The build supports Tailwind with uniwind through an adapter; another styling library needs its own adapter.
 
 ### Fixed decisions
 
 | Topic | Decision |
 |---|---|
 | License | MIT |
-| Language | Rust only. No Node, Deno, or Bun at build time or at run time. Node is permitted only as a test tool of the app project (Playwright) |
+| Language | Rust only, 1.97 or later (the floor comes from Rolldown). No Node, Deno, or Bun at build time or at run time. JavaScript that a build needs runs in QuickJS. Node is permitted only as a test tool of the app project (Playwright) |
 | Deployment | One binary, self-hosted, SQLite, one instance for each org |
 | Targets | Linux x64 and arm64, macOS arm64. No Windows |
 | Client framework | One (onestack.dev), SPA only. No server-side rendering |
@@ -34,7 +36,9 @@ The first users are new (greenfield) apps of the same kind as tinycld. tinycld d
 | Access rules | An expression tree (the same as queries), not raw SQL |
 | FTS | SQLite FTS5 behind an engine interface, so Tantivy can be added later |
 | Collaboration | Yjs, served by `yrs` in the core |
-| Native OTA | One.Updates wire format with Ferrobase additions, Hermes bytecode |
+| Native OTA | One.Updates wire format with Ferrobase changes to One's native launcher, Hermes bytecode |
+| Styling | Tailwind v4 with uniwind. Tailwind's compile step is the Rust `tailwind` crate; uniwind's build code runs in QuickJS |
+| Native e2e | Maestro |
 | Administration | An admin REST API, a CLI, and MCP. No admin UI in the core |
 | Base | Ferrobase's own code. TrailBase is a reference only (it is OSL-3.0, and its JS runtime is WASM with no long-lived state) |
 
@@ -48,7 +52,12 @@ The first users are new (greenfield) apps of the same kind as tinycld. tinycld d
 - **Raw SQL access rules:** the server must also evaluate a rule in memory against an old and a new row. One expression tree compiles to SQL and to an in-memory check, and gives the list of tables that the rule reads.
 - **`@babel/standalone` in QuickJS for React Compiler:** `oxc_react_compiler` is a Rust crate. One's native build already uses Oxc with no Babel.
 - **Signed OTA manifests:** one store binary serves all orgs, so no org key can be in the binary. Trust is TLS to the server that the user typed, plus asset hashes.
-- **More than one Hermes compiler linked through FFI:** no known method links two versions in one process. Embedded helper executables replace this.
+- **More than one Hermes compiler:** one compiler version is in each Ferrobase version, and the app store version of the app moves in step with it. The spike proved that two versions can be embedded as helper executables (Q3), but it is not necessary.
+- **Plain JS for a phone with another bytecode version:** it works, but such a phone gets "update the app".
+- **Tailwind's official compiler in QuickJS:** it works and is byte-identical to Node (spike Q5), but the Rust `tailwind` crate is also byte-identical and 15 times faster.
+- **NativeWind:** it needs a Babel transform of each component file, which is expensive with no Node. Not tested.
+- **Detox and Appium:** not compared. Maestro passed all checks and needs no Node and no special app binary (spike Q8).
+- **One's Rust transforms as crates:** One's native transforms are TypeScript, not Rust (spike Q2).
 - **An admin UI in the core:** the admin API covers each operation, and the app shell supplies screens for human admins.
 - **Playwright on QuickJS:** the Playwright driver is a Node program in all language versions.
 
@@ -326,57 +335,85 @@ The Ferrobase client shell, the client code of the installed packages, and the d
 1. Generate the route tree and the package registry from the manifests.
 2. Bundle with Rolldown (Rust crate), with Oxc for TS/JSX transforms and minify.
 3. Resolve platform files (`.web`, `.native`, `.ios`, `.android`).
-4. Run React Compiler through the `oxc_react_compiler` crate, on package and app source only (not on dependencies).
-5. Run the React Native transforms in Rust (worklets, view-config codegen), and strip Flow from `react-native` (the method comes from the spike).
+4. Run React Compiler through the `oxc_react_compiler` crate, on package and app source only (not on dependencies). It runs first, as a separate parse and print step with its own Oxc version (spike Q4).
+5. Run the React Native transforms with Rust crates (spike Q2):
+   - Flow strip of `react-native` and `@react-native` with SWC's Flow parser.
+   - Worklets (Reanimated) with a worklets crate. TypeScript is stripped before it.
+   - View-config codegen with a codegen crate (not yet proved).
 6. Compile styles (see Styling).
 7. Hash and copy assets (images, fonts).
-8. Compile native bundles to Hermes bytecode.
-9. Output a web SPA with code splitting, and native bundles for iOS and Android.
+8. For native: lower block scoping on the final chunk with SWC, including Rolldown's own runtime. Hermes gives a loop one binding, and a bundle without this step stops at start (spike Q2).
+9. Compile native bundles to Hermes bytecode.
+10. Output a web SPA with code splitting, and native bundles for iOS and Android.
+
+The build depends on both Oxc (inside Rolldown, and for React Compiler) and SWC (Flow, worklets, block scoping). They do not share an AST.
+
+App code must not build with missing exports shimmed: a wrong import must be a build error, not a warning (spike Q2).
 
 A cache keyed on the content hash of each module transform makes a rebuild do only the changed modules.
 
 ### Styling
 
-- The pipeline is styling-agnostic. It must support Tailwind v4 with uniwind on web and native.
-- First choice: Tailwind support in Rust, if the spike shows that it is feasible.
-- Fallback: JS build plugins that run in QuickJS, with a small Rollup-style hook set (`resolveId`, `load`, `transform`) and cached output. Tailwind is the first plugin.
+- The build supports Tailwind v4 with uniwind on web and native (spike Q5).
+- **Tailwind's compile step** (class names in, CSS out) is the Rust `tailwind` crate. It is a third-party port; in the spike its output was byte-identical to the official compiler for 2,520 class names. Its scanner port finds the class names.
+- **uniwind's build code** is TypeScript and runs in QuickJS, from uniwind's own source, bundled by Rolldown. Rust supplies file access, the CSS parse (Lightning CSS) and the class scan.
+- **uniwind's resolver rules** (`react-native` gives uniwind's components) are Rolldown resolve hooks.
+- This set is the **uniwind adapter**. uniwind itself supports only Vite for web and Metro for native, so Ferrobase owns and tests the adapter. Another styling library needs its own adapter; there is no general plugin interface in v1.
+- Not yet proved: uniwind themes and its web CSS step, variants and dark mode on native, Tailwind plugins, a large app.
+- Each uniwind and Tailwind release needs a check that compares the adapter's output with uniwind's own.
 
 ### Dev mode
 
 - `ferrobase dev`: file watch, incremental rebuild, and full reload on web and native. This is the v1 minimum.
-- React Fast Refresh is added if the spike shows that `rolldown_dev` can drive it from Rust.
+- Web: proved with the `rolldown_dev` crate, which has the file watch and the incremental rebuild; file save to new text on the page takes 0.2 s to 0.3 s (spike Q7).
+- React Fast Refresh: the dev engine gives HMR patches when it is driven from Rust (spike Q7). A Ferrobase client runtime and a WebSocket transport are still necessary.
+- Native dev mode is not proved at all. It needs debug binaries and the React Native dev-server protocol, and gets its own spike before a plan.
 
 ### Build resources
 
 - One build at a time, at low priority, with a memory limit.
-- The docs state a minimum server size.
+- The docs state a minimum server size, from a measurement with a large app. The spike's 5-screen app needs about 400 MB (spike Q9).
+- The Hermes bytecode step is about 10 times slower than the rest of a build (3.4 s against 0.4 s). It runs one time for each (platform, fingerprint) and is cached.
+- The release build of Ferrobase uses a size profile (LTO) and `strip`: 17 MB against 50 MB in the spike.
 
 ### Port of One's build
 
-One's build plugins are TypeScript Vite plugins that call Rolldown and Oxc. One's native transforms are already Rust. Ferrobase ports the remaining logic (routes, platform resolution, env, assets) to Rust and uses One's Rust transforms as crates if that is possible (spike). Rolldown's Rust API is not stable, so Ferrobase pins one Rolldown version and updates on purpose. Each One release must be checked for plugin changes.
+One's build plugins are TypeScript Vite plugins that call Rolldown and Oxc; its native transforms are TypeScript too. Ferrobase ports the logic to Rust. The spike ported the main path in about 1,600 lines (spike Q1, Q2). The full list:
+
+- Routes (`import.meta.glob` is a Vite feature, not in the `rolldown` crate), platform file resolution, env values, assets, the SPA HTML.
+- Vite's `process.env` define fallback for a client build.
+- Native resolve conditions as Metro has them (`react-native`, `require`). Other conditions select a package's web build with no error.
+- One's native entry and prelude.
+- One's `one:ios-sdk` resolver; without it the iOS bundle is larger.
+- One's in-place patches of some packages in `node_modules`.
+- Not yet ported: CSS other than Tailwind, `.env` files, tsconfig paths, source maps, route preloads, `use dom`.
+
+Rolldown's Rust API is usable but not stable, so Ferrobase pins one Rolldown version and updates on purpose. **A Rolldown upgrade can break native apps at start with no build error** (it happened in the spike with One's own build), so each upgrade needs the native e2e check. Each One release must be checked for plugin changes.
 
 ### Hermes bytecode
 
 Hermes bytecode is a firm requirement.
 
-- A phone app can only read the bytecode version of the Hermes runtime inside that app. A mismatch makes the app fail at start.
-- App binaries in the field have different bytecode versions. A server upgrade must not strand them.
-- Each supported Hermes compiler version is built from source and embedded in the Ferrobase binary as a helper executable. The server writes the helpers to the data directory and runs them. It is still one download.
-- The server selects the compiler by the runtime version of the target app binary.
-- If no embedded compiler matches a binary, the app gets "update the app from the store". The test server serves plain JS in this case.
+- A phone app can only read the bytecode version of the Hermes runtime inside that app. A wrong version is a fatal error at start ("Wrong bytecode version. Expected 99 but got 98"), so the server must never send one (spike Q3).
+- **One Hermes compiler version is in each Ferrobase version.** The app store version of the app is raised in step with a Hermes upgrade.
+- The compiler is built from source (CMake and Ninja, about 30 s) for each server target and embedded in the Ferrobase binary as a helper executable. The server writes it to the data directory and runs it. It is still one download.
+- The client reports its version: `HermesInternal.getRuntimeProperties()['Bytecode Version']`. It is part of the fingerprint.
+- A phone with another bytecode version gets "update the app from the store". There is no plain JS fallback in production. The test server can serve plain JS.
 
 ### OTA
 
 - Wire format: One.Updates (`manifest.json` plus assets named by SHA-256).
 - **Runtime version:** a fingerprint of the native modules and the Hermes bytecode version of the app binary. The Ferrobase CLI computes it, and the app binary build writes it as the One.Updates `runtimeVersion`.
-- **Bundle id:** a hash of the build inputs (package set, versions, the Ferrobase build-pipeline version, platform, fingerprint). Two builds on different machines with the same inputs have the same id. The app compares the id of its bundle with the server's; equal ids mean no download.
-- **Update URL:** the app sets it at run time from the server URL that the user typed (the method comes from the spike).
+- **Bundle id:** a hash of the build inputs (package set, versions, the Ferrobase build-pipeline version, platform, fingerprint). Two builds on different machines with the same inputs have the same id. The app compares the id of its bundle with the server's; equal ids mean no download. The id is in the manifest's `metadata`; the comparison is not built yet.
+- **Update URL:** the app sets it at run time from the server URL that the user typed. One.Updates has no run-time URL; the method is a small patch of One's two native launchers, which read the URL from a file that the app writes (spike Q6). An upstream option in One would replace the patch.
+- **Update selection: the connected server's bundle wins.** One.Updates takes a bundle only if it is newer than the running one. Ferrobase replaces that rule: the app runs the bundle that its server names, also when it is older (a change of server, a roll back). This is a second change to One's launcher, and it is not built yet.
 - **Bundles for each fingerprint:** the server builds a native bundle for each (platform, fingerprint) on first request and caches it.
 - Packages declare their native modules in the manifest. A binary that lacks one gets "update the app". The admin API reports that a new store binary is necessary.
 - Channels (production, staging), in the URL path.
 - The last N updates are kept for rollback.
 - No manifest signing. Trust is TLS to the server, plus the asset hashes.
-- Accepted risk: App Store review of an app that downloads code after install.
+- Ferrobase carries patches of One's native code. Each One release needs them applied again.
+- Accepted risk: App Store review of an app that downloads code after install and changes its update server.
 
 ### Out of scope
 
@@ -459,15 +496,18 @@ Agents in scope for v1: (a) a coding agent that builds an app or a package, and 
 
 ### Native e2e
 
-- In scope. The spike selects the tool (candidates: Maestro, Detox, Appium).
+- In scope. The tool is Maestro: YAML flows, no Node, no special app binary; 10 of 10 runs passed on each platform in the spike, and 2 iOS simulators ran in parallel (spike Q8).
+- `ferrobase test native` clears leftover system dialogs before a run and keeps a screenshot of each failure. Where a value differs by platform (permissions), a flow has one file for each platform.
+- Style checks on native are screenshots; Maestro asserts that an element is visible, not what it looks like.
 - The test server listens on an address that a simulator and an emulator can reach.
-- The app accepts a launch argument or deep link that sets the server URL and skips the "connect to server" screen.
+- The app accepts a deep link that sets the server URL and skips the "connect to server" screen. The URL scheme comes from the app configuration. iOS shows a system dialog for it, which the flow must accept.
 - The test server serves the native bundle for the test binary's fingerprint.
 - The control endpoints work the same as for web tests.
 - The app project builds a debug binary one time with its own tools. `ferrobase test native` only installs and starts it. Ferrobase does not call Xcode or Gradle.
 
 ### Dev TLS
 
+- The spike confirmed the need: an Android release binary refuses plain HTTP (spike Q6).
 - Ferrobase makes a local CA and a server certificate in Rust on first use, for `localhost`, `127.0.0.1`, `10.0.2.2`, and the LAN address. No external tool is necessary.
 - `ferrobase dev` and `ferrobase test-server` serve HTTPS and WSS with it.
 - `ferrobase dev trust` installs the CA in the host trust store, in running iOS simulators, and in running Android emulators.
@@ -481,31 +521,43 @@ Each sub-project gets its own spec, plan, and build.
 
 | # | Sub-project | Depends on |
 |---|---|---|
-| 0 | Spike (code that is discarded) | none |
-| 0.5 | Thin slice through 1, 2, 3, and 5: one collection, one subscription, one hook, one built bundle | 0 |
+| 0 | Spike (code that is discarded) | done, 2026-11-30 |
+| 0.5 | Thin slice through 1, 2, 3, and 5: one collection, one subscription, one hook, one built bundle. It includes a Linux build in CI | 0 |
 | 1 | Data core, with FTS5 | 0.5 |
 | 2 | Sync protocol, client adapter, Yjs | 1 |
 | 3 | JS runtime and primitives | 1 |
 | 4 | Package system and seed data | 1, 3 |
-| 5 | Build pipeline, dev mode, and OTA | 0; 4 for the rebuild trigger only |
+| 5 | Build pipeline, dev mode, and OTA | 0.5; 4 for the rebuild trigger only |
 | 6 | Heavy primitives (MIME, images, omnidoc port), and the Tantivy engine if necessary | 3 |
 | 7 | Admin API, CLI, MCP, and built-in docs | 1; grows with each sub-project |
 | 8 | Test server, Playwright fixture, dev TLS, native e2e | 4, 5 |
 
 Sub-project 5 can start after the thin slice and run in parallel with 1 to 4.
 
-### Spike (sub-project 0)
+### Spike results (sub-project 0)
 
-A Rust binary that builds a small One app with no Node. It must answer these questions:
+The spike built a small One app with a Rust tool and no Node, and ran it on web, an iOS simulator and an Android emulator. The answers are in `spike/answers/` on the branch `spike`.
 
-1. Can the Rolldown and Oxc crates, with a minimal port of One's plugins, build a working web SPA?
-2. Can they build a native bundle that runs in a real app? Can Ferrobase use One's Rust transforms (worklets, view-config codegen) as crates? How does the Rolldown path strip Flow from `react-native`?
-3. Does the Hermes compiler build from source as a helper executable for each target? Does its bytecode run in an app built with the same React Native version? Can two compiler versions be embedded and run? What is the state of Hermes V1?
-4. Does `oxc_react_compiler` give correct output for an app of tinycld's size, and how long does it take, cold and with the cache?
-5. Does Tailwind v4 with uniwind build and run on web and native? Is Tailwind support in Rust feasible, or is the QuickJS plugin interface necessary?
-6. Can the One.Updates client take its update URL at run time? If not: an upstream patch, or a Ferrobase native module?
-7. Can `rolldown_dev` `DevEngine` drive React Fast Refresh on web and native from Rust?
-8. Which tool can run native e2e against a Ferrobase test server on an iOS simulator and an Android emulator? Report setup cost, speed, and stability for Maestro, Detox, and Appium.
-9. What is the binary size, and the start time?
+| # | Question | Result |
+|---|---|---|
+| 1 | Web SPA with Rolldown and Oxc | Yes |
+| 2 | Native bundle that runs in a real app | Yes, with SWC and third-party crates for the transforms |
+| 3 | Hermes compiler as an embedded helper | Yes, on macOS |
+| 4 | React Compiler in Rust at tinycld's size | Yes for speed and for agreement with Babel in two samples |
+| 5 | Tailwind v4 with uniwind | Yes for a small case, with a Ferrobase adapter |
+| 6 | Run-time update URL | Yes, with a patch of One's launchers |
+| 7 | Fast Refresh from Rust | Full reload on web works; the rest is open |
+| 8 | Native e2e tool | Maestro |
+| 9 | Binary size and start time | 17 MB with a size profile; start below 10 ms |
 
-If question 1, 2, 3, or 5 fails, this design changes before sub-project 5 starts.
+### Not proved by the spike
+
+Sub-project 5 must prove these, the first ones before its plan is written:
+
+1. **Linux.** Nothing was built or run on Linux: the Rust build with its C and C++ parts, the Hermes compiler (no ready binary for Linux arm64), and a run.
+2. **Native dev mode**, and the Fast Refresh client.
+3. **A large app** through the whole build, and tinycld-size memory use.
+4. **uniwind** themes, its web CSS step, variants and dark mode on native; Tailwind plugins.
+5. **Updates:** the "connected server's bundle wins" rule, the bundle id comparison, roll back, channels. One update run in the spike failed with no known cause.
+6. **Real phones**, and App Store review.
+7. View-config codegen, source maps, `.env` files, One's dependency patches without One's build.

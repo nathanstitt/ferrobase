@@ -1,0 +1,16 @@
+# Run: maestro test -e APP_ID=org.ferrobase.spike.fixture spike/e2e/maestro/update-b.yaml
+# Needs an update server (see scripts/check-updates.sh). The store binary shows build:v1.
+appId: ${APP_ID}
+---
+- launchApp:
+    clearState: true
+- assertVisible: "build:v1"
+- tapOn:
+    id: "update-use-b"
+# Wait for an end state, then keep a screenshot, so a failure shows which state the app reached
+# ("none": no update found; "error:…": the check failed; build:v1 only: nothing happened).
+- extendedWaitUntil:
+    visible: "build:v3|none|error:.*"
+    timeout: 30000
+- takeScreenshot: update-b
+- assertVisible: "build:v3"

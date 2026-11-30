@@ -1,0 +1,12 @@
+target/
+hermes/src-*/
+hermes/build-*/
+hermes/bin/
+fixture/test-results/
+fixture/e2e/test-results/
+e2e/test-results/
+hermes/*.log
+hermes/probe.*
+reference/
+answers/evidence/
+fixture/assets/logo.png

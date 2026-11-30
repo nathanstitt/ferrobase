@@ -1,0 +1,16 @@
+# Run: maestro test -e APP_ID=org.ferrobase.spike.fixture spike/e2e/maestro/deep-link.yaml
+# A test gives the app its server URL with a deep link, so no "connect to server" screen is necessary.
+appId: ${APP_ID}
+---
+- clearState
+- stopApp
+- openLink: "fixture:///?server=http%3A%2F%2F10.0.2.2%3A4180"
+# iOS asks "Open in <app>?" for a custom URL scheme; Android opens the app directly.
+- runFlow:
+    when:
+        visible: "Open"
+    commands:
+        - tapOn: "Open"
+- assertVisible: "srv:http://10.0.2.2:4180"
+- assertVisible:
+    id: "home-title"

@@ -1,0 +1,85 @@
+import capitalize from 'lodash/capitalize'
+import { Link, One } from 'one'
+import { useEffect, useState } from 'react'
+import { Image, type ImageSourcePropType, Linking, Pressable, Text, View } from 'react-native'
+import logo from '../assets/logo.png'
+import { buildLabel } from '../lib/build-label'
+import { platformName } from '../lib/platform'
+
+// Vite types an image import as a URL string (web); the native build gives an asset id.
+const logoSource = logo as unknown as ImageSourcePropType
+
+// The server needs this value from the client to select a Hermes compiler. It is undefined on web.
+type HermesGlobal = { HermesInternal?: { getRuntimeProperties?: () => Record<string, unknown> } }
+const bytecodeVersion = (globalThis as HermesGlobal).HermesInternal?.getRuntimeProperties?.()['Bytecode Version']
+
+// One.Updates reads its URL from this file when it exists (the spike's patch of One's native launcher).
+const writeUpdatesUrl = async (url: string) => {
+    const documents = One.FileSystem.getDirectories().documents
+    const separator = documents.endsWith('/') ? '' : '/'
+    await One.FileSystem.writeFile(`${documents}${separator}ferrobase-updates-url`, url)
+}
+
+const takeUpdate = async () => {
+    const check = await One.Updates.check()
+    if (check.type !== 'available') return `none`
+    await One.Updates.fetch()
+    await One.Updates.reload()
+    return 'reloading'
+}
+
+export default function Home() {
+    const [lazy, setLazy] = useState('')
+    const [updateResult, setUpdateResult] = useState('')
+    // A test starts the app with `fixture:///?server=<url>` to set the server with no "connect" screen.
+    const [serverUrl, setServerUrl] = useState('')
+    useEffect(() => {
+        Linking.getInitialURL().then((url) => {
+            const match = url?.match(/[?&]server=([^&]+)/)
+            if (match) setServerUrl(decodeURIComponent(match[1]))
+        })
+    }, [])
+    const runUpdate = async (url?: string) => {
+        try {
+            if (url) await writeUpdatesUrl(url)
+            setUpdateResult(await takeUpdate())
+        } catch (error) {
+            setUpdateResult(`error:${String(error)}`)
+        }
+    }
+    const load = async () => {
+        const mod = await import('../lib/lazy')
+        setLazy(mod.lazyResult)
+    }
+    return (
+        <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', gap: 12 }}>
+            <Text testID="home-title">Ferrobase spike</Text>
+            <Image testID="home-image" source={logoSource} style={{ width: 64, height: 64 }} />
+            <Text testID="platform-name">{platformName}</Text>
+            <Text testID="bytecode-version">{`hbc:${String(bytecodeVersion)}`}</Text>
+            <Text testID="cjs-result">{capitalize('lodash')}</Text>
+            <Pressable testID="load-button" role="button" onPress={load}>
+                <Text>Load</Text>
+            </Pressable>
+            <Text testID="lazy-result">{lazy}</Text>
+            <Text testID="server-url">{`srv:${serverUrl}`}</Text>
+            <Text testID="build-label">{`build:${buildLabel}`}</Text>
+            <Pressable testID="update-check" role="button" onPress={() => runUpdate()}>
+                <Text>Update</Text>
+            </Pressable>
+            <Pressable testID="update-use-b" role="button" onPress={() => runUpdate('http://localhost:4181')}>
+                <Text>Server B</Text>
+            </Pressable>
+            <Text testID="update-result">{updateResult}</Text>
+            <Link testID="go-second" href="/second">
+                <Text>Second</Text>
+            </Link>
+            <Link testID="go-styled" href="/styled">
+                <Text>Styled</Text>
+            </Link>
+            <Link testID="go-location" href="/location">
+                <Text>Location</Text>
+            </Link>
+        </View>
+    )
+}
