@@ -34,7 +34,7 @@ fn server_files(app: &Path) -> Result<Vec<(String, PathBuf)>, BuildError> {
         let path = entry.map_err(io("read", &dir))?.path();
         let file = path.join("server.ts");
         if path.is_dir() && file.is_file() {
-            let name = path.file_name().map_or_default(|n| n.to_string_lossy().into_owned());
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             found.push((name, file));
         }
     }

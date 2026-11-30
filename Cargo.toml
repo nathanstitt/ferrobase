@@ -6,6 +6,8 @@ exclude = ["spike"]
 [workspace.package]
 version = "0.0.1"
 edition = "2021"
+# The floor that the rolldown crate needs.
+rust-version = "1.97"
 license = "MIT"
 
 [workspace.dependencies]

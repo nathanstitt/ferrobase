@@ -28,7 +28,7 @@ impl App {
             for entry in std::fs::read_dir(&packages_dir).with_context(|| format!("cannot read {}", packages_dir.display()))? {
                 let path = entry?.path();
                 if path.is_dir() {
-                    let name = path.file_name().map_or_default(|n| n.to_string_lossy().into_owned());
+                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                     packages.push(Package { name, dir: path });
                 }
             }
