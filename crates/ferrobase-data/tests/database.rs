@@ -344,3 +344,165 @@ fn a_delete_reports_the_old_row_and_a_batch_keeps_the_order_of_its_changes() {
     assert!(deleted.new.is_none());
     assert_eq!(deleted.old.as_ref().unwrap()["id"], Scalar::Text("n1".into()));
 }
+
+fn plain() -> ferrobase_data::HooksFactory {
+    Box::new(|| Box::new(ferrobase_data::NoHooks))
+}
+
+fn ids(commit: &Commit) -> Vec<Scalar> {
+    commit.changes.iter().map(|c| c.new.as_ref().unwrap()["id"].clone()).collect()
+}
+
+#[test]
+fn a_panicking_hook_fails_that_batch_and_the_writer_keeps_running() {
+    struct PanicOnce(bool);
+    impl Hooks for PanicOnce {
+        fn before_create(&mut self, _c: &str, row: Row) -> Result<Row, HookError> {
+            if !self.0 {
+                self.0 = true;
+                panic!("boom");
+            }
+            Ok(row)
+        }
+        fn before_update(&mut self, _c: &str, new: Row, _old: &Row) -> Result<Row, HookError> {
+            Ok(new)
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (db, commits) = open_recording(dir.path(), Box::new(|| Box::new(PanicOnce(false))));
+    let error = db.write(&alice(), vec![insert("n1", "x", false, "alice")]).unwrap_err();
+    assert_eq!(error.code(), "hook_rejected");
+    assert!(error.to_string().contains("the hook panicked: boom"), "{error}");
+    assert!(db.query(&alice(), "notes", None).unwrap().rows.is_empty());
+    assert_eq!(db.write(&alice(), vec![insert("n1", "x", false, "alice")]).unwrap(), 1);
+    db.migrate("notes", &dir.path().join("migrations")).unwrap();
+    assert_eq!(commits.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_panicking_on_commit_does_not_change_the_reply_or_stop_the_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let migrations = dir.path().join("migrations");
+    std::fs::create_dir_all(&migrations).unwrap();
+    std::fs::write(migrations.join("0001_notes.sql"), MIGRATION).unwrap();
+    let calls = Arc::new(Mutex::new(0));
+    let counter = calls.clone();
+    let options = Options {
+        hooks: plain(),
+        on_commit: Box::new(move |_| {
+            let mut n = counter.lock().unwrap();
+            *n += 1;
+            if *n == 1 {
+                drop(n);
+                panic!("listener failed");
+            }
+        }),
+    };
+    let db = Database::open(&dir.path().join("data"), Schema::from_json(SCHEMA).unwrap(), options).unwrap();
+    db.migrate("notes", &migrations).unwrap();
+    assert_eq!(db.write(&alice(), vec![insert("n1", "x", false, "alice")]).unwrap(), 1);
+    assert_eq!(db.query(&alice(), "notes", None).unwrap().rows.len(), 1);
+    assert_eq!(db.write(&alice(), vec![insert("n2", "y", false, "alice")]).unwrap(), 2);
+}
+
+#[test]
+fn a_null_for_a_not_null_column_is_an_invalid_row_that_names_the_column() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let mut row = note("n1", "x", false, "alice");
+    row.insert("title".into(), Scalar::Null);
+    let error = db.write(&alice(), vec![Op::Insert { collection: "notes".into(), row }]).unwrap_err();
+    assert_eq!(error.code(), "invalid_row");
+    assert!(error.to_string().contains("title"), "{error}");
+}
+
+#[test]
+fn the_create_rule_runs_before_the_type_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let mut row = note("n1", "x", false, "bob");
+    row.insert("title".into(), Scalar::Int(5));
+    let error = db.write(&alice(), vec![Op::Insert { collection: "notes".into(), row }]).unwrap_err();
+    assert_eq!(error.code(), "rule_denied");
+}
+
+#[test]
+fn an_update_cannot_give_a_row_to_another_user() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    db.write(&alice(), vec![insert("n1", "First", false, "alice")]).unwrap();
+    let set: Row = [("owner".to_string(), Scalar::Text("bob".into()))].into();
+    let error = db.write(&alice(), vec![Op::Update { collection: "notes".into(), id: "n1".into(), set }]).unwrap_err();
+    assert_eq!(error.code(), "rule_denied");
+    assert_eq!(db.query(&alice(), "notes", None).unwrap().rows[0]["owner"], Scalar::Text("alice".into()));
+}
+
+#[test]
+fn an_empty_batch_returns_the_current_sequence_number_and_makes_no_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, commits) = open_recording(dir.path(), plain());
+    assert_eq!(db.write(&alice(), vec![]).unwrap(), 0);
+    db.write(&alice(), vec![insert("n1", "x", false, "alice")]).unwrap();
+    assert_eq!(db.write(&alice(), vec![]).unwrap(), 1);
+    assert_eq!(db.seq().unwrap(), 1);
+    assert_eq!(commits.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_hook_timeout_is_hook_timeout() {
+    struct Slow;
+    impl Hooks for Slow {
+        fn before_create(&mut self, _c: &str, _row: Row) -> Result<Row, HookError> {
+            Err(HookError::Timeout)
+        }
+        fn before_update(&mut self, _c: &str, new: Row, _old: &Row) -> Result<Row, HookError> {
+            Ok(new)
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = open_recording(dir.path(), Box::new(|| Box::new(Slow)));
+    assert_eq!(db.write(&alice(), vec![insert("n1", "x", false, "alice")]).unwrap_err().code(), "hook_timeout");
+}
+
+#[test]
+fn an_update_with_an_id_in_set_is_an_invalid_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    db.write(&alice(), vec![insert("n1", "First", false, "alice")]).unwrap();
+    let set: Row = [("id".to_string(), Scalar::Text("n9".into()))].into();
+    let error = db.write(&alice(), vec![Op::Update { collection: "notes".into(), id: "n1".into(), set }]).unwrap_err();
+    assert_eq!(error.code(), "invalid_row");
+}
+
+#[test]
+fn a_hook_that_rejects_an_update_leaves_the_row_unchanged() {
+    struct RejectUpdate;
+    impl Hooks for RejectUpdate {
+        fn before_create(&mut self, _c: &str, row: Row) -> Result<Row, HookError> {
+            Ok(row)
+        }
+        fn before_update(&mut self, _c: &str, _new: Row, _old: &Row) -> Result<Row, HookError> {
+            Err(HookError::Rejected("no".into()))
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = open_recording(dir.path(), Box::new(|| Box::new(RejectUpdate)));
+    db.write(&alice(), vec![insert("n1", "First", false, "alice")]).unwrap();
+    let set: Row = [("title".to_string(), Scalar::Text("Changed".into()))].into();
+    let error = db.write(&alice(), vec![Op::Update { collection: "notes".into(), id: "n1".into(), set }]).unwrap_err();
+    assert_eq!(error.code(), "hook_rejected");
+    let rows = db.query(&alice(), "notes", None).unwrap().rows;
+    assert_eq!(rows[0]["title"], Scalar::Text("First".into()));
+    assert_eq!(rows[0]["_version"], Scalar::Int(1));
+}
+
+#[test]
+fn after_a_failed_batch_the_next_commit_has_only_its_own_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, commits) = open_recording(dir.path(), plain());
+    db.write(&alice(), vec![insert("n1", "Good", false, "alice"), insert("n2", "Bad", false, "bob")]).unwrap_err();
+    db.write(&alice(), vec![insert("n3", "Own", false, "alice")]).unwrap();
+    let commits = commits.lock().unwrap();
+    assert_eq!(commits.len(), 1);
+    assert_eq!(ids(&commits[0]), vec![Scalar::Text("n3".into())]);
+}

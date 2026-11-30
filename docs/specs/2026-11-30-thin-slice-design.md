@@ -114,7 +114,7 @@ Crate boundaries: `ferrobase-data` knows nothing about the network or JS. `ferro
 ### Writes and the change feed
 
 - All writes go through one writer thread. A write is a batch of operations in one transaction.
-- For each operation, in this order: the rule for the operation (on the new row for create, on the old row for update and delete), the type check, the hook, then the SQL statement.
+- For each operation, in this order: the rule for the operation (create: on the new row; update: on the old row and on the new row; delete: on the old row), the type check, the hook, then the SQL statement.
 - The preupdate hook records each changed row (old and new). At commit, the writer gives the batch the next sequence number and sends the changes, in order, to the change feed.
 - A failed operation rolls back the whole batch. The sequence number does not move.
 

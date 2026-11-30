@@ -1,6 +1,7 @@
 //! The SQLite database: one writer thread, a few reader connections, a migration ledger.
 use std::{
     collections::BTreeMap,
+    panic::AssertUnwindSafe,
     path::{Path, PathBuf},
     sync::{
         mpsc::{self, Sender},
@@ -149,6 +150,22 @@ fn unknown<'a>(schema: &'a Schema, collection: &str) -> Result<&'a Collection, W
     schema.collections.get(collection).ok_or_else(|| WriteError::UnknownCollection(collection.to_string()))
 }
 
+/// A hook is full-trust code, but a panic in it must fail only its batch.
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|m| m.to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown panic".into())
+}
+
+fn run_hook(call: impl FnOnce() -> Result<Row, HookError>) -> Result<Row, WriteError> {
+    match std::panic::catch_unwind(AssertUnwindSafe(call)) {
+        Ok(result) => result.map_err(hook_error),
+        Err(payload) => Err(WriteError::HookRejected(format!("the hook panicked: {}", panic_message(payload)))),
+    }
+}
+
 fn allow(collection: &str, op: &'static str, rule: Option<&Expr>, row: &Row, user: &User) -> Result<(), WriteError> {
     match rule {
         Some(rule) if rule.eval(row, user) => Ok(()),
@@ -210,6 +227,12 @@ fn sqlite_error(name: &str, id: &str, error: rusqlite::Error) -> WriteError {
         {
             WriteError::Conflict { collection: name.to_string(), id: id.to_string() }
         }
+        rusqlite::Error::SqliteFailure(failure, message)
+            if failure.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_NOTNULL || failure.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_CHECK =>
+        {
+            let detail = message.clone().unwrap_or_else(|| "a constraint failed".into());
+            WriteError::InvalidRow { collection: name.to_string(), message: format!("row \"{id}\": {detail}") }
+        }
         _ => WriteError::Storage(format!("collection \"{name}\", id \"{id}\": {error}")),
     }
 }
@@ -260,9 +283,9 @@ fn apply(conn: &Connection, schema: &Schema, hooks: &mut dyn Hooks, user: &User,
     match op {
         Op::Insert { collection, row } => {
             let spec = unknown(schema, &collection)?;
-            check_types(&collection, spec, &row, true)?;
             allow(&collection, "create", spec.rules.create.as_ref(), &row, user)?;
-            let row = hooks.before_create(&collection, row).map_err(hook_error)?;
+            check_types(&collection, spec, &row, true)?;
+            let row = run_hook(|| hooks.before_create(&collection, row))?;
             check_types(&collection, spec, &row, true)?;
             insert_row(conn, &collection, spec, &row)
         }
@@ -277,7 +300,9 @@ fn apply(conn: &Connection, schema: &Schema, hooks: &mut dyn Hooks, user: &User,
             let mut new = old.clone();
             new.remove("_version");
             new.extend(set);
-            let new = hooks.before_update(&collection, new, &old).map_err(hook_error)?;
+            // Checked on the merged row too: otherwise a user could give a row away.
+            allow(&collection, "update", spec.rules.update.as_ref(), &new, user)?;
+            let new = run_hook(|| hooks.before_update(&collection, new, &old))?;
             check_types(&collection, spec, &new, true)?;
             if id_text(&new) != id {
                 return Err(WriteError::InvalidRow { collection, message: "field \"id\" cannot be changed".into() });
@@ -386,6 +411,9 @@ fn writer_loop(mut conn: Connection, schema: Arc<Schema>, mut columns: BTreeMap<
     capture.install(&conn);
     while let Ok(command) = commands.recv() {
         match command {
+            WriterCommand::Write { ops, reply, .. } if ops.is_empty() => {
+                let _ = reply.send(read_seq(&conn).map_err(write_storage));
+            }
             WriterCommand::Write { user, ops, reply } => {
                 // A change from before this batch must never reach this batch's commit.
                 capture.clear();
@@ -393,7 +421,11 @@ fn writer_loop(mut conn: Connection, schema: Arc<Schema>, mut columns: BTreeMap<
                 let answer = match result {
                     Ok(seq) => {
                         let raw = capture.take();
-                        on_commit(Arc::new(Commit { seq, changes: to_changes(raw, &schema, &columns) }));
+                        let commit = Arc::new(Commit { seq, changes: to_changes(raw, &schema, &columns) });
+                        // The commit is durable: a failing listener must not turn it into an error.
+                        if std::panic::catch_unwind(AssertUnwindSafe(|| on_commit(commit))).is_err() {
+                            eprintln!("ferrobase: the on_commit callback panicked for sequence number {seq}");
+                        }
                         Ok(seq)
                     }
                     Err(error) => {
