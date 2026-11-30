@@ -26,5 +26,34 @@ futures-util = "0.3"
 walkdir = "2"
 clap = { version = "4", features = ["derive"] }
 
+[workspace.lints.rust]
+# The workspace has no unsafe code; a dependency that needs it keeps it there.
+unsafe_code = "forbid"
+# No custom cfg is in use; a typo in a cfg name or a feature name is a warning.
+unexpected_cfgs = "warn"
+
+[workspace.lints.rustdoc]
+broken_intra_doc_links = "warn"
+
+[workspace.lints.clippy]
+# The default groups, stated once. A CI warning fails the build (see .github/workflows/ci.yml).
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "warn", priority = -1 }
+style = { level = "warn", priority = -1 }
+complexity = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }
+# Selected pedantic lints.
+ignore_without_reason = "warn"
+manual_let_else = "warn"
+map_unwrap_or = "warn"
+needless_continue = "warn"
+redundant_closure_for_method_calls = "warn"
+semicolon_if_nothing_returned = "warn"
+unnested_or_patterns = "warn"
+implicit_clone = "warn"
+inefficient_to_string = "warn"
+cloned_instead_of_copied = "warn"
+redundant_else = "warn"
+
 [profile.release]
 debug = false

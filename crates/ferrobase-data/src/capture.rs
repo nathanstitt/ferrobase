@@ -28,7 +28,7 @@ pub struct Capture {
 
 fn lock(buffer: &Mutex<Vec<RawChange>>) -> MutexGuard<'_, Vec<RawChange>> {
     // A poisoned buffer holds plain values, so its content is still usable.
-    buffer.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    buffer.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 // The hook can only be given a value that SQLite itself stored. The schema has no blob type, so a blob becomes null.
@@ -37,7 +37,7 @@ fn copy_value(value: rusqlite::Result<ValueRef<'_>>) -> Scalar {
         Ok(ValueRef::Integer(i)) => Scalar::Int(i),
         Ok(ValueRef::Real(r)) => Scalar::Real(r),
         Ok(ValueRef::Text(t)) => Scalar::Text(String::from_utf8_lossy(t).into_owned()),
-        Ok(ValueRef::Null) | Ok(ValueRef::Blob(_)) | Err(_) => Scalar::Null,
+        Ok(ValueRef::Null | ValueRef::Blob(_)) | Err(_) => Scalar::Null,
     }
 }
 

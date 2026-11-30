@@ -37,7 +37,7 @@ pub fn factory(bundle: String, limit: Duration) -> (HooksFactory, LoadFailure) {
         Ok(runtime) => Box::new(runtime) as Box<dyn Hooks>,
         Err(error) => {
             let message = format!("{error:#}");
-            *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(message.clone());
+            *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(message.clone());
             Box::new(FailedHooks(message))
         }
     });

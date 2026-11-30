@@ -22,3 +22,6 @@ rolldown.workspace = true
 ureq = "2"
 tempfile.workspace = true
 ferrobase-sync = { path = "../ferrobase-sync", features = ["test-support"] }
+
+[lints]
+workspace = true

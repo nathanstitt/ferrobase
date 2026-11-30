@@ -21,3 +21,6 @@ tempfile = { workspace = true, optional = true }
 [dev-dependencies]
 ferrobase-sync = { path = ".", features = ["test-support"] }
 ferrobase-js = { path = "../ferrobase-js" }
+
+[lints]
+workspace = true

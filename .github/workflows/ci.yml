@@ -16,6 +16,10 @@ jobs:
               run: rustup show
             - uses: Swatinem/rust-cache@v2
             - run: cargo fmt --all --check
+            # build.warnings (Rust 1.97+) fails on a lint warning from this workspace only, not from a dependency.
+            - run: cargo clippy --workspace --all-targets
+              env:
+                  CARGO_BUILD_WARNINGS: deny
             - uses: pnpm/action-setup@v4
               with:
                   version: 12

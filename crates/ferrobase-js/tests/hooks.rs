@@ -94,7 +94,7 @@ fn a_bundle_with_a_syntax_error_fails_at_load() {
 }
 
 #[test]
-#[ignore]
+#[ignore = "a timing probe: run it by hand with --ignored --nocapture"]
 fn empty_hook_cost() {
     let mut runtime = runtime();
     let started = Instant::now();

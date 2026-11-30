@@ -57,7 +57,7 @@ fn route_files(app: &Path) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = walkdir::WalkDir::new(app.join("app"))
         .into_iter()
         .filter_map(Result::ok)
-        .map(|e| e.into_path())
+        .map(walkdir::DirEntry::into_path)
         .filter(|p| {
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
             let is_source = name.ends_with(".tsx") || name.ends_with(".ts");
@@ -217,7 +217,7 @@ fn options(app: &Path, out: &Path, minify: bool, shim: bool) -> BundlerOptions {
         minify: Some(RawMinifyOptions::Bool(minify)),
         define: Some(defines(&app_name(app)).into_iter().collect()),
         resolve: Some(ResolveOptions {
-            extensions: Some(WEB_EXTENSIONS.iter().map(|s| s.to_string()).collect()),
+            extensions: Some(WEB_EXTENSIONS.iter().map(ToString::to_string).collect()),
             condition_names: Some(["vxrn-web", "browser", "import", "module", "default"].map(String::from).to_vec()),
             main_fields: Some(["browser", "module", "main"].map(String::from).to_vec()),
             alias_fields: Some(vec![vec!["browser".to_string()]]),
@@ -287,7 +287,7 @@ async fn bundle(app: &Path, out: &Path, minify: bool, shim: bool) -> anyhow::Res
     let plugin = Pluginable::new(OneEntryPlugin { app: app.to_path_buf(), out: out.to_path_buf(), assets: assets.clone() });
     let mut bundler = Bundler::with_plugins(options(app, out, minify, shim), vec![Arc::new(plugin)])?;
     Ok(match bundler.write().await {
-        Ok(output) => Ok(Bundled { output, assets: assets.lock().unwrap_or_else(|p| p.into_inner()).clone() }),
+        Ok(output) => Ok(Bundled { output, assets: assets.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone() }),
         Err(errors) => Err(errors.into_vec()),
     })
 }

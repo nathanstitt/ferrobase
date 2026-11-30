@@ -16,3 +16,6 @@ walkdir.workspace = true
 tokio.workspace = true
 ferrobase-data = { path = "../ferrobase-data" }
 ferrobase-js = { path = "../ferrobase-js" }
+
+[lints]
+workspace = true

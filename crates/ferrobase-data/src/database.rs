@@ -154,7 +154,7 @@ fn unknown<'a>(schema: &'a Schema, collection: &str) -> Result<&'a Collection, W
 fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
     payload
         .downcast_ref::<&str>()
-        .map(|m| m.to_string())
+        .map(ToString::to_string)
         .or_else(|| payload.downcast_ref::<String>().cloned())
         .unwrap_or_else(|| "unknown panic".into())
 }
@@ -466,7 +466,7 @@ fn writer_loop(
                 match load_columns(&conn, &schema) {
                     Ok(fresh) => columns = fresh,
                     Err(error) if result.is_ok() => {
-                        result = Err(anyhow::Error::new(error).context("cannot read the table columns after the migration"))
+                        result = Err(anyhow::Error::new(error).context("cannot read the table columns after the migration"));
                     }
                     Err(_) => {}
                 }

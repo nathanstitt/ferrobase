@@ -29,7 +29,7 @@ fn server_files(app: &Path) -> anyhow::Result<Vec<(String, PathBuf)>> {
         let path = entry?.path();
         let file = path.join("server.ts");
         if path.is_dir() && file.is_file() {
-            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let name = path.file_name().map_or_default(|n| n.to_string_lossy().into_owned());
             found.push((name, file));
         }
     }

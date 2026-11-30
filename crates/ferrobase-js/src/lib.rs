@@ -80,7 +80,7 @@ impl HookRuntime {
             let deadline = deadline.clone();
             let interrupted = interrupted.clone();
             runtime.set_interrupt_handler(Some(Box::new(move || {
-                let past = deadline.lock().map(|d| d.is_some_and(|d| Instant::now() >= d)).unwrap_or(true);
+                let past = deadline.lock().map_or(true, |d| d.is_some_and(|d| Instant::now() >= d));
                 if past {
                     interrupted.store(true, Ordering::SeqCst);
                 }
@@ -171,7 +171,7 @@ fn describe(ctx: &Ctx<'_>, error: rquickjs::Error) -> String {
         return error.to_string();
     }
     let thrown = ctx.catch();
-    if let Some(message) = thrown.as_exception().and_then(|e| e.message()) {
+    if let Some(message) = thrown.as_exception().and_then(rquickjs::Exception::message) {
         return message;
     }
     thrown.into_string().and_then(|s| s.to_string().ok()).unwrap_or_else(|| "hook threw a non-error value".into())

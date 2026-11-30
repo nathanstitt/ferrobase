@@ -9,3 +9,6 @@ anyhow.workspace = true
 rquickjs.workspace = true
 serde_json.workspace = true
 ferrobase-data = { path = "../ferrobase-data" }
+
+[lints]
+workspace = true

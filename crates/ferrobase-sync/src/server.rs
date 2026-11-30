@@ -34,7 +34,7 @@ type Connections = Arc<Mutex<HashMap<u64, UnboundedSender<Arc<Commit>>>>>;
 
 fn locked(connections: &Connections) -> MutexGuard<'_, HashMap<u64, UnboundedSender<Arc<Commit>>>> {
     // The map has no invariant that a panic can break half way.
-    connections.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    connections.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 pub struct Hub {
@@ -315,7 +315,7 @@ async fn serve(mut socket: WebSocket, hub: Arc<Hub>) {
     loop {
         let outgoing = tokio::select! {
             frame = socket.recv() => match frame {
-                None | Some(Err(_)) | Some(Ok(Message::Close(_))) => break,
+                None | Some(Err(_) | Ok(Message::Close(_))) => break,
                 Some(Ok(Message::Text(text))) => connection.on_text(text.as_str()).await,
                 Some(Ok(Message::Binary(_))) => vec![error("invalid_message", "send text frames", None)],
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
