@@ -70,3 +70,6 @@ cast_sign_loss = "warn"
 
 [profile.release]
 debug = false
+# Thin LTO: most of the size and speed of fat LTO at a fraction of its link time. No `panic = "abort"`:
+# the writer thread catches a panic in a hook or in on_commit.
+lto = "thin"
