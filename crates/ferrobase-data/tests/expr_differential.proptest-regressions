@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 39e9bdc95fc8e6b8374ccdf51f9e06dc04dd518fd559118c833469269e1c80e3 # shrinks to expr = Eq(Field("t"), User("id")), t = Null, n = Null, r = Null, b = Null
+cc b77ca3ec3c057869d68d2103cd8944dbd4459d20f2dae08c96ab398ea6a3d4a2 # shrinks to expr = Eq(Field("t"), User("id")), t = Text("ALICE"), n = Null, r = Null, b = Null

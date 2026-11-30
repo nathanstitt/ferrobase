@@ -28,7 +28,8 @@ fn scalar() -> impl Strategy<Value = Scalar> {
             Just(9223372036854775807.0),
         ]
         .prop_map(Scalar::Real),
-        prop_oneof![Just(""), Just("1"), Just("a"), Just("alice"), Just("é"), Just("x'y")].prop_map(|s| Scalar::Text(s.to_string())),
+        prop_oneof![Just(""), Just("1"), Just("a"), Just("A"), Just("B"), Just("alice"), Just("ALICE"), Just("é"), Just("x'y")]
+            .prop_map(|s| Scalar::Text(s.to_string())),
     ]
 }
 
@@ -75,7 +76,8 @@ proptest! {
         let user = User { id: "alice".to_string() };
 
         let db = rusqlite::Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE x (t TEXT, n INTEGER, r REAL, b INTEGER)").unwrap();
+        // A declared collation must not change a comparison: the rules compare text by bytes.
+        db.execute_batch("CREATE TABLE x (t TEXT COLLATE NOCASE, n INTEGER, r REAL, b INTEGER)").unwrap();
         db.execute("INSERT INTO x VALUES (?, ?, ?, ?)", rusqlite::params![t, n, r, b]).unwrap();
         let (sql, params) = expr.to_sql(&user);
         let from_sqlite: Option<i64> = db

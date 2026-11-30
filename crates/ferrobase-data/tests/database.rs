@@ -581,3 +581,36 @@ fn a_hook_sees_an_integer_for_a_real_field_as_real() {
     db.write(&alice(), vec![score("s1", Scalar::Int(1), Scalar::Int(2))]).unwrap();
     assert_eq!(*seen.lock().unwrap(), vec![Scalar::Real(2.0)]);
 }
+
+/// Opens the notes schema on a table made by `migration` instead of the usual one.
+fn open_notes_table(dir: &Path, migration: &str) -> (Database, Arc<Mutex<Vec<Arc<Commit>>>>) {
+    let migrations = dir.join("migrations");
+    std::fs::create_dir_all(&migrations).unwrap();
+    std::fs::write(migrations.join("0001_notes.sql"), migration).unwrap();
+    let commits = Arc::new(Mutex::new(Vec::new()));
+    let sink = commits.clone();
+    let options = Options { hooks: plain(), on_commit: Box::new(move |commit| sink.lock().unwrap().push(commit)) };
+    let schema = Schema::from_json(SCHEMA).unwrap();
+    let db = Database::open(&dir.join("data"), schema, options).unwrap();
+    db.migrate("notes", &migrations).unwrap();
+    (db, commits)
+}
+
+const NOCASE_MIGRATION: &str = "CREATE TABLE notes (id TEXT PRIMARY KEY, title TEXT COLLATE NOCASE NOT NULL, private INTEGER NOT NULL, owner TEXT COLLATE NOCASE NOT NULL, _version INTEGER NOT NULL DEFAULT 1); CREATE TABLE scores (id TEXT PRIMARY KEY, points INTEGER NOT NULL, ratio REAL NOT NULL, owner TEXT NOT NULL, _version INTEGER NOT NULL DEFAULT 1);";
+
+#[test]
+fn a_nocase_column_still_compares_by_bytes_in_a_query() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = open_notes_table(dir.path(), NOCASE_MIGRATION);
+    db.write(&alice(), vec![insert("n1", "B", true, "alice")]).unwrap();
+    // The read rule is `private = false OR owner = user.id`: "ALICE" is not "alice".
+    assert_eq!(db.query(&User { id: "ALICE".into() }, "notes", None).unwrap().rows.len(), 0);
+    let title = |op: fn(Box<Expr>, Box<Expr>) -> Expr, value: &str| op(Box::new(Expr::Field("title".into())), Box::new(Expr::Value(Scalar::Text(value.into()))));
+    // By bytes "B" < "a"; case-blind it would be the other way round.
+    for (filter, expected) in [(title(Expr::Lt, "a"), 1), (title(Expr::Gt, "a"), 0), (title(Expr::Eq, "b"), 0), (title(Expr::Ne, "b"), 1)] {
+        let rows = db.query(&alice(), "notes", Some(&filter)).unwrap().rows;
+        assert_eq!(rows.len(), expected, "{filter:?}");
+        let row = note("n1", "B", true, "alice");
+        assert_eq!(filter.eval(&row, &alice()), expected == 1, "eval of {filter:?}");
+    }
+}

@@ -123,6 +123,11 @@ impl Sql {
         Sql { text: text.into(), params }
     }
 
+    /// The operand with SQLite's `BINARY` collation (byte order); a number ignores a collation.
+    fn binary(&self) -> Sql {
+        Sql::new(format!("{} COLLATE BINARY", self.text), self.params.clone())
+    }
+
     /// SQL for a value's kind: 'n' for a number, else SQLite's type name.
     /// The operand text appears twice, so its values are bound twice.
     fn kind(&self) -> Sql {
@@ -261,6 +266,10 @@ impl Expr {
     fn comparison_sql(a: &Expr, b: &Expr, user: &User, template: &str) -> Sql {
         let (left, right) = (a.operand_sql(user), b.operand_sql(user));
         let (left_kind, right_kind) = (left.kind(), right.kind());
+        // SQLite takes a comparison's collation from an explicit COLLATE first, else from a column
+        // operand: without this, a column declared `COLLATE NOCASE` would compare case-blind here and
+        // by bytes in `eval`. Both sides get it, so neither side's column collation can win.
+        let (left, right) = (left.binary(), right.binary());
         // An ordering template also needs the left kind a second time, to refuse null; it names the parts in this order.
         if template.contains("'null'") {
             join(template, &[&left_kind, &right_kind, &left_kind, &left, &right])
