@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 39e9bdc95fc8e6b8374ccdf51f9e06dc04dd518fd559118c833469269e1c80e3 # shrinks to expr = Eq(Field("t"), User("id")), t = Null, n = Null, r = Null, b = Null
