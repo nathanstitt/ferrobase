@@ -1,6 +1,10 @@
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::{Arc, Mutex},
+};
 
-use ferrobase_data::{Collection, Database, Expr, FieldType, Options, QueryError, Rules, Scalar, Schema, Snapshot, User};
+use ferrobase_data::{Collection, Commit, Database, Expr, FieldType, HookError, Hooks, Op, Options, QueryError, Row, Rules, Scalar, Schema, Snapshot, User, WriteError};
 
 const SCHEMA: &str = r#"{
     "collections": {
@@ -127,4 +131,216 @@ fn a_collection_with_no_read_rule_gives_no_rows() {
     assert!(db.query(&alice(), "secrets", None).unwrap().rows.is_empty());
     let filter = Expr::Eq(Box::new(Expr::Field("id".into())), Box::new(Expr::Value(Scalar::Text("1".into()))));
     assert!(db.query(&alice(), "secrets", Some(&filter)).unwrap().rows.is_empty());
+}
+
+
+fn note(id: &str, title: &str, private: bool, owner: &str) -> Row {
+    [
+        ("id", Scalar::Text(id.into())),
+        ("title", Scalar::Text(title.into())),
+        ("private", Scalar::Bool(private)),
+        ("owner", Scalar::Text(owner.into())),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect()
+}
+
+fn insert(id: &str, title: &str, private: bool, owner: &str) -> Op {
+    Op::Insert { collection: "notes".into(), row: note(id, title, private, owner) }
+}
+
+fn bob() -> User {
+    User { id: "bob".into() }
+}
+
+/// Opens a database that records each commit.
+fn open_recording(dir: &Path, hooks: ferrobase_data::HooksFactory) -> (Database, Arc<Mutex<Vec<Arc<Commit>>>>) {
+    let migrations = dir.join("migrations");
+    std::fs::create_dir_all(&migrations).unwrap();
+    std::fs::write(migrations.join("0001_notes.sql"), MIGRATION).unwrap();
+    let commits = Arc::new(Mutex::new(Vec::new()));
+    let sink = commits.clone();
+    let options = Options { hooks, on_commit: Box::new(move |commit| sink.lock().unwrap().push(commit)) };
+    let db = Database::open(&dir.join("data"), Schema::from_json(SCHEMA).unwrap(), options).unwrap();
+    db.migrate("notes", &migrations).unwrap();
+    (db, commits)
+}
+
+#[test]
+fn an_insert_is_stored_and_gets_sequence_one_and_one_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, commits) = open_recording(dir.path(), Box::new(|| Box::new(ferrobase_data::NoHooks)));
+    assert_eq!(db.write(&alice(), vec![insert("n1", "First", false, "alice")]).unwrap(), 1);
+    let snapshot = db.query(&alice(), "notes", None).unwrap();
+    assert_eq!(snapshot.seq, 1);
+    assert_eq!(snapshot.rows.len(), 1);
+    assert_eq!(snapshot.rows[0]["title"], Scalar::Text("First".into()));
+    assert_eq!(snapshot.rows[0]["private"], Scalar::Bool(false));
+    assert_eq!(snapshot.rows[0]["_version"], Scalar::Int(1));
+    let commits = commits.lock().unwrap();
+    assert_eq!(commits.len(), 1);
+    assert_eq!(commits[0].seq, 1);
+    assert!(commits[0].changes[0].old.is_none());
+    assert_eq!(commits[0].changes[0].new.as_ref().unwrap()["id"], Scalar::Text("n1".into()));
+}
+
+#[test]
+fn the_create_rule_denies_a_row_for_another_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let error = db.write(&alice(), vec![insert("n1", "Not mine", false, "bob")]).unwrap_err();
+    assert_eq!(error.code(), "rule_denied");
+}
+
+#[test]
+fn the_read_rule_hides_a_private_note_from_another_user() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    db.write(&alice(), vec![insert("n1", "Public", false, "alice"), insert("n2", "Secret", true, "alice")]).unwrap();
+    assert_eq!(db.query(&alice(), "notes", None).unwrap().rows.len(), 2);
+    let for_bob = db.query(&bob(), "notes", None).unwrap().rows;
+    assert_eq!(for_bob.len(), 1);
+    assert_eq!(for_bob[0]["id"], Scalar::Text("n1".into()));
+}
+
+#[test]
+fn an_update_changes_the_row_raises_the_version_and_reports_old_and_new() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, commits) = open_recording(dir.path(), Box::new(|| Box::new(ferrobase_data::NoHooks)));
+    db.write(&alice(), vec![insert("n1", "First", false, "alice")]).unwrap();
+    let set: Row = [("private".to_string(), Scalar::Bool(true))].into();
+    assert_eq!(db.write(&alice(), vec![Op::Update { collection: "notes".into(), id: "n1".into(), set }]).unwrap(), 2);
+    let change = &commits.lock().unwrap()[1].changes[0];
+    assert_eq!(change.old.as_ref().unwrap()["private"], Scalar::Bool(false));
+    assert_eq!(change.new.as_ref().unwrap()["private"], Scalar::Bool(true));
+    assert_eq!(change.new.as_ref().unwrap()["_version"], Scalar::Int(2));
+}
+
+#[test]
+fn another_user_cannot_update_or_delete_and_a_missing_row_is_not_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    db.write(&alice(), vec![insert("n1", "First", false, "alice")]).unwrap();
+    let delete = Op::Delete { collection: "notes".into(), id: "n1".into() };
+    assert_eq!(db.write(&bob(), vec![delete]).unwrap_err().code(), "rule_denied");
+    let missing = Op::Delete { collection: "notes".into(), id: "nope".into() };
+    assert_eq!(db.write(&alice(), vec![missing]).unwrap_err().code(), "not_found");
+}
+
+/// Review Focus 1.
+#[test]
+fn a_batch_with_a_failing_second_operation_stores_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, commits) = open_recording(dir.path(), Box::new(|| Box::new(ferrobase_data::NoHooks)));
+    let error = db.write(&alice(), vec![insert("n1", "Good", false, "alice"), insert("n2", "Bad", false, "bob")]).unwrap_err();
+    assert_eq!(error.code(), "rule_denied");
+    let snapshot = db.query(&alice(), "notes", None).unwrap();
+    assert!(snapshot.rows.is_empty());
+    assert_eq!(snapshot.seq, 0);
+    assert!(commits.lock().unwrap().is_empty());
+    assert_eq!(db.write(&alice(), vec![insert("n1", "Good", false, "alice")]).unwrap(), 1, "the sequence number did not move");
+}
+
+#[test]
+fn a_duplicate_id_is_a_conflict_and_a_wrong_type_or_unknown_field_is_an_invalid_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    db.write(&alice(), vec![insert("n1", "First", false, "alice")]).unwrap();
+    assert_eq!(db.write(&alice(), vec![insert("n1", "Again", false, "alice")]).unwrap_err().code(), "conflict");
+    let mut wrong_type = note("n2", "x", false, "alice");
+    wrong_type.insert("title".into(), Scalar::Int(5));
+    let error = db.write(&alice(), vec![Op::Insert { collection: "notes".into(), row: wrong_type }]).unwrap_err();
+    assert_eq!(error.code(), "invalid_row");
+    assert!(error.to_string().contains("title"), "{error}");
+    let mut unknown = note("n3", "x", false, "alice");
+    unknown.insert("nope".into(), Scalar::Int(5));
+    assert_eq!(db.write(&alice(), vec![Op::Insert { collection: "notes".into(), row: unknown }]).unwrap_err().code(), "invalid_row");
+}
+
+/// Review Focus 4.
+#[test]
+fn a_title_with_quotes_sql_text_and_emoji_is_stored_as_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let title = "Robert'); DROP TABLE notes;-- \"quoted\" 🚀 é";
+    db.write(&alice(), vec![insert("n1", title, false, "alice")]).unwrap();
+    assert_eq!(db.query(&alice(), "notes", None).unwrap().rows[0]["title"], Scalar::Text(title.into()));
+}
+
+struct TrimOrReject;
+
+impl Hooks for TrimOrReject {
+    fn before_create(&mut self, _collection: &str, mut row: Row) -> Result<Row, HookError> {
+        let Some(Scalar::Text(title)) = row.get("title").cloned() else { return Ok(row) };
+        if title.trim().is_empty() {
+            return Err(HookError::Rejected("A note needs a title".into()));
+        }
+        row.insert("title".into(), Scalar::Text(title.trim().to_string()));
+        Ok(row)
+    }
+    fn before_update(&mut self, _collection: &str, new: Row, _old: &Row) -> Result<Row, HookError> {
+        Ok(new)
+    }
+}
+
+#[test]
+fn a_hook_can_change_the_row_or_reject_the_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = open_recording(dir.path(), Box::new(|| Box::new(TrimOrReject)));
+    db.write(&alice(), vec![insert("n1", "  padded  ", false, "alice")]).unwrap();
+    assert_eq!(db.query(&alice(), "notes", None).unwrap().rows[0]["title"], Scalar::Text("padded".into()));
+    let error = db.write(&alice(), vec![insert("n2", "   ", false, "alice")]).unwrap_err();
+    assert_eq!(error.code(), "hook_rejected");
+    assert!(matches!(error, WriteError::HookRejected(message) if message == "A note needs a title"));
+}
+
+#[test]
+fn a_hooks_result_is_stored_with_no_second_rule_check() {
+    struct StealOwner;
+    impl Hooks for StealOwner {
+        fn before_create(&mut self, _c: &str, mut row: Row) -> Result<Row, HookError> {
+            row.insert("owner".into(), Scalar::Text("bob".into()));
+            Ok(row)
+        }
+        fn before_update(&mut self, _c: &str, new: Row, _old: &Row) -> Result<Row, HookError> {
+            Ok(new)
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = open_recording(dir.path(), Box::new(|| Box::new(StealOwner)));
+    // A hook is full-trust server code (the overall design, "Packages: full trust"): the rule runs on the
+    // client's row before the hook, and the hook's result is stored. The test fixes this behaviour.
+    db.write(&alice(), vec![insert("n1", "x", false, "alice")]).unwrap();
+    assert_eq!(db.query(&bob(), "notes", None).unwrap().rows[0]["owner"], Scalar::Text("bob".into()));
+}
+
+#[test]
+fn a_migration_makes_no_change_event_and_does_not_move_the_sequence_number() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, commits) = open_recording(dir.path(), Box::new(|| Box::new(ferrobase_data::NoHooks)));
+    let migrations = dir.path().join("migrations");
+    std::fs::write(migrations.join("0002_seed.sql"), "INSERT INTO notes (id, title, private, owner) VALUES ('seed', 'Seed', 0, 'alice');").unwrap();
+    db.migrate("notes", &migrations).unwrap();
+    assert_eq!(db.seq().unwrap(), 0);
+    assert!(commits.lock().unwrap().is_empty());
+    assert_eq!(db.write(&alice(), vec![insert("n1", "First", false, "alice")]).unwrap(), 1);
+    let commits = commits.lock().unwrap();
+    assert_eq!(commits.len(), 1);
+    assert_eq!(commits[0].changes.len(), 1, "the migration's row change did not leak into the next commit");
+}
+
+#[test]
+fn a_delete_reports_the_old_row_and_a_batch_keeps_the_order_of_its_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, commits) = open_recording(dir.path(), Box::new(|| Box::new(ferrobase_data::NoHooks)));
+    db.write(&alice(), vec![insert("n2", "Second", false, "alice"), insert("n1", "First", false, "alice")]).unwrap();
+    db.write(&alice(), vec![Op::Delete { collection: "notes".into(), id: "n1".into() }]).unwrap();
+    assert!(db.query(&alice(), "notes", None).unwrap().rows.iter().all(|r| r["id"] != Scalar::Text("n1".into())));
+    let commits = commits.lock().unwrap();
+    let ids: Vec<_> = commits[0].changes.iter().map(|c| c.new.as_ref().unwrap()["id"].clone()).collect();
+    assert_eq!(ids, vec![Scalar::Text("n2".into()), Scalar::Text("n1".into())]);
+    let deleted = &commits[1].changes[0];
+    assert!(deleted.new.is_none());
+    assert_eq!(deleted.old.as_ref().unwrap()["id"], Scalar::Text("n1".into()));
 }

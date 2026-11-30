@@ -1,5 +1,6 @@
 //! The SQLite database: one writer thread, a few reader connections, a migration ledger.
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{
         mpsc::{self, Sender},
@@ -9,9 +10,10 @@ use std::{
 };
 
 use anyhow::Context;
-use rusqlite::{types::ValueRef, Connection};
+use rusqlite::{types::ValueRef, Connection, TransactionBehavior};
 
 use crate::{
+    capture::{load_columns, to_changes, Capture},
     expr::{Expr, ExprError},
     scalar::{Row, Scalar, User},
     schema::{Collection, FieldType, Schema},
@@ -89,7 +91,221 @@ fn storage(error: impl std::fmt::Display) -> QueryError {
     QueryError::Storage(error.to_string())
 }
 
+/// One change a client asks for.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Op {
+    Insert { collection: String, row: Row },
+    Update { collection: String, id: String, set: Row },
+    Delete { collection: String, id: String },
+}
+
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum WriteError {
+    #[error("unknown collection \"{0}\"")]
+    UnknownCollection(String),
+    #[error("the {op} rule of collection \"{collection}\" denies this write")]
+    RuleDenied { collection: String, op: &'static str },
+    #[error("collection \"{collection}\": {message}")]
+    InvalidRow { collection: String, message: String },
+    #[error("{0}")]
+    HookRejected(String),
+    #[error("a hook took too long")]
+    HookTimeout,
+    #[error("collection \"{collection}\": no row with id \"{id}\"")]
+    NotFound { collection: String, id: String },
+    #[error("collection \"{collection}\": a row with id \"{id}\" exists already")]
+    Conflict { collection: String, id: String },
+    #[error("storage error: {0}")]
+    Storage(String),
+}
+
+impl WriteError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            WriteError::UnknownCollection(_) => "unknown_collection",
+            WriteError::RuleDenied { .. } => "rule_denied",
+            WriteError::InvalidRow { .. } => "invalid_row",
+            WriteError::HookRejected(_) => "hook_rejected",
+            WriteError::HookTimeout => "hook_timeout",
+            WriteError::NotFound { .. } => "not_found",
+            WriteError::Conflict { .. } => "conflict",
+            WriteError::Storage(_) => "storage",
+        }
+    }
+}
+
+fn write_storage(error: impl std::fmt::Display) -> WriteError {
+    WriteError::Storage(error.to_string())
+}
+
+fn hook_error(error: HookError) -> WriteError {
+    match error {
+        HookError::Rejected(message) => WriteError::HookRejected(message),
+        HookError::Timeout => WriteError::HookTimeout,
+    }
+}
+
+fn unknown<'a>(schema: &'a Schema, collection: &str) -> Result<&'a Collection, WriteError> {
+    schema.collections.get(collection).ok_or_else(|| WriteError::UnknownCollection(collection.to_string()))
+}
+
+fn allow(collection: &str, op: &'static str, rule: Option<&Expr>, row: &Row, user: &User) -> Result<(), WriteError> {
+    match rule {
+        Some(rule) if rule.eval(row, user) => Ok(()),
+        _ => Err(WriteError::RuleDenied { collection: collection.to_string(), op }),
+    }
+}
+
+fn type_name(field_type: FieldType) -> &'static str {
+    match field_type {
+        FieldType::Text => "text",
+        FieldType::Int => "an integer",
+        FieldType::Real => "a number",
+        FieldType::Bool => "a boolean",
+    }
+}
+
+fn fits(field_type: FieldType, value: &Scalar) -> bool {
+    matches!(
+        (field_type, value),
+        (_, Scalar::Null)
+            | (FieldType::Text, Scalar::Text(_))
+            | (FieldType::Int, Scalar::Int(_))
+            | (FieldType::Real, Scalar::Real(_) | Scalar::Int(_))
+            | (FieldType::Bool, Scalar::Bool(_))
+    )
+}
+
+/// Each key must be a field with a value of the field's type. With `complete`, every field must be present.
+fn check_types(name: &str, spec: &Collection, row: &Row, complete: bool) -> Result<(), WriteError> {
+    let invalid = |message: String| WriteError::InvalidRow { collection: name.to_string(), message };
+    for (field, value) in row {
+        let Some(field_type) = spec.fields.get(field) else {
+            return Err(invalid(format!("field \"{field}\" does not exist")));
+        };
+        if !fits(*field_type, value) {
+            return Err(invalid(format!("field \"{field}\" must be {}", type_name(*field_type))));
+        }
+    }
+    if matches!(row.get("id"), Some(Scalar::Null)) {
+        return Err(invalid("field \"id\" must not be null".into()));
+    }
+    if complete {
+        if let Some(field) = spec.fields.keys().find(|field| !row.contains_key(*field)) {
+            return Err(invalid(format!("field \"{field}\" is missing")));
+        }
+    }
+    Ok(())
+}
+
+fn read_row(conn: &Connection, name: &str, spec: &Collection, id: &str) -> Result<Option<Row>, WriteError> {
+    let rows = select_rows(conn, name, spec, "\"id\" = ?", &[Scalar::Text(id.to_string())]).map_err(write_storage)?;
+    Ok(rows.into_iter().next())
+}
+
+fn sqlite_error(name: &str, id: &str, error: rusqlite::Error) -> WriteError {
+    match &error {
+        rusqlite::Error::SqliteFailure(failure, _)
+            if failure.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY || failure.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE =>
+        {
+            WriteError::Conflict { collection: name.to_string(), id: id.to_string() }
+        }
+        _ => WriteError::Storage(format!("collection \"{name}\", id \"{id}\": {error}")),
+    }
+}
+
+fn insert_row(conn: &Connection, name: &str, spec: &Collection, row: &Row) -> Result<(), WriteError> {
+    let fields: Vec<&String> = spec.fields.keys().collect();
+    let columns: Vec<String> = fields.iter().map(|f| format!("\"{f}\"")).collect();
+    let marks = vec!["?"; fields.len()].join(", ");
+    let text = format!("INSERT INTO \"{name}\" ({}) VALUES ({marks})", columns.join(", "));
+    let id = id_text(row);
+    conn.execute(&text, rusqlite::params_from_iter(fields.iter().map(|f| &row[*f]))).map_err(|e| sqlite_error(name, &id, e))?;
+    Ok(())
+}
+
+fn id_text(row: &Row) -> String {
+    match row.get("id") {
+        Some(Scalar::Text(id)) => id.clone(),
+        _ => String::new(),
+    }
+}
+
+fn update_row(conn: &Connection, name: &str, spec: &Collection, id: &str, new: &Row) -> Result<(), WriteError> {
+    let fields: Vec<&String> = spec.fields.keys().filter(|f| *f != "id").collect();
+    let mut assignments: Vec<String> = fields.iter().map(|f| format!("\"{f}\" = ?")).collect();
+    assignments.push("\"_version\" = \"_version\" + 1".into());
+    let text = format!("UPDATE \"{name}\" SET {} WHERE \"id\" = ?", assignments.join(", "));
+    let id_value = Scalar::Text(id.to_string());
+    let params = fields.iter().map(|f| &new[*f]).chain(std::iter::once(&id_value));
+    let changed = conn.execute(&text, rusqlite::params_from_iter(params)).map_err(|e| sqlite_error(name, id, e))?;
+    expect_one(changed, name, id)
+}
+
+fn delete_row(conn: &Connection, name: &str, id: &str) -> Result<(), WriteError> {
+    let text = format!("DELETE FROM \"{name}\" WHERE \"id\" = ?");
+    let changed = conn.execute(&text, [id]).map_err(|e| sqlite_error(name, id, e))?;
+    expect_one(changed, name, id)
+}
+
+fn expect_one(changed: usize, name: &str, id: &str) -> Result<(), WriteError> {
+    if changed == 1 {
+        Ok(())
+    } else {
+        Err(WriteError::NotFound { collection: name.to_string(), id: id.to_string() })
+    }
+}
+
+fn apply(conn: &Connection, schema: &Schema, hooks: &mut dyn Hooks, user: &User, op: Op) -> Result<(), WriteError> {
+    match op {
+        Op::Insert { collection, row } => {
+            let spec = unknown(schema, &collection)?;
+            check_types(&collection, spec, &row, true)?;
+            allow(&collection, "create", spec.rules.create.as_ref(), &row, user)?;
+            let row = hooks.before_create(&collection, row).map_err(hook_error)?;
+            check_types(&collection, spec, &row, true)?;
+            insert_row(conn, &collection, spec, &row)
+        }
+        Op::Update { collection, id, set } => {
+            let spec = unknown(schema, &collection)?;
+            let old = read_row(conn, &collection, spec, &id)?.ok_or_else(|| WriteError::NotFound { collection: collection.clone(), id: id.clone() })?;
+            allow(&collection, "update", spec.rules.update.as_ref(), &old, user)?;
+            if set.contains_key("id") {
+                return Err(WriteError::InvalidRow { collection, message: "field \"id\" cannot be changed".into() });
+            }
+            check_types(&collection, spec, &set, false)?;
+            let mut new = old.clone();
+            new.remove("_version");
+            new.extend(set);
+            let new = hooks.before_update(&collection, new, &old).map_err(hook_error)?;
+            check_types(&collection, spec, &new, true)?;
+            if id_text(&new) != id {
+                return Err(WriteError::InvalidRow { collection, message: "field \"id\" cannot be changed".into() });
+            }
+            update_row(conn, &collection, spec, &id, &new)
+        }
+        Op::Delete { collection, id } => {
+            let spec = unknown(schema, &collection)?;
+            let old = read_row(conn, &collection, spec, &id)?.ok_or_else(|| WriteError::NotFound { collection: collection.clone(), id: id.clone() })?;
+            allow(&collection, "delete", spec.rules.delete.as_ref(), &old, user)?;
+            delete_row(conn, &collection, &id)
+        }
+    }
+}
+
+/// Runs the whole batch in one transaction. The transaction rolls back when it is dropped without a commit.
+fn write_batch(conn: &mut Connection, schema: &Schema, hooks: &mut dyn Hooks, user: &User, ops: Vec<Op>) -> Result<u64, WriteError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(write_storage)?;
+    for op in ops {
+        apply(&tx, schema, hooks, user, op)?;
+    }
+    let seq: i64 = tx.query_row("UPDATE _meta SET value = value + 1 WHERE key = 'seq' RETURNING value", [], |r| r.get(0)).map_err(write_storage)?;
+    tx.commit().map_err(write_storage)?;
+    Ok(seq as u64)
+}
+
 enum WriterCommand {
+    Write { user: User, ops: Vec<Op>, reply: Sender<Result<u64, WriteError>> },
     Migrate { package: String, dir: PathBuf, reply: Sender<anyhow::Result<Vec<String>>> },
     Shutdown,
 }
@@ -162,15 +378,41 @@ fn run_migrations(conn: &mut Connection, package: &str, dir: &Path) -> anyhow::R
     Ok(applied)
 }
 
-fn writer_loop(mut conn: Connection, commands: mpsc::Receiver<WriterCommand>, options: Options) {
+fn writer_loop(mut conn: Connection, schema: Arc<Schema>, mut columns: BTreeMap<String, Vec<String>>, commands: mpsc::Receiver<WriterCommand>, options: Options) {
     let Options { hooks, on_commit } = options;
-    // Task 4 uses the hooks and the commit callback; the factory must run here, on this thread.
-    let _hooks = hooks();
-    let _on_commit = on_commit;
+    // The factory must run here, on this thread.
+    let mut hooks = hooks();
+    let capture = Capture::default();
+    capture.install(&conn);
     while let Ok(command) = commands.recv() {
         match command {
+            WriterCommand::Write { user, ops, reply } => {
+                // A change from before this batch must never reach this batch's commit.
+                capture.clear();
+                let result = write_batch(&mut conn, &schema, hooks.as_mut(), &user, ops);
+                let answer = match result {
+                    Ok(seq) => {
+                        let raw = capture.take();
+                        on_commit(Arc::new(Commit { seq, changes: to_changes(raw, &schema, &columns) }));
+                        Ok(seq)
+                    }
+                    Err(error) => {
+                        capture.clear();
+                        Err(error)
+                    }
+                };
+                let _ = reply.send(answer);
+            }
             WriterCommand::Migrate { package, dir, reply } => {
-                let _ = reply.send(run_migrations(&mut conn, &package, &dir));
+                let mut result = run_migrations(&mut conn, &package, &dir);
+                // A migration makes no change events: what its SQL changed is dropped.
+                capture.clear();
+                match load_columns(&conn, &schema) {
+                    Ok(fresh) => columns = fresh,
+                    Err(error) if result.is_ok() => result = Err(anyhow::Error::new(error).context("cannot read the table columns after the migration")),
+                    Err(_) => {}
+                }
+                let _ = reply.send(result);
             }
             WriterCommand::Shutdown => break,
         }
@@ -220,18 +462,26 @@ impl Database {
         let (ready_tx, ready_rx) = mpsc::channel();
         let (writer, commands) = mpsc::channel();
         let data_dir = dir.to_path_buf();
-        let writer_thread = std::thread::Builder::new().name("ferrobase-writer".into()).spawn(move || match open_writer_connection(&data_dir) {
-            Ok(conn) => {
-                let _ = ready_tx.send(Ok(()));
-                writer_loop(conn, commands, options);
-            }
-            Err(error) => {
-                let _ = ready_tx.send(Err(error));
+        let schema = Arc::new(schema);
+        let writer_schema = schema.clone();
+        let writer_thread = std::thread::Builder::new().name("ferrobase-writer".into()).spawn(move || {
+            let opened = open_writer_connection(&data_dir).and_then(|conn| {
+                let columns = load_columns(&conn, &writer_schema).context("cannot read the table columns")?;
+                Ok((conn, columns))
+            });
+            match opened {
+                Ok((conn, columns)) => {
+                    let _ = ready_tx.send(Ok(()));
+                    writer_loop(conn, writer_schema, columns, commands, options);
+                }
+                Err(error) => {
+                    let _ = ready_tx.send(Err(error));
+                }
             }
         })?;
         ready_rx.recv().context("the writer thread stopped before it was ready")??;
         let readers = (0..READERS).map(|_| open_reader(dir)).collect::<anyhow::Result<Vec<_>>>()?;
-        Ok(Database { dir: dir.to_path_buf(), schema: Arc::new(schema), writer, writer_thread: Some(writer_thread), readers: Mutex::new(readers) })
+        Ok(Database { dir: dir.to_path_buf(), schema, writer, writer_thread: Some(writer_thread), readers: Mutex::new(readers) })
     }
 
     pub fn migrate(&self, package: &str, migrations_dir: &Path) -> anyhow::Result<Vec<String>> {
@@ -284,6 +534,16 @@ impl Database {
             let rows = select_rows(conn, collection, definition, &sql, &params)?;
             Ok(Snapshot { rows, seq })
         })
+    }
+
+    /// Applies the operations in one transaction and returns the commit's sequence number.
+    /// Blocks until the writer thread answers; `on_commit` has run by then.
+    pub fn write(&self, user: &User, ops: Vec<Op>) -> Result<u64, WriteError> {
+        let (reply, answer) = mpsc::channel();
+        self.writer
+            .send(WriterCommand::Write { user: user.clone(), ops, reply })
+            .map_err(|_| WriteError::Storage("the writer thread has stopped".into()))?;
+        answer.recv().map_err(|_| WriteError::Storage("the writer thread stopped during the write".into()))?
     }
 
     pub fn seq(&self) -> Result<u64, QueryError> {
