@@ -22,7 +22,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Build the web app into a directory.
+    /// Build the web app into a directory, and build and check the server code.
     Build {
         #[arg(long)]
         app: PathBuf,
@@ -56,6 +56,8 @@ async fn run(command: Command) -> anyhow::Result<()> {
     match command {
         Command::Build { app, out } => {
             let app = App::load(&app)?;
+            // The bundle is built and loaded to check it; `serve` builds its own, so it is not written.
+            build_server(&app).await?;
             build_web(&app, &out, true).await
         }
         Command::Serve { app, data, port, insecure_dev_auth } => {
@@ -90,13 +92,19 @@ fn lock_data_dir(data: &std::path::Path) -> anyhow::Result<std::fs::File> {
     }
 }
 
+/// Builds the server bundle and loads it once, so that an import, a throw at load or a wrong export
+/// shape fails here. The writer thread could not report a bundle that fails to load.
+async fn build_server(app: &App) -> anyhow::Result<String> {
+    let bundle = ferrobase_build::build_server_bundle(&app.dir).await.with_context(|| format!("the server code of {} failed to build", app.dir.display()))?;
+    HookRuntime::new(&bundle, HOOK_TIME_LIMIT).with_context(|| format!("the server code of {} failed to load", app.dir.display()))?;
+    Ok(bundle)
+}
+
 async fn serve(app_dir: &std::path::Path, data: &std::path::Path, port: u16) -> anyhow::Result<()> {
     // First, before anything reads or writes the data directory; held until the process ends.
     let _lock = lock_data_dir(data)?;
     let app = App::load(app_dir)?;
-    let bundle = ferrobase_build::build_server_bundle(&app.dir).await.with_context(|| format!("the server code of {} failed to build", app.dir.display()))?;
-    // The writer thread cannot report a bundle that fails to load, so load it once here first.
-    HookRuntime::new(&bundle, HOOK_TIME_LIMIT).with_context(|| format!("the server code of {} failed to load", app.dir.display()))?;
+    let bundle = build_server(&app).await?;
     let web = data.join("web");
     build_web(&app, &web, false).await?;
 

@@ -315,3 +315,29 @@ async fn a_second_server_on_the_same_data_directory_refuses_to_start() {
     bob.send(json!({"t": "sub", "id": "s1", "collection": "notes", "where": null})).await;
     assert_eq!(bob.next().await["rows"][0]["id"], "n1");
 }
+
+fn build_fails(app: &Path, needles: &[&str]) {
+    let out = tempfile::tempdir().unwrap();
+    let output = ferrobase(&["build", "--app", app.to_str().unwrap(), "--out", out.path().to_str().unwrap()]).output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    for needle in needles {
+        assert!(stderr.lines().any(|l| l.starts_with("error: ") && l.contains(needle)), "missing {needle:?} in: {stderr}");
+    }
+}
+
+#[test]
+fn build_names_a_missing_import_of_a_server_ts() {
+    let app = example_copy();
+    std::fs::write(app.path().join("packages/notes/server.ts"), "import './no-such-file'\nexport default {}\n").unwrap();
+    build_fails(app.path(), &["no-such-file"]);
+}
+
+#[test]
+fn build_reports_a_server_ts_that_throws_at_load_or_has_a_wrong_export() {
+    let app = example_copy();
+    std::fs::write(app.path().join("packages/notes/server.ts"), "throw new Error('boom at load')\nexport default {}\n").unwrap();
+    build_fails(app.path(), &["boom at load"]);
+    std::fs::write(app.path().join("packages/notes/server.ts"), "export default 42\n").unwrap();
+    build_fails(app.path(), &["defineHooks"]);
+}
