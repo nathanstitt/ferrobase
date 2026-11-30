@@ -23,7 +23,10 @@ use axum::{
     Router,
 };
 use ferrobase_data::{Commit, Database, Expr, Op, QueryError, User};
-use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+use tokio::sync::{
+    mpsc::{self, error::TrySendError},
+    oneshot,
+};
 use tracing::{field::Empty, Instrument, Span};
 
 use crate::{
@@ -31,30 +34,58 @@ use crate::{
     protocol::{parse_failure, ClientMessage, ErrorBody, Event, ServerMessage},
 };
 
-type Connections = Arc<Mutex<HashMap<u64, UnboundedSender<Arc<Commit>>>>>;
+/// The most commits that one connection's channel holds. A connection whose task falls this far
+/// behind is dropped, because the writer thread must never wait for a client.
+pub const COMMIT_BUFFER: usize = 1024;
 
-fn locked(connections: &Connections) -> MutexGuard<'_, HashMap<u64, UnboundedSender<Arc<Commit>>>> {
+/// What the hub keeps for one connection.
+struct Feed {
+    commits: mpsc::Sender<Arc<Commit>>,
+    /// Dropped with the feed. The connection task then closes its socket: a hub that drops a
+    /// connection must not leave a client that waits for commits that never come.
+    _closer: oneshot::Sender<()>,
+}
+
+/// The receiving ends of a connection's `Feed`.
+struct FeedReceiver {
+    commits: mpsc::Receiver<Arc<Commit>>,
+    closed: oneshot::Receiver<()>,
+}
+
+type Connections = Arc<Mutex<HashMap<u64, Feed>>>;
+
+fn locked(connections: &Connections) -> MutexGuard<'_, HashMap<u64, Feed>> {
     // The map has no invariant that a panic can break half way.
     connections.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 pub struct Hub {
     connections: Connections,
+    commit_buffer: usize,
     next_id: AtomicU64,
     database: OnceLock<Arc<Database>>,
 }
 
 impl Hub {
     pub fn new() -> Arc<Hub> {
-        Arc::new(Hub { connections: Connections::default(), next_id: AtomicU64::new(1), database: OnceLock::new() })
+        Hub::with_commit_buffer(COMMIT_BUFFER)
     }
 
-    /// For `ferrobase_data::Options`. It runs on the writer thread and only sends to unbounded
-    /// channels, so a slow or dead client cannot block a write. A failed send removes the connection.
+    /// A hub whose connections buffer at most `commits` commits each. `new` uses `COMMIT_BUFFER`.
+    pub fn with_commit_buffer(commits: usize) -> Arc<Hub> {
+        Arc::new(Hub { connections: Connections::default(), commit_buffer: commits, next_id: AtomicU64::new(1), database: OnceLock::new() })
+    }
+
+    /// For `ferrobase_data::Options`. It runs on the writer thread and never waits: a connection
+    /// whose channel is full is removed and its socket closed, so the client reconnects and takes new
+    /// snapshots. A connection that has gone is removed too.
     pub fn on_commit(&self) -> Box<dyn Fn(Arc<Commit>) + Send> {
         let connections = self.connections.clone();
         Box::new(move |commit| {
-            locked(&connections).retain(|_, sender| sender.send(commit.clone()).is_ok());
+            locked(&connections).retain(|_, feed| match feed.commits.try_send(commit.clone()) {
+                Ok(()) => true,
+                Err(TrySendError::Full(_) | TrySendError::Closed(_)) => false,
+            });
         })
     }
 
@@ -71,10 +102,11 @@ impl Hub {
         self.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    fn register(self: &Arc<Self>, id: u64) -> (Registration, UnboundedReceiver<Arc<Commit>>) {
-        let (sender, receiver) = unbounded_channel();
-        locked(&self.connections).insert(id, sender);
-        (Registration { connections: self.connections.clone(), id }, receiver)
+    fn register(self: &Arc<Self>, id: u64) -> (Registration, FeedReceiver) {
+        let (commits, commits_receiver) = mpsc::channel(self.commit_buffer);
+        let (closer, closed) = oneshot::channel();
+        locked(&self.connections).insert(id, Feed { commits, _closer: closer });
+        (Registration { connections: self.connections.clone(), id }, FeedReceiver { commits: commits_receiver, closed })
     }
 }
 
@@ -148,7 +180,7 @@ struct Connection {
     hub: Arc<Hub>,
     session: Option<Session>,
     /// Set by `hello`; the task loop takes it.
-    new_commits: Option<UnboundedReceiver<Arc<Commit>>>,
+    new_commits: Option<FeedReceiver>,
 }
 
 fn error(code: &str, message: impl Into<String>, id: Option<String>) -> ServerMessage {
@@ -340,11 +372,25 @@ impl Connection {
     }
 }
 
-async fn next_commit(commits: &mut Option<UnboundedReceiver<Arc<Commit>>>) -> Option<Arc<Commit>> {
+async fn next_commit(commits: &mut Option<mpsc::Receiver<Arc<Commit>>>) -> Option<Arc<Commit>> {
     match commits {
         Some(receiver) => receiver.recv().await,
         None => std::future::pending().await,
     }
+}
+
+/// Ends when the hub has dropped the connection.
+async fn dropped_by_hub(closed: &mut Option<oneshot::Receiver<()>>) {
+    match closed {
+        Some(receiver) => {
+            let _ = receiver.await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
+fn log_dropped(commit_buffer: usize) {
+    tracing::warn!(commit_buffer, "closing a connection that fell behind by a full commit buffer; the client reconnects");
 }
 
 async fn send_all(socket: &mut WebSocket, messages: Vec<ServerMessage>) -> bool {
@@ -360,9 +406,15 @@ async fn send_all(socket: &mut WebSocket, messages: Vec<ServerMessage>) -> bool 
 async fn serve(mut socket: WebSocket, hub: Arc<Hub>, id: u64) {
     tracing::debug!("connection opened");
     let mut connection = Connection { id, hub, session: None, new_commits: None };
-    let mut commits: Option<UnboundedReceiver<Arc<Commit>>> = None;
+    let mut commits = None;
+    let mut closed = None;
+    let commit_buffer = connection.hub.commit_buffer;
     loop {
         let outgoing = tokio::select! {
+            () = dropped_by_hub(&mut closed) => {
+                log_dropped(commit_buffer);
+                break;
+            }
             frame = socket.recv() => match frame {
                 None | Some(Err(_) | Ok(Message::Close(_))) => break,
                 Some(Ok(Message::Text(text))) => connection.on_text(text.as_str()).await,
@@ -371,10 +423,19 @@ async fn serve(mut socket: WebSocket, hub: Arc<Hub>, id: u64) {
             },
             Some(commit) = next_commit(&mut commits) => connection.on_commit(&commit),
         };
-        if let Some(receiver) = connection.new_commits.take() {
-            commits = Some(receiver);
+        if let Some(feed) = connection.new_commits.take() {
+            commits = Some(feed.commits);
+            closed = Some(feed.closed);
         }
-        if !send_all(&mut socket, outgoing).await {
+        // The send waits while the client does not read; the hub can drop the connection meanwhile.
+        let sent = tokio::select! {
+            () = dropped_by_hub(&mut closed) => {
+                log_dropped(commit_buffer);
+                break;
+            }
+            sent = send_all(&mut socket, outgoing) => sent,
+        };
+        if !sent {
             break;
         }
     }

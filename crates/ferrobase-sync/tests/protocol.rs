@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use ferrobase_data::{Hooks, HooksFactory, NoHooks};
-use ferrobase_sync::test_support::{start, Client, TestServer};
+use ferrobase_sync::test_support::{start, start_with_commit_buffer, Client, TestServer};
 use serde_json::{json, Value};
 
 const SCHEMA: &str = r#"{
@@ -345,4 +345,35 @@ async fn a_web_page_from_another_origin_cannot_open_the_socket() {
     assert_eq!(handshake(server.port, Some(&format!("http://127.0.0.1:{}", server.port))).await, Ok(()));
     assert_eq!(handshake(server.port, Some("http://localhost:4200")).await, Ok(()));
     assert_eq!(handshake(server.port, None).await, Ok(()));
+}
+
+/// Large enough that the flood fills the socket buffers of the slow client on both sides, so that the
+/// server's task for that client blocks on its socket and the client's commit buffer fills.
+const BIG_TITLE: usize = 256 * 1024;
+const FLOOD: u64 = 128;
+const COMMIT_BUFFER: usize = 4;
+
+#[tokio::test]
+async fn a_connection_that_does_not_read_is_closed_and_the_others_get_every_commit() {
+    let server = start_with_commit_buffer(SCHEMA, MIGRATION, no_hooks(), COMMIT_BUFFER).await;
+    let mut slow = Client::connect(server.port, "bob").await;
+    assert_eq!(subscribe(&mut slow, "s1", Value::Null).await["t"], "snapshot");
+    let mut fast = Client::connect(server.port, "alice").await;
+    assert_eq!(server.hub.connection_count(), 2);
+
+    // The slow client reads nothing while the fast one writes.
+    let title = "x".repeat(BIG_TITLE);
+    for i in 1..=FLOOD {
+        let result = fast.write(&format!("w{i}"), insert(&format!("n{i}"), &title, "alice", false)).await;
+        assert_eq!((result["ok"].as_bool(), result["seq"].as_u64()), (Some(true), Some(i)), "{result}");
+    }
+    for i in 1..=FLOOD {
+        let commit = fast.next().await;
+        assert_eq!((commit["t"].as_str(), commit["seq"].as_u64()), (Some("commit"), Some(i)), "{commit}");
+    }
+
+    // The hub dropped the slow connection on the writer path, and the server closed its socket.
+    assert_eq!(server.hub.connection_count(), 1);
+    let received = slow.read_until_closed().await;
+    assert!(received < 2 * usize::try_from(FLOOD).unwrap(), "the slow client got all {received} messages");
 }

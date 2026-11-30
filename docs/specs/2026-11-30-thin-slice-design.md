@@ -158,6 +158,7 @@ Error codes: `invalid_message`, `not_ready`, `unknown_collection`, `invalid_expr
 - For each changed row and each subscription on that collection, the server checks the old row and the new row: no→yes is `insert`, yes→yes is `update`, yes→no is `delete`.
 - Ordering: a `snapshot` carries the sequence number at which it was read. The server sends no `change` to a subscription for a sequence number at or below its snapshot's.
 - A write settles on the client when a `commit` with a sequence number at or above the `writeResult`'s arrives.
+- The server holds at most 1024 commits for each connection. When a connection does not read and falls further behind, the server closes it and the writes continue; the client reconnects and gets new snapshots.
 
 ## 7. Client
 

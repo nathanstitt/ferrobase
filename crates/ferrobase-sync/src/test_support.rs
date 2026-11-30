@@ -19,11 +19,19 @@ pub struct TestServer {
 
 /// Serves a new database on a free port. The migration is applied for the package `test`.
 pub async fn start(schema_json: &str, migration_sql: &str, hooks: HooksFactory) -> TestServer {
+    start_with_hub(schema_json, migration_sql, hooks, Hub::new()).await
+}
+
+/// Like `start`, with a hub whose connections buffer at most `commits` commits each.
+pub async fn start_with_commit_buffer(schema_json: &str, migration_sql: &str, hooks: HooksFactory, commits: usize) -> TestServer {
+    start_with_hub(schema_json, migration_sql, hooks, Hub::with_commit_buffer(commits)).await
+}
+
+async fn start_with_hub(schema_json: &str, migration_sql: &str, hooks: HooksFactory, hub: Arc<Hub>) -> TestServer {
     let dir = tempfile::tempdir().unwrap();
     let migrations = dir.path().join("migrations");
     std::fs::create_dir_all(&migrations).unwrap();
     std::fs::write(migrations.join("0001_test.sql"), migration_sql).unwrap();
-    let hub = Hub::new();
     let options = Options { hooks, on_commit: hub.on_commit() };
     let database = Database::open(&dir.path().join("data"), Schema::from_json(schema_json).unwrap(), options).unwrap();
     database.migrate("test", &migrations).unwrap();
@@ -79,6 +87,19 @@ impl Client {
                 Message::Text(text) => return serde_json::from_str(text.as_str()).unwrap(),
                 Message::Ping(_) | Message::Pong(_) => {}
                 other => panic!("unexpected frame {other:?}"),
+            }
+        }
+    }
+
+    /// Reads until the server closes the socket and returns the number of messages read before it.
+    /// Panics when nothing comes for 2 seconds.
+    pub async fn read_until_closed(&mut self) -> usize {
+        let mut count = std::mem::take(&mut self.backlog).len();
+        loop {
+            match tokio::time::timeout(TIME_LIMIT, self.socket.next()).await.expect("the socket did not close in 2 seconds") {
+                None | Some(Err(_) | Ok(Message::Close(_))) => return count,
+                Some(Ok(Message::Text(_))) => count += 1,
+                Some(Ok(_)) => {}
             }
         }
     }
