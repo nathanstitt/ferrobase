@@ -1,0 +1,19 @@
+name: ci
+on:
+    push:
+    pull_request:
+jobs:
+    rust:
+        strategy:
+            fail-fast: false
+            matrix:
+                os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+        runs-on: ${{ matrix.os }}
+        steps:
+            - uses: actions/checkout@v4
+            - name: Install the pinned Rust toolchain
+              run: rustup show
+            - uses: Swatinem/rust-cache@v2
+            - run: cargo test --workspace
+            - run: cargo build --release -p ferrobase
+            - run: ./target/release/ferrobase

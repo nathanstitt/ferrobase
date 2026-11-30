@@ -1,0 +1,13 @@
+[package]
+name = "ferrobase"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+tokio.workspace = true
+rusqlite.workspace = true
+rquickjs.workspace = true
+rolldown.workspace = true
+axum.workspace = true
