@@ -1,6 +1,6 @@
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
 
-use ferrobase_data::{Database, Expr, Options, QueryError, Scalar, Schema, Snapshot, User};
+use ferrobase_data::{Collection, Database, Expr, FieldType, Options, QueryError, Rules, Scalar, Schema, Snapshot, User};
 
 const SCHEMA: &str = r#"{
     "collections": {
@@ -45,7 +45,7 @@ fn a_new_database_has_no_rows_and_sequence_zero() {
     let snapshot = db.query(&alice(), "notes", None).unwrap();
     assert!(snapshot.rows.is_empty());
     assert_eq!(snapshot.seq, 0);
-    assert_eq!(db.seq(), 0);
+    assert_eq!(db.seq().unwrap(), 0);
 }
 
 #[test]
@@ -88,4 +88,43 @@ fn the_read_rule_hides_rows_and_the_filter_narrows_them() {
     assert_eq!(ids(&snapshot), vec![Scalar::Text("3".into())]);
     assert_eq!(snapshot.rows[0]["private"], Scalar::Bool(false));
     assert_eq!(snapshot.rows[0]["_version"], Scalar::Int(1));
+}
+
+fn hand_built(collection: &str, field: &str) -> Schema {
+    let fields = BTreeMap::from([("id".to_string(), FieldType::Text), (field.to_string(), FieldType::Text)]);
+    Schema { collections: BTreeMap::from([(collection.to_string(), Collection { fields, rules: Rules::default() })]) }
+}
+
+#[test]
+fn open_refuses_a_hand_built_schema_with_a_bad_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let bad_collection = "notes\"; DROP TABLE x; --";
+    let error = Database::open(&dir.path().join("a"), hand_built(bad_collection, "title"), Options::default()).err().unwrap();
+    assert!(error.to_string().contains(bad_collection), "{error}");
+    let bad_field = "ti\"tle";
+    let error = Database::open(&dir.path().join("b"), hand_built("notes", bad_field), Options::default()).err().unwrap();
+    assert!(error.to_string().contains(bad_field), "{error}");
+}
+
+#[test]
+fn merge_refuses_an_invalid_collection() {
+    let mut schema = Schema::default();
+    assert!(schema.merge(hand_built("Bad Name", "title")).is_err());
+    assert!(schema.collections.is_empty());
+}
+
+#[test]
+fn a_collection_with_no_read_rule_gives_no_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let migrations = dir.path().join("migrations");
+    std::fs::create_dir_all(&migrations).unwrap();
+    std::fs::write(migrations.join("0001_secrets.sql"), "CREATE TABLE secrets (id TEXT PRIMARY KEY, body TEXT NOT NULL, _version INTEGER NOT NULL DEFAULT 1);").unwrap();
+    let schema = Schema::from_json(r#"{"collections":{"secrets":{"fields":{"id":"text","body":"text"},"rules":{}}}}"#).unwrap();
+    let db = Database::open(&dir.path().join("data"), schema, Options::default()).unwrap();
+    db.migrate("secrets", &migrations).unwrap();
+    let conn = rusqlite::Connection::open(dir.path().join("data").join("data.sqlite")).unwrap();
+    conn.execute_batch("INSERT INTO secrets (id, body) VALUES ('1','x');").unwrap();
+    assert!(db.query(&alice(), "secrets", None).unwrap().rows.is_empty());
+    let filter = Expr::Eq(Box::new(Expr::Field("id".into())), Box::new(Expr::Value(Scalar::Text("1".into()))));
+    assert!(db.query(&alice(), "secrets", Some(&filter)).unwrap().rows.is_empty());
 }

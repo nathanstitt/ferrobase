@@ -216,6 +216,7 @@ fn read_seq(conn: &Connection) -> Result<u64, QueryError> {
 
 impl Database {
     pub fn open(dir: &Path, schema: Schema, options: Options) -> anyhow::Result<Database> {
+        schema.validate()?;
         let (ready_tx, ready_rx) = mpsc::channel();
         let (writer, commands) = mpsc::channel();
         let data_dir = dir.to_path_buf();
@@ -285,8 +286,8 @@ impl Database {
         })
     }
 
-    pub fn seq(&self) -> u64 {
-        self.with_reader(read_seq).unwrap_or(0)
+    pub fn seq(&self) -> Result<u64, QueryError> {
+        self.with_reader(read_seq)
     }
 }
 

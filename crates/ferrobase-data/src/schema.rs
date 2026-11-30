@@ -70,7 +70,8 @@ impl Schema {
         Ok(schema)
     }
 
-    fn validate(&self) -> Result<(), SchemaError> {
+    /// Checks every name and rule. Names go into SQL text, so a schema must pass this before use.
+    pub fn validate(&self) -> Result<(), SchemaError> {
         for (name, collection) in &self.collections {
             let invalid = |message: String| SchemaError::Invalid { collection: name.clone(), message };
             if !valid_name(name) {
@@ -96,6 +97,7 @@ impl Schema {
     }
 
     pub fn merge(&mut self, other: Schema) -> Result<(), SchemaError> {
+        other.validate()?;
         if let Some(name) = other.collections.keys().find(|name| self.collections.contains_key(*name)) {
             return Err(SchemaError::Duplicate(name.clone()));
         }
