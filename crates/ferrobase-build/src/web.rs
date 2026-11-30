@@ -125,7 +125,8 @@ impl Plugin for OneEntryPlugin {
         let is_asset = path.extension().and_then(|e| e.to_str()).is_some_and(|e| ASSET_EXTENSIONS.contains(&e));
         if is_asset {
             let name = emit_asset(path, &self.out)?;
-            self.assets.lock().unwrap().push(format!("assets/{name}"));
+            // A poisoned list holds plain names, so its content is still usable.
+            self.assets.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(format!("assets/{name}"));
             let url = json_string(&format!("/assets/{name}"));
             return Ok(Some(HookLoadOutput { code: format!("export default {url}").into(), ..Default::default() }));
         }
