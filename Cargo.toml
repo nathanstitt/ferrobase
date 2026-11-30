@@ -25,6 +25,8 @@ tokio-tungstenite = "0.29"
 futures-util = "0.3"
 walkdir = "2"
 clap = { version = "4", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [workspace.lints.rust]
 # The workspace has no unsafe code; a dependency that needs it keeps it there.

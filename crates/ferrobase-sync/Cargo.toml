@@ -9,6 +9,7 @@ license.workspace = true
 test-support = ["dep:tokio-tungstenite", "dep:futures-util", "dep:tempfile"]
 
 [dependencies]
+tracing.workspace = true
 ferrobase-data = { path = "../ferrobase-data" }
 axum.workspace = true
 tokio.workspace = true

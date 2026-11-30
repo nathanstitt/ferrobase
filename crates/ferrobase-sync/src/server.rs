@@ -24,6 +24,7 @@ use axum::{
 };
 use ferrobase_data::{Commit, Database, Expr, Op, QueryError, User};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+use tracing::{field::Empty, Instrument, Span};
 
 use crate::{
     matching::event_for,
@@ -66,8 +67,11 @@ impl Hub {
         locked(&self.connections).len()
     }
 
-    fn register(self: &Arc<Self>) -> (Registration, UnboundedReceiver<Arc<Commit>>) {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+    fn next_connection_id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn register(self: &Arc<Self>, id: u64) -> (Registration, UnboundedReceiver<Arc<Commit>>) {
         let (sender, receiver) = unbounded_channel();
         locked(&self.connections).insert(id, sender);
         (Registration { connections: self.connections.clone(), id }, receiver)
@@ -99,7 +103,9 @@ async fn upgrade(headers: HeaderMap, socket: WebSocketUpgrade, State(hub): State
             return StatusCode::FORBIDDEN.into_response();
         }
     }
-    socket.on_upgrade(move |socket| serve(socket, hub))
+    let id = hub.next_connection_id();
+    let span = tracing::debug_span!("connection", id, user.id = Empty);
+    socket.on_upgrade(move |socket| serve(socket, hub, id).instrument(span))
 }
 
 /// True for an `http(s)` origin whose host is exactly `localhost`, `127.0.0.1` or `[::1]`, with an optional port.
@@ -138,6 +144,7 @@ struct Session {
 }
 
 struct Connection {
+    id: u64,
     hub: Arc<Hub>,
     session: Option<Session>,
     /// Set by `hello`; the task loop takes it.
@@ -146,6 +153,24 @@ struct Connection {
 
 fn error(code: &str, message: impl Into<String>, id: Option<String>) -> ServerMessage {
     ServerMessage::Error { code: code.to_string(), message: message.into(), id }
+}
+
+/// Runs blocking database work on tokio's blocking pool, in the current span, so that its events
+/// (and the writer thread's, which takes the span on) keep the connection's context.
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, tokio::task::JoinError> {
+    let span = Span::current();
+    tokio::task::spawn_blocking(move || span.in_scope(work)).await
+}
+
+/// Records a failure's code on the current span and logs it once: a storage error or a failed task
+/// is an error; any other code is the client's mistake or a rule, which is normal.
+fn record_failure(code: &str, message: &str) {
+    Span::current().record("code", code);
+    if code == "storage" {
+        tracing::error!(error = %message, "storage error");
+    } else {
+        tracing::debug!(code, "refused");
+    }
 }
 
 fn query_error(error: &QueryError) -> (&'static str, String) {
@@ -165,7 +190,11 @@ impl Connection {
     async fn on_text(&mut self, text: &str) -> Vec<ServerMessage> {
         let message = match serde_json::from_str::<ClientMessage>(text) {
             Ok(message) => message,
-            Err(parse_error) => return vec![parse_failure(text, &parse_error)],
+            Err(parse_error) => {
+                // The position only: the error text can quote the frame, which may hold user data.
+                tracing::debug!(line = parse_error.line(), column = parse_error.column(), "a frame does not parse");
+                return vec![parse_failure(text, &parse_error)];
+            }
         };
         if self.session.is_none() && !matches!(message, ClientMessage::Hello { .. }) {
             let id = match &message {
@@ -176,14 +205,20 @@ impl Connection {
         }
         match message {
             ClientMessage::Hello { user_id } => self.hello(user_id).await,
-            ClientMessage::Sub { id, collection, r#where } => self.subscribe(id, collection, r#where).await,
+            ClientMessage::Sub { id, collection, r#where } => {
+                let span = tracing::debug_span!("sub", id = %id, collection = %collection, rows = Empty, seq = Empty, code = Empty);
+                self.subscribe(id, collection, r#where).instrument(span).await
+            }
             ClientMessage::Unsub { id } => {
                 if let Some(session) = self.session.as_mut() {
                     session.subscriptions.remove(&id);
                 }
                 Vec::new()
             }
-            ClientMessage::Write { id, ops } => self.write(id, ops).await,
+            ClientMessage::Write { id, ops } => {
+                let span = tracing::debug_span!("write", id = %id, ops = ops.len(), seq = Empty, code = Empty);
+                self.write(id, ops).instrument(span).await
+            }
         }
     }
 
@@ -198,12 +233,20 @@ impl Connection {
             Ok(database) => database,
             Err(message) => return vec![message],
         };
-        let (registration, commits) = self.hub.register();
-        let seq = match tokio::task::spawn_blocking(move || database.seq()).await {
+        let (registration, commits) = self.hub.register(self.id);
+        let seq = match blocking(move || database.seq()).await {
             Ok(Ok(seq)) => seq,
-            Ok(Err(failure)) => return vec![error("storage", failure.to_string(), None)],
-            Err(failure) => return vec![error("storage", failure.to_string(), None)],
+            Ok(Err(failure)) => {
+                tracing::error!(error = %failure, "cannot read the sequence number");
+                return vec![error("storage", failure.to_string(), None)];
+            }
+            Err(failure) => {
+                tracing::error!(error = %failure, "the sequence number task failed");
+                return vec![error("storage", failure.to_string(), None)];
+            }
         };
+        Span::current().record("user.id", user_id.as_str());
+        tracing::debug!(seq, "ready");
         self.session =
             Some(Session { user: User { id: user_id }, last_commit: seq, subscriptions: BTreeMap::new(), _registration: registration });
         self.new_commits = Some(commits);
@@ -217,23 +260,34 @@ impl Connection {
         };
         let Some(session) = self.session.as_mut() else { return Vec::new() };
         if session.subscriptions.contains_key(&id) {
-            return vec![error("invalid_message", format!("subscription \"{id}\" exists already"), Some(id))];
+            let message = format!("subscription \"{id}\" exists already");
+            record_failure("invalid_message", &message);
+            return vec![error("invalid_message", message, Some(id))];
         }
         let Some(definition) = database.schema().collections.get(&collection) else {
-            return vec![error("unknown_collection", format!("unknown collection \"{collection}\""), Some(id))];
+            let message = format!("unknown collection \"{collection}\"");
+            record_failure("unknown_collection", &message);
+            return vec![error("unknown_collection", message, Some(id))];
         };
         let read_rule = definition.rules.read.clone();
         let user = session.user.clone();
         let (query_collection, query_filter) = (collection.clone(), filter.clone());
-        let snapshot = tokio::task::spawn_blocking(move || database.query(&user, &query_collection, query_filter.as_ref())).await;
+        let snapshot = blocking(move || database.query(&user, &query_collection, query_filter.as_ref())).await;
         let snapshot = match snapshot {
             Ok(Ok(snapshot)) => snapshot,
             Ok(Err(failure)) => {
                 let (code, message) = query_error(&failure);
+                record_failure(code, &message);
                 return vec![error(code, message, Some(id))];
             }
-            Err(failure) => return vec![error("storage", failure.to_string(), Some(id))],
+            Err(failure) => {
+                record_failure("storage", &failure.to_string());
+                return vec![error("storage", failure.to_string(), Some(id))];
+            }
         };
+        let span = Span::current();
+        span.record("rows", snapshot.rows.len());
+        span.record("seq", snapshot.seq);
         session.subscriptions.insert(id.clone(), Subscription { collection, filter, read_rule, snapshot_seq: snapshot.seq });
         vec![ServerMessage::Snapshot { sub: id, rows: snapshot.rows, seq: snapshot.seq }]
     }
@@ -246,23 +300,17 @@ impl Connection {
         let Some(session) = self.session.as_ref() else { return Vec::new() };
         let user = session.user.clone();
         let ops: Vec<Op> = ops.into_iter().map(Op::from).collect();
-        let result = tokio::task::spawn_blocking(move || database.write(&user, ops)).await;
-        let message = match result {
-            Ok(Ok(seq)) => ServerMessage::WriteResult { id, ok: true, seq: Some(seq), error: None },
-            Ok(Err(failure)) => ServerMessage::WriteResult {
-                id,
-                ok: false,
-                seq: None,
-                error: Some(ErrorBody { code: failure.code().to_string(), message: failure.to_string() }),
-            },
-            Err(failure) => ServerMessage::WriteResult {
-                id,
-                ok: false,
-                seq: None,
-                error: Some(ErrorBody { code: "storage".into(), message: failure.to_string() }),
-            },
+        let result = blocking(move || database.write(&user, ops)).await;
+        let (code, message) = match result {
+            Ok(Ok(seq)) => {
+                Span::current().record("seq", seq);
+                return vec![ServerMessage::WriteResult { id, ok: true, seq: Some(seq), error: None }];
+            }
+            Ok(Err(failure)) => (failure.code(), failure.to_string()),
+            Err(failure) => ("storage", failure.to_string()),
         };
-        vec![message]
+        record_failure(code, &message);
+        vec![ServerMessage::WriteResult { id, ok: false, seq: None, error: Some(ErrorBody { code: code.into(), message }) }]
     }
 
     /// The changes of the commit for each subscription, then the `commit` marker.
@@ -309,8 +357,9 @@ async fn send_all(socket: &mut WebSocket, messages: Vec<ServerMessage>) -> bool 
     true
 }
 
-async fn serve(mut socket: WebSocket, hub: Arc<Hub>) {
-    let mut connection = Connection { hub, session: None, new_commits: None };
+async fn serve(mut socket: WebSocket, hub: Arc<Hub>, id: u64) {
+    tracing::debug!("connection opened");
+    let mut connection = Connection { id, hub, session: None, new_commits: None };
     let mut commits: Option<UnboundedReceiver<Arc<Commit>>> = None;
     loop {
         let outgoing = tokio::select! {
@@ -329,6 +378,7 @@ async fn serve(mut socket: WebSocket, hub: Arc<Hub>) {
             break;
         }
     }
+    tracing::debug!("connection closed");
 }
 
 #[cfg(test)]

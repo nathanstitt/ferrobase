@@ -104,7 +104,7 @@ impl HookRuntime {
         let context = Context::full(&runtime)?;
         *deadline.lock().map_err(|_| LoadError::Poisoned)? = Some(Instant::now() + load_limit);
         context.with(|ctx| -> Result<(), LoadError> {
-            let native = Function::new(ctx.clone(), |line: String| eprintln!("[hook] {line}"))?;
+            let native = Function::new(ctx.clone(), |line: String| tracing::info!(target: "ferrobase::hook", "{line}"))?;
             let make_console: Function = ctx.eval(CONSOLE)?;
             let console: rquickjs::Value = make_console.call((native,))?;
             ctx.globals().set("console", console)?;
@@ -117,7 +117,23 @@ impl HookRuntime {
         Ok(HookRuntime { _runtime: runtime, context, limit, deadline, interrupted })
     }
 
+    /// Runs one hook in a span with its collection and name; the span records the duration and the outcome, never the row.
     fn call(&mut self, collection: &str, hook: &str, row: &Row, old: Option<&Row>) -> Result<Row, HookError> {
+        let span = tracing::debug_span!("hook", collection, hook, duration_us = tracing::field::Empty, outcome = tracing::field::Empty);
+        let _entered = span.enter();
+        let started = Instant::now();
+        let result = self.run(collection, hook, row, old);
+        let outcome = match &result {
+            Ok(_) => "ok",
+            Err(HookError::Rejected(_)) => "rejected",
+            Err(HookError::Timeout) => "timeout",
+        };
+        span.record("duration_us", u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX));
+        span.record("outcome", outcome);
+        result
+    }
+
+    fn run(&mut self, collection: &str, hook: &str, row: &Row, old: Option<&Row>) -> Result<Row, HookError> {
         let row_json = to_json(row)?;
         let old_json = old.map(to_json).transpose()?;
         *self.deadline.lock().map_err(poisoned)? = Some(Instant::now() + self.limit);

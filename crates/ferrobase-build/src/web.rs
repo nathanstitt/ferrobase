@@ -16,6 +16,8 @@ use rolldown::{
 };
 use rolldown_error::{BuildDiagnostic, DiagnosticOptions};
 
+use tracing::Instrument;
+
 use crate::error::{io, BuildError};
 
 const ENTRY: &str = "virtual:one-entry";
@@ -302,6 +304,18 @@ async fn bundle(app: &Path, out: &Path, minify: bool, shim: bool) -> Result<Resu
 /// it; when only dependencies have missing exports, the build runs again with them shimmed (as
 /// `undefined`) and each one becomes a warning.
 pub async fn build_web(app: &Path, out: &Path, minify: bool) -> Result<WebOutput, BuildError> {
+    let span =
+        tracing::info_span!("web_build", app = %app.display(), duration_ms = tracing::field::Empty, warnings = tracing::field::Empty);
+    let started = std::time::Instant::now();
+    let result = build_web_in_span(app, out, minify).instrument(span.clone()).await;
+    span.record("duration_ms", u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+    if let Ok(output) = &result {
+        span.record("warnings", output.warnings.len());
+    }
+    result
+}
+
+async fn build_web_in_span(app: &Path, out: &Path, minify: bool) -> Result<WebOutput, BuildError> {
     // Rolldown resolves the imports of a dependency against paths that must not depend on the working directory.
     let app = app.canonicalize().map_err(|source| BuildError::AppDir { path: app.to_path_buf(), source })?;
     let app = app.as_path();

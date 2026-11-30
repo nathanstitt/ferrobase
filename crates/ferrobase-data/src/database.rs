@@ -257,7 +257,11 @@ fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
 fn run_hook(call: impl FnOnce() -> Result<Row, HookError>) -> Result<Row, WriteError> {
     match std::panic::catch_unwind(AssertUnwindSafe(call)) {
         Ok(result) => result.map_err(hook_error),
-        Err(payload) => Err(WriteError::HookRejected(format!("the hook panicked: {}", panic_message(payload)))),
+        Err(payload) => {
+            let message = panic_message(payload);
+            tracing::error!(panic = %message, "a hook panicked; its batch fails");
+            Err(WriteError::HookRejected(format!("the hook panicked: {message}")))
+        }
     }
 }
 
@@ -446,9 +450,10 @@ fn write_batch(conn: &mut Connection, schema: &Schema, hooks: &mut dyn Hooks, us
     u64::try_from(seq).map_err(|e| write_storage(format!("the sequence number {seq} is out of range: {e}")))
 }
 
+/// Each command carries the caller's span, so that the writer thread's events keep the caller's context.
 enum WriterCommand {
-    Write { user: User, ops: Vec<Op>, reply: Sender<Result<u64, WriteError>> },
-    Migrate { package: String, dir: PathBuf, reply: Sender<Result<Vec<String>, MigrateError>> },
+    Write { user: User, ops: Vec<Op>, span: tracing::Span, reply: Sender<Result<u64, WriteError>> },
+    Migrate { package: String, dir: PathBuf, span: tracing::Span, reply: Sender<Result<Vec<String>, MigrateError>> },
     Shutdown,
 }
 
@@ -507,6 +512,7 @@ fn run_migrations(conn: &mut Connection, package: &str, dir: &Path) -> Result<Ve
         if done {
             continue;
         }
+        let _span = tracing::info_span!("migration", package, file = %name).entered();
         let sql = std::fs::read_to_string(dir.join(&name)).map_err(|source| MigrateError::ReadFile { name: name.clone(), source })?;
         let step = |step: &'static str| {
             let name = name.clone();
@@ -539,7 +545,8 @@ fn writer_loop(
             WriterCommand::Write { ops, reply, .. } if ops.is_empty() => {
                 let _ = reply.send(read_seq(&conn).map_err(write_storage));
             }
-            WriterCommand::Write { user, ops, reply } => {
+            WriterCommand::Write { user, ops, span, reply } => {
+                let _entered = span.enter();
                 // A change from before this batch must never reach this batch's commit.
                 capture.clear();
                 let result = write_batch(&mut conn, &schema, hooks.as_mut(), &user, ops);
@@ -548,8 +555,8 @@ fn writer_loop(
                         let raw = capture.take();
                         let commit = Arc::new(Commit { seq, changes: to_changes(raw, &schema, &columns) });
                         // The commit is durable: a failing listener must not turn it into an error.
-                        if std::panic::catch_unwind(AssertUnwindSafe(|| on_commit(commit))).is_err() {
-                            eprintln!("ferrobase: the on_commit callback panicked for sequence number {seq}");
+                        if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(|| on_commit(commit))) {
+                            tracing::error!(seq, panic = %panic_message(payload), "the on_commit callback panicked");
                         }
                         Ok(seq)
                     }
@@ -560,7 +567,8 @@ fn writer_loop(
                 };
                 let _ = reply.send(answer);
             }
-            WriterCommand::Migrate { package, dir, reply } => {
+            WriterCommand::Migrate { package, dir, span, reply } => {
+                let _entered = span.enter();
                 let mut result = run_migrations(&mut conn, &package, &dir);
                 // A migration makes no change events: what its SQL changed is dropped.
                 capture.clear();
@@ -637,7 +645,11 @@ impl Database {
                 match opened {
                     Ok((conn, columns)) => {
                         let _ = ready_tx.send(Ok(()));
-                        writer_loop(conn, writer_schema, columns, commands, options);
+                        let run = std::panic::catch_unwind(AssertUnwindSafe(|| writer_loop(conn, writer_schema, columns, commands, options)));
+                        if let Err(payload) = run {
+                            // The callers see a storage error: their reply channel closes.
+                            tracing::error!(panic = %panic_message(payload), "the writer thread panicked; the database takes no more writes");
+                        }
                     }
                     Err(error) => {
                         let _ = ready_tx.send(Err(error));
@@ -653,7 +665,12 @@ impl Database {
     pub fn migrate(&self, package: &str, migrations_dir: &Path) -> Result<Vec<String>, MigrateError> {
         let (reply, answer) = mpsc::channel();
         self.writer
-            .send(WriterCommand::Migrate { package: package.to_string(), dir: migrations_dir.to_path_buf(), reply })
+            .send(WriterCommand::Migrate {
+                package: package.to_string(),
+                dir: migrations_dir.to_path_buf(),
+                span: tracing::Span::current(),
+                reply,
+            })
             .map_err(|_| MigrateError::WriterStopped)?;
         answer.recv().map_err(|_| MigrateError::WriterStopped)?
     }
@@ -707,7 +724,7 @@ impl Database {
     pub fn write(&self, user: &User, ops: Vec<Op>) -> Result<u64, WriteError> {
         let (reply, answer) = mpsc::channel();
         self.writer
-            .send(WriterCommand::Write { user: user.clone(), ops, reply })
+            .send(WriterCommand::Write { user: user.clone(), ops, span: tracing::Span::current(), reply })
             .map_err(|_| WriteError::Storage("the writer thread has stopped".into()))?;
         answer.recv().map_err(|_| WriteError::Storage("the writer thread stopped during the write".into()))?
     }

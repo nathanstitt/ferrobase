@@ -11,6 +11,8 @@ use rolldown::{
     Bundler, BundlerOptions, BundlerTransformOptions, InputItem, OutputFormat, Platform, ResolveOptions,
 };
 
+use tracing::Instrument;
+
 use crate::error::{io, BuildError};
 
 const ENTRY: &str = "virtual:ferrobase-hooks";
@@ -139,6 +141,15 @@ impl Plugin for ServerPlugin {
 /// Unlike the web build, nothing is shimmed: a missing export or an unresolved import is an
 /// error that names the import.
 pub async fn build_server_bundle(app: &Path) -> Result<String, BuildError> {
+    let span =
+        tracing::info_span!("server_bundle", app = %app.display(), duration_ms = tracing::field::Empty, warnings = tracing::field::Empty);
+    let started = std::time::Instant::now();
+    let result = build_server_bundle_in_span(app, &span).instrument(span.clone()).await;
+    span.record("duration_ms", u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+    result
+}
+
+async fn build_server_bundle_in_span(app: &Path, span: &tracing::Span) -> Result<String, BuildError> {
     let app = app.canonicalize().map_err(|source| BuildError::AppDir { path: app.to_path_buf(), source })?;
     let app = app.as_path();
     let files = server_files(app)?;
@@ -167,6 +178,7 @@ pub async fn build_server_bundle(app: &Path) -> Result<String, BuildError> {
     let plugin = Pluginable::new(ServerPlugin { entry_code: entry_code(&files) });
     let mut bundler = Bundler::with_plugins(options, vec![std::sync::Arc::new(plugin)]).map_err(BuildError::Bundler)?;
     let output = bundler.write().await.map_err(|e| BuildError::ServerBundle(format!("{e:?}")))?;
+    span.record("warnings", output.warnings.len());
     for warning in &output.warnings {
         let text = format!("{warning:?}");
         if text.contains("UNRESOLVED_IMPORT") || text.contains("MISSING_EXPORT") {
