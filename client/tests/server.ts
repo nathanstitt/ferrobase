@@ -1,5 +1,5 @@
-import { type ChildProcess, execFileSync, spawn } from 'node:child_process'
-import { mkdtempSync, rmSync, symlinkSync } from 'node:fs'
+import { type ChildProcess, spawn } from 'node:child_process'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -7,12 +7,14 @@ import { createInterface } from 'node:readline'
 const repo = resolve(import.meta.dirname, '../..')
 const binary = join(repo, 'target/release/ferrobase')
 
-// The tests run against the committed example app, copied once per test process. Another change to
-// example/ in the working tree, half done, would otherwise change what these tests build and serve.
-const snapshotRoot = mkdtempSync(join(tmpdir(), 'ferrobase-example-'))
-execFileSync('sh', ['-c', 'git archive HEAD example | tar -x -C "$1"', 'sh', snapshotRoot], { cwd: repo })
-symlinkSync(join(repo, 'example/node_modules'), join(snapshotRoot, 'example/node_modules'))
-const app = join(snapshotRoot, 'example')
+// The copy of the example app that tests/global-setup.ts makes for the run.
+function exampleApp(): string {
+    const app = process.env.FERROBASE_TEST_APP
+    if (!app) {
+        throw new Error('FERROBASE_TEST_APP is not set: run the tests with vitest, which runs tests/global-setup.ts')
+    }
+    return app
+}
 
 // A test run must not leave a server behind, also when it is killed.
 const running = new Set<ChildProcess>()
@@ -20,7 +22,6 @@ process.on('exit', () => {
     for (const child of running) {
         child.kill('SIGKILL')
     }
-    rmSync(snapshotRoot, { recursive: true, force: true })
 })
 
 export interface TestServer {
@@ -38,7 +39,7 @@ interface Started {
 const START_DEADLINE_MS = 60_000
 
 function launch(dataDir: string, port: number): Promise<Started> {
-    const child = spawn(binary, ['serve', '--app', app, '--data', dataDir, '--port', String(port), '--insecure-dev-auth'], {
+    const child = spawn(binary, ['serve', '--app', exampleApp(), '--data', dataDir, '--port', String(port), '--insecure-dev-auth'], {
         stdio: ['ignore', 'pipe', 'inherit'],
     })
     running.add(child)
