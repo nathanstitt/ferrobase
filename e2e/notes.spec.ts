@@ -34,9 +34,14 @@ const openPage = async (browser: Browser, user: string): Promise<Opened> => {
 
 const add = async (page: Page, title: string, isPrivate = false) => {
     await page.getByTestId('note-title-input').fill(title)
-    if (isPrivate) await page.getByTestId('note-private-switch').click()
+    // Set the switch to the wanted state, whatever its state is now.
+    const switchRoot = page.getByTestId('note-private-switch')
+    if ((await switchRoot.locator('input').isChecked()) !== isPrivate) await switchRoot.click()
     await page.getByTestId('note-add').click()
 }
+
+// The raw text of each row's title (not the input, whose test id also starts with `note-title-`): `toHaveText` with a string would hide spaces.
+const rawTitles = (page: Page) => page.locator('[data-testid^="note-row-"] [data-testid^="note-title-"]').evaluateAll((elements) => elements.map((element) => element.textContent ?? ''))
 
 const rowWithTitle = (page: Page, title: string) => page.locator('[data-testid^="note-row-"]', { hasText: title })
 
@@ -65,22 +70,37 @@ test('a private note is hidden from Bob, appears when made public, and leaves wh
     await expect(rowWithTitle(bob, 'Secret note two')).toHaveCount(0)
 })
 
+// What the count comparison proves: after the rejection the count equals the value it had before. It
+// cannot show that the optimistic row was on screen first. Probe: right after the click, a poll for
+// `before + 1` over 500 ms never saw it (seven polls all read `before`), so the revert is too fast to
+// observe here. The test therefore proves the end state: the error text shows, the count is back, and
+// no row with a blank title stays on Alice's page or, after a marker note, on Bob's page.
 test('a note with a blank title is rejected: the error shows and the row does not stay', async ({ open }) => {
     const alice = await open('alice')
-    // The tests of this file run one after another in one worker, so no other test adds a row
-    // that Alice sees while this one compares the count.
-    const before = await alice.getByTestId('notes-count').textContent()
+    const bob = await open('bob')
+    // `notes-count` appears when the first sync has loaded, and a first note makes `before` include the
+    // server's data and stable: the tests of this file run one after another in one worker.
+    await add(alice, 'Note three first')
+    await expect(rowWithTitle(alice, 'Note three first')).toBeVisible()
+    const before = (await alice.getByTestId('notes-count').textContent()) ?? ''
+
     await add(alice, '   ')
     await expect(alice.getByTestId('note-error')).toHaveText('A note needs a title')
-    await expect(alice.getByTestId('notes-count')).toHaveText(before ?? '')
+    await expect(alice.getByTestId('notes-count')).toHaveText(before)
+    await expect.poll(async () => (await rawTitles(alice)).filter((title) => title.trim() === '')).toEqual([])
+
+    await add(alice, 'Marker three')
+    await expect(rowWithTitle(bob, 'Marker three')).toBeVisible()
+    await expect.poll(async () => (await rawTitles(bob)).filter((title) => title.trim() === '')).toEqual([])
 })
 
 test('the hook trims the title', async ({ open }) => {
     const alice = await open('alice')
     const bob = await open('bob')
     await add(alice, '   Padded note four   ')
-    const row = rowWithTitle(bob, 'Padded note four')
-    await expect(row.locator('[data-testid^="note-title-"]')).toHaveText('Padded note four')
+    const title = rowWithTitle(bob, 'Padded note four').locator('[data-testid^="note-title-"]')
+    // exact text: no whitespace normalisation, so an untrimmed stored title fails
+    await expect.poll(() => title.evaluate((element) => element.textContent)).toBe('Padded note four')
 })
 
 test('Bob has no delete button on Alice\'s note, and Alice can delete it for both', async ({ open }) => {

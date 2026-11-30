@@ -4,10 +4,11 @@ import { Pressable, StyleSheet, Switch, Text, TextInput, View } from 'react-nati
 import { type Note, notesCollection, userId } from '../lib/db'
 
 function useNotes() {
-    const { data: notes } = useLiveQuery((query) => query.from({ note: notesCollection }).orderBy(({ note }) => note.title))
+    const { data: notes, isReady } = useLiveQuery((query) => query.from({ note: notesCollection }).orderBy(({ note }) => note.title))
     const [title, setTitle] = useState('')
     const [isPrivate, setIsPrivate] = useState(false)
     const [error, setError] = useState('')
+    const hasError = error !== ''
 
     // Optimistic changes revert when the server rejects them; the rejection is the message to show.
     const settle = async (transaction: { isPersisted: { promise: Promise<unknown> } }) => {
@@ -33,7 +34,7 @@ function useNotes() {
             })
         )
 
-    return { notes, title, setTitle, isPrivate, setIsPrivate, error, addNote, deleteNote, togglePrivate }
+    return { notes, isReady, title, setTitle, isPrivate, setIsPrivate, error, hasError, addNote, deleteNote, togglePrivate }
 }
 
 interface NoteRowProps {
@@ -97,8 +98,19 @@ function ErrorLine({ isVisible, message }: ErrorLineProps) {
     )
 }
 
+interface NotesCountProps {
+    isVisible: boolean
+    count: number
+}
+
+// Shown only once the first sync has loaded, so a test that waits for it waits for the list.
+function NotesCount({ isVisible, count }: NotesCountProps) {
+    if (!isVisible) return null
+    return <Text testID="notes-count">{count}</Text>
+}
+
 export default function NotesScreen() {
-    const { notes, title, setTitle, isPrivate, setIsPrivate, error, addNote, deleteNote, togglePrivate } = useNotes()
+    const { notes, isReady, title, setTitle, isPrivate, setIsPrivate, error, hasError, addNote, deleteNote, togglePrivate } = useNotes()
     const rows = notes.map((note) => <NoteRow key={note.id} note={note} onDelete={deleteNote} onTogglePrivate={togglePrivate} />)
 
     return (
@@ -112,8 +124,8 @@ export default function NotesScreen() {
                     <Text>Add</Text>
                 </Pressable>
             </View>
-            <ErrorLine isVisible={error !== ''} message={error} />
-            <Text testID="notes-count">{notes.length}</Text>
+            <ErrorLine isVisible={hasError} message={error} />
+            <NotesCount isVisible={isReady} count={notes.length} />
             {rows}
         </View>
     )
