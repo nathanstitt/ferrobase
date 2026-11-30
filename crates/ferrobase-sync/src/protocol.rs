@@ -25,6 +25,50 @@ pub enum WriteOp {
     Delete { collection: String, id: String },
 }
 
+/// The shape of a write operation with any JSON value in a row. A `write` whose operations parse
+/// as this but not as `WriteOp` has a row value that is not a scalar: `invalid_row`, not `invalid_message`.
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "lowercase")]
+enum OpShape {
+    Insert {
+        #[serde(rename = "collection")]
+        _collection: String,
+        #[serde(rename = "row")]
+        _row: serde_json::Map<String, serde_json::Value>,
+    },
+    Update {
+        #[serde(rename = "collection")]
+        _collection: String,
+        #[serde(rename = "id")]
+        _id: String,
+        #[serde(rename = "set")]
+        _set: serde_json::Map<String, serde_json::Value>,
+    },
+    Delete {
+        #[serde(rename = "collection")]
+        _collection: String,
+        #[serde(rename = "id")]
+        _id: String,
+    },
+}
+
+/// The answer to a frame that does not parse as a `ClientMessage`. A `write` with a string `id` gets
+/// a `writeResult`, so that the client can settle that write; any other frame gets an `error`, which
+/// carries the frame's `id` when it has a string one.
+pub fn parse_failure(text: &str, parse_error: &serde_json::Error) -> ServerMessage {
+    let frame: serde_json::Value = serde_json::from_str(text).unwrap_or(serde_json::Value::Null);
+    let id = frame.get("id").and_then(serde_json::Value::as_str).map(String::from);
+    let message = parse_error.to_string();
+    match (frame.get("t").and_then(serde_json::Value::as_str), id) {
+        (Some("write"), Some(id)) => {
+            let ops = frame.get("ops").cloned().unwrap_or(serde_json::Value::Null);
+            let code = if serde_json::from_value::<Vec<OpShape>>(ops).is_ok() { "invalid_row" } else { "invalid_message" };
+            ServerMessage::WriteResult { id, ok: false, seq: None, error: Some(ErrorBody { code: code.into(), message }) }
+        }
+        (_, id) => ServerMessage::Error { code: "invalid_message".into(), message, id },
+    }
+}
+
 impl From<WriteOp> for Op {
     fn from(op: WriteOp) -> Op {
         match op {

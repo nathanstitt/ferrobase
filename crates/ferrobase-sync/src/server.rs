@@ -27,7 +27,7 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 use crate::{
     matching::event_for,
-    protocol::{ClientMessage, ErrorBody, Event, ServerMessage},
+    protocol::{parse_failure, ClientMessage, ErrorBody, Event, ServerMessage},
 };
 
 type Connections = Arc<Mutex<HashMap<u64, UnboundedSender<Arc<Commit>>>>>;
@@ -165,7 +165,7 @@ impl Connection {
     async fn on_text(&mut self, text: &str) -> Vec<ServerMessage> {
         let message = match serde_json::from_str::<ClientMessage>(text) {
             Ok(message) => message,
-            Err(parse_error) => return vec![error("invalid_message", parse_error.to_string(), None)],
+            Err(parse_error) => return vec![parse_failure(text, &parse_error)],
         };
         if self.session.is_none() && !matches!(message, ClientMessage::Hello { .. }) {
             let id = match &message {

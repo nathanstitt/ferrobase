@@ -157,6 +157,32 @@ async fn bad_messages_get_an_error_and_the_connection_stays_open() {
 }
 
 #[tokio::test]
+async fn a_write_that_does_not_parse_gets_a_write_result_with_its_id() {
+    let server = serve().await;
+    let mut client = Client::connect(server.port, "alice").await;
+    client
+        .send(json!({"t": "write", "id": "w1", "ops": [{"op": "insert", "collection": "notes", "row": {"id": "n1", "title": ["x"], "private": false, "owner": "alice"}}]}))
+        .await;
+    let result = client.next().await;
+    assert_eq!(
+        (result["t"].clone(), result["id"].clone(), result["ok"].clone(), result["error"]["code"].clone()),
+        (json!("writeResult"), json!("w1"), json!(false), json!("invalid_row")),
+        "{result}"
+    );
+    client.send(json!({"t": "write", "id": "w2", "ops": "garbage"})).await;
+    let result = client.next().await;
+    assert_eq!(
+        (result["t"].clone(), result["id"].clone(), result["ok"].clone(), result["error"]["code"].clone()),
+        (json!("writeResult"), json!("w2"), json!(false), json!("invalid_message")),
+        "{result}"
+    );
+    client.send(json!({"t": "sub", "id": "s9"})).await;
+    let error = client.next().await;
+    assert_eq!((error["t"].clone(), error["code"].clone(), error["id"].clone()), (json!("error"), json!("invalid_message"), json!("s9")), "{error}");
+    assert_eq!(client.write("w3", insert("n1", "a", "alice", false)).await["ok"], true);
+}
+
+#[tokio::test]
 async fn an_endless_hook_fails_one_write_and_the_next_one_works() {
     const BUNDLE: &str = "globalThis.__ferrobaseHooks = { notes: { beforeCreate(row) { if (row.title === 'loop') { for (;;) {} } return row } } }";
     let hooks: HooksFactory = Box::new(|| Box::new(ferrobase_js::HookRuntime::new(BUNDLE, Duration::from_millis(100)).unwrap()) as Box<dyn Hooks>);

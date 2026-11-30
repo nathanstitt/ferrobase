@@ -103,6 +103,19 @@ describe('ferrobaseCollection', () => {
         expect(view.toArray).toHaveLength(0)
     })
 
+    it('an insert with a value that is not a scalar rejects with invalid_row and leaves the collection', async () => {
+        const alice = notesFor('alice')
+        const view = everything(alice)
+        await view.preload()
+
+        const transaction = alice.insert({ ...newNote('n1', 'alice'), title: [] as unknown as string })
+        expect(view.toArray).toHaveLength(1)
+        await expect(transaction.isPersisted.promise).rejects.toSatisfy(
+            (error: unknown) => error instanceof FerrobaseError && error.code === 'invalid_row'
+        )
+        expect(view.toArray).toHaveLength(0)
+    })
+
     it('a where filter reaches the server', async () => {
         const alice = notesFor('alice')
         const view = createLiveQueryCollection((q) =>

@@ -1,4 +1,5 @@
 import {
+    checkWriteOps,
     type ClientMessage,
     type Expr,
     FerrobaseError,
@@ -361,6 +362,11 @@ export function connect(options: ConnectOptions): Connection {
         write(ops) {
             if (ops.length === 0) {
                 return Promise.resolve()
+            }
+            // A value that is not JSON-safe would make a frame the server cannot read.
+            const invalid = checkWriteOps(ops)
+            if (invalid) {
+                return Promise.reject(invalid)
             }
             if (state === 'closed') {
                 return Promise.reject(new FerrobaseError('offline', 'The connection is closed'))

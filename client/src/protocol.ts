@@ -53,6 +53,35 @@ export class FerrobaseError extends Error {
     }
 }
 
+function isScalarValue(value: unknown): boolean {
+    return value === null || typeof value === 'string' || typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))
+}
+
+/** The first field of a row or a set whose value the server cannot store, or null when every value is a scalar. */
+export function invalidField(row: Record<string, unknown>): string | null {
+    for (const [field, value] of Object.entries(row)) {
+        if (!isScalarValue(value)) {
+            return field
+        }
+    }
+    return null
+}
+
+/** An `invalid_row` error for the first operation with a value that is not a string, a finite number, a boolean or null. */
+export function checkWriteOps(ops: readonly WriteOp[]): FerrobaseError | null {
+    for (const op of ops) {
+        const values = op.op === 'insert' ? op.row : op.op === 'update' ? op.set : null
+        const field = values === null ? null : invalidField(values)
+        if (field !== null) {
+            return new FerrobaseError(
+                'invalid_row',
+                `collection "${op.collection}": field "${field}" must be a string, a finite number, a boolean or null`
+            )
+        }
+    }
+    return null
+}
+
 type Obj = Record<string, unknown>
 
 function isObj(value: unknown): value is Obj {

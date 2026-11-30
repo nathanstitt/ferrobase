@@ -117,7 +117,8 @@ interface MutationLike {
     changes: object
 }
 
-// The collection's schema (server side) guarantees that a row holds only scalars.
+// The values are not checked here: `connection.write` rejects a row with a value that is not a
+// scalar (`invalid_row`), and the rejection reverts the optimistic change.
 function asRow(value: object): Row {
     return value as Row
 }

@@ -76,6 +76,14 @@ describe('connection', () => {
         )
     })
 
+    it('a row value that is not a scalar rejects with invalid_row', async () => {
+        const alice = open('alice')
+        const row = { ...note('n1', 'alice'), title: [] } as unknown as Row
+        const result = alice.write([{ op: 'insert', collection: 'notes', row }])
+        await expect(result).rejects.toSatisfy((error: unknown) => error instanceof FerrobaseError && error.code === 'invalid_row')
+        await alice.write([{ op: 'insert', collection: 'notes', row: note('n2', 'alice') }])
+    })
+
     it('after a server restart the connection opens again and subscribes again', async () => {
         const alice = open('alice')
         const bob = open('bob')
