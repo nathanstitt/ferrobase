@@ -1,12 +1,18 @@
-import { type ChildProcess, spawn } from 'node:child_process'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { type ChildProcess, execFileSync, spawn } from 'node:child_process'
+import { mkdtempSync, rmSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 
 const repo = resolve(import.meta.dirname, '../..')
 const binary = join(repo, 'target/release/ferrobase')
-const app = join(repo, 'example')
+
+// The tests run against the committed example app, copied once per test process. Another change to
+// example/ in the working tree, half done, would otherwise change what these tests build and serve.
+const snapshotRoot = mkdtempSync(join(tmpdir(), 'ferrobase-example-'))
+execFileSync('sh', ['-c', 'git archive HEAD example | tar -x -C "$1"', 'sh', snapshotRoot], { cwd: repo })
+symlinkSync(join(repo, 'example/node_modules'), join(snapshotRoot, 'example/node_modules'))
+const app = join(snapshotRoot, 'example')
 
 // A test run must not leave a server behind, also when it is killed.
 const running = new Set<ChildProcess>()
@@ -14,6 +20,7 @@ process.on('exit', () => {
     for (const child of running) {
         child.kill('SIGKILL')
     }
+    rmSync(snapshotRoot, { recursive: true, force: true })
 })
 
 export interface TestServer {

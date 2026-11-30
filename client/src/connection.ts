@@ -136,20 +136,35 @@ export function connect(options: ConnectOptions): Connection {
         settleCarriedWrites()
     }
 
+    // Reports a problem that has no caller to throw to. It never throws: a failing reporter falls
+    // back to the default one, and a failing default does nothing more.
+    function report(error: FerrobaseError) {
+        try {
+            if (options.onProtocolError) {
+                options.onProtocolError(error)
+                return
+            }
+        } catch {
+            // Fall through to the default reporter.
+        }
+        try {
+            if (typeof globalThis.reportError === 'function') {
+                globalThis.reportError(error)
+            } else {
+                console.error(error)
+            }
+        } catch {
+            // Nothing more can be done.
+        }
+    }
+
     // A handler is the caller's code: its failure must not stop the message loop or the bookkeeping.
     function callHandler(call: () => void) {
         try {
             call()
         } catch (cause) {
-            if (options.onProtocolError) {
-                const detail = cause instanceof Error ? cause.message : String(cause)
-                options.onProtocolError(new FerrobaseError('handler_failed', `A subscription handler threw: ${detail}`))
-            } else {
-                // Nobody asked for reports: let it surface as an uncaught error, not vanish.
-                queueMicrotask(() => {
-                    throw cause
-                })
-            }
+            const detail = cause instanceof Error ? cause.message : String(cause)
+            report(new FerrobaseError('handler_failed', `A subscription handler threw: ${detail}`))
         }
     }
 
@@ -214,7 +229,7 @@ export function connect(options: ConnectOptions): Connection {
     function handleFrame(text: string) {
         const message = parseServerMessage(text)
         if (!message) {
-            options.onProtocolError?.(new FerrobaseError('invalid_message', `The server sent a frame that is not valid: ${text.slice(0, 200)}`))
+            report(new FerrobaseError('invalid_message', `The server sent a frame that is not valid: ${text.slice(0, 200)}`))
             return
         }
         handleMessage(message)
@@ -310,7 +325,7 @@ export function connect(options: ConnectOptions): Connection {
             write.reject(error)
             return
         }
-        options.onProtocolError?.(error)
+        report(error)
     }
 
     open()

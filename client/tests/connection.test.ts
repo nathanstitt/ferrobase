@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, type MockInstance, vi } from 'vitest'
 import { type Connection, connect, FerrobaseError, type Row } from '../src/index.ts'
 import { note, waitFor } from './helpers.ts'
 import { Gate } from './sockets.ts'
@@ -254,5 +254,80 @@ describe('connection', () => {
         expect(alice.status()).toBe('connecting')
         const result = alice.write([{ op: 'insert', collection: 'notes', row: note('n1', 'alice') }])
         await expect(result).rejects.toSatisfy((error: unknown) => error instanceof FerrobaseError && error.code === 'offline')
+    })
+
+    // The default reporter is reportError when the runtime has it, else console.error.
+    function spyOnDefaultReporter(): MockInstance<(error: unknown) => void> {
+        const target = typeof globalThis.reportError === 'function' ? 'reportError' : 'error'
+        const owner: object = target === 'reportError' ? globalThis : console
+        return vi.spyOn(owner as Record<string, (error: unknown) => void>, target).mockImplementation(() => {})
+    }
+
+    it('a handler that throws and an onProtocolError that throws still leave the connection working', async () => {
+        const reporter = spyOnDefaultReporter()
+        try {
+            const gate = new Gate()
+            gate.dropped.add('commit')
+            const alice = connect({
+                url: server.wsUrl,
+                userId: 'alice',
+                webSocketFactory: gate.factory,
+                onProtocolError: () => {
+                    throw new Error('reporter failed')
+                },
+            })
+            connections.push(alice)
+            let snapshots = 0
+            alice.subscribe('notes', null, {
+                ...collector().handlers,
+                onSnapshot: () => {
+                    snapshots += 1
+                    throw new Error('handler failed')
+                },
+            })
+            await waitFor(() => snapshots === 1, 'the first snapshot')
+            let outcome: 'pending' | 'resolved' | 'rejected' = 'pending'
+            alice.write([{ op: 'insert', collection: 'notes', row: note('n1', 'alice') }]).then(
+                () => (outcome = 'resolved'),
+                () => (outcome = 'rejected')
+            )
+            await waitFor(() => gate.delivered.includes('writeResult'), 'the write result', 5_000)
+            gate.offline = true
+            gate.current?.close()
+            await waitFor(() => alice.status() === 'closed', 'the close', 5_000)
+            gate.offline = false
+            gate.dropped.clear()
+            await waitFor(() => outcome !== 'pending', 'the carried write to settle', 5_000)
+            expect(outcome).toBe('resolved')
+            await alice.write([{ op: 'insert', collection: 'notes', row: note('n2', 'alice') }])
+            expect(reporter).toHaveBeenCalled()
+        } finally {
+            reporter.mockRestore()
+        }
+    })
+
+    it('without onProtocolError a throwing handler goes to the default reporter once and the connection works', async () => {
+        const reporter = spyOnDefaultReporter()
+        try {
+            const alice = open('alice')
+            const bob = open('bob')
+            const { handlers, seen } = collector()
+            alice.subscribe('notes', null, {
+                ...handlers,
+                onInsert: () => {
+                    throw new Error('handler failed')
+                },
+            })
+            await waitFor(() => seen.snapshots.length === 1, 'the snapshot')
+            await bob.write([{ op: 'insert', collection: 'notes', row: note('n1', 'bob') }])
+            await waitFor(() => reporter.mock.calls.length === 1, 'the default reporter', 5_000)
+            const reported = reporter.mock.calls[0]?.[0]
+            expect(reported).toBeInstanceOf(FerrobaseError)
+            expect((reported as FerrobaseError).code).toBe('handler_failed')
+            // Her own insert reaches the throwing handler too, so the count is not asserted after it.
+            await alice.write([{ op: 'insert', collection: 'notes', row: note('n2', 'alice') }])
+        } finally {
+            reporter.mockRestore()
+        }
     })
 })
