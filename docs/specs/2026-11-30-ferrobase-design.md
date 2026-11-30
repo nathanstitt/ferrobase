@@ -1,0 +1,511 @@
+# Ferrobase: overall design
+
+Date: 2026-11-30
+Status: draft for review (revised after the design interview of 2026-11-30)
+
+## 1. Goal
+
+Ferrobase is a general server framework for apps that run on web and native from one codebase. It is one Rust binary, like PocketBase or TrailBase, but it also builds and hosts the app's JS bundles, so a native app can update itself from a URL that the server hosts.
+
+The first users are new (greenfield) apps of the same kind as tinycld. tinycld does not have to move to Ferrobase.
+
+### Guiding principles
+
+- **One download.** One binary gives everything: server, build pipeline, CLI, docs, test server.
+- **Friendly for AI agents.** A coding agent can build an app or a package, and an agent can operate an instance, with no human-only step. See section 9.
+- **Zero-downtime restarts.** A binary upgrade or restart does not refuse connections. See section 8.
+- **Styling-agnostic.** The server does not select a styling system, but the build must support Tailwind with uniwind.
+
+### Fixed decisions
+
+| Topic | Decision |
+|---|---|
+| License | MIT |
+| Language | Rust only. No Node, Deno, or Bun at build time or at run time. Node is permitted only as a test tool of the app project (Playwright) |
+| Deployment | One binary, self-hosted, SQLite, one instance for each org |
+| Targets | Linux x64 and arm64, macOS arm64. No Windows |
+| Client framework | One (onestack.dev), SPA only. No server-side rendering |
+| Data to client | Query subscriptions over the Ferrobase protocol, with a TanStack DB adapter |
+| Client protocol | Ferrobase's own protocol. No PocketBase compatibility |
+| Transport | One WebSocket for each client for all realtime traffic, including Yjs |
+| Server logic | TypeScript on QuickJS-ng (through `rquickjs`). Heavy work is in Rust primitives |
+| Packages | Installable at run time, from npm and git. Full trust |
+| Schema | TypeScript schema; the CLI generates SQL migrations with full down steps |
+| Access rules | An expression tree (the same as queries), not raw SQL |
+| FTS | SQLite FTS5 behind an engine interface, so Tantivy can be added later |
+| Collaboration | Yjs, served by `yrs` in the core |
+| Native OTA | One.Updates wire format with Ferrobase additions, Hermes bytecode |
+| Administration | An admin REST API, a CLI, and MCP. No admin UI in the core |
+| Base | Ferrobase's own code. TrailBase is a reference only (it is OSL-3.0, and its JS runtime is WASM with no long-lived state) |
+
+### Rejected options and why
+
+- **`deno_runtime` / `deno_core`:** Deno's team joined Cloudflare (2026-10-09). Runtime development stops about 2027-10, and `rusty_v8` merges into `workerd`.
+- **Node or Bun child process:** the project must be Rust only.
+- **Basing on TrailBase:** OSL-3.0 makes the framework copyleft; its runtime cannot hold long-lived connections or state; its library API is not semver-versioned.
+- **Zero (Rocicorp):** it needs Postgres.
+- **SSR:** QuickJS has no JIT, so React server rendering is slow. SSR for some public routes can come later.
+- **Raw SQL access rules:** the server must also evaluate a rule in memory against an old and a new row. One expression tree compiles to SQL and to an in-memory check, and gives the list of tables that the rule reads.
+- **`@babel/standalone` in QuickJS for React Compiler:** `oxc_react_compiler` is a Rust crate. One's native build already uses Oxc with no Babel.
+- **Signed OTA manifests:** one store binary serves all orgs, so no org key can be in the binary. Trust is TLS to the server that the user typed, plus asset hashes.
+- **More than one Hermes compiler linked through FFI:** no known method links two versions in one process. Embedded helper executables replace this.
+- **An admin UI in the core:** the admin API covers each operation, and the app shell supplies screens for human admins.
+- **Playwright on QuickJS:** the Playwright driver is a Node program in all language versions.
+
+## 2. App model
+
+- An **app** is a shell, like tinycld. Packages are installed onto it. An app is one project repo: the shell configuration, the base package set, and the native binary project.
+- Ferrobase supplies the client shell. The app project configures it.
+- Each instance serves exactly one app, for one org.
+- **One store binary for each app**, used by all orgs. The user types the server URL. The binary has a fixed native-module set.
+- The store binary ships the bundle of the app's base package set. If the server's bundle id is the same (section 7), the app opens immediately with no download.
+- The app connects to one server at a time. To change servers, the app changes bundles.
+
+### Version skew
+
+- The protocol carries the bundle id and the schema version.
+- After an upgrade, the server refuses an old client. A web tab gets "reload". A native app gets the new bundle.
+- A native binary whose fingerprint cannot take the new bundle gets "update the app from the store".
+
+## 3. Architecture
+
+One binary contains these parts:
+
+1. **Data core:** SQLite, collections, migrations, access rules, auth, FTS, files, email, push notifications, cron and jobs, backups.
+2. **Sync:** the WebSocket protocol, query subscriptions, writes, RPC, channels, and the Yjs server.
+3. **JS runtime:** a pool of QuickJS-ng runtimes that run package server code.
+4. **Rust primitives** that JS calls: database, FTS, files, email, push, KV, Yjs documents, MIME, images, document parsing, TLS listeners.
+5. **Package system:** install, upgrade, downgrade, uninstall, seed.
+6. **Build pipeline:** Rolldown and Oxc crates, with One's build logic in Rust.
+7. **Bundle hosting:** the web SPA and native OTA updates.
+8. **Admin interface:** REST API, CLI, MCP, built-in docs.
+9. **Dev and test tools:** dev mode, dev TLS, test server.
+
+One data directory holds the databases, files, bundles, the dependency store, the Hermes compiler helpers, and backups.
+
+## 4. Data core
+
+### Storage
+
+- SQLite in WAL mode. One writer task and a pool of reader connections. All writes go through the writer, so the change feed has one order.
+- Logs and jobs are in a separate SQLite file, so they do not slow down data writes.
+
+### Schema and migrations
+
+- Each package declares its collections in a TypeScript schema file: fields, types, relations, indexes, access rules, field rules, and FTS fields.
+- The CLI compares the schema with the last migration and writes a new migration. Migrations are append-only and are the source of truth for the database.
+- A migration is SQL with up and down steps, plus an optional TypeScript data step that runs in the same transaction.
+- When SQLite `ALTER` cannot do a change, the generator writes the table-rebuild sequence.
+- Client types are inferred from the TypeScript schema directly. There are no generated type files.
+- A package owns only its own tables. It cannot add columns to core tables or to the tables of another package. To extend a core table (for example `users`), a package makes its own table with a foreign key.
+- A package can reference (foreign key) core tables and the tables of packages in its `peerVersions`.
+- DDL outside a migration is rejected.
+
+### Access rules
+
+- One row rule for each operation: list/view, create, update, delete.
+- A rule is an expression tree, the same form as a query filter. It can use `@user`, `@row`, `@request`, and `exists` on other tables.
+- **Field rules:** each field can have a read rule and a write rule (hidden fields, read-only fields). A field rule can read only `@user` and `@row`.
+- The server compiles a rule to SQL (for list and subscribe, in the `WHERE` clause) and to an in-memory check (for change events).
+- Operators are limited to those that give the same result in SQLite and in the in-memory check. A differential test compares the two.
+- All values are bound parameters. The server never builds SQL text from a value.
+
+### Validation
+
+- The server validates each record-API write against the schema (types, required fields, field write rules).
+
+### Change capture
+
+- The SQLite preupdate hook on the writer connection captures each change, with the old and the new row. Raw SQL writes are captured too, so they feed subscriptions and FTS.
+
+### Auth
+
+- Users are in a core table, with roles.
+- Methods: password (argon2), OAuth2/OIDC, email OTP, TOTP MFA, superuser impersonation.
+- Tokens: short-lived signed access tokens (ed25519) and refresh tokens that the server can revoke.
+- A client refreshes its token over the open WebSocket. A revoke closes the socket.
+- Flows: invite, password reset, email verification.
+- Personal API tokens with scopes.
+- Rate limits on auth endpoints.
+- First-run setup uses a one-time token that the server prints to stderr.
+- Later: passkeys, and the OAuth-provider role.
+
+### FTS
+
+- SQLite FTS5, in the same database and the same transaction as the data. The access rule and the text match are in one SQL query.
+- FTS is behind an engine interface (index, remove, query with a rule filter), so a Tantivy engine can be added later.
+- Collections mark fields for FTS in the schema. The migration generator makes the FTS table and its triggers, and their down steps.
+
+### Other services
+
+- **Files:** local disk or S3, signed URLs for protected files, thumbnails. Files are content-addressed and immutable.
+- **Email:** SMTP out through `lettre`, with templates.
+- **Push notifications:** APNs and FCM from Rust, with a core device-token table.
+- **Cron and jobs:** a persistent job table, retries, a time limit for each job.
+- **Backups:** SQLite online backup, to local disk or S3. The backup before a migration is database-only. Scheduled backups include files and Yjs data.
+- **TLS:** built-in ACME for HTTPS and for listener certificates.
+- **Configuration:** a file and env.
+- **Secrets:** in the database, encrypted with a key from env.
+
+## 5. Sync protocol
+
+### Transport
+
+- One WebSocket for each client. It carries queries, changes, writes, RPC, channels, and Yjs updates, multiplexed by channel.
+- File upload and download use plain HTTP.
+- Auth: the client sends its access token in the first message, with its bundle id and schema version.
+
+### Queries
+
+- The client sends a structured query: one collection, a `where` expression tree, `orderBy`, `limit`, `offset`, and a cursor. This matches TanStack DB on-demand sync (`loadSubset`).
+- Joins and related rows stay on the client.
+- Counts and aggregates are not in the sync protocol in v1. RPC supplies them.
+- The server converts the tree to SQL with bound values and adds the access rule.
+
+### Subscriptions
+
+- The server sends the matching rows, then keeps the query open.
+- Each committed write has a sequence number. Each row has a version.
+- After a commit, the server finds the subscriptions on the changed collection. For each one, it checks the rule and the filter in memory against the old row and the new row:
+
+| Old row matches | New row matches | Event |
+|---|---|---|
+| no | yes | insert |
+| yes | yes | update |
+| yes | no | delete |
+
+- Field read rules apply to each event.
+- For a query with `limit`: when a row leaves, the server sends the next row to fill the gap.
+
+### Rules that read other tables
+
+A rule can read other tables (for example, "the user is a member of this project"). A change to one of those tables can make rows in another collection visible or not visible.
+
+- The expression tree gives the tables that each rule reads.
+- A change to one of those tables makes the server run each affected subscription again and send only the difference.
+
+### Writes
+
+- The client sends a batch of operations, with ids that the client makes, in one transaction.
+- The TanStack DB adapter shows the change at once (optimistic).
+- The server reply carries the commit sequence number. The adapter drops the optimistic state when the stream reaches that number. A rejected write reverts.
+
+### RPC and channels
+
+- **RPC:** a client calls a package server function over the WebSocket. A reply to a call that wrote data carries the commit sequence number.
+- **Channels:** a package defines named channels. The server code publishes; a subscribe is checked against a rule.
+
+### Reconnect
+
+- There is no change log. The client sends, for each subscription, the row ids and versions that it holds.
+- The server runs each subscription again and sends the difference. This is correct when a rule dependency changed during the gap.
+
+### Yjs
+
+- A Rust Yjs server (`yrs`) in the core.
+- A Yjs document is a field type on a collection. Access is the row's rule.
+- Storage in SQLite: an update log with compaction.
+- The server extracts text from a document for FTS.
+- Awareness (cursors, presence) goes over the same WebSocket.
+
+### Later
+
+- An offline write queue in the client adapter.
+
+## 6. JS runtime
+
+### Runtime pool
+
+- A pool of QuickJS-ng runtimes, about one for each CPU core. Each runtime loads the server code of all packages as ES modules.
+- Async through `rquickjs` with tokio. Each Rust primitive returns a Promise.
+- Each call has a time limit, enforced by the QuickJS interrupt handler.
+- Each runtime has a memory limit. A runtime that hits it is recreated.
+- JS memory is not shared between runtimes. Shared state goes in SQLite or in the KV primitive.
+- On install, upgrade, or uninstall: the server builds a new pool, sends new calls to it, and drops the old pool when its calls finish. No restart.
+
+### Package server code
+
+- The build pipeline bundles each package's server code into one ES module. The runtime does no npm resolution.
+- Globals: the WinterTC minimum common API (`fetch`, `URL`, `TextEncoder`/`TextDecoder`, `crypto.getRandomValues`, `crypto.subtle`, timers, `Request`/`Response`, `AbortController`). No Node APIs.
+- A server dependency that needs Node built-ins, install scripts, or native addons does not work. The build gives a clear error. There are no Node polyfills.
+
+### Extension points
+
+- **Record hooks:** before and after create, update, and delete.
+  - A "before" hook runs inside the write transaction. It can change or reject the write. It holds the single writer, so it has a short time limit (default 100 ms).
+  - Slow work goes in an "after" hook or a job.
+  - A write made inside a hook fires hooks too, with a depth limit of 8.
+  - A batch runs hooks for each record under one time budget for the batch.
+- **Routes:** HTTP handlers under `/api/<package>/`, with the caller's auth.
+- **RPC functions and channels:** see section 5.
+- **Jobs and cron:** declared in the manifest. Persistent, with retries.
+- **Registries:** the core declares named extension points (search sources, quota, offboard, audit, OAuth scopes). Packages implement them. The core never names a package.
+- **Listeners:** a package can ask for a TCP/TLS port (for example IMAP on 993). Rust accepts the connection, does TLS, and splits lines or frames. JS handles each command.
+  - A connection is pinned to one runtime and keeps its state in JS memory.
+  - On a pool swap, the old pool drains with a deadline (30 s), then closes its connections. Clients reconnect.
+
+### Primitives
+
+- **Database:** the same query shape as the client, raw SQL with bound values, batches, transactions.
+  - Raw SQL writes skip record hooks and validation. They feed subscriptions and FTS.
+- **FTS, files, email, push, KV, Yjs documents.**
+- **MIME** (`mail-parser`, `mail-builder`), **images**, **document parsing** (a Rust port of omnidoc).
+
+### Logging, debugging, and tests
+
+- A `log` API that writes structured logs and sends warnings and errors to Sentry.
+- Logs show source-mapped stack traces. There is no debugger in v1.
+- A test harness that starts the server in-process with a temporary database, so a package can test its hooks and routes.
+
+## 7. Package system
+
+### Manifest
+
+A TypeScript default export.
+
+- Required: `name`, `version`, `description`.
+- Optional: schema, client routes, nav, settings screens, help topics, server entry (hooks, routes, RPC, channels, jobs, registries, listeners), seed entry, native modules, `peerVersions`.
+
+### Sources
+
+All in Rust, with no npm or git CLI.
+
+- **npm:** read the registry metadata, pick a version by semver, download the tarball, check its `sha512` integrity. Private registries use a token.
+- **git:** clone a tag with `gix`. Private repos use a token or an SSH key.
+- **Local path:** for development, with file watch and rebuild.
+
+### Dependencies
+
+- A package's own npm dependencies are resolved in Rust into a content-addressed store on disk. The build pipeline reads from this store.
+- The instance records a lockfile: exact versions and integrity values.
+- The Ferrobase version pins the framework dependencies (React, React Native, One). Packages declare them as peers.
+- `peerVersions` ranges (on Ferrobase and on other packages) are checked by a solver (`pubgrub` crate) before any change.
+
+### Install or upgrade
+
+1. Download and resolve.
+2. Check the manifest and the version ranges.
+3. Build the web and native bundles.
+4. Load the new server code in a scratch pool, as a trial.
+5. Back up the database.
+6. Run the migrations in one transaction.
+7. Replace the JS runtime pool.
+8. Publish the bundles and the native OTA update.
+
+If a step from 1 to 6 fails, users see no change: the migration transaction rolls back, and the old bundles and pool stay in use. If step 7 fails after the trial in step 4 passed, the server restores the backup from step 5.
+
+### Downgrade
+
+Run the down steps of each migration after the target version, in reverse order. Data in a dropped column is lost. The backup permits recovery.
+
+### Uninstall
+
+1. Refuse if an installed package depends on this one.
+2. Back up the database.
+3. In one transaction, drop each object that the package owns (tables, indexes, FTS tables, triggers), from the server's record of the package schema.
+4. In the same transaction, remove core rows that point to the package's rows (audit log, search index, files, jobs, Yjs documents).
+5. Rebuild the bundles and the JS runtime pool.
+
+Uninstall does not replay the down steps, because a drop of the owned objects is more reliable.
+
+### Seed data
+
+- A package declares a seed entry in its manifest. It is TypeScript that runs in the runtime, in package-dependency order, through the record API (hooks and validation apply).
+- The random source and the clock are fixed, so each run gives the same ids and data.
+- The server seeds one time and saves a database snapshot, keyed by a hash of the migrations and the seed code. Dev start and each test restore from the snapshot (a file copy).
+- `ferrobase seed` and `ferrobase dev --seed` work only on an empty database. A non-dev instance needs an explicit flag.
+
+## 8. Build pipeline and OTA
+
+### Inputs
+
+The Ferrobase client shell, the client code of the installed packages, and the dependency store.
+
+### Steps
+
+1. Generate the route tree and the package registry from the manifests.
+2. Bundle with Rolldown (Rust crate), with Oxc for TS/JSX transforms and minify.
+3. Resolve platform files (`.web`, `.native`, `.ios`, `.android`).
+4. Run React Compiler through the `oxc_react_compiler` crate, on package and app source only (not on dependencies).
+5. Run the React Native transforms in Rust (worklets, view-config codegen), and strip Flow from `react-native` (the method comes from the spike).
+6. Compile styles (see Styling).
+7. Hash and copy assets (images, fonts).
+8. Compile native bundles to Hermes bytecode.
+9. Output a web SPA with code splitting, and native bundles for iOS and Android.
+
+A cache keyed on the content hash of each module transform makes a rebuild do only the changed modules.
+
+### Styling
+
+- The pipeline is styling-agnostic. It must support Tailwind v4 with uniwind on web and native.
+- First choice: Tailwind support in Rust, if the spike shows that it is feasible.
+- Fallback: JS build plugins that run in QuickJS, with a small Rollup-style hook set (`resolveId`, `load`, `transform`) and cached output. Tailwind is the first plugin.
+
+### Dev mode
+
+- `ferrobase dev`: file watch, incremental rebuild, and full reload on web and native. This is the v1 minimum.
+- React Fast Refresh is added if the spike shows that `rolldown_dev` can drive it from Rust.
+
+### Build resources
+
+- One build at a time, at low priority, with a memory limit.
+- The docs state a minimum server size.
+
+### Port of One's build
+
+One's build plugins are TypeScript Vite plugins that call Rolldown and Oxc. One's native transforms are already Rust. Ferrobase ports the remaining logic (routes, platform resolution, env, assets) to Rust and uses One's Rust transforms as crates if that is possible (spike). Rolldown's Rust API is not stable, so Ferrobase pins one Rolldown version and updates on purpose. Each One release must be checked for plugin changes.
+
+### Hermes bytecode
+
+Hermes bytecode is a firm requirement.
+
+- A phone app can only read the bytecode version of the Hermes runtime inside that app. A mismatch makes the app fail at start.
+- App binaries in the field have different bytecode versions. A server upgrade must not strand them.
+- Each supported Hermes compiler version is built from source and embedded in the Ferrobase binary as a helper executable. The server writes the helpers to the data directory and runs them. It is still one download.
+- The server selects the compiler by the runtime version of the target app binary.
+- If no embedded compiler matches a binary, the app gets "update the app from the store". The test server serves plain JS in this case.
+
+### OTA
+
+- Wire format: One.Updates (`manifest.json` plus assets named by SHA-256).
+- **Runtime version:** a fingerprint of the native modules and the Hermes bytecode version of the app binary. The Ferrobase CLI computes it, and the app binary build writes it as the One.Updates `runtimeVersion`.
+- **Bundle id:** a hash of the build inputs (package set, versions, the Ferrobase build-pipeline version, platform, fingerprint). Two builds on different machines with the same inputs have the same id. The app compares the id of its bundle with the server's; equal ids mean no download.
+- **Update URL:** the app sets it at run time from the server URL that the user typed (the method comes from the spike).
+- **Bundles for each fingerprint:** the server builds a native bundle for each (platform, fingerprint) on first request and caches it.
+- Packages declare their native modules in the manifest. A binary that lacks one gets "update the app". The admin API reports that a new store binary is necessary.
+- Channels (production, staging), in the URL path.
+- The last N updates are kept for rollback.
+- No manifest signing. Trust is TLS to the server, plus the asset hashes.
+- Accepted risk: App Store review of an app that downloads code after install.
+
+### Out of scope
+
+Building the native app binary (Xcode, Gradle).
+
+## 9. Admin interface and agents
+
+Agents in scope for v1: (a) a coding agent that builds an app or a package, and (b) an agent that operates an instance. Later: (c) an agent that acts for an end user on their data, with the OAuth-provider role.
+
+### Admin API
+
+- A REST API covers every operation: packages, builds and their logs, backups, users, configuration, OTA state, and jobs.
+- The API has a generated OpenAPI document.
+- Each error has a stable code, the failing input, and a fix hint.
+- Each operation that changes state has a `dryRun` that returns the plan (solver result, migrations to run, data that will be lost).
+- Long operations (install, build) return an operation id, with a status endpoint and a log endpoint.
+- API tokens have scopes.
+- A superuser token can read any collection and run read-only SQL.
+- An introspection endpoint returns the live schema, rules, installed packages, registries, and routes.
+
+### CLI
+
+- The CLI wraps the same API. It is never interactive and has `--json` output.
+- `ferrobase new app|package` writes a working project.
+- `ferrobase check` runs the schema, rule, manifest, and type checks in one command, with all errors in one JSON result.
+- `ferrobase docs <topic>` prints the built-in docs. The server also serves `llms.txt` over HTTP.
+
+### MCP
+
+- An MCP endpoint, generated from the same admin API definitions.
+
+## 10. Errors and operations
+
+### Errors
+
+- Each install, upgrade, downgrade, and uninstall step logs its result. A failure leaves the last good state.
+- A JS call that hits its time or memory limit returns an error to the caller. The log entry has the package name.
+- A build failure keeps the old bundles. The admin API gives the build log.
+
+### Zero-downtime restart
+
+- The old process passes its listening socket file descriptors to the new process through a Unix socket. There is no systemd dependency. No connection is refused.
+- HTTP requests in flight finish on the old process.
+- WebSocket and listener connections close and reconnect automatically. The client resubscribes and gets the difference.
+- Writes wait for less than 1 second while the writer moves to the new process.
+- Core migrations run in the new process after it takes the writer.
+- If the new process fails its health check, the old process continues.
+
+### Binary upgrade
+
+- Before start, a new binary checks each installed package's `peerVersions`. It refuses to start on a conflict.
+- Core migrations use the same engine as package migrations.
+- A self-update command downloads and starts the new binary through the zero-downtime restart.
+
+### Operations
+
+- One binary and one data directory.
+- Structured logs to stderr and to SQLite.
+- Sentry for warnings and errors.
+- A health endpoint and Prometheus metrics.
+
+## 11. Testing
+
+### Framework tests
+
+- Rust unit and integration tests in each sub-project.
+- A differential test of the in-memory rule check against SQLite.
+- A protocol test suite that runs the TanStack DB adapter against a real server.
+- An example app with two packages. It is the end-to-end test for install, upgrade, downgrade, uninstall, build, and OTA.
+
+### Test server for apps
+
+- `ferrobase test-server` builds the web bundle one time, selects free ports, starts on a temporary data directory from the seed snapshot, prints JSON (URLs, data directory, tokens for seeded users), and removes everything on exit.
+- **Control endpoints** (test mode only): reset to the snapshot, set the clock, run pending jobs now, and read captured email and push notifications. Test mode sends none.
+
+### Web e2e
+
+- `ferrobase test e2e` starts the test server and runs Playwright with the URL in env. Node is a test tool of the app project; the Ferrobase binary does not contain or need it.
+- A `@ferrobase/playwright` fixture starts one server instance for each Playwright worker, each with its own copy of the snapshot. All workers share the built bundle.
+
+### Native e2e
+
+- In scope. The spike selects the tool (candidates: Maestro, Detox, Appium).
+- The test server listens on an address that a simulator and an emulator can reach.
+- The app accepts a launch argument or deep link that sets the server URL and skips the "connect to server" screen.
+- The test server serves the native bundle for the test binary's fingerprint.
+- The control endpoints work the same as for web tests.
+- The app project builds a debug binary one time with its own tools. `ferrobase test native` only installs and starts it. Ferrobase does not call Xcode or Gradle.
+
+### Dev TLS
+
+- Ferrobase makes a local CA and a server certificate in Rust on first use, for `localhost`, `127.0.0.1`, `10.0.2.2`, and the LAN address. No external tool is necessary.
+- `ferrobase dev` and `ferrobase test-server` serve HTTPS and WSS with it.
+- `ferrobase dev trust` installs the CA in the host trust store, in running iOS simulators, and in running Android emulators.
+- The app scaffold writes the Android debug network security configuration that trusts user CAs.
+- The scaffold's debug binary also permits plain HTTP to local addresses, so work is possible before the CA is installed. Release binaries never permit it.
+- A real phone on the LAN uses the same CA, installed by hand from a URL that `ferrobase dev` prints. No tunnel service in v1.
+
+## 12. Sub-projects
+
+Each sub-project gets its own spec, plan, and build.
+
+| # | Sub-project | Depends on |
+|---|---|---|
+| 0 | Spike (code that is discarded) | none |
+| 0.5 | Thin slice through 1, 2, 3, and 5: one collection, one subscription, one hook, one built bundle | 0 |
+| 1 | Data core, with FTS5 | 0.5 |
+| 2 | Sync protocol, client adapter, Yjs | 1 |
+| 3 | JS runtime and primitives | 1 |
+| 4 | Package system and seed data | 1, 3 |
+| 5 | Build pipeline, dev mode, and OTA | 0; 4 for the rebuild trigger only |
+| 6 | Heavy primitives (MIME, images, omnidoc port), and the Tantivy engine if necessary | 3 |
+| 7 | Admin API, CLI, MCP, and built-in docs | 1; grows with each sub-project |
+| 8 | Test server, Playwright fixture, dev TLS, native e2e | 4, 5 |
+
+Sub-project 5 can start after the thin slice and run in parallel with 1 to 4.
+
+### Spike (sub-project 0)
+
+A Rust binary that builds a small One app with no Node. It must answer these questions:
+
+1. Can the Rolldown and Oxc crates, with a minimal port of One's plugins, build a working web SPA?
+2. Can they build a native bundle that runs in a real app? Can Ferrobase use One's Rust transforms (worklets, view-config codegen) as crates? How does the Rolldown path strip Flow from `react-native`?
+3. Does the Hermes compiler build from source as a helper executable for each target? Does its bytecode run in an app built with the same React Native version? Can two compiler versions be embedded and run? What is the state of Hermes V1?
+4. Does `oxc_react_compiler` give correct output for an app of tinycld's size, and how long does it take, cold and with the cache?
+5. Does Tailwind v4 with uniwind build and run on web and native? Is Tailwind support in Rust feasible, or is the QuickJS plugin interface necessary?
+6. Can the One.Updates client take its update URL at run time? If not: an upstream patch, or a Ferrobase native module?
+7. Can `rolldown_dev` `DevEngine` drive React Fast Refresh on web and native from Rust?
+8. Which tool can run native e2e against a Ferrobase test server on an iOS simulator and an Android emulator? Report setup cost, speed, and stability for Maestro, Detox, and Appium.
+9. What is the binary size, and the start time?
+
+If question 1, 2, 3, or 5 fails, this design changes before sub-project 5 starts.
