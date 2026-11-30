@@ -9,7 +9,10 @@
         "serve": "one serve"
     },
     "dependencies": {
+        "@ferrobase/client": "link:../client",
         "@react-navigation/native": "8.0.0-alpha.51",
+        "@tanstack/db": "0.15.2",
+        "@tanstack/react-db": "0.5.12",
         "one": "2.24.0",
         "react": "19.3.0",
         "react-dom": "19.3.0",

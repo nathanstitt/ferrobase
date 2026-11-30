@@ -124,10 +124,12 @@ fn serve_names_the_collection_of_an_invalid_schema() {
     fails_with(&["serve", "--app", app.path().to_str().unwrap(), "--data", data.path().to_str().unwrap(), "--port", "0", "--insecure-dev-auth"], "Bad-Name");
 }
 
-/// A copy of the example's `app/` and `packages/notes`, for a test that breaks one file.
+/// A copy of the example's `app/`, `lib/` and `packages/notes`, for a test that breaks one file.
 fn example_copy() -> tempfile::TempDir {
     let app = tempfile::tempdir().unwrap();
     copy_dir(&Path::new(EXAMPLE).join("app"), &app.path().join("app"));
+    // The screen imports `../lib/db`.
+    copy_dir(&Path::new(EXAMPLE).join("lib"), &app.path().join("lib"));
     copy_dir(&Path::new(EXAMPLE).join("packages/notes"), &app.path().join("packages/notes"));
     // The copy needs the example's dependencies to build.
     std::os::unix::fs::symlink(Path::new(EXAMPLE).join("node_modules").canonicalize().unwrap(), app.path().join("node_modules")).unwrap();

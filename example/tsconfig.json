@@ -2,8 +2,11 @@
     "compilerOptions": {
         "moduleSuffixes": [".web", ".native", ""],
         "baseUrl": ".",
-        "paths": { "~/*": ["./*"] },
+        "paths": { "~/*": ["./*"], "@tanstack/db": ["./node_modules/@tanstack/db"] },
+        "allowImportingTsExtensions": true,
+        "noEmit": true,
         "strict": true,
+        "target": "es2022",
         "rootDir": ".",
         "module": "Preserve",
         "moduleResolution": "Bundler",
