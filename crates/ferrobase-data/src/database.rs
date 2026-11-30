@@ -595,6 +595,37 @@ impl Database {
         &self.schema
     }
 
+    /// Checks, after the migrations, that each collection of the schema has a table with a column for
+    /// each declared field and a `_version` column. The migration declares them; the server reads and
+    /// writes them all, so a missing one would fail later, at the first query or write.
+    pub fn check_tables(&self) -> anyhow::Result<()> {
+        let schema = self.schema.clone();
+        let problems = self
+            .with_reader(|conn| {
+                let mut problems = Vec::new();
+                for (name, collection) in &schema.collections {
+                    // The name passed the schema's name check, so it is safe as a quoted identifier.
+                    let mut statement = conn.prepare(&format!("PRAGMA table_info(\"{name}\")")).map_err(storage)?;
+                    let columns = statement.query_map([], |r| r.get::<_, String>(1)).map_err(storage)?.collect::<rusqlite::Result<Vec<_>>>().map_err(storage)?;
+                    if columns.is_empty() {
+                        problems.push(format!("collection \"{name}\" has no table; a migration must create it"));
+                        continue;
+                    }
+                    for column in collection.fields.keys().map(String::as_str).chain(std::iter::once("_version")) {
+                        if !columns.iter().any(|c| c == column) {
+                            problems.push(format!("collection \"{name}\": the table has no column \"{column}\"; a migration must add it"));
+                        }
+                    }
+                }
+                Ok(problems)
+            })
+            .map_err(|e| anyhow::anyhow!("cannot read the tables: {e}"))?;
+        if !problems.is_empty() {
+            anyhow::bail!("the tables do not match the schema: {}", problems.join("; "));
+        }
+        Ok(())
+    }
+
     pub fn seq(&self) -> Result<u64, QueryError> {
         self.with_reader(read_seq)
     }

@@ -27,6 +27,7 @@ pub async fn start(schema_json: &str, migration_sql: &str, hooks: HooksFactory) 
     let options = Options { hooks, on_commit: hub.on_commit() };
     let database = Database::open(&dir.path().join("data"), Schema::from_json(schema_json).unwrap(), options).unwrap();
     database.migrate("test", &migrations).unwrap();
+    database.check_tables().unwrap();
     hub.attach(Arc::new(database));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();

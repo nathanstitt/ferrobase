@@ -102,6 +102,7 @@ async fn serve(app_dir: &std::path::Path, data: &std::path::Path, port: u16) -> 
             database.migrate(&package.name, &migrations).with_context(|| format!("the migrations of package \"{}\" failed", package.name))?;
         }
     }
+    database.check_tables()?;
     let seq = database.seq().map_err(|e| anyhow::anyhow!("cannot read the sequence number: {e}"))?;
     hub.attach(Arc::new(database));
 

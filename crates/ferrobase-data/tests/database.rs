@@ -633,3 +633,25 @@ fn a_change_carries_the_same_keys_as_a_snapshot_row_when_the_table_has_more_colu
         assert_eq!(keys, snapshot_keys);
     }
 }
+
+fn check_message(migration: &str) -> Option<String> {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = open_notes_table(dir.path(), migration);
+    db.check_tables().err().map(|error| format!("{error:#}"))
+}
+
+#[test]
+fn the_table_check_names_the_collection_and_the_missing_column() {
+    assert_eq!(check_message(MIGRATION), None);
+    let scores = "CREATE TABLE scores (id TEXT PRIMARY KEY, points INTEGER NOT NULL, ratio REAL NOT NULL, owner TEXT NOT NULL, _version INTEGER NOT NULL DEFAULT 1);";
+    let cases = [
+        (scores.to_string(), "\"notes\"", "no table"),
+        (MIGRATION.replace("title TEXT NOT NULL, ", ""), "\"notes\"", "\"title\""),
+        (MIGRATION.replace("CREATE TABLE notes (id TEXT PRIMARY KEY, ", "CREATE TABLE notes (key TEXT PRIMARY KEY, "), "\"notes\"", "\"id\""),
+        (MIGRATION.replace(", _version INTEGER NOT NULL DEFAULT 1); CREATE TABLE scores", "); CREATE TABLE scores"), "\"notes\"", "\"_version\""),
+    ];
+    for (migration, collection, column) in cases {
+        let message = check_message(&migration).unwrap_or_else(|| panic!("no error for {migration}"));
+        assert!(message.contains(collection) && message.contains(column), "{message}");
+    }
+}

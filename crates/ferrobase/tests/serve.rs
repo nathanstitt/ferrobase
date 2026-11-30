@@ -177,6 +177,17 @@ fn serve_names_a_missing_import_of_a_server_ts() {
 }
 
 #[test]
+fn serve_names_the_collection_and_column_that_the_tables_lack() {
+    let app = example_copy();
+    let migration = app.path().join("packages/notes/migrations/0001_notes.sql");
+    let sql = std::fs::read_to_string(&migration).unwrap();
+    let without_version = sql.replace(",\n    _version INTEGER NOT NULL DEFAULT 1", "");
+    assert_ne!(without_version, sql, "the example migration declares _version");
+    std::fs::write(&migration, without_version).unwrap();
+    serve_fails(app.path(), 0, &["\"notes\"", "\"_version\""]);
+}
+
+#[test]
 fn serve_names_the_address_when_the_port_is_in_use() {
     let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = taken.local_addr().unwrap().port();

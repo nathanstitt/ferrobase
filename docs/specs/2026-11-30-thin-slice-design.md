@@ -86,7 +86,7 @@ Crate boundaries: `ferrobase-data` knows nothing about the network or JS. `ferro
 ```
 
 - Field types: `text`, `int`, `real`, `bool`. Each collection has a `text` primary key `id`, made by the client.
-- The server adds two columns to each collection: `_version` (integer, +1 on each write) and no others.
+- Each collection's table has one column that is not a field: `_version` (integer, +1 on each write). The package's migration declares it (`_version INTEGER NOT NULL DEFAULT 1`); the server does not add it.
 - A rule that is absent denies the operation.
 
 ### Expression tree
