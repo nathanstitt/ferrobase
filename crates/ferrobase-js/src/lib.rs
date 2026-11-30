@@ -19,10 +19,28 @@ const GLUE: &str = r#"
     const fn = globalThis.__ferrobaseHooks?.[collection]?.[hook]
     if (typeof fn !== 'function') return rowJson
     const result = fn(JSON.parse(rowJson), oldJson == null ? undefined : JSON.parse(oldJson))
+    if (result !== null && typeof result === 'object' && typeof result.then === 'function') {
+        throw new Error(`${collection}.${hook} must not be async: a hook returns the row, not a promise`)
+    }
     if (result === null || typeof result !== 'object' || Array.isArray(result)) {
         throw new Error(`${collection}.${hook} must return the row (an object)`)
     }
     return JSON.stringify(result)
+}
+"#;
+
+/// Turns every argument into text in JS so the native function takes one string and cannot throw.
+const CONSOLE: &str = r#"
+(native) => {
+    const text = (value) => {
+        if (typeof value === 'string') return value
+        try {
+            const json = JSON.stringify(value)
+            if (json !== undefined) return json
+        } catch (e) {}
+        try { return String(value) } catch (e) { return '[unprintable]' }
+    }
+    return { log: (...args) => { native(args.map(text).join(' ')) } }
 }
 "#;
 
@@ -58,11 +76,9 @@ impl HookRuntime {
         let context = Context::full(&runtime)?;
         *deadline.lock().map_err(|_| anyhow!("deadline lock poisoned"))? = Some(Instant::now() + limit);
         context.with(|ctx| -> anyhow::Result<()> {
-            let console = rquickjs::Object::new(ctx.clone())?;
-            console.set(
-                "log",
-                Function::new(ctx.clone(), |message: String| eprintln!("[hook] {message}"))?,
-            )?;
+            let native = Function::new(ctx.clone(), |line: String| eprintln!("[hook] {line}"))?;
+            let make_console: Function = ctx.eval(CONSOLE)?;
+            let console: rquickjs::Value = make_console.call((native,))?;
             ctx.globals().set("console", console)?;
             ctx.eval::<(), _>(bundle)
                 .map_err(|e| anyhow!("hook bundle failed to load: {}", describe(&ctx, e)))?;

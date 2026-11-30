@@ -118,3 +118,76 @@ fn a_whole_real_survives_a_collection_with_no_hook_but_not_a_hook() {
     // JavaScript has one number type: JSON.stringify writes 2.0 as 2.
     assert_eq!(runtime.before_create("notes", input).unwrap()["score"], Scalar::Int(2));
 }
+
+const EXTRA: &str = r#"
+globalThis.__ferrobaseHooks = {
+    asyncs: { async beforeCreate(row) { return row } },
+    promised: { beforeCreate(row) { return Promise.resolve(row) } },
+    logs: {
+        beforeCreate(row) {
+            console.log(5, { a: 1 }, undefined, 'text', null)
+            return row
+        },
+    },
+    cyclic: {
+        beforeCreate(row) {
+            const o = {}
+            o.self = o
+            console.log(o, () => 1)
+            return row
+        },
+    },
+    stubborn: {
+        beforeCreate(row) {
+            try { for (;;) {} } catch (e) { for (;;) {} } finally { for (;;) {} }
+        },
+    },
+    throws: { beforeCreate(row) { throw 'plain string' } },
+    ok: { beforeCreate(row) { return row } },
+}
+"#;
+
+fn extra() -> HookRuntime {
+    HookRuntime::new(EXTRA, Duration::from_millis(100)).unwrap()
+}
+
+#[test]
+fn an_async_hook_is_rejected_not_stored_as_an_empty_row() {
+    for collection in ["asyncs", "promised"] {
+        let error = extra().before_create(collection, row("x")).unwrap_err();
+        assert!(matches!(&error, HookError::Rejected(m) if m.contains("must not be async")), "{collection}: {error:?}");
+    }
+}
+
+#[test]
+fn console_log_takes_any_arguments_and_never_rejects_the_write() {
+    assert_eq!(extra().before_create("logs", row("x")).unwrap(), row("x"));
+    assert_eq!(extra().before_create("cyclic", row("x")).unwrap(), row("x"));
+}
+
+#[test]
+fn try_catch_finally_cannot_defeat_the_time_limit() {
+    let mut runtime = extra();
+    let started = Instant::now();
+    assert!(matches!(runtime.before_create("stubborn", row("x")).unwrap_err(), HookError::Timeout));
+    assert!(started.elapsed() < Duration::from_millis(1000));
+    assert_eq!(runtime.before_create("ok", row("x")).unwrap(), row("x"));
+}
+
+#[test]
+fn after_a_hook_throws_the_next_call_succeeds() {
+    let mut runtime = extra();
+    assert!(runtime.before_create("throws", row("x")).is_err());
+    assert_eq!(runtime.before_create("ok", row("x")).unwrap(), row("x"));
+}
+
+#[test]
+fn a_thrown_string_is_rejected_with_its_text() {
+    let error = extra().before_create("throws", row("x")).unwrap_err();
+    assert!(matches!(error, HookError::Rejected(m) if m.contains("plain string")));
+}
+
+#[test]
+fn before_update_on_a_collection_with_no_hook_returns_the_new_row() {
+    assert_eq!(extra().before_update("other", row("new"), &row("old")).unwrap(), row("new"));
+}
