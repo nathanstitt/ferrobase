@@ -1,3 +1,4 @@
+//! The hook runtime: hook calls, time limits, console output and load errors.
 use std::time::{Duration, Instant};
 
 use ferrobase_data::{HookError, Hooks, Row, Scalar};

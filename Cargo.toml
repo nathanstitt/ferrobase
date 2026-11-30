@@ -33,6 +33,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 unsafe_code = "forbid"
 # No custom cfg is in use; a typo in a cfg name or a feature name is a warning.
 unexpected_cfgs = "warn"
+# Every public item says what it is for.
+missing_docs = "warn"
 
 [workspace.lints.rustdoc]
 broken_intra_doc_links = "warn"
@@ -56,6 +58,7 @@ implicit_clone = "warn"
 inefficient_to_string = "warn"
 cloned_instead_of_copied = "warn"
 redundant_else = "warn"
+missing_errors_doc = "warn"
 # Numeric casts: each `as` that remains states why it is correct (see num-cast-try-from).
 cast_lossless = "warn"
 cast_possible_truncation = "warn"

@@ -1,3 +1,4 @@
+//! The bundle of the server code: every package's `server.ts` in one script for the hook runtime.
 use std::{
     borrow::Cow,
     path::{Path, PathBuf},
@@ -140,6 +141,11 @@ impl Plugin for ServerPlugin {
 /// `globalThis.__ferrobaseHooks`. Imports are bundled, TypeScript is transformed by Rolldown.
 /// Unlike the web build, nothing is shimmed: a missing export or an unresolved import is an
 /// error that names the import.
+///
+/// # Errors
+///
+/// A missing app directory, a file that cannot be read, or a Rolldown error or warning about an
+/// import (`BuildError::ServerBundle`, with the import named).
 pub async fn build_server_bundle(app: &Path) -> Result<String, BuildError> {
     let span =
         tracing::info_span!("server_bundle", app = %app.display(), duration_ms = tracing::field::Empty, warnings = tracing::field::Empty);

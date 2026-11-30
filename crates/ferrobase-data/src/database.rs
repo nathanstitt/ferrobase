@@ -21,31 +21,54 @@ use crate::{
 
 const READERS: usize = 4;
 
+/// One row change of a commit, with the row before and after it. Both rows have the schema's fields and `_version`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Change {
+    /// The collection of the row.
     pub collection: String,
+    /// The row before the change; `None` for an insert.
     pub old: Option<Row>,
+    /// The row after the change; `None` for a delete.
     pub new: Option<Row>,
 }
 
+/// The changes of one write batch, sent to `Options::on_commit` after the transaction commits.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Commit {
+    /// The sequence number of the commit. Each commit has the next number.
     pub seq: u64,
+    /// The row changes, in the order SQLite made them.
     pub changes: Vec<Change>,
 }
 
+/// Why a hook refused a row.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum HookError {
+    /// The hook refused the row; the text goes to the client as the message of `hook_rejected`.
     Rejected(String),
+    /// The hook ran past its time limit.
     Timeout,
 }
 
+/// Server code that can change or refuse a row before it is stored. It runs on the writer thread, inside the write's transaction.
 pub trait Hooks {
+    /// Gets the row of an insert after the `create` rule passed, and returns the row to store.
+    ///
+    /// # Errors
+    ///
+    /// A `HookError` refuses the insert; the whole batch then fails.
     fn before_create(&mut self, collection: &str, row: Row) -> Result<Row, HookError>;
+
+    /// Gets the merged row of an update and the stored row, and returns the row to store. The `id` must not change.
+    ///
+    /// # Errors
+    ///
+    /// A `HookError` refuses the update; the whole batch then fails.
     fn before_update(&mut self, collection: &str, new: Row, old: &Row) -> Result<Row, HookError>;
 }
 
+/// Hooks that store every row as it is.
 pub struct NoHooks;
 
 impl Hooks for NoHooks {
@@ -61,8 +84,12 @@ impl Hooks for NoHooks {
 /// Runs on the writer thread, because a QuickJS runtime cannot move between threads.
 pub type HooksFactory = Box<dyn FnOnce() -> Box<dyn Hooks> + Send>;
 
+/// What `Database::open` runs on the writer thread.
 pub struct Options {
+    /// Makes the hooks, on the writer thread.
     pub hooks: HooksFactory,
+    /// Gets each commit on the writer thread, before `Database::write` returns. It must not block:
+    /// every write waits for it. A panic in it is logged and does not fail the write.
     pub on_commit: Box<dyn Fn(Arc<Commit>) + Send>,
 }
 
@@ -72,9 +99,12 @@ impl Default for Options {
     }
 }
 
+/// The result of a query.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Snapshot {
+    /// The rows that the user may read and that match the filter, ordered by `id`.
     pub rows: Vec<Row>,
+    /// The sequence number of the last commit that the rows include.
     pub seq: u64,
 }
 
@@ -85,10 +115,13 @@ pub struct Snapshot {
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum QueryError {
+    /// The schema has no collection of this name.
     #[error("unknown collection \"{0}\"")]
     UnknownCollection(String),
+    /// The filter does not pass `Expr::check` for the collection.
     #[error("invalid filter: {0}")]
     InvalidExpression(ExprError),
+    /// SQLite failed; the text holds the cause.
     #[error("storage error: {0}")]
     Storage(String),
 }
@@ -112,9 +145,29 @@ fn storage(error: impl std::fmt::Display) -> QueryError {
 /// One change a client asks for.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Op {
-    Insert { collection: String, row: Row },
-    Update { collection: String, id: String, set: Row },
-    Delete { collection: String, id: String },
+    /// Adds a row. It must have every field of the collection.
+    Insert {
+        /// The collection.
+        collection: String,
+        /// The whole row, with its `id`.
+        row: Row,
+    },
+    /// Changes some fields of a row. The `id` cannot change.
+    Update {
+        /// The collection.
+        collection: String,
+        /// The `id` of the row.
+        id: String,
+        /// The fields to change and their new values.
+        set: Row,
+    },
+    /// Removes a row.
+    Delete {
+        /// The collection.
+        collection: String,
+        /// The `id` of the row.
+        id: String,
+    },
 }
 
 /// Why a write failed. `code` gives the error code that a client sees.
@@ -124,25 +177,54 @@ pub enum Op {
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum WriteError {
+    /// The schema has no collection of this name.
     #[error("unknown collection \"{0}\"")]
     UnknownCollection(String),
+    /// The collection's rule for this kind of write is missing or false for the row.
     #[error("the {op} rule of collection \"{collection}\" denies this write")]
-    RuleDenied { collection: String, op: &'static str },
+    RuleDenied {
+        /// The collection.
+        collection: String,
+        /// The rule: `create`, `update` or `delete`.
+        op: &'static str,
+    },
+    /// A field is unknown, missing or of the wrong type, or a constraint of the table failed.
     #[error("collection \"{collection}\": {message}")]
-    InvalidRow { collection: String, message: String },
+    InvalidRow {
+        /// The collection.
+        collection: String,
+        /// What is wrong with the row.
+        message: String,
+    },
+    /// A hook refused the row, or panicked.
     #[error("{0}")]
     HookRejected(String),
+    /// A hook ran past its time limit.
     #[error("a hook took too long")]
     HookTimeout,
+    /// No row has this `id`.
     #[error("collection \"{collection}\": no row with id \"{id}\"")]
-    NotFound { collection: String, id: String },
+    NotFound {
+        /// The collection.
+        collection: String,
+        /// The `id` that was not found.
+        id: String,
+    },
+    /// A row with this `id` exists already.
     #[error("collection \"{collection}\": a row with id \"{id}\" exists already")]
-    Conflict { collection: String, id: String },
+    Conflict {
+        /// The collection.
+        collection: String,
+        /// The `id` that is taken.
+        id: String,
+    },
+    /// SQLite failed, or the writer thread stopped; the text holds the cause.
     #[error("storage error: {0}")]
     Storage(String),
 }
 
 impl WriteError {
+    /// The error code that a client sees.
     #[must_use]
     pub fn code(&self) -> &'static str {
         match self {
@@ -165,18 +247,45 @@ pub enum OpenError {
     /// The schema did not pass `Schema::validate`.
     #[error(transparent)]
     Schema(#[from] SchemaError),
+    /// The data directory cannot be made.
     #[error("cannot create the data directory {}", path.display())]
-    CreateDir { path: PathBuf, source: std::io::Error },
+    CreateDir {
+        /// The data directory.
+        path: PathBuf,
+        /// The cause.
+        source: std::io::Error,
+    },
+    /// The database file cannot be opened.
     #[error("cannot open {}", path.display())]
-    Open { path: PathBuf, source: rusqlite::Error },
+    Open {
+        /// The database file.
+        path: PathBuf,
+        /// The cause.
+        source: rusqlite::Error,
+    },
+    /// The pragmas or the bookkeeping tables cannot be set up.
     #[error("cannot set up {}", path.display())]
-    Setup { path: PathBuf, source: rusqlite::Error },
+    Setup {
+        /// The database file.
+        path: PathBuf,
+        /// The cause.
+        source: rusqlite::Error,
+    },
+    /// A reader connection cannot be opened.
     #[error("cannot open a reader on {}", path.display())]
-    Reader { path: PathBuf, source: rusqlite::Error },
+    Reader {
+        /// The database file.
+        path: PathBuf,
+        /// The cause.
+        source: rusqlite::Error,
+    },
+    /// The columns of the existing tables cannot be read.
     #[error("cannot read the table columns")]
     Columns(#[source] rusqlite::Error),
+    /// The OS refused a new thread.
     #[error("cannot start the writer thread")]
     Spawn(#[source] std::io::Error),
+    /// The writer thread ended before it reported that it was ready.
     #[error("the writer thread stopped before it was ready")]
     WriterStopped,
 }
@@ -185,22 +294,60 @@ pub enum OpenError {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum MigrateError {
+    /// The migrations directory cannot be listed.
     #[error("cannot read the migrations directory {}", dir.display())]
-    ReadDir { dir: PathBuf, source: std::io::Error },
+    ReadDir {
+        /// The migrations directory.
+        dir: PathBuf,
+        /// The cause.
+        source: std::io::Error,
+    },
+    /// A `.sql` file has a name that is not UTF-8, so the ledger cannot record it.
     #[error("the migration file name {} is not valid UTF-8", path.display())]
-    FileName { path: PathBuf },
+    FileName {
+        /// The file.
+        path: PathBuf,
+    },
+    /// The `_migrations` ledger cannot be read.
     #[error("cannot read the migration ledger for {name}")]
-    Ledger { name: String, source: rusqlite::Error },
+    Ledger {
+        /// The file name of the migration.
+        name: String,
+        /// The cause.
+        source: rusqlite::Error,
+    },
+    /// A migration file cannot be read.
     #[error("cannot read the migration {name}")]
-    ReadFile { name: String, source: std::io::Error },
+    ReadFile {
+        /// The file name of the migration.
+        name: String,
+        /// The cause.
+        source: std::io::Error,
+    },
     /// The SQL of the file failed.
     #[error("migration {name} of package \"{package}\" failed")]
-    Sql { package: String, name: String, source: rusqlite::Error },
+    Sql {
+        /// The package of the migration.
+        package: String,
+        /// The file name of the migration.
+        name: String,
+        /// The SQLite error.
+        source: rusqlite::Error,
+    },
     /// Starting, recording or committing the migration's transaction failed.
     #[error("migration {name}: cannot {step}")]
-    Transaction { name: String, step: &'static str, source: rusqlite::Error },
+    Transaction {
+        /// The file name of the migration.
+        name: String,
+        /// The step that failed.
+        step: &'static str,
+        /// The cause.
+        source: rusqlite::Error,
+    },
+    /// The columns cannot be read after the migrations, so change events could not be mapped.
     #[error("cannot read the table columns after the migration")]
     Columns(#[source] rusqlite::Error),
+    /// The writer thread has stopped.
     #[error("the writer thread has stopped")]
     WriterStopped,
 }
@@ -209,18 +356,30 @@ pub enum MigrateError {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum TableProblem {
+    /// The collection has no table.
     #[error("collection \"{collection}\" has no table; a migration must create it")]
-    NoTable { collection: String },
+    NoTable {
+        /// The collection.
+        collection: String,
+    },
+    /// The table lacks a column for a field, or `_version`.
     #[error("collection \"{collection}\": the table has no column \"{column}\"; a migration must add it")]
-    NoColumn { collection: String, column: String },
+    NoColumn {
+        /// The collection.
+        collection: String,
+        /// The missing column.
+        column: String,
+    },
 }
 
 /// Why `Database::check_tables` failed.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum TableCheckError {
+    /// The table definitions cannot be read.
     #[error("cannot read the tables")]
     Read(#[source] QueryError),
+    /// Each way in which the tables differ from the schema.
     #[error("the tables do not match the schema: {}", join_problems(.0))]
     Mismatch(Vec<TableProblem>),
 }
@@ -477,6 +636,9 @@ enum WriterCommand {
     Shutdown,
 }
 
+/// A SQLite database: one writer thread for all writes, a small pool of reader connections for queries.
+///
+/// Dropping it stops the writer thread after the commands that are queued.
 pub struct Database {
     dir: PathBuf,
     schema: Arc<Schema>,
@@ -648,6 +810,12 @@ fn read_seq(conn: &Connection) -> Result<u64, QueryError> {
 }
 
 impl Database {
+    /// Opens (or creates) the database in `dir` and starts the writer thread. The schema must be valid;
+    /// the tables are not checked here: run the migrations, then `check_tables`.
+    ///
+    /// # Errors
+    ///
+    /// An invalid schema, a directory or database file that cannot be opened, or a writer thread that cannot start.
     pub fn open(dir: &Path, schema: Schema, options: Options) -> Result<Database, OpenError> {
         schema.validate()?;
         let (ready_tx, ready_rx) = mpsc::channel();
@@ -682,6 +850,12 @@ impl Database {
         Ok(Database { dir: dir.to_path_buf(), schema, writer, writer_thread: Some(writer_thread), readers: Mutex::new(readers) })
     }
 
+    /// Applies the `.sql` files of `migrations_dir` that the ledger does not list for `package`, in name
+    /// order, each in its own transaction. Returns the names of the files it applied. A migration makes no commit.
+    ///
+    /// # Errors
+    ///
+    /// A file that cannot be read or whose SQL fails. The files before it stay applied.
     pub fn migrate(&self, package: &str, migrations_dir: &Path) -> Result<Vec<String>, MigrateError> {
         let (reply, answer) = mpsc::channel();
         self.writer
@@ -718,6 +892,12 @@ impl Database {
         result
     }
 
+    /// The rows of `collection` that the read rule lets `user` see and that match `filter`, with the
+    /// sequence number that they include. A collection without a read rule gives no rows.
+    ///
+    /// # Errors
+    ///
+    /// An unknown collection, a filter that `Expr::check` refuses, or a SQLite failure.
     pub fn query(&self, user: &User, collection: &str, filter: Option<&Expr>) -> Result<Snapshot, QueryError> {
         let definition = self.schema.collections.get(collection).ok_or_else(|| QueryError::UnknownCollection(collection.to_string()))?;
         if let Some(filter) = filter {
@@ -740,7 +920,13 @@ impl Database {
     }
 
     /// Applies the operations in one transaction and returns the commit's sequence number.
-    /// Blocks until the writer thread answers; `on_commit` has run by then.
+    /// Blocks until the writer thread answers; `on_commit` has run by then. An empty batch makes no
+    /// commit and returns the current sequence number.
+    ///
+    /// # Errors
+    ///
+    /// The first operation that fails ends the batch, and nothing of it is stored. `WriteError::code`
+    /// gives the code for the client.
     pub fn write(&self, user: &User, ops: Vec<Op>) -> Result<u64, WriteError> {
         let (reply, answer) = mpsc::channel();
         self.writer
@@ -749,6 +935,7 @@ impl Database {
         answer.recv().map_err(|_| WriteError::Storage("the writer thread stopped during the write".into()))?
     }
 
+    /// The schema that the database was opened with.
     pub fn schema(&self) -> &Schema {
         &self.schema
     }
@@ -756,6 +943,10 @@ impl Database {
     /// Checks, after the migrations, that each collection of the schema has a table with a column for
     /// each declared field and a `_version` column. The migration declares them; the server reads and
     /// writes them all, so a missing one would fail later, at the first query or write.
+    ///
+    /// # Errors
+    ///
+    /// `TableCheckError::Mismatch` with every missing table and column, or a failure to read them.
     pub fn check_tables(&self) -> Result<(), TableCheckError> {
         let schema = self.schema.clone();
         let problems = self
@@ -788,6 +979,11 @@ impl Database {
         Ok(())
     }
 
+    /// The sequence number of the last commit.
+    ///
+    /// # Errors
+    ///
+    /// A SQLite failure.
     pub fn seq(&self) -> Result<u64, QueryError> {
         self.with_reader(read_seq)
     }

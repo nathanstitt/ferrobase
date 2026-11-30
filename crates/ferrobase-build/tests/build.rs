@@ -1,3 +1,4 @@
+//! The server bundle and the web build on small apps, and the bundle loaded in the hook runtime.
 use std::path::Path;
 
 #[tokio::test]

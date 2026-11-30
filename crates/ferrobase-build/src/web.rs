@@ -29,7 +29,9 @@ const ASSET_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "svg", 
 /// What a web build wrote, relative to the output directory, and what Rolldown warned about.
 #[derive(Debug, Default)]
 pub struct WebOutput {
+    /// The files written, sorted, with `/` as separator.
     pub files: Vec<String>,
+    /// One line for each Rolldown warning that does not stop the build.
     pub warnings: Vec<String>,
 }
 
@@ -303,6 +305,11 @@ async fn bundle(app: &Path, out: &Path, minify: bool, shim: bool) -> Result<Resu
 /// An import that does not resolve is an error. A missing export is an error when app code imports
 /// it; when only dependencies have missing exports, the build runs again with them shimmed (as
 /// `undefined`) and each one becomes a warning.
+///
+/// # Errors
+///
+/// A missing app directory, an output that cannot be written, or Rolldown errors
+/// (`BuildError::Web`, one line for each, with the file and place).
 pub async fn build_web(app: &Path, out: &Path, minify: bool) -> Result<WebOutput, BuildError> {
     let span =
         tracing::info_span!("web_build", app = %app.display(), duration_ms = tracing::field::Empty, warnings = tracing::field::Empty);

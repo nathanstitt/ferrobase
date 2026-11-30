@@ -1,3 +1,9 @@
+//! The data layer of Ferrobase: the schema and its access rules, the expression tree for rules and
+//! filters, and a SQLite database with one writer thread, migrations and a change feed.
+//!
+//! A server opens a [`Database`] with a [`Schema`], runs the migrations of each package, checks the
+//! tables, then queries with [`Database::query`] and writes with [`Database::write`]. Each write
+//! batch that commits goes to [`Options::on_commit`] as a [`Commit`].
 mod capture;
 pub mod database;
 pub mod expr;

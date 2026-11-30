@@ -1,3 +1,4 @@
+//! How a row value reads from JSON.
 use ferrobase_data::{Expr, Row, Scalar};
 
 #[test]

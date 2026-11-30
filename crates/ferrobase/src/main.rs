@@ -1,3 +1,4 @@
+//! The `ferrobase` command: `build` builds an app, `serve` builds, migrates and serves it.
 mod app;
 mod hooks;
 mod http;

@@ -15,6 +15,9 @@ fn id_of(row: &Row) -> String {
     }
 }
 
+/// The event that `change` makes for a subscription with this read rule and filter, with the row
+/// to send (for an insert or an update) and the row's `id`; `None` when the subscription does not see it.
+#[must_use]
 pub fn event_for(read_rule: Option<&Expr>, filter: Option<&Expr>, user: &User, change: &Change) -> Option<(Event, Option<Row>, String)> {
     let before = change.old.as_ref().is_some_and(|row| visible(read_rule, filter, user, row));
     let after = change.new.as_ref().is_some_and(|row| visible(read_rule, filter, user, row));

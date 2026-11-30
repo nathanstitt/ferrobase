@@ -3,13 +3,19 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
+/// One value of a row. In JSON it is a plain value: null, a boolean, a number or a string.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum Scalar {
+    /// Null.
     Null,
+    /// A boolean; SQLite stores it as 0 or 1.
     Bool(bool),
+    /// An integer.
     Int(i64),
+    /// A floating-point number.
     Real(f64),
+    /// Text.
     Text(String),
 }
 
@@ -34,11 +40,13 @@ impl<'de> Deserialize<'de> for Scalar {
     }
 }
 
+/// A row: field name to value. A stored row also has `_version`, the number of changes it has had.
 pub type Row = BTreeMap<String, Scalar>;
 
 /// The calling user. The slice has only an id.
 #[derive(Debug, Clone, PartialEq)]
 pub struct User {
+    /// The user's id, as the rules see it in `{"user": "id"}`.
     pub id: String,
 }
 

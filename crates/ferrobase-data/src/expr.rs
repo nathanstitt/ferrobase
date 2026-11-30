@@ -7,39 +7,61 @@ use serde::{Deserialize, Serialize};
 pub use crate::scalar::User;
 use crate::scalar::{Row, Scalar};
 
+/// A rule or a filter, in its JSON form: `{"eq": [{"field": "owner"}, {"user": "id"}]}`.
+///
+/// A tree must pass `check` before `to_sql`; `eval` and `to_sql` give false for a tree that does not.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Expr {
+    /// The value of a field of the row.
     Field(String),
+    /// A value of the calling user. The only key is `id`; a filter cannot use it.
     User(String),
+    /// A literal.
     Value(Scalar),
+    /// Equal. Null equals null; values of different kinds are never equal.
     Eq(Box<Expr>, Box<Expr>),
+    /// Not equal: the negation of `Eq`.
     Ne(Box<Expr>, Box<Expr>),
+    /// Less than. False when either side is null or the kinds differ, as for each ordering.
     Lt(Box<Expr>, Box<Expr>),
+    /// Less than or equal.
     Lte(Box<Expr>, Box<Expr>),
+    /// Greater than.
     Gt(Box<Expr>, Box<Expr>),
+    /// Greater than or equal.
     Gte(Box<Expr>, Box<Expr>),
+    /// All conditions; true when empty.
     And(Vec<Expr>),
+    /// Any condition; false when empty.
     Or(Vec<Expr>),
+    /// The negation of a condition.
     Not(Box<Expr>),
 }
 
 /// The largest tree `check` accepts. Each comparison's SQL has a constant size, so the text is linear in this.
 const MAX_NODES: usize = 256;
 
+/// Why `Expr::check` refused a tree.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ExprError {
+    /// A field that the collection does not have.
     #[error("unknown field \"{0}\"")]
     UnknownField(String),
+    /// A `user` value in a filter: only rules may use one.
     #[error("a filter cannot use a user value")]
     UserNotAllowed,
+    /// A `user` key other than `id`.
     #[error("unknown user value \"{0}\"; the only one is \"id\"")]
     UnknownUserValue(String),
+    /// A comparison with a condition as an operand.
     #[error("a comparison can only compare a field, a user value or a literal")]
     NotAnOperand,
+    /// A field, user value or literal where a condition must be.
     #[error("a filter or rule must be a comparison, or and/or/not of comparisons")]
     NotACondition,
+    /// More than 256 nodes.
     #[error("the expression has more than 256 nodes")]
     TooLarge,
 }
@@ -212,6 +234,10 @@ impl Expr {
     }
 
     /// Checks the tree against a collection: its shape and size; each field exists; `user` only where it is permitted.
+    ///
+    /// # Errors
+    ///
+    /// The first problem found.
     pub fn check(&self, fields: &BTreeSet<String>, allow_user: bool) -> Result<(), ExprError> {
         self.check_shape()?;
         self.check_names(fields, allow_user)

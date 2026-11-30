@@ -1,3 +1,4 @@
+//! The database: rules, writes, hooks, migrations, the change feed and the table check.
 use std::{
     collections::BTreeMap,
     path::Path,
@@ -34,6 +35,7 @@ const SCHEMA: &str = r#"{
 
 const MIGRATION: &str = "CREATE TABLE notes (id TEXT PRIMARY KEY, title TEXT NOT NULL, private INTEGER NOT NULL, owner TEXT NOT NULL, _version INTEGER NOT NULL DEFAULT 1); CREATE TABLE scores (id TEXT PRIMARY KEY, points INTEGER NOT NULL, ratio REAL NOT NULL, owner TEXT NOT NULL, _version INTEGER NOT NULL DEFAULT 1);";
 
+/// A database in `dir` with the notes and scores tables migrated.
 pub fn open(dir: &Path) -> Database {
     let migrations = dir.join("migrations");
     std::fs::create_dir_all(&migrations).unwrap();

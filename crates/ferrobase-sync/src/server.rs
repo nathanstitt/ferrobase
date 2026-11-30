@@ -59,6 +59,8 @@ fn locked(connections: &Connections) -> MutexGuard<'_, HashMap<u64, Feed>> {
     connections.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// The connections of one server and the database they use. Each commit goes to every connection
+/// that has sent `hello`.
 pub struct Hub {
     connections: Connections,
     commit_buffer: usize,
@@ -67,11 +69,16 @@ pub struct Hub {
 }
 
 impl Hub {
+    /// A hub with no database yet: `attach` gives it one.
     pub fn new() -> Arc<Hub> {
         Hub::with_commit_buffer(COMMIT_BUFFER)
     }
 
     /// A hub whose connections buffer at most `commits` commits each. `new` uses `COMMIT_BUFFER`.
+    ///
+    /// # Panics
+    ///
+    /// When `commits` is 0, at the first `hello`.
     pub fn with_commit_buffer(commits: usize) -> Arc<Hub> {
         Arc::new(Hub { connections: Connections::default(), commit_buffer: commits, next_id: AtomicU64::new(1), database: OnceLock::new() })
     }
@@ -91,10 +98,16 @@ impl Hub {
     }
 
     /// Gives the hub the database it reads and writes. The schema is read from the database.
+    ///
+    /// # Panics
+    ///
+    /// When the hub has a database already.
     pub fn attach(self: &Arc<Self>, database: Arc<Database>) {
         assert!(self.database.set(database).is_ok(), "a hub takes one database");
     }
 
+    /// The number of connections that receive commits: those after `hello` that the hub has not dropped.
+    #[must_use]
     pub fn connection_count(&self) -> usize {
         locked(&self.connections).len()
     }
@@ -124,6 +137,7 @@ impl Drop for Registration {
     }
 }
 
+/// The WebSocket endpoint at `/ws`. Attach the database to the hub before a client connects.
 pub fn router(hub: Arc<Hub>) -> Router {
     Router::new().route("/ws", get(upgrade)).with_state(hub)
 }

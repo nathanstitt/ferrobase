@@ -1,3 +1,4 @@
+//! The sync protocol over a real WebSocket, against a test server.
 use std::time::Duration;
 
 use ferrobase_data::{Hooks, HooksFactory, NoHooks};

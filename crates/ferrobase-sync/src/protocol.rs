@@ -7,31 +7,63 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "t", rename_all = "camelCase", deny_unknown_fields)]
 pub enum ClientMessage {
+    /// The first message: who the user is. The server answers with `ready`.
     #[serde(rename_all = "camelCase")]
     Hello {
+        /// The user id. The thin slice trusts it.
         user_id: String,
     },
+    /// Starts a subscription. The server answers with a `snapshot`, then sends its changes.
     Sub {
+        /// The client's id for the subscription.
         id: String,
+        /// The collection.
         collection: String,
+        /// A filter on the rows, or none for all that the read rule allows.
         #[serde(default)]
         r#where: Option<Expr>,
     },
+    /// Ends a subscription.
     Unsub {
+        /// The subscription's id.
         id: String,
     },
+    /// Writes a batch in one transaction. The server answers with a `writeResult`.
     Write {
+        /// The client's id for the write.
         id: String,
+        /// The operations, applied in order.
         ops: Vec<WriteOp>,
     },
 }
 
+/// One operation of a `write`, as `ferrobase_data::Op` on the wire.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
 pub enum WriteOp {
-    Insert { collection: String, row: Row },
-    Update { collection: String, id: String, set: Row },
-    Delete { collection: String, id: String },
+    /// Adds a row.
+    Insert {
+        /// The collection.
+        collection: String,
+        /// The whole row, with its `id`.
+        row: Row,
+    },
+    /// Changes some fields of a row.
+    Update {
+        /// The collection.
+        collection: String,
+        /// The row's `id`.
+        id: String,
+        /// The fields to change.
+        set: Row,
+    },
+    /// Removes a row.
+    Delete {
+        /// The collection.
+        collection: String,
+        /// The row's `id`.
+        id: String,
+    },
 }
 
 /// The shape of a write operation with any JSON value in a row. A `write` whose operations parse
@@ -99,54 +131,85 @@ impl From<WriteOp> for Op {
     }
 }
 
+/// What a `change` does to a subscription's set of rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Event {
+    /// The row became visible to the subscription: it is new, or it now matches.
     Insert,
+    /// A visible row changed and stays visible.
     Update,
+    /// The row is no longer visible: it is gone, or it no longer matches.
     Delete,
 }
 
+/// The error of a failed `writeResult`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ErrorBody {
+    /// One of the error codes of the spec, such as `rule_denied`.
     pub code: String,
+    /// A text for a developer.
     pub message: String,
 }
 
+/// A frame from the server.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "t", rename_all = "camelCase")]
 pub enum ServerMessage {
+    /// The answer to `hello`.
     Ready {
+        /// The current sequence number. Every later `commit` has a higher one.
         seq: u64,
     },
+    /// The answer to `sub`: the rows at one sequence number.
     Snapshot {
+        /// The subscription's id.
         sub: String,
+        /// The rows, ordered by `id`.
         rows: Vec<Row>,
+        /// The sequence number that the rows include.
         seq: u64,
     },
+    /// One row change for one subscription.
     Change {
+        /// The subscription's id.
         sub: String,
+        /// The sequence number of the commit.
         seq: u64,
+        /// What the change does to the subscription.
         event: Event,
+        /// The row, for an insert or an update.
         #[serde(skip_serializing_if = "Option::is_none")]
         row: Option<Row>,
+        /// The row's `id`, for a delete.
         #[serde(skip_serializing_if = "Option::is_none")]
         id: Option<String>,
     },
+    /// The end of one commit, sent to each connection, also one with no change from it.
     Commit {
+        /// The sequence number of the commit.
         seq: u64,
     },
+    /// The answer to `write`.
     WriteResult {
+        /// The write's id.
         id: String,
+        /// True when the batch committed.
         ok: bool,
+        /// The commit's sequence number, when ok.
         #[serde(skip_serializing_if = "Option::is_none")]
         seq: Option<u64>,
+        /// Why the batch failed, when not ok.
         #[serde(skip_serializing_if = "Option::is_none")]
         error: Option<ErrorBody>,
     },
+    /// A message that failed, other than a `write`.
     Error {
+        /// One of the error codes of the spec.
         code: String,
+        /// A text for a developer.
         message: String,
+        /// The id of the message that failed, when it had one.
         #[serde(skip_serializing_if = "Option::is_none")]
         id: Option<String>,
     },

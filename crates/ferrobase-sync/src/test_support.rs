@@ -11,8 +11,11 @@ use crate::server::{router, Hub};
 
 const TIME_LIMIT: Duration = Duration::from_secs(2);
 
+/// A server on a free port of 127.0.0.1, with its database in a temporary directory that lives as long as it.
 pub struct TestServer {
+    /// The port.
     pub port: u16,
+    /// The hub, to look at its connections.
     pub hub: Arc<Hub>,
     _dir: tempfile::TempDir,
 }
@@ -43,6 +46,7 @@ async fn start_with_hub(schema_json: &str, migration_sql: &str, hooks: HooksFact
     TestServer { port, hub, _dir: dir }
 }
 
+/// A WebSocket client of the protocol, for tests. Each method panics when the socket fails.
 pub struct Client {
     socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
     backlog: VecDeque<Value>,
@@ -64,10 +68,12 @@ impl Client {
         client
     }
 
+    /// Sends a message as one text frame.
     pub async fn send(&mut self, message: Value) {
         self.send_text(message.to_string()).await;
     }
 
+    /// Sends a text frame as it is, also one that is not JSON.
     pub async fn send_text(&mut self, text: String) {
         self.socket.send(Message::text(text)).await.unwrap();
     }

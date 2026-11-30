@@ -65,12 +65,18 @@ pub enum LoadError {
     /// The bundle threw, or ran past the load limit. The message is the thrown value's text.
     #[error("hook bundle failed to load: {0}")]
     Bundle(String),
+    /// The fixed glue script failed to load: a bug in this crate, or a bundle that broke a global it needs.
     #[error("hook glue failed to load: {0}")]
     Glue(String),
+    /// A thread panicked while it held the deadline lock.
     #[error("the deadline lock is poisoned")]
     Poisoned,
 }
 
+/// A QuickJS runtime with one loaded hook bundle, used as `Hooks` by the database's writer thread.
+///
+/// It cannot move between threads: make it on the thread that calls the hooks. Each call has a time
+/// limit and the runtime a memory limit of 64 MiB. A hook's `console.log` goes to the log at `info`.
 pub struct HookRuntime {
     // The runtime must outlive the context and owns the interrupt handler.
     _runtime: Runtime,
@@ -81,11 +87,20 @@ pub struct HookRuntime {
 }
 
 impl HookRuntime {
-    /// `limit` is the time limit for each hook call. Loading the bundle has its own, larger limit.
+    /// Loads `bundle`, with 5 seconds for the load. `limit` is the time limit for each hook call.
+    ///
+    /// # Errors
+    ///
+    /// The bundle throws or runs past the load limit (`LoadError::Bundle`), or QuickJS fails.
     pub fn new(bundle: &str, limit: Duration) -> Result<HookRuntime, LoadError> {
         HookRuntime::with_limits(bundle, LOAD_LIMIT, limit)
     }
 
+    /// Like `new`, with the load limit given.
+    ///
+    /// # Errors
+    ///
+    /// As for `new`.
     pub fn with_limits(bundle: &str, load_limit: Duration, limit: Duration) -> Result<HookRuntime, LoadError> {
         let runtime = Runtime::new()?;
         runtime.set_memory_limit(MEMORY_LIMIT);
