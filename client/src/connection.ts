@@ -1,0 +1,303 @@
+import {
+    type ClientMessage,
+    type Expr,
+    FerrobaseError,
+    parseServerMessage,
+    type Row,
+    type ServerMessage,
+    type WriteOp,
+} from './protocol.ts'
+
+export interface SubscriptionHandlers {
+    onSnapshot(rows: Row[]): void
+    onInsert(row: Row): void
+    onUpdate(row: Row): void
+    onDelete(id: string): void
+    /** The server refused the `sub` (for example an unknown collection or a bad filter). */
+    onError?(error: FerrobaseError): void
+}
+
+export type ConnectionStatus = 'connecting' | 'open' | 'closed'
+
+export interface Connection {
+    subscribe(collection: string, where: Expr | null, handlers: SubscriptionHandlers): () => void
+    /** Resolves when the write is settled, rejects with a FerrobaseError. */
+    write(ops: WriteOp[]): Promise<void>
+    status(): ConnectionStatus
+    close(): void
+}
+
+export interface ConnectOptions {
+    url: string
+    userId: string
+    /** Frames that are not valid and errors that answer no message. */
+    onProtocolError?(error: FerrobaseError): void
+}
+
+interface Subscription {
+    collection: string
+    where: Expr | null
+    handlers: SubscriptionHandlers
+    // The id of the current `sub` on the wire. A new one is made after each reconnect.
+    wireId: string | null
+}
+
+interface PendingWrite {
+    ops: WriteOp[]
+    sent: boolean
+    seq: number | null
+    resolve(): void
+    reject(error: FerrobaseError): void
+}
+
+const RECONNECT_DELAYS_MS = [250, 500, 1000]
+
+export function connect(options: ConnectOptions): Connection {
+    let socket: WebSocket | null = null
+    let state: ConnectionStatus = 'connecting'
+    let isReady = false
+    let stopped = false
+    let attempt = 0
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null
+    // Never reused for the lifetime of the connection, also across sockets.
+    let nextId = 1
+    // Highest sequence number the server has told us it committed (ready or commit).
+    let settledSeq = 0
+    const subs = new Map<number, Subscription>()
+    const subByWireId = new Map<string, Subscription>()
+    const writes = new Map<string, PendingWrite>()
+
+    function newId(prefix: string): string {
+        return `${prefix}${nextId++}`
+    }
+
+    function send(message: ClientMessage) {
+        socket?.send(JSON.stringify(message))
+    }
+
+    function sendSub(sub: Subscription) {
+        const wireId = newId('s')
+        sub.wireId = wireId
+        subByWireId.set(wireId, sub)
+        send({ t: 'sub', id: wireId, collection: sub.collection, where: sub.where })
+    }
+
+    function sendWrite(wireId: string, write: PendingWrite) {
+        write.sent = true
+        send({ t: 'write', id: wireId, ops: write.ops })
+    }
+
+    function settleWrites() {
+        for (const [wireId, write] of writes) {
+            if (write.seq !== null && write.seq <= settledSeq) {
+                writes.delete(wireId)
+                write.resolve()
+            }
+        }
+    }
+
+    function failWrites(error: FerrobaseError) {
+        for (const write of writes.values()) {
+            write.reject(error)
+        }
+        writes.clear()
+    }
+
+    function open() {
+        state = 'connecting'
+        isReady = false
+        const ws = new WebSocket(options.url)
+        socket = ws
+        ws.addEventListener('open', () => {
+            if (socket === ws) {
+                send({ t: 'hello', userId: options.userId })
+            }
+        })
+        ws.addEventListener('message', (event) => {
+            if (socket === ws && typeof event.data === 'string') {
+                handleFrame(event.data)
+            }
+        })
+        ws.addEventListener('close', () => {
+            if (socket === ws) {
+                handleClose()
+            }
+        })
+    }
+
+    function handleClose() {
+        socket = null
+        isReady = false
+        subByWireId.clear()
+        for (const sub of subs.values()) {
+            sub.wireId = null
+        }
+        failWrites(new FerrobaseError('offline', 'The connection closed before the write settled'))
+        if (stopped) {
+            state = 'closed'
+            return
+        }
+        state = 'closed'
+        const delay = RECONNECT_DELAYS_MS[Math.min(attempt, RECONNECT_DELAYS_MS.length - 1)]
+        attempt += 1
+        reconnectTimer = setTimeout(() => {
+            reconnectTimer = null
+            if (!stopped) {
+                open()
+            }
+        }, delay)
+    }
+
+    function handleFrame(text: string) {
+        const message = parseServerMessage(text)
+        if (!message) {
+            options.onProtocolError?.(new FerrobaseError('invalid_message', `The server sent a frame that is not valid: ${text.slice(0, 200)}`))
+            return
+        }
+        handleMessage(message)
+    }
+
+    function handleMessage(message: ServerMessage) {
+        switch (message.t) {
+            case 'ready':
+                // A restarted server can have a lower number; this is the new base.
+                settledSeq = message.seq
+                isReady = true
+                state = 'open'
+                attempt = 0
+                for (const sub of subs.values()) {
+                    sendSub(sub)
+                }
+                for (const [wireId, write] of writes) {
+                    if (!write.sent) {
+                        sendWrite(wireId, write)
+                    }
+                }
+                break
+            case 'snapshot':
+                subByWireId.get(message.sub)?.handlers.onSnapshot(message.rows)
+                break
+            case 'change': {
+                const sub = subByWireId.get(message.sub)
+                if (!sub) {
+                    break
+                }
+                if (message.event === 'insert') {
+                    sub.handlers.onInsert(message.row)
+                } else if (message.event === 'update') {
+                    sub.handlers.onUpdate(message.row)
+                } else {
+                    sub.handlers.onDelete(message.id)
+                }
+                break
+            }
+            case 'commit':
+                settledSeq = Math.max(settledSeq, message.seq)
+                settleWrites()
+                break
+            case 'writeResult': {
+                const write = writes.get(message.id)
+                if (!write) {
+                    break
+                }
+                if (message.ok) {
+                    write.seq = message.seq
+                    settleWrites()
+                } else {
+                    writes.delete(message.id)
+                    write.reject(new FerrobaseError(message.error.code, message.error.message))
+                }
+                break
+            }
+            case 'error':
+                handleError(message)
+                break
+        }
+    }
+
+    function handleError(message: { code: string; message: string; id?: string }) {
+        const error = new FerrobaseError(message.code, message.message)
+        const sub = message.id === undefined ? undefined : subByWireId.get(message.id)
+        if (sub) {
+            subByWireId.delete(message.id as string)
+            sub.wireId = null
+            // The sub failed for good: do not send it again after a reconnect.
+            for (const [key, candidate] of subs) {
+                if (candidate === sub) {
+                    subs.delete(key)
+                }
+            }
+            if (sub.handlers.onError) {
+                sub.handlers.onError(error)
+                return
+            }
+        }
+        const write = message.id === undefined ? undefined : writes.get(message.id)
+        if (write && message.id !== undefined) {
+            writes.delete(message.id)
+            write.reject(error)
+            return
+        }
+        options.onProtocolError?.(error)
+    }
+
+    open()
+
+    return {
+        subscribe(collection, where, handlers) {
+            const key = nextId++
+            const sub: Subscription = { collection, where, handlers, wireId: null }
+            subs.set(key, sub)
+            if (isReady) {
+                sendSub(sub)
+            }
+            return () => {
+                if (!subs.delete(key)) {
+                    return
+                }
+                if (sub.wireId !== null) {
+                    subByWireId.delete(sub.wireId)
+                    send({ t: 'unsub', id: sub.wireId })
+                    sub.wireId = null
+                }
+            }
+        },
+
+        write(ops) {
+            if (ops.length === 0) {
+                return Promise.resolve()
+            }
+            if (state === 'closed') {
+                return Promise.reject(new FerrobaseError('offline', 'The connection is closed'))
+            }
+            return new Promise<void>((resolve, reject) => {
+                const wireId = newId('w')
+                const write: PendingWrite = { ops, sent: false, seq: null, resolve, reject }
+                writes.set(wireId, write)
+                if (isReady) {
+                    sendWrite(wireId, write)
+                }
+            })
+        },
+
+        status() {
+            return state
+        },
+
+        close() {
+            stopped = true
+            state = 'closed'
+            if (reconnectTimer !== null) {
+                clearTimeout(reconnectTimer)
+                reconnectTimer = null
+            }
+            const ws = socket
+            if (ws) {
+                // handleClose runs on the close event and rejects the writes.
+                ws.close()
+            } else {
+                failWrites(new FerrobaseError('offline', 'The connection is closed'))
+            }
+        },
+    }
+}

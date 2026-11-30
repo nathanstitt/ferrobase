@@ -1,0 +1,6 @@
+export { ferrobaseCollection, translateWhere } from './collection.ts'
+export type { FerrobaseCollectionOptions } from './collection.ts'
+export { connect } from './connection.ts'
+export type { Connection, ConnectionStatus, ConnectOptions, SubscriptionHandlers } from './connection.ts'
+export { FerrobaseError } from './protocol.ts'
+export type { Expr, Row, Scalar, WriteOp } from './protocol.ts'
