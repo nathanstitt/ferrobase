@@ -40,7 +40,16 @@ const CONSOLE: &str = r#"
         } catch (e) {}
         try { return String(value) } catch (e) { return '[unprintable]' }
     }
-    return { log: (...args) => { native(args.map(text).join(' ')) } }
+    // A log call must never change a hook's result: the native call rejects strings that
+    // are not valid UTF-8 (a lone surrogate), so every failure ends in a fixed ASCII line.
+    const log = (...args) => {
+        try {
+            native(args.map(text).join(' '))
+        } catch (e) {
+            try { native('[unprintable log call]') } catch (e2) {}
+        }
+    }
+    return { log }
 }
 "#;
 

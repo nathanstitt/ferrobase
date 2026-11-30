@@ -191,3 +191,43 @@ fn a_thrown_string_is_rejected_with_its_text() {
 fn before_update_on_a_collection_with_no_hook_returns_the_new_row() {
     assert_eq!(extra().before_update("other", row("new"), &row("old")).unwrap(), row("new"));
 }
+
+const ODD: &str = r#"
+globalThis.__ferrobaseHooks = {
+    surrogates: { beforeCreate(row) { console.log('\uD800'); console.log('ok \uDC00 tail'); return row } },
+    symbol: { beforeCreate(row) { console.log(Symbol('s')); return row } },
+    bigint: { beforeCreate(row) { console.log(10n); return row } },
+    tojson: { beforeCreate(row) { console.log({ toJSON() { throw new Error('no') } }); return row } },
+    lone: { beforeCreate(row) { return { ...row, title: 'a\uD800b' } } },
+    echo: { beforeCreate(row) { return row } },
+}
+"#;
+
+fn odd() -> HookRuntime {
+    HookRuntime::new(ODD, Duration::from_millis(100)).unwrap()
+}
+
+#[test]
+fn console_log_never_changes_a_hook_result() {
+    for collection in ["surrogates", "symbol", "bigint", "tojson"] {
+        let result = odd().before_create(collection, row("x"));
+        assert_eq!(result.unwrap(), row("x"), "{collection}");
+    }
+}
+
+#[test]
+fn emoji_and_nul_in_text_come_back_exactly() {
+    let title = "hi \u{1F600} a\u{0}b";
+    assert_eq!(odd().before_create("echo", row(title)).unwrap(), row(title));
+}
+
+#[test]
+fn a_lone_surrogate_in_a_returned_row_is_reported_not_stored_silently() {
+    let result = odd().before_create("lone", row("x"));
+    println!("lone surrogate result: {result:?}");
+    match result {
+        Err(HookError::Rejected(message)) => assert!(!message.is_empty()),
+        Ok(row) => panic!("stored silently: {:?}", row["title"]),
+        Err(other) => panic!("{other:?}"),
+    }
+}
