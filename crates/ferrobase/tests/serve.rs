@@ -28,8 +28,19 @@ impl Drop for Server {
     }
 }
 
+/// The no-Node proof runs the binary with `PATH=/usr/bin:/bin`. It proves nothing when one of those
+/// directories holds a JavaScript tool, so the test fails then.
+fn assert_clean_path() {
+    for tool in ["node", "bun", "deno", "npm", "npx", "pnpm"] {
+        for dir in ["/usr/bin", "/bin"] {
+            assert!(!Path::new(dir).join(tool).exists(), "the no-Node proof needs a PATH without {tool}; this machine has it in {dir}");
+        }
+    }
+}
+
 /// A command with no Node on the PATH: the build inside the binary must not need it.
 fn ferrobase(args: &[&str]) -> Command {
+    assert_clean_path();
     let mut command = Command::new(env!("CARGO_BIN_EXE_ferrobase"));
     command.args(args).env_clear().env("PATH", "/usr/bin:/bin");
     command
@@ -111,6 +122,96 @@ fn serve_names_the_collection_of_an_invalid_schema() {
     std::fs::write(package.join("schema.json"), r#"{"collections":{"Bad-Name":{"fields":{"id":"text"}}}}"#).unwrap();
     let data = tempfile::tempdir().unwrap();
     fails_with(&["serve", "--app", app.path().to_str().unwrap(), "--data", data.path().to_str().unwrap(), "--port", "0", "--insecure-dev-auth"], "Bad-Name");
+}
+
+/// A copy of the example's `app/` and `packages/notes`, for a test that breaks one file.
+fn example_copy() -> tempfile::TempDir {
+    let app = tempfile::tempdir().unwrap();
+    copy_dir(&Path::new(EXAMPLE).join("app"), &app.path().join("app"));
+    copy_dir(&Path::new(EXAMPLE).join("packages/notes"), &app.path().join("packages/notes"));
+    // The copy needs the example's dependencies to build.
+    std::os::unix::fs::symlink(Path::new(EXAMPLE).join("node_modules").canonicalize().unwrap(), app.path().join("node_modules")).unwrap();
+    app
+}
+
+fn serve_fails(app: &Path, port: u16, needles: &[&str]) {
+    let data = tempfile::tempdir().unwrap();
+    let port = port.to_string();
+    let output = ferrobase(&["serve", "--app", app.to_str().unwrap(), "--data", data.path().to_str().unwrap(), "--port", &port, "--insecure-dev-auth"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    for needle in needles {
+        assert!(stderr.lines().any(|l| l.starts_with("error: ") && l.contains(needle)), "missing {needle:?} in: {stderr}");
+    }
+    assert!(output.stdout.is_empty(), "no ready line: {}", String::from_utf8_lossy(&output.stdout));
+}
+
+#[test]
+fn serve_names_the_package_and_file_of_a_migration_with_a_sql_error() {
+    let app = example_copy();
+    std::fs::write(app.path().join("packages/notes/migrations/0002_bad.sql"), "THIS IS NOT SQL;").unwrap();
+    serve_fails(app.path(), 0, &["notes", "0002_bad"]);
+}
+
+#[test]
+fn serve_reports_a_server_ts_that_throws_at_load() {
+    let app = example_copy();
+    std::fs::write(app.path().join("packages/notes/server.ts"), "throw new Error('boom at load')\nexport default {}\n").unwrap();
+    serve_fails(app.path(), 0, &["boom at load"]);
+}
+
+#[test]
+fn serve_names_a_missing_import_of_a_server_ts() {
+    let app = example_copy();
+    std::fs::write(app.path().join("packages/notes/server.ts"), "import './no-such-file'\nexport default {}\n").unwrap();
+    serve_fails(app.path(), 0, &["no-such-file"]);
+}
+
+#[test]
+fn serve_names_the_address_when_the_port_is_in_use() {
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port();
+    serve_fails(Path::new(EXAMPLE), port, &[&format!("127.0.0.1:{port}")]);
+}
+
+#[test]
+fn serve_names_a_schema_file_that_is_not_json() {
+    let app = example_copy();
+    std::fs::write(app.path().join("packages/notes/schema.json"), "this is not json").unwrap();
+    serve_fails(app.path(), 0, &["schema.json"]);
+}
+
+/// A raw HTTP request, because a client library cleans up `..` before it sends the path.
+fn raw_get(server: &Server, path: &str) -> (u16, String, String) {
+    use std::io::{Read, Write};
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", server.port())).unwrap();
+    write!(stream, "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+    let mut text = String::new();
+    stream.read_to_string(&mut text).unwrap();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap();
+    let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+    (status, head.to_string(), body.to_string())
+}
+
+#[test]
+fn a_path_never_leaves_the_web_directory() {
+    let (server, _data) = start();
+    let index = ureq::get(&format!("{}/", server.url)).call().unwrap().into_string().unwrap();
+    for path in ["/../db/data.sqlite", "/%2e%2e/db/data.sqlite", "//etc/passwd", "/..%2fdb/data.sqlite"] {
+        let (status, _, body) = raw_get(&server, path);
+        assert!(!body.starts_with("SQLite format"), "{path} gave the database");
+        assert!(!body.contains("root:"), "{path} gave a system file");
+        assert!((status == 404 && body.is_empty()) || (status == 200 && body == index), "{path}: {status} {body:?}");
+    }
+}
+
+#[test]
+fn only_the_index_page_is_marked_no_store() {
+    let (server, _data) = start();
+    let index = ureq::get(&format!("{}/", server.url)).call().unwrap().into_string().unwrap();
+    let script = index.split("src=\"").nth(1).unwrap().split('"').next().unwrap().to_string();
+    let asset = ureq::get(&format!("{}{script}", server.url)).call().unwrap();
+    assert_eq!(asset.header("Cache-Control"), None);
 }
 
 fn copy_dir(from: &Path, to: &Path) {

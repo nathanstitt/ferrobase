@@ -245,6 +245,20 @@ fn options(app: &Path, out: &Path, minify: bool) -> BundlerOptions {
     }
 }
 
+/// Removes the files that an earlier build wrote: `assets/` (hashed names, so old ones never get replaced) and
+/// `index.html`. Nothing else, because `out` may be a directory that the user chose and that holds other files.
+fn clear_output(out: &Path) -> anyhow::Result<()> {
+    match std::fs::remove_dir_all(out.join("assets")) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => anyhow::bail!("cannot clear {}: {e}", out.join("assets").display()),
+        _ => {}
+    }
+    match std::fs::remove_file(out.join("index.html")) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => anyhow::bail!("cannot clear {}: {e}", out.join("index.html").display()),
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Builds the app's web SPA into `out`: `index.html` and `assets/*`.
 /// The app needs its `node_modules` (One, React). Ports `one build` in SPA mode.
 pub async fn build_web(app: &Path, out: &Path, minify: bool) -> anyhow::Result<WebOutput> {
@@ -252,6 +266,7 @@ pub async fn build_web(app: &Path, out: &Path, minify: bool) -> anyhow::Result<W
     let app = app.canonicalize().map_err(|e| anyhow::anyhow!("cannot read the app directory {}: {e}", app.display()))?;
     let app = app.as_path();
     std::fs::create_dir_all(out)?;
+    clear_output(out)?;
     let out = out.canonicalize()?;
     let assets = Arc::new(Mutex::new(Vec::new()));
     let plugin = Pluginable::new(OneEntryPlugin { app: app.to_path_buf(), out: out.clone(), assets: assets.clone() });
@@ -277,6 +292,21 @@ pub async fn build_web(app: &Path, out: &Path, minify: bool) -> anyhow::Result<W
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clear_output_removes_old_assets_and_the_index_only() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("assets")).unwrap();
+        std::fs::write(dir.path().join("assets/old-123.js"), "x").unwrap();
+        std::fs::write(dir.path().join("index.html"), "x").unwrap();
+        std::fs::write(dir.path().join("keep.txt"), "x").unwrap();
+        clear_output(dir.path()).unwrap();
+        assert!(!dir.path().join("assets").exists());
+        assert!(!dir.path().join("index.html").exists());
+        assert!(dir.path().join("keep.txt").is_file());
+        // Nothing to remove is not an error.
+        clear_output(dir.path()).unwrap();
+    }
 
     fn touch(root: &Path, relative: &str) {
         let file = root.join(relative);

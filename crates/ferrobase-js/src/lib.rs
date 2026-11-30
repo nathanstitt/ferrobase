@@ -11,6 +11,9 @@ use ferrobase_data::{HookError, Hooks, Row, Scalar};
 use serde_json::Value;
 use rquickjs::{Context, Ctx, Function, Runtime};
 
+/// The time that loading the bundle may take. Loading runs once, at start; a short limit would make
+/// the start fail on a loaded machine, so this is separate from (and larger than) the limit for a hook call.
+const LOAD_LIMIT: Duration = Duration::from_secs(5);
 const MEMORY_LIMIT: usize = 64 * 1024 * 1024;
 
 /// A fixed script; the collection, hook name and rows are arguments, never text.
@@ -63,7 +66,12 @@ pub struct HookRuntime {
 }
 
 impl HookRuntime {
+    /// `limit` is the time limit for each hook call. Loading the bundle has its own, larger limit.
     pub fn new(bundle: &str, limit: Duration) -> anyhow::Result<HookRuntime> {
+        HookRuntime::with_limits(bundle, LOAD_LIMIT, limit)
+    }
+
+    pub fn with_limits(bundle: &str, load_limit: Duration, limit: Duration) -> anyhow::Result<HookRuntime> {
         let runtime = Runtime::new()?;
         runtime.set_memory_limit(MEMORY_LIMIT);
         let deadline: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
@@ -83,7 +91,7 @@ impl HookRuntime {
             })));
         }
         let context = Context::full(&runtime)?;
-        *deadline.lock().map_err(|_| anyhow!("deadline lock poisoned"))? = Some(Instant::now() + limit);
+        *deadline.lock().map_err(|_| anyhow!("deadline lock poisoned"))? = Some(Instant::now() + load_limit);
         context.with(|ctx| -> anyhow::Result<()> {
             let native = Function::new(ctx.clone(), |line: String| eprintln!("[hook] {line}"))?;
             let make_console: Function = ctx.eval(CONSOLE)?;

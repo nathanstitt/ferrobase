@@ -105,8 +105,17 @@ fn empty_hook_cost() {
 }
 
 #[test]
-fn a_bundle_that_loops_at_load_stops_at_the_time_limit() {
-    assert!(HookRuntime::new("for (;;) {}", Duration::from_millis(100)).is_err());
+fn a_bundle_that_loops_at_load_stops_at_the_load_limit() {
+    let error = HookRuntime::with_limits("for (;;) {}", Duration::from_millis(100), Duration::from_millis(100)).err().expect("the load must fail");
+    assert!(error.to_string().contains("failed to load"), "{error}");
+}
+
+#[test]
+fn the_load_limit_is_separate_from_the_call_limit() {
+    // Loading takes longer than the 1 ms call limit; the generous load limit lets it finish.
+    let bundle = "const end = Date.now() + 30; while (Date.now() < end) {}\nglobalThis.__ferrobaseHooks = { slow: { beforeCreate(row) { return row } } }";
+    let mut runtime = HookRuntime::with_limits(bundle, Duration::from_secs(5), Duration::from_millis(1)).unwrap();
+    assert!(runtime.before_create("slow", row("x")).is_ok());
 }
 
 #[test]

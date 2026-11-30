@@ -290,3 +290,27 @@ async fn a_connection_that_ends_leaves_the_hub() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
+
+/// The handshake status for a request with the given `Origin` header, or none.
+async fn handshake(port: u16, origin: Option<&str>) -> Result<(), u16> {
+    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Error};
+    let mut request = format!("ws://127.0.0.1:{port}/ws").into_client_request().unwrap();
+    if let Some(origin) = origin {
+        request.headers_mut().insert("Origin", origin.parse().unwrap());
+    }
+    match tokio_tungstenite::connect_async(request).await {
+        Ok(_) => Ok(()),
+        Err(Error::Http(response)) => Err(response.status().as_u16()),
+        Err(other) => panic!("unexpected error {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_web_page_from_another_origin_cannot_open_the_socket() {
+    let server = serve().await;
+    assert_eq!(handshake(server.port, Some("https://evil.example")).await, Err(403));
+    assert_eq!(handshake(server.port, Some("null")).await, Err(403));
+    assert_eq!(handshake(server.port, Some(&format!("http://127.0.0.1:{}", server.port))).await, Ok(()));
+    assert_eq!(handshake(server.port, Some("http://localhost:4200")).await, Ok(()));
+    assert_eq!(handshake(server.port, None).await, Ok(()));
+}

@@ -17,7 +17,8 @@ use axum::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         State,
     },
-    response::Response,
+    http::{header, HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
     routing::get,
     Router,
 };
@@ -89,8 +90,35 @@ pub fn router(hub: Arc<Hub>) -> Router {
     Router::new().route("/ws", get(upgrade)).with_state(hub)
 }
 
-async fn upgrade(socket: WebSocketUpgrade, State(hub): State<Arc<Hub>>) -> Response {
+/// Browsers do not apply the same-origin policy to WebSockets, so without this check any web page
+/// that a developer opens could connect to the local server (which has no authentication yet) and
+/// read and write its data. A request with no `Origin` header comes from a client that is not a browser.
+async fn upgrade(headers: HeaderMap, socket: WebSocketUpgrade, State(hub): State<Arc<Hub>>) -> Response {
+    if let Some(origin) = headers.get(header::ORIGIN) {
+        if !origin.to_str().is_ok_and(origin_allowed) {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+    }
     socket.on_upgrade(move |socket| serve(socket, hub))
+}
+
+/// True for an `http(s)` origin whose host is exactly `localhost`, `127.0.0.1` or `[::1]`, with an optional port.
+fn origin_allowed(origin: &str) -> bool {
+    let Some(authority) = origin.strip_prefix("http://").or_else(|| origin.strip_prefix("https://")) else {
+        return false;
+    };
+    let (host, rest) = match authority.strip_prefix('[') {
+        Some(inner) => match inner.split_once(']') {
+            Some((host, rest)) => (format!("[{host}]"), rest),
+            None => return false,
+        },
+        None => match authority.find(':') {
+            Some(index) => (authority[..index].to_string(), &authority[index..]),
+            None => (authority.to_string(), ""),
+        },
+    };
+    let port_ok = rest.is_empty() || rest.strip_prefix(':').is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    port_ok && matches!(host.to_ascii_lowercase().as_str(), "localhost" | "127.0.0.1" | "[::1]")
 }
 
 struct Subscription {
@@ -286,6 +314,32 @@ async fn serve(mut socket: WebSocket, hub: Arc<Hub>) {
         }
         if !send_all(&mut socket, outgoing).await {
             break;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::origin_allowed;
+
+    #[test]
+    fn only_local_origins_are_allowed() {
+        for allowed in ["http://localhost:4200", "http://127.0.0.1:5173", "http://[::1]:4200", "http://localhost", "http://LOCALHOST:80"] {
+            assert!(origin_allowed(allowed), "{allowed}");
+        }
+        for refused in [
+            "http://localhost.evil.com",
+            "http://127.0.0.1.evil.com",
+            "null",
+            "",
+            "https://example.com",
+            "http://localhost@evil.com",
+            "http://localhost:80@evil.com",
+            "http://evil.com/localhost",
+            "http://localhost:abc",
+            "ftp://localhost",
+        ] {
+            assert!(!origin_allowed(refused), "{refused}");
         }
     }
 }
