@@ -177,3 +177,47 @@ async fn a_package_directory_name_is_never_run_as_code() {
     let row: ferrobase_data::Row = [("id".to_string(), ferrobase_data::Scalar::Text("n1".into()))].into();
     assert_eq!(runtime.before_create("invoices", row).unwrap()["hacked"], ferrobase_data::Scalar::Text("undefined".into()));
 }
+
+/// A web app with no real dependency: a stand-in `one` package gives the two names that the entry imports.
+fn tiny_web_app(index: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |relative: &str, text: &str| {
+        let file = dir.path().join(relative);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    };
+    write("package.json", "{\"name\": \"tiny\"}");
+    write("node_modules/one/package.json", "{\"name\": \"one\", \"main\": \"index.js\"}");
+    write("node_modules/one/index.js", "export function createApp() {}\nexport function registerPreloadedRoute() {}\n");
+    // A third-party package that imports a name its own file does not export, as some do behind a platform check.
+    write("node_modules/thirdparty/package.json", "{\"name\": \"thirdparty\", \"main\": \"index.js\"}");
+    write("node_modules/thirdparty/index.js", "import { notThere } from './other.js'\nexport const value = typeof notThere\n");
+    write("node_modules/thirdparty/other.js", "export const here = 1\n");
+    write("lib/names.ts", "export const known = 1\n");
+    write("app/index.tsx", index);
+    dir
+}
+
+#[tokio::test]
+async fn a_missing_export_inside_a_dependency_is_a_warning() {
+    let app = tiny_web_app("import { value } from 'thirdparty'\nexport default function Page() { return value }\n");
+    let out = tempfile::tempdir().unwrap();
+    let output = ferrobase_build::build_web(app.path(), out.path(), false).await.unwrap();
+    assert!(output.warnings.iter().any(|w| w.contains("MISSING_EXPORT") && w.contains("notThere")), "{:?}", output.warnings);
+    assert!(out.path().join("index.html").is_file());
+}
+
+#[tokio::test]
+async fn a_missing_export_or_an_unresolved_import_in_app_code_is_an_error_that_names_the_file() {
+    let cases = [
+        ("import { unknown } from '../lib/names'\nexport default function Page() { return unknown }\n", "unknown"),
+        ("import missing from 'no-such-pkg'\nexport default function Page() { return missing }\n", "no-such-pkg"),
+        ("import missing from './no-such-file'\nexport default function Page() { return missing }\n", "no-such-file"),
+    ];
+    for (index, needle) in cases {
+        let app = tiny_web_app(index);
+        let out = tempfile::tempdir().unwrap();
+        let error = format!("{:#}", ferrobase_build::build_web(app.path(), out.path(), false).await.unwrap_err());
+        assert!(error.contains("index.tsx") && error.contains(needle), "{error}");
+    }
+}

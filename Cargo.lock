@@ -706,6 +706,7 @@ dependencies = [
  "ferrobase-data",
  "ferrobase-js",
  "rolldown",
+ "rolldown_error",
  "serde_json",
  "tempfile",
  "tokio",

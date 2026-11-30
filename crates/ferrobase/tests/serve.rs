@@ -341,3 +341,33 @@ fn build_reports_a_server_ts_that_throws_at_load_or_has_a_wrong_export() {
     std::fs::write(app.path().join("packages/notes/server.ts"), "export default 42\n").unwrap();
     build_fails(app.path(), &["defineHooks"]);
 }
+
+/// Three broken forms of `app/index.tsx`, with what stderr must name for each.
+fn broken_index_pages() -> Vec<(&'static str, String, Vec<&'static str>)> {
+    let index = std::fs::read_to_string(Path::new(EXAMPLE).join("app/index.tsx")).unwrap();
+    vec![
+        ("a syntax error", format!("{index}\nconst = ;\n"), vec!["index.tsx"]),
+        ("an unknown package", format!("import missingPackage from 'no-such-pkg'\n{index}\nexport const probe = missingPackage\n"), vec!["index.tsx", "no-such-pkg"]),
+        ("a missing relative file", format!("import missingFile from './no-such-file'\n{index}\nexport const probe = missingFile\n"), vec!["index.tsx", "no-such-file"]),
+    ]
+}
+
+#[test]
+fn serve_stops_on_a_web_build_error_and_names_the_file() {
+    for (case, page, needles) in broken_index_pages() {
+        let app = example_copy();
+        std::fs::write(app.path().join("app/index.tsx"), page).unwrap();
+        eprintln!("case: {case}");
+        serve_fails(app.path(), 0, &needles);
+    }
+}
+
+#[test]
+fn build_stops_on_a_web_build_error_and_names_the_file() {
+    for (case, page, needles) in broken_index_pages() {
+        let app = example_copy();
+        std::fs::write(app.path().join("app/index.tsx"), page).unwrap();
+        eprintln!("case: {case}");
+        build_fails(app.path(), &needles);
+    }
+}

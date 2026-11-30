@@ -15,6 +15,7 @@ use rolldown::{
     Bundler, BundlerOptions, BundlerTransformOptions, Either, InputItem, JsxOptions, OutputFormat,
     Platform, RawMinifyOptions, ResolveOptions,
 };
+use rolldown_error::{BuildDiagnostic, DiagnosticOptions};
 
 const ENTRY: &str = "virtual:one-entry";
 const ENTRY_RESOLVED: &str = "\0virtual:one-entry";
@@ -214,11 +215,9 @@ fn write_html(out: &Path, file_names: &[String], stylesheets: &[String]) -> anyh
 }
 
 /// The Rolldown options of the web build: One's entry, web platform extensions, the
-/// `react-native-web` alias and the defines.
-///
-/// `shim_missing_exports` stays on for now, as in the spike: One's own packages need it.
-/// OPEN: a wrong import in app code should be a build error here too (sub-project 5).
-fn options(app: &Path, out: &Path, minify: bool) -> BundlerOptions {
+/// `react-native-web` alias and the defines. `shim` turns a missing export into `undefined`
+/// instead of an error; see `build_web` for when it is on.
+fn options(app: &Path, out: &Path, minify: bool, shim: bool) -> BundlerOptions {
     BundlerOptions {
         input: Some(vec![InputItem { name: Some("entry".into()), import: ENTRY.into() }]),
         entry_filenames: Some("[name]-[hash].js".to_string().into()),
@@ -226,7 +225,7 @@ fn options(app: &Path, out: &Path, minify: bool) -> BundlerOptions {
         dir: Some(out.join("assets").display().to_string()),
         platform: Some(Platform::Browser),
         format: Some(OutputFormat::Esm),
-        shim_missing_exports: Some(true),
+        shim_missing_exports: Some(shim),
         minify: Some(RawMinifyOptions::Bool(minify)),
         define: Some(defines(&app_name(app)).into_iter().collect()),
         resolve: Some(ResolveOptions {
@@ -259,31 +258,90 @@ fn clear_output(out: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// One line for a Rolldown diagnostic: its kind, where it is (paths relative to the app), and its message.
+fn describe(diagnostic: &BuildDiagnostic, app: &Path) -> String {
+    let options = DiagnosticOptions { cwd: app.to_path_buf() };
+    let place = diagnostic
+        .to_diagnostic_with(&options)
+        .get_primary_location()
+        .map(|(file, line, column, _)| format!("{file}:{line}:{}", column + 1))
+        .or_else(|| diagnostic.id().map(|id| options.stabilize_path(id)));
+    let message = diagnostic.to_message_with(&options).replace('\n', " ");
+    match place {
+        Some(place) => format!("{} in {place}: {message}", diagnostic.kind()),
+        None => format!("{}: {message}", diagnostic.kind()),
+    }
+}
+
+fn is_dependency(id: &str) -> bool {
+    Path::new(id).components().any(|c| c.as_os_str() == "node_modules")
+}
+
+/// A missing export whose importer is a dependency: third-party packages import names behind
+/// platform checks that a web build does not take. One in app code is a mistake.
+fn is_dependency_missing_export(diagnostic: &BuildDiagnostic) -> bool {
+    diagnostic.kind().to_string() == "MISSING_EXPORT" && diagnostic.id().is_some_and(|id| is_dependency(&id))
+}
+
+fn failure(diagnostics: &[BuildDiagnostic], app: &Path) -> anyhow::Error {
+    let lines: Vec<String> = diagnostics.iter().map(|d| describe(d, app)).collect();
+    anyhow::anyhow!("web build failed: {}", lines.join("; "))
+}
+
+struct Bundled {
+    output: rolldown::BundleOutput,
+    assets: Vec<String>,
+}
+
+async fn bundle(app: &Path, out: &Path, minify: bool, shim: bool) -> anyhow::Result<Result<Bundled, Vec<BuildDiagnostic>>> {
+    clear_output(out)?;
+    let assets = Arc::new(Mutex::new(Vec::new()));
+    let plugin = Pluginable::new(OneEntryPlugin { app: app.to_path_buf(), out: out.to_path_buf(), assets: assets.clone() });
+    let mut bundler = Bundler::with_plugins(options(app, out, minify, shim), vec![Arc::new(plugin)])?;
+    Ok(match bundler.write().await {
+        Ok(output) => Ok(Bundled { output, assets: assets.lock().unwrap_or_else(|p| p.into_inner()).clone() }),
+        Err(errors) => Err(errors.into_vec()),
+    })
+}
+
 /// Builds the app's web SPA into `out`: `index.html` and `assets/*`.
 /// The app needs its `node_modules` (One, React). Ports `one build` in SPA mode.
+///
+/// An import that does not resolve is an error. A missing export is an error when app code imports
+/// it; when only dependencies have missing exports, the build runs again with them shimmed (as
+/// `undefined`) and each one becomes a warning.
 pub async fn build_web(app: &Path, out: &Path, minify: bool) -> anyhow::Result<WebOutput> {
     // Rolldown resolves the imports of a dependency against paths that must not depend on the working directory.
     let app = app.canonicalize().map_err(|e| anyhow::anyhow!("cannot read the app directory {}: {e}", app.display()))?;
     let app = app.as_path();
     std::fs::create_dir_all(out)?;
-    clear_output(out)?;
     let out = out.canonicalize()?;
-    let assets = Arc::new(Mutex::new(Vec::new()));
-    let plugin = Pluginable::new(OneEntryPlugin { app: app.to_path_buf(), out: out.clone(), assets: assets.clone() });
-    let mut bundler = Bundler::with_plugins(options(app, &out, minify), vec![Arc::new(plugin)])?;
-    let output = bundler.write().await.map_err(|e| anyhow::anyhow!("web build failed: {e:?}"))?;
-    let warnings = output
-        .warnings
-        .iter()
-        .map(|w| format!("{w:?}"))
-        // "use client" directives have no effect in an SPA bundle
-        .filter(|text| !text.contains("MODULE_LEVEL_DIRECTIVE"))
-        .collect();
-    let chunk_names: Vec<String> = output.assets.iter().map(|a| a.filename().to_string()).collect();
+    let mut warnings = Vec::new();
+    let bundled = match bundle(app, &out, minify, false).await? {
+        Ok(bundled) => bundled,
+        Err(errors) if errors.iter().all(is_dependency_missing_export) => {
+            warnings.extend(errors.iter().map(|d| describe(d, app)));
+            bundle(app, &out, minify, true).await?.map_err(|errors| failure(&errors, app))?
+        }
+        Err(errors) => return Err(failure(&errors, app)),
+    };
+    let mut fatal = Vec::new();
+    for warning in bundled.output.warnings {
+        match warning.kind().to_string().as_str() {
+            // "use client" directives have no effect in an SPA bundle; each shim is a MISSING_EXPORT warning already.
+            "MODULE_LEVEL_DIRECTIVE" | "SHIMMED_EXPORT" => {}
+            "UNRESOLVED_IMPORT" => fatal.push(warning),
+            _ => warnings.push(describe(&warning, app)),
+        }
+    }
+    if !fatal.is_empty() {
+        return Err(failure(&fatal, app));
+    }
+    let chunk_names: Vec<String> = bundled.output.assets.iter().map(|a| a.filename().to_string()).collect();
     write_html(&out, &chunk_names, &[])?;
     let mut files = vec!["index.html".to_string()];
     files.extend(chunk_names.iter().map(|name| format!("assets/{name}")));
-    files.extend(assets.lock().unwrap().iter().cloned());
+    files.extend(bundled.assets);
     files.sort();
     files.dedup();
     Ok(WebOutput { files, warnings })
