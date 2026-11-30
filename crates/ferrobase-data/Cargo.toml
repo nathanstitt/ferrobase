@@ -8,7 +8,9 @@ license.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 rusqlite.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
-serde_json.workspace = true
+tempfile.workspace = true

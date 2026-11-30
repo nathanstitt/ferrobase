@@ -589,10 +589,12 @@ dependencies = [
 name = "ferrobase-data"
 version = "0.0.1"
 dependencies = [
+ "anyhow",
  "proptest",
  "rusqlite",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror",
 ]
 
