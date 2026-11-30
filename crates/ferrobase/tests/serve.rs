@@ -47,7 +47,11 @@ fn ferrobase(args: &[&str]) -> Command {
 
 fn start() -> (Server, tempfile::TempDir) {
     let data = tempfile::tempdir().unwrap();
-    let mut child = ferrobase(&["serve", "--app", EXAMPLE, "--data", data.path().to_str().unwrap(), "--port", "0", "--insecure-dev-auth"])
+    (start_on(data.path()), data)
+}
+
+fn start_on(data: &Path) -> Server {
+    let mut child = ferrobase(&["serve", "--app", EXAMPLE, "--data", data.to_str().unwrap(), "--port", "0", "--insecure-dev-auth"])
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
@@ -55,7 +59,7 @@ fn start() -> (Server, tempfile::TempDir) {
     BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
     let ready: serde_json::Value = serde_json::from_str(&line).expect(&line);
     assert_eq!(ready["event"], "ready");
-    (Server { child, url: ready["url"].as_str().unwrap().to_string() }, data)
+    Server { child, url: ready["url"].as_str().unwrap().to_string() }
 }
 
 #[test]
@@ -270,4 +274,44 @@ async fn a_write_through_the_websocket_runs_the_typescript_hook() {
     assert_eq!(rejected["ok"], false);
     assert_eq!(rejected["error"]["code"], "hook_rejected");
     assert_eq!(rejected["error"]["message"], "A note needs a title");
+}
+
+#[tokio::test]
+async fn a_second_server_on_the_same_data_directory_refuses_to_start() {
+    let (first, data) = start();
+    let mut second = ferrobase(&["serve", "--app", EXAMPLE, "--data", data.path().to_str().unwrap(), "--port", "0", "--insecure-dev-auth"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // A second server that starts prints its ready line and keeps running; one that refuses ends its output.
+    let mut line = String::new();
+    BufReader::new(second.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    if !line.is_empty() {
+        let _ = second.kill();
+        let _ = second.wait();
+        panic!("the second server started: {line}");
+    }
+    let output = second.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let data_dir = data.path().to_str().unwrap();
+    assert!(stderr.lines().any(|l| l.starts_with("error: ") && l.contains(data_dir) && l.contains("another ferrobase server")), "{stderr}");
+
+    // The first server still serves its page and takes a write.
+    let index = ureq::get(&format!("{}/", first.url)).call().unwrap().into_string().unwrap();
+    assert!(index.contains("<script type=\"module\""));
+    let script = index.split("src=\"").nth(1).unwrap().split('"').next().unwrap().to_string();
+    assert!(ureq::get(&format!("{}{script}", first.url)).call().is_ok(), "the first server's assets are still there");
+    let mut alice = Client::connect(first.port(), "alice").await;
+    let ok = alice.write("w1", json!([{"op": "insert", "collection": "notes", "row": {"id": "n1", "title": "x", "private": false, "owner": "alice"}}])).await;
+    assert_eq!(ok["ok"], true, "{ok}");
+
+    // When the first server stops, the lock goes with it.
+    drop(alice);
+    drop(first);
+    let third = start_on(data.path());
+    let mut bob = Client::connect(third.port(), "bob").await;
+    bob.send(json!({"t": "sub", "id": "s1", "collection": "notes", "where": null})).await;
+    assert_eq!(bob.next().await["rows"][0]["id"], "n1");
 }

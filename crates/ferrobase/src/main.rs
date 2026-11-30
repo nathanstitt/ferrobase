@@ -76,7 +76,23 @@ async fn build_web(app: &App, out: &std::path::Path, minify: bool) -> anyhow::Re
     Ok(())
 }
 
+/// Takes an exclusive lock on `<data>/lock`, so that a second server cannot run on the same data
+/// directory: two writers would make two change feeds of one database, and the second start would
+/// clear the web files of the first. The OS drops the lock when the process ends, also on a crash.
+fn lock_data_dir(data: &std::path::Path) -> anyhow::Result<std::fs::File> {
+    std::fs::create_dir_all(data).with_context(|| format!("cannot create the data directory {}", data.display()))?;
+    let path = data.join("lock");
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).with_context(|| format!("cannot open {}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => bail!("the data directory {} is in use by another ferrobase server (it holds {})", data.display(), path.display()),
+        Err(std::fs::TryLockError::Error(error)) => Err(anyhow::Error::new(error).context(format!("cannot lock {}", path.display()))),
+    }
+}
+
 async fn serve(app_dir: &std::path::Path, data: &std::path::Path, port: u16) -> anyhow::Result<()> {
+    // First, before anything reads or writes the data directory; held until the process ends.
+    let _lock = lock_data_dir(data)?;
     let app = App::load(app_dir)?;
     let bundle = ferrobase_build::build_server_bundle(&app.dir).await.with_context(|| format!("the server code of {} failed to build", app.dir.display()))?;
     // The writer thread cannot report a bundle that fails to load, so load it once here first.
