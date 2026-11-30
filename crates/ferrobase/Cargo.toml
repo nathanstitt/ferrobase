@@ -7,7 +7,18 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 tokio.workspace = true
+axum.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+ferrobase-data = { path = "../ferrobase-data" }
+ferrobase-js = { path = "../ferrobase-js" }
+ferrobase-sync = { path = "../ferrobase-sync" }
+ferrobase-build = { path = "../ferrobase-build" }
+
+[dev-dependencies]
 rusqlite.workspace = true
 rquickjs.workspace = true
 rolldown.workspace = true
-axum.workspace = true
+ureq = "2"
+tempfile.workspace = true
+ferrobase-sync = { path = "../ferrobase-sync", features = ["test-support"] }

@@ -125,6 +125,8 @@ impl Plugin for ServerPlugin {
 /// Unlike the web build, nothing is shimmed: a missing export or an unresolved import is an
 /// error that names the import.
 pub async fn build_server_bundle(app: &Path) -> anyhow::Result<String> {
+    let app = app.canonicalize().map_err(|e| anyhow::anyhow!("cannot read the app directory {}: {e}", app.display()))?;
+    let app = app.as_path();
     let files = server_files(app)?;
     let out = tempfile::tempdir()?;
     let options = BundlerOptions {

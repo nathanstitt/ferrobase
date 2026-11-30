@@ -23,6 +23,7 @@ tempfile = "3"
 tokio-tungstenite = "0.29"
 futures-util = "0.3"
 walkdir = "2"
+clap = { version = "4", features = ["derive"] }
 
 [profile.release]
 debug = false

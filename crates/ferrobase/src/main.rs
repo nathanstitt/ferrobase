@@ -1,12 +1,115 @@
-use anyhow as _;
-use axum as _;
-use rolldown as _;
-use rquickjs as _;
-use rusqlite as _;
-use tokio as _;
+mod app;
+mod http;
+
+use std::{io::Write, path::PathBuf, sync::Arc, time::Duration};
+
+use anyhow::{bail, Context};
+use app::App;
+use clap::{Parser, Subcommand};
+use ferrobase_data::{Database, Hooks, Options};
+use ferrobase_js::HookRuntime;
+use ferrobase_sync::server::Hub;
+
+const HOOK_TIME_LIMIT: Duration = Duration::from_millis(100);
+
+#[derive(Parser)]
+#[command(version, about = "The Ferrobase server framework")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Build the web app into a directory.
+    Build {
+        #[arg(long)]
+        app: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Build, migrate and serve the app.
+    Serve {
+        #[arg(long)]
+        app: PathBuf,
+        #[arg(long)]
+        data: PathBuf,
+        #[arg(long, default_value_t = 8080)]
+        port: u16,
+        /// Accept an unverified user id from each client.
+        #[arg(long)]
+        insecure_dev_auth: bool,
+    },
+}
 
 fn main() {
-    println!("ferrobase {}", env!("CARGO_PKG_VERSION"));
+    let cli = Cli::parse();
+    let result = tokio::runtime::Runtime::new().map_err(Into::into).and_then(|runtime| runtime.block_on(run(cli.command)));
+    if let Err(error) = result {
+        eprintln!("error: {error:#}");
+        std::process::exit(1);
+    }
+}
+
+async fn run(command: Command) -> anyhow::Result<()> {
+    match command {
+        Command::Build { app, out } => {
+            let app = App::load(&app)?;
+            build_web(&app, &out, true).await
+        }
+        Command::Serve { app, data, port, insecure_dev_auth } => {
+            if !insecure_dev_auth {
+                bail!("the thin slice has no authentication. Start with --insecure-dev-auth to accept an unverified user id from each client. Do not use it outside development.");
+            }
+            serve(&app, &data, port).await
+        }
+    }
+}
+
+/// Web build warnings go to stderr, one line each, and do not stop anything.
+async fn build_web(app: &App, out: &std::path::Path, minify: bool) -> anyhow::Result<()> {
+    let output = ferrobase_build::build_web(&app.dir, out, minify).await.with_context(|| format!("the web build of {} failed", app.dir.display()))?;
+    for warning in output.warnings {
+        eprintln!("warning: {}", warning.replace('\n', " "));
+    }
+    Ok(())
+}
+
+async fn serve(app_dir: &std::path::Path, data: &std::path::Path, port: u16) -> anyhow::Result<()> {
+    let app = App::load(app_dir)?;
+    let bundle = ferrobase_build::build_server_bundle(&app.dir).await.with_context(|| format!("the server code of {} failed to build", app.dir.display()))?;
+    // The writer thread cannot report a bundle that fails to load, so load it once here first.
+    HookRuntime::new(&bundle, HOOK_TIME_LIMIT).with_context(|| format!("the server code of {} failed to load", app.dir.display()))?;
+    let web = data.join("web");
+    build_web(&app, &web, false).await?;
+
+    let hub = Hub::new();
+    let options = Options {
+        hooks: Box::new(move || {
+            let runtime = HookRuntime::new(&bundle, HOOK_TIME_LIMIT).expect("the bundle loaded on the main thread");
+            Box::new(runtime) as Box<dyn Hooks>
+        }),
+        on_commit: hub.on_commit(),
+    };
+    let db_dir = data.join("db");
+    std::fs::create_dir_all(&db_dir).with_context(|| format!("cannot create {}", db_dir.display()))?;
+    let database = Database::open(&db_dir, app.schema.clone(), options).with_context(|| format!("cannot open the database in {}", db_dir.display()))?;
+    for package in &app.packages {
+        let migrations = package.dir.join("migrations");
+        if migrations.is_dir() {
+            database.migrate(&package.name, &migrations).with_context(|| format!("the migrations of package \"{}\" failed", package.name))?;
+        }
+    }
+    let seq = database.seq().map_err(|e| anyhow::anyhow!("cannot read the sequence number: {e}"))?;
+    hub.attach(Arc::new(database));
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.with_context(|| format!("cannot listen on 127.0.0.1:{port}"))?;
+    let url = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
+    let ready = serde_json::json!({"event": "ready", "url": url, "seq": seq});
+    println!("{ready}");
+    std::io::stdout().flush()?;
+    axum::serve(listener, http::app_router(hub, web)).await?;
+    Ok(())
 }
 
 #[cfg(test)]

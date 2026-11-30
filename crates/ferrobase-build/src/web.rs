@@ -248,6 +248,9 @@ fn options(app: &Path, out: &Path, minify: bool) -> BundlerOptions {
 /// Builds the app's web SPA into `out`: `index.html` and `assets/*`.
 /// The app needs its `node_modules` (One, React). Ports `one build` in SPA mode.
 pub async fn build_web(app: &Path, out: &Path, minify: bool) -> anyhow::Result<WebOutput> {
+    // Rolldown resolves the imports of a dependency against paths that must not depend on the working directory.
+    let app = app.canonicalize().map_err(|e| anyhow::anyhow!("cannot read the app directory {}: {e}", app.display()))?;
+    let app = app.as_path();
     std::fs::create_dir_all(out)?;
     let out = out.canonicalize()?;
     let assets = Arc::new(Mutex::new(Vec::new()));
