@@ -50,8 +50,12 @@ impl Capture {
                 return;
             }
             let (old, new) = match case {
-                PreUpdateCase::Insert(new) => (None, Some((0..new.get_column_count()).map(|i| copy_value(new.get_new_column_value(i))).collect())),
-                PreUpdateCase::Delete(old) => (Some((0..old.get_column_count()).map(|i| copy_value(old.get_old_column_value(i))).collect()), None),
+                PreUpdateCase::Insert(new) => {
+                    (None, Some((0..new.get_column_count()).map(|i| copy_value(new.get_new_column_value(i))).collect()))
+                }
+                PreUpdateCase::Delete(old) => {
+                    (Some((0..old.get_column_count()).map(|i| copy_value(old.get_old_column_value(i))).collect()), None)
+                }
                 PreUpdateCase::Update { old_value_accessor: old, new_value_accessor: new } => (
                     Some((0..old.get_column_count()).map(|i| copy_value(old.get_old_column_value(i))).collect()),
                     Some((0..new.get_column_count()).map(|i| copy_value(new.get_new_column_value(i))).collect()),

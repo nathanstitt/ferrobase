@@ -152,10 +152,9 @@ async fn no_default_export_and_a_missing_side_effect_import_are_build_errors() {
 #[tokio::test]
 async fn a_non_plain_prototype_fails_instead_of_dropping_hooks() {
     let hooks = "import { defineHooks } from 'ferrobase:server'\n";
-    for source in [
-        "defineHooks({ __proto__: { invoices: { beforeCreate(row) { return row } } } })",
-        "defineHooks(Object.create({ invoices: {} }))",
-    ] {
+    for source in
+        ["defineHooks({ __proto__: { invoices: { beforeCreate(row) { return row } } } })", "defineHooks(Object.create({ invoices: {} }))"]
+    {
         let error = load_error(&format!("{hooks}export default {source}\n")).await;
         assert!(error.contains("billing") && error.contains("defineHooks"), "{source}: {error}");
     }

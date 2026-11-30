@@ -1,5 +1,8 @@
 //! The HTTP side: the sync router at `/ws` and the built web files for every other path.
-use std::{path::{Component, Path, PathBuf}, sync::Arc};
+use std::{
+    path::{Component, Path, PathBuf},
+    sync::Arc,
+};
 
 use axum::{
     body::Body,

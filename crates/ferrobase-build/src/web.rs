@@ -7,21 +7,19 @@ use std::{
 
 use rolldown::{
     plugin::{
-        HookLoadArgs, HookLoadOutput, HookLoadReturn, HookResolveIdArgs, HookResolveIdOutput,
-        HookResolveIdReturn, HookTransformArgs, HookTransformOutput, HookTransformReturn, HookUsage,
-        Plugin, PluginContext, SharedLoadPluginContext, SharedTransformPluginContext,
-        __inner::Pluginable,
+        __inner::Pluginable, HookLoadArgs, HookLoadOutput, HookLoadReturn, HookResolveIdArgs, HookResolveIdOutput, HookResolveIdReturn,
+        HookTransformArgs, HookTransformOutput, HookTransformReturn, HookUsage, Plugin, PluginContext, SharedLoadPluginContext,
+        SharedTransformPluginContext,
     },
-    Bundler, BundlerOptions, BundlerTransformOptions, Either, InputItem, JsxOptions, OutputFormat,
-    Platform, RawMinifyOptions, ResolveOptions,
+    Bundler, BundlerOptions, BundlerTransformOptions, Either, InputItem, JsxOptions, OutputFormat, Platform, RawMinifyOptions,
+    ResolveOptions,
 };
 use rolldown_error::{BuildDiagnostic, DiagnosticOptions};
 
 const ENTRY: &str = "virtual:one-entry";
 const ENTRY_RESOLVED: &str = "\0virtual:one-entry";
 /// vxrn's web resolve order: `.web.*` files win over the plain ones.
-const WEB_EXTENSIONS: &[&str] =
-    &[".web.tsx", ".web.ts", ".web.mjs", ".web.js", ".mjs", ".js", ".ts", ".tsx", ".json"];
+const WEB_EXTENSIONS: &[&str] = &[".web.tsx", ".web.ts", ".web.mjs", ".web.js", ".mjs", ".js", ".ts", ".tsx", ".json"];
 const ASSET_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "svg", "ttf", "otf", "woff", "woff2"];
 
 /// What a web build wrote, relative to the output directory, and what Rolldown warned about.
@@ -100,9 +98,7 @@ fn app_name(app: &Path) -> String {
         .ok()
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
         .and_then(|json| json.get("name").and_then(|n| n.as_str()).map(String::from));
-    from_package
-        .or_else(|| app.file_name().map(|n| n.to_string_lossy().into_owned()))
-        .unwrap_or_default()
+    from_package.or_else(|| app.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_default()
 }
 
 #[derive(Debug)]
@@ -183,13 +179,8 @@ fn defines(app_name: &str) -> Vec<(String, String)> {
         out.push((format!("import.meta.env.{key}"), value));
     }
     out.extend(
-        [
-            ("process.env", "{}"),
-            ("global.process.env", "{}"),
-            ("globalThis.process.env", "{}"),
-            ("import.meta.env", "{}"),
-        ]
-        .map(|(k, v)| (k.to_string(), v.to_string())),
+        [("process.env", "{}"), ("global.process.env", "{}"), ("globalThis.process.env", "{}"), ("import.meta.env", "{}")]
+            .map(|(k, v)| (k.to_string(), v.to_string())),
     );
     out
 }
@@ -204,10 +195,7 @@ const HTML_HEAD: &str = r#"<!DOCTYPE html><html><head><meta charset="utf-8"><met
 /// Ports One's SPA `index.html`: the globals One's client expects, then the entry chunk.
 /// `stylesheets` are URLs; with none there is no `<link>`.
 fn write_html(out: &Path, file_names: &[String], stylesheets: &[String]) -> anyhow::Result<()> {
-    let entry = file_names
-        .iter()
-        .find(|name| name.starts_with("entry"))
-        .ok_or_else(|| anyhow::anyhow!("no entry chunk in the output"))?;
+    let entry = file_names.iter().find(|name| name.starts_with("entry")).ok_or_else(|| anyhow::anyhow!("no entry chunk in the output"))?;
     let links: String = stylesheets.iter().map(|href| format!("<link rel=\"stylesheet\" href=\"{href}\">\n")).collect();
     let html = format!("{HTML_HEAD}{links}<script type=\"module\" src=\"/assets/{entry}\"></script>\n</head><body></body></html>\n");
     std::fs::write(out.join("index.html"), html)?;

@@ -106,7 +106,8 @@ fn empty_hook_cost() {
 
 #[test]
 fn a_bundle_that_loops_at_load_stops_at_the_load_limit() {
-    let error = HookRuntime::with_limits("for (;;) {}", Duration::from_millis(100), Duration::from_millis(100)).err().expect("the load must fail");
+    let error =
+        HookRuntime::with_limits("for (;;) {}", Duration::from_millis(100), Duration::from_millis(100)).err().expect("the load must fail");
     assert!(error.to_string().contains("failed to load"), "{error}");
 }
 

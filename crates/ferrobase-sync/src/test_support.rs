@@ -70,7 +70,11 @@ impl Client {
             return message;
         }
         loop {
-            let frame = tokio::time::timeout(TIME_LIMIT, self.socket.next()).await.expect("no message in 2 seconds").expect("the socket closed").unwrap();
+            let frame = tokio::time::timeout(TIME_LIMIT, self.socket.next())
+                .await
+                .expect("no message in 2 seconds")
+                .expect("the socket closed")
+                .unwrap();
             match frame {
                 Message::Text(text) => return serde_json::from_str(text.as_str()).unwrap(),
                 Message::Ping(_) | Message::Pong(_) => continue,

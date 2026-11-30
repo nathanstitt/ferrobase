@@ -1,9 +1,12 @@
-use std::{borrow::Cow, path::{Path, PathBuf}};
+use std::{
+    borrow::Cow,
+    path::{Path, PathBuf},
+};
 
 use rolldown::{
     plugin::{
-        HookLoadArgs, HookLoadOutput, HookLoadReturn, HookResolveIdArgs, HookResolveIdOutput,
-        HookResolveIdReturn, HookUsage, Plugin, PluginContext, SharedLoadPluginContext, __inner::Pluginable,
+        __inner::Pluginable, HookLoadArgs, HookLoadOutput, HookLoadReturn, HookResolveIdArgs, HookResolveIdOutput, HookResolveIdReturn,
+        HookUsage, Plugin, PluginContext, SharedLoadPluginContext,
     },
     Bundler, BundlerOptions, BundlerTransformOptions, InputItem, OutputFormat, Platform, ResolveOptions,
 };

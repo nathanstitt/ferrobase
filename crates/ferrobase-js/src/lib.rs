@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
 use ferrobase_data::{HookError, Hooks, Row, Scalar};
-use serde_json::Value;
 use rquickjs::{Context, Ctx, Function, Runtime};
+use serde_json::Value;
 
 /// The time that loading the bundle may take. Loading runs once, at start; a short limit would make
 /// the start fail on a loaded machine, so this is separate from (and larger than) the limit for a hook call.
@@ -80,10 +80,7 @@ impl HookRuntime {
             let deadline = deadline.clone();
             let interrupted = interrupted.clone();
             runtime.set_interrupt_handler(Some(Box::new(move || {
-                let past = deadline
-                    .lock()
-                    .map(|d| d.is_some_and(|d| Instant::now() >= d))
-                    .unwrap_or(true);
+                let past = deadline.lock().map(|d| d.is_some_and(|d| Instant::now() >= d)).unwrap_or(true);
                 if past {
                     interrupted.store(true, Ordering::SeqCst);
                 }
@@ -97,11 +94,8 @@ impl HookRuntime {
             let make_console: Function = ctx.eval(CONSOLE)?;
             let console: rquickjs::Value = make_console.call((native,))?;
             ctx.globals().set("console", console)?;
-            ctx.eval::<(), _>(bundle)
-                .map_err(|e| anyhow!("hook bundle failed to load: {}", describe(&ctx, e)))?;
-            let glue: Function = ctx
-                .eval(GLUE)
-                .map_err(|e| anyhow!("hook glue failed to load: {}", describe(&ctx, e)))?;
+            ctx.eval::<(), _>(bundle).map_err(|e| anyhow!("hook bundle failed to load: {}", describe(&ctx, e)))?;
+            let glue: Function = ctx.eval(GLUE).map_err(|e| anyhow!("hook glue failed to load: {}", describe(&ctx, e)))?;
             ctx.globals().set("__ferrobaseCall", glue)?;
             Ok(())
         })?;
@@ -116,13 +110,13 @@ impl HookRuntime {
         self.interrupted.store(false, Ordering::SeqCst);
         let outcome = self.context.with(|ctx| -> Result<String, String> {
             let call: Function = ctx.globals().get("__ferrobaseCall").map_err(|e| e.to_string())?;
-            call.call::<_, String>((collection, hook, row_json, old_json))
-                .map_err(|e| describe(&ctx, e))
+            call.call::<_, String>((collection, hook, row_json, old_json)).map_err(|e| describe(&ctx, e))
         });
         *self.deadline.lock().map_err(poisoned)? = None;
         match outcome {
-            Ok(json) => parse_row(&json)
-                .map_err(|e| HookError::Rejected(format!("{collection}.{hook} returned a row that cannot be stored: {e}"))),
+            Ok(json) => {
+                parse_row(&json).map_err(|e| HookError::Rejected(format!("{collection}.{hook} returned a row that cannot be stored: {e}")))
+            }
             Err(_) if self.interrupted.load(Ordering::SeqCst) => Err(HookError::Timeout),
             Err(message) => Err(HookError::Rejected(message)),
         }
@@ -156,9 +150,7 @@ fn parse_row(json: &str) -> Result<Row, String> {
                     Some(int) => Scalar::Int(int),
                     None => Scalar::Real(n.as_f64().ok_or_else(|| format!("{name} is not a usable number"))?),
                 },
-                Value::Array(_) | Value::Object(_) => {
-                    return Err(format!("{name} must be a string, number, boolean or null"))
-                }
+                Value::Array(_) | Value::Object(_) => return Err(format!("{name} must be a string, number, boolean or null")),
             };
             Ok((name, scalar))
         })
@@ -182,8 +174,5 @@ fn describe(ctx: &Ctx<'_>, error: rquickjs::Error) -> String {
     if let Some(message) = thrown.as_exception().and_then(|e| e.message()) {
         return message;
     }
-    thrown
-        .into_string()
-        .and_then(|s| s.to_string().ok())
-        .unwrap_or_else(|| "hook threw a non-error value".into())
+    thrown.into_string().and_then(|s| s.to_string().ok()).unwrap_or_else(|| "hook threw a non-error value".into())
 }

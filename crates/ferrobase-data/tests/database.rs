@@ -4,7 +4,10 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use ferrobase_data::{Collection, Commit, Database, Expr, FieldType, HookError, Hooks, Op, Options, QueryError, Row, Rules, Scalar, Schema, Snapshot, User, WriteError};
+use ferrobase_data::{
+    Collection, Commit, Database, Expr, FieldType, HookError, Hooks, Op, Options, QueryError, Row, Rules, Scalar, Schema, Snapshot, User,
+    WriteError,
+};
 
 const SCHEMA: &str = r#"{
     "collections": {
@@ -81,8 +84,14 @@ fn a_filter_cannot_use_a_user_value_or_an_unknown_field() {
 #[test]
 fn a_schema_with_a_bad_name_or_a_rule_on_an_unknown_field_is_refused() {
     assert!(Schema::from_json(r#"{"collections":{"Notes; DROP":{"fields":{"id":"text"},"rules":{}}}}"#).is_err());
-    assert!(Schema::from_json(r#"{"collections":{"notes":{"fields":{"id":"text"},"rules":{"read":{"eq":[{"field":"nope"},{"value":1}]}}}}}"#).is_err());
-    assert!(Schema::from_json(r#"{"collections":{"notes":{"fields":{"title":"text"},"rules":{}}}}"#).is_err(), "a collection needs an id field");
+    assert!(Schema::from_json(
+        r#"{"collections":{"notes":{"fields":{"id":"text"},"rules":{"read":{"eq":[{"field":"nope"},{"value":1}]}}}}}"#
+    )
+    .is_err());
+    assert!(
+        Schema::from_json(r#"{"collections":{"notes":{"fields":{"title":"text"},"rules":{}}}}"#).is_err(),
+        "a collection needs an id field"
+    );
 }
 
 #[test]
@@ -91,8 +100,10 @@ fn the_read_rule_hides_rows_and_the_filter_narrows_them() {
     let db = open(dir.path());
     // Seeded through a second connection: Task 4 adds the write path.
     let conn = rusqlite::Connection::open(dir.path().join("data").join("data.sqlite")).unwrap();
-    conn.execute_batch("INSERT INTO notes (id, title, private, owner) VALUES ('1','mine',1,'alice'),('2','hers',1,'bob'),('3','open',0,'bob');")
-        .unwrap();
+    conn.execute_batch(
+        "INSERT INTO notes (id, title, private, owner) VALUES ('1','mine',1,'alice'),('2','hers',1,'bob'),('3','open',0,'bob');",
+    )
+    .unwrap();
     let ids = |snapshot: &Snapshot| -> Vec<Scalar> { snapshot.rows.iter().map(|r| r["id"].clone()).collect() };
     let all = db.query(&alice(), "notes", None).unwrap();
     assert_eq!(ids(&all), vec![Scalar::Text("1".into()), Scalar::Text("3".into())]);
@@ -131,7 +142,11 @@ fn a_collection_with_no_read_rule_gives_no_rows() {
     let dir = tempfile::tempdir().unwrap();
     let migrations = dir.path().join("migrations");
     std::fs::create_dir_all(&migrations).unwrap();
-    std::fs::write(migrations.join("0001_secrets.sql"), "CREATE TABLE secrets (id TEXT PRIMARY KEY, body TEXT NOT NULL, _version INTEGER NOT NULL DEFAULT 1);").unwrap();
+    std::fs::write(
+        migrations.join("0001_secrets.sql"),
+        "CREATE TABLE secrets (id TEXT PRIMARY KEY, body TEXT NOT NULL, _version INTEGER NOT NULL DEFAULT 1);",
+    )
+    .unwrap();
     let schema = Schema::from_json(r#"{"collections":{"secrets":{"fields":{"id":"text","body":"text"},"rules":{}}}}"#).unwrap();
     let db = Database::open(&dir.path().join("data"), schema, Options::default()).unwrap();
     db.migrate("secrets", &migrations).unwrap();
@@ -141,7 +156,6 @@ fn a_collection_with_no_read_rule_gives_no_rows() {
     let filter = Expr::Eq(Box::new(Expr::Field("id".into())), Box::new(Expr::Value(Scalar::Text("1".into()))));
     assert!(db.query(&alice(), "secrets", Some(&filter)).unwrap().rows.is_empty());
 }
-
 
 fn note(id: &str, title: &str, private: bool, owner: &str) -> Row {
     [
@@ -329,7 +343,8 @@ fn a_migration_makes_no_change_event_and_does_not_move_the_sequence_number() {
     let dir = tempfile::tempdir().unwrap();
     let (db, commits) = open_recording(dir.path(), Box::new(|| Box::new(ferrobase_data::NoHooks)));
     let migrations = dir.path().join("migrations");
-    std::fs::write(migrations.join("0002_seed.sql"), "INSERT INTO notes (id, title, private, owner) VALUES ('seed', 'Seed', 0, 'alice');").unwrap();
+    std::fs::write(migrations.join("0002_seed.sql"), "INSERT INTO notes (id, title, private, owner) VALUES ('seed', 'Seed', 0, 'alice');")
+        .unwrap();
     db.migrate("notes", &migrations).unwrap();
     assert_eq!(db.seq().unwrap(), 0);
     assert!(commits.lock().unwrap().is_empty());
@@ -605,7 +620,9 @@ fn a_nocase_column_still_compares_by_bytes_in_a_query() {
     db.write(&alice(), vec![insert("n1", "B", true, "alice")]).unwrap();
     // The read rule is `private = false OR owner = user.id`: "ALICE" is not "alice".
     assert_eq!(db.query(&User { id: "ALICE".into() }, "notes", None).unwrap().rows.len(), 0);
-    let title = |op: fn(Box<Expr>, Box<Expr>) -> Expr, value: &str| op(Box::new(Expr::Field("title".into())), Box::new(Expr::Value(Scalar::Text(value.into()))));
+    let title = |op: fn(Box<Expr>, Box<Expr>) -> Expr, value: &str| {
+        op(Box::new(Expr::Field("title".into())), Box::new(Expr::Value(Scalar::Text(value.into()))))
+    };
     // By bytes "B" < "a"; case-blind it would be the other way round.
     for (filter, expected) in [(title(Expr::Lt, "a"), 1), (title(Expr::Gt, "a"), 0), (title(Expr::Eq, "b"), 0), (title(Expr::Ne, "b"), 1)] {
         let rows = db.query(&alice(), "notes", Some(&filter)).unwrap().rows;
@@ -621,8 +638,15 @@ fn a_change_carries_the_same_keys_as_a_snapshot_row_when_the_table_has_more_colu
     let extra = MIGRATION.replace("owner TEXT NOT NULL, _version", "owner TEXT NOT NULL, secret TEXT DEFAULT 'hidden', _version");
     let (db, commits) = open_notes_table(dir.path(), &extra);
     db.write(&alice(), vec![insert("n1", "First", false, "alice")]).unwrap();
-    db.write(&alice(), vec![Op::Update { collection: "notes".into(), id: "n1".into(), set: [("title".to_string(), Scalar::Text("Second".into()))].into() }])
-        .unwrap();
+    db.write(
+        &alice(),
+        vec![Op::Update {
+            collection: "notes".into(),
+            id: "n1".into(),
+            set: [("title".to_string(), Scalar::Text("Second".into()))].into(),
+        }],
+    )
+    .unwrap();
     let snapshot_keys: Vec<String> = db.query(&alice(), "notes", None).unwrap().rows[0].keys().cloned().collect();
     assert!(!snapshot_keys.contains(&"secret".to_string()));
     let commits = commits.lock().unwrap();
@@ -647,8 +671,16 @@ fn the_table_check_names_the_collection_and_the_missing_column() {
     let cases = [
         (scores.to_string(), "\"notes\"", "no table"),
         (MIGRATION.replace("title TEXT NOT NULL, ", ""), "\"notes\"", "\"title\""),
-        (MIGRATION.replace("CREATE TABLE notes (id TEXT PRIMARY KEY, ", "CREATE TABLE notes (key TEXT PRIMARY KEY, "), "\"notes\"", "\"id\""),
-        (MIGRATION.replace(", _version INTEGER NOT NULL DEFAULT 1); CREATE TABLE scores", "); CREATE TABLE scores"), "\"notes\"", "\"_version\""),
+        (
+            MIGRATION.replace("CREATE TABLE notes (id TEXT PRIMARY KEY, ", "CREATE TABLE notes (key TEXT PRIMARY KEY, "),
+            "\"notes\"",
+            "\"id\"",
+        ),
+        (
+            MIGRATION.replace(", _version INTEGER NOT NULL DEFAULT 1); CREATE TABLE scores", "); CREATE TABLE scores"),
+            "\"notes\"",
+            "\"_version\"",
+        ),
     ];
     for (migration, collection, column) in cases {
         let message = check_message(&migration).unwrap_or_else(|| panic!("no error for {migration}"));

@@ -87,7 +87,9 @@ impl Schema {
             }
             let fields = collection.field_names();
             let rules = &collection.rules;
-            for (rule_name, rule) in [("read", &rules.read), ("create", &rules.create), ("update", &rules.update), ("delete", &rules.delete)] {
+            for (rule_name, rule) in
+                [("read", &rules.read), ("create", &rules.create), ("update", &rules.update), ("delete", &rules.delete)]
+            {
                 if let Some(rule) = rule {
                     rule.check(&fields, true).map_err(|e| invalid(format!("rule \"{rule_name}\": {e}")))?;
                 }

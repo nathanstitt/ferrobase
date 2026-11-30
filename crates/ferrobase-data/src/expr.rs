@@ -227,9 +227,8 @@ impl Expr {
     }
 
     fn eval_condition(&self, row: &Row, user: &User) -> bool {
-        let ordered = |a: &Expr, b: &Expr, accept: fn(Ordering) -> bool| {
-            compare(&a.operand(row, user), &b.operand(row, user)).is_some_and(accept)
-        };
+        let ordered =
+            |a: &Expr, b: &Expr, accept: fn(Ordering) -> bool| compare(&a.operand(row, user), &b.operand(row, user)).is_some_and(accept);
         match self {
             Expr::Eq(a, b) => equal(&a.operand(row, user), &b.operand(row, user)),
             Expr::Ne(a, b) => !equal(&a.operand(row, user), &b.operand(row, user)),

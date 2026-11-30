@@ -204,7 +204,8 @@ impl Connection {
             Ok(Err(failure)) => return vec![error("storage", failure.to_string(), None)],
             Err(failure) => return vec![error("storage", failure.to_string(), None)],
         };
-        self.session = Some(Session { user: User { id: user_id }, last_commit: seq, subscriptions: BTreeMap::new(), _registration: registration });
+        self.session =
+            Some(Session { user: User { id: user_id }, last_commit: seq, subscriptions: BTreeMap::new(), _registration: registration });
         self.new_commits = Some(commits);
         vec![ServerMessage::Ready { seq }]
     }
@@ -248,10 +249,18 @@ impl Connection {
         let result = tokio::task::spawn_blocking(move || database.write(&user, ops)).await;
         let message = match result {
             Ok(Ok(seq)) => ServerMessage::WriteResult { id, ok: true, seq: Some(seq), error: None },
-            Ok(Err(failure)) => {
-                ServerMessage::WriteResult { id, ok: false, seq: None, error: Some(ErrorBody { code: failure.code().to_string(), message: failure.to_string() }) }
-            }
-            Err(failure) => ServerMessage::WriteResult { id, ok: false, seq: None, error: Some(ErrorBody { code: "storage".into(), message: failure.to_string() }) },
+            Ok(Err(failure)) => ServerMessage::WriteResult {
+                id,
+                ok: false,
+                seq: None,
+                error: Some(ErrorBody { code: failure.code().to_string(), message: failure.to_string() }),
+            },
+            Err(failure) => ServerMessage::WriteResult {
+                id,
+                ok: false,
+                seq: None,
+                error: Some(ErrorBody { code: "storage".into(), message: failure.to_string() }),
+            },
         };
         vec![message]
     }
@@ -268,7 +277,11 @@ impl Connection {
                 continue;
             }
             for change in commit.changes.iter().filter(|change| change.collection == subscription.collection) {
-                let Some((event, row, row_id)) = event_for(subscription.read_rule.as_ref(), subscription.filter.as_ref(), &session.user, change) else { continue };
+                let Some((event, row, row_id)) =
+                    event_for(subscription.read_rule.as_ref(), subscription.filter.as_ref(), &session.user, change)
+                else {
+                    continue;
+                };
                 let id_for_delete = (event == Event::Delete).then_some(row_id);
                 out.push(ServerMessage::Change { sub: id.clone(), seq: commit.seq, event, row, id: id_for_delete });
             }

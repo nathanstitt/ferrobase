@@ -24,16 +24,11 @@ fn an_array_or_an_object_is_not_a_row_value() {
 
 #[test]
 fn a_scalar_writes_to_json_as_before() {
-    let row: Row = [
-        ("a", Scalar::Real(2.0)),
-        ("b", Scalar::Int(2)),
-        ("c", Scalar::Bool(true)),
-        ("d", Scalar::Null),
-        ("e", Scalar::Text("x".into())),
-    ]
-    .into_iter()
-    .map(|(k, v)| (k.to_string(), v))
-    .collect();
+    let row: Row =
+        [("a", Scalar::Real(2.0)), ("b", Scalar::Int(2)), ("c", Scalar::Bool(true)), ("d", Scalar::Null), ("e", Scalar::Text("x".into()))]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect();
     assert_eq!(serde_json::to_string(&row).unwrap(), r#"{"a":2.0,"b":2,"c":true,"d":null,"e":"x"}"#);
 }
 

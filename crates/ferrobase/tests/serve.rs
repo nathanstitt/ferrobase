@@ -113,7 +113,10 @@ fn fails_with(args: &[&str], needle: &str) {
 #[test]
 fn serve_names_a_missing_app_directory() {
     let data = tempfile::tempdir().unwrap();
-    fails_with(&["serve", "--app", "/no/such/app", "--data", data.path().to_str().unwrap(), "--port", "0", "--insecure-dev-auth"], "/no/such/app");
+    fails_with(
+        &["serve", "--app", "/no/such/app", "--data", data.path().to_str().unwrap(), "--port", "0", "--insecure-dev-auth"],
+        "/no/such/app",
+    );
 }
 
 #[test]
@@ -124,7 +127,10 @@ fn serve_names_the_collection_of_an_invalid_schema() {
     std::fs::create_dir_all(&package).unwrap();
     std::fs::write(package.join("schema.json"), r#"{"collections":{"Bad-Name":{"fields":{"id":"text"}}}}"#).unwrap();
     let data = tempfile::tempdir().unwrap();
-    fails_with(&["serve", "--app", app.path().to_str().unwrap(), "--data", data.path().to_str().unwrap(), "--port", "0", "--insecure-dev-auth"], "Bad-Name");
+    fails_with(
+        &["serve", "--app", app.path().to_str().unwrap(), "--data", data.path().to_str().unwrap(), "--port", "0", "--insecure-dev-auth"],
+        "Bad-Name",
+    );
 }
 
 /// A copy of the whole example app but its `node_modules` and build output, for a test that breaks one file.
@@ -150,7 +156,18 @@ fn example_copy() -> tempfile::TempDir {
 fn serve_fails(app: &Path, port: u16, needles: &[&str]) {
     let data = tempfile::tempdir().unwrap();
     let port = port.to_string();
-    let output = ferrobase(&["serve", "--app", app.to_str().unwrap(), "--data", data.path().to_str().unwrap(), "--port", &port, "--insecure-dev-auth"]).output().unwrap();
+    let output = ferrobase(&[
+        "serve",
+        "--app",
+        app.to_str().unwrap(),
+        "--data",
+        data.path().to_str().unwrap(),
+        "--port",
+        &port,
+        "--insecure-dev-auth",
+    ])
+    .output()
+    .unwrap();
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
     for needle in needles {
@@ -304,7 +321,12 @@ async fn a_second_server_on_the_same_data_directory_refuses_to_start() {
     let script = index.split("src=\"").nth(1).unwrap().split('"').next().unwrap().to_string();
     assert!(ureq::get(&format!("{}{script}", first.url)).call().is_ok(), "the first server's assets are still there");
     let mut alice = Client::connect(first.port(), "alice").await;
-    let ok = alice.write("w1", json!([{"op": "insert", "collection": "notes", "row": {"id": "n1", "title": "x", "private": false, "owner": "alice"}}])).await;
+    let ok = alice
+        .write(
+            "w1",
+            json!([{"op": "insert", "collection": "notes", "row": {"id": "n1", "title": "x", "private": false, "owner": "alice"}}]),
+        )
+        .await;
     assert_eq!(ok["ok"], true, "{ok}");
 
     // When the first server stops, the lock goes with it.
@@ -347,8 +369,16 @@ fn broken_index_pages() -> Vec<(&'static str, String, Vec<&'static str>)> {
     let index = std::fs::read_to_string(Path::new(EXAMPLE).join("app/index.tsx")).unwrap();
     vec![
         ("a syntax error", format!("{index}\nconst = ;\n"), vec!["index.tsx"]),
-        ("an unknown package", format!("import missingPackage from 'no-such-pkg'\n{index}\nexport const probe = missingPackage\n"), vec!["index.tsx", "no-such-pkg"]),
-        ("a missing relative file", format!("import missingFile from './no-such-file'\n{index}\nexport const probe = missingFile\n"), vec!["index.tsx", "no-such-file"]),
+        (
+            "an unknown package",
+            format!("import missingPackage from 'no-such-pkg'\n{index}\nexport const probe = missingPackage\n"),
+            vec!["index.tsx", "no-such-pkg"],
+        ),
+        (
+            "a missing relative file",
+            format!("import missingFile from './no-such-file'\n{index}\nexport const probe = missingFile\n"),
+            vec!["index.tsx", "no-such-file"],
+        ),
     ]
 }
 

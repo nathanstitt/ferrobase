@@ -6,15 +6,22 @@ use serde::{Deserialize, Serialize};
 #[serde(tag = "t", rename_all = "camelCase")]
 pub enum ClientMessage {
     #[serde(rename_all = "camelCase")]
-    Hello { user_id: String },
+    Hello {
+        user_id: String,
+    },
     Sub {
         id: String,
         collection: String,
         #[serde(default)]
         r#where: Option<Expr>,
     },
-    Unsub { id: String },
-    Write { id: String, ops: Vec<WriteOp> },
+    Unsub {
+        id: String,
+    },
+    Write {
+        id: String,
+        ops: Vec<WriteOp>,
+    },
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -96,8 +103,14 @@ pub struct ErrorBody {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "t", rename_all = "camelCase")]
 pub enum ServerMessage {
-    Ready { seq: u64 },
-    Snapshot { sub: String, rows: Vec<Row>, seq: u64 },
+    Ready {
+        seq: u64,
+    },
+    Snapshot {
+        sub: String,
+        rows: Vec<Row>,
+        seq: u64,
+    },
     Change {
         sub: String,
         seq: u64,
@@ -107,7 +120,9 @@ pub enum ServerMessage {
         #[serde(skip_serializing_if = "Option::is_none")]
         id: Option<String>,
     },
-    Commit { seq: u64 },
+    Commit {
+        seq: u64,
+    },
     WriteResult {
         id: String,
         ok: bool,
@@ -151,7 +166,10 @@ mod tests {
             seq: None,
             error: Some(ErrorBody { code: "rule_denied".into(), message: "no".into() }),
         };
-        assert_eq!(serde_json::to_string(&failed).unwrap(), r#"{"t":"writeResult","id":"w1","ok":false,"error":{"code":"rule_denied","message":"no"}}"#);
+        assert_eq!(
+            serde_json::to_string(&failed).unwrap(),
+            r#"{"t":"writeResult","id":"w1","ok":false,"error":{"code":"rule_denied","message":"no"}}"#
+        );
         let delete = ServerMessage::Change { sub: "s1".into(), seq: 3, event: Event::Delete, row: None, id: Some("n1".into()) };
         assert_eq!(serde_json::to_string(&delete).unwrap(), r#"{"t":"change","sub":"s1","seq":3,"event":"delete","id":"n1"}"#);
     }

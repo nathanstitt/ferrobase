@@ -178,14 +178,20 @@ async fn a_write_that_does_not_parse_gets_a_write_result_with_its_id() {
     );
     client.send(json!({"t": "sub", "id": "s9"})).await;
     let error = client.next().await;
-    assert_eq!((error["t"].clone(), error["code"].clone(), error["id"].clone()), (json!("error"), json!("invalid_message"), json!("s9")), "{error}");
+    assert_eq!(
+        (error["t"].clone(), error["code"].clone(), error["id"].clone()),
+        (json!("error"), json!("invalid_message"), json!("s9")),
+        "{error}"
+    );
     assert_eq!(client.write("w3", insert("n1", "a", "alice", false)).await["ok"], true);
 }
 
 #[tokio::test]
 async fn an_endless_hook_fails_one_write_and_the_next_one_works() {
-    const BUNDLE: &str = "globalThis.__ferrobaseHooks = { notes: { beforeCreate(row) { if (row.title === 'loop') { for (;;) {} } return row } } }";
-    let hooks: HooksFactory = Box::new(|| Box::new(ferrobase_js::HookRuntime::new(BUNDLE, Duration::from_millis(100)).unwrap()) as Box<dyn Hooks>);
+    const BUNDLE: &str =
+        "globalThis.__ferrobaseHooks = { notes: { beforeCreate(row) { if (row.title === 'loop') { for (;;) {} } return row } } }";
+    let hooks: HooksFactory =
+        Box::new(|| Box::new(ferrobase_js::HookRuntime::new(BUNDLE, Duration::from_millis(100)).unwrap()) as Box<dyn Hooks>);
     let server = start(SCHEMA, MIGRATION, hooks).await;
     let mut alice = Client::connect(server.port, "alice").await;
     let stuck = alice.write("w1", insert("n1", "loop", "alice", false)).await;

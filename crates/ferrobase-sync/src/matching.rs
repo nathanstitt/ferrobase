@@ -84,14 +84,18 @@ mod tests {
     #[test]
     fn a_deleted_visible_row_is_a_delete() {
         let rule = read_rule();
-        assert!(matches!(event_for(Some(&rule), None, &bob(), &change(Some(note(false, "alice", "a")), None)), Some((Event::Delete, None, _))));
+        assert!(matches!(
+            event_for(Some(&rule), None, &bob(), &change(Some(note(false, "alice", "a")), None)),
+            Some((Event::Delete, None, _))
+        ));
     }
 
     #[test]
     fn the_filter_and_the_rule_must_both_match() {
         let rule = read_rule();
         let filter: Expr = serde_json::from_str(r#"{"eq":[{"field":"title"},{"value":"a"}]}"#).unwrap();
-        let leaves_filter = event_for(Some(&rule), Some(&filter), &bob(), &change(Some(note(false, "alice", "a")), Some(note(false, "alice", "b"))));
+        let leaves_filter =
+            event_for(Some(&rule), Some(&filter), &bob(), &change(Some(note(false, "alice", "a")), Some(note(false, "alice", "b"))));
         assert!(matches!(leaves_filter, Some((Event::Delete, None, _))));
     }
 

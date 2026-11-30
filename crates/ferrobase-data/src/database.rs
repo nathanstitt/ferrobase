@@ -232,12 +232,14 @@ fn read_row(conn: &Connection, name: &str, spec: &Collection, id: &str) -> Resul
 fn sqlite_error(name: &str, id: &str, error: rusqlite::Error) -> WriteError {
     match &error {
         rusqlite::Error::SqliteFailure(failure, _)
-            if failure.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY || failure.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE =>
+            if failure.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY
+                || failure.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE =>
         {
             WriteError::Conflict { collection: name.to_string(), id: id.to_string() }
         }
         rusqlite::Error::SqliteFailure(failure, message)
-            if failure.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_NOTNULL || failure.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_CHECK =>
+            if failure.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_NOTNULL
+                || failure.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_CHECK =>
         {
             let detail = message.clone().unwrap_or_else(|| "a constraint failed".into());
             WriteError::InvalidRow { collection: name.to_string(), message: format!("row \"{id}\": {detail}") }
@@ -302,7 +304,8 @@ fn apply(conn: &Connection, schema: &Schema, hooks: &mut dyn Hooks, user: &User,
         }
         Op::Update { collection, id, mut set } => {
             let spec = unknown(schema, &collection)?;
-            let old = read_row(conn, &collection, spec, &id)?.ok_or_else(|| WriteError::NotFound { collection: collection.clone(), id: id.clone() })?;
+            let old = read_row(conn, &collection, spec, &id)?
+                .ok_or_else(|| WriteError::NotFound { collection: collection.clone(), id: id.clone() })?;
             allow(&collection, "update", spec.rules.update.as_ref(), &old, user)?;
             if set.contains_key("id") {
                 return Err(WriteError::InvalidRow { collection, message: "field \"id\" cannot be changed".into() });
@@ -324,7 +327,8 @@ fn apply(conn: &Connection, schema: &Schema, hooks: &mut dyn Hooks, user: &User,
         }
         Op::Delete { collection, id } => {
             let spec = unknown(schema, &collection)?;
-            let old = read_row(conn, &collection, spec, &id)?.ok_or_else(|| WriteError::NotFound { collection: collection.clone(), id: id.clone() })?;
+            let old = read_row(conn, &collection, spec, &id)?
+                .ok_or_else(|| WriteError::NotFound { collection: collection.clone(), id: id.clone() })?;
             allow(&collection, "delete", spec.rules.delete.as_ref(), &old, user)?;
             delete_row(conn, &collection, &id)
         }
@@ -337,7 +341,8 @@ fn write_batch(conn: &mut Connection, schema: &Schema, hooks: &mut dyn Hooks, us
     for op in ops {
         apply(&tx, schema, hooks, user, op)?;
     }
-    let seq: i64 = tx.query_row("UPDATE _meta SET value = value + 1 WHERE key = 'seq' RETURNING value", [], |r| r.get(0)).map_err(write_storage)?;
+    let seq: i64 =
+        tx.query_row("UPDATE _meta SET value = value + 1 WHERE key = 'seq' RETURNING value", [], |r| r.get(0)).map_err(write_storage)?;
     tx.commit().map_err(write_storage)?;
     Ok(seq as u64)
 }
@@ -416,7 +421,13 @@ fn run_migrations(conn: &mut Connection, package: &str, dir: &Path) -> anyhow::R
     Ok(applied)
 }
 
-fn writer_loop(mut conn: Connection, schema: Arc<Schema>, mut columns: BTreeMap<String, Vec<String>>, commands: mpsc::Receiver<WriterCommand>, options: Options) {
+fn writer_loop(
+    mut conn: Connection,
+    schema: Arc<Schema>,
+    mut columns: BTreeMap<String, Vec<String>>,
+    commands: mpsc::Receiver<WriterCommand>,
+    options: Options,
+) {
     let Options { hooks, on_commit } = options;
     // The factory must run here, on this thread.
     let mut hooks = hooks();
@@ -454,7 +465,9 @@ fn writer_loop(mut conn: Connection, schema: Arc<Schema>, mut columns: BTreeMap<
                 capture.clear();
                 match load_columns(&conn, &schema) {
                     Ok(fresh) => columns = fresh,
-                    Err(error) if result.is_ok() => result = Err(anyhow::Error::new(error).context("cannot read the table columns after the migration")),
+                    Err(error) if result.is_ok() => {
+                        result = Err(anyhow::Error::new(error).context("cannot read the table columns after the migration"))
+                    }
                     Err(_) => {}
                 }
                 let _ = reply.send(result);
@@ -606,7 +619,11 @@ impl Database {
                 for (name, collection) in &schema.collections {
                     // The name passed the schema's name check, so it is safe as a quoted identifier.
                     let mut statement = conn.prepare(&format!("PRAGMA table_info(\"{name}\")")).map_err(storage)?;
-                    let columns = statement.query_map([], |r| r.get::<_, String>(1)).map_err(storage)?.collect::<rusqlite::Result<Vec<_>>>().map_err(storage)?;
+                    let columns = statement
+                        .query_map([], |r| r.get::<_, String>(1))
+                        .map_err(storage)?
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                        .map_err(storage)?;
                     if columns.is_empty() {
                         problems.push(format!("collection \"{name}\" has no table; a migration must create it"));
                         continue;
