@@ -614,3 +614,22 @@ fn a_nocase_column_still_compares_by_bytes_in_a_query() {
         assert_eq!(filter.eval(&row, &alice()), expected == 1, "eval of {filter:?}");
     }
 }
+
+#[test]
+fn a_change_carries_the_same_keys_as_a_snapshot_row_when_the_table_has_more_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let extra = MIGRATION.replace("owner TEXT NOT NULL, _version", "owner TEXT NOT NULL, secret TEXT DEFAULT 'hidden', _version");
+    let (db, commits) = open_notes_table(dir.path(), &extra);
+    db.write(&alice(), vec![insert("n1", "First", false, "alice")]).unwrap();
+    db.write(&alice(), vec![Op::Update { collection: "notes".into(), id: "n1".into(), set: [("title".to_string(), Scalar::Text("Second".into()))].into() }])
+        .unwrap();
+    let snapshot_keys: Vec<String> = db.query(&alice(), "notes", None).unwrap().rows[0].keys().cloned().collect();
+    assert!(!snapshot_keys.contains(&"secret".to_string()));
+    let commits = commits.lock().unwrap();
+    let insert_change = &commits[0].changes[0];
+    let update_change = &commits[1].changes[0];
+    for row in [insert_change.new.as_ref(), update_change.old.as_ref(), update_change.new.as_ref()] {
+        let keys: Vec<String> = row.expect("the row is sent").keys().cloned().collect();
+        assert_eq!(keys, snapshot_keys);
+    }
+}

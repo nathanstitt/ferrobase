@@ -84,10 +84,13 @@ pub fn load_columns(conn: &Connection, schema: &Schema) -> rusqlite::Result<BTre
     Ok(columns)
 }
 
+/// A row with the same keys as a snapshot row: the schema's fields and `_version`. A column that
+/// the migration has and the schema does not declare stays on the server.
 fn to_row(values: Vec<Scalar>, names: &[String], collection: &crate::schema::Collection) -> Row {
     names
         .iter()
         .zip(values)
+        .filter(|(name, _)| collection.fields.contains_key(*name) || *name == "_version")
         .map(|(name, value)| {
             let value = match (collection.fields.get(name), value) {
                 (Some(FieldType::Bool), Scalar::Int(i)) => Scalar::Bool(i != 0),
