@@ -3,6 +3,7 @@ use std::{
     io::{BufRead, BufReader},
     path::Path,
     process::{Child, Command, Stdio},
+    sync::OnceLock,
 };
 
 use ferrobase_sync::test_support::Client;
@@ -28,21 +29,19 @@ impl Drop for Server {
     }
 }
 
-/// The no-Node proof runs the binary with `PATH=/usr/bin:/bin`. It proves nothing when one of those
-/// directories holds a JavaScript tool, so the test fails then.
-fn assert_clean_path() {
-    for tool in ["node", "bun", "deno", "npm", "npx", "pnpm"] {
-        for dir in ["/usr/bin", "/bin"] {
-            assert!(!Path::new(dir).join(tool).exists(), "the no-Node proof needs a PATH without {tool}; this machine has it in {dir}");
-        }
-    }
+/// The no-Node proof runs the binary with a `PATH` that names one empty directory. The server needs no
+/// external program, so any tool on the machine, in any directory, stays out of reach.
+fn empty_path_dir() -> &'static Path {
+    static DIR: OnceLock<tempfile::TempDir> = OnceLock::new();
+    let dir = DIR.get_or_init(|| tempfile::tempdir().unwrap());
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "the PATH directory of the no-Node proof must stay empty");
+    dir.path()
 }
 
-/// A command with no Node on the PATH: the build inside the binary must not need it.
+/// A command with no program on the PATH: the build inside the binary must not need Node or any other tool.
 fn ferrobase(args: &[&str]) -> Command {
-    assert_clean_path();
     let mut command = Command::new(env!("CARGO_BIN_EXE_ferrobase"));
-    command.args(args).env_clear().env("PATH", "/usr/bin:/bin");
+    command.args(args).env_clear().env("PATH", empty_path_dir());
     command
 }
 
