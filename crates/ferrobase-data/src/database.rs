@@ -215,6 +215,15 @@ fn check_types(name: &str, spec: &Collection, row: &Row, complete: bool) -> Resu
     Ok(())
 }
 
+/// JSON and JavaScript do not keep 2.0 apart from 2, so an integer for a real field becomes a real.
+fn normalize(spec: &Collection, row: &mut Row) {
+    for (field, value) in row.iter_mut() {
+        if let (Some(FieldType::Real), Scalar::Int(int)) = (spec.fields.get(field), &*value) {
+            *value = Scalar::Real(*int as f64);
+        }
+    }
+}
+
 fn read_row(conn: &Connection, name: &str, spec: &Collection, id: &str) -> Result<Option<Row>, WriteError> {
     let rows = select_rows(conn, name, spec, "\"id\" = ?", &[Scalar::Text(id.to_string())]).map_err(write_storage)?;
     Ok(rows.into_iter().next())
@@ -281,28 +290,32 @@ fn expect_one(changed: usize, name: &str, id: &str) -> Result<(), WriteError> {
 
 fn apply(conn: &Connection, schema: &Schema, hooks: &mut dyn Hooks, user: &User, op: Op) -> Result<(), WriteError> {
     match op {
-        Op::Insert { collection, row } => {
+        Op::Insert { collection, mut row } => {
             let spec = unknown(schema, &collection)?;
+            normalize(spec, &mut row);
             allow(&collection, "create", spec.rules.create.as_ref(), &row, user)?;
             check_types(&collection, spec, &row, true)?;
-            let row = run_hook(|| hooks.before_create(&collection, row))?;
+            let mut row = run_hook(|| hooks.before_create(&collection, row))?;
+            normalize(spec, &mut row);
             check_types(&collection, spec, &row, true)?;
             insert_row(conn, &collection, spec, &row)
         }
-        Op::Update { collection, id, set } => {
+        Op::Update { collection, id, mut set } => {
             let spec = unknown(schema, &collection)?;
             let old = read_row(conn, &collection, spec, &id)?.ok_or_else(|| WriteError::NotFound { collection: collection.clone(), id: id.clone() })?;
             allow(&collection, "update", spec.rules.update.as_ref(), &old, user)?;
             if set.contains_key("id") {
                 return Err(WriteError::InvalidRow { collection, message: "field \"id\" cannot be changed".into() });
             }
+            normalize(spec, &mut set);
             check_types(&collection, spec, &set, false)?;
             let mut new = old.clone();
             new.remove("_version");
             new.extend(set);
             // Checked on the merged row too: otherwise a user could give a row away.
             allow(&collection, "update", spec.rules.update.as_ref(), &new, user)?;
-            let new = run_hook(|| hooks.before_update(&collection, new, &old))?;
+            let mut new = run_hook(|| hooks.before_update(&collection, new, &old))?;
+            normalize(spec, &mut new);
             check_types(&collection, spec, &new, true)?;
             if id_text(&new) != id {
                 return Err(WriteError::InvalidRow { collection, message: "field \"id\" cannot be changed".into() });

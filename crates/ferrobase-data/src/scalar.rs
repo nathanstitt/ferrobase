@@ -1,9 +1,9 @@
 //! The values of a row.
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum Scalar {
     Null,
@@ -11,6 +11,27 @@ pub enum Scalar {
     Int(i64),
     Real(f64),
     Text(String),
+}
+
+/// Written by hand: serde's derived untagged Deserialize fails for a fraction when serde_json's
+/// `arbitrary_precision` feature is on, and cargo turns that feature on for the whole workspace.
+/// A number that `as_i64` accepts is an Int; any other number (a fraction, an exponent such as `1e3`, or a
+/// value beyond i64) is a Real. Both serde_json modes give the same answer.
+impl<'de> Deserialize<'de> for Scalar {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Scalar, D::Error> {
+        use serde::de::Error;
+        match serde_json::Value::deserialize(deserializer)? {
+            serde_json::Value::Null => Ok(Scalar::Null),
+            serde_json::Value::Bool(value) => Ok(Scalar::Bool(value)),
+            serde_json::Value::String(value) => Ok(Scalar::Text(value)),
+            serde_json::Value::Number(number) => match (number.as_i64(), number.as_f64()) {
+                (Some(int), _) => Ok(Scalar::Int(int)),
+                (None, Some(real)) => Ok(Scalar::Real(real)),
+                (None, None) => Err(D::Error::custom("a row value must be a string, a number, a boolean or null")),
+            },
+            _ => Err(D::Error::custom("a row value must be a string, a number, a boolean or null")),
+        }
+    }
 }
 
 pub type Row = BTreeMap<String, Scalar>;

@@ -16,11 +16,20 @@ const SCHEMA: &str = r#"{
                 "update": { "eq": [{ "field": "owner" }, { "user": "id" }] },
                 "delete": { "eq": [{ "field": "owner" }, { "user": "id" }] }
             }
+        },
+        "scores": {
+            "fields": { "id": "text", "points": "int", "ratio": "real", "owner": "text" },
+            "rules": {
+                "read": { "eq": [{ "field": "owner" }, { "user": "id" }] },
+                "create": { "eq": [{ "field": "owner" }, { "user": "id" }] },
+                "update": { "eq": [{ "field": "owner" }, { "user": "id" }] },
+                "delete": { "eq": [{ "field": "owner" }, { "user": "id" }] }
+            }
         }
     }
 }"#;
 
-const MIGRATION: &str = "CREATE TABLE notes (id TEXT PRIMARY KEY, title TEXT NOT NULL, private INTEGER NOT NULL, owner TEXT NOT NULL, _version INTEGER NOT NULL DEFAULT 1);";
+const MIGRATION: &str = "CREATE TABLE notes (id TEXT PRIMARY KEY, title TEXT NOT NULL, private INTEGER NOT NULL, owner TEXT NOT NULL, _version INTEGER NOT NULL DEFAULT 1); CREATE TABLE scores (id TEXT PRIMARY KEY, points INTEGER NOT NULL, ratio REAL NOT NULL, owner TEXT NOT NULL, _version INTEGER NOT NULL DEFAULT 1);";
 
 pub fn open(dir: &Path) -> Database {
     let migrations = dir.join("migrations");
@@ -505,4 +514,70 @@ fn after_a_failed_batch_the_next_commit_has_only_its_own_changes() {
     let commits = commits.lock().unwrap();
     assert_eq!(commits.len(), 1);
     assert_eq!(ids(&commits[0]), vec![Scalar::Text("n3".into())]);
+}
+
+fn score(id: &str, points: Scalar, ratio: Scalar) -> Op {
+    let row: Row = [("id", Scalar::Text(id.into())), ("points", points), ("ratio", ratio), ("owner", Scalar::Text("alice".into()))]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+    Op::Insert { collection: "scores".into(), row }
+}
+
+#[test]
+fn an_integer_for_a_real_field_is_stored_and_reported_as_real() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, commits) = open_recording(dir.path(), plain());
+    db.write(&alice(), vec![score("s1", Scalar::Int(1), Scalar::Int(2))]).unwrap();
+    assert_eq!(db.query(&alice(), "scores", None).unwrap().rows[0]["ratio"], Scalar::Real(2.0));
+    assert_eq!(commits.lock().unwrap()[0].changes[0].new.as_ref().unwrap()["ratio"], Scalar::Real(2.0));
+}
+
+#[test]
+fn a_real_for_an_int_field_is_an_invalid_row_that_names_the_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    for value in [Scalar::Real(2.5), Scalar::Real(2.0)] {
+        let error = db.write(&alice(), vec![score("s1", value, Scalar::Real(1.0))]).unwrap_err();
+        assert_eq!(error.code(), "invalid_row");
+        assert!(error.to_string().contains("points"), "{error}");
+    }
+}
+
+#[test]
+fn a_hook_result_with_an_integer_for_a_real_field_is_stored_as_real() {
+    struct IntRatio;
+    impl Hooks for IntRatio {
+        fn before_create(&mut self, _c: &str, mut row: Row) -> Result<Row, HookError> {
+            row.insert("ratio".into(), Scalar::Int(3));
+            Ok(row)
+        }
+        fn before_update(&mut self, _c: &str, new: Row, _old: &Row) -> Result<Row, HookError> {
+            Ok(new)
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = open_recording(dir.path(), Box::new(|| Box::new(IntRatio)));
+    db.write(&alice(), vec![score("s1", Scalar::Int(1), Scalar::Real(1.0))]).unwrap();
+    assert_eq!(db.query(&alice(), "scores", None).unwrap().rows[0]["ratio"], Scalar::Real(3.0));
+}
+
+#[test]
+fn a_hook_sees_an_integer_for_a_real_field_as_real() {
+    struct Sees(Arc<Mutex<Vec<Scalar>>>);
+    impl Hooks for Sees {
+        fn before_create(&mut self, _c: &str, row: Row) -> Result<Row, HookError> {
+            self.0.lock().unwrap().push(row["ratio"].clone());
+            Ok(row)
+        }
+        fn before_update(&mut self, _c: &str, new: Row, _old: &Row) -> Result<Row, HookError> {
+            Ok(new)
+        }
+    }
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = open_recording(dir.path(), Box::new(move || Box::new(Sees(sink))));
+    db.write(&alice(), vec![score("s1", Scalar::Int(1), Scalar::Int(2))]).unwrap();
+    assert_eq!(*seen.lock().unwrap(), vec![Scalar::Real(2.0)]);
 }
