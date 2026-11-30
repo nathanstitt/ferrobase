@@ -3,11 +3,11 @@ use std::{collections::VecDeque, future::IntoFuture, sync::Arc, time::Duration};
 
 use ferrobase_data::{Database, HooksFactory, Options, Schema};
 use futures_util::{SinkExt, StreamExt};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::net::TcpStream;
-use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
 
-use crate::server::{router, Hub};
+use crate::server::{Hub, router};
 
 const TIME_LIMIT: Duration = Duration::from_secs(2);
 

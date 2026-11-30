@@ -2,8 +2,8 @@
 use std::time::Duration;
 
 use ferrobase_data::{Hooks, HooksFactory, NoHooks};
-use ferrobase_sync::test_support::{start, start_with_commit_buffer, Client, TestServer};
-use serde_json::{json, Value};
+use ferrobase_sync::test_support::{Client, TestServer, start, start_with_commit_buffer};
+use serde_json::{Value, json};
 
 const SCHEMA: &str = r#"{
     "collections": {
@@ -366,7 +366,7 @@ async fn a_connection_that_ends_leaves_the_hub() {
 
 /// The handshake status for a request with the given `Origin` header, or none.
 async fn handshake(port: u16, origin: Option<&str>) -> Result<(), u16> {
-    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Error};
+    use tokio_tungstenite::tungstenite::{Error, client::IntoClientRequest};
     let mut request = format!("ws://127.0.0.1:{port}/ws").into_client_request().unwrap();
     if let Some(origin) = origin {
         request.headers_mut().insert("Origin", origin.parse().unwrap());

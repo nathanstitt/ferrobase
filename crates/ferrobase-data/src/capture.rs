@@ -4,7 +4,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 
-use rusqlite::{hooks::PreUpdateCase, types::ValueRef, Connection};
+use rusqlite::{Connection, hooks::PreUpdateCase, types::ValueRef};
 
 use crate::{
     database::Change,

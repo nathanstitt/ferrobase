@@ -206,11 +206,7 @@ impl Expr {
     fn check_condition(&self) -> Result<(), ExprError> {
         match self {
             Expr::Eq(a, b) | Expr::Ne(a, b) | Expr::Lt(a, b) | Expr::Lte(a, b) | Expr::Gt(a, b) | Expr::Gte(a, b) => {
-                if a.is_operand() && b.is_operand() {
-                    Ok(())
-                } else {
-                    Err(ExprError::NotAnOperand)
-                }
+                if a.is_operand() && b.is_operand() { Ok(()) } else { Err(ExprError::NotAnOperand) }
             }
             Expr::And(items) | Expr::Or(items) => items.iter().try_for_each(Expr::check_condition),
             Expr::Not(inner) => inner.check_condition(),

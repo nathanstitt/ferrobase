@@ -6,19 +6,19 @@ use std::{
 };
 
 use rolldown::{
+    Bundler, BundlerOptions, BundlerTransformOptions, Either, InputItem, JsxOptions, OutputFormat, Platform, RawMinifyOptions,
+    ResolveOptions,
     plugin::{
         __inner::Pluginable, HookLoadArgs, HookLoadOutput, HookLoadReturn, HookResolveIdArgs, HookResolveIdOutput, HookResolveIdReturn,
         HookTransformArgs, HookTransformOutput, HookTransformReturn, HookUsage, Plugin, PluginContext, SharedLoadPluginContext,
         SharedTransformPluginContext,
     },
-    Bundler, BundlerOptions, BundlerTransformOptions, Either, InputItem, JsxOptions, OutputFormat, Platform, RawMinifyOptions,
-    ResolveOptions,
 };
 use rolldown_error::{BuildDiagnostic, DiagnosticOptions};
 
 use tracing::Instrument;
 
-use crate::error::{io, BuildError};
+use crate::error::{BuildError, io};
 
 const ENTRY: &str = "virtual:one-entry";
 const ENTRY_RESOLVED: &str = "\0virtual:one-entry";

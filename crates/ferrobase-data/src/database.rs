@@ -4,16 +4,16 @@ use std::{
     panic::AssertUnwindSafe,
     path::{Path, PathBuf},
     sync::{
-        mpsc::{self, Sender},
         Arc, Mutex,
+        mpsc::{self, Sender},
     },
     thread::JoinHandle,
 };
 
-use rusqlite::{types::ValueRef, Connection, TransactionBehavior};
+use rusqlite::{Connection, TransactionBehavior, types::ValueRef};
 
 use crate::{
-    capture::{load_columns, to_changes, Capture},
+    capture::{Capture, load_columns, to_changes},
     expr::{Expr, ExprError},
     scalar::{Row, Scalar, User},
     schema::{Collection, FieldType, Schema, SchemaError},
@@ -485,10 +485,8 @@ fn check_types(name: &str, spec: &Collection, row: &Row, complete: bool) -> Resu
     if matches!(row.get("id"), Some(Scalar::Null)) {
         return Err(invalid("field \"id\" must not be null".into()));
     }
-    if complete {
-        if let Some(field) = spec.fields.keys().find(|field| !row.contains_key(*field)) {
-            return Err(invalid(format!("field \"{field}\" is missing")));
-        }
+    if complete && let Some(field) = spec.fields.keys().find(|field| !row.contains_key(*field)) {
+        return Err(invalid(format!("field \"{field}\" is missing")));
     }
     Ok(())
 }
@@ -565,11 +563,7 @@ fn delete_row(conn: &Connection, name: &str, id: &str) -> Result<(), WriteError>
 }
 
 fn expect_one(changed: usize, name: &str, id: &str) -> Result<(), WriteError> {
-    if changed == 1 {
-        Ok(())
-    } else {
-        Err(WriteError::NotFound { collection: name.to_string(), id: id.to_string() })
-    }
+    if changed == 1 { Ok(()) } else { Err(WriteError::NotFound { collection: name.to_string(), id: id.to_string() }) }
 }
 
 fn apply(conn: &Connection, schema: &Schema, hooks: &mut dyn Hooks, user: &User, op: Op) -> Result<(), WriteError> {

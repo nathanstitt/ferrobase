@@ -7,31 +7,31 @@
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{
-        atomic::{AtomicU64, Ordering},
         Arc, Mutex, MutexGuard, OnceLock,
+        atomic::{AtomicU64, Ordering},
     },
 };
 
 use axum::{
+    Router,
     extract::{
-        ws::{Message, WebSocket, WebSocketUpgrade},
         State,
+        ws::{Message, WebSocket, WebSocketUpgrade},
     },
-    http::{header, HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::get,
-    Router,
 };
 use ferrobase_data::{Commit, Database, Expr, Op, User};
 use tokio::sync::{
     mpsc::{self, error::TrySendError},
     oneshot,
 };
-use tracing::{field::Empty, Instrument, Span};
+use tracing::{Instrument, Span, field::Empty};
 
 use crate::{
     matching::event_for,
-    protocol::{parse_failure, ClientMessage, ErrorBody, Event, ServerMessage},
+    protocol::{ClientMessage, ErrorBody, Event, ServerMessage, parse_failure},
 };
 
 /// The most commits that one connection's channel holds. A connection whose task falls this far
@@ -146,10 +146,10 @@ pub fn router(hub: Arc<Hub>) -> Router {
 /// that a developer opens could connect to the local server (which has no authentication yet) and
 /// read and write its data. A request with no `Origin` header comes from a client that is not a browser.
 async fn upgrade(headers: HeaderMap, socket: WebSocketUpgrade, State(hub): State<Arc<Hub>>) -> Response {
-    if let Some(origin) = headers.get(header::ORIGIN) {
-        if !origin.to_str().is_ok_and(origin_allowed) {
-            return StatusCode::FORBIDDEN.into_response();
-        }
+    if let Some(origin) = headers.get(header::ORIGIN)
+        && !origin.to_str().is_ok_and(origin_allowed)
+    {
+        return StatusCode::FORBIDDEN.into_response();
     }
     let id = hub.next_connection_id();
     let span = tracing::debug_span!("connection", id, user.id = Empty);

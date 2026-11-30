@@ -5,7 +5,7 @@ mod http;
 
 use std::{io::Write, path::PathBuf, sync::Arc, time::Duration};
 
-use anyhow::{bail, Context};
+use anyhow::{Context, bail};
 use app::App;
 use clap::{Parser, Subcommand};
 use ferrobase_data::{Database, Options, User};
@@ -80,7 +80,9 @@ async fn run(command: Command) -> anyhow::Result<()> {
         }
         Command::Serve { app, data, port, insecure_dev_auth } => {
             if !insecure_dev_auth {
-                bail!("the thin slice has no authentication. Start with --insecure-dev-auth to accept an unverified user id from each client. Do not use it outside development.");
+                bail!(
+                    "the thin slice has no authentication. Start with --insecure-dev-auth to accept an unverified user id from each client. Do not use it outside development."
+                );
             }
             serve(&app, &data, port).await
         }

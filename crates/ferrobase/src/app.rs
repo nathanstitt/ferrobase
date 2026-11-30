@@ -1,7 +1,7 @@
 //! An app directory: its packages and the merged schema.
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Context};
+use anyhow::{Context, bail};
 use ferrobase_data::Schema;
 
 pub struct Package {

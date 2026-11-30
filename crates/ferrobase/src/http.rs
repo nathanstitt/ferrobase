@@ -5,12 +5,12 @@ use std::{
 };
 
 use axum::{
-    body::Body,
-    http::{header, StatusCode, Uri},
-    response::{IntoResponse, Response},
     Router,
+    body::Body,
+    http::{StatusCode, Uri, header},
+    response::{IntoResponse, Response},
 };
-use ferrobase_sync::server::{router, Hub};
+use ferrobase_sync::server::{Hub, router};
 
 pub fn app_router(hub: Arc<Hub>, web: PathBuf) -> Router {
     router(hub).fallback(move |uri: Uri| {

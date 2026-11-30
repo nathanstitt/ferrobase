@@ -86,10 +86,10 @@ fn a_filter_cannot_use_a_user_value_or_an_unknown_field() {
 #[test]
 fn a_schema_with_a_bad_name_or_a_rule_on_an_unknown_field_is_refused() {
     assert!(Schema::from_json(r#"{"collections":{"Notes; DROP":{"fields":{"id":"text"},"rules":{}}}}"#).is_err());
-    assert!(Schema::from_json(
-        r#"{"collections":{"notes":{"fields":{"id":"text"},"rules":{"read":{"eq":[{"field":"nope"},{"value":1}]}}}}}"#
-    )
-    .is_err());
+    assert!(
+        Schema::from_json(r#"{"collections":{"notes":{"fields":{"id":"text"},"rules":{"read":{"eq":[{"field":"nope"},{"value":1}]}}}}}"#)
+            .is_err()
+    );
     assert!(
         Schema::from_json(r#"{"collections":{"notes":{"fields":{"title":"text"},"rules":{}}}}"#).is_err(),
         "a collection needs an id field"

@@ -5,4 +5,4 @@ mod web;
 
 pub use error::BuildError;
 pub use server_bundle::build_server_bundle;
-pub use web::{build_web, WebOutput};
+pub use web::{WebOutput, build_web};

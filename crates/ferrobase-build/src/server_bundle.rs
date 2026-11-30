@@ -5,16 +5,16 @@ use std::{
 };
 
 use rolldown::{
+    Bundler, BundlerOptions, BundlerTransformOptions, InputItem, OutputFormat, Platform, ResolveOptions,
     plugin::{
         __inner::Pluginable, HookLoadArgs, HookLoadOutput, HookLoadReturn, HookResolveIdArgs, HookResolveIdOutput, HookResolveIdReturn,
         HookUsage, Plugin, PluginContext, SharedLoadPluginContext,
     },
-    Bundler, BundlerOptions, BundlerTransformOptions, InputItem, OutputFormat, Platform, ResolveOptions,
 };
 
 use tracing::Instrument;
 
-use crate::error::{io, BuildError};
+use crate::error::{BuildError, io};
 
 const ENTRY: &str = "virtual:ferrobase-hooks";
 const ENTRY_RESOLVED: &str = "\0virtual:ferrobase-hooks";
