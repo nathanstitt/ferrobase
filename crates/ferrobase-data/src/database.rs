@@ -35,6 +35,7 @@ pub struct Commit {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum HookError {
     Rejected(String),
     Timeout,
@@ -82,6 +83,7 @@ pub struct Snapshot {
 /// It derives `Clone` and `PartialEq` because it crosses a channel and tests compare it, so a
 /// storage cause is kept as text, not as a source error.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
+#[non_exhaustive]
 pub enum QueryError {
     #[error("unknown collection \"{0}\"")]
     UnknownCollection(String),
@@ -89,6 +91,18 @@ pub enum QueryError {
     InvalidExpression(ExprError),
     #[error("storage error: {0}")]
     Storage(String),
+}
+
+impl QueryError {
+    /// The error code that a client sees.
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        match self {
+            QueryError::UnknownCollection(_) => "unknown_collection",
+            QueryError::InvalidExpression(_) => "invalid_expression",
+            QueryError::Storage(_) => "storage",
+        }
+    }
 }
 
 fn storage(error: impl std::fmt::Display) -> QueryError {
@@ -108,6 +122,7 @@ pub enum Op {
 /// It derives `Clone` and `PartialEq` because it crosses the writer thread's channel and tests
 /// compare it, so a storage cause is kept as text, not as a source error.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
+#[non_exhaustive]
 pub enum WriteError {
     #[error("unknown collection \"{0}\"")]
     UnknownCollection(String),
@@ -128,6 +143,7 @@ pub enum WriteError {
 }
 
 impl WriteError {
+    #[must_use]
     pub fn code(&self) -> &'static str {
         match self {
             WriteError::UnknownCollection(_) => "unknown_collection",
@@ -144,6 +160,7 @@ impl WriteError {
 
 /// Why `Database::open` failed.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum OpenError {
     /// The schema did not pass `Schema::validate`.
     #[error(transparent)]
@@ -166,6 +183,7 @@ pub enum OpenError {
 
 /// Why `Database::migrate` failed. A failed migration file rolls back and stops the run.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum MigrateError {
     #[error("cannot read the migrations directory {}", dir.display())]
     ReadDir { dir: PathBuf, source: std::io::Error },
@@ -189,6 +207,7 @@ pub enum MigrateError {
 
 /// One way in which the tables differ from the schema.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum TableProblem {
     #[error("collection \"{collection}\" has no table; a migration must create it")]
     NoTable { collection: String },
@@ -198,6 +217,7 @@ pub enum TableProblem {
 
 /// Why `Database::check_tables` failed.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum TableCheckError {
     #[error("cannot read the tables")]
     Read(#[source] QueryError),

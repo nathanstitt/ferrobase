@@ -28,6 +28,7 @@ pub enum Expr {
 const MAX_NODES: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
+#[non_exhaustive]
 pub enum ExprError {
     #[error("unknown field \"{0}\"")]
     UnknownField(String),
@@ -226,6 +227,7 @@ impl Expr {
     }
 
     /// A tree that `check` rejects for its shape or size is false: it fails closed.
+    #[must_use]
     pub fn eval(&self, row: &Row, user: &User) -> bool {
         self.check_shape().is_ok() && self.eval_condition(row, user)
     }
@@ -249,6 +251,7 @@ impl Expr {
 
     /// SQL text with `?` placeholders, and the values to bind, in order. A tree that `check` rejects for its
     /// shape or size gives `(0)`: it fails closed. Call `check` first: a field name goes into the text as a quoted identifier.
+    #[must_use]
     pub fn to_sql(&self, user: &User) -> (String, Vec<Scalar>) {
         if self.check_shape().is_err() {
             return ("(0)".to_string(), vec![]);

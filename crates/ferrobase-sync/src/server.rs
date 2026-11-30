@@ -22,7 +22,7 @@ use axum::{
     routing::get,
     Router,
 };
-use ferrobase_data::{Commit, Database, Expr, Op, QueryError, User};
+use ferrobase_data::{Commit, Database, Expr, Op, User};
 use tokio::sync::{
     mpsc::{self, error::TrySendError},
     oneshot,
@@ -79,6 +79,7 @@ impl Hub {
     /// For `ferrobase_data::Options`. It runs on the writer thread and never waits: a connection
     /// whose channel is full is removed and its socket closed, so the client reconnects and takes new
     /// snapshots. A connection that has gone is removed too.
+    #[must_use = "the callback does nothing until it is put in the database options"]
     pub fn on_commit(&self) -> Box<dyn Fn(Arc<Commit>) + Send> {
         let connections = self.connections.clone();
         Box::new(move |commit| {
@@ -111,6 +112,7 @@ impl Hub {
 }
 
 /// Removes the connection from the hub on every way out of its task.
+#[must_use = "dropping the registration removes the connection from the hub"]
 struct Registration {
     connections: Connections,
     id: u64,
@@ -203,15 +205,6 @@ fn record_failure(code: &str, message: &str) {
     } else {
         tracing::debug!(code, "refused");
     }
-}
-
-fn query_error(error: &QueryError) -> (&'static str, String) {
-    let code = match error {
-        QueryError::UnknownCollection(_) => "unknown_collection",
-        QueryError::InvalidExpression(_) => "invalid_expression",
-        QueryError::Storage(_) => "storage",
-    };
-    (code, error.to_string())
 }
 
 impl Connection {
@@ -308,7 +301,7 @@ impl Connection {
         let snapshot = match snapshot {
             Ok(Ok(snapshot)) => snapshot,
             Ok(Err(failure)) => {
-                let (code, message) = query_error(&failure);
+                let (code, message) = (failure.code(), failure.to_string());
                 record_failure(code, &message);
                 return vec![error(code, message, Some(id))];
             }

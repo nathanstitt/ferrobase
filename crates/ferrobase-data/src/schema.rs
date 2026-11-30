@@ -48,6 +48,7 @@ pub struct Schema {
 }
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
+#[non_exhaustive]
 pub enum SchemaError {
     #[error("the schema is not valid JSON for a schema: {0}")]
     Parse(String),

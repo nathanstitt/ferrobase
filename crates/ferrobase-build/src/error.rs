@@ -5,6 +5,7 @@ use rolldown_error::BatchedBuildDiagnostic;
 
 /// Why `build_web` or `build_server_bundle` failed.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum BuildError {
     #[error("cannot read the app directory {}", path.display())]
     AppDir { path: PathBuf, source: std::io::Error },

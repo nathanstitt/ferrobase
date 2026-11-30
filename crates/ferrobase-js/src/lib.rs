@@ -57,6 +57,7 @@ const CONSOLE: &str = r#"
 
 /// Why `HookRuntime::new` or `with_limits` failed.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum LoadError {
     /// QuickJS itself failed: making the runtime, the context or the console.
     #[error("the QuickJS engine failed")]
@@ -125,8 +126,8 @@ impl HookRuntime {
         let result = self.run(collection, hook, row, old);
         let outcome = match &result {
             Ok(_) => "ok",
-            Err(HookError::Rejected(_)) => "rejected",
             Err(HookError::Timeout) => "timeout",
+            Err(_) => "rejected",
         };
         span.record("duration_us", u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX));
         span.record("outcome", outcome);
