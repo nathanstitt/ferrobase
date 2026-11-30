@@ -77,7 +77,7 @@ fn app_with(packages: &[(&str, &str)]) -> tempfile::TempDir {
 }
 
 async fn load_error(source: &str) -> String {
-    let dir = app_with(&[("notes", source)]);
+    let dir = app_with(&[("billing", source)]);
     let bundle = ferrobase_build::build_server_bundle(dir.path()).await.unwrap();
     match ferrobase_js::HookRuntime::new(&bundle, std::time::Duration::from_millis(100)) {
         Ok(_) => panic!("the bundle must not load: {source}"),
@@ -93,22 +93,23 @@ async fn a_default_export_that_is_not_a_plain_object_fails_with_the_package_name
         "export default 5\n",
         "export default 'text'\n",
         "export default []\n",
+        "export default true\n",
         "export default () => ({})\n",
     ] {
         let error = load_error(source).await;
-        assert!(error.contains("notes") && error.contains("defineHooks"), "{source}: {error}");
+        assert!(error.contains("billing") && error.contains("defineHooks"), "{source}: {error}");
     }
 }
 
 #[tokio::test]
 async fn bad_collection_hooks_fail_with_package_collection_and_key() {
     let hooks = "import { defineHooks } from 'ferrobase:server'\n";
-    let error = load_error(&format!("{hooks}export default defineHooks({{ notes: 5 }})\n")).await;
-    assert!(error.contains("notes") && error.contains("got 5"), "{error}");
-    let error = load_error(&format!("{hooks}export default defineHooks({{ notes: {{ beforeCrate(row) {{ return row }} }} }})\n")).await;
-    assert!(error.contains("notes") && error.contains("beforeCrate"), "{error}");
-    let error = load_error(&format!("{hooks}export default defineHooks({{ notes: {{ beforeCreate: 'no' }} }})\n")).await;
-    assert!(error.contains("notes") && error.contains("beforeCreate"), "{error}");
+    let error = load_error(&format!("{hooks}export default defineHooks({{ invoices: 5 }})\n")).await;
+    assert!(error.contains("billing") && error.contains("invoices") && error.contains("got 5"), "{error}");
+    let error = load_error(&format!("{hooks}export default defineHooks({{ invoices: {{ beforeCrate(row) {{ return row }} }} }})\n")).await;
+    assert!(error.contains("billing") && error.contains("invoices") && error.contains("beforeCrate"), "{error}");
+    let error = load_error(&format!("{hooks}export default defineHooks({{ invoices: {{ beforeCreate: 'no' }} }})\n")).await;
+    assert!(error.contains("billing") && error.contains("invoices") && error.contains("beforeCreate"), "{error}");
 }
 
 #[tokio::test]
@@ -131,10 +132,10 @@ async fn a_collection_named_constructor_works_and_a_bad_collection_name_fails() 
     assert_eq!(runtime.before_create("constructor", row).unwrap()["title"], ferrobase_data::Scalar::Text("set".into()));
 
     let hooks = "import { defineHooks } from 'ferrobase:server'\n";
-    let error = load_error(&format!("{hooks}export default defineHooks({{ Notes: {{ beforeCreate: (row) => row }} }})\n")).await;
-    assert!(error.contains("notes") && error.contains("Notes"), "{error}");
+    let error = load_error(&format!("{hooks}export default defineHooks({{ Invoices: {{ beforeCreate: (row) => row }} }})\n")).await;
+    assert!(error.contains("billing") && error.contains("Invoices"), "{error}");
     let error = load_error(&format!("{hooks}export default defineHooks(JSON.parse('{{\"__proto__\": {{}}}}'))\n")).await;
-    assert!(error.contains("notes") && error.contains("__proto__"), "{error}");
+    assert!(error.contains("billing") && error.contains("__proto__"), "{error}");
 }
 
 #[tokio::test]
@@ -146,4 +147,33 @@ async fn no_default_export_and_a_missing_side_effect_import_are_build_errors() {
     let dir = app_with(&[("side", "import './nope'\nexport default {}\n")]);
     let error = ferrobase_build::build_server_bundle(dir.path()).await.unwrap_err();
     assert!(format!("{error:#}").contains("nope"), "{error:#}");
+}
+
+#[tokio::test]
+async fn a_non_plain_prototype_fails_instead_of_dropping_hooks() {
+    let hooks = "import { defineHooks } from 'ferrobase:server'\n";
+    for source in [
+        "defineHooks({ __proto__: { invoices: { beforeCreate(row) { return row } } } })",
+        "defineHooks(Object.create({ invoices: {} }))",
+    ] {
+        let error = load_error(&format!("{hooks}export default {source}\n")).await;
+        assert!(error.contains("billing") && error.contains("defineHooks"), "{source}: {error}");
+    }
+    let error = load_error(&format!(
+        "{hooks}export default defineHooks({{ invoices: Object.create({{ beforeCreate(row) {{ return row }} }}) }})\n"
+    ))
+    .await;
+    assert!(error.contains("billing") && error.contains("invoices"), "{error}");
+}
+
+#[tokio::test]
+async fn a_package_directory_name_is_never_run_as_code() {
+    let name = "a'); globalThis.hacked = 1; ('";
+    let source = "import { defineHooks } from 'ferrobase:server'\nexport default defineHooks({ invoices: { beforeCreate: (row) => ({ ...row, hacked: String(globalThis.hacked) }) } })\n";
+    let dir = app_with(&[(name, source)]);
+    let bundle = ferrobase_build::build_server_bundle(dir.path()).await.unwrap();
+    let mut runtime = ferrobase_js::HookRuntime::new(&bundle, std::time::Duration::from_millis(100)).unwrap();
+    use ferrobase_data::Hooks;
+    let row: ferrobase_data::Row = [("id".to_string(), ferrobase_data::Scalar::Text("n1".into()))].into();
+    assert_eq!(runtime.before_create("invoices", row).unwrap()["hacked"], ferrobase_data::Scalar::Text("undefined".into()));
 }

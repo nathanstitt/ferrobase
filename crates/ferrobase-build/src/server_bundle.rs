@@ -53,7 +53,12 @@ fn entry_code(files: &[(String, PathBuf)]) -> anyhow::Result<String> {
 /// dropped hook lets a write through that the app developer meant to reject. The two tables have
 /// no prototype, so a collection named `constructor` is an ordinary key.
 const ENTRY_CHECKS: &str = r"
-const isPlainObject = (value) => typeof value === 'object' && value !== null && !Array.isArray(value)
+// The prototype check matters: Object.keys ignores inherited keys, so an object that inherits its hooks would load with none.
+const isPlainObject = (value) => {
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
+    const proto = Object.getPrototypeOf(value)
+    return proto === Object.prototype || proto === null
+}
 const describe = (value) => (typeof value === 'string' ? JSON.stringify(value) : typeof value === 'function' ? 'a function' : Array.isArray(value) ? 'an array' : String(value))
 const table = Object.create(null)
 const owners = Object.create(null)
