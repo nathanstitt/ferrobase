@@ -599,6 +599,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrobase-js"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "ferrobase-data",
+ "rquickjs",
+ "serde_json",
+]
+
+[[package]]
 name = "filetime"
 version = "0.2.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"

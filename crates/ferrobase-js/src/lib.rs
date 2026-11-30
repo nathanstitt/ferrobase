@@ -1,0 +1,156 @@
+//! Runs package server code (one bundled script) in QuickJS and exposes it as
+//! `ferrobase_data::Hooks`. A row crosses the boundary as JSON text only, so no
+//! value is ever part of script text.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::anyhow;
+use ferrobase_data::{HookError, Hooks, Row, Scalar};
+use serde_json::Value;
+use rquickjs::{Context, Ctx, Function, Runtime};
+
+const MEMORY_LIMIT: usize = 64 * 1024 * 1024;
+
+/// A fixed script; the collection, hook name and rows are arguments, never text.
+const GLUE: &str = r#"
+(collection, hook, rowJson, oldJson) => {
+    const fn = globalThis.__ferrobaseHooks?.[collection]?.[hook]
+    if (typeof fn !== 'function') return rowJson
+    const result = fn(JSON.parse(rowJson), oldJson == null ? undefined : JSON.parse(oldJson))
+    if (result === null || typeof result !== 'object' || Array.isArray(result)) {
+        throw new Error(`${collection}.${hook} must return the row (an object)`)
+    }
+    return JSON.stringify(result)
+}
+"#;
+
+pub struct HookRuntime {
+    // The runtime must outlive the context and owns the interrupt handler.
+    _runtime: Runtime,
+    context: Context,
+    limit: Duration,
+    deadline: Arc<Mutex<Option<Instant>>>,
+    interrupted: Arc<AtomicBool>,
+}
+
+impl HookRuntime {
+    pub fn new(bundle: &str, limit: Duration) -> anyhow::Result<HookRuntime> {
+        let runtime = Runtime::new()?;
+        runtime.set_memory_limit(MEMORY_LIMIT);
+        let deadline: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+        let interrupted = Arc::new(AtomicBool::new(false));
+        {
+            let deadline = deadline.clone();
+            let interrupted = interrupted.clone();
+            runtime.set_interrupt_handler(Some(Box::new(move || {
+                let past = deadline
+                    .lock()
+                    .map(|d| d.is_some_and(|d| Instant::now() >= d))
+                    .unwrap_or(true);
+                if past {
+                    interrupted.store(true, Ordering::SeqCst);
+                }
+                past
+            })));
+        }
+        let context = Context::full(&runtime)?;
+        *deadline.lock().map_err(|_| anyhow!("deadline lock poisoned"))? = Some(Instant::now() + limit);
+        context.with(|ctx| -> anyhow::Result<()> {
+            let console = rquickjs::Object::new(ctx.clone())?;
+            console.set(
+                "log",
+                Function::new(ctx.clone(), |message: String| eprintln!("[hook] {message}"))?,
+            )?;
+            ctx.globals().set("console", console)?;
+            ctx.eval::<(), _>(bundle)
+                .map_err(|e| anyhow!("hook bundle failed to load: {}", describe(&ctx, e)))?;
+            let glue: Function = ctx
+                .eval(GLUE)
+                .map_err(|e| anyhow!("hook glue failed to load: {}", describe(&ctx, e)))?;
+            ctx.globals().set("__ferrobaseCall", glue)?;
+            Ok(())
+        })?;
+        *deadline.lock().map_err(|_| anyhow!("deadline lock poisoned"))? = None;
+        Ok(HookRuntime { _runtime: runtime, context, limit, deadline, interrupted })
+    }
+
+    fn call(&mut self, collection: &str, hook: &str, row: &Row, old: Option<&Row>) -> Result<Row, HookError> {
+        let row_json = to_json(row)?;
+        let old_json = old.map(to_json).transpose()?;
+        *self.deadline.lock().map_err(poisoned)? = Some(Instant::now() + self.limit);
+        self.interrupted.store(false, Ordering::SeqCst);
+        let outcome = self.context.with(|ctx| -> Result<String, String> {
+            let call: Function = ctx.globals().get("__ferrobaseCall").map_err(|e| e.to_string())?;
+            call.call::<_, String>((collection, hook, row_json, old_json))
+                .map_err(|e| describe(&ctx, e))
+        });
+        *self.deadline.lock().map_err(poisoned)? = None;
+        match outcome {
+            Ok(json) => parse_row(&json)
+                .map_err(|e| HookError::Rejected(format!("{collection}.{hook} returned a row that cannot be stored: {e}"))),
+            Err(_) if self.interrupted.load(Ordering::SeqCst) => Err(HookError::Timeout),
+            Err(message) => Err(HookError::Rejected(message)),
+        }
+    }
+}
+
+impl Hooks for HookRuntime {
+    fn before_create(&mut self, collection: &str, row: Row) -> Result<Row, HookError> {
+        self.call(collection, "beforeCreate", &row, None)
+    }
+
+    fn before_update(&mut self, collection: &str, new: Row, old: &Row) -> Result<Row, HookError> {
+        self.call(collection, "beforeUpdate", &new, Some(old))
+    }
+}
+
+/// Converts by hand instead of deserializing `Row`: serde's untagged enums cannot read
+/// numbers when any crate in the build turns on serde_json's `arbitrary_precision`.
+fn parse_row(json: &str) -> Result<Row, String> {
+    let Value::Object(fields) = serde_json::from_str(json).map_err(|e| e.to_string())? else {
+        return Err("the hook result is not an object".into());
+    };
+    fields
+        .into_iter()
+        .map(|(name, value)| {
+            let scalar = match value {
+                Value::Null => Scalar::Null,
+                Value::Bool(b) => Scalar::Bool(b),
+                Value::String(text) => Scalar::Text(text),
+                Value::Number(n) => match n.as_i64() {
+                    Some(int) => Scalar::Int(int),
+                    None => Scalar::Real(n.as_f64().ok_or_else(|| format!("{name} is not a usable number"))?),
+                },
+                Value::Array(_) | Value::Object(_) => {
+                    return Err(format!("{name} must be a string, number, boolean or null"))
+                }
+            };
+            Ok((name, scalar))
+        })
+        .collect()
+}
+
+fn to_json(row: &Row) -> Result<String, HookError> {
+    serde_json::to_string(row).map_err(|e| HookError::Rejected(format!("row cannot be sent to a hook: {e}")))
+}
+
+fn poisoned<T>(_: T) -> HookError {
+    HookError::Rejected("hook runtime state is poisoned".into())
+}
+
+/// The message of a thrown JS value, or the Rust-side error text when nothing was thrown.
+fn describe(ctx: &Ctx<'_>, error: rquickjs::Error) -> String {
+    if !matches!(error, rquickjs::Error::Exception) {
+        return error.to_string();
+    }
+    let thrown = ctx.catch();
+    if let Some(message) = thrown.as_exception().and_then(|e| e.message()) {
+        return message;
+    }
+    thrown
+        .into_string()
+        .and_then(|s| s.to_string().ok())
+        .unwrap_or_else(|| "hook threw a non-error value".into())
+}
