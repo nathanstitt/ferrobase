@@ -71,8 +71,12 @@ fn compare_int_real(i: i64, r: f64) -> Option<Ordering> {
     if r < -9_223_372_036_854_775_808.0 {
         return Some(Ordering::Greater);
     }
-    let whole = r.trunc();
-    match i.cmp(&(whole as i64)) {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the checks above keep r inside the i64 range and trunc leaves a whole number, so the cast is exact"
+    )]
+    let whole = r.trunc() as i64;
+    match i.cmp(&whole) {
         Ordering::Equal => 0.0f64.partial_cmp(&r.fract()),
         other => Some(other),
     }

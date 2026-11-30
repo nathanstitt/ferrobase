@@ -216,6 +216,10 @@ fn check_types(name: &str, spec: &Collection, row: &Row, complete: bool) -> Resu
 }
 
 /// JSON and JavaScript do not keep 2.0 apart from 2, so an integer for a real field becomes a real.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a real field holds an f64 like SQLite's REAL; an integer beyond 2^53 rounds, as SQLite rounds it"
+)]
 fn normalize(spec: &Collection, row: &mut Row) {
     for (field, value) in row.iter_mut() {
         if let (Some(FieldType::Real), Scalar::Int(int)) = (spec.fields.get(field), &*value) {
@@ -344,7 +348,7 @@ fn write_batch(conn: &mut Connection, schema: &Schema, hooks: &mut dyn Hooks, us
     let seq: i64 =
         tx.query_row("UPDATE _meta SET value = value + 1 WHERE key = 'seq' RETURNING value", [], |r| r.get(0)).map_err(write_storage)?;
     tx.commit().map_err(write_storage)?;
-    Ok(seq as u64)
+    u64::try_from(seq).map_err(|e| write_storage(format!("the sequence number {seq} is out of range: {e}")))
 }
 
 enum WriterCommand {
@@ -482,6 +486,10 @@ fn read_value(value: ValueRef<'_>, field_type: FieldType) -> Result<Scalar, Stri
         (ValueRef::Null, _) => Scalar::Null,
         (ValueRef::Integer(i), FieldType::Int) => Scalar::Int(i),
         (ValueRef::Integer(i), FieldType::Bool) => Scalar::Bool(i != 0),
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "a real field holds an f64 like SQLite's REAL; an integer beyond 2^53 rounds, as SQLite rounds it"
+        )]
         (ValueRef::Integer(i), FieldType::Real) => Scalar::Real(i as f64),
         (ValueRef::Real(r), FieldType::Real) => Scalar::Real(r),
         (ValueRef::Text(t), FieldType::Text) => Scalar::Text(String::from_utf8(t.to_vec()).map_err(|e| e.to_string())?),
@@ -511,7 +519,7 @@ fn select_rows(conn: &Connection, name: &str, collection: &Collection, sql: &str
 
 fn read_seq(conn: &Connection) -> Result<u64, QueryError> {
     let seq: i64 = conn.query_row("SELECT value FROM _meta WHERE key = 'seq'", [], |r| r.get(0)).map_err(storage)?;
-    Ok(seq as u64)
+    u64::try_from(seq).map_err(|e| storage(format!("the sequence number {seq} is out of range: {e}")))
 }
 
 impl Database {

@@ -98,6 +98,10 @@ fn to_row(values: Vec<Scalar>, names: &[String], collection: &crate::schema::Col
         .map(|(name, value)| {
             let value = match (collection.fields.get(name), value) {
                 (Some(FieldType::Bool), Scalar::Int(i)) => Scalar::Bool(i != 0),
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "a real field holds an f64 like SQLite's REAL; an integer beyond 2^53 rounds, as SQLite rounds it"
+                )]
                 (Some(FieldType::Real), Scalar::Int(i)) => Scalar::Real(i as f64),
                 (_, value) => value,
             };

@@ -54,6 +54,12 @@ implicit_clone = "warn"
 inefficient_to_string = "warn"
 cloned_instead_of_copied = "warn"
 redundant_else = "warn"
+# Numeric casts: each `as` that remains states why it is correct (see num-cast-try-from).
+cast_lossless = "warn"
+cast_possible_truncation = "warn"
+cast_possible_wrap = "warn"
+cast_precision_loss = "warn"
+cast_sign_loss = "warn"
 
 [profile.release]
 debug = false
