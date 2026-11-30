@@ -702,13 +702,13 @@ dependencies = [
 name = "ferrobase-build"
 version = "0.0.1"
 dependencies = [
- "anyhow",
  "ferrobase-data",
  "ferrobase-js",
  "rolldown",
  "rolldown_error",
  "serde_json",
  "tempfile",
+ "thiserror",
  "tokio",
  "walkdir",
 ]
@@ -717,7 +717,6 @@ dependencies = [
 name = "ferrobase-data"
 version = "0.0.1"
 dependencies = [
- "anyhow",
  "proptest",
  "rusqlite",
  "serde",
@@ -730,10 +729,10 @@ dependencies = [
 name = "ferrobase-js"
 version = "0.0.1"
 dependencies = [
- "anyhow",
  "ferrobase-data",
  "rquickjs",
  "serde_json",
+ "thiserror",
 ]
 
 [[package]]

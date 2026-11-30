@@ -6,7 +6,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::anyhow;
 use ferrobase_data::{HookError, Hooks, Row, Scalar};
 use rquickjs::{Context, Ctx, Function, Runtime};
 use serde_json::Value;
@@ -56,6 +55,21 @@ const CONSOLE: &str = r#"
 }
 "#;
 
+/// Why `HookRuntime::new` or `with_limits` failed.
+#[derive(Debug, thiserror::Error)]
+pub enum LoadError {
+    /// QuickJS itself failed: making the runtime, the context or the console.
+    #[error("the QuickJS engine failed")]
+    Engine(#[from] rquickjs::Error),
+    /// The bundle threw, or ran past the load limit. The message is the thrown value's text.
+    #[error("hook bundle failed to load: {0}")]
+    Bundle(String),
+    #[error("hook glue failed to load: {0}")]
+    Glue(String),
+    #[error("the deadline lock is poisoned")]
+    Poisoned,
+}
+
 pub struct HookRuntime {
     // The runtime must outlive the context and owns the interrupt handler.
     _runtime: Runtime,
@@ -67,11 +81,11 @@ pub struct HookRuntime {
 
 impl HookRuntime {
     /// `limit` is the time limit for each hook call. Loading the bundle has its own, larger limit.
-    pub fn new(bundle: &str, limit: Duration) -> anyhow::Result<HookRuntime> {
+    pub fn new(bundle: &str, limit: Duration) -> Result<HookRuntime, LoadError> {
         HookRuntime::with_limits(bundle, LOAD_LIMIT, limit)
     }
 
-    pub fn with_limits(bundle: &str, load_limit: Duration, limit: Duration) -> anyhow::Result<HookRuntime> {
+    pub fn with_limits(bundle: &str, load_limit: Duration, limit: Duration) -> Result<HookRuntime, LoadError> {
         let runtime = Runtime::new()?;
         runtime.set_memory_limit(MEMORY_LIMIT);
         let deadline: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
@@ -88,18 +102,18 @@ impl HookRuntime {
             })));
         }
         let context = Context::full(&runtime)?;
-        *deadline.lock().map_err(|_| anyhow!("deadline lock poisoned"))? = Some(Instant::now() + load_limit);
-        context.with(|ctx| -> anyhow::Result<()> {
+        *deadline.lock().map_err(|_| LoadError::Poisoned)? = Some(Instant::now() + load_limit);
+        context.with(|ctx| -> Result<(), LoadError> {
             let native = Function::new(ctx.clone(), |line: String| eprintln!("[hook] {line}"))?;
             let make_console: Function = ctx.eval(CONSOLE)?;
             let console: rquickjs::Value = make_console.call((native,))?;
             ctx.globals().set("console", console)?;
-            ctx.eval::<(), _>(bundle).map_err(|e| anyhow!("hook bundle failed to load: {}", describe(&ctx, e)))?;
-            let glue: Function = ctx.eval(GLUE).map_err(|e| anyhow!("hook glue failed to load: {}", describe(&ctx, e)))?;
+            ctx.eval::<(), _>(bundle).map_err(|e| LoadError::Bundle(describe(&ctx, e)))?;
+            let glue: Function = ctx.eval(GLUE).map_err(|e| LoadError::Glue(describe(&ctx, e)))?;
             ctx.globals().set("__ferrobaseCall", glue)?;
             Ok(())
         })?;
-        *deadline.lock().map_err(|_| anyhow!("deadline lock poisoned"))? = None;
+        *deadline.lock().map_err(|_| LoadError::Poisoned)? = None;
         Ok(HookRuntime { _runtime: runtime, context, limit, deadline, interrupted })
     }
 

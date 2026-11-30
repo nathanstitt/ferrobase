@@ -16,6 +16,8 @@ use rolldown::{
 };
 use rolldown_error::{BuildDiagnostic, DiagnosticOptions};
 
+use crate::error::{io, BuildError};
+
 const ENTRY: &str = "virtual:one-entry";
 const ENTRY_RESOLVED: &str = "\0virtual:one-entry";
 /// vxrn's web resolve order: `.web.*` files win over the plain ones.
@@ -40,13 +42,14 @@ fn asset_file_name(stem: &str, ext: &str, bytes: &[u8]) -> String {
 /// Copies an imported asset to `<out>/assets/<name>-<hash>.<ext>` and returns its file name.
 /// Rolldown's `Asset` module type gives a URL relative to the chunk, which a page at `/second` cannot use,
 /// so the module exports an absolute URL instead.
-fn emit_asset(file: &Path, out: &Path) -> anyhow::Result<String> {
-    let bytes = std::fs::read(file)?;
+fn emit_asset(file: &Path, out: &Path) -> Result<String, BuildError> {
+    let bytes = std::fs::read(file).map_err(io("read", file))?;
     let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("asset");
     let ext = file.extension().and_then(|s| s.to_str()).unwrap_or("bin");
     let name = asset_file_name(stem, ext, &bytes);
-    std::fs::create_dir_all(out.join("assets"))?;
-    std::fs::write(out.join("assets").join(&name), bytes)?;
+    std::fs::create_dir_all(out.join("assets")).map_err(io("create", out.join("assets")))?;
+    let target = out.join("assets").join(&name);
+    std::fs::write(&target, bytes).map_err(io("write", target))?;
     Ok(name)
 }
 
@@ -195,11 +198,11 @@ const HTML_HEAD: &str = r#"<!DOCTYPE html><html><head><meta charset="utf-8"><met
 
 /// Ports One's SPA `index.html`: the globals One's client expects, then the entry chunk.
 /// `stylesheets` are URLs; with none there is no `<link>`.
-fn write_html(out: &Path, file_names: &[String], stylesheets: &[String]) -> anyhow::Result<()> {
-    let entry = file_names.iter().find(|name| name.starts_with("entry")).ok_or_else(|| anyhow::anyhow!("no entry chunk in the output"))?;
+fn write_html(out: &Path, file_names: &[String], stylesheets: &[String]) -> Result<(), BuildError> {
+    let entry = file_names.iter().find(|name| name.starts_with("entry")).ok_or(BuildError::NoEntryChunk)?;
     let links: String = stylesheets.iter().map(|href| format!("<link rel=\"stylesheet\" href=\"{href}\">\n")).collect();
     let html = format!("{HTML_HEAD}{links}<script type=\"module\" src=\"/assets/{entry}\"></script>\n</head><body></body></html>\n");
-    std::fs::write(out.join("index.html"), html)?;
+    std::fs::write(out.join("index.html"), html).map_err(io("write", out.join("index.html")))?;
     Ok(())
 }
 
@@ -235,13 +238,13 @@ fn options(app: &Path, out: &Path, minify: bool, shim: bool) -> BundlerOptions {
 
 /// Removes the files that an earlier build wrote: `assets/` (hashed names, so old ones never get replaced) and
 /// `index.html`. Nothing else, because `out` may be a directory that the user chose and that holds other files.
-fn clear_output(out: &Path) -> anyhow::Result<()> {
+fn clear_output(out: &Path) -> Result<(), BuildError> {
     match std::fs::remove_dir_all(out.join("assets")) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => anyhow::bail!("cannot clear {}: {e}", out.join("assets").display()),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(io("clear", out.join("assets"))(e)),
         _ => {}
     }
     match std::fs::remove_file(out.join("index.html")) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => anyhow::bail!("cannot clear {}: {e}", out.join("index.html").display()),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(io("clear", out.join("index.html"))(e)),
         _ => {}
     }
     Ok(())
@@ -272,9 +275,8 @@ fn is_dependency_missing_export(diagnostic: &BuildDiagnostic) -> bool {
     diagnostic.kind().to_string() == "MISSING_EXPORT" && diagnostic.id().is_some_and(|id| is_dependency(&id))
 }
 
-fn failure(diagnostics: &[BuildDiagnostic], app: &Path) -> anyhow::Error {
-    let lines: Vec<String> = diagnostics.iter().map(|d| describe(d, app)).collect();
-    anyhow::anyhow!("web build failed: {}", lines.join("; "))
+fn failure(diagnostics: &[BuildDiagnostic], app: &Path) -> BuildError {
+    BuildError::Web(diagnostics.iter().map(|d| describe(d, app)).collect())
 }
 
 struct Bundled {
@@ -282,11 +284,11 @@ struct Bundled {
     assets: Vec<String>,
 }
 
-async fn bundle(app: &Path, out: &Path, minify: bool, shim: bool) -> anyhow::Result<Result<Bundled, Vec<BuildDiagnostic>>> {
+async fn bundle(app: &Path, out: &Path, minify: bool, shim: bool) -> Result<Result<Bundled, Vec<BuildDiagnostic>>, BuildError> {
     clear_output(out)?;
     let assets = Arc::new(Mutex::new(Vec::new()));
     let plugin = Pluginable::new(OneEntryPlugin { app: app.to_path_buf(), out: out.to_path_buf(), assets: assets.clone() });
-    let mut bundler = Bundler::with_plugins(options(app, out, minify, shim), vec![Arc::new(plugin)])?;
+    let mut bundler = Bundler::with_plugins(options(app, out, minify, shim), vec![Arc::new(plugin)]).map_err(BuildError::Bundler)?;
     Ok(match bundler.write().await {
         Ok(output) => Ok(Bundled { output, assets: assets.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone() }),
         Err(errors) => Err(errors.into_vec()),
@@ -299,12 +301,12 @@ async fn bundle(app: &Path, out: &Path, minify: bool, shim: bool) -> anyhow::Res
 /// An import that does not resolve is an error. A missing export is an error when app code imports
 /// it; when only dependencies have missing exports, the build runs again with them shimmed (as
 /// `undefined`) and each one becomes a warning.
-pub async fn build_web(app: &Path, out: &Path, minify: bool) -> anyhow::Result<WebOutput> {
+pub async fn build_web(app: &Path, out: &Path, minify: bool) -> Result<WebOutput, BuildError> {
     // Rolldown resolves the imports of a dependency against paths that must not depend on the working directory.
-    let app = app.canonicalize().map_err(|e| anyhow::anyhow!("cannot read the app directory {}: {e}", app.display()))?;
+    let app = app.canonicalize().map_err(|source| BuildError::AppDir { path: app.to_path_buf(), source })?;
     let app = app.as_path();
-    std::fs::create_dir_all(out)?;
-    let out = out.canonicalize()?;
+    std::fs::create_dir_all(out).map_err(io("create", out))?;
+    let out = out.canonicalize().map_err(io("read", out))?;
     let mut warnings = Vec::new();
     let bundled = match bundle(app, &out, minify, false).await? {
         Ok(bundled) => bundled,

@@ -10,14 +10,13 @@ use std::{
     thread::JoinHandle,
 };
 
-use anyhow::Context;
 use rusqlite::{types::ValueRef, Connection, TransactionBehavior};
 
 use crate::{
     capture::{load_columns, to_changes, Capture},
     expr::{Expr, ExprError},
     scalar::{Row, Scalar, User},
-    schema::{Collection, FieldType, Schema},
+    schema::{Collection, FieldType, Schema, SchemaError},
 };
 
 const READERS: usize = 4;
@@ -78,6 +77,10 @@ pub struct Snapshot {
     pub seq: u64,
 }
 
+/// Why a query failed.
+///
+/// It derives `Clone` and `PartialEq` because it crosses a channel and tests compare it, so a
+/// storage cause is kept as text, not as a source error.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum QueryError {
     #[error("unknown collection \"{0}\"")]
@@ -100,6 +103,10 @@ pub enum Op {
     Delete { collection: String, id: String },
 }
 
+/// Why a write failed. `code` gives the error code that a client sees.
+///
+/// It derives `Clone` and `PartialEq` because it crosses the writer thread's channel and tests
+/// compare it, so a storage cause is kept as text, not as a source error.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum WriteError {
     #[error("unknown collection \"{0}\"")]
@@ -133,6 +140,94 @@ impl WriteError {
             WriteError::Storage(_) => "storage",
         }
     }
+}
+
+/// Why `Database::open` failed.
+#[derive(Debug, thiserror::Error)]
+pub enum OpenError {
+    /// The schema did not pass `Schema::validate`.
+    #[error(transparent)]
+    Schema(#[from] SchemaError),
+    #[error("cannot create the data directory {}", path.display())]
+    CreateDir { path: PathBuf, source: std::io::Error },
+    #[error("cannot open {}", path.display())]
+    Open { path: PathBuf, source: rusqlite::Error },
+    #[error("cannot set up {}", path.display())]
+    Setup { path: PathBuf, source: rusqlite::Error },
+    #[error("cannot open a reader on {}", path.display())]
+    Reader { path: PathBuf, source: rusqlite::Error },
+    #[error("cannot read the table columns")]
+    Columns(#[source] rusqlite::Error),
+    #[error("cannot start the writer thread")]
+    Spawn(#[source] std::io::Error),
+    #[error("the writer thread stopped before it was ready")]
+    WriterStopped,
+}
+
+/// Why `Database::migrate` failed. A failed migration file rolls back and stops the run.
+#[derive(Debug, thiserror::Error)]
+pub enum MigrateError {
+    #[error("cannot read the migrations directory {}", dir.display())]
+    ReadDir { dir: PathBuf, source: std::io::Error },
+    #[error("the migration file name {} is not valid UTF-8", path.display())]
+    FileName { path: PathBuf },
+    #[error("cannot read the migration ledger for {name}")]
+    Ledger { name: String, source: rusqlite::Error },
+    #[error("cannot read the migration {name}")]
+    ReadFile { name: String, source: std::io::Error },
+    /// The SQL of the file failed.
+    #[error("migration {name} of package \"{package}\" failed")]
+    Sql { package: String, name: String, source: rusqlite::Error },
+    /// Starting, recording or committing the migration's transaction failed.
+    #[error("migration {name}: cannot {step}")]
+    Transaction { name: String, step: &'static str, source: rusqlite::Error },
+    #[error("cannot read the table columns after the migration")]
+    Columns(#[source] rusqlite::Error),
+    #[error("the writer thread has stopped")]
+    WriterStopped,
+}
+
+/// One way in which the tables differ from the schema.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TableProblem {
+    #[error("collection \"{collection}\" has no table; a migration must create it")]
+    NoTable { collection: String },
+    #[error("collection \"{collection}\": the table has no column \"{column}\"; a migration must add it")]
+    NoColumn { collection: String, column: String },
+}
+
+/// Why `Database::check_tables` failed.
+#[derive(Debug, thiserror::Error)]
+pub enum TableCheckError {
+    #[error("cannot read the tables")]
+    Read(#[source] QueryError),
+    #[error("the tables do not match the schema: {}", join_problems(.0))]
+    Mismatch(Vec<TableProblem>),
+}
+
+fn join_problems(problems: &[TableProblem]) -> String {
+    problems.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")
+}
+
+/// A stored value that does not fit its field.
+#[derive(Debug, thiserror::Error)]
+enum ValueError {
+    #[error("a stored text value is not valid UTF-8")]
+    Utf8(#[source] std::string::FromUtf8Error),
+    #[error("a stored {stored:?} value does not fit the field type {expected:?}")]
+    Mismatch { stored: rusqlite::types::Type, expected: FieldType },
+}
+
+/// The error and each of its sources, joined with ": ", for an error that keeps its cause as text.
+fn chain_text(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        text.push_str(": ");
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    text
 }
 
 fn write_storage(error: impl std::fmt::Display) -> WriteError {
@@ -353,7 +448,7 @@ fn write_batch(conn: &mut Connection, schema: &Schema, hooks: &mut dyn Hooks, us
 
 enum WriterCommand {
     Write { user: User, ops: Vec<Op>, reply: Sender<Result<u64, WriteError>> },
-    Migrate { package: String, dir: PathBuf, reply: Sender<anyhow::Result<Vec<String>>> },
+    Migrate { package: String, dir: PathBuf, reply: Sender<Result<Vec<String>, MigrateError>> },
     Shutdown,
 }
 
@@ -369,39 +464,37 @@ fn db_path(dir: &Path) -> PathBuf {
     dir.join("data.sqlite")
 }
 
-fn open_writer_connection(dir: &Path) -> anyhow::Result<Connection> {
-    std::fs::create_dir_all(dir).with_context(|| format!("cannot create the data directory {}", dir.display()))?;
+fn open_writer_connection(dir: &Path) -> Result<Connection, OpenError> {
+    std::fs::create_dir_all(dir).map_err(|source| OpenError::CreateDir { path: dir.to_path_buf(), source })?;
     let path = db_path(dir);
-    let conn = Connection::open(&path).with_context(|| format!("cannot open {}", path.display()))?;
+    let conn = Connection::open(&path).map_err(|source| OpenError::Open { path: path.clone(), source })?;
     conn.execute_batch(
         "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;
          CREATE TABLE IF NOT EXISTS _migrations (package TEXT NOT NULL, name TEXT NOT NULL, applied_at TEXT NOT NULL, PRIMARY KEY (package, name));
          CREATE TABLE IF NOT EXISTS _meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
          INSERT OR IGNORE INTO _meta (key, value) VALUES ('seq', 0);",
     )
-    .with_context(|| format!("cannot set up {}", path.display()))?;
+    .map_err(|source| OpenError::Setup { path, source })?;
     Ok(conn)
 }
 
-fn open_reader(dir: &Path) -> anyhow::Result<Connection> {
+fn open_reader(dir: &Path) -> Result<Connection, OpenError> {
     let path = db_path(dir);
-    let conn = Connection::open(&path).with_context(|| format!("cannot open a reader on {}", path.display()))?;
-    conn.execute_batch("PRAGMA query_only = ON; PRAGMA foreign_keys = ON;")?;
+    let conn = Connection::open(&path).map_err(|source| OpenError::Reader { path: path.clone(), source })?;
+    conn.execute_batch("PRAGMA query_only = ON; PRAGMA foreign_keys = ON;").map_err(|source| OpenError::Reader { path, source })?;
     Ok(conn)
 }
 
-fn run_migrations(conn: &mut Connection, package: &str, dir: &Path) -> anyhow::Result<Vec<String>> {
+fn run_migrations(conn: &mut Connection, package: &str, dir: &Path) -> Result<Vec<String>, MigrateError> {
     let mut names = Vec::new();
-    let entries = std::fs::read_dir(dir).with_context(|| format!("cannot read the migrations directory {}", dir.display()))?;
+    let read_dir = |source| MigrateError::ReadDir { dir: dir.to_path_buf(), source };
+    let entries = std::fs::read_dir(dir).map_err(read_dir)?;
     for entry in entries {
-        let path = entry.with_context(|| format!("cannot list {}", dir.display()))?.path();
+        let path = entry.map_err(read_dir)?.path();
         if path.extension().and_then(|e| e.to_str()) != Some("sql") {
             continue;
         }
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .with_context(|| format!("the migration file name {} is not valid UTF-8", path.display()))?;
+        let name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| MigrateError::FileName { path: path.clone() })?;
         names.push(name.to_string());
     }
     names.sort();
@@ -410,16 +503,20 @@ fn run_migrations(conn: &mut Connection, package: &str, dir: &Path) -> anyhow::R
     for name in names {
         let done: bool = conn
             .query_row("SELECT EXISTS (SELECT 1 FROM _migrations WHERE package = ?1 AND name = ?2)", [package, &name], |r| r.get(0))
-            .with_context(|| format!("cannot read the migration ledger for {name}"))?;
+            .map_err(|source| MigrateError::Ledger { name: name.clone(), source })?;
         if done {
             continue;
         }
-        let sql = std::fs::read_to_string(dir.join(&name)).with_context(|| format!("cannot read the migration {name}"))?;
-        let tx = conn.transaction().with_context(|| format!("migration {name}: cannot start a transaction"))?;
-        tx.execute_batch(&sql).with_context(|| format!("migration {name} of package \"{package}\" failed"))?;
+        let sql = std::fs::read_to_string(dir.join(&name)).map_err(|source| MigrateError::ReadFile { name: name.clone(), source })?;
+        let step = |step: &'static str| {
+            let name = name.clone();
+            move |source| MigrateError::Transaction { name, step, source }
+        };
+        let tx = conn.transaction().map_err(step("start a transaction"))?;
+        tx.execute_batch(&sql).map_err(|source| MigrateError::Sql { package: package.to_string(), name: name.clone(), source })?;
         tx.execute("INSERT INTO _migrations (package, name, applied_at) VALUES (?1, ?2, datetime('now'))", [package, &name])
-            .with_context(|| format!("migration {name}: cannot write the ledger row"))?;
-        tx.commit().with_context(|| format!("migration {name}: cannot commit"))?;
+            .map_err(step("write the ledger row"))?;
+        tx.commit().map_err(step("commit"))?;
         applied.push(name);
     }
     Ok(applied)
@@ -470,7 +567,7 @@ fn writer_loop(
                 match load_columns(&conn, &schema) {
                     Ok(fresh) => columns = fresh,
                     Err(error) if result.is_ok() => {
-                        result = Err(anyhow::Error::new(error).context("cannot read the table columns after the migration"));
+                        result = Err(MigrateError::Columns(error));
                     }
                     Err(_) => {}
                 }
@@ -481,7 +578,7 @@ fn writer_loop(
     }
 }
 
-fn read_value(value: ValueRef<'_>, field_type: FieldType) -> Result<Scalar, String> {
+fn read_value(value: ValueRef<'_>, field_type: FieldType) -> Result<Scalar, ValueError> {
     Ok(match (value, field_type) {
         (ValueRef::Null, _) => Scalar::Null,
         (ValueRef::Integer(i), FieldType::Int) => Scalar::Int(i),
@@ -492,8 +589,8 @@ fn read_value(value: ValueRef<'_>, field_type: FieldType) -> Result<Scalar, Stri
         )]
         (ValueRef::Integer(i), FieldType::Real) => Scalar::Real(i as f64),
         (ValueRef::Real(r), FieldType::Real) => Scalar::Real(r),
-        (ValueRef::Text(t), FieldType::Text) => Scalar::Text(String::from_utf8(t.to_vec()).map_err(|e| e.to_string())?),
-        (other, expected) => return Err(format!("a stored {:?} value does not fit the field type {expected:?}", other.data_type())),
+        (ValueRef::Text(t), FieldType::Text) => Scalar::Text(String::from_utf8(t.to_vec()).map_err(ValueError::Utf8)?),
+        (other, expected) => return Err(ValueError::Mismatch { stored: other.data_type(), expected }),
     })
 }
 
@@ -507,7 +604,7 @@ fn select_rows(conn: &Connection, name: &str, collection: &Collection, sql: &str
         let mut row = Row::new();
         for (index, (field, field_type)) in collection.fields.iter().enumerate() {
             let value = read_value(raw.get_ref(index).map_err(storage)?, *field_type)
-                .map_err(|e| QueryError::Storage(format!("collection \"{name}\", field \"{field}\": {e}")))?;
+                .map_err(|e| QueryError::Storage(format!("collection \"{name}\", field \"{field}\": {}", chain_text(&e))))?;
             row.insert(field.clone(), value);
         }
         let version: i64 = raw.get(collection.fields.len()).map_err(storage)?;
@@ -523,39 +620,42 @@ fn read_seq(conn: &Connection) -> Result<u64, QueryError> {
 }
 
 impl Database {
-    pub fn open(dir: &Path, schema: Schema, options: Options) -> anyhow::Result<Database> {
+    pub fn open(dir: &Path, schema: Schema, options: Options) -> Result<Database, OpenError> {
         schema.validate()?;
         let (ready_tx, ready_rx) = mpsc::channel();
         let (writer, commands) = mpsc::channel();
         let data_dir = dir.to_path_buf();
         let schema = Arc::new(schema);
         let writer_schema = schema.clone();
-        let writer_thread = std::thread::Builder::new().name("ferrobase-writer".into()).spawn(move || {
-            let opened = open_writer_connection(&data_dir).and_then(|conn| {
-                let columns = load_columns(&conn, &writer_schema).context("cannot read the table columns")?;
-                Ok((conn, columns))
-            });
-            match opened {
-                Ok((conn, columns)) => {
-                    let _ = ready_tx.send(Ok(()));
-                    writer_loop(conn, writer_schema, columns, commands, options);
+        let writer_thread = std::thread::Builder::new()
+            .name("ferrobase-writer".into())
+            .spawn(move || {
+                let opened = open_writer_connection(&data_dir).and_then(|conn| {
+                    let columns = load_columns(&conn, &writer_schema).map_err(OpenError::Columns)?;
+                    Ok((conn, columns))
+                });
+                match opened {
+                    Ok((conn, columns)) => {
+                        let _ = ready_tx.send(Ok(()));
+                        writer_loop(conn, writer_schema, columns, commands, options);
+                    }
+                    Err(error) => {
+                        let _ = ready_tx.send(Err(error));
+                    }
                 }
-                Err(error) => {
-                    let _ = ready_tx.send(Err(error));
-                }
-            }
-        })?;
-        ready_rx.recv().context("the writer thread stopped before it was ready")??;
-        let readers = (0..READERS).map(|_| open_reader(dir)).collect::<anyhow::Result<Vec<_>>>()?;
+            })
+            .map_err(OpenError::Spawn)?;
+        ready_rx.recv().map_err(|_| OpenError::WriterStopped)??;
+        let readers = (0..READERS).map(|_| open_reader(dir)).collect::<Result<Vec<_>, _>>()?;
         Ok(Database { dir: dir.to_path_buf(), schema, writer, writer_thread: Some(writer_thread), readers: Mutex::new(readers) })
     }
 
-    pub fn migrate(&self, package: &str, migrations_dir: &Path) -> anyhow::Result<Vec<String>> {
+    pub fn migrate(&self, package: &str, migrations_dir: &Path) -> Result<Vec<String>, MigrateError> {
         let (reply, answer) = mpsc::channel();
         self.writer
             .send(WriterCommand::Migrate { package: package.to_string(), dir: migrations_dir.to_path_buf(), reply })
-            .map_err(|_| anyhow::anyhow!("the writer thread has stopped"))?;
-        answer.recv().context("the writer thread stopped during the migration")?
+            .map_err(|_| MigrateError::WriterStopped)?;
+        answer.recv().map_err(|_| MigrateError::WriterStopped)?
     }
 
     /// Takes a reader from the pool, or opens one more when all are in use.
@@ -563,7 +663,7 @@ impl Database {
         let pooled = self.readers.lock().map_err(storage)?.pop();
         let conn = match pooled {
             Some(conn) => conn,
-            None => open_reader(&self.dir).map_err(storage)?,
+            None => open_reader(&self.dir).map_err(|e| storage(chain_text(&e)))?,
         };
         let result = (|| {
             conn.execute_batch("BEGIN DEFERRED").map_err(storage)?;
@@ -619,7 +719,7 @@ impl Database {
     /// Checks, after the migrations, that each collection of the schema has a table with a column for
     /// each declared field and a `_version` column. The migration declares them; the server reads and
     /// writes them all, so a missing one would fail later, at the first query or write.
-    pub fn check_tables(&self) -> anyhow::Result<()> {
+    pub fn check_tables(&self) -> Result<(), TableCheckError> {
         let schema = self.schema.clone();
         let problems = self
             .with_reader(|conn| {
@@ -633,20 +733,20 @@ impl Database {
                         .collect::<rusqlite::Result<Vec<_>>>()
                         .map_err(storage)?;
                     if columns.is_empty() {
-                        problems.push(format!("collection \"{name}\" has no table; a migration must create it"));
+                        problems.push(TableProblem::NoTable { collection: name.clone() });
                         continue;
                     }
                     for column in collection.fields.keys().map(String::as_str).chain(std::iter::once("_version")) {
                         if !columns.iter().any(|c| c == column) {
-                            problems.push(format!("collection \"{name}\": the table has no column \"{column}\"; a migration must add it"));
+                            problems.push(TableProblem::NoColumn { collection: name.clone(), column: column.to_string() });
                         }
                     }
                 }
                 Ok(problems)
             })
-            .map_err(|e| anyhow::anyhow!("cannot read the tables: {e}"))?;
+            .map_err(TableCheckError::Read)?;
         if !problems.is_empty() {
-            anyhow::bail!("the tables do not match the schema: {}", problems.join("; "));
+            return Err(TableCheckError::Mismatch(problems));
         }
         Ok(())
     }

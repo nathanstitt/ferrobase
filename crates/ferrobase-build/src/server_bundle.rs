@@ -11,6 +11,8 @@ use rolldown::{
     Bundler, BundlerOptions, BundlerTransformOptions, InputItem, OutputFormat, Platform, ResolveOptions,
 };
 
+use crate::error::{io, BuildError};
+
 const ENTRY: &str = "virtual:ferrobase-hooks";
 const ENTRY_RESOLVED: &str = "\0virtual:ferrobase-hooks";
 const SERVER_MODULE: &str = "ferrobase:server";
@@ -19,14 +21,14 @@ const SERVER_MODULE_CODE: &str = "export const defineHooks = (hooks) => hooks\n"
 
 /// The `<app>/packages/*/server.ts` files, in package-name order, as `(package name, file)`.
 /// A package directory without a `server.ts` is skipped.
-fn server_files(app: &Path) -> anyhow::Result<Vec<(String, PathBuf)>> {
+fn server_files(app: &Path) -> Result<Vec<(String, PathBuf)>, BuildError> {
     let dir = app.join("packages");
     let mut found = Vec::new();
     if !dir.is_dir() {
         return Ok(found);
     }
-    for entry in std::fs::read_dir(&dir)? {
-        let path = entry?.path();
+    for entry in std::fs::read_dir(&dir).map_err(io("read", &dir))? {
+        let path = entry.map_err(io("read", &dir))?.path();
         let file = path.join("server.ts");
         if path.is_dir() && file.is_file() {
             let name = path.file_name().map_or_default(|n| n.to_string_lossy().into_owned());
@@ -41,15 +43,19 @@ fn server_files(app: &Path) -> anyhow::Result<Vec<(String, PathBuf)>> {
 /// Two packages with hooks for one collection fail when the bundle loads, with both package
 /// names in the message: the build reads no package code, so only the script knows the keys.
 /// Names and paths enter the code as JSON string literals.
-fn entry_code(files: &[(String, PathBuf)]) -> anyhow::Result<String> {
+fn json_string(text: &str) -> String {
+    serde_json::to_string(text).expect("a string always serializes")
+}
+
+fn entry_code(files: &[(String, PathBuf)]) -> String {
     let mut imports = String::new();
     let mut sources = String::new();
     for (index, (name, file)) in files.iter().enumerate() {
-        let path = serde_json::to_string(&file.display().to_string())?;
+        let path = json_string(&file.display().to_string());
         imports.push_str(&format!("import hooks{index} from {path}\n"));
-        sources.push_str(&format!("    [{}, hooks{index}],\n", serde_json::to_string(name)?));
+        sources.push_str(&format!("    [{}, hooks{index}],\n", json_string(name)));
     }
-    Ok(format!("{imports}const sources = [\n{sources}]\n{ENTRY_CHECKS}"))
+    format!("{imports}const sources = [\n{sources}]\n{ENTRY_CHECKS}")
 }
 
 /// The load-time checks of the entry. Every hook that is not recognised is an error, because a
@@ -132,11 +138,11 @@ impl Plugin for ServerPlugin {
 /// `globalThis.__ferrobaseHooks`. Imports are bundled, TypeScript is transformed by Rolldown.
 /// Unlike the web build, nothing is shimmed: a missing export or an unresolved import is an
 /// error that names the import.
-pub async fn build_server_bundle(app: &Path) -> anyhow::Result<String> {
-    let app = app.canonicalize().map_err(|e| anyhow::anyhow!("cannot read the app directory {}: {e}", app.display()))?;
+pub async fn build_server_bundle(app: &Path) -> Result<String, BuildError> {
+    let app = app.canonicalize().map_err(|source| BuildError::AppDir { path: app.to_path_buf(), source })?;
     let app = app.as_path();
     let files = server_files(app)?;
-    let out = tempfile::tempdir()?;
+    let out = tempfile::tempdir().map_err(io("create", std::env::temp_dir()))?;
     let options = BundlerOptions {
         input: Some(vec![InputItem { name: Some("hooks".into()), import: ENTRY.into() }]),
         cwd: Some(app.to_path_buf()),
@@ -158,14 +164,15 @@ pub async fn build_server_bundle(app: &Path) -> anyhow::Result<String> {
         }),
         ..Default::default()
     };
-    let plugin = Pluginable::new(ServerPlugin { entry_code: entry_code(&files)? });
-    let mut bundler = Bundler::with_plugins(options, vec![std::sync::Arc::new(plugin)])?;
-    let output = bundler.write().await.map_err(|e| anyhow::anyhow!("server bundle failed: {e:?}"))?;
+    let plugin = Pluginable::new(ServerPlugin { entry_code: entry_code(&files) });
+    let mut bundler = Bundler::with_plugins(options, vec![std::sync::Arc::new(plugin)]).map_err(BuildError::Bundler)?;
+    let output = bundler.write().await.map_err(|e| BuildError::ServerBundle(format!("{e:?}")))?;
     for warning in &output.warnings {
         let text = format!("{warning:?}");
         if text.contains("UNRESOLVED_IMPORT") || text.contains("MISSING_EXPORT") {
-            anyhow::bail!("server bundle failed: {text}");
+            return Err(BuildError::ServerBundle(text));
         }
     }
-    Ok(std::fs::read_to_string(out.path().join("hooks.js"))?)
+    let file = out.path().join("hooks.js");
+    std::fs::read_to_string(&file).map_err(io("read", file))
 }
