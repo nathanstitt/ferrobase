@@ -9,7 +9,25 @@ fn scalar() -> impl Strategy<Value = Scalar> {
         Just(Scalar::Null),
         any::<bool>().prop_map(Scalar::Bool),
         (-5i64..5).prop_map(Scalar::Int),
+        prop_oneof![
+            Just(9007199254740992i64),
+            Just(9007199254740993),
+            Just(-9007199254740993),
+            Just(i64::MAX),
+            Just(i64::MIN),
+            Just(i64::MAX - 1),
+        ]
+        .prop_map(Scalar::Int),
         (-5i32..5).prop_map(|i| Scalar::Real(f64::from(i) / 2.0)),
+        prop_oneof![
+            Just(9007199254740992.0f64),
+            Just(9007199254740994.0),
+            Just(-9007199254740994.0),
+            Just(9.3e18),
+            Just(-9.3e18),
+            Just(9223372036854775807.0),
+        ]
+        .prop_map(Scalar::Real),
         prop_oneof![Just(""), Just("1"), Just("a"), Just("alice"), Just("é"), Just("x'y")].prop_map(|s| Scalar::Text(s.to_string())),
     ]
 }

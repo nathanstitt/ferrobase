@@ -24,6 +24,9 @@ pub enum Expr {
     Not(Box<Expr>),
 }
 
+/// The largest tree `check` accepts. Each comparison's SQL has a constant size, so the text is linear in this.
+const MAX_NODES: usize = 256;
+
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum ExprError {
     #[error("unknown field \"{0}\"")]
@@ -32,6 +35,12 @@ pub enum ExprError {
     UserNotAllowed,
     #[error("unknown user value \"{0}\"; the only one is \"id\"")]
     UnknownUserValue(String),
+    #[error("a comparison can only compare a field, a user value or a literal")]
+    NotAnOperand,
+    #[error("a filter or rule must be a comparison, or and/or/not of comparisons")]
+    NotACondition,
+    #[error("the expression has more than 256 nodes")]
+    TooLarge,
 }
 
 /// A value's kind for comparison. Values of different kinds are never equal and never ordered.
@@ -50,19 +59,44 @@ fn kind(value: &Scalar) -> Kind {
     }
 }
 
-fn number(value: &Scalar) -> f64 {
-    match value {
-        Scalar::Bool(b) => f64::from(u8::from(*b)),
-        Scalar::Int(i) => *i as f64,
-        Scalar::Real(r) => *r,
-        _ => 0.0,
+/// Compares an integer with a real by their mathematical values, as SQLite does. `None` for NaN.
+fn compare_int_real(i: i64, r: f64) -> Option<Ordering> {
+    if r.is_nan() {
+        return None;
+    }
+    // 2^63 is exactly representable; every real inside the range converts to i64 after `trunc` without loss.
+    if r >= 9_223_372_036_854_775_808.0 {
+        return Some(Ordering::Less);
+    }
+    if r < -9_223_372_036_854_775_808.0 {
+        return Some(Ordering::Greater);
+    }
+    let whole = r.trunc();
+    match i.cmp(&(whole as i64)) {
+        Ordering::Equal => 0.0f64.partial_cmp(&r.fract()),
+        other => Some(other),
+    }
+}
+
+fn compare_numbers(a: &Scalar, b: &Scalar) -> Option<Ordering> {
+    let integer = |v: &Scalar| match v {
+        Scalar::Bool(x) => Some(i64::from(*x)),
+        Scalar::Int(x) => Some(*x),
+        _ => None,
+    };
+    match (integer(a), integer(b), a, b) {
+        (Some(x), Some(y), _, _) => Some(x.cmp(&y)),
+        (Some(x), None, _, Scalar::Real(y)) => compare_int_real(x, *y),
+        (None, Some(y), Scalar::Real(x), _) => compare_int_real(y, *x).map(Ordering::reverse),
+        (None, None, Scalar::Real(x), Scalar::Real(y)) => x.partial_cmp(y),
+        _ => None,
     }
 }
 
 /// `None` when the two values are of different kinds or one is null.
 fn compare(a: &Scalar, b: &Scalar) -> Option<Ordering> {
     match (kind(a), kind(b)) {
-        (Kind::Number, Kind::Number) => number(a).partial_cmp(&number(b)),
+        (Kind::Number, Kind::Number) => compare_numbers(a, b),
         (Kind::Text, Kind::Text) => match (a, b) {
             (Scalar::Text(x), Scalar::Text(y)) => Some(x.as_bytes().cmp(y.as_bytes())),
             _ => None,
@@ -113,20 +147,64 @@ fn join(template: &str, parts: &[&Sql]) -> Sql {
 }
 
 impl Expr {
-    /// Checks the tree against a collection: each field exists; `user` only where it is permitted.
-    pub fn check(&self, fields: &BTreeSet<String>, allow_user: bool) -> Result<(), ExprError> {
+    fn node_count(&self) -> usize {
+        match self {
+            Expr::Field(_) | Expr::User(_) | Expr::Value(_) => 1,
+            Expr::Eq(a, b) | Expr::Ne(a, b) | Expr::Lt(a, b) | Expr::Lte(a, b) | Expr::Gt(a, b) | Expr::Gte(a, b) => {
+                1 + a.node_count() + b.node_count()
+            }
+            Expr::And(items) | Expr::Or(items) => 1 + items.iter().map(Expr::node_count).sum::<usize>(),
+            Expr::Not(inner) => 1 + inner.node_count(),
+        }
+    }
+
+    fn is_operand(&self) -> bool {
+        matches!(self, Expr::Field(_) | Expr::User(_) | Expr::Value(_))
+    }
+
+    /// The shape rule: an operand is a field, a user value or a literal; a condition is a comparison of two
+    /// operands, or and/or/not of conditions. `eval` and `to_sql` rely on it.
+    fn check_shape(&self) -> Result<(), ExprError> {
+        if self.node_count() > MAX_NODES {
+            return Err(ExprError::TooLarge);
+        }
+        self.check_condition()
+    }
+
+    fn check_condition(&self) -> Result<(), ExprError> {
+        match self {
+            Expr::Eq(a, b) | Expr::Ne(a, b) | Expr::Lt(a, b) | Expr::Lte(a, b) | Expr::Gt(a, b) | Expr::Gte(a, b) => {
+                if a.is_operand() && b.is_operand() {
+                    Ok(())
+                } else {
+                    Err(ExprError::NotAnOperand)
+                }
+            }
+            Expr::And(items) | Expr::Or(items) => items.iter().try_for_each(Expr::check_condition),
+            Expr::Not(inner) => inner.check_condition(),
+            Expr::Field(_) | Expr::User(_) | Expr::Value(_) => Err(ExprError::NotACondition),
+        }
+    }
+
+    fn check_names(&self, fields: &BTreeSet<String>, allow_user: bool) -> Result<(), ExprError> {
         match self {
             Expr::Field(name) if !fields.contains(name) => Err(ExprError::UnknownField(name.clone())),
             Expr::User(_) if !allow_user => Err(ExprError::UserNotAllowed),
             Expr::User(key) if key != "id" => Err(ExprError::UnknownUserValue(key.clone())),
             Expr::Field(_) | Expr::User(_) | Expr::Value(_) => Ok(()),
             Expr::Eq(a, b) | Expr::Ne(a, b) | Expr::Lt(a, b) | Expr::Lte(a, b) | Expr::Gt(a, b) | Expr::Gte(a, b) => {
-                a.check(fields, allow_user)?;
-                b.check(fields, allow_user)
+                a.check_names(fields, allow_user)?;
+                b.check_names(fields, allow_user)
             }
-            Expr::And(items) | Expr::Or(items) => items.iter().try_for_each(|item| item.check(fields, allow_user)),
-            Expr::Not(inner) => inner.check(fields, allow_user),
+            Expr::And(items) | Expr::Or(items) => items.iter().try_for_each(|item| item.check_names(fields, allow_user)),
+            Expr::Not(inner) => inner.check_names(fields, allow_user),
         }
+    }
+
+    /// Checks the tree against a collection: its shape and size; each field exists; `user` only where it is permitted.
+    pub fn check(&self, fields: &BTreeSet<String>, allow_user: bool) -> Result<(), ExprError> {
+        self.check_shape()?;
+        self.check_names(fields, allow_user)
     }
 
     fn operand(&self, row: &Row, user: &User) -> Scalar {
@@ -134,12 +212,16 @@ impl Expr {
             Expr::Field(name) => row.get(name).cloned().unwrap_or(Scalar::Null),
             Expr::User(_) => Scalar::Text(user.id.clone()),
             Expr::Value(value) => value.clone(),
-            // a nested condition as an operand is its truth value
-            other => Scalar::Bool(other.eval(row, user)),
+            _ => Scalar::Null,
         }
     }
 
+    /// A tree that `check` rejects for its shape or size is false: it fails closed.
     pub fn eval(&self, row: &Row, user: &User) -> bool {
+        self.check_shape().is_ok() && self.eval_condition(row, user)
+    }
+
+    fn eval_condition(&self, row: &Row, user: &User) -> bool {
         let ordered = |a: &Expr, b: &Expr, accept: fn(Ordering) -> bool| {
             compare(&a.operand(row, user), &b.operand(row, user)).is_some_and(accept)
         };
@@ -150,17 +232,19 @@ impl Expr {
             Expr::Lte(a, b) => ordered(a, b, |o| o != Ordering::Greater),
             Expr::Gt(a, b) => ordered(a, b, |o| o == Ordering::Greater),
             Expr::Gte(a, b) => ordered(a, b, |o| o != Ordering::Less),
-            Expr::And(items) => items.iter().all(|item| item.eval(row, user)),
-            Expr::Or(items) => items.iter().any(|item| item.eval(row, user)),
-            Expr::Not(inner) => !inner.eval(row, user),
-            // a bare operand as a condition: true for a number that is not 0
-            operand => matches!(kind(&operand.operand(row, user)), Kind::Number) && number(&operand.operand(row, user)) != 0.0,
+            Expr::And(items) => items.iter().all(|item| item.eval_condition(row, user)),
+            Expr::Or(items) => items.iter().any(|item| item.eval_condition(row, user)),
+            Expr::Not(inner) => !inner.eval_condition(row, user),
+            Expr::Field(_) | Expr::User(_) | Expr::Value(_) => false,
         }
     }
 
-    /// SQL text with `?` placeholders, and the values to bind, in order. Call `check` first:
-    /// a field name goes into the text as a quoted identifier.
+    /// SQL text with `?` placeholders, and the values to bind, in order. A tree that `check` rejects for its
+    /// shape or size gives `(0)`: it fails closed. Call `check` first: a field name goes into the text as a quoted identifier.
     pub fn to_sql(&self, user: &User) -> (String, Vec<Scalar>) {
+        if self.check_shape().is_err() {
+            return ("(0)".to_string(), vec![]);
+        }
         let sql = self.condition_sql(user);
         (sql.text, sql.params)
     }
@@ -170,7 +254,7 @@ impl Expr {
             Expr::Field(name) => Sql::new(format!("\"{name}\""), vec![]),
             Expr::User(_) => Sql::new("?", vec![Scalar::Text(user.id.clone())]),
             Expr::Value(value) => Sql::new("?", vec![value.clone()]),
-            other => other.condition_sql(user),
+            _ => Sql::new("NULL", vec![]),
         }
     }
 
@@ -214,10 +298,7 @@ impl Expr {
                 let inner = inner.condition_sql(user);
                 Sql::new(format!("(NOT {})", inner.text), inner.params)
             }
-            operand => {
-                let value = operand.operand_sql(user);
-                join("({} = 'n' AND {} <> 0)", &[&value.kind(), &value])
-            }
+            Expr::Field(_) | Expr::User(_) | Expr::Value(_) => Sql::new("(0)", vec![]),
         }
     }
 }
@@ -288,9 +369,10 @@ mod tests {
     #[test]
     fn check_rejects_an_unknown_field_and_a_user_node_in_a_filter() {
         let fields: std::collections::BTreeSet<String> = ["title".to_string()].into();
-        assert_eq!(Expr::Field("nope".into()).check(&fields, true), Err(ExprError::UnknownField("nope".into())));
-        assert_eq!(Expr::User("id".into()).check(&fields, false), Err(ExprError::UserNotAllowed));
-        assert_eq!(Expr::User("email".into()).check(&fields, true), Err(ExprError::UnknownUserValue("email".into())));
+        let compare = |operand: Expr| Expr::Eq(Box::new(operand), Box::new(Expr::Value(Scalar::Null)));
+        assert_eq!(compare(Expr::Field("nope".into())).check(&fields, true), Err(ExprError::UnknownField("nope".into())));
+        assert_eq!(compare(Expr::User("id".into())).check(&fields, false), Err(ExprError::UserNotAllowed));
+        assert_eq!(compare(Expr::User("email".into())).check(&fields, true), Err(ExprError::UnknownUserValue("email".into())));
     }
 
     #[test]
@@ -299,5 +381,69 @@ mod tests {
         let (sql, params) = expr.to_sql(&user());
         assert!(!sql.contains("DROP"), "{sql}");
         assert!(params.contains(&Scalar::Text("x'; DROP TABLE notes;--".into())));
+    }
+
+    fn eq(a: Expr, b: Expr) -> Expr {
+        Expr::Eq(Box::new(a), Box::new(b))
+    }
+
+    fn fields() -> std::collections::BTreeSet<String> {
+        ["a".to_string()].into()
+    }
+
+    #[test]
+    fn check_rejects_a_condition_as_an_operand_and_an_operand_as_a_condition() {
+        let nested = eq(eq(Expr::Field("a".into()), Expr::Value(Scalar::Int(1))), Expr::Value(Scalar::Bool(true)));
+        assert_eq!(nested.check(&fields(), true), Err(ExprError::NotAnOperand));
+        assert_eq!(Expr::Field("a".into()).check(&fields(), true), Err(ExprError::NotACondition));
+        assert_eq!(Expr::Not(Box::new(Expr::Value(Scalar::Bool(true)))).check(&fields(), true), Err(ExprError::NotACondition));
+        assert_eq!(Expr::And(vec![Expr::User("id".into())]).check(&fields(), true), Err(ExprError::NotACondition));
+    }
+
+    fn chain(comparisons: usize) -> Expr {
+        let one = || eq(Expr::Field("a".into()), Expr::Value(Scalar::Int(1)));
+        Expr::And((0..comparisons).map(|_| one()).collect())
+    }
+
+    #[test]
+    fn check_rejects_more_than_256_nodes() {
+        // And is 1 node, each comparison is 3
+        assert_eq!(chain(85).check(&fields(), true), Ok(()));
+        assert_eq!(chain(86).check(&fields(), true), Err(ExprError::TooLarge));
+    }
+
+    #[test]
+    fn sql_of_a_tree_at_the_limit_is_small() {
+        let one = || Expr::Lt(Box::new(Expr::Value(Scalar::Int(1))), Box::new(Expr::Value(Scalar::Int(2))));
+        let widest = Expr::And((0..85).map(|_| one()).collect());
+        assert_eq!(widest.check(&fields(), true), Ok(()));
+        let (sql, params) = widest.to_sql(&user());
+        assert!(sql.len() < 64 * 1024, "{}", sql.len());
+        assert!(params.len() < 1000, "{}", params.len());
+        // a tree of Not nodes is the deepest at the limit
+        let mut deep = eq(Expr::Field("a".into()), Expr::Value(Scalar::Int(1)));
+        for _ in 0..253 {
+            deep = Expr::Not(Box::new(deep));
+        }
+        assert_eq!(deep.check(&fields(), true), Ok(()));
+        assert!(deep.to_sql(&user()).0.len() < 64 * 1024);
+    }
+
+    #[test]
+    fn eval_and_to_sql_fail_closed_on_a_tree_that_check_rejects() {
+        let nested = Expr::Not(Box::new(eq(eq(Expr::Field("a".into()), Expr::Value(Scalar::Int(1))), Expr::Value(Scalar::Bool(true)))));
+        let bare = Expr::Not(Box::new(Expr::Field("a".into())));
+        for bad in [nested, bare, chain(86), Expr::Value(Scalar::Bool(true))] {
+            assert!(!bad.eval(&row(&[("a", Scalar::Int(1))]), &user()));
+            assert_eq!(bad.to_sql(&user()), ("(0)".to_string(), vec![]));
+        }
+    }
+
+    #[test]
+    fn integers_compare_exactly_above_2_pow_53() {
+        let big = |x: i64| Expr::Value(Scalar::Int(x));
+        assert!(!eq(big(9007199254740993), big(9007199254740992)).eval(&Row::new(), &user()));
+        let real = Expr::Value(Scalar::Real(9007199254740992.0));
+        assert!(Expr::Gt(Box::new(big(9007199254740993)), Box::new(real)).eval(&Row::new(), &user()));
     }
 }
