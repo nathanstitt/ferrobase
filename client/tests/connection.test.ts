@@ -166,4 +166,93 @@ describe('connection', () => {
         gate.current?.close()
         await rejection
     })
+
+    it('a carried write settles when the last awaited subscription is unsubscribed before its snapshot', async () => {
+        const gate = new Gate()
+        gate.dropped.add('commit')
+        const alice = open('alice', gate)
+        const { handlers, seen } = collector()
+        const unsubscribe = alice.subscribe('notes', null, handlers)
+        await waitFor(() => seen.snapshots.length === 1, 'the first snapshot')
+
+        let outcome: 'pending' | 'resolved' | 'rejected' = 'pending'
+        alice.write([{ op: 'insert', collection: 'notes', row: note('n1', 'alice') }]).then(
+            () => (outcome = 'resolved'),
+            () => (outcome = 'rejected')
+        )
+        await waitFor(() => gate.delivered.includes('writeResult'), 'the write result', 5_000)
+        gate.offline = true
+        gate.current?.close()
+        await waitFor(() => alice.status() === 'closed', 'the close', 5_000)
+
+        gate.offline = false
+        gate.dropped.add('snapshot')
+        await waitFor(() => alice.status() === 'open', 'ready after the reconnect', 5_000)
+        expect(outcome).toBe('pending')
+        unsubscribe()
+        await waitFor(() => outcome !== 'pending', 'the carried write to settle', 5_000)
+        expect(outcome).toBe('resolved')
+    })
+
+    it('a handler that throws does not break the connection and its error is reported', async () => {
+        const reported: FerrobaseError[] = []
+        const alice = connect({ url: server.wsUrl, userId: 'alice', onProtocolError: (error) => reported.push(error) })
+        connections.push(alice)
+        alice.subscribe('notes', null, {
+            ...collector().handlers,
+            onSnapshot: () => {
+                throw new Error('handler failed')
+            },
+        })
+        await waitFor(() => reported.length === 1, 'the handler error to be reported', 5_000)
+        expect(reported[0]?.message).toContain('handler failed')
+
+        await alice.write([{ op: 'insert', collection: 'notes', row: note('n1', 'alice') }])
+    })
+
+    it('a carried write settles although the onSnapshot handler throws', async () => {
+        const gate = new Gate()
+        gate.dropped.add('commit')
+        const reported: FerrobaseError[] = []
+        const alice = connect({
+            url: server.wsUrl,
+            userId: 'alice',
+            webSocketFactory: gate.factory,
+            onProtocolError: (error) => reported.push(error),
+        })
+        connections.push(alice)
+        let snapshots = 0
+        alice.subscribe('notes', null, {
+            ...collector().handlers,
+            onSnapshot: () => {
+                snapshots += 1
+                if (snapshots > 1) {
+                    throw new Error('handler failed')
+                }
+            },
+        })
+        await waitFor(() => snapshots === 1, 'the first snapshot')
+        let outcome: 'pending' | 'resolved' | 'rejected' = 'pending'
+        alice.write([{ op: 'insert', collection: 'notes', row: note('n1', 'alice') }]).then(
+            () => (outcome = 'resolved'),
+            () => (outcome = 'rejected')
+        )
+        await waitFor(() => gate.delivered.includes('writeResult'), 'the write result', 5_000)
+        gate.offline = true
+        gate.current?.close()
+        await waitFor(() => alice.status() === 'closed', 'the close', 5_000)
+        gate.offline = false
+        await waitFor(() => outcome !== 'pending', 'the carried write to settle', 5_000)
+        expect(outcome).toBe('resolved')
+        expect(reported).toHaveLength(1)
+    })
+
+    it('a write queued while the socket is connecting rejects with offline when it closes before ready', async () => {
+        const gate = new Gate()
+        gate.offline = true
+        const alice = open('alice', gate)
+        expect(alice.status()).toBe('connecting')
+        const result = alice.write([{ op: 'insert', collection: 'notes', row: note('n1', 'alice') }])
+        await expect(result).rejects.toSatisfy((error: unknown) => error instanceof FerrobaseError && error.code === 'offline')
+    })
 })

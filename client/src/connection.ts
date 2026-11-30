@@ -130,6 +130,29 @@ export function connect(options: ConnectOptions): Connection {
     // Sub ids of the new connection whose first snapshot has not come yet.
     const awaitedSnapshots = new Set<string>()
 
+    // The only way out of `awaitedSnapshots`: every exit can empty the set, so each one settles.
+    function snapshotNoLongerAwaited(wireId: string) {
+        awaitedSnapshots.delete(wireId)
+        settleCarriedWrites()
+    }
+
+    // A handler is the caller's code: its failure must not stop the message loop or the bookkeeping.
+    function callHandler(call: () => void) {
+        try {
+            call()
+        } catch (cause) {
+            if (options.onProtocolError) {
+                const detail = cause instanceof Error ? cause.message : String(cause)
+                options.onProtocolError(new FerrobaseError('handler_failed', `A subscription handler threw: ${detail}`))
+            } else {
+                // Nobody asked for reports: let it surface as an uncaught error, not vanish.
+                queueMicrotask(() => {
+                    throw cause
+                })
+            }
+        }
+    }
+
     function settleCarriedWrites() {
         if (awaitedSnapshots.size > 0) {
             return
@@ -216,21 +239,25 @@ export function connect(options: ConnectOptions): Connection {
                 settleCarriedWrites()
                 break
             case 'snapshot':
-                subByWireId.get(message.sub)?.handlers.onSnapshot(message.rows)
-                awaitedSnapshots.delete(message.sub)
-                settleCarriedWrites()
+            {
+                const sub = subByWireId.get(message.sub)
+                if (sub) {
+                    callHandler(() => sub.handlers.onSnapshot(message.rows))
+                    snapshotNoLongerAwaited(message.sub)
+                }
                 break
+            }
             case 'change': {
                 const sub = subByWireId.get(message.sub)
                 if (!sub) {
                     break
                 }
                 if (message.event === 'insert') {
-                    sub.handlers.onInsert(message.row)
+                    callHandler(() => sub.handlers.onInsert(message.row))
                 } else if (message.event === 'update') {
-                    sub.handlers.onUpdate(message.row)
+                    callHandler(() => sub.handlers.onUpdate(message.row))
                 } else {
-                    sub.handlers.onDelete(message.id)
+                    callHandler(() => sub.handlers.onDelete(message.id))
                 }
                 break
             }
@@ -262,8 +289,7 @@ export function connect(options: ConnectOptions): Connection {
         const error = new FerrobaseError(message.code, message.message)
         const sub = message.id === undefined ? undefined : subByWireId.get(message.id)
         if (sub) {
-            awaitedSnapshots.delete(message.id as string)
-            settleCarriedWrites()
+            snapshotNoLongerAwaited(message.id as string)
             subByWireId.delete(message.id as string)
             sub.wireId = null
             // The sub failed for good: do not send it again after a reconnect.
@@ -272,8 +298,9 @@ export function connect(options: ConnectOptions): Connection {
                     subs.delete(key)
                 }
             }
-            if (sub.handlers.onError) {
-                sub.handlers.onError(error)
+            const onError = sub.handlers.onError
+            if (onError) {
+                callHandler(() => onError(error))
                 return
             }
         }
@@ -302,7 +329,7 @@ export function connect(options: ConnectOptions): Connection {
                 }
                 if (sub.wireId !== null) {
                     subByWireId.delete(sub.wireId)
-                    awaitedSnapshots.delete(sub.wireId)
+                    snapshotNoLongerAwaited(sub.wireId)
                     send({ t: 'unsub', id: sub.wireId })
                     sub.wireId = null
                 }
