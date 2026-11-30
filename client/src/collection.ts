@@ -43,6 +43,7 @@
 import type { CollectionConfig, IR, LoadSubsetOptions } from '@tanstack/db'
 import type { Connection } from './connection.ts'
 import { type Expr, FerrobaseError, type Row, type Scalar, type WriteOp } from './protocol.ts'
+import { type CollectionWrite, SubsetRows } from './subset-rows.ts'
 
 type Expression = IR.BasicExpression
 
@@ -138,7 +139,6 @@ function toWriteOps(collection: string, mutations: readonly MutationLike[]): Wri
 interface Subset {
     key: string
     refs: number
-    rowIds: Set<string>
     unsubscribe: () => void
     ready: Promise<void>
 }
@@ -167,32 +167,20 @@ export function ferrobaseCollection<T extends { id: string }>(
             rowUpdateMode: 'full',
             sync: ({ begin, write, commit, markReady }) => {
                 const subsets = new Map<string, Subset>()
-                // Which subsets hold a row. A row stays in the collection while one holds it.
-                const owners = new Map<string, Set<string>>()
+                const held = new SubsetRows()
 
-                function upsert(subset: Subset, row: Row) {
-                    const id = String(row.id)
-                    const value = row as unknown as T
-                    write({ type: owners.has(id) ? 'update' : 'insert', value })
-                    const holders = owners.get(id) ?? new Set<string>()
-                    holders.add(subset.key)
-                    owners.set(id, holders)
-                    subset.rowIds.add(id)
-                }
-
-                function release(subset: Subset, id: string) {
-                    subset.rowIds.delete(id)
-                    const holders = owners.get(id)
-                    holders?.delete(subset.key)
-                    if (holders && holders.size === 0) {
-                        owners.delete(id)
-                        write({ type: 'delete', key: id })
+                function apply(writes: CollectionWrite[]): Promise<void> {
+                    if (writes.length === 0) {
+                        return Promise.resolve()
                     }
-                }
-
-                function apply(change: () => void): Promise<void> {
                     begin()
-                    change()
+                    for (const change of writes) {
+                        if (change.type === 'delete') {
+                            write({ type: 'delete', key: change.id })
+                        } else {
+                            write({ type: change.type, value: change.row as unknown as T })
+                        }
+                    }
                     return Promise.resolve(commit()).then(() => undefined)
                 }
 
@@ -210,30 +198,18 @@ export function ferrobaseCollection<T extends { id: string }>(
                         resolveReady = resolve
                         rejectReady = reject
                     })
-                    const subset: Subset = { key, refs: 1, rowIds: new Set(), unsubscribe: () => {}, ready }
+                    const subset: Subset = { key, refs: 1, unsubscribe: () => {}, ready }
                     subsets.set(key, subset)
                     subset.unsubscribe = connection.subscribe(collectionName, where, {
-                        onSnapshot: (rows) => {
-                            // Also runs after a reconnect: a diff, so the list does not flash.
-                            const incoming = new Set(rows.map((row) => String(row.id)))
-                            resolveReady(
-                                apply(() => {
-                                    for (const row of rows) {
-                                        upsert(subset, row)
-                                    }
-                                    for (const id of [...subset.rowIds]) {
-                                        if (!incoming.has(id)) {
-                                            release(subset, id)
-                                        }
-                                    }
-                                })
-                            )
-                        },
-                        onInsert: (row) => void apply(() => upsert(subset, row)),
-                        onUpdate: (row) => void apply(() => upsert(subset, row)),
-                        onDelete: (id) => void apply(() => release(subset, id)),
+                        // Also runs after a reconnect: a diff, so the list does not flash.
+                        onSnapshot: (rows) => resolveReady(apply(held.applySnapshot(key, rows))),
+                        onInsert: (row) => void apply(held.applyInsert(key, row)),
+                        onUpdate: (row) => void apply(held.applyUpdate(key, row)),
+                        onDelete: (id) => void apply(held.applyDelete(key, id)),
                         onError: (error) => {
+                            // A refusal after the first snapshot leaves rows that nothing updates any more.
                             subsets.delete(key)
+                            void apply(held.release(key))
                             rejectReady(error)
                         },
                     })
@@ -252,11 +228,7 @@ export function ferrobaseCollection<T extends { id: string }>(
                     }
                     subsets.delete(key)
                     subset.unsubscribe()
-                    void apply(() => {
-                        for (const id of [...subset.rowIds]) {
-                            release(subset, id)
-                        }
-                    })
+                    void apply(held.release(key))
                 }
 
                 markReady()
@@ -268,7 +240,7 @@ export function ferrobaseCollection<T extends { id: string }>(
                             subset.unsubscribe()
                         }
                         subsets.clear()
-                        owners.clear()
+                        held.clear()
                     },
                 }
             },

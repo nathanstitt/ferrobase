@@ -2,6 +2,7 @@ import { and, createCollection, createLiveQueryCollection, eq, gt, gte, lt, lte,
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { type Connection, connect, type Expr, ferrobaseCollection, FerrobaseError } from '../src/index.ts'
 import { waitFor } from './helpers.ts'
+import { Gate } from './sockets.ts'
 import { startServer, type TestServer } from './server.ts'
 
 interface Note {
@@ -16,8 +17,8 @@ describe('ferrobaseCollection', () => {
     const connections: Connection[] = []
     const subscribed: { collection: string; where: Expr | null }[] = []
 
-    function notesFor(userId: string) {
-        const real = connect({ url: server.wsUrl, userId })
+    function notesFor(userId: string, gate?: Gate) {
+        const real = connect({ url: server.wsUrl, userId, webSocketFactory: gate?.factory })
         connections.push(real)
         const connection: Connection = {
             ...real,
@@ -184,5 +185,31 @@ describe('ferrobaseCollection', () => {
         await alice.insert(newNote('n2', 'alice')).isPersisted.promise
         await waitFor(() => bobsView.toArray.length === 2, 'bob to see n2 after the restart')
         expect(bobsView.toArray.map((row) => row.id).sort()).toEqual(['n1', 'n2'])
+    })
+
+    it('a snapshot after a reconnect removes a row that was deleted while the client was offline', async () => {
+        const gate = new Gate()
+        const alice = notesFor('alice', gate)
+        const bob = notesFor('bob')
+        const alicesView = everything(alice)
+        await alicesView.preload()
+        const bobsView = everything(bob)
+        await bobsView.preload()
+        await bob.insert(newNote('A', 'bob')).isPersisted.promise
+        await bob.insert(newNote('B', 'bob')).isPersisted.promise
+        await waitFor(() => alicesView.toArray.length === 2, 'alice to see A and B')
+
+        gate.offline = true
+        gate.current?.close()
+        await waitFor(() => connections[0]?.status() === 'closed', 'alice to be closed')
+        await bob.delete('B').isPersisted.promise
+        await bob.insert(newNote('C', 'bob')).isPersisted.promise
+        expect(alicesView.toArray.map((row) => row.id).sort()).toEqual(['A', 'B'])
+
+        gate.offline = false
+        await waitFor(
+            () => alicesView.toArray.map((row) => row.id).sort().join() === 'A,C',
+            'alice to hold exactly A and C after the reconnect'
+        )
     })
 })

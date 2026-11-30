@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { type Connection, connect, FerrobaseError, type Row } from '../src/index.ts'
 import { note, waitFor } from './helpers.ts'
+import { Gate } from './sockets.ts'
 import { startServer, type TestServer } from './server.ts'
 
 interface Collected {
@@ -27,8 +28,8 @@ describe('connection', () => {
     let server: TestServer
     const connections: Connection[] = []
 
-    function open(userId: string): Connection {
-        const connection = connect({ url: server.wsUrl, userId })
+    function open(userId: string, gate?: Gate): Connection {
+        const connection = connect({ url: server.wsUrl, userId, webSocketFactory: gate?.factory })
         connections.push(connection)
         return connection
     }
@@ -108,5 +109,61 @@ describe('connection', () => {
         alice.subscribe('nope', null, { ...collector().handlers, onError: (error) => (reported = error) })
         await waitFor(() => reported !== null, 'the error of the sub')
         expect((reported as FerrobaseError | null)?.code).toBe('unknown_collection')
+    })
+
+    it('a write that the server committed survives a close before its commit and settles after the new snapshot', async () => {
+        const gate = new Gate()
+        gate.dropped.add('commit')
+        const alice = open('alice', gate)
+        const { handlers, seen } = collector()
+        alice.subscribe('notes', null, handlers)
+        await waitFor(() => seen.snapshots.length === 1, 'the first snapshot')
+
+        let outcome: 'pending' | 'resolved' | 'rejected' = 'pending'
+        const result = alice
+            .write([{ op: 'insert', collection: 'notes', row: note('n1', 'alice') }])
+            .then(
+                () => (outcome = 'resolved'),
+                () => (outcome = 'rejected')
+            )
+        await waitFor(() => gate.delivered.includes('writeResult'), 'the write result', 5_000)
+        gate.offline = true
+        gate.current?.close()
+        await waitFor(() => alice.status() === 'closed', 'the close', 5_000)
+        expect(outcome).toBe('pending')
+
+        gate.offline = false
+        gate.dropped.clear()
+        await result
+        expect(outcome).toBe('resolved')
+        expect(seen.snapshots).toHaveLength(2)
+        expect(seen.snapshots[1]?.map((row) => row.id)).toEqual(['n1'])
+    })
+
+    it('a write that the caller closes after the server committed it resolves at once', async () => {
+        const gate = new Gate()
+        gate.dropped.add('commit')
+        const alice = open('alice', gate)
+        await waitFor(() => alice.status() === 'open', 'alice to be open')
+        const result = alice.write([{ op: 'insert', collection: 'notes', row: note('n1', 'alice') }])
+        await waitFor(() => gate.delivered.includes('writeResult'), 'the write result', 5_000)
+        alice.close()
+        await expect(result).resolves.toBeUndefined()
+    })
+
+    it('a write that was sent and has no answer when the connection closes rejects with unknown_outcome', async () => {
+        const gate = new Gate()
+        gate.dropped.add('writeResult')
+        gate.dropped.add('commit')
+        const alice = open('alice', gate)
+        await waitFor(() => alice.status() === 'open', 'alice to be open')
+        const result = alice.write([{ op: 'insert', collection: 'notes', row: note('n1', 'alice') }])
+        const rejection = expect(result).rejects.toSatisfy(
+            (error: unknown) =>
+                error instanceof FerrobaseError && error.code === 'unknown_outcome' && /may or may not/.test(error.message)
+        )
+        gate.offline = true
+        gate.current?.close()
+        await rejection
     })
 })
