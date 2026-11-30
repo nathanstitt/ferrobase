@@ -66,3 +66,84 @@ async fn two_packages_with_hooks_for_one_collection_fail_when_the_bundle_loads()
     };
     assert!(error.contains("alpha") && error.contains("beta") && error.contains("notes"), "{error}");
 }
+
+fn app_with(packages: &[(&str, &str)]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, source) in packages {
+        std::fs::create_dir_all(dir.path().join("packages").join(name)).unwrap();
+        std::fs::write(dir.path().join("packages").join(name).join("server.ts"), source).unwrap();
+    }
+    dir
+}
+
+async fn load_error(source: &str) -> String {
+    let dir = app_with(&[("notes", source)]);
+    let bundle = ferrobase_build::build_server_bundle(dir.path()).await.unwrap();
+    match ferrobase_js::HookRuntime::new(&bundle, std::time::Duration::from_millis(100)) {
+        Ok(_) => panic!("the bundle must not load: {source}"),
+        Err(error) => format!("{error:#}"),
+    }
+}
+
+#[tokio::test]
+async fn a_default_export_that_is_not_a_plain_object_fails_with_the_package_name() {
+    for source in [
+        "export default undefined\n",
+        "export default null\n",
+        "export default 5\n",
+        "export default 'text'\n",
+        "export default []\n",
+        "export default () => ({})\n",
+    ] {
+        let error = load_error(source).await;
+        assert!(error.contains("notes") && error.contains("defineHooks"), "{source}: {error}");
+    }
+}
+
+#[tokio::test]
+async fn bad_collection_hooks_fail_with_package_collection_and_key() {
+    let hooks = "import { defineHooks } from 'ferrobase:server'\n";
+    let error = load_error(&format!("{hooks}export default defineHooks({{ notes: 5 }})\n")).await;
+    assert!(error.contains("notes") && error.contains("got 5"), "{error}");
+    let error = load_error(&format!("{hooks}export default defineHooks({{ notes: {{ beforeCrate(row) {{ return row }} }} }})\n")).await;
+    assert!(error.contains("notes") && error.contains("beforeCrate"), "{error}");
+    let error = load_error(&format!("{hooks}export default defineHooks({{ notes: {{ beforeCreate: 'no' }} }})\n")).await;
+    assert!(error.contains("notes") && error.contains("beforeCreate"), "{error}");
+}
+
+#[tokio::test]
+async fn an_empty_define_hooks_loads() {
+    let dir = app_with(&[("notes", "import { defineHooks } from 'ferrobase:server'\nexport default defineHooks({})\n")]);
+    let bundle = ferrobase_build::build_server_bundle(dir.path()).await.unwrap();
+    ferrobase_js::HookRuntime::new(&bundle, std::time::Duration::from_millis(100)).unwrap();
+}
+
+#[tokio::test]
+async fn a_collection_named_constructor_works_and_a_bad_collection_name_fails() {
+    let dir = app_with(&[(
+        "notes",
+        "import { defineHooks } from 'ferrobase:server'\nexport default defineHooks({ constructor: { beforeCreate: (row) => ({ ...row, title: 'set' }) } })\n",
+    )]);
+    let bundle = ferrobase_build::build_server_bundle(dir.path()).await.unwrap();
+    let mut runtime = ferrobase_js::HookRuntime::new(&bundle, std::time::Duration::from_millis(100)).unwrap();
+    use ferrobase_data::Hooks;
+    let row: ferrobase_data::Row = [("id".to_string(), ferrobase_data::Scalar::Text("n1".into()))].into();
+    assert_eq!(runtime.before_create("constructor", row).unwrap()["title"], ferrobase_data::Scalar::Text("set".into()));
+
+    let hooks = "import { defineHooks } from 'ferrobase:server'\n";
+    let error = load_error(&format!("{hooks}export default defineHooks({{ Notes: {{ beforeCreate: (row) => row }} }})\n")).await;
+    assert!(error.contains("notes") && error.contains("Notes"), "{error}");
+    let error = load_error(&format!("{hooks}export default defineHooks(JSON.parse('{{\"__proto__\": {{}}}}'))\n")).await;
+    assert!(error.contains("notes") && error.contains("__proto__"), "{error}");
+}
+
+#[tokio::test]
+async fn no_default_export_and_a_missing_side_effect_import_are_build_errors() {
+    let dir = app_with(&[("nodefault", "export const x = 1\n")]);
+    let error = ferrobase_build::build_server_bundle(dir.path()).await.unwrap_err();
+    assert!(format!("{error:#}").contains("nodefault"), "{error:#}");
+
+    let dir = app_with(&[("side", "import './nope'\nexport default {}\n")]);
+    let error = ferrobase_build::build_server_bundle(dir.path()).await.unwrap_err();
+    assert!(format!("{error:#}").contains("nope"), "{error:#}");
+}

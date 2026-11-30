@@ -46,22 +46,46 @@ fn entry_code(files: &[(String, PathBuf)]) -> anyhow::Result<String> {
         imports.push_str(&format!("import hooks{index} from {path}\n"));
         sources.push_str(&format!("    [{}, hooks{index}],\n", serde_json::to_string(name)?));
     }
-    Ok(format!(
-        "{imports}const sources = [\n{sources}]\n\
-         const table = {{}}\n\
-         const owners = {{}}\n\
-         for (const [pkg, hooks] of sources) {{\n\
-         \x20   for (const collection of Object.keys(hooks ?? {{}})) {{\n\
-         \x20       if (collection in owners) {{\n\
-         \x20           throw new Error('Packages ' + owners[collection] + ' and ' + pkg + ' both define hooks for collection ' + collection)\n\
-         \x20       }}\n\
-         \x20       owners[collection] = pkg\n\
-         \x20       table[collection] = hooks[collection]\n\
-         \x20   }}\n\
-         }}\n\
-         globalThis.__ferrobaseHooks = table\n"
-    ))
+    Ok(format!("{imports}const sources = [\n{sources}]\n{ENTRY_CHECKS}"))
 }
+
+/// The load-time checks of the entry. Every hook that is not recognised is an error, because a
+/// dropped hook lets a write through that the app developer meant to reject. The two tables have
+/// no prototype, so a collection named `constructor` is an ordinary key.
+const ENTRY_CHECKS: &str = r"
+const isPlainObject = (value) => typeof value === 'object' && value !== null && !Array.isArray(value)
+const describe = (value) => (typeof value === 'string' ? JSON.stringify(value) : typeof value === 'function' ? 'a function' : Array.isArray(value) ? 'an array' : String(value))
+const table = Object.create(null)
+const owners = Object.create(null)
+for (const [pkg, hooks] of sources) {
+    if (!isPlainObject(hooks)) {
+        throw new Error('Package ' + pkg + ': server.ts must export default defineHooks({...}), got ' + describe(hooks))
+    }
+    for (const collection of Object.keys(hooks)) {
+        if (!/^[a-z][a-z0-9_]*$/.test(collection)) {
+            throw new Error('Package ' + pkg + ': ' + JSON.stringify(collection) + ' is not a valid collection name')
+        }
+        const collectionHooks = hooks[collection]
+        if (!isPlainObject(collectionHooks)) {
+            throw new Error('Package ' + pkg + ': hooks for collection ' + collection + ' must be an object, got ' + describe(collectionHooks))
+        }
+        for (const key of Object.keys(collectionHooks)) {
+            if (key !== 'beforeCreate' && key !== 'beforeUpdate') {
+                throw new Error('Package ' + pkg + ': collection ' + collection + ' has an unknown hook ' + JSON.stringify(key) + ' (use beforeCreate or beforeUpdate)')
+            }
+            if (typeof collectionHooks[key] !== 'function') {
+                throw new Error('Package ' + pkg + ': collection ' + collection + ' hook ' + key + ' must be a function, got ' + describe(collectionHooks[key]))
+            }
+        }
+        if (collection in owners) {
+            throw new Error('Packages ' + owners[collection] + ' and ' + pkg + ' both define hooks for collection ' + collection)
+        }
+        owners[collection] = pkg
+        table[collection] = collectionHooks
+    }
+}
+globalThis.__ferrobaseHooks = table
+";
 
 #[derive(Debug)]
 struct ServerPlugin {
