@@ -591,6 +591,10 @@ impl Database {
         answer.recv().map_err(|_| WriteError::Storage("the writer thread stopped during the write".into()))?
     }
 
+    pub fn schema(&self) -> &Schema {
+        &self.schema
+    }
+
     pub fn seq(&self) -> Result<u64, QueryError> {
         self.with_reader(read_seq)
     }

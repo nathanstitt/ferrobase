@@ -1,0 +1,103 @@
+//! A test server and a WebSocket test client. Compiled only with the `test-support` feature.
+use std::{collections::VecDeque, future::IntoFuture, sync::Arc, time::Duration};
+
+use ferrobase_data::{Database, HooksFactory, Options, Schema};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use tokio::net::TcpStream;
+use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream};
+
+use crate::server::{router, Hub};
+
+const TIME_LIMIT: Duration = Duration::from_secs(2);
+
+pub struct TestServer {
+    pub port: u16,
+    pub hub: Arc<Hub>,
+    _dir: tempfile::TempDir,
+}
+
+/// Serves a new database on a free port. The migration is applied for the package `test`.
+pub async fn start(schema_json: &str, migration_sql: &str, hooks: HooksFactory) -> TestServer {
+    let dir = tempfile::tempdir().unwrap();
+    let migrations = dir.path().join("migrations");
+    std::fs::create_dir_all(&migrations).unwrap();
+    std::fs::write(migrations.join("0001_test.sql"), migration_sql).unwrap();
+    let hub = Hub::new();
+    let options = Options { hooks, on_commit: hub.on_commit() };
+    let database = Database::open(&dir.path().join("data"), Schema::from_json(schema_json).unwrap(), options).unwrap();
+    database.migrate("test", &migrations).unwrap();
+    hub.attach(Arc::new(database));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(axum::serve(listener, router(hub.clone())).into_future());
+    TestServer { port, hub, _dir: dir }
+}
+
+pub struct Client {
+    socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    backlog: VecDeque<Value>,
+}
+
+impl Client {
+    /// Opens the socket and sends nothing.
+    pub async fn connect_raw(port: u16) -> Client {
+        let (socket, _) = connect_async(format!("ws://127.0.0.1:{port}/ws")).await.unwrap();
+        Client { socket, backlog: VecDeque::new() }
+    }
+
+    /// Opens the socket, sends `hello` and waits for `ready`.
+    pub async fn connect(port: u16, user: &str) -> Client {
+        let mut client = Client::connect_raw(port).await;
+        client.send(json!({"t": "hello", "userId": user})).await;
+        let ready = client.next().await;
+        assert_eq!(ready["t"], "ready", "{ready}");
+        client
+    }
+
+    pub async fn send(&mut self, message: Value) {
+        self.send_text(message.to_string()).await;
+    }
+
+    pub async fn send_text(&mut self, text: String) {
+        self.socket.send(Message::text(text)).await.unwrap();
+    }
+
+    /// The next message. Panics when none comes in 2 seconds or the socket is closed.
+    pub async fn next(&mut self) -> Value {
+        if let Some(message) = self.backlog.pop_front() {
+            return message;
+        }
+        loop {
+            let frame = tokio::time::timeout(TIME_LIMIT, self.socket.next()).await.expect("no message in 2 seconds").expect("the socket closed").unwrap();
+            match frame {
+                Message::Text(text) => return serde_json::from_str(text.as_str()).unwrap(),
+                Message::Ping(_) | Message::Pong(_) => continue,
+                other => panic!("unexpected frame {other:?}"),
+            }
+        }
+    }
+
+    /// Panics when a message comes during `wait`.
+    pub async fn expect_none(&mut self, wait: Duration) {
+        assert!(self.backlog.is_empty(), "unexpected messages {:?}", self.backlog);
+        if let Ok(frame) = tokio::time::timeout(wait, self.socket.next()).await {
+            panic!("unexpected message {frame:?}");
+        }
+    }
+
+    /// Sends a `write` and returns its `writeResult`. A message that comes before the result
+    /// (the `commit` of the write may) is kept, in order, for the next call of `next`.
+    pub async fn write(&mut self, id: &str, ops: Value) -> Value {
+        self.send(json!({"t": "write", "id": id, "ops": ops})).await;
+        let mut earlier = Vec::new();
+        loop {
+            let message = self.next().await;
+            if message["t"] == "writeResult" && message["id"] == id {
+                self.backlog.extend(earlier);
+                return message;
+            }
+            earlier.push(message);
+        }
+    }
+}

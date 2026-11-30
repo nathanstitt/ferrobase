@@ -612,9 +612,16 @@ dependencies = [
 name = "ferrobase-sync"
 version = "0.0.1"
 dependencies = [
+ "axum",
  "ferrobase-data",
+ "ferrobase-js",
+ "ferrobase-sync",
+ "futures-util",
  "serde",
  "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite",
 ]
 
 [[package]]

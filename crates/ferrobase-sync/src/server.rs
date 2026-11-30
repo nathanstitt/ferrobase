@@ -1,0 +1,291 @@
+//! The WebSocket server: one task for each connection, a hub that fans each commit out to them.
+//!
+//! A connection task handles one thing at a time, in arrival order: a client message or a commit
+//! from its channel. A commit that arrives while a `sub` waits for its snapshot stays in the
+//! channel; after the snapshot it is handled, and the sequence number of the snapshot drops what
+//! the snapshot has already read.
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, MutexGuard, OnceLock,
+    },
+};
+
+use axum::{
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        State,
+    },
+    response::Response,
+    routing::get,
+    Router,
+};
+use ferrobase_data::{Commit, Database, Expr, Op, QueryError, User};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+
+use crate::{
+    matching::event_for,
+    protocol::{ClientMessage, ErrorBody, Event, ServerMessage},
+};
+
+type Connections = Arc<Mutex<HashMap<u64, UnboundedSender<Arc<Commit>>>>>;
+
+fn locked(connections: &Connections) -> MutexGuard<'_, HashMap<u64, UnboundedSender<Arc<Commit>>>> {
+    // The map has no invariant that a panic can break half way.
+    connections.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+pub struct Hub {
+    connections: Connections,
+    next_id: AtomicU64,
+    database: OnceLock<Arc<Database>>,
+}
+
+impl Hub {
+    pub fn new() -> Arc<Hub> {
+        Arc::new(Hub { connections: Connections::default(), next_id: AtomicU64::new(1), database: OnceLock::new() })
+    }
+
+    /// For `ferrobase_data::Options`. It runs on the writer thread and only sends to unbounded
+    /// channels, so a slow or dead client cannot block a write. A failed send removes the connection.
+    pub fn on_commit(&self) -> Box<dyn Fn(Arc<Commit>) + Send> {
+        let connections = self.connections.clone();
+        Box::new(move |commit| {
+            locked(&connections).retain(|_, sender| sender.send(commit.clone()).is_ok());
+        })
+    }
+
+    /// Gives the hub the database it reads and writes. The schema is read from the database.
+    pub fn attach(self: &Arc<Self>, database: Arc<Database>) {
+        assert!(self.database.set(database).is_ok(), "a hub takes one database");
+    }
+
+    pub fn connection_count(&self) -> usize {
+        locked(&self.connections).len()
+    }
+
+    fn register(self: &Arc<Self>) -> (Registration, UnboundedReceiver<Arc<Commit>>) {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (sender, receiver) = unbounded_channel();
+        locked(&self.connections).insert(id, sender);
+        (Registration { connections: self.connections.clone(), id }, receiver)
+    }
+}
+
+/// Removes the connection from the hub on every way out of its task.
+struct Registration {
+    connections: Connections,
+    id: u64,
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        locked(&self.connections).remove(&self.id);
+    }
+}
+
+pub fn router(hub: Arc<Hub>) -> Router {
+    Router::new().route("/ws", get(upgrade)).with_state(hub)
+}
+
+async fn upgrade(socket: WebSocketUpgrade, State(hub): State<Arc<Hub>>) -> Response {
+    socket.on_upgrade(move |socket| serve(socket, hub))
+}
+
+struct Subscription {
+    collection: String,
+    filter: Option<Expr>,
+    read_rule: Option<Expr>,
+    snapshot_seq: u64,
+}
+
+/// The state after `hello`.
+struct Session {
+    user: User,
+    /// The highest commit number that this connection has seen or that `ready` covered.
+    last_commit: u64,
+    subscriptions: BTreeMap<String, Subscription>,
+    _registration: Registration,
+}
+
+struct Connection {
+    hub: Arc<Hub>,
+    session: Option<Session>,
+    /// Set by `hello`; the task loop takes it.
+    new_commits: Option<UnboundedReceiver<Arc<Commit>>>,
+}
+
+fn error(code: &str, message: impl Into<String>, id: Option<String>) -> ServerMessage {
+    ServerMessage::Error { code: code.to_string(), message: message.into(), id }
+}
+
+fn query_error(error: &QueryError) -> (&'static str, String) {
+    let code = match error {
+        QueryError::UnknownCollection(_) => "unknown_collection",
+        QueryError::InvalidExpression(_) => "invalid_expression",
+        QueryError::Storage(_) => "storage",
+    };
+    (code, error.to_string())
+}
+
+impl Connection {
+    fn database(&self) -> Result<Arc<Database>, ServerMessage> {
+        self.hub.database.get().cloned().ok_or_else(|| error("storage", "the server has no database", None))
+    }
+
+    async fn on_text(&mut self, text: &str) -> Vec<ServerMessage> {
+        let message = match serde_json::from_str::<ClientMessage>(text) {
+            Ok(message) => message,
+            Err(parse_error) => return vec![error("invalid_message", parse_error.to_string(), None)],
+        };
+        if self.session.is_none() && !matches!(message, ClientMessage::Hello { .. }) {
+            let id = match &message {
+                ClientMessage::Sub { id, .. } | ClientMessage::Unsub { id } | ClientMessage::Write { id, .. } => Some(id.clone()),
+                ClientMessage::Hello { .. } => None,
+            };
+            return vec![error("not_ready", "send hello first", id)];
+        }
+        match message {
+            ClientMessage::Hello { user_id } => self.hello(user_id).await,
+            ClientMessage::Sub { id, collection, r#where } => self.subscribe(id, collection, r#where).await,
+            ClientMessage::Unsub { id } => {
+                if let Some(session) = self.session.as_mut() {
+                    session.subscriptions.remove(&id);
+                }
+                Vec::new()
+            }
+            ClientMessage::Write { id, ops } => self.write(id, ops).await,
+        }
+    }
+
+    /// The connection joins the hub before it reads the sequence number, so no commit can fall in
+    /// between. `ready` carries that number S; every `commit` after it has a number above S, in
+    /// rising order, because the commits with a number of S or lower are dropped.
+    async fn hello(&mut self, user_id: String) -> Vec<ServerMessage> {
+        if self.session.is_some() {
+            return vec![error("invalid_message", "hello was sent already", None)];
+        }
+        let database = match self.database() {
+            Ok(database) => database,
+            Err(message) => return vec![message],
+        };
+        let (registration, commits) = self.hub.register();
+        let seq = match tokio::task::spawn_blocking(move || database.seq()).await {
+            Ok(Ok(seq)) => seq,
+            Ok(Err(failure)) => return vec![error("storage", failure.to_string(), None)],
+            Err(failure) => return vec![error("storage", failure.to_string(), None)],
+        };
+        self.session = Some(Session { user: User { id: user_id }, last_commit: seq, subscriptions: BTreeMap::new(), _registration: registration });
+        self.new_commits = Some(commits);
+        vec![ServerMessage::Ready { seq }]
+    }
+
+    async fn subscribe(&mut self, id: String, collection: String, filter: Option<Expr>) -> Vec<ServerMessage> {
+        let database = match self.database() {
+            Ok(database) => database,
+            Err(message) => return vec![message],
+        };
+        let Some(session) = self.session.as_mut() else { return Vec::new() };
+        if session.subscriptions.contains_key(&id) {
+            return vec![error("invalid_message", format!("subscription \"{id}\" exists already"), Some(id))];
+        }
+        let Some(definition) = database.schema().collections.get(&collection) else {
+            return vec![error("unknown_collection", format!("unknown collection \"{collection}\""), Some(id))];
+        };
+        let read_rule = definition.rules.read.clone();
+        let user = session.user.clone();
+        let (query_collection, query_filter) = (collection.clone(), filter.clone());
+        let snapshot = tokio::task::spawn_blocking(move || database.query(&user, &query_collection, query_filter.as_ref())).await;
+        let snapshot = match snapshot {
+            Ok(Ok(snapshot)) => snapshot,
+            Ok(Err(failure)) => {
+                let (code, message) = query_error(&failure);
+                return vec![error(code, message, Some(id))];
+            }
+            Err(failure) => return vec![error("storage", failure.to_string(), Some(id))],
+        };
+        session.subscriptions.insert(id.clone(), Subscription { collection, filter, read_rule, snapshot_seq: snapshot.seq });
+        vec![ServerMessage::Snapshot { sub: id, rows: snapshot.rows, seq: snapshot.seq }]
+    }
+
+    async fn write(&mut self, id: String, ops: Vec<crate::protocol::WriteOp>) -> Vec<ServerMessage> {
+        let database = match self.database() {
+            Ok(database) => database,
+            Err(message) => return vec![message],
+        };
+        let Some(session) = self.session.as_ref() else { return Vec::new() };
+        let user = session.user.clone();
+        let ops: Vec<Op> = ops.into_iter().map(Op::from).collect();
+        let result = tokio::task::spawn_blocking(move || database.write(&user, ops)).await;
+        let message = match result {
+            Ok(Ok(seq)) => ServerMessage::WriteResult { id, ok: true, seq: Some(seq), error: None },
+            Ok(Err(failure)) => {
+                ServerMessage::WriteResult { id, ok: false, seq: None, error: Some(ErrorBody { code: failure.code().to_string(), message: failure.to_string() }) }
+            }
+            Err(failure) => ServerMessage::WriteResult { id, ok: false, seq: None, error: Some(ErrorBody { code: "storage".into(), message: failure.to_string() }) },
+        };
+        vec![message]
+    }
+
+    /// The changes of the commit for each subscription, then the `commit` marker.
+    fn on_commit(&mut self, commit: &Commit) -> Vec<ServerMessage> {
+        let Some(session) = self.session.as_mut() else { return Vec::new() };
+        if commit.seq <= session.last_commit {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for (id, subscription) in &session.subscriptions {
+            if subscription.snapshot_seq >= commit.seq {
+                continue;
+            }
+            for change in commit.changes.iter().filter(|change| change.collection == subscription.collection) {
+                let Some((event, row, row_id)) = event_for(subscription.read_rule.as_ref(), subscription.filter.as_ref(), &session.user, change) else { continue };
+                let id_for_delete = (event == Event::Delete).then_some(row_id);
+                out.push(ServerMessage::Change { sub: id.clone(), seq: commit.seq, event, row, id: id_for_delete });
+            }
+        }
+        out.push(ServerMessage::Commit { seq: commit.seq });
+        session.last_commit = commit.seq;
+        out
+    }
+}
+
+async fn next_commit(commits: &mut Option<UnboundedReceiver<Arc<Commit>>>) -> Option<Arc<Commit>> {
+    match commits {
+        Some(receiver) => receiver.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn send_all(socket: &mut WebSocket, messages: Vec<ServerMessage>) -> bool {
+    for message in messages {
+        let Ok(text) = serde_json::to_string(&message) else { return false };
+        if socket.send(Message::text(text)).await.is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+async fn serve(mut socket: WebSocket, hub: Arc<Hub>) {
+    let mut connection = Connection { hub, session: None, new_commits: None };
+    let mut commits: Option<UnboundedReceiver<Arc<Commit>>> = None;
+    loop {
+        let outgoing = tokio::select! {
+            frame = socket.recv() => match frame {
+                None | Some(Err(_)) | Some(Ok(Message::Close(_))) => break,
+                Some(Ok(Message::Text(text))) => connection.on_text(text.as_str()).await,
+                Some(Ok(Message::Binary(_))) => vec![error("invalid_message", "send text frames", None)],
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+            },
+            Some(commit) = next_commit(&mut commits) => connection.on_commit(&commit),
+        };
+        if let Some(receiver) = connection.new_commits.take() {
+            commits = Some(receiver);
+        }
+        if !send_all(&mut socket, outgoing).await {
+            break;
+        }
+    }
+}
