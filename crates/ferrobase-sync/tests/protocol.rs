@@ -187,6 +187,46 @@ async fn a_write_that_does_not_parse_gets_a_write_result_with_its_id() {
 }
 
 #[tokio::test]
+async fn a_frame_with_an_unknown_key_gets_invalid_message_with_its_id() {
+    let server = serve().await;
+    let mut client = Client::connect_raw(server.port).await;
+    client.send(json!({"t": "hello", "userId": "alice", "token": "x"})).await;
+    let error = client.next().await;
+    assert_eq!((error["t"].as_str(), error["code"].as_str(), error.get("id")), (Some("error"), Some("invalid_message"), None), "{error}");
+    client.send(json!({"t": "hello", "userId": "alice"})).await;
+    assert_eq!(client.next().await["t"], "ready");
+
+    client.send(json!({"t": "sub", "id": "s1", "collection": "notes", "where": null, "limit": 5})).await;
+    let error = client.next().await;
+    assert_eq!(
+        (error["t"].as_str(), error["code"].as_str(), error["id"].as_str()),
+        (Some("error"), Some("invalid_message"), Some("s1")),
+        "{error}"
+    );
+    client.send(json!({"t": "unsub", "id": "s1", "all": true})).await;
+    let error = client.next().await;
+    assert_eq!((error["code"].as_str(), error["id"].as_str()), (Some("invalid_message"), Some("s1")), "{error}");
+
+    let results = [
+        json!({"t": "write", "id": "w1", "ops": [], "atomic": true}),
+        json!({"t": "write", "id": "w2", "ops": [{"op": "insert", "collection": "notes", "row": {"id": "n1", "title": "a", "private": false, "owner": "alice"}, "upsert": true}]}),
+        json!({"t": "write", "id": "w3", "ops": [{"op": "delete", "collection": "notes", "id": "n1", "soft": true}]}),
+    ];
+    for (index, frame) in results.into_iter().enumerate() {
+        client.send(frame).await;
+        let result = client.next().await;
+        let id = format!("w{}", index + 1);
+        assert_eq!(
+            (result["t"].as_str(), result["id"].as_str(), result["ok"].as_bool(), result["error"]["code"].as_str()),
+            (Some("writeResult"), Some(id.as_str()), Some(false), Some("invalid_message")),
+            "{result}"
+        );
+    }
+    // Nothing was written, and the connection still works.
+    assert_eq!(subscribe(&mut client, "s2", Value::Null).await["rows"], json!([]));
+}
+
+#[tokio::test]
 async fn an_endless_hook_fails_one_write_and_the_next_one_works() {
     const BUNDLE: &str =
         "globalThis.__ferrobaseHooks = { notes: { beforeCreate(row) { if (row.title === 'loop') { for (;;) {} } return row } } }";

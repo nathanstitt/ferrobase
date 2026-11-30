@@ -2,8 +2,10 @@
 use ferrobase_data::{Expr, Op, Row};
 use serde::{Deserialize, Serialize};
 
+/// A frame from a client. A key that a message does not have makes the frame fail to parse (`invalid_message`):
+/// a misspelt key must not pass as a missing one.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(tag = "t", rename_all = "camelCase")]
+#[serde(tag = "t", rename_all = "camelCase", deny_unknown_fields)]
 pub enum ClientMessage {
     #[serde(rename_all = "camelCase")]
     Hello {
@@ -25,7 +27,7 @@ pub enum ClientMessage {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(tag = "op", rename_all = "lowercase")]
+#[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
 pub enum WriteOp {
     Insert { collection: String, row: Row },
     Update { collection: String, id: String, set: Row },
@@ -35,7 +37,7 @@ pub enum WriteOp {
 /// The shape of a write operation with any JSON value in a row. A `write` whose operations parse
 /// as this but not as `WriteOp` has a row value that is not a scalar: `invalid_row`, not `invalid_message`.
 #[derive(Deserialize)]
-#[serde(tag = "op", rename_all = "lowercase")]
+#[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
 enum OpShape {
     Insert {
         #[serde(rename = "collection")]
@@ -59,6 +61,18 @@ enum OpShape {
     },
 }
 
+/// The shape of a `write` frame with any JSON value in a row: see `OpShape`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WriteShape {
+    #[serde(rename = "t")]
+    _t: String,
+    #[serde(rename = "id")]
+    _id: String,
+    #[serde(rename = "ops")]
+    _ops: Vec<OpShape>,
+}
+
 /// The answer to a frame that does not parse as a `ClientMessage`. A `write` with a string `id` gets
 /// a `writeResult`, so that the client can settle that write; any other frame gets an `error`, which
 /// carries the frame's `id` when it has a string one.
@@ -68,8 +82,7 @@ pub fn parse_failure(text: &str, parse_error: &serde_json::Error) -> ServerMessa
     let message = parse_error.to_string();
     match (frame.get("t").and_then(serde_json::Value::as_str), id) {
         (Some("write"), Some(id)) => {
-            let ops = frame.get("ops").cloned().unwrap_or(serde_json::Value::Null);
-            let code = if serde_json::from_value::<Vec<OpShape>>(ops).is_ok() { "invalid_row" } else { "invalid_message" };
+            let code = if serde_json::from_value::<WriteShape>(frame).is_ok() { "invalid_row" } else { "invalid_message" };
             ServerMessage::WriteResult { id, ok: false, seq: None, error: Some(ErrorBody { code: code.into(), message }) }
         }
         (_, id) => ServerMessage::Error { code: "invalid_message".into(), message, id },
