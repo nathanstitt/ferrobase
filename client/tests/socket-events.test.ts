@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { type Connection, connect, FerrobaseError } from '../src/index.ts'
 import { fakeSockets } from './fake-socket.ts'
 import { note } from './helpers.ts'
@@ -10,7 +10,18 @@ describe('connection events on a fake socket', () => {
         for (const connection of connections.splice(0)) {
             connection.close()
         }
+        vi.useRealTimers()
     })
+
+    function first<T>(items: T[]): T {
+        const item = items[0]
+        if (item === undefined) throw new Error('no socket')
+        return item
+    }
+
+    // The first back-off is 250 ms; a long wait after it shows that no second attempt was scheduled.
+    const FIRST_BACKOFF_MS = 250
+    const LONG_WAIT_MS = 10_000
 
     function openFake() {
         const fakes = fakeSockets()
@@ -31,5 +42,50 @@ describe('connection events on a fake socket', () => {
         await expect(result).rejects.toSatisfy(
             (error: unknown) => error instanceof FerrobaseError && error.code === 'invalid_message' && error.message === 'bad write'
         )
+    })
+
+    it('an error before open, with no close, rejects a queued write with offline and schedules one reconnect', async () => {
+        vi.useFakeTimers()
+        const { connection, sockets } = openFake()
+        const result = connection.write([{ op: 'insert', collection: 'notes', row: note('n1', 'alice') }])
+        const rejection = expect(result).rejects.toSatisfy((error: unknown) => error instanceof FerrobaseError && error.code === 'offline')
+        first(sockets).fireError()
+        await rejection
+        expect(connection.status()).toBe('closed')
+        expect(first(sockets).closeCalls).toBe(1)
+        expect(sockets).toHaveLength(1)
+        vi.advanceTimersByTime(FIRST_BACKOFF_MS)
+        expect(sockets).toHaveLength(2)
+        vi.advanceTimersByTime(LONG_WAIT_MS)
+        expect(sockets).toHaveLength(2)
+    })
+
+    it('an error and then a close before open schedule one reconnect only', () => {
+        vi.useFakeTimers()
+        const { sockets } = openFake()
+        first(sockets).fireError()
+        first(sockets).fireClose()
+        vi.advanceTimersByTime(FIRST_BACKOFF_MS)
+        expect(sockets).toHaveLength(2)
+        vi.advanceTimersByTime(LONG_WAIT_MS)
+        expect(sockets).toHaveLength(2)
+    })
+
+    it('a late close of the old socket does not end the new connection', () => {
+        vi.useFakeTimers()
+        const { connection, sockets } = openFake()
+        const old = first(sockets)
+        old.fireError()
+        vi.advanceTimersByTime(FIRST_BACKOFF_MS)
+        const fresh = sockets[1]
+        if (!fresh) throw new Error('no second socket')
+        fresh.fireOpen()
+        fresh.receive({ t: 'ready', seq: 0 })
+        expect(connection.status()).toBe('open')
+        old.fireClose()
+        expect(connection.status()).toBe('open')
+        vi.advanceTimersByTime(LONG_WAIT_MS)
+        expect(sockets).toHaveLength(2)
+        expect(fresh.closeCalls).toBe(0)
     })
 })

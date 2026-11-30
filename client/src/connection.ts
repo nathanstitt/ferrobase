@@ -203,9 +203,11 @@ export function connect(options: ConnectOptions): Connection {
         })
         // Node 22 reports a failed connect with `error` only and never fires `close`. An `error` before
         // the socket opens is final, so it ends the attempt; a later `close` finds `socket !== ws`.
+        // The socket is closed too: one that is still connecting must not open later, unused.
         ws.addEventListener('error', () => {
             if (socket === ws && ws.readyState !== ws.OPEN) {
                 handleClose()
+                ws.close()
             }
         })
     }
