@@ -4,8 +4,8 @@
 //!
 //! The path is made canonical (symlinks followed, the case on disk), then it must be:
 //!
-//! - for an importer that is app code (`crate::web::is_app_code`): inside the app directory and not
-//!   under `node_modules`;
+//! - for an importer that is app code (`crate::web::is_app_code`): inside the app directory, not
+//!   under `node_modules`, and not a hidden file or in a hidden directory (`.env.local.json`);
 //! - for an importer that is a package file (under `node_modules`, or a linked package whose real path
 //!   is outside the app): inside the importer's own package root;
 //! - for an import by a package specifier (`pkg/logo.png`, `@scope/pkg/x.css`), from any importer:
@@ -159,6 +159,8 @@ pub(crate) fn check_read(app: &Path, importer: &Path, specifier: &str, target: &
     let importer = importer.canonicalize().unwrap_or_else(|_| importer.to_path_buf());
     let from_app = is_app_file(app, &importer);
     if from_app && is_app_file(app, &canonical) {
+        // A hidden file or directory of the app (`.env.local.json`, `.git/`) is never an import's data.
+        check_not_hidden(app, &canonical)?;
         return Ok(canonical);
     }
     if !from_app && own_package_root(&importer).is_some_and(|root| canonical.starts_with(root)) {

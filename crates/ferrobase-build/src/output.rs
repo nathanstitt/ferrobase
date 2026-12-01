@@ -621,6 +621,74 @@ pub enum ManifestError {
     },
 }
 
+/// Parses `text` as JSON only to find an object with a key twice (`serde_json` would keep the last one,
+/// and another reader might keep the first).
+fn no_duplicate_keys(text: &str) -> Result<(), serde_json::Error> {
+    use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
+
+    struct Check;
+
+    impl<'de> DeserializeSeed<'de> for Check {
+        type Value = ();
+
+        fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+            deserializer.deserialize_any(self)
+        }
+    }
+
+    impl<'de> Visitor<'de> for Check {
+        type Value = ();
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("JSON")
+        }
+
+        fn visit_bool<E: Error>(self, _: bool) -> Result<(), E> {
+            Ok(())
+        }
+
+        fn visit_i64<E: Error>(self, _: i64) -> Result<(), E> {
+            Ok(())
+        }
+
+        fn visit_u64<E: Error>(self, _: u64) -> Result<(), E> {
+            Ok(())
+        }
+
+        fn visit_f64<E: Error>(self, _: f64) -> Result<(), E> {
+            Ok(())
+        }
+
+        fn visit_str<E: Error>(self, _: &str) -> Result<(), E> {
+            Ok(())
+        }
+
+        fn visit_unit<E: Error>(self) -> Result<(), E> {
+            Ok(())
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+            while seq.next_element_seed(Check)?.is_some() {}
+            Ok(())
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            let mut seen = std::collections::BTreeSet::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if !seen.insert(key.clone()) {
+                    return Err(A::Error::custom(format!("the key {key:?} is in the same object twice (duplicate key)")));
+                }
+                map.next_value_seed(Check)?;
+            }
+            Ok(())
+        }
+    }
+
+    let mut deserializer = serde_json::Deserializer::from_str(text);
+    Check.deserialize(&mut deserializer)?;
+    deserializer.end()
+}
+
 /// Checks that `path` is a clean relative path: forward slashes, no empty, `.` or `..` part, no
 /// drive letter, no NUL byte, and not the manifest itself.
 fn check_path(path: &str) -> Result<(), ManifestError> {
@@ -680,7 +748,12 @@ pub fn read_manifest(dir: &Path) -> Result<BuildManifest, ManifestError> {
         Ok(_) => {}
         Err(source) => return Err(ManifestError::Read { file: MANIFEST_NAME.into(), source }),
     }
+    let size = std::fs::metadata(&manifest_path).map_err(|source| ManifestError::Read { file: MANIFEST_NAME.into(), source })?.len();
+    if size > MANIFEST_LIMIT {
+        return Err(ManifestError::Invalid { reason: format!("the file has {size} bytes; the limit is 16 MiB") });
+    }
     let text = std::fs::read_to_string(&manifest_path).map_err(|source| ManifestError::Read { file: MANIFEST_NAME.into(), source })?;
+    no_duplicate_keys(&text).map_err(|e| ManifestError::Invalid { reason: e.to_string() })?;
     let value: serde_json::Value = serde_json::from_str(&text).map_err(|e| ManifestError::Invalid { reason: e.to_string() })?;
     match value.get("formatVersion") {
         Some(version) if *version == serde_json::json!(FORMAT_VERSION) => {}
@@ -689,6 +762,15 @@ pub fn read_manifest(dir: &Path) -> Result<BuildManifest, ManifestError> {
     }
     let manifest: BuildManifest = serde_json::from_value(value).map_err(|e| ManifestError::Invalid { reason: e.to_string() })?;
 
+    let mut lower: BTreeMap<String, &str> = BTreeMap::new();
+    for path in manifest.files.keys() {
+        if let Some(other) = lower.insert(path.to_ascii_lowercase(), path) {
+            return Err(ManifestError::BadPath {
+                path: path.clone(),
+                reason: format!("it differs from {other:?} only by letter case; both would be one file on a case-insensitive file system"),
+            });
+        }
+    }
     for (path, entry) in &manifest.files {
         check_path(path)?;
         if entry.sha256.len() != 64 || !entry.sha256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {

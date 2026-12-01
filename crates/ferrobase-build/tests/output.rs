@@ -1033,3 +1033,34 @@ async fn read_manifest_refuses_a_path_that_could_leave_the_directory() {
     let error = read_manifest(&dir).unwrap_err();
     assert!(error.to_string().contains("index.html"), "{error}");
 }
+
+#[tokio::test]
+async fn read_manifest_refuses_a_manifest_over_the_size_limit_a_duplicate_key_and_keys_equal_ignoring_case() {
+    // Over 16 MiB.
+    let (_root, dir, _) = built_copy().await;
+    let mut text = std::fs::read_to_string(dir.join("build.json")).unwrap();
+    text.push_str(&" ".repeat(16 * 1024 * 1024 + 1));
+    std::fs::write(dir.join("build.json"), text).unwrap();
+    let error = read_manifest(&dir).unwrap_err();
+    assert!(matches!(&error, ManifestError::Invalid { reason } if reason.contains("16 MiB")), "{error}");
+    // A key twice: serde_json keeps the last, which would hide the first from a reader that keeps the first.
+    let (_root, dir, _) = built_copy().await;
+    let text = std::fs::read_to_string(dir.join("build.json")).unwrap();
+    let doubled = text.replacen("\"entry\":", "\"entry\": \"assets/other.js\",\n  \"entry\":", 1);
+    std::fs::write(dir.join("build.json"), doubled).unwrap();
+    let error = read_manifest(&dir).unwrap_err();
+    assert!(matches!(&error, ManifestError::Invalid { reason } if reason.contains("duplicate") && reason.contains("entry")), "{error}");
+    let (_root, dir, _) = built_copy().await;
+    let text = std::fs::read_to_string(dir.join("build.json")).unwrap();
+    let doubled = text.replacen("\"files\": {", "\"files\": {\n    \"assets/x.js\": {\"bytes\": 1, \"sha256\": \"0000000000000000000000000000000000000000000000000000000000000000\"},\n    \"assets/x.js\": {\"bytes\": 1, \"sha256\": \"0000000000000000000000000000000000000000000000000000000000000000\"},", 1);
+    std::fs::write(dir.join("build.json"), doubled).unwrap();
+    assert!(matches!(read_manifest(&dir).unwrap_err(), ManifestError::Invalid { reason } if reason.contains("duplicate")));
+    // Two paths that differ only by ASCII case.
+    let (_root, dir, _) = built_copy().await;
+    rewrite_manifest(&dir, |m| {
+        let entry = m["files"]["index.html"].clone();
+        m["files"]["INDEX.html"] = entry;
+    });
+    let error = read_manifest(&dir).unwrap_err();
+    assert!(matches!(&error, ManifestError::BadPath { reason, .. } if reason.contains("case")), "{error}");
+}

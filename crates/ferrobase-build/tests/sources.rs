@@ -300,3 +300,12 @@ async fn scripts_that_stay_in_their_own_root_or_name_a_package_are_allowed() {
     std::os::unix::fs::symlink(&linked, app_path(&dir).join("node_modules/linked")).unwrap();
     builds(&dir).await;
 }
+
+#[tokio::test]
+async fn app_code_cannot_import_a_hidden_data_file_or_a_file_in_a_hidden_directory() {
+    for (import, file) in [("./.env.local.json", "app/.env.local.json"), ("./.private/data.json", "app/.private/data.json")] {
+        let dir = app_with(&[(file, &format!("{{\"k\": \"{SECRET}\"}}"))]);
+        write(&app_path(&dir), "app/index.tsx", page(import));
+        refused(&dir, "app/index.tsx", ".").await;
+    }
+}
