@@ -250,7 +250,13 @@ fn main() -> ExitCode {
     }
     init_tracing(cli.command.default_log_filter());
     let json = cli.command.json();
-    let result = tokio::runtime::Runtime::new().map_err(Into::into).and_then(|runtime| runtime.block_on(run(cli.command)));
+    let result = tokio::runtime::Runtime::new().map_err(Into::into).and_then(|runtime| {
+        let result = runtime.block_on(run(cli.command));
+        // After a limit, a blocking task (a build step) may still run. Dropping the runtime would wait for it;
+        // this gives it a short time and then ends the process.
+        runtime.shutdown_timeout(std::time::Duration::from_millis(200));
+        result
+    });
     match result {
         Ok(outcome) => {
             print!("{}", outcome.stdout);

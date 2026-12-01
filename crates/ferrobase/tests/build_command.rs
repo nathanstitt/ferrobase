@@ -430,6 +430,20 @@ fn the_time_limit_stops_the_build_and_leaves_the_output_as_it_was() {
     assert_eq!(build(app.path(), &target, &["--time-limit", "0"]).status.code(), Some(0));
 }
 
+/// After a limit the process exits at once: a blocking task that still runs does not hold the exit. The
+/// limit is one nanosecond and the app is a Tailwind app, whose compile step is a long blocking task.
+#[test]
+fn a_limit_ends_the_process_promptly() {
+    let app = tailwind_app("@import 'tailwindcss';\n");
+    let parent = tempfile::tempdir().unwrap();
+    let started = std::time::Instant::now();
+    let output = build(app.path(), &parent.path().join("web"), &["--json", "--time-limit", "0.000000001"]);
+    let elapsed = started.elapsed();
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(json(&output)["error"]["code"], "time_limit");
+    assert!(elapsed < std::time::Duration::from_secs(3), "the process took {elapsed:?} to exit");
+}
+
 #[test]
 fn the_memory_limit_is_checked_by_sampling_the_resident_size() {
     let app = example_copy();
