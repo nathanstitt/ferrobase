@@ -64,6 +64,38 @@ Each `migrate` command has `--json`. Then stdout holds one JSON document with a 
 - `ferrobase migrate down --app . --data <dir> --package <package> --to <name>` reverses the migrations after `<name>`. `--to none` reverses all migrations of the package. It locks the data directory, so it cannot run beside a server. The next start applies the reversed migrations again. To keep them out, delete their files and undo the change of `schema.ts`.
 - `ferrobase schema print --app . --package <package>` prints the compiled schema of a package as JSON. `--pretty` indents it. `ferrobase schema print --core` prints the core schema that the binary contains.
 
+## Use a collection in the app
+
+The app imports a package's `schema.ts` for its types. There are no generated type files.
+
+```ts
+import { connect, ferrobaseCollection, type FerrobaseRow } from '@ferrobase/client'
+import { createCollection } from '@tanstack/react-db'
+import schema from '../packages/notes/schema'
+
+const connection = connect({ url: 'ws://127.0.0.1:4200/ws', userId: 'alice' })
+export const notes = createCollection(ferrobaseCollection({ connection, package: 'notes', collection: schema.notes }))
+export type Note = FerrobaseRow<typeof schema.notes> // { id; title; private; owner; readonly _version }
+
+notes.insert({ id: crypto.randomUUID(), title: 'Milk', private: false, owner: 'alice' })
+```
+
+- The address on the wire is `<package>/<collection>`, here `notes/notes`. Leave out `package` for a core collection such as `users`.
+- An insert takes `InferInsert`: a field with a default, or a field that can hold `null`, can be left out. The new row shows the defaults at once.
+- `_version` comes from the server. A write never sends it, so a row read from the collection can be spread into an update.
+- A value that the schema refuses (an unknown field, `null` for a required field, an enum value outside the list, a bad `date`) rejects the write with `invalid_row` before it leaves the client.
+
+A hook in `server.ts` gets its row type the same way, with a type-only import that the server bundle leaves out:
+
+```ts
+import type schema from './schema'
+import { defineHooks } from 'ferrobase:server'
+
+export default defineHooks<typeof schema>({
+    notes: { beforeCreate: (row) => ({ ...row, title: row.title.trim() }) },
+})
+```
+
 ## Checks
 
 ```bash
@@ -92,6 +124,7 @@ crates/
     ferrobase/                # the binary: CLI, HTTP server, start-up
 client/                       # @ferrobase/client (TypeScript)
 example/                      # the example One app
+    lib/db.ts                 # the notes collection, typed from packages/notes/schema.ts
     packages/notes/           # schema.ts, migrations/, server.ts
 e2e/                          # Playwright tests against the binary
 spike/                        # the earlier spike and its answers
@@ -101,4 +134,5 @@ spike/                        # the earlier spike and its answers
 
 - [Overall design](docs/specs/2026-11-30-ferrobase-design.md)
 - [Thin slice design](docs/specs/2026-11-30-thin-slice-design.md)
+- [Data core part 1a: schema file and migrations](docs/specs/2026-11-30-data-core-1a-schema-migrations-design.md)
 - [Spike summary](spike/answers/SUMMARY.md)

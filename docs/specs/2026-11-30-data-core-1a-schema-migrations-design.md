@@ -1,7 +1,7 @@
 # Data core, part 1a: schema file and migrations: design
 
 Date: 2026-11-30
-Status: draft for review
+Status: built
 Parent: `docs/specs/2026-11-30-ferrobase-design.md`, section 4. Builds on `docs/specs/2026-11-30-thin-slice-design.md`.
 
 ## 1. Goal
@@ -111,11 +111,16 @@ The app imports the schema for its types. There are no generated type files.
 import schema from '../packages/notes/schema'
 import { ferrobaseCollection } from '@ferrobase/client'
 
-const notes = ferrobaseCollection({ connection, package: 'notes', collection: schema.notes })
-// the row type is inferred: { id: string; title: string; private: boolean; state: 'draft' | 'done'; due: number | null; owner: string }
+const notes = createCollection(ferrobaseCollection({ connection, package: 'notes', collection: schema.notes }))
+// the row type is inferred: { id: string; title: string; private: boolean; state: 'draft' | 'done'; due: number | null; owner: string; readonly _version: number }
 ```
 
-The hand-written row type in `example/lib/db.ts` and the placeholder `example/ferrobase-server.d.ts` row type are removed. A hook in `server.ts` gets its row type from the schema in the same way.
+- The row type is `FerrobaseRow<C>`: `InferRow<C>` and the server's `_version` as a read-only field. A write never sends `_version`, so a row read from the collection can be spread into an insert or an update.
+- An insert takes `InferInsert<C>`: a field with a default, or a field that can hold `null`, can be left out. The optimistic row gets the defaults and the nulls at once, so it is the row that the server confirms. Its `_version` is 0 until the server's row arrives.
+- `package` is left out for a core collection: the address is then the collection's name, for example `users`.
+- Before a write leaves the client, the adapter refuses with `invalid_row` an unknown field, `null` for a field that cannot hold it, an enum value outside the list, and a `date` that is not an integer in range. Only a `json` field takes an object or an array. The server checks the same and more.
+
+The hand-written row type in `example/lib/db.ts` and the placeholder `example/ferrobase-server.d.ts` row type are removed. A hook in `server.ts` gets its row type from the schema with a type-only import, which the server bundle leaves out: `import type schema from './schema'` and `defineHooks<typeof schema>({...})`.
 
 ## 5. Core tables
 
@@ -149,7 +154,7 @@ Every table is a `STRICT` table. The generator writes deterministic output: the 
 
 ### Changes that need a decision
 
-The generator never guesses and never asks a question at a prompt. When a change is ambiguous or loses data, it writes no file, exits non-zero, and prints the exact flags that make the change explicit.
+The generator never guesses and never asks a question at a prompt. When a change is ambiguous or loses data, it writes no file, exits with code 3, and prints the exact flags that make the change explicit, quoted for a shell.
 
 | Change | The generator refuses until |
 |---|---|
@@ -172,10 +177,10 @@ One file for each migration: `packages/<package>/migrations/NNNN_<name>.sql`. `N
 ```sql
 -- ferrobase migration, format 1
 -- up
-ALTER TABLE notes_notes ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0 CONSTRAINT ck_notes_notes_pinned CHECK (pinned IN (0, 1));
+ALTER TABLE "notes_notes" ADD COLUMN "pinned" INTEGER NOT NULL DEFAULT 0 CONSTRAINT "ck_notes_notes_pinned" CHECK ("pinned" IN (0, 1));
 -- down
 -- This step loses the data of: notes_notes.pinned
-ALTER TABLE notes_notes DROP COLUMN pinned;
+ALTER TABLE "notes_notes" DROP COLUMN "pinned";
 ```
 
 The header line reserves the format number. A later format adds the TypeScript data step.
@@ -189,6 +194,7 @@ A hand-written migration uses the same format. A migration with no `-- down` sec
 - All pending migrations of one start run in one transaction. If one fails, none is applied, and the error names the package, the file and the SQL error.
 - Foreign keys are enforced (`PRAGMA foreign_keys = ON`) on every connection that serves clients. The migration runner is the one exception: it sets `PRAGMA foreign_keys = OFF` before it begins the migration transaction, runs `PRAGMA foreign_key_check` before the commit (a violation fails the migration and rolls it back), and sets `PRAGMA foreign_keys = ON` after the transaction ends, on success and on failure. This is the procedure of the SQLite documentation for a table rebuild. With foreign keys on, `DROP TABLE` runs the delete actions and removes or nulls the rows of referencing tables (proved in section 12). The runner checks that the pragma reads back as off before it begins, and as on afterwards; if not, it stops.
 - Change capture is off while migrations run, so a rebuild's copy and drop produce no change events.
+- A package cannot change a core table. After each package file, the runner compares the core tables (the tables that core's files make) with their shape before the first package file of the start. A change, a drop, or a new index or trigger on a core table fails the whole transaction and names the file and the table. `migrate check` and `migrate generate` report the same error.
 - The server refuses to start, and names the file, when:
   - an applied migration's file has changed (checksum),
   - an applied migration's file is gone,
@@ -201,18 +207,18 @@ A hand-written migration uses the same format. A migration with no `-- down` sec
 
 - A migration's writes do not go to subscribers: no client is connected while migrations run.
 - A cascaded delete (`onDelete: 'cascade'`) and a `setNull` update must reach subscribers as normal `change` frames in the same commit as the delete that caused them. The delete rule is checked only for the row that the user names.
-- **To prove first:** that the SQLite preupdate hook reports rows changed by a foreign-key action. The first task of the plan is a test for this. If the hook does not report them, the writer does the cascade itself, in the same transaction, before the delete, and the tables use `ON DELETE RESTRICT`.
+- The SQLite preupdate hook reports the rows that a foreign-key action changes (proved in section 12), so SQLite does the cascade and the writer reads the changes from the hook. The writer increases `_version` once for each row that a `setNull` action changes.
 
 ## 8. Commands
 
-Each command is non-interactive, reads `--app <dir>`, and has `--json` for output that an agent can parse. Without `--json` the output is plain text. Errors go to stderr, and the exit code is non-zero.
+Each command is non-interactive, reads `--app <dir>`, and has `--json` for output that an agent can parse. Without `--json` the output is plain text. Errors go to stderr. The exit code is 0 for success, 1 for an error, 2 for a usage error, and 3 when `generate` needs a decision. `generate` writes the file to a temporary name first and then links it to its name, so it never leaves a partial file.
 
 | Command | What it does |
 |---|---|
 | `ferrobase migrate generate --package <p> --name <n> [decision flags]` | Writes the next migration file and prints its path. Writes nothing and exits 0 with "no changes" when the shapes agree. |
 | `ferrobase migrate check` | For every package: exits non-zero when the migrations and `schema.ts` disagree, and prints the differences. Touches no database. For CI. |
 | `ferrobase migrate status --data <dir>` | Lists the applied and the pending migrations of each package. |
-| `ferrobase migrate down --data <dir> --package <p> --to <name>` | Runs down steps until `<name>` is the last applied migration. `--to none` removes all of the package's tables. Takes the data-directory lock, so it cannot run beside a server. |
+| `ferrobase migrate down --data <dir> --package <p> --to <name>` | Runs down steps until `<name>` (with or without `.sql`) is the last applied migration. `--to none` removes all of the package's tables. Takes the data-directory lock, so it cannot run beside a server. |
 | `ferrobase schema print --package <p>` | Prints the compiled schema as JSON. |
 
 `serve` and `build` evaluate every `schema.ts`. A schema error fails both, with the file and the reason.
@@ -266,3 +272,22 @@ Each command is non-interactive, reads `--app <dir>`, and has `--json` for outpu
    Proved (SQLite 3.50.2): with `foreign_keys = OFF` and a preupdate hook, the copy into `parent_new` reports one insert per row, and `DROP TABLE parent` reports nothing. Task 10 must treat the copy's inserts as migration noise, not as changes of the `parent` collection.
 4. **Type inference cost.** Deep generic types can slow `tsc` on a large schema. The type tests include a schema with 50 collections and a time limit.
 5. **`STRICT` tables.** Proved (SQLite 3.50.2): a `STRICT` table refuses text that is not an integer in an `INTEGER` column ("cannot store TEXT value in INTEGER column") and converts `'12'` to an integer. It stores an integer given to a `REAL` column as a real. A named `CHECK` works and its error names the constraint. `ALTER TABLE ... ADD COLUMN` with `NOT NULL DEFAULT` and a named `CHECK` works on a table with rows. `pragma_table_xinfo` reports the declared type, and the stored SQL in `sqlite_schema` keeps the constraint names.
+
+## 13. Changes made during the build
+
+Each line states what differs from the text above, or a detail that the text left open.
+
+- `migrate generate` exits with code 3, not 2, when it needs a decision: clap uses 2 for a usage error.
+- A field with a `default` is `NOT NULL` and is not nullable in `InferRow`, also when it is not required.
+- The runner turns foreign keys off before its transaction and runs `foreign_key_check` before the commit; it does not use `defer_foreign_keys` (section 12, risk 3).
+- The table rebuild creates the temporary table `_new_<t>`, copies the rows, drops the old table and renames `_new_<t>`. A collection rename is always a rebuild.
+- An index name is `ix_<table>:<fields>`. Index names, `CHECK` names and column order are not compared.
+- The compiled JSON keeps the declaration order of collections and fields, always has `required`, and compiles a field's `unique: true` to an index. `InferInsert` is added beside `InferRow`. The collection names `compiled` and `collections` are refused.
+- The server bundle keys hooks by address `<package>/<collection>`, so the hooks of one package never run for a collection of another package with the same short name.
+- A change whose old row cannot be read is `OldRow::Unreadable { id }`: the change feed keeps the `id` and sends a delete.
+- A `json` value is nested at most 64 deep, on the client and on the server.
+- A `hello` from a user that is not in `users` gets `unknown_user`. The client then stops for good: a write that the server committed resolves, a sent write with no answer rejects with `unknown_outcome`, and a write never sent rejects with `unknown_user`.
+- The builder refuses, in its types and at run time, an ordering operator (`lt`, `lte`, `gt`, `gte`) on a `bool`, enum or relation field or with a `null` literal, and a `json` field in any comparison. A declared field named `then` or `toJSON` wins over the special case of the rule proxy.
+- `ferrobaseCollection` gives the row type `FerrobaseRow<C>` with a read-only `_version`, takes `InferInsert<C>` for inserts through a Standard Schema, and fills the defaults into the optimistic row (section 4, "Client types").
+- A package cannot change a core table: the runner refuses it (section 7).
+- `generate` writes through a synced temporary file; `migrate down --to` takes the name with or without `.sql`.
