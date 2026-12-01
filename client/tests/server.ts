@@ -39,7 +39,8 @@ interface Started {
 const START_DEADLINE_MS = 60_000
 
 // The users that the client tests act as: `owner` is a relation to `users`, so each must exist.
-const DEV_USERS = ['alice', 'bob']
+// tests/rules.test.ts acts as dave (an admin), erin and frank.
+const DEV_USERS = ['alice', 'bob', 'dave:admin', 'erin', 'frank']
 
 function launch(dataDir: string, port: number): Promise<Started> {
     const devUsers = DEV_USERS.flatMap((user) => ['--dev-user', user])
