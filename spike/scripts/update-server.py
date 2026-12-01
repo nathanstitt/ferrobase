@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""update-server.py --root DIR --port N --log FILE
+"""update-server.py --root DIR --port N --log FILE [--host ADDR] [--tls-cert PEM --tls-key PEM]
 
 A test server for One.Updates (spike 2, Tasks 4 to 6). Not part of the build path.
 
@@ -16,11 +16,15 @@ A test server for One.Updates (spike 2, Tasks 4 to 6). Not part of the build pat
   /hbc-<bytecode version>/<platform>/<runtimeVersion = fingerprint>/manifest.json. When the directory
   DIR/hbc-<n>/<platform>/<fingerprint> does not exist (no bundle for that pair), the answer is 426 with a JSON body
   {"error":"update-app","bytecodeVersion":..,"fingerprint":..,"message":..}. When it exists with no manifest: 404.
+- Task 8: --host binds another interface (a LAN address for a real phone); --tls-cert and --tls-key serve HTTPS with the
+  dev CA's server certificate (scripts/t8-dev-tls.sh). A failed TLS handshake (a phone that does not trust the CA) is
+  written to the log as `TLS-FAIL <peer> <reason>`.
 """
 import argparse
 import json
 import os
 import re
+import ssl
 import sys
 import time
 from datetime import datetime, timezone
@@ -118,15 +122,48 @@ class Handler(BaseHTTPRequestHandler):
         return self.answer(200, body, f.get('asset_type', 'application/octet-stream'), started, f)
 
 
+class TLSServer(ThreadingHTTPServer):
+    """HTTPS: the TLS handshake runs in the request's thread, so one bad client cannot block the others."""
+    context = None
+
+    def finish_request(self, request, client_address):
+        try:
+            request.settimeout(30)
+            tls = self.context.wrap_socket(request, server_side=True)
+        except (ssl.SSLError, OSError) as e:
+            with open(ARGS.log, 'a') as f:
+                f.write(f'{now()} TLS-FAIL {client_address[0]} {type(e).__name__}: {e}\n')
+            return
+        try:
+            super().finish_request(tls, client_address)
+        finally:
+            try:
+                tls.close()
+            except OSError:
+                pass
+
+
 def main():
     global ARGS
     p = argparse.ArgumentParser()
     p.add_argument('--root', required=True)
     p.add_argument('--port', type=int, required=True)
     p.add_argument('--log', required=True)
+    p.add_argument('--host', default='127.0.0.1')
+    p.add_argument('--tls-cert')
+    p.add_argument('--tls-key')
     ARGS = p.parse_args()
-    server = ThreadingHTTPServer(('127.0.0.1', ARGS.port), Handler)
-    print(f'update-server: {ARGS.root} on http://127.0.0.1:{ARGS.port}, log {ARGS.log}', file=sys.stderr, flush=True)
+    scheme = 'http'
+    if ARGS.tls_cert:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.load_cert_chain(ARGS.tls_cert, ARGS.tls_key)
+        TLSServer.context = context
+        server = TLSServer((ARGS.host, ARGS.port), Handler)
+        scheme = 'https'
+    else:
+        server = ThreadingHTTPServer((ARGS.host, ARGS.port), Handler)
+    print(f'update-server: {ARGS.root} on {scheme}://{ARGS.host}:{ARGS.port}, log {ARGS.log}', file=sys.stderr, flush=True)
     server.serve_forever()
 
 

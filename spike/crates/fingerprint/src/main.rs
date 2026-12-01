@@ -1,13 +1,15 @@
 //! Spike 2, Task 6: the runtime fingerprint of a One app's native binary, computed in Rust from the project.
 //!
-//! fingerprint --app <dir> --bytecode-version <n> [--json]
+//! fingerprint --app <dir> --bytecode-version <n> [--native-file <file>]... [--json]
 //!
 //! Inputs (each one a line in the hashed text, sorted):
 //!   - the Hermes bytecode version that the binary runs (from the build tool, which owns the compilers);
 //!   - React Native's version and the Hermes engine version it pins (sdks/hermes-engine/version.properties);
 //!   - each autolinked native package: name, version, and the SHA-256 of its native files
 //!     (root *.podspec, ios/, android/ without build output, cpp/, common/, nitrogen/);
-//!   - the app's own native config: the SHA-256 of vite.config.ts (One writes Info.plist and AndroidManifest from it).
+//!   - the app's own native config: the SHA-256 of vite.config.ts (One writes Info.plist and AndroidManifest from it);
+//!   - Task 8: each --native-file (a native file that the build adds and One's config cannot express, e.g. Android's
+//!     network_security_config.xml): its file name and SHA-256.
 //! Autolinked packages: the app's dependencies and devDependencies that have native code, plus the four packages that
 //! One links for itself (read from one/react-native-config.cjs, `bundledNativePackages`).
 use std::collections::BTreeSet;
@@ -101,6 +103,14 @@ fn main() -> anyhow::Result<()> {
     let config = app.join("vite.config.ts");
     if config.is_file() {
         inputs.insert(format!("app-config vite.config.ts {}", hex(&Sha256::digest(std::fs::read(&config)?))));
+    }
+
+    for (i, a) in args.iter().enumerate() {
+        if a == "--native-file" {
+            let file = PathBuf::from(args.get(i + 1).ok_or_else(|| anyhow::anyhow!("--native-file <file>"))?);
+            let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            inputs.insert(format!("app-native-file {name} {}", hex(&Sha256::digest(std::fs::read(&file)?))));
+        }
     }
 
     // (name, resolve-from) for each candidate package

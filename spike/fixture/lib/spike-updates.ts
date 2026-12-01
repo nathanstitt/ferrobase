@@ -6,8 +6,20 @@ import { buildLabel } from './build-label'
 type HermesGlobal = { HermesInternal?: { getRuntimeProperties?: () => Record<string, unknown> } }
 export const bytecodeVersion = (globalThis as HermesGlobal).HermesInternal?.getRuntimeProperties?.()['Bytecode Version']
 
+const join = (dir: string, name: string) => `${dir}${dir.endsWith('/') ? '' : '/'}${name}`
+
 // console.error: React Native writes it to the system log in a release build (os_log on iOS, logcat on Android).
-export const log = (message: string) => console.error(`[spike-upd] ${message}`)
+// Task 8: each line also goes to Documents/spike-log.txt with the device time in ms, so a script can read the markers
+// from a real phone when its system log cannot be read (iOS: `xcrun devicectl device copy from`).
+export const log = (message: string) => {
+    console.error(`[spike-upd] ${message}`)
+    try {
+        const dir = One.FileSystem.getDirectories().documents
+        new One.FileSystem.File(join(dir, 'spike-log.txt')).writeSync(`${Date.now()} [spike-upd] ${message}\n`, {
+            append: true,
+        })
+    } catch {}
+}
 
 let started = false
 export function logStart() {
@@ -21,7 +33,6 @@ export function logStart() {
     )
 }
 
-const join = (dir: string, name: string) => `${dir}${dir.endsWith('/') ? '' : '/'}${name}`
 const urlFile = () => join(One.FileSystem.getDirectories().documents, 'ferrobase-updates-url')
 
 export async function writeUpdatesUrl(url: string) {

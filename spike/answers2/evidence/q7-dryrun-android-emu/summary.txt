@@ -1,0 +1,4 @@
+== t8-phone android target=sim part=all 2026-12-01T22:56:41Z IP=10.10.50.159 fingerprint=8890d8c248c7a62e336b binary=/Users/nas/code/ferrobase/spike/reference/bin/fixture-phone.apk
+== device: emulator-5554
+== servers: https://10.10.50.159:4443 (server 1), https://10.10.50.159:4444 (server 2), CA page http://10.10.50.159:8080/
+== android (sim): 0 failed assertion(s); results in /tmp/spike2-t8-android-sim/result.txt

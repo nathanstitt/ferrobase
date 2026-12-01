@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Spike 2, Task 8 (the release APK for a real phone): trust the system CAs AND the CAs that the person installs in
+     Settings (the spike's dev CA). Since Android 7 an app trusts only the system CAs unless this file says otherwise.
+     <debug-overrides> would apply only to a debuggable build, and this APK is a release build, so base-config is used.
+     A product puts the user CAs (or its own dev CA) only in a development variant. Clear text is not allowed. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors>
+            <certificates src="system" />
+            <certificates src="user" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

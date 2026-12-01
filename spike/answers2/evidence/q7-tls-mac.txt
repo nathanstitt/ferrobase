@@ -1,0 +1,18 @@
+$ openssl verify -CAfile dev-tls/ca.pem dev-tls/server.pem
+dev-tls/server.pem: OK
+$ openssl x509 -in dev-tls/server.pem -noout -ext subjectAltName,extendedKeyUsage,basicConstraints -enddate
+X509v3 Basic Constraints: critical
+    CA:FALSE
+X509v3 Extended Key Usage: 
+    TLS Web Server Authentication
+X509v3 Subject Alternative Name: 
+    DNS:charlie-brown.local, DNS:localhost, IP Address:127.0.0.1, IP Address:10.10.50.158, IP Address:10.10.50.159
+notAfter=Jan  2 22:26:53 2028 GMT
+$ curl --cacert dev-tls/ca.pem https://10.10.50.158:4443/hbc-99/ios/x/manifest.json
+{"id":"t"}
+ -> 200, verify result 0
+$ curl https://10.10.50.158:4443/... (no --cacert: the Mac's trust store has no dev CA)
+curl: (60) SSL certificate problem: unable to get local issuer certificate
+server log:
+2026-12-01T22:27:25.089Z GET /hbc-99/ios/x/manifest.json 200 11 0ms
+2026-12-01T22:27:25.101Z TLS-FAIL 10.10.50.158 SSLError: [SSL: TLSV1_ALERT_UNKNOWN_CA] tlsv1 alert unknown ca (_ssl.c:1082)
