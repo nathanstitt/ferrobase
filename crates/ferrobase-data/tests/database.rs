@@ -2031,7 +2031,7 @@ fn slots_schema() -> Schema {
     let json = format!(
         r#"{{"formatVersion":2,"collections":{{
             "slots":{{"fields":{{"room":{{"type":"text","required":true}},"hour":{{"type":"int","required":true}},"label":{{"type":"text","required":false}}}},
-                "indexes":[],"rules":{{"read":{{"and":[]}},"create":{free},"update":{free},"delete":{{"and":[]}}}}}}}}}}"#
+                "indexes":[],"rules":{{"read":{{"and":[]}},"create":{free},"update":{free},"delete":{free}}}}}}}}}"#
     );
     Schema::from_compiled(&PackageName::parse("book").unwrap(), &json).unwrap()
 }
@@ -2070,22 +2070,35 @@ fn a_create_rule_that_reads_its_own_collection_sees_the_stored_rows_and_not_the_
     assert_eq!(slot_ids(&db), vec![text("s1"), text("s3")]);
 }
 
-/// A known limit of this part: an update rule checks the stored row and the merged row, and an `exists`
-/// on the rule's own collection sees the stored (old) version of the same row in both checks. So "no other slot has my room and hour" is false for every
-/// stored slot, and the rule denies every update, also of another field or to a free slot. A rule
-/// cannot yet say "another row than this one" (no `ne` on the other row's id in a pair).
+/// In both update checks (stored row and merged row) an `exists` on the rule's own collection leaves out
+/// the row being updated: "no other slot has my room and hour" asks about the OTHER slots.
 #[test]
-fn an_update_rule_that_reads_its_own_collection_sees_the_old_version_of_the_same_row() {
+fn an_update_rule_that_reads_its_own_collection_leaves_out_the_row_being_updated() {
     let dir = tempfile::tempdir().unwrap();
     let db = open_slots(dir.path());
-    db.write(&alice(), vec![slot("s1", "a", 9)]).unwrap();
-    let update = |set: Row| db.write(&alice(), vec![Op::Update { collection: slots(), id: "s1".into(), set }]).unwrap_err();
-    let denied = WriteError::RuleDenied { collection: slots(), op: "update" };
-    assert_eq!(update(values(&[("label", text("standup"))])), denied, "another field, same room and hour");
-    assert_eq!(update(values(&[("hour", Value::Int(11))])), denied, "a free hour");
+    db.write(&alice(), vec![slot("s1", "a", 9), slot("s2", "a", 10)]).unwrap();
+    let update = |set: Row| db.write(&alice(), vec![Op::Update { collection: slots(), id: "s1".into(), set }]);
+    // another field, same room and hour: only the row itself has them
+    update(values(&[("label", text("standup"))])).unwrap();
+    // onto a taken room and hour: s2 has them
+    assert_eq!(update(values(&[("hour", Value::Int(10))])).unwrap_err(), WriteError::RuleDenied { collection: slots(), op: "update" });
+    // to a free hour
+    update(values(&[("hour", Value::Int(11))])).unwrap();
     let stored = db.query(&alice(), &slots(), None).unwrap().rows;
     assert_eq!(
         (stored[0]["label"].clone(), stored[0]["hour"].clone(), stored[0]["_version"].clone()),
-        (Value::Null, Value::Int(9), Value::Int(1))
+        (text("standup"), Value::Int(11), Value::Int(3))
     );
+}
+
+/// The delete check keeps the plain form: an `exists` on the rule's own collection counts the row
+/// itself. So "no slot has my room and hour" is false for every stored slot, and the delete is denied.
+#[test]
+fn a_delete_rule_that_reads_its_own_collection_counts_the_row_itself() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_slots(dir.path());
+    db.write(&alice(), vec![slot("s1", "a", 9)]).unwrap();
+    let error = db.write(&alice(), vec![Op::Delete { collection: slots(), id: "s1".into() }]).unwrap_err();
+    assert_eq!(error, WriteError::RuleDenied { collection: slots(), op: "delete" });
+    assert_eq!(slot_ids(&db), vec![text("s1")]);
 }

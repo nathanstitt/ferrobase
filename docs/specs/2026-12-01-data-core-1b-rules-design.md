@@ -58,6 +58,7 @@ export default defineSchema({ projects, members, notes })
 
 - **Snapshots:** the rule compiles to SQL. An `exists` becomes `EXISTS (SELECT 1 FROM <other table> o WHERE o.<f> = <row column | bound value> AND ...)`, with the two-valued null rules of part 1a (`IS`, kind guards, `COLLATE BINARY`). The result is 0 or 1, never NULL.
 - **Writes:** the server checks a row rule on a candidate row (a row to insert, a merged row, a row to delete). When the rule has no `exists`, it uses the in-memory evaluator, as now. When it has one, it evaluates the rule in SQL inside the write transaction, with the candidate row's values as bound parameters. The check therefore sees the earlier ops of the same batch.
+- **Self-reference on update:** in the two update checks (stored row and merged row), an `exists` whose collection is the rule's own collection leaves out the row being updated (`AND o."id" IS NOT <its id>`), so "no other slot has this room and hour" asks about the other rows. The create check needs no exclusion (the row is not stored yet), and the delete check and every read (snapshots, the change feed) count every row, the row itself included.
 - **Change feed:** section 6.
 - The in-memory evaluator has no `exists`. Code that would evaluate a tree with `exists` in memory does not compile: the two kinds of rule have two types (a `RowRule` that may have `exists`, and a pure `Expr`).
 

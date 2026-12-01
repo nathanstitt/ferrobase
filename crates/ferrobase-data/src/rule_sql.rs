@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     expr::{Columns, Expr, MAX_NODES, Sql, equal_sql},
-    names::CollectionName,
+    names::{CollectionName, RowId},
     rule::{Exists, MAX_EXISTS, MAX_PAIRS, Operand, ROW_ALIAS, RowRule, RuleTree, UserValue},
     scalar::{Row, Scalar, User},
     schema::{Collection, Field, FieldType, Schema},
@@ -49,7 +49,7 @@ impl RowRule {
     /// the schema lacks or that is a `json` field.
     #[must_use]
     pub fn to_sql(&self, schema: &Schema, collection: &CollectionName, user: &User) -> (String, Vec<Scalar>) {
-        self.sql(schema, collection, user, &Columns::Alias(ROW_ALIAS))
+        self.sql(schema, collection, user, &Columns::Alias(ROW_ALIAS), None)
     }
 
     /// SQL for one candidate row, which is not in the table or whose stored version does not count:
@@ -59,10 +59,23 @@ impl RowRule {
     /// read other tables, the answer is the answer of `to_sql` for the row once it is stored. An `exists`
     /// on the rule's own table reads the table as it is: it does not see the candidate.
     ///
+    /// With `exclude`, an `exists` whose collection is `collection` itself leaves out the row with that
+    /// id: its subquery gets `AND o<N>."id" IS NOT ?`, bound to the id. The two checks of an update pass
+    /// the id of the row being updated, so that "no other row has my room and hour" asks about the
+    /// other rows and not about the stored version of this one. A create check (the row is not stored
+    /// yet) and a delete check (the row counts itself, as in a read) pass `None`.
+    ///
     /// A `json` value in a field that the rule reads cannot be bound as an operand (a rule cannot
     /// compare a json field): the rule then fails closed and gives `(0)`. It fails closed as `to_sql` does, too.
     #[must_use]
-    pub fn to_candidate_sql(&self, schema: &Schema, collection: &CollectionName, user: &User, row: &Row) -> (String, Vec<Scalar>) {
+    pub fn to_candidate_sql(
+        &self,
+        schema: &Schema,
+        collection: &CollectionName,
+        user: &User,
+        row: &Row,
+        exclude: Option<&RowId>,
+    ) -> (String, Vec<Scalar>) {
         let mut values = BTreeMap::new();
         for name in self.row_fields() {
             let value = match row.get(name) {
@@ -74,7 +87,7 @@ impl RowRule {
             };
             values.insert(name.to_string(), value);
         }
-        self.sql(schema, collection, user, &Columns::Bound(&values))
+        self.sql(schema, collection, user, &Columns::Bound(&values), exclude)
     }
 
     /// The fields of the row that the rule reads: in its pure conditions and in its pairs.
@@ -94,12 +107,19 @@ impl RowRule {
         }
     }
 
-    fn sql(&self, schema: &Schema, collection: &CollectionName, user: &User, columns: &Columns<'_>) -> (String, Vec<Scalar>) {
+    fn sql(
+        &self,
+        schema: &Schema,
+        collection: &CollectionName,
+        user: &User,
+        columns: &Columns<'_>,
+        exclude: Option<&RowId>,
+    ) -> (String, Vec<Scalar>) {
         let Some(own) = schema.collections.get(collection) else { return fails_closed() };
         let sql = match self {
             RowRule::Pure(expr) if expr.check_shape().is_ok() => expr.condition_sql(user, columns),
             RowRule::WithExists(tree) if compiles(tree, schema, own) => {
-                let context = Context { schema, own, user, columns };
+                let context = Context { schema, own, own_name: collection, user, columns, exclude };
                 tree_sql(tree, &context, &mut 0)
             }
             RowRule::Pure(_) | RowRule::WithExists(_) => return fails_closed(),
@@ -134,9 +154,13 @@ struct Context<'a> {
     schema: &'a Schema,
     /// The rule's own collection.
     own: &'a Collection,
+    /// The name of the rule's own collection.
+    own_name: &'a CollectionName,
     user: &'a User,
     /// Where a field of the rule's row is read.
     columns: &'a Columns<'a>,
+    /// The id of a row that an `exists` on the rule's own collection leaves out (`to_candidate_sql`).
+    exclude: Option<&'a RowId>,
 }
 
 /// SQLite's storage class of a value in a `STRICT` table.
@@ -223,7 +247,7 @@ fn exists_sql(exists: &Exists, context: &Context<'_>, next: &mut usize) -> Sql {
     *next += 1;
     let other = Columns::Alias(&alias);
     let fields = context.schema.collections.get(&exists.collection).map(|collection| &collection.fields);
-    let pairs: Vec<Sql> = exists
+    let mut pairs: Vec<Sql> = exists
         .pairs
         .iter()
         .map(|(name, operand)| {
@@ -231,6 +255,10 @@ fn exists_sql(exists: &Exists, context: &Context<'_>, next: &mut usize) -> Sql {
             pair_sql(&other.field(name), class, operand, context)
         })
         .collect();
+    if let Some(id) = context.exclude.filter(|_| exists.collection == *context.own_name) {
+        let column = other.field("id");
+        pairs.push(Sql::new(format!("{} IS NOT ?", column.text), [column.params, vec![Scalar::Text(id.to_string())]].concat()));
+    }
     let condition = pairs.iter().map(|pair| pair.text.as_str()).collect::<Vec<_>>().join(" AND ");
     // The table name comes from a validated schema name, so it is safe as a quoted identifier.
     let text = format!("(EXISTS (SELECT 1 FROM \"{}\" AS {alias} WHERE {condition}))", exists.collection.table());

@@ -425,7 +425,8 @@ fn run_hook(call: impl FnOnce() -> Result<Row, HookError>) -> Result<Row, WriteE
 /// Whether `rule` allows `row` for `user`. A pure rule is evaluated in memory and runs no query. A rule
 /// with `exists` runs one `SELECT` on `conn` (the write's transaction), with the row's fields as bound
 /// values (`RowRule::to_candidate_sql`): its `exists` read the tables as the batch has left them so far,
-/// with the batch's earlier ops applied and this op not yet. A SQLite failure is `storage`.
+/// with the batch's earlier ops applied and this op not yet. With `exclude`, an `exists` on the rule's own
+/// collection leaves out the row with that id (the update checks). A SQLite failure is `storage`.
 fn rule_passes(
     conn: &Connection,
     schema: &Schema,
@@ -433,11 +434,12 @@ fn rule_passes(
     rule: &RowRule,
     user: &User,
     row: &Row,
+    exclude: Option<&RowId>,
 ) -> Result<bool, WriteError> {
     match rule {
         RowRule::Pure(expr) => Ok(expr.eval(row, user)),
         RowRule::WithExists(_) => {
-            let (condition, params) = rule.to_candidate_sql(schema, collection, user, row);
+            let (condition, params) = rule.to_candidate_sql(schema, collection, user, row, exclude);
             // The text depends only on the rule, so the cached statement serves each check of it.
             let value: Option<i64> = conn
                 .prepare_cached(&format!("SELECT {condition}"))
@@ -452,7 +454,8 @@ fn rule_passes(
     }
 }
 
-/// A missing rule denies; else the rule must pass for `row` (`rule_passes`).
+/// A missing rule denies; else the rule must pass for `row` (`rule_passes`, with `exclude`).
+#[expect(clippy::too_many_arguments, reason = "each argument is one input of the check; a struct would only rename them")]
 fn allow(
     conn: &Connection,
     schema: &Schema,
@@ -461,9 +464,10 @@ fn allow(
     rule: Option<&RowRule>,
     row: &Row,
     user: &User,
+    exclude: Option<&RowId>,
 ) -> Result<(), WriteError> {
     match rule {
-        Some(rule) if rule_passes(conn, schema, collection, rule, user, row)? => Ok(()),
+        Some(rule) if rule_passes(conn, schema, collection, rule, user, row, exclude)? => Ok(()),
         Some(_) | None => Err(WriteError::RuleDenied { collection: collection.clone(), op }),
     }
 }
@@ -762,7 +766,7 @@ fn apply(conn: &Connection, schema: &Schema, hooks: &mut dyn Hooks, user: &User,
             normalize(spec, &mut row);
             // The create rule sees the new row after defaults and normalization, before the hook and before
             // it is stored: an `exists` reads the batch's earlier ops, and one on this table does not see this row.
-            allow(conn, schema, &collection, "create", spec.rules.create.as_ref(), &row, user)?;
+            allow(conn, schema, &collection, "create", spec.rules.create.as_ref(), &row, user, None)?;
             // Then the field write rules, on the new row, for the fields that the client sent with another
             // value than the server fills; the hook's changes below are not checked.
             check_field_writes(&collection, spec, insert_changes(spec, &sent, &row), &row, user)?;
@@ -783,7 +787,7 @@ fn apply(conn: &Connection, schema: &Schema, hooks: &mut dyn Hooks, user: &User,
             let old = read_row(conn, &collection, spec, &id)?
                 .ok_or_else(|| WriteError::NotFound { collection: collection.clone(), id: id.clone() })?;
             // First on the stored row: the user must be allowed to change the row as it is.
-            allow(conn, schema, &collection, "update", spec.rules.update.as_ref(), &old, user)?;
+            allow(conn, schema, &collection, "update", spec.rules.update.as_ref(), &old, user, Some(&id))?;
             if set.contains_key("id") {
                 return Err(WriteError::InvalidRow { collection, message: "field \"id\" cannot be changed".into() });
             }
@@ -792,8 +796,9 @@ fn apply(conn: &Connection, schema: &Schema, hooks: &mut dyn Hooks, user: &User,
             new.remove("_version");
             new.extend(set.iter().map(|(name, value)| (name.clone(), value.clone())));
             // Checked on the merged row too, before the hook: otherwise a user could give a row away. The
-            // table still holds the old version of this row, and an `exists` on this table sees that version.
-            allow(conn, schema, &collection, "update", spec.rules.update.as_ref(), &new, user)?;
+            // table still holds the old version of this row; in both checks an `exists` on this table
+            // leaves this row out, so that "no other row has my room and hour" asks about the other rows.
+            allow(conn, schema, &collection, "update", spec.rules.update.as_ref(), &new, user, Some(&id))?;
             // The field write rules come after both row-rule checks, so that a user who cannot update the
             // row learns nothing from them; they judge the stored row. Then the type check of `set`.
             check_field_writes(&collection, spec, update_changes(spec, &set, &old, user), &old, user)?;
@@ -812,7 +817,7 @@ fn apply(conn: &Connection, schema: &Schema, hooks: &mut dyn Hooks, user: &User,
             let old = read_row(conn, &collection, spec, &id)?
                 .ok_or_else(|| WriteError::NotFound { collection: collection.clone(), id: id.clone() })?;
             // Only the named row's rule, on the stored row before the delete and before its cascades: see `Op::Delete`.
-            allow(conn, schema, &collection, "delete", spec.rules.delete.as_ref(), &old, user)?;
+            allow(conn, schema, &collection, "delete", spec.rules.delete.as_ref(), &old, user, None)?;
             let start = feed.capture.recorded();
             // A `restrict` failure ends the batch here; its rollback undoes the statement's actions.
             delete_row(conn, &collection, &id)?;

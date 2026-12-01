@@ -358,7 +358,7 @@ fn a_pair_of_one_storage_class_is_plain_is_and_another_pair_is_guarded_or_false(
     let (schema, _) = fixture();
     let sql = |pairs: Vec<(&str, Operand)>| rule(exists("members", pairs)).to_sql(&schema, &notes(), &alice());
     let candidate =
-        |pairs: Vec<(&str, Operand)>, row: Row| rule(exists("members", pairs)).to_candidate_sql(&schema, &notes(), &alice(), &row);
+        |pairs: Vec<(&str, Operand)>, row: Row| rule(exists("members", pairs)).to_candidate_sql(&schema, &notes(), &alice(), &row, None);
     let plain = |(text, params): (String, Vec<Scalar>), expected: &str, bound: usize| {
         assert_eq!(pair_text(&text), expected, "{text}");
         assert_eq!(params.len(), bound, "{text} {params:?}");
@@ -415,7 +415,7 @@ fn a_plain_pair_lets_the_exists_use_an_index_of_the_other_table() {
     let query = format!("SELECT \"id\" FROM \"t_notes\" AS r WHERE {condition}");
     let details = plan(&conn, &query, &params);
     assert!(uses_index(&details), "{details:#?}");
-    let (condition, params) = member.to_candidate_sql(&schema, &notes(), &alice(), &row(&[("project", Value::Text("p1".into()))]));
+    let (condition, params) = member.to_candidate_sql(&schema, &notes(), &alice(), &row(&[("project", Value::Text("p1".into()))]), None);
     let details = plan(&conn, &format!("SELECT {condition}"), &params);
     assert!(uses_index(&details), "{details:#?}");
     // the guarded form scans, and it is still correct: n1 1.0 = m1 1, n2 2.0 = m3 2, n3 null = m2 null
@@ -445,7 +445,7 @@ fn a_nocase_column_still_compares_by_bytes_in_a_plain_pair() {
 
 /// The rule's candidate SQL for `row`, on `conn`. Panics when it is not 0 or 1.
 fn candidate(conn: &Connection, schema: &Schema, rule: &RowRule, user: &User, row: &Row) -> bool {
-    let (condition, params) = rule.to_candidate_sql(schema, &notes(), user, row);
+    let (condition, params) = rule.to_candidate_sql(schema, &notes(), user, row, None);
     let value: Option<i64> =
         conn.query_row(&format!("SELECT {condition}"), rusqlite::params_from_iter(params.iter()), |r| r.get(0)).unwrap();
     match value {
@@ -483,6 +483,7 @@ fn a_candidate_binds_its_fields_and_reads_the_other_table() {
         &notes(),
         &alice(),
         &row(&[("id", Value::Text("c".into())), ("project", Value::Text("p1".into()))]),
+        None,
     );
     assert!(!sql.contains("r.") && sql.contains("FROM \"t_members\" AS o0"), "{sql}");
     assert!(params.contains(&text("p1")) && params.contains(&text("alice")), "{params:?}");
@@ -504,7 +505,7 @@ fn a_candidate_with_a_json_value_in_a_field_that_the_rule_reads_fails_closed() {
     let (schema, conn) = fixture();
     let not_member = rule(RuleTree::Not(Box::new(exists("members", vec![("project", field("project"))]))));
     let json = row(&[("project", Value::Json(serde_json::json!({"a": 1})))]);
-    assert_eq!(not_member.to_candidate_sql(&schema, &notes(), &alice(), &json), ("(0)".to_string(), vec![]));
+    assert_eq!(not_member.to_candidate_sql(&schema, &notes(), &alice(), &json, None), ("(0)".to_string(), vec![]));
     assert!(!candidate(&conn, &schema, &not_member, &alice(), &json));
     // a json value in a field that the rule does not read changes nothing
     let other = row(&[("project", Value::Text("p3".into())), ("owner", Value::Json(serde_json::json!([1])))]);
@@ -525,6 +526,35 @@ fn a_self_referencing_candidate_does_not_see_itself() {
     let has_child = rule(exists("notes", vec![("parent", field("id"))]));
     assert!(candidate(&conn, &schema, &has_child, &alice(), &row(&[("id", Value::Text("n1".into()))])));
     assert!(!candidate(&conn, &schema, &has_child, &alice(), &row(&[("id", Value::Text("n4".into()))])));
+}
+
+/// The update checks pass the id of the row being updated: an `exists` on the rule's own collection
+/// leaves that row out, and an `exists` on another collection is unchanged.
+#[test]
+fn a_candidate_with_an_excluded_id_leaves_that_row_out_of_an_exists_on_its_own_collection() {
+    let (schema, conn) = fixture();
+    insert(&conn, "notes", &[("id", text("n9"))]);
+    let itself = rule(exists("notes", vec![("id", field("id"))]));
+    let n9 = row(&[("id", Value::Text("n9".into()))]);
+    let excluded = |rule: &RowRule, row: &Row, id: &str| {
+        let id = ferrobase_data::RowId::from(id);
+        let (condition, params) = rule.to_candidate_sql(&schema, &notes(), &alice(), row, Some(&id));
+        let value: i64 = conn.query_row(&format!("SELECT {condition}"), rusqlite::params_from_iter(params.iter()), |r| r.get(0)).unwrap();
+        (condition, params, value == 1)
+    };
+    let (sql, params, found) = excluded(&itself, &n9, "n9");
+    assert!(!found, "n9 is left out: {sql}");
+    assert!(sql.contains("o0.\"id\" IS NOT ?") && params.last() == Some(&text("n9")), "{sql} {params:?}");
+    assert!(candidate(&conn, &schema, &itself, &alice(), &n9), "without the exclusion n9 sees itself");
+    // another id is excluded: n9 is found
+    assert!(excluded(&itself, &n9, "n1").2);
+    // n1 has children (other rows): excluding n1 itself changes nothing
+    let has_child = rule(exists("notes", vec![("parent", field("id"))]));
+    assert!(excluded(&has_child, &row(&[("id", Value::Text("n1".into()))]), "n1").2);
+    // an exists on another collection gets no exclusion
+    let member = rule(exists("members", vec![("user", Operand::User(UserValue::Id))]));
+    let (sql, _, _) = excluded(&member, &n9, "n9");
+    assert!(!sql.contains("IS NOT ?"), "{sql}");
 }
 
 // ---- Differential: the SQL against a model that scans the other table in Rust ----
