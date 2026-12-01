@@ -241,3 +241,15 @@ async fn a_missing_export_or_an_unresolved_import_in_app_code_is_an_error_that_n
         assert!(error.contains("index.tsx") && error.contains(needle), "{error}");
     }
 }
+
+#[tokio::test]
+async fn a_type_only_import_of_the_schema_leaves_the_builder_out_of_the_server_bundle() {
+    // The example's server.ts types its hooks with `import type schema from './schema'`.
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../example");
+    let server = std::fs::read_to_string(example.join("packages/notes/server.ts")).unwrap();
+    assert!(server.contains("import type schema from './schema'"), "the example must keep its type-only import");
+    let bundle = ferrobase_build::build_server_bundle(&example).await.unwrap();
+    for builder_name in ["defineSchema", "madeOperands", "compileRule"] {
+        assert!(!bundle.contains(builder_name), "the server bundle must not contain the builder ({builder_name})");
+    }
+}
