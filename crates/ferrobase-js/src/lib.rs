@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use ferrobase_data::{HookError, Hooks, Row, Scalar};
+use ferrobase_data::{CollectionName, HookError, Hooks, Row, Scalar};
 use rquickjs::{Context, Ctx, Function, Runtime};
 use serde_json::Value;
 
@@ -170,12 +170,12 @@ impl HookRuntime {
 }
 
 impl Hooks for HookRuntime {
-    fn before_create(&mut self, collection: &str, row: Row) -> Result<Row, HookError> {
-        self.call(collection, "beforeCreate", &row, None)
+    fn before_create(&mut self, collection: &CollectionName, row: Row) -> Result<Row, HookError> {
+        self.call(collection.as_str(), "beforeCreate", &row, None)
     }
 
-    fn before_update(&mut self, collection: &str, new: Row, old: &Row) -> Result<Row, HookError> {
-        self.call(collection, "beforeUpdate", &new, Some(old))
+    fn before_update(&mut self, collection: &CollectionName, new: Row, old: &Row) -> Result<Row, HookError> {
+        self.call(collection.as_str(), "beforeUpdate", &new, Some(old))
     }
 }
 

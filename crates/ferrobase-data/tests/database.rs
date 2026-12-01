@@ -6,8 +6,8 @@ use std::{
 };
 
 use ferrobase_data::{
-    Collection, Commit, Database, Expr, FieldType, HookError, Hooks, Op, Options, QueryError, Row, Rules, Scalar, Schema, Snapshot, User,
-    WriteError,
+    Collection, CollectionName, Commit, Database, Expr, FieldType, HookError, Hooks, Op, Options, QueryError, Row, Rules, Scalar, Schema,
+    Snapshot, User, WriteError,
 };
 
 const SCHEMA: &str = r#"{
@@ -60,7 +60,7 @@ fn a_migration_runs_one_time() {
 fn a_new_database_has_no_rows_and_sequence_zero() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
-    let snapshot = db.query(&alice(), "notes", None).unwrap();
+    let snapshot = db.query(&alice(), &"notes".into(), None).unwrap();
     assert!(snapshot.rows.is_empty());
     assert_eq!(snapshot.seq, 0);
     assert_eq!(db.seq().unwrap(), 0);
@@ -70,7 +70,7 @@ fn a_new_database_has_no_rows_and_sequence_zero() {
 fn a_query_on_an_unknown_collection_fails_with_its_name() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
-    assert!(matches!(db.query(&alice(), "nope", None), Err(QueryError::UnknownCollection(name)) if name == "nope"));
+    assert!(matches!(db.query(&alice(), &"nope".into(), None), Err(QueryError::UnknownCollection(name)) if name == "nope"));
 }
 
 #[test]
@@ -78,9 +78,9 @@ fn a_filter_cannot_use_a_user_value_or_an_unknown_field() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
     let with_user = Expr::Eq(Box::new(Expr::Field("owner".into())), Box::new(Expr::User("id".into())));
-    assert!(matches!(db.query(&alice(), "notes", Some(&with_user)), Err(QueryError::InvalidExpression(_))));
+    assert!(matches!(db.query(&alice(), &"notes".into(), Some(&with_user)), Err(QueryError::InvalidExpression(_))));
     let unknown = Expr::Eq(Box::new(Expr::Field("nope".into())), Box::new(Expr::Value(Scalar::Int(1))));
-    assert!(matches!(db.query(&alice(), "notes", Some(&unknown)), Err(QueryError::InvalidExpression(_))));
+    assert!(matches!(db.query(&alice(), &"notes".into(), Some(&unknown)), Err(QueryError::InvalidExpression(_))));
 }
 
 #[test]
@@ -107,10 +107,10 @@ fn the_read_rule_hides_rows_and_the_filter_narrows_them() {
     )
     .unwrap();
     let ids = |snapshot: &Snapshot| -> Vec<Scalar> { snapshot.rows.iter().map(|r| r["id"].clone()).collect() };
-    let all = db.query(&alice(), "notes", None).unwrap();
+    let all = db.query(&alice(), &"notes".into(), None).unwrap();
     assert_eq!(ids(&all), vec![Scalar::Text("1".into()), Scalar::Text("3".into())]);
     let only_bob = Expr::Eq(Box::new(Expr::Field("owner".into())), Box::new(Expr::Value(Scalar::Text("bob".into()))));
-    let snapshot = db.query(&alice(), "notes", Some(&only_bob)).unwrap();
+    let snapshot = db.query(&alice(), &"notes".into(), Some(&only_bob)).unwrap();
     assert_eq!(ids(&snapshot), vec![Scalar::Text("3".into())]);
     assert_eq!(snapshot.rows[0]["private"], Scalar::Bool(false));
     assert_eq!(snapshot.rows[0]["_version"], Scalar::Int(1));
@@ -118,7 +118,7 @@ fn the_read_rule_hides_rows_and_the_filter_narrows_them() {
 
 fn hand_built(collection: &str, field: &str) -> Schema {
     let fields = BTreeMap::from([("id".to_string(), FieldType::Text), (field.to_string(), FieldType::Text)]);
-    Schema { collections: BTreeMap::from([(collection.to_string(), Collection { fields, rules: Rules::default() })]) }
+    Schema { collections: BTreeMap::from([(collection.into(), Collection { fields, rules: Rules::default() })]) }
 }
 
 #[test]
@@ -154,9 +154,9 @@ fn a_collection_with_no_read_rule_gives_no_rows() {
     db.migrate("secrets", &migrations).unwrap();
     let conn = rusqlite::Connection::open(dir.path().join("data").join("data.sqlite")).unwrap();
     conn.execute_batch("INSERT INTO secrets (id, body) VALUES ('1','x');").unwrap();
-    assert!(db.query(&alice(), "secrets", None).unwrap().rows.is_empty());
+    assert!(db.query(&alice(), &"secrets".into(), None).unwrap().rows.is_empty());
     let filter = Expr::Eq(Box::new(Expr::Field("id".into())), Box::new(Expr::Value(Scalar::Text("1".into()))));
-    assert!(db.query(&alice(), "secrets", Some(&filter)).unwrap().rows.is_empty());
+    assert!(db.query(&alice(), &"secrets".into(), Some(&filter)).unwrap().rows.is_empty());
 }
 
 fn note(id: &str, title: &str, private: bool, owner: &str) -> Row {
@@ -197,7 +197,7 @@ fn an_insert_is_stored_and_gets_sequence_one_and_one_change() {
     let dir = tempfile::tempdir().unwrap();
     let (db, commits) = open_recording(dir.path(), Box::new(|| Box::new(ferrobase_data::NoHooks)));
     assert_eq!(db.write(&alice(), vec![insert("n1", "First", false, "alice")]).unwrap(), 1);
-    let snapshot = db.query(&alice(), "notes", None).unwrap();
+    let snapshot = db.query(&alice(), &"notes".into(), None).unwrap();
     assert_eq!(snapshot.seq, 1);
     assert_eq!(snapshot.rows.len(), 1);
     assert_eq!(snapshot.rows[0]["title"], Scalar::Text("First".into()));
@@ -223,8 +223,8 @@ fn the_read_rule_hides_a_private_note_from_another_user() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
     db.write(&alice(), vec![insert("n1", "Public", false, "alice"), insert("n2", "Secret", true, "alice")]).unwrap();
-    assert_eq!(db.query(&alice(), "notes", None).unwrap().rows.len(), 2);
-    let for_bob = db.query(&bob(), "notes", None).unwrap().rows;
+    assert_eq!(db.query(&alice(), &"notes".into(), None).unwrap().rows.len(), 2);
+    let for_bob = db.query(&bob(), &"notes".into(), None).unwrap().rows;
     assert_eq!(for_bob.len(), 1);
     assert_eq!(for_bob[0]["id"], Scalar::Text("n1".into()));
 }
@@ -260,7 +260,7 @@ fn a_batch_with_a_failing_second_operation_stores_nothing() {
     let (db, commits) = open_recording(dir.path(), Box::new(|| Box::new(ferrobase_data::NoHooks)));
     let error = db.write(&alice(), vec![insert("n1", "Good", false, "alice"), insert("n2", "Bad", false, "bob")]).unwrap_err();
     assert_eq!(error.code(), "rule_denied");
-    let snapshot = db.query(&alice(), "notes", None).unwrap();
+    let snapshot = db.query(&alice(), &"notes".into(), None).unwrap();
     assert!(snapshot.rows.is_empty());
     assert_eq!(snapshot.seq, 0);
     assert!(commits.lock().unwrap().is_empty());
@@ -290,13 +290,13 @@ fn a_title_with_quotes_sql_text_and_emoji_is_stored_as_written() {
     let db = open(dir.path());
     let title = "Robert'); DROP TABLE notes;-- \"quoted\" 🚀 é";
     db.write(&alice(), vec![insert("n1", title, false, "alice")]).unwrap();
-    assert_eq!(db.query(&alice(), "notes", None).unwrap().rows[0]["title"], Scalar::Text(title.into()));
+    assert_eq!(db.query(&alice(), &"notes".into(), None).unwrap().rows[0]["title"], Scalar::Text(title.into()));
 }
 
 struct TrimOrReject;
 
 impl Hooks for TrimOrReject {
-    fn before_create(&mut self, _collection: &str, mut row: Row) -> Result<Row, HookError> {
+    fn before_create(&mut self, _collection: &CollectionName, mut row: Row) -> Result<Row, HookError> {
         let Some(Scalar::Text(title)) = row.get("title").cloned() else { return Ok(row) };
         if title.trim().is_empty() {
             return Err(HookError::Rejected("A note needs a title".into()));
@@ -304,7 +304,7 @@ impl Hooks for TrimOrReject {
         row.insert("title".into(), Scalar::Text(title.trim().to_string()));
         Ok(row)
     }
-    fn before_update(&mut self, _collection: &str, new: Row, _old: &Row) -> Result<Row, HookError> {
+    fn before_update(&mut self, _collection: &CollectionName, new: Row, _old: &Row) -> Result<Row, HookError> {
         Ok(new)
     }
 }
@@ -314,7 +314,7 @@ fn a_hook_can_change_the_row_or_reject_the_write() {
     let dir = tempfile::tempdir().unwrap();
     let (db, _) = open_recording(dir.path(), Box::new(|| Box::new(TrimOrReject)));
     db.write(&alice(), vec![insert("n1", "  padded  ", false, "alice")]).unwrap();
-    assert_eq!(db.query(&alice(), "notes", None).unwrap().rows[0]["title"], Scalar::Text("padded".into()));
+    assert_eq!(db.query(&alice(), &"notes".into(), None).unwrap().rows[0]["title"], Scalar::Text("padded".into()));
     let error = db.write(&alice(), vec![insert("n2", "   ", false, "alice")]).unwrap_err();
     assert_eq!(error.code(), "hook_rejected");
     assert!(matches!(error, WriteError::HookRejected(message) if message == "A note needs a title"));
@@ -324,11 +324,11 @@ fn a_hook_can_change_the_row_or_reject_the_write() {
 fn a_hooks_result_is_stored_with_no_second_rule_check() {
     struct StealOwner;
     impl Hooks for StealOwner {
-        fn before_create(&mut self, _c: &str, mut row: Row) -> Result<Row, HookError> {
+        fn before_create(&mut self, _c: &CollectionName, mut row: Row) -> Result<Row, HookError> {
             row.insert("owner".into(), Scalar::Text("bob".into()));
             Ok(row)
         }
-        fn before_update(&mut self, _c: &str, new: Row, _old: &Row) -> Result<Row, HookError> {
+        fn before_update(&mut self, _c: &CollectionName, new: Row, _old: &Row) -> Result<Row, HookError> {
             Ok(new)
         }
     }
@@ -337,7 +337,7 @@ fn a_hooks_result_is_stored_with_no_second_rule_check() {
     // A hook is full-trust server code (the overall design, "Packages: full trust"): the rule runs on the
     // client's row before the hook, and the hook's result is stored. The test fixes this behaviour.
     db.write(&alice(), vec![insert("n1", "x", false, "alice")]).unwrap();
-    assert_eq!(db.query(&bob(), "notes", None).unwrap().rows[0]["owner"], Scalar::Text("bob".into()));
+    assert_eq!(db.query(&bob(), &"notes".into(), None).unwrap().rows[0]["owner"], Scalar::Text("bob".into()));
 }
 
 #[test]
@@ -362,7 +362,7 @@ fn a_delete_reports_the_old_row_and_a_batch_keeps_the_order_of_its_changes() {
     let (db, commits) = open_recording(dir.path(), Box::new(|| Box::new(ferrobase_data::NoHooks)));
     db.write(&alice(), vec![insert("n2", "Second", false, "alice"), insert("n1", "First", false, "alice")]).unwrap();
     db.write(&alice(), vec![Op::Delete { collection: "notes".into(), id: "n1".into() }]).unwrap();
-    assert!(db.query(&alice(), "notes", None).unwrap().rows.iter().all(|r| r["id"] != Scalar::Text("n1".into())));
+    assert!(db.query(&alice(), &"notes".into(), None).unwrap().rows.iter().all(|r| r["id"] != Scalar::Text("n1".into())));
     let commits = commits.lock().unwrap();
     let ids: Vec<_> = commits[0].changes.iter().map(|c| c.new.as_ref().unwrap()["id"].clone()).collect();
     assert_eq!(ids, vec![Scalar::Text("n2".into()), Scalar::Text("n1".into())]);
@@ -383,14 +383,14 @@ fn ids(commit: &Commit) -> Vec<Scalar> {
 fn a_panicking_hook_fails_that_batch_and_the_writer_keeps_running() {
     struct PanicOnce(bool);
     impl Hooks for PanicOnce {
-        fn before_create(&mut self, _c: &str, row: Row) -> Result<Row, HookError> {
+        fn before_create(&mut self, _c: &CollectionName, row: Row) -> Result<Row, HookError> {
             if !self.0 {
                 self.0 = true;
                 panic!("boom");
             }
             Ok(row)
         }
-        fn before_update(&mut self, _c: &str, new: Row, _old: &Row) -> Result<Row, HookError> {
+        fn before_update(&mut self, _c: &CollectionName, new: Row, _old: &Row) -> Result<Row, HookError> {
             Ok(new)
         }
     }
@@ -399,7 +399,7 @@ fn a_panicking_hook_fails_that_batch_and_the_writer_keeps_running() {
     let error = db.write(&alice(), vec![insert("n1", "x", false, "alice")]).unwrap_err();
     assert_eq!(error.code(), "hook_rejected");
     assert!(error.to_string().contains("the hook panicked: boom"), "{error}");
-    assert!(db.query(&alice(), "notes", None).unwrap().rows.is_empty());
+    assert!(db.query(&alice(), &"notes".into(), None).unwrap().rows.is_empty());
     assert_eq!(db.write(&alice(), vec![insert("n1", "x", false, "alice")]).unwrap(), 1);
     db.migrate("notes", &dir.path().join("migrations")).unwrap();
     assert_eq!(commits.lock().unwrap().len(), 1);
@@ -427,7 +427,7 @@ fn a_panicking_on_commit_does_not_change_the_reply_or_stop_the_writer() {
     let db = Database::open(&dir.path().join("data"), Schema::from_json(SCHEMA).unwrap(), options).unwrap();
     db.migrate("notes", &migrations).unwrap();
     assert_eq!(db.write(&alice(), vec![insert("n1", "x", false, "alice")]).unwrap(), 1);
-    assert_eq!(db.query(&alice(), "notes", None).unwrap().rows.len(), 1);
+    assert_eq!(db.query(&alice(), &"notes".into(), None).unwrap().rows.len(), 1);
     assert_eq!(db.write(&alice(), vec![insert("n2", "y", false, "alice")]).unwrap(), 2);
 }
 
@@ -460,7 +460,7 @@ fn an_update_cannot_give_a_row_to_another_user() {
     let set: Row = [("owner".to_string(), Scalar::Text("bob".into()))].into();
     let error = db.write(&alice(), vec![Op::Update { collection: "notes".into(), id: "n1".into(), set }]).unwrap_err();
     assert_eq!(error.code(), "rule_denied");
-    assert_eq!(db.query(&alice(), "notes", None).unwrap().rows[0]["owner"], Scalar::Text("alice".into()));
+    assert_eq!(db.query(&alice(), &"notes".into(), None).unwrap().rows[0]["owner"], Scalar::Text("alice".into()));
 }
 
 #[test]
@@ -478,10 +478,10 @@ fn an_empty_batch_returns_the_current_sequence_number_and_makes_no_commit() {
 fn a_hook_timeout_is_hook_timeout() {
     struct Slow;
     impl Hooks for Slow {
-        fn before_create(&mut self, _c: &str, _row: Row) -> Result<Row, HookError> {
+        fn before_create(&mut self, _c: &CollectionName, _row: Row) -> Result<Row, HookError> {
             Err(HookError::Timeout)
         }
-        fn before_update(&mut self, _c: &str, new: Row, _old: &Row) -> Result<Row, HookError> {
+        fn before_update(&mut self, _c: &CollectionName, new: Row, _old: &Row) -> Result<Row, HookError> {
             Ok(new)
         }
     }
@@ -504,10 +504,10 @@ fn an_update_with_an_id_in_set_is_an_invalid_row() {
 fn a_hook_that_rejects_an_update_leaves_the_row_unchanged() {
     struct RejectUpdate;
     impl Hooks for RejectUpdate {
-        fn before_create(&mut self, _c: &str, row: Row) -> Result<Row, HookError> {
+        fn before_create(&mut self, _c: &CollectionName, row: Row) -> Result<Row, HookError> {
             Ok(row)
         }
-        fn before_update(&mut self, _c: &str, _new: Row, _old: &Row) -> Result<Row, HookError> {
+        fn before_update(&mut self, _c: &CollectionName, _new: Row, _old: &Row) -> Result<Row, HookError> {
             Err(HookError::Rejected("no".into()))
         }
     }
@@ -517,7 +517,7 @@ fn a_hook_that_rejects_an_update_leaves_the_row_unchanged() {
     let set: Row = [("title".to_string(), Scalar::Text("Changed".into()))].into();
     let error = db.write(&alice(), vec![Op::Update { collection: "notes".into(), id: "n1".into(), set }]).unwrap_err();
     assert_eq!(error.code(), "hook_rejected");
-    let rows = db.query(&alice(), "notes", None).unwrap().rows;
+    let rows = db.query(&alice(), &"notes".into(), None).unwrap().rows;
     assert_eq!(rows[0]["title"], Scalar::Text("First".into()));
     assert_eq!(rows[0]["_version"], Scalar::Int(1));
 }
@@ -546,7 +546,7 @@ fn an_integer_for_a_real_field_is_stored_and_reported_as_real() {
     let dir = tempfile::tempdir().unwrap();
     let (db, commits) = open_recording(dir.path(), plain());
     db.write(&alice(), vec![score("s1", Scalar::Int(1), Scalar::Int(2))]).unwrap();
-    assert_eq!(db.query(&alice(), "scores", None).unwrap().rows[0]["ratio"], Scalar::Real(2.0));
+    assert_eq!(db.query(&alice(), &"scores".into(), None).unwrap().rows[0]["ratio"], Scalar::Real(2.0));
     assert_eq!(commits.lock().unwrap()[0].changes[0].new.as_ref().unwrap()["ratio"], Scalar::Real(2.0));
 }
 
@@ -565,29 +565,29 @@ fn a_real_for_an_int_field_is_an_invalid_row_that_names_the_field() {
 fn a_hook_result_with_an_integer_for_a_real_field_is_stored_as_real() {
     struct IntRatio;
     impl Hooks for IntRatio {
-        fn before_create(&mut self, _c: &str, mut row: Row) -> Result<Row, HookError> {
+        fn before_create(&mut self, _c: &CollectionName, mut row: Row) -> Result<Row, HookError> {
             row.insert("ratio".into(), Scalar::Int(3));
             Ok(row)
         }
-        fn before_update(&mut self, _c: &str, new: Row, _old: &Row) -> Result<Row, HookError> {
+        fn before_update(&mut self, _c: &CollectionName, new: Row, _old: &Row) -> Result<Row, HookError> {
             Ok(new)
         }
     }
     let dir = tempfile::tempdir().unwrap();
     let (db, _) = open_recording(dir.path(), Box::new(|| Box::new(IntRatio)));
     db.write(&alice(), vec![score("s1", Scalar::Int(1), Scalar::Real(1.0))]).unwrap();
-    assert_eq!(db.query(&alice(), "scores", None).unwrap().rows[0]["ratio"], Scalar::Real(3.0));
+    assert_eq!(db.query(&alice(), &"scores".into(), None).unwrap().rows[0]["ratio"], Scalar::Real(3.0));
 }
 
 #[test]
 fn a_hook_sees_an_integer_for_a_real_field_as_real() {
     struct Sees(Arc<Mutex<Vec<Scalar>>>);
     impl Hooks for Sees {
-        fn before_create(&mut self, _c: &str, row: Row) -> Result<Row, HookError> {
+        fn before_create(&mut self, _c: &CollectionName, row: Row) -> Result<Row, HookError> {
             self.0.lock().unwrap().push(row["ratio"].clone());
             Ok(row)
         }
-        fn before_update(&mut self, _c: &str, new: Row, _old: &Row) -> Result<Row, HookError> {
+        fn before_update(&mut self, _c: &CollectionName, new: Row, _old: &Row) -> Result<Row, HookError> {
             Ok(new)
         }
     }
@@ -621,13 +621,13 @@ fn a_nocase_column_still_compares_by_bytes_in_a_query() {
     let (db, _) = open_notes_table(dir.path(), NOCASE_MIGRATION);
     db.write(&alice(), vec![insert("n1", "B", true, "alice")]).unwrap();
     // The read rule is `private = false OR owner = user.id`: "ALICE" is not "alice".
-    assert_eq!(db.query(&User { id: "ALICE".into() }, "notes", None).unwrap().rows.len(), 0);
+    assert_eq!(db.query(&User { id: "ALICE".into() }, &"notes".into(), None).unwrap().rows.len(), 0);
     let title = |op: fn(Box<Expr>, Box<Expr>) -> Expr, value: &str| {
         op(Box::new(Expr::Field("title".into())), Box::new(Expr::Value(Scalar::Text(value.into()))))
     };
     // By bytes "B" < "a"; case-blind it would be the other way round.
     for (filter, expected) in [(title(Expr::Lt, "a"), 1), (title(Expr::Gt, "a"), 0), (title(Expr::Eq, "b"), 0), (title(Expr::Ne, "b"), 1)] {
-        let rows = db.query(&alice(), "notes", Some(&filter)).unwrap().rows;
+        let rows = db.query(&alice(), &"notes".into(), Some(&filter)).unwrap().rows;
         assert_eq!(rows.len(), expected, "{filter:?}");
         let row = note("n1", "B", true, "alice");
         assert_eq!(filter.eval(&row, &alice()), expected == 1, "eval of {filter:?}");
@@ -649,7 +649,7 @@ fn a_change_carries_the_same_keys_as_a_snapshot_row_when_the_table_has_more_colu
         }],
     )
     .unwrap();
-    let snapshot_keys: Vec<String> = db.query(&alice(), "notes", None).unwrap().rows[0].keys().cloned().collect();
+    let snapshot_keys: Vec<String> = db.query(&alice(), &"notes".into(), None).unwrap().rows[0].keys().cloned().collect();
     assert!(!snapshot_keys.contains(&"secret".to_string()));
     let commits = commits.lock().unwrap();
     let insert_change = &commits[0].changes[0];

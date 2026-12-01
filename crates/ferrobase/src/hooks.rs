@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use ferrobase_data::{HookError, Hooks, HooksFactory, Row};
+use ferrobase_data::{CollectionName, HookError, Hooks, HooksFactory, Row};
 use ferrobase_js::HookRuntime;
 
 /// Written by the factory when the bundle fails to load.
@@ -21,11 +21,11 @@ impl FailedHooks {
 }
 
 impl Hooks for FailedHooks {
-    fn before_create(&mut self, _collection: &str, _row: Row) -> Result<Row, HookError> {
+    fn before_create(&mut self, _collection: &CollectionName, _row: Row) -> Result<Row, HookError> {
         Err(self.error())
     }
 
-    fn before_update(&mut self, _collection: &str, _new: Row, _old: &Row) -> Result<Row, HookError> {
+    fn before_update(&mut self, _collection: &CollectionName, _new: Row, _old: &Row) -> Result<Row, HookError> {
         Err(self.error())
     }
 }
@@ -55,9 +55,9 @@ mod tests {
         let mut hooks = factory();
         let message = failure.lock().unwrap().clone().expect("the failure is reported");
         assert!(message.contains("boom at load"), "{message}");
-        let Err(HookError::Rejected(text)) = hooks.before_create("notes", Row::new()) else { panic!("must reject") };
+        let Err(HookError::Rejected(text)) = hooks.before_create(&"notes".into(), Row::new()) else { panic!("must reject") };
         assert!(text.starts_with("the server code failed to load: ") && text.contains("boom at load"), "{text}");
-        assert!(matches!(hooks.before_update("notes", Row::new(), &Row::new()), Err(HookError::Rejected(_))));
+        assert!(matches!(hooks.before_update(&"notes".into(), Row::new(), &Row::new()), Err(HookError::Rejected(_))));
     }
 
     #[test]

@@ -7,6 +7,7 @@
 mod capture;
 pub mod database;
 pub mod expr;
+mod names;
 pub mod scalar;
 pub mod schema;
 
@@ -15,5 +16,6 @@ pub use database::{
     TableCheckError, TableProblem, WriteError,
 };
 pub use expr::{Expr, ExprError};
+pub use names::{CollectionName, RowId, UserId};
 pub use scalar::{Row, Scalar, User};
 pub use schema::{Collection, FieldType, Rules, Schema, SchemaError};

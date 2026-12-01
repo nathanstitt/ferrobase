@@ -242,7 +242,7 @@ impl Expr {
     fn operand(&self, row: &Row, user: &User) -> Scalar {
         match self {
             Expr::Field(name) => row.get(name).cloned().unwrap_or(Scalar::Null),
-            Expr::User(_) => Scalar::Text(user.id.clone()),
+            Expr::User(_) => Scalar::Text(user.id.to_string()),
             Expr::Value(value) => value.clone(),
             _ => Scalar::Null,
         }
@@ -285,7 +285,7 @@ impl Expr {
     fn operand_sql(&self, user: &User) -> Sql {
         match self {
             Expr::Field(name) => Sql::new(format!("\"{name}\""), vec![]),
-            Expr::User(_) => Sql::new("?", vec![Scalar::Text(user.id.clone())]),
+            Expr::User(_) => Sql::new("?", vec![Scalar::Text(user.id.to_string())]),
             Expr::Value(value) => Sql::new("?", vec![value.clone()]),
             _ => Sql::new("NULL", vec![]),
         }

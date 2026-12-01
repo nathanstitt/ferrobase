@@ -1,5 +1,5 @@
 //! Which event, if any, a change is for one subscription.
-use ferrobase_data::{Change, Expr, Row, Scalar, User};
+use ferrobase_data::{Change, Expr, Row, RowId, Scalar, User};
 
 use crate::protocol::Event;
 
@@ -8,17 +8,17 @@ fn visible(read_rule: Option<&Expr>, filter: Option<&Expr>, user: &User, row: &R
     read_rule.is_some_and(|rule| rule.eval(row, user)) && filter.is_none_or(|f| f.eval(row, user))
 }
 
-fn id_of(row: &Row) -> String {
+fn id_of(row: &Row) -> RowId {
     match row.get("id") {
-        Some(Scalar::Text(id)) => id.clone(),
-        _ => String::new(),
+        Some(Scalar::Text(id)) => RowId::from(id.as_str()),
+        _ => RowId::default(),
     }
 }
 
 /// The event that `change` makes for a subscription with this read rule and filter, with the row
 /// to send (for an insert or an update) and the row's `id`; `None` when the subscription does not see it.
 #[must_use]
-pub fn event_for(read_rule: Option<&Expr>, filter: Option<&Expr>, user: &User, change: &Change) -> Option<(Event, Option<Row>, String)> {
+pub fn event_for(read_rule: Option<&Expr>, filter: Option<&Expr>, user: &User, change: &Change) -> Option<(Event, Option<Row>, RowId)> {
     let before = change.old.as_ref().is_some_and(|row| visible(read_rule, filter, user, row));
     let after = change.new.as_ref().is_some_and(|row| visible(read_rule, filter, user, row));
     match (before, after) {

@@ -8,6 +8,7 @@ use rusqlite::{Connection, hooks::PreUpdateCase, types::ValueRef};
 
 use crate::{
     database::Change,
+    names::CollectionName,
     scalar::{Row, Scalar},
     schema::{FieldType, Schema},
 };
@@ -76,7 +77,7 @@ impl Capture {
 }
 
 /// The column names of each collection's table, in table order. A collection without a table (not migrated yet) is left out.
-pub fn load_columns(conn: &Connection, schema: &Schema) -> rusqlite::Result<BTreeMap<String, Vec<String>>> {
+pub fn load_columns(conn: &Connection, schema: &Schema) -> rusqlite::Result<BTreeMap<CollectionName, Vec<String>>> {
     let mut columns = BTreeMap::new();
     for name in schema.collections.keys() {
         let mut statement = conn.prepare(&format!("PRAGMA table_info(\"{name}\")"))?;
@@ -111,15 +112,15 @@ fn to_row(values: Vec<Scalar>, names: &[String], collection: &crate::schema::Col
 }
 
 /// Maps the captured value lists to rows, in the order SQLite made the changes. A table that is not a collection is skipped.
-pub fn to_changes(raw: Vec<RawChange>, schema: &Schema, columns: &BTreeMap<String, Vec<String>>) -> Vec<Change> {
+pub fn to_changes(raw: Vec<RawChange>, schema: &Schema, columns: &BTreeMap<CollectionName, Vec<String>>) -> Vec<Change> {
     raw.into_iter()
         .filter_map(|change| {
-            let collection = schema.collections.get(&change.table)?;
-            let names = columns.get(&change.table)?;
+            let collection = schema.collections.get(change.table.as_str())?;
+            let names = columns.get(change.table.as_str())?;
             Some(Change {
                 old: change.old.map(|values| to_row(values, names, collection)),
                 new: change.new.map(|values| to_row(values, names, collection)),
-                collection: change.table,
+                collection: CollectionName::from(change.table),
             })
         })
         .collect()

@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Deserialize;
 
-use crate::expr::Expr;
+use crate::{expr::Expr, names::CollectionName};
 
 /// The type of a field, as `schema.json` names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -60,7 +60,7 @@ impl Collection {
 #[serde(deny_unknown_fields)]
 pub struct Schema {
     /// The collections by name.
-    pub collections: BTreeMap<String, Collection>,
+    pub collections: BTreeMap<CollectionName, Collection>,
 }
 
 /// Why a schema was refused.
@@ -74,13 +74,13 @@ pub enum SchemaError {
     #[error("collection \"{collection}\": {message}")]
     Invalid {
         /// The collection.
-        collection: String,
+        collection: CollectionName,
         /// What is wrong.
         message: String,
     },
     /// Two packages declare the same collection.
     #[error("collection \"{0}\" exists already")]
-    Duplicate(String),
+    Duplicate(CollectionName),
 }
 
 /// Names go into SQL text as quoted identifiers, so this is the one gate for them.
@@ -109,7 +109,7 @@ impl Schema {
     pub fn validate(&self) -> Result<(), SchemaError> {
         for (name, collection) in &self.collections {
             let invalid = |message: String| SchemaError::Invalid { collection: name.clone(), message };
-            if !valid_name(name) {
+            if !valid_name(name.as_str()) {
                 return Err(invalid("the name must match ^[a-z][a-z0-9_]*$".into()));
             }
             for field in collection.fields.keys() {

@@ -22,7 +22,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use ferrobase_data::{Commit, Database, Expr, Op, User};
+use ferrobase_data::{CollectionName, Commit, Database, Expr, Op, User, UserId};
 use tokio::sync::{
     mpsc::{self, error::TrySendError},
     oneshot,
@@ -176,7 +176,7 @@ fn origin_allowed(origin: &str) -> bool {
 }
 
 struct Subscription {
-    collection: String,
+    collection: CollectionName,
     filter: Option<Expr>,
     read_rule: Option<Expr>,
     snapshot_seq: u64,
@@ -264,7 +264,7 @@ impl Connection {
     /// The connection joins the hub before it reads the sequence number, so no commit can fall in
     /// between. `ready` carries that number S; every `commit` after it has a number above S, in
     /// rising order, because the commits with a number of S or lower are dropped.
-    async fn hello(&mut self, user_id: String) -> Vec<ServerMessage> {
+    async fn hello(&mut self, user_id: UserId) -> Vec<ServerMessage> {
         if self.session.is_some() {
             return vec![error("invalid_message", "hello was sent already", None)];
         }
@@ -292,7 +292,7 @@ impl Connection {
         vec![ServerMessage::Ready { seq }]
     }
 
-    async fn subscribe(&mut self, id: String, collection: String, filter: Option<Expr>) -> Vec<ServerMessage> {
+    async fn subscribe(&mut self, id: String, collection: CollectionName, filter: Option<Expr>) -> Vec<ServerMessage> {
         let database = match self.database() {
             Ok(database) => database,
             Err(message) => return vec![message],

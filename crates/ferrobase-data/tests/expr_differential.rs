@@ -73,7 +73,7 @@ proptest! {
         let b = if let Scalar::Bool(value) = b { Scalar::Int(i64::from(value)) } else { Scalar::Null };
         let row: Row = [("t", t.clone()), ("n", n.clone()), ("r", r.clone()), ("b", b.clone())]
             .into_iter().map(|(k, v)| (k.to_string(), v)).collect();
-        let user = User { id: "alice".to_string() };
+        let user = User { id: "alice".into() };
 
         let db = rusqlite::Connection::open_in_memory().unwrap();
         // A declared collation must not change a comparison: the rules compare text by bytes.

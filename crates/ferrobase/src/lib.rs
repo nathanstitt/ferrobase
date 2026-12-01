@@ -8,7 +8,7 @@ use std::{io::Write, path::Path, sync::Arc, time::Duration};
 
 use anyhow::{Context, bail};
 use app::App;
-use ferrobase_data::{Database, Options, User};
+use ferrobase_data::{Database, Options, User, UserId};
 use ferrobase_js::HookRuntime;
 use ferrobase_sync::server::Hub;
 
@@ -94,7 +94,7 @@ pub async fn serve(app_dir: &Path, data: &Path, port: u16) -> anyhow::Result<()>
         .with_context(|| format!("cannot open the database in {}", db_dir.display()))?;
     // `open` returns before the writer thread runs the hooks factory; the writer answers this empty
     // batch only after the factory has run, so the failure slot is final after it.
-    database.write(&User { id: String::new() }, Vec::new()).map_err(|e| anyhow::anyhow!("the database writer is not ready: {e}"))?;
+    database.write(&User { id: UserId::default() }, Vec::new()).map_err(|e| anyhow::anyhow!("the database writer is not ready: {e}"))?;
     if let Some(message) = load_failure.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
         bail!("the server code of {} failed to load: {message}", app.dir.display());
     }

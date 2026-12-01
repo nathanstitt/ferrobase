@@ -1,5 +1,5 @@
 //! JSON messages of the WebSocket protocol. The TypeScript client is written from the same table.
-use ferrobase_data::{Expr, Op, Row};
+use ferrobase_data::{CollectionName, Expr, Op, Row, RowId, UserId};
 use serde::{Deserialize, Serialize};
 
 /// A frame from a client. A key that a message does not have makes the frame fail to parse (`invalid_message`):
@@ -11,14 +11,14 @@ pub enum ClientMessage {
     #[serde(rename_all = "camelCase")]
     Hello {
         /// The user id. The thin slice trusts it.
-        user_id: String,
+        user_id: UserId,
     },
     /// Starts a subscription. The server answers with a `snapshot`, then sends its changes.
     Sub {
         /// The client's id for the subscription.
         id: String,
         /// The collection.
-        collection: String,
+        collection: CollectionName,
         /// A filter on the rows, or none for all that the read rule allows.
         #[serde(default)]
         r#where: Option<Expr>,
@@ -44,25 +44,25 @@ pub enum WriteOp {
     /// Adds a row.
     Insert {
         /// The collection.
-        collection: String,
+        collection: CollectionName,
         /// The whole row, with its `id`.
         row: Row,
     },
     /// Changes some fields of a row.
     Update {
         /// The collection.
-        collection: String,
+        collection: CollectionName,
         /// The row's `id`.
-        id: String,
+        id: RowId,
         /// The fields to change.
         set: Row,
     },
     /// Removes a row.
     Delete {
         /// The collection.
-        collection: String,
+        collection: CollectionName,
         /// The row's `id`.
-        id: String,
+        id: RowId,
     },
 }
 
@@ -183,7 +183,7 @@ pub enum ServerMessage {
         row: Option<Row>,
         /// The row's `id`, for a delete.
         #[serde(skip_serializing_if = "Option::is_none")]
-        id: Option<String>,
+        id: Option<RowId>,
     },
     /// The end of one commit, sent to each connection, also one with no change from it.
     Commit {

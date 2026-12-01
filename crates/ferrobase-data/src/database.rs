@@ -15,6 +15,7 @@ use rusqlite::{Connection, TransactionBehavior, types::ValueRef};
 use crate::{
     capture::{Capture, load_columns, to_changes},
     expr::{Expr, ExprError},
+    names::{CollectionName, RowId},
     scalar::{Row, Scalar, User},
     schema::{Collection, FieldType, Schema, SchemaError},
 };
@@ -25,7 +26,7 @@ const READERS: usize = 4;
 #[derive(Debug, Clone, PartialEq)]
 pub struct Change {
     /// The collection of the row.
-    pub collection: String,
+    pub collection: CollectionName,
     /// The row before the change; `None` for an insert.
     pub old: Option<Row>,
     /// The row after the change; `None` for a delete.
@@ -58,25 +59,25 @@ pub trait Hooks {
     /// # Errors
     ///
     /// A `HookError` refuses the insert; the whole batch then fails.
-    fn before_create(&mut self, collection: &str, row: Row) -> Result<Row, HookError>;
+    fn before_create(&mut self, collection: &CollectionName, row: Row) -> Result<Row, HookError>;
 
     /// Gets the merged row of an update and the stored row, and returns the row to store. The `id` must not change.
     ///
     /// # Errors
     ///
     /// A `HookError` refuses the update; the whole batch then fails.
-    fn before_update(&mut self, collection: &str, new: Row, old: &Row) -> Result<Row, HookError>;
+    fn before_update(&mut self, collection: &CollectionName, new: Row, old: &Row) -> Result<Row, HookError>;
 }
 
 /// Hooks that store every row as it is.
 pub struct NoHooks;
 
 impl Hooks for NoHooks {
-    fn before_create(&mut self, _collection: &str, row: Row) -> Result<Row, HookError> {
+    fn before_create(&mut self, _collection: &CollectionName, row: Row) -> Result<Row, HookError> {
         Ok(row)
     }
 
-    fn before_update(&mut self, _collection: &str, new: Row, _old: &Row) -> Result<Row, HookError> {
+    fn before_update(&mut self, _collection: &CollectionName, new: Row, _old: &Row) -> Result<Row, HookError> {
         Ok(new)
     }
 }
@@ -117,7 +118,7 @@ pub struct Snapshot {
 pub enum QueryError {
     /// The schema has no collection of this name.
     #[error("unknown collection \"{0}\"")]
-    UnknownCollection(String),
+    UnknownCollection(CollectionName),
     /// The filter does not pass `Expr::check` for the collection.
     #[error("invalid filter: {0}")]
     InvalidExpression(ExprError),
@@ -148,25 +149,25 @@ pub enum Op {
     /// Adds a row. It must have every field of the collection.
     Insert {
         /// The collection.
-        collection: String,
+        collection: CollectionName,
         /// The whole row, with its `id`.
         row: Row,
     },
     /// Changes some fields of a row. The `id` cannot change.
     Update {
         /// The collection.
-        collection: String,
+        collection: CollectionName,
         /// The `id` of the row.
-        id: String,
+        id: RowId,
         /// The fields to change and their new values.
         set: Row,
     },
     /// Removes a row.
     Delete {
         /// The collection.
-        collection: String,
+        collection: CollectionName,
         /// The `id` of the row.
-        id: String,
+        id: RowId,
     },
 }
 
@@ -179,12 +180,12 @@ pub enum Op {
 pub enum WriteError {
     /// The schema has no collection of this name.
     #[error("unknown collection \"{0}\"")]
-    UnknownCollection(String),
+    UnknownCollection(CollectionName),
     /// The collection's rule for this kind of write is missing or false for the row.
     #[error("the {op} rule of collection \"{collection}\" denies this write")]
     RuleDenied {
         /// The collection.
-        collection: String,
+        collection: CollectionName,
         /// The rule: `create`, `update` or `delete`.
         op: &'static str,
     },
@@ -192,7 +193,7 @@ pub enum WriteError {
     #[error("collection \"{collection}\": {message}")]
     InvalidRow {
         /// The collection.
-        collection: String,
+        collection: CollectionName,
         /// What is wrong with the row.
         message: String,
     },
@@ -206,17 +207,17 @@ pub enum WriteError {
     #[error("collection \"{collection}\": no row with id \"{id}\"")]
     NotFound {
         /// The collection.
-        collection: String,
+        collection: CollectionName,
         /// The `id` that was not found.
-        id: String,
+        id: RowId,
     },
     /// A row with this `id` exists already.
     #[error("collection \"{collection}\": a row with id \"{id}\" exists already")]
     Conflict {
         /// The collection.
-        collection: String,
+        collection: CollectionName,
         /// The `id` that is taken.
-        id: String,
+        id: RowId,
     },
     /// SQLite failed, or the writer thread stopped; the text holds the cause.
     #[error("storage error: {0}")]
@@ -360,13 +361,13 @@ pub enum TableProblem {
     #[error("collection \"{collection}\" has no table; a migration must create it")]
     NoTable {
         /// The collection.
-        collection: String,
+        collection: CollectionName,
     },
     /// The table lacks a column for a field, or `_version`.
     #[error("collection \"{collection}\": the table has no column \"{column}\"; a migration must add it")]
     NoColumn {
         /// The collection.
-        collection: String,
+        collection: CollectionName,
         /// The missing column.
         column: String,
     },
@@ -420,8 +421,8 @@ fn hook_error(error: HookError) -> WriteError {
     }
 }
 
-fn unknown<'a>(schema: &'a Schema, collection: &str) -> Result<&'a Collection, WriteError> {
-    schema.collections.get(collection).ok_or_else(|| WriteError::UnknownCollection(collection.to_string()))
+fn unknown<'a>(schema: &'a Schema, collection: &CollectionName) -> Result<&'a Collection, WriteError> {
+    schema.collections.get(collection).ok_or_else(|| WriteError::UnknownCollection(collection.clone()))
 }
 
 /// A hook is full-trust code, but a panic in it must fail only its batch.
@@ -444,10 +445,10 @@ fn run_hook(call: impl FnOnce() -> Result<Row, HookError>) -> Result<Row, WriteE
     }
 }
 
-fn allow(collection: &str, op: &'static str, rule: Option<&Expr>, row: &Row, user: &User) -> Result<(), WriteError> {
+fn allow(collection: &CollectionName, op: &'static str, rule: Option<&Expr>, row: &Row, user: &User) -> Result<(), WriteError> {
     match rule {
         Some(rule) if rule.eval(row, user) => Ok(()),
-        _ => Err(WriteError::RuleDenied { collection: collection.to_string(), op }),
+        _ => Err(WriteError::RuleDenied { collection: collection.clone(), op }),
     }
 }
 
@@ -472,8 +473,8 @@ fn fits(field_type: FieldType, value: &Scalar) -> bool {
 }
 
 /// Each key must be a field with a value of the field's type. With `complete`, every field must be present.
-fn check_types(name: &str, spec: &Collection, row: &Row, complete: bool) -> Result<(), WriteError> {
-    let invalid = |message: String| WriteError::InvalidRow { collection: name.to_string(), message };
+fn check_types(name: &CollectionName, spec: &Collection, row: &Row, complete: bool) -> Result<(), WriteError> {
+    let invalid = |message: String| WriteError::InvalidRow { collection: name.clone(), message };
     for (field, value) in row {
         let Some(field_type) = spec.fields.get(field) else {
             return Err(invalid(format!("field \"{field}\" does not exist")));
@@ -504,31 +505,31 @@ fn normalize(spec: &Collection, row: &mut Row) {
     }
 }
 
-fn read_row(conn: &Connection, name: &str, spec: &Collection, id: &str) -> Result<Option<Row>, WriteError> {
+fn read_row(conn: &Connection, name: &CollectionName, spec: &Collection, id: &RowId) -> Result<Option<Row>, WriteError> {
     let rows = select_rows(conn, name, spec, "\"id\" = ?", &[Scalar::Text(id.to_string())]).map_err(write_storage)?;
     Ok(rows.into_iter().next())
 }
 
-fn sqlite_error(name: &str, id: &str, error: rusqlite::Error) -> WriteError {
+fn sqlite_error(name: &CollectionName, id: &RowId, error: rusqlite::Error) -> WriteError {
     match &error {
         rusqlite::Error::SqliteFailure(failure, _)
             if failure.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY
                 || failure.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE =>
         {
-            WriteError::Conflict { collection: name.to_string(), id: id.to_string() }
+            WriteError::Conflict { collection: name.clone(), id: id.clone() }
         }
         rusqlite::Error::SqliteFailure(failure, message)
             if failure.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_NOTNULL
                 || failure.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_CHECK =>
         {
             let detail = message.clone().unwrap_or_else(|| "a constraint failed".into());
-            WriteError::InvalidRow { collection: name.to_string(), message: format!("row \"{id}\": {detail}") }
+            WriteError::InvalidRow { collection: name.clone(), message: format!("row \"{id}\": {detail}") }
         }
         _ => WriteError::Storage(format!("collection \"{name}\", id \"{id}\": {error}")),
     }
 }
 
-fn insert_row(conn: &Connection, name: &str, spec: &Collection, row: &Row) -> Result<(), WriteError> {
+fn insert_row(conn: &Connection, name: &CollectionName, spec: &Collection, row: &Row) -> Result<(), WriteError> {
     let fields: Vec<&String> = spec.fields.keys().collect();
     let columns: Vec<String> = fields.iter().map(|f| format!("\"{f}\"")).collect();
     let marks = vec!["?"; fields.len()].join(", ");
@@ -538,14 +539,15 @@ fn insert_row(conn: &Connection, name: &str, spec: &Collection, row: &Row) -> Re
     Ok(())
 }
 
-fn id_text(row: &Row) -> String {
+/// The row's `id`; empty when it has none, which `check_types` refuses before a write.
+fn id_text(row: &Row) -> RowId {
     match row.get("id") {
-        Some(Scalar::Text(id)) => id.clone(),
-        _ => String::new(),
+        Some(Scalar::Text(id)) => RowId::from(id.as_str()),
+        _ => RowId::default(),
     }
 }
 
-fn update_row(conn: &Connection, name: &str, spec: &Collection, id: &str, new: &Row) -> Result<(), WriteError> {
+fn update_row(conn: &Connection, name: &CollectionName, spec: &Collection, id: &RowId, new: &Row) -> Result<(), WriteError> {
     let fields: Vec<&String> = spec.fields.keys().filter(|f| *f != "id").collect();
     let mut assignments: Vec<String> = fields.iter().map(|f| format!("\"{f}\" = ?")).collect();
     assignments.push("\"_version\" = \"_version\" + 1".into());
@@ -556,14 +558,14 @@ fn update_row(conn: &Connection, name: &str, spec: &Collection, id: &str, new: &
     expect_one(changed, name, id)
 }
 
-fn delete_row(conn: &Connection, name: &str, id: &str) -> Result<(), WriteError> {
+fn delete_row(conn: &Connection, name: &CollectionName, id: &RowId) -> Result<(), WriteError> {
     let text = format!("DELETE FROM \"{name}\" WHERE \"id\" = ?");
-    let changed = conn.execute(&text, [id]).map_err(|e| sqlite_error(name, id, e))?;
+    let changed = conn.execute(&text, [id.as_str()]).map_err(|e| sqlite_error(name, id, e))?;
     expect_one(changed, name, id)
 }
 
-fn expect_one(changed: usize, name: &str, id: &str) -> Result<(), WriteError> {
-    if changed == 1 { Ok(()) } else { Err(WriteError::NotFound { collection: name.to_string(), id: id.to_string() }) }
+fn expect_one(changed: usize, name: &CollectionName, id: &RowId) -> Result<(), WriteError> {
+    if changed == 1 { Ok(()) } else { Err(WriteError::NotFound { collection: name.clone(), id: id.clone() }) }
 }
 
 fn apply(conn: &Connection, schema: &Schema, hooks: &mut dyn Hooks, user: &User, op: Op) -> Result<(), WriteError> {
@@ -707,7 +709,7 @@ fn run_migrations(conn: &mut Connection, package: &str, dir: &Path) -> Result<Ve
 fn writer_loop(
     mut conn: Connection,
     schema: Arc<Schema>,
-    mut columns: BTreeMap<String, Vec<String>>,
+    mut columns: BTreeMap<CollectionName, Vec<String>>,
     commands: mpsc::Receiver<WriterCommand>,
     options: Options,
 ) {
@@ -778,7 +780,13 @@ fn read_value(value: ValueRef<'_>, field_type: FieldType) -> Result<Scalar, Valu
     })
 }
 
-fn select_rows(conn: &Connection, name: &str, collection: &Collection, sql: &str, params: &[Scalar]) -> Result<Vec<Row>, QueryError> {
+fn select_rows(
+    conn: &Connection,
+    name: &CollectionName,
+    collection: &Collection,
+    sql: &str,
+    params: &[Scalar],
+) -> Result<Vec<Row>, QueryError> {
     let columns: Vec<String> = collection.fields.keys().map(|f| format!("\"{f}\"")).collect();
     let text = format!("SELECT {}, \"_version\" FROM \"{name}\" WHERE {sql} ORDER BY \"id\"", columns.join(", "));
     let mut statement = conn.prepare(&text).map_err(storage)?;
@@ -892,8 +900,8 @@ impl Database {
     /// # Errors
     ///
     /// An unknown collection, a filter that `Expr::check` refuses, or a SQLite failure.
-    pub fn query(&self, user: &User, collection: &str, filter: Option<&Expr>) -> Result<Snapshot, QueryError> {
-        let definition = self.schema.collections.get(collection).ok_or_else(|| QueryError::UnknownCollection(collection.to_string()))?;
+    pub fn query(&self, user: &User, collection: &CollectionName, filter: Option<&Expr>) -> Result<Snapshot, QueryError> {
+        let definition = self.schema.collections.get(collection).ok_or_else(|| QueryError::UnknownCollection(collection.clone()))?;
         if let Some(filter) = filter {
             filter.check(&definition.field_names(), false).map_err(QueryError::InvalidExpression)?;
         }
