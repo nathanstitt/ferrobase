@@ -16,6 +16,7 @@ export type Expr =
     | { lte: [Expr, Expr] }
     | { gt: [Expr, Expr] }
     | { gte: [Expr, Expr] }
+    | { in: [Expr, Expr[]] }
     | { and: Expr[] }
     | { or: Expr[] }
     | { not: Expr }

@@ -1,12 +1,5 @@
-import { collection, defineSchema, eq, user } from '@ferrobase/client/schema'
+import { core, defineSchema } from '@ferrobase/client/schema'
 
-// The core collections, which every app has. A user can read the row of that user; no client can
-// create, update or delete a user: a missing rule denies.
-export default defineSchema({
-    users: collection({
-        fields: {},
-        rules: {
-            read: (u) => eq(u.id, user.id),
-        },
-    }),
-})
+// The core collections, which every app has. They are defined once, in the schema builder (`core`), so that an
+// app's rule can name them with exists.
+export default defineSchema(core)

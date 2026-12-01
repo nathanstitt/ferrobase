@@ -7,10 +7,12 @@ import {
     defineSchema,
     enumOf,
     eq,
+    exists,
     gt,
     gte,
     type InferInsert,
     type InferRow,
+    inList,
     int,
     json,
     lt,
@@ -141,8 +143,8 @@ describe('what must not type-check', () => {
             relation('users', { onDelete: 'drop' })
             // @ts-expect-error the schema has no collection nope
             void schema.nope
-            // @ts-expect-error user has no role
-            void user.role
+            // @ts-expect-error user has no name
+            void user.name
             defineSchema({
                 // @ts-expect-error the collection has no field missing
                 n: collection({ fields: { title: text() }, rules: { read: (note) => eq(note.missing, 1) } }),
@@ -199,5 +201,101 @@ describe('what must not type-check', () => {
             }),
         })
         void ok
+    })
+})
+
+describe('part 1b: field rules, inList and exists', () => {
+    const admin = () => eq(user.role, 'admin')
+    const members = collection({
+        fields: { project: relation('projects', { required: true }), user: relation('users', { required: true }), meta: json() },
+    })
+    const people = defineSchema({
+        people: collection({
+            fields: {
+                name: text({ required: true }),
+                salary: int({ read: admin, write: admin }),
+                level: int({ required: true, read: admin }),
+                grade: int({ write: admin }),
+                state: enumOf(['draft', 'done'], { default: 'draft', read: admin }),
+                notes: json<{ a: number }>({ read: admin }),
+            },
+        }),
+    })
+
+    it('makes a field with a read rule optional in InferRow; a write rule changes nothing', () => {
+        expectTypeOf<InferRow<typeof people.people>>().toEqualTypeOf<{
+            id: string
+            name: string
+            salary?: number | null
+            level?: number
+            grade: number | null
+            state?: 'draft' | 'done'
+            notes?: { a: number } | null
+        }>()
+    })
+
+    it('leaves InferInsert unchanged by a read rule', () => {
+        expectTypeOf<InferInsert<typeof people.people>>().toEqualTypeOf<{
+            id: string
+            name: string
+            level: number
+            salary?: number | null
+            grade?: number | null
+            state?: 'draft' | 'done'
+            notes?: { a: number } | null
+        }>()
+    })
+
+    it('types the list of inList by the field, and refuses a json field', () => {
+        const unused = () => {
+            const fields = { state: enumOf(['draft', 'done']), n: int(), data: json() }
+            defineSchema({
+                a: collection({ fields, rules: { read: (note) => inList(note.state, ['draft', 'done', null]) } }),
+                b: collection({ fields, rules: { read: (note) => inList(note.n, [1, 2]) } }),
+                // @ts-expect-error 'x' is not a value of the enum
+                c: collection({ fields, rules: { read: (note) => inList(note.state, ['draft', 'x']) } }),
+                // @ts-expect-error a json field cannot be in inList
+                d: collection({ fields, rules: { read: (note) => inList(note.data, [1]) } }),
+                // @ts-expect-error a string is not an int
+                e: collection({ fields, rules: { read: (note) => inList(note.n, ['1']) } }),
+            })
+        }
+        void unused
+    })
+
+    it('gives the exists callback a proxy with the fields of the other collection', () => {
+        const unused = () => {
+            defineSchema({
+                members,
+                notes: collection({
+                    fields: { project: relation('projects') },
+                    rules: {
+                        read: (note) =>
+                            exists(members, (m) => {
+                                expectTypeOf(m.project).toEqualTypeOf<(typeof m)['user']>()
+                                return and(eq(m.project, note.project), eq(m.user, user.id), eq(m.id, user.id))
+                            }),
+                        // @ts-expect-error members has no field nope
+                        update: () => exists(members, (m) => eq(m.nope, 1)),
+                        // @ts-expect-error a json field cannot be compared
+                        delete: () => exists(members, (m) => eq(m.meta, 1)),
+                    },
+                }),
+            })
+        }
+        void unused
+    })
+
+    it('gives a field rule a row proxy with id, and has no rule option for id', () => {
+        const unused = () => {
+            defineSchema({
+                n: collection({
+                    fields: { owner: relation('users'), secret: text({ read: (row) => eq(row.id, user.id) }) },
+                    // @ts-expect-error a collection has no rule for the field id
+                    rules: { id: () => eq(1, 1) },
+                }),
+            })
+        }
+        void unused
     })
 })

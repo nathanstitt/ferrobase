@@ -11,10 +11,31 @@ import type { Expr, Scalar } from './protocol.ts'
 
 export type OnDelete = 'restrict' | 'cascade' | 'setNull'
 
+/**
+ * A rule tree as the server reads it: the shared `Expr` (`in` included), and `exists` with the operand
+ * `{ other }` of its pairs. A field rule never has `exists`.
+ */
+export type RuleExpr =
+    | { field: string }
+    | { user: string }
+    | { value: Scalar }
+    | { other: string }
+    | { eq: [RuleExpr, RuleExpr] }
+    | { ne: [RuleExpr, RuleExpr] }
+    | { lt: [RuleExpr, RuleExpr] }
+    | { lte: [RuleExpr, RuleExpr] }
+    | { gt: [RuleExpr, RuleExpr] }
+    | { gte: [RuleExpr, RuleExpr] }
+    | { in: [RuleExpr, RuleExpr[]] }
+    | { and: RuleExpr[] }
+    | { or: RuleExpr[] }
+    | { not: RuleExpr }
+    | { exists: { collection: string; where: [RuleExpr, RuleExpr][] } }
+
 export type CompiledField =
-    | { type: 'text' | 'int' | 'real' | 'bool' | 'date' | 'json'; required: boolean; default?: unknown }
-    | { type: 'enum'; values: string[]; required: boolean; default?: unknown }
-    | { type: 'relation'; target: string; onDelete: OnDelete; required: boolean; default?: unknown }
+    | { type: 'text' | 'int' | 'real' | 'bool' | 'date' | 'json'; required: boolean; default?: unknown; read?: RuleExpr; write?: RuleExpr }
+    | { type: 'enum'; values: string[]; required: boolean; default?: unknown; read?: RuleExpr; write?: RuleExpr }
+    | { type: 'relation'; target: string; onDelete: OnDelete; required: boolean; default?: unknown; read?: RuleExpr; write?: RuleExpr }
 
 export interface CompiledIndex {
     fields: string[]
@@ -22,10 +43,10 @@ export interface CompiledIndex {
 }
 
 export interface CompiledRules {
-    read: Expr | null
-    create: Expr | null
-    update: Expr | null
-    delete: Expr | null
+    read: RuleExpr | null
+    create: RuleExpr | null
+    update: RuleExpr | null
+    delete: RuleExpr | null
 }
 
 export interface CompiledCollection {
@@ -35,7 +56,7 @@ export interface CompiledCollection {
 }
 
 export interface CompiledSchema {
-    formatVersion: 1
+    formatVersion: 2
     collections: Record<string, CompiledCollection>
 }
 
@@ -43,17 +64,23 @@ export interface CompiledSchema {
 
 /**
  * What a rule can do with a field, by its type: `ordered` fields (text, int, real, date, id) take every
- * operator; `equality` fields (bool, enum, relation) take `eq` and `ne` only; a `json` field takes none.
+ * operator; `equality` fields (bool, enum, relation) take `eq`, `ne` and `inList` only; a `json` field takes none.
  */
 export type FieldKind = 'ordered' | 'equality' | 'json'
 
 declare const refKind: unique symbol
+declare const refValue: unique symbol
 
-/** A field of the row in a rule. `K` is for the type system only: it keeps a field from an operator that its type does not allow. */
-export type FieldRef<K extends FieldKind = FieldKind> = { readonly field: string; readonly [refKind]?: K }
+/**
+ * A field of the row in a rule. `K` and `V` are for the type system only: `K` keeps a field from an operator
+ * that its type does not allow, and `V` (the value type) types the list of `inList`.
+ */
+export type FieldRef<K extends FieldKind = FieldKind, V = unknown> = { readonly field: string; readonly [refKind]?: K; readonly [refValue]?: V }
+/** A field of the other collection, in the condition of `exists`. */
+export type OtherRef<K extends FieldKind = FieldKind> = { readonly other: string; readonly [refKind]?: K }
 export type UserRef = { readonly user: string }
 /** An operand of `eq` and `ne`: any field but a json field. */
-export type Operand = Scalar | FieldRef<'ordered' | 'equality'> | UserRef
+export type Operand = Scalar | FieldRef<'ordered' | 'equality'> | UserRef | OtherRef<'ordered' | 'equality'>
 /** An operand of `lt`, `lte`, `gt` and `gte`: no null literal, and only a field whose type has an order. */
 export type OrderedOperand = string | number | boolean | FieldRef<'ordered'> | UserRef
 
@@ -62,6 +89,19 @@ export type OrderedOperand = string | number | boolean | FieldRef<'ordered'> | U
 // `{ field: 'x' }` is refused. (A WeakSet is pure and exists in QuickJS.)
 const madeOperands = new WeakSet<object>()
 const madeExpressions = new WeakSet<object>()
+// The call of `exists` that made each `{ other }` reference, so that a pair cannot use a reference of another `exists`.
+const otherOwners = new WeakMap<object, object>()
+// The collection definition that each `exists` node names; `defineSchema` resolves it to a name.
+const existsTargets = new WeakMap<object, object>()
+// The fields of each collection definition that `collection` made.
+const definitionFields = new WeakMap<object, FieldMap>()
+
+/** The rule whose function runs now, so that `inList` and `exists` can name it in an error. */
+let running: { collection: string; rule: string } | undefined
+
+function inRule(helper: string): string {
+    return running === undefined ? `${helper}: ` : `collection "${running.collection}": the ${running.rule} rule: ${helper}: `
+}
 
 function madeOperand<T extends object>(value: T): T {
     madeOperands.add(Object.freeze(value))
@@ -72,63 +112,195 @@ function fieldRef(field: string): FieldRef {
     return madeOperand({ field })
 }
 
-/** The signed-in user. `user.id` is the operand `{ user: 'id' }`. */
-export const user: { readonly id: UserRef } = Object.freeze({ id: madeOperand({ user: 'id' }) })
+/** The signed-in user: `user.id` is the operand `{ user: 'id' }` and `user.role` is `{ user: 'role' }`. */
+export const user: { readonly id: UserRef; readonly role: UserRef } = Object.freeze({ id: madeOperand({ user: 'id' }), role: madeOperand({ user: 'role' }) })
 
 function describeValue(value: unknown): string {
     return typeof value === 'object' && value !== null ? 'an object that this module did not make' : typeof value === 'number' ? String(value) : typeof value
 }
 
-function operand(helper: string, value: Operand | OrderedOperand): Expr {
-    if (value === null || typeof value === 'string' || typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))) {
+function isLiteral(value: unknown): value is Scalar {
+    return value === null || typeof value === 'string' || typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))
+}
+
+function operand(helper: string, value: Operand | OrderedOperand): RuleExpr {
+    if (isLiteral(value)) {
         return { value }
     }
     if (typeof value === 'object' && madeOperands.has(value)) {
         return value
     }
     throw new Error(
-        `${helper}: an operand must be a string, a finite number, a boolean, null, a field of the row or user.id; got ${describeValue(value)}`
+        `${helper}: an operand must be a string, a finite number, a boolean, null, a field of the row, user.id or user.role; got ${describeValue(value)}`
     )
 }
 
-function expression(helper: string, value: Expr): Expr {
-    if (typeof value !== 'object' || value === null || !madeExpressions.has(value)) {
-        throw new Error(`${helper}: an argument must be an expression made by eq, ne, lt, lte, gt, gte, and, or or not`)
+const HELPERS = 'eq, ne, lt, lte, gt, gte, inList, isNull, exists, and, or or not'
+
+function isMadeExpression(value: unknown): value is RuleExpr {
+    return typeof value === 'object' && value !== null && madeExpressions.has(value)
+}
+
+function expression(helper: string, value: RuleExpr): RuleExpr {
+    if (!isMadeExpression(value)) {
+        throw new Error(`${helper}: an argument must be an expression made by ${HELPERS}`)
     }
     return value
 }
 
-function made(expr: Expr): Expr {
+function made(expr: RuleExpr): RuleExpr {
     madeExpressions.add(expr)
     return expr
 }
 
-export function eq(a: Operand, b: Operand): Expr {
+export function eq(a: Operand, b: Operand): RuleExpr {
     return made({ eq: [operand('eq', a), operand('eq', b)] })
 }
-export function ne(a: Operand, b: Operand): Expr {
+export function ne(a: Operand, b: Operand): RuleExpr {
     return made({ ne: [operand('ne', a), operand('ne', b)] })
 }
-export function lt(a: OrderedOperand, b: OrderedOperand): Expr {
+export function lt(a: OrderedOperand, b: OrderedOperand): RuleExpr {
     return made({ lt: [operand('lt', a), operand('lt', b)] })
 }
-export function lte(a: OrderedOperand, b: OrderedOperand): Expr {
+export function lte(a: OrderedOperand, b: OrderedOperand): RuleExpr {
     return made({ lte: [operand('lte', a), operand('lte', b)] })
 }
-export function gt(a: OrderedOperand, b: OrderedOperand): Expr {
+export function gt(a: OrderedOperand, b: OrderedOperand): RuleExpr {
     return made({ gt: [operand('gt', a), operand('gt', b)] })
 }
-export function gte(a: OrderedOperand, b: OrderedOperand): Expr {
+export function gte(a: OrderedOperand, b: OrderedOperand): RuleExpr {
     return made({ gte: [operand('gte', a), operand('gte', b)] })
 }
-export function and(...exprs: Expr[]): Expr {
+export function and(...exprs: RuleExpr[]): RuleExpr {
     return made({ and: exprs.map((expr) => expression('and', expr)) })
 }
-export function or(...exprs: Expr[]): Expr {
+export function or(...exprs: RuleExpr[]): RuleExpr {
     return made({ or: exprs.map((expr) => expression('or', expr)) })
 }
-export function not(expr: Expr): Expr {
+export function not(expr: RuleExpr): RuleExpr {
     return made({ not: expression('not', expr) })
+}
+
+/** The most literals that one `inList` can have. */
+const IN_LIST_LIMIT = 100
+
+/** The field equals one of the literals. An empty list is always false; a `null` in the list matches a null field. */
+export function inList<V>(field: FieldRef<'ordered' | 'equality', V>, values: readonly NoInfer<V | null>[]): RuleExpr {
+    if (typeof field !== 'object' || field === null || !madeOperands.has(field) || !('field' in field)) {
+        throw new Error(`${inRule('inList')}the first argument must be a field of the row (not a literal, a user value or a field of the other collection of an exists)`)
+    }
+    if (!Array.isArray(values)) {
+        throw new Error(`${inRule('inList')}the second argument must be an array of literals; got ${describeValue(values)}`)
+    }
+    if (values.length > IN_LIST_LIMIT) {
+        throw new Error(`${inRule('inList')}the list has ${values.length} literals; at most ${IN_LIST_LIMIT} are allowed`)
+    }
+    const list = values.map((value: unknown): RuleExpr => {
+        if (!isLiteral(value)) {
+            throw new Error(`${inRule('inList')}a literal must be a string, a finite number, a boolean or null; got ${describeValue(value)}`)
+        }
+        return { value }
+    })
+    return made({ in: [field, list] })
+}
+
+/** The operand is null: `eq(x, null)`. */
+export function isNull(x: Operand): RuleExpr {
+    return eq(x, null)
+}
+
+function containsExists(expr: RuleExpr): boolean {
+    if ('exists' in expr) {
+        return true
+    }
+    if ('and' in expr || 'or' in expr) {
+        return ('and' in expr ? expr.and : expr.or).some(containsExists)
+    }
+    return 'not' in expr && containsExists(expr.not)
+}
+
+/** The pairs of the condition of one `exists`, each with the field of the other collection first. */
+function existsPairs(condition: unknown, owner: object): [RuleExpr, RuleExpr][] {
+    const fail = (problem: string) => new Error(`${inRule('exists')}${problem}`)
+    if (!isMadeExpression(condition)) {
+        throw fail(`the condition must be an expression made by eq or and; got ${describeValue(condition)}`)
+    }
+    if (containsExists(condition)) {
+        throw fail('the condition has an exists inside it; exists inside exists is not allowed')
+    }
+    const items = 'and' in condition ? condition.and : [condition]
+    if (items.length === 0) {
+        throw fail('the condition is an empty and; it needs at least one eq')
+    }
+    return items.map((item): [RuleExpr, RuleExpr] => {
+        if (!('eq' in item)) {
+            throw fail(`the condition must be one eq or an and of eq; found "${Object.keys(item)[0]}"`)
+        }
+        const [a, b] = item.eq
+        const aOther = 'other' in a
+        const bOther = 'other' in b
+        if (aOther && bOther) {
+            throw fail('a pair compares two fields of the other collection; one side must be a field of the row, a user value or a literal')
+        }
+        if (!aOther && !bOther) {
+            throw fail('a pair compares no field of the other collection; one side must be a field of the other collection')
+        }
+        const [other, value] = aOther ? [a, b] : [b, a]
+        if (otherOwners.get(other) !== owner) {
+            throw fail('a pair uses a field of the other collection of another exists')
+        }
+        return [other, value]
+    })
+}
+
+/** Proxy over the fields of a row: each name gives a reference, an unknown name throws. */
+function rowProxy(fieldNames: ReadonlySet<string>, missing: (property: string) => string, reference: (name: string) => object): object {
+    return new Proxy(
+        {},
+        {
+            get(_target, property) {
+                if (typeof property === 'symbol') {
+                    return undefined
+                }
+                // A declared field wins; else `then` and `toJSON` are absent, so that a promise or JSON check of the proxy does not throw.
+                if (!fieldNames.has(property) && (property === 'then' || property === 'toJSON')) {
+                    return undefined
+                }
+                if (!fieldNames.has(property)) {
+                    throw new Error(missing(property))
+                }
+                return reference(property)
+            },
+        }
+    )
+}
+
+type OtherProxy<F extends FieldMap> = { readonly id: OtherRef<'ordered'> } & { readonly [K in keyof F]: OtherRef<KindOf<F[K]>> }
+
+/**
+ * At least one row of the other collection satisfies the condition: one `eq`, or an `and` of `eq`s, each of which
+ * compares a field of the other collection (the callback's argument) with a field of the row, a user value or a literal.
+ * `other` is a collection definition (the value that `collection` returns), of this schema or of `core`.
+ */
+export function exists<F extends FieldMap>(other: CollectionDefinition<F>, condition: (row: OtherProxy<F>) => RuleExpr): RuleExpr {
+    const fields = typeof other === 'object' && other !== null ? definitionFields.get(other) : undefined
+    if (fields === undefined) {
+        throw new Error(`${inRule('exists')}the first argument must be a collection definition (the value that collection() returns); got ${describeValue(other)}`)
+    }
+    const owner = {}
+    const names = new Set(['id', ...Object.keys(fields)])
+    const proxy = rowProxy(
+        names,
+        (property) => `${inRule('exists')}the condition reads the field "${property}", which the other collection does not have (fields: ${[...names].join(', ')})`,
+        (name) => {
+            const reference = madeOperand({ other: name })
+            otherOwners.set(reference, owner)
+            return reference
+        }
+    )
+    const node = made({ exists: { collection: '', where: existsPairs(condition(proxy as OtherProxy<F>), owner) } })
+    existsTargets.set(node, other)
+    return node
 }
 
 // ---- Field builders ----
@@ -136,13 +308,23 @@ export function not(expr: Expr): Expr {
 declare const specType: unique symbol
 
 /**
- * A field of a collection. The type parameters are for the type system only: the value, `required`, a
- * `default`, and what a rule can do with the field.
+ * The row of a field rule: `id` and any other field name. A field is built before its collection, so the types
+ * cannot know the collection's fields; the run-time proxy refuses a name that the collection does not have,
+ * and the operator checks of the field types are made when `defineSchema` runs.
  */
-export interface FieldSpec<V, R extends boolean, D extends boolean, K extends FieldKind = FieldKind> {
+export type FieldRuleRow = { readonly id: FieldRef<'ordered', string> } & { readonly [name: string]: FieldRef<'ordered'> }
+/** A field rule: a condition on the user and the row. No `exists`. */
+export type FieldRule = (row: FieldRuleRow) => RuleExpr
+
+/**
+ * A field of a collection. The type parameters are for the type system only: the value, `required`, a
+ * `default`, what a rule can do with the field, and whether the field has a read rule.
+ */
+export interface FieldSpec<V, R extends boolean, D extends boolean, K extends FieldKind = FieldKind, H extends boolean = boolean> {
     readonly compiled: CompiledField
     readonly unique: boolean
-    readonly [specType]: { value: V; required: R; hasDefault: D; kind: K }
+    readonly rules: { readonly read: FieldRule | undefined; readonly write: FieldRule | undefined }
+    readonly [specType]: { value: V; required: R; hasDefault: D; kind: K; hasReadRule: H }
 }
 
 type AnySpec = FieldSpec<unknown, boolean, boolean>
@@ -152,13 +334,21 @@ interface FieldOptions<V> {
     required?: boolean
     default?: V
     unique?: boolean
+    /** Who can read the field: a user who fails it for a row does not get the field. */
+    read?: FieldRule
+    /** Who can change the field. */
+    write?: FieldRule
 }
 
 type IsRequired<O> = O extends { required: true } ? true : false
 type HasDefault<O> = O extends { default: unknown } ? true : false
+type HasRead<O> = O extends { read: FieldRule } ? true : false
 
-function spec<V, R extends boolean, D extends boolean, K extends FieldKind>(compiled: CompiledField, unique: boolean | undefined): FieldSpec<V, R, D, K> {
-    return { compiled, unique: unique === true } as FieldSpec<V, R, D, K>
+function spec<V, R extends boolean, D extends boolean, K extends FieldKind, H extends boolean>(
+    compiled: CompiledField,
+    options: FieldOptions<unknown> | undefined
+): FieldSpec<V, R, D, K, H> {
+    return { compiled, unique: options?.unique === true, rules: { read: options?.read, write: options?.write } } as FieldSpec<V, R, D, K, H>
 }
 
 function withDefault(compiled: CompiledField, options: FieldOptions<unknown> | undefined): CompiledField {
@@ -170,55 +360,59 @@ function withDefault(compiled: CompiledField, options: FieldOptions<unknown> | u
 
 type ScalarType = 'text' | 'int' | 'real' | 'bool' | 'date'
 
-function scalar<V, O extends FieldOptions<V>, K extends FieldKind>(type: ScalarType, options: O | undefined): FieldSpec<V, IsRequired<O>, HasDefault<O>, K> {
-    return spec(withDefault({ type, required: options?.required === true }, options), options?.unique)
+function scalar<V, O extends FieldOptions<V>, K extends FieldKind>(type: ScalarType, options: O | undefined): FieldSpec<V, IsRequired<O>, HasDefault<O>, K, HasRead<O>> {
+    return spec(withDefault({ type, required: options?.required === true }, options), options)
 }
 
-export function text<O extends FieldOptions<string> = {}>(options?: O): FieldSpec<string, IsRequired<O>, HasDefault<O>, 'ordered'> {
+export function text<O extends FieldOptions<string>>(options?: O): FieldSpec<string, IsRequired<O>, HasDefault<O>, 'ordered', HasRead<O>> {
     return scalar('text', options)
 }
-export function int<O extends FieldOptions<number> = {}>(options?: O): FieldSpec<number, IsRequired<O>, HasDefault<O>, 'ordered'> {
+export function int<O extends FieldOptions<number>>(options?: O): FieldSpec<number, IsRequired<O>, HasDefault<O>, 'ordered', HasRead<O>> {
     return scalar('int', options)
 }
-export function real<O extends FieldOptions<number> = {}>(options?: O): FieldSpec<number, IsRequired<O>, HasDefault<O>, 'ordered'> {
+export function real<O extends FieldOptions<number>>(options?: O): FieldSpec<number, IsRequired<O>, HasDefault<O>, 'ordered', HasRead<O>> {
     return scalar('real', options)
 }
-export function bool<O extends FieldOptions<boolean> = {}>(options?: O): FieldSpec<boolean, IsRequired<O>, HasDefault<O>, 'equality'> {
+export function bool<O extends FieldOptions<boolean>>(options?: O): FieldSpec<boolean, IsRequired<O>, HasDefault<O>, 'equality', HasRead<O>> {
     return scalar('bool', options)
 }
 /** Milliseconds since 1970 UTC. */
-export function date<O extends FieldOptions<number> = {}>(options?: O): FieldSpec<number, IsRequired<O>, HasDefault<O>, 'ordered'> {
+export function date<O extends FieldOptions<number>>(options?: O): FieldSpec<number, IsRequired<O>, HasDefault<O>, 'ordered', HasRead<O>> {
     return scalar('date', options)
 }
 
-export function enumOf<const V extends string, O extends FieldOptions<NoInfer<V>> = {}>(
+export function enumOf<const V extends string, O extends FieldOptions<NoInfer<V>>>(
     values: readonly V[],
     options?: O
-): FieldSpec<V, IsRequired<O>, HasDefault<O>, 'equality'> {
+): FieldSpec<V, IsRequired<O>, HasDefault<O>, 'equality', HasRead<O>> {
     const compiled: CompiledField = { type: 'enum', values: [...values], required: options?.required === true }
-    return spec(withDefault(compiled, options), options?.unique)
+    return spec(withDefault(compiled, options), options)
 }
 
 /** Any JSON value, typed as `T`. */
-export function json<T = unknown>(options: FieldOptions<T> & { required: true; default: T }): FieldSpec<T, true, true, 'json'>
-export function json<T = unknown>(options: FieldOptions<T> & { required: true }): FieldSpec<T, true, false, 'json'>
-export function json<T = unknown>(options: FieldOptions<T> & { default: T }): FieldSpec<T, false, true, 'json'>
-export function json<T = unknown>(options?: FieldOptions<T>): FieldSpec<T, false, false, 'json'>
+export function json<T = unknown>(options: FieldOptions<T> & { required: true; default: T; read: FieldRule }): FieldSpec<T, true, true, 'json', true>
+export function json<T = unknown>(options: FieldOptions<T> & { required: true; default: T }): FieldSpec<T, true, true, 'json', false>
+export function json<T = unknown>(options: FieldOptions<T> & { required: true; read: FieldRule }): FieldSpec<T, true, false, 'json', true>
+export function json<T = unknown>(options: FieldOptions<T> & { required: true }): FieldSpec<T, true, false, 'json', false>
+export function json<T = unknown>(options: FieldOptions<T> & { default: T; read: FieldRule }): FieldSpec<T, false, true, 'json', true>
+export function json<T = unknown>(options: FieldOptions<T> & { default: T }): FieldSpec<T, false, true, 'json', false>
+export function json<T = unknown>(options: FieldOptions<T> & { read: FieldRule }): FieldSpec<T, false, false, 'json', true>
+export function json<T = unknown>(options?: FieldOptions<T>): FieldSpec<T, false, false, 'json', false>
 export function json(options?: FieldOptions<unknown>): AnySpec {
-    return spec(withDefault({ type: 'json', required: options?.required === true }, options), options?.unique)
+    return spec(withDefault({ type: 'json', required: options?.required === true }, options), options)
 }
 
-export function relation<O extends FieldOptions<string> & { onDelete?: OnDelete } = {}>(
+export function relation<O extends FieldOptions<string> & { onDelete?: OnDelete }>(
     target: string,
     options?: O
-): FieldSpec<string, IsRequired<O>, HasDefault<O>, 'equality'> {
+): FieldSpec<string, IsRequired<O>, HasDefault<O>, 'equality', HasRead<O>> {
     const compiled: CompiledField = {
         type: 'relation',
         target,
         onDelete: options?.onDelete ?? 'restrict',
         required: options?.required === true,
     }
-    return spec(withDefault(compiled, options), options?.unique)
+    return spec(withDefault(compiled, options), options)
 }
 
 // ---- Collections ----
@@ -231,9 +425,10 @@ export interface IndexDefinition {
 }
 
 type KindOf<S> = S extends { readonly [specType]: { kind: infer K extends FieldKind } } ? K : FieldKind
+type ValueOf<S> = S extends { readonly [specType]: { value: infer V } } ? V : unknown
 
-type RowProxy<F extends FieldMap> = { readonly id: FieldRef<'ordered'> } & { readonly [K in keyof F]: FieldRef<KindOf<F[K]>> }
-type Rule<F extends FieldMap> = (row: RowProxy<F>) => Expr
+type RowProxy<F extends FieldMap> = { readonly id: FieldRef<'ordered', string> } & { readonly [K in keyof F]: FieldRef<KindOf<F[K]>, ValueOf<F[K]>> }
+type Rule<F extends FieldMap> = (row: RowProxy<F>) => RuleExpr
 
 export interface CollectionOptions<F extends FieldMap> {
     fields: F
@@ -241,9 +436,12 @@ export interface CollectionOptions<F extends FieldMap> {
     rules?: { read?: Rule<F>; create?: Rule<F>; update?: Rule<F>; delete?: Rule<F> }
 }
 
+/** The name under which a schema knows a collection definition, or undefined when it does not know it. */
+type ResolveCollection = (definition: object) => string | undefined
+
 /** A collection as written in `schema.ts`; `defineSchema` compiles it under its name. */
 export interface CollectionDefinition<F extends FieldMap = FieldMap> {
-    readonly compile: (name: string) => CompiledCollection
+    readonly compile: (name: string, resolve: ResolveCollection) => CompiledCollection
     readonly [fieldsType]: F
 }
 
@@ -256,111 +454,175 @@ export interface CollectionHandle<F extends FieldMap = FieldMap> {
     readonly [fieldsType]: F
 }
 
-const RULE_NAMES = ['read', 'create', 'update', 'delete'] as const
-
 const ORDERINGS: readonly string[] = ['lt', 'lte', 'gt', 'gte']
 
-/**
- * Refuses what the server refuses at start: an ordering operator on a bool, enum or relation field or
- * with a null literal, and a json field in any comparison. The types refuse the same where they know the field.
- */
-function checkOperators(collectionName: string, rule: string, expr: Expr, fields: Readonly<Record<string, CompiledField>>): void {
-    const fail = (what: string, operator: string, hint: string) => {
-        throw new Error(`collection "${collectionName}": the ${rule} rule compares ${what} with "${operator}"; ${hint}`)
-    }
-    if ('and' in expr || 'or' in expr) {
-        for (const item of 'and' in expr ? expr.and : expr.or) {
-            checkOperators(collectionName, rule, item, fields)
-        }
-        return
-    }
-    if ('not' in expr) {
-        checkOperators(collectionName, rule, expr.not, fields)
-        return
-    }
-    const [operator, operands] = Object.entries(expr)[0] as [string, unknown]
-    if (!Array.isArray(operands)) {
-        return
-    }
-    const ordering = ORDERINGS.includes(operator)
-    for (const item of operands as Expr[]) {
-        if ('field' in item) {
-            const type = fields[item.field]?.type
-            if (type === 'json') {
-                fail(`the json field "${item.field}"`, operator, 'a json field cannot be compared')
-            }
-            if (ordering && (type === 'bool' || type === 'enum' || type === 'relation')) {
-                fail(`the ${type} field "${item.field}"`, operator, 'a bool, enum or relation field has eq and ne only')
-            }
-        } else if (ordering && 'value' in item && item.value === null) {
-            fail('null', operator, 'use eq or ne')
-        }
-    }
+/** The most `exists` nodes that one rule can have. */
+const EXISTS_LIMIT = 4
+
+/** The collection whose rules are compiled, and what a rule of it can name. */
+interface RuleScope {
+    collection: string
+    fieldNames: ReadonlySet<string>
+    fields: Readonly<Record<string, CompiledField>>
+    resolve: ResolveCollection
 }
 
-function compileRule(
-    collectionName: string,
-    rule: string,
-    fn: Rule<FieldMap> | undefined,
-    fieldNames: ReadonlySet<string>,
-    fields: Readonly<Record<string, CompiledField>>
-): Expr | null {
+interface RuleWalk extends RuleScope {
+    rule: string
+    fieldRule: boolean
+    exists: number
+}
+
+/**
+ * Copies a rule tree into its compiled form, resolves the collection of each `exists`, and refuses what the
+ * server refuses at start: an ordering operator on a bool, enum or relation field or with a null literal; a json
+ * field in any comparison; a field of the other collection outside its `exists`; `exists` in a field rule.
+ * The types refuse the same where they know the field.
+ */
+function finishRule(walk: RuleWalk, expr: RuleExpr): RuleExpr {
+    const fail = (problem: string): never => {
+        throw new Error(`collection "${walk.collection}": the ${walk.rule} rule ${problem}`)
+    }
+    const checkField = (item: RuleExpr, operator: string) => {
+        if ('field' in item) {
+            const type = walk.fields[item.field]?.type
+            if (type === 'json') {
+                fail(`compares the json field "${item.field}" with "${operator}"; a json field cannot be compared`)
+            }
+            if (ORDERINGS.includes(operator) && (type === 'bool' || type === 'enum' || type === 'relation')) {
+                fail(`compares the ${type} field "${item.field}" with "${operator}"; a bool, enum or relation field has eq and ne only`)
+            }
+        } else if (ORDERINGS.includes(operator) && 'value' in item && item.value === null) {
+            fail(`compares null with "${operator}"; use eq or ne`)
+        }
+    }
+    if ('field' in expr) {
+        return { field: expr.field }
+    }
+    if ('user' in expr) {
+        return { user: expr.user }
+    }
+    if ('value' in expr) {
+        return { value: expr.value }
+    }
+    if ('other' in expr) {
+        return fail(`uses the field "${expr.other}" of the other collection of an exists outside that exists`)
+    }
+    if ('and' in expr) {
+        return { and: expr.and.map((item) => finishRule(walk, item)) }
+    }
+    if ('or' in expr) {
+        return { or: expr.or.map((item) => finishRule(walk, item)) }
+    }
+    if ('not' in expr) {
+        return { not: finishRule(walk, expr.not) }
+    }
+    if ('in' in expr) {
+        const [field, list] = expr.in
+        checkField(field, 'in')
+        return { in: [finishRule(walk, field), list.map((item) => finishRule(walk, item))] }
+    }
+    if ('exists' in expr) {
+        if (walk.fieldRule) {
+            fail('uses exists; a field rule cannot use exists')
+        }
+        walk.exists += 1
+        const definition = existsTargets.get(expr)
+        const name = definition === undefined ? undefined : walk.resolve(definition)
+        const otherFields = definition === undefined ? undefined : definitionFields.get(definition)
+        if (name === undefined || otherFields === undefined) {
+            return fail('uses exists on a collection that is not in this schema and is not a core collection')
+        }
+        const where = expr.exists.where.map(([other, value]): [RuleExpr, RuleExpr] => {
+            const otherName = 'other' in other ? other.other : ''
+            if (otherFields[otherName]?.compiled.type === 'json') {
+                fail(`compares the json field "${otherName}" of the other collection with "eq" in exists; a json field cannot be compared`)
+            }
+            checkField(value, 'eq')
+            return [{ other: otherName }, finishRule(walk, value)]
+        })
+        return { exists: { collection: name, where } }
+    }
+    const [operator, operands] = Object.entries(expr)[0] as [string, [RuleExpr, RuleExpr]]
+    for (const item of operands) {
+        checkField(item, operator)
+    }
+    return { [operator]: operands.map((item) => finishRule(walk, item)) } as RuleExpr
+}
+
+function compileRule(scope: RuleScope, rule: string, fn: ((row: never) => unknown) | undefined, fieldRule: boolean): RuleExpr | null {
     if (fn === undefined) {
         return null
     }
-    const row = new Proxy(
-        {},
-        {
-            get(_target, property) {
-                if (typeof property === 'symbol') {
-                    return undefined
-                }
-                // A declared field wins; else `then` and `toJSON` are absent, so that a promise or JSON check of the proxy does not throw.
-                if (!fieldNames.has(property) && (property === 'then' || property === 'toJSON')) {
-                    return undefined
-                }
-                if (!fieldNames.has(property)) {
-                    throw new Error(
-                        `collection "${collectionName}": the ${rule} rule reads the field "${property}", which the collection does not have (fields: ${[...fieldNames].join(', ')})`
-                    )
-                }
-                return fieldRef(property)
-            },
-        }
-    )
-    const result: unknown = fn(row as RowProxy<FieldMap>)
-    if (typeof result !== 'object' || result === null || !madeExpressions.has(result)) {
-        throw new Error(`collection "${collectionName}": the rule ${collectionName}.${rule} must return an expression made by eq, ne, lt, lte, gt, gte, and, or or not`)
+    if (typeof fn !== 'function') {
+        throw new Error(`collection "${scope.collection}": the ${rule} rule must be a function`)
     }
-    checkOperators(collectionName, rule, result as Expr, fields)
-    return result as Expr
+    const row = rowProxy(
+        scope.fieldNames,
+        (property) =>
+            `collection "${scope.collection}": the ${rule} rule reads the field "${property}", which the collection does not have (fields: ${[...scope.fieldNames].join(', ')})`,
+        fieldRef
+    )
+    const previous = running
+    running = { collection: scope.collection, rule }
+    let result: unknown
+    try {
+        result = fn(row as never)
+    } finally {
+        running = previous
+    }
+    if (!isMadeExpression(result)) {
+        throw new Error(`collection "${scope.collection}": the rule ${scope.collection}.${rule} must return an expression made by ${HELPERS}`)
+    }
+    const walk: RuleWalk = { ...scope, rule, fieldRule, exists: 0 }
+    const compiled = finishRule(walk, result)
+    if (walk.exists > EXISTS_LIMIT) {
+        throw new Error(`collection "${scope.collection}": the ${rule} rule has ${walk.exists} exists; at most ${EXISTS_LIMIT} are allowed`)
+    }
+    return compiled
 }
 
 export function collection<F extends FieldMap>(options: CollectionOptions<F>): CollectionDefinition<F> {
-    const compile = (name: string): CompiledCollection => {
+    // The rule functions are called here, from defineSchema, and not when the collection is declared: so a rule can
+    // name with exists a collection constant that is declared later in the file, or this collection itself.
+    const compile = (name: string, resolve: ResolveCollection): CompiledCollection => {
         const fields: Record<string, CompiledField> = {}
         const indexes: CompiledIndex[] = (options.indexes ?? []).map((index) => ({ fields: [...index.fields], unique: index.unique === true }))
         for (const [fieldName, field] of Object.entries(options.fields)) {
             refuseUncarriable(`collection "${name}": the field name`, fieldName)
-            fields[fieldName] = field.compiled
+            fields[fieldName] = { ...field.compiled }
             if (field.unique) {
                 indexes.push({ fields: [fieldName], unique: true })
             }
         }
-        const fieldNames = new Set(['id', ...Object.keys(options.fields)])
-        const rules = options.rules as Partial<Record<(typeof RULE_NAMES)[number], Rule<FieldMap>>> | undefined
-        return {
+        const scope: RuleScope = { collection: name, fieldNames: new Set(['id', ...Object.keys(options.fields)]), fields, resolve }
+        const rules = options.rules
+        const compiled: CompiledCollection = {
             fields,
             indexes,
             rules: {
-                read: compileRule(name, 'read', rules?.read, fieldNames, fields),
-                create: compileRule(name, 'create', rules?.create, fieldNames, fields),
-                update: compileRule(name, 'update', rules?.update, fieldNames, fields),
-                delete: compileRule(name, 'delete', rules?.delete, fieldNames, fields),
+                read: compileRule(scope, 'read', rules?.read, false),
+                create: compileRule(scope, 'create', rules?.create, false),
+                update: compileRule(scope, 'update', rules?.update, false),
+                delete: compileRule(scope, 'delete', rules?.delete, false),
             },
         }
+        for (const [fieldName, field] of Object.entries(options.fields)) {
+            const target = fields[fieldName]
+            const read = compileRule(scope, `${fieldName}.read`, field.rules.read, true)
+            const write = compileRule(scope, `${fieldName}.write`, field.rules.write, true)
+            if (target !== undefined && read !== null) {
+                target.read = read
+            }
+            if (target !== undefined && write !== null) {
+                target.write = write
+            }
+        }
+        return compiled
     }
-    return { compile } as CollectionDefinition<F>
+    const definition = { compile } as CollectionDefinition<F>
+    definitionFields.set(definition, options.fields)
+    return definition
 }
 
 // ---- Row types ----
@@ -373,11 +635,20 @@ type RequiredOnInsert<F extends FieldMap> = {
     [K in keyof F]: F[K] extends FieldSpec<unknown, true, false> ? K : never
 }[keyof F]
 
+type WithReadRule<F extends FieldMap> = {
+    [K in keyof F]: F[K] extends FieldSpec<unknown, boolean, boolean, FieldKind, true> ? K : never
+}[keyof F]
+
 type FieldsOf<C> = C extends { readonly [fieldsType]: infer F extends FieldMap } ? F : never
 
-/** The row of a collection: `id`, and each field. A field with `required: true` or with a `default` is not null. */
+/**
+ * The row of a collection: `id`, and each field. A field with `required: true` or with a `default` is not null.
+ * A field with a read rule is optional: a user who fails the rule does not get it.
+ */
 export type InferRow<C extends { readonly [fieldsType]: FieldMap }> = Simplify<
-    { id: string } & { [K in keyof FieldsOf<C>]: FieldValue<FieldsOf<C>[K]> }
+    { id: string } & { [K in Exclude<keyof FieldsOf<C>, WithReadRule<FieldsOf<C>>>]: FieldValue<FieldsOf<C>[K]> } & {
+        [K in WithReadRule<FieldsOf<C>>]?: FieldValue<FieldsOf<C>[K]>
+    }
 >
 
 /** The row of an insert: a field with a default, and a field that is not required, can be left out. `id` is required. */
@@ -417,14 +688,23 @@ export function isSchema(value: unknown): boolean {
 }
 
 export function defineSchema<const S extends SchemaDefinition>(definitions: S): Schema<S> {
-    const compiled: CompiledSchema = { formatVersion: 1, collections: {} }
+    const compiled: CompiledSchema = { formatVersion: 2, collections: {} }
     const handles: Record<string, CollectionHandle> = {}
+    // An exists names a collection of this schema by its name, and a core collection that is not in it as `core/<name>`.
+    const names = new Map<object, string>()
+    for (const [name, definition] of Object.entries(core)) {
+        names.set(definition, `core/${name}`)
+    }
+    for (const [name, definition] of Object.entries(definitions)) {
+        names.set(definition, name)
+    }
+    const resolve: ResolveCollection = (definition) => names.get(definition)
     for (const [name, definition] of Object.entries(definitions)) {
         refuseUncarriable('collection name', name)
         if (RESERVED.includes(name)) {
             throw new Error(`collection name "${name}" is reserved: it is a property of the result of defineSchema`)
         }
-        const collectionCompiled = definition.compile(name)
+        const collectionCompiled = definition.compile(name, resolve)
         compiled.collections[name] = collectionCompiled
         handles[name] = { name, compiled: collectionCompiled } as CollectionHandle
     }
@@ -432,5 +712,19 @@ export function defineSchema<const S extends SchemaDefinition>(definitions: S): 
     madeSchemas.add(schema)
     return schema as unknown as Schema<S>
 }
+
+/**
+ * The core collections, which every app has. `core.users` is the collection definition of `users`, for `exists`
+ * in an app's rule; in an app's compiled schema it is named `core/users`. A user can read the row of that user;
+ * no client can create, update or delete a user: a missing rule denies.
+ */
+export const core: { readonly users: CollectionDefinition<{}> } = Object.freeze({
+    users: collection({
+        fields: {},
+        rules: {
+            read: (u) => eq(u.id, user.id),
+        },
+    }),
+})
 
 export type { Expr } from './protocol.ts'
