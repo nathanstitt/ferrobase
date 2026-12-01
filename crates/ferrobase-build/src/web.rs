@@ -255,7 +255,7 @@ fn clear_output(out: &Path) -> Result<(), BuildError> {
 }
 
 /// One line for a Rolldown diagnostic: its kind, where it is (paths relative to the app), and its message.
-fn describe(diagnostic: &BuildDiagnostic, app: &Path) -> String {
+pub(crate) fn describe(diagnostic: &BuildDiagnostic, app: &Path) -> String {
     let options = DiagnosticOptions { cwd: app.to_path_buf() };
     let place = diagnostic
         .to_diagnostic_with(&options)

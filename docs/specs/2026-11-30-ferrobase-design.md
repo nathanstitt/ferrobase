@@ -101,14 +101,25 @@ One data directory holds the databases, files, bundles, the dependency store, th
 
 ### Schema and migrations
 
-- Each package declares its collections in a TypeScript schema file: fields, types, relations, indexes, access rules, field rules, and FTS fields.
-- The CLI compares the schema with the last migration and writes a new migration. Migrations are append-only and are the source of truth for the database.
-- A migration is SQL with up and down steps, plus an optional TypeScript data step that runs in the same transaction.
+Part 1a built this section; its spec is `docs/specs/2026-11-30-data-core-1a-schema-migrations-design.md`.
+
+- Each package declares its collections in `packages/<package>/schema.ts`: fields, types, relations, indexes and access rules. Field rules and FTS fields come in parts 1b and 1d.
+- The schema builder is real code at `@ferrobase/client/schema`, not a virtual module. The app, `tsc` and the server read the same file.
+- The server bundles `schema.ts` and evaluates it in a pure QuickJS context, with no clock, random source or I/O. Rust validates the compiled JSON and uses only that.
+- The table of a collection is `<package>_<collection>`, and every table is `STRICT`. A core table has no prefix, for example `users`.
+- An `int` is a JavaScript safe integer (±(2^53 − 1)) and a `date` is in the range of a JavaScript `Date` (±8.64 × 10^15 ms). The table's `CHECK`, the server's write check, the client's check and the check of a default use the same ranges, so a change between `int` and `date` is a cast.
+- A client addresses a collection as `<package>/<collection>`, or `<collection>` for a core collection.
+- `ferrobase migrate generate` reads the current shape and the wanted shape from SQLite and writes the next migration. Migrations are append-only and are the source of truth for the database. There is no snapshot file.
+- The generator never prompts. A change that is ambiguous or loses data needs a decision flag (`--rename`, `--allow-drop`, `--backfill`, `--allow-cast`, `--allow-lossy`); without it, the command writes nothing and exits with code 3.
 - When SQLite `ALTER` cannot do a change, the generator writes the table-rebuild sequence.
+- A migration is SQL with up and down steps. All pending migrations of a start run in one transaction, with foreign keys off and a `foreign_key_check` before the commit.
+- The server stores a SHA-256 checksum of each applied migration file and refuses to start when an applied file changed, is gone, or a new file sorts before it.
+- After the migrations, the server compares the tables with the schema and refuses to start when they disagree.
+- A cascaded delete and a `setNull` update reach subscribers as normal changes in the same commit.
 - Client types are inferred from the TypeScript schema directly. There are no generated type files.
-- A package owns only its own tables. It cannot add columns to core tables or to the tables of another package. To extend a core table (for example `users`), a package makes its own table with a foreign key.
-- A package can reference (foreign key) core tables and the tables of packages in its `peerVersions`.
-- DDL outside a migration is rejected.
+- A package owns only its own tables. The runner refuses a package migration that changes a core table. To extend a core table (for example `users`), a package makes its own table with a foreign key.
+- A package can reference (foreign key) core tables and its own tables. References to the tables of packages in its `peerVersions` wait for sub-project 4.
+- The TypeScript data step of a migration and the guard that rejects DDL outside a migration wait for sub-project 3, which adds the database primitive.
 
 ### Access rules
 
@@ -523,7 +534,7 @@ Each sub-project gets its own spec, plan, and build.
 |---|---|---|
 | 0 | Spike (code that is discarded) | done, 2026-11-30 |
 | 0.5 | Thin slice through 1, 2, 3, and 5: one collection, one subscription, one hook, one built bundle. It includes a Linux build in CI | 0 |
-| 1 | Data core, with FTS5 | 0.5 |
+| 1 | Data core, with FTS5, in five parts (below) | 0.5 |
 | 2 | Sync protocol, client adapter, Yjs | 1 |
 | 3 | JS runtime and primitives | 1 |
 | 4 | Package system and seed data | 1, 3 |
@@ -533,6 +544,16 @@ Each sub-project gets its own spec, plan, and build.
 | 8 | Test server, Playwright fixture, dev TLS, native e2e | 4, 5 |
 
 Sub-project 5 can start after the thin slice and run in parallel with 1 to 4.
+
+Sub-project 1 is built in five parts. Each part has its own spec, plan and build.
+
+| Part | Contents | Depends on | State |
+|---|---|---|---|
+| 1a | Schema file, field types, relations, indexes, migration generator, migration runner, core `users` table | thin slice | built |
+| 1b | Full rules and validation: `@row`, `@request`, `exists` on other tables, field read and write rules | 1a | |
+| 1c | Auth: password, tokens, refresh, flows, MFA, OAuth, API tokens, first-run setup | 1a, 1b | |
+| 1d | FTS5 behind the engine interface | 1a | |
+| 1e | Other services: files, email, push, jobs, backups, ACME, configuration, secrets | 1a, 1c | |
 
 ### Spike results (sub-project 0)
 

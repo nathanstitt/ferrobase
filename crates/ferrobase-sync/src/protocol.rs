@@ -1,5 +1,5 @@
 //! JSON messages of the WebSocket protocol. The TypeScript client is written from the same table.
-use ferrobase_data::{CollectionName, Expr, Op, Row, RowId, UserId};
+use ferrobase_data::{CollectionName, Expr, NameError, Op, Row, RowId, UserId};
 use serde::{Deserialize, Serialize};
 
 /// A frame from a client. A key that a message does not have makes the frame fail to parse (`invalid_message`):
@@ -17,8 +17,9 @@ pub enum ClientMessage {
     Sub {
         /// The client's id for the subscription.
         id: String,
-        /// The collection.
-        collection: CollectionName,
+        /// The collection's address, such as `notes/notes`. It is parsed by the server, so that an
+        /// address that does not parse gets `unknown_collection`, not `invalid_message`.
+        collection: String,
         /// A filter on the rows, or none for all that the read rule allows.
         #[serde(default)]
         r#where: Option<Expr>,
@@ -43,91 +44,177 @@ pub enum ClientMessage {
 pub enum WriteOp {
     /// Adds a row.
     Insert {
-        /// The collection.
-        collection: CollectionName,
-        /// The whole row, with its `id`.
+        /// The collection's address; see `ClientMessage::Sub`.
+        collection: String,
+        /// The whole row, with its `id`. A value is any JSON value: the write path checks it against its
+        /// field, and an array or an object fits only a `json` field (`invalid_row` for any other).
         row: Row,
     },
     /// Changes some fields of a row.
     Update {
-        /// The collection.
-        collection: CollectionName,
+        /// The collection's address; see `ClientMessage::Sub`.
+        collection: String,
         /// The row's `id`.
         id: RowId,
-        /// The fields to change.
+        /// The fields to change, with values as in `Insert::row`.
         set: Row,
     },
     /// Removes a row.
     Delete {
-        /// The collection.
-        collection: CollectionName,
+        /// The collection's address; see `ClientMessage::Sub`.
+        collection: String,
         /// The row's `id`.
         id: RowId,
     },
 }
 
-/// The shape of a write operation with any JSON value in a row. A `write` whose operations parse
-/// as this but not as `WriteOp` has a row value that is not a scalar: `invalid_row`, not `invalid_message`.
-#[derive(Deserialize)]
-#[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
-enum OpShape {
-    Insert {
-        #[serde(rename = "collection")]
-        _collection: String,
-        #[serde(rename = "row")]
-        _row: serde_json::Map<String, serde_json::Value>,
-    },
-    Update {
-        #[serde(rename = "collection")]
-        _collection: String,
-        #[serde(rename = "id")]
-        _id: String,
-        #[serde(rename = "set")]
-        _set: serde_json::Map<String, serde_json::Value>,
-    },
-    Delete {
-        #[serde(rename = "collection")]
-        _collection: String,
-        #[serde(rename = "id")]
-        _id: String,
-    },
-}
-
-/// The shape of a `write` frame with any JSON value in a row: see `OpShape`.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WriteShape {
-    #[serde(rename = "t")]
-    _t: String,
-    #[serde(rename = "id")]
-    _id: String,
-    #[serde(rename = "ops")]
-    _ops: Vec<OpShape>,
-}
-
 /// The answer to a frame that does not parse as a `ClientMessage`. A `write` with a string `id` gets
-/// a `writeResult`, so that the client can settle that write; any other frame gets an `error`, which
-/// carries the frame's `id` when it has a string one.
+/// a `writeResult` with `invalid_message`, so that the client can settle that write; any other frame
+/// gets an `error`, which carries the frame's `id` when it has a string one. The `t` and the `id` are
+/// read by `frame_head`, which finds them in any frame, also one that is too deep or cut short.
 pub fn parse_failure(text: &str, parse_error: &serde_json::Error) -> ServerMessage {
-    let frame: serde_json::Value = serde_json::from_str(text).unwrap_or(serde_json::Value::Null);
-    let id = frame.get("id").and_then(serde_json::Value::as_str).map(String::from);
+    let FrameHead { t, id } = frame_head(text);
     let message = parse_error.to_string();
-    match (frame.get("t").and_then(serde_json::Value::as_str), id) {
+    match (t.as_deref(), id) {
         (Some("write"), Some(id)) => {
-            let code = if serde_json::from_value::<WriteShape>(frame).is_ok() { "invalid_row" } else { "invalid_message" };
-            ServerMessage::WriteResult { id, ok: false, seq: None, error: Some(ErrorBody { code: code.into(), message }) }
+            ServerMessage::WriteResult { id, ok: false, seq: None, error: Some(ErrorBody { code: "invalid_message".into(), message }) }
         }
         (_, id) => ServerMessage::Error { code: "invalid_message".into(), message, id },
     }
 }
 
-impl From<WriteOp> for Op {
-    fn from(op: WriteOp) -> Op {
-        match op {
-            WriteOp::Insert { collection, row } => Op::Insert { collection, row },
-            WriteOp::Update { collection, id, set } => Op::Update { collection, id, set },
-            WriteOp::Delete { collection, id } => Op::Delete { collection, id },
+/// The string values of the top-level keys `t` and `id` of a frame.
+#[derive(Debug, Default)]
+struct FrameHead {
+    t: Option<String>,
+    id: Option<String>,
+}
+
+/// Reads the top-level keys of a JSON object in order and keeps what it found before an error, so a
+/// frame that is cut short or too deep still gives its `t` and `id`. Every other value is skipped as
+/// `IgnoredAny`, which serde_json skips with a loop and a heap stack, not by recursion, and with no
+/// depth limit (the tests of this module check it with 100 000 nested arrays).
+fn frame_head(text: &str) -> FrameHead {
+    let mut head = FrameHead::default();
+    // The error is the frame's parse error, which the caller has already; what was read stays in `head`.
+    let _ = serde::de::DeserializeSeed::deserialize(HeadSeed(&mut head), &mut serde_json::Deserializer::from_str(text));
+    head
+}
+
+struct HeadSeed<'a>(&'a mut FrameHead);
+
+impl<'de> serde::de::DeserializeSeed<'de> for HeadSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for HeadSeed<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a JSON object")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while let Some(key) = map.next_key::<String>()? {
+            match key.as_str() {
+                "t" => self.0.t = map.next_value::<TextOrSkipped>()?.0,
+                "id" => self.0.id = map.next_value::<TextOrSkipped>()?.0,
+                _ => {
+                    map.next_value::<serde::de::IgnoredAny>()?;
+                }
+            }
         }
+        Ok(())
+    }
+}
+
+/// A string, or `None` for any other value, which is skipped without recursion.
+struct TextOrSkipped(Option<String>);
+
+impl<'de> Deserialize<'de> for TextOrSkipped {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<TextOrSkipped, D::Error> {
+        deserializer.deserialize_any(TextOrSkippedVisitor)
+    }
+}
+
+struct TextOrSkippedVisitor;
+
+impl<'de> serde::de::Visitor<'de> for TextOrSkippedVisitor {
+    type Value = TextOrSkipped;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("any JSON value")
+    }
+
+    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<TextOrSkipped, E> {
+        Ok(TextOrSkipped(Some(value.to_string())))
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<TextOrSkipped, E> {
+        Ok(TextOrSkipped(None))
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<TextOrSkipped, E> {
+        Ok(TextOrSkipped(None))
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<TextOrSkipped, E> {
+        Ok(TextOrSkipped(None))
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<TextOrSkipped, E> {
+        Ok(TextOrSkipped(None))
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<TextOrSkipped, E> {
+        Ok(TextOrSkipped(None))
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<TextOrSkipped, A::Error> {
+        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+        Ok(TextOrSkipped(None))
+    }
+
+    /// Also a number when serde_json's `arbitrary_precision` is on: it comes as a one-entry map.
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<TextOrSkipped, A::Error> {
+        while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+        Ok(TextOrSkipped(None))
+    }
+}
+
+/// An address that does not parse names no collection: the server answers `unknown_collection`.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("unknown collection \"{address}\"")]
+pub struct UnknownCollection {
+    /// The address as the client sent it.
+    pub address: String,
+    /// Why it does not parse.
+    #[source]
+    pub source: NameError,
+}
+
+/// Parses the `collection` of a frame.
+///
+/// # Errors
+///
+/// `UnknownCollection` for an address that does not parse.
+pub fn collection_name(address: &str) -> Result<CollectionName, UnknownCollection> {
+    CollectionName::parse(address).map_err(|source| UnknownCollection { address: address.to_string(), source })
+}
+
+impl TryFrom<WriteOp> for Op {
+    type Error = UnknownCollection;
+
+    fn try_from(op: WriteOp) -> Result<Op, UnknownCollection> {
+        Ok(match op {
+            WriteOp::Insert { collection, row } => Op::Insert { collection: collection_name(&collection)?, row },
+            WriteOp::Update { collection, id, set } => Op::Update { collection: collection_name(&collection)?, id, set },
+            WriteOp::Delete { collection, id } => Op::Delete { collection: collection_name(&collection)?, id },
+        })
     }
 }
 
@@ -223,10 +310,10 @@ mod tests {
     fn client_messages_parse_from_the_documented_json() {
         let hello: ClientMessage = serde_json::from_str(r#"{"t":"hello","userId":"alice"}"#).unwrap();
         assert!(matches!(hello, ClientMessage::Hello { user_id } if user_id == "alice"));
-        let sub: ClientMessage = serde_json::from_str(r#"{"t":"sub","id":"s1","collection":"notes","where":null}"#).unwrap();
+        let sub: ClientMessage = serde_json::from_str(r#"{"t":"sub","id":"s1","collection":"notes/notes","where":null}"#).unwrap();
         assert!(matches!(sub, ClientMessage::Sub { r#where: None, .. }));
         let write: ClientMessage = serde_json::from_str(
-            r#"{"t":"write","id":"w1","ops":[{"op":"insert","collection":"notes","row":{"id":"n1"}},{"op":"update","collection":"notes","id":"n1","set":{"title":"x"}},{"op":"delete","collection":"notes","id":"n1"}]}"#,
+            r#"{"t":"write","id":"w1","ops":[{"op":"insert","collection":"notes/notes","row":{"id":"n1"}},{"op":"update","collection":"notes/notes","id":"n1","set":{"title":"x"}},{"op":"delete","collection":"notes/notes","id":"n1"}]}"#,
         )
         .unwrap();
         assert!(matches!(write, ClientMessage::Write { ops, .. } if ops.len() == 3));
@@ -248,5 +335,59 @@ mod tests {
         );
         let delete = ServerMessage::Change { sub: "s1".into(), seq: 3, event: Event::Delete, row: None, id: Some("n1".into()) };
         assert_eq!(serde_json::to_string(&delete).unwrap(), r#"{"t":"change","sub":"s1","seq":3,"event":"delete","id":"n1"}"#);
+    }
+
+    fn head(text: &str) -> (Option<String>, Option<String>) {
+        let head = frame_head(text);
+        (head.t, head.id)
+    }
+
+    fn found(t: &str, id: &str) -> (Option<String>, Option<String>) {
+        (Some(t.into()), Some(id.into()))
+    }
+
+    #[test]
+    fn the_head_of_a_frame_is_read_past_strings_with_escapes_and_braces_and_nested_values() {
+        assert_eq!(head(r#"{"x":"}{\"]\\","t":"write","id":"w\"1"}"#), found("write", "w\"1"));
+        assert_eq!(head(r#"{"x":[[{"a":{"t":"no","id":"no"}}]],"t":"write","id":"w1"}"#), found("write", "w1"));
+        assert_eq!(head(r#"{"t":5,"id":{"a":[1]}}"#), (None, None));
+        assert_eq!(head("[1, 2]"), (None, None));
+        assert_eq!(head("not json"), (None, None));
+    }
+
+    #[test]
+    fn the_head_of_a_truncated_frame_keeps_what_came_before_the_end() {
+        assert_eq!(head(r#"{"t":"write","id":"w1","ops":[[[{"op":"#), found("write", "w1"));
+        assert_eq!(head(r#"{"t":"write","ops":[],"id":"w1""#), found("write", "w1"));
+    }
+
+    #[test]
+    fn the_head_of_a_large_frame_is_read() {
+        let text = format!(r#"{{"t":"write","ops":"{}","id":"w1"}}"#, "x".repeat(1 << 20));
+        assert_eq!(head(&text), found("write", "w1"));
+        let items = vec!["[1,{\"a\":\"b\"}]"; 100_000].join(",");
+        assert_eq!(head(&format!(r#"{{"ops":[{items}],"t":"write","id":"w1"}}"#)), found("write", "w1"));
+    }
+
+    #[test]
+    fn the_head_of_a_frame_with_100000_nested_arrays_is_read_without_a_stack_overflow() {
+        let deep = format!("{}{}", "[".repeat(100_000), "]".repeat(100_000));
+        let started = std::time::Instant::now();
+        assert_eq!(head(&format!(r#"{{"t":"write","ops":{deep},"id":"w1"}}"#)), found("write", "w1"));
+        assert_eq!(head(&format!(r#"{{"t":"write","id":{deep}}}"#)), (Some("write".into()), None));
+        assert_eq!(head(&format!(r#"{{"t":"write","id":"w1","ops":{}"#, "[".repeat(100_000))), found("write", "w1"));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn a_write_frame_too_deep_to_parse_gets_a_write_result_with_its_id() {
+        let deep = format!("{}1{}", "[".repeat(200), "]".repeat(200));
+        let text =
+            format!(r#"{{"t":"write","id":"w1","ops":[{{"op":"insert","collection":"notes/docs","row":{{"id":"d1","data":{deep}}}}}]}}"#);
+        let error = serde_json::from_str::<ClientMessage>(&text).unwrap_err();
+        let answer = serde_json::to_value(parse_failure(&text, &error)).unwrap();
+        assert_eq!(answer["t"], "writeResult");
+        assert_eq!(answer["id"], "w1");
+        assert_eq!(answer["error"]["code"], "invalid_message");
     }
 }

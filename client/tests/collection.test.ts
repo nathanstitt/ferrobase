@@ -1,36 +1,46 @@
 import { and, createCollection, createLiveQueryCollection, eq, gt, gte, lt, lte, not, or, upper } from '@tanstack/db'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { type Connection, connect, type Expr, ferrobaseCollection, FerrobaseError } from '../src/index.ts'
+import { afterEach, beforeEach, describe, expect, expectTypeOf, it } from 'vitest'
+import schema from '../../example/packages/notes/schema.ts'
+import { type Connection, connect, type Expr, ferrobaseCollection, FerrobaseError, type FerrobaseRow, type WriteOp } from '../src/index.ts'
+import { collection, defineSchema, type InferInsert, json } from '../src/schema.ts'
+import kinds from './fixtures/kinds/schema.ts'
 import { waitFor } from './helpers.ts'
 import { Gate } from './sockets.ts'
 import { startServer, type TestServer } from './server.ts'
 
-interface Note {
-    id: string
-    title: string
-    private: boolean
-    owner: string
-}
+type Note = InferInsert<typeof schema.notes>
 
 describe('ferrobaseCollection', () => {
     let server: TestServer
     const connections: Connection[] = []
     const subscribed: { collection: string; where: Expr | null }[] = []
+    // The writes that reached the connection, so that a test can tell a refusal of the client from one of the server.
+    const written: WriteOp[][] = []
 
-    function notesFor(userId: string, gate?: Gate) {
+    function connectionFor(userId: string, gate?: Gate): Connection {
         const real = connect({ url: server.wsUrl, userId, webSocketFactory: gate?.factory })
         connections.push(real)
-        const connection: Connection = {
+        return {
             ...real,
             subscribe(collection, where, handlers) {
                 subscribed.push({ collection, where })
                 return real.subscribe(collection, where, handlers)
             },
-            write: (ops) => real.write(ops),
+            write: (ops, options) => {
+                written.push(ops)
+                return real.write(ops, options)
+            },
             status: () => real.status(),
             close: () => real.close(),
         }
-        return createCollection(ferrobaseCollection<Note>({ connection, collection: 'notes' }))
+    }
+
+    function notesFor(userId: string, gate?: Gate) {
+        return createCollection(ferrobaseCollection({ connection: connectionFor(userId, gate), package: 'notes', collection: schema.notes }))
+    }
+
+    function thingsFor(userId: string) {
+        return createCollection(ferrobaseCollection({ connection: connectionFor(userId), package: 'kinds', collection: kinds.things }))
     }
 
     function everything(notes: ReturnType<typeof notesFor>) {
@@ -43,6 +53,7 @@ describe('ferrobaseCollection', () => {
 
     beforeEach(async () => {
         subscribed.length = 0
+        written.length = 0
         server = await startServer()
     })
 
@@ -122,7 +133,7 @@ describe('ferrobaseCollection', () => {
             q.from({ note: alice }).where(({ note }) => eq(note.private, false))
         )
         await view.preload()
-        expect(subscribed).toEqual([{ collection: 'notes', where: { eq: [{ field: 'private' }, { value: false }] } }])
+        expect(subscribed).toEqual([{ collection: 'notes/notes', where: { eq: [{ field: 'private' }, { value: false }] } }])
     })
 
     it('an operator that cannot be translated fails with its name', async () => {
@@ -224,5 +235,190 @@ describe('ferrobaseCollection', () => {
             () => alicesView.toArray.map((row) => row.id).sort().join() === 'A,C',
             'alice to hold exactly A and C after the reconnect'
         )
+    })
+
+    it('types the rows from the schema, with a read-only _version, and an insert from InferInsert', () => {
+        const unused = () => {
+            const things = thingsFor('alice')
+            expectTypeOf(things.toArray[0]).toExtend<FerrobaseRow<typeof kinds.things> | undefined>()
+            expectTypeOf<FerrobaseRow<typeof kinds.things>>().toEqualTypeOf<{
+                id: string
+                title: string
+                count: number
+                score: number | null
+                done: boolean
+                due: number | null
+                state: 'draft' | 'done'
+                data: { tags: string[] } | number[] | null
+                owner: string
+                readonly _version: number
+            }>()
+            things.insert({ id: 't1', title: 'T', owner: 'alice' })
+            // @ts-expect-error 'nope' is not a value of the enum
+            things.insert({ id: 't2', title: 'T', owner: 'alice', state: 'nope' })
+            // @ts-expect-error title is required
+            things.insert({ id: 't3', owner: 'alice' })
+        }
+        void unused
+    })
+
+    it('a json field round-trips an object and an array through an insert and the snapshot of a second connection', async () => {
+        const things = thingsFor('alice')
+        const view = createLiveQueryCollection((q) => q.from({ thing: things }))
+        await view.preload()
+        await things.insert({ id: 't1', title: 'Object', owner: 'alice', data: { tags: ['a', 'b'] } }).isPersisted.promise
+        await things.insert({ id: 't2', title: 'Array', owner: 'alice', data: [1, 2] }).isPersisted.promise
+
+        const again = thingsFor('alice')
+        const fresh = createLiveQueryCollection((q) => q.from({ thing: again }))
+        await fresh.preload()
+        const byId = new Map(fresh.toArray.map((row) => [row.id, row]))
+        expect(byId.get('t1')?.data).toEqual({ tags: ['a', 'b'] })
+        expect(byId.get('t2')?.data).toEqual([1, 2])
+    })
+
+    it('a nullable date round-trips null and a number', async () => {
+        const things = thingsFor('alice')
+        const view = createLiveQueryCollection((q) => q.from({ thing: things }))
+        await view.preload()
+        await things.insert({ id: 't1', title: 'No date', owner: 'alice', due: null }).isPersisted.promise
+        await things.insert({ id: 't2', title: 'Date', owner: 'alice', due: 1_764_460_800_000 }).isPersisted.promise
+        await things.update('t1', (draft) => {
+            draft.due = 86_400_000
+        }).isPersisted.promise
+        await things.update('t2', (draft) => {
+            draft.due = null
+        }).isPersisted.promise
+
+        const again = thingsFor('alice')
+        const fresh = createLiveQueryCollection((q) => q.from({ thing: again }))
+        await fresh.preload()
+        const byId = new Map(fresh.toArray.map((row) => [row.id, row]))
+        expect(byId.get('t1')?.due).toBe(86_400_000)
+        expect(byId.get('t2')?.due).toBeNull()
+    })
+
+    it('an insert that leaves out defaulted and nullable fields shows the defaults at once and after the server confirms it', async () => {
+        const things = thingsFor('alice')
+        const view = createLiveQueryCollection((q) => q.from({ thing: things }))
+        await view.preload()
+        const expected = { id: 't1', title: 'Defaults', owner: 'alice', count: 0, done: false, state: 'draft', score: null, due: null, data: null }
+
+        const transaction = things.insert({ id: 't1', title: 'Defaults', owner: 'alice' })
+        expect(view.toArray[0]).toMatchObject({ ...expected, _version: 0 })
+        await transaction.isPersisted.promise
+        expect(view.toArray[0]).toMatchObject({ ...expected, _version: 1 })
+    })
+
+    it('a row read from the collection can be spread into an update and into an insert: _version is never sent', async () => {
+        const alice = notesFor('alice')
+        const view = everything(alice)
+        await view.preload()
+        await alice.insert(newNote('n1', 'alice')).isPersisted.promise
+        const read = view.toArray[0]
+        if (!read) throw new Error('no row')
+        await alice.update('n1', (draft) => {
+            draft.title = 'Second'
+        }).isPersisted.promise
+        expect(view.toArray[0]?._version).toBe(2)
+
+        // The spread carries the stale `_version` 1.
+        await alice.update('n1', (draft) => {
+            Object.assign(draft, { ...read, title: 'Third' })
+        }).isPersisted.promise
+        await alice.insert({ ...read, id: 'n2' }).isPersisted.promise
+        expect(view.toArray.map((row) => [row.id, row.title]).sort()).toEqual([
+            ['n1', 'Third'],
+            ['n2', 'Note n1'],
+        ])
+        expect(written.flat().some((op) => (op.op === 'insert' ? op.row : op.op === 'update' ? op.set : {})._version !== undefined)).toBe(false)
+    })
+
+    it('refuses before the write leaves the client: an unknown field, null for a field that cannot hold it, an enum value, a date and an int', async () => {
+        const things = thingsFor('alice')
+        const view = createLiveQueryCollection((q) => q.from({ thing: things }))
+        await view.preload()
+        const base = { id: 't1', title: 'T', owner: 'alice' }
+        const refusals: [object, RegExp][] = [
+            [{ ...base, colour: 'red' }, /collection "kinds\/things": field "colour" does not exist/],
+            [{ ...base, title: null }, /field "title" cannot be null/],
+            [{ ...base, count: null }, /field "count" cannot be null/],
+            [{ ...base, state: 'nope' }, /field "state" must be one of draft, done/],
+            [{ ...base, due: 1.5 }, /field "due" must be a date/],
+            [{ ...base, due: 8_640_000_000_000_001 }, /field "due" must be a date/],
+            [{ ...base, count: 1.5 }, /field "count" must be an integer from -9007199254740991 to 9007199254740991/],
+            [{ ...base, count: 9_007_199_254_740_992 }, /field "count" must be an integer from -9007199254740991 to 9007199254740991/],
+            [{ ...base, count: -9_007_199_254_740_992 }, /field "count" must be an integer/],
+            [{ ...base, count: '1' }, /field "count" must be an integer/],
+            [{ ...base, title: { a: 1 } }, /field "title" must be a string, a finite number, a boolean or null/],
+        ]
+        for (const [row, message] of refusals) {
+            const transaction = things.insert(row as InferInsert<typeof kinds.things>)
+            await expect(transaction.isPersisted.promise).rejects.toSatisfy(
+                (error: unknown) => error instanceof FerrobaseError && error.code === 'invalid_row' && message.test(error.message)
+            )
+            expect(view.toArray).toHaveLength(0)
+        }
+        // The last refusal is the connection's: the json fields reach it, and only they take an object.
+        expect(written).toHaveLength(1)
+
+        await things.insert({ ...base, data: { tags: [] } }).isPersisted.promise
+        const update = things.update('t1', (draft) => {
+            draft.state = 'gone' as 'done'
+        })
+        await expect(update.isPersisted.promise).rejects.toSatisfy(
+            (error: unknown) => error instanceof FerrobaseError && error.code === 'invalid_row' && /field "state" must be one of/.test(error.message)
+        )
+        expect(view.toArray[0]?.state).toBe('draft')
+    })
+
+    it('treats a field whose value is undefined as left out, on insert and on update', async () => {
+        const things = thingsFor('alice')
+        const view = createLiveQueryCollection((q) => q.from({ thing: things }))
+        await view.preload()
+        const form: { due?: number } = {}
+        const transaction = things.insert({ id: 't1', title: 'T', owner: 'alice', due: form.due, count: undefined })
+        expect(view.toArray[0]).toMatchObject({ due: null, count: 0 })
+        await transaction.isPersisted.promise
+        expect(view.toArray[0]).toMatchObject({ due: null, count: 0, _version: 1 })
+        expect(written.at(-1)?.[0]).toMatchObject({ op: 'insert', row: { due: null, count: 0 } })
+
+        await things.update('t1', (draft) => {
+            draft.due = 86_400_000
+        }).isPersisted.promise
+        await things.update('t1', (draft) => {
+            Object.assign(draft, { title: 'U', due: undefined })
+        }).isPersisted.promise
+        expect(written.at(-1)).toEqual([{ op: 'update', collection: 'kinds/things', id: 't1', set: { title: 'U' } }])
+        const before = written.length
+        await things.update('t1', (draft) => {
+            Object.assign(draft, { due: undefined })
+        }).isPersisted.promise
+        expect(written).toHaveLength(before)
+        expect(view.toArray[0]).toMatchObject({ title: 'U', due: 86_400_000, _version: 3 })
+    })
+
+    it('puts a copy of a json default into each optimistic row', () => {
+        const local = defineSchema({ boxes: collection({ fields: { tags: json<string[]>({ default: [] }), meta: json<{ a?: number }>({ default: {} }) } }) })
+        const options = ferrobaseCollection({ connection: connectionFor('alice'), package: 'kinds', collection: local.boxes })
+        const validate = options.schema['~standard'].validate
+        const first = validate({ id: 'b1' }).value
+        const second = validate({ id: 'b2' }).value
+        first.tags.push('changed')
+        first.meta.a = 1
+        expect(second.tags).toEqual([])
+        expect(second.meta).toEqual({})
+        expect(local.boxes.compiled.fields.tags?.default).toEqual([])
+        expect(local.boxes.compiled.fields.meta?.default).toEqual({})
+    })
+
+    it('addresses a core collection by its name when the package is left out', async () => {
+        // The core schema as the client sees it: `users` with no declared fields.
+        const core = defineSchema({ users: collection({ fields: {} }) })
+        const users = createCollection(ferrobaseCollection({ connection: connectionFor('alice'), collection: core.users }))
+        const view = createLiveQueryCollection((q) => q.from({ user: users }))
+        await view.preload()
+        expect(subscribed.map((s) => s.collection)).toEqual(['users'])
+        expect(view.toArray.map((row) => row.id)).toEqual(['alice'])
     })
 })

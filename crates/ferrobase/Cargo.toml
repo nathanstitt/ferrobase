@@ -17,9 +17,10 @@ ferrobase-data = { path = "../ferrobase-data" }
 ferrobase-js = { path = "../ferrobase-js" }
 ferrobase-sync = { path = "../ferrobase-sync" }
 ferrobase-build = { path = "../ferrobase-build" }
+ferrobase-migrate = { path = "../ferrobase-migrate" }
+rusqlite.workspace = true
 
 [dev-dependencies]
-rusqlite.workspace = true
 rquickjs.workspace = true
 rolldown.workspace = true
 ureq = "2"

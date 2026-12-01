@@ -1,9 +1,10 @@
 //! Names and ids as their own types, so that a row id cannot pass where a collection name goes.
 //!
-//! Each is a string on the wire and in JSON (`#[serde(transparent)]`). None checks its text: a client
-//! may send any collection name and gets `unknown_collection` for one that the schema lacks, and
-//! `Schema::validate` checks the names that go into SQL.
-use std::{borrow::Borrow, fmt};
+//! `RowId` and `UserId` are strings on the wire and in JSON (`#[serde(transparent)]`) and do not check
+//! their text. A `CollectionName` is an address, `<package>/<collection>` or `<collection>` for core:
+//! it parses its text and cannot hold one that does not parse. `Schema::validate` checks the rest of
+//! what goes into SQL (keywords and the names that SQLite reserves).
+use std::{borrow::Borrow, fmt, str::FromStr};
 
 use serde::{Deserialize, Serialize};
 
@@ -74,11 +75,6 @@ macro_rules! string_id {
 }
 
 string_id!(
-    /// The name of a collection, as the schema and the protocol give it.
-    CollectionName
-);
-
-string_id!(
     /// The `id` of a row: the value of its `id` field.
     RowId
 );
@@ -87,3 +83,184 @@ string_id!(
     /// The id of a user, as `hello` gives it and as the rules see it in `{"user": "id"}`.
     UserId
 );
+
+/// Why a package name, a collection name or an address does not parse.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum NameError {
+    /// The package name does not match `^[a-z][a-z0-9]*$`.
+    #[error("the package name \"{0}\" must match ^[a-z][a-z0-9]*$")]
+    Package(String),
+    /// `core` is the package of the core collections; an address does not name it.
+    #[error("the package name \"core\" is reserved")]
+    ReservedPackage,
+    /// The collection name does not match `^[a-z][a-z0-9_]*$`.
+    #[error("the collection name \"{0}\" must match ^[a-z][a-z0-9_]*$")]
+    Collection(String),
+    /// The address is not `<package>/<collection>` or `<collection>`.
+    #[error("the collection address \"{address}\" is not valid")]
+    Address {
+        /// The text of the address.
+        address: String,
+        /// What is wrong with a part of it.
+        #[source]
+        source: Box<NameError>,
+    },
+}
+
+const CORE: &str = "core";
+
+fn package_text_ok(text: &str) -> bool {
+    let mut chars = text.chars();
+    matches!(chars.next(), Some('a'..='z')) && chars.all(|c| matches!(c, 'a'..='z' | '0'..='9'))
+}
+
+/// True when `text` matches `^[a-z][a-z0-9_]*$`, the form of a collection name and a field name.
+pub(crate) fn short_name_ok(text: &str) -> bool {
+    let mut chars = text.chars();
+    matches!(chars.next(), Some('a'..='z')) && chars.all(|c| matches!(c, 'a'..='z' | '0'..='9' | '_'))
+}
+
+/// The name of a package: `^[a-z][a-z0-9]*$` (no underscore, so a table name maps back to one
+/// package), or the reserved package `core` of the core collections.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PackageName(String);
+
+impl PackageName {
+    /// Parses the name of an app package.
+    ///
+    /// # Errors
+    ///
+    /// A name that does not match `^[a-z][a-z0-9]*$`, or `core`.
+    pub fn parse(text: &str) -> Result<PackageName, NameError> {
+        if text == CORE {
+            return Err(NameError::ReservedPackage);
+        }
+        if !package_text_ok(text) {
+            return Err(NameError::Package(text.to_string()));
+        }
+        Ok(PackageName(text.to_string()))
+    }
+
+    /// The package of the core collections. Its collections have no package part in their address and table.
+    #[must_use]
+    pub fn core() -> PackageName {
+        PackageName(CORE.to_string())
+    }
+
+    /// True for the core package.
+    #[must_use]
+    pub fn is_core(&self) -> bool {
+        self.0 == CORE
+    }
+
+    /// The text.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for PackageName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// The name of a collection: its package (none for core) and its short name.
+///
+/// Its text form is the address that a client uses: `<package>/<collection>`, or `<collection>` for a
+/// core collection. `Display`, serde and `FromStr` all use that form.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CollectionName {
+    package: Option<PackageName>,
+    short: String,
+}
+
+impl CollectionName {
+    /// The collection `short` of `package`; for the core package, a core collection.
+    ///
+    /// # Errors
+    ///
+    /// A short name that does not match `^[a-z][a-z0-9_]*$`.
+    pub fn new(package: &PackageName, short: &str) -> Result<CollectionName, NameError> {
+        if !short_name_ok(short) {
+            return Err(NameError::Collection(short.to_string()));
+        }
+        let package = (!package.is_core()).then(|| package.clone());
+        Ok(CollectionName { package, short: short.to_string() })
+    }
+
+    /// Parses an address: `<package>/<collection>`, or `<collection>` for a core collection.
+    ///
+    /// # Errors
+    ///
+    /// `NameError::Address` with the text, for an address of another form or with a part that does not parse.
+    pub fn parse(address: &str) -> Result<CollectionName, NameError> {
+        let parsed = match address.split_once('/') {
+            Some((package, short)) => PackageName::parse(package).and_then(|package| CollectionName::new(&package, short)),
+            None => CollectionName::new(&PackageName::core(), address),
+        };
+        parsed.map_err(|source| NameError::Address { address: address.to_string(), source: Box::new(source) })
+    }
+
+    /// The package; `None` for a core collection.
+    #[must_use]
+    pub fn package(&self) -> Option<&PackageName> {
+        self.package.as_ref()
+    }
+
+    /// The name of the collection inside its package.
+    #[must_use]
+    pub fn short(&self) -> &str {
+        &self.short
+    }
+
+    /// The name of the collection's table: `<package>_<short>`, or `<short>` for a core collection.
+    /// It is the only source of a table name in SQL text.
+    #[must_use]
+    pub fn table(&self) -> String {
+        match &self.package {
+            Some(package) => format!("{package}_{}", self.short),
+            None => self.short.clone(),
+        }
+    }
+}
+
+impl fmt::Display for CollectionName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.package {
+            Some(package) => write!(f, "{package}/{}", self.short),
+            None => f.write_str(&self.short),
+        }
+    }
+}
+
+impl FromStr for CollectionName {
+    type Err = NameError;
+
+    fn from_str(address: &str) -> Result<CollectionName, NameError> {
+        CollectionName::parse(address)
+    }
+}
+
+impl TryFrom<&str> for CollectionName {
+    type Error = NameError;
+
+    fn try_from(address: &str) -> Result<CollectionName, NameError> {
+        CollectionName::parse(address)
+    }
+}
+
+impl Serialize for CollectionName {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for CollectionName {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<CollectionName, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        CollectionName::parse(&text).map_err(serde::de::Error::custom)
+    }
+}

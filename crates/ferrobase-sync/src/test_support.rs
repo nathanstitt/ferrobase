@@ -1,7 +1,8 @@
 //! A test server and a WebSocket test client. Compiled only with the `test-support` feature.
 use std::{collections::VecDeque, future::IntoFuture, sync::Arc, time::Duration};
 
-use ferrobase_data::{Database, HooksFactory, Options, Schema};
+use ferrobase_data::{Database, HooksFactory, Options, PackageName, Schema};
+use ferrobase_migrate::{create_statements, run_statements};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
@@ -17,33 +18,71 @@ pub struct TestServer {
     pub port: u16,
     /// The hub, to look at its connections.
     pub hub: Arc<Hub>,
+    /// The database, to change it outside the protocol (with `Database::with_writer`).
+    pub database: Arc<Database>,
     _dir: tempfile::TempDir,
 }
 
-/// Serves a new database on a free port. The migration is applied for the package `test`.
-pub async fn start(schema_json: &str, migration_sql: &str, hooks: HooksFactory) -> TestServer {
-    start_with_hub(schema_json, migration_sql, hooks, Hub::new()).await
+impl TestServer {
+    /// Adds users to `users`, as `--dev-user` does for the real server. Raw SQL on the writer: no commit goes out.
+    pub fn add_users(&self, ids: &[String]) {
+        let ids = ids.to_vec();
+        self.database
+            .with_writer(move |conn| {
+                for id in ids {
+                    conn.execute("INSERT INTO users (id) VALUES (?1)", [id]).unwrap();
+                }
+            })
+            .unwrap();
+    }
+}
+
+/// The package of the test server's schema: its collections have the addresses `notes/<collection>`.
+pub const PACKAGE: &str = "notes";
+
+/// The compiled core schema: the `users` collection. It must equal `crates/ferrobase/core/schema.compiled.json`;
+/// a test of the `ferrobase` crate compares them.
+pub const CORE_SCHEMA: &str = r#"{"formatVersion":1,"collections":{"users":{"fields":{},"indexes":[],"rules":{"read":{"eq":[{"field":"id"},{"user":"id"}]},"create":null,"update":null,"delete":null}}}}"#;
+
+/// The users that the test server has in `users`, as `--dev-user` gives them to the real server.
+pub const USERS: [&str; 2] = ["alice", "bob"];
+
+/// Serves a new database on a free port. `schema_json` is the compiled schema of the package `notes`;
+/// the server's schema is it merged with the core schema. The tables are made by the canonical DDL
+/// of `ferrobase-migrate`, and `users` holds [`USERS`].
+pub async fn start(schema_json: &str, hooks: HooksFactory) -> TestServer {
+    start_with_hub(schema_json, hooks, Hub::new()).await
 }
 
 /// Like `start`, with a hub whose connections buffer at most `commits` commits each.
-pub async fn start_with_commit_buffer(schema_json: &str, migration_sql: &str, hooks: HooksFactory, commits: usize) -> TestServer {
-    start_with_hub(schema_json, migration_sql, hooks, Hub::with_commit_buffer(commits)).await
+pub async fn start_with_commit_buffer(schema_json: &str, hooks: HooksFactory, commits: usize) -> TestServer {
+    start_with_hub(schema_json, hooks, Hub::with_commit_buffer(commits)).await
 }
 
-async fn start_with_hub(schema_json: &str, migration_sql: &str, hooks: HooksFactory, hub: Arc<Hub>) -> TestServer {
+async fn start_with_hub(schema_json: &str, hooks: HooksFactory, hub: Arc<Hub>) -> TestServer {
     let dir = tempfile::tempdir().unwrap();
-    let migrations = dir.path().join("migrations");
-    std::fs::create_dir_all(&migrations).unwrap();
-    std::fs::write(migrations.join("0001_test.sql"), migration_sql).unwrap();
     let options = Options { hooks, on_commit: hub.on_commit() };
-    let database = Database::open(&dir.path().join("data"), Schema::from_json(schema_json).unwrap(), options).unwrap();
-    database.migrate("test", &migrations).unwrap();
-    database.check_tables().unwrap();
-    hub.attach(Arc::new(database));
+    let mut schema = Schema::from_compiled(&PackageName::core(), CORE_SCHEMA).unwrap();
+    schema.merge(Schema::from_compiled(&PackageName::parse(PACKAGE).unwrap(), schema_json).unwrap()).unwrap();
+    let mut statements = Vec::new();
+    for name in schema.collections.keys() {
+        statements.extend(create_statements(&schema, &name.table()).unwrap());
+    }
+    let database = Database::open(&dir.path().join("data"), schema, options).unwrap();
+    database
+        .with_writer(move |conn| {
+            run_statements(conn, &statements).unwrap();
+            for user in USERS {
+                conn.execute("INSERT INTO users (id) VALUES (?1)", [user]).unwrap();
+            }
+        })
+        .unwrap();
+    let database = Arc::new(database);
+    hub.attach(database.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(axum::serve(listener, router(hub.clone())).into_future());
-    TestServer { port, hub, _dir: dir }
+    TestServer { port, hub, database, _dir: dir }
 }
 
 /// A WebSocket client of the protocol, for tests. Each method panics when the socket fails.

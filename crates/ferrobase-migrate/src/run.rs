@@ -1,0 +1,924 @@
+//! The migration runner (spec section 7): [`up`], [`down`], [`status`], and the start-up check
+//! [`check_shape`].
+//!
+//! - A migration file is `NNNN_<name>.sql`: four digits from `0001` with no gap and no duplicate, and a
+//!   name of `[a-z0-9_]+`. [`PackageMigrations::from_dir`] ignores a file that does not end in `.sql`
+//!   and refuses a `.sql` file with another name, so that a typo is never skipped.
+//! - The `_migrations` ledger holds, for each applied file, its package, its file name, the lower-case
+//!   hex SHA-256 of its bytes and the time in milliseconds since the epoch. The runner creates it in
+//!   the transaction of the first `up`.
+//! - Before anything runs, every package is checked: a bad name, a gap or a duplicate number, an
+//!   applied file that changed or is gone, a pending file that sorts before an applied one, and a file
+//!   that [`crate::parse`] refuses. Each error names the package and the file.
+//! - All pending files of one `up` run in one transaction: core first, then the packages in name order,
+//!   the files in number order. A failure rolls everything back.
+//! - A package cannot change a core table. The core tables are the tables that core's files make
+//!   (run alone in a scratch in-memory database). After each package file, their shape (columns,
+//!   constraints, indexes, and the triggers on them) must be what it was before the first package file
+//!   of the `up`; else the whole `up` fails and names the file and the table. This needs core's files in
+//!   the call, as `serve` and the commands always give them.
+//! - [`run_statements`] is the one place that runs migration SQL. It turns foreign keys off before
+//!   `BEGIN IMMEDIATE` (with foreign keys on, the `DROP TABLE` of a table rebuild deletes or nulls the
+//!   rows of the tables that reference it, and the commit succeeds), runs
+//!   `PRAGMA foreign_key_check` before the commit, and turns foreign keys on again on every path out.
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    path::{Path, PathBuf},
+    time::Instant,
+};
+
+use ferrobase_data::{PackageName, Schema};
+use rusqlite::Connection;
+use sha2::{Digest, Sha256};
+
+use crate::{
+    compare::{Difference, compare},
+    ddl::wanted_shape,
+    file::{FileError, parse},
+    read::{ShapeError, read_shape},
+};
+
+const LEDGER: &str = "CREATE TABLE IF NOT EXISTS _migrations (package TEXT NOT NULL, name TEXT NOT NULL, checksum TEXT NOT NULL, applied_at INTEGER NOT NULL, PRIMARY KEY (package, name)) STRICT";
+
+/// The most foreign-key violations that an error lists.
+const MAX_VIOLATIONS: usize = 10;
+
+/// One migration file: its file name and its exact bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MigrationFile {
+    /// The file name, such as `0001_init.sql`.
+    pub name: String,
+    /// The bytes of the file. The checksum is taken of these.
+    pub bytes: Vec<u8>,
+}
+
+impl MigrationFile {
+    /// A file with this name and these bytes.
+    pub fn new(name: impl Into<String>, bytes: impl Into<Vec<u8>>) -> MigrationFile {
+        MigrationFile { name: name.into(), bytes: bytes.into() }
+    }
+}
+
+/// The migration files of one package, from its `migrations` directory or embedded in the binary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageMigrations {
+    /// The package; [`PackageName::core`] for the core migrations.
+    pub package: PackageName,
+    /// The files, in any order.
+    pub files: Vec<MigrationFile>,
+}
+
+impl PackageMigrations {
+    /// Reads the `.sql` files of `dir`. A file that does not end in `.sql` is ignored; a missing
+    /// directory gives no files.
+    ///
+    /// # Errors
+    ///
+    /// [`RunError::BadName`] for a `.sql` file whose name is not `NNNN_<name>.sql`, and an I/O error.
+    pub fn from_dir(package: PackageName, dir: &Path) -> Result<PackageMigrations, RunError> {
+        if !dir.exists() {
+            return Ok(PackageMigrations { package, files: Vec::new() });
+        }
+        let read_dir = |source| RunError::ReadDir { dir: dir.to_path_buf(), source };
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(dir).map_err(read_dir)? {
+            let path = entry.map_err(read_dir)?.path();
+            let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+            if !name.ends_with(".sql") || !path.is_file() {
+                continue;
+            }
+            if number_of(&name).is_none() {
+                return Err(RunError::BadName { package, file: name });
+            }
+            let bytes = std::fs::read(&path).map_err(|source| RunError::ReadFile { path: path.clone(), source })?;
+            files.push(MigrationFile { name, bytes });
+        }
+        files.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(PackageMigrations { package, files })
+    }
+}
+
+/// A migration that `up` applied or `down` reversed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Applied {
+    /// The package.
+    pub package: PackageName,
+    /// The file name.
+    pub name: String,
+}
+
+/// An applied migration as [`status`] reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppliedStatus {
+    /// The file name.
+    pub name: String,
+    /// When it was applied, in milliseconds since the epoch.
+    pub applied_at: i64,
+    /// True when the file is there and has the checksum that was recorded.
+    pub checksum_ok: bool,
+}
+
+/// The applied and the pending migrations of one package.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageStatus {
+    /// The package.
+    pub package: PackageName,
+    /// The applied migrations, in number order; also those whose file is gone.
+    pub applied: Vec<AppliedStatus>,
+    /// The file names that are not applied, in number order.
+    pub pending: Vec<String>,
+}
+
+/// One row that `PRAGMA foreign_key_check` reports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Violation {
+    /// The table of the row.
+    pub table: String,
+    /// The rowid of the row; `None` for a `WITHOUT ROWID` table.
+    pub rowid: Option<i64>,
+    /// The table that the row's foreign key points to.
+    pub parent: String,
+}
+
+impl fmt::Display for Violation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.rowid {
+            Some(rowid) => write!(f, "{} row {rowid} (to {})", self.table, self.parent),
+            None => write!(f, "{} (to {})", self.table, self.parent),
+        }
+    }
+}
+
+fn violations_text(violations: &[Violation], total: usize) -> String {
+    let mut text = violations.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
+    if total > violations.len() {
+        text.push_str(&format!(", and {} more", total - violations.len()));
+    }
+    text
+}
+
+fn files_text(files: &[Applied]) -> String {
+    if files.is_empty() {
+        return String::new();
+    }
+    let names: Vec<String> = files.iter().map(|file| format!("{}/{}", file.package, file.name)).collect();
+    format!("; the migrations that ran: {}", names.join(", "))
+}
+
+/// Why the runner stopped. Every error of `up` and `down` leaves the database as it was, except
+/// [`RunError::ConnectionUnusable`].
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum RunError {
+    /// A `.sql` file whose name is not `NNNN_<name>.sql`.
+    #[error("package {package}: the migration file {file} must be named NNNN_<name>.sql, with four digits and a name of a-z, 0-9 and _")]
+    BadName {
+        /// The package.
+        package: PackageName,
+        /// The file name.
+        file: String,
+    },
+    /// Two files with one number.
+    #[error("package {package}: the migration files {first} and {second} have the same number")]
+    Duplicate {
+        /// The package.
+        package: PackageName,
+        /// The first file.
+        first: String,
+        /// The second file.
+        second: String,
+    },
+    /// A number is missing from the sequence.
+    #[error("package {package}: the migration numbers have a gap: no file has the number {missing}, which comes before {next}")]
+    Gap {
+        /// The package.
+        package: PackageName,
+        /// The missing number, with four digits.
+        missing: String,
+        /// The first file after the gap.
+        next: String,
+    },
+    /// An applied file whose bytes changed.
+    #[error(
+        "package {package}: the migration {file} was applied and has changed since (its checksum differs); put the file back as it was and write a new migration"
+    )]
+    ChangedChecksum {
+        /// The package.
+        package: PackageName,
+        /// The file name.
+        file: String,
+    },
+    /// An applied file that is gone.
+    #[error("package {package}: the migration {file} was applied and its file is gone; put it back")]
+    AppliedMissing {
+        /// The package.
+        package: PackageName,
+        /// The file name.
+        file: String,
+    },
+    /// A file that is not applied and sorts before an applied one.
+    #[error(
+        "package {package}: the migration {file} is not applied and sorts before the applied migration {applied}; give it the next number"
+    )]
+    OutOfOrder {
+        /// The package.
+        package: PackageName,
+        /// The pending file.
+        file: String,
+        /// The last applied file.
+        applied: String,
+    },
+    /// A file that is not UTF-8 text.
+    #[error("package {package}: the migration {file} is not UTF-8 text")]
+    NotUtf8 {
+        /// The package.
+        package: PackageName,
+        /// The file name.
+        file: String,
+    },
+    /// A file that [`crate::parse`] refuses.
+    #[error("package {package}: the migration {file} cannot be read")]
+    Parse {
+        /// The package.
+        package: PackageName,
+        /// The file name.
+        file: String,
+        /// Why.
+        #[source]
+        source: FileError,
+    },
+    /// `down` of a file with no `-- down` section.
+    #[error("package {package}: the migration {file} has no \"-- down\" section, so it cannot be reversed; nothing was changed")]
+    NoDown {
+        /// The package.
+        package: PackageName,
+        /// The file name.
+        file: String,
+    },
+    /// `down` to a migration that is not applied.
+    #[error("package {package}: no applied migration is named {target}")]
+    UnknownTarget {
+        /// The package.
+        package: PackageName,
+        /// The name as given.
+        target: String,
+    },
+    /// The SQL of a file failed.
+    #[error("package {package}: the migration {file} failed")]
+    Sql {
+        /// The package.
+        package: PackageName,
+        /// The file name.
+        file: String,
+        /// SQLite's error.
+        #[source]
+        source: rusqlite::Error,
+    },
+    /// A package's migration changed, dropped, or added an index or a trigger to a table of core.
+    #[error("the migration packages/{package}/migrations/{file} changes the core table {table}; a package cannot change core tables")]
+    CoreTableChanged {
+        /// The package.
+        package: PackageName,
+        /// The file name.
+        file: String,
+        /// The core table.
+        table: String,
+    },
+    /// The shape of the core tables cannot be read, to check that a package did not change them.
+    #[error("cannot read the core tables to check that no package changes them")]
+    CoreShape(#[source] ShapeError),
+    /// A statement of [`run_statements`] failed.
+    #[error("statement {number} of the migration failed")]
+    Statement {
+        /// The statement's number, from 1.
+        number: usize,
+        /// SQLite's error.
+        #[source]
+        source: rusqlite::Error,
+    },
+    /// `PRAGMA foreign_key_check` reports rows whose foreign key points to no row. The check runs once,
+    /// after every file of the transaction, so it cannot tell which file made the rows.
+    #[error("PRAGMA foreign_key_check reports {total} rows whose relation points to no row: {}{}", violations_text(.violations, *.total), files_text(.files))]
+    ForeignKeys {
+        /// The first rows, at most 10.
+        violations: Vec<Violation>,
+        /// The number of rows.
+        total: usize,
+        /// The migration files that ran in the transaction, in order; empty for [`run_statements`].
+        files: Vec<Applied>,
+    },
+    /// The connection is inside a transaction.
+    #[error("a migration cannot run inside an open transaction")]
+    TransactionOpen,
+    /// `PRAGMA foreign_keys = OFF` did not take effect.
+    #[error("foreign keys did not turn off before the migration (PRAGMA foreign_keys reads {found}); nothing was run")]
+    ForeignKeysNotOff {
+        /// The value read back.
+        found: i64,
+    },
+    /// Foreign keys could not be turned on again after the transaction.
+    #[error("foreign keys did not turn on again after the migration{}; the connection must not be used", .found.map(|f| format!(" (PRAGMA foreign_keys reads {f})")).unwrap_or_default())]
+    ConnectionUnusable {
+        /// The value read back, if it could be read.
+        found: Option<i64>,
+        /// The error that ended the migration before, if any.
+        #[source]
+        earlier: Option<Box<RunError>>,
+    },
+    /// A step of the transaction failed: begin, commit, the ledger, or a pragma.
+    #[error("cannot {step}")]
+    Step {
+        /// The step.
+        step: &'static str,
+        /// SQLite's error.
+        #[source]
+        source: rusqlite::Error,
+    },
+    /// The migrations directory cannot be read.
+    #[error("cannot read the migrations directory {}", dir.display())]
+    ReadDir {
+        /// The directory.
+        dir: PathBuf,
+        /// The cause.
+        #[source]
+        source: std::io::Error,
+    },
+    /// A migration file cannot be read.
+    #[error("cannot read the migration file {}", path.display())]
+    ReadFile {
+        /// The file.
+        path: PathBuf,
+        /// The cause.
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+fn step(step: &'static str) -> impl Fn(rusqlite::Error) -> RunError {
+    move |source| RunError::Step { step, source }
+}
+
+/// The lower-case hex SHA-256 of the bytes: the checksum that the ledger records.
+#[must_use]
+pub fn checksum(bytes: &[u8]) -> String {
+    Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The number of `NNNN_<name>.sql`, or `None` for another name.
+fn number_of(file: &str) -> Option<u32> {
+    let stem = file.strip_suffix(".sql")?;
+    let (digits, name) = stem.split_at_checked(4)?;
+    let name = name.strip_prefix('_')?;
+    let valid = digits.bytes().all(|b| b.is_ascii_digit())
+        && !name.is_empty()
+        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    if valid { digits.parse().ok() } else { None }
+}
+
+/// One row of the ledger.
+struct LedgerRow {
+    name: String,
+    checksum: String,
+    applied_at: i64,
+}
+
+/// The ledger rows by package. No ledger table means nothing is applied.
+fn read_ledger(conn: &Connection) -> Result<BTreeMap<String, Vec<LedgerRow>>, RunError> {
+    let exists: bool = conn
+        .query_row("SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = '_migrations')", [], |r| r.get(0))
+        .map_err(step("read the migration ledger"))?;
+    let mut ledger: BTreeMap<String, Vec<LedgerRow>> = BTreeMap::new();
+    if !exists {
+        return Ok(ledger);
+    }
+    let rows: Vec<(String, LedgerRow)> = conn
+        .prepare("SELECT package, name, checksum, applied_at FROM _migrations ORDER BY package, name")
+        .and_then(|mut statement| {
+            statement
+                .query_map([], |r| Ok((r.get(0)?, LedgerRow { name: r.get(1)?, checksum: r.get(2)?, applied_at: r.get(3)? })))?
+                .collect()
+        })
+        .map_err(step("read the migration ledger _migrations (a data directory of an older Ferrobase has another ledger)"))?;
+    for (package, row) in rows {
+        ledger.entry(package).or_default().push(row);
+    }
+    Ok(ledger)
+}
+
+/// A file of a package that passed the checks of [`plan`].
+struct Checked<'a> {
+    file: &'a MigrationFile,
+    number: u32,
+    applied: bool,
+}
+
+/// Checks the files of one package against the ledger: names, numbers, checksums and order. The
+/// result is in number order.
+fn plan<'a>(migrations: &'a PackageMigrations, ledger: &BTreeMap<String, Vec<LedgerRow>>) -> Result<Vec<Checked<'a>>, RunError> {
+    let package = &migrations.package;
+    let mut files = Vec::new();
+    for file in &migrations.files {
+        let number = number_of(&file.name).ok_or_else(|| RunError::BadName { package: package.clone(), file: file.name.clone() })?;
+        files.push(Checked { file, number, applied: false });
+    }
+    files.sort_by(|a, b| (a.number, &a.file.name).cmp(&(b.number, &b.file.name)));
+    for pair in files.windows(2) {
+        if pair[0].number == pair[1].number {
+            return Err(RunError::Duplicate {
+                package: package.clone(),
+                first: pair[0].file.name.clone(),
+                second: pair[1].file.name.clone(),
+            });
+        }
+    }
+    for (index, checked) in files.iter().enumerate() {
+        let expected = u32::try_from(index + 1).unwrap_or(u32::MAX);
+        if checked.number != expected {
+            return Err(RunError::Gap { package: package.clone(), missing: format!("{expected:04}"), next: checked.file.name.clone() });
+        }
+    }
+    let rows = ledger.get(package.as_str()).map(Vec::as_slice).unwrap_or_default();
+    for row in rows {
+        let Some(checked) = files.iter_mut().find(|checked| checked.file.name == row.name) else {
+            return Err(RunError::AppliedMissing { package: package.clone(), file: row.name.clone() });
+        };
+        if checksum(&checked.file.bytes) != row.checksum {
+            return Err(RunError::ChangedChecksum { package: package.clone(), file: row.name.clone() });
+        }
+        checked.applied = true;
+    }
+    if let Some(last) = files.iter().rev().find(|checked| checked.applied)
+        && let Some(pending) = files.iter().find(|checked| !checked.applied && checked.number < last.number)
+    {
+        return Err(RunError::OutOfOrder { package: package.clone(), file: pending.file.name.clone(), applied: last.file.name.clone() });
+    }
+    Ok(files)
+}
+
+/// The statements of a file, or the error that names it.
+fn parsed(package: &PackageName, file: &MigrationFile) -> Result<crate::ParsedMigration, RunError> {
+    let text = std::str::from_utf8(&file.bytes).map_err(|_| RunError::NotUtf8 { package: package.clone(), file: file.name.clone() })?;
+    parse(text).map_err(|source| RunError::Parse { package: package.clone(), file: file.name.clone(), source })
+}
+
+/// Core first, then the packages in name order.
+fn ordered(packages: &[PackageMigrations]) -> Vec<&PackageMigrations> {
+    let mut ordered: Vec<&PackageMigrations> = packages.iter().collect();
+    ordered.sort_by(|a, b| (!a.package.is_core(), &a.package).cmp(&(!b.package.is_core(), &b.package)));
+    ordered
+}
+
+fn now_ms() -> i64 {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
+}
+
+/// One file to run, with its statements.
+struct Work {
+    package: PackageName,
+    name: String,
+    checksum: String,
+    statements: Vec<String>,
+}
+
+/// The names of the tables that core's files make, run alone in a scratch in-memory database. Empty
+/// when `packages` has no core.
+fn core_tables(packages: &[PackageMigrations]) -> Result<BTreeSet<String>, RunError> {
+    let Some(core) = packages.iter().find(|migrations| migrations.package.is_core()) else {
+        return Ok(BTreeSet::new());
+    };
+    let scratch = Connection::open_in_memory().map_err(step("open a scratch database for the core tables"))?;
+    for file in &core.files {
+        for statement in parsed(&core.package, file)?.up {
+            scratch.execute_batch(&statement).map_err(|source| RunError::Sql {
+                package: core.package.clone(),
+                file: file.name.clone(),
+                source,
+            })?;
+        }
+    }
+    Ok(read_shape(&scratch).map_err(RunError::CoreShape)?.tables.into_keys().collect())
+}
+
+/// The part of the database that is core's: each core table (`None` when it is gone) and the
+/// triggers and other objects on the core tables.
+type CoreShape = (BTreeMap<String, Option<crate::Table>>, Vec<crate::SchemaObject>);
+
+fn core_shape(conn: &Connection, names: &BTreeSet<String>) -> Result<CoreShape, RunError> {
+    let shape = read_shape(conn).map_err(RunError::CoreShape)?;
+    let tables = names.iter().map(|name| (name.clone(), shape.tables.get(name).cloned())).collect();
+    let objects = shape.objects.into_iter().filter(|object| names.contains(&object.table)).collect();
+    Ok((tables, objects))
+}
+
+/// The first core table whose part of the shape differs.
+fn changed_core_table(before: &CoreShape, after: &CoreShape) -> Option<String> {
+    let table = before.0.iter().find(|(name, table)| after.0.get(*name) != Some(*table)).map(|(name, _)| name.clone());
+    table.or_else(|| {
+        let added = after.1.iter().find(|object| !before.1.contains(object));
+        let removed = before.1.iter().find(|object| !after.1.contains(object));
+        added.or(removed).map(|object| object.table.clone())
+    })
+}
+
+/// Runs the statements of each file and records it in (or removes it from) the ledger, in one
+/// transaction with the foreign-key procedure. With `core_tables`, a package file that changes one of
+/// them fails the transaction.
+fn run_files(conn: &Connection, work: &[Work], record: bool, core_tables: &BTreeSet<String>) -> Result<(), RunError> {
+    let applied_at = now_ms();
+    let files: Vec<Applied> = work.iter().map(|item| Applied { package: item.package.clone(), name: item.name.clone() }).collect();
+    in_migration_transaction(conn, &files, |conn| {
+        conn.execute_batch(LEDGER).map_err(step("create the migration ledger"))?;
+        // Taken before the first package file: core's files come first.
+        let mut core_before: Option<CoreShape> = None;
+        for item in work {
+            if !item.package.is_core() && !core_tables.is_empty() && core_before.is_none() {
+                core_before = Some(core_shape(conn, core_tables)?);
+            }
+            for statement in &item.statements {
+                conn.execute_batch(statement).map_err(|source| RunError::Sql {
+                    package: item.package.clone(),
+                    file: item.name.clone(),
+                    source,
+                })?;
+            }
+            if let Some(before) = core_before.as_ref().filter(|_| !item.package.is_core())
+                && let Some(table) = changed_core_table(before, &core_shape(conn, core_tables)?)
+            {
+                return Err(RunError::CoreTableChanged { package: item.package.clone(), file: item.name.clone(), table });
+            }
+            if record {
+                conn.execute(
+                    "INSERT INTO _migrations (package, name, checksum, applied_at) VALUES (?1, ?2, ?3, ?4)",
+                    rusqlite::params![item.package.as_str(), item.name, item.checksum, applied_at],
+                )
+                .map_err(step("record the migration in the ledger"))?;
+            } else {
+                conn.execute("DELETE FROM _migrations WHERE package = ?1 AND name = ?2", [item.package.as_str(), &item.name])
+                    .map_err(step("remove the migration from the ledger"))?;
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Applies every pending migration of `packages`, core first, then the packages in name order, each
+/// package's files in number order, in one transaction. Returns what it applied, in that order.
+///
+/// # Errors
+///
+/// Each refusal of the module documentation, before anything runs; a statement that fails (it names
+/// the package and the file); a foreign-key violation; and a failure to turn foreign keys on again,
+/// after which the connection must not be used. On every error but the last, nothing is changed.
+pub fn up(conn: &mut Connection, packages: &[PackageMigrations]) -> Result<Vec<Applied>, RunError> {
+    let started = Instant::now();
+    let span =
+        tracing::info_span!("migrate_up", packages = packages.len(), pending = tracing::field::Empty, duration_ms = tracing::field::Empty);
+    let _entered = span.enter();
+    let ledger = read_ledger(conn)?;
+    let mut work = Vec::new();
+    for migrations in ordered(packages) {
+        for checked in plan(migrations, &ledger)?.into_iter().filter(|checked| !checked.applied) {
+            work.push(Work {
+                package: migrations.package.clone(),
+                name: checked.file.name.clone(),
+                checksum: checksum(&checked.file.bytes),
+                statements: parsed(&migrations.package, checked.file)?.up,
+            });
+        }
+    }
+    span.record("pending", work.len());
+    if !work.is_empty() {
+        let core_tables = if work.iter().any(|item| !item.package.is_core()) { core_tables(packages)? } else { BTreeSet::new() };
+        run_files(conn, &work, true, &core_tables)?;
+    }
+    for item in &work {
+        tracing::debug!(package = %item.package, name = %item.name, "migration applied");
+    }
+    span.record("duration_ms", u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+    tracing::info!(applied = work.len(), "migrations applied");
+    Ok(work.into_iter().map(|item| Applied { package: item.package, name: item.name }).collect())
+}
+
+/// Reverses the applied migrations of `package` that come after `to` (a file name, with or without
+/// `.sql`), last first, in one transaction, and removes their ledger rows. `to: None` reverses all of
+/// the package's migrations. Returns what it reversed, in that order.
+///
+/// Every file to reverse must have a `-- down` section; this is checked for all of them before any
+/// runs. A table of another package may reference a table that a down step drops: when rows point
+/// to it, `foreign_key_check` fails and nothing changes; when no row does, SQLite allows the dangling
+/// `REFERENCES`, and the start-up shape check of the next `serve` reports what no longer matches.
+///
+/// # Errors
+///
+/// The refusals of [`up`], [`RunError::UnknownTarget`], [`RunError::NoDown`], a statement that fails,
+/// a foreign-key violation, and a failure to turn foreign keys on again. On every error but the last,
+/// nothing is changed.
+pub fn down(conn: &mut Connection, package: &PackageMigrations, to: Option<&str>) -> Result<Vec<Applied>, RunError> {
+    let span = tracing::info_span!("migrate_down", package = %package.package);
+    let _entered = span.enter();
+    let ledger = read_ledger(conn)?;
+    let files = plan(package, &ledger)?;
+    let applied: Vec<&Checked<'_>> = files.iter().filter(|checked| checked.applied).collect();
+    let keep = match to {
+        None => 0,
+        Some(target) => {
+            let index = applied
+                .iter()
+                .position(|checked| checked.file.name == target || checked.file.name.strip_suffix(".sql") == Some(target))
+                .ok_or_else(|| RunError::UnknownTarget { package: package.package.clone(), target: target.to_string() })?;
+            index + 1
+        }
+    };
+    let mut work = Vec::new();
+    for checked in applied[keep..].iter().rev() {
+        let statements = parsed(&package.package, checked.file)?
+            .down
+            .ok_or_else(|| RunError::NoDown { package: package.package.clone(), file: checked.file.name.clone() })?;
+        work.push(Work { package: package.package.clone(), name: checked.file.name.clone(), checksum: String::new(), statements });
+    }
+    if !work.is_empty() {
+        run_files(conn, &work, false, &BTreeSet::new())?;
+    }
+    tracing::info!(reversed = work.len(), "migrations reversed");
+    Ok(work.into_iter().map(|item| Applied { package: item.package, name: item.name }).collect())
+}
+
+/// The applied and pending migrations of each package, core first. A pure read: it creates no ledger.
+///
+/// # Errors
+///
+/// A file with a bad name, and a ledger that cannot be read.
+pub fn status(conn: &Connection, packages: &[PackageMigrations]) -> Result<Vec<PackageStatus>, RunError> {
+    let ledger = read_ledger(conn)?;
+    let mut out = Vec::new();
+    for migrations in ordered(packages) {
+        let mut files: Vec<(u32, &MigrationFile)> = Vec::new();
+        for file in &migrations.files {
+            let number =
+                number_of(&file.name).ok_or_else(|| RunError::BadName { package: migrations.package.clone(), file: file.name.clone() })?;
+            files.push((number, file));
+        }
+        files.sort_by(|a, b| (a.0, &a.1.name).cmp(&(b.0, &b.1.name)));
+        let rows = ledger.get(migrations.package.as_str()).map(Vec::as_slice).unwrap_or_default();
+        let mut applied: Vec<(Option<u32>, AppliedStatus)> = rows
+            .iter()
+            .map(|row| {
+                let file = files.iter().find(|(_, file)| file.name == row.name);
+                let checksum_ok = file.is_some_and(|(_, file)| checksum(&file.bytes) == row.checksum);
+                (number_of(&row.name), AppliedStatus { name: row.name.clone(), applied_at: row.applied_at, checksum_ok })
+            })
+            .collect();
+        applied.sort_by(|a, b| (a.0, &a.1.name).cmp(&(b.0, &b.1.name)));
+        let names: BTreeSet<&str> = rows.iter().map(|row| row.name.as_str()).collect();
+        out.push(PackageStatus {
+            package: migrations.package.clone(),
+            applied: applied.into_iter().map(|(_, status)| status).collect(),
+            pending: files.iter().filter(|(_, file)| !names.contains(file.name.as_str())).map(|(_, file)| file.name.clone()).collect(),
+        });
+    }
+    Ok(out)
+}
+
+/// Runs `statements` in one transaction with the foreign-key procedure of the module documentation.
+/// It is what [`up`] and [`down`] use, with no ledger.
+///
+/// # Errors
+///
+/// [`RunError::Statement`] with the number of the statement that failed, [`RunError::ForeignKeys`],
+/// [`RunError::TransactionOpen`], and the pragma errors. On every error but
+/// [`RunError::ConnectionUnusable`], nothing is changed.
+pub fn run_statements(conn: &Connection, statements: &[String]) -> Result<(), RunError> {
+    in_migration_transaction(conn, &[], |conn| {
+        for (index, statement) in statements.iter().enumerate() {
+            conn.execute_batch(statement).map_err(|source| RunError::Statement { number: index + 1, source })?;
+        }
+        Ok(())
+    })
+}
+
+fn foreign_keys(conn: &Connection) -> rusqlite::Result<i64> {
+    conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+}
+
+/// Ends a transaction that is still open and turns foreign keys on; `Err` with the value read back
+/// when they are not on.
+fn restore(conn: &Connection) -> Result<(), Option<i64>> {
+    if !conn.is_autocommit()
+        && let Err(error) = conn.execute_batch("ROLLBACK")
+    {
+        tracing::error!(error = %error, "the migration transaction did not roll back");
+    }
+    if let Err(error) = conn.execute_batch("PRAGMA foreign_keys = ON") {
+        tracing::error!(error = %error, "foreign keys cannot be turned on again");
+        return Err(None);
+    }
+    match foreign_keys(conn) {
+        Ok(1) => Ok(()),
+        Ok(found) => Err(Some(found)),
+        Err(_) => Err(None),
+    }
+}
+
+/// Restores the connection when the work panics.
+struct Restore<'c> {
+    conn: &'c Connection,
+    armed: bool,
+}
+
+impl Drop for Restore<'_> {
+    fn drop(&mut self) {
+        if self.armed && restore(self.conn).is_err() {
+            tracing::error!("foreign keys did not turn on again after a panic in a migration; the connection must not be used");
+        }
+    }
+}
+
+/// The foreign-key procedure: (a) no open transaction; (b) foreign keys off; (c) read back as off;
+/// (d) `BEGIN IMMEDIATE`; (e) the work; (f) `foreign_key_check`; (g) `COMMIT`; (h) on every path out,
+/// a rollback if the transaction is still open, and foreign keys on, read back. `files` are the
+/// migration files that `work` runs, for the error of (f).
+fn in_migration_transaction<T>(
+    conn: &Connection,
+    files: &[Applied],
+    work: impl FnOnce(&Connection) -> Result<T, RunError>,
+) -> Result<T, RunError> {
+    if !conn.is_autocommit() {
+        return Err(RunError::TransactionOpen);
+    }
+    let mut guard = Restore { conn, armed: true };
+    let result = (|| {
+        conn.execute_batch("PRAGMA foreign_keys = OFF").map_err(step("turn foreign keys off"))?;
+        let found = foreign_keys(conn).map_err(step("read PRAGMA foreign_keys"))?;
+        if found != 0 {
+            return Err(RunError::ForeignKeysNotOff { found });
+        }
+        conn.execute_batch("BEGIN IMMEDIATE").map_err(step("begin the migration transaction"))?;
+        let out = work(conn)?;
+        check_foreign_keys(conn, files)?;
+        conn.execute_batch("COMMIT").map_err(step("commit the migration transaction"))?;
+        Ok(out)
+    })();
+    guard.armed = false;
+    match restore(conn) {
+        Ok(()) => result,
+        Err(found) => Err(RunError::ConnectionUnusable { found, earlier: result.err().map(Box::new) }),
+    }
+}
+
+fn check_foreign_keys(conn: &Connection, files: &[Applied]) -> Result<(), RunError> {
+    let rows: Vec<Violation> = conn
+        .prepare("SELECT \"table\", rowid, parent FROM pragma_foreign_key_check")
+        .and_then(|mut statement| {
+            statement.query_map([], |r| Ok(Violation { table: r.get(0)?, rowid: r.get(1)?, parent: r.get(2)? }))?.collect()
+        })
+        .map_err(step("run PRAGMA foreign_key_check"))?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let total = rows.len();
+    Err(RunError::ForeignKeys { violations: rows.into_iter().take(MAX_VIOLATIONS).collect(), total, files: files.to_vec() })
+}
+
+/// One difference of [`check_shape`], with the package of its table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mismatch {
+    /// The package of the table: of the collection with that table name, else of the text before the
+    /// table name's first `_`, else core. `None` when that text names no installed package.
+    pub package: Option<PackageName>,
+    /// The difference.
+    pub difference: Difference,
+}
+
+/// The differences between the tables of a database and a schema; `Display` gives one line for the
+/// summary and one line for each difference.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShapeMismatch {
+    /// The differences, in the order of [`compare`].
+    pub differences: Vec<Mismatch>,
+}
+
+impl ShapeMismatch {
+    /// The packages that have a difference, core first, then by name. A table of no installed
+    /// package adds none.
+    #[must_use]
+    pub fn packages(&self) -> Vec<&PackageName> {
+        let set: BTreeSet<(bool, &PackageName)> =
+            self.differences.iter().filter_map(|m| m.package.as_ref()).map(|package| (!package.is_core(), package)).collect();
+        set.into_iter().map(|(_, package)| package).collect()
+    }
+}
+
+impl fmt::Display for ShapeMismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the tables of the database do not match the schema:")?;
+        for mismatch in &self.differences {
+            write!(f, "\n  {}", mismatch.difference)?;
+            if let (None, Difference::TableExtra { table }) = (&mismatch.package, &mismatch.difference)
+                && let Some((prefix, _)) = table.split_once('_')
+            {
+                write!(f, " (no package `{prefix}` is installed)")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for ShapeMismatch {}
+
+/// Why [`check_shape`] failed.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ShapeCheckError {
+    /// The tables differ from the schema.
+    #[error(transparent)]
+    Mismatch(ShapeMismatch),
+    /// The shape of the database cannot be read.
+    #[error("cannot read the tables of the database")]
+    Read(#[source] ShapeError),
+    /// The wanted shape of the schema cannot be made.
+    #[error("cannot make the tables that the schema wants")]
+    Wanted(#[source] ShapeError),
+}
+
+/// The table that a difference is about.
+fn table_of(difference: &Difference) -> &str {
+    match difference {
+        Difference::TableMissing { table }
+        | Difference::TableExtra { table }
+        | Difference::Strict { table, .. }
+        | Difference::WithoutRowid { table, .. }
+        | Difference::ColumnMissing { table, .. }
+        | Difference::ColumnExtra { table, .. }
+        | Difference::ColumnChanged { table, .. }
+        | Difference::CheckMissing { table, .. }
+        | Difference::CheckExtra { table, .. }
+        | Difference::IndexMissing { table, .. }
+        | Difference::IndexExtra { table, .. } => table,
+        Difference::ObjectExtra { object } | Difference::ObjectMissing { object } => &object.table,
+    }
+}
+
+/// The package of a table name (see [`Mismatch::package`]).
+fn package_of(schema: &Schema, table: &str) -> Option<PackageName> {
+    if let Some(name) = schema.collections.keys().find(|name| name.table() == table) {
+        return Some(name.package().cloned().unwrap_or_else(PackageName::core));
+    }
+    match table.split_once('_') {
+        None => Some(PackageName::core()),
+        Some((prefix, _)) => {
+            schema.collections.keys().filter_map(|name| name.package()).find(|package| package.as_str() == prefix).cloned()
+        }
+    }
+}
+
+/// Compares the tables of the database, of core and of every package, with the tables that `schema`
+/// wants, by the comparison of the generator. A table that no collection declares is a difference: a
+/// table of a package that was removed from the app is one.
+///
+/// # Errors
+///
+/// [`ShapeCheckError::Mismatch`] with every difference, or a shape that cannot be read or made.
+pub fn check_shape(conn: &Connection, schema: &Schema) -> Result<(), ShapeCheckError> {
+    let current = read_shape(conn).map_err(ShapeCheckError::Read)?;
+    let wanted = wanted_shape(schema).map_err(ShapeCheckError::Wanted)?;
+    let differences = compare(&current, &wanted);
+    if differences.is_empty() {
+        return Ok(());
+    }
+    let differences =
+        differences.into_iter().map(|difference| Mismatch { package: package_of(schema, table_of(&difference)), difference }).collect();
+    Err(ShapeCheckError::Mismatch(ShapeMismatch { differences }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_panic_in_the_work_ends_the_transaction_and_turns_foreign_keys_on() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON; CREATE TABLE t (x);").unwrap();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _: Result<(), RunError> = in_migration_transaction(&conn, &[], |conn| {
+                conn.execute_batch("INSERT INTO t VALUES (1)").unwrap();
+                panic!("boom");
+            });
+        }));
+        assert!(outcome.is_err());
+        assert!(conn.is_autocommit());
+        assert_eq!(foreign_keys(&conn).unwrap(), 1);
+        let rows: i64 = conn.query_row("SELECT count(*) FROM t", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 0, "rolled back");
+    }
+
+    #[test]
+    fn a_file_name_is_four_digits_an_underscore_and_a_name() {
+        assert_eq!(number_of("0001_init.sql"), Some(1));
+        assert_eq!(number_of("0042_a_b9.sql"), Some(42));
+        for bad in ["001_x.sql", "0001x.sql", "0001_.sql", "0001_X.sql", "0001_x.sq", "０001_x.sql", "0001_x-y.sql"] {
+            assert_eq!(number_of(bad), None, "{bad}");
+        }
+    }
+}

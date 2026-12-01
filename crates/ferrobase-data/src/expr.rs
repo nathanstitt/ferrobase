@@ -1,11 +1,14 @@
 //! One expression tree for access rules and subscription filters.
 //! It compiles to SQL (for a query) and evaluates in memory (for a change event); both must agree.
-use std::{cmp::Ordering, collections::BTreeSet};
+use std::{cmp::Ordering, collections::BTreeMap};
 
 use serde::{Deserialize, Serialize};
 
 pub use crate::scalar::User;
-use crate::scalar::{Row, Scalar};
+use crate::{
+    scalar::{Row, Scalar},
+    schema::{Field, FieldType},
+};
 
 /// A rule or a filter, in its JSON form: `{"eq": [{"field": "owner"}, {"user": "id"}]}`.
 ///
@@ -61,6 +64,27 @@ pub enum ExprError {
     /// A field, user value or literal where a condition must be.
     #[error("a filter or rule must be a comparison, or and/or/not of comparisons")]
     NotACondition,
+    /// A `json` field as an operand: a rule or a filter cannot compare a JSON value.
+    #[error("field \"{field}\" is a json field; a rule or a filter cannot compare it")]
+    JsonOperand {
+        /// The field.
+        field: String,
+    },
+    /// An ordering operator (`lt`, `lte`, `gt`, `gte`) on a `bool`, `enum` or `relation` field: these
+    /// fields have `eq` and `ne` only.
+    #[error("field \"{field}\" cannot be compared with \"{operator}\"; a bool, enum or relation field has eq and ne only")]
+    OperatorNotAllowed {
+        /// The field.
+        field: String,
+        /// The operator.
+        operator: String,
+    },
+    /// A literal `null` with an ordering operator: an ordering with null is always false, so it is refused.
+    #[error("a null literal cannot be compared with \"{operator}\"; use eq or ne")]
+    NullOrdering {
+        /// The operator.
+        operator: String,
+    },
     /// More than 256 nodes.
     #[error("the expression has more than 256 nodes")]
     TooLarge,
@@ -214,37 +238,78 @@ impl Expr {
         }
     }
 
-    fn check_names(&self, fields: &BTreeSet<String>, allow_user: bool) -> Result<(), ExprError> {
+    fn check_names(&self, fields: &BTreeMap<String, Field>, allow_user: bool) -> Result<(), ExprError> {
         match self {
-            Expr::Field(name) if !fields.contains(name) => Err(ExprError::UnknownField(name.clone())),
+            Expr::Field(name) => match fields.get(name) {
+                None => Err(ExprError::UnknownField(name.clone())),
+                Some(Field { field_type: FieldType::Json, .. }) => Err(ExprError::JsonOperand { field: name.clone() }),
+                Some(_) => Ok(()),
+            },
             Expr::User(_) if !allow_user => Err(ExprError::UserNotAllowed),
             Expr::User(key) if key != "id" => Err(ExprError::UnknownUserValue(key.clone())),
-            Expr::Field(_) | Expr::User(_) | Expr::Value(_) => Ok(()),
-            Expr::Eq(a, b) | Expr::Ne(a, b) | Expr::Lt(a, b) | Expr::Lte(a, b) | Expr::Gt(a, b) | Expr::Gte(a, b) => {
+            Expr::User(_) | Expr::Value(_) => Ok(()),
+            Expr::Eq(a, b) | Expr::Ne(a, b) => {
                 a.check_names(fields, allow_user)?;
                 b.check_names(fields, allow_user)
+            }
+            Expr::Lt(a, b) | Expr::Lte(a, b) | Expr::Gt(a, b) | Expr::Gte(a, b) => {
+                a.check_names(fields, allow_user)?;
+                b.check_names(fields, allow_user)?;
+                let operator = self.operator();
+                for operand in [a, b] {
+                    match &**operand {
+                        Expr::Value(Scalar::Null) => return Err(ExprError::NullOrdering { operator: operator.into() }),
+                        Expr::Field(name)
+                            if fields.get(name).is_some_and(|field| {
+                                matches!(field.field_type, FieldType::Bool | FieldType::Enum(_) | FieldType::Relation { .. })
+                            }) =>
+                        {
+                            return Err(ExprError::OperatorNotAllowed { field: name.clone(), operator: operator.into() });
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(())
             }
             Expr::And(items) | Expr::Or(items) => items.iter().try_for_each(|item| item.check_names(fields, allow_user)),
             Expr::Not(inner) => inner.check_names(fields, allow_user),
         }
     }
 
-    /// Checks the tree against a collection: its shape and size; each field exists; `user` only where it is permitted.
+    /// The name of a comparison's operator in the JSON form; empty for another node.
+    fn operator(&self) -> &'static str {
+        match self {
+            Expr::Eq(..) => "eq",
+            Expr::Ne(..) => "ne",
+            Expr::Lt(..) => "lt",
+            Expr::Lte(..) => "lte",
+            Expr::Gt(..) => "gt",
+            Expr::Gte(..) => "gte",
+            _ => "",
+        }
+    }
+
+    /// Checks the tree against a collection's fields: its shape and size; each field exists and is not
+    /// a `json` field; `user` only where it is permitted; an ordering operator (`lt`, `lte`, `gt`, `gte`)
+    /// has no `bool`, `enum` or `relation` field and no `null` literal as an operand. A literal of another
+    /// type than its field (a text field with a number) is allowed: the comparison is false.
     ///
     /// # Errors
     ///
     /// The first problem found.
-    pub fn check(&self, fields: &BTreeSet<String>, allow_user: bool) -> Result<(), ExprError> {
+    pub fn check(&self, fields: &BTreeMap<String, Field>, allow_user: bool) -> Result<(), ExprError> {
         self.check_shape()?;
         self.check_names(fields, allow_user)
     }
 
-    fn operand(&self, row: &Row, user: &User) -> Scalar {
+    /// `None` for a `json` value: a comparison with one is false. `check` refuses a json field in a rule
+    /// or a filter, so this path is a defensive default that a checked tree never reaches.
+    fn operand(&self, row: &Row, user: &User) -> Option<Scalar> {
         match self {
-            Expr::Field(name) => row.get(name).cloned().unwrap_or(Scalar::Null),
-            Expr::User(_) => Scalar::Text(user.id.to_string()),
-            Expr::Value(value) => value.clone(),
-            _ => Scalar::Null,
+            Expr::Field(name) => row.get(name).map_or(Some(Scalar::Null), |value| Scalar::try_from(value).ok()),
+            Expr::User(_) => Some(Scalar::Text(user.id.to_string())),
+            Expr::Value(value) => Some(value.clone()),
+            _ => Some(Scalar::Null),
         }
     }
 
@@ -255,11 +320,12 @@ impl Expr {
     }
 
     fn eval_condition(&self, row: &Row, user: &User) -> bool {
+        let operands = |a: &Expr, b: &Expr| a.operand(row, user).zip(b.operand(row, user));
         let ordered =
-            |a: &Expr, b: &Expr, accept: fn(Ordering) -> bool| compare(&a.operand(row, user), &b.operand(row, user)).is_some_and(accept);
+            |a: &Expr, b: &Expr, accept: fn(Ordering) -> bool| operands(a, b).is_some_and(|(x, y)| compare(&x, &y).is_some_and(accept));
         match self {
-            Expr::Eq(a, b) => equal(&a.operand(row, user), &b.operand(row, user)),
-            Expr::Ne(a, b) => !equal(&a.operand(row, user), &b.operand(row, user)),
+            Expr::Eq(a, b) => operands(a, b).is_some_and(|(x, y)| equal(&x, &y)),
+            Expr::Ne(a, b) => operands(a, b).is_some_and(|(x, y)| !equal(&x, &y)),
             Expr::Lt(a, b) => ordered(a, b, |o| o == Ordering::Less),
             Expr::Lte(a, b) => ordered(a, b, |o| o != Ordering::Greater),
             Expr::Gt(a, b) => ordered(a, b, |o| o == Ordering::Greater),
@@ -343,10 +409,10 @@ impl Expr {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scalar::{Row, Scalar};
+    use crate::scalar::{Row, Scalar, Value};
 
     fn row(pairs: &[(&str, Scalar)]) -> Row {
-        pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()
+        pairs.iter().map(|(k, v)| (k.to_string(), Value::from(v.clone()))).collect()
     }
 
     fn user() -> User {
@@ -391,6 +457,15 @@ mod tests {
     }
 
     #[test]
+    fn a_comparison_with_a_json_value_is_false() {
+        let data: Row = [("data".to_string(), Value::Json(serde_json::json!({"a": 1})))].into();
+        let field = || Box::new(Expr::Field("data".into()));
+        assert!(!Expr::Eq(field(), Box::new(Expr::Value(Scalar::Null))).eval(&data, &user()));
+        assert!(!Expr::Ne(field(), Box::new(Expr::Value(Scalar::Null))).eval(&data, &user()));
+        assert!(!Expr::Lt(field(), Box::new(Expr::Value(Scalar::Int(1)))).eval(&data, &user()));
+    }
+
+    #[test]
     fn empty_and_is_true_and_empty_or_is_false() {
         assert!(Expr::And(vec![]).eval(&Row::new(), &user()));
         assert!(!Expr::Or(vec![]).eval(&Row::new(), &user()));
@@ -405,7 +480,7 @@ mod tests {
 
     #[test]
     fn check_rejects_an_unknown_field_and_a_user_node_in_a_filter() {
-        let fields: std::collections::BTreeSet<String> = ["title".to_string()].into();
+        let fields = text_fields(&["title"]);
         let compare = |operand: Expr| Expr::Eq(Box::new(operand), Box::new(Expr::Value(Scalar::Null)));
         assert_eq!(compare(Expr::Field("nope".into())).check(&fields, true), Err(ExprError::UnknownField("nope".into())));
         assert_eq!(compare(Expr::User("id".into())).check(&fields, false), Err(ExprError::UserNotAllowed));
@@ -424,8 +499,21 @@ mod tests {
         Expr::Eq(Box::new(a), Box::new(b))
     }
 
-    fn fields() -> std::collections::BTreeSet<String> {
-        ["a".to_string()].into()
+    fn text_fields(names: &[&str]) -> BTreeMap<String, Field> {
+        names.iter().map(|name| (name.to_string(), Field { field_type: FieldType::Text, required: false, default: None })).collect()
+    }
+
+    fn fields() -> BTreeMap<String, Field> {
+        text_fields(&["a"])
+    }
+
+    #[test]
+    fn check_refuses_a_json_field_as_an_operand() {
+        let mut fields = fields();
+        fields.insert("data".into(), Field { field_type: FieldType::Json, required: false, default: None });
+        let not_eq = Expr::Not(Box::new(eq(Expr::Field("data".into()), Expr::Value(Scalar::Int(1)))));
+        assert_eq!(not_eq.check(&fields, false), Err(ExprError::JsonOperand { field: "data".into() }));
+        assert_eq!(eq(Expr::Field("a".into()), Expr::Value(Scalar::Int(1))).check(&fields, false), Ok(()));
     }
 
     #[test]
@@ -473,6 +561,121 @@ mod tests {
         for bad in [nested, bare, chain(86), Expr::Value(Scalar::Bool(true))] {
             assert!(!bad.eval(&row(&[("a", Scalar::Int(1))]), &user()));
             assert_eq!(bad.to_sql(&user()), ("(0)".to_string(), vec![]));
+        }
+    }
+
+    fn typed_fields() -> BTreeMap<String, Field> {
+        let field = |field_type: FieldType| Field { field_type, required: false, default: None };
+        let target = crate::names::CollectionName::parse("app/people").unwrap();
+        [
+            ("t", field(FieldType::Text)),
+            ("n", field(FieldType::Int)),
+            ("r", field(FieldType::Real)),
+            ("d", field(FieldType::Date)),
+            ("b", field(FieldType::Bool)),
+            ("e", field(FieldType::Enum(vec!["a".into(), "b".into()]))),
+            ("p", field(FieldType::Relation { target, on_delete: crate::schema::OnDelete::Restrict })),
+            ("j", field(FieldType::Json)),
+        ]
+        .into_iter()
+        .map(|(name, field)| (name.to_string(), field))
+        .collect()
+    }
+
+    type Op = fn(Box<Expr>, Box<Expr>) -> Expr;
+
+    const ORDERING: [(Op, &str); 4] = [(Expr::Lt, "lt"), (Expr::Lte, "lte"), (Expr::Gt, "gt"), (Expr::Gte, "gte")];
+    const EQUALITY: [Op; 2] = [Expr::Eq, Expr::Ne];
+
+    fn compare(op: Op, a: Expr, b: Expr) -> Expr {
+        op(Box::new(a), Box::new(b))
+    }
+
+    fn field(name: &str) -> Expr {
+        Expr::Field(name.into())
+    }
+
+    #[test]
+    fn check_allows_every_comparison_on_text_int_real_and_date() {
+        for name in ["t", "n", "r", "d", "id"] {
+            let mut fields = typed_fields();
+            fields.insert("id".into(), Field { field_type: FieldType::Text, required: true, default: None });
+            for (op, _) in ORDERING {
+                assert_eq!(compare(op, field(name), Expr::Value(Scalar::Int(1))).check(&fields, true), Ok(()), "{name}");
+                assert_eq!(compare(op, Expr::User("id".into()), field(name)).check(&fields, true), Ok(()), "{name}");
+            }
+            for op in EQUALITY {
+                assert_eq!(compare(op, field(name), Expr::Value(Scalar::Int(1))).check(&fields, true), Ok(()), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn check_allows_only_eq_and_ne_on_bool_enum_and_relation() {
+        for name in ["b", "e", "p"] {
+            for op in EQUALITY {
+                assert_eq!(compare(op, field(name), Expr::Value(Scalar::Text("a".into()))).check(&typed_fields(), true), Ok(()));
+                assert_eq!(compare(op, field(name), field("t")).check(&typed_fields(), true), Ok(()));
+            }
+            for (op, operator) in ORDERING {
+                let refused = Err(ExprError::OperatorNotAllowed { field: name.into(), operator: operator.into() });
+                assert_eq!(compare(op, field(name), Expr::Value(Scalar::Int(1))).check(&typed_fields(), true), refused, "{name}");
+                // a two-field comparison follows the stricter field, on either side
+                assert_eq!(compare(op, field("t"), field(name)).check(&typed_fields(), true), refused, "{name}");
+                let nested = Expr::Not(Box::new(Expr::And(vec![compare(op, field(name), Expr::User("id".into()))])));
+                assert_eq!(nested.check(&typed_fields(), true), refused, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn check_refuses_a_json_field_with_every_operator() {
+        for op in EQUALITY.into_iter().chain(ORDERING.map(|(op, _)| op)) {
+            let refused = Err(ExprError::JsonOperand { field: "j".into() });
+            assert_eq!(compare(op, field("j"), Expr::Value(Scalar::Null)).check(&typed_fields(), true), refused);
+            assert_eq!(compare(op, field("t"), field("j")).check(&typed_fields(), true), refused);
+        }
+    }
+
+    #[test]
+    fn check_allows_a_null_literal_with_eq_and_ne_only() {
+        for name in ["t", "n", "b", "e", "p"] {
+            for op in EQUALITY {
+                assert_eq!(compare(op, field(name), Expr::Value(Scalar::Null)).check(&typed_fields(), true), Ok(()), "{name}");
+                assert_eq!(compare(op, Expr::Value(Scalar::Null), field(name)).check(&typed_fields(), true), Ok(()), "{name}");
+            }
+        }
+        for (op, operator) in ORDERING {
+            for (a, b) in [(field("n"), Expr::Value(Scalar::Null)), (Expr::Value(Scalar::Null), field("t"))] {
+                assert_eq!(compare(op, a, b).check(&typed_fields(), true), Err(ExprError::NullOrdering { operator: operator.into() }));
+            }
+        }
+    }
+
+    #[test]
+    fn check_allows_a_literal_of_another_type_and_it_evaluates_false() {
+        // A text field compared with a number is not refused at check time: the typeof guards make it false.
+        let text_with_number = compare(Expr::Eq, field("t"), Expr::Value(Scalar::Int(1)));
+        assert_eq!(text_with_number.check(&typed_fields(), true), Ok(()));
+        assert!(!text_with_number.eval(&row(&[("t", Scalar::Text("1".into()))]), &user()));
+        let number_with_text = compare(Expr::Lt, field("n"), Expr::Value(Scalar::Text("9".into())));
+        assert_eq!(number_with_text.check(&typed_fields(), true), Ok(()));
+        assert!(!number_with_text.eval(&row(&[("n", Scalar::Int(1))]), &user()));
+    }
+
+    #[test]
+    fn null_is_two_valued() {
+        let null_row = row(&[("n", Scalar::Null)]);
+        let one_row = row(&[("n", Scalar::Int(1))]);
+        let is_null = compare(Expr::Eq, field("n"), Expr::Value(Scalar::Null));
+        assert!(is_null.eval(&null_row, &user()) && !is_null.eval(&one_row, &user()));
+        let is_one = compare(Expr::Eq, field("n"), Expr::Value(Scalar::Int(1)));
+        assert!(!is_one.eval(&null_row, &user()));
+        assert!(compare(Expr::Ne, field("n"), Expr::Value(Scalar::Int(1))).eval(&null_row, &user()));
+        for (op, _) in ORDERING {
+            let ordered = compare(op, field("n"), Expr::Value(Scalar::Int(1)));
+            assert!(!ordered.eval(&null_row, &user()));
+            assert!(Expr::Not(Box::new(ordered)).eval(&null_row, &user()), "not of a false comparison is true");
         }
     }
 

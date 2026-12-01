@@ -20,10 +20,17 @@ export interface SubscriptionHandlers {
 
 export type ConnectionStatus = 'connecting' | 'open' | 'closed'
 
+export interface WriteOptions {
+    /** The fields of the written collection that are `json` fields: only they take an array or an object. None when left out. */
+    jsonFields?: ReadonlySet<string>
+}
+
+const NO_JSON_FIELDS: ReadonlySet<string> = new Set()
+
 export interface Connection {
     subscribe(collection: string, where: Expr | null, handlers: SubscriptionHandlers): () => void
     /** Resolves when the write is settled, rejects with a FerrobaseError. */
-    write(ops: WriteOp[]): Promise<void>
+    write(ops: WriteOp[], options?: WriteOptions): Promise<void>
     status(): ConnectionStatus
     close(): void
 }
@@ -65,6 +72,8 @@ export function connect(options: ConnectOptions): Connection {
     let stopped = false
     let attempt = 0
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null
+    // Set when the server refused the user for good: retrying cannot help, so the connection never reopens.
+    let permanentFailure: FerrobaseError | null = null
     // Never reused for the lifetime of the connection, also across sockets.
     let nextId = 1
     // Highest sequence number the server has told us it committed (ready or commit).
@@ -310,8 +319,54 @@ export function connect(options: ConnectOptions): Connection {
         }
     }
 
+    // The server does not know the user: no later attempt can work. Each pending write settles by what
+    // the server is known to have done: a write that it committed (carried) resolves, as on a close by
+    // the caller; a sent write with no answer rejects with unknown_outcome; a write never sent rejects
+    // with the error. Every subscription load fails with the error, it is reported once, and the
+    // connection stays closed.
+    function failPermanently(error: FerrobaseError) {
+        permanentFailure = error
+        stopped = true
+        state = 'closed'
+        isReady = false
+        if (reconnectTimer !== null) {
+            clearTimeout(reconnectTimer)
+            reconnectTimer = null
+        }
+        const ws = socket
+        socket = null
+        subByWireId.clear()
+        awaitedSnapshots.clear()
+        const pending = [...writes.values()]
+        writes.clear()
+        for (const write of pending) {
+            if (write.carried || write.seq !== null) {
+                write.resolve()
+            } else if (write.sent) {
+                write.reject(new FerrobaseError('unknown_outcome', 'The server refused the user before it answered the write; the write may or may not be stored'))
+            } else {
+                write.reject(error)
+            }
+        }
+        const failed = [...subs.values()]
+        subs.clear()
+        for (const sub of failed) {
+            sub.wireId = null
+            const onError = sub.handlers.onError
+            if (onError) {
+                callHandler(() => onError(error))
+            }
+        }
+        report(error)
+        ws?.close()
+    }
+
     function handleError(message: { code: string; message: string; id?: string }) {
         const error = new FerrobaseError(message.code, message.message)
+        if (message.code === 'unknown_user') {
+            failPermanently(error)
+            return
+        }
         const sub = message.id === undefined ? undefined : subByWireId.get(message.id)
         if (sub) {
             snapshotNoLongerAwaited(message.id as string)
@@ -342,6 +397,14 @@ export function connect(options: ConnectOptions): Connection {
 
     return {
         subscribe(collection, where, handlers) {
+            const failure = permanentFailure
+            if (failure) {
+                const onError = handlers.onError
+                if (onError) {
+                    callHandler(() => onError(failure))
+                }
+                return () => {}
+            }
             const key = nextId++
             const sub: Subscription = { collection, where, handlers, wireId: null }
             subs.set(key, sub)
@@ -361,14 +424,17 @@ export function connect(options: ConnectOptions): Connection {
             }
         },
 
-        write(ops) {
+        write(ops, options) {
             if (ops.length === 0) {
                 return Promise.resolve()
             }
             // A value that is not JSON-safe would make a frame the server cannot read.
-            const invalid = checkWriteOps(ops)
+            const invalid = checkWriteOps(ops, options?.jsonFields ?? NO_JSON_FIELDS)
             if (invalid) {
                 return Promise.reject(invalid)
+            }
+            if (permanentFailure) {
+                return Promise.reject(permanentFailure)
             }
             if (state === 'closed') {
                 return Promise.reject(new FerrobaseError('offline', 'The connection is closed'))

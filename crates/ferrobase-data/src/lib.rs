@@ -1,8 +1,9 @@
 //! The data layer of Ferrobase: the schema and its access rules, the expression tree for rules and
-//! filters, and a SQLite database with one writer thread, migrations and a change feed.
+//! filters, and a SQLite database with one writer thread and a change feed.
 //!
-//! A server opens a [`Database`] with a [`Schema`], runs the migrations of each package, checks the
-//! tables, then queries with [`Database::query`] and writes with [`Database::write`]. Each write
+//! A server reads each package's compiled schema with [`Schema::from_compiled`], merges them, opens a
+//! [`Database`] with the merged [`Schema`], runs the migrations and checks the tables through
+//! [`Database::with_writer`] (the runner is in `ferrobase-migrate`), then queries with [`Database::query`] and writes with [`Database::write`]. Each write
 //! batch that commits goes to [`Options::on_commit`] as a [`Commit`].
 mod capture;
 pub mod database;
@@ -12,10 +13,10 @@ pub mod scalar;
 pub mod schema;
 
 pub use database::{
-    Change, Commit, Database, HookError, Hooks, HooksFactory, MigrateError, NoHooks, Op, OpenError, Options, QueryError, Snapshot,
-    TableCheckError, TableProblem, WriteError,
+    Change, Commit, Database, HookError, Hooks, HooksFactory, NoHooks, OldRow, Op, OpenError, Options, QueryError, Snapshot, WriteError,
+    WriterError,
 };
 pub use expr::{Expr, ExprError};
-pub use names::{CollectionName, RowId, UserId};
-pub use scalar::{Row, Scalar, User};
-pub use schema::{Collection, FieldType, Rules, Schema, SchemaError};
+pub use names::{CollectionName, NameError, PackageName, RowId, UserId};
+pub use scalar::{MAX_DATE, MAX_INT, MAX_JSON_DEPTH, NotAScalar, Row, Scalar, StoredValueError, User, Value};
+pub use schema::{Collection, Field, FieldType, Index, OnDelete, Rules, Schema, SchemaError};

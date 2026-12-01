@@ -31,7 +31,7 @@ use tracing::{Instrument, Span, field::Empty};
 
 use crate::{
     matching::event_for,
-    protocol::{ClientMessage, ErrorBody, Event, ServerMessage, parse_failure},
+    protocol::{ClientMessage, ErrorBody, Event, ServerMessage, collection_name, parse_failure},
 };
 
 /// The most commits that one connection's channel holds. A connection whose task falls this far
@@ -210,6 +210,34 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
     tokio::task::spawn_blocking(move || span.in_scope(work)).await
 }
 
+/// The longest part of a user id that an error message shows.
+const SHOWN_ID_LIMIT: usize = 64;
+
+/// A user id as an error message shows it: cut to `SHOWN_ID_LIMIT` characters, control characters replaced.
+fn shown(id: &str) -> String {
+    let mut text: String = id.chars().take(SHOWN_ID_LIMIT).map(|c| if c.is_control() { '?' } else { c }).collect();
+    if id.chars().nth(SHOWN_ID_LIMIT).is_some() {
+        text.push_str("...");
+    }
+    text
+}
+
+/// True when `users` has a row for the id. The read is a query as that user: the rule of `users` lets
+/// a user read the row of that user, so the row is there exactly when the user exists. A schema with no
+/// `users` collection knows no user.
+async fn user_exists(database: &Arc<Database>, user_id: &UserId) -> Result<bool, String> {
+    let users = CollectionName::parse("users").map_err(|failure| failure.to_string())?;
+    if !database.schema().collections.contains_key(&users) {
+        return Ok(false);
+    }
+    let (database, user) = (database.clone(), User { id: user_id.clone() });
+    match blocking(move || database.query(&user, &users, None)).await {
+        Ok(Ok(snapshot)) => Ok(!snapshot.rows.is_empty()),
+        Ok(Err(failure)) => Err(failure.to_string()),
+        Err(failure) => Err(failure.to_string()),
+    }
+}
+
 /// Records a failure's code on the current span and logs it once: a storage error or a failed task
 /// is an error; any other code is the client's mistake or a rule, which is normal.
 fn record_failure(code: &str, message: &str) {
@@ -272,6 +300,17 @@ impl Connection {
             Ok(database) => database,
             Err(message) => return vec![message],
         };
+        match user_exists(&database, &user_id).await {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::debug!(user.id = %user_id, code = "unknown_user", "refused");
+                return vec![error("unknown_user", format!("unknown user \"{}\"", shown(user_id.as_str())), None)];
+            }
+            Err(message) => {
+                tracing::error!(error = %message, "cannot look up the user");
+                return vec![error("storage", message, None)];
+            }
+        }
         let (registration, commits) = self.hub.register(self.id);
         let seq = match blocking(move || database.seq()).await {
             Ok(Ok(seq)) => seq,
@@ -292,7 +331,7 @@ impl Connection {
         vec![ServerMessage::Ready { seq }]
     }
 
-    async fn subscribe(&mut self, id: String, collection: CollectionName, filter: Option<Expr>) -> Vec<ServerMessage> {
+    async fn subscribe(&mut self, id: String, address: String, filter: Option<Expr>) -> Vec<ServerMessage> {
         let database = match self.database() {
             Ok(database) => database,
             Err(message) => return vec![message],
@@ -303,10 +342,16 @@ impl Connection {
             record_failure("invalid_message", &message);
             return vec![error("invalid_message", message, Some(id))];
         }
-        let Some(definition) = database.schema().collections.get(&collection) else {
-            let message = format!("unknown collection \"{collection}\"");
+        let unknown = |message: String| {
             record_failure("unknown_collection", &message);
-            return vec![error("unknown_collection", message, Some(id))];
+            vec![error("unknown_collection", message, Some(id.clone()))]
+        };
+        let collection = match collection_name(&address) {
+            Ok(collection) => collection,
+            Err(failure) => return unknown(failure.to_string()),
+        };
+        let Some(definition) = database.schema().collections.get(&collection) else {
+            return unknown(format!("unknown collection \"{collection}\""));
         };
         let read_rule = definition.rules.read.clone();
         let user = session.user.clone();
@@ -338,7 +383,19 @@ impl Connection {
         };
         let Some(session) = self.session.as_ref() else { return Vec::new() };
         let user = session.user.clone();
-        let ops: Vec<Op> = ops.into_iter().map(Op::from).collect();
+        let ops = match ops.into_iter().map(Op::try_from).collect::<Result<Vec<Op>, _>>() {
+            Ok(ops) => ops,
+            Err(failure) => {
+                let message = failure.to_string();
+                record_failure("unknown_collection", &message);
+                return vec![ServerMessage::WriteResult {
+                    id,
+                    ok: false,
+                    seq: None,
+                    error: Some(ErrorBody { code: "unknown_collection".into(), message }),
+                }];
+            }
+        };
         let result = blocking(move || database.write(&user, ops)).await;
         let (code, message) = match result {
             Ok(Ok(seq)) => {

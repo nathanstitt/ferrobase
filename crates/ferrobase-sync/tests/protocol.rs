@@ -6,35 +6,44 @@ use ferrobase_sync::test_support::{Client, TestServer, start, start_with_commit_
 use serde_json::{Value, json};
 
 const SCHEMA: &str = r#"{
+    "formatVersion": 1,
     "collections": {
         "notes": {
-            "fields": { "id": "text", "title": "text", "private": "bool", "owner": "text" },
+            "fields": {
+                "title": { "type": "text", "required": true },
+                "private": { "type": "bool", "required": true },
+                "owner": { "type": "text", "required": true }
+            },
+            "indexes": [],
             "rules": {
                 "read": { "or": [{ "eq": [{ "field": "private" }, { "value": false }] }, { "eq": [{ "field": "owner" }, { "user": "id" }] }] },
                 "create": { "eq": [{ "field": "owner" }, { "user": "id" }] },
                 "update": { "eq": [{ "field": "owner" }, { "user": "id" }] },
                 "delete": { "eq": [{ "field": "owner" }, { "user": "id" }] }
             }
+        },
+        "docs": {
+            "fields": { "data": { "type": "json", "required": false } },
+            "indexes": [],
+            "rules": { "read": { "eq": [{ "field": "id" }, { "field": "id" }] }, "create": { "and": [] }, "update": null, "delete": null }
         }
     }
 }"#;
-
-const MIGRATION: &str = "CREATE TABLE notes (id TEXT PRIMARY KEY, title TEXT NOT NULL, private INTEGER NOT NULL, owner TEXT NOT NULL, _version INTEGER NOT NULL DEFAULT 1);";
 
 fn no_hooks() -> HooksFactory {
     Box::new(|| Box::new(NoHooks) as Box<dyn Hooks>)
 }
 
 async fn serve() -> TestServer {
-    start(SCHEMA, MIGRATION, no_hooks()).await
+    start(SCHEMA, no_hooks()).await
 }
 
 fn insert(id: &str, title: &str, owner: &str, private: bool) -> Value {
-    json!([{"op": "insert", "collection": "notes", "row": {"id": id, "title": title, "private": private, "owner": owner}}])
+    json!([{"op": "insert", "collection": "notes/notes", "row": {"id": id, "title": title, "private": private, "owner": owner}}])
 }
 
 async fn subscribe(client: &mut Client, id: &str, filter: Value) -> Value {
-    client.send(json!({"t": "sub", "id": id, "collection": "notes", "where": filter})).await;
+    client.send(json!({"t": "sub", "id": id, "collection": "notes/notes", "where": filter})).await;
     client.next().await
 }
 
@@ -42,7 +51,7 @@ async fn subscribe(client: &mut Client, id: &str, filter: Value) -> Value {
 async fn a_message_before_hello_gets_not_ready() {
     let server = serve().await;
     let mut client = Client::connect_raw(server.port).await;
-    client.send(json!({"t": "sub", "id": "s1", "collection": "notes"})).await;
+    client.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes"})).await;
     let error = client.next().await;
     assert_eq!((error["t"].as_str(), error["code"].as_str()), (Some("error"), Some("not_ready")), "{error}");
     client.send(json!({"t": "hello", "userId": "alice"})).await;
@@ -98,7 +107,7 @@ async fn a_private_note_is_hidden_then_shown_then_hidden() {
     subscribe(&mut bob, "s1", Value::Null).await;
     alice.write("w1", insert("n1", "a", "alice", true)).await;
     assert_eq!(bob.next().await, json!({"t": "commit", "seq": 1}));
-    let update = |private: bool| json!([{"op": "update", "collection": "notes", "id": "n1", "set": {"private": private}}]);
+    let update = |private: bool| json!([{"op": "update", "collection": "notes/notes", "id": "n1", "set": {"private": private}}]);
     alice.write("w2", update(false)).await;
     let shown = bob.next().await;
     assert_eq!((shown["t"].clone(), shown["event"].clone(), shown["seq"].clone()), (json!("change"), json!("insert"), json!(2)), "{shown}");
@@ -147,10 +156,13 @@ async fn bad_messages_get_an_error_and_the_connection_stays_open() {
     client.send(json!({"t": "sub", "id": "s1", "collection": "nope"})).await;
     let unknown = client.next().await;
     assert_eq!((unknown["code"].clone(), unknown["id"].clone()), (json!("unknown_collection"), json!("s1")), "{unknown}");
-    client.send(json!({"t": "sub", "id": "s2", "collection": "notes", "where": {"eq": [{"field": "owner"}, {"user": "id"}]}})).await;
+    client.send(json!({"t": "sub", "id": "s1b", "collection": "Not/An/Address"})).await;
+    let unparsed = client.next().await;
+    assert_eq!((unparsed["code"].clone(), unparsed["id"].clone()), (json!("unknown_collection"), json!("s1b")), "{unparsed}");
+    client.send(json!({"t": "sub", "id": "s2", "collection": "notes/notes", "where": {"eq": [{"field": "owner"}, {"user": "id"}]}})).await;
     let with_user = client.next().await;
     assert_eq!((with_user["code"].clone(), with_user["id"].clone()), (json!("invalid_expression"), json!("s2")), "{with_user}");
-    client.send(json!({"t": "sub", "id": "s3", "collection": "notes", "where": {"eq": [{"field": "nope"}, {"value": 1}]}})).await;
+    client.send(json!({"t": "sub", "id": "s3", "collection": "notes/notes", "where": {"eq": [{"field": "nope"}, {"value": 1}]}})).await;
     assert_eq!(client.next().await["code"], "invalid_expression");
     client.send(json!({"t": "hello", "userId": "alice"})).await;
     assert_eq!(client.next().await["code"], "invalid_message");
@@ -158,11 +170,12 @@ async fn bad_messages_get_an_error_and_the_connection_stays_open() {
 }
 
 #[tokio::test]
-async fn a_write_that_does_not_parse_gets_a_write_result_with_its_id() {
+async fn a_write_with_a_bad_row_value_or_a_bad_shape_gets_a_write_result_with_its_id() {
     let server = serve().await;
     let mut client = Client::connect(server.port, "alice").await;
+    // An array parses as a row value; the write path refuses it for a text field.
     client
-        .send(json!({"t": "write", "id": "w1", "ops": [{"op": "insert", "collection": "notes", "row": {"id": "n1", "title": ["x"], "private": false, "owner": "alice"}}]}))
+        .send(json!({"t": "write", "id": "w1", "ops": [{"op": "insert", "collection": "notes/notes", "row": {"id": "n1", "title": ["x"], "private": false, "owner": "alice"}}]}))
         .await;
     let result = client.next().await;
     assert_eq!(
@@ -197,7 +210,7 @@ async fn a_frame_with_an_unknown_key_gets_invalid_message_with_its_id() {
     client.send(json!({"t": "hello", "userId": "alice"})).await;
     assert_eq!(client.next().await["t"], "ready");
 
-    client.send(json!({"t": "sub", "id": "s1", "collection": "notes", "where": null, "limit": 5})).await;
+    client.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null, "limit": 5})).await;
     let error = client.next().await;
     assert_eq!(
         (error["t"].as_str(), error["code"].as_str(), error["id"].as_str()),
@@ -210,8 +223,8 @@ async fn a_frame_with_an_unknown_key_gets_invalid_message_with_its_id() {
 
     let results = [
         json!({"t": "write", "id": "w1", "ops": [], "atomic": true}),
-        json!({"t": "write", "id": "w2", "ops": [{"op": "insert", "collection": "notes", "row": {"id": "n1", "title": "a", "private": false, "owner": "alice"}, "upsert": true}]}),
-        json!({"t": "write", "id": "w3", "ops": [{"op": "delete", "collection": "notes", "id": "n1", "soft": true}]}),
+        json!({"t": "write", "id": "w2", "ops": [{"op": "insert", "collection": "notes/notes", "row": {"id": "n1", "title": "a", "private": false, "owner": "alice"}, "upsert": true}]}),
+        json!({"t": "write", "id": "w3", "ops": [{"op": "delete", "collection": "notes/notes", "id": "n1", "soft": true}]}),
     ];
     for (index, frame) in results.into_iter().enumerate() {
         client.send(frame).await;
@@ -230,10 +243,10 @@ async fn a_frame_with_an_unknown_key_gets_invalid_message_with_its_id() {
 #[tokio::test]
 async fn an_endless_hook_fails_one_write_and_the_next_one_works() {
     const BUNDLE: &str =
-        "globalThis.__ferrobaseHooks = { notes: { beforeCreate(row) { if (row.title === 'loop') { for (;;) {} } return row } } }";
+        "globalThis.__ferrobaseHooks = { 'notes/notes': { beforeCreate(row) { if (row.title === 'loop') { for (;;) {} } return row } } }";
     let hooks: HooksFactory =
         Box::new(|| Box::new(ferrobase_js::HookRuntime::new(BUNDLE, Duration::from_millis(100)).unwrap()) as Box<dyn Hooks>);
-    let server = start(SCHEMA, MIGRATION, hooks).await;
+    let server = start(SCHEMA, hooks).await;
     let mut alice = Client::connect(server.port, "alice").await;
     let stuck = alice.write("w1", insert("n1", "loop", "alice", false)).await;
     assert_eq!((stuck["ok"].clone(), stuck["error"]["code"].clone()), (json!(false), json!("hook_timeout")), "{stuck}");
@@ -270,7 +283,7 @@ async fn a_snapshot_and_later_changes_do_not_overlap() {
     });
     tokio::time::sleep(Duration::from_millis(5)).await;
     // Bob has said hello, so commit markers of the running writes come before the snapshot.
-    bob.send(json!({"t": "sub", "id": "s1", "collection": "notes"})).await;
+    bob.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes"})).await;
     let snapshot = loop {
         let message = bob.next().await;
         if message["t"] == "snapshot" {
@@ -303,7 +316,7 @@ async fn commits_that_wait_behind_a_slow_snapshot_are_not_sent_twice() {
     let server = serve().await;
     let mut alice = Client::connect(server.port, "alice").await;
     let mut bob = Client::connect(server.port, "bob").await;
-    let filler: Vec<Value> = (0..3000).map(|n| json!({"op": "insert", "collection": "notes", "row": {"id": format!("f{n}"), "title": "filler", "private": false, "owner": "alice"}})).collect();
+    let filler: Vec<Value> = (0..3000).map(|n| json!({"op": "insert", "collection": "notes/notes", "row": {"id": format!("f{n}"), "title": "filler", "private": false, "owner": "alice"}})).collect();
     assert_eq!(alice.write("fill", Value::Array(filler)).await["ok"], true);
     assert_eq!(alice.next().await["t"], "commit");
     for round in 0..10 {
@@ -321,8 +334,9 @@ async fn commits_that_wait_behind_a_slow_snapshot_are_not_sent_twice() {
                 (alice, last)
             }
         });
-        bob.send(json!({"t": "sub", "id": "a", "collection": "notes"})).await;
-        bob.send(json!({"t": "sub", "id": "b", "collection": "notes", "where": {"eq": [{"field": "title"}, {"value": title}]}})).await;
+        bob.send(json!({"t": "sub", "id": "a", "collection": "notes/notes"})).await;
+        bob.send(json!({"t": "sub", "id": "b", "collection": "notes/notes", "where": {"eq": [{"field": "title"}, {"value": title}]}}))
+            .await;
         let (returned, last) = writes.await.unwrap();
         alice = returned;
         let mut ids: Vec<String> = Vec::new();
@@ -351,9 +365,11 @@ async fn commits_that_wait_behind_a_slow_snapshot_are_not_sent_twice() {
 #[tokio::test]
 async fn a_connection_that_ends_leaves_the_hub() {
     let server = serve().await;
+    let users: Vec<String> = (0..50).map(|n| format!("u{n}")).collect();
+    server.add_users(&users);
     let mut clients = Vec::new();
-    for n in 0..50 {
-        clients.push(Client::connect(server.port, &format!("u{n}")).await);
+    for user in &users {
+        clients.push(Client::connect(server.port, user).await);
     }
     assert_eq!(server.hub.connection_count(), 50);
     drop(clients);
@@ -396,7 +412,7 @@ const COMMIT_BUFFER: usize = 4;
 
 #[tokio::test]
 async fn a_connection_that_does_not_read_is_closed_and_the_others_get_every_commit() {
-    let server = start_with_commit_buffer(SCHEMA, MIGRATION, no_hooks(), COMMIT_BUFFER).await;
+    let server = start_with_commit_buffer(SCHEMA, no_hooks(), COMMIT_BUFFER).await;
     let mut slow = Client::connect(server.port, "bob").await;
     assert_eq!(subscribe(&mut slow, "s1", Value::Null).await["t"], "snapshot");
     let mut fast = Client::connect(server.port, "alice").await;
@@ -417,4 +433,409 @@ async fn a_connection_that_does_not_read_is_closed_and_the_others_get_every_comm
     assert_eq!(server.hub.connection_count(), 1);
     let received = slow.read_until_closed().await;
     assert!(received < 2 * usize::try_from(FLOOD).unwrap(), "the slow client got all {received} messages");
+}
+
+#[tokio::test]
+async fn a_write_to_an_address_that_does_not_parse_is_unknown_collection_and_stores_nothing() {
+    let server = serve().await;
+    let mut client = Client::connect(server.port, "alice").await;
+    let ops = json!([
+        {"op": "insert", "collection": "notes/notes", "row": {"id": "n1", "title": "a", "private": false, "owner": "alice"}},
+        {"op": "delete", "collection": "notes/Notes", "id": "n1"}
+    ]);
+    let result = client.write("w1", ops).await;
+    assert_eq!((result["ok"].clone(), result["error"]["code"].clone()), (json!(false), json!("unknown_collection")), "{result}");
+    assert!(result["error"]["message"].as_str().unwrap().contains("notes/Notes"), "{result}");
+    assert_eq!(subscribe(&mut client, "s1", Value::Null).await["rows"], json!([]));
+}
+
+#[tokio::test]
+async fn a_filter_that_names_a_json_field_is_an_invalid_expression() {
+    let server = serve().await;
+    let mut client = Client::connect(server.port, "alice").await;
+    client
+        .send(json!({"t": "sub", "id": "s1", "collection": "notes/docs", "where": {"not": {"eq": [{"field": "data"}, {"value": 1}]}}}))
+        .await;
+    let refused = client.next().await;
+    assert_eq!((refused["code"].clone(), refused["id"].clone()), (json!("invalid_expression"), json!("s1")), "{refused}");
+    assert!(refused["message"].as_str().unwrap().contains("data"), "{refused}");
+    client.send(json!({"t": "sub", "id": "s2", "collection": "notes/docs", "where": null})).await;
+    assert_eq!(client.next().await["t"], "snapshot");
+}
+
+#[tokio::test]
+async fn an_object_for_a_text_field_is_an_invalid_row_that_names_the_field() {
+    let server = serve().await;
+    let mut client = Client::connect(server.port, "alice").await;
+    for (index, bad) in [json!({"a": 1}), json!([1, 2])].into_iter().enumerate() {
+        let id = format!("w{index}");
+        let ops =
+            json!([{"op": "insert", "collection": "notes/notes", "row": {"id": "n1", "title": bad, "private": false, "owner": "alice"}}]);
+        let result = client.write(&id, ops).await;
+        assert_eq!((result["ok"].clone(), result["error"]["code"].clone()), (json!(false), json!("invalid_row")), "{result}");
+        assert!(result["error"]["message"].as_str().unwrap().contains("\"title\""), "{result}");
+    }
+    assert_eq!(subscribe(&mut client, "s1", Value::Null).await["rows"], json!([]));
+}
+
+#[tokio::test]
+async fn an_object_for_a_json_field_is_stored_and_reaches_a_snapshot_and_another_connection() {
+    let server = serve().await;
+    let mut alice = Client::connect(server.port, "alice").await;
+    let mut bob = Client::connect(server.port, "bob").await;
+    bob.send(json!({"t": "sub", "id": "s1", "collection": "notes/docs", "where": null})).await;
+    assert_eq!(bob.next().await["rows"], json!([]));
+    let data = json!({"tags": ["a", "b"], "size": 2.5, "nested": {"ok": true, "none": null}});
+    let ops = json!([
+        {"op": "insert", "collection": "notes/docs", "row": {"id": "d1", "data": data}},
+        {"op": "insert", "collection": "notes/docs", "row": {"id": "d2", "data": [1, "two"]}},
+        {"op": "insert", "collection": "notes/docs", "row": {"id": "d3", "data": "text"}},
+        {"op": "insert", "collection": "notes/docs", "row": {"id": "d4", "data": null}}
+    ]);
+    let result = alice.write("w1", ops).await;
+    assert_eq!(result["ok"], true, "{result}");
+    let mut changed = Vec::new();
+    for _ in 0..4 {
+        let change = bob.next().await;
+        assert_eq!((change["t"].clone(), change["event"].clone()), (json!("change"), json!("insert")), "{change}");
+        changed.push(change["row"]["data"].clone());
+    }
+    let expected = vec![data.clone(), json!([1, "two"]), json!("text"), Value::Null];
+    assert_eq!(changed, expected);
+    assert_eq!(bob.next().await, json!({"t": "commit", "seq": 1}));
+    alice.send(json!({"t": "sub", "id": "s2", "collection": "notes/docs", "where": null})).await;
+    let snapshot = loop {
+        let message = alice.next().await;
+        if message["t"] == "snapshot" {
+            break message;
+        }
+    };
+    let stored: Vec<Value> = snapshot["rows"].as_array().unwrap().iter().map(|row| row["data"].clone()).collect();
+    assert_eq!(stored, expected);
+}
+
+fn nested(depth: usize) -> Value {
+    (0..depth).fold(json!(1), |inner, _| json!([inner]))
+}
+
+#[tokio::test]
+async fn a_json_value_nested_too_deep_gets_a_write_result_and_64_deep_is_stored() {
+    let server = serve().await;
+    let mut client = Client::connect(server.port, "alice").await;
+    let insert_doc =
+        |id: &str, depth: usize| json!([{"op": "insert", "collection": "notes/docs", "row": {"id": id, "data": nested(depth)}}]);
+
+    // Deeper than serde_json's recursion limit: the frame does not parse, and the write still settles.
+    let result = client.write("w1", insert_doc("d1", 130)).await;
+    assert_eq!((result["ok"].clone(), result["error"]["code"].clone()), (json!(false), json!("invalid_message")), "{result}");
+
+    let result = client.write("w2", insert_doc("d2", 65)).await;
+    assert_eq!((result["ok"].clone(), result["error"]["code"].clone()), (json!(false), json!("invalid_row")), "{result}");
+    let message = result["error"]["message"].as_str().unwrap();
+    assert!(message.contains("\"data\"") && message.contains("64"), "{result}");
+
+    let result = client.write("w3", insert_doc("d3", 64)).await;
+    assert_eq!(result["ok"], true, "{result}");
+    client.send(json!({"t": "sub", "id": "s1", "collection": "notes/docs", "where": null})).await;
+    let snapshot = loop {
+        let message = client.next().await;
+        if message["t"] == "snapshot" {
+            break message;
+        }
+    };
+    assert_eq!(snapshot["rows"][0]["id"], "d3");
+    assert_eq!(snapshot["rows"][0]["data"], nested(64));
+}
+
+#[tokio::test]
+async fn a_json_value_keeps_its_key_order_and_the_number_text_inside_it() {
+    let server = serve().await;
+    let mut client = Client::connect(server.port, "alice").await;
+    // Sent as text, so that the frame has exactly these numbers and this key order.
+    client
+        .send_text(
+            r#"{"t":"write","id":"w1","ops":[{"op":"insert","collection":"notes/docs","row":{"id":"d1","data":{"b":1,"a":1.50}}},{"op":"insert","collection":"notes/docs","row":{"id":"d2","data":1.50}}]}"#.into(),
+        )
+        .await;
+    let result = client.next().await;
+    assert_eq!((result["t"].clone(), result["ok"].clone()), (json!("writeResult"), json!(true)), "{result}");
+    client.send(json!({"t": "sub", "id": "s1", "collection": "notes/docs", "where": null})).await;
+    let snapshot = loop {
+        let message = client.next().await;
+        if message["t"] == "snapshot" {
+            break message;
+        }
+    };
+    // Inside an object or an array a number keeps its text; a json field's top-level number is read as a number.
+    assert_eq!(snapshot["rows"][0]["data"].to_string(), r#"{"b":1,"a":1.50}"#);
+    assert_eq!(snapshot["rows"][1]["data"].to_string(), "1.5");
+}
+
+// ---- Relations: cascaded deletes and set-null updates reach subscribers (data core 1a, Task 10) ----
+
+/// `kids` hides a private kid from all but its owner. No child can be updated or deleted directly.
+const RELATIONS: &str = r#"{
+    "formatVersion": 1,
+    "collections": {
+        "parents": {
+            "fields": {},
+            "indexes": [],
+            "rules": { "read": { "and": [] }, "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] } }
+        },
+        "kids": {
+            "fields": {
+                "parent": { "type": "relation", "target": "parents", "onDelete": "cascade", "required": true },
+                "private": { "type": "bool", "required": true },
+                "owner": { "type": "text", "required": true }
+            },
+            "indexes": [],
+            "rules": {
+                "read": { "or": [{ "eq": [{ "field": "private" }, { "value": false }] }, { "eq": [{ "field": "owner" }, { "user": "id" }] }] },
+                "create": { "and": [] }, "update": null, "delete": null
+            }
+        },
+        "toys": {
+            "fields": { "parent": { "type": "relation", "target": "parents", "onDelete": "setNull", "required": false } },
+            "indexes": [],
+            "rules": { "read": { "and": [] }, "create": { "and": [] }, "update": null, "delete": null }
+        },
+        "flags": {
+            "fields": {
+                "parent": { "type": "relation", "target": "parents", "onDelete": "cascade", "required": false },
+                "done": { "type": "bool", "required": false }
+            },
+            "indexes": [],
+            "rules": { "read": { "and": [] }, "create": { "and": [] }, "update": null, "delete": null }
+        }
+    }
+}"#;
+
+fn add(collection: &str, row: Value) -> Value {
+    json!({"op": "insert", "collection": format!("notes/{collection}"), "row": row})
+}
+
+fn delete_parent(id: &str) -> Value {
+    json!([{"op": "delete", "collection": "notes/parents", "id": id}])
+}
+
+async fn subscribe_to(client: &mut Client, id: &str, collection: &str, filter: Value) -> Value {
+    client.send(json!({"t": "sub", "id": id, "collection": format!("notes/{collection}"), "where": filter})).await;
+    let snapshot = client.next().await;
+    assert_eq!(snapshot["t"], "snapshot", "{snapshot}");
+    snapshot
+}
+
+/// The `change` frames up to the `commit` of `seq`, as (sub, event, row id), sorted. Every frame before it must be of that seq.
+async fn changes_until_commit(client: &mut Client, seq: u64) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    loop {
+        let message = client.next().await;
+        if message["t"] == "commit" {
+            assert_eq!(message["seq"], seq, "{message}");
+            out.sort();
+            return out;
+        }
+        assert_eq!((message["t"].as_str(), message["seq"].as_u64()), (Some("change"), Some(seq)), "{message}");
+        let id = if message["event"] == "delete" { &message["id"] } else { &message["row"]["id"] };
+        out.push((message["sub"].as_str().unwrap().into(), message["event"].as_str().unwrap().into(), id.as_str().unwrap().into()));
+    }
+}
+
+fn frame(sub: &str, event: &str, id: &str) -> (String, String, String) {
+    (sub.into(), event.into(), id.into())
+}
+
+/// Writes `ops` as Alice and returns the commit's sequence number, after Alice's own frames of earlier commits.
+async fn write_ok(client: &mut Client, id: &str, ops: Value) -> u64 {
+    let result = client.write(id, ops).await;
+    assert_eq!(result["ok"], true, "{result}");
+    result["seq"].as_u64().unwrap()
+}
+
+#[tokio::test]
+async fn a_cascaded_delete_reaches_each_subscriber_of_the_child_for_the_rows_it_could_read() {
+    let server = start(RELATIONS, no_hooks()).await;
+    let mut alice = Client::connect(server.port, "alice").await;
+    let mut bob = Client::connect(server.port, "bob").await;
+    let kid = |id: &str, private: bool| add("kids", json!({"id": id, "parent": "p1", "private": private, "owner": "alice"}));
+    let setup = write_ok(&mut alice, "w1", json!([add("parents", json!({"id": "p1"})), kid("k1", false), kid("k2", true)])).await;
+    assert_eq!(alice.next().await, json!({"t": "commit", "seq": setup}));
+    assert_eq!(bob.next().await, json!({"t": "commit", "seq": setup}));
+    assert_eq!(subscribe_to(&mut bob, "b", "kids", Value::Null).await["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(subscribe_to(&mut alice, "a", "kids", Value::Null).await["rows"].as_array().unwrap().len(), 2);
+
+    // The client that deletes gets its result and the same frames, all before the commit marker.
+    let seq = write_ok(&mut alice, "w2", delete_parent("p1")).await;
+    assert_eq!(changes_until_commit(&mut alice, seq).await, vec![frame("a", "delete", "k1"), frame("a", "delete", "k2")]);
+    assert_eq!(changes_until_commit(&mut bob, seq).await, vec![frame("b", "delete", "k1")], "nothing for a kid Bob could not read");
+    bob.expect_none(Duration::from_millis(200)).await;
+}
+
+#[tokio::test]
+async fn a_set_null_child_is_an_update_with_the_raised_version_or_a_delete_where_it_leaves_the_filter() {
+    let server = start(RELATIONS, no_hooks()).await;
+    let mut alice = Client::connect(server.port, "alice").await;
+    let mut bob = Client::connect(server.port, "bob").await;
+    let setup =
+        write_ok(&mut alice, "w1", json!([add("parents", json!({"id": "p1"})), add("toys", json!({"id": "y1", "parent": "p1"}))])).await;
+    assert_eq!(bob.next().await, json!({"t": "commit", "seq": setup}));
+    subscribe_to(&mut bob, "all", "toys", Value::Null).await;
+    let under_p1 = subscribe_to(&mut bob, "p1", "toys", json!({"eq": [{"field": "parent"}, {"value": "p1"}]})).await;
+    assert_eq!(under_p1["rows"][0]["id"], "y1");
+
+    let seq = write_ok(&mut alice, "w2", delete_parent("p1")).await;
+    let mut updated = None;
+    let mut frames = Vec::new();
+    loop {
+        let message = bob.next().await;
+        if message["t"] == "commit" {
+            assert_eq!(message["seq"], seq);
+            break;
+        }
+        assert_eq!(message["seq"], seq, "{message}");
+        if message["event"] == "update" {
+            updated = Some(message["row"].clone());
+        }
+        let id = if message["event"] == "delete" { &message["id"] } else { &message["row"]["id"] };
+        frames.push(frame(message["sub"].as_str().unwrap(), message["event"].as_str().unwrap(), id.as_str().unwrap()));
+    }
+    frames.sort();
+    assert_eq!(frames, vec![frame("all", "update", "y1"), frame("p1", "delete", "y1")]);
+    let row = updated.unwrap();
+    assert_eq!((row["parent"].clone(), row["_version"].clone()), (Value::Null, json!(2)), "{row}");
+}
+
+#[tokio::test]
+async fn a_cascaded_row_that_does_not_convert_is_deleted_for_every_subscriber_of_its_collection() {
+    let server = start(RELATIONS, no_hooks()).await;
+    let mut alice = Client::connect(server.port, "alice").await;
+    let mut bob = Client::connect(server.port, "bob").await;
+    let setup =
+        write_ok(&mut alice, "w1", json!([add("parents", json!({"id": "p1"})), add("flags", json!({"id": "f1", "parent": "p1"}))])).await;
+    assert_eq!(bob.next().await, json!({"t": "commit", "seq": setup}));
+    subscribe_to(&mut bob, "all", "flags", Value::Null).await;
+    subscribe_to(&mut bob, "other", "flags", json!({"eq": [{"field": "id"}, {"value": "f2"}]})).await;
+    // A bool column holding 2, written past the CHECK and outside capture.
+    server
+        .database
+        .with_writer(|conn| {
+            conn.execute_batch(
+                "PRAGMA ignore_check_constraints = ON; UPDATE notes_flags SET done = 2; PRAGMA ignore_check_constraints = OFF;",
+            )
+        })
+        .unwrap()
+        .unwrap();
+
+    let seq = write_ok(&mut alice, "w2", delete_parent("p1")).await;
+    assert_eq!(changes_until_commit(&mut bob, seq).await, vec![frame("all", "delete", "f1"), frame("other", "delete", "f1")]);
+}
+
+async fn hello_error(client: &mut Client, user: &str) -> Value {
+    client.send(json!({"t": "hello", "userId": user})).await;
+    client.next().await
+}
+
+#[tokio::test]
+async fn a_hello_from_an_unknown_user_gets_unknown_user_and_the_connection_stays_not_ready() {
+    let server = serve().await;
+    let mut client = Client::connect_raw(server.port).await;
+    let error = hello_error(&mut client, "mallory").await;
+    assert_eq!((error["t"].as_str(), error["code"].as_str()), (Some("error"), Some("unknown_user")), "{error}");
+    assert_eq!(server.hub.connection_count(), 0);
+    client.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes"})).await;
+    let error = client.next().await;
+    assert_eq!((error["code"].as_str(), error["id"].as_str()), (Some("not_ready"), Some("s1")), "{error}");
+    client.send(json!({"t": "write", "id": "w1", "ops": insert("n1", "a", "mallory", false)})).await;
+    assert_eq!(client.next().await["code"], "not_ready");
+    let ready = hello_error(&mut client, "alice").await;
+    assert_eq!(ready["t"], "ready", "{ready}");
+    assert_eq!(server.hub.connection_count(), 1);
+}
+
+#[tokio::test]
+async fn the_unknown_user_message_is_short_and_has_no_control_characters() {
+    let server = serve().await;
+    let mut client = Client::connect_raw(server.port).await;
+    let id = format!("x\n\u{1b}[31m{}", "y".repeat(500));
+    let error = hello_error(&mut client, &id).await;
+    assert_eq!(error["code"], "unknown_user", "{error}");
+    let message = error["message"].as_str().unwrap();
+    assert!(!message.chars().any(char::is_control), "{message:?}");
+    assert!(message.contains('x'), "{message:?}");
+    assert!(message.chars().count() < 120, "{message:?}");
+    assert!(!message.contains(&"y".repeat(100)), "{message:?}");
+}
+
+#[tokio::test]
+async fn a_second_hello_on_a_ready_connection_is_refused_and_keeps_the_first_user() {
+    let server = serve().await;
+    let mut alice = Client::connect(server.port, "alice").await;
+    let error = hello_error(&mut alice, "bob").await;
+    assert_eq!((error["code"].as_str(), error.get("id")), (Some("invalid_message"), None), "{error}");
+    // The connection still acts as alice: `users` gives her row, not bob's.
+    alice.send(json!({"t": "sub", "id": "s1", "collection": "users"})).await;
+    let snapshot = alice.next().await;
+    let ids: Vec<&Value> = snapshot["rows"].as_array().unwrap().iter().map(|row| &row["id"]).collect();
+    assert_eq!(ids, vec![&json!("alice")], "{snapshot}");
+}
+
+#[tokio::test]
+async fn a_sub_to_users_gives_the_row_of_the_caller_only() {
+    let server = serve().await;
+    let mut alice = Client::connect(server.port, "alice").await;
+    alice.send(json!({"t": "sub", "id": "s1", "collection": "users"})).await;
+    let snapshot = alice.next().await;
+    assert_eq!(snapshot["t"], "snapshot", "{snapshot}");
+    assert_eq!(snapshot["rows"], json!([{"id": "alice", "_version": 1}]), "{snapshot}");
+}
+
+#[tokio::test]
+async fn a_sub_to_users_that_names_another_user_gives_no_row_and_no_error() {
+    let server = serve().await;
+    let mut alice = Client::connect(server.port, "alice").await;
+    let filter = json!({"eq": [{"field": "id"}, {"value": "bob"}]});
+    alice.send(json!({"t": "sub", "id": "s1", "collection": "users", "where": filter})).await;
+    let snapshot = alice.next().await;
+    assert_eq!((snapshot["t"].as_str(), snapshot["rows"].clone()), (Some("snapshot"), json!([])), "{snapshot}");
+}
+
+#[tokio::test]
+async fn a_client_cannot_insert_update_or_delete_a_user() {
+    let server = serve().await;
+    let mut alice = Client::connect(server.port, "alice").await;
+    let attempts = [
+        json!([{"op": "insert", "collection": "users", "row": {"id": "carol"}}]),
+        json!([{"op": "insert", "collection": "users", "row": {"id": "alice"}}]),
+        json!([{"op": "update", "collection": "users", "id": "alice", "set": {}}]),
+        json!([{"op": "delete", "collection": "users", "id": "alice"}]),
+        json!([{"op": "delete", "collection": "users", "id": "bob"}]),
+    ];
+    for (n, ops) in attempts.into_iter().enumerate() {
+        let result = alice.write(&format!("w{n}"), ops).await;
+        assert_eq!((result["ok"].clone(), result["error"]["code"].clone()), (json!(false), json!("rule_denied")), "{n}: {result}");
+    }
+}
+
+#[tokio::test]
+async fn a_change_to_another_users_row_does_not_reach_a_subscription_to_users() {
+    use ferrobase_data::{Change, CollectionName, Commit, OldRow, Value as Data};
+    use std::{collections::BTreeMap, sync::Arc};
+
+    let server = serve().await;
+    let mut alice = Client::connect(server.port, "alice").await;
+    alice.send(json!({"t": "sub", "id": "s1", "collection": "users"})).await;
+    assert_eq!(alice.next().await["t"], "snapshot");
+    let row = |id: &str, version: i64| -> BTreeMap<String, Data> {
+        BTreeMap::from([("id".to_string(), Data::Text(id.to_string())), ("_version".to_string(), Data::Int(version))])
+    };
+    let change =
+        |id: &str| Change { collection: CollectionName::parse("users").unwrap(), old: OldRow::Row(row(id, 1)), new: Some(row(id, 2)) };
+    // No client can change a user, so the commits are given to the hub by hand, as the writer thread does.
+    let on_commit = server.hub.on_commit();
+    on_commit(Arc::new(Commit { seq: 1, changes: vec![change("bob")] }));
+    assert_eq!(alice.next().await, json!({"t": "commit", "seq": 1}));
+    on_commit(Arc::new(Commit { seq: 2, changes: vec![change("alice")] }));
+    let own = alice.next().await;
+    assert_eq!((own["t"].as_str(), own["row"]["id"].as_str()), (Some("change"), Some("alice")), "{own}");
+    assert_eq!(alice.next().await, json!({"t": "commit", "seq": 2}));
 }

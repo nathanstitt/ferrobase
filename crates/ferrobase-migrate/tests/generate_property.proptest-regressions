@@ -1,0 +1,14 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 35d7de1976b4ff065f3f6ee51fe5f544424c297f610d0f79104ce9b5ecc7c308 # shrinks to Case { collections: 1, schema_seed: 424841083404793589, edits: [(8, 129186369224)], rows_seed: 0, decision_seed: 0 }
+cc 8265cd81a42406c665041bc88f9d3770e047c8296d6e71aed7cbc1cd12ab2d21 # shrinks to Case { collections: 3, schema_seed: 11514245466979418793, edits: [(3, 6874197418428964931)], rows_seed: 15833742029368295567, decision_seed: 0 }
+cc a35a5bb56dd64bdc1567550fac85087e66ac3ae17eacff4a791529034094d309 # shrinks to Case { collections: 1, schema_seed: 16133583762780998438, edits: [(2, 18094008093031173027), (3, 10358923857621511646)], rows_seed: 0, decision_seed: 4235803739543490754 }
+cc 6ce75cd875c208769868c00b199a163727915f779042501d4c2aac3048c1bdb5 # shrinks to Case { collections: 3, schema_seed: 1666259529387885255, edits: [(4, 48573444409), (0, 15917384262490907971)], rows_seed: 421440059286119723, decision_seed: 394134181701172555 }
+cc 195d440f9935bd4cc40730e25c5154efe3de7ffb09a282775874e030a036a3c8 # shrinks to Case { collections: 3, schema_seed: 18092239718708872868, edits: [(11, 0), (2, 4521773966247953481)], rows_seed: 0, decision_seed: 0 }
+cc fb7ee50f1438981a994542183521e47b940dc447f2df3e87c50edca0892b93e5 # shrinks to Case { collections: 3, schema_seed: 15649239065145325265, edits: [(0, 0)], rows_seed: 0, decision_seed: 0 }
+cc 793c4e742ba0594082d5c10d03278d8aa438b47286ca80d9f9409fa181f477d7 # shrinks to Case { collections: 3, schema_seed: 9001242509634885190, edits: [(14, 15207828304387371012)], rows_seed: 17005639076800696009, decision_seed: 4370374905229159002 }
+cc c79b771a7f5002886722fee8cce2843395a9f008b3f757bd8213722a944073b0 # shrinks to Case { collections: 3, schema_seed: 8894587083101364562, edits: [(11, 0), (12, 10252765831531794235), (11, 1936182995934735973)], rows_seed: 552019178590898590, decision_seed: 4996594587817158202 }

@@ -1,0 +1,23 @@
+[package]
+name = "ferrobase-migrate"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+ferrobase-data = { path = "../ferrobase-data" }
+rusqlite.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+# The spy of the foreign-key tests is a SQL function.
+rusqlite = { workspace = true, features = ["functions"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true

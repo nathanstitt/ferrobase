@@ -688,6 +688,7 @@ dependencies = [
  "ferrobase-build",
  "ferrobase-data",
  "ferrobase-js",
+ "ferrobase-migrate",
  "ferrobase-sync",
  "rolldown",
  "rquickjs",
@@ -704,6 +705,7 @@ dependencies = [
 name = "ferrobase-build"
 version = "0.0.1"
 dependencies = [
+ "anyhow",
  "ferrobase-data",
  "ferrobase-js",
  "rolldown",
@@ -736,6 +738,21 @@ dependencies = [
  "ferrobase-data",
  "rquickjs",
  "serde_json",
+ "tempfile",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
+name = "ferrobase-migrate"
+version = "0.0.1"
+dependencies = [
+ "ferrobase-data",
+ "proptest",
+ "rusqlite",
+ "serde_json",
+ "sha2",
+ "tempfile",
  "thiserror",
  "tracing",
 ]
@@ -747,11 +764,13 @@ dependencies = [
  "axum",
  "ferrobase-data",
  "ferrobase-js",
+ "ferrobase-migrate",
  "ferrobase-sync",
  "futures-util",
  "serde",
  "serde_json",
  "tempfile",
+ "thiserror",
  "tokio",
  "tokio-tungstenite",
  "tracing",
@@ -3174,6 +3193,17 @@ name = "sha1"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a978451301f4db1d02937a4ab3ccce137717b81826e79b7d49ffe3244a13c3b8"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.2.17",
+ "digest",
+]
+
+[[package]]
+name = "sha2"
+version = "0.10.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.2.17",

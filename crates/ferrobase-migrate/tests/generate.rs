@@ -1,0 +1,1342 @@
+//! The generator: fixed cases compared with the files under `tests/expected/`, the changes that need a
+//! decision, the data that a table rebuild keeps, literals that look like SQL, every cast, and the
+//! facts about SQLite that the rebuild relies on.
+//!
+//! Every migration runs through [`apply`], which runs statements as the runner does. Set
+//! `FERROBASE_BLESS=1` to write the expected files again; review the diff by eye.
+use std::collections::BTreeMap;
+
+use ferrobase_data::{PackageName, Schema};
+use ferrobase_migrate::{
+    Decisions, Down, GenerateError, Migration, Needed, compare, create_statements, generate, generate_part, parse, read_shape, render,
+    run_statements, wanted_shape,
+};
+use rusqlite::{Connection, types::Value as Sql};
+
+const NO_RULES: &str = r#""rules":{"read":null,"create":null,"update":null,"delete":null}"#;
+
+fn package() -> PackageName {
+    PackageName::parse("notes").expect("package")
+}
+
+/// Core `users` and the given collections of the package `notes`: `(name, fields, indexes)`, each as
+/// the JSON text inside its braces or brackets.
+fn schema(collections: &[(&str, &str, &str)]) -> Schema {
+    let compiled = |package: &PackageName, body: &str| {
+        Schema::from_compiled(package, &format!(r#"{{"formatVersion":1,"collections":{{{body}}}}}"#)).expect("schema")
+    };
+    let mut schema = compiled(&PackageName::core(), &format!(r#""users":{{"fields":{{}},"indexes":[],{NO_RULES}}}"#));
+    let body: Vec<String> = collections
+        .iter()
+        .map(|(name, fields, indexes)| format!(r#""{name}":{{"fields":{{{fields}}},"indexes":[{indexes}],{NO_RULES}}}"#))
+        .collect();
+    schema.merge(compiled(&package(), &body.join(","))).expect("merge");
+    schema.validate().expect("valid");
+    schema
+}
+
+/// One collection `notes` with these fields and indexes.
+fn notes(fields: &str, indexes: &str) -> Schema {
+    schema(&[("notes", fields, indexes)])
+}
+
+/// A database at the canonical DDL of `schema`, with foreign keys on, and these rows.
+fn database(schema: &Schema, rows: &str) -> Connection {
+    let conn = Connection::open_in_memory().expect("open");
+    for name in schema.collections.keys() {
+        for statement in create_statements(schema, &name.table()).expect("ddl") {
+            conn.execute_batch(&statement).unwrap_or_else(|e| panic!("{statement}: {e}"));
+        }
+    }
+    conn.execute_batch(rows).unwrap_or_else(|e| panic!("{rows}: {e}"));
+    conn
+}
+
+/// Runs statements as the runner does, through its own procedure ([`run_statements`]).
+fn apply(conn: &Connection, statements: &[String]) -> Result<(), String> {
+    let result = run_statements(conn, statements).map_err(|e| {
+        let mut text = e.to_string();
+        let mut source = std::error::Error::source(&e);
+        while let Some(cause) = source {
+            text.push_str(&format!(": {cause}"));
+            source = cause.source();
+        }
+        text
+    });
+    let on: i64 = conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0)).expect("pragma");
+    assert_eq!(on, 1, "foreign keys read as on after the transaction");
+    result
+}
+
+/// Each flag is `--name value`; the value may hold spaces.
+fn decisions(flags: &[&str]) -> Decisions {
+    Decisions::from_args(flags.iter().flat_map(|flag| match flag.split_once(' ') {
+        Some((name, value)) => vec![name, value],
+        None => vec![*flag],
+    }))
+    .expect("flags")
+}
+
+fn generated(conn: &Connection, schema: &Schema, flags: &[&str]) -> Result<Option<Migration>, GenerateError> {
+    generate(&read_shape(conn).expect("read"), schema, &package(), &decisions(flags))
+}
+
+fn migration(conn: &Connection, schema: &Schema, flags: &[&str]) -> Migration {
+    generated(conn, schema, flags).unwrap_or_else(|e| panic!("{e}")).expect("a migration")
+}
+
+/// The flags of each `Needed` of a `NeedsDecision`.
+fn needed(conn: &Connection, schema: &Schema, flags: &[&str]) -> Vec<String> {
+    match generated(conn, schema, flags) {
+        Err(GenerateError::NeedsDecision(needed)) => needed.iter().map(Needed::flag).collect(),
+        other => panic!("expected NeedsDecision, got {other:?}"),
+    }
+}
+
+fn error(conn: &Connection, schema: &Schema, flags: &[&str]) -> String {
+    match generated(conn, schema, flags) {
+        Err(error @ GenerateError::NeedsDecision(_)) => panic!("expected another error, got {error}"),
+        Err(error) => error.to_string(),
+        Ok(m) => panic!("expected an error, got {m:?}"),
+    }
+}
+
+fn assert_expected(name: &str, text: &str) {
+    let path = format!("{}/tests/expected/{name}.sql", env!("CARGO_MANIFEST_DIR"));
+    if std::env::var_os("FERROBASE_BLESS").is_some() {
+        std::fs::write(&path, text).expect("write");
+        return;
+    }
+    let expected = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    assert_eq!(text, expected, "the generated file differs from {path}");
+}
+
+fn assert_shape(conn: &Connection, schema: &Schema) {
+    assert_eq!(compare(&read_shape(conn).expect("read"), &wanted_shape(schema).expect("wanted")), []);
+}
+
+fn down_statements(m: &Migration) -> &[String] {
+    match &m.down {
+        Down::Statements(statements) => statements,
+        Down::Omitted(reason) => panic!("no down: {reason}"),
+    }
+}
+
+fn rows(conn: &Connection, sql: &str) -> Vec<Vec<Sql>> {
+    let mut statement = conn.prepare(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    let count = statement.column_count();
+    statement
+        .query_map([], |r| (0..count).map(|i| r.get::<_, Sql>(i)).collect::<Result<Vec<_>, _>>())
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("rows")
+}
+
+/// Every row of the table by `id`, each as a map from column name to value.
+fn table_rows(conn: &Connection, table: &str) -> Vec<BTreeMap<String, Sql>> {
+    let mut statement = conn.prepare(&format!("SELECT * FROM \"{table}\" ORDER BY id")).expect("select");
+    let names: Vec<String> = statement.column_names().into_iter().map(str::to_string).collect();
+    statement
+        .query_map([], |r| names.iter().enumerate().map(|(i, name)| Ok((name.clone(), r.get::<_, Sql>(i)?))).collect())
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("rows")
+}
+
+fn text(value: &str) -> Sql {
+    Sql::Text(value.to_string())
+}
+
+/// The fixed case `name`: a database at `old` with `rows`, the migration to `new` with `flags`, its
+/// file compared with `tests/expected/<name>.sql`, `parse` of the file, `up` applied and the shape
+/// checked, and the generator run again on the result reporting no change.
+fn up_case(name: &str, old: &Schema, rows: &str, new: &Schema, flags: &[&str]) -> (Connection, Migration) {
+    let conn = database(old, rows);
+    let m = migration(&conn, new, flags);
+    let file = render(&m);
+    assert_eq!(render(&migration(&conn, new, flags)), file, "generate is deterministic");
+    assert_expected(name, &file);
+    let parsed = parse(&file).expect("parse");
+    assert_eq!(parsed.up, m.up);
+    assert_eq!(
+        parsed.down.as_deref(),
+        match &m.down {
+            Down::Statements(statements) => Some(statements.as_slice()),
+            Down::Omitted(_) => None,
+        }
+    );
+    apply(&conn, &m.up).expect("up");
+    assert_shape(&conn, new);
+    assert!(generated(&conn, new, &[]).expect("again").is_none(), "the generator sees no change after up");
+    (conn, m)
+}
+
+/// Applies the down of `m` and checks that the shape is `old` again.
+fn down_case(conn: &Connection, m: &Migration, old: &Schema) {
+    apply(conn, down_statements(m)).expect("down");
+    assert_shape(conn, old);
+}
+
+const TITLE: &str = r#""title": {"type": "text", "required": true}"#;
+const USERS_ROWS: &str = "INSERT INTO users (id) VALUES ('u1'), ('u2');";
+
+// ---------------------------------------------------------------------------------------------------
+// What it writes.
+
+const EVERY_FIELD: &str = r#"
+    "title": {"type": "text", "required": true},
+    "count": {"type": "int", "required": false, "default": 0},
+    "score": {"type": "real", "required": false},
+    "pinned": {"type": "bool", "required": false, "default": false},
+    "due": {"type": "date", "required": false},
+    "state": {"type": "enum", "values": ["draft", "done"], "required": false, "default": "draft"},
+    "data": {"type": "json", "required": false},
+    "owner": {"type": "relation", "target": "users", "onDelete": "cascade", "required": true},
+    "parent": {"type": "relation", "target": "notes", "onDelete": "setNull", "required": false}"#;
+
+#[test]
+fn a_new_table_with_every_field_type() {
+    let old = schema(&[]);
+    let new = notes(EVERY_FIELD, r#"{"fields": ["owner"], "unique": false}, {"fields": ["owner", "title"], "unique": true}"#);
+    let (conn, m) = up_case("new_table", &old, USERS_ROWS, &new, &[]);
+    assert_eq!(m.loses_on_up, Vec::<String>::new());
+    assert_eq!(m.loses_on_down, ["notes_notes"]);
+    conn.execute_batch("INSERT INTO notes_notes (id, title, owner) VALUES ('n1', 't', 'u1')").expect("insert");
+    down_case(&conn, &m, &old);
+    assert_eq!(rows(&conn, "SELECT id FROM users ORDER BY id"), [[text("u1")], [text("u2")]]);
+}
+
+const NOTE_ROWS: &str = "INSERT INTO notes_notes (id, title) VALUES ('n1', 'a'), ('n2', 'b');";
+
+#[test]
+fn a_nullable_column_is_added_in_place() {
+    let old = notes(TITLE, "");
+    let new = notes(&format!(r#"{TITLE}, "due": {{"type": "date", "required": false}}"#), "");
+    let (conn, m) = up_case("add_nullable_column", &old, NOTE_ROWS, &new, &[]);
+    assert_eq!(
+        m.up,
+        [
+            r#"ALTER TABLE "notes_notes" ADD COLUMN "due" INTEGER CONSTRAINT "ck_notes_notes_due" CHECK ("due" BETWEEN -8640000000000000 AND 8640000000000000);"#
+        ]
+    );
+    assert_eq!(
+        rows(&conn, "SELECT id, title, due FROM notes_notes ORDER BY id"),
+        [[text("n1"), text("a"), Sql::Null], [text("n2"), text("b"), Sql::Null]]
+    );
+    assert_eq!(m.loses_on_down, ["notes_notes.due"]);
+    down_case(&conn, &m, &old);
+    assert_eq!(rows(&conn, "SELECT id, title FROM notes_notes ORDER BY id"), [[text("n1"), text("a")], [text("n2"), text("b")]]);
+}
+
+#[test]
+fn a_column_with_a_default_is_added_in_place() {
+    let old = notes(TITLE, "");
+    let new = notes(&format!(r#"{TITLE}, "pinned": {{"type": "bool", "required": false, "default": false}}"#), "");
+    let (conn, m) = up_case("add_default_column", &old, NOTE_ROWS, &new, &[]);
+    assert_eq!(m.up.len(), 1);
+    assert_eq!(rows(&conn, "SELECT pinned FROM notes_notes ORDER BY id"), [[Sql::Integer(0)], [Sql::Integer(0)]]);
+    down_case(&conn, &m, &old);
+}
+
+const TITLE_AND_DUE: &str = r#""title": {"type": "text", "required": true}, "due": {"type": "date", "required": false}"#;
+
+#[test]
+fn an_index_is_added_and_another_dropped_in_place() {
+    let old = notes(TITLE_AND_DUE, r#"{"fields": ["title"], "unique": false}"#);
+    let new = notes(TITLE_AND_DUE, r#"{"fields": ["due", "title"], "unique": false}"#);
+    let (conn, m) = up_case("add_and_drop_index", &old, NOTE_ROWS, &new, &[]);
+    assert_eq!(
+        m.up,
+        [r#"DROP INDEX "ix_notes_notes:title";"#, r#"CREATE INDEX "ix_notes_notes:due,title" ON "notes_notes" ("due", "title");"#]
+    );
+    down_case(&conn, &m, &old);
+}
+
+#[test]
+fn a_unique_index_is_added_in_place_and_fails_at_run_time_on_duplicates() {
+    let old = notes(TITLE, "");
+    let new = notes(TITLE, r#"{"fields": ["title"], "unique": true}"#);
+    let (conn, m) = up_case("unique_index", &old, NOTE_ROWS, &new, &[]);
+    assert_eq!(m.up, [r#"CREATE UNIQUE INDEX "ix_notes_notes:title" ON "notes_notes" ("title");"#]);
+    down_case(&conn, &m, &old);
+    // Two rows with one title: the migration fails and rolls back.
+    conn.execute_batch("UPDATE notes_notes SET title = 'a'").expect("update");
+    let error = apply(&conn, &m.up).expect_err("duplicates");
+    assert!(error.contains("UNIQUE constraint failed"), "{error}");
+    assert_shape(&conn, &old);
+}
+
+const COUNT_ROWS: &str = "INSERT INTO notes_notes (id, count) VALUES ('n1', 1), ('n2', NULL), ('n3', 42);";
+
+#[test]
+fn a_type_change_rebuilds_the_table_with_a_cast() {
+    let old = notes(r#""count": {"type": "int", "required": false}"#, "");
+    let new = notes(r#""count": {"type": "text", "required": false}"#, "");
+    let (conn, m) = up_case("type_change", &old, COUNT_ROWS, &new, &["--allow-cast notes.count"]);
+    assert_eq!(rows(&conn, "SELECT count FROM notes_notes ORDER BY id"), [[text("1")], [Sql::Null], [text("42")]]);
+    // text to int can lose values: the down says so.
+    assert_eq!(m.loses_on_up, Vec::<String>::new());
+    assert_eq!(m.loses_on_down, ["notes_notes.count"]);
+    down_case(&conn, &m, &old);
+    assert_eq!(rows(&conn, "SELECT count FROM notes_notes ORDER BY id"), [[Sql::Integer(1)], [Sql::Null], [Sql::Integer(42)]]);
+}
+
+#[test]
+fn a_field_that_becomes_required_is_backfilled() {
+    let old = notes(r#""title": {"type": "text", "required": false}"#, "");
+    let new = notes(TITLE, "");
+    let rows_sql = "INSERT INTO notes_notes (id, title) VALUES ('n1', 'a'), ('n2', NULL);";
+    let (conn, m) = up_case("required", &old, rows_sql, &new, &[r#"--backfill notes.title="untitled""#]);
+    assert_eq!(rows(&conn, "SELECT title FROM notes_notes ORDER BY id"), [[text("a")], [text("untitled")]]);
+    down_case(&conn, &m, &old);
+    assert_eq!(rows(&conn, "SELECT title FROM notes_notes ORDER BY id"), [[text("a")], [text("untitled")]]);
+}
+
+#[test]
+fn a_new_default_rebuilds_the_table() {
+    let old = notes(r#""count": {"type": "int", "required": false, "default": 0}"#, "");
+    let new = notes(r#""count": {"type": "int", "required": false, "default": 5}"#, "");
+    let (conn, m) = up_case("default_change", &old, "INSERT INTO notes_notes (id, count) VALUES ('n1', 3);", &new, &[]);
+    conn.execute_batch("INSERT INTO notes_notes (id) VALUES ('n2')").expect("insert");
+    assert_eq!(rows(&conn, "SELECT count FROM notes_notes ORDER BY id"), [[Sql::Integer(3)], [Sql::Integer(5)]]);
+    down_case(&conn, &m, &old);
+    assert_eq!(rows(&conn, "SELECT count FROM notes_notes ORDER BY id"), [[Sql::Integer(3)], [Sql::Integer(5)]]);
+}
+
+#[test]
+fn a_new_relation_target_rebuilds_the_table() {
+    let lists = ("lists", "", "");
+    let old =
+        schema(&[("notes", r#""owner": {"type": "relation", "target": "users", "onDelete": "restrict", "required": false}"#, ""), lists]);
+    let new =
+        schema(&[("notes", r#""owner": {"type": "relation", "target": "lists", "onDelete": "restrict", "required": false}"#, ""), lists]);
+    let rows_sql = "INSERT INTO users (id) VALUES ('l1'); INSERT INTO notes_lists (id) VALUES ('l1');
+                    INSERT INTO notes_notes (id, owner) VALUES ('n1', 'l1'), ('n2', NULL);";
+    let (conn, m) = up_case("relation_target", &old, rows_sql, &new, &[]);
+    assert_eq!(rows(&conn, "SELECT \"table\" FROM pragma_foreign_key_list('notes_notes')"), [[text("notes_lists")]]);
+    assert_eq!(rows(&conn, "SELECT owner FROM notes_notes ORDER BY id"), [[text("l1")], [Sql::Null]]);
+    down_case(&conn, &m, &old);
+    assert_eq!(rows(&conn, "SELECT owner FROM notes_notes ORDER BY id"), [[text("l1")], [Sql::Null]]);
+}
+
+#[test]
+fn a_new_delete_action_rebuilds_the_table() {
+    let old = notes(r#""owner": {"type": "relation", "target": "users", "onDelete": "cascade", "required": false}"#, "");
+    let new = notes(r#""owner": {"type": "relation", "target": "users", "onDelete": "setNull", "required": false}"#, "");
+    let rows_sql = format!("{USERS_ROWS} INSERT INTO notes_notes (id, owner) VALUES ('n1', 'u1');");
+    let (conn, m) = up_case("delete_action", &old, &rows_sql, &new, &[]);
+    down_case(&conn, &m, &old);
+    // The cascade of the old shape is enforced again.
+    conn.execute_batch("DELETE FROM users WHERE id = 'u1'").expect("delete");
+    assert_eq!(rows(&conn, "SELECT count(*) FROM notes_notes"), [[Sql::Integer(0)]]);
+}
+
+const STATE: &str = r#""state": {"type": "enum", "values": ["draft", "done"], "required": false, "default": "draft"}"#;
+const STATE_MORE: &str = r#""state": {"type": "enum", "values": ["draft", "done", "archived"], "required": false, "default": "draft"}"#;
+
+#[test]
+fn a_new_enum_value_rebuilds_the_table_and_the_down_fills_the_old_default() {
+    let old = notes(STATE, "");
+    let new = notes(STATE_MORE, "");
+    let (conn, m) = up_case("enum_values", &old, "INSERT INTO notes_notes (id, state) VALUES ('n1', 'done');", &new, &[]);
+    conn.execute_batch("INSERT INTO notes_notes (id, state) VALUES ('n2', 'archived')").expect("insert");
+    assert_eq!(m.loses_on_down, ["notes_notes.state"]);
+    down_case(&conn, &m, &old);
+    assert_eq!(rows(&conn, "SELECT state FROM notes_notes ORDER BY id"), [[text("done")], [text("draft")]]);
+}
+
+#[test]
+fn a_new_enum_value_with_no_default_has_no_down() {
+    let old = notes(r#""mood": {"type": "enum", "values": ["a", "b"], "required": false}"#, "");
+    let new = notes(r#""mood": {"type": "enum", "values": ["a", "b", "c"], "required": false}"#, "");
+    let (_, m) = up_case("enum_values_no_down", &old, "INSERT INTO notes_notes (id, mood) VALUES ('n1', 'a');", &new, &[]);
+    let Down::Omitted(reason) = &m.down else { panic!("a down") };
+    assert_eq!(
+        reason,
+        "the down would remove values of the enum notes.mood, and the field has no default to put in the rows that hold them"
+    );
+}
+
+#[test]
+fn a_dropped_indexed_column_rebuilds_the_table() {
+    let old = notes(
+        r#""title": {"type": "text", "required": false}, "n": {"type": "int", "required": false}"#,
+        r#"{"fields": ["title"], "unique": false}"#,
+    );
+    let new = notes(r#""n": {"type": "int", "required": false}"#, "");
+    let rows_sql = "INSERT INTO notes_notes (id, title, n) VALUES ('n1', 'a', 1);";
+    let (conn, m) = up_case("drop_indexed_column", &old, rows_sql, &new, &["--allow-drop notes.title"]);
+    assert_eq!(m.loses_on_up, ["notes_notes.title"]);
+    assert_eq!(rows(&conn, "SELECT id, n FROM notes_notes"), [[text("n1"), Sql::Integer(1)]]);
+    down_case(&conn, &m, &old);
+    assert_eq!(rows(&conn, "SELECT id, title, n FROM notes_notes"), [[text("n1"), Sql::Null, Sql::Integer(1)]]);
+}
+
+#[test]
+fn a_dropped_required_column_has_no_down() {
+    let old = notes(&format!(r#"{TITLE}, "n": {{"type": "int", "required": false}}"#), "");
+    let new = notes(r#""n": {"type": "int", "required": false}"#, "");
+    let conn = database(&old, NOTE_ROWS);
+    let m = migration(&conn, &new, &["--allow-drop notes.title"]);
+    let Down::Omitted(reason) = &m.down else { panic!("a down") };
+    assert_eq!(reason, "the down would add the required field notes.title again, and it has no default to put in the existing rows");
+}
+
+#[test]
+fn equal_shapes_give_no_migration_and_a_decision_for_them_matches_nothing() {
+    let old = notes(TITLE, "");
+    let conn = database(&old, "");
+    assert!(generated(&conn, &old, &[]).expect("generate").is_none());
+    assert_eq!(
+        error(&conn, &old, &["--allow-cast notes.title"]),
+        "--allow-cast notes.title matches nothing: the type of notes.title does not change"
+    );
+    assert_eq!(
+        error(&conn, &old, &["--allow-drop notes.title"]),
+        "--allow-drop notes.title matches nothing: the schema still has the field notes.title"
+    );
+}
+
+#[test]
+fn an_int_that_becomes_a_date_is_a_cast_and_a_value_outside_the_date_range_fails_its_check() {
+    let int = notes(r#""due": {"type": "int", "required": false}"#, "");
+    let date = notes(r#""due": {"type": "date", "required": false}"#, "");
+    let conn = database(&int, "INSERT INTO notes_notes (id, due) VALUES ('n1', 1000000000000000), ('n2', 9000000000000000);");
+    assert_eq!(needed(&conn, &date, &[]), ["--allow-cast notes.due"]);
+    let m = migration(&conn, &date, &["--allow-cast notes.due"]);
+    assert_eq!(m.loses_on_up, Vec::<String>::new(), "a value is kept, or the migration fails");
+    let error = apply(&conn, &m.up).expect_err("9 * 10^15 is not a date");
+    assert!(error.contains("CHECK constraint failed: ck_notes_notes_due"), "{error}");
+    assert_shape(&conn, &int);
+    conn.execute_batch("UPDATE notes_notes SET due = 0 WHERE id = 'n2'").expect("fix");
+    apply(&conn, &m.up).expect("up");
+    assert_shape(&conn, &date);
+    assert_eq!(rows(&conn, "SELECT due FROM notes_notes ORDER BY id"), [[Sql::Integer(1_000_000_000_000_000)], [Sql::Integer(0)]]);
+    // A date is always an int: the way back keeps every value.
+    assert_eq!(needed(&conn, &int, &[]), ["--allow-cast notes.due"]);
+    assert_eq!(m.loses_on_down, Vec::<String>::new());
+    down_case(&conn, &m, &int);
+    assert_eq!(rows(&conn, "SELECT due FROM notes_notes ORDER BY id"), [[Sql::Integer(1_000_000_000_000_000)], [Sql::Integer(0)]]);
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Changes that need a decision.
+
+#[test]
+fn a_gone_field_and_a_new_field_need_a_rename_or_a_drop() {
+    let old = notes(r#""title": {"type": "text", "required": false}"#, "");
+    let new = notes(r#""name": {"type": "text", "required": false}"#, "");
+    let conn = database(&old, "INSERT INTO notes_notes (id, title) VALUES ('n1', 'kept');");
+    assert_eq!(needed(&conn, &new, &[]), ["--rename notes.title:notes.name or --allow-drop notes.title"]);
+    let Err(GenerateError::NeedsDecision(list)) = generated(&conn, &new, &[]) else { panic!("needs") };
+    let explanations: Vec<&str> = list[0].alternatives.iter().map(|a| a.explanation.as_str()).collect();
+    assert_eq!(
+        explanations,
+        ["the field notes.title is now called notes.name, and its values are kept", "the field notes.title is removed with its values"]
+    );
+    // A field of another type is not offered as a rename.
+    let other = notes(r#""name": {"type": "int", "required": false}"#, "");
+    assert_eq!(needed(&conn, &other, &[]), ["--allow-drop notes.title"]);
+}
+
+#[test]
+fn a_rename_keeps_the_values() {
+    let old = notes(r#""title": {"type": "text", "required": false}"#, r#"{"fields": ["title"], "unique": false}"#);
+    let new = notes(r#""name": {"type": "text", "required": false}"#, r#"{"fields": ["name"], "unique": false}"#);
+    let rows_sql = "INSERT INTO notes_notes (id, title) VALUES ('n1', 'kept'), ('n2', NULL);";
+    let (conn, m) = up_case("rename_field", &old, rows_sql, &new, &["--rename notes.title:notes.name"]);
+    assert_eq!(m.loses_on_up, Vec::<String>::new());
+    assert_eq!(m.loses_on_down, Vec::<String>::new());
+    assert_eq!(rows(&conn, "SELECT id, name FROM notes_notes ORDER BY id"), [[text("n1"), text("kept")], [text("n2"), Sql::Null]]);
+    down_case(&conn, &m, &old);
+    assert_eq!(rows(&conn, "SELECT id, title FROM notes_notes ORDER BY id"), [[text("n1"), text("kept")], [text("n2"), Sql::Null]]);
+}
+
+#[test]
+fn a_drop_instead_of_a_rename_loses_the_values() {
+    let old = notes(r#""title": {"type": "text", "required": false}"#, "");
+    let new = notes(r#""name": {"type": "text", "required": false}"#, "");
+    let conn = database(&old, "INSERT INTO notes_notes (id, title) VALUES ('n1', 'gone');");
+    let m = migration(&conn, &new, &["--allow-drop notes.title"]);
+    assert_eq!(m.loses_on_up, ["notes_notes.title"]);
+    apply(&conn, &m.up).expect("up");
+    assert_eq!(rows(&conn, "SELECT id, name FROM notes_notes"), [[text("n1"), Sql::Null]]);
+}
+
+#[test]
+fn a_gone_collection_and_a_new_one_need_a_rename_or_a_drop() {
+    let old = notes(TITLE, "");
+    let new = schema(&[("memos", TITLE, "")]);
+    assert_eq!(needed(&database(&old, ""), &new, &[]), ["--rename notes:memos or --allow-drop notes"]);
+}
+
+const TAGS_OF_NOTES: &str = r#""note": {"type": "relation", "target": "notes", "onDelete": "cascade", "required": true}"#;
+const TAGS_OF_MEMOS: &str = r#""note": {"type": "relation", "target": "memos", "onDelete": "cascade", "required": true}"#;
+
+#[test]
+fn a_renamed_collection_is_rebuilt_and_the_tables_that_reference_it_follow() {
+    let old = schema(&[("notes", TITLE, r#"{"fields": ["title"], "unique": true}"#), ("tags", TAGS_OF_NOTES, "")]);
+    let new = schema(&[("memos", TITLE, r#"{"fields": ["title"], "unique": true}"#), ("tags", TAGS_OF_MEMOS, "")]);
+    let rows_sql = "INSERT INTO notes_notes (id, title) VALUES ('n1', 'a'), ('n2', 'b');
+                    INSERT INTO notes_tags (id, note) VALUES ('t1', 'n1'), ('t2', 'n2');";
+    let (conn, m) = up_case("rename_collection", &old, rows_sql, &new, &["--rename notes:memos"]);
+    assert_eq!(rows(&conn, "SELECT id, title FROM notes_memos ORDER BY id"), [[text("n1"), text("a")], [text("n2"), text("b")]]);
+    assert_eq!(rows(&conn, "SELECT id, note FROM notes_tags ORDER BY id"), [[text("t1"), text("n1")], [text("t2"), text("n2")]]);
+    assert_eq!(rows(&conn, "SELECT \"table\" FROM pragma_foreign_key_list('notes_tags')"), [[text("notes_memos")]]);
+    // The constraint and index names are those of the new table.
+    let sql = rows(&conn, "SELECT group_concat(sql, ' ') FROM sqlite_schema");
+    let Sql::Text(sql) = &sql[0][0] else { panic!("sql") };
+    assert!(sql.contains("ix_notes_memos:title") && !sql.contains("notes_notes") && !sql.contains("_new_"), "{sql}");
+    // The cascade works on the renamed table.
+    conn.execute_batch("DELETE FROM notes_memos WHERE id = 'n1'").expect("delete");
+    assert_eq!(rows(&conn, "SELECT id FROM notes_tags"), [[text("t2")]]);
+    down_case(&conn, &m, &old);
+    assert_eq!(rows(&conn, "SELECT id, note FROM notes_tags ORDER BY id"), [[text("t2"), text("n2")]]);
+    assert_eq!(rows(&conn, "SELECT \"table\" FROM pragma_foreign_key_list('notes_tags')"), [[text("notes_notes")]]);
+}
+
+#[test]
+fn a_rename_of_a_collection_and_of_its_field_together() {
+    let old = notes(r#""title": {"type": "text", "required": false}"#, "");
+    let new = schema(&[("memos", r#""name": {"type": "text", "required": false}"#, "")]);
+    let conn = database(&old, "INSERT INTO notes_notes (id, title) VALUES ('n1', 'kept');");
+    let m = migration(&conn, &new, &["--rename notes:memos", "--rename notes.title:memos.name"]);
+    apply(&conn, &m.up).expect("up");
+    assert_shape(&conn, &new);
+    assert_eq!(rows(&conn, "SELECT id, name FROM notes_memos"), [[text("n1"), text("kept")]]);
+    apply(&conn, down_statements(&m)).expect("down");
+    assert_shape(&conn, &old);
+    assert_eq!(rows(&conn, "SELECT id, title FROM notes_notes"), [[text("n1"), text("kept")]]);
+    assert_eq!(
+        error(&conn, &new, &["--rename notes:memos", "--rename notes.title:notes.name"]),
+        "--rename notes.title:notes.name matches nothing: the schema has no collection notes; name the new field by the new name of its collection"
+    );
+}
+
+#[test]
+fn a_gone_field_or_collection_needs_allow_drop() {
+    let old = schema(&[("notes", &format!(r#"{TITLE}, "n": {{"type": "int", "required": false}}"#), ""), ("tags", "", "")]);
+    let new = notes(r#""n": {"type": "int", "required": false}"#, "");
+    let conn = database(&old, "");
+    assert_eq!(needed(&conn, &new, &[]), ["--allow-drop notes.title", "--allow-drop tags"]);
+    let m = migration(&conn, &new, &["--allow-drop notes.title", "--allow-drop tags"]);
+    assert_eq!(m.loses_on_up, ["notes_notes.title", "notes_tags"]);
+    apply(&conn, &m.up).expect("up");
+    assert_shape(&conn, &new);
+}
+
+#[test]
+fn a_new_required_field_needs_a_backfill() {
+    let old = notes(TITLE, "");
+    let new = notes(&format!(r#"{TITLE}, "priority": {{"type": "int", "required": true}}"#), "");
+    let conn = database(&old, NOTE_ROWS);
+    assert_eq!(needed(&conn, &new, &[]), ["--backfill notes.priority=<value>"]);
+    let m = migration(&conn, &new, &["--backfill notes.priority=0"]);
+    apply(&conn, &m.up).expect("up");
+    assert_shape(&conn, &new);
+    assert_eq!(rows(&conn, "SELECT priority FROM notes_notes ORDER BY id"), [[Sql::Integer(0)], [Sql::Integer(0)]]);
+    apply(&conn, down_statements(&m)).expect("down");
+    assert_shape(&conn, &old);
+}
+
+#[test]
+fn a_field_that_becomes_required_without_a_default_needs_a_backfill() {
+    let old = notes(r#""title": {"type": "text", "required": false}"#, "");
+    let new = notes(TITLE, "");
+    assert_eq!(needed(&database(&old, ""), &new, &[]), ["--backfill notes.title=<value>"]);
+    // With a default, the rows that hold null get the default.
+    let with_default = notes(r#""title": {"type": "text", "required": true, "default": "none"}"#, "");
+    let conn = database(&old, "INSERT INTO notes_notes (id, title) VALUES ('n1', NULL), ('n2', 'b');");
+    let m = migration(&conn, &with_default, &[]);
+    apply(&conn, &m.up).expect("up");
+    assert_eq!(rows(&conn, "SELECT title FROM notes_notes ORDER BY id"), [[text("none")], [text("b")]]);
+}
+
+#[test]
+fn a_type_change_needs_allow_cast_and_a_lossy_one_allow_lossy() {
+    let int = notes(r#""count": {"type": "int", "required": false}"#, "");
+    let text_field = notes(r#""count": {"type": "text", "required": false}"#, "");
+    assert_eq!(needed(&database(&int, ""), &text_field, &[]), ["--allow-cast notes.count"]);
+    let conn = database(&text_field, "INSERT INTO notes_notes (id, count) VALUES ('n1', '12'), ('n2', 'x');");
+    assert_eq!(needed(&conn, &int, &[]), ["--allow-cast notes.count --allow-lossy notes.count"]);
+    assert_eq!(needed(&conn, &int, &["--allow-cast notes.count"]), ["--allow-lossy notes.count"]);
+    assert_eq!(needed(&conn, &int, &["--allow-lossy notes.count"]), ["--allow-cast notes.count"]);
+    let m = migration(&conn, &int, &["--allow-cast notes.count", "--allow-lossy notes.count"]);
+    assert_eq!(m.loses_on_up, ["notes_notes.count"]);
+    apply(&conn, &m.up).expect("up");
+    assert_eq!(rows(&conn, "SELECT count FROM notes_notes ORDER BY id"), [[Sql::Integer(12)], [Sql::Integer(0)]]);
+}
+
+#[test]
+fn an_enum_that_loses_a_value_needs_a_backfill() {
+    let old = notes(r#""state": {"type": "enum", "values": ["draft", "done", "old"], "required": false}"#, "");
+    let new = notes(r#""state": {"type": "enum", "values": ["draft", "done"], "required": false}"#, "");
+    assert_eq!(needed(&database(&old, ""), &new, &[]), ["--backfill notes.state=<value>"]);
+    let rows_sql = "INSERT INTO notes_notes (id, state) VALUES ('n1', 'old'), ('n2', 'done'), ('n3', NULL);";
+    let (conn, m) = up_case("enum_loses_value", &old, rows_sql, &new, &["--backfill notes.state=draft"]);
+    assert_eq!(rows(&conn, "SELECT state FROM notes_notes ORDER BY id"), [[text("draft")], [text("done")], [Sql::Null]]);
+    assert_eq!(m.loses_on_up, ["notes_notes.state"]);
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Decisions that are wrong.
+
+#[test]
+fn a_decision_that_matches_nothing_is_an_error_that_names_it() {
+    let old = notes(r#""title": {"type": "text", "required": false}"#, "");
+    let new = notes(r#""title": {"type": "text", "required": false}, "body": {"type": "text", "required": false}"#, "");
+    let conn = database(&old, "");
+    assert_eq!(
+        error(&conn, &new, &["--rename notes.nope:notes.body"]),
+        "--rename notes.nope:notes.body matches nothing: the table notes_notes has no column nope"
+    );
+    assert_eq!(
+        error(&conn, &new, &["--rename notes.title:notes.body"]),
+        "--rename notes.title:notes.body matches nothing: the schema still has the field notes.title"
+    );
+    assert_eq!(
+        error(&conn, &new, &["--backfill notes.body=\"x\""]),
+        "--backfill notes.body=\"x\" is not needed: no row of notes.body needs a value"
+    );
+    assert_eq!(
+        error(&conn, &new, &["--allow-cast notes.title"]),
+        "--allow-cast notes.title matches nothing: the type of notes.title does not change"
+    );
+    assert_eq!(
+        error(&conn, &new, &["--allow-lossy notes.title"]),
+        "--allow-lossy notes.title matches nothing: the change of notes.title loses no value"
+    );
+    assert_eq!(
+        error(&conn, &new, &["--allow-drop notes.title"]),
+        "--allow-drop notes.title matches nothing: the schema still has the field notes.title"
+    );
+    assert_eq!(error(&conn, &new, &["--allow-drop memos"]), "--allow-drop memos matches nothing: the database has no table notes_memos");
+    assert_eq!(error(&conn, &new, &["--backfill memos.x=1"]), "--backfill memos.x=1 matches nothing: the schema has no field memos.x");
+}
+
+#[test]
+fn a_rename_whose_target_exists_is_an_error() {
+    let old = notes(r#""title": {"type": "text", "required": false}, "body": {"type": "text", "required": false}"#, "");
+    let new = notes(r#""body": {"type": "text", "required": false}"#, "");
+    assert_eq!(
+        error(&database(&old, ""), &new, &["--rename notes.title:notes.body"]),
+        "--rename notes.title:notes.body cannot rename to notes.body: the table notes_notes has that column already"
+    );
+}
+
+#[test]
+fn a_rename_across_types_needs_allow_cast() {
+    let old = notes(r#""title": {"type": "text", "required": false}"#, "");
+    let new = notes(r#""name": {"type": "int", "required": false}"#, "");
+    let conn = database(&old, "");
+    assert_eq!(needed(&conn, &new, &["--rename notes.title:notes.name"]), ["--allow-cast notes.name --allow-lossy notes.name"]);
+    let m = migration(&conn, &new, &["--rename notes.title:notes.name", "--allow-cast notes.name", "--allow-lossy notes.name"]);
+    apply(&conn, &m.up).expect("up");
+    assert_shape(&conn, &new);
+}
+
+#[test]
+fn a_backfill_of_the_wrong_type_is_an_error() {
+    let old = notes(TITLE, "");
+    let new = notes(&format!(r#"{TITLE}, "priority": {{"type": "int", "required": true}}"#), "");
+    let conn = database(&old, "");
+    assert_eq!(
+        error(&conn, &new, &["--backfill notes.priority=\"high\""]),
+        "--backfill notes.priority=\"high\" does not fit the field: the value \"high\" is not a value of type int"
+    );
+    assert_eq!(
+        error(&conn, &new, &["--backfill notes.priority=9007199254740992"]),
+        "--backfill notes.priority=9007199254740992 does not fit the field: the value 9007199254740992 is not a value of type int"
+    );
+    let state = notes(&format!(r#"{TITLE}, "state": {{"type": "enum", "values": ["a"], "required": true}}"#), "");
+    assert_eq!(
+        error(&conn, &state, &["--backfill notes.state=b"]),
+        "--backfill notes.state=\"b\" does not fit the field: the value \"b\" is not one of the enum values"
+    );
+}
+
+#[test]
+fn two_decisions_for_one_path_are_an_error() {
+    let old = notes(r#""title": {"type": "text", "required": false}"#, "");
+    let new = notes(r#""name": {"type": "text", "required": false}"#, "");
+    assert_eq!(
+        error(&database(&old, ""), &new, &["--rename notes.title:notes.name", "--allow-drop notes.title"]),
+        "notes.title has two decisions: --rename notes.title:notes.name and --allow-drop notes.title"
+    );
+}
+
+#[test]
+fn flags_parse_and_refuse_bad_text() {
+    let parse = |args: &[&str]| Decisions::from_args(args.iter().copied()).map_err(|e| e.to_string());
+    let d = parse(&[
+        "--rename",
+        "notes.title:notes.name",
+        "--allow-drop=notes",
+        "--backfill",
+        "notes.n=[1,\"a\"]",
+        "--allow-cast",
+        "a.b",
+        "--allow-lossy",
+        "a.b",
+    ])
+    .expect("parse");
+    assert_eq!(d.renames.len(), 1);
+    assert_eq!(d.allow_drop.iter().map(ToString::to_string).collect::<Vec<_>>(), ["notes"]);
+    assert_eq!(d.backfill.keys().map(ToString::to_string).collect::<Vec<_>>(), ["notes.n"]);
+    assert_eq!(parse(&["--frobnicate", "x"]).expect_err("unknown"), "unknown decision flag --frobnicate");
+    assert_eq!(parse(&["--rename"]).expect_err("value"), "--rename needs a value");
+    assert_eq!(parse(&["--rename", "a.b"]).expect_err("colon"), "--rename a.b: write --rename old:new");
+    assert_eq!(
+        parse(&["--rename", "a.b:c"]).expect_err("mixed"),
+        "--rename a.b:c: rename a field to a field or a collection to a collection"
+    );
+    assert_eq!(
+        parse(&["--backfill", "a=1"]).expect_err("collection"),
+        "--backfill a=1: a backfill fills a field: write collection.field=value"
+    );
+    assert_eq!(parse(&["--allow-cast", "a"]).expect_err("field"), "--allow-cast a: name a field: collection.field");
+    assert_eq!(parse(&["--allow-drop", "a.b.c"]).expect_err("path"), "--allow-drop a.b.c: a path is collection or collection.field");
+    assert_eq!(parse(&["--allow-drop", "a", "--allow-drop", "a"]).expect_err("twice"), "--allow-drop a is given twice");
+    assert_eq!(parse(&["--backfill", "a.b=1", "--backfill", "a.b=2"]).expect_err("twice"), "--backfill a.b=2 is given twice");
+}
+
+#[test]
+fn a_view_or_a_trigger_is_refused() {
+    let old = notes(TITLE, "");
+    let conn = database(&old, "CREATE TRIGGER notes_touch AFTER INSERT ON notes_notes BEGIN SELECT 1; END;");
+    let new = notes(&format!(r#"{TITLE}, "n": {{"type": "int", "required": false}}"#), "");
+    assert_eq!(
+        error(&conn, &new, &[]),
+        "the database has the trigger notes_touch on notes_notes, which the schema does not declare; the generator never drops what it did not make: remove it with a hand-written migration"
+    );
+}
+
+#[test]
+fn a_table_with_a_clause_that_the_generator_does_not_write_has_no_down() {
+    let old = notes(TITLE, "");
+    let conn = database(&schema(&[]), "");
+    conn.execute_batch(
+        r#"CREATE TABLE notes_notes ("id" TEXT PRIMARY KEY ON CONFLICT REPLACE NOT NULL, "title" TEXT NOT NULL, "_version" INTEGER NOT NULL DEFAULT 1) STRICT;"#,
+    )
+    .expect("table");
+    let m = migration(&conn, &old, &[]);
+    let Down::Omitted(reason) = &m.down else { panic!("a down") };
+    assert_eq!(
+        reason,
+        "the down cannot write the table notes_notes as it was: the column id has ON CONFLICT REPLACE on its primary key, which the generator does not write"
+    );
+    apply(&conn, &m.up).expect("up");
+    assert_shape(&conn, &old);
+}
+
+// ---------------------------------------------------------------------------------------------------
+// The data that a rebuild keeps (review focus 2), and literals that look like SQL (review focus 4).
+
+const NOTES_ALL: &str = r#"
+    "title": {"type": "text", "required": false},
+    "body": {"type": "text", "required": true},
+    "count": {"type": "int", "required": false},
+    "score": {"type": "real", "required": false},
+    "data": {"type": "json", "required": false},
+    "flag": {"type": "bool", "required": false},
+    "parent": {"type": "relation", "target": "notes", "onDelete": "setNull", "required": false},
+    "state": {"type": "enum", "values": ["a", "b"], "required": false, "default": "a"}"#;
+const NOTES_ALL_MORE: &str = r#"
+    "title": {"type": "text", "required": false},
+    "body": {"type": "text", "required": true},
+    "count": {"type": "int", "required": false},
+    "score": {"type": "real", "required": false},
+    "data": {"type": "json", "required": false},
+    "flag": {"type": "bool", "required": false},
+    "parent": {"type": "relation", "target": "notes", "onDelete": "setNull", "required": false},
+    "state": {"type": "enum", "values": ["a", "b", "c"], "required": false, "default": "a"}"#;
+const TAG_FIELDS: &str = r#""note": {"type": "relation", "target": "notes", "onDelete": "cascade", "required": true}"#;
+const LINK_FIELDS: &str = r#""note": {"type": "relation", "target": "notes", "onDelete": "setNull", "required": false}"#;
+
+#[test]
+fn a_rebuild_keeps_every_row_and_value_of_the_table_and_of_the_tables_that_reference_it() {
+    let old =
+        schema(&[("notes", NOTES_ALL, r#"{"fields": ["title"], "unique": false}"#), ("tags", TAG_FIELDS, ""), ("links", LINK_FIELDS, "")]);
+    let new = schema(&[
+        ("notes", NOTES_ALL_MORE, r#"{"fields": ["title"], "unique": false}"#),
+        ("tags", TAG_FIELDS, ""),
+        ("links", LINK_FIELDS, ""),
+    ]);
+    let rows_sql = format!(
+        "INSERT INTO notes_notes (id, title, body, count, score, data, flag, parent, state) VALUES
+            ('n1', NULL, '', {max}, 0.1, '{{\"a\":[1,2.5,{{\"b\":null}}],\"c\":\"x''y\"}}', 1, NULL, 'b'),
+            ('n2', 'it''s \"q\"; -- not a comment /* nor this */', 'line one
+line two', {min}, -1e300, 'null', 0, 'n1', 'a'),
+            ('n3', 'ünï ☃ 日本', ';', NULL, NULL, NULL, NULL, 'n2', 'a');
+         INSERT INTO notes_tags (id, note) VALUES ('t1', 'n1'), ('t2', 'n2'), ('t3', 'n2');
+         INSERT INTO notes_links (id, note) VALUES ('l1', 'n1'), ('l2', NULL), ('l3', 'n3');",
+        max = ferrobase_data::MAX_INT,
+        min = -ferrobase_data::MAX_INT,
+    );
+    let conn = database(&old, &rows_sql);
+    let before: Vec<_> = ["notes_notes", "notes_tags", "notes_links", "users"].iter().map(|t| table_rows(&conn, t)).collect();
+    let m = migration(&conn, &new, &[]);
+    assert!(m.up.iter().any(|s| s.starts_with("DROP TABLE \"notes_notes\"")), "a rebuild: {:?}", m.up);
+    apply(&conn, &m.up).expect("up");
+    assert_shape(&conn, &new);
+    let after: Vec<_> = ["notes_notes", "notes_tags", "notes_links", "users"].iter().map(|t| table_rows(&conn, t)).collect();
+    assert_eq!(after, before, "up keeps every row");
+    // The children and the self-reference point to the rebuilt table, not to a temporary name.
+    for table in ["notes_tags", "notes_links", "notes_notes"] {
+        assert_eq!(rows(&conn, &format!("SELECT \"table\" FROM pragma_foreign_key_list('{table}')")), [[text("notes_notes")]], "{table}");
+    }
+    let sql = rows(&conn, "SELECT group_concat(sql, ' ') FROM sqlite_schema");
+    let Sql::Text(sql) = &sql[0][0] else { panic!("sql") };
+    assert!(!sql.contains("_new_"), "no temporary name is left: {sql}");
+    assert!(sql.contains("\"ck_notes_notes_state\""), "the constraint has its final name: {sql}");
+    apply(&conn, down_statements(&m)).expect("down");
+    assert_shape(&conn, &old);
+    let after_down: Vec<_> = ["notes_notes", "notes_tags", "notes_links", "users"].iter().map(|t| table_rows(&conn, t)).collect();
+    assert_eq!(after_down, before, "down keeps every row");
+    // The foreign keys are enforced on the rebuilt table: a cascade, a set null and the self-reference.
+    conn.execute_batch("DELETE FROM notes_notes WHERE id = 'n1'").expect("delete");
+    assert_eq!(rows(&conn, "SELECT id FROM notes_tags ORDER BY id"), [[text("t2")], [text("t3")]]);
+    assert_eq!(
+        rows(&conn, "SELECT id, note FROM notes_links ORDER BY id"),
+        [[text("l1"), Sql::Null], [text("l2"), Sql::Null], [text("l3"), text("n3")]]
+    );
+    assert_eq!(rows(&conn, "SELECT parent FROM notes_notes WHERE id = 'n2'"), [[Sql::Null]]);
+    assert!(conn.execute_batch("INSERT INTO notes_tags (id, note) VALUES ('t9', 'missing')").is_err());
+}
+
+const EVIL: &str = "'); DROP TABLE users; --";
+
+#[test]
+fn a_default_an_enum_value_and_a_backfill_that_look_like_sql_are_stored_exactly() {
+    let quoted = serde_json::to_string(EVIL).expect("json");
+    let fields = format!(
+        r#""label": {{"type": "text", "required": false, "default": {quoted}}},
+           "state": {{"type": "enum", "values": [{quoted}, "ok"], "required": false, "default": {quoted}}}"#
+    );
+    let first = notes(&fields, "");
+    let conn = database(&schema(&[]), USERS_ROWS);
+    let m = migration(&conn, &first, &[]);
+    assert_eq!(parse(&render(&m)).expect("parse").up, m.up, "the file splits into the same statements");
+    apply(&conn, &m.up).expect("create");
+    assert_shape(&conn, &first);
+    conn.execute_batch("INSERT INTO notes_notes (id) VALUES ('n1')").expect("defaults");
+    assert_eq!(rows(&conn, "SELECT label, state FROM notes_notes"), [[text(EVIL), text(EVIL)]]);
+    assert!(conn.execute_batch("INSERT INTO notes_notes (id, state) VALUES ('n2', 'other')").is_err(), "the enum check holds");
+    let second = notes(&format!(r#"{fields}, "note": {{"type": "text", "required": true}}"#), "");
+    let m = migration(&conn, &second, &[&format!("--backfill notes.note={quoted}")]);
+    assert_eq!(parse(&render(&m)).expect("parse").up, m.up);
+    apply(&conn, &m.up).expect("backfill");
+    assert_shape(&conn, &second);
+    assert_eq!(rows(&conn, "SELECT label, state, note FROM notes_notes"), [[text(EVIL), text(EVIL), text(EVIL)]]);
+    assert_eq!(rows(&conn, "SELECT id FROM users ORDER BY id"), [[text("u1")], [text("u2")]], "no other table is touched");
+}
+
+// ---------------------------------------------------------------------------------------------------
+// The facts about SQLite that the rebuild relies on.
+
+#[test]
+fn a_rebuild_of_a_table_with_a_relation_to_itself_keeps_the_reference() {
+    let old = notes(
+        r#""parent": {"type": "relation", "target": "notes", "onDelete": "cascade", "required": false}, "n": {"type": "int", "required": false}"#,
+        "",
+    );
+    let new = notes(
+        r#""parent": {"type": "relation", "target": "notes", "onDelete": "cascade", "required": false}, "n": {"type": "text", "required": false}"#,
+        "",
+    );
+    let conn = database(&old, "INSERT INTO notes_notes (id, parent) VALUES ('a', NULL), ('b', 'a');");
+    let m = migration(&conn, &new, &["--allow-cast notes.n"]);
+    apply(&conn, &m.up).expect("up");
+    assert_shape(&conn, &new);
+    assert_eq!(rows(&conn, "SELECT \"table\" FROM pragma_foreign_key_list('notes_notes')"), [[text("notes_notes")]]);
+    conn.execute_batch("DELETE FROM notes_notes WHERE id = 'a'").expect("delete");
+    assert_eq!(rows(&conn, "SELECT count(*) FROM notes_notes"), [[Sql::Integer(0)]], "the cascade reaches the child row");
+}
+
+#[test]
+fn a_failed_rebuild_rolls_back_and_leaves_no_temporary_table_so_it_can_run_again() {
+    let old = notes(r#""title": {"type": "text", "required": false}, "n": {"type": "int", "required": false, "default": 0}"#, "");
+    let new = notes(
+        r#""title": {"type": "text", "required": false}, "n": {"type": "int", "required": false, "default": 1}"#,
+        r#"{"fields": ["title"], "unique": true}"#,
+    );
+    let conn = database(&old, "INSERT INTO notes_notes (id, title) VALUES ('n1', 'same'), ('n2', 'same');");
+    let m = migration(&conn, &new, &[]);
+    assert!(m.up.iter().any(|s| s.contains("\"_new_notes_notes\"")), "{:?}", m.up);
+    apply(&conn, &m.up).expect_err("the unique index fails");
+    assert_eq!(rows(&conn, "SELECT count(*) FROM sqlite_schema WHERE name LIKE '%new%'"), [[Sql::Integer(0)]]);
+    assert_shape(&conn, &old);
+    conn.execute_batch("UPDATE notes_notes SET title = 'other' WHERE id = 'n2'").expect("fix");
+    apply(&conn, &m.up).expect("the same migration runs");
+    assert_shape(&conn, &new);
+}
+
+// ---------------------------------------------------------------------------------------------------
+// The casts.
+
+const KINDS: [(&str, &str); 8] = [
+    ("text", r#"{"type": "text", "required": false}"#),
+    ("int", r#"{"type": "int", "required": false}"#),
+    ("date", r#"{"type": "date", "required": false}"#),
+    ("real", r#"{"type": "real", "required": false}"#),
+    ("bool", r#"{"type": "bool", "required": false}"#),
+    ("enum", r#"{"type": "enum", "values": ["a", "b"], "required": false}"#),
+    ("json", r#"{"type": "json", "required": false}"#),
+    ("relation", r#"{"type": "relation", "target": "users", "onDelete": "restrict", "required": false}"#),
+];
+
+/// The rows of a field of each kind, as SQL literals.
+fn samples(kind: &str) -> Vec<&'static str> {
+    match kind {
+        "text" => vec!["'abc'", "'12'", "''", "'b'", "NULL"],
+        // Inside the date range, so that int to date keeps every value (a test below takes one outside).
+        "int" => vec!["0", "1", "42", "-8640000000000000", "NULL"],
+        "date" => vec!["0", "1", "-8640000000000000", "8640000000000000", "NULL"],
+        "real" => vec!["0.5", "1.0000000000000002", "-2.0", "NULL"],
+        "bool" => vec!["0", "1", "NULL"],
+        "enum" => vec!["'a'", "'b'", "NULL"],
+        "json" => vec!["'{\"a\":1}'", "'\"s\"'", "'3'", "NULL"],
+        _ => vec!["'u1'", "NULL"],
+    }
+}
+
+/// Whether the cast from one kind to another can lose a value, and the values that it gives for the samples.
+fn cast(from: &str, to: &str) -> (bool, Vec<Sql>) {
+    use Sql::{Integer as I, Null as N, Real as R};
+    let t = |values: &[&str]| values.iter().map(|v| text(v)).collect::<Vec<_>>();
+    let with_null = |mut values: Vec<Sql>| {
+        values.push(N);
+        values
+    };
+    let (lossy, values) = match (from, to) {
+        ("text", "int") => (true, vec![I(0), I(12), I(0), I(0)]),
+        ("text", "real") => (true, vec![R(0.0), R(12.0), R(0.0), R(0.0)]),
+        ("text", "bool") => (true, vec![I(0), I(1), I(0), I(0)]),
+        ("text", "enum") => (false, t(&["a", "a", "a", "b"])),
+        ("text", "json") => (false, t(&["\"abc\"", "\"12\"", "\"\"", "\"b\""])),
+        ("text", "relation") => (false, t(&["abc", "12", "", "b"])),
+        ("text", "date") => (true, vec![I(0), I(12), I(0), I(0)]),
+        ("int", "text" | "json" | "relation") => (false, t(&["0", "1", "42", "-8640000000000000"])),
+        ("int", "date") => (false, vec![I(0), I(1), I(42), I(-8_640_000_000_000_000)]),
+        ("int", "real") => (true, vec![R(0.0), R(1.0), R(42.0), R(-8.64e15)]),
+        ("int", "bool") => (true, vec![I(0), I(1), I(1), I(1)]),
+        ("int", "enum") => (false, t(&["a", "a", "a", "a"])),
+        ("date", "text" | "json" | "relation") => (false, t(&["0", "1", "-8640000000000000", "8640000000000000"])),
+        ("date", "int") => (false, vec![I(0), I(1), I(-8_640_000_000_000_000), I(8_640_000_000_000_000)]),
+        ("date", "real") => (false, vec![R(0.0), R(1.0), R(-8.64e15), R(8.64e15)]),
+        ("date", "bool") => (true, vec![I(0), I(1), I(1), I(1)]),
+        ("date", "enum") => (false, t(&["a", "a", "a", "a"])),
+        ("real", "text") => (true, t(&["0.5", "1.0", "-2.0"])),
+        ("real", "int" | "date") => (true, vec![I(0), I(1), I(-2)]),
+        ("real", "bool") => (true, vec![I(1), I(1), I(1)]),
+        ("real", "enum") => (true, t(&["a", "a", "a"])),
+        ("real", "json") => (true, t(&["0.5", "1.0", "-2.0"])),
+        ("real", "relation") => (true, t(&["0.5", "1.0", "-2.0"])),
+        ("bool", "text") => (false, t(&["0", "1"])),
+        ("bool", "int" | "date") => (false, vec![I(0), I(1)]),
+        ("bool", "real") => (false, vec![R(0.0), R(1.0)]),
+        ("bool", "enum") => (false, t(&["a", "a"])),
+        ("bool", "json") => (false, t(&["0", "1"])),
+        ("bool", "relation") => (false, t(&["0", "1"])),
+        ("enum", "text") => (false, t(&["a", "b"])),
+        ("enum", "int" | "date") => (true, vec![I(0), I(0)]),
+        ("enum", "real") => (true, vec![R(0.0), R(0.0)]),
+        ("enum", "bool") => (true, vec![I(0), I(0)]),
+        ("enum", "json") => (false, t(&["\"a\"", "\"b\""])),
+        ("enum", "relation") => (false, t(&["a", "b"])),
+        ("json", "text") => (false, t(&["{\"a\":1}", "\"s\"", "3"])),
+        ("json", "int" | "date") => (true, vec![I(0), I(0), I(3)]),
+        ("json", "real") => (true, vec![R(0.0), R(0.0), R(3.0)]),
+        ("json", "bool") => (true, vec![I(0), I(0), I(1)]),
+        ("json", "enum") => (false, t(&["a", "a", "a"])),
+        ("json", "relation") => (false, t(&["{\"a\":1}", "\"s\"", "3"])),
+        ("relation", "text") => (false, t(&["u1"])),
+        ("relation", "int" | "date") => (true, vec![I(0)]),
+        ("relation", "real") => (true, vec![R(0.0)]),
+        ("relation", "bool") => (true, vec![I(0)]),
+        ("relation", "enum") => (false, t(&["a"])),
+        ("relation", "json") => (false, t(&["\"u1\""])),
+        other => panic!("no cell {other:?}"),
+    };
+    (lossy, with_null(values))
+}
+
+#[test]
+fn every_cast_between_field_kinds_gives_the_values_of_the_matrix() {
+    for (from, from_field) in KINDS {
+        for (to, to_field) in KINDS {
+            if from == to {
+                continue;
+            }
+            let cell = format!("{from} to {to}");
+            let (lossy, expected) = cast(from, to);
+            let old = notes(&format!(r#""v": {from_field}"#), "");
+            let new = notes(&format!(r#""v": {to_field}"#), "");
+            let values: Vec<String> =
+                samples(from).iter().enumerate().map(|(i, v)| format!("INSERT INTO notes_notes (id, v) VALUES ('r{i}', {v});")).collect();
+            let conn = database(&old, &format!("INSERT INTO users (id) VALUES ('u1'); {}", values.join("\n")));
+            let original: Vec<Sql> =
+                rows(&conn, "SELECT v FROM notes_notes ORDER BY id").into_iter().map(|mut row| row.remove(0)).collect();
+            let mut flags = vec!["--allow-cast notes.v".to_string()];
+            if lossy {
+                flags.push("--allow-lossy notes.v".into());
+            }
+            if to == "enum" {
+                flags.push("--backfill notes.v=a".into());
+            }
+            let wanted_flags = flags.iter().map(|flag| flag.replace("=a", "=<value>")).collect::<Vec<_>>().join(" ");
+            assert_eq!(needed(&conn, &new, &[]), [wanted_flags], "{cell}");
+            if to == "relation" {
+                for value in expected.iter().filter_map(|v| if let Sql::Text(t) = v { Some(t) } else { None }) {
+                    conn.execute("INSERT OR IGNORE INTO users (id) VALUES (?1)", [value]).expect("user");
+                }
+            }
+            let flag_refs: Vec<&str> = flags.iter().map(String::as_str).collect();
+            let m = migration(&conn, &new, &flag_refs);
+            assert_eq!(m.loses_on_up.contains(&"notes_notes.v".to_string()), lossy || to == "enum", "{cell}: {:?}", m.loses_on_up);
+            apply(&conn, &m.up).unwrap_or_else(|e| panic!("{cell}: {e}"));
+            assert_shape(&conn, &new);
+            let got: Vec<Sql> = rows(&conn, "SELECT v FROM notes_notes ORDER BY id").into_iter().map(|mut row| row.remove(0)).collect();
+            assert_eq!(got, expected, "{cell}");
+            // The down casts back: the values after up then down, by the cell's state.
+            match (&m.down, back(from, to)) {
+                (Down::Omitted(_), Back::NoDown) => {}
+                (Down::Statements(statements), Back::FailsForeignKey) => {
+                    let error = apply(&conn, statements).expect_err(&cell);
+                    assert!(error.contains("foreign_key_check"), "{cell}: {error}");
+                }
+                (Down::Statements(statements), back) => {
+                    apply(&conn, statements).unwrap_or_else(|e| panic!("{cell} down: {e}"));
+                    assert_shape(&conn, &old);
+                    let got: Vec<Sql> =
+                        rows(&conn, "SELECT v FROM notes_notes ORDER BY id").into_iter().map(|mut row| row.remove(0)).collect();
+                    match back {
+                        Back::Restores => assert_eq!(got, original, "{cell}: the down restores every value"),
+                        Back::Values(mut values) => {
+                            values.push(Sql::Null);
+                            assert_eq!(got, values, "{cell}: the down");
+                        }
+                        Back::NoDown | Back::FailsForeignKey => unreachable!(),
+                    }
+                    // A lossy reverse cell is listed, and so is the down of json to text, enum or relation, which
+                    // reads text that is valid JSON as JSON.
+                    let reads_json = from == "json" && matches!(to, "text" | "enum" | "relation");
+                    assert_eq!(m.reads_json_on_down.contains(&"notes_notes.v".to_string()), reads_json, "{cell}");
+                    assert_eq!(
+                        m.loses_on_down.contains(&"notes_notes.v".to_string()),
+                        cast(to, from).0 || reads_json,
+                        "{cell}: {:?}",
+                        m.loses_on_down
+                    );
+                }
+                (down, back) => panic!("{cell}: {down:?}, expected {back:?}"),
+            }
+        }
+    }
+}
+
+/// What the down of a cell gives back for the samples.
+#[derive(Debug)]
+enum Back {
+    /// Every original value.
+    Restores,
+    /// These values (and null for null).
+    Values(Vec<Sql>),
+    /// A value that the down writes into a relation is no id: `foreign_key_check` fails.
+    FailsForeignKey,
+    /// The migration has no down: from an enum with no default.
+    NoDown,
+}
+
+/// The down of each cell of the cast matrix, from the samples. "Restores" where the down inverts the
+/// up exactly for every value; else the values, which differ only where the up (lossy, listed in
+/// `loses_on_up`) or the down (lossy reverse cell, listed in `loses_on_down`) changed them.
+fn back(from: &str, to: &str) -> Back {
+    use Back::{FailsForeignKey, NoDown, Restores, Values};
+    use Sql::{Integer as I, Real as R};
+    let t = |values: &[&str]| Values(values.iter().map(|v| text(v)).collect());
+    match (from, to) {
+        ("enum", _) => NoDown,
+        ("text", "int" | "date") => t(&["0", "12", "0", "0"]),
+        ("text", "real") => t(&["0.0", "12.0", "0.0", "0.0"]),
+        ("text", "bool") => t(&["0", "1", "0", "0"]),
+        ("text", "enum") => t(&["a", "a", "a", "b"]),
+        ("int" | "date", "bool") => Values(vec![I(0), I(1), I(1), I(1)]),
+        ("date", "enum") => Values(vec![I(0), I(0), I(0), I(0)]),
+        ("int", "enum") => Values(vec![I(0), I(0), I(0), I(0)]),
+        ("real", "text" | "json" | "relation") => Values(vec![R(0.5), R(1.0), R(-2.0)]),
+        ("real", "int" | "date") => Values(vec![R(0.0), R(1.0), R(-2.0)]),
+        ("real", "bool") => Values(vec![R(1.0), R(1.0), R(1.0)]),
+        ("real", "enum") => Values(vec![R(0.0), R(0.0), R(0.0)]),
+        ("bool", "enum") => Values(vec![I(0), I(0)]),
+        ("json", "int" | "date") => t(&["0", "0", "3"]),
+        ("json", "real") => t(&["0.0", "0.0", "3.0"]),
+        ("json", "bool") => t(&["0", "0", "1"]),
+        ("json", "enum") => t(&["\"a\"", "\"a\"", "\"a\""]),
+        ("relation", "int" | "date" | "real" | "bool" | "enum") => FailsForeignKey,
+        _ => Restores,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Defects found by the property test (`tests/generate_property.rs`), each as its smallest case.
+
+#[test]
+fn a_nullable_text_that_becomes_a_required_enum_asks_for_one_backfill() {
+    let old = notes(r#""state": {"type": "text", "required": false}"#, "");
+    let new = notes(r#""state": {"type": "enum", "values": ["a", "b"], "required": true}"#, "");
+    let conn = database(&old, "INSERT INTO notes_notes (id, state) VALUES ('n1', 'a'), ('n2', NULL), ('n3', 'x');");
+    assert_eq!(needed(&conn, &new, &[]), ["--allow-cast notes.state --backfill notes.state=<value>"]);
+    let m = migration(&conn, &new, &["--allow-cast notes.state", "--backfill notes.state=b"]);
+    apply(&conn, &m.up).expect("up");
+    assert_shape(&conn, &new);
+    assert_eq!(rows(&conn, "SELECT state FROM notes_notes ORDER BY id"), [[text("a")], [text("b")], [text("b")]]);
+}
+
+#[test]
+fn the_down_of_text_to_json_gives_the_text_back() {
+    let old = notes(r#""v": {"type": "text", "required": false}"#, "");
+    let new = notes(r#""v": {"type": "json", "required": false}"#, "");
+    let conn = database(&old, "INSERT INTO notes_notes (id, v) VALUES ('n1', 'abc'), ('n2', 'it''s \"q\" é'), ('n3', '12'), ('n4', NULL);");
+    let m = migration(&conn, &new, &["--allow-cast notes.v"]);
+    apply(&conn, &m.up).expect("up");
+    assert_eq!(rows(&conn, "SELECT v FROM notes_notes ORDER BY id")[0], [text("\"abc\"")]);
+    // A JSON value that is not a string, written after up, keeps its text.
+    conn.execute_batch("INSERT INTO notes_notes (id, v) VALUES ('n5', '[1, 2]')").expect("insert");
+    apply(&conn, down_statements(&m)).expect("down");
+    assert_shape(&conn, &old);
+    assert_eq!(
+        rows(&conn, "SELECT v FROM notes_notes ORDER BY id"),
+        [[text("abc")], [text("it's \"q\" é")], [text("12")], [Sql::Null], [text("[1, 2]")]]
+    );
+    assert_eq!(m.loses_on_down, Vec::<String>::new());
+}
+
+#[test]
+fn the_down_of_relation_to_json_gives_the_ids_back() {
+    let old = notes(r#""owner": {"type": "relation", "target": "users", "onDelete": "restrict", "required": false}"#, "");
+    let new = notes(r#""owner": {"type": "json", "required": false}"#, "");
+    let conn = database(&old, &format!("{USERS_ROWS} INSERT INTO notes_notes (id, owner) VALUES ('n1', 'u1'), ('n2', NULL);"));
+    let m = migration(&conn, &new, &["--allow-cast notes.owner"]);
+    apply(&conn, &m.up).expect("up");
+    apply(&conn, down_statements(&m)).expect("down passes foreign_key_check");
+    assert_eq!(rows(&conn, "SELECT owner FROM notes_notes ORDER BY id"), [[text("u1")], [Sql::Null]]);
+}
+
+#[test]
+fn the_down_of_an_enum_with_a_default_to_json_keeps_the_values() {
+    let old = notes(r#""state": {"type": "enum", "values": ["a", "b"], "required": false, "default": "a"}"#, "");
+    let new = notes(r#""state": {"type": "json", "required": false}"#, "");
+    let conn = database(&old, "INSERT INTO notes_notes (id, state) VALUES ('n1', 'a'), ('n2', 'b');");
+    let m = migration(&conn, &new, &["--allow-cast notes.state"]);
+    apply(&conn, &m.up).expect("up");
+    apply(&conn, down_statements(&m)).expect("down");
+    assert_eq!(rows(&conn, "SELECT state FROM notes_notes ORDER BY id"), [[text("a")], [text("b")]]);
+}
+
+#[test]
+fn the_down_of_json_to_text_gives_the_json_text_back() {
+    let old = notes(r#""v": {"type": "json", "required": false}"#, "");
+    let new = notes(r#""v": {"type": "text", "required": false}"#, "");
+    let conn = database(&old, "INSERT INTO notes_notes (id, v) VALUES ('n1', '{\"a\": 1}'), ('n2', '\"s\"'), ('n3', NULL);");
+    let m = migration(&conn, &new, &["--allow-cast notes.v"]);
+    apply(&conn, &m.up).expect("up");
+    // Text that is not JSON, written after up, becomes a JSON string.
+    conn.execute_batch("INSERT INTO notes_notes (id, v) VALUES ('n4', 'abc')").expect("insert");
+    apply(&conn, down_statements(&m)).expect("down");
+    assert_eq!(
+        rows(&conn, "SELECT v FROM notes_notes ORDER BY id"),
+        [[text("{\"a\": 1}")], [text("\"s\"")], [Sql::Null], [text("\"abc\"")]]
+    );
+    // Text written after up that is valid JSON reads back as JSON, not as a string: listed as lost.
+    assert_eq!(m.loses_on_down, ["notes_notes.v"]);
+    assert_eq!(m.reads_json_on_down, ["notes_notes.v"]);
+    let file = render(&m);
+    let down_part = &file[file.find("-- down\n").expect("down")..];
+    assert!(down_part.contains("-- This step loses the data of: notes_notes.v\n"), "{file}");
+    assert!(down_part.contains("-- This step reads text that is valid JSON as JSON, not as a string: notes_notes.v\n"), "{file}");
+}
+
+/// The case of the review: text stored after the up of json to text, enum or relation that is valid
+/// JSON becomes that JSON value in the down, not a JSON string.
+#[test]
+fn the_down_of_json_to_text_reads_text_that_is_valid_json_as_json() {
+    let old = notes(r#""v": {"type": "json", "required": false}"#, "");
+    let new = notes(r#""v": {"type": "text", "required": false}"#, "");
+    let conn = database(&old, "");
+    let m = migration(&conn, &new, &["--allow-cast notes.v"]);
+    apply(&conn, &m.up).expect("up");
+    conn.execute_batch(r#"INSERT INTO notes_notes (id, v) VALUES ('n1', '123'), ('n2', 'null'), ('n3', '"q"')"#).expect("insert");
+    apply(&conn, down_statements(&m)).expect("down");
+    // The number 123, JSON null and the string q: the texts "123", "null" and "\"q\"" are gone.
+    let values = rows(&conn, "SELECT json_type(v), v ->> '$' FROM notes_notes ORDER BY id");
+    assert_eq!(values, [vec![text("integer"), Sql::Integer(123)], vec![text("null"), Sql::Null], vec![text("text"), text("q")]]);
+    let cells = [
+        (r#""type": "enum", "values": ["123", "null", "\"q\""]"#, &["--allow-cast notes.v", "--backfill notes.v=\"123\""][..]),
+        (r#""type": "relation", "target": "users", "onDelete": "restrict""#, &["--allow-cast notes.v"][..]),
+    ];
+    for (to, flags) in cells {
+        let new = notes(&format!(r#""v": {{{to}, "required": false}}"#), "");
+        let conn = database(&old, "");
+        let m = migration(&conn, &new, flags);
+        assert_eq!(m.loses_on_down, ["notes_notes.v"], "{to}");
+        assert_eq!(m.reads_json_on_down, ["notes_notes.v"], "{to}");
+    }
+}
+
+#[test]
+fn a_field_that_becomes_not_null_with_a_default_lists_the_filled_nulls_as_lost_on_up() {
+    let old = notes(r#""v": {"type": "text", "required": false}"#, "");
+    let new = notes(r#""v": {"type": "text", "required": false, "default": "x"}"#, "");
+    let conn = database(&old, "INSERT INTO notes_notes (id, v) VALUES ('n1', NULL), ('n2', 'y');");
+    let m = migration(&conn, &new, &[]);
+    assert_eq!(m.loses_on_up, ["notes_notes.v"]);
+    apply(&conn, &m.up).expect("up");
+    assert_eq!(rows(&conn, "SELECT v FROM notes_notes ORDER BY id"), [[text("x")], [text("y")]]);
+}
+
+#[test]
+fn a_field_that_becomes_required_with_a_backfill_lists_the_filled_nulls_as_lost_on_up() {
+    let old = notes(r#""v": {"type": "text", "required": false}"#, "");
+    let new = notes(r#""v": {"type": "text", "required": true}"#, "");
+    let conn = database(&old, "INSERT INTO notes_notes (id, v) VALUES ('n1', NULL);");
+    let m = migration(&conn, &new, &["--backfill notes.v=\"z\""]);
+    assert_eq!(m.loses_on_up, ["notes_notes.v"]);
+}
+
+#[test]
+fn a_down_that_makes_a_field_not_null_again_lists_it_as_lost() {
+    let old = notes(r#""v": {"type": "text", "required": false, "default": "d"}"#, "");
+    let new = notes(r#""v": {"type": "text", "required": false}"#, "");
+    let conn = database(&old, "INSERT INTO notes_notes (id, v) VALUES ('n1', 'a');");
+    let m = migration(&conn, &new, &[]);
+    assert_eq!(m.loses_on_down, ["notes_notes.v"]);
+    apply(&conn, &m.up).expect("up");
+    conn.execute_batch("INSERT INTO notes_notes (id, v) VALUES ('n2', NULL)").expect("insert");
+    apply(&conn, down_statements(&m)).expect("down");
+    assert_eq!(rows(&conn, "SELECT v FROM notes_notes ORDER BY id"), [[text("a")], [text("d")]]);
+}
+
+#[test]
+fn a_required_field_that_may_be_a_rename_asks_for_its_backfill_only_after_the_drop() {
+    let old = notes(TITLE, "");
+    let new = notes(r#""name": {"type": "text", "required": true}"#, "");
+    let conn = database(&old, NOTE_ROWS);
+    // Both decisions printed together could not both be passed: the rename makes the backfill unused.
+    assert_eq!(needed(&conn, &new, &[]), ["--rename notes.title:notes.name or --allow-drop notes.title"]);
+    assert_eq!(needed(&conn, &new, &["--allow-drop notes.title"]), ["--backfill notes.name=<value>"]);
+    let m = migration(&conn, &new, &["--rename notes.title:notes.name"]);
+    apply(&conn, &m.up).expect("up");
+    assert_shape(&conn, &new);
+}
+
+#[test]
+fn index_names_of_fields_and_tables_whose_names_join_to_the_same_text_do_not_collide() {
+    // `ix_<table>_<fields>` gave `ix_notes_a_b_c` for all three indexes.
+    let new = schema(&[
+        (
+            "a",
+            r#""b_c": {"type": "int", "required": false}, "b": {"type": "int", "required": false}, "c": {"type": "int", "required": false}"#,
+            r#"{"fields": ["b_c"], "unique": false}, {"fields": ["b", "c"], "unique": true}"#,
+        ),
+        ("a_b", r#""c": {"type": "int", "required": false}"#, r#"{"fields": ["c"], "unique": false}"#),
+    ]);
+    let old = notes("", "");
+    let conn = database(&old, "");
+    let m = migration(&conn, &new, &["--allow-drop notes"]);
+    apply(&conn, &m.up).expect("up");
+    assert_shape(&conn, &new);
+}
+
+#[test]
+fn a_nullable_field_that_becomes_an_enum_with_a_default_fills_its_nulls_with_the_default() {
+    let old = notes(r#""state": {"type": "text", "required": false}"#, "");
+    let new = notes(r#""state": {"type": "enum", "values": ["a", "b"], "required": false, "default": "a"}"#, "");
+    let conn = database(&old, "INSERT INTO notes_notes (id, state) VALUES ('n1', NULL), ('n2', 'x'), ('n3', 'b');");
+    let m = migration(&conn, &new, &["--allow-cast notes.state", "--backfill notes.state=b"]);
+    apply(&conn, &m.up).expect("up");
+    // The backfill is for the values that the enum does not have; a null gets the default, as for
+    // any field that becomes NOT NULL with a default.
+    assert_eq!(rows(&conn, "SELECT state FROM notes_notes ORDER BY id"), [[text("a")], [text("b")], [text("b")]]);
+}
+
+/// A database made by hand-written DDL: `users` and the table `notes_notes` with this column `v`.
+fn hand_written(column: &str, strict: bool) -> Connection {
+    let conn = Connection::open_in_memory().expect("open");
+    let strict = if strict { " STRICT" } else { "" };
+    conn.execute_batch(&format!(
+        "CREATE TABLE users (id TEXT PRIMARY KEY NOT NULL, _version INTEGER NOT NULL DEFAULT 1) STRICT;
+         CREATE TABLE notes_notes (id TEXT PRIMARY KEY NOT NULL, {column}, _version INTEGER NOT NULL DEFAULT 1){strict};
+         INSERT INTO notes_notes (id) VALUES ('n1');"
+    ))
+    .expect("hand-written tables");
+    conn
+}
+
+fn omitted_reason(m: &Migration) -> &str {
+    match &m.down {
+        Down::Omitted(reason) => reason,
+        Down::Statements(statements) => panic!("expected no down, got {statements:?}"),
+    }
+}
+
+#[test]
+fn a_down_does_not_use_a_hand_written_default_that_is_not_one_literal() {
+    // `DEFAULT "x"` is the string x in a DEFAULT clause, and the column x inside an expression.
+    let conn = hand_written(r#""v" TEXT NOT NULL DEFAULT "x""#, true);
+    let new = notes(r#""v": {"type": "text", "required": false}"#, "");
+    let m = migration(&conn, &new, &[]);
+    let reason = omitted_reason(&m);
+    assert!(reason.contains("notes.v") && reason.contains("\"x\""), "{reason}");
+    // A default that is one literal is used.
+    let conn = hand_written(r#""v" TEXT NOT NULL DEFAULT 'x'"#, true);
+    let m = migration(&conn, &new, &[]);
+    assert!(down_statements(&m).iter().any(|s| s.contains("COALESCE(\"v\", 'x')")), "{:?}", m.down);
+    for (sql_type, kind, literal) in [("INTEGER", "int", "-1"), ("REAL", "real", "+2.5"), ("INTEGER", "int", "TRUE")] {
+        let conn = hand_written(&format!(r#""v" {sql_type} NOT NULL DEFAULT {literal}"#), true);
+        let new = notes(&format!(r#""v": {{"type": "{kind}", "required": false}}"#), "");
+        let m = migration(&conn, &new, &[]);
+        apply(&conn, &m.up).expect("up");
+        conn.execute_batch("INSERT INTO notes_notes (id) VALUES ('n2')").expect("a null");
+        apply(&conn, down_statements(&m)).unwrap_or_else(|e| panic!("{literal}: {e}"));
+    }
+}
+
+#[test]
+fn a_down_casts_only_to_a_strict_type_name() {
+    let conn = hand_written(r#""v" VARCHAR(10)"#, false);
+    let new = notes(r#""v": {"type": "text", "required": false}"#, "");
+    let m = migration(&conn, &new, &["--allow-cast notes.v", "--allow-lossy notes.v"]);
+    let reason = omitted_reason(&m);
+    assert!(reason.contains("VARCHAR(10)"), "{reason}");
+    let conn = hand_written(r#""v" BLOB"#, true);
+    let m = migration(&conn, &new, &["--allow-cast notes.v", "--allow-lossy notes.v"]);
+    assert!(down_statements(&m).iter().any(|s| s.contains("CAST(\"v\" AS BLOB)")), "{:?}", m.down);
+}
+
+/// `generate` gives a table to a package only through the schema's collections, so the table of a
+/// package whose schema declares no collection is not seen; `generate_part` takes the package's part
+/// of the current shape from the caller, and the last collection of a package can be dropped.
+#[test]
+fn the_last_collection_of_a_package_is_dropped_from_the_part_that_the_caller_gives() {
+    let old = notes(r#""title":{"type":"text","required":true}"#, "");
+    let conn = database(&old, "INSERT INTO notes_notes (id, title) VALUES ('n1', 'a');");
+    let empty = schema(&[]);
+    assert_eq!(generated(&conn, &empty, &[]).expect("generate"), None, "generate does not see the table");
+    let current = read_shape(&conn).expect("read");
+    let part = ferrobase_migrate::Shape {
+        tables: current.tables.iter().filter(|(name, _)| *name == "notes_notes").map(|(n, t)| (n.clone(), t.clone())).collect(),
+        objects: Vec::new(),
+    };
+    match generate_part(&part, &empty, &package(), &Decisions::default()) {
+        Err(GenerateError::NeedsDecision(needed)) => {
+            assert_eq!(needed.iter().map(Needed::flag).collect::<Vec<_>>(), ["--allow-drop notes"]);
+        }
+        other => panic!("expected NeedsDecision, got {other:?}"),
+    }
+    let m = generate_part(&part, &empty, &package(), &decisions(&["--allow-drop notes"])).expect("generate").expect("a migration");
+    assert_eq!(m.up, ["DROP TABLE \"notes_notes\";"]);
+    assert_eq!(m.loses_on_up, ["notes_notes"]);
+    apply(&conn, &m.up).expect("up");
+    assert_shape(&conn, &empty);
+}

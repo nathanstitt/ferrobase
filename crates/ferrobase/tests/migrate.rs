@@ -1,0 +1,658 @@
+//! The commands `migrate generate | check | status | down` and `schema print`, run as the real binary
+//! on copies of the example app. Exit codes: 0 success, 1 failure, 2 a usage error (clap), 3 a change
+//! that needs a decision.
+mod common;
+
+use std::path::Path;
+
+use common::{EXAMPLE, example_copy, ferrobase, start_app};
+use ferrobase_sync::test_support::Client;
+use serde_json::{Value, json};
+
+/// The result of one run of the binary.
+struct Run {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+impl Run {
+    /// The one JSON document on stdout.
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.stdout)
+            .unwrap_or_else(|e| panic!("stdout is not one JSON document ({e}): {}\n{}", self.stdout, self.stderr))
+    }
+
+    fn assert_code(&self, code: i32) -> &Run {
+        assert_eq!(self.code, Some(code), "stdout:\n{}\nstderr:\n{}", self.stdout, self.stderr);
+        self
+    }
+}
+
+fn run(args: &[&str]) -> Run {
+    let output = ferrobase(args).output().unwrap();
+    Run { code: output.status.code(), stdout: String::from_utf8(output.stdout).unwrap(), stderr: String::from_utf8(output.stderr).unwrap() }
+}
+
+fn text(path: &Path) -> &str {
+    path.to_str().unwrap()
+}
+
+/// `migrate <command> --app <app>` and the other arguments.
+fn migrate(command: &str, app: &Path, args: &[&str]) -> Run {
+    let mut all = vec!["migrate", command, "--app", text(app)];
+    all.extend_from_slice(args);
+    run(&all)
+}
+
+fn generate(app: &Path, args: &[&str]) -> Run {
+    let mut all = vec!["--package", "notes"];
+    all.extend_from_slice(args);
+    migrate("generate", app, &all)
+}
+
+const SCHEMA: &str = "packages/notes/schema.ts";
+const MIGRATIONS: &str = "packages/notes/migrations";
+
+/// Replaces `from` with `to` in the notes schema of `app`; `from` must be there.
+fn edit_schema(app: &Path, from: &str, to: &str) {
+    let path = app.join(SCHEMA);
+    let source = std::fs::read_to_string(&path).unwrap();
+    assert!(source.contains(from), "{from:?} is not in {SCHEMA}");
+    std::fs::write(&path, source.replace(from, to)).unwrap();
+}
+
+const PRIVATE: &str = "private: bool({ required: true }),";
+
+fn add_pinned(app: &Path) {
+    edit_schema(app, PRIVATE, &format!("{PRIVATE}\n            pinned: bool({{ default: false }}),"));
+}
+
+/// The file names in the notes migrations directory of `app`, sorted.
+fn migration_files(app: &Path) -> Vec<String> {
+    let mut names: Vec<String> =
+        std::fs::read_dir(app.join(MIGRATIONS)).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    names
+}
+
+/// A note of alice through the WebSocket.
+async fn write_note(port: u16, id: &str, title: &str) {
+    let mut alice = Client::connect(port, "alice").await;
+    let row = json!({"id": id, "title": title, "private": false, "owner": "alice"});
+    let ok = alice.write("w1", json!([{"op": "insert", "collection": "notes/notes", "row": row}])).await;
+    assert_eq!(ok["ok"], true, "{ok}");
+}
+
+/// The rows of `notes/notes` that bob reads through the WebSocket.
+async fn read_notes(port: u16) -> Vec<Value> {
+    let mut bob = Client::connect(port, "bob").await;
+    bob.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null})).await;
+    loop {
+        let message = bob.next().await;
+        if message["t"] == "snapshot" {
+            return message["rows"].as_array().unwrap().clone();
+        }
+    }
+}
+
+// ---- generate ----
+
+#[test]
+fn generate_on_the_unchanged_example_prints_no_changes_and_writes_nothing() {
+    let app = example_copy();
+    let before = migration_files(app.path());
+    let plain = generate(app.path(), &["--name", "nothing"]);
+    plain.assert_code(0);
+    assert_eq!(plain.stdout, "no changes\n");
+    assert_eq!(plain.stderr, "", "the log is quiet on success");
+    let json = generate(app.path(), &["--name", "nothing", "--json"]);
+    json.assert_code(0);
+    assert_eq!(json.json(), json!({"status": "no_changes"}));
+    assert_eq!(migration_files(app.path()), before);
+}
+
+#[test]
+fn generate_writes_the_next_migration_and_prints_its_path() {
+    let app = example_copy();
+    add_pinned(app.path());
+    let written = generate(app.path(), &["--name", "add_pinned", "--json"]);
+    written.assert_code(0);
+    assert_eq!(
+        written.json(),
+        json!({
+            "status": "written",
+            "path": "packages/notes/migrations/0002_add_pinned.sql",
+            "statements": 1,
+            "losesOnUp": [],
+            "losesOnDown": ["notes_notes.pinned"],
+            "down": "written",
+            "downOmittedReason": null,
+        })
+    );
+    assert_eq!(written.stderr, "");
+    let file = std::fs::read_to_string(app.path().join(MIGRATIONS).join("0002_add_pinned.sql")).unwrap();
+    assert!(file.starts_with("-- ferrobase migration, format 1\n-- up\nALTER TABLE \"notes_notes\" ADD COLUMN \"pinned\""), "{file}");
+
+    // The next one gets 0003; the path is printed relative to the app.
+    edit_schema(app.path(), "pinned: bool({ default: false }),", "pinned: bool({ default: false }),\n            stars: int(),");
+    edit_schema(app.path(), "import { bool,", "import { bool, int,");
+    let plain = generate(app.path(), &["--name", "add_stars"]);
+    plain.assert_code(0);
+    assert_eq!(plain.stdout, "packages/notes/migrations/0003_add_stars.sql\n");
+    assert_eq!(migration_files(app.path()), ["0001_init.sql", "0002_add_pinned.sql", "0003_add_stars.sql"]);
+}
+
+#[test]
+fn generate_dry_run_prints_the_file_and_writes_nothing() {
+    let app = example_copy();
+    add_pinned(app.path());
+    let dry = generate(app.path(), &["--name", "add_pinned", "--dry-run"]);
+    dry.assert_code(0);
+    assert!(dry.stdout.starts_with("-- ferrobase migration, format 1\n-- up\nALTER TABLE"), "{}", dry.stdout);
+    let json = generate(app.path(), &["--name", "add_pinned", "--dry-run", "--json"]).json();
+    assert_eq!(json["status"], "dry_run");
+    assert_eq!(json["path"], "packages/notes/migrations/0002_add_pinned.sql");
+    assert_eq!(json["text"], dry.stdout.as_str());
+    assert_eq!(migration_files(app.path()), ["0001_init.sql"]);
+}
+
+#[test]
+fn generate_refuses_a_name_that_is_not_lower_case_letters_digits_and_underscores() {
+    let app = example_copy();
+    add_pinned(app.path());
+    for name in ["Add_Pinned", "add-pinned", "", "a b", "pinned.sql"] {
+        let refused = generate(app.path(), &["--name", name]);
+        refused.assert_code(1);
+        assert!(refused.stderr.contains("--name") && refused.stderr.contains("[a-z0-9_]+"), "{name:?}: {}", refused.stderr);
+        assert_eq!(refused.stdout, "");
+        let json = generate(app.path(), &["--name", name, "--json"]);
+        json.assert_code(1);
+        assert_eq!(json.json()["status"], "error");
+        assert!(json.json()["message"].as_str().unwrap().contains("--name"));
+    }
+    assert_eq!(migration_files(app.path()), ["0001_init.sql"]);
+}
+
+#[test]
+fn generate_refuses_the_core_package_and_a_package_that_is_not_there() {
+    let core = migrate("generate", Path::new(EXAMPLE), &["--package", "core", "--name", "x"]);
+    core.assert_code(1);
+    assert!(core.stderr.contains("core"), "{}", core.stderr);
+    let missing = migrate("generate", Path::new(EXAMPLE), &["--package", "tasks", "--name", "x"]);
+    missing.assert_code(1);
+    assert!(missing.stderr.contains("packages/tasks"), "{}", missing.stderr);
+}
+
+#[test]
+fn a_usage_error_keeps_the_exit_code_of_clap() {
+    let usage = run(&["migrate", "generate", "--app", EXAMPLE, "--name", "x"]);
+    usage.assert_code(2);
+    assert!(usage.stderr.contains("--package"), "{}", usage.stderr);
+}
+
+#[test]
+fn generate_refuses_a_decision_flag_of_the_wrong_form_or_one_that_matches_nothing() {
+    let app = example_copy();
+    add_pinned(app.path());
+    for (flag, value, needle) in [
+        ("--rename", "notes.title", "write --rename old:new"),
+        ("--rename", "notes.title:notes", "rename a field to a field"),
+        ("--backfill", "notes.title", "collection.field=value"),
+        ("--allow-cast", "notes", "name a field"),
+        ("--allow-drop", "notes.nothing", "matches nothing"),
+    ] {
+        let refused = generate(app.path(), &["--name", "x", flag, value]);
+        refused.assert_code(1);
+        assert!(refused.stderr.contains(needle), "{flag} {value}: {}", refused.stderr);
+    }
+    let twice = generate(app.path(), &["--name", "x", "--allow-drop", "notes.title", "--allow-drop", "notes.title"]);
+    twice.assert_code(1);
+    assert!(twice.stderr.contains("given twice"), "{}", twice.stderr);
+    assert_eq!(migration_files(app.path()), ["0001_init.sql"]);
+}
+
+#[test]
+fn a_new_required_field_needs_a_backfill_that_fills_the_rows() {
+    let app = example_copy();
+    edit_schema(app.path(), PRIVATE, &format!("{PRIVATE}\n            priority: int({{ required: true }}),"));
+    edit_schema(app.path(), "import { bool,", "import { bool, int,");
+    let needs = generate(app.path(), &["--name", "add_priority"]);
+    needs.assert_code(3);
+    assert!(needs.stderr.lines().any(|l| l.trim() == "--backfill 'notes.priority=<value>'"), "{}", needs.stderr);
+    // One alternative for each decision: the complete command, with the value to fill in quoted for a shell.
+    let command = format!(
+        "ferrobase migrate generate --app {} --package notes --name add_priority --backfill 'notes.priority=<value>'",
+        text(app.path())
+    );
+    assert!(needs.stderr.lines().any(|l| l == format!("run: {command}")), "{}", needs.stderr);
+    assert_eq!(needs.stdout, "");
+    let written = generate(app.path(), &["--name", "add_priority", "--backfill", "notes.priority=0"]);
+    written.assert_code(0);
+    let file = std::fs::read_to_string(app.path().join(MIGRATIONS).join("0002_add_priority.sql")).unwrap();
+    assert!(file.contains("0"), "{file}");
+    migrate("check", app.path(), &[]).assert_code(0);
+}
+
+#[test]
+fn a_type_change_that_loses_values_needs_allow_cast_and_allow_lossy() {
+    let app = example_copy();
+    edit_schema(app.path(), "title: text({ required: true }),", "title: int({ required: true }),");
+    edit_schema(app.path(), "import { bool,", "import { bool, int,");
+    let needs = generate(app.path(), &["--name", "title_int", "--json"]);
+    needs.assert_code(3);
+    let json = needs.json();
+    assert_eq!(json["status"], "needs_decision");
+    assert_eq!(json["decisions"][0]["path"], "notes.title");
+    assert_eq!(json["decisions"][0]["alternatives"][0]["flags"], json!(["--allow-cast notes.title", "--allow-lossy notes.title"]));
+    let written = generate(app.path(), &["--name", "title_int", "--allow-cast", "notes.title", "--allow-lossy", "notes.title"]);
+    written.assert_code(0);
+    // The plain mode warns about the data that the up step replaces.
+    assert!(written.stderr.contains("notes_notes.title"), "{}", written.stderr);
+    migrate("check", app.path(), &[]).assert_code(0);
+}
+
+#[test]
+fn the_last_collection_of_a_package_can_be_dropped() {
+    let app = example_copy();
+    std::fs::write(app.path().join(SCHEMA), "import { defineSchema } from '@ferrobase/client/schema'\n\nexport default defineSchema({})\n")
+        .unwrap();
+    let check = migrate("check", app.path(), &[]);
+    check.assert_code(1);
+    assert!(check.stderr.contains("notes_notes"), "{}", check.stderr);
+    let needs = generate(app.path(), &["--name", "drop_notes"]);
+    needs.assert_code(3);
+    assert!(needs.stderr.lines().any(|l| l.trim() == "--allow-drop notes"), "{}", needs.stderr);
+    let written = generate(app.path(), &["--name", "drop_notes", "--allow-drop", "notes", "--json"]);
+    written.assert_code(0);
+    assert_eq!(written.json()["losesOnUp"], json!(["notes_notes"]));
+    let file = std::fs::read_to_string(app.path().join(MIGRATIONS).join("0002_drop_notes.sql")).unwrap();
+    assert!(file.contains("DROP TABLE \"notes_notes\";"), "{file}");
+    migrate("check", app.path(), &[]).assert_code(0);
+}
+
+/// A package with migrations and no `schema.ts` has no collections: the developer drops every table
+/// and then deletes the package.
+#[test]
+fn a_package_with_no_schema_ts_has_no_collections() {
+    let app = example_copy();
+    std::fs::remove_file(app.path().join(SCHEMA)).unwrap();
+    let check = migrate("check", app.path(), &["--json"]);
+    check.assert_code(1);
+    assert_eq!(
+        check.json(),
+        json!({"status": "differences", "packages": [{"package": "notes", "differences": ["the database has the table notes_notes, which the schema does not declare"]}]})
+    );
+    generate(app.path(), &["--name", "drop_notes", "--allow-drop", "notes"]).assert_code(0);
+    migrate("check", app.path(), &[]).assert_code(0);
+}
+
+/// The checked-in example migration is what the command writes from an empty migrations directory.
+#[test]
+fn the_example_migration_is_what_generate_writes() {
+    let app = example_copy();
+    std::fs::remove_file(app.path().join(MIGRATIONS).join("0001_init.sql")).unwrap();
+    let written = generate(app.path(), &["--name", "init"]);
+    written.assert_code(0);
+    assert_eq!(written.stdout, "packages/notes/migrations/0001_init.sql\n");
+    let now = std::fs::read(app.path().join(MIGRATIONS).join("0001_init.sql")).unwrap();
+    let checked_in = std::fs::read(Path::new(EXAMPLE).join(MIGRATIONS).join("0001_init.sql")).unwrap();
+    assert!(
+        now == checked_in,
+        "example/packages/notes/migrations/0001_init.sql differs from what generate writes:\n{}",
+        String::from_utf8_lossy(&now)
+    );
+}
+
+#[test]
+fn generate_refuses_migration_files_with_a_gap() {
+    let app = example_copy();
+    add_pinned(app.path());
+    std::fs::write(app.path().join(MIGRATIONS).join("0003_later.sql"), "-- ferrobase migration, format 1\n-- up\n").unwrap();
+    let refused = generate(app.path(), &["--name", "add_pinned"]);
+    refused.assert_code(1);
+    assert!(refused.stderr.contains("gap") && refused.stderr.contains("0003_later.sql"), "{}", refused.stderr);
+}
+
+// ---- check ----
+
+#[test]
+fn check_passes_on_the_example_and_needs_no_data_directory() {
+    let plain = migrate("check", Path::new(EXAMPLE), &[]);
+    plain.assert_code(0);
+    assert_eq!(plain.stderr, "");
+    let json = migrate("check", Path::new(EXAMPLE), &["--json"]);
+    json.assert_code(0);
+    assert_eq!(json.json(), json!({"status": "ok"}));
+    migrate("check", Path::new(EXAMPLE), &["--package", "notes"]).assert_code(0);
+}
+
+#[test]
+fn check_prints_the_differences_and_the_generate_command_and_writes_nothing() {
+    let app = example_copy();
+    add_pinned(app.path());
+    let before: Vec<String> =
+        std::fs::read_dir(app.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    let plain = migrate("check", app.path(), &[]);
+    plain.assert_code(1);
+    assert!(plain.stderr.lines().any(|l| l == "  the table notes_notes has no column pinned"), "{}", plain.stderr);
+    let command = format!("run: ferrobase migrate generate --app {} --package notes --name <name>", text(app.path()));
+    assert!(plain.stderr.lines().any(|l| l == command), "{}", plain.stderr);
+    assert_eq!(plain.stdout, "");
+    let json = migrate("check", app.path(), &["--json"]);
+    json.assert_code(1);
+    assert_eq!(
+        json.json(),
+        json!({"status": "differences", "packages": [{"package": "notes", "differences": ["the table notes_notes has no column pinned"]}]})
+    );
+    let after: Vec<String> =
+        std::fs::read_dir(app.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    assert_eq!(before, after);
+    assert_eq!(migration_files(app.path()), ["0001_init.sql"]);
+}
+
+/// A package cannot change a core table: `check` and `generate` stop and name the file and the table,
+/// and never offer a decision about the core table.
+#[test]
+fn check_and_generate_refuse_a_package_migration_that_changes_a_core_table() {
+    let app = example_copy();
+    std::fs::write(
+        app.path().join(MIGRATIONS).join("0002_x.sql"),
+        "-- ferrobase migration, format 1\n-- up\nALTER TABLE users ADD COLUMN x TEXT;\n",
+    )
+    .unwrap();
+    let message = "the migration packages/notes/migrations/0002_x.sql changes the core table users; a package cannot change core tables";
+    let check = migrate("check", app.path(), &[]);
+    check.assert_code(1);
+    assert!(check.stderr.contains(message), "{}", check.stderr);
+    let generated = generate(app.path(), &["--name", "y"]);
+    generated.assert_code(1);
+    assert!(generated.stderr.contains(message), "{}", generated.stderr);
+    assert!(!generated.stderr.contains("--allow-drop"), "{}", generated.stderr);
+    let with_flag = generate(app.path(), &["--name", "y", "--allow-drop", "users"]);
+    with_flag.assert_code(1);
+    assert!(with_flag.stderr.contains(message), "{}", with_flag.stderr);
+    assert_eq!(migration_files(app.path()), ["0001_init.sql", "0002_x.sql"]);
+}
+
+#[test]
+fn check_refuses_a_migration_file_that_does_not_parse() {
+    let app = example_copy();
+    std::fs::write(app.path().join(MIGRATIONS).join("0002_bad.sql"), "THIS IS NOT SQL;").unwrap();
+    let refused = migrate("check", app.path(), &["--json"]);
+    refused.assert_code(1);
+    assert_eq!(refused.json()["status"], "error");
+    assert!(refused.stderr.contains("0002_bad.sql"), "{}", refused.stderr);
+}
+
+#[test]
+fn an_error_with_json_prints_one_json_document() {
+    let missing = run(&["migrate", "check", "--app", "/no/such/app", "--json"]);
+    missing.assert_code(1);
+    let json = missing.json();
+    assert_eq!(json["status"], "error");
+    assert!(json["message"].as_str().unwrap().contains("/no/such/app"), "{json}");
+    assert!(missing.stderr.lines().any(|l| l.starts_with("error: ") && l.contains("/no/such/app")), "{}", missing.stderr);
+}
+
+// ---- status and down ----
+
+#[test]
+fn status_needs_a_database_and_does_not_make_one() {
+    let data = tempfile::tempdir().unwrap();
+    let refused = migrate("status", Path::new(EXAMPLE), &["--data", text(data.path())]);
+    refused.assert_code(1);
+    assert!(refused.stderr.contains("db/data.sqlite"), "{}", refused.stderr);
+    assert_eq!(std::fs::read_dir(data.path()).unwrap().count(), 0, "status creates nothing");
+}
+
+#[tokio::test]
+async fn status_reads_beside_a_running_server_and_down_is_refused_while_it_runs() {
+    let app = example_copy();
+    let data = tempfile::tempdir().unwrap();
+    let server = start_app(app.path(), data.path());
+    write_note(server.port(), "n1", "first").await;
+    let status = migrate("status", app.path(), &["--data", text(data.path()), "--json"]);
+    status.assert_code(0);
+    let json = status.json();
+    assert_eq!(json["status"], "ok");
+    assert_eq!(json["packages"][0]["package"], "core");
+    assert_eq!(json["packages"][0]["applied"][0]["name"], "0001_users.sql");
+    assert_eq!(json["packages"][1]["package"], "notes");
+    assert_eq!(json["packages"][1]["applied"][0]["checksum"], "ok");
+    assert_eq!(json["packages"][1]["pending"], json!([]));
+    let at = json["packages"][1]["applied"][0]["appliedAt"].as_str().unwrap();
+    assert!(at.len() == 24 && at.ends_with('Z') && at.as_bytes()[10] == b'T', "RFC 3339 UTC: {at}");
+
+    let refused = migrate("down", app.path(), &["--data", text(data.path()), "--package", "notes", "--to", "none"]);
+    refused.assert_code(1);
+    assert!(refused.stderr.contains(text(data.path())) && refused.stderr.contains("another ferrobase server"), "{}", refused.stderr);
+    // The server still serves the note.
+    assert_eq!(read_notes(server.port()).await[0]["id"], "n1");
+}
+
+#[test]
+fn down_refuses_the_core_package_and_an_unknown_target() {
+    let app = example_copy();
+    let data = tempfile::tempdir().unwrap();
+    drop(start_app(app.path(), data.path()));
+    let core = migrate("down", app.path(), &["--data", text(data.path()), "--package", "core", "--to", "none"]);
+    core.assert_code(1);
+    assert!(core.stderr.contains("core"), "{}", core.stderr);
+    let unknown = migrate("down", app.path(), &["--data", text(data.path()), "--package", "notes", "--to", "0007_nothing", "--json"]);
+    unknown.assert_code(1);
+    assert_eq!(unknown.json()["status"], "error");
+    assert!(unknown.stderr.contains("0007_nothing"), "{}", unknown.stderr);
+    // `--to none` reverses every migration of the package.
+    let all = migrate("down", app.path(), &["--data", text(data.path()), "--package", "notes", "--to", "none", "--json"]);
+    all.assert_code(0);
+    assert_eq!(all.json(), json!({"status": "reversed", "package": "notes", "reversed": ["0001_init.sql"]}));
+    let nothing = migrate("down", app.path(), &["--data", text(data.path()), "--package", "notes", "--to", "none"]);
+    nothing.assert_code(0);
+    assert_eq!(nothing.stdout, "nothing to reverse\n");
+}
+
+#[test]
+fn down_takes_the_target_with_or_without_the_sql_suffix() {
+    let app = example_copy();
+    add_pinned(app.path());
+    generate(app.path(), &["--name", "add_pinned"]).assert_code(0);
+    for target in ["0001_init.sql", "0001_init"] {
+        let data = tempfile::tempdir().unwrap();
+        drop(start_app(app.path(), data.path()));
+        let reversed = migrate("down", app.path(), &["--data", text(data.path()), "--package", "notes", "--to", target, "--json"]);
+        reversed.assert_code(0);
+        assert_eq!(
+            reversed.json(),
+            json!({"status": "reversed", "package": "notes", "reversed": ["0002_add_pinned.sql"]}),
+            "--to {target}"
+        );
+    }
+}
+
+// ---- the workflow ----
+
+/// Edit the schema, check, generate, serve on a new and on an old data directory, status, down.
+#[tokio::test]
+async fn a_new_field_from_the_schema_to_a_running_server_and_back() {
+    let app = example_copy();
+    let data = tempfile::tempdir().unwrap();
+    let server = start_app(app.path(), data.path());
+    write_note(server.port(), "n1", "first").await;
+    drop(server);
+
+    add_pinned(app.path());
+    let check = migrate("check", app.path(), &[]);
+    check.assert_code(1);
+    assert!(check.stderr.contains("the table notes_notes has no column pinned"), "{}", check.stderr);
+    let written = generate(app.path(), &["--name", "add_pinned"]);
+    written.assert_code(0);
+    assert_eq!(written.stdout, "packages/notes/migrations/0002_add_pinned.sql\n");
+    migrate("check", app.path(), &[]).assert_code(0);
+
+    let fresh = tempfile::tempdir().unwrap();
+    drop(start_app(app.path(), fresh.path()));
+    let server = start_app(app.path(), data.path());
+    let notes = read_notes(server.port()).await;
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0]["id"], "n1");
+    assert_eq!(notes[0]["pinned"], false);
+    drop(server);
+
+    let status = migrate("status", app.path(), &["--data", text(data.path())]);
+    status.assert_code(0);
+    for applied in ["0001_users.sql", "0001_init.sql", "0002_add_pinned.sql"] {
+        assert!(
+            status.stdout.lines().any(|l| l.contains(applied) && l.contains("applied") && l.contains("checksum: ok")),
+            "{}",
+            status.stdout
+        );
+    }
+
+    let down = migrate("down", app.path(), &["--data", text(data.path()), "--package", "notes", "--to", "0001_init"]);
+    down.assert_code(0);
+    assert_eq!(down.stdout, "reversed notes/0002_add_pinned.sql\n");
+    assert!(down.stderr.contains("serve"), "the note about the next start: {}", down.stderr);
+    let status = migrate("status", app.path(), &["--data", text(data.path()), "--json"]).json();
+    assert_eq!(status["packages"][1]["pending"], json!(["0002_add_pinned.sql"]));
+
+    // Without its migration file, the schema and the tables differ: serve refuses and says so.
+    std::fs::remove_file(app.path().join(MIGRATIONS).join("0002_add_pinned.sql")).unwrap();
+    let refused = common::serve_command(app.path(), data.path()).output().unwrap();
+    assert_eq!(refused.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("do not match the schema") && stderr.contains("notes_notes has no column pinned"), "{stderr}");
+}
+
+/// Everything that can fail without the database (the web build too) runs before the migrations: a
+/// web build error stops `serve` with the pending migration not applied.
+#[test]
+fn a_web_build_error_stops_serve_before_a_pending_migration_runs() {
+    let app = example_copy();
+    let data = tempfile::tempdir().unwrap();
+    drop(start_app(app.path(), data.path()));
+    add_pinned(app.path());
+    generate(app.path(), &["--name", "add_pinned"]).assert_code(0);
+    let index = app.path().join("app/index.tsx");
+    std::fs::write(&index, format!("{}\nconst = ;\n", std::fs::read_to_string(&index).unwrap())).unwrap();
+
+    let refused = common::serve_command(app.path(), data.path()).output().unwrap();
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(1), "{stderr}");
+    assert!(stderr.lines().any(|l| l.starts_with("error: ") && l.contains("index.tsx")), "{stderr}");
+    let status = migrate("status", app.path(), &["--data", text(data.path()), "--json"]).json();
+    assert_eq!(status["packages"][1]["pending"], json!(["0002_add_pinned.sql"]));
+    let conn = rusqlite::Connection::open(data.path().join("db/data.sqlite")).unwrap();
+    let pinned: i64 =
+        conn.query_row("SELECT count(*) FROM pragma_table_info('notes_notes') WHERE name = 'pinned'", [], |r| r.get(0)).unwrap();
+    assert_eq!(pinned, 0, "the migration did not run");
+}
+
+/// A rename needs a decision; the printed flag makes it, and the values are kept.
+#[tokio::test]
+async fn a_renamed_field_keeps_its_values_with_the_printed_rename_flag() {
+    let app = example_copy();
+    let data = tempfile::tempdir().unwrap();
+    let server = start_app(app.path(), data.path());
+    write_note(server.port(), "n1", "keep me").await;
+    drop(server);
+
+    edit_schema(app.path(), "title: text({ required: true }),", "name: text({ required: true }),");
+    let needs = generate(app.path(), &["--name", "rename_title"]);
+    needs.assert_code(3);
+    eprintln!("{}", needs.stderr);
+    assert!(needs.stderr.lines().any(|l| l.trim() == "--rename notes.title:notes.name"), "{}", needs.stderr);
+    assert!(needs.stderr.lines().any(|l| l.trim().starts_with("--allow-drop notes.title")), "{}", needs.stderr);
+    assert_eq!(migration_files(app.path()), ["0001_init.sql"]);
+    let json = generate(app.path(), &["--name", "rename_title", "--json"]);
+    json.assert_code(3);
+    assert_eq!(json.json()["status"], "needs_decision");
+
+    generate(app.path(), &["--name", "rename_title", "--rename", "notes.title:notes.name"]).assert_code(0);
+    let server = start_app(app.path(), data.path());
+    let notes = read_notes(server.port()).await;
+    assert_eq!(notes[0]["name"], "keep me");
+    assert!(notes[0].get("title").is_none(), "{}", notes[0]);
+}
+
+/// An `int` field that becomes a `date` is a cast: `generate` sees it. A value outside the date range
+/// fails the column's CHECK when the migration runs, and nothing is applied; once the row is fixed,
+/// the migration applies and the collection reads.
+#[tokio::test]
+async fn an_int_that_becomes_a_date_is_a_cast_and_a_value_outside_the_date_range_stops_the_migration() {
+    let app = example_copy();
+    edit_schema(app.path(), "import { bool,", "import { bool, date, int,");
+    edit_schema(app.path(), PRIVATE, &format!("{PRIVATE}\n            n: int(),"));
+    generate(app.path(), &["--name", "add_n"]).assert_code(0);
+    let data = tempfile::tempdir().unwrap();
+    let server = start_app(app.path(), data.path());
+    let mut alice = Client::connect(server.port(), "alice").await;
+    for (id, n) in [("n1", 1_000_000_000_000_000_i64), ("n2", 9_000_000_000_000_000)] {
+        let row = json!({"id": id, "title": id, "private": false, "owner": "alice", "n": n});
+        let ok = alice.write(id, json!([{"op": "insert", "collection": "notes/notes", "row": row}])).await;
+        assert_eq!(ok["ok"], true, "{ok}");
+    }
+    drop((alice, server));
+
+    edit_schema(app.path(), "n: int(),", "n: date(),");
+    let needs = generate(app.path(), &["--name", "n_date"]);
+    needs.assert_code(3);
+    assert!(needs.stderr.lines().any(|l| l.trim() == "--allow-cast notes.n"), "{}", needs.stderr);
+    generate(app.path(), &["--name", "n_date", "--allow-cast", "notes.n"]).assert_code(0);
+
+    // 9 * 10^15 is an int and not a date: the CHECK of the date column refuses it, and the whole start rolls back.
+    let refused = common::serve_command(app.path(), data.path()).output().unwrap();
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("0003_n_date.sql") && stderr.contains("CHECK constraint failed") && stderr.contains("ck_notes_notes_n"),
+        "{stderr}"
+    );
+    let status = migrate("status", app.path(), &["--data", text(data.path()), "--json"]).json();
+    assert_eq!(status["packages"][1]["pending"], json!(["0003_n_date.sql"]));
+
+    let conn = rusqlite::Connection::open(data.path().join("db/data.sqlite")).unwrap();
+    conn.execute("UPDATE notes_notes SET n = 0 WHERE id = 'n2'", []).unwrap();
+    drop(conn);
+    let server = start_app(app.path(), data.path());
+    let notes = read_notes(server.port()).await;
+    let values: Vec<(&str, i64)> = notes.iter().map(|row| (row["id"].as_str().unwrap(), row["n"].as_i64().unwrap())).collect();
+    assert_eq!(values, [("n1", 1_000_000_000_000_000), ("n2", 0)]);
+}
+
+// ---- schema print ----
+
+#[test]
+fn schema_print_gives_the_compiled_schema_of_a_package_and_of_core() {
+    let plain = run(&["schema", "print", "--app", EXAMPLE, "--package", "notes"]);
+    plain.assert_code(0);
+    assert_eq!(plain.stdout.lines().count(), 1, "one line without --pretty");
+    let json = plain.json();
+    assert_eq!(json["collections"]["notes"]["fields"]["title"]["type"], "text");
+    let pretty = run(&["schema", "print", "--app", EXAMPLE, "--package", "notes", "--pretty"]);
+    pretty.assert_code(0);
+    assert!(pretty.stdout.lines().count() > 1);
+    assert_eq!(pretty.json(), json);
+
+    let core = run(&["schema", "print", "--core"]);
+    core.assert_code(0);
+    let file = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/core/schema.compiled.json")).unwrap();
+    assert_eq!(core.stdout, file, "byte-equal with the checked-in file");
+}
+
+#[test]
+fn schema_print_names_the_file_of_a_schema_error() {
+    let app = example_copy();
+    let path = app.path().join(SCHEMA);
+    let source = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("{source}\nthrow new Error('boom in the schema')\n")).unwrap();
+    let refused = run(&["schema", "print", "--app", text(app.path()), "--package", "notes"]);
+    refused.assert_code(1);
+    assert!(refused.stderr.contains("packages/notes/schema.ts") && refused.stderr.contains("boom in the schema"), "{}", refused.stderr);
+    assert_eq!(refused.stdout, "");
+    // A schema that is valid alone and not with the app names the collection and the field.
+    std::fs::write(&path, source.replace("relation('users'", "relation('folders'")).unwrap();
+    let refused = run(&["schema", "print", "--app", text(app.path()), "--package", "notes"]);
+    refused.assert_code(1);
+    assert!(refused.stderr.contains("\"notes/notes\", field \"owner\"") && refused.stderr.contains("folders"), "{}", refused.stderr);
+}

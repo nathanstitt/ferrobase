@@ -1,0 +1,24 @@
+{
+  "formatVersion": 1,
+  "collections": {
+    "users": {
+      "fields": {},
+      "indexes": [],
+      "rules": {
+        "read": {
+          "eq": [
+            {
+              "field": "id"
+            },
+            {
+              "user": "id"
+            }
+          ]
+        },
+        "create": null,
+        "update": null,
+        "delete": null
+      }
+    }
+  }
+}

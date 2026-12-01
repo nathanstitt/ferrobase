@@ -1,49 +1,15 @@
 //! Starts the real binary on the example app and talks to it.
+mod common;
+
 use std::{
     io::{BufRead, BufReader},
     path::Path,
-    process::{Child, Command, Stdio},
-    sync::OnceLock,
+    process::Stdio,
 };
 
+use common::{DEV_USERS, EXAMPLE, Server, copy_dir, example_copy, ferrobase, serve_command, start_app};
 use ferrobase_sync::test_support::Client;
 use serde_json::json;
-
-const EXAMPLE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../example");
-
-struct Server {
-    child: Child,
-    url: String,
-}
-
-impl Server {
-    fn port(&self) -> u16 {
-        self.url.rsplit(':').next().unwrap().parse().unwrap()
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-/// The no-Node proof runs the binary with a `PATH` that names one empty directory. The server needs no
-/// external program, so any tool on the machine, in any directory, stays out of reach.
-fn empty_path_dir() -> &'static Path {
-    static DIR: OnceLock<tempfile::TempDir> = OnceLock::new();
-    let dir = DIR.get_or_init(|| tempfile::tempdir().unwrap());
-    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "the PATH directory of the no-Node proof must stay empty");
-    dir.path()
-}
-
-/// A command with no program on the PATH: the build inside the binary must not need Node or any other tool.
-fn ferrobase(args: &[&str]) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_ferrobase"));
-    command.args(args).env_clear().env("PATH", empty_path_dir());
-    command
-}
 
 fn start() -> (Server, tempfile::TempDir) {
     let data = tempfile::tempdir().unwrap();
@@ -51,15 +17,7 @@ fn start() -> (Server, tempfile::TempDir) {
 }
 
 fn start_on(data: &Path) -> Server {
-    let mut child = ferrobase(&["serve", "--app", EXAMPLE, "--data", data.to_str().unwrap(), "--port", "0", "--insecure-dev-auth"])
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut line = String::new();
-    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
-    let ready: serde_json::Value = serde_json::from_str(&line).expect(&line);
-    assert_eq!(ready["event"], "ready");
-    Server { child, url: ready["url"].as_str().unwrap().to_string() }
+    start_app(Path::new(EXAMPLE), data)
 }
 
 #[test]
@@ -119,40 +77,6 @@ fn serve_names_a_missing_app_directory() {
     );
 }
 
-#[test]
-fn serve_names_the_collection_of_an_invalid_schema() {
-    let app = tempfile::tempdir().unwrap();
-    copy_dir(Path::new(EXAMPLE).join("app").as_path(), &app.path().join("app"));
-    let package = app.path().join("packages/bad");
-    std::fs::create_dir_all(&package).unwrap();
-    std::fs::write(package.join("schema.json"), r#"{"collections":{"Bad-Name":{"fields":{"id":"text"}}}}"#).unwrap();
-    let data = tempfile::tempdir().unwrap();
-    fails_with(
-        &["serve", "--app", app.path().to_str().unwrap(), "--data", data.path().to_str().unwrap(), "--port", "0", "--insecure-dev-auth"],
-        "Bad-Name",
-    );
-}
-
-/// A copy of the whole example app but its `node_modules` and build output, for a test that breaks one file.
-fn example_copy() -> tempfile::TempDir {
-    let app = tempfile::tempdir().unwrap();
-    for entry in std::fs::read_dir(EXAMPLE).unwrap() {
-        let entry = entry.unwrap();
-        let name = entry.file_name();
-        if name == "node_modules" || name == "dist" {
-            continue;
-        }
-        if entry.path().is_dir() {
-            copy_dir(&entry.path(), &app.path().join(&name));
-        } else {
-            std::fs::copy(entry.path(), app.path().join(&name)).unwrap();
-        }
-    }
-    // The copy needs the example's dependencies to build.
-    std::os::unix::fs::symlink(Path::new(EXAMPLE).join("node_modules").canonicalize().unwrap(), app.path().join("node_modules")).unwrap();
-    app
-}
-
 fn serve_fails(app: &Path, port: u16, needles: &[&str]) {
     let data = tempfile::tempdir().unwrap();
     let port = port.to_string();
@@ -166,6 +90,7 @@ fn serve_fails(app: &Path, port: u16, needles: &[&str]) {
         &port,
         "--insecure-dev-auth",
     ])
+    .args(DEV_USERS)
     .output()
     .unwrap();
     assert_eq!(output.status.code(), Some(1));
@@ -177,10 +102,147 @@ fn serve_fails(app: &Path, port: u16, needles: &[&str]) {
 }
 
 #[test]
-fn serve_names_the_package_and_file_of_a_migration_with_a_sql_error() {
+fn serve_names_the_package_and_file_of_a_migration_with_a_sql_error_and_applies_nothing() {
+    let app = example_copy();
+    let bad = "-- ferrobase migration, format 1\n-- up\nINSERT INTO no_such_table VALUES (1);\n";
+    std::fs::write(app.path().join("packages/notes/migrations/0002_bad.sql"), bad).unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let output = serve_command(app.path(), data.path()).output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(output.stdout.is_empty(), "no ready line");
+    let error = stderr.lines().find(|l| l.starts_with("error: ")).unwrap_or_else(|| panic!("no error line: {stderr}"));
+    for needle in ["notes", "0002_bad.sql", "no_such_table"] {
+        assert!(error.contains(needle), "missing {needle:?} in: {stderr}");
+    }
+    // One transaction: neither core's nor notes' 0001 is applied.
+    let conn = rusqlite::Connection::open(data.path().join("db/data.sqlite")).unwrap();
+    let tables: Vec<String> = conn
+        .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(tables, ["_meta"], "{stderr}");
+}
+
+#[test]
+fn serve_names_the_file_of_a_migration_that_does_not_parse() {
     let app = example_copy();
     std::fs::write(app.path().join("packages/notes/migrations/0002_bad.sql"), "THIS IS NOT SQL;").unwrap();
-    serve_fails(app.path(), 0, &["notes", "0002_bad"]);
+    serve_fails(app.path(), 0, &["notes", "0002_bad.sql", "ferrobase migration"]);
+}
+
+#[test]
+fn serve_names_a_migration_file_with_a_bad_name() {
+    let app = example_copy();
+    std::fs::write(app.path().join("packages/notes/migrations/2_more.sql"), "").unwrap();
+    std::fs::write(app.path().join("packages/notes/migrations/README.md"), "ignored").unwrap();
+    serve_fails(app.path(), 0, &["notes", "2_more.sql", "NNNN_<name>.sql"]);
+}
+
+/// A shape mismatch prints each difference on its own line and the command to run for the package.
+fn mismatch_stderr(app: &Path) -> String {
+    let data = tempfile::tempdir().unwrap();
+    let output = serve_command(app, data.path()).output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(output.stdout.is_empty(), "no ready line: {}", String::from_utf8_lossy(&output.stdout));
+    stderr
+}
+
+#[test]
+fn serve_prints_each_difference_and_the_generate_command_when_the_tables_do_not_match() {
+    let app = example_copy();
+    let schema = app.path().join("packages/notes/schema.ts");
+    let source = std::fs::read_to_string(&schema).unwrap();
+    let pinned = source.replace("private: bool({ required: true }),", "private: bool({ required: true }),\n            pinned: bool(),");
+    assert_ne!(pinned, source);
+    std::fs::write(&schema, pinned).unwrap();
+    let stderr = mismatch_stderr(app.path());
+    eprintln!("{stderr}");
+    let lines: Vec<&str> = stderr.lines().collect();
+    let first = lines.iter().position(|l| l.starts_with("error: ")).unwrap_or_else(|| panic!("no error line: {stderr}"));
+    assert!(lines[first].contains("do not match the schema"), "{stderr}");
+    assert_eq!(lines[first + 1], "  the table notes_notes has no column pinned", "{stderr}");
+    assert_eq!(lines[first + 2], "run: ferrobase migrate generate --package notes --name <name>", "{stderr}");
+}
+
+#[test]
+fn serve_names_the_table_and_column_that_the_tables_lack() {
+    let app = example_copy();
+    let migration = app.path().join("packages/notes/migrations/0001_init.sql");
+    let sql = std::fs::read_to_string(&migration).unwrap();
+    let without_version = sql.replace(",\n    \"_version\" INTEGER NOT NULL DEFAULT 1", "");
+    assert_ne!(without_version, sql, "the example migration declares _version");
+    std::fs::write(&migration, without_version).unwrap();
+    let stderr = mismatch_stderr(app.path());
+    assert!(stderr.lines().any(|l| l == "  the table notes_notes has no column _version"), "{stderr}");
+    assert!(stderr.lines().any(|l| l == "run: ferrobase migrate generate --package notes --name <name>"), "{stderr}");
+}
+
+#[test]
+fn a_table_of_a_package_that_is_gone_is_named_with_its_package() {
+    let app = example_copy();
+    let journal = app.path().join("packages/journal");
+    copy_dir(&app.path().join("packages/notes"), &journal);
+    std::fs::remove_file(journal.join("server.ts")).unwrap();
+    let migration = journal.join("migrations/0001_init.sql");
+    std::fs::write(&migration, std::fs::read_to_string(&migration).unwrap().replace("notes_notes", "journal_notes")).unwrap();
+    let data = tempfile::tempdir().unwrap();
+    drop(start_app(app.path(), data.path()));
+    std::fs::remove_dir_all(&journal).unwrap();
+    let output = serve_command(app.path(), data.path()).output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr
+            .lines()
+            .any(|l| l
+                == "  the database has the table journal_notes, which the schema does not declare (no package `journal` is installed)"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("--package journal"), "{stderr}");
+}
+
+#[test]
+fn dev_user_without_the_insecure_flag_is_an_argument_error() {
+    let output = ferrobase(&["serve", "--app", EXAMPLE, "--data", "/tmp/unused", "--port", "0", "--dev-user", "alice"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--dev-user needs --insecure-dev-auth"), "{stderr}");
+    let output = ferrobase(&["serve", "--app", EXAMPLE, "--data", "/tmp/unused", "--port", "0", "--insecure-dev-auth", "--dev-user", ""])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("a user id cannot be empty"));
+}
+
+#[tokio::test]
+async fn dev_users_are_added_once_and_a_hello_by_a_user_that_is_not_in_users_is_refused() {
+    let data = tempfile::tempdir().unwrap();
+    let server = start_on(data.path());
+    let mut alice = Client::connect(server.port(), "alice").await;
+    let note = |id: &str, owner: &str| json!([{"op": "insert", "collection": "notes/notes", "row": {"id": id, "title": "x", "private": false, "owner": owner}}]);
+    let ok = alice.write("w1", note("n1", "alice")).await;
+    assert_eq!(ok["ok"], true, "{ok}");
+    // The create rule needs the owner to be the caller, so a note of a user that is not in `users` cannot
+    // be written any more: the hello of that user is refused.
+    let mut carol = Client::connect_raw(server.port()).await;
+    carol.send(json!({"t": "hello", "userId": "carol"})).await;
+    assert_eq!(carol.next().await["code"], "unknown_user");
+    drop((alice, carol, server));
+    // A second start with the same users adds none and keeps the note.
+    let again = start_on(data.path());
+    let mut bob = Client::connect(again.port(), "bob").await;
+    bob.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null})).await;
+    assert_eq!(bob.next().await["rows"][0]["id"], "n1");
+    drop((bob, again));
+    let conn = rusqlite::Connection::open(data.path().join("db/data.sqlite")).unwrap();
+    let users: Vec<String> =
+        conn.prepare("SELECT id FROM users ORDER BY id").unwrap().query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+    assert_eq!(users, ["alice", "bob"]);
 }
 
 #[test]
@@ -198,17 +260,6 @@ fn serve_names_a_missing_import_of_a_server_ts() {
 }
 
 #[test]
-fn serve_names_the_collection_and_column_that_the_tables_lack() {
-    let app = example_copy();
-    let migration = app.path().join("packages/notes/migrations/0001_notes.sql");
-    let sql = std::fs::read_to_string(&migration).unwrap();
-    let without_version = sql.replace(",\n    _version INTEGER NOT NULL DEFAULT 1", "");
-    assert_ne!(without_version, sql, "the example migration declares _version");
-    std::fs::write(&migration, without_version).unwrap();
-    serve_fails(app.path(), 0, &["\"notes\"", "\"_version\""]);
-}
-
-#[test]
 fn serve_names_the_address_when_the_port_is_in_use() {
     let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = taken.local_addr().unwrap().port();
@@ -216,10 +267,108 @@ fn serve_names_the_address_when_the_port_is_in_use() {
 }
 
 #[test]
-fn serve_names_a_schema_file_that_is_not_json() {
+fn serve_names_a_package_directory_that_is_not_a_valid_package_name() {
+    let app = example_copy();
+    std::fs::create_dir_all(app.path().join("packages/my_notes")).unwrap();
+    serve_fails(app.path(), 0, &["my_notes"]);
+}
+
+const BUILDER: &str = "import { bool, collection, defineSchema, relation, text } from '@ferrobase/client/schema'\n";
+
+/// Each needle must be on exactly one line of stderr, an `error: ` line: the error is printed once.
+fn printed_once(stderr: &str, needles: &[&str]) {
+    for needle in needles {
+        let lines = stderr.lines().filter(|l| l.contains(needle)).count();
+        assert!(stderr.lines().any(|l| l.starts_with("error: ") && l.contains(needle)), "missing {needle:?} in: {stderr}");
+        assert_eq!(lines, 1, "{needle:?} must be printed once: {stderr}");
+    }
+}
+
+/// `serve` and `build` of `app` both fail and name each needle once, and `serve` prints no ready line.
+fn serve_and_build_fail(app: &Path, needles: &[&str]) {
+    let data = tempfile::tempdir().unwrap();
+    let mut serve = serve_command(app, data.path()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    // A server that starts prints its ready line and keeps running; one that fails ends its output.
+    let mut line = String::new();
+    BufReader::new(serve.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    if !line.is_empty() {
+        let _ = serve.kill();
+        let _ = serve.wait();
+        panic!("the server started: {line}");
+    }
+    let output = serve.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    printed_once(&stderr, needles);
+
+    let out = tempfile::tempdir().unwrap();
+    let output = ferrobase(&["build", "--app", app.to_str().unwrap(), "--out", out.path().to_str().unwrap()]).output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    printed_once(&stderr, needles);
+}
+
+#[test]
+fn a_schema_that_reads_the_clock_stops_serve_and_build_with_the_file_and_pure() {
+    let app = example_copy();
+    let schema = app.path().join("packages/notes/schema.ts");
+    let source = std::fs::read_to_string(&schema).unwrap();
+    // An unused `export const made = Date.now()` would be dropped by the bundler: it has no effect.
+    std::fs::write(&schema, format!("{source}\nglobalThis.made = Date.now()\n")).unwrap();
+    serve_and_build_fail(app.path(), &["packages/notes/schema.ts", "a schema must be pure"]);
+}
+
+#[test]
+fn a_relation_to_a_missing_collection_stops_serve_and_build_with_the_collection_and_field() {
+    let app = example_copy();
+    std::fs::write(
+        app.path().join("packages/notes/schema.ts"),
+        format!(
+            "{BUILDER}export default defineSchema({{ notes: collection({{ fields: {{ title: text({{ required: true }}), private: bool({{ required: true }}), owner: text({{ required: true }}), folder: relation('folders') }} }}) }})\n"
+        ),
+    )
+    .unwrap();
+    serve_and_build_fail(app.path(), &["\"notes/notes\"", "\"folder\"", "\"folders\""]);
+}
+
+#[test]
+fn an_invalid_collection_name_stops_serve_and_build_with_the_file_and_the_name() {
+    let app = example_copy();
+    std::fs::create_dir_all(app.path().join("packages/bad")).unwrap();
+    std::fs::write(
+        app.path().join("packages/bad/schema.ts"),
+        format!("{BUILDER}export default defineSchema({{ 'Bad-Name': collection({{ fields: {{}} }}) }})\n"),
+    )
+    .unwrap();
+    serve_and_build_fail(app.path(), &["packages/bad/schema.ts", "Bad-Name"]);
+}
+
+#[test]
+fn a_schema_import_that_is_not_allowed_stops_serve_and_build_with_the_file_and_the_import() {
+    let app = example_copy();
+    let schema = app.path().join("packages/notes/schema.ts");
+    let source = std::fs::read_to_string(&schema).unwrap();
+    std::fs::write(&schema, format!("import 'react'\n{source}")).unwrap();
+    serve_and_build_fail(app.path(), &["packages/notes/schema.ts", "\"react\""]);
+}
+
+#[test]
+fn hooks_for_a_collection_that_the_schema_does_not_declare_stop_serve_and_build() {
+    let app = example_copy();
+    std::fs::write(
+        app.path().join("packages/notes/server.ts"),
+        "import { defineHooks } from 'ferrobase:server'\nexport default defineHooks({ tasks: { beforeCreate: (row) => row } })\n",
+    )
+    .unwrap();
+    serve_and_build_fail(app.path(), &["packages/notes/server.ts", "\"tasks\""]);
+}
+
+#[test]
+fn a_schema_json_beside_schema_ts_is_ignored() {
     let app = example_copy();
     std::fs::write(app.path().join("packages/notes/schema.json"), "this is not json").unwrap();
-    serve_fails(app.path(), 0, &["schema.json"]);
+    let data = tempfile::tempdir().unwrap();
+    let _server = start_app(app.path(), data.path());
 }
 
 /// A raw HTTP request, because a client library cleans up `..` before it sends the path.
@@ -255,30 +404,17 @@ fn only_the_index_page_is_marked_no_store() {
     assert_eq!(asset.header("Cache-Control"), None);
 }
 
-fn copy_dir(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for entry in std::fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        let target = to.join(entry.file_name());
-        if entry.path().is_dir() {
-            copy_dir(&entry.path(), &target);
-        } else {
-            std::fs::copy(entry.path(), target).unwrap();
-        }
-    }
-}
-
 #[tokio::test]
 async fn a_write_through_the_websocket_runs_the_typescript_hook() {
     let (server, _data) = start();
     let mut alice = Client::connect(server.port(), "alice").await;
 
-    let note = |id: &str, title: &str| json!([{"op": "insert", "collection": "notes", "row": {"id": id, "title": title, "private": false, "owner": "alice"}}]);
+    let note = |id: &str, title: &str| json!([{"op": "insert", "collection": "notes/notes", "row": {"id": id, "title": title, "private": false, "owner": "alice"}}]);
 
     let ok = alice.write("w1", note("n1", "  padded  ")).await;
     assert_eq!(ok["ok"], true, "{ok}");
 
-    alice.send(json!({"t": "sub", "id": "s1", "collection": "notes", "where": null})).await;
+    alice.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null})).await;
     let snapshot = loop {
         let message = alice.next().await;
         if message["t"] == "snapshot" {
@@ -293,14 +429,39 @@ async fn a_write_through_the_websocket_runs_the_typescript_hook() {
     assert_eq!(rejected["error"]["message"], "A note needs a title");
 }
 
+/// Two packages with a collection named `notes`: the example's, with its hook, and `journal`'s, with none.
+#[tokio::test]
+async fn a_hook_runs_only_for_the_collection_of_its_own_package() {
+    let app = example_copy();
+    let journal = app.path().join("packages/journal");
+    copy_dir(&app.path().join("packages/notes"), &journal);
+    std::fs::remove_file(journal.join("server.ts")).unwrap();
+    let migration = journal.join("migrations/0001_init.sql");
+    let sql = std::fs::read_to_string(&migration).unwrap().replace("notes_notes", "journal_notes");
+    std::fs::write(&migration, sql).unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let server = start_app(app.path(), data.path());
+    let mut alice = Client::connect(server.port(), "alice").await;
+    for collection in ["notes/notes", "journal/notes"] {
+        let row = json!({"id": "n1", "title": "  padded  ", "private": false, "owner": "alice"});
+        let ok = alice.write(collection, json!([{"op": "insert", "collection": collection, "row": row}])).await;
+        assert_eq!(ok["ok"], true, "{ok}");
+        alice.send(json!({"t": "sub", "id": collection, "collection": collection, "where": null})).await;
+        let snapshot = loop {
+            let message = alice.next().await;
+            if message["t"] == "snapshot" {
+                break message;
+            }
+        };
+        let expected = if collection == "notes/notes" { "padded" } else { "  padded  " };
+        assert_eq!(snapshot["rows"][0]["title"], expected, "{collection}");
+    }
+}
+
 #[tokio::test]
 async fn a_second_server_on_the_same_data_directory_refuses_to_start() {
     let (first, data) = start();
-    let mut second = ferrobase(&["serve", "--app", EXAMPLE, "--data", data.path().to_str().unwrap(), "--port", "0", "--insecure-dev-auth"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut second = serve_command(Path::new(EXAMPLE), data.path()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     // A second server that starts prints its ready line and keeps running; one that refuses ends its output.
     let mut line = String::new();
     BufReader::new(second.stdout.take().unwrap()).read_line(&mut line).unwrap();
@@ -324,7 +485,7 @@ async fn a_second_server_on_the_same_data_directory_refuses_to_start() {
     let ok = alice
         .write(
             "w1",
-            json!([{"op": "insert", "collection": "notes", "row": {"id": "n1", "title": "x", "private": false, "owner": "alice"}}]),
+            json!([{"op": "insert", "collection": "notes/notes", "row": {"id": "n1", "title": "x", "private": false, "owner": "alice"}}]),
         )
         .await;
     assert_eq!(ok["ok"], true, "{ok}");
@@ -334,7 +495,7 @@ async fn a_second_server_on_the_same_data_directory_refuses_to_start() {
     drop(first);
     let third = start_on(data.path());
     let mut bob = Client::connect(third.port(), "bob").await;
-    bob.send(json!({"t": "sub", "id": "s1", "collection": "notes", "where": null})).await;
+    bob.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null})).await;
     assert_eq!(bob.next().await["rows"][0]["id"], "n1");
 }
 

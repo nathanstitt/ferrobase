@@ -1,0 +1,3 @@
+# Migration checksums are over exact bytes, and core's migration is embedded with include_str!: keep LF on every checkout.
+*.sql text eol=lf
+*.compiled.json text eol=lf

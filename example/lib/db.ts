@@ -1,12 +1,9 @@
-import { connect, ferrobaseCollection } from '@ferrobase/client'
+import { connect, ferrobaseCollection, type FerrobaseRow } from '@ferrobase/client'
 import { createCollection } from '@tanstack/react-db'
+import schema from '../packages/notes/schema'
 
-export interface Note {
-    id: string
-    title: string
-    private: boolean
-    owner: string
-}
+/** A note as the app reads it; the type comes from `packages/notes/schema.ts`. */
+export type Note = FerrobaseRow<typeof schema.notes>
 
 const location = globalThis.location
 const params = new URLSearchParams(location?.search ?? '')
@@ -19,4 +16,4 @@ const wsUrl = `${scheme}://${location?.host ?? '127.0.0.1:4200'}/ws`
 
 export const connection = connect({ url: wsUrl, userId })
 
-export const notesCollection = createCollection(ferrobaseCollection<Note>({ connection, collection: 'notes' }))
+export const notesCollection = createCollection(ferrobaseCollection({ connection, package: 'notes', collection: schema.notes }))

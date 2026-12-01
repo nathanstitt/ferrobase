@@ -1,8 +1,14 @@
-//! The `ferrobase` command: `build` builds an app, `serve` builds, migrates and serves it.
-use std::path::PathBuf;
+//! The `ferrobase` command: `build` builds an app, `serve` builds, migrates and serves it; `migrate`
+//! writes, checks, lists and reverses migrations; `schema print` prints a compiled schema.
+//!
+//! Exit codes: 0 success, 1 failure, 2 a usage error (clap), 3 a change that needs a decision flag
+//! (`migrate generate`).
+use std::{io::Write, path::PathBuf, process::ExitCode};
 
 use anyhow::bail;
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand, error::ErrorKind};
+use ferrobase::migrate::{self, DecisionFlags, GenerateArgs, Outcome};
+use ferrobase_data::UserId;
 
 #[derive(Parser)]
 #[command(version, about = "The Ferrobase server framework")]
@@ -31,17 +37,143 @@ enum Command {
         /// Accept an unverified user id from each client.
         #[arg(long)]
         insecure_dev_auth: bool,
+        /// Add this user to `users` at start when it is missing (any number of times; only with
+        /// --insecure-dev-auth).
+        #[arg(long = "dev-user", value_name = "ID", value_parser = parse_user_id)]
+        dev_user: Vec<UserId>,
+    },
+    /// Write, check, list and reverse migrations.
+    Migrate {
+        #[command(subcommand)]
+        command: MigrateCommand,
+    },
+    /// Print a compiled schema.
+    Schema {
+        #[command(subcommand)]
+        command: SchemaCommand,
     },
 }
 
-/// Logs go to stderr: stdout carries only the JSON ready line of `serve`. `RUST_LOG` sets the
-/// filter (for example `RUST_LOG=debug`); the default is `info`, with Rolldown's
-/// own spans at `warn`. A span's fields (a build's duration,
-/// a write's result) show on the line that closes it.
-fn init_tracing() {
+#[derive(Subcommand)]
+enum MigrateCommand {
+    /// Write the next migration of a package from the difference between its migrations and its
+    /// schema.ts. Exit 0: written, or "no changes"; 1: an error; 3: the change needs a decision flag.
+    Generate {
+        #[arg(long)]
+        app: PathBuf,
+        #[arg(long)]
+        package: String,
+        /// The name of the migration: a-z, 0-9 and _.
+        #[arg(long)]
+        name: String,
+        /// A collection or field that is now called otherwise; its data is kept.
+        #[arg(long, value_name = "OLD:NEW")]
+        rename: Vec<String>,
+        /// A collection or field that may be removed with its data.
+        #[arg(long, value_name = "PATH")]
+        allow_drop: Vec<String>,
+        /// The value (a JSON literal, or text) that the up step writes into the rows that need one.
+        #[arg(long, value_name = "COLLECTION.FIELD=VALUE")]
+        backfill: Vec<String>,
+        /// A field whose type may change; the up step converts each value.
+        #[arg(long, value_name = "COLLECTION.FIELD")]
+        allow_cast: Vec<String>,
+        /// A field whose type change may lose values.
+        #[arg(long, value_name = "COLLECTION.FIELD")]
+        allow_lossy: Vec<String>,
+        /// Print one JSON document.
+        #[arg(long)]
+        json: bool,
+        /// Print the file and write nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Exit 1 when the migrations and schema.ts of a package disagree, with the differences. Touches no database. For CI.
+    Check {
+        #[arg(long)]
+        app: PathBuf,
+        /// Check only this package.
+        #[arg(long)]
+        package: Option<String>,
+        /// Print one JSON document.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List the applied and the pending migrations of each package. Reads the database beside a running server.
+    Status {
+        #[arg(long)]
+        app: PathBuf,
+        #[arg(long)]
+        data: PathBuf,
+        /// Print one JSON document.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Reverse the migrations of a package that come after --to. Refused while a server runs on the data directory.
+    Down {
+        #[arg(long)]
+        app: PathBuf,
+        #[arg(long)]
+        data: PathBuf,
+        #[arg(long)]
+        package: String,
+        /// The migration to keep as the last one applied (with or without .sql), or `none`.
+        #[arg(long, value_name = "NAME|none")]
+        to: String,
+        /// Print one JSON document.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum SchemaCommand {
+    /// Print the compiled schema of a package, or of core with --core.
+    Print {
+        #[arg(long, requires = "package", conflicts_with = "core", required_unless_present = "core")]
+        app: Option<PathBuf>,
+        #[arg(long, requires = "app")]
+        package: Option<String>,
+        /// Core's compiled schema, as the binary embeds it.
+        #[arg(long)]
+        core: bool,
+        /// Indent the JSON.
+        #[arg(long)]
+        pretty: bool,
+    },
+}
+
+impl Command {
+    /// True when the command prints one JSON document, also for an error.
+    fn json(&self) -> bool {
+        match self {
+            Command::Migrate { command } => match command {
+                MigrateCommand::Generate { json, .. }
+                | MigrateCommand::Check { json, .. }
+                | MigrateCommand::Status { json, .. }
+                | MigrateCommand::Down { json, .. } => *json,
+            },
+            _ => false,
+        }
+    }
+
+    /// The default log filter: `serve` and `build` log their start-up at `info`; the other commands
+    /// print a result and are quiet on success.
+    fn default_log_filter(&self) -> &'static str {
+        match self {
+            Command::Build { .. } | Command::Serve { .. } => "info,rolldown=warn",
+            Command::Migrate { .. } | Command::Schema { .. } => "warn",
+        }
+    }
+}
+
+/// Logs go to stderr: stdout carries only the JSON ready line of `serve`, or the result of a command.
+/// `RUST_LOG` sets the filter (for example `RUST_LOG=debug`); the default is `default` (see
+/// `Command::default_log_filter`). A span's fields (a build's duration, a write's result) show on the
+/// line that closes it.
+fn init_tracing(default: &str) {
     use std::io::IsTerminal;
-    let filter =
-        tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,rolldown=warn"));
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default));
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_ansi(std::io::stderr().is_terminal())
@@ -50,26 +182,68 @@ fn init_tracing() {
         .init();
 }
 
-fn main() {
+/// A user id is any text that is not empty.
+fn parse_user_id(text: &str) -> Result<UserId, String> {
+    if text.is_empty() { Err("a user id cannot be empty".into()) } else { Ok(UserId::from(text)) }
+}
+
+fn main() -> ExitCode {
     let cli = Cli::parse();
-    init_tracing();
+    if let Command::Serve { insecure_dev_auth: false, dev_user, .. } = &cli.command
+        && !dev_user.is_empty()
+    {
+        // An argument error: clap prints it with the usage and exits with code 2.
+        Cli::command()
+            .error(
+                ErrorKind::MissingRequiredArgument,
+                "--dev-user needs --insecure-dev-auth: dev users exist only for development, with unverified user ids",
+            )
+            .exit();
+    }
+    init_tracing(cli.command.default_log_filter());
+    let json = cli.command.json();
     let result = tokio::runtime::Runtime::new().map_err(Into::into).and_then(|runtime| runtime.block_on(run(cli.command)));
-    if let Err(error) = result {
-        eprintln!("error: {error:#}");
-        std::process::exit(1);
+    match result {
+        Ok(outcome) => {
+            print!("{}", outcome.stdout);
+            eprint!("{}", outcome.stderr);
+            let _ = std::io::stdout().flush();
+            ExitCode::from(outcome.code)
+        }
+        Err(error) => {
+            eprintln!("error: {error:#}");
+            if json {
+                println!("{}", serde_json::json!({"status": "error", "message": format!("{error:#}")}));
+            }
+            ExitCode::FAILURE
+        }
     }
 }
 
-async fn run(command: Command) -> anyhow::Result<()> {
+async fn run(command: Command) -> anyhow::Result<Outcome> {
+    let done = |()| Outcome { code: 0, stdout: String::new(), stderr: String::new() };
     match command {
-        Command::Build { app, out } => ferrobase::build(&app, &out).await,
-        Command::Serve { app, data, port, insecure_dev_auth } => {
+        Command::Build { app, out } => ferrobase::build(&app, &out).await.map(done),
+        Command::Serve { app, data, port, insecure_dev_auth, dev_user } => {
             if !insecure_dev_auth {
                 bail!(
                     "the thin slice has no authentication. Start with --insecure-dev-auth to accept an unverified user id from each client. Do not use it outside development."
                 );
             }
-            ferrobase::serve(&app, &data, port).await
+            ferrobase::serve(&app, &data, port, &dev_user).await.map(done)
         }
+        Command::Migrate { command } => match command {
+            MigrateCommand::Generate { app, package, name, rename, allow_drop, backfill, allow_cast, allow_lossy, json, dry_run } => {
+                let flags = DecisionFlags { rename, allow_drop, backfill, allow_cast, allow_lossy };
+                migrate::generate(&GenerateArgs { app, package, name, flags, json, dry_run }).await
+            }
+            MigrateCommand::Check { app, package, json } => migrate::check(&app, package.as_deref(), json).await,
+            MigrateCommand::Status { app, data, json } => migrate::status(&app, &data, json),
+            MigrateCommand::Down { app, data, package, to, json } => migrate::down(&app, &data, &package, &to, json),
+        },
+        Command::Schema { command: SchemaCommand::Print { app, package, core, pretty } } => match (app, package) {
+            (Some(app), Some(package)) if !core => migrate::print_schema(&app, &package, pretty).await,
+            _ => Ok(migrate::print_core_schema()),
+        },
     }
 }

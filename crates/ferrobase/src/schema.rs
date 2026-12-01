@@ -1,0 +1,65 @@
+//! The schema of an app: each package's `schema.ts`, bundled, evaluated in the pure context and merged.
+use std::{path::Path, time::Instant};
+
+use anyhow::Context;
+use ferrobase_data::{PackageName, Schema};
+
+use crate::app::{Package, packages};
+
+/// The merged and validated schema of the app in `app`: the core schema (`users`) first, then each package's `packages/<package>/schema.ts` in package-name order. A package with no
+/// `schema.ts` has no collections.
+///
+/// # Errors
+///
+/// An app directory or package directory that cannot be read or has a name that is not valid; a
+/// `schema.ts` that does not build, throws, is not pure or gives a compiled schema that is not valid
+/// (the error names the file relative to the app); or a merged schema that is not valid.
+pub async fn load_schema(app: &Path) -> anyhow::Result<Schema> {
+    schema_of(app, &packages(app)?).await
+}
+
+/// As `load_schema`, for packages that the caller has listed already.
+pub(crate) async fn schema_of(app: &Path, packages: &[Package]) -> anyhow::Result<Schema> {
+    Ok(compiled_schemas(app, packages).await?.0)
+}
+
+/// As `load_schema`, and also the compiled schema (JSON text, as `schema.ts` gives it) of each package
+/// that has a `schema.ts`, in package-name order.
+pub(crate) async fn compiled_schemas(app: &Path, packages: &[Package]) -> anyhow::Result<(Schema, Vec<(PackageName, String)>)> {
+    let mut schema = crate::core_package::schema().context("the core schema compiled into ferrobase is not valid")?;
+    let mut texts = Vec::new();
+    for package in packages {
+        let file = format!("packages/{}/schema.ts", package.name);
+        if !package.dir.join("schema.ts").is_file() {
+            continue;
+        }
+        let compiled = evaluate(app, package, &file).await?;
+        let part = Schema::from_compiled(&package.name, &compiled).with_context(|| format!("the schema {file} is not valid"))?;
+        schema.merge(part).with_context(|| format!("the schema {file} cannot be merged with the schemas before it"))?;
+        texts.push((package.name.clone(), compiled));
+    }
+    schema.validate().context("the schema of the app is not valid")?;
+    Ok((schema, texts))
+}
+
+/// Builds and evaluates one package's `schema.ts`; the result is the compiled schema's JSON text.
+async fn evaluate(app: &Path, package: &Package, file: &str) -> anyhow::Result<String> {
+    let bundle = ferrobase_build::build_schema_bundle(app, package.name.as_str()).await?;
+    let span = tracing::info_span!(
+        "schema_evaluation",
+        package = %package.name,
+        duration_us = tracing::field::Empty,
+        size = tracing::field::Empty
+    );
+    let started = Instant::now();
+    // QuickJS blocks for up to the load limit; keep it off the async worker threads.
+    let result = tokio::task::spawn_blocking(move || ferrobase_js::evaluate_pure(&bundle, ferrobase_js::LOAD_LIMIT))
+        .await
+        .context("the schema evaluation thread panicked")?;
+    span.record("duration_us", u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX));
+    if let Ok(json) = &result {
+        span.record("size", json.len());
+    }
+    drop(span);
+    result.with_context(|| format!("the schema {file} failed to evaluate"))
+}

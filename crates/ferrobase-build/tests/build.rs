@@ -9,13 +9,14 @@ async fn the_server_bundle_is_one_script_that_defines_the_hooks() {
     assert!(bundle.contains("__ferrobaseHooks"));
     // The bundle must run in the hook runtime: the cross-crate check.
     let mut runtime = ferrobase_js::HookRuntime::new(&bundle, std::time::Duration::from_millis(100)).unwrap();
-    let row: ferrobase_data::Row = [
-        ("id".to_string(), ferrobase_data::Scalar::Text("n1".into())),
-        ("title".to_string(), ferrobase_data::Scalar::Text("  hi  ".into())),
-    ]
-    .into();
+    let row: ferrobase_data::Row =
+        [("id".to_string(), ferrobase_data::Value::Text("n1".into())), ("title".to_string(), ferrobase_data::Value::Text("  hi  ".into()))]
+            .into();
     use ferrobase_data::Hooks;
-    assert_eq!(runtime.before_create(&"notes".into(), row).unwrap()["title"], ferrobase_data::Scalar::Text("hi".into()));
+    assert_eq!(
+        runtime.before_create(&ferrobase_data::CollectionName::parse("notes/notes").unwrap(), row).unwrap()["title"],
+        ferrobase_data::Value::Text("hi".into())
+    );
 }
 
 #[tokio::test]
@@ -49,23 +50,41 @@ async fn a_missing_export_and_an_unresolved_package_are_errors() {
     assert!(format!("{error:#}").contains("no-such-package"), "{error:#}");
 }
 
+fn note(id: &str) -> ferrobase_data::Row {
+    [("id".to_string(), ferrobase_data::Value::Text(id.into())), ("title".to_string(), ferrobase_data::Value::Text("x".into()))].into()
+}
+
+fn address(text: &str) -> ferrobase_data::CollectionName {
+    ferrobase_data::CollectionName::parse(text).unwrap()
+}
+
+/// Hooks are keyed by the collection's address: the hooks of `alpha/notes` never run for `beta/notes`.
 #[tokio::test]
-async fn two_packages_with_hooks_for_one_collection_fail_when_the_bundle_loads() {
-    let dir = tempfile::tempdir().unwrap();
-    for name in ["alpha", "beta"] {
-        std::fs::create_dir_all(dir.path().join("packages").join(name)).unwrap();
-        std::fs::write(
-            dir.path().join("packages").join(name).join("server.ts"),
-            "import { defineHooks } from 'ferrobase:server'\nexport default defineHooks({ notes: { beforeCreate: (row) => row } })\n",
+async fn hooks_belong_to_the_collection_of_their_own_package() {
+    use ferrobase_data::Hooks;
+    let tagging = |tag: &str| {
+        format!(
+            "import {{ defineHooks }} from 'ferrobase:server'\nexport default defineHooks({{ notes: {{ beforeCreate: (row) => ({{ ...row, title: '{tag}' }}) }} }})\n"
         )
-        .unwrap();
-    }
-    let bundle = ferrobase_build::build_server_bundle(dir.path()).await.unwrap();
-    let error = match ferrobase_js::HookRuntime::new(&bundle, std::time::Duration::from_millis(100)) {
-        Ok(_) => panic!("the bundle must not load"),
-        Err(error) => format!("{error:#}"),
     };
-    assert!(error.contains("alpha") && error.contains("beta") && error.contains("notes"), "{error}");
+    let title = |runtime: &mut ferrobase_js::HookRuntime, collection: &str| {
+        runtime.before_create(&address(collection), note("n1")).unwrap()["title"].clone()
+    };
+    let text = |t: &str| ferrobase_data::Value::Text(t.into());
+
+    let dir = app_with(&[("alpha", &tagging("alpha")), ("beta", "export default {}\n")]);
+    let bundle = ferrobase_build::build_server_bundle(dir.path()).await.unwrap();
+    let mut runtime = ferrobase_js::HookRuntime::new(&bundle, std::time::Duration::from_millis(100)).unwrap();
+    assert_eq!(title(&mut runtime, "alpha/notes"), text("alpha"));
+    assert_eq!(title(&mut runtime, "beta/notes"), text("x"), "a write to beta/notes must not run alpha's hook");
+    assert_eq!(runtime.hooked_collections().unwrap(), ["alpha/notes"]);
+
+    let dir = app_with(&[("alpha", &tagging("alpha")), ("beta", &tagging("beta"))]);
+    let bundle = ferrobase_build::build_server_bundle(dir.path()).await.unwrap();
+    let mut runtime = ferrobase_js::HookRuntime::new(&bundle, std::time::Duration::from_millis(100)).unwrap();
+    assert_eq!(title(&mut runtime, "alpha/notes"), text("alpha"));
+    assert_eq!(title(&mut runtime, "beta/notes"), text("beta"));
+    assert_eq!(runtime.hooked_collections().unwrap(), ["alpha/notes", "beta/notes"]);
 }
 
 fn app_with(packages: &[(&str, &str)]) -> tempfile::TempDir {
@@ -129,8 +148,8 @@ async fn a_collection_named_constructor_works_and_a_bad_collection_name_fails() 
     let bundle = ferrobase_build::build_server_bundle(dir.path()).await.unwrap();
     let mut runtime = ferrobase_js::HookRuntime::new(&bundle, std::time::Duration::from_millis(100)).unwrap();
     use ferrobase_data::Hooks;
-    let row: ferrobase_data::Row = [("id".to_string(), ferrobase_data::Scalar::Text("n1".into()))].into();
-    assert_eq!(runtime.before_create(&"constructor".into(), row).unwrap()["title"], ferrobase_data::Scalar::Text("set".into()));
+    let row: ferrobase_data::Row = [("id".to_string(), ferrobase_data::Value::Text("n1".into()))].into();
+    assert_eq!(runtime.before_create(&address("notes/constructor"), row).unwrap()["title"], ferrobase_data::Value::Text("set".into()));
 
     let hooks = "import { defineHooks } from 'ferrobase:server'\n";
     let error = load_error(&format!("{hooks}export default defineHooks({{ Invoices: {{ beforeCreate: (row) => row }} }})\n")).await;
@@ -169,13 +188,14 @@ async fn a_non_plain_prototype_fails_instead_of_dropping_hooks() {
 #[tokio::test]
 async fn a_package_directory_name_is_never_run_as_code() {
     let name = "a'); globalThis.hacked = 1; ('";
-    let source = "import { defineHooks } from 'ferrobase:server'\nexport default defineHooks({ invoices: { beforeCreate: (row) => ({ ...row, hacked: String(globalThis.hacked) }) } })\n";
+    let source =
+        "import { defineHooks } from 'ferrobase:server'\nexport default defineHooks({ invoices: { beforeCreate: (row) => row } })\n";
     let dir = app_with(&[(name, source)]);
     let bundle = ferrobase_build::build_server_bundle(dir.path()).await.unwrap();
-    let mut runtime = ferrobase_js::HookRuntime::new(&bundle, std::time::Duration::from_millis(100)).unwrap();
-    use ferrobase_data::Hooks;
-    let row: ferrobase_data::Row = [("id".to_string(), ferrobase_data::Scalar::Text("n1".into()))].into();
-    assert_eq!(runtime.before_create(&"invoices".into(), row).unwrap()["hacked"], ferrobase_data::Scalar::Text("undefined".into()));
+    let runtime = ferrobase_js::HookRuntime::new(&bundle, std::time::Duration::from_millis(100)).unwrap();
+    assert_eq!(runtime.hooked_collections().unwrap(), [format!("{name}/invoices")]);
+    let probe = format!("{bundle}\n;typeof globalThis.hacked\n");
+    assert_eq!(ferrobase_js::evaluate_pure(&probe, std::time::Duration::from_secs(1)).unwrap(), r#""undefined""#);
 }
 
 /// A web app with no real dependency: a stand-in `one` package gives the two names that the entry imports.
@@ -219,5 +239,17 @@ async fn a_missing_export_or_an_unresolved_import_in_app_code_is_an_error_that_n
         let out = tempfile::tempdir().unwrap();
         let error = format!("{:#}", ferrobase_build::build_web(app.path(), out.path(), false).await.unwrap_err());
         assert!(error.contains("index.tsx") && error.contains(needle), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn a_type_only_import_of_the_schema_leaves_the_builder_out_of_the_server_bundle() {
+    // The example's server.ts types its hooks with `import type schema from './schema'`.
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../example");
+    let server = std::fs::read_to_string(example.join("packages/notes/server.ts")).unwrap();
+    assert!(server.contains("import type schema from './schema'"), "the example must keep its type-only import");
+    let bundle = ferrobase_build::build_server_bundle(&example).await.unwrap();
+    for builder_name in ["defineSchema", "madeOperands", "compileRule"] {
+        assert!(!bundle.contains(builder_name), "the server bundle must not contain the builder ({builder_name})");
     }
 }

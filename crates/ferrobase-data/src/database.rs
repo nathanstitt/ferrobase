@@ -1,6 +1,6 @@
-//! The SQLite database: one writer thread, a few reader connections, a migration ledger.
+//! The SQLite database: one writer thread and a few reader connections.
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     panic::AssertUnwindSafe,
     path::{Path, PathBuf},
     sync::{
@@ -10,26 +10,55 @@ use std::{
     thread::JoinHandle,
 };
 
-use rusqlite::{Connection, TransactionBehavior, types::ValueRef};
+use rusqlite::{Connection, TransactionBehavior};
 
 use crate::{
-    capture::{Capture, load_columns, to_changes},
+    capture::{Capture, load_columns, raw_id, table_names, to_changes},
     expr::{Expr, ExprError},
     names::{CollectionName, RowId},
-    scalar::{Row, Scalar, User},
+    scalar::{Row, Scalar, User, Value, value_problem},
     schema::{Collection, FieldType, Schema, SchemaError},
 };
 
 const READERS: usize = 4;
 
-/// One row change of a commit, with the row before and after it. Both rows have the schema's fields and `_version`.
+/// The row before a change.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OldRow {
+    /// There was no row: the change is an insert.
+    Absent,
+    /// The row, with the schema's fields and `_version`.
+    Row(Row),
+    /// A row was there, but a stored value does not convert to its field's type (the table lacks a
+    /// constraint, or raw SQL wrote the value). Only its `id` is known, so a rule or a filter cannot
+    /// be evaluated on it.
+    Unreadable {
+        /// The `id` of the row.
+        id: RowId,
+    },
+}
+
+impl OldRow {
+    /// The row, when there was one and it converts.
+    #[must_use]
+    pub fn row(&self) -> Option<&Row> {
+        match self {
+            OldRow::Row(row) => Some(row),
+            OldRow::Absent | OldRow::Unreadable { .. } => None,
+        }
+    }
+}
+
+/// One row change of a commit, with the row before and after it. A row has one change per commit:
+/// the row before the commit's first change of it, and the row after its last change.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Change {
     /// The collection of the row.
     pub collection: CollectionName,
-    /// The row before the change; `None` for an insert.
-    pub old: Option<Row>,
-    /// The row after the change; `None` for a delete.
+    /// The row before the change.
+    pub old: OldRow,
+    /// The row after the change, with the schema's fields and `_version`; `None` for a delete, and
+    /// when a stored value of the row does not convert (the row then leaves the clients' view).
     pub new: Option<Row>,
 }
 
@@ -38,7 +67,8 @@ pub struct Change {
 pub struct Commit {
     /// The sequence number of the commit. Each commit has the next number.
     pub seq: u64,
-    /// The row changes, in the order SQLite made them.
+    /// The row changes, one per row, in the order of each row's first change. They include the rows
+    /// that SQLite's foreign-key actions deleted or nulled.
     pub changes: Vec<Change>,
 }
 
@@ -162,7 +192,12 @@ pub enum Op {
         /// The fields to change and their new values.
         set: Row,
     },
-    /// Removes a row.
+    /// Removes a row. The `delete` rule is checked for this row only. The relations that point to it
+    /// act as SQLite's foreign keys define: a `cascade` row is deleted and a `setNull` field becomes
+    /// null, also when the user could not delete or update that row directly, and no hook runs for
+    /// them (`before_update` does not run for a set-null update, and there is no delete hook); a
+    /// `restrict` row fails the batch with `conflict`. Each of these rows is a change of the same commit,
+    /// and a set-null row's `_version` goes up by one.
     Delete {
         /// The collection.
         collection: CollectionName,
@@ -211,6 +246,14 @@ pub enum WriteError {
         /// The `id` that was not found.
         id: RowId,
     },
+    /// The row cannot be deleted: a relation with `onDelete` restrict points to it. Its code is `conflict`.
+    #[error("collection \"{collection}\": the row with id \"{id}\" cannot be deleted: a relation with onDelete restrict points to it")]
+    Referenced {
+        /// The collection.
+        collection: CollectionName,
+        /// The `id` of the row.
+        id: RowId,
+    },
     /// A row with this `id` exists already.
     #[error("collection \"{collection}\": a row with id \"{id}\" exists already")]
     Conflict {
@@ -235,7 +278,7 @@ impl WriteError {
             WriteError::HookRejected(_) => "hook_rejected",
             WriteError::HookTimeout => "hook_timeout",
             WriteError::NotFound { .. } => "not_found",
-            WriteError::Conflict { .. } => "conflict",
+            WriteError::Conflict { .. } | WriteError::Referenced { .. } => "conflict",
             WriteError::Storage(_) => "storage",
         }
     }
@@ -291,111 +334,19 @@ pub enum OpenError {
     WriterStopped,
 }
 
-/// Why `Database::migrate` failed. A failed migration file rolls back and stops the run.
+/// Why `Database::with_writer` failed.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
-pub enum MigrateError {
-    /// The migrations directory cannot be listed.
-    #[error("cannot read the migrations directory {}", dir.display())]
-    ReadDir {
-        /// The migrations directory.
-        dir: PathBuf,
-        /// The cause.
-        source: std::io::Error,
-    },
-    /// A `.sql` file has a name that is not UTF-8, so the ledger cannot record it.
-    #[error("the migration file name {} is not valid UTF-8", path.display())]
-    FileName {
-        /// The file.
-        path: PathBuf,
-    },
-    /// The `_migrations` ledger cannot be read.
-    #[error("cannot read the migration ledger for {name}")]
-    Ledger {
-        /// The file name of the migration.
-        name: String,
-        /// The cause.
-        source: rusqlite::Error,
-    },
-    /// A migration file cannot be read.
-    #[error("cannot read the migration {name}")]
-    ReadFile {
-        /// The file name of the migration.
-        name: String,
-        /// The cause.
-        source: std::io::Error,
-    },
-    /// The SQL of the file failed.
-    #[error("migration {name} of package \"{package}\" failed")]
-    Sql {
-        /// The package of the migration.
-        package: String,
-        /// The file name of the migration.
-        name: String,
-        /// The SQLite error.
-        source: rusqlite::Error,
-    },
-    /// Starting, recording or committing the migration's transaction failed.
-    #[error("migration {name}: cannot {step}")]
-    Transaction {
-        /// The file name of the migration.
-        name: String,
-        /// The step that failed.
-        step: &'static str,
-        /// The cause.
-        source: rusqlite::Error,
-    },
-    /// The columns cannot be read after the migrations, so change events could not be mapped.
-    #[error("cannot read the table columns after the migration")]
-    Columns(#[source] rusqlite::Error),
+pub enum WriterError {
     /// The writer thread has stopped.
     #[error("the writer thread has stopped")]
-    WriterStopped,
-}
-
-/// One way in which the tables differ from the schema.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[non_exhaustive]
-pub enum TableProblem {
-    /// The collection has no table.
-    #[error("collection \"{collection}\" has no table; a migration must create it")]
-    NoTable {
-        /// The collection.
-        collection: CollectionName,
-    },
-    /// The table lacks a column for a field, or `_version`.
-    #[error("collection \"{collection}\": the table has no column \"{column}\"; a migration must add it")]
-    NoColumn {
-        /// The collection.
-        collection: CollectionName,
-        /// The missing column.
-        column: String,
-    },
-}
-
-/// Why `Database::check_tables` failed.
-#[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
-pub enum TableCheckError {
-    /// The table definitions cannot be read.
-    #[error("cannot read the tables")]
-    Read(#[source] QueryError),
-    /// Each way in which the tables differ from the schema.
-    #[error("the tables do not match the schema: {}", join_problems(.0))]
-    Mismatch(Vec<TableProblem>),
-}
-
-fn join_problems(problems: &[TableProblem]) -> String {
-    problems.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")
-}
-
-/// A stored value that does not fit its field.
-#[derive(Debug, thiserror::Error)]
-enum ValueError {
-    #[error("a stored text value is not valid UTF-8")]
-    Utf8(#[source] std::string::FromUtf8Error),
-    #[error("a stored {stored:?} value does not fit the field type {expected:?}")]
-    Mismatch { stored: rusqlite::types::Type, expected: FieldType },
+    Stopped,
+    /// The closure panicked; the text is the panic message. The writer keeps running.
+    #[error("the closure on the writer thread panicked: {0}")]
+    Panicked(String),
+    /// The columns cannot be read after the closure, so change events could not be mapped.
+    #[error("cannot read the table columns after the closure")]
+    Columns(#[source] rusqlite::Error),
 }
 
 /// The error and each of its sources, joined with ": ", for an error that keeps its cause as text.
@@ -452,39 +403,17 @@ fn allow(collection: &CollectionName, op: &'static str, rule: Option<&Expr>, row
     }
 }
 
-fn type_name(field_type: FieldType) -> &'static str {
-    match field_type {
-        FieldType::Text => "text",
-        FieldType::Int => "an integer",
-        FieldType::Real => "a number",
-        FieldType::Bool => "a boolean",
-    }
-}
-
-fn fits(field_type: FieldType, value: &Scalar) -> bool {
-    matches!(
-        (field_type, value),
-        (_, Scalar::Null)
-            | (FieldType::Text, Scalar::Text(_))
-            | (FieldType::Int, Scalar::Int(_))
-            | (FieldType::Real, Scalar::Real(_) | Scalar::Int(_))
-            | (FieldType::Bool, Scalar::Bool(_))
-    )
-}
-
-/// Each key must be a field with a value of the field's type. With `complete`, every field must be present.
+/// Each key must be a field with a value that fits it. With `complete`, every field must be present.
+/// The values must be normalized first.
 fn check_types(name: &CollectionName, spec: &Collection, row: &Row, complete: bool) -> Result<(), WriteError> {
     let invalid = |message: String| WriteError::InvalidRow { collection: name.clone(), message };
     for (field, value) in row {
-        let Some(field_type) = spec.fields.get(field) else {
+        let Some(spec_field) = spec.fields.get(field) else {
             return Err(invalid(format!("field \"{field}\" does not exist")));
         };
-        if !fits(*field_type, value) {
-            return Err(invalid(format!("field \"{field}\" must be {}", type_name(*field_type))));
+        if let Some(problem) = value_problem(spec_field, value) {
+            return Err(invalid(format!("field \"{field}\" {problem}")));
         }
-    }
-    if matches!(row.get("id"), Some(Scalar::Null)) {
-        return Err(invalid("field \"id\" must not be null".into()));
     }
     if complete && let Some(field) = spec.fields.keys().find(|field| !row.contains_key(*field)) {
         return Err(invalid(format!("field \"{field}\" is missing")));
@@ -492,17 +421,79 @@ fn check_types(name: &CollectionName, spec: &Collection, row: &Row, complete: bo
     Ok(())
 }
 
-/// JSON and JavaScript do not keep 2.0 apart from 2, so an integer for a real field becomes a real.
+/// Fills each field that an insert leaves out: with its default, else with null when the field can
+/// hold null. The server does this, not the column's `DEFAULT`, so that the create rule, the hook and
+/// the change feed see the row that is stored. A required field with no default stays missing, and the
+/// type check refuses it.
+fn apply_defaults(spec: &Collection, row: &mut Row) {
+    for (name, field) in &spec.fields {
+        if row.contains_key(name) {
+            continue;
+        }
+        if let Some(default) = &field.default {
+            row.insert(name.clone(), default.clone());
+        } else if field.nullable() {
+            row.insert(name.clone(), Value::Null);
+        }
+    }
+}
+
+/// The value as its field holds it, where JSON cannot keep the types apart: an integer for a real
+/// field becomes a real (JSON and JavaScript do not keep 2.0 apart from 2); a plain value for a `json`
+/// field becomes a JSON value, and a JSON `null` becomes null. A value that does not convert stays as
+/// it is, so that the rule sees it and the type check then refuses it.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a real field holds an f64 like SQLite's REAL; an integer beyond 2^53 rounds, as SQLite rounds it"
 )]
+pub(crate) fn normalize_value(field_type: &FieldType, value: Value) -> Value {
+    use serde_json::Value as J;
+    match (field_type, value) {
+        (FieldType::Real, Value::Int(int)) => Value::Real(int as f64),
+        (FieldType::Json, Value::Json(J::Null)) => Value::Null,
+        (FieldType::Json, Value::Bool(flag)) => Value::Json(J::Bool(flag)),
+        (FieldType::Json, Value::Int(int)) => Value::Json(J::from(int)),
+        (FieldType::Json, Value::Real(real)) => serde_json::Number::from_f64(real).map_or(Value::Real(real), |n| Value::Json(J::Number(n))),
+        (FieldType::Json, Value::Text(text)) => Value::Json(J::String(text)),
+        (_, value) => value,
+    }
+}
+
 fn normalize(spec: &Collection, row: &mut Row) {
     for (field, value) in row.iter_mut() {
-        if let (Some(FieldType::Real), Scalar::Int(int)) = (spec.fields.get(field), &*value) {
-            *value = Scalar::Real(*int as f64);
+        if let Some(spec_field) = spec.fields.get(field) {
+            *value = normalize_value(&spec_field.field_type, std::mem::replace(value, Value::Null));
         }
     }
+}
+
+/// Checks that each relation of the row points to a row that exists, in the write's transaction, so
+/// that the error names the field (SQLite's foreign-key error does not). With `old`, a relation that
+/// the update does not change is not checked again. The check reads the target table without its read
+/// rule: it tells a user whether an id exists there, which the error code shows.
+fn check_relations(conn: &Connection, name: &CollectionName, spec: &Collection, row: &Row, old: Option<&Row>) -> Result<(), WriteError> {
+    for (field_name, field) in &spec.fields {
+        let FieldType::Relation { target, .. } = &field.field_type else { continue };
+        let Some(Value::Text(target_id)) = row.get(field_name) else { continue };
+        if old.is_some_and(|old| old.get(field_name) == row.get(field_name)) {
+            continue;
+        }
+        // A row may point to itself: SQLite checks the key at the end of the statement.
+        if target == name && row.get("id") == row.get(field_name) {
+            continue;
+        }
+        // The table name comes from a validated schema name, so it is safe as a quoted identifier.
+        let sql = format!("SELECT EXISTS (SELECT 1 FROM \"{}\" WHERE \"id\" = ?)", target.table());
+        let exists: bool = conn.query_row(&sql, [target_id], |r| r.get(0)).map_err(write_storage)?;
+        if !exists {
+            tracing::debug!(collection = %name, field = %field_name, target = %target, "a relation points to no row");
+            return Err(WriteError::InvalidRow {
+                collection: name.clone(),
+                message: format!("field \"{field_name}\": collection \"{target}\" has no row with id \"{target_id}\""),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn read_row(conn: &Connection, name: &CollectionName, spec: &Collection, id: &RowId) -> Result<Option<Row>, WriteError> {
@@ -510,20 +501,39 @@ fn read_row(conn: &Connection, name: &CollectionName, spec: &Collection, id: &Ro
     Ok(rows.into_iter().next())
 }
 
-fn sqlite_error(name: &CollectionName, id: &RowId, error: rusqlite::Error) -> WriteError {
-    match &error {
-        rusqlite::Error::SqliteFailure(failure, _)
-            if failure.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY
-                || failure.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE =>
-        {
+/// What a statement did, for the mapping of its SQLite error.
+#[derive(Clone, Copy, PartialEq)]
+enum Statement {
+    Insert,
+    Update,
+    Delete,
+}
+
+/// Maps a constraint failure to the client's code; any other failure is `storage`.
+fn sqlite_error(name: &CollectionName, id: &RowId, statement: Statement, error: rusqlite::Error) -> WriteError {
+    let rusqlite::Error::SqliteFailure(failure, message) = &error else {
+        return WriteError::Storage(format!("collection \"{name}\", id \"{id}\": {error}"));
+    };
+    let detail = || message.clone().unwrap_or_else(|| "a constraint failed".into());
+    match failure.extended_code {
+        rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY | rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE => {
             WriteError::Conflict { collection: name.clone(), id: id.clone() }
         }
-        rusqlite::Error::SqliteFailure(failure, message)
-            if failure.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_NOTNULL
-                || failure.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_CHECK =>
+        // An `ON DELETE RESTRICT` action fails with SQLITE_CONSTRAINT_TRIGGER, and a `NO ACTION` key with
+        // SQLITE_CONSTRAINT_FOREIGNKEY; both say "FOREIGN KEY constraint failed" (see tests/sqlite_facts.rs).
+        rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY | rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER
+            if statement == Statement::Delete && detail().contains("FOREIGN KEY") =>
         {
-            let detail = message.clone().unwrap_or_else(|| "a constraint failed".into());
-            WriteError::InvalidRow { collection: name.clone(), message: format!("row \"{id}\": {detail}") }
+            tracing::debug!(collection = %name, id = %id, "a restrict relation blocks a delete");
+            WriteError::Referenced { collection: name.clone(), id: id.clone() }
+        }
+        // SQLite's message does not name the column; `check_relations` names it before the statement runs.
+        rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY => WriteError::InvalidRow {
+            collection: name.clone(),
+            message: format!("row \"{id}\": a relation points to a row that does not exist ({})", detail()),
+        },
+        rusqlite::ffi::SQLITE_CONSTRAINT_NOTNULL | rusqlite::ffi::SQLITE_CONSTRAINT_CHECK | rusqlite::ffi::SQLITE_CONSTRAINT_DATATYPE => {
+            WriteError::InvalidRow { collection: name.clone(), message: format!("row \"{id}\": {}", detail()) }
         }
         _ => WriteError::Storage(format!("collection \"{name}\", id \"{id}\": {error}")),
     }
@@ -533,16 +543,17 @@ fn insert_row(conn: &Connection, name: &CollectionName, spec: &Collection, row: 
     let fields: Vec<&String> = spec.fields.keys().collect();
     let columns: Vec<String> = fields.iter().map(|f| format!("\"{f}\"")).collect();
     let marks = vec!["?"; fields.len()].join(", ");
-    let text = format!("INSERT INTO \"{name}\" ({}) VALUES ({marks})", columns.join(", "));
+    let text = format!("INSERT INTO \"{}\" ({}) VALUES ({marks})", name.table(), columns.join(", "));
     let id = id_text(row);
-    conn.execute(&text, rusqlite::params_from_iter(fields.iter().map(|f| &row[*f]))).map_err(|e| sqlite_error(name, &id, e))?;
+    conn.execute(&text, rusqlite::params_from_iter(fields.iter().map(|f| &row[*f])))
+        .map_err(|e| sqlite_error(name, &id, Statement::Insert, e))?;
     Ok(())
 }
 
 /// The row's `id`; empty when it has none, which `check_types` refuses before a write.
 fn id_text(row: &Row) -> RowId {
     match row.get("id") {
-        Some(Scalar::Text(id)) => RowId::from(id.as_str()),
+        Some(Value::Text(id)) => RowId::from(id.as_str()),
         _ => RowId::default(),
     }
 }
@@ -551,16 +562,16 @@ fn update_row(conn: &Connection, name: &CollectionName, spec: &Collection, id: &
     let fields: Vec<&String> = spec.fields.keys().filter(|f| *f != "id").collect();
     let mut assignments: Vec<String> = fields.iter().map(|f| format!("\"{f}\" = ?")).collect();
     assignments.push("\"_version\" = \"_version\" + 1".into());
-    let text = format!("UPDATE \"{name}\" SET {} WHERE \"id\" = ?", assignments.join(", "));
-    let id_value = Scalar::Text(id.to_string());
+    let text = format!("UPDATE \"{}\" SET {} WHERE \"id\" = ?", name.table(), assignments.join(", "));
+    let id_value = Value::Text(id.to_string());
     let params = fields.iter().map(|f| &new[*f]).chain(std::iter::once(&id_value));
-    let changed = conn.execute(&text, rusqlite::params_from_iter(params)).map_err(|e| sqlite_error(name, id, e))?;
+    let changed = conn.execute(&text, rusqlite::params_from_iter(params)).map_err(|e| sqlite_error(name, id, Statement::Update, e))?;
     expect_one(changed, name, id)
 }
 
 fn delete_row(conn: &Connection, name: &CollectionName, id: &RowId) -> Result<(), WriteError> {
-    let text = format!("DELETE FROM \"{name}\" WHERE \"id\" = ?");
-    let changed = conn.execute(&text, [id.as_str()]).map_err(|e| sqlite_error(name, id, e))?;
+    let text = format!("DELETE FROM \"{}\" WHERE \"id\" = ?", name.table());
+    let changed = conn.execute(&text, [id.as_str()]).map_err(|e| sqlite_error(name, id, Statement::Delete, e))?;
     expect_one(changed, name, id)
 }
 
@@ -568,16 +579,71 @@ fn expect_one(changed: usize, name: &CollectionName, id: &RowId) -> Result<(), W
     if changed == 1 { Ok(()) } else { Err(WriteError::NotFound { collection: name.clone(), id: id.clone() }) }
 }
 
-fn apply(conn: &Connection, schema: &Schema, hooks: &mut dyn Hooks, user: &User, op: Op) -> Result<(), WriteError> {
+/// What the write path reads from the writer thread's change capture.
+struct Feed<'a> {
+    capture: &'a Capture,
+    tables: &'a BTreeMap<String, CollectionName>,
+    columns: &'a BTreeMap<CollectionName, Vec<String>>,
+}
+
+/// Raises by one the `_version` of each row that a `setNull` action of the delete statement changed;
+/// SQLite's action does not. `start` is the number of changes the capture had before the statement.
+///
+/// The writer runs no update during a delete op, so each update recorded since `start` is a
+/// foreign-key action: the schema's relations have only `ON DELETE` actions, and only `SET NULL`
+/// updates a row. This also covers rows that a cascade below the named row nulls. A row with two
+/// such fields is raised once. A row that the same statement also deletes is not found, and the
+/// update changes nothing. Each version update is captured too, and `to_changes` merges it with the
+/// action's change into one change: the row before the action, and the row after the raise.
+///
+/// Cost: one pass over the changes of this statement in memory, and one `UPDATE` by primary key per
+/// nulled row. A delete that nulls no row runs no extra statement.
+fn version_set_null_rows(conn: &Connection, feed: &Feed<'_>, start: usize) -> Result<(), WriteError> {
+    let mut deleted = 0_usize;
+    let mut nulled: BTreeSet<(CollectionName, String)> = BTreeSet::new();
+    feed.capture.visit_since(start, |change| match (&change.old, &change.new) {
+        (Some(_), None) => deleted += 1,
+        (Some(_), Some(_)) => {
+            // A table that is not a collection has no version to raise and sends no change.
+            let Some(name) = feed.tables.get(&change.table) else { return };
+            match feed.columns.get(name).and_then(|names| raw_id(change, names)) {
+                Some(id) => {
+                    nulled.insert((name.clone(), id.to_string()));
+                }
+                None => tracing::error!(collection = %name, "a row that a set-null action changed has no text id; its version stays"),
+            }
+        }
+        _ => {}
+    });
+    for (name, id) in &nulled {
+        // The table name comes from a validated schema name, so it is safe as a quoted identifier.
+        let sql = format!("UPDATE \"{}\" SET \"_version\" = \"_version\" + 1 WHERE \"id\" = ?", name.table());
+        conn.prepare_cached(&sql)
+            .and_then(|mut statement| statement.execute([id]))
+            .map_err(|e| sqlite_error(name, &RowId::from(id.as_str()), Statement::Update, e))?;
+    }
+    // The named row is one of the deletes.
+    tracing::debug!(cascaded = deleted.saturating_sub(1), set_null = nulled.len(), "a delete ran its relations' actions");
+    Ok(())
+}
+
+fn apply(conn: &Connection, schema: &Schema, hooks: &mut dyn Hooks, user: &User, feed: &Feed<'_>, op: Op) -> Result<(), WriteError> {
     match op {
         Op::Insert { collection, mut row } => {
             let spec = unknown(schema, &collection)?;
+            apply_defaults(spec, &mut row);
             normalize(spec, &mut row);
             allow(&collection, "create", spec.rules.create.as_ref(), &row, user)?;
             check_types(&collection, spec, &row, true)?;
+            let id = id_text(&row);
             let mut row = run_hook(|| hooks.before_create(&collection, row))?;
             normalize(spec, &mut row);
             check_types(&collection, spec, &row, true)?;
+            // The create rule ran on the row with this id.
+            if id_text(&row) != id {
+                return Err(WriteError::InvalidRow { collection, message: "field \"id\": a hook cannot change id".into() });
+            }
+            check_relations(conn, &collection, spec, &row, None)?;
             insert_row(conn, &collection, spec, &row)
         }
         Op::Update { collection, id, mut set } => {
@@ -599,25 +665,37 @@ fn apply(conn: &Connection, schema: &Schema, hooks: &mut dyn Hooks, user: &User,
             normalize(spec, &mut new);
             check_types(&collection, spec, &new, true)?;
             if id_text(&new) != id {
-                return Err(WriteError::InvalidRow { collection, message: "field \"id\" cannot be changed".into() });
+                return Err(WriteError::InvalidRow { collection, message: "field \"id\": a hook cannot change id".into() });
             }
+            check_relations(conn, &collection, spec, &new, Some(&old))?;
             update_row(conn, &collection, spec, &id, &new)
         }
         Op::Delete { collection, id } => {
             let spec = unknown(schema, &collection)?;
             let old = read_row(conn, &collection, spec, &id)?
                 .ok_or_else(|| WriteError::NotFound { collection: collection.clone(), id: id.clone() })?;
+            // Only the named row's rule: see `Op::Delete`.
             allow(&collection, "delete", spec.rules.delete.as_ref(), &old, user)?;
-            delete_row(conn, &collection, &id)
+            let start = feed.capture.recorded();
+            // A `restrict` failure ends the batch here; its rollback undoes the statement's actions.
+            delete_row(conn, &collection, &id)?;
+            version_set_null_rows(conn, feed, start)
         }
     }
 }
 
 /// Runs the whole batch in one transaction. The transaction rolls back when it is dropped without a commit.
-fn write_batch(conn: &mut Connection, schema: &Schema, hooks: &mut dyn Hooks, user: &User, ops: Vec<Op>) -> Result<u64, WriteError> {
+fn write_batch(
+    conn: &mut Connection,
+    schema: &Schema,
+    hooks: &mut dyn Hooks,
+    user: &User,
+    feed: &Feed<'_>,
+    ops: Vec<Op>,
+) -> Result<u64, WriteError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(write_storage)?;
     for op in ops {
-        apply(&tx, schema, hooks, user, op)?;
+        apply(&tx, schema, hooks, user, feed, op)?;
     }
     let seq: i64 =
         tx.query_row("UPDATE _meta SET value = value + 1 WHERE key = 'seq' RETURNING value", [], |r| r.get(0)).map_err(write_storage)?;
@@ -628,7 +706,7 @@ fn write_batch(conn: &mut Connection, schema: &Schema, hooks: &mut dyn Hooks, us
 /// Each command carries the caller's span, so that the writer thread's events keep the caller's context.
 enum WriterCommand {
     Write { user: User, ops: Vec<Op>, span: tracing::Span, reply: Sender<Result<u64, WriteError>> },
-    Migrate { package: String, dir: PathBuf, span: tracing::Span, reply: Sender<Result<Vec<String>, MigrateError>> },
+    Run { job: Box<dyn FnOnce(&mut Connection) + Send>, span: tracing::Span, done: Sender<Result<(), WriterError>> },
     Shutdown,
 }
 
@@ -653,7 +731,6 @@ fn open_writer_connection(dir: &Path) -> Result<Connection, OpenError> {
     let conn = Connection::open(&path).map_err(|source| OpenError::Open { path: path.clone(), source })?;
     conn.execute_batch(
         "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;
-         CREATE TABLE IF NOT EXISTS _migrations (package TEXT NOT NULL, name TEXT NOT NULL, applied_at TEXT NOT NULL, PRIMARY KEY (package, name));
          CREATE TABLE IF NOT EXISTS _meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
          INSERT OR IGNORE INTO _meta (key, value) VALUES ('seq', 0);",
     )
@@ -668,42 +745,26 @@ fn open_reader(dir: &Path) -> Result<Connection, OpenError> {
     Ok(conn)
 }
 
-fn run_migrations(conn: &mut Connection, package: &str, dir: &Path) -> Result<Vec<String>, MigrateError> {
-    let mut names = Vec::new();
-    let read_dir = |source| MigrateError::ReadDir { dir: dir.to_path_buf(), source };
-    let entries = std::fs::read_dir(dir).map_err(read_dir)?;
-    for entry in entries {
-        let path = entry.map_err(read_dir)?.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("sql") {
-            continue;
-        }
-        let name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| MigrateError::FileName { path: path.clone() })?;
-        names.push(name.to_string());
+/// Puts the writer connection back in the state that the write path needs, after a `with_writer`
+/// closure: no open transaction, and foreign keys on (else cascades and set-null actions stop with no
+/// error). `Err` says what could not be restored.
+fn restore_writer(conn: &Connection) -> Result<(), String> {
+    if !conn.is_autocommit() {
+        tracing::warn!("a closure on the writer thread left a transaction open; it is rolled back");
+        conn.execute_batch("ROLLBACK").map_err(|e| format!("the open transaction does not roll back: {e}"))?;
     }
-    names.sort();
-
-    let mut applied = Vec::new();
-    for name in names {
-        let done: bool = conn
-            .query_row("SELECT EXISTS (SELECT 1 FROM _migrations WHERE package = ?1 AND name = ?2)", [package, &name], |r| r.get(0))
-            .map_err(|source| MigrateError::Ledger { name: name.clone(), source })?;
-        if done {
-            continue;
-        }
-        let _span = tracing::info_span!("migration", package, file = %name).entered();
-        let sql = std::fs::read_to_string(dir.join(&name)).map_err(|source| MigrateError::ReadFile { name: name.clone(), source })?;
-        let step = |step: &'static str| {
-            let name = name.clone();
-            move |source| MigrateError::Transaction { name, step, source }
-        };
-        let tx = conn.transaction().map_err(step("start a transaction"))?;
-        tx.execute_batch(&sql).map_err(|source| MigrateError::Sql { package: package.to_string(), name: name.clone(), source })?;
-        tx.execute("INSERT INTO _migrations (package, name, applied_at) VALUES (?1, ?2, datetime('now'))", [package, &name])
-            .map_err(step("write the ledger row"))?;
-        tx.commit().map_err(step("commit"))?;
-        applied.push(name);
+    let read = || {
+        conn.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0)).map_err(|e| format!("PRAGMA foreign_keys cannot be read: {e}"))
+    };
+    if read()? == 1 {
+        return Ok(());
     }
-    Ok(applied)
+    tracing::warn!("a closure on the writer thread turned foreign keys off; they are turned on again");
+    conn.execute_batch("PRAGMA foreign_keys = ON").map_err(|e| format!("foreign keys cannot be turned on: {e}"))?;
+    match read()? {
+        1 => Ok(()),
+        found => Err(format!("foreign keys do not turn on (PRAGMA foreign_keys reads {found})")),
+    }
 }
 
 fn writer_loop(
@@ -718,6 +779,7 @@ fn writer_loop(
     let mut hooks = hooks();
     let capture = Capture::default();
     capture.install(&conn);
+    let tables = table_names(&schema);
     while let Ok(command) = commands.recv() {
         match command {
             WriterCommand::Write { ops, reply, .. } if ops.is_empty() => {
@@ -727,11 +789,12 @@ fn writer_loop(
                 let _entered = span.enter();
                 // A change from before this batch must never reach this batch's commit.
                 capture.clear();
-                let result = write_batch(&mut conn, &schema, hooks.as_mut(), &user, ops);
+                let feed = Feed { capture: &capture, tables: &tables, columns: &columns };
+                let result = write_batch(&mut conn, &schema, hooks.as_mut(), &user, &feed, ops);
                 let answer = match result {
                     Ok(seq) => {
                         let raw = capture.take();
-                        let commit = Arc::new(Commit { seq, changes: to_changes(raw, &schema, &columns) });
+                        let commit = Arc::new(Commit { seq, changes: to_changes(raw, &schema, &tables, &columns) });
                         // The commit is durable: a failing listener must not turn it into an error.
                         if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(|| on_commit(commit))) {
                             tracing::error!(seq, panic = %panic_message(payload), "the on_commit callback panicked");
@@ -745,39 +808,44 @@ fn writer_loop(
                 };
                 let _ = reply.send(answer);
             }
-            WriterCommand::Migrate { package, dir, span, reply } => {
+            WriterCommand::Run { job, span, done } => {
                 let _entered = span.enter();
-                let mut result = run_migrations(&mut conn, &package, &dir);
-                // A migration makes no change events: what its SQL changed is dropped.
+                // The closure's writes are not changes of clients: capture is off while it runs, and
+                // anything recorded before it is dropped.
                 capture.clear();
-                match load_columns(&conn, &schema) {
-                    Ok(fresh) => columns = fresh,
-                    Err(error) if result.is_ok() => {
-                        result = Err(MigrateError::Columns(error));
-                    }
-                    Err(_) => {}
+                capture.set_enabled(false);
+                let ran = std::panic::catch_unwind(AssertUnwindSafe(|| job(&mut conn)));
+                if let Err(problem) = restore_writer(&conn) {
+                    // Serving clients on this connection would lose cascades or keep a transaction
+                    // open, so the writer stops: every later call gets its "stopped" error.
+                    tracing::error!(problem = %problem, "the writer connection cannot be restored after a closure; the writer stops");
+                    let _ = done.send(Err(WriterError::Stopped));
+                    break;
                 }
-                let _ = reply.send(result);
+                capture.set_enabled(true);
+                capture.clear();
+                // The closure may have made or changed tables, also when it panicked after that.
+                let columns_read = load_columns(&conn, &schema);
+                let status = match (ran, columns_read) {
+                    (Err(payload), fresh) => {
+                        if let Ok(fresh) = fresh {
+                            columns = fresh;
+                        }
+                        let message = panic_message(payload);
+                        tracing::error!(panic = %message, "a closure on the writer thread panicked");
+                        Err(WriterError::Panicked(message))
+                    }
+                    (Ok(()), Ok(fresh)) => {
+                        columns = fresh;
+                        Ok(())
+                    }
+                    (Ok(()), Err(error)) => Err(WriterError::Columns(error)),
+                };
+                let _ = done.send(status);
             }
             WriterCommand::Shutdown => break,
         }
     }
-}
-
-fn read_value(value: ValueRef<'_>, field_type: FieldType) -> Result<Scalar, ValueError> {
-    Ok(match (value, field_type) {
-        (ValueRef::Null, _) => Scalar::Null,
-        (ValueRef::Integer(i), FieldType::Int) => Scalar::Int(i),
-        (ValueRef::Integer(i), FieldType::Bool) => Scalar::Bool(i != 0),
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "a real field holds an f64 like SQLite's REAL; an integer beyond 2^53 rounds, as SQLite rounds it"
-        )]
-        (ValueRef::Integer(i), FieldType::Real) => Scalar::Real(i as f64),
-        (ValueRef::Real(r), FieldType::Real) => Scalar::Real(r),
-        (ValueRef::Text(t), FieldType::Text) => Scalar::Text(String::from_utf8(t.to_vec()).map_err(ValueError::Utf8)?),
-        (other, expected) => return Err(ValueError::Mismatch { stored: other.data_type(), expected }),
-    })
 }
 
 fn select_rows(
@@ -788,19 +856,19 @@ fn select_rows(
     params: &[Scalar],
 ) -> Result<Vec<Row>, QueryError> {
     let columns: Vec<String> = collection.fields.keys().map(|f| format!("\"{f}\"")).collect();
-    let text = format!("SELECT {}, \"_version\" FROM \"{name}\" WHERE {sql} ORDER BY \"id\"", columns.join(", "));
+    let text = format!("SELECT {}, \"_version\" FROM \"{}\" WHERE {sql} ORDER BY \"id\"", columns.join(", "), name.table());
     let mut statement = conn.prepare(&text).map_err(storage)?;
     let mut rows = statement.query(rusqlite::params_from_iter(params.iter())).map_err(storage)?;
     let mut out = Vec::new();
     while let Some(raw) = rows.next().map_err(storage)? {
         let mut row = Row::new();
-        for (index, (field, field_type)) in collection.fields.iter().enumerate() {
-            let value = read_value(raw.get_ref(index).map_err(storage)?, *field_type)
+        for (index, (field, spec)) in collection.fields.iter().enumerate() {
+            let value = Value::from_stored(&spec.field_type, raw.get_ref(index).map_err(storage)?)
                 .map_err(|e| QueryError::Storage(format!("collection \"{name}\", field \"{field}\": {}", chain_text(&e))))?;
             row.insert(field.clone(), value);
         }
         let version: i64 = raw.get(collection.fields.len()).map_err(storage)?;
-        row.insert("_version".into(), Scalar::Int(version));
+        row.insert("_version".into(), Value::Int(version));
         out.push(row);
     }
     Ok(out)
@@ -813,7 +881,8 @@ fn read_seq(conn: &Connection) -> Result<u64, QueryError> {
 
 impl Database {
     /// Opens (or creates) the database in `dir` and starts the writer thread. The schema must be valid;
-    /// the tables are not checked here: run the migrations, then `check_tables`.
+    /// the tables are not checked here: the migration runner of `ferrobase-migrate` makes and checks
+    /// them, through [`Database::with_writer`].
     ///
     /// # Errors
     ///
@@ -852,23 +921,29 @@ impl Database {
         Ok(Database { dir: dir.to_path_buf(), schema, writer, writer_thread: Some(writer_thread), readers: Mutex::new(readers) })
     }
 
-    /// Applies the `.sql` files of `migrations_dir` that the ledger does not list for `package`, in name
-    /// order, each in its own transaction. Returns the names of the files it applied. A migration makes no commit.
+    /// Runs `work` on the writer thread with its connection, between two write batches, and returns
+    /// its result. For the migration runner and set-up; not for serving clients.
+    ///
+    /// Change capture is off while `work` runs: its writes make no commit, do not move the sequence
+    /// number, do not reach `on_commit`, and leave nothing for the next commit. Afterwards, also when
+    /// `work` panicked, the writer rolls back a transaction that `work` left open, turns foreign keys on
+    /// again if `work` turned them off, and reads the table columns again, for the tables that `work`
+    /// made or changed.
     ///
     /// # Errors
     ///
-    /// A file that cannot be read or whose SQL fails. The files before it stay applied.
-    pub fn migrate(&self, package: &str, migrations_dir: &Path) -> Result<Vec<String>, MigrateError> {
+    /// [`WriterError::Panicked`] when `work` panics (the writer keeps running), [`WriterError::Columns`]
+    /// when the columns cannot be read afterwards, and [`WriterError::Stopped`], also when the
+    /// connection cannot be restored: the writer thread then stops, and every later call fails.
+    pub fn with_writer<T: Send + 'static>(&self, work: impl FnOnce(&mut Connection) -> T + Send + 'static) -> Result<T, WriterError> {
         let (reply, answer) = mpsc::channel();
-        self.writer
-            .send(WriterCommand::Migrate {
-                package: package.to_string(),
-                dir: migrations_dir.to_path_buf(),
-                span: tracing::Span::current(),
-                reply,
-            })
-            .map_err(|_| MigrateError::WriterStopped)?;
-        answer.recv().map_err(|_| MigrateError::WriterStopped)?
+        let (done, status) = mpsc::channel();
+        let job: Box<dyn FnOnce(&mut Connection) + Send> = Box::new(move |conn| {
+            let _ = reply.send(work(conn));
+        });
+        self.writer.send(WriterCommand::Run { job, span: tracing::Span::current(), done }).map_err(|_| WriterError::Stopped)?;
+        status.recv().map_err(|_| WriterError::Stopped)??;
+        answer.recv().map_err(|_| WriterError::Stopped)
     }
 
     /// Takes a reader from the pool, or opens one more when all are in use.
@@ -903,7 +978,7 @@ impl Database {
     pub fn query(&self, user: &User, collection: &CollectionName, filter: Option<&Expr>) -> Result<Snapshot, QueryError> {
         let definition = self.schema.collections.get(collection).ok_or_else(|| QueryError::UnknownCollection(collection.clone()))?;
         if let Some(filter) = filter {
-            filter.check(&definition.field_names(), false).map_err(QueryError::InvalidExpression)?;
+            filter.check(&definition.fields, false).map_err(QueryError::InvalidExpression)?;
         }
         let (mut sql, mut params) = match &definition.rules.read {
             Some(rule) => rule.to_sql(user),
@@ -942,45 +1017,6 @@ impl Database {
         &self.schema
     }
 
-    /// Checks, after the migrations, that each collection of the schema has a table with a column for
-    /// each declared field and a `_version` column. The migration declares them; the server reads and
-    /// writes them all, so a missing one would fail later, at the first query or write.
-    ///
-    /// # Errors
-    ///
-    /// `TableCheckError::Mismatch` with every missing table and column, or a failure to read them.
-    pub fn check_tables(&self) -> Result<(), TableCheckError> {
-        let schema = self.schema.clone();
-        let problems = self
-            .with_reader(|conn| {
-                let mut problems = Vec::new();
-                for (name, collection) in &schema.collections {
-                    // The name passed the schema's name check, so it is safe as a quoted identifier.
-                    let mut statement = conn.prepare(&format!("PRAGMA table_info(\"{name}\")")).map_err(storage)?;
-                    let columns = statement
-                        .query_map([], |r| r.get::<_, String>(1))
-                        .map_err(storage)?
-                        .collect::<rusqlite::Result<Vec<_>>>()
-                        .map_err(storage)?;
-                    if columns.is_empty() {
-                        problems.push(TableProblem::NoTable { collection: name.clone() });
-                        continue;
-                    }
-                    for column in collection.fields.keys().map(String::as_str).chain(std::iter::once("_version")) {
-                        if !columns.iter().any(|c| c == column) {
-                            problems.push(TableProblem::NoColumn { collection: name.clone(), column: column.to_string() });
-                        }
-                    }
-                }
-                Ok(problems)
-            })
-            .map_err(TableCheckError::Read)?;
-        if !problems.is_empty() {
-            return Err(TableCheckError::Mismatch(problems));
-        }
-        Ok(())
-    }
-
     /// The sequence number of the last commit.
     ///
     /// # Errors
@@ -996,6 +1032,62 @@ impl Drop for Database {
         let _ = self.writer.send(WriterCommand::Shutdown);
         if let Some(handle) = self.writer_thread.take() {
             let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_writer_and_each_reader_enforce_foreign_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let pragma = |conn: &Connection| conn.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(pragma(&open_writer_connection(dir.path()).unwrap()), 1);
+        assert_eq!(pragma(&open_reader(dir.path()).unwrap()), 1);
+    }
+
+    #[test]
+    fn after_open_the_writer_and_a_pooled_reader_enforce_foreign_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let schema = Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), r#"{"formatVersion":1,"collections":{}}"#).unwrap();
+        let db = Database::open(dir.path(), schema, Options::default()).unwrap();
+        let read = |conn: &Connection| conn.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0));
+        assert_eq!(db.with_writer(move |conn| read(conn).unwrap()).unwrap(), 1);
+        assert_eq!(db.with_reader(|conn| read(conn).map_err(storage)).unwrap(), 1);
+    }
+
+    /// The constraints of the table are a backstop behind the checks of the write path: their
+    /// failures must keep the client's codes.
+    #[test]
+    fn a_constraint_failure_maps_to_invalid_row_or_conflict_never_to_storage() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE p (id TEXT PRIMARY KEY) STRICT;
+             CREATE TABLE c (id TEXT PRIMARY KEY, p TEXT REFERENCES p(id) ON DELETE RESTRICT,
+                 e TEXT CHECK (e IN ('a')), n INTEGER NOT NULL DEFAULT 0, j TEXT CHECK (json_valid(j))) STRICT;
+             INSERT INTO p VALUES ('p1'); INSERT INTO c (id, p) VALUES ('c1', 'p1');",
+        )
+        .unwrap();
+        let name = CollectionName::parse("app/c").unwrap();
+        let id = RowId::from("c2");
+        let failed = |sql: &str, statement: Statement| sqlite_error(&name, &id, statement, conn.execute(sql, []).unwrap_err());
+        let cases = [
+            ("INSERT INTO c (id, p) VALUES ('c2', 'nobody')", Statement::Insert, "invalid_row", "FOREIGN KEY"),
+            ("UPDATE c SET p = 'nobody'", Statement::Update, "invalid_row", "FOREIGN KEY"),
+            ("INSERT INTO c (id, e) VALUES ('c2', 'z')", Statement::Insert, "invalid_row", "e IN"),
+            ("INSERT INTO c (id, j) VALUES ('c2', '{')", Statement::Insert, "invalid_row", "json_valid"),
+            ("INSERT INTO c (id, n) VALUES ('c2', NULL)", Statement::Insert, "invalid_row", "c.n"),
+            ("INSERT INTO c (id, n) VALUES ('c2', 'text')", Statement::Insert, "invalid_row", "c.n"),
+            ("INSERT INTO c (id) VALUES ('c1')", Statement::Insert, "conflict", "exists already"),
+            ("DELETE FROM p WHERE id = 'p1'", Statement::Delete, "conflict", "onDelete restrict"),
+        ];
+        for (sql, statement, code, text) in cases {
+            let error = failed(sql, statement);
+            assert_eq!(error.code(), code, "{sql}: {error}");
+            assert!(error.to_string().contains(text), "{sql}: {error}");
         }
     }
 }
