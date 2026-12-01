@@ -9,9 +9,13 @@
 //! The output contract: stdout holds only the result. Progress, warnings and errors in text go to stderr.
 //! Exit 0 for a build, 1 for a failure; the exit code 2 is for a usage error and comes from the argument
 //! parser. See [`render`].
-use std::{cell::Cell, path::PathBuf, time::Duration};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
-use ferrobase_build::{BuildError, BuildManifest, BuildOptions, Diagnostic, SourceMaps};
+use ferrobase_build::{BuildError, BuildManifest, BuildOptions, Cancel, Diagnostic, SourceMaps};
 
 use crate::{app::App, memory, migrate::Outcome};
 
@@ -80,12 +84,28 @@ pub async fn run(args: &BuildArgs) -> Outcome {
 }
 
 /// The step that the build is in, for the message of a limit.
-type Step = Cell<&'static str>;
+type Step = Arc<Mutex<&'static str>>;
 
-/// Runs the steps of the build, with the time and memory limits. A limit drops the future of the build, so
-/// that the temporary directory of the output writer is deleted before this function returns and the output
-/// is as it was. A limit is checked when the build waits (reading, writing, Rolldown's tasks); the build
-/// code in QuickJS has its own limits.
+fn set_step(step: &Step, name: &'static str) {
+    *step.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = name;
+}
+
+fn current_step(step: &Step) -> &'static str {
+    *step.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// How long a build task that a limit has stopped may take to finish its current synchronous section and
+/// delete its staging directory, before the command reports the limit.
+const UNWIND_GRACE: Duration = Duration::from_secs(1);
+
+/// Runs the steps of the build, with the time and memory limits.
+///
+/// The steps run in their own task, so that a long step that does not wait (QuickJS, Tailwind, Lightning CSS,
+/// hashing) never keeps the limits from being checked: this function waits on the task's handle and on the
+/// limits. When a limit wins, it cancels the build's [`Cancel`] token and aborts the task. The build asks the
+/// token right before it replaces the output, in the same synchronous section, so the output is never changed
+/// after a limit was reported: either the cancel wins and the build ends with `Cancelled` (the staging
+/// directory is deleted), or the swap had begun, and the build's own result is the result of the command.
 ///
 /// # Errors
 ///
@@ -102,15 +122,16 @@ pub async fn build(args: &BuildArgs) -> Result<BuildReport, BuildFailure> {
         Some(mb) => Some(mb.saturating_mul(1024 * 1024)),
         None => None,
     };
-    let time_limit = args.time_limit_seconds.filter(|s| *s > 0.0).map(Duration::from_secs_f64);
-    let step: Step = Cell::new("loading the app");
+    // A limit that a `Duration` cannot hold (an infinite or a huge number of seconds) is no limit that can pass.
+    let time_limit = args.time_limit_seconds.filter(|s| *s > 0.0).and_then(|s| Duration::try_from_secs_f64(s).ok());
+    let step: Step = Arc::new(Mutex::new("loading the app"));
+    let cancel = Cancel::new();
+    let mut task = tokio::spawn(steps(args.clone(), step.clone(), cancel.clone()));
     enum Stopped {
         Time,
         Memory,
     }
     let outcome = {
-        let work = steps(args, &step);
-        tokio::pin!(work);
         let deadline = async {
             match time_limit {
                 Some(limit) => tokio::time::sleep(limit).await,
@@ -128,58 +149,70 @@ pub async fn build(args: &BuildArgs) -> Result<BuildReport, BuildFailure> {
                 None => std::future::pending().await,
             }
         };
-        // The first branch wins a tie: a build that has finished is not a limit. When a limit wins, `work` is
-        // dropped at the end of this block, which runs the cleanup of the output writer.
+        // The first branch wins a tie: a build that has finished is not a limit.
         tokio::select! {
             biased;
-            result = &mut work => Ok(result),
+            result = &mut task => Ok(result),
             () = deadline => Err(Stopped::Time),
             () = watchdog => Err(Stopped::Memory),
         }
     };
-    match outcome {
-        Ok(Ok(output)) => Ok(BuildReport {
+    let (finished, stopped) = match outcome {
+        Ok(joined) => (Some(joined), None),
+        // A limit won. If the build has already begun to replace the output, it is done: its result stands.
+        Err(_) if !cancel.cancel() => (Some((&mut task).await), None),
+        Err(stopped) => (None, Some(stopped)),
+    };
+    if let Some(joined) = finished {
+        let result =
+            joined.map_err(|error| BuildFailure::one(Diagnostic::new("build_task_failed", format!("the build task stopped: {error}"))))?;
+        return result.map(|output| BuildReport {
             out: args.out.clone(),
             manifest: output.manifest,
             duration: started.elapsed(),
             peak_memory_bytes: memory::peak_resident_bytes(),
             warnings: output.warnings,
-        }),
-        Ok(Err(failure)) => Err(failure),
-        Err(Stopped::Time) => Err(BuildFailure::one(Diagnostic::new(
-            "time_limit",
-            format!(
-                "the build was stopped while {}: it ran longer than the time limit of {} s (--time-limit); the output is as it was",
-                step.get(),
-                time_limit.map_or(0.0, |l| l.as_secs_f64())
-            ),
-        ))),
-        Err(Stopped::Memory) => Err(BuildFailure::one(Diagnostic::new(
+        });
+    }
+    // The cancel won: the task ends at its next wait or at its swap, and deletes its staging directory. A short
+    // grace lets it do that before the command reports (a step that is still in a long section is left to end alone).
+    task.abort();
+    let _ = tokio::time::timeout(UNWIND_GRACE, &mut task).await;
+    let step_name = current_step(&step);
+    Err(match stopped {
+        Some(Stopped::Memory) => BuildFailure::one(Diagnostic::new(
             "memory_limit",
             format!(
-                "the build was stopped while {}: the process used more than the memory limit of {} MB (--max-memory, a soft limit checked every {} ms); the output is as it was",
-                step.get(),
+                "the build was stopped while {step_name}: the process used more than the memory limit of {} MB (--max-memory, a soft limit checked every {} ms); the output is as it was",
                 args.max_memory_mb.unwrap_or(0),
                 MEMORY_SAMPLE.as_millis()
             ),
-        ))),
-    }
+        )),
+        _ => BuildFailure::one(Diagnostic::new(
+            "time_limit",
+            format!(
+                "the build was stopped while {step_name}: it ran longer than the time limit of {} s (--time-limit); the output is as it was",
+                time_limit.map_or(0.0, |l| l.as_secs_f64())
+            ),
+        )),
+    })
 }
 
 /// The steps: the schemas, the server code, the web app.
-async fn steps(args: &BuildArgs, step: &Step) -> Result<ferrobase_build::WebOutput, BuildFailure> {
+async fn steps(args: BuildArgs, step: Step, cancel: Cancel) -> Result<ferrobase_build::WebOutput, BuildFailure> {
     tracing::info!("loading the app");
     let app = App::load(&args.app).await.map_err(|e| failure_of(&e, "app_invalid"))?;
-    step.set("building the server code");
+    set_step(&step, "building the server code");
     tracing::info!("building the server code");
     // The bundle is built and loaded to check it; `serve` builds its own, so it is not written.
     crate::build_server(&app).await.map_err(|e| failure_of(&e, "server_code_invalid"))?;
-    step.set("building the web app");
+    set_step(&step, "building the web app");
     tracing::info!("building the web app");
     let options = BuildOptions {
         minify: args.minify,
         source_maps: args.source_maps.clone().map_or(SourceMaps::None, SourceMaps::Directory),
         env: ferrobase_build::process_environment(),
+        cancel,
     };
     ferrobase_build::build_web(&app.dir, &args.out, &options).await.map_err(|error| BuildFailure { errors: error.diagnostics() })
 }
@@ -252,6 +285,24 @@ mod tests {
 
     fn failure(count: usize) -> BuildFailure {
         BuildFailure { errors: (0..count).map(|n| Diagnostic::new("c", format!("m{n}")).in_file("a.ts").at(n + 1, 1)).collect() }
+    }
+
+    #[tokio::test]
+    async fn an_infinite_or_huge_time_limit_does_not_panic() {
+        for seconds in [f64::INFINITY, 1e30, f64::MAX] {
+            let args = BuildArgs {
+                app: PathBuf::from("/nonexistent-app-directory"),
+                out: PathBuf::from("/nonexistent-out-directory/web"),
+                source_maps: None,
+                minify: true,
+                max_memory_mb: None,
+                time_limit_seconds: Some(seconds),
+                json: true,
+            };
+            // The app does not exist: the build fails by its own error, not by a panic and not by a limit.
+            let failure = build(&args).await.unwrap_err();
+            assert_ne!(failure.errors[0].code, "time_limit", "{seconds}");
+        }
     }
 
     #[test]

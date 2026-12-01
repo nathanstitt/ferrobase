@@ -48,8 +48,9 @@ enum Command {
         #[arg(long, value_name = "MB", value_parser = clap::value_parser!(u64).range(1..))]
         max_memory: Option<u64>,
         /// Stop the whole build after this many seconds (a decimal is allowed; 0 is no limit) with the code
-        /// time_limit; the output is as it was. The limit is checked when the build waits, not inside a
-        /// long step of build code in QuickJS (which has its own limits).
+        /// time_limit; the output is as it was. The build runs in its own task, so the limit also fires during a
+        /// long step (build code in QuickJS has its own limits, too). A step that is still running when the
+        /// limit is reported ends alone and never changes the output.
         #[arg(long, value_name = "SECONDS", default_value_t = ferrobase::build_command::DEFAULT_TIME_LIMIT_SECONDS, value_parser = parse_seconds)]
         time_limit: f64,
         /// Print the result, or the error, as one JSON object on stdout.

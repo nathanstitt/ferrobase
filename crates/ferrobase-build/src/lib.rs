@@ -19,7 +19,9 @@ mod web;
 pub use diagnostic::Diagnostic;
 pub use env::{BuildEnv, PUBLIC_PREFIX, process_environment};
 pub use error::BuildError;
-pub use output::{BuildManifest, BuildOptions, FORMAT_VERSION, FileEntry, ManifestError, PIPELINE_VERSION, SourceMaps, read_manifest};
+pub use output::{
+    BuildManifest, BuildOptions, Cancel, FORMAT_VERSION, FileEntry, ManifestError, PIPELINE_VERSION, SourceMaps, read_manifest,
+};
 pub use quickjs::{MEMORY_LIMIT, ScriptError};
 pub use routes::{Route, RouteKind, RouteScan, route_table_module, scan_routes};
 pub use schema_bundle::{build_schema_bundle, build_schema_bundle_at};

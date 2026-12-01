@@ -30,7 +30,7 @@ const HOOK_TIME_LIMIT: Duration = Duration::from_millis(100);
 
 /// Web build warnings go to stderr, one line each, and do not stop anything.
 async fn build_web(app: &App, out: &Path, minify: bool, source_maps: SourceMaps) -> anyhow::Result<()> {
-    let options = BuildOptions { minify, source_maps, env: ferrobase_build::process_environment() };
+    let options = BuildOptions { minify, source_maps, env: ferrobase_build::process_environment(), ..Default::default() };
     let output = ferrobase_build::build_web(&app.dir, out, &options)
         .await
         .with_context(|| format!("the web build of {} failed", app.dir.display()))?;

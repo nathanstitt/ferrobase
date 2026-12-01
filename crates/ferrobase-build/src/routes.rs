@@ -235,7 +235,9 @@ fn route_glob(app: &Path) -> Result<Vec<String>, BuildError> {
     // any file of the machine into the bundle as app code, or make the walk run for ever, so no link to a directory or to a script is followed.
     let refuse = |path: &Path| BuildError::InvalidRouteFile {
         file: relative(app, path),
-        reason: "a route cannot be a link; a link could lead out of the app's route directory, so a route file or directory must be a real one".into(),
+        reason:
+            "a route cannot be a link; a link could lead out of the app's route directory, so a route file or directory must be a real one"
+                .into(),
     };
     if std::fs::symlink_metadata(&root).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err(refuse(&root));

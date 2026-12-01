@@ -103,7 +103,7 @@ A server that builds at start needs about 160 MB of memory for an app of this si
 
 ### Limits
 
-- `--time-limit` stops the whole command (schemas, server code and web build). The build future is dropped, which deletes the temporary directory: the output is as it was, and the error has the code `time_limit` and names the step. A limit is checked when the build waits; QuickJS build code has its own limits (30 s, 64 MiB).
+- `--time-limit` stops the whole command (schemas, server code and web build). The build runs in its own task, so a limit fires also during a long step (QuickJS, Tailwind, hashing). The build asks a cancel token right before it replaces the output, so a build that a limit has stopped never changes the output: the output is as it was, the temporary directory is deleted, and the error has the code `time_limit` and names the step. A step that is still running when the limit is reported ends alone. QuickJS build code has its own limits (30 s, 64 MiB).
 - `--max-memory` is a soft limit. A watchdog reads the highest resident size of the process (`getrusage`, `ru_maxrss`) every 50 ms; above the limit, the build stops with the code `memory_limit`, as for a time limit. A build can pass the limit between two samples. The resident size includes the binary and its start-up memory (about 8 MB). On a platform with no such value the flag stops with `memory_limit_unsupported`.
 
 ### Error codes

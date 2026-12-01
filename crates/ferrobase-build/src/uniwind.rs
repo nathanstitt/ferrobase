@@ -298,11 +298,13 @@ impl Plugin for ReadRule {
         if resolved.id.starts_with('\0') {
             return Ok(None);
         }
-        crate::sources::check_script(&self.app, Path::new(importer), args.specifier, false, Path::new(resolved.id.as_str())).map_err(|refusal| {
-            anyhow::anyhow!(BuildError::Uniwind {
-                reason: format!("uniwind's build code imports {}, which {}", refusal.path, refusal.reason)
-            })
-        })?;
+        crate::sources::check_script(&self.app, Path::new(importer), args.specifier, false, Path::new(resolved.id.as_str())).map_err(
+            |refusal| {
+                anyhow::anyhow!(BuildError::Uniwind {
+                    reason: format!("uniwind's build code imports {}, which {}", refusal.path, refusal.reason)
+                })
+            },
+        )?;
         Ok(Some(HookResolveIdOutput::from_id(resolved.id.to_string())))
     }
 
@@ -328,8 +330,11 @@ async fn bundle(app: &Path, package: &Path) -> Result<String, BuildError> {
         }),
         ..Default::default()
     };
-    let mut bundler =
-        rolldown::Bundler::with_plugins(options, vec![Arc::new(Pluginable::new(Shims)), Arc::new(Pluginable::new(ReadRule { app: app.to_path_buf() }))]).map_err(|e| fail(format!("{e:?}")))?;
+    let mut bundler = rolldown::Bundler::with_plugins(
+        options,
+        vec![Arc::new(Pluginable::new(Shims)), Arc::new(Pluginable::new(ReadRule { app: app.to_path_buf() }))],
+    )
+    .map_err(|e| fail(format!("{e:?}")))?;
     let output = bundler.generate().await.map_err(|errors| {
         fail(
             errors

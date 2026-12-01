@@ -405,7 +405,8 @@ fn the_time_limit_stops_the_build_and_leaves_the_output_as_it_was() {
         names
     };
     let parent_before = entries(parent.path());
-    // Real limits on a real build: the limit grows until the build is stopped inside the web step.
+    // A sweep of real limits on a real build, from short to long. The steps run in their own task, so a limit fires
+    // while a step is still computing; the sweep goes on until one limit stops the build in the web step.
     let mut stopped_in_web = false;
     for millis in (20..3000).step_by(20) {
         let limit = format!("{}", f64::from(millis) / 1000.0);

@@ -506,7 +506,8 @@ async fn server_code_of_a_package_reached_through_a_link_is_refused() {
     let outside = tempfile::tempdir().unwrap();
     let shared = outside.path().join("notes");
     std::fs::create_dir(&shared).unwrap();
-    std::fs::write(shared.join("package.json"), r#"{"name": "@acme/notes", "version": "1.0.0", "type": "module", "main": "index.ts"}"#).unwrap();
+    std::fs::write(shared.join("package.json"), r#"{"name": "@acme/notes", "version": "1.0.0", "type": "module", "main": "index.ts"}"#)
+        .unwrap();
     std::fs::write(shared.join("index.ts"), "export const DB = 'public'\nexport * from './server'\n").unwrap();
     std::fs::write(shared.join("server.ts"), SERVER_WITH_SECRET).unwrap();
     std::fs::create_dir_all(app.path().join("packages")).unwrap();

@@ -318,7 +318,9 @@ impl Plugin for OneEntryPlugin {
                     .zip(root.ok())
                     .is_some_and(|(t, root)| t.starts_with(&root) && !t.components().any(|c| c.as_os_str() == "node_modules"));
                 if !inside {
-                    anyhow::bail!("the route file {file} is not a file inside the route directory app/ (a route cannot be a link to another place)");
+                    anyhow::bail!(
+                        "the route file {file} is not a file inside the route directory app/ (a route cannot be a link to another place)"
+                    );
                 }
                 return Ok(Some(HookResolveIdOutput::from_id(target.display().to_string())));
             }
@@ -819,7 +821,7 @@ pub async fn build_web(app: &Path, out: &Path, options: &BuildOptions) -> Result
 }
 
 async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions) -> Result<WebOutput, BuildError> {
-    let BuildOptions { minify, env, source_maps } = options;
+    let BuildOptions { minify, env, source_maps, cancel: _ } = options;
     let minify = *minify;
     // Rolldown resolves the imports of a dependency against paths that must not depend on the working directory.
     let app = app.canonicalize().map_err(|source| BuildError::AppDir { path: app.to_path_buf(), source })?;
@@ -923,7 +925,11 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions) -> Re
     let mut files: Vec<String> = manifest.files.keys().cloned().collect();
     files.push("build.json".into());
     files.sort();
-    // The last step: the maps, then the output. Until here the destinations are as they were.
+    // The last step: the maps, then the output. Until here the destinations are as they were. The token is asked
+    // here, in the same synchronous section as the swaps: a caller that has cancelled has won, and nothing changes.
+    if !options.cancel.commit() {
+        return Err(BuildError::Cancelled);
+    }
     if let (Some(destination), Some(stage)) = (&maps_destination, maps_stage) {
         destination.replace(stage)?;
     }

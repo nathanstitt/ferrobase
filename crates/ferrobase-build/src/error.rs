@@ -34,6 +34,9 @@ pub enum BuildError {
     /// does not resolve, a missing export. Each one has its code, file, line and column.
     #[error("web build failed: {}", .0.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))]
     Web(Vec<Diagnostic>),
+    /// The caller cancelled the build (`BuildOptions::cancel`) before it changed the output. The output is as it was.
+    #[error("the build was cancelled; the output is as it was")]
+    Cancelled,
     /// Rolldown wrote no entry chunk, so `index.html` has nothing to load.
     #[error("no entry chunk in the output")]
     NoEntryChunk,
@@ -271,6 +274,7 @@ impl BuildError {
             BuildError::Bundler(_) => "bundler_setup_failed",
             BuildError::Web(_) => "web_build_failed",
             BuildError::NoEntryChunk => "no_entry_chunk",
+            BuildError::Cancelled => "cancelled",
             BuildError::ServerBundle(_) => "server_bundle_failed",
             BuildError::RouteConflict { .. } => "route_conflict",
             BuildError::InvalidRouteFile { .. } => "invalid_route_file",
@@ -345,6 +349,7 @@ impl BuildError {
             | BuildError::Io { .. }
             | BuildError::Bundler(_)
             | BuildError::NoEntryChunk
+            | BuildError::Cancelled
             | BuildError::PackageMissing { .. }
             | BuildError::UnsupportedVersion { .. }
             | BuildError::Uniwind { .. }
@@ -381,6 +386,7 @@ mod tests {
             BuildError::Bundler(BatchedBuildDiagnostic::new(vec![])),
             BuildError::Web(vec![]),
             BuildError::NoEntryChunk,
+            BuildError::Cancelled,
             BuildError::ServerBundle(vec![]),
             BuildError::RouteConflict { pattern: text(), first: text(), second: text() },
             BuildError::InvalidRouteFile { file: text(), reason: text() },
@@ -414,6 +420,7 @@ mod tests {
                 | BuildError::Bundler(_)
                 | BuildError::Web(_)
                 | BuildError::NoEntryChunk
+                | BuildError::Cancelled
                 | BuildError::ServerBundle(_)
                 | BuildError::RouteConflict { .. }
                 | BuildError::InvalidRouteFile { .. }

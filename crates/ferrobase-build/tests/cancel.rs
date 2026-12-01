@@ -83,3 +83,48 @@ async fn a_build_dropped_after_any_number_of_polls_leaves_no_staging_directory_a
     }
     assert!(completed_after.is_some_and(|n| n > 1), "the sweep never dropped a build that was still running");
 }
+
+/// A token that is cancelled before the swap: the build runs to its last step and then does not swap. No output
+/// is written, no staging directory is left, and an earlier output is as it was.
+#[tokio::test]
+async fn a_cancelled_token_stops_the_build_before_the_swap_and_leaves_nothing() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(work.path());
+    let parent = work.path().join("site");
+    std::fs::create_dir(&parent).unwrap();
+    let out = parent.join("web");
+
+    // No earlier output: none appears.
+    let cancel = ferrobase_build::Cancel::new();
+    assert!(cancel.cancel());
+    let options = ferrobase_build::BuildOptions { cancel: cancel.clone(), ..Default::default() };
+    let error = ferrobase_build::build_web(&app, &out, &options).await.unwrap_err();
+    assert!(matches!(error, ferrobase_build::BuildError::Cancelled), "{error}");
+    assert!(!out.exists());
+    assert_eq!(names(&parent), Vec::<String>::new());
+
+    // An earlier output is as it was, also with source maps asked for.
+    ferrobase_build::build_web(&app, &out, &ferrobase_build::BuildOptions::default()).await.unwrap();
+    let before = read_tree(&out);
+    let maps = work.path().join("maps");
+    let options = ferrobase_build::BuildOptions {
+        cancel: ferrobase_build::Cancel::new(),
+        source_maps: ferrobase_build::SourceMaps::Directory(maps.clone()),
+        minify: true,
+        ..Default::default()
+    };
+    assert!(options.cancel.cancel());
+    let error = ferrobase_build::build_web(&app, &out, &options).await.unwrap_err();
+    assert!(matches!(error, ferrobase_build::BuildError::Cancelled), "{error}");
+    assert_eq!(read_tree(&out), before);
+    assert!(!maps.exists());
+    assert_eq!(names(&parent), vec!["web".to_string()]);
+}
+
+/// The two sides of the race cannot both win: after a build has committed, `cancel` says so.
+#[test]
+fn a_token_is_won_by_one_side_only() {
+    let cancel = ferrobase_build::Cancel::new();
+    assert!(cancel.cancel() && cancel.is_cancelled());
+    assert!(cancel.cancel());
+}

@@ -33,7 +33,10 @@ use std::{
     collections::BTreeMap,
     io::Read,
     path::{Component, Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU8, AtomicU64, Ordering},
+    },
 };
 
 use sha2::{Digest, Sha256};
@@ -82,6 +85,52 @@ pub enum SourceMaps {
     Served,
 }
 
+/// A token with which a caller stops a build before the build changes the output. One token for each build.
+///
+/// A build has a short synchronous part at its end: the swap of the output directory. The swap asks the token
+/// first, in the same section of code ([`Cancel::commit`]). Either the caller wins ([`Cancel::cancel`] returns
+/// `true`: the swap never happens and the build ends with `BuildError::Cancelled`), or the build wins (`cancel`
+/// returns `false`: the output is in place and the build is done). Nothing is both.
+#[derive(Debug, Clone, Default)]
+pub struct Cancel(Arc<AtomicU8>);
+
+const RUNNING: u8 = 0;
+const CANCELLED: u8 = 1;
+const COMMITTED: u8 = 2;
+
+impl Cancel {
+    /// A token that nobody has used.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Stops the build. Returns `true` when the build can no longer change the output (it never will), and
+    /// `false` when the build had already begun to swap the output in: it is done, and the caller should take its result.
+    #[must_use]
+    pub fn cancel(&self) -> bool {
+        match self.0.compare_exchange(RUNNING, CANCELLED, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => true,
+            Err(state) => state == CANCELLED,
+        }
+    }
+
+    /// Whether the token was cancelled.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst) == CANCELLED
+    }
+
+    /// Called by the build right before the swap: `false` when the caller has cancelled. A token that was
+    /// committed already (a second build with the same token) is committed again.
+    pub(crate) fn commit(&self) -> bool {
+        match self.0.compare_exchange(RUNNING, COMMITTED, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => true,
+            Err(state) => state == COMMITTED,
+        }
+    }
+}
+
 /// The options of `build_web`.
 ///
 /// There is no time or memory limit here: the caller stops a build by dropping the future of `build_web`, and
@@ -96,6 +145,8 @@ pub struct BuildOptions {
     /// The environment of the build: the process environment (`process_environment`), or a map made for a
     /// test. Only the names that start with `FERROBASE_PUBLIC_` reach the output.
     pub env: BuildEnv,
+    /// Stops the build before it changes the output (see [`Cancel`]). The default token is never cancelled.
+    pub cancel: Cancel,
 }
 
 /// The size and the SHA-256 of one file of the output.
