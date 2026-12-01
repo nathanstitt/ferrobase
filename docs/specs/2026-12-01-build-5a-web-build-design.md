@@ -51,7 +51,7 @@ An app directory, as in the thin slice: `app/` (One's file routes), `packages/<n
         <name>-<hash>.css
         <name>-<hash>.<ext>        images, fonts
     build.json                     the manifest (below)
-    assets/<file>.map              source maps, only when they are served (serve at start)
+    assets/<file>.map              source maps, only with `ferrobase serve --source-maps`
 ```
 
 `build.json`:
@@ -69,7 +69,7 @@ An app directory, as in the thin slice: `app/` (One's file routes), `packages/<n
 
 - Every file name under `assets/` has a content hash. The same inputs give the same bytes and the same names on every machine (no timestamps, no absolute paths, a fixed order).
 - `buildId` is a SHA-256 over the Ferrobase build-pipeline version, the version of the build crate, the options that change the output (`minify` and the source-map mode, not the map directory), the public env values, and the path and SHA-256 of every output file except `build.json`. It follows the content of the output, not a list of input files: a list of inputs must name every file that a build reads (a source, a lock file, a package of `node_modules`, a `.env`, a font), and one that it misses would give two different builds one id. Equal outputs have equal ids, so a change of the lock file that changes no output does not change the id. It depends on no absolute path, no time and no machine. Part 5c uses the same idea for native bundle ids.
-- `files` lists every file of the output except `build.json`: `index.html`, everything under `assets/`, every copied `public/` file, and the source maps when they are in the output (`serve` at start). `routes` has one entry for each route file of the app, layouts included, keyed by One's route key.
+- `files` lists every file of the output except `build.json`: `index.html`, everything under `assets/`, every copied `public/` file, and the source maps when they are in the output (`serve --source-maps`). `routes` has one entry for each route file of the app, layouts included, keyed by One's route key.
 - Source maps of `--source-maps <dir>` are not in the output directory and not in `files`; the directory is replaced as a whole as the output is.
 
 ### Serving
@@ -104,7 +104,7 @@ An app directory, as in the thin slice: `app/` (One's file routes), `packages/<n
    - One read rule (`crates/ferrobase-build/src/sources.rs`) covers every file whose bytes the build copies or inlines: an asset import, `?url`, `.json` and `.txt` modules, a CSS `@import`, a CSS `url()` target, and the reads of build code. The path is made canonical; from app code it must be inside the app and not under `node_modules`; from a package file it must be inside that package's root; by a package name (`pkg/logo.png`) it must be inside that package's root. The type of a file is judged on the canonical target, so a symlink cannot rename a file. A refusal is a build error that names the importer and the path relative to the app, never an absolute path. A CSS import with a query other than `?url` is a build error.
    - `public/`: every file under `<app>/public/` is copied to the output root with the same relative path and no hash (`public/favicon.ico` is `/favicon.ico`), in sorted order. Names that start with a dot are skipped with no warning, except `.well-known/` in the root of `public/` (app links need it). These are errors that name both sides: a path under `assets/` or `maps/`, `index.html` or `build.json` (case-insensitive), two paths that differ only by case, and any symlink under `public/` (also `public` itself): the build never follows one, so it cannot copy a file from outside the app.
 7. **Bundle.** Rolldown, ES module output, code splitting by route, shared chunks, minify, tree shaking. A missing export or an unresolved import in app code is an error that names the file; inside `node_modules` a missing export stays a warning (thin slice rule).
-8. **Source maps.** With `--source-maps <dir>`, a map for each `.js` and `.css` file is written to that directory, and the files have no `sourceMappingURL` comment. Without the flag, no maps are written. In a `serve` that builds at start (development and tests), maps are served at `/assets/*.map`.
+8. **Source maps.** With `--source-maps <dir>`, a map for each `.js` and `.css` file is written to that directory, and the files have no `sourceMappingURL` comment. Without the flag, no maps are written. `serve` builds at start with no maps either; `serve --source-maps` serves them at `/assets/*.map` and lists them in the manifest. A served map holds the source text of every bundled client module (`sourcesContent`), so that text becomes public: the flag is for development and tests.
 9. **Write.** The output directory is written to a temporary directory beside it and then moved into place, so that a failed build leaves the old build untouched.
 
 ## 6. Module cache

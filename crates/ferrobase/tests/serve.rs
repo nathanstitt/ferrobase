@@ -562,3 +562,51 @@ fn build_stops_on_a_web_build_error_and_names_the_file() {
         build_fails(app.path(), &needles);
     }
 }
+
+/// Starts `serve` on the example with `extra` arguments and waits for its ready line.
+fn start_with(data: &Path, extra: &[&str]) -> Server {
+    let mut child = serve_command(Path::new(EXAMPLE), data).args(extra).stdout(Stdio::piped()).spawn().unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let ready: serde_json::Value = serde_json::from_str(&line).expect(&line);
+    assert_eq!(ready["event"], "ready");
+    Server { child, url: ready["url"].as_str().unwrap().to_string() }
+}
+
+fn map_files(web: &Path) -> Vec<String> {
+    let mut maps: Vec<String> = std::fs::read_dir(web.join("assets"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".map"))
+        .collect();
+    maps.sort();
+    maps
+}
+
+#[test]
+fn serve_publishes_no_source_maps_unless_asked() {
+    let data = tempfile::tempdir().unwrap();
+    let server = start_with(data.path(), &[]);
+    assert_eq!(map_files(&data.path().join("web")), Vec::<String>::new());
+    let index = ureq::get(&format!("{}/", server.url)).call().unwrap().into_string().unwrap();
+    assert!(!index.contains("sourceMappingURL"));
+    let script = index.split("src=\"").nth(1).unwrap().split('"').next().unwrap().to_string();
+    let code = ureq::get(&format!("{}{script}", server.url)).call().unwrap().into_string().unwrap();
+    assert!(!code.contains("sourceMappingURL"), "no map comment in the entry");
+    let missing = ureq::get(&format!("{}{script}.map", server.url)).call();
+    assert!(matches!(missing, Err(ureq::Error::Status(404, _))));
+}
+
+#[test]
+fn serve_with_source_maps_serves_the_maps_with_the_source_text_of_the_client_modules() {
+    let data = tempfile::tempdir().unwrap();
+    let server = start_with(data.path(), &["--source-maps"]);
+    let maps = map_files(&data.path().join("web"));
+    assert!(!maps.is_empty());
+    let map = ureq::get(&format!("{}/assets/{}", server.url, maps[0])).call().unwrap().into_string().unwrap();
+    let map: serde_json::Value = serde_json::from_str(&map).unwrap();
+    assert!(map["sourcesContent"].as_array().is_some_and(|c| !c.is_empty()), "a served map holds source text");
+    let help = ferrobase(&["serve", "--help"]).output().unwrap();
+    let help = String::from_utf8_lossy(&help.stdout);
+    assert!(help.contains("--source-maps") && help.contains("public"), "{help}");
+}

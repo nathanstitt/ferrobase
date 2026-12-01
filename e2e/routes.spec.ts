@@ -59,7 +59,7 @@ test.afterAll(async () => {
 /** The chunk file under assets/ whose code has `marker`. */
 function chunkWith(marker: string): string {
     const assets = join(work, 'data/web/assets')
-    const names = readdirSync(assets).filter((name) => name.endsWith('.js') && readFileSync(join(assets, name), 'utf8').includes(marker))
+    const names = readdirSync(assets).filter((name) => readFileSync(join(assets, name), 'utf8').includes(marker))
     expect(names, `exactly one chunk has ${marker}`).toHaveLength(1)
     return `/assets/${names[0]}`
 }

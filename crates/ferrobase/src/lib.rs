@@ -152,7 +152,10 @@ fn add_dev_users(conn: &mut rusqlite::Connection, ids: &[UserId]) -> rusqlite::R
 /// fails (each before any migration runs), a migration that fails or is refused (the database is then
 /// unchanged), tables that do not match the schema, or a port that cannot be bound. Nothing is printed
 /// to stdout then.
-pub async fn serve(app_dir: &Path, data: &Path, port: u16, dev_users: &[UserId]) -> anyhow::Result<()> {
+///
+/// The web build has no source maps. With `source_maps`, the maps are in the output and served at
+/// `/assets/*.map`: they hold the source text of every bundled client module, so that text becomes public.
+pub async fn serve(app_dir: &Path, data: &Path, port: u16, dev_users: &[UserId], source_maps: bool) -> anyhow::Result<()> {
     // First, before anything reads or writes the data directory; held until the process ends.
     let _lock = lock_data_dir(data)?;
     tracing::info!(data = %data.display(), "data directory locked");
@@ -161,7 +164,7 @@ pub async fn serve(app_dir: &Path, data: &Path, port: u16, dev_users: &[UserId])
     let migrations = migrations_of(&app)?;
     // The web output is inside the data directory, which the lock holds.
     let web = data.join("web");
-    build_web(&app, &web, false, SourceMaps::Served).await?;
+    build_web(&app, &web, false, if source_maps { SourceMaps::Served } else { SourceMaps::None }).await?;
 
     let hub = Hub::new();
     let (hooks, load_failure) = hooks::factory(bundle, HOOK_TIME_LIMIT);

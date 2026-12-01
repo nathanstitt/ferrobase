@@ -41,6 +41,10 @@ enum Command {
         /// --insecure-dev-auth).
         #[arg(long = "dev-user", value_name = "ID", value_parser = parse_user_id)]
         dev_user: Vec<UserId>,
+        /// Serve source maps at /assets/*.map. The maps hold the source text of every bundled client module:
+        /// that text becomes public to everyone who can reach the server. Off by default.
+        #[arg(long)]
+        source_maps: bool,
     },
     /// Write, check, list and reverse migrations.
     Migrate {
@@ -224,13 +228,13 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
     let done = |()| Outcome { code: 0, stdout: String::new(), stderr: String::new() };
     match command {
         Command::Build { app, out } => ferrobase::build(&app, &out).await.map(done),
-        Command::Serve { app, data, port, insecure_dev_auth, dev_user } => {
+        Command::Serve { app, data, port, insecure_dev_auth, dev_user, source_maps } => {
             if !insecure_dev_auth {
                 bail!(
                     "the thin slice has no authentication. Start with --insecure-dev-auth to accept an unverified user id from each client. Do not use it outside development."
                 );
             }
-            ferrobase::serve(&app, &data, port, &dev_user).await.map(done)
+            ferrobase::serve(&app, &data, port, &dev_user, source_maps).await.map(done)
         }
         Command::Migrate { command } => match command {
             MigrateCommand::Generate { app, package, name, rename, allow_drop, backfill, allow_cast, allow_lossy, json, dry_run } => {

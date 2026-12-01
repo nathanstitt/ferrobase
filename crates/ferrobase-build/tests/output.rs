@@ -1064,3 +1064,27 @@ async fn read_manifest_refuses_a_manifest_over_the_size_limit_a_duplicate_key_an
     let error = read_manifest(&dir).unwrap_err();
     assert!(matches!(&error, ManifestError::BadPath { reason, .. } if reason.contains("case")), "{error}");
 }
+
+#[tokio::test]
+async fn a_served_map_holds_the_client_sources_and_never_a_server_only_file() {
+    let root = tempfile::tempdir().unwrap();
+    let app = root.path().join("app");
+    tiny_app(
+        &app,
+        &[
+            ("app/index.tsx", "export default function Page() { return 'MARKER_CLIENT_SOURCE' }\n"),
+            ("packages/notes/server.ts", "export default { hooks: 'MARKER_SERVER_ONLY' }\n"),
+            ("packages/notes/schema.ts", "export default 'MARKER_SCHEMA_ONLY'\n"),
+        ],
+    );
+    let out = root.path().join("out");
+    ferrobase_build::build_web(&app, &out, &options(false, SourceMaps::Served)).await.unwrap();
+    let files = walk(&out);
+    assert!(files.keys().any(|n| n.ends_with(".map")));
+    for marker in ["MARKER_SERVER_ONLY", "MARKER_SCHEMA_ONLY"] {
+        assert!(holds(&files, marker).is_empty(), "{marker}: {:?}", holds(&files, marker));
+    }
+    // What a served map does hold: the source text of each bundled client module.
+    let maps: Vec<&String> = holds(&files, "MARKER_CLIENT_SOURCE").iter().map(|n| files.get_key_value(n).unwrap().0).collect();
+    assert!(maps.iter().any(|n| n.ends_with(".map")), "the client source text is in a map: {maps:?}");
+}
