@@ -9,6 +9,7 @@ import {
     enumOf,
     eq,
     exists,
+    type FieldRulesMap,
     type FieldSpec,
     gt,
     gte,
@@ -259,6 +260,29 @@ describe('part 1b: field rules, inList and exists', () => {
         expectTypeOf<InferRow<typeof typed.t>>().toEqualTypeOf<{ id: string; owner: string; salary?: number | null; grade: number | null }>()
     })
 
+    it('makes a field optional when its read rule may be present, and not when the entry has only write', () => {
+        const fields = { owner: relation('users', { required: true }), salary: int(), grade: int({ required: true }) }
+        const shared: FieldRulesMap<typeof fields> = { salary: { write: admin } }
+        const typed = defineSchema({
+            annotated: collection({ fields, fieldRules: shared }),
+            writeOnly: collection({ fields, fieldRules: { grade: { write: admin } } }),
+        })
+        expectTypeOf<InferRow<typeof typed.annotated>>().toEqualTypeOf<{ id: string; owner?: string; salary?: number | null; grade?: number }>()
+        expectTypeOf<InferRow<typeof typed.writeOnly>>().toEqualTypeOf<{ id: string; owner: string; salary: number | null; grade: number }>()
+    })
+
+    it('keeps the read keys of a collection declared as a constant, with and without fieldRules', () => {
+        const members = collection({ fields: { user: relation('users', { required: true }) } })
+        const secret = collection({
+            fields: { owner: relation('users', { required: true }), salary: int() },
+            fieldRules: { salary: { read: (row) => eq(row.owner, user.id) } },
+            rules: { read: (row) => exists(members, (m) => eq(m.user, row.owner)) },
+        })
+        const typed = defineSchema({ members, secret })
+        expectTypeOf<InferRow<typeof typed.secret>>().toEqualTypeOf<{ id: string; owner: string; salary?: number | null }>()
+        expectTypeOf<InferRow<typeof typed.members>>().toEqualTypeOf<{ id: string; user: string }>()
+    })
+
     it('makes nothing optional when there are no fieldRules', () => {
         expectTypeOf<InferRow<typeof people.plain>>().toEqualTypeOf<{ id: string; name: string | null; n: number }>()
     })
@@ -299,6 +323,11 @@ describe('part 1b: field rules, inList and exists', () => {
             defineSchema({
                 a: collection({ fields, rules: { read: (note) => inList(note.state, ['draft', 'done', null]) } }),
                 b: collection({ fields, rules: { read: (note) => inList(note.n, [1, 2]) } }),
+                t: collection({ fields: { title: text(), flag: bool() }, rules: { read: (row) => and(inList(row.title, ['a', null]), inList(row.flag, [true])) } }),
+                // @ts-expect-error a number is not a text value
+                u: collection({ fields: { title: text() }, rules: { read: (row) => inList(row.title, [1]) } }),
+                // @ts-expect-error a string is not a bool value
+                v: collection({ fields: { flag: bool() }, rules: { read: (row) => inList(row.flag, ['true']) } }),
                 // @ts-expect-error 'x' is not a value of the enum
                 c: collection({ fields, rules: { read: (note) => inList(note.state, ['draft', 'x']) } }),
                 // @ts-expect-error a json field cannot be in inList

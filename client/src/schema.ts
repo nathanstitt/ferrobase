@@ -417,8 +417,14 @@ export interface FieldRules<F extends FieldMap> {
 /** The `fieldRules` of a collection: a key is a declared field (`id` has no field rules). */
 export type FieldRulesMap<F extends FieldMap> = { readonly [K in keyof F]?: FieldRules<F> }
 
-/** The keys of a `fieldRules` argument that have a read rule. */
-type ReadRuleKeys<R> = { [K in keyof R]-?: R[K] extends { read: (...args: never[]) => unknown } ? K : never }[keyof R]
+/**
+ * The keys of a `fieldRules` argument that may have a read rule. A key is left out only when the type proves that
+ * there is no read rule (the entry has no `read`, or its `read` is `undefined`): a row type that marks a field as
+ * present while the server may omit it is the unsafe direction.
+ */
+type ReadRuleKeys<R> = {
+    [K in keyof R]-?: 'read' extends keyof NonNullable<R[K]> ? ([NonNullable<NonNullable<R[K]>['read' & keyof NonNullable<R[K]>]>] extends [never] ? never : K) : never
+}[keyof R]
 
 export interface CollectionOptions<F extends FieldMap, R = {}> {
     fields: F
@@ -574,7 +580,7 @@ function compileRule(scope: RuleScope, rule: string, fn: ((row: never) => unknow
         running = previous
     }
     if (!isMadeExpression(result)) {
-        throw new Error(`collection "${scope.collection}": the rule ${scope.collection}.${rule} must return an expression made by ${HELPERS}`)
+        throw new Error(`collection "${scope.collection}": the ${rule} rule must return an expression made by ${HELPERS}`)
     }
     const walk: RuleWalk = { ...scope, rule, fieldRule, exists: 0 }
     const compiled = finishRule(walk, result)
@@ -703,13 +709,15 @@ export function defineSchema<const S extends SchemaDefinition>(definitions: S): 
     const handles: Record<string, CollectionHandle> = {}
     // An exists names a collection of this schema by its name, and a core collection that is not in it as `core/<name>`.
     const names = new Map<object, string>()
-    for (const [name, definition] of Object.entries(core)) {
-        names.set(definition, `core/${name}`)
-    }
     for (const [name, definition] of Object.entries(definitions)) {
+        const other = names.get(definition)
+        if (other !== undefined) {
+            throw new Error(`collection "${other}" and collection "${name}" are the same collection definition; each name needs its own collection()`)
+        }
         names.set(definition, name)
     }
-    const resolve: ResolveCollection = (definition) => names.get(definition)
+    const coreNames = new Map<object, string>(Object.entries(core).map(([name, definition]) => [definition, `core/${name}`]))
+    const resolve: ResolveCollection = (definition) => names.get(definition) ?? coreNames.get(definition)
     for (const [name, definition] of Object.entries(definitions)) {
         refuseUncarriable('collection name', name)
         if (RESERVED.includes(name)) {

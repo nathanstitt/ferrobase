@@ -345,18 +345,28 @@ describe('rule proxy and rule results', () => {
 
     it('throws when a rule returns something that is not an expression', () => {
         expect(() => defineSchema({ notes: collection({ fields: {}, rules: { read: () => true as never } }) })).toThrow(
-            /rule notes\.read must return an expression/
+            /collection \"notes\": the read rule must return an expression/
         )
         expect(() => defineSchema({ notes: collection({ fields: {}, rules: { update: (row) => row as never } }) })).toThrow(
-            /rule notes\.update must return an expression/
+            /collection \"notes\": the update rule must return an expression/
         )
         expect(() => defineSchema({ notes: collection({ fields: {}, rules: { delete: (() => undefined) as never } }) })).toThrow(
-            /rule notes\.delete must return an expression/
+            /collection \"notes\": the delete rule must return an expression/
         )
     })
 })
 
 describe('defineSchema', () => {
+    it('refuses one collection definition under two names, naming both', () => {
+        const shared = collection({ fields: { a: text() } })
+        expect(() => defineSchema({ first: shared, second: shared })).toThrow(/"first".*"second"/)
+    })
+
+    it('accepts one collection definition in two separate schemas', () => {
+        const shared = collection({ fields: { a: text() } })
+        expect(defineSchema({ one: shared }).compiled.collections.one).toEqual(defineSchema({ two: shared }).compiled.collections.two)
+    })
+
     it('gives compiled and one handle for each collection, by name and under collections', () => {
         const schema = notes()
         expect(schema.notes.name).toBe('notes')
@@ -723,7 +733,7 @@ describe('field rules', () => {
 
     it('throws when a field rule returns something that is not an expression', () => {
         expect(() => defineSchema({ people: collection({ fields: { name: text() }, fieldRules: { name: { read: () => true as never } } }) })).toThrow(
-            /rule people\.name\.read must return an expression/
+            /collection \"people\": the name\.read rule must return an expression/
         )
     })
 })
