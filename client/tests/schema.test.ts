@@ -649,15 +649,21 @@ describe('exists', () => {
 describe('field rules', () => {
     const admin = () => eq(user.role, 'admin')
 
-    it('compiles read and write after default, and leaves them out when not given', () => {
+    it('compiles read and write on the field after default, and leaves them out when not given', () => {
         const { compiled } = defineSchema({
             people: collection({
                 fields: {
                     name: text({ required: true }),
-                    salary: int({ default: 0, read: (row) => or(eq(row.id, user.id), admin()), write: admin }),
-                    level: enumOf(['a', 'b'], { write: (row) => eq(row.salary!, 1) }),
-                    boss: relation('people', { onDelete: 'setNull', read: admin }),
-                    notes: json({ read: admin }),
+                    salary: int({ default: 0 }),
+                    level: enumOf(['a', 'b']),
+                    boss: relation('people', { onDelete: 'setNull' }),
+                    notes: json(),
+                },
+                fieldRules: {
+                    salary: { read: (row) => or(eq(row.id, user.id), admin()), write: admin },
+                    level: { write: (row) => eq(row.salary, 1) },
+                    boss: { read: admin },
+                    notes: { read: admin },
                 },
             }),
         })
@@ -677,9 +683,23 @@ describe('field rules', () => {
         expect(fields?.name).toEqual({ type: 'text', required: true })
     })
 
+    it('refuses a key of fieldRules that is not a field, id included, naming the collection and the key', () => {
+        expect(() => defineSchema({ people: collection({ fields: { name: text() }, fieldRules: { nope: { read: admin } } }) as never })).toThrow(
+            /collection "people": fieldRules has the key "nope", which is not a field of the collection \(fields: name\)/
+        )
+        expect(() => defineSchema({ people: collection({ fields: { name: text() }, fieldRules: { id: { read: admin } } }) as never })).toThrow(
+            /collection "people": fieldRules has the key "id"/
+        )
+    })
+
     it('throws, with the valid names, when a field rule reads a field that the collection does not have', () => {
         expect(() =>
-            defineSchema({ people: collection({ fields: { name: text({ read: (row) => eq(row.nope!, 1) }) } }) })
+            defineSchema({
+                people: collection({
+                    fields: { name: text() },
+                    fieldRules: { name: { read: (row) => eq((row as unknown as Record<'nope', FieldRef<'ordered'>>).nope, 1) } },
+                }),
+            })
         ).toThrow(/collection "people": the name.read rule reads the field "nope".*id, name/)
     })
 
@@ -687,22 +707,22 @@ describe('field rules', () => {
         expect(() =>
             defineSchema({
                 members,
-                people: collection({ fields: { name: text({ write: () => exists(members, (m) => eq(m.user, user.id)) }) } }),
+                people: collection({ fields: { name: text() }, fieldRules: { name: { write: () => exists(members, (m) => eq(m.user, user.id)) } } }),
             })
         ).toThrow(/collection "people": the name.write rule uses exists; a field rule cannot/)
     })
 
     it('refuses a json field in a field rule, and an ordering of a bool field', () => {
-        expect(() => defineSchema({ people: collection({ fields: { data: json(), name: text({ read: (row) => eq(row.data!, 1) }) } }) })).toThrow(
-            /collection "people": the name.read rule compares the json field "data" with "eq"/
-        )
-        expect(() => defineSchema({ people: collection({ fields: { b: bool(), name: text({ read: (row) => lt(row.b!, 1) }) } }) })).toThrow(
-            /collection "people": the name.read rule compares the bool field "b" with "lt"/
-        )
+        expect(() =>
+            defineSchema({ people: collection({ fields: { data: json(), name: text() }, fieldRules: { name: { read: (row) => eq(row.data as never, 1) } } }) })
+        ).toThrow(/collection "people": the name.read rule compares the json field "data" with "eq"/)
+        expect(() =>
+            defineSchema({ people: collection({ fields: { b: bool(), name: text() }, fieldRules: { name: { read: (row) => lt(row.b as never, 1) } } }) })
+        ).toThrow(/collection "people": the name.read rule compares the bool field "b" with "lt"/)
     })
 
     it('throws when a field rule returns something that is not an expression', () => {
-        expect(() => defineSchema({ people: collection({ fields: { name: text({ read: () => true as never }) } }) })).toThrow(
+        expect(() => defineSchema({ people: collection({ fields: { name: text() }, fieldRules: { name: { read: () => true as never } } }) })).toThrow(
             /rule people\.name\.read must return an expression/
         )
     })
@@ -719,8 +739,9 @@ describe('the same bytes on two evaluations', () => {
                 fields: {
                     project: relation('projects', { required: true }),
                     state: enumOf(['draft', 'done'], { default: 'draft' }),
-                    salary: int({ read: () => eq(user.role, 'admin'), write: () => eq(user.role, 'admin') }),
+                    salary: int(),
                 },
+                fieldRules: { salary: { read: () => eq(user.role, 'admin'), write: () => eq(user.role, 'admin') } },
                 rules: {
                     read: (note) => exists(m, (o) => and(eq(o.project, note.project), eq(o.user, user.id))),
                     create: (note) => inList(note.state, ['draft', 'done']),

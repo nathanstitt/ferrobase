@@ -5,9 +5,11 @@ import {
     collection,
     date,
     defineSchema,
+    type CollectionDefinition,
     enumOf,
     eq,
     exists,
+    type FieldSpec,
     gt,
     gte,
     type InferInsert,
@@ -18,7 +20,9 @@ import {
     lt,
     lte,
     ne,
+    or,
     relation,
+    type RuleExpr,
     text,
     user,
 } from '../src/schema.ts'
@@ -213,13 +217,21 @@ describe('part 1b: field rules, inList and exists', () => {
         people: collection({
             fields: {
                 name: text({ required: true }),
-                salary: int({ read: admin, write: admin }),
-                level: int({ required: true, read: admin }),
-                grade: int({ write: admin }),
-                state: enumOf(['draft', 'done'], { default: 'draft', read: admin }),
-                notes: json<{ a: number }>({ read: admin }),
+                salary: int(),
+                level: int({ required: true }),
+                grade: int(),
+                state: enumOf(['draft', 'done'], { default: 'draft' }),
+                notes: json<{ a: number }>(),
+            },
+            fieldRules: {
+                salary: { read: admin, write: admin },
+                level: { read: admin },
+                grade: { write: admin },
+                state: { read: admin },
+                notes: { read: admin },
             },
         }),
+        plain: collection({ fields: { name: text(), n: int({ required: true }) } }),
     })
 
     it('makes a field with a read rule optional in InferRow; a write rule changes nothing', () => {
@@ -234,6 +246,23 @@ describe('part 1b: field rules, inList and exists', () => {
         }>()
     })
 
+    it('reads the read keys from fieldRules whose rules use the row', () => {
+        const typed = defineSchema({
+            t: collection({
+                fields: { owner: relation('users', { required: true }), salary: int(), grade: int() },
+                fieldRules: {
+                    salary: { read: (row) => eq(row.owner, user.id), write: (row) => eq(row.owner, user.id) },
+                    grade: { write: (row) => eq(row.owner, user.id) },
+                },
+            }),
+        })
+        expectTypeOf<InferRow<typeof typed.t>>().toEqualTypeOf<{ id: string; owner: string; salary?: number | null; grade: number | null }>()
+    })
+
+    it('makes nothing optional when there are no fieldRules', () => {
+        expectTypeOf<InferRow<typeof people.plain>>().toEqualTypeOf<{ id: string; name: string | null; n: number }>()
+    })
+
     it('leaves InferInsert unchanged by a read rule', () => {
         expectTypeOf<InferInsert<typeof people.people>>().toEqualTypeOf<{
             id: string
@@ -244,6 +273,24 @@ describe('part 1b: field rules, inList and exists', () => {
             state?: 'draft' | 'done'
             notes?: { a: number } | null
         }>()
+    })
+
+    it('gives a field rule the typed row proxy of its collection, and refuses a key that is not a field', () => {
+        const unused = () => {
+            const fields = { owner: relation('users'), flag: bool(), secret: text() }
+            defineSchema({
+                a: collection({ fields, fieldRules: { secret: { read: (row) => or(eq(row.id, user.id), eq(row.owner, user.id)) } } }),
+                // @ts-expect-error the collection has no field missing
+                b: collection({ fields, fieldRules: { secret: { read: (row) => eq(row.missing, 1) } } }),
+                // @ts-expect-error a bool field has eq and ne only
+                c: collection({ fields, fieldRules: { secret: { write: (row) => lt(row.flag, true) } } }),
+                // @ts-expect-error fieldRules has no key nope
+                d: collection({ fields, fieldRules: { nope: { read: () => eq(1, 1) } } }),
+                // @ts-expect-error id has no field rules
+                e: collection({ fields, fieldRules: { id: { read: () => eq(1, 1) } } }),
+            })
+        }
+        void unused
     })
 
     it('types the list of inList by the field, and refuses a json field', () => {
@@ -286,15 +333,34 @@ describe('part 1b: field rules, inList and exists', () => {
         void unused
     })
 
-    it('gives a field rule a row proxy with id, and has no rule option for id', () => {
+    it('has no rule option for id', () => {
         const unused = () => {
             defineSchema({
                 n: collection({
-                    fields: { owner: relation('users'), secret: text({ read: (row) => eq(row.id, user.id) }) },
+                    fields: { owner: relation('users') },
                     // @ts-expect-error a collection has no rule for the field id
                     rules: { id: () => eq(1, 1) },
                 }),
             })
+        }
+        void unused
+    })
+
+    it('compiles a self-reference and a two-collection cycle when the rules state their return type', () => {
+        const unused = () => {
+            const tree: CollectionDefinition<{ parent: FieldSpec<string, false, false, 'equality'> }, never> = collection({
+                fields: { parent: relation('tree') },
+                rules: { read: (row): RuleExpr => exists(tree, (other) => eq(other.id, row.parent)) },
+            })
+            const a = collection({
+                fields: { key: text() },
+                rules: { read: (row): RuleExpr => exists(b, (other) => eq(other.key, row.key)) },
+            })
+            const b = collection({
+                fields: { key: text() },
+                rules: { read: (row): RuleExpr => exists(a, (other) => eq(other.key, row.key)) },
+            })
+            void defineSchema({ tree, a, b })
         }
         void unused
     })

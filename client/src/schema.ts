@@ -308,23 +308,13 @@ export function exists<F extends FieldMap>(other: CollectionDefinition<F>, condi
 declare const specType: unique symbol
 
 /**
- * The row of a field rule: `id` and any other field name. A field is built before its collection, so the types
- * cannot know the collection's fields; the run-time proxy refuses a name that the collection does not have,
- * and the operator checks of the field types are made when `defineSchema` runs.
- */
-export type FieldRuleRow = { readonly id: FieldRef<'ordered', string> } & { readonly [name: string]: FieldRef<'ordered'> }
-/** A field rule: a condition on the user and the row. No `exists`. */
-export type FieldRule = (row: FieldRuleRow) => RuleExpr
-
-/**
  * A field of a collection. The type parameters are for the type system only: the value, `required`, a
- * `default`, what a rule can do with the field, and whether the field has a read rule.
+ * `default`, and what a rule can do with the field.
  */
-export interface FieldSpec<V, R extends boolean, D extends boolean, K extends FieldKind = FieldKind, H extends boolean = boolean> {
+export interface FieldSpec<V, R extends boolean, D extends boolean, K extends FieldKind = FieldKind> {
     readonly compiled: CompiledField
     readonly unique: boolean
-    readonly rules: { readonly read: FieldRule | undefined; readonly write: FieldRule | undefined }
-    readonly [specType]: { value: V; required: R; hasDefault: D; kind: K; hasReadRule: H }
+    readonly [specType]: { value: V; required: R; hasDefault: D; kind: K }
 }
 
 type AnySpec = FieldSpec<unknown, boolean, boolean>
@@ -334,21 +324,13 @@ interface FieldOptions<V> {
     required?: boolean
     default?: V
     unique?: boolean
-    /** Who can read the field: a user who fails it for a row does not get the field. */
-    read?: FieldRule
-    /** Who can change the field. */
-    write?: FieldRule
 }
 
 type IsRequired<O> = O extends { required: true } ? true : false
 type HasDefault<O> = O extends { default: unknown } ? true : false
-type HasRead<O> = O extends { read: FieldRule } ? true : false
 
-function spec<V, R extends boolean, D extends boolean, K extends FieldKind, H extends boolean>(
-    compiled: CompiledField,
-    options: FieldOptions<unknown> | undefined
-): FieldSpec<V, R, D, K, H> {
-    return { compiled, unique: options?.unique === true, rules: { read: options?.read, write: options?.write } } as FieldSpec<V, R, D, K, H>
+function spec<V, R extends boolean, D extends boolean, K extends FieldKind>(compiled: CompiledField, unique: boolean | undefined): FieldSpec<V, R, D, K> {
+    return { compiled, unique: unique === true } as FieldSpec<V, R, D, K>
 }
 
 function withDefault(compiled: CompiledField, options: FieldOptions<unknown> | undefined): CompiledField {
@@ -360,59 +342,55 @@ function withDefault(compiled: CompiledField, options: FieldOptions<unknown> | u
 
 type ScalarType = 'text' | 'int' | 'real' | 'bool' | 'date'
 
-function scalar<V, O extends FieldOptions<V>, K extends FieldKind>(type: ScalarType, options: O | undefined): FieldSpec<V, IsRequired<O>, HasDefault<O>, K, HasRead<O>> {
-    return spec(withDefault({ type, required: options?.required === true }, options), options)
+function scalar<V, O extends FieldOptions<V>, K extends FieldKind>(type: ScalarType, options: O | undefined): FieldSpec<V, IsRequired<O>, HasDefault<O>, K> {
+    return spec(withDefault({ type, required: options?.required === true }, options), options?.unique)
 }
 
-export function text<O extends FieldOptions<string>>(options?: O): FieldSpec<string, IsRequired<O>, HasDefault<O>, 'ordered', HasRead<O>> {
+export function text<O extends FieldOptions<string> = {}>(options?: O): FieldSpec<string, IsRequired<O>, HasDefault<O>, 'ordered'> {
     return scalar('text', options)
 }
-export function int<O extends FieldOptions<number>>(options?: O): FieldSpec<number, IsRequired<O>, HasDefault<O>, 'ordered', HasRead<O>> {
+export function int<O extends FieldOptions<number> = {}>(options?: O): FieldSpec<number, IsRequired<O>, HasDefault<O>, 'ordered'> {
     return scalar('int', options)
 }
-export function real<O extends FieldOptions<number>>(options?: O): FieldSpec<number, IsRequired<O>, HasDefault<O>, 'ordered', HasRead<O>> {
+export function real<O extends FieldOptions<number> = {}>(options?: O): FieldSpec<number, IsRequired<O>, HasDefault<O>, 'ordered'> {
     return scalar('real', options)
 }
-export function bool<O extends FieldOptions<boolean>>(options?: O): FieldSpec<boolean, IsRequired<O>, HasDefault<O>, 'equality', HasRead<O>> {
+export function bool<O extends FieldOptions<boolean> = {}>(options?: O): FieldSpec<boolean, IsRequired<O>, HasDefault<O>, 'equality'> {
     return scalar('bool', options)
 }
 /** Milliseconds since 1970 UTC. */
-export function date<O extends FieldOptions<number>>(options?: O): FieldSpec<number, IsRequired<O>, HasDefault<O>, 'ordered', HasRead<O>> {
+export function date<O extends FieldOptions<number> = {}>(options?: O): FieldSpec<number, IsRequired<O>, HasDefault<O>, 'ordered'> {
     return scalar('date', options)
 }
 
-export function enumOf<const V extends string, O extends FieldOptions<NoInfer<V>>>(
+export function enumOf<const V extends string, O extends FieldOptions<NoInfer<V>> = {}>(
     values: readonly V[],
     options?: O
-): FieldSpec<V, IsRequired<O>, HasDefault<O>, 'equality', HasRead<O>> {
+): FieldSpec<V, IsRequired<O>, HasDefault<O>, 'equality'> {
     const compiled: CompiledField = { type: 'enum', values: [...values], required: options?.required === true }
-    return spec(withDefault(compiled, options), options)
+    return spec(withDefault(compiled, options), options?.unique)
 }
 
 /** Any JSON value, typed as `T`. */
-export function json<T = unknown>(options: FieldOptions<T> & { required: true; default: T; read: FieldRule }): FieldSpec<T, true, true, 'json', true>
-export function json<T = unknown>(options: FieldOptions<T> & { required: true; default: T }): FieldSpec<T, true, true, 'json', false>
-export function json<T = unknown>(options: FieldOptions<T> & { required: true; read: FieldRule }): FieldSpec<T, true, false, 'json', true>
-export function json<T = unknown>(options: FieldOptions<T> & { required: true }): FieldSpec<T, true, false, 'json', false>
-export function json<T = unknown>(options: FieldOptions<T> & { default: T; read: FieldRule }): FieldSpec<T, false, true, 'json', true>
-export function json<T = unknown>(options: FieldOptions<T> & { default: T }): FieldSpec<T, false, true, 'json', false>
-export function json<T = unknown>(options: FieldOptions<T> & { read: FieldRule }): FieldSpec<T, false, false, 'json', true>
-export function json<T = unknown>(options?: FieldOptions<T>): FieldSpec<T, false, false, 'json', false>
+export function json<T = unknown>(options: FieldOptions<T> & { required: true; default: T }): FieldSpec<T, true, true, 'json'>
+export function json<T = unknown>(options: FieldOptions<T> & { required: true }): FieldSpec<T, true, false, 'json'>
+export function json<T = unknown>(options: FieldOptions<T> & { default: T }): FieldSpec<T, false, true, 'json'>
+export function json<T = unknown>(options?: FieldOptions<T>): FieldSpec<T, false, false, 'json'>
 export function json(options?: FieldOptions<unknown>): AnySpec {
-    return spec(withDefault({ type: 'json', required: options?.required === true }, options), options)
+    return spec(withDefault({ type: 'json', required: options?.required === true }, options), options?.unique)
 }
 
-export function relation<O extends FieldOptions<string> & { onDelete?: OnDelete }>(
+export function relation<O extends FieldOptions<string> & { onDelete?: OnDelete } = {}>(
     target: string,
     options?: O
-): FieldSpec<string, IsRequired<O>, HasDefault<O>, 'equality', HasRead<O>> {
+): FieldSpec<string, IsRequired<O>, HasDefault<O>, 'equality'> {
     const compiled: CompiledField = {
         type: 'relation',
         target,
         onDelete: options?.onDelete ?? 'restrict',
         required: options?.required === true,
     }
-    return spec(withDefault(compiled, options), options)
+    return spec(withDefault(compiled, options), options?.unique)
 }
 
 // ---- Collections ----
@@ -430,28 +408,52 @@ type ValueOf<S> = S extends { readonly [specType]: { value: infer V } } ? V : un
 type RowProxy<F extends FieldMap> = { readonly id: FieldRef<'ordered', string> } & { readonly [K in keyof F]: FieldRef<KindOf<F[K]>, ValueOf<F[K]>> }
 type Rule<F extends FieldMap> = (row: RowProxy<F>) => RuleExpr
 
-export interface CollectionOptions<F extends FieldMap> {
+/** The rules of one field: who can read it (a user who fails does not get the field) and who can change it. No `exists`. */
+export interface FieldRules<F extends FieldMap> {
+    read?: Rule<F>
+    write?: Rule<F>
+}
+
+/** The `fieldRules` of a collection: a key is a declared field (`id` has no field rules). */
+export type FieldRulesMap<F extends FieldMap> = { readonly [K in keyof F]?: FieldRules<F> }
+
+/** The keys of a `fieldRules` argument that have a read rule. */
+type ReadRuleKeys<R> = { [K in keyof R]-?: R[K] extends { read: (...args: never[]) => unknown } ? K : never }[keyof R]
+
+export interface CollectionOptions<F extends FieldMap, R = {}> {
     fields: F
     indexes?: IndexDefinition[]
     rules?: { read?: Rule<F>; create?: Rule<F>; update?: Rule<F>; delete?: Rule<F> }
+    /** Rules on single fields, with the same typed row as `rules`. In the compiled schema each rule is on its field. */
+    fieldRules?: FieldRulesMap<F> & R
 }
 
 /** The name under which a schema knows a collection definition, or undefined when it does not know it. */
 type ResolveCollection = (definition: object) => string | undefined
 
-/** A collection as written in `schema.ts`; `defineSchema` compiles it under its name. */
-export interface CollectionDefinition<F extends FieldMap = FieldMap> {
+declare const readRulesType: unique symbol
+declare const unknownRuleKeysType: unique symbol
+
+/**
+ * A collection as written in `schema.ts`; `defineSchema` compiles it under its name. `H` is the fields that have
+ * a read rule. `U` is the keys of `fieldRules` that are not fields: `defineSchema` accepts only a definition whose
+ * `U` is never (a key cannot be refused where it is written without losing the row type of the rules).
+ */
+export interface CollectionDefinition<F extends FieldMap = FieldMap, H extends PropertyKey = PropertyKey, U extends PropertyKey = never> {
     readonly compile: (name: string, resolve: ResolveCollection) => CompiledCollection
     readonly [fieldsType]: F
+    readonly [readRulesType]: H
+    readonly [unknownRuleKeysType]: U
 }
 
-export type SchemaDefinition = Record<string, CollectionDefinition>
+export type SchemaDefinition = Record<string, CollectionDefinition<FieldMap, PropertyKey, never>>
 
 /** A collection in the result of `defineSchema`: its name and compiled definition, and its row type for the type system. */
-export interface CollectionHandle<F extends FieldMap = FieldMap> {
+export interface CollectionHandle<F extends FieldMap = FieldMap, H extends PropertyKey = PropertyKey> {
     readonly name: string
     readonly compiled: CompiledCollection
     readonly [fieldsType]: F
+    readonly [readRulesType]: H
 }
 
 const ORDERINGS: readonly string[] = ['lt', 'lte', 'gt', 'gte']
@@ -582,7 +584,11 @@ function compileRule(scope: RuleScope, rule: string, fn: ((row: never) => unknow
     return compiled
 }
 
-export function collection<F extends FieldMap>(options: CollectionOptions<F>): CollectionDefinition<F> {
+/** `never` when every key of `fieldRules` is a field; else a message, which `defineSchema` refuses. */
+type UnknownRuleKeys<F extends FieldMap, R> = [Exclude<keyof R, keyof F>] extends [never] ? never : 'fieldRules has a key that is not a field'
+
+// The return type is NoInfer: else the contextual type in defineSchema would infer `R` when there is no `fieldRules`.
+export function collection<F extends FieldMap, R = {}>(options: CollectionOptions<F, R>): NoInfer<CollectionDefinition<F, ReadRuleKeys<R>, UnknownRuleKeys<F, R>>> {
     // The rule functions are called here, from defineSchema, and not when the collection is declared: so a rule can
     // name with exists a collection constant that is declared later in the file, or this collection itself.
     const compile = (name: string, resolve: ResolveCollection): CompiledCollection => {
@@ -607,22 +613,28 @@ export function collection<F extends FieldMap>(options: CollectionOptions<F>): C
                 delete: compileRule(scope, 'delete', rules?.delete, false),
             },
         }
-        for (const [fieldName, field] of Object.entries(options.fields)) {
-            const target = fields[fieldName]
-            const read = compileRule(scope, `${fieldName}.read`, field.rules.read, true)
-            const write = compileRule(scope, `${fieldName}.write`, field.rules.write, true)
-            if (target !== undefined && read !== null) {
+        const fieldRules: Readonly<Record<string, FieldRules<F> | undefined>> = options.fieldRules ?? {}
+        for (const [fieldName, entry] of Object.entries(fieldRules)) {
+            const target = Object.hasOwn(options.fields, fieldName) ? fields[fieldName] : undefined
+            if (target === undefined) {
+                throw new Error(
+                    `collection "${name}": fieldRules has the key "${fieldName}", which is not a field of the collection (fields: ${Object.keys(options.fields).join(', ')})`
+                )
+            }
+            const read = compileRule(scope, `${fieldName}.read`, entry?.read, true)
+            const write = compileRule(scope, `${fieldName}.write`, entry?.write, true)
+            if (read !== null) {
                 target.read = read
             }
-            if (target !== undefined && write !== null) {
+            if (write !== null) {
                 target.write = write
             }
         }
         return compiled
     }
-    const definition = { compile } as CollectionDefinition<F>
+    const definition = { compile }
     definitionFields.set(definition, options.fields)
-    return definition
+    return definition as unknown as CollectionDefinition<F, ReadRuleKeys<R>, UnknownRuleKeys<F, R>>
 }
 
 // ---- Row types ----
@@ -635,9 +647,8 @@ type RequiredOnInsert<F extends FieldMap> = {
     [K in keyof F]: F[K] extends FieldSpec<unknown, true, false> ? K : never
 }[keyof F]
 
-type WithReadRule<F extends FieldMap> = {
-    [K in keyof F]: F[K] extends FieldSpec<unknown, boolean, boolean, FieldKind, true> ? K : never
-}[keyof F]
+/** The fields of a collection that have a read rule. */
+type ReadRulesOf<C> = C extends { readonly [readRulesType]: PropertyKey } ? C[typeof readRulesType] : never
 
 type FieldsOf<C> = C extends { readonly [fieldsType]: infer F extends FieldMap } ? F : never
 
@@ -646,8 +657,8 @@ type FieldsOf<C> = C extends { readonly [fieldsType]: infer F extends FieldMap }
  * A field with a read rule is optional: a user who fails the rule does not get it.
  */
 export type InferRow<C extends { readonly [fieldsType]: FieldMap }> = Simplify<
-    { id: string } & { [K in Exclude<keyof FieldsOf<C>, WithReadRule<FieldsOf<C>>>]: FieldValue<FieldsOf<C>[K]> } & {
-        [K in WithReadRule<FieldsOf<C>>]?: FieldValue<FieldsOf<C>[K]>
+    { id: string } & { [K in Exclude<keyof FieldsOf<C>, ReadRulesOf<C>>]: FieldValue<FieldsOf<C>[K]> } & {
+        [K in Extract<keyof FieldsOf<C>, ReadRulesOf<C>>]?: FieldValue<FieldsOf<C>[K]>
     }
 >
 
@@ -661,7 +672,7 @@ export type InferInsert<C extends { readonly [fieldsType]: FieldMap }> = Simplif
 // ---- defineSchema ----
 
 type Handles<S extends SchemaDefinition> = {
-    readonly [K in keyof S & string]: S[K] extends CollectionDefinition<infer F> ? CollectionHandle<F> : never
+    readonly [K in keyof S & string]: S[K] extends CollectionDefinition<infer F> ? CollectionHandle<F, S[K][typeof readRulesType]> : never
 }
 
 export type Schema<S extends SchemaDefinition> = Handles<S> & {
@@ -718,7 +729,7 @@ export function defineSchema<const S extends SchemaDefinition>(definitions: S): 
  * in an app's rule; in an app's compiled schema it is named `core/users`. A user can read the row of that user;
  * no client can create, update or delete a user: a missing rule denies.
  */
-export const core: { readonly users: CollectionDefinition<{}> } = Object.freeze({
+export const core: { readonly users: CollectionDefinition<{}, never> } = Object.freeze({
     users: collection({
         fields: {},
         rules: {
