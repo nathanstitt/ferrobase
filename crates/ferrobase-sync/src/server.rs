@@ -71,7 +71,7 @@ pub struct Hub {
     commit_buffer: usize,
     next_id: AtomicU64,
     database: OnceLock<Arc<Database>>,
-    counters: Counters,
+    counters: Arc<Counters>,
 }
 
 /// The counters behind `FeedCounts`.
@@ -79,6 +79,9 @@ pub struct Hub {
 struct Counters {
     skipped_commits: AtomicU64,
     ahead_reads: AtomicU64,
+    partly_ahead_reads: AtomicU64,
+    /// The highest commit number that `on_commit` has seen.
+    latest_commit: AtomicU64,
 }
 
 /// What the change feed of dependent subscriptions did, summed over all connections of a hub, for
@@ -90,6 +93,9 @@ pub struct FeedCounts {
     pub skipped_commits: u64,
     /// Change-feed queries that read a state after the commit that they handled.
     pub ahead_reads: u64,
+    /// Of `ahead_reads`, those whose state was not the newest either: a later commit had reached the
+    /// hub when the query ended. Such a query read some, not all, of the commits after its own.
+    pub partly_ahead_reads: u64,
 }
 
 impl Hub {
@@ -109,7 +115,7 @@ impl Hub {
             commit_buffer: commits,
             next_id: AtomicU64::new(1),
             database: OnceLock::new(),
-            counters: Counters::default(),
+            counters: Arc::default(),
         })
     }
 
@@ -119,7 +125,9 @@ impl Hub {
     #[must_use = "the callback does nothing until it is put in the database options"]
     pub fn on_commit(&self) -> Box<dyn Fn(Arc<Commit>) + Send> {
         let connections = self.connections.clone();
+        let counters = self.counters.clone();
         Box::new(move |commit| {
+            counters.latest_commit.fetch_max(commit.seq, Ordering::Relaxed);
             locked(&connections).retain(|_, feed| match feed.commits.try_send(commit.clone()) {
                 Ok(()) => true,
                 Err(TrySendError::Full(_) | TrySendError::Closed(_)) => false,
@@ -142,6 +150,7 @@ impl Hub {
         FeedCounts {
             skipped_commits: self.counters.skipped_commits.load(Ordering::Relaxed),
             ahead_reads: self.counters.ahead_reads.load(Ordering::Relaxed),
+            partly_ahead_reads: self.counters.partly_ahead_reads.load(Ordering::Relaxed),
         }
     }
 
@@ -647,6 +656,9 @@ async fn follow(
     };
     if snapshot.seq > seq {
         query.counters.ahead_reads.fetch_add(1, Ordering::Relaxed);
+        if snapshot.seq < query.counters.latest_commit.load(Ordering::Relaxed) {
+            query.counters.partly_ahead_reads.fetch_add(1, Ordering::Relaxed);
+        }
     }
     let rows = snapshot.rows.len();
     let mut frames = Vec::new();
