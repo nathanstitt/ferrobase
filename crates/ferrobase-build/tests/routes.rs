@@ -418,6 +418,73 @@ async fn importing_server_code_from_the_app_is_a_build_error_that_names_the_impo
     }
 }
 
+/// An app whose `node_modules` is a real directory with a link to each entry of the example's, so that a test can add a package.
+fn app_with_modules(files: &[(&str, &str)]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("package.json"), "{\"name\": \"t\", \"type\": \"module\"}").unwrap();
+    let modules = dir.path().join("node_modules");
+    std::fs::create_dir(&modules).unwrap();
+    for entry in std::fs::read_dir(repo().join("example/node_modules")).unwrap() {
+        let entry = entry.unwrap();
+        std::os::unix::fs::symlink(entry.path(), modules.join(entry.file_name())).unwrap();
+    }
+    for (name, source) in files {
+        let file = dir.path().join(name);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, source).unwrap();
+    }
+    dir
+}
+
+const SERVER_WITH_SECRET: &str = "export default { notes: {} }\nexport const DB = 'MARKER_DB_postgres://u:pw@host/db'\n";
+const PAGE_OF_SHARED: &str = "import { DB } from 'shared'\nexport default function Page() { return String(DB) }\n";
+
+/// The guard judges the imported file: a library (installed, or linked from outside the app) that
+/// imports a package's server file is refused as app code is, with no `ferrobase:server` import in it.
+#[tokio::test]
+async fn a_library_that_imports_server_code_is_refused_whether_installed_or_linked() {
+    for linked in [false, true] {
+        let app = app_with_modules(&[
+            ("app/index.tsx", PAGE_OF_SHARED),
+            ("packages/notes/server.ts", SERVER_WITH_SECRET),
+            ("package.json", "{\"name\": \"t\", \"type\": \"module\"}"),
+        ]);
+        let canonical = app.path().canonicalize().unwrap();
+        let library_source = format!("export * from '{}/packages/notes/server'\n", canonical.display());
+        let package = r#"{"name": "shared", "version": "1.0.0", "type": "module", "main": "index.ts"}"#;
+        let outside = tempfile::tempdir().unwrap();
+        let library = if linked {
+            let dir = outside.path().join("shared");
+            std::fs::create_dir(&dir).unwrap();
+            dir
+        } else {
+            let dir = app.path().join("node_modules/shared");
+            std::fs::create_dir(&dir).unwrap();
+            dir
+        };
+        std::fs::write(library.join("package.json"), package).unwrap();
+        std::fs::write(library.join("index.ts"), &library_source).unwrap();
+        if linked {
+            std::os::unix::fs::symlink(&library, app.path().join("node_modules/shared")).unwrap();
+        }
+        let out = tempfile::tempdir().unwrap();
+        let error = ferrobase_build::build_web(app.path(), out.path(), false, &Default::default()).await.unwrap_err();
+        let expected = if linked { "shared/index.ts" } else { "node_modules/shared/index.ts" };
+        assert!(
+            matches!(&error, BuildError::ServerCodeImported { importer, import } if importer.ends_with(expected) && import.ends_with("packages/notes/server")),
+            "linked {linked}: {error}"
+        );
+        assert!(!out.path().join("assets").exists() || read_all(out.path()).iter().all(|(_, code)| !code.contains("MARKER_DB")));
+
+        // The same library without the import builds, and the marker is in no output file.
+        std::fs::write(library.join("index.ts"), "export const DB = 'public value'\n").unwrap();
+        let out = tempfile::tempdir().unwrap();
+        ferrobase_build::build_web(app.path(), out.path(), false, &Default::default()).await.unwrap();
+        let files = read_all(out.path());
+        assert!(files.iter().all(|(_, code)| !code.contains("MARKER_DB")), "linked {linked}");
+    }
+}
+
 /// The guard judges the resolved path, so a tsconfig alias, a dynamic import and a `.ts` extension do not get round it.
 #[tokio::test]
 async fn server_code_behind_an_alias_or_a_dynamic_import_is_the_same_error_and_a_type_import_is_not() {

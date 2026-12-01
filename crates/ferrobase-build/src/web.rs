@@ -132,7 +132,7 @@ const SERVER_MODULE: &str = "ferrobase:server";
 
 impl OneEntryPlugin {
     fn refuse(&self, importer: &str, specifier: &str) -> anyhow::Error {
-        let importer = relative(&self.app, Path::new(importer));
+        let importer = display_name(&self.app, Path::new(importer));
         let error = BuildError::ServerCodeImported { importer: importer.clone(), import: specifier.to_string() };
         self.refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((importer, specifier.to_string()));
         anyhow::anyhow!(error)
@@ -149,6 +149,19 @@ impl OneEntryPlugin {
 /// A path relative to the app, with `/`, as errors name files.
 fn relative(app: &Path, file: &Path) -> String {
     file.strip_prefix(app).unwrap_or(file).to_string_lossy().replace('\\', "/")
+}
+
+/// The name of a file in an error: relative to the app inside it; the part after the last
+/// `node_modules` for a package outside it; else the path as it is.
+fn display_name(app: &Path, file: &Path) -> String {
+    if file.strip_prefix(app).is_ok() {
+        return relative(app, file);
+    }
+    let parts: Vec<_> = file.components().collect();
+    match parts.iter().rposition(|c| c.as_os_str() == "node_modules") {
+        Some(at) => parts[at..].iter().collect::<PathBuf>().to_string_lossy().replace('\\', "/"),
+        None => relative(app, file),
+    }
 }
 
 impl Plugin for OneEntryPlugin {
@@ -169,16 +182,17 @@ impl Plugin for OneEntryPlugin {
             }
             return Ok(None);
         }
-        if !is_app_code(&self.app, importer) {
-            return Ok(None);
-        }
+        // The guard judges the imported file, whoever imports it: app code, an installed package or a linked one.
         if args.specifier == SERVER_MODULE {
             return Err(self.refuse(importer, args.specifier));
         }
+        let app_code = is_app_code(&self.app, importer);
         let options = PluginContextResolveOptions { import_kind: args.kind, skip_self: true, ..Default::default() };
         match ctx.resolve(args.specifier, Some(importer), Some(options)).await? {
             Ok(resolved) if self.is_server_file(resolved.id.as_str()) => Err(self.refuse(importer, args.specifier)),
             Ok(_) => Ok(None),
+            // A library's own unresolved import stays Rolldown's to report.
+            Err(_) if !app_code => Ok(None),
             Err(_) => {
                 let line = explain_unresolved(&self.app, self.tsconfig.as_ref(), Path::new(importer), args.specifier);
                 self.unresolved.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(line.clone());
@@ -188,6 +202,10 @@ impl Plugin for OneEntryPlugin {
     }
 
     async fn load(&self, _ctx: SharedLoadPluginContext, args: &HookLoadArgs<'_>) -> HookLoadReturn {
+        // The second line of the guard: a server file is never loaded, whatever path led to it.
+        if self.is_server_file(args.id) {
+            return Err(self.refuse("(no importer)", args.id));
+        }
         let path = Path::new(args.id);
         let is_asset = path.extension().and_then(|e| e.to_str()).is_some_and(|e| ASSET_EXTENSIONS.contains(&e));
         if is_asset {
