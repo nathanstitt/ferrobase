@@ -4,7 +4,7 @@
 //! commit, so several commits made one after the other wait in each connection's channel before any
 //! connection task runs: the query of the first commit then reads the state after the last.
 use ferrobase_data::{Hooks, HooksFactory, NoHooks, User};
-use ferrobase_sync::test_support::{Client, Held, PROJECTS_SCHEMA, TestServer, start};
+use ferrobase_sync::test_support::{Client, Held, PROJECTS_SCHEMA, TestServer, start, start_with_feed_permits};
 use serde_json::{Value, json};
 
 fn no_hooks() -> HooksFactory {
@@ -58,7 +58,11 @@ fn commit(server: &TestServer, user: &User, ops: Value) -> u64 {
 /// A server with the admin `carol`, the projects `p1` and `p2`, carol in both and alice in `p1`, the notes
 /// `n1` and `n2` in `p1` and `n3` in `p2`. Bob is in no project.
 async fn serve() -> TestServer {
-    let server = start(PROJECTS_SCHEMA, no_hooks()).await;
+    fill(start(PROJECTS_SCHEMA, no_hooks()).await)
+}
+
+/// Gives `server` the rows that `serve` describes.
+fn fill(server: TestServer) -> TestServer {
     server.add_user_with_role("carol", "admin");
     commit(
         &server,
@@ -622,4 +626,36 @@ async fn commits_after_a_full_query_that_read_their_state_are_skipped() {
     assert!(after.skipped_commits >= before.skipped_commits + 2, "{before:?} {after:?}");
     assert!(after.ahead_reads > before.ahead_reads, "{before:?} {after:?}");
     assert_holds(&server, &held, "s", &bob(), NOTES, &Value::Null);
+}
+
+/// While every permit of the change-feed queries is taken, a feed query waits; a write on another
+/// connection, a `hello` and the snapshot of a `sub` do not.
+#[tokio::test]
+async fn writes_hellos_and_snapshots_go_on_while_the_feed_queries_wait_for_a_permit() {
+    let server = fill(start_with_feed_permits(PROJECTS_SCHEMA, no_hooks(), 2).await);
+    let mut alice_client = Client::connect(server.port, "alice").await;
+    let mut held = Held::default();
+    subscribe(&mut alice_client, &mut held, "a", NOTES, &Value::Null).await;
+    let mut carol_client = Client::connect(server.port, "carol").await;
+
+    let permits = server.hub.hold_feed_permits().await;
+    let written = carol_client.write("w1", json!([note("n4", "p1", "four")])).await;
+    assert_eq!(written["ok"], true, "{written}");
+    let seq = written["seq"].as_u64().unwrap();
+    assert_eq!(carol_client.next().await, json!({"t": "commit", "seq": seq}));
+    let again = carol_client.write("w2", json!([update("n4", json!({"title": "four again"}))])).await;
+    assert_eq!(again["ok"], true, "{again}");
+    let mut bob_client = Client::connect(server.port, "bob").await;
+    let mut bob_held = Held::default();
+    let snapshot = subscribe(&mut bob_client, &mut bob_held, "b", NOTES, &Value::Null).await;
+    assert_eq!(snapshot["t"], "snapshot", "{snapshot}");
+    // alice's feed query for the first write waits for a permit: no frame reaches her
+    alice_client.expect_none(std::time::Duration::from_millis(300)).await;
+
+    drop(permits);
+    let last = again["seq"].as_u64().unwrap();
+    let frames = alice_client.apply_until_commit(&mut held, last).await;
+    let first: Vec<Value> = frames.iter().filter(|frame| frame["t"] == "change" && frame["seq"] == seq).cloned().collect();
+    assert_eq!(events(&first, seq), [event("a", "insert", "n4")], "{frames:?}");
+    assert_holds(&server, &held, "a", &alice(), NOTES, &Value::Null);
 }

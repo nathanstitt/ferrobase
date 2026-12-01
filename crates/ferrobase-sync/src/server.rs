@@ -29,6 +29,7 @@ use axum::{
 };
 use ferrobase_data::{CollectionName, Commit, Database, Expr, MAX_DEPENDENT_ROWS, Op, QueryError, RowId, Snapshot, User, UserId, Value};
 use tokio::sync::{
+    Semaphore,
     mpsc::{self, error::TrySendError},
     oneshot,
 };
@@ -48,6 +49,14 @@ pub const COMMIT_BUFFER: usize = 1024;
 /// dependent collection costs a query after each commit that can change it, so the limit bounds the
 /// work that one connection can ask of the server.
 pub const MAX_SUBSCRIPTIONS: usize = 100;
+
+/// The most change-feed queries (the queries of dependent subscriptions after a commit) that run at
+/// once, over all connections of a hub. They take a permit before their blocking task; writes, `hello`
+/// and the snapshot of a `sub` do not, so a flood of feed queries cannot make them wait for a thread.
+/// Four is the number of readers that the database opens at start: SQLite runs that many WAL reads side
+/// by side, and the threads that are left serve the writes and the other connections. A connection that
+/// waits for a permit is slower; its commits wait in its channel, which `COMMIT_BUFFER` bounds.
+pub const FEED_QUERY_PERMITS: usize = 4;
 
 /// What the hub keeps for one connection.
 struct Feed {
@@ -78,6 +87,8 @@ pub struct Hub {
     next_id: AtomicU64,
     database: OnceLock<Arc<Database>>,
     counters: Arc<Counters>,
+    /// The permits of the change-feed queries: `FEED_QUERY_PERMITS`, or the count given to `with_limits`.
+    feed_permits: Arc<Semaphore>,
 }
 
 /// The counters behind `FeedCounts`.
@@ -116,13 +127,33 @@ impl Hub {
     ///
     /// When `commits` is 0, at the first `hello`.
     pub fn with_commit_buffer(commits: usize) -> Arc<Hub> {
+        Hub::with_limits(commits, FEED_QUERY_PERMITS)
+    }
+
+    /// A hub whose connections buffer at most `commits` commits each, and whose change-feed queries run
+    /// at most `feed_queries` at a time. `new` uses `COMMIT_BUFFER` and `FEED_QUERY_PERMITS`.
+    ///
+    /// # Panics
+    ///
+    /// When `commits` is 0, at the first `hello`. When `feed_queries` is 0, no change-feed query ever
+    /// runs: give at least 1.
+    pub fn with_limits(commits: usize, feed_queries: usize) -> Arc<Hub> {
         Arc::new(Hub {
             connections: Connections::default(),
             commit_buffer: commits,
             next_id: AtomicU64::new(1),
             database: OnceLock::new(),
             counters: Arc::default(),
+            feed_permits: Arc::new(Semaphore::new(feed_queries)),
         })
+    }
+
+    /// Takes every free permit of the change-feed queries and holds them until the guard is dropped: when
+    /// no feed query runs, no feed query starts meanwhile. A test hook, to saturate the feed deterministically.
+    #[cfg(feature = "test-support")]
+    pub async fn hold_feed_permits(&self) -> tokio::sync::OwnedSemaphorePermit {
+        let all = u32::try_from(self.feed_permits.available_permits()).expect("the permit count fits u32");
+        self.feed_permits.clone().acquire_many_owned(all).await.expect("the hub never closes its semaphore")
     }
 
     /// For `ferrobase_data::Options`. It runs on the writer thread and never waits: a connection
@@ -595,6 +626,7 @@ impl Connection {
                         collection: &subscription.collection,
                         filter: subscription.filter.as_ref(),
                         counters: &hub.counters,
+                        permits: &hub.feed_permits,
                     };
                     match follow(query, id, commit.seq, sent, requery, &mut out).await {
                         Ok(seq) => subscription.synced_seq = seq,
@@ -624,6 +656,8 @@ struct Query<'a> {
     collection: &'a CollectionName,
     filter: Option<&'a Expr>,
     counters: &'a Counters,
+    /// The hub's permits of the change-feed queries.
+    permits: &'a Arc<Semaphore>,
 }
 
 /// Queries a queried subscription again for commit `seq`, pushes the `change` frames of the difference
@@ -655,9 +689,17 @@ async fn follow(
         Requery::Ids(ids) => ("ids", Some(ids)),
     };
     let ids: Option<Vec<RowId>> = scope.as_ref().map(|ids| ids.iter().cloned().collect());
-    let result: Result<Result<Snapshot, QueryError>, _> = blocking(move || match ids {
-        None => database.query(&user, &collection, filter.as_ref()),
-        Some(ids) => database.query_ids(&user, &collection, filter.as_ref(), &ids),
+    // The permit moves into the blocking task, so it is held exactly while the query runs, also when
+    // the connection's task ends meanwhile.
+    let Ok(permit) = query.permits.clone().acquire_owned().await else {
+        return Err(end_with(query.collection, kind, "storage", "the change feed's permits are closed".to_string()));
+    };
+    let result: Result<Result<Snapshot, QueryError>, _> = blocking(move || {
+        let _permit = permit;
+        match ids {
+            None => database.query(&user, &collection, filter.as_ref()),
+            Some(ids) => database.query_ids(&user, &collection, filter.as_ref(), &ids),
+        }
     })
     .await;
     let snapshot = match result {

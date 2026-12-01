@@ -270,6 +270,11 @@ pub async fn start_with_commit_buffer(schema_json: &str, hooks: HooksFactory, co
     start_with_hub(schema_json, hooks, Hub::with_commit_buffer(commits)).await
 }
 
+/// Like `start`, with a hub whose change-feed queries run at most `feed_queries` at a time.
+pub async fn start_with_feed_permits(schema_json: &str, hooks: HooksFactory, feed_queries: usize) -> TestServer {
+    start_with_hub(schema_json, hooks, Hub::with_limits(crate::server::COMMIT_BUFFER, feed_queries)).await
+}
+
 async fn start_with_hub(schema_json: &str, hooks: HooksFactory, hub: Arc<Hub>) -> TestServer {
     let dir = tempfile::tempdir().unwrap();
     let options = Options { hooks, on_commit: hub.on_commit() };
