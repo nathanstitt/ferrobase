@@ -1,0 +1,34 @@
+# CODEGEN=1 scripts/q1-codegen-trace.sh ios
+maestro-native-views.log:Launch app "${APP_ID}" with clear state... COMPLETED
+maestro-native-views.log:Tap on id: go-native-views... COMPLETED
+maestro-native-views.log:Assert that "(ok|err):switch" is visible... COMPLETED
+maestro-native-views.log:Take screenshot native-views... COMPLETED
+maestro-native-views.log:Assert that "ok:switch" is visible... COMPLETED
+maestro-native-views.log:Assert that "ok:spinner" is visible... COMPLETED
+maestro-native-views.log:Assert that "ok:refresh" is visible... COMPLETED
+maestro-native-views.log:Assert that "ok:safearea" is visible... COMPLETED
+maestro-native-views.log:Assert that "ok:screens" is visible... COMPLETED
+maestro-native-views.log:Assert that "ok:modal" is visible... COMPLETED
+maestro-native-views.log:Assert that "ok:modal-open" is visible... COMPLETED
+maestro-native-views.log:Assert that "modal:onShow" is visible... COMPLETED
+maestro-location-ios.log:Launch app "${APP_ID}" with clear state... COMPLETED
+maestro-location-ios.log:Set location (52.37, 4.9)... COMPLETED
+maestro-location-ios.log:Tap on id: go-location... COMPLETED
+maestro-location-ios.log:Tap on id: location-button... COMPLETED
+maestro-location-ios.log:Assert that ".*:52\.37,4\.90" is visible... COMPLETED
+maestro-smoke.log:Launch app "${APP_ID}" with clear state... COMPLETED
+maestro-smoke.log:Assert that id: home-title is visible... COMPLETED
+maestro-smoke.log:Assert that id: home-image is visible... COMPLETED
+maestro-smoke.log:Assert that "native" is visible... COMPLETED
+maestro-smoke.log:Assert that "hbc:99" is visible... COMPLETED
+maestro-smoke.log:Assert that "Lodash" is visible... COMPLETED
+maestro-smoke.log:Tap on id: load-button... COMPLETED
+maestro-smoke.log:Assert that "fixture:ab1A" is visible... COMPLETED
+maestro-smoke.log:Tap on id: go-second... COMPLETED
+maestro-smoke.log:Assert that id: second-box is visible... COMPLETED
+maestro-styled.log:Launch app "${APP_ID}" with clear state... COMPLETED
+maestro-styled.log:Tap on id: go-styled... COMPLETED
+maestro-styled.log:Assert that id: styled-box is visible... COMPLETED
+maestro-styled.log:Assert that "Styled" is visible... COMPLETED
+maestro-styled.log:Take screenshot styled... COMPLETED
+trace lines: 0

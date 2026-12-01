@@ -2,6 +2,7 @@ mod compiler_bench;
 mod dev;
 mod hermes;
 mod native;
+mod depfix;
 mod publish;
 mod serve;
 mod swcx;
@@ -43,6 +44,14 @@ async fn main() -> anyhow::Result<()> {
                 None => None,
             };
             native::build(&app, &platform, &out, !flag("--no-minify"), !flag("--no-lower-loops"), css_module, flag("--react-compiler")).await
+        }
+        Some("codegen") => {
+            // Q1 (spike 2): `codegen --in <spec> [--reprint]`. Without --reprint: runs swc_react_native_codegen.
+            // With --reprint: only parses and prints, to put Babel's output in the same printed form.
+            let input = PathBuf::from(required(&args, "--in")?);
+            let code = std::fs::read_to_string(&input)?;
+            print!("{}", swcx::codegen(&input.display().to_string(), &code, args.iter().any(|a| a == "--reprint"))?);
+            Ok(())
         }
         Some("hermes") => {
             if args.iter().any(|a| a == "--list") {

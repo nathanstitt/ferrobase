@@ -83,3 +83,40 @@ pub fn worklets(id: &str, code: &str, plugin_version: &str) -> anyhow::Result<St
         })
     })
 }
+
+/// Q1 (spike 2): view-config codegen with `swc_react_native_codegen`. Types stay in the output, as
+/// Babel with only the syntax plugins leaves them, so that the two outputs can be compared.
+pub fn codegen(id: &str, code: &str, reprint_only: bool) -> anyhow::Result<String> {
+    use swc_ecma_parser::parse_file_as_module;
+    use swc_ecma_visit::VisitMutWith;
+    let syntax = if id.ends_with(".ts") {
+        Syntax::Typescript(TsSyntax::default())
+    } else {
+        Syntax::Flow(FlowSyntax { all: true, ..Default::default() })
+    };
+    GLOBALS.set(&Globals::new(), || {
+        let cm: Lrc<SourceMap> = Default::default();
+        let fm = cm.new_source_file(FileName::Custom(id.to_string()).into(), code.to_string());
+        let mut module = parse_file_as_module(&fm, syntax, EsVersion::latest(), None, &mut vec![])
+            .map_err(|e| anyhow::anyhow!("{id}: parse error: {:?}", e.kind()))?;
+        if !reprint_only {
+            let mut visitor = swc_react_native_codegen::CodegenVisitor::new(
+                cm.clone(),
+                swc_react_native_codegen::CodegenOptions { filename: id.to_string() },
+            );
+            module.visit_mut_with(&mut visitor);
+            visitor.into_result()?;
+        }
+        let mut buf = vec![];
+        {
+            let mut emitter = Emitter {
+                cfg: swc_ecma_codegen::Config::default(),
+                cm: cm.clone(),
+                comments: None,
+                wr: JsWriter::new(cm.clone(), "\n", &mut buf, None),
+            };
+            emitter.emit_module(&module)?;
+        }
+        Ok(String::from_utf8(buf)?)
+    })
+}

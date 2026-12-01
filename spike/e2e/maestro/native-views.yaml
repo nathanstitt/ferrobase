@@ -1,0 +1,20 @@
+# Spike 2, Q1: components that take their view config at run time (no codegen step in spike-build).
+# Each component shows ok:<name> or err:<name>. Run: maestro test -e APP_ID=org.ferrobase.spike.fixture spike/e2e/maestro/native-views.yaml
+appId: ${APP_ID}
+---
+- launchApp:
+    clearState: true
+- tapOn:
+    id: "go-native-views"
+- extendedWaitUntil:
+    visible: "(ok|err):switch"
+    timeout: 15000
+- takeScreenshot: native-views
+- assertVisible: "ok:switch"
+- assertVisible: "ok:spinner"
+- assertVisible: "ok:refresh"
+- assertVisible: "ok:safearea"
+- assertVisible: "ok:screens"
+- assertVisible: "ok:modal"
+- assertVisible: "ok:modal-open"
+- assertVisible: "modal:onShow"

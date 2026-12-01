@@ -90,6 +90,15 @@ fn emit_asset(app: &Path, file: &Path, platform: &str, assets_out: &Path, bytes:
     Ok(())
 }
 
+/// One's test: a file named `*NativeComponent.*` or in a `spec`/`specs` directory, with a call.
+fn is_codegen_spec(id: &str, code: &str) -> bool {
+    let name_ok = ["NativeComponent.js", "NativeComponent.ts", "NativeComponent.tsx", "NativeComponent.jsx"].iter().any(|s| id.ends_with(s))
+        || id.contains("/spec/")
+        || id.contains("/specs/");
+    let is_source = [".js", ".ts", ".tsx", ".jsx"].iter().any(|s| id.ends_with(s));
+    name_ok && is_source && (code.contains("codegenNativeComponent<") || code.contains("codegenNativeComponent("))
+}
+
 fn needs_flow_strip(id: &str, code: &str) -> bool {
     let is_js = id.ends_with(".js") || id.ends_with(".jsx");
     let in_react_native = id.contains("/node_modules/react-native/") || id.contains("/node_modules/@react-native/");
@@ -166,6 +175,32 @@ impl Plugin for NativePlugin {
     }
 
     async fn transform(&self, _ctx: SharedTransformPluginContext, args: &HookTransformArgs<'_>) -> HookTransformReturn {
+        // Spike 2: SPIKE_MODULES_OUT=<file> appends the id of each module in the graph (Q1 call-site count).
+        if let Ok(list) = std::env::var("SPIKE_MODULES_OUT") {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().create(true).append(true).open(list)?;
+            writeln!(f, "{}", args.id)?;
+        }
+        // Spike 2: in-memory dependency patches (Q2) and the codegen trace (Q1).
+        let mut patched = crate::depfix::apply(args.id, args.code);
+        // Spike 2 (Q1): SPIKE_CODEGEN=1 runs swc_react_native_codegen on each component spec, before
+        // the Flow strip (it reads the types). The file test is One's (`@vxrn/compiler` reactNativeCodegen.ts).
+        if std::env::var("SPIKE_CODEGEN").is_ok() && is_codegen_spec(args.id, patched.as_deref().unwrap_or(args.code.as_str())) {
+            let source = patched.as_deref().unwrap_or(args.code.as_str());
+            patched = Some(swcx::codegen(args.id, source, false)?);
+        }
+        let args_code: &str = patched.as_deref().unwrap_or(args.code.as_str());
+        if needs_flow_strip(args.id, args_code) {
+            let code = swcx::strip_flow(args.id, args_code)?;
+            return Ok(Some(HookTransformOutput { code: Some(code), ..Default::default() }));
+        }
+        if let Some(code) = patched {
+            if needs_worklets(args.id, &code) {
+                let code = swcx::worklets(args.id, &code, &self.worklets_version)?;
+                return Ok(Some(HookTransformOutput { code: Some(code), ..Default::default() }));
+            }
+            return Ok(Some(HookTransformOutput { code: Some(code), ..Default::default() }));
+        }
         if needs_flow_strip(args.id, args.code) {
             let code = swcx::strip_flow(args.id, args.code)?;
             return Ok(Some(HookTransformOutput { code: Some(code), ..Default::default() }));

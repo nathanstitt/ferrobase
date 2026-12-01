@@ -80,6 +80,9 @@ export default function Home() {
             <Link testID="go-location" href="/location">
                 <Text>Location</Text>
             </Link>
+            <Link testID="go-native-views" href="/native-views">
+                <Text>Native views</Text>
+            </Link>
         </View>
     )
 }
