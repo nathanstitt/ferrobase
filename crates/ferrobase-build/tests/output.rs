@@ -248,7 +248,7 @@ async fn assert_deterministic(what: &str, make: impl Fn(&Path), source_maps: Sou
     make(&first_app);
     make(&second_app);
     let (first_out, second_out) = (first_root.path().join("build-one"), second_root.path().join("x/build-two"));
-    let options = BuildOptions { minify: true, source_maps, env };
+    let options = BuildOptions { minify: true, source_maps, env, ..Default::default() };
     let first = ferrobase_build::build_web(&first_app, &first_out, &options).await.unwrap();
     let second = ferrobase_build::build_web(&second_app, &second_out, &options).await.unwrap();
     let (a, b) = (walk(&first_out), walk(&second_out));
