@@ -1,24 +1,27 @@
 //! The web SPA build of a One app (onestack.dev), ported from the Vite build that One runs.
 use std::{
     borrow::Cow,
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
 use rolldown::{
-    Bundler, BundlerOptions, BundlerTransformOptions, Either, InputItem, JsxOptions, OutputFormat, Platform, RawMinifyOptions,
-    ResolveOptions,
+    Bundler, BundlerOptions, BundlerTransformOptions, ChunkFilenamesOutputOption, Either, InputItem, JsxOptions, OutputFormat, Platform,
+    RawMinifyOptions, ResolveOptions,
     plugin::{
         __inner::Pluginable, HookLoadArgs, HookLoadOutput, HookLoadReturn, HookResolveIdArgs, HookResolveIdOutput, HookResolveIdReturn,
-        HookTransformArgs, HookTransformOutput, HookTransformReturn, HookUsage, Plugin, PluginContext, SharedLoadPluginContext,
-        SharedTransformPluginContext,
+        HookTransformArgs, HookTransformOutput, HookTransformReturn, HookUsage, Plugin, PluginContext, PluginContextResolveOptions,
+        SharedLoadPluginContext, SharedTransformPluginContext,
     },
 };
+use rolldown_common::{Output, RollupPreRenderedChunk};
 use rolldown_error::{BuildDiagnostic, DiagnosticOptions};
 
 use tracing::Instrument;
 
 use crate::error::{BuildError, io};
+use crate::routes::{RouteScan, chunk_name, route_table_files, route_table_module, scan_routes};
 
 const ENTRY: &str = "virtual:one-entry";
 const ENTRY_RESOLVED: &str = "\0virtual:one-entry";
@@ -33,6 +36,39 @@ pub struct WebOutput {
     pub files: Vec<String>,
     /// One line for each Rolldown warning that does not stop the build.
     pub warnings: Vec<String>,
+}
+
+/// The module that One's own server sends for a route artifact that does not exist
+/// (`one/src/server/oneServe.ts`, the `app.get('*')` handler, from line 1003), or `None` for any
+/// other path.
+///
+/// On link intent One's client imports, for the target URL, `/assets/<url>_<key>_preload.js`,
+/// `<url>_<key>_preload_css.js` and `<url>_<key>_vxrn_loader.js` (`one/src/router/router.ts`,
+/// `doPreload`, line 895). `<url>` is the URL that the link opens (`/notes/7` → `notes_7`; `_` in it
+/// is `__`, `one/src/utils/cleanUrl.ts`) and `<key>` is One's `CACHE_KEY`, a random number that the
+/// client makes at start when `ONE_CACHE_KEY` is not set (`one/src/constants.ts`, line 37). Both are
+/// known only at run time, so a build cannot write these files and the server answers them by
+/// pattern, as One's server does: `_<digits>_preload.js` gets an empty module,
+/// `_<digits>_preload_css.js` gets `export default Promise.resolve()`, and any name that ends with
+/// `_vxrn_loader.js` gets a loader that returns `undefined` (an SPA has no loaders). One's patterns
+/// apply to the path anywhere; this one takes only paths under `/assets/`, where the client asks.
+#[must_use]
+pub fn one_artifact_stub(url_path: &str) -> Option<&'static str> {
+    let name = url_path.strip_prefix("/assets/")?;
+    let numbered = |suffix: &str| {
+        name.strip_suffix(suffix)
+            .and_then(|rest| rest.rsplit_once('_'))
+            .is_some_and(|(_, digits)| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+    };
+    if numbered("_preload.js") {
+        Some("")
+    } else if numbered("_preload_css.js") {
+        Some("export default Promise.resolve()")
+    } else if name.ends_with("_vxrn_loader.js") {
+        Some("export function loader() { return undefined }")
+    } else {
+        None
+    }
 }
 
 /// Ports the Vite asset pipeline: `<name>-<content hash>.<ext>`. The same content gives the same name.
@@ -57,46 +93,8 @@ fn emit_asset(file: &Path, out: &Path) -> Result<String, BuildError> {
     Ok(name)
 }
 
-/// Ports One's file-system routing: every `.ts` and `.tsx` file under `<app>/app` is a route module,
-/// except the native-only files (`.native.`, `.ios.`, `.android.`) and the `+api` endpoints, which
-/// run on a server and have no place in a browser bundle.
-fn route_files(app: &Path) -> Vec<PathBuf> {
-    let mut files: Vec<PathBuf> = walkdir::WalkDir::new(app.join("app"))
-        .into_iter()
-        .filter_map(Result::ok)
-        .map(walkdir::DirEntry::into_path)
-        .filter(|p| {
-            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            let is_source = name.ends_with(".tsx") || name.ends_with(".ts");
-            let is_native = [".native.", ".ios.", ".android."].iter().any(|s| name.contains(s));
-            let is_api = name.contains("+api.");
-            p.is_file() && is_source && !is_native && !is_api
-        })
-        .collect();
-    files.sort();
-    files
-}
-
 fn json_string(text: &str) -> String {
     serde_json::to_string(text).expect("a string always serializes")
-}
-
-/// Ports One's `virtual:one-entry`: the route table and the `createApp` call. Every path enters
-/// the code as a JSON string literal.
-fn entry_code(app: &Path) -> String {
-    let routes: String = route_files(app)
-        .iter()
-        .map(|file| {
-            let relative = file.strip_prefix(app).unwrap_or(file).to_string_lossy().replace('\\', "/");
-            format!("  {}: () => import({}),\n", json_string(&format!("/{relative}")), json_string(&file.display().to_string()))
-        })
-        .collect();
-    format!(
-        "import {{ createApp, registerPreloadedRoute as _registerPreloadedRoute }} from 'one'\n\
-         export function registerPreloadedRoute(key, module) {{ return _registerPreloadedRoute(key, module) }}\n\
-         if (typeof window !== 'undefined') {{ window.__oneRegisterPreloadedRoute = registerPreloadedRoute }}\n\
-         export default createApp({{ routes: {{\n{routes}}}, routerRoot: \"app\", flags: {{}} }})\n"
-    )
 }
 
 /// `ONE_APP_NAME` is the `name` of `<app>/package.json`; without it, the app directory's name.
@@ -112,7 +110,35 @@ fn app_name(app: &Path) -> String {
 struct OneEntryPlugin {
     app: PathBuf,
     out: PathBuf,
+    /// The source of `virtual:one-entry`: One's route table and `createApp`.
+    entry_code: String,
     assets: Arc<Mutex<Vec<String>>>,
+    /// The imports of server code that were refused: `(importer relative to the app, import as written)`.
+    refused: Arc<Mutex<Vec<(String, String)>>>,
+}
+
+/// The virtual module that the server build gives to the hook files.
+const SERVER_MODULE: &str = "ferrobase:server";
+
+impl OneEntryPlugin {
+    fn refuse(&self, importer: &str, specifier: &str) -> anyhow::Error {
+        let importer = relative(&self.app, Path::new(importer));
+        let error = BuildError::ServerCodeImported { importer: importer.clone(), import: specifier.to_string() };
+        self.refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((importer, specifier.to_string()));
+        anyhow::anyhow!(error)
+    }
+
+    /// A package's server file: `<app>/packages/<name>/server.<ext>`.
+    fn is_server_file(&self, id: &str) -> bool {
+        let Ok(rest) = Path::new(id).strip_prefix(&self.app) else { return false };
+        let parts: Vec<_> = rest.components().map(|c| c.as_os_str().to_string_lossy()).collect();
+        parts.len() == 3 && parts[0] == "packages" && Path::new(&*parts[2]).file_stem().is_some_and(|stem| stem == "server")
+    }
+}
+
+/// A path relative to the app, with `/`, as errors name files.
+fn relative(app: &Path, file: &Path) -> String {
+    file.strip_prefix(app).unwrap_or(file).to_string_lossy().replace('\\', "/")
 }
 
 impl Plugin for OneEntryPlugin {
@@ -120,9 +146,30 @@ impl Plugin for OneEntryPlugin {
         "ferrobase:one-entry".into()
     }
 
-    async fn resolve_id(&self, _ctx: &PluginContext, args: &HookResolveIdArgs<'_>) -> HookResolveIdReturn {
+    /// The entry; the route files that the entry imports, by their path relative to the app; and the
+    /// refusal of server code: `ferrobase:server`, or a package's `server.*`, imported by app code.
+    async fn resolve_id(&self, ctx: &PluginContext, args: &HookResolveIdArgs<'_>) -> HookResolveIdReturn {
         if args.specifier == ENTRY {
             return Ok(Some(HookResolveIdOutput::from_id(ENTRY_RESOLVED)));
+        }
+        let Some(importer) = args.importer else { return Ok(None) };
+        if importer == ENTRY_RESOLVED {
+            if let Some(file) = args.specifier.strip_prefix("./") {
+                return Ok(Some(HookResolveIdOutput::from_id(self.app.join(file).display().to_string())));
+            }
+            return Ok(None);
+        }
+        if is_dependency(importer) {
+            return Ok(None);
+        }
+        if args.specifier == SERVER_MODULE {
+            return Err(self.refuse(importer, args.specifier));
+        }
+        let options = PluginContextResolveOptions { import_kind: args.kind, skip_self: true, ..Default::default() };
+        if let Ok(resolved) = ctx.resolve(args.specifier, Some(importer), Some(options)).await?
+            && self.is_server_file(resolved.id.as_str())
+        {
+            return Err(self.refuse(importer, args.specifier));
         }
         Ok(None)
     }
@@ -140,7 +187,7 @@ impl Plugin for OneEntryPlugin {
         if args.id != ENTRY_RESOLVED {
             return Ok(None);
         }
-        Ok(Some(HookLoadOutput { code: entry_code(&self.app).into(), ..Default::default() }))
+        Ok(Some(HookLoadOutput { code: self.entry_code.clone().into(), ..Default::default() }))
     }
 
     /// Ports `one:remove-server-from-client`: the client has no AsyncLocalStorage.
@@ -210,13 +257,26 @@ fn write_html(out: &Path, file_names: &[String], stylesheets: &[String]) -> Resu
     Ok(())
 }
 
+/// The names of the chunks that are not the entry: `route-<name>-[hash].js` for the chunk of a route
+/// file (`route_chunks` maps its module id to `<name>`), `chunk-[hash].js` for any other chunk (shared
+/// code, and the dynamic imports of dependencies). The `rolldown` crate takes a function here, which
+/// sees the chunk's facade module.
+fn chunk_filenames(route_chunks: Arc<BTreeMap<String, String>>) -> ChunkFilenamesOutputOption {
+    ChunkFilenamesOutputOption::Fn(Arc::new(move |chunk: &RollupPreRenderedChunk| {
+        let route = chunk.facade_module_id.as_ref().and_then(|id| route_chunks.get(id.as_str()));
+        let name = route.map_or_else(|| "chunk-[hash].js".to_string(), |name| format!("route-{name}-[hash].js"));
+        Box::pin(async move { Ok(name) })
+    }))
+}
+
 /// The Rolldown options of the web build: One's entry, web platform extensions, the
 /// `react-native-web` alias and the defines. `shim` turns a missing export into `undefined`
 /// instead of an error; see `build_web` for when it is on.
-fn options(app: &Path, out: &Path, minify: bool, shim: bool) -> BundlerOptions {
+fn options(app: &Path, out: &Path, minify: bool, shim: bool, route_chunks: Arc<BTreeMap<String, String>>) -> BundlerOptions {
     BundlerOptions {
         input: Some(vec![InputItem { name: Some("entry".into()), import: ENTRY.into() }]),
-        entry_filenames: Some("[name]-[hash].js".to_string().into()),
+        entry_filenames: Some("entry-[hash].js".to_string().into()),
+        chunk_filenames: Some(chunk_filenames(route_chunks)),
         cwd: Some(app.to_path_buf()),
         dir: Some(out.join("assets").display().to_string()),
         platform: Some(Platform::Browser),
@@ -288,19 +348,86 @@ struct Bundled {
     assets: Vec<String>,
 }
 
-async fn bundle(app: &Path, out: &Path, minify: bool, shim: bool) -> Result<Result<Bundled, Vec<BuildDiagnostic>>, BuildError> {
+/// The module id of each file of the route table (the absolute path that the entry's import resolves
+/// to), with the name part of its chunk.
+fn route_chunk_names(app: &Path, scan: &RouteScan) -> BTreeMap<String, String> {
+    let mut names = BTreeMap::new();
+    for route in &scan.routes {
+        for file in std::iter::once(&route.file).chain(&route.fallback) {
+            names.insert(app.join(file).display().to_string(), chunk_name(route));
+        }
+    }
+    names
+}
+
+async fn bundle(
+    app: &Path,
+    out: &Path,
+    minify: bool,
+    shim: bool,
+    scan: &RouteScan,
+) -> Result<Result<Bundled, Vec<BuildDiagnostic>>, BuildError> {
     clear_output(out)?;
     let assets = Arc::new(Mutex::new(Vec::new()));
-    let plugin = Pluginable::new(OneEntryPlugin { app: app.to_path_buf(), out: out.to_path_buf(), assets: assets.clone() });
-    let mut bundler = Bundler::with_plugins(options(app, out, minify, shim), vec![Arc::new(plugin)]).map_err(BuildError::Bundler)?;
-    Ok(match bundler.write().await {
+    let refused = Arc::new(Mutex::new(Vec::new()));
+    let plugin = Pluginable::new(OneEntryPlugin {
+        app: app.to_path_buf(),
+        out: out.to_path_buf(),
+        entry_code: route_table_module(&scan.routes),
+        assets: assets.clone(),
+        refused: refused.clone(),
+    });
+    let route_chunks = Arc::new(route_chunk_names(app, scan));
+    let mut bundler =
+        Bundler::with_plugins(options(app, out, minify, shim, route_chunks), vec![Arc::new(plugin)]).map_err(BuildError::Bundler)?;
+    let result = bundler.write().await;
+    let mut refused = refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    refused.sort();
+    if let Some((importer, import)) = refused.into_iter().next() {
+        return Err(BuildError::ServerCodeImported { importer, import });
+    }
+    Ok(match result {
         Ok(output) => Ok(Bundled { output, assets: assets.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone() }),
         Err(errors) => Err(errors.into_vec()),
     })
 }
 
+/// One's rule for the component of a route module (`one/src/utils/getPageExport.ts`): the default
+/// export, else the first export whose name is unchanged by upper-casing its first character and is
+/// not `loader`.
+fn has_component(exports: &[impl AsRef<str>]) -> bool {
+    exports.iter().map(AsRef::as_ref).any(|name| {
+        name == "default" || (name != "loader" && name.chars().next().is_some_and(|first| first.to_uppercase().eq(std::iter::once(first))))
+    })
+}
+
+/// Each route file that the web loads must export a component; its chunk's export list says so. A
+/// `.web` file's plain sibling is not checked: the web never loads it.
+fn check_components(app: &Path, scan: &RouteScan, output: &[Output]) -> Result<(), BuildError> {
+    let routes: BTreeMap<String, String> =
+        scan.routes.iter().map(|r| (app.join(&r.file).display().to_string(), r.file.to_string_lossy().replace('\\', "/"))).collect();
+    let mut missing: Vec<&String> = output
+        .iter()
+        .filter_map(|o| match o {
+            Output::Chunk(chunk) => Some(chunk),
+            Output::Asset(_) => None,
+        })
+        .filter(|chunk| chunk.is_dynamic_entry && !has_component(&chunk.exports))
+        .filter_map(|chunk| chunk.facade_module_id.as_ref().and_then(|id| routes.get(id.as_str())))
+        .collect();
+    missing.sort();
+    match missing.first() {
+        Some(file) => Err(BuildError::RouteWithoutComponent { file: (*file).clone() }),
+        None => Ok(()),
+    }
+}
+
 /// Builds the app's web SPA into `out`: `index.html` and `assets/*`.
 /// The app needs its `node_modules` (One, React). Ports `one build` in SPA mode.
+///
+/// The routes come from `app/` by One's rules (`scan_routes`); each route file is its own chunk,
+/// `assets/route-<name>-<hash>.js`, beside `assets/entry-<hash>.js` and the shared
+/// `assets/chunk-<hash>.js`. The files that the scan ignores are warnings.
 ///
 /// An import that does not resolve is an error. A missing export is an error when app code imports
 /// it; when only dependencies have missing exports, the build runs again with them shimmed (as
@@ -308,8 +435,10 @@ async fn bundle(app: &Path, out: &Path, minify: bool, shim: bool) -> Result<Resu
 ///
 /// # Errors
 ///
-/// A missing app directory, an output that cannot be written, or Rolldown errors
-/// (`BuildError::Web`, one line for each, with the file and place).
+/// A missing app directory, an output that cannot be written, a route error of `scan_routes`, app
+/// code that imports server code (`BuildError::ServerCodeImported`), a route file with no component
+/// (`BuildError::RouteWithoutComponent`), or Rolldown errors (`BuildError::Web`, one line for each,
+/// with the file and place).
 pub async fn build_web(app: &Path, out: &Path, minify: bool) -> Result<WebOutput, BuildError> {
     let span =
         tracing::info_span!("web_build", app = %app.display(), duration_ms = tracing::field::Empty, warnings = tracing::field::Empty);
@@ -328,12 +457,14 @@ async fn build_web_in_span(app: &Path, out: &Path, minify: bool) -> Result<WebOu
     let app = app.as_path();
     std::fs::create_dir_all(out).map_err(io("create", out))?;
     let out = out.canonicalize().map_err(io("read", out))?;
-    let mut warnings = Vec::new();
-    let bundled = match bundle(app, &out, minify, false).await? {
+    let scan = scan_routes(app)?;
+    tracing::debug!(routes = scan.routes.len(), files = route_table_files(&scan.routes).len(), "routes");
+    let mut warnings = scan.warnings.clone();
+    let bundled = match bundle(app, &out, minify, false, &scan).await? {
         Ok(bundled) => bundled,
         Err(errors) if errors.iter().all(is_dependency_missing_export) => {
             warnings.extend(errors.iter().map(|d| describe(d, app)));
-            bundle(app, &out, minify, true).await?.map_err(|errors| failure(&errors, app))?
+            bundle(app, &out, minify, true, &scan).await?.map_err(|errors| failure(&errors, app))?
         }
         Err(errors) => return Err(failure(&errors, app)),
     };
@@ -349,6 +480,7 @@ async fn build_web_in_span(app: &Path, out: &Path, minify: bool) -> Result<WebOu
     if !fatal.is_empty() {
         return Err(failure(&fatal, app));
     }
+    check_components(app, &scan, &bundled.output.assets)?;
     let chunk_names: Vec<String> = bundled.output.assets.iter().map(|a| a.filename().to_string()).collect();
     write_html(&out, &chunk_names, &[])?;
     let mut files = vec!["index.html".to_string()];
@@ -378,50 +510,21 @@ mod tests {
         clear_output(dir.path()).unwrap();
     }
 
-    fn touch(root: &Path, relative: &str) {
-        let file = root.join(relative);
-        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        std::fs::write(file, "export default 1\n").unwrap();
-    }
-
-    fn relative_routes(app: &Path) -> Vec<String> {
-        route_files(app).iter().map(|f| f.strip_prefix(app).unwrap().to_string_lossy().into_owned()).collect()
+    #[test]
+    fn a_component_is_a_default_export_or_a_capitalized_one_as_one_takes_it() {
+        assert!(has_component(&["default"]));
+        assert!(has_component(&["loader", "NotesPage"]));
+        assert!(!has_component(&["loader", "twice"]));
+        assert!(!has_component(&[] as &[&str]));
     }
 
     #[test]
-    fn route_files_skip_native_and_api_files() {
-        let dir = tempfile::tempdir().unwrap();
-        for name in [
-            "app/index.tsx",
-            "app/notes/[id].tsx",
-            "app/_layout.tsx",
-            "app/home.native.tsx",
-            "app/home.ios.tsx",
-            "app/home.android.ts",
-            "app/hello+api.ts",
-            "app/readme.md",
-        ] {
-            touch(dir.path(), name);
-        }
-        touch(dir.path(), "other/not-a-route.tsx");
-        assert_eq!(relative_routes(dir.path()), ["app/_layout.tsx", "app/index.tsx", "app/notes/[id].tsx"]);
-    }
-
-    #[test]
-    fn the_entry_module_lists_each_route_with_escaped_paths() {
-        let dir = tempfile::tempdir().unwrap();
-        touch(dir.path(), "app/index.tsx");
-        touch(dir.path(), "app/it's here/page.tsx");
-        touch(dir.path(), "app/say \"hi\"/page.tsx");
-        let code = entry_code(dir.path());
-        let root = json_string(&dir.path().display().to_string());
-        let root = &root[1..root.len() - 1];
-        assert!(code.contains("\"/app/index.tsx\": () => import("), "{code}");
-        assert!(code.contains("\"/app/it's here/page.tsx\": () => import("), "{code}");
-        assert!(code.contains(&format!("import(\"{root}/app/it's here/page.tsx\")")), "{code}");
-        assert!(code.contains("\"/app/say \\\"hi\\\"/page.tsx\""), "{code}");
-        assert!(code.contains("routerRoot: \"app\""));
-        assert!(code.starts_with("import { createApp"));
+    fn the_route_artifact_stubs_are_ones() {
+        assert_eq!(one_artifact_stub("/assets/notes__x_7_42_preload.js"), Some(""));
+        assert_eq!(one_artifact_stub("/assets/notes_42_preload_css.js"), Some("export default Promise.resolve()"));
+        assert_eq!(one_artifact_stub("/assets/notes_7_42_vxrn_loader.js"), Some("export function loader() { return undefined }"));
+        assert_eq!(one_artifact_stub("/assets/_preload.js"), None);
+        assert_eq!(one_artifact_stub("/assets/route-index-abc.js"), None);
     }
 
     #[test]

@@ -1,5 +1,11 @@
-import { Text } from 'react-native'
+import { Text, View } from 'react-native'
+import { Shared } from '../../lib/shared'
 
 export default function NotesPage() {
-    return <Text>MARKER_NOTES_INDEX</Text>
+    return (
+        <View>
+            <Text>MARKER_NOTES_INDEX</Text>
+            <Shared />
+        </View>
+    )
 }

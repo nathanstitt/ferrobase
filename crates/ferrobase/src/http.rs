@@ -56,6 +56,11 @@ async fn static_file(web: &Path, uri: Uri) -> Response {
         return StatusCode::NOT_FOUND.into_response();
     };
     let Ok(bytes) = tokio::fs::read(&file).await else {
+        // One's client asks for per-route artifacts whose names hold the URL and a key made at run
+        // time; an SPA build has none, and One's server answers them with small modules.
+        if let Some(stub) = ferrobase_build::one_artifact_stub(uri.path()) {
+            return ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], stub).into_response();
+        }
         return StatusCode::NOT_FOUND.into_response();
     };
     let mut response = Response::builder().header(header::CONTENT_TYPE, content_type(&file));
@@ -79,5 +84,17 @@ mod tests {
         assert_eq!(resolve(web, "/../secret.txt"), None);
         assert_eq!(resolve(web, "/a/../b.js"), None);
         assert_eq!(resolve(web, "/.."), None);
+    }
+
+    #[tokio::test]
+    async fn a_missing_one_route_artifact_gets_ones_stub_and_other_missing_assets_get_404() {
+        let web = tempfile::tempdir().unwrap();
+        let response = static_file(web.path(), Uri::from_static("/assets/notes_7_123_preload_css.js")).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "text/javascript; charset=utf-8");
+        let body = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
+        assert_eq!(&body[..], b"export default Promise.resolve()");
+        let response = static_file(web.path(), Uri::from_static("/assets/route-gone-abc.js")).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 }

@@ -34,17 +34,13 @@ fn copy_app(fixture: &Path, to: &Path) {
 const ROUTE_MARKERS: [&str; 5] =
     ["MARKER_ROOT_LAYOUT", "MARKER_HOME_PAGE", "MARKER_NOTES_LAYOUT", "MARKER_NOTES_INDEX", "MARKER_NOTE_PAGE"];
 
-/// The web build of `tests/fixture-routes`. `e2e/routes.spec.ts` serves this directory, so its place is fixed.
-fn routes_web_dir() -> PathBuf {
-    Path::new(env!("CARGO_TARGET_TMPDIR")).join("fixture-routes-web")
-}
-
 #[tokio::test]
 async fn each_route_file_is_its_own_chunk_and_the_entry_has_no_route_code() {
     let app = tempfile::tempdir().unwrap();
     copy_app(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture-routes"), app.path());
-    let out = routes_web_dir();
-    let output = ferrobase_build::build_web(app.path(), &out, true).await.unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let out = out.path();
+    let output = ferrobase_build::build_web(app.path(), out, true).await.unwrap();
 
     let chunks: Vec<(String, String)> =
         output.files.iter().filter(|f| f.ends_with(".js")).map(|f| (f.clone(), std::fs::read_to_string(out.join(f)).unwrap())).collect();
