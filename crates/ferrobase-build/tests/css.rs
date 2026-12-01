@@ -1,7 +1,7 @@
 //! Plain CSS in the web build: one stylesheet for the whole app, bundled and minified with Lightning
 //! CSS, `@import` and `url()` resolved, errors with the file and line. Each test builds a small app in a
 //! temporary directory, with a stand-in `one` package, and walks the whole output directory.
-use std::{collections::BTreeMap, path::Path};
+use std::path::Path;
 
 use ferrobase_build::{BuildError, WebOutput};
 
@@ -74,7 +74,8 @@ fn at(css: &str, marker: &str) -> usize {
 /// path of this machine.
 async fn try_build(dir: &tempfile::TempDir, minify: bool) -> Result<Built, BuildError> {
     let out = tempfile::tempdir().unwrap();
-    let output = ferrobase_build::build_web(&app_path(dir), out.path(), minify, &BTreeMap::new()).await?;
+    let output =
+        ferrobase_build::build_web(&app_path(dir), out.path(), &ferrobase_build::BuildOptions { minify, ..Default::default() }).await?;
     let files = walk(out.path());
     let on_disk: Vec<&str> = files.iter().map(|(n, _)| n.as_str()).collect();
     assert_eq!(on_disk, output.files.iter().map(String::as_str).collect::<Vec<_>>(), "the result lists every file once, sorted");
@@ -93,7 +94,9 @@ async fn build(dir: &tempfile::TempDir) -> Built {
 
 async fn build_error(dir: &tempfile::TempDir) -> BuildError {
     let out = tempfile::tempdir().unwrap();
-    ferrobase_build::build_web(&app_path(dir), out.path(), true, &BTreeMap::new()).await.unwrap_err()
+    ferrobase_build::build_web(&app_path(dir), out.path(), &ferrobase_build::BuildOptions { minify: true, ..Default::default() })
+        .await
+        .unwrap_err()
 }
 
 const PAGE: &str = "export default function Page() { return null }\n";

@@ -4,7 +4,7 @@
 //! for a package file, or inside the root of the package that a package specifier names. Each refused
 //! case is a build error that names the importer and the refused path with no path of this machine, and
 //! no output file holds the secret.
-use std::{collections::BTreeMap, path::Path};
+use std::path::Path;
 
 use ferrobase_build::BuildError;
 
@@ -65,7 +65,8 @@ fn holders(out: &Path, needle: &str) -> Vec<String> {
 /// output file holds the secret.
 async fn refused(dir: &tempfile::TempDir, importer: &str, refused: &str) -> BuildError {
     let out = tempfile::tempdir().unwrap();
-    let result = ferrobase_build::build_web(&app_path(dir), out.path(), true, &BTreeMap::new()).await;
+    let result =
+        ferrobase_build::build_web(&app_path(dir), out.path(), &ferrobase_build::BuildOptions { minify: true, ..Default::default() }).await;
     let error = match result {
         Ok(output) => panic!("{importer} → {refused}: the build must fail; it wrote {:?}", output.files),
         Err(error) => error,
@@ -84,7 +85,9 @@ async fn refused(dir: &tempfile::TempDir, importer: &str, refused: &str) -> Buil
 /// The build succeeds and no output file holds the secret.
 async fn builds(dir: &tempfile::TempDir) -> Vec<(String, Vec<u8>)> {
     let out = tempfile::tempdir().unwrap();
-    if let Err(error) = ferrobase_build::build_web(&app_path(dir), out.path(), true, &BTreeMap::new()).await {
+    if let Err(error) =
+        ferrobase_build::build_web(&app_path(dir), out.path(), &ferrobase_build::BuildOptions { minify: true, ..Default::default() }).await
+    {
         panic!("the build failed: {error}");
     }
     assert_eq!(holders(out.path(), SECRET), Vec::<String>::new());

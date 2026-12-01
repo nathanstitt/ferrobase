@@ -75,7 +75,7 @@ impl Built {
 /// Builds the web app, and checks that no output file holds a path of this machine.
 async fn try_build(app: &tempfile::TempDir) -> Result<Built, BuildError> {
     let out = tempfile::tempdir().unwrap();
-    ferrobase_build::build_web(app.path(), out.path(), false, &Default::default()).await?;
+    ferrobase_build::build_web(app.path(), out.path(), &ferrobase_build::BuildOptions { minify: false, ..Default::default() }).await?;
     let files = read_all(out.path());
     for root in [app.path().to_path_buf(), app.path().canonicalize().unwrap(), out.path().to_path_buf(), out.path().canonicalize().unwrap()]
     {
@@ -533,7 +533,9 @@ fn count(files: &[(String, String)], needle: &str) -> usize {
 #[tokio::test]
 async fn the_example_bundle_has_one_copy_of_tanstack_db_and_of_react() {
     let out = tempfile::tempdir().unwrap();
-    ferrobase_build::build_web(&repo().join("example"), out.path(), true, &Default::default()).await.unwrap();
+    ferrobase_build::build_web(&repo().join("example"), out.path(), &ferrobase_build::BuildOptions { minify: true, ..Default::default() })
+        .await
+        .unwrap();
     let files = read_all(out.path());
     // Strings that one copy of each package has once (`@tanstack/db`), and strings that React and
     // React DOM have in a known number between them: a second copy adds one to each.

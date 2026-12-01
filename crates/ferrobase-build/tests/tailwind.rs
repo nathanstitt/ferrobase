@@ -9,7 +9,6 @@
 //! The fixture needs its own `node_modules` (`pnpm install --frozen-lockfile` in it). For a whole One
 //! build, `one_app` makes a copy with the example's `node_modules` and uniwind and tailwindcss added.
 use std::{
-    collections::BTreeMap,
     path::{Path, PathBuf},
     time::Instant,
 };
@@ -98,7 +97,7 @@ fn read_all(out: &Path) -> Vec<(String, String)> {
 
 async fn build(app: &Path) -> Result<(ferrobase_build::WebOutput, Vec<(String, String)>, tempfile::TempDir), BuildError> {
     let out = tempfile::tempdir().unwrap();
-    let output = ferrobase_build::build_web(app, out.path(), true, &BTreeMap::new()).await?;
+    let output = ferrobase_build::build_web(app, out.path(), &ferrobase_build::BuildOptions { minify: true, ..Default::default() }).await?;
     let files = read_all(out.path());
     Ok((output, files, out))
 }
@@ -338,7 +337,10 @@ async fn a_url_in_an_inlined_package_stylesheet_is_read_from_the_package_not_fro
         false,
     );
     let out = tempfile::tempdir().unwrap();
-    let error = ferrobase_build::build_web(&app_of(&dir), out.path(), true, &BTreeMap::new()).await.unwrap_err();
+    let error =
+        ferrobase_build::build_web(&app_of(&dir), out.path(), &ferrobase_build::BuildOptions { minify: true, ..Default::default() })
+            .await
+            .unwrap_err();
     let text = error.to_string();
     assert!(text.contains("node_modules/evil/theme.css") && text.contains("secrets.pdf"), "{text}");
     assert!(!out.path().join("assets").exists() || read_all(out.path()).iter().all(|(_, t)| !t.contains("MARKER_APP_SECRET")));

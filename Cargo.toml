@@ -24,7 +24,9 @@ oxc_resolver = "=11.24.3"
 oxc = "=0.158.0"
 oxc_sourcemap = "=9.0.0"
 # The uniwind adapter check (tests only): the CSS parser and printer, and the class-name scanner.
-lightningcss = { version = "=1.0.0-alpha.72", default-features = false, features = ["serde"] }
+lightningcss = { version = "=1.0.0-alpha.72", default-features = false, features = ["serde", "sourcemap"] }
+# The stylesheet's source map: the printer of Lightning CSS fills one; the build shifts its columns after it rewrites a `url()`.
+parcel_sourcemap = "2.1.2"
 tailwind-scanner = "=0.6.0"
 # A Rust port of the Tailwind CSS 4 compiler (third party), with no JavaScript engine of its own.
 tailwind = { version = "=0.6.1", default-features = false }

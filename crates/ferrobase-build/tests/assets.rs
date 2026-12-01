@@ -1,6 +1,6 @@
 //! Hashed assets from code and the `public/` directory in the web build. Each test builds a small app in a
 //! temporary directory, with a stand-in `one` package, and walks the whole output directory.
-use std::{collections::BTreeMap, path::Path};
+use std::path::Path;
 
 use ferrobase_build::{BuildError, WebOutput};
 
@@ -59,7 +59,8 @@ impl Built {
 /// path of this machine.
 async fn try_build(dir: &tempfile::TempDir, minify: bool) -> Result<Built, BuildError> {
     let out = tempfile::tempdir().unwrap();
-    let output = ferrobase_build::build_web(&app_path(dir), out.path(), minify, &BTreeMap::new()).await?;
+    let output =
+        ferrobase_build::build_web(&app_path(dir), out.path(), &ferrobase_build::BuildOptions { minify, ..Default::default() }).await?;
     let files = walk(out.path());
     let on_disk: Vec<&str> = files.iter().map(|(n, _)| n.as_str()).collect();
     assert_eq!(on_disk, output.files.iter().map(String::as_str).collect::<Vec<_>>(), "the result lists every file once, sorted");
@@ -79,7 +80,9 @@ async fn build(dir: &tempfile::TempDir) -> Built {
 
 async fn build_error(dir: &tempfile::TempDir) -> BuildError {
     let out = tempfile::tempdir().unwrap();
-    ferrobase_build::build_web(&app_path(dir), out.path(), true, &BTreeMap::new()).await.unwrap_err()
+    ferrobase_build::build_web(&app_path(dir), out.path(), &ferrobase_build::BuildOptions { minify: true, ..Default::default() })
+        .await
+        .unwrap_err()
 }
 
 const PNG_A: &[u8] = &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 1];

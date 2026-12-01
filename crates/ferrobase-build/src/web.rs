@@ -8,7 +8,7 @@ use std::{
 
 use rolldown::{
     Bundler, BundlerOptions, BundlerTransformOptions, ChunkFilenamesOutputOption, Either, InputItem, JsxOptions, OutputFormat, Platform,
-    RawMinifyOptions,
+    RawMinifyOptions, SourceMapPathTransform, SourceMapType,
     plugin::{
         __inner::Pluginable, HookBuildEndArgs, HookLoadArgs, HookLoadOutput, HookLoadReturn, HookNoopReturn, HookResolveIdArgs,
         HookResolveIdOutput, HookResolveIdReturn, HookTransformArgs, HookTransformOutput, HookTransformReturn, HookUsage, Plugin,
@@ -22,8 +22,9 @@ use tracing::Instrument;
 
 use crate::assets::{AssetSink, CODE_EXTENSIONS, extension, is_asset_extension};
 use crate::css;
-use crate::env::{BuildEnv, DefinedNames, EnvReport, PublicEnv, client_defines, scan_env_uses};
+use crate::env::{DefinedNames, EnvReport, PublicEnv, client_defines, scan_env_uses};
 use crate::error::{BuildError, io};
+use crate::output::{BuildManifest, BuildOptions, Destination, ManifestParts, SourceMaps, write_manifest};
 use crate::public::copy_public;
 use crate::resolve::{Tsconfig, explain_unresolved, web_resolve_options};
 use crate::routes::{RouteScan, chunk_name, route_table_files, route_table_module, scan_routes};
@@ -50,6 +51,8 @@ pub struct WebOutput {
     pub warnings: Vec<String>,
     /// The public env values that the bundle defines, `(name, value)`, sorted by name. The build id hashes them.
     pub public_env: Vec<(String, String)>,
+    /// The manifest, as written to `build.json`.
+    pub manifest: BuildManifest,
 }
 
 /// The module that One's own server sends for a route artifact that does not exist
@@ -485,7 +488,7 @@ const HTML_HEAD: &str = r#"<!DOCTYPE html><html><head><meta charset="utf-8"><met
 /// Ports One's SPA `index.html`: the globals One's client expects, then the entry chunk.
 /// `stylesheets` are URLs; with none there is no `<link>`.
 fn write_html(out: &Path, file_names: &[String], stylesheets: &[String]) -> Result<(), BuildError> {
-    let entry = file_names.iter().find(|name| name.starts_with("entry")).ok_or(BuildError::NoEntryChunk)?;
+    let entry = file_names.iter().find(|name| name.starts_with("entry") && name.ends_with(".js")).ok_or(BuildError::NoEntryChunk)?;
     let links: String = stylesheets.iter().map(|href| format!("<link rel=\"stylesheet\" href=\"{href}\">\n")).collect();
     let html = format!("{HTML_HEAD}{links}<script type=\"module\" src=\"/assets/{entry}\"></script>\n</head><body></body></html>\n");
     std::fs::write(out.join("index.html"), html).map_err(io("write", out.join("index.html")))?;
@@ -504,19 +507,54 @@ fn chunk_filenames(route_chunks: Arc<BTreeMap<String, String>>) -> ChunkFilename
     }))
 }
 
+/// The name of a source in a source map: Rolldown gives a path relative to the directory of the map, which
+/// holds the build's temporary directory, so the name is made from the absolute path of the source and
+/// the app as an error names it: relative to the app inside it, from the last `node_modules` for a
+/// package (also a package that is a link to a directory outside the app), else a path from the app. A
+/// virtual module (`\0virtual:one-entry`) keeps its name without the NUL byte. Never an absolute path.
+fn map_source_name(app: &Path, map_dir: &Path, source: &str) -> String {
+    if let Some(virtual_name) = source.rsplit('/').next().and_then(|last| last.strip_prefix('\0')) {
+        return virtual_name.to_string();
+    }
+    let file = crate::sources::normalize(&map_dir.join(source));
+    let name = display(app, &file);
+    if name == ".." || name.starts_with("../") {
+        // Outside the app, in no `node_modules`: a linked package. Its place on this machine is no name.
+        return crate::sources::linked_package_label(&file)
+            .unwrap_or_else(|| format!("external/{}", file.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned())));
+    }
+    name
+}
+
+/// Rolldown's hook that renames the sources of each map (see `map_source_name`).
+fn map_path_transform(app: &Path) -> SourceMapPathTransform {
+    let app = app.to_path_buf();
+    SourceMapPathTransform::new(Arc::new(move |sources: Vec<String>, map_path: &str| {
+        let app = app.clone();
+        let map_dir = Path::new(map_path).parent().map(Path::to_path_buf).unwrap_or_default();
+        Box::pin(async move { Ok(sources.iter().map(|source| map_source_name(&app, &map_dir, source)).collect()) })
+    }))
+}
+
 /// The Rolldown options of the web build: One's entry, web platform extensions, the
 /// `react-native-web` alias and the defines. `shim` turns a missing export into `undefined`
 /// instead of an error; see `build_web` for when it is on.
 fn options(
-    app: &Path,
-    out: &Path,
-    minify: bool,
+    inputs: &BuildInputs<'_>,
     shim: bool,
     route_chunks: Arc<BTreeMap<String, String>>,
-    tsconfig: Option<&Tsconfig>,
     defines: Vec<(String, String)>,
 ) -> BundlerOptions {
+    let BuildInputs { app, out, minify, source_maps, tsconfig, .. } = *inputs;
     BundlerOptions {
+        // A map in a directory is written beside its file by Rolldown, with no comment (`Hidden`), and moved
+        // when the build is done; a served map has the comment (`File`).
+        sourcemap: match source_maps {
+            SourceMaps::None => None,
+            SourceMaps::Directory(_) => Some(SourceMapType::Hidden),
+            SourceMaps::Served => Some(SourceMapType::File),
+        },
+        sourcemap_path_transform: (!matches!(source_maps, SourceMaps::None)).then(|| map_path_transform(app)),
         input: Some(vec![InputItem { name: Some("entry".into()), import: ENTRY.into() }]),
         entry_filenames: Some("entry-[hash].js".to_string().into()),
         chunk_filenames: Some(chunk_filenames(route_chunks)),
@@ -613,6 +651,7 @@ struct BuildInputs<'a> {
     app: &'a Path,
     out: &'a Path,
     minify: bool,
+    source_maps: &'a SourceMaps,
     scan: &'a RouteScan,
     tsconfig: Option<&'a Tsconfig>,
     public: &'a PublicEnv,
@@ -620,7 +659,7 @@ struct BuildInputs<'a> {
 }
 
 async fn bundle(inputs: &BuildInputs<'_>, shim: bool) -> Result<Result<Bundled, Vec<BuildDiagnostic>>, BuildError> {
-    let BuildInputs { app, out, minify, scan, tsconfig, public, uniwind } = *inputs;
+    let BuildInputs { app, out, scan, tsconfig, public, uniwind, .. } = *inputs;
     clear_output(out)?;
     let assets = Arc::new(AssetSink::new(out));
     let css_files = Arc::new(Mutex::new(BTreeSet::new()));
@@ -648,8 +687,8 @@ async fn bundle(inputs: &BuildInputs<'_>, shim: bool) -> Result<Result<Bundled, 
         env_report: env_report.clone(),
     });
     let route_chunks = Arc::new(route_chunk_names(app, scan));
-    let mut bundler = Bundler::with_plugins(options(app, out, minify, shim, route_chunks, tsconfig, defines), vec![Arc::new(plugin)])
-        .map_err(BuildError::Bundler)?;
+    let mut bundler =
+        Bundler::with_plugins(options(inputs, shim, route_chunks, defines), vec![Arc::new(plugin)]).map_err(BuildError::Bundler)?;
     let result = bundler.write().await;
     let mut refused = refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
     refused.sort();
@@ -713,8 +752,15 @@ fn component_warnings(app: &Path, scan: &RouteScan, output: &[Output]) -> Vec<St
         .collect()
 }
 
-/// Builds the app's web SPA into `out`: `index.html` and `assets/*`.
-/// The app needs its `node_modules` (One, React). Ports `one build` in SPA mode.
+/// Builds the app's web SPA into `out`: `index.html`, `assets/*`, the files of `public/` and the manifest
+/// `build.json`. The app needs its `node_modules` (One, React). Ports `one build` in SPA mode.
+///
+/// The output is a product: the same app, options and environment give the same files with the same
+/// bytes, whatever the path of the app or of `out`. The build writes into a new directory beside `out`,
+/// `build.json` last, and then replaces `out` as a whole, so a failed build leaves the last good output
+/// as it was, and a file that is gone from `public/` is gone from `out`. `out` must be absent, empty, or a
+/// Ferrobase build; any other directory is refused. See `crate::output` for the safe write, the build id
+/// and the source maps (`BuildOptions::source_maps`).
 ///
 /// The routes come from `app/` by One's rules (`scan_routes`); each route file is its own chunk,
 /// `assets/route-<name>-<hash>.js`, beside `assets/entry-<hash>.js` and the shared
@@ -727,14 +773,15 @@ fn component_warnings(app: &Path, scan: &RouteScan, output: &[Output]) -> Vec<St
 ///
 /// # Errors
 ///
-/// A missing app directory, an output that cannot be written, a route error of `scan_routes`, app
+/// A missing app directory, an output or source map directory that is refused or cannot be written
+/// (`OutputNotABuild`, `OutputDir`, `SourceMapsDir`), a route error of `scan_routes`, app
 /// code that imports server code (`BuildError::ServerCodeImported`), or Rolldown errors
 /// (`BuildError::Web`, one line for each, with the file and place).
-pub async fn build_web(app: &Path, out: &Path, minify: bool, env: &BuildEnv) -> Result<WebOutput, BuildError> {
+pub async fn build_web(app: &Path, out: &Path, options: &BuildOptions) -> Result<WebOutput, BuildError> {
     let span =
         tracing::info_span!("web_build", app = %app.display(), duration_ms = tracing::field::Empty, warnings = tracing::field::Empty);
     let started = std::time::Instant::now();
-    let result = build_web_in_span(app, out, minify, env).instrument(span.clone()).await;
+    let result = build_web_in_span(app, out, options).instrument(span.clone()).await;
     span.record("duration_ms", u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
     if let Ok(output) = &result {
         span.record("warnings", output.warnings.len());
@@ -742,20 +789,30 @@ pub async fn build_web(app: &Path, out: &Path, minify: bool, env: &BuildEnv) -> 
     result
 }
 
-async fn build_web_in_span(app: &Path, out: &Path, minify: bool, env: &BuildEnv) -> Result<WebOutput, BuildError> {
+async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions) -> Result<WebOutput, BuildError> {
+    let BuildOptions { minify, env, source_maps } = options;
+    let minify = *minify;
     // Rolldown resolves the imports of a dependency against paths that must not depend on the working directory.
     let app = app.canonicalize().map_err(|source| BuildError::AppDir { path: app.to_path_buf(), source })?;
     let app = app.as_path();
-    std::fs::create_dir_all(out).map_err(io("create", out))?;
-    let out = out.canonicalize().map_err(io("read", out))?;
+    // Everything that can refuse the destinations comes first, before any file is written.
+    let destination = Destination::output(out, app)?;
+    let maps_destination = match source_maps {
+        SourceMaps::Directory(dir) => Some(Destination::maps(dir, &destination)?),
+        SourceMaps::None | SourceMaps::Served => None,
+    };
     let scan = scan_routes(app)?;
     let tsconfig = Tsconfig::load(app)?;
     let public = PublicEnv::load(app, env)?;
     tracing::debug!(routes = scan.routes.len(), files = route_table_files(&scan.routes).len(), "routes");
     let mut warnings = scan.warnings.clone();
     let uniwind = Uniwind::detect(app)?;
+    // The build writes into these directories, beside the destinations; a failure deletes them.
+    let stage = destination.stage()?;
+    let maps_stage = maps_destination.as_ref().map(Destination::stage).transpose()?;
+    let out = stage.path();
     let inputs =
-        BuildInputs { app, out: &out, minify, scan: &scan, tsconfig: tsconfig.as_ref(), public: &public, uniwind: uniwind.as_ref() };
+        BuildInputs { app, out, minify, source_maps, scan: &scan, tsconfig: tsconfig.as_ref(), public: &public, uniwind: uniwind.as_ref() };
     let bundled = match bundle(&inputs, false).await? {
         Ok(bundled) => bundled,
         Err(errors) if errors.iter().all(|d| is_dependency_missing_export(d, app)) => {
@@ -769,6 +826,10 @@ async fn build_web_in_span(app: &Path, out: &Path, minify: bool, env: &BuildEnv)
         match warning.kind().to_string().as_str() {
             // "use client" directives have no effect in an SPA bundle; each shim is a MISSING_EXPORT warning already.
             "MODULE_LEVEL_DIRECTIVE" | "SHIMMED_EXPORT" => {}
+            // The plugin edits the text of two modules (One's server-only import, uniwind's `config.js`) and
+            // gives no map for the edit; Rolldown warns for each such file. The maps of those two files are
+            // right everywhere except on the edited line, so the warning is no news for the user.
+            "SOURCEMAP_BROKEN" => {}
             "UNRESOLVED_IMPORT" => fatal.push(warning),
             _ => warnings.push(describe(&warning, app)),
         }
@@ -778,27 +839,109 @@ async fn build_web_in_span(app: &Path, out: &Path, minify: bool, env: &BuildEnv)
     }
     warnings.extend(bundled.env_warnings);
     warnings.extend(component_warnings(app, &scan, &bundled.output.assets));
-    let chunk_names: Vec<String> = bundled.output.assets.iter().map(|a| a.filename().to_string()).collect();
-    let mut files = vec!["index.html".to_string()];
-    files.extend(chunk_names.iter().map(|name| format!("assets/{name}")));
+    // The chunks that the page loads, the entry among them; a source map is no chunk.
+    let chunk_names: Vec<String> =
+        bundled.output.assets.iter().map(|a| a.filename().to_string()).filter(|name| !name.ends_with(".map")).collect();
+    let routes = route_chunks_of(app, &scan, &bundled.output.assets)?;
     // One stylesheet for the whole app, in import order; none when no CSS is imported.
     let css_files: Vec<PathBuf> = bundled.css_files.iter().map(|f| canonical(f)).collect();
     // Tailwind entries become their compiled CSS, at their place in the stylesheet.
     let (compiled, style_warnings) = tailwind_styles(app, &css_files, uniwind.as_ref(), minify).await?;
     warnings.extend(style_warnings);
     let mut stylesheets = Vec::new();
-    if let Some(sheet) = css::bundle_css(app, &css_files, &compiled, minify, &bundled.assets)? {
-        let name = bundled.assets.emit_bytes("app", "css", sheet.0.as_bytes())?;
+    let maps_wanted = !matches!(source_maps, SourceMaps::None);
+    if let Some(sheet) = css::bundle_css(app, &css_files, &compiled, minify, maps_wanted, &bundled.assets)? {
+        // The file is named by its text without the comment, which names the map, which is named by the file.
+        let name = crate::assets::asset_file_name("app", "css", sheet.code.as_bytes());
+        let map = sheet.map.as_deref().map(|map| (map, format!("{name}.map")));
+        let code = match (&map, source_maps) {
+            (Some((_, map_name)), SourceMaps::Served) => format!("{}\n/*# sourceMappingURL={map_name} */", sheet.code),
+            _ => sheet.code.clone(),
+        };
+        bundled.assets.emit_named(&name, code.as_bytes())?;
+        if let Some((map, map_name)) = map {
+            match (source_maps, &maps_stage) {
+                (SourceMaps::Served, _) => {
+                    bundled.assets.emit_named(&map_name, map.as_bytes())?;
+                }
+                (_, Some(maps)) => write_map(maps.path(), &format!("assets/{map_name}"), map.as_bytes())?,
+                _ => {}
+            }
+        }
         stylesheets.push(format!("assets/{name}"));
     }
     let hrefs: Vec<String> = stylesheets.iter().map(|s| format!("/{s}")).collect();
-    write_html(&out, &chunk_names, &hrefs)?;
-    files.extend(bundled.assets.files());
-    let public_files = copy_public(app, &out)?;
-    files.extend(public_files.iter().cloned());
+    write_html(out, &chunk_names, &hrefs)?;
+    let public_files = copy_public(app, out)?;
+    // The maps that Rolldown wrote beside the chunks leave for their directory, as the files that they belong to stay.
+    if let Some(maps) = &maps_stage {
+        move_maps(out, maps.path())?;
+    }
+    let entry = chunk_names.iter().find(|name| name.starts_with("entry-") && name.ends_with(".js")).ok_or(BuildError::NoEntryChunk)?;
+    let public_env = public.pairs();
+    let manifest = write_manifest(
+        out,
+        ManifestParts { options, public_env: &public_env, entry: format!("assets/{entry}"), styles: stylesheets.clone(), routes },
+    )?;
+    let mut files: Vec<String> = manifest.files.keys().cloned().collect();
+    files.push("build.json".into());
     files.sort();
-    files.dedup();
-    Ok(WebOutput { files, stylesheets, public_files, warnings, public_env: public.pairs() })
+    // The last step: the maps, then the output. Until here the destinations are as they were.
+    if let (Some(destination), Some(stage)) = (&maps_destination, maps_stage) {
+        destination.replace(stage)?;
+    }
+    destination.replace(stage)?;
+    Ok(WebOutput { files, stylesheets, public_files, warnings, public_env, manifest })
+}
+
+/// One's route key of each route, with the chunk that holds the route's file (`assets/route-...js`).
+fn route_chunks_of(app: &Path, scan: &RouteScan, output: &[Output]) -> Result<BTreeMap<String, String>, BuildError> {
+    let chunks: BTreeMap<String, String> = output
+        .iter()
+        .filter_map(|o| match o {
+            Output::Chunk(chunk) => chunk.facade_module_id.as_ref().map(|id| (id.to_string(), format!("assets/{}", chunk.filename))),
+            Output::Asset(_) => None,
+        })
+        .collect();
+    scan.routes
+        .iter()
+        .map(|route| {
+            let id = app.join(&route.file).display().to_string();
+            chunks
+                .get(&id)
+                .map(|chunk| (route.route.clone(), chunk.clone()))
+                .ok_or_else(|| BuildError::RouteChunk { route: route.route.clone() })
+        })
+        .collect()
+}
+
+/// Writes the source map `relative` (a path like `assets/entry-x.js.map`) below `dir`.
+fn write_map(dir: &Path, relative: &str, bytes: &[u8]) -> Result<(), BuildError> {
+    let target = dir.join(relative);
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).map_err(io("create", parent))?;
+    }
+    std::fs::write(&target, bytes).map_err(io("write", target))
+}
+
+/// Moves each `.map` file of `out/assets` to the same place below `maps`.
+fn move_maps(out: &Path, maps: &Path) -> Result<(), BuildError> {
+    let assets = out.join("assets");
+    let entries = match std::fs::read_dir(&assets) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(io("read", &assets)(e)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(io("read", &assets))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".map") {
+            let bytes = std::fs::read(entry.path()).map_err(io("read", entry.path()))?;
+            write_map(maps, &format!("assets/{name}"), &bytes)?;
+            std::fs::remove_file(entry.path()).map_err(io("write", entry.path()))?;
+        }
+    }
+    Ok(())
 }
 
 /// The CSS that the build makes for one Tailwind entry, before it joins the app's stylesheet.

@@ -267,8 +267,55 @@ fn error_at(app: &Path, file: &str, line: usize, column: usize, message: impl In
     BuildError::Css { file: name_of(app, Path::new(file)), line, column, message: message.into() }
 }
 
-/// What the CSS step made: the stylesheet text, or `None` when the files hold no rule.
-pub(crate) struct Stylesheet(pub(crate) String);
+/// What the CSS step made: the stylesheet text, and its source map (JSON) when one was asked for.
+pub(crate) struct Stylesheet {
+    pub(crate) code: String,
+    pub(crate) map: Option<String>,
+}
+
+/// Replaces each occurrence of `from` in `code` with `to`, and shifts the columns of the map after it on
+/// its line, so that the map stays right for the new text.
+fn replace_with_map(code: &mut String, from: &str, to: &str, mut map: Option<&mut parcel_sourcemap::SourceMap>) {
+    let delta = i64::try_from(to.len()).unwrap_or(0) - i64::try_from(from.len()).unwrap_or(0);
+    let mut search = 0;
+    while let Some(found) = code[search..].find(from) {
+        let at = search + found;
+        if let Some(map) = map.as_deref_mut() {
+            let line = code[..at].matches('\n').count();
+            let column = at - code[..at].rfind('\n').map_or(0, |n| n + 1);
+            // Mappings from the end of the replaced text on: the text before them changed in length.
+            let _ =
+                map.offset_columns(u32::try_from(line).unwrap_or(u32::MAX), u32::try_from(column + from.len()).unwrap_or(u32::MAX), delta);
+        }
+        code.replace_range(at..at + from.len(), to);
+        search = at + to.len();
+    }
+}
+
+/// `text` with each mark of [`rebase_urls`] taken out: the original `url("<url>")`. The text of a file
+/// goes into a source map as it is, and a mark holds the path of this machine.
+fn strip_rebase_marks(text: &str) -> String {
+    let opening = format!("url(\"{REBASE_SCHEME}");
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(&opening) {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + opening.len()..];
+        // `<hex>:<url as css string content>"`, then `)`.
+        let Some(colon) = after.find(':') else { break };
+        let body = &after[colon + 1..];
+        let mut end = 0;
+        let bytes = body.as_bytes();
+        while end < bytes.len() && bytes[end] != b'"' {
+            end += if bytes[end] == b'\\' { 2 } else { 1 };
+        }
+        out.push_str("url(\"");
+        out.push_str(&body[..end.min(body.len())]);
+        rest = &body[end.min(body.len())..];
+    }
+    out.push_str(rest);
+    out
+}
 
 /// Bundles `files` (canonical paths, in import order) into one stylesheet. A file in `compiled` (a
 /// Tailwind entry) gives its compiled CSS in place of its text, at its place; `url()` and minification
@@ -284,6 +331,7 @@ pub(crate) fn bundle_css(
     files: &[PathBuf],
     compiled: &BTreeMap<PathBuf, String>,
     minify: bool,
+    source_map: bool,
     sink: &AssetSink,
 ) -> Result<Option<Stylesheet>, BuildError> {
     if files.is_empty() {
@@ -316,11 +364,17 @@ pub(crate) fn bundle_css(
     sheet.minify(MinifyOptions { targets, ..MinifyOptions::default() }).map_err(|e| {
         error_at(app, &files[0].to_string_lossy(), e.loc.as_ref().map_or(1, |l| l.line as usize + 1), 1, e.kind.to_string())
     })?;
+    // The sources of the map are the files of the bundle, in its order, so that the printer's indexes fit.
+    let mut map = source_map.then(|| parcel_sourcemap::SourceMap::new("/"));
+    if let Some(map) = map.as_mut() {
+        map.add_sources(sheet.sources.clone());
+    }
     let printed = sheet
         .to_css(PrinterOptions {
             minify,
             targets,
             analyze_dependencies: Some(DependencyOptions { remove_imports: false }),
+            source_map: map.as_mut(),
             ..PrinterOptions::default()
         })
         .map_err(|e| error_at(app, &files[0].to_string_lossy(), 1, 1, e.kind.to_string()))?;
@@ -329,22 +383,54 @@ pub(crate) fn bundle_css(
         match dependency {
             Dependency::Import(import) => {
                 // A remote `@import` that the bundler kept.
-                code = code.replace(&format!("\"{}\"", import.placeholder), &format!("\"{}\"", css_escape(&import.url)));
+                let to = format!("\"{}\"", css_escape(&import.url));
+                replace_with_map(&mut code, &format!("\"{}\"", import.placeholder), &to, map.as_mut());
             }
             Dependency::Url(url) => {
                 let value =
                     rewrite_url(app, sink, &url.url, &url.loc.file_path, url.loc.start.line as usize, url.loc.start.column as usize)?;
                 let replacement = if plain_url(&value) { format!("url({value})") } else { format!("url(\"{}\")", css_escape(&value)) };
-                code = code
-                    .replace(&format!("url(\"{}\")", url.placeholder), &replacement)
-                    .replace(&format!("url({})", url.placeholder), &replacement);
+                replace_with_map(&mut code, &format!("url(\"{}\")", url.placeholder), &replacement, map.as_mut());
+                replace_with_map(&mut code, &format!("url({})", url.placeholder), &replacement, map.as_mut());
             }
         }
     }
     if code.trim().is_empty() {
         return Ok(None);
     }
-    Ok(Some(Stylesheet(code)))
+    let map = match map {
+        Some(mut map) => Some(source_map_json(app, &provider, &sheet.sources, &mut map)?),
+        None => None,
+    };
+    Ok(Some(Stylesheet { code, map }))
+}
+
+/// The source map as JSON text: the printer's mappings, the files named as the app names them (relative to
+/// the app, or from `node_modules`; never an absolute path), and the text of each file.
+fn source_map_json(
+    app: &Path,
+    provider: &Provider<'_>,
+    sources: &[String],
+    map: &mut parcel_sourcemap::SourceMap,
+) -> Result<String, BuildError> {
+    let fail = |message: String| error_at(app, &sources.first().cloned().unwrap_or_default(), 1, 1, message);
+    let mut mappings = Vec::new();
+    map.write_vlq(&mut mappings).map_err(|e| fail(format!("cannot write the source map: {e:?}")))?;
+    let mut names = Vec::new();
+    let mut contents = Vec::new();
+    for source in sources {
+        names.push(name_of(app, Path::new(source)));
+        let text = provider.read(Path::new(source)).map_err(|e| fail(e.to_string()))?;
+        contents.push(strip_rebase_marks(text));
+    }
+    let json = serde_json::json!({
+        "version": 3,
+        "sources": names,
+        "sourcesContent": contents,
+        "names": map.get_names(),
+        "mappings": String::from_utf8_lossy(&mappings),
+    });
+    serde_json::to_string(&json).map_err(|e| fail(e.to_string()))
 }
 
 /// The URL that a `url()` of `css_file` gets in the output.

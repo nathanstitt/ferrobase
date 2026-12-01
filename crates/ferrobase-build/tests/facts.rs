@@ -40,7 +40,8 @@ async fn each_route_file_is_its_own_chunk_and_the_entry_has_no_route_code() {
     copy_app(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture-routes"), app.path());
     let out = tempfile::tempdir().unwrap();
     let out = out.path();
-    let output = ferrobase_build::build_web(app.path(), out, true, &Default::default()).await.unwrap();
+    let output =
+        ferrobase_build::build_web(app.path(), out, &ferrobase_build::BuildOptions { minify: true, ..Default::default() }).await.unwrap();
 
     let chunks: Vec<(String, String)> =
         output.files.iter().filter(|f| f.ends_with(".js")).map(|f| (f.clone(), std::fs::read_to_string(out.join(f)).unwrap())).collect();
@@ -345,11 +346,15 @@ async fn measure_the_cache_seam_on_300_modules() {
     let one_app = tempfile::tempdir().unwrap();
     copy_app(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture-routes"), one_app.path());
     let one_out = tempfile::tempdir().unwrap();
-    ferrobase_build::build_web(one_app.path(), one_out.path(), true, &Default::default()).await.unwrap();
+    ferrobase_build::build_web(one_app.path(), one_out.path(), &ferrobase_build::BuildOptions { minify: true, ..Default::default() })
+        .await
+        .unwrap();
     let mut times = Vec::new();
     for _ in 0..RUNS {
         let started = Instant::now();
-        ferrobase_build::build_web(one_app.path(), one_out.path(), true, &Default::default()).await.unwrap();
+        ferrobase_build::build_web(one_app.path(), one_out.path(), &ferrobase_build::BuildOptions { minify: true, ..Default::default() })
+            .await
+            .unwrap();
         times.push(started.elapsed());
     }
     let one_build = median(times);

@@ -123,6 +123,23 @@ fn own_package_root(file: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
+/// A name for `file` (canonical) that is outside the app and under no `node_modules` (a package that the
+/// app links, whose real path is elsewhere): `node_modules/<package name>/<path in the package>`, from the
+/// nearest directory above it whose `package.json` has a `name`; `None` when there is none. It does not
+/// depend on where the package is on this machine.
+pub(crate) fn linked_package_label(file: &Path) -> Option<String> {
+    let root = file.ancestors().skip(1).find(|dir| package_json_name(dir).is_some())?;
+    let name = package_json_name(root)?;
+    let rest = file.strip_prefix(root).ok()?.to_string_lossy().replace('\\', "/");
+    Some(format!("node_modules/{name}/{rest}"))
+}
+
+fn package_json_name(dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(dir.join("package.json")).ok()?;
+    let json: serde_json::Value = serde_json::from_str(&text).ok()?;
+    json.get("name").and_then(serde_json::Value::as_str).filter(|n| !n.is_empty()).map(String::from)
+}
+
 /// The canonical root of the package `name` as Node finds it from `from` (a directory):
 /// `<ancestor>/node_modules/<name>`.
 fn named_package_root(from: &Path, name: &str) -> Option<PathBuf> {

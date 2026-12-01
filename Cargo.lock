@@ -902,6 +902,7 @@ dependencies = [
  "oxc",
  "oxc_resolver",
  "oxc_sourcemap",
+ "parcel_sourcemap",
  "rolldown",
  "rolldown_common",
  "rolldown_error",

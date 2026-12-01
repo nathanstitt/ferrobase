@@ -1,0 +1,901 @@
+//! The output of the web build as a product: `build.json`, a byte-for-byte deterministic directory, a
+//! write that never damages the last good output, source maps, and `read_manifest`.
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
+
+use ferrobase_build::{BuildError, BuildOptions, FileEntry, ManifestError, SourceMaps, WebOutput, read_manifest, scan_routes};
+use sha2::{Digest, Sha256};
+
+fn repo() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
+}
+
+fn write(root: &Path, name: &str, bytes: impl AsRef<[u8]>) {
+    let file = root.join(name);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(file, bytes).unwrap();
+}
+
+/// Copies `from` to `to`, without any `node_modules` directory.
+fn copy_tree(from: &Path, to: &Path) {
+    for entry in walkdir::WalkDir::new(from).into_iter().filter_entry(|e| e.file_name() != "node_modules") {
+        let entry = entry.unwrap();
+        let target = to.join(entry.path().strip_prefix(from).unwrap());
+        if entry.file_type().is_dir() {
+            std::fs::create_dir_all(&target).unwrap();
+        } else {
+            std::fs::copy(entry.path(), &target).unwrap();
+        }
+    }
+}
+
+/// A copy of the fixture `name` at `to`, with the example's `node_modules`.
+fn fixture_app(name: &str, to: &Path) {
+    copy_tree(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join(name), to);
+    std::os::unix::fs::symlink(repo().join("example/node_modules"), to.join("node_modules")).unwrap();
+}
+
+/// A copy of `tests/fixture-uniwind` that is a whole One app (see `tests/tailwind.rs`).
+fn uniwind_app(to: &Path) {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture-uniwind");
+    copy_tree(&fixture, to);
+    let modules = to.join("node_modules");
+    std::fs::create_dir_all(&modules).unwrap();
+    for entry in std::fs::read_dir(repo().join("example/node_modules")).unwrap() {
+        let entry = entry.unwrap();
+        std::os::unix::fs::symlink(entry.path(), modules.join(entry.file_name())).unwrap();
+    }
+    copy_tree(&fixture.join("node_modules/uniwind"), &modules.join("uniwind"));
+    for name in ["tailwindcss", "culori"] {
+        std::os::unix::fs::symlink(fixture.join("node_modules").join(name), modules.join(name)).unwrap();
+    }
+}
+
+/// A small app with a stand-in `one` package, at `root`, with `files`.
+fn tiny_app(root: &Path, files: &[(&str, &str)]) {
+    write(root, "package.json", "{\"name\": \"tiny\"}");
+    write(root, "node_modules/one/package.json", "{\"name\": \"one\", \"main\": \"index.js\"}");
+    write(root, "node_modules/one/index.js", "export function createApp() {}\nexport function registerPreloadedRoute() {}\n");
+    for (name, text) in files {
+        write(root, name, text);
+    }
+}
+
+const PAGE: &str = "export default function Page() { return 'MARKER_PAGE' }\n";
+
+fn options(minify: bool, source_maps: SourceMaps) -> BuildOptions {
+    BuildOptions { minify, source_maps, ..Default::default() }
+}
+
+/// Every file under `dir` as bytes, by relative path; a symlink or a special file is a failure.
+fn walk(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    walkdir::WalkDir::new(dir)
+        .into_iter()
+        .map(Result::unwrap)
+        .filter(|e| !e.file_type().is_dir())
+        .map(|e| {
+            assert!(e.file_type().is_file(), "{} is not a regular file", e.path().display());
+            (e.path().strip_prefix(dir).unwrap().to_string_lossy().replace('\\', "/"), std::fs::read(e.path()).unwrap())
+        })
+        .collect()
+}
+
+/// Every directory under `dir`, relative, sorted (so that an empty directory counts too).
+fn dirs(dir: &Path) -> Vec<String> {
+    walkdir::WalkDir::new(dir)
+        .sort_by_file_name()
+        .into_iter()
+        .map(Result::unwrap)
+        .filter(|e| e.file_type().is_dir())
+        .map(|e| e.path().strip_prefix(dir).unwrap().to_string_lossy().into_owned())
+        .collect()
+}
+
+fn names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    names
+}
+
+/// The two trees are the same, byte for byte: on a difference, the first differing file and the offset.
+fn assert_same_trees(what: &str, a: &BTreeMap<String, Vec<u8>>, b: &BTreeMap<String, Vec<u8>>) {
+    let names_a: Vec<&String> = a.keys().collect();
+    let names_b: Vec<&String> = b.keys().collect();
+    assert_eq!(names_a, names_b, "{what}: the two builds have different file names");
+    for (name, bytes) in a {
+        let other = &b[name];
+        if bytes != other {
+            let offset = bytes.iter().zip(other).position(|(x, y)| x != y).unwrap_or(bytes.len().min(other.len()));
+            let around =
+                |data: &Vec<u8>| String::from_utf8_lossy(&data[offset.saturating_sub(40)..(offset + 40).min(data.len())]).into_owned();
+            panic!(
+                "{what}: {name} differs at byte {offset} (sizes {} and {}):\n  first:  {:?}\n  second: {:?}",
+                bytes.len(),
+                other.len(),
+                around(bytes),
+                around(other)
+            );
+        }
+    }
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn holds(files: &BTreeMap<String, Vec<u8>>, needle: &str) -> Vec<String> {
+    files.iter().filter(|(_, b)| b.windows(needle.len()).any(|w| w == needle.as_bytes())).map(|(n, _)| n.clone()).collect()
+}
+
+/// No file holds one of the paths: in the form given, or canonical.
+fn assert_no_path(files: &BTreeMap<String, Vec<u8>>, paths: &[&Path]) {
+    for path in paths {
+        for form in [path.to_path_buf(), path.canonicalize().unwrap_or_else(|_| path.to_path_buf())] {
+            let text = form.to_string_lossy().into_owned();
+            assert!(holds(files, &text).is_empty(), "{:?} hold the path {text}", holds(files, &text));
+        }
+    }
+}
+
+fn manifest_json(out: &Path) -> serde_json::Value {
+    serde_json::from_slice(&std::fs::read(out.join("build.json")).unwrap()).unwrap()
+}
+
+// `build.json`.
+
+#[tokio::test]
+async fn build_json_lists_every_file_the_entry_the_styles_and_the_routes_of_one() {
+    let root = tempfile::tempdir().unwrap();
+    let app = root.path().join("app");
+    fixture_app("fixture-css", &app);
+    let out = root.path().join("out");
+    let result = ferrobase_build::build_web(&app, &out, &options(true, SourceMaps::Served)).await.unwrap();
+    let manifest = &result.manifest;
+    assert_eq!(manifest.format_version, 1);
+    assert_eq!(manifest.build_id.len(), 64);
+    assert!(manifest.build_id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+    assert!(manifest.entry.starts_with("assets/entry-") && manifest.entry.ends_with(".js"), "{}", manifest.entry);
+    assert_eq!(manifest.styles.len(), 1);
+    assert!(manifest.styles[0].starts_with("assets/app-") && manifest.styles[0].ends_with(".css"));
+    assert_eq!(manifest.styles, result.stylesheets);
+
+    // Every file of the output except build.json, with its size and hash; maps and public files included.
+    let mut on_disk = walk(&out);
+    assert!(on_disk.remove("build.json").is_some());
+    assert_eq!(manifest.files.keys().collect::<Vec<_>>(), on_disk.keys().collect::<Vec<_>>());
+    for (name, entry) in &manifest.files {
+        assert_eq!(*entry, FileEntry { bytes: on_disk[name].len() as u64, sha256: sha256(&on_disk[name]) }, "{name}");
+    }
+    for expected in ["index.html", "hello.txt", &manifest.entry, &manifest.styles[0], &format!("{}.map", manifest.entry)] {
+        assert!(manifest.files.contains_key(expected), "{expected} is not listed");
+    }
+    // index.html loads the styles and then the entry.
+    let html = String::from_utf8(on_disk["index.html"].clone()).unwrap();
+    let link = html.find(&format!("href=\"/{}\"", manifest.styles[0])).expect("the stylesheet link");
+    let script = html.find(&format!("src=\"/{}\"", manifest.entry)).expect("the entry script");
+    assert!(link < script);
+    // The result lists every file of the directory, build.json too, sorted.
+    assert_eq!(result.files, walk(&out).keys().cloned().collect::<Vec<_>>());
+    // read_manifest gives the same manifest after verifying every file.
+    assert_eq!(&read_manifest(&out).unwrap(), manifest);
+}
+
+#[tokio::test]
+async fn build_json_is_pretty_with_sorted_keys_unix_line_ends_and_a_final_newline() {
+    let root = tempfile::tempdir().unwrap();
+    let app = root.path().join("app");
+    fixture_app("fixture-css", &app);
+    let out = root.path().join("out");
+    ferrobase_build::build_web(&app, &out, &options(true, SourceMaps::None)).await.unwrap();
+    let text = String::from_utf8(std::fs::read(out.join("build.json")).unwrap()).unwrap();
+    assert!(text.ends_with("}\n") && !text.ends_with("\n\n") && !text.contains('\r'), "{text}");
+    assert!(text.lines().count() > 10, "pretty printed");
+    let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(serde_json::to_string_pretty(&value).unwrap() + "\n", text);
+    fn sorted(value: &serde_json::Value, path: &str) {
+        if let Some(map) = value.as_object() {
+            let keys: Vec<&String> = map.keys().collect();
+            let mut expected = keys.clone();
+            expected.sort();
+            assert_eq!(keys, expected, "the keys of {path} are not sorted");
+            for (key, child) in map {
+                sorted(child, &format!("{path}/{key}"));
+            }
+        }
+    }
+    sorted(&value, "");
+    let keys: Vec<&str> = value.as_object().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(keys, ["buildId", "entry", "files", "formatVersion", "routes", "styles"]);
+}
+
+#[tokio::test]
+async fn the_routes_map_has_one_s_route_keys_layouts_included_each_with_its_chunk() {
+    let root = tempfile::tempdir().unwrap();
+    let app = root.path().join("app");
+    fixture_app("fixture-routes", &app);
+    let out = root.path().join("out");
+    let result = ferrobase_build::build_web(&app, &out, &options(true, SourceMaps::None)).await.unwrap();
+    let scan = scan_routes(&app).unwrap();
+    let keys: Vec<&str> = result.manifest.routes.keys().map(String::as_str).collect();
+    let mut expected: Vec<&str> = scan.routes.iter().map(|r| r.route.as_str()).collect();
+    expected.sort_unstable();
+    assert_eq!(keys, expected);
+    for key in ["/notes/[id]", "/notes/_layout", "/_layout", "/index", "/(a)/twin", "/(b)/twin", "/files/[...rest]"] {
+        let chunk = &result.manifest.routes[key];
+        assert!(chunk.starts_with("assets/route-") && result.manifest.files.contains_key(chunk), "{key}: {chunk}");
+    }
+    // The chunk of a route is the file that holds its code.
+    let note = std::fs::read_to_string(out.join(&result.manifest.routes["/notes/[id]"])).unwrap();
+    assert!(note.contains("MARKER_NOTE_PAGE"));
+    let layout = std::fs::read_to_string(out.join(&result.manifest.routes["/notes/_layout"])).unwrap();
+    assert!(layout.contains("MARKER_NOTES_LAYOUT"));
+    // Two routes with one URL have two chunks.
+    assert_ne!(result.manifest.routes["/(a)/twin"], result.manifest.routes["/(b)/twin"]);
+}
+
+// Determinism.
+
+/// Builds `make`'s app twice: at two paths that differ in depth and in name, into two directories, and
+/// compares every byte, `build.json` included.
+async fn assert_deterministic(what: &str, make: impl Fn(&Path), source_maps: SourceMaps, env: BTreeMap<String, String>) {
+    let first_root = tempfile::tempdir().unwrap();
+    let second_root = tempfile::tempdir().unwrap();
+    let first_app = first_root.path().join("app");
+    let second_app = second_root.path().join("some/deeper/place/with-another-name");
+    std::fs::create_dir_all(&second_app).unwrap();
+    make(&first_app);
+    make(&second_app);
+    let (first_out, second_out) = (first_root.path().join("build-one"), second_root.path().join("x/build-two"));
+    let options = BuildOptions { minify: true, source_maps, env };
+    let first = ferrobase_build::build_web(&first_app, &first_out, &options).await.unwrap();
+    let second = ferrobase_build::build_web(&second_app, &second_out, &options).await.unwrap();
+    let (a, b) = (walk(&first_out), walk(&second_out));
+    assert_same_trees(what, &a, &b);
+    assert_eq!(first.manifest, second.manifest, "{what}");
+    assert_eq!(first.warnings, second.warnings, "{what}");
+    assert_no_path(&a, &[first_root.path(), second_root.path(), &std::env::temp_dir()]);
+    assert!(a.contains_key("build.json"));
+}
+
+fn env_pairs(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+    pairs.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect()
+}
+
+#[tokio::test]
+async fn two_builds_of_the_routes_fixture_at_two_paths_are_byte_identical() {
+    assert_deterministic("routes served", |app| fixture_app("fixture-routes", app), SourceMaps::Served, BTreeMap::new()).await;
+    assert_deterministic("routes none", |app| fixture_app("fixture-routes", app), SourceMaps::None, BTreeMap::new()).await;
+}
+
+#[tokio::test]
+async fn two_builds_of_the_env_fixture_at_two_paths_are_byte_identical() {
+    let env = env_pairs(&[("FERROBASE_PUBLIC_EXTRA", "one"), ("SECRET", "never")]);
+    assert_deterministic("env", |app| fixture_app("fixture-env", app), SourceMaps::Served, env).await;
+}
+
+#[tokio::test]
+async fn two_builds_of_the_css_and_assets_fixture_at_two_paths_are_byte_identical() {
+    assert_deterministic("css", |app| fixture_app("fixture-css", app), SourceMaps::Served, BTreeMap::new()).await;
+}
+
+#[tokio::test]
+async fn two_builds_of_the_uniwind_fixture_at_two_paths_are_byte_identical() {
+    assert_deterministic("uniwind", uniwind_app, SourceMaps::Served, BTreeMap::new()).await;
+}
+
+#[tokio::test]
+async fn the_source_map_directory_is_not_part_of_the_output_or_the_build_id() {
+    let root = tempfile::tempdir().unwrap();
+    let app = root.path().join("app");
+    tiny_app(&app, &[("app/index.tsx", PAGE)]);
+    let (out_a, out_b) = (root.path().join("out-a"), root.path().join("out-b"));
+    let a = ferrobase_build::build_web(&app, &out_a, &options(true, SourceMaps::Directory(root.path().join("maps-a")))).await.unwrap();
+    let b =
+        ferrobase_build::build_web(&app, &out_b, &options(true, SourceMaps::Directory(root.path().join("deeper/maps-b")))).await.unwrap();
+    assert_eq!(a.manifest, b.manifest);
+    assert_same_trees("directories", &walk(&out_a), &walk(&out_b));
+    assert_same_trees("map directories", &walk(&root.path().join("maps-a")), &walk(&root.path().join("deeper/maps-b")));
+}
+
+// The build id.
+
+async fn id_of(app: &Path, out: &Path, options: &BuildOptions) -> String {
+    ferrobase_build::build_web(app, out, options).await.unwrap().manifest.build_id
+}
+
+#[tokio::test]
+async fn the_build_id_follows_the_content_and_the_options_and_nothing_else() {
+    let root = tempfile::tempdir().unwrap();
+    let app = root.path().join("app");
+    tiny_app(&app, &[("app/index.tsx", PAGE)]);
+    let base = options(true, SourceMaps::None);
+    let first = id_of(&app, &root.path().join("o1"), &base).await;
+    assert_eq!(first, id_of(&app, &root.path().join("o2"), &base).await, "the same inputs");
+    // A copy of the app at another path, built in a directory with another name.
+    let copy = root.path().join("elsewhere/copy");
+    tiny_app(&copy, &[("app/index.tsx", PAGE)]);
+    assert_eq!(first, id_of(&copy, &root.path().join("o3"), &base).await, "the same inputs at another path");
+    // A lock file that changes no output does not change the id: the id follows the output.
+    write(&app, "pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
+    assert_eq!(first, id_of(&app, &root.path().join("o4"), &base).await);
+    // The options that change the output.
+    assert_ne!(first, id_of(&app, &root.path().join("o5"), &options(false, SourceMaps::None)).await, "minify");
+    assert_ne!(first, id_of(&app, &root.path().join("o6"), &options(true, SourceMaps::Served)).await, "source maps served");
+    let directory = id_of(&app, &root.path().join("o7"), &options(true, SourceMaps::Directory(root.path().join("m")))).await;
+    assert_ne!(first, directory, "source maps in a directory");
+    // A public env value, even one that the code does not use, changes the id.
+    let mut with_env = base.clone();
+    with_env.env = env_pairs(&[("FERROBASE_PUBLIC_UNUSED", "1")]);
+    assert_ne!(first, id_of(&app, &root.path().join("o8"), &with_env).await, "a public env value");
+    // A server-only value does not.
+    with_env.env = env_pairs(&[("SECRET_VALUE", "1")]);
+    assert_eq!(first, id_of(&app, &root.path().join("o9"), &with_env).await, "a value that is not public");
+    // A source file.
+    write(&app, "app/index.tsx", "export default function Page() { return 'MARKER_CHANGED' }\n");
+    assert_ne!(first, id_of(&app, &root.path().join("o10"), &base).await, "a source file");
+    // A public file.
+    write(&app, "public/robots.txt", "ok");
+    let with_public = id_of(&app, &root.path().join("o11"), &base).await;
+    write(&app, "public/robots.txt", "changed");
+    assert_ne!(with_public, id_of(&app, &root.path().join("o12"), &base).await, "a public file");
+}
+
+// Safe writing.
+
+fn good_app(root: &Path) -> PathBuf {
+    let app = root.join("app");
+    tiny_app(&app, &[("app/index.tsx", PAGE), ("public/keep.txt", "keep")]);
+    app
+}
+
+#[tokio::test]
+async fn a_failed_build_leaves_the_previous_output_byte_identical_and_no_temporary_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let app = good_app(root.path());
+    let out = root.path().join("site");
+    ferrobase_build::build_web(&app, &out, &options(true, SourceMaps::Served)).await.unwrap();
+    let before = (walk(&out), dirs(&out));
+    let siblings = names(root.path());
+    // Failures at different steps: a CSS error (after the bundle), a public path that collides with a
+    // file of the build (after the stylesheet, the last step before the manifest), a route error (before).
+    let failures: [(&str, &str, &str); 3] = [
+        ("app/_layout.tsx", "import './broken.css'\nexport default function L() { return null }\n", "broken.css"),
+        ("public/assets/clash.txt", "x", "public/assets"),
+        ("app/index.ts", PAGE, "index"),
+    ];
+    for (name, text, needle) in failures {
+        write(&app, name, text);
+        write(&app, "app/broken.css", ".a { color: red; } }}} @@");
+        let error = ferrobase_build::build_web(&app, &out, &options(true, SourceMaps::Served)).await.unwrap_err();
+        assert!(error.to_string().contains(needle), "{name}: {error}");
+        assert_same_trees(name, &before.0, &walk(&out));
+        assert_eq!(before.1, dirs(&out), "{name}");
+        assert_eq!(siblings, names(root.path()), "{name}: a temporary directory is left");
+        std::fs::remove_file(app.join(name)).unwrap();
+        std::fs::remove_file(app.join("app/broken.css")).unwrap();
+    }
+    // The previous output still verifies and serves as before.
+    read_manifest(&out).unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_first_build_leaves_nothing_behind() {
+    let root = tempfile::tempdir().unwrap();
+    let app = good_app(root.path());
+    write(&app, "app/_layout.tsx", "import './broken.css'\nexport default function L() { return null }\n");
+    write(&app, "app/broken.css", ".a { color: red; } }}} @@");
+    let out = root.path().join("new/site");
+    ferrobase_build::build_web(&app, &out, &options(true, SourceMaps::None)).await.unwrap_err();
+    assert!(!out.exists());
+    assert_eq!(names(&root.path().join("new")), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_build_replaces_the_output_as_a_whole_and_a_removed_public_file_is_gone() {
+    let root = tempfile::tempdir().unwrap();
+    let app = good_app(root.path());
+    write(&app, "public/gone.txt", "soon");
+    write(&app, "public/dir/deep.txt", "deep");
+    let out = root.path().join("site");
+    let first = ferrobase_build::build_web(&app, &out, &options(true, SourceMaps::None)).await.unwrap();
+    assert!(out.join("gone.txt").is_file() && out.join("dir/deep.txt").is_file());
+    std::fs::remove_file(app.join("public/gone.txt")).unwrap();
+    std::fs::remove_dir_all(app.join("public/dir")).unwrap();
+    write(&app, "app/index.tsx", "export default function Page() { return 'MARKER_SECOND' }\n");
+    let second = ferrobase_build::build_web(&app, &out, &options(true, SourceMaps::None)).await.unwrap();
+    assert!(!out.join("gone.txt").exists() && !out.join("dir").exists());
+    assert!(!second.manifest.files.contains_key("gone.txt"));
+    // The old hashed chunk is gone too, and the directory holds exactly the new files.
+    let old_route = first.manifest.files.keys().find(|n| n.contains("route-index")).unwrap();
+    assert!(!out.join(old_route).exists());
+    let mut on_disk: Vec<String> = walk(&out).into_keys().collect();
+    on_disk.retain(|n| n != "build.json");
+    assert_eq!(on_disk, second.manifest.files.keys().cloned().collect::<Vec<_>>());
+    assert_eq!(names(root.path()), ["app", "site"]);
+}
+
+#[tokio::test]
+async fn a_build_writes_to_a_hidden_sibling_and_a_killed_build_leaves_only_names_that_the_next_build_removes() {
+    let root = tempfile::tempdir().unwrap();
+    let app = good_app(root.path());
+    let out = root.path().join("site");
+    // What a killed build leaves: a half-written directory and a replaced one.
+    write(root.path(), ".site.building-4242/assets/half.js", "half");
+    write(root.path(), ".site.old-17/index.html", "old");
+    // Names that are not this build's: they stay.
+    write(root.path(), ".site.keep/x.txt", "mine");
+    write(root.path(), ".site.building/x.txt", "mine");
+    write(root.path(), ".sitex.building-1/x.txt", "mine");
+    write(root.path(), ".other.building-1/x.txt", "mine");
+    write(root.path(), "site.building-1/x.txt", "mine");
+    ferrobase_build::build_web(&app, &out, &options(true, SourceMaps::None)).await.unwrap();
+    assert_eq!(
+        names(root.path()),
+        [".other.building-1", ".site.building", ".site.keep", ".sitex.building-1", "app", "site", "site.building-1"]
+    );
+    assert!(out.join("build.json").is_file());
+}
+
+#[tokio::test]
+async fn a_directory_that_is_not_a_build_is_never_replaced() {
+    let root = tempfile::tempdir().unwrap();
+    let app = good_app(root.path());
+    let out = root.path().join("mine");
+    write(&out, "notes.txt", "my notes");
+    write(&out, "docs/a.md", "# a");
+    let before = walk(&out);
+    let error = ferrobase_build::build_web(&app, &out, &options(true, SourceMaps::None)).await.unwrap_err();
+    assert!(matches!(error, BuildError::OutputNotABuild { .. }), "{error}");
+    let text = error.to_string();
+    assert!(text.contains("is not empty and is not a Ferrobase build; choose another directory"), "{text}");
+    assert!(text.contains(&*out.to_string_lossy()), "{text}");
+    assert_same_trees("refused", &before, &walk(&out));
+    assert_eq!(names(root.path()), ["app", "mine"]);
+    // An index.html and an assets directory of another tool are no Ferrobase build either.
+    write(&out, "index.html", "<html>mine</html>");
+    write(&out, "assets/site.css", "a{}");
+    let error = ferrobase_build::build_web(&app, &out, &options(true, SourceMaps::None)).await.unwrap_err();
+    assert!(matches!(error, BuildError::OutputNotABuild { .. }), "{error}");
+    assert!(out.join("notes.txt").is_file() && out.join("assets/site.css").is_file());
+    // The working directory and the home directory are such directories.
+    let error = ferrobase_build::build_web(&app, &root.path().join("app/.."), &options(true, SourceMaps::None)).await.unwrap_err();
+    assert!(matches!(error, BuildError::OutputNotABuild { .. } | BuildError::OutputDir { .. }), "{error}");
+}
+
+#[tokio::test]
+async fn an_output_that_is_a_file_a_symlink_or_around_the_app_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let app = good_app(root.path());
+    write(root.path(), "file", "x");
+    let error = ferrobase_build::build_web(&app, &root.path().join("file"), &options(true, SourceMaps::None)).await.unwrap_err();
+    assert!(matches!(error, BuildError::OutputDir { .. }), "{error}");
+    std::fs::create_dir(root.path().join("real")).unwrap();
+    std::os::unix::fs::symlink(root.path().join("real"), root.path().join("link")).unwrap();
+    let error = ferrobase_build::build_web(&app, &root.path().join("link"), &options(true, SourceMaps::None)).await.unwrap_err();
+    assert!(matches!(error, BuildError::OutputDir { .. }), "{error}");
+    assert!(names(&root.path().join("real")).is_empty());
+    // A directory with a build.json that holds the app, or is the app, would delete the app.
+    let outer = tempfile::tempdir().unwrap();
+    let inner_app = good_app(outer.path());
+    write(outer.path(), "build.json", "{}");
+    let error = ferrobase_build::build_web(&inner_app, outer.path(), &options(true, SourceMaps::None)).await.unwrap_err();
+    assert!(matches!(&error, BuildError::OutputDir { reason, .. } if reason.contains("app")), "{error}");
+    write(&inner_app, "build.json", "{}");
+    let error = ferrobase_build::build_web(&inner_app, &inner_app, &options(true, SourceMaps::None)).await.unwrap_err();
+    assert!(matches!(&error, BuildError::OutputDir { reason, .. } if reason.contains("app")), "{error}");
+    assert!(inner_app.join("app/index.tsx").is_file());
+}
+
+#[tokio::test]
+async fn an_earlier_output_of_the_thin_slice_without_a_manifest_is_replaced() {
+    let root = tempfile::tempdir().unwrap();
+    let app = good_app(root.path());
+    let out = root.path().join("web");
+    // What the build wrote before there was a manifest: `index.html` of One's SPA, and `assets/`.
+    write(&out, "index.html", "<!DOCTYPE html><html><head><script>globalThis['__vxrnIsSPA'] = true</script></head></html>");
+    write(&out, "assets/entry-old.js", "old");
+    write(&out, "stale.txt", "a public file of that build");
+    ferrobase_build::build_web(&app, &out, &options(true, SourceMaps::None)).await.unwrap();
+    assert!(!out.join("assets/entry-old.js").exists() && !out.join("stale.txt").exists());
+    read_manifest(&out).unwrap();
+    // An empty directory is fine too, and so is a directory with a build.json and anything else.
+    let empty = root.path().join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    ferrobase_build::build_web(&app, &empty, &options(true, SourceMaps::None)).await.unwrap();
+    write(&empty, "extra.txt", "x");
+    ferrobase_build::build_web(&app, &empty, &options(true, SourceMaps::None)).await.unwrap();
+    assert!(!empty.join("extra.txt").exists());
+}
+
+// Source maps.
+
+fn map_of(out: &Path, name: &str) -> serde_json::Value {
+    serde_json::from_slice(&std::fs::read(out.join(format!("{name}.map"))).unwrap()).unwrap()
+}
+
+fn sources_of(map: &serde_json::Value) -> Vec<String> {
+    map["sources"].as_array().unwrap().iter().map(|s| s.as_str().unwrap().to_string()).collect()
+}
+
+/// A map is a version 3 map whose `sources` are app-relative with forward slashes and no machine path, and
+/// whose `sourcesContent` is there for each source.
+fn assert_clean_map(name: &str, map: &serde_json::Value, machine: &[&Path]) {
+    assert_eq!(map["version"], 3, "{name}");
+    let sources = sources_of(map);
+    assert!(!sources.is_empty(), "{name}");
+    for source in &sources {
+        assert!(!source.starts_with('/') && !source.contains('\\') && !source.contains('\0') && !source.contains(':'), "{name}: {source}");
+        for path in machine {
+            for form in [path.to_path_buf(), path.canonicalize().unwrap()] {
+                assert!(!source.contains(&*form.to_string_lossy()), "{name}: {source}");
+            }
+        }
+    }
+    let contents = map["sourcesContent"].as_array().unwrap_or_else(|| panic!("{name}: no sourcesContent"));
+    assert_eq!(contents.len(), sources.len(), "{name}");
+    assert!(contents.iter().all(|c| c.as_str().is_some_and(|text| !text.is_empty())), "{name}: a source has no content");
+}
+
+/// The line and the column (bytes), from 0, of the byte `offset` of `text`.
+fn position(text: &str, offset: usize) -> (u32, u32) {
+    let line = text[..offset].matches('\n').count();
+    let column = offset - text[..offset].rfind('\n').map_or(0, |n| n + 1);
+    (u32::try_from(line).unwrap(), u32::try_from(column).unwrap())
+}
+
+fn scripts_and_styles(files: &BTreeMap<String, Vec<u8>>) -> Vec<String> {
+    files.keys().filter(|n| n.starts_with("assets/") && (n.ends_with(".js") || n.ends_with(".css"))).cloned().collect()
+}
+
+#[tokio::test]
+async fn served_maps_are_beside_their_files_with_the_comment_and_listed_in_the_manifest() {
+    let root = tempfile::tempdir().unwrap();
+    let app = root.path().join("app");
+    fixture_app("fixture-routes", &app);
+    let css_app = root.path().join("css-app");
+    fixture_app("fixture-css", &css_app);
+    for (app, out) in [(&app, root.path().join("out-routes")), (&css_app, root.path().join("out-css"))] {
+        for minify in [true, false] {
+            let result = ferrobase_build::build_web(app, &out, &options(minify, SourceMaps::Served)).await.unwrap();
+            let files = walk(&out);
+            let code = scripts_and_styles(&files);
+            assert!(code.len() > 3, "{code:?}");
+            for name in &code {
+                let map_name = format!("{name}.map");
+                assert!(result.manifest.files.contains_key(&map_name), "{map_name} is not listed");
+                let text = String::from_utf8(files[name].clone()).unwrap();
+                let base = map_name.rsplit('/').next().unwrap();
+                let comment =
+                    if name.ends_with(".css") { format!("/*# sourceMappingURL={base} */") } else { format!("//# sourceMappingURL={base}") };
+                assert!(text.trim_end().ends_with(&comment), "{name} does not end with {comment}");
+                assert_clean_map(&map_name, &map_of(&out, name), &[root.path()]);
+            }
+            // Only maps of files that exist.
+            for name in files.keys().filter(|n| n.ends_with(".map")) {
+                assert!(files.contains_key(name.strip_suffix(".map").unwrap()), "{name}");
+            }
+            assert_no_path(&files, &[root.path()]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_sources_of_a_map_are_the_apps_files_and_its_packages_with_their_content() {
+    let root = tempfile::tempdir().unwrap();
+    let app = root.path().join("app");
+    fixture_app("fixture-routes", &app);
+    let out = root.path().join("out");
+    let result = ferrobase_build::build_web(&app, &out, &options(true, SourceMaps::Served)).await.unwrap();
+    let chunk = &result.manifest.routes["/notes/[id]"];
+    let map = map_of(&out, chunk);
+    let sources = sources_of(&map);
+    let index = sources.iter().position(|s| s == "app/notes/[id].tsx").unwrap_or_else(|| panic!("{sources:?}"));
+    assert!(map["sourcesContent"][index].as_str().unwrap().contains("MARKER_NOTE_PAGE"));
+    assert!(sources.iter().any(|s| s == "packages/notes/schema.ts"), "{sources:?}");
+    // A library's file is named from its node_modules directory.
+    let all: Vec<String> = result
+        .manifest
+        .files
+        .keys()
+        .filter(|n| n.ends_with(".js.map"))
+        .flat_map(|n| sources_of(&map_of(&out, &n[..n.len() - 4])))
+        .collect();
+    assert!(all.iter().any(|s| s.starts_with("node_modules/react")), "{:?}", &all[..all.len().min(20)]);
+    // The minified chunk still maps its code to the right file: find a marker in the generated code.
+    let code = std::fs::read_to_string(out.join(chunk)).unwrap();
+    let offset = code.find("MARKER_NOTE_PAGE").expect("the marker is in the chunk");
+    let (line, column) = position(&code, offset);
+    let map_text = std::fs::read_to_string(out.join(format!("{chunk}.map"))).unwrap();
+    let sourcemap = oxc_sourcemap::SourceMap::from_json_string(&map_text).unwrap();
+    let table = sourcemap.generate_lookup_table();
+    let token = sourcemap.lookup_token(&table, line, column).expect("a token at the marker");
+    let source = sourcemap.get_source(token.get_source_id().unwrap()).unwrap();
+    assert_eq!(source, "app/notes/[id].tsx");
+}
+
+#[tokio::test]
+async fn the_stylesheet_map_names_each_css_file_and_stays_right_after_a_rewritten_url() {
+    let root = tempfile::tempdir().unwrap();
+    let app = root.path().join("app");
+    fixture_app("fixture-css", &app);
+    let out = root.path().join("out");
+    let result = ferrobase_build::build_web(&app, &out, &options(true, SourceMaps::Served)).await.unwrap();
+    let sheet = &result.manifest.styles[0];
+    let map = map_of(&out, sheet);
+    let sources = sources_of(&map);
+    for expected in ["app/layout.css", "app/fonts.css"] {
+        assert!(sources.iter().any(|s| s == expected), "{expected} is not in {sources:?}");
+    }
+    assert!(sources.iter().all(|s| !s.starts_with('/')), "{sources:?}");
+    // `.imported-rule` comes after two `url()`s that the build rewrote (a font and an image), on one line.
+    let css = std::fs::read_to_string(out.join(sheet)).unwrap();
+    assert!(css.contains("/assets/"), "{css}");
+    let offset = css.find(".imported-rule").unwrap();
+    let (line, column) = position(&css, offset);
+    let map_text = std::fs::read_to_string(out.join(format!("{sheet}.map"))).unwrap();
+    let sourcemap = oxc_sourcemap::SourceMap::from_json_string(&map_text).unwrap();
+    let table = sourcemap.generate_lookup_table();
+    let token = sourcemap.lookup_token(&table, line, column).expect("a token at the rule");
+    assert_eq!(sourcemap.get_source(token.get_source_id().unwrap()).unwrap(), "app/fonts.css");
+    let css_source = sourcemap.get_source_content(token.get_source_id().unwrap()).unwrap();
+    assert!(css_source.contains(".imported-rule"));
+}
+
+#[tokio::test]
+async fn a_map_directory_gets_the_maps_under_the_same_paths_and_the_output_has_no_comment() {
+    let root = tempfile::tempdir().unwrap();
+    let app = root.path().join("app");
+    fixture_app("fixture-css", &app);
+    let (out, maps) = (root.path().join("out"), root.path().join("maps"));
+    let result = ferrobase_build::build_web(&app, &out, &options(true, SourceMaps::Directory(maps.clone()))).await.unwrap();
+    let files = walk(&out);
+    assert!(holds(&files, "sourceMappingURL").is_empty(), "{:?}", holds(&files, "sourceMappingURL"));
+    assert!(files.keys().all(|n| !n.ends_with(".map")), "{:?}", files.keys().collect::<Vec<_>>());
+    assert!(result.manifest.files.keys().all(|n| !n.ends_with(".map")));
+    let in_maps = walk(&maps);
+    let expected: Vec<String> = scripts_and_styles(&files).iter().map(|n| format!("{n}.map")).collect();
+    assert_eq!(in_maps.keys().cloned().collect::<Vec<_>>(), expected);
+    for name in &expected {
+        assert_clean_map(name, &map_of(&maps, name.strip_suffix(".map").unwrap()), &[root.path()]);
+    }
+    assert_no_path(&in_maps, &[root.path()]);
+    // A second build replaces the maps of the first: no map of an old file stays.
+    write(&app, "app/layout.css", ".changed { color: red }\n");
+    ferrobase_build::build_web(&app, &out, &options(true, SourceMaps::Directory(maps.clone()))).await.unwrap();
+    let again = walk(&maps);
+    assert_eq!(
+        again.keys().cloned().collect::<Vec<_>>(),
+        scripts_and_styles(&walk(&out)).iter().map(|n| format!("{n}.map")).collect::<Vec<_>>()
+    );
+    assert_eq!(names(root.path()), ["app", "maps", "out"]);
+}
+
+#[tokio::test]
+async fn no_source_maps_means_no_map_and_no_comment() {
+    let root = tempfile::tempdir().unwrap();
+    let app = root.path().join("app");
+    fixture_app("fixture-css", &app);
+    let out = root.path().join("out");
+    ferrobase_build::build_web(&app, &out, &options(true, SourceMaps::None)).await.unwrap();
+    let files = walk(&out);
+    assert!(files.keys().all(|n| !n.ends_with(".map")));
+    assert!(holds(&files, "sourceMappingURL").is_empty());
+    assert_eq!(names(root.path()), ["app", "out"]);
+}
+
+#[tokio::test]
+async fn a_map_directory_that_is_not_a_map_directory_or_is_around_the_output_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let app = good_app(root.path());
+    let out = root.path().join("out");
+    ferrobase_build::build_web(&app, &out, &options(true, SourceMaps::None)).await.unwrap();
+    let before = walk(&out);
+    // Inside the output, equal to it, and holding it.
+    for maps in [out.join("maps"), out.clone(), root.path().to_path_buf()] {
+        let error = ferrobase_build::build_web(&app, &out, &options(true, SourceMaps::Directory(maps.clone()))).await.unwrap_err();
+        assert!(matches!(error, BuildError::SourceMapsDir { .. }), "{}: {error}", maps.display());
+        assert_same_trees("the output after a refused map directory", &before, &walk(&out));
+    }
+    // A directory with files that are no maps.
+    let maps = root.path().join("mine");
+    write(&maps, "notes.txt", "my notes");
+    let error = ferrobase_build::build_web(&app, &out, &options(true, SourceMaps::Directory(maps.clone()))).await.unwrap_err();
+    assert!(matches!(error, BuildError::SourceMapsDir { .. }), "{error}");
+    assert!(maps.join("notes.txt").is_file());
+    assert_same_trees("the output after a refused map directory", &before, &walk(&out));
+    assert_eq!(names(root.path()), ["app", "mine", "out"]);
+}
+
+#[tokio::test]
+async fn a_secret_of_an_env_file_is_in_no_map() {
+    const SECRET: &str = "abc123xyzSECRET";
+    let root = tempfile::tempdir().unwrap();
+    let app = root.path().join("app");
+    tiny_app(
+        &app,
+        &[
+            ("app/index.tsx", "export default function Page() { return process.env.SECRET_TOKEN + process.env.FERROBASE_PUBLIC_X }\n"),
+            (".env", &format!("SECRET_TOKEN={SECRET}\nFERROBASE_PUBLIC_X=shown\n")),
+            (".env.production", &format!("OTHER={SECRET}\n")),
+        ],
+    );
+    for (name, source_maps) in [("served", SourceMaps::Served), ("directory", SourceMaps::Directory(root.path().join("maps")))] {
+        let out = root.path().join(format!("out-{name}"));
+        ferrobase_build::build_web(&app, &out, &options(false, source_maps)).await.unwrap();
+        let mut all = walk(&out);
+        all.extend(
+            if root.path().join("maps").exists() { walk(&root.path().join("maps")) } else { BTreeMap::new() }
+                .into_iter()
+                .map(|(n, b)| (format!("maps/{n}"), b)),
+        );
+        assert!(holds(&all, SECRET).is_empty(), "{name}: {:?}", holds(&all, SECRET));
+        assert!(all.keys().any(|n| n.ends_with(".map")));
+        // The maps do not name an env file as a source.
+        for (map_name, bytes) in all.iter().filter(|(n, _)| n.ends_with(".map")) {
+            let map: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+            assert!(sources_of(&map).iter().all(|s| !s.rsplit('/').next().unwrap().starts_with(".env")), "{map_name}");
+        }
+    }
+}
+
+// read_manifest.
+
+/// A built output and a directory to damage: a copy of it.
+async fn built_copy() -> (tempfile::TempDir, PathBuf, WebOutput) {
+    let root = tempfile::tempdir().unwrap();
+    let app = good_app(root.path());
+    write(&app, "app/other.tsx", PAGE);
+    let out = root.path().join("out");
+    let result = ferrobase_build::build_web(&app, &out, &options(true, SourceMaps::Served)).await.unwrap();
+    let copy = root.path().join("copy");
+    copy_tree(&out, &copy);
+    read_manifest(&copy).unwrap();
+    (root, copy, result)
+}
+
+fn rewrite_manifest(dir: &Path, change: impl FnOnce(&mut serde_json::Value)) {
+    let mut value = manifest_json(dir);
+    change(&mut value);
+    std::fs::write(dir.join("build.json"), serde_json::to_string_pretty(&value).unwrap() + "\n").unwrap();
+}
+
+#[tokio::test]
+async fn read_manifest_refuses_a_file_that_changed_after_the_build() {
+    let (_root, dir, result) = built_copy().await;
+    let victim = result.manifest.routes.values().next().unwrap().clone();
+    let original = std::fs::read(dir.join(&victim)).unwrap();
+    // The same size, another byte.
+    let mut changed = original.clone();
+    changed[0] ^= 1;
+    std::fs::write(dir.join(&victim), &changed).unwrap();
+    let error = read_manifest(&dir).unwrap_err();
+    assert!(matches!(&error, ManifestError::Mismatch { file, .. } if *file == victim), "{error}");
+    assert!(error.to_string().contains(&victim) && error.to_string().contains("sha256"), "{error}");
+    // Another size.
+    std::fs::write(dir.join(&victim), &original[1..]).unwrap();
+    let error = read_manifest(&dir).unwrap_err();
+    assert!(matches!(&error, ManifestError::Mismatch { file, .. } if *file == victim), "{error}");
+    assert!(error.to_string().contains("size"), "{error}");
+    std::fs::write(dir.join(&victim), &original).unwrap();
+    read_manifest(&dir).unwrap();
+    // The index and a public file are checked as well.
+    for name in ["index.html", "keep.txt"] {
+        let text = std::fs::read(dir.join(name)).unwrap();
+        let mut changed = text.clone();
+        *changed.last_mut().unwrap() ^= 1;
+        std::fs::write(dir.join(name), changed).unwrap();
+        assert!(matches!(read_manifest(&dir).unwrap_err(), ManifestError::Mismatch { file, .. } if file == name));
+        std::fs::write(dir.join(name), text).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn read_manifest_refuses_a_missing_file_an_extra_file_and_a_file_that_is_no_regular_file() {
+    let (_root, dir, result) = built_copy().await;
+    let entry = result.manifest.entry.clone();
+    let bytes = std::fs::read(dir.join(&entry)).unwrap();
+    std::fs::remove_file(dir.join(&entry)).unwrap();
+    let error = read_manifest(&dir).unwrap_err();
+    assert!(matches!(&error, ManifestError::Missing { file } if *file == entry), "{error}");
+    std::fs::write(dir.join(&entry), &bytes).unwrap();
+    // A file under assets/ that the manifest does not list; and one beside index.html.
+    for extra in ["assets/extra.js", "assets/deep/er/extra.js", "extra.html"] {
+        write(&dir, extra, "x");
+        let error = read_manifest(&dir).unwrap_err();
+        assert!(matches!(&error, ManifestError::Unlisted { file } if file == extra), "{extra}: {error}");
+        std::fs::remove_file(dir.join(extra)).unwrap();
+    }
+    // A symlink in place of a listed file.
+    std::fs::remove_file(dir.join(&entry)).unwrap();
+    std::os::unix::fs::symlink(dir.join("index.html"), dir.join(&entry)).unwrap();
+    assert!(matches!(read_manifest(&dir).unwrap_err(), ManifestError::NotAFile { .. }));
+    std::fs::remove_file(dir.join(&entry)).unwrap();
+    std::fs::write(dir.join(&entry), &bytes).unwrap();
+    read_manifest(&dir).unwrap();
+    // No build.json, and one that is no JSON.
+    let manifest_text = std::fs::read(dir.join("build.json")).unwrap();
+    std::fs::remove_file(dir.join("build.json")).unwrap();
+    let error = read_manifest(&dir).unwrap_err();
+    assert!(matches!(&error, ManifestError::Read { file, .. } if file == "build.json"), "{error}");
+    std::fs::write(dir.join("build.json"), "{ not json").unwrap();
+    assert!(matches!(read_manifest(&dir).unwrap_err(), ManifestError::Invalid { .. }));
+    std::fs::write(dir.join("build.json"), manifest_text).unwrap();
+    read_manifest(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn read_manifest_refuses_an_unknown_key_and_an_unknown_format_version() {
+    let (_root, dir, _) = built_copy().await;
+    rewrite_manifest(&dir, |m| m["extra"] = serde_json::json!(1));
+    let error = read_manifest(&dir).unwrap_err();
+    assert!(matches!(&error, ManifestError::Invalid { reason } if reason.contains("extra")), "{error}");
+    for version in [serde_json::json!(2), serde_json::json!(0), serde_json::json!("1"), serde_json::json!(null)] {
+        let (_root, dir, _) = built_copy().await;
+        rewrite_manifest(&dir, |m| m["formatVersion"] = version.clone());
+        let error = read_manifest(&dir).unwrap_err();
+        assert!(matches!(error, ManifestError::UnsupportedVersion { .. } | ManifestError::Invalid { .. }), "{version}: {error}");
+        assert!(error.to_string().contains("formatVersion"), "{error}");
+        if version == serde_json::json!(2) {
+            assert!(error.to_string().contains("supports formatVersion 1"), "{error}");
+        }
+    }
+    // A missing key, and a hash that is no hash.
+    let (_root, dir, _) = built_copy().await;
+    rewrite_manifest(&dir, |m| {
+        m.as_object_mut().unwrap().remove("entry");
+    });
+    assert!(matches!(read_manifest(&dir).unwrap_err(), ManifestError::Invalid { .. }));
+    let (_root, dir, _) = built_copy().await;
+    rewrite_manifest(&dir, |m| m["files"]["index.html"]["sha256"] = serde_json::json!("ABC"));
+    assert!(matches!(read_manifest(&dir).unwrap_err(), ManifestError::Invalid { .. } | ManifestError::Mismatch { .. }));
+}
+
+#[tokio::test]
+async fn read_manifest_refuses_a_path_that_could_leave_the_directory() {
+    let hostile = [
+        "../outside.txt",
+        "assets/../../outside.txt",
+        "/etc/passwd",
+        "assets//x.js",
+        "assets/./x.js",
+        "assets\\x.js",
+        "C:/x.js",
+        "",
+        "assets/",
+        "assets/x.js\0",
+        "build.json",
+    ];
+    for path in hostile {
+        let (root, dir, result) = built_copy().await;
+        write(root.path(), "outside.txt", "outside");
+        let entry = result.manifest.files["index.html"].clone();
+        rewrite_manifest(&dir, |m| {
+            m["files"][path] = serde_json::to_value(&entry).unwrap();
+        });
+        let error = read_manifest(&dir).unwrap_err();
+        assert!(matches!(&error, ManifestError::BadPath { .. }), "{path:?}: {error}");
+    }
+    // The entry, a style and a route are paths too, and must be listed files.
+    for key in ["entry", "styles", "routes"] {
+        let (_root, dir, _) = built_copy().await;
+        rewrite_manifest(&dir, |m| match key {
+            "entry" => m["entry"] = serde_json::json!("../outside.js"),
+            "styles" => m["styles"] = serde_json::json!(["/abs.css"]),
+            _ => m["routes"] = serde_json::json!({"/": "assets/nothing.js"}),
+        });
+        let error = read_manifest(&dir).unwrap_err();
+        assert!(
+            matches!(error, ManifestError::BadPath { .. } | ManifestError::Missing { .. } | ManifestError::NotListed { .. }),
+            "{key}: {error}"
+        );
+    }
+    // index.html must be listed.
+    let (_root, dir, _) = built_copy().await;
+    rewrite_manifest(&dir, |m| {
+        m["files"].as_object_mut().unwrap().remove("index.html");
+    });
+    let error = read_manifest(&dir).unwrap_err();
+    assert!(error.to_string().contains("index.html"), "{error}");
+}

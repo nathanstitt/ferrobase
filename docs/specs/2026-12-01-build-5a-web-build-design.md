@@ -51,7 +51,7 @@ An app directory, as in the thin slice: `app/` (One's file routes), `packages/<n
         <name>-<hash>.css
         <name>-<hash>.<ext>        images, fonts
     build.json                     the manifest (below)
-    maps/                          source maps, only with --source-maps
+    assets/<file>.map              source maps, only when they are served (serve at start)
 ```
 
 `build.json`:
@@ -68,7 +68,9 @@ An app directory, as in the thin slice: `app/` (One's file routes), `packages/<n
 ```
 
 - Every file name under `assets/` has a content hash. The same inputs give the same bytes and the same names on every machine (no timestamps, no absolute paths, a fixed order).
-- `buildId` is a hash of the app's source files, the lock file, the Ferrobase build-pipeline version and the build options. Part 5c uses the same idea for native bundle ids.
+- `buildId` is a SHA-256 over the Ferrobase build-pipeline version, the version of the build crate, the options that change the output (`minify` and the source-map mode, not the map directory), the public env values, and the path and SHA-256 of every output file except `build.json`. It follows the content of the output, not a list of input files: a list of inputs must name every file that a build reads (a source, a lock file, a package of `node_modules`, a `.env`, a font), and one that it misses would give two different builds one id. Equal outputs have equal ids, so a change of the lock file that changes no output does not change the id. It depends on no absolute path, no time and no machine. Part 5c uses the same idea for native bundle ids.
+- `files` lists every file of the output except `build.json`: `index.html`, everything under `assets/`, every copied `public/` file, and the source maps when they are in the output (`serve` at start). `routes` has one entry for each route file of the app, layouts included, keyed by One's route key.
+- Source maps of `--source-maps <dir>` are not in the output directory and not in `files`; the directory is replaced as a whole as the output is.
 
 ### Serving
 

@@ -20,6 +20,7 @@ walkdir.workspace = true
 sha2.workspace = true
 # Bundles and minifies the plain CSS of the web build; `bundler` resolves `@import`.
 lightningcss = { workspace = true, features = ["bundler"] }
+parcel_sourcemap.workspace = true
 # Tailwind CSS v4: the compile step (a Rust port of Tailwind's compiler) and the class-name scan.
 tailwind.workspace = true
 tailwind-scanner.workspace = true

@@ -90,7 +90,12 @@ impl Built {
 
 async fn try_build(dir: &tempfile::TempDir, minify: bool, env: &BTreeMap<String, String>) -> Result<Built, BuildError> {
     let out = tempfile::tempdir().unwrap();
-    let output = ferrobase_build::build_web(&app_path(dir), out.path(), minify, env).await?;
+    let output = ferrobase_build::build_web(
+        &app_path(dir),
+        out.path(),
+        &ferrobase_build::BuildOptions { minify, env: env.clone(), ..Default::default() },
+    )
+    .await?;
     let files = walk(out.path());
     // No file holds a path of this machine.
     for root in [dir.path().to_path_buf(), dir.path().canonicalize().unwrap(), out.path().to_path_buf(), out.path().canonicalize().unwrap()]

@@ -12,6 +12,7 @@ use std::{io::Write, path::Path, sync::Arc, time::Duration};
 
 use anyhow::{Context, bail};
 use app::App;
+use ferrobase_build::{BuildOptions, SourceMaps};
 use ferrobase_data::{CollectionName, Database, Options, User, UserId};
 use ferrobase_js::HookRuntime;
 use ferrobase_migrate::{PackageMigrations, ShapeCheckError, ShapeMismatch, check_shape, up};
@@ -30,12 +31,13 @@ pub async fn build(app_dir: &Path, out: &Path) -> anyhow::Result<()> {
     let app = App::load(app_dir).await?;
     // The bundle is built and loaded to check it; `serve` builds its own, so it is not written.
     build_server(&app).await?;
-    build_web(&app, out, true).await
+    build_web(&app, out, true, SourceMaps::None).await
 }
 
 /// Web build warnings go to stderr, one line each, and do not stop anything.
-async fn build_web(app: &App, out: &Path, minify: bool) -> anyhow::Result<()> {
-    let output = ferrobase_build::build_web(&app.dir, out, minify, &ferrobase_build::process_environment())
+async fn build_web(app: &App, out: &Path, minify: bool, source_maps: SourceMaps) -> anyhow::Result<()> {
+    let options = BuildOptions { minify, source_maps, env: ferrobase_build::process_environment() };
+    let output = ferrobase_build::build_web(&app.dir, out, &options)
         .await
         .with_context(|| format!("the web build of {} failed", app.dir.display()))?;
     for warning in output.warnings {
@@ -159,7 +161,7 @@ pub async fn serve(app_dir: &Path, data: &Path, port: u16, dev_users: &[UserId])
     let migrations = migrations_of(&app)?;
     // The web output is inside the data directory, which the lock holds.
     let web = data.join("web");
-    build_web(&app, &web, false).await?;
+    build_web(&app, &web, false, SourceMaps::Served).await?;
 
     let hub = Hub::new();
     let (hooks, load_failure) = hooks::factory(bundle, HOOK_TIME_LIMIT);

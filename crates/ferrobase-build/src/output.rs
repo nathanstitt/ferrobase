@@ -1,0 +1,722 @@
+//! The output of the web build as a product: the options, the manifest `build.json`, the safe write of
+//! the output directory, and the reader that verifies a prebuilt directory.
+//!
+//! **Safe write.** A build never writes into the output directory. It writes into a new directory beside
+//! it (`.<name>.building-<pid>-<n>`, the same parent, so that the last step is a rename on one file
+//! system), writes `build.json` last, and then swaps: the old output is renamed to `.<name>.old-...`, the
+//! new directory to `<name>`, and the old one is deleted. A failure before the swap deletes the new
+//! directory and leaves the output as it was. A build that is killed leaves a `.building-*` or `.old-*`
+//! directory; the next build removes the directories of exactly that pattern beside its output, and
+//! nothing else. The output directory must be absent, empty, or a Ferrobase build (it has a `build.json`,
+//! or it is the output of the thin slice: an `index.html` of the SPA and an `assets/` directory), so that
+//! `--out .` or `--out ~` can never delete files that are not the build's own.
+//!
+//! **Build id.** SHA-256 over the pipeline version, the version of this crate, the options that change the
+//! output (`minify`, the source map mode but not the directory), the public env pairs, and the sorted list
+//! of the path and SHA-256 of every output file except `build.json`. The id follows the content of the
+//! output, which is exact by construction: a list of input files would have to name every file that a
+//! build reads (a source, a lock file, a package of `node_modules`, a `.env`, a font) and one that it
+//! misses would give two different builds one id. Equal outputs have equal ids; the id depends on no
+//! absolute path, no time and no machine.
+use std::{
+    collections::BTreeMap,
+    io::Read,
+    path::{Component, Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+use sha2::{Digest, Sha256};
+
+use crate::{
+    env::BuildEnv,
+    error::{BuildError, io},
+};
+
+/// The version of the build pipeline. It is part of the build id: a change of the pipeline that changes
+/// the output for the same input must change this number.
+pub const PIPELINE_VERSION: u32 = 1;
+
+/// The `formatVersion` that this crate writes and reads.
+pub const FORMAT_VERSION: u32 = 1;
+
+/// The name of the manifest, in the output root.
+pub(crate) const MANIFEST_NAME: &str = "build.json";
+
+/// A string that the `index.html` of the SPA holds (One's flag for an SPA), which marks the output of the
+/// thin slice, which had no manifest.
+pub(crate) const SPA_MARKER: &str = "__vxrnIsSPA";
+
+/// Where `build_web` puts source maps.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum SourceMaps {
+    /// No source maps, and no `sourceMappingURL` comment.
+    #[default]
+    None,
+    /// A map for each `.js` and `.css` file, written to this directory under the same relative path as the
+    /// file (`assets/entry-ab12.js.map`). The files have no `sourceMappingURL` comment. The directory is
+    /// replaced as a whole, as the output is: it must be absent, empty, or hold `.map` files only, and it
+    /// must be neither inside the output nor around it.
+    Directory(PathBuf),
+    /// The maps are in the output, beside their files, with the comment. The manifest lists them.
+    Served,
+}
+
+/// The options of `build_web`.
+///
+/// The limit on the time of a build (`time_limit`) is not part of this version: the build does not
+/// enforce one yet.
+#[derive(Debug, Clone, Default)]
+pub struct BuildOptions {
+    /// Minify the JavaScript and the CSS.
+    pub minify: bool,
+    /// Where the source maps go.
+    pub source_maps: SourceMaps,
+    /// The environment of the build: the process environment (`process_environment`), or a map made for a
+    /// test. Only the names that start with `FERROBASE_PUBLIC_` reach the output.
+    pub env: BuildEnv,
+}
+
+/// The size and the SHA-256 of one file of the output.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileEntry {
+    /// The size in bytes.
+    pub bytes: u64,
+    /// The SHA-256 of the content, as 64 lower-case hex characters.
+    pub sha256: String,
+}
+
+/// The manifest of an output directory: `build.json`. The fields are in the order of the file, which is
+/// the order of their names.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct BuildManifest {
+    /// A hash of the build pipeline, the options and the content of the output.
+    pub build_id: String,
+    /// The entry chunk, relative to the output.
+    pub entry: String,
+    /// Every file of the output except `build.json`, by relative path with `/`.
+    pub files: BTreeMap<String, FileEntry>,
+    /// The version of this format: [`FORMAT_VERSION`].
+    pub format_version: u32,
+    /// One's route key (`/(tabs)/home`, `/notes/[id]`) to the chunk of the route, layouts included.
+    pub routes: BTreeMap<String, String>,
+    /// The stylesheets in link order.
+    pub styles: Vec<String>,
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The size and hash of the file at `path`, read in blocks.
+fn digest_file(path: &Path) -> std::io::Result<FileEntry> {
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    let mut bytes = 0u64;
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buffer[..n]);
+        bytes += n as u64;
+    }
+    Ok(FileEntry { bytes, sha256: hex(&hasher.finalize()) })
+}
+
+/// Adds one field to a hash, with its length first, so that no two lists of fields give one input.
+fn put(hasher: &mut Sha256, field: &str) {
+    hasher.update((field.len() as u64).to_be_bytes());
+    hasher.update(field.as_bytes());
+}
+
+/// The build id: see the module documentation.
+fn build_id(options: &BuildOptions, public_env: &[(String, String)], files: &BTreeMap<String, FileEntry>) -> String {
+    let mut hasher = Sha256::new();
+    put(&mut hasher, "ferrobase build id");
+    put(&mut hasher, &PIPELINE_VERSION.to_string());
+    put(&mut hasher, env!("CARGO_PKG_VERSION"));
+    put(&mut hasher, if options.minify { "minify" } else { "no minify" });
+    put(
+        &mut hasher,
+        match options.source_maps {
+            SourceMaps::None => "no maps",
+            SourceMaps::Directory(_) => "maps in a directory",
+            SourceMaps::Served => "maps served",
+        },
+    );
+    put(&mut hasher, &public_env.len().to_string());
+    for (name, value) in public_env {
+        put(&mut hasher, name);
+        put(&mut hasher, value);
+    }
+    put(&mut hasher, &files.len().to_string());
+    for (path, entry) in files {
+        put(&mut hasher, path);
+        put(&mut hasher, &entry.sha256);
+    }
+    hex(&hasher.finalize())
+}
+
+/// What `write_manifest` needs from the build besides the files.
+pub(crate) struct ManifestParts<'a> {
+    pub(crate) options: &'a BuildOptions,
+    pub(crate) public_env: &'a [(String, String)],
+    pub(crate) entry: String,
+    pub(crate) styles: Vec<String>,
+    pub(crate) routes: BTreeMap<String, String>,
+}
+
+/// Hashes every file under `dir`, makes the manifest and writes `build.json` into `dir`, last.
+pub(crate) fn write_manifest(dir: &Path, parts: ManifestParts<'_>) -> Result<BuildManifest, BuildError> {
+    let mut files = BTreeMap::new();
+    for entry in walkdir::WalkDir::new(dir).follow_links(false).sort_by_file_name() {
+        let entry = entry.map_err(|e| {
+            let path = e.path().map_or_else(|| dir.to_path_buf(), Path::to_path_buf);
+            io("read", path)(e.into_io_error().unwrap_or_else(|| std::io::Error::other("cannot walk the directory")))
+        })?;
+        if entry.file_type().is_dir() {
+            continue;
+        }
+        let relative = entry.path().strip_prefix(dir).unwrap_or(entry.path());
+        let name = relative.to_str().ok_or_else(|| io("read", entry.path())(std::io::Error::other("the name is not valid UTF-8")))?;
+        if !entry.file_type().is_file() {
+            return Err(io("read", entry.path())(std::io::Error::other("not a regular file")));
+        }
+        files.insert(name.replace('\\', "/"), digest_file(entry.path()).map_err(io("read", entry.path()))?);
+    }
+    let manifest = BuildManifest {
+        build_id: build_id(parts.options, parts.public_env, &files),
+        entry: parts.entry,
+        files,
+        format_version: FORMAT_VERSION,
+        routes: parts.routes,
+        styles: parts.styles,
+    };
+    let text = serde_json::to_string_pretty(&manifest).map_err(|e| io("write", dir.join(MANIFEST_NAME))(std::io::Error::other(e)))? + "\n";
+    std::fs::write(dir.join(MANIFEST_NAME), text).map_err(io("write", dir.join(MANIFEST_NAME)))?;
+    Ok(manifest)
+}
+
+// The safe write.
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// A directory that is being built beside its destination. It is deleted when it is dropped, unless it was
+/// moved into place.
+#[derive(Debug)]
+pub(crate) struct Staging {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl Staging {
+    /// The path of the directory.
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        if self.armed
+            && let Err(error) = std::fs::remove_dir_all(&self.path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(path = %self.path.display(), %error, "cannot delete the temporary directory of a failed build");
+        }
+    }
+}
+
+/// A directory that a build replaces as a whole: the output, or the directory of the source maps.
+#[derive(Debug)]
+pub(crate) struct Destination {
+    path: PathBuf,
+    parent: PathBuf,
+    name: String,
+}
+
+/// `path` as an absolute path with `.` and `..` removed and the symlinks of its parent directories
+/// resolved. The last component is not resolved and need not exist; the parent directories need not exist.
+fn resolve(path: &Path) -> Result<PathBuf, BuildError> {
+    let absolute = std::path::absolute(path).map_err(io("read", path))?;
+    let mut normal = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normal.pop();
+            }
+            other => normal.push(other.as_os_str()),
+        }
+    }
+    let Some(name) = normal.file_name().map(std::ffi::OsStr::to_os_string) else {
+        return Err(BuildError::OutputDir { path: path.to_path_buf(), reason: "it has no name (it is the root of a file system)".into() });
+    };
+    let mut existing = normal.parent().map(Path::to_path_buf).unwrap_or_default();
+    let mut missing = Vec::new();
+    while std::fs::symlink_metadata(&existing).is_err() {
+        match existing.file_name().map(std::ffi::OsStr::to_os_string) {
+            Some(part) => missing.push(part),
+            None => break,
+        }
+        existing.pop();
+    }
+    let mut parent = existing.canonicalize().map_err(io("read", &existing))?;
+    parent.extend(missing.iter().rev());
+    Ok(parent.join(name))
+}
+
+/// Whether `path` exists (a symlink counts, whatever it points to).
+fn exists(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
+fn is_leftover(name: &str, of: &str) -> bool {
+    [".building-", ".old-"].iter().any(|kind| {
+        name.strip_prefix(&format!(".{of}{kind}"))
+            .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+    })
+}
+
+impl Destination {
+    /// The output directory `path` for an app at `app` (canonical).
+    ///
+    /// # Errors
+    ///
+    /// A file, a symlink, a directory around the app, or a directory that is not empty and holds no
+    /// Ferrobase build.
+    pub(crate) fn output(path: &Path, app: &Path) -> Result<Self, BuildError> {
+        let destination = Self::at(path)?;
+        let refuse = |reason: &str| BuildError::OutputDir { path: destination.path.clone(), reason: reason.into() };
+        if exists(&destination.path) {
+            let meta = std::fs::symlink_metadata(&destination.path).map_err(io("read", &destination.path))?;
+            if meta.file_type().is_symlink() {
+                return Err(refuse("it is a symlink; the build replaces the directory, so it does not follow one"));
+            }
+            if !meta.is_dir() {
+                return Err(refuse("it is a file, not a directory"));
+            }
+            if app.starts_with(&destination.path) {
+                return Err(refuse(
+                    "it holds the app directory (or is it); the build replaces the whole output directory and would delete the app",
+                ));
+            }
+            if !is_build_or_empty(&destination.path)? {
+                return Err(BuildError::OutputNotABuild { path: destination.path.clone() });
+            }
+        } else if app.starts_with(&destination.path) {
+            return Err(refuse("it holds the app directory"));
+        }
+        destination.remove_leftovers();
+        Ok(destination)
+    }
+
+    /// The directory `path` for source maps; `output` is the output directory.
+    ///
+    /// # Errors
+    ///
+    /// A directory inside the output or around it, a file or a symlink, or one that holds files that are
+    /// no source maps.
+    pub(crate) fn maps(path: &Path, output: &Self) -> Result<Self, BuildError> {
+        let destination = Self::at(path)?;
+        let refuse = |reason: &str| BuildError::SourceMapsDir { path: destination.path.clone(), reason: reason.into() };
+        if destination.path.starts_with(&output.path) || output.path.starts_with(&destination.path) {
+            return Err(refuse("it is inside the output directory or around it; the maps must be outside, as the build replaces both"));
+        }
+        if exists(&destination.path) {
+            let meta = std::fs::symlink_metadata(&destination.path).map_err(io("read", &destination.path))?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(refuse("it is a symlink or a file, not a directory"));
+            }
+            for entry in walkdir::WalkDir::new(&destination.path).follow_links(false) {
+                let entry = entry.map_err(|e| {
+                    let at = e.path().map_or_else(|| destination.path.clone(), Path::to_path_buf);
+                    io("read", at)(e.into_io_error().unwrap_or_else(|| std::io::Error::other("cannot walk the directory")))
+                })?;
+                if !entry.file_type().is_dir() && !(entry.file_type().is_file() && entry.path().extension().is_some_and(|e| e == "map")) {
+                    let relative = entry.path().strip_prefix(&destination.path).unwrap_or(entry.path());
+                    return Err(refuse(&format!(
+                        "it holds {}, which is no source map; the build replaces the whole directory, so use an empty one or one of an earlier build",
+                        relative.display()
+                    )));
+                }
+            }
+        }
+        destination.remove_leftovers();
+        Ok(destination)
+    }
+
+    fn at(path: &Path) -> Result<Self, BuildError> {
+        let path = resolve(path)?;
+        let parent = path.parent().map(Path::to_path_buf).unwrap_or_default();
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        Ok(Self { path, parent, name })
+    }
+
+    /// Removes the directories of a killed build: exactly `.<name>.building-*` and `.<name>.old-*` in the
+    /// parent of the destination (letters, digits and `-` after the dash), and nothing else.
+    fn remove_leftovers(&self) {
+        let Ok(entries) = std::fs::read_dir(&self.parent) else { return };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if is_leftover(&name, &self.name) && entry.file_type().is_ok_and(|t| t.is_dir()) {
+                tracing::info!(path = %entry.path().display(), "removing the directory of a build that did not finish");
+                if let Err(error) = std::fs::remove_dir_all(entry.path()) {
+                    tracing::warn!(path = %entry.path().display(), %error, "cannot remove it");
+                }
+            }
+        }
+    }
+
+    fn sibling(&self, kind: &str) -> PathBuf {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        self.parent.join(format!(".{}.{kind}-{}-{n}", self.name, std::process::id()))
+    }
+
+    /// A new, empty directory beside the destination, to build in.
+    ///
+    /// # Errors
+    ///
+    /// The parent cannot be created or written.
+    pub(crate) fn stage(&self) -> Result<Staging, BuildError> {
+        std::fs::create_dir_all(&self.parent).map_err(io("create", &self.parent))?;
+        let path = self.sibling("building");
+        std::fs::create_dir(&path).map_err(io("create", &path))?;
+        Ok(Staging { path, armed: true })
+    }
+
+    /// Moves `stage` into place: the old directory (when there is one) is renamed away, `stage` takes its
+    /// name, and the old directory is deleted. A failure puts the old directory back.
+    ///
+    /// # Errors
+    ///
+    /// A rename fails; the destination is then as it was.
+    pub(crate) fn replace(&self, mut stage: Staging) -> Result<(), BuildError> {
+        if exists(&self.path) {
+            let old = self.sibling("old");
+            std::fs::rename(&self.path, &old).map_err(io("replace", &self.path))?;
+            if let Err(error) = std::fs::rename(&stage.path, &self.path) {
+                // Put the old directory back; the staging directory goes with the guard.
+                if let Err(restore) = std::fs::rename(&old, &self.path) {
+                    tracing::error!(old = %old.display(), %restore, "cannot put the old output back; it is in the old directory");
+                }
+                return Err(io("replace", &self.path)(error));
+            }
+            stage.armed = false;
+            if let Err(error) = std::fs::remove_dir_all(&old) {
+                tracing::warn!(path = %old.display(), %error, "cannot delete the old output; the next build removes it");
+            }
+        } else {
+            std::fs::rename(&stage.path, &self.path).map_err(io("replace", &self.path))?;
+            stage.armed = false;
+        }
+        Ok(())
+    }
+}
+
+/// Whether `dir` is empty, or holds a Ferrobase build: a `build.json`, or the thin slice's output, an
+/// `index.html` of the SPA and an `assets/` directory.
+fn is_build_or_empty(dir: &Path) -> Result<bool, BuildError> {
+    let mut entries = std::fs::read_dir(dir).map_err(io("read", dir))?;
+    if entries.next().is_none() {
+        return Ok(true);
+    }
+    if std::fs::symlink_metadata(dir.join(MANIFEST_NAME)).is_ok_and(|m| m.is_file()) {
+        return Ok(true);
+    }
+    let index = dir.join("index.html");
+    let assets = std::fs::symlink_metadata(dir.join("assets")).is_ok_and(|m| m.is_dir());
+    let spa = std::fs::symlink_metadata(&index).is_ok_and(|m| m.is_file())
+        && std::fs::File::open(&index).is_ok_and(|file| {
+            let mut head = String::new();
+            file.take(64 * 1024).read_to_string(&mut head).is_ok() && head.contains(SPA_MARKER)
+        });
+    Ok(assets && spa)
+}
+
+// The reader.
+
+/// Why `read_manifest` refused a directory. Each variant names the file.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ManifestError {
+    /// A file cannot be read (`build.json` first of all).
+    #[error("cannot read {file}: {source}")]
+    Read {
+        /// The file, relative to the directory.
+        file: String,
+        /// The cause.
+        source: std::io::Error,
+    },
+    /// `build.json` is no valid manifest: no JSON, an unknown or missing key, a wrong type.
+    #[error("build.json is not a valid manifest: {reason}")]
+    Invalid {
+        /// Why.
+        reason: String,
+    },
+    /// `build.json` has a `formatVersion` that this version does not know.
+    #[error("build.json has formatVersion {found}; this version supports formatVersion {supported} only")]
+    UnsupportedVersion {
+        /// The value found, as JSON text.
+        found: String,
+        /// The version that this crate reads.
+        supported: u32,
+    },
+    /// A path in `build.json` that could leave the directory or is not a clean relative path.
+    #[error("build.json lists the path {path:?}: {reason}")]
+    BadPath {
+        /// The path as written.
+        path: String,
+        /// Why.
+        reason: String,
+    },
+    /// A path that `entry`, `styles` or `routes` names, or the index, is not in `files`.
+    #[error("build.json names {path} as {role}, but does not list it under files")]
+    NotListed {
+        /// The path.
+        path: String,
+        /// `the entry`, `a style`, `a route` or `the index`.
+        role: String,
+    },
+    /// A listed file does not exist.
+    #[error("{file} is listed in build.json but does not exist")]
+    Missing {
+        /// The file.
+        file: String,
+    },
+    /// A listed file, or something in its place, is not a regular file (a symlink, a directory), or a
+    /// directory above it is a symlink.
+    #[error("{file} is not a regular file")]
+    NotAFile {
+        /// The file.
+        file: String,
+    },
+    /// A listed file has another size or hash than the manifest says.
+    #[error("{file} does not match build.json: {reason}")]
+    Mismatch {
+        /// The file.
+        file: String,
+        /// The listed and the real size or hash.
+        reason: String,
+    },
+    /// A file in the directory that the manifest does not list.
+    #[error("{file} is in the output directory but build.json does not list it")]
+    Unlisted {
+        /// The file.
+        file: String,
+    },
+}
+
+/// Checks that `path` is a clean relative path: forward slashes, no empty, `.` or `..` part, no
+/// drive letter, no NUL byte, and not the manifest itself.
+fn check_path(path: &str) -> Result<(), ManifestError> {
+    let bad = |reason: &str| Err(ManifestError::BadPath { path: path.to_string(), reason: reason.into() });
+    if path.is_empty() {
+        return bad("the path is empty");
+    }
+    if path.contains('\0') || path.contains('\\') {
+        return bad("the path has a NUL byte or a backslash; paths use /");
+    }
+    if path.starts_with('/') {
+        return bad("the path is absolute; it must be relative to the output directory");
+    }
+    let bytes = path.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return bad("the path starts with a drive letter");
+    }
+    for part in path.split('/') {
+        if part.is_empty() || part == "." || part == ".." {
+            return bad("the path has an empty, `.` or `..` part; it must be a clean path below the output directory");
+        }
+    }
+    if path == MANIFEST_NAME {
+        return bad("the manifest does not list itself");
+    }
+    Ok(())
+}
+
+fn read_error(file: &str) -> impl FnOnce(std::io::Error) -> ManifestError + '_ {
+    move |source| {
+        if source.kind() == std::io::ErrorKind::NotFound {
+            ManifestError::Missing { file: file.to_string() }
+        } else {
+            ManifestError::Read { file: file.to_string(), source }
+        }
+    }
+}
+
+/// Reads `<dir>/build.json` and verifies the directory against it.
+///
+/// The checks: the manifest has the keys of [`BuildManifest`] and no other, and a `formatVersion` that
+/// this version reads; every path is a clean relative path below the directory (no `..`, no leading `/`,
+/// no backslash); `entry`, each style and each route are listed files, and `index.html` is listed; every
+/// listed file exists, is a regular file with no symlink above it, and has the listed size and SHA-256;
+/// and no other file is in the directory (a directory of the build is replaced as a whole, so a file that
+/// the build did not write was added after it). Every error names the file.
+///
+/// The cost is one read and one SHA-256 of every file of the output.
+///
+/// # Errors
+///
+/// See [`ManifestError`].
+pub fn read_manifest(dir: &Path) -> Result<BuildManifest, ManifestError> {
+    let manifest_path = dir.join(MANIFEST_NAME);
+    match std::fs::symlink_metadata(&manifest_path) {
+        Ok(meta) if !meta.is_file() => return Err(ManifestError::NotAFile { file: MANIFEST_NAME.into() }),
+        Ok(_) => {}
+        Err(source) => return Err(ManifestError::Read { file: MANIFEST_NAME.into(), source }),
+    }
+    let text = std::fs::read_to_string(&manifest_path).map_err(|source| ManifestError::Read { file: MANIFEST_NAME.into(), source })?;
+    let value: serde_json::Value = serde_json::from_str(&text).map_err(|e| ManifestError::Invalid { reason: e.to_string() })?;
+    match value.get("formatVersion") {
+        Some(version) if *version == serde_json::json!(FORMAT_VERSION) => {}
+        Some(version) => return Err(ManifestError::UnsupportedVersion { found: version.to_string(), supported: FORMAT_VERSION }),
+        None => return Err(ManifestError::Invalid { reason: "missing field `formatVersion`".into() }),
+    }
+    let manifest: BuildManifest = serde_json::from_value(value).map_err(|e| ManifestError::Invalid { reason: e.to_string() })?;
+
+    for (path, entry) in &manifest.files {
+        check_path(path)?;
+        if entry.sha256.len() != 64 || !entry.sha256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+            return Err(ManifestError::Invalid { reason: format!("the sha256 of {path:?} is not 64 lower-case hex characters") });
+        }
+    }
+    let listed = |path: &str, role: &str| -> Result<(), ManifestError> {
+        check_path(path)?;
+        if manifest.files.contains_key(path) {
+            Ok(())
+        } else {
+            Err(ManifestError::NotListed { path: path.to_string(), role: role.to_string() })
+        }
+    };
+    listed(&manifest.entry, "the entry")?;
+    for style in &manifest.styles {
+        listed(style, "a style")?;
+    }
+    for chunk in manifest.routes.values() {
+        listed(chunk, "a route")?;
+    }
+    if !manifest.files.contains_key("index.html") {
+        return Err(ManifestError::NotListed { path: "index.html".into(), role: "the index".into() });
+    }
+
+    for (path, entry) in &manifest.files {
+        verify_file(dir, path, entry)?;
+    }
+    for found in walkdir::WalkDir::new(dir).follow_links(false).sort_by_file_name().min_depth(1) {
+        let found = found.map_err(|e| {
+            let file = e.path().and_then(|p| p.strip_prefix(dir).ok()).map_or_else(String::new, |p| p.to_string_lossy().into_owned());
+            ManifestError::Read { file, source: e.into_io_error().unwrap_or_else(|| std::io::Error::other("cannot walk the directory")) }
+        })?;
+        let relative = found.path().strip_prefix(dir).unwrap_or(found.path()).to_string_lossy().replace('\\', "/");
+        if found.file_type().is_dir() || relative == MANIFEST_NAME {
+            continue;
+        }
+        if !found.file_type().is_file() {
+            return Err(ManifestError::NotAFile { file: relative });
+        }
+        if !manifest.files.contains_key(&relative) {
+            return Err(ManifestError::Unlisted { file: relative });
+        }
+    }
+    Ok(manifest)
+}
+
+/// Checks that `path` (clean, relative) is a regular file with `entry`'s size and hash. No component
+/// above it may be a symlink: a link could lead out of the directory.
+fn verify_file(dir: &Path, path: &str, entry: &FileEntry) -> Result<(), ManifestError> {
+    let mut current = dir.to_path_buf();
+    let parts: Vec<&str> = path.split('/').collect();
+    for (index, part) in parts.iter().enumerate() {
+        current.push(part);
+        let meta = std::fs::symlink_metadata(&current).map_err(read_error(path))?;
+        let last = index + 1 == parts.len();
+        if meta.file_type().is_symlink() || (last && !meta.is_file()) || (!last && !meta.is_dir()) {
+            return Err(ManifestError::NotAFile { file: path.to_string() });
+        }
+        if last && meta.len() != entry.bytes {
+            return Err(ManifestError::Mismatch {
+                file: path.to_string(),
+                reason: format!("its size is {} bytes, and build.json says {}", meta.len(), entry.bytes),
+            });
+        }
+    }
+    let actual = digest_file(&current).map_err(read_error(path))?;
+    if actual.bytes != entry.bytes {
+        return Err(ManifestError::Mismatch {
+            file: path.to_string(),
+            reason: format!("its size is {} bytes, and build.json says {}", actual.bytes, entry.bytes),
+        });
+    }
+    if actual.sha256 != entry.sha256 {
+        return Err(ManifestError::Mismatch {
+            file: path.to_string(),
+            reason: format!("its sha256 is {}, and build.json says {}", actual.sha256, entry.sha256),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn leftover_names_are_exactly_the_pattern_beside_the_output() {
+        assert!(is_leftover(".site.building-12-0", "site"));
+        assert!(is_leftover(".site.old-x-9", "site"));
+        for name in
+            [".site.building", ".site.building-", ".site.keep", ".sitex.building-1", "site.building-1", ".site.building-1/x", ".site.old-é"]
+        {
+            assert!(!is_leftover(name, "site"), "{name}");
+        }
+        assert!(!is_leftover(".site.building-1", "sit"));
+    }
+
+    #[test]
+    fn a_swap_that_fails_puts_the_old_directory_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("site")).unwrap();
+        std::fs::write(root.join("site/build.json"), "old").unwrap();
+        let destination = Destination::at(&root.join("site")).unwrap();
+        // A staging directory that is gone: the second rename fails.
+        let stage = Staging { path: root.join(".site.building-gone"), armed: true };
+        assert!(destination.replace(stage).is_err());
+        assert_eq!(std::fs::read_to_string(root.join("site/build.json")).unwrap(), "old");
+        let mut names: Vec<String> =
+            std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        assert_eq!(names, ["site"]);
+    }
+
+    #[test]
+    fn a_dropped_staging_directory_is_deleted_and_a_moved_one_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let destination = Destination::at(&root.join("site")).unwrap();
+        let stage = destination.stage().unwrap();
+        let path = stage.path().to_path_buf();
+        assert!(path.is_dir());
+        drop(stage);
+        assert!(!path.exists());
+        let stage = destination.stage().unwrap();
+        std::fs::write(stage.path().join("build.json"), "new").unwrap();
+        destination.replace(stage).unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("site/build.json")).unwrap(), "new");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn paths_of_a_manifest_are_clean_relative_paths() {
+        for ok in ["index.html", "assets/a.js", ".well-known/x", "a b/c.txt"] {
+            assert!(check_path(ok).is_ok(), "{ok}");
+        }
+        for bad in ["", "/a", "a/", "a//b", "./a", "a/./b", "../a", "a/../b", "a\\b", "c:/x", "a\0b", "build.json"] {
+            assert!(check_path(bad).is_err(), "{bad:?}");
+        }
+    }
+}

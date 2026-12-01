@@ -80,6 +80,13 @@ impl AssetSink {
     /// Writes `bytes` to `assets/<stem>-<hash>.<ext>` and returns that name.
     pub(crate) fn emit_bytes(&self, stem: &str, ext: &str, bytes: &[u8]) -> Result<String, BuildError> {
         let name = asset_file_name(stem, ext, bytes);
+        self.emit_named(&name, bytes)?;
+        Ok(name)
+    }
+
+    /// Writes `bytes` to `assets/<name>` (a name that the caller made) and returns the name.
+    pub(crate) fn emit_named(&self, name: &str, bytes: &[u8]) -> Result<String, BuildError> {
+        let name = name.to_string();
         // A poisoned set holds plain names, so it is still usable. The lock is held over the write so
         // that two files with one name (the same bytes) never write at the same time.
         let mut written = self.written.lock().unwrap_or_else(PoisonError::into_inner);
@@ -91,11 +98,6 @@ impl AssetSink {
             written.insert(name.clone());
         }
         Ok(name)
-    }
-
-    /// The paths of the written files, relative to the output, sorted.
-    pub(crate) fn files(&self) -> Vec<String> {
-        self.written.lock().unwrap_or_else(PoisonError::into_inner).iter().map(|name| format!("assets/{name}")).collect()
     }
 }
 
@@ -132,6 +134,6 @@ mod tests {
         let name = sink.emit(&src).unwrap();
         assert_eq!(sink.emit(&src).unwrap(), name);
         assert_eq!(std::fs::read(dir.path().join("assets").join(&name)).unwrap(), b"<svg/>");
-        assert_eq!(sink.files(), [format!("assets/{name}")]);
+        assert_eq!(std::fs::read_dir(dir.path().join("assets")).unwrap().count(), 1);
     }
 }
