@@ -86,10 +86,10 @@ pub enum BuildError {
     /// A `paths` target or the `baseUrl` of the tsconfig is outside the app directory. A package that
     /// the app links through `node_modules` is not a `paths` alias: it is a normal package.
     #[error(
-        "the tsconfig {file} maps {alias} to {target}, which is outside the app directory; use a package in node_modules for code outside the app"
+        "the tsconfig {file} maps {alias} to {target}, which is outside the app directory; set baseUrl and paths in the app's own tsconfig, inside the app (a tsconfig that the app extends or references cannot map outside it), and use a package in node_modules for code outside the app"
     )]
     TsconfigOutsideApp {
-        /// The tsconfig that defines it, as for `Tsconfig`.
+        /// The tsconfig file that defines the mapping, relative to the app (`../tsconfig.base.json` for an extended file outside it).
         file: String,
         /// The alias pattern, or `baseUrl`.
         alias: String,

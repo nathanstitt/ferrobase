@@ -162,7 +162,7 @@ impl Plugin for OneEntryPlugin {
             }
             return Ok(None);
         }
-        if is_dependency(importer) {
+        if !is_app_code(&self.app, importer) {
             return Ok(None);
         }
         if args.specifier == SERVER_MODULE {
@@ -337,14 +337,19 @@ pub(crate) fn describe(diagnostic: &BuildDiagnostic, app: &Path) -> String {
     }
 }
 
-fn is_dependency(id: &str) -> bool {
-    Path::new(id).components().any(|c| c.as_os_str() == "node_modules")
+/// The one definition of app code: a file whose canonical path is inside the app directory with no
+/// `node_modules` component below it. Everything else is library code: a file under any `node_modules`,
+/// and a file outside the app directory (a package that the app links, whose real path is outside).
+/// The unresolved-import error, the server-code guard, the missing-export rule and the env checks
+/// apply to app code only.
+pub(crate) fn is_app_code(app: &Path, id: &str) -> bool {
+    Path::new(id).strip_prefix(app).is_ok_and(|rest| !rest.components().any(|c| c.as_os_str() == "node_modules"))
 }
 
-/// A missing export whose importer is a dependency: third-party packages import names behind
+/// A missing export whose importer is library code: third-party packages import names behind
 /// platform checks that a web build does not take. One in app code is a mistake.
-fn is_dependency_missing_export(diagnostic: &BuildDiagnostic) -> bool {
-    diagnostic.kind().to_string() == "MISSING_EXPORT" && diagnostic.id().is_some_and(|id| is_dependency(&id))
+fn is_dependency_missing_export(diagnostic: &BuildDiagnostic, app: &Path) -> bool {
+    diagnostic.kind().to_string() == "MISSING_EXPORT" && diagnostic.id().is_some_and(|id| !is_app_code(app, &id))
 }
 
 fn failure(diagnostics: &[BuildDiagnostic], app: &Path) -> BuildError {
@@ -482,7 +487,7 @@ async fn build_web_in_span(app: &Path, out: &Path, minify: bool) -> Result<WebOu
     let mut warnings = scan.warnings.clone();
     let bundled = match bundle(app, &out, minify, false, &scan, tsconfig.as_ref()).await? {
         Ok(bundled) => bundled,
-        Err(errors) if errors.iter().all(is_dependency_missing_export) => {
+        Err(errors) if errors.iter().all(|d| is_dependency_missing_export(d, app)) => {
             warnings.extend(errors.iter().map(|d| describe(d, app)));
             bundle(app, &out, minify, true, &scan, tsconfig.as_ref()).await?.map_err(|errors| failure(&errors, app))?
         }
@@ -528,6 +533,19 @@ mod tests {
         assert!(dir.path().join("keep.txt").is_file());
         // Nothing to remove is not an error.
         clear_output(dir.path()).unwrap();
+    }
+
+    #[test]
+    fn app_code_is_inside_the_app_with_no_node_modules_below_it() {
+        let app = Path::new("/work/app");
+        assert!(is_app_code(app, "/work/app/app/index.tsx"));
+        assert!(is_app_code(app, "/work/app/packages/node_modules_like/x.ts"));
+        assert!(!is_app_code(app, "/work/app/node_modules/one/index.js"));
+        assert!(!is_app_code(app, "/work/app/lib/node_modules/x/index.js"));
+        // A linked package has its real path outside the app; a sibling directory with the app's name as prefix is outside too.
+        assert!(!is_app_code(app, "/work/linked/index.js"));
+        assert!(!is_app_code(app, "/work/app2/index.js"));
+        assert!(!is_app_code(app, "\0virtual:one-entry"));
     }
 
     #[test]

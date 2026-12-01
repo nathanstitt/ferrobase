@@ -284,6 +284,46 @@ async fn a_linked_package_resolves_to_its_real_path_outside_the_app() {
     assert!(build(&app).await.has("M_LINKED"));
 }
 
+/// A library's own rules, whatever its place: an unresolvable optional `require` in a `try`, and an
+/// import of a name that its sibling does not export, are not errors. The same code in a file of the
+/// app is an error.
+const LIBRARY_FILES: [(&str, &str); 4] = [
+    ("package.json", r#"{"name": "fx-lib", "version": "1.0.0", "main": "index.js"}"#),
+    (
+        "index.js",
+        "import { notThere } from './other.js'\nimport optional from './optional.cjs'\nexport default [typeof notThere, optional, 'M_LIB'].join()\n",
+    ),
+    ("other.js", "export const here = 1\n"),
+    ("optional.cjs", "let found = 'none'\ntry { found = require('optional-native') } catch (e) {}\nmodule.exports = found\n"),
+];
+
+#[tokio::test]
+async fn a_linked_package_outside_the_app_and_a_package_in_node_modules_get_the_library_rules() {
+    let outside = tempfile::tempdir().unwrap();
+    for (name, source) in LIBRARY_FILES {
+        write(outside.path(), &format!("linked/{name}"), source);
+    }
+    let linked = app_with(&[("app/index.tsx", &page("fx-lib"))]);
+    std::os::unix::fs::symlink(outside.path().join("linked"), linked.path().join("node_modules/fx-lib")).unwrap();
+    assert!(build(&linked).await.has("M_LIB"), "a linked package");
+
+    let installed = app_with(&[("app/index.tsx", &page("fx-lib"))]);
+    for (name, source) in LIBRARY_FILES {
+        write(installed.path(), &format!("node_modules/fx-lib/{name}"), source);
+    }
+    assert!(build(&installed).await.has("M_LIB"), "a package in node_modules");
+}
+
+#[tokio::test]
+async fn the_same_code_in_a_file_of_the_app_is_an_error() {
+    let app = app_with(&[
+        ("app/index.tsx", &page("../lib/optional")),
+        ("lib/optional.ts", "import optional from 'optional-native'\nexport default optional\n"),
+    ]);
+    let error = build_error(&app).await;
+    assert!(error.contains("optional-native") && error.contains("optional.ts"), "{error}");
+}
+
 // tsconfig.
 
 const TSCONFIG_ALIAS: &str = r#"{
@@ -531,4 +571,33 @@ async fn the_paths_of_a_referenced_project_apply_and_are_checked_too() {
     ]);
     let error = build_error(&app).await;
     assert!(error.contains("~/*") && error.contains("outside the app"), "{error}");
+}
+
+#[tokio::test]
+async fn an_extended_tsconfig_outside_the_app_with_a_base_url_is_an_error_that_names_that_file() {
+    let outside = tempfile::tempdir().unwrap();
+    write(outside.path(), "tsconfig.base.json", r#"{"compilerOptions": {"baseUrl": "."}}"#);
+    let extends = format!("{{\"extends\": \"{}\"}}", outside.path().join("tsconfig.base.json").display());
+    let app = app_with(&[("app/index.tsx", &page("./x")), ("app/x.ts", "export default 1\n"), ("tsconfig.json", &extends)]);
+    let error = build_error(&app).await;
+    assert!(error.contains("tsconfig.base.json") && !error.contains("the tsconfig tsconfig.json"), "{error}");
+    assert!(error.contains("baseUrl") && error.contains("outside the app") && error.contains("app's own tsconfig"), "{error}");
+}
+
+#[tokio::test]
+async fn an_extended_tsconfig_outside_the_app_with_no_paths_or_base_url_works() {
+    let outside = tempfile::tempdir().unwrap();
+    write(outside.path(), "tsconfig.base.json", r#"{"compilerOptions": {"strict": true}}"#);
+    let extends = format!("{{\"extends\": \"{}\"}}", outside.path().join("tsconfig.base.json").display());
+    let app =
+        app_with(&[("app/index.tsx", &page("../lib/thing")), ("lib/thing.ts", "export default 'M_THING'\n"), ("tsconfig.json", &extends)]);
+    assert!(build(&app).await.has("M_THING"));
+}
+
+#[tokio::test]
+async fn a_paths_target_that_climbs_out_through_node_modules_is_refused() {
+    let tsconfig = r#"{"compilerOptions": {"baseUrl": ".", "paths": {"@out": ["./node_modules/../../outside"]}}}"#;
+    let app = app_with(&[("app/index.tsx", &page("./x")), ("app/x.ts", "export default 1\n"), ("tsconfig.json", tsconfig)]);
+    let error = build_error(&app).await;
+    assert!(error.contains("@out") && error.contains("outside the app"), "{error}");
 }

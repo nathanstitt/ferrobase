@@ -11,7 +11,7 @@ use std::{
 };
 
 use oxc_resolver::{
-    ResolveError, ResolveOptions as OxcOptions, Resolver, TsConfig, TsconfigDiscovery, TsconfigOptions, TsconfigReferences,
+    ExtendsField, ResolveError, ResolveOptions as OxcOptions, Resolver, TsConfig, TsconfigDiscovery, TsconfigOptions, TsconfigReferences,
 };
 use rolldown::ResolveOptions;
 
@@ -99,6 +99,44 @@ fn tsconfig_failure(app: &Path, mut file: PathBuf, mut error: ResolveError) -> B
     BuildError::Tsconfig { file: relative(app, &file), reason }
 }
 
+/// The files of a tsconfig's `extends` chain as parsed, each before it is merged: the file first, then
+/// what it extends, the last `extends` entry first (it wins). A file that cannot be read or found is
+/// skipped: the resolver loaded the chain already, and a package config is judged by what is found.
+fn collect_chain(file: &Path, chain: &mut Vec<TsConfig>, depth: usize) {
+    const MAX_DEPTH: usize = 16;
+    let Ok(text) = std::fs::read_to_string(file) else { return };
+    let Ok(config) = TsConfig::parse(true, file, file, text) else { return };
+    let dir = file.parent().unwrap_or(Path::new("/")).to_path_buf();
+    let extends: Vec<String> = match &config.extends {
+        Some(ExtendsField::Single(one)) => vec![one.clone()],
+        Some(ExtendsField::Multiple(many)) => many.clone(),
+        None => Vec::new(),
+    };
+    chain.push(config);
+    if depth >= MAX_DEPTH {
+        return;
+    }
+    for specifier in extends.iter().rev() {
+        if let Some(next) = find_extended(&dir, specifier) {
+            collect_chain(&next, chain, depth + 1);
+        }
+    }
+}
+
+/// The file that an `extends` specifier names: a relative or absolute path (with `.json` added when
+/// the name is not a file), or a package found in the `node_modules` of `dir` or its parents.
+fn find_extended(dir: &Path, specifier: &str) -> Option<PathBuf> {
+    let with_json = |base: PathBuf| {
+        let mut json = base.clone().into_os_string();
+        json.push(".json");
+        [base.clone(), PathBuf::from(json), base.join("tsconfig.json")].into_iter().find(|c| c.is_file())
+    };
+    if specifier.starts_with('.') || Path::new(specifier).is_absolute() {
+        return with_json(normalize(&dir.join(specifier)));
+    }
+    dir.ancestors().find_map(|ancestor| with_json(ancestor.join("node_modules").join(specifier)))
+}
+
 impl Tsconfig {
     /// Reads `<app>/tsconfig.json` with its `extends` chain (a file of the app, or a package from the
     /// app's `node_modules`); `None` when the app has no `tsconfig.json`. Project `references` are read too:
@@ -129,31 +167,49 @@ impl Tsconfig {
         &self.file
     }
 
-    /// Each `paths` target and the `baseUrl` must be inside the app directory. A package that the app
-    /// links is reached through `node_modules` (a target in it is inside the app, whatever the link points to).
+    /// Each `paths` target and the `baseUrl` that apply must be inside the app directory. A package that the
+    /// app links is reached through `node_modules` (a target in it is inside the app, whatever the link
+    /// points to). The check reads the `extends` chain of each file itself, so that the error names the
+    /// file that defines the mapping, and so that a `baseUrl` of an extended file is judged.
     fn check_inside_app(&self, config: &TsConfig) -> Result<(), BuildError> {
-        let outside = |alias: &str, target: &Path| BuildError::TsconfigOutsideApp {
-            file: relative(&self.app, &self.file),
+        self.check_chain(config.path())?;
+        config.references_resolved.iter().try_for_each(|reference| self.check_inside_app(reference))
+    }
+
+    /// The effective `baseUrl` and `paths` of the tsconfig `file`: the nearest file of its `extends`
+    /// chain that sets each (a file's own settings win; of several `extends`, the last wins).
+    fn check_chain(&self, file: &Path) -> Result<(), BuildError> {
+        let mut chain = Vec::new();
+        collect_chain(file, &mut chain, 0);
+        let outside = |defined_in: &Path, alias: &str, target: &Path| BuildError::TsconfigOutsideApp {
+            file: path_from(&self.app, defined_in),
             alias: alias.to_string(),
             target: path_from(&self.app, target),
         };
-        let options = &config.compiler_options;
-        if let Some(base) = &options.base_url
-            && !normalize(base).starts_with(&self.app)
+        let config_dir = self.app.to_string_lossy().into_owned();
+        let absolute = |dir: &Path, path: &Path| normalize(&dir.join(path.to_string_lossy().replace("${configDir}", &config_dir)));
+        let base = chain.iter().find_map(|c| c.compiler_options.base_url.as_ref().map(|b| (c, absolute(c.directory(), b))));
+        if let Some((defined_in, base)) = &base
+            && !base.starts_with(&self.app)
         {
-            return Err(outside("baseUrl", base));
+            return Err(outside(defined_in.path(), "baseUrl", base));
         }
-        for (alias, targets) in options.paths.iter().flatten() {
-            for target in targets {
-                // The directory part before a wildcard: `../shared/*` is judged as `../shared/`.
-                let text = target.to_string_lossy();
-                let fixed = text.split('*').next().unwrap_or_default();
-                if !normalize(Path::new(fixed)).starts_with(&self.app) {
-                    return Err(outside(alias, Path::new(&*text)));
+        if let Some((defined_in, paths)) = chain.iter().find_map(|c| c.compiler_options.paths.as_ref().map(|p| (c, p))) {
+            // TypeScript: the targets are relative to `baseUrl` when there is one, else to the file that sets `paths`.
+            let root = base.as_ref().map_or_else(|| defined_in.directory().to_path_buf(), |(_, base)| base.clone());
+            for (alias, targets) in paths {
+                for target in targets {
+                    // The directory part before a wildcard: `../shared/*` is judged as `../shared/`.
+                    let text = target.to_string_lossy();
+                    let fixed = text.split('*').next().unwrap_or_default();
+                    let resolved = absolute(&root, Path::new(fixed));
+                    if !resolved.starts_with(&self.app) {
+                        return Err(outside(defined_in.path(), alias, &resolved));
+                    }
                 }
             }
         }
-        config.references_resolved.iter().try_for_each(|reference| self.check_inside_app(reference))
+        Ok(())
     }
 
     /// The alias pattern that `specifier` matches (TypeScript's rule: an exact key, else the wildcard
