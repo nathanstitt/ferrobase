@@ -51,8 +51,11 @@ struct SchemaPlugin {
     app: PathBuf,
     /// The package directory; a file in it may import only files in it and the builder.
     package: PathBuf,
-    /// `schema.ts`: the builder is resolved from it, through the app's `node_modules`.
+    /// `schema.ts`.
     file: PathBuf,
+    /// The file that the builder is resolved from, through the `node_modules` of its directories:
+    /// `schema.ts` itself, or a file in another directory for a schema outside an app.
+    resolve_from: PathBuf,
     entry_code: String,
     /// The directory of the resolved builder; the builder's own relative imports stay in it.
     builder_dir: Mutex<Option<PathBuf>>,
@@ -103,7 +106,7 @@ impl Plugin for SchemaPlugin {
         }
         let options = PluginContextResolveOptions { import_kind: args.kind, skip_self: true, ..Default::default() };
         if args.specifier == BUILDER {
-            let file = self.file.display().to_string();
+            let file = self.resolve_from.display().to_string();
             let resolved = ctx.resolve(args.specifier, Some(&file), Some(options)).await?.map_err(|e| {
                 self.refuse(&file, BUILDER, &format!("it cannot be found ({e}); add @ferrobase/client to the app's dependencies"))
             })?;
@@ -179,6 +182,29 @@ async fn build_in_span(app: &Path, package: &str) -> Result<String, BuildError> 
     let app = app.canonicalize().map_err(|source| BuildError::AppDir { path: app.to_path_buf(), source })?;
     let package_dir = app.join("packages").join(package);
     let file = package_dir.join("schema.ts");
+    build_file(&app, &package_dir, &file, &file).await
+}
+
+/// One script from the schema file `file`, which is outside an app: `@ferrobase/client/schema` is
+/// resolved through the `node_modules` of `resolve_root` and its parents, and the file may import
+/// files of its own directory. Errors name the file relative to `resolve_root`. The rest is as
+/// [`build_schema_bundle`]; Ferrobase uses it for the core schema, which is in its own source tree.
+///
+/// # Errors
+///
+/// As [`build_schema_bundle`].
+pub async fn build_schema_bundle_at(file: &Path, resolve_root: &Path) -> Result<String, BuildError> {
+    let root = resolve_root.canonicalize().map_err(|source| BuildError::AppDir { path: resolve_root.to_path_buf(), source })?;
+    let file = file.canonicalize().map_err(io("read", file.to_path_buf()))?;
+    let dir = file.parent().map(Path::to_path_buf).unwrap_or_default();
+    build_file(&root, &dir, &file, &root.join("schema.ts")).instrument(tracing::info_span!("schema_bundle_at")).await
+}
+
+/// The bundle of `file`, which may import files of `package_dir`; the builder is resolved from `resolve_from`.
+async fn build_file(app: &Path, package_dir: &Path, file: &Path, resolve_from: &Path) -> Result<String, BuildError> {
+    let app = app.to_path_buf();
+    let package_dir = package_dir.to_path_buf();
+    let file = file.to_path_buf();
     let name = relative(&app, &file);
     let failure = |reasons: Vec<String>| BuildError::SchemaBundle { file: name.clone(), reasons };
     if !file.is_file() {
@@ -211,6 +237,7 @@ async fn build_in_span(app: &Path, package: &str) -> Result<String, BuildError> 
         entry_code: entry_code(&file, &name),
         package: package_dir,
         file,
+        resolve_from: resolve_from.to_path_buf(),
         builder_dir: Mutex::new(None),
         refused: refused.clone(),
     };

@@ -5,6 +5,6 @@ mod server_bundle;
 mod web;
 
 pub use error::BuildError;
-pub use schema_bundle::build_schema_bundle;
+pub use schema_bundle::{build_schema_bundle, build_schema_bundle_at};
 pub use server_bundle::build_server_bundle;
 pub use web::{WebOutput, build_web};
