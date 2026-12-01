@@ -23,6 +23,10 @@ use crate::{
 
 const READERS: usize = 4;
 
+/// The most idle readers that the pool keeps. A read when the pool is empty opens one more reader; when
+/// it ends and the pool holds this many already, the reader is closed.
+const MAX_IDLE_READERS: usize = 8;
+
 /// The most rows that `Database::query` returns for a dependent collection (a read rule with
 /// `exists`); a larger result is `QueryError::TooManyRows`. The change feed of such a subscription
 /// keeps state for each row, so the limit protects the server. Other collections have no limit.
@@ -923,7 +927,8 @@ enum WriterCommand {
     Shutdown,
 }
 
-/// A SQLite database: one writer thread for all writes, a small pool of reader connections for queries.
+/// A SQLite database: one writer thread for all writes, a small pool of reader connections for queries
+/// (it opens more readers under load, and keeps at most `MAX_IDLE_READERS` idle).
 ///
 /// Dropping it stops the writer thread after the commands that are queued.
 pub struct Database {
@@ -1183,7 +1188,8 @@ impl Database {
         answer.recv().map_err(|_| WriterError::Stopped)
     }
 
-    /// Takes a reader from the pool, or opens one more when all are in use.
+    /// Takes a reader from the pool, or opens one more when all are in use. Afterwards the pool keeps the
+    /// reader, unless it holds `MAX_IDLE_READERS` already: then the reader closes.
     fn with_reader<T>(&self, work: impl FnOnce(&Connection) -> Result<T, QueryError>) -> Result<T, QueryError> {
         let pooled = self.readers.lock().map_err(storage)?.pop();
         let conn = match pooled {
@@ -1202,7 +1208,12 @@ impl Database {
         if !conn.is_autocommit() {
             return result;
         }
-        self.readers.lock().map_err(storage)?.push(conn);
+        let mut readers = self.readers.lock().map_err(storage)?;
+        // A burst opens readers beyond the bound; they close here, so the pool does not keep them.
+        if readers.len() < MAX_IDLE_READERS {
+            readers.push(conn);
+        }
+        drop(readers);
         result
     }
 
@@ -1371,6 +1382,32 @@ mod tests {
         let read = |conn: &Connection| conn.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0));
         assert_eq!(db.with_writer(move |conn| read(conn).unwrap()).unwrap(), 1);
         assert_eq!(db.with_reader(|conn| read(conn).map_err(storage)).unwrap(), 1);
+    }
+
+    /// A burst of queries opens a reader for each; afterwards the pool keeps at most `MAX_IDLE_READERS`
+    /// of them and closes the others, so that the burst does not hold file descriptors for ever.
+    #[test]
+    fn after_a_burst_of_50_concurrent_reads_the_pool_keeps_at_most_the_bound() {
+        const BURST: usize = 50;
+        let dir = tempfile::tempdir().unwrap();
+        let schema = Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), r#"{"formatVersion":2,"collections":{}}"#).unwrap();
+        let db = Database::open(dir.path(), schema, Options::default()).unwrap();
+        // Every read waits until all 50 hold a reader, so 50 readers are open at once.
+        let all_open = std::sync::Barrier::new(BURST);
+        std::thread::scope(|scope| {
+            for _ in 0..BURST {
+                scope.spawn(|| {
+                    db.with_reader(|conn| {
+                        all_open.wait();
+                        read_seq(conn)
+                    })
+                    .unwrap()
+                });
+            }
+        });
+        let idle = db.readers.lock().unwrap().len();
+        assert!((1..=MAX_IDLE_READERS).contains(&idle), "{idle} idle readers");
+        assert_eq!(db.seq().unwrap(), 0, "a kept reader still works");
     }
 
     /// The constraints of the table are a backstop behind the checks of the write path: their
