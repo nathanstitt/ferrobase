@@ -216,9 +216,10 @@ fn not_found() -> Response {
 /// One's preload and loader modules, which no build can write. They change with the request, so they are not cached.
 fn stub_response(stub: &'static str, head: bool) -> Response {
     let headers = [
-        (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
-        (header::CACHE_CONTROL, NO_CACHE),
-        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (header::CONTENT_TYPE, "text/javascript; charset=utf-8".to_string()),
+        (header::CACHE_CONTROL, NO_CACHE.to_string()),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+        (header::CONTENT_LENGTH, stub.len().to_string()),
     ];
     if head { (headers, Body::empty()).into_response() } else { (headers, stub).into_response() }
 }
@@ -267,13 +268,15 @@ fn percent_decode(part: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// A client route: not under `assets/`, a last part with no extension, and a request that accepts HTML
+/// A client route: not under `assets/`, a last part whose extension is not in the content-type table, and a request that accepts HTML
 /// (`text/html`, `application/xhtml+xml`, `text/*` or `*/*`; no `Accept` header counts as `*/*`).
 fn is_page_request(key: &str, headers: &HeaderMap) -> bool {
     if key == "assets" || key.starts_with("assets/") {
         return false;
     }
-    if key.rsplit('/').next().is_some_and(|last| last.contains('.')) {
+    // A last part whose extension is a known file type is a request for that file, so a missing one is a 404.
+    // Any other dot (`/users/john.doe`, `/files/v1.2`, `/u/a@b.com`) is part of a client route.
+    if key.rsplit('/').next().is_some_and(|last| last.contains('.') && content_type(last) != "application/octet-stream") {
         return false;
     }
     let Some(accept) = headers.get(header::ACCEPT) else {

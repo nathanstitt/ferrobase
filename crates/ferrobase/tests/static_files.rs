@@ -282,7 +282,7 @@ fn a_path_that_is_not_in_the_manifest_never_reads_the_directory() {
 fn a_navigation_gets_the_index_and_a_missing_file_gets_404() {
     let started = start_prebuilt(prebuilt());
     let index = get(&started.server, "/").body;
-    for path in ["/some/route", "/notes/7", "/some/route/", "/a.b/c"] {
+    for path in ["/some/route", "/notes/7", "/some/route/", "/a.b/c", "/users/john.doe", "/files/v1.2", "/u/a@b.com"] {
         let reply = navigate(&started.server, path);
         assert_eq!(reply.status, 200, "{path}");
         assert_eq!(reply.body, index, "{path}");
@@ -311,6 +311,11 @@ fn ones_preload_requests_get_stubs_and_the_websocket_still_works() {
     assert_eq!(css.header("x-content-type-options"), Some("nosniff"));
     assert_eq!(css.text(), "export default Promise.resolve()");
     assert_eq!(get(&started.server, "/assets/notes_7_vxrn_loader.js").status, 200);
+    // HEAD has the headers of GET, with the length of the stub and no body.
+    let head = request(&started.server, "HEAD", "/assets/notes_7_123_preload_css.js", &[]);
+    assert_eq!(head.status, 200);
+    assert!(head.body.is_empty());
+    assert_eq!(head.header("content-length"), Some(css.text().len().to_string().as_str()));
     // `/ws` without an upgrade is no page.
     let plain = navigate(&started.server, "/ws");
     assert!(plain.status >= 400, "{}", plain.status);
@@ -404,6 +409,14 @@ fn the_server_writes_nothing_into_a_prebuilt_directory() {
     assert_eq!(navigate(&started.server, "/").status, 200);
     drop(started);
     lock(0o755);
+}
+
+#[test]
+fn source_maps_with_prebuilt_is_a_usage_error() {
+    let data = tempfile::tempdir().unwrap();
+    let output = serve_prebuilt_command(Path::new(EXAMPLE), prebuilt(), data.path()).arg("--source-maps").output().unwrap();
+    assert_eq!(output.status.code(), Some(2), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(output.stdout.is_empty());
 }
 
 #[test]

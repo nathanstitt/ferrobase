@@ -386,7 +386,7 @@ impl Host {
         check_build_read(app, &base)
             .map_err(|refusal| format!("uniwind's build code gave a base directory that the build does not grant: {refusal}"))?;
         // Only the names of the files that Tailwind reads are used here: the marks of this table go nowhere.
-        let marks = crate::css::UrlMarks::new();
+        let marks = crate::css::UrlMarks::new().map_err(|e| e.to_string())?;
         let stylesheets = tailwind::Stylesheets::new(app, overlay, &marks);
         stylesheets.compile(css, &base)?;
         Ok(stylesheets.files().iter().map(|f| f.display().to_string()).collect())

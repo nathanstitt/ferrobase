@@ -900,6 +900,7 @@ dependencies = [
  "anyhow",
  "ferrobase-data",
  "ferrobase-js",
+ "getrandom 0.3.4",
  "lightningcss",
  "oxc",
  "oxc_resolver",

@@ -232,6 +232,12 @@ pub enum BuildError {
         /// Why.
         reason: String,
     },
+    /// The operating system gave no random bytes for the mark of one build.
+    #[error("cannot read random bytes from the operating system")]
+    Random {
+        /// The cause.
+        source: getrandom::Error,
+    },
     /// A route file has no chunk of its own in the bundle, so the manifest has no chunk for its route.
     #[error("the route {route} has no chunk of its own in the output")]
     RouteChunk {

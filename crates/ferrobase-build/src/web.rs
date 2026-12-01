@@ -852,7 +852,7 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions) -> Re
     // One stylesheet for the whole app, in import order; none when no CSS is imported.
     let css_files: Vec<PathBuf> = bundled.css_files.iter().map(|f| canonical(f)).collect();
     // Tailwind entries become their compiled CSS, at their place in the stylesheet.
-    let marks = css::UrlMarks::new();
+    let marks = css::UrlMarks::new()?;
     let (compiled, style_warnings) = tailwind_styles(app, &css_files, uniwind.as_ref(), minify, &marks).await?;
     warnings.extend(style_warnings);
     let mut stylesheets = Vec::new();
@@ -972,7 +972,7 @@ pub async fn tailwind_entry_css(app: &Path, entry: &Path, minify: bool) -> Resul
     let entry = entry.canonicalize().map_err(io("read", entry))?;
     let uniwind = Uniwind::detect(&app)?;
     let (mut compiled, warnings) =
-        tailwind_styles(&app, std::slice::from_ref(&entry), uniwind.as_ref(), minify, &css::UrlMarks::new()).await?;
+        tailwind_styles(&app, std::slice::from_ref(&entry), uniwind.as_ref(), minify, &css::UrlMarks::new()?).await?;
     let css = compiled.remove(&entry).ok_or_else(|| BuildError::Tailwind {
         file: display(&app, &entry),
         reason: "the file has no @import \"tailwindcss\" or \"uniwind\"".into(),

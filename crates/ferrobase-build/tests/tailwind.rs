@@ -455,10 +455,34 @@ async fn a_url_in_a_custom_property_or_an_unknown_rule_of_a_package_never_leaves
         ],
         false,
     );
-    // Either the url is judged and rewritten, or the build fails: a mark is never output.
-    if let Ok(files) = build_served(&app_of(&dir)).await {
-        assert!(files.iter().all(|(_, t)| !t.contains("ferrobase-url")), "{:?}", files.iter().map(|(n, _)| n).collect::<Vec<_>>());
-    }
+    // The one defined result: the build succeeds, both `url()`s are judged by the read rule against the
+    // package and rewritten to the one published copy of the font, and no mark is output.
+    let files = build_served(&app_of(&dir)).await.unwrap_or_else(|error| panic!("the build must succeed: {error}"));
+    assert!(files.iter().all(|(_, t)| !t.contains("ferrobase-url")), "{:?}", files.iter().map(|(n, _)| n).collect::<Vec<_>>());
+    let fonts: Vec<&str> = files.iter().map(|(n, _)| n.as_str()).filter(|n| n.ends_with(".woff2")).collect();
+    assert_eq!(fonts.len(), 1, "{fonts:?}");
+    let css = files.iter().find(|(n, _)| n.ends_with(".css")).expect("a stylesheet").1.clone();
+    let url = format!("/{}", fonts[0]);
+    assert_eq!(css.matches(&url).count(), 2, "both urls name the published font: {css}");
+}
+
+#[tokio::test]
+async fn a_package_stylesheet_with_a_relative_url_builds_the_same_css_and_maps_at_two_paths() {
+    let files = [
+        ("package.json", PLAIN),
+        ("app/_layout.tsx", LAYOUT_WITH_CSS),
+        ("global.css", "@import 'tailwindcss';\n@import 'kit/theme.css';\n"),
+        ("node_modules/kit/package.json", "{\"name\": \"kit\"}"),
+        ("node_modules/kit/theme.css", "@font-face { font-family: Kit; src: url('./fonts/a.woff2?v=1#x') format('woff2'); }\n"),
+        ("node_modules/kit/fonts/a.woff2", "KITFONT"),
+    ];
+    let (first_dir, second_dir) = (small_app(&files, false), small_app(&files, false));
+    assert_ne!(app_of(&first_dir), app_of(&second_dir));
+    let first = build_served(&app_of(&first_dir)).await.unwrap();
+    let second = build_served(&app_of(&second_dir)).await.unwrap();
+    assert!(first.iter().any(|(n, _)| n.ends_with(".css.map")), "a stylesheet map");
+    // Every file, the stylesheet and its map among them, is the same: the nonce of a build never reaches the output.
+    assert_eq!(first, second);
 }
 
 #[tokio::test]

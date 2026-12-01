@@ -28,6 +28,8 @@ tailwind-scanner.workspace = true
 rquickjs.workspace = true
 serde.workspace = true
 serde-content.workspace = true
+# 16 random bytes for the nonce of the CSS `url()` marks (version of Cargo.lock).
+getrandom = { version = "=0.3.4", features = ["std"] }
 
 [dev-dependencies]
 # The in-process incremental build of the rolldown crate (`Bundler::incremental_write`) is behind this feature.

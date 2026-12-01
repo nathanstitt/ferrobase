@@ -178,23 +178,20 @@ fn leaves_alone(url: &str) -> bool {
 const REBASE_SCHEME: &str = "ferrobase-url:";
 
 /// The marks of one build: a random nonce, and the canonical files that the marked `url()`s belong to.
-/// The nonce never reaches the output, so the output stays the same from build to build.
+/// The nonce never reaches the output (a test builds one app at two paths and compares every byte), so the output stays the same from build to build.
 pub(crate) struct UrlMarks {
     nonce: String,
     files: std::sync::Mutex<Vec<PathBuf>>,
 }
 
 impl UrlMarks {
-    /// A table with a new random nonce (128 bits from the random keys that the standard library's `RandomState` takes from the OS).
-    pub(crate) fn new() -> Self {
-        use std::hash::{BuildHasher, Hasher};
-        let mut nonce = String::new();
-        for _ in 0..2 {
-            let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
-            hasher.write_u8(0);
-            nonce.push_str(&format!("{:016x}", hasher.finish()));
-        }
-        Self { nonce, files: std::sync::Mutex::new(Vec::new()) }
+    /// A table with a new random nonce: 16 bytes (128 bits) from the operating system's random source
+    /// (the `getrandom` crate), as 32 hex characters.
+    pub(crate) fn new() -> Result<Self, crate::BuildError> {
+        let mut bytes = [0u8; 16];
+        getrandom::fill(&mut bytes).map_err(|source| crate::BuildError::Random { source })?;
+        let nonce = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        Ok(Self { nonce, files: std::sync::Mutex::new(Vec::new()) })
     }
 
     fn files(&self) -> std::sync::MutexGuard<'_, Vec<PathBuf>> {
@@ -561,7 +558,7 @@ mod tests {
     #[test]
     fn rebase_marks_relative_urls_only_and_the_mark_reads_back_for_this_build_only() {
         let file = Path::new("/p/node_modules/kit/theme.css");
-        let marks = UrlMarks::new();
+        let marks = UrlMarks::new().unwrap();
         let tag = marks.tag(file);
         let css = "@import url(./x.css);\n/* url(./c.png) */ .a { content: 'url(./s.png)'; background: URL( './a.png' ), url(data:x), url(/r.png), url(\"https://h/x\"), url(b/c.png?v=1) }\n.b{--my-url(: 1}";
         let out = rebase_urls(css, &marks, file);
@@ -576,7 +573,7 @@ mod tests {
         assert_eq!(unrebase("./a.png", "/entry.css", &marks, false).unwrap().1, "./a.png");
         // Not in a compiled entry, with another build's nonce, with an unknown index, in another letter case, with a hex path.
         assert!(unrebase(&marked, "/entry.css", &marks, false).is_err());
-        assert!(unrebase(&marked, "/entry.css", &UrlMarks::new(), true).is_err());
+        assert!(unrebase(&marked, "/entry.css", &UrlMarks::new().unwrap(), true).is_err());
         assert!(unrebase(&format!("{REBASE_SCHEME}{}:99:./a.png", marks.nonce), "/e.css", &marks, true).is_err());
         assert!(unrebase(&marked.to_ascii_uppercase(), "/e.css", &marks, false).is_err());
         assert!(unrebase("ferrobase-url:78:../x", "/e.css", &marks, true).is_err());
