@@ -1185,3 +1185,15 @@ fn index_names_of_fields_and_tables_whose_names_join_to_the_same_text_do_not_col
     apply(&conn, &m.up).expect("up");
     assert_shape(&conn, &new);
 }
+
+#[test]
+fn a_nullable_field_that_becomes_an_enum_with_a_default_fills_its_nulls_with_the_default() {
+    let old = notes(r#""state": {"type": "text", "required": false}"#, "");
+    let new = notes(r#""state": {"type": "enum", "values": ["a", "b"], "required": false, "default": "a"}"#, "");
+    let conn = database(&old, "INSERT INTO notes_notes (id, state) VALUES ('n1', NULL), ('n2', 'x'), ('n3', 'b');");
+    let m = migration(&conn, &new, &["--allow-cast notes.state", "--backfill notes.state=b"]);
+    apply(&conn, &m.up).expect("up");
+    // The backfill is for the values that the enum does not have; a null gets the default, as for
+    // any field that becomes NOT NULL with a default.
+    assert_eq!(rows(&conn, "SELECT state FROM notes_notes ORDER BY id"), [[text("a")], [text("b")], [text("b")]]);
+}

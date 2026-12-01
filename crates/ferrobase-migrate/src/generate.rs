@@ -1011,6 +1011,8 @@ impl Planner<'_> {
             }
         }
         let mut nulls_filled = false;
+        // A null of a field that becomes NOT NULL gets the default when the field has one, else the backfill.
+        let fills_nulls = column.not_null && column.default.is_none();
         if let Kind::Enum(values) = &to {
             let fits = matches!(&from, Kind::Enum(old) if old.iter().all(|value| values.contains(value)));
             if !fits {
@@ -1022,18 +1024,20 @@ impl Planner<'_> {
                         .collect::<Result<Vec<_>, _>>()
                         .map_err(|source| GenerateError::Literal { flag: path.to_string(), source })?
                         .join(", ");
-                    let keep = if column.not_null {
+                    // The CASE fills the nulls too, unless null stays null or the default fills it below
+                    // (a NOT NULL source has no null).
+                    let keep = if fills_nulls || (column.not_null && source.not_null) {
                         format!("{expression} IN ({list})")
                     } else {
                         format!("{expression} IS NULL OR {expression} IN ({list})")
                     };
                     expression = format!("CASE WHEN {keep} THEN {expression} ELSE {value} END");
                     lost = true;
-                    nulls_filled = column.not_null;
+                    nulls_filled = fills_nulls;
                 } else {
                     explanations.push(format!("the up step writes the value into the rows of {path} that hold another value"));
                     // The one backfill that it asks for also fills the nulls, through the CASE.
-                    nulls_filled = column.not_null;
+                    nulls_filled = fills_nulls;
                 }
             }
         }
