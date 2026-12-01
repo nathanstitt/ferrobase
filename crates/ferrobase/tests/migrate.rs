@@ -524,6 +524,30 @@ async fn a_new_field_from_the_schema_to_a_running_server_and_back() {
     assert!(stderr.contains("do not match the schema") && stderr.contains("notes_notes has no column pinned"), "{stderr}");
 }
 
+/// Everything that can fail without the database (the web build too) runs before the migrations: a
+/// web build error stops `serve` with the pending migration not applied.
+#[test]
+fn a_web_build_error_stops_serve_before_a_pending_migration_runs() {
+    let app = example_copy();
+    let data = tempfile::tempdir().unwrap();
+    drop(start_app(app.path(), data.path()));
+    add_pinned(app.path());
+    generate(app.path(), &["--name", "add_pinned"]).assert_code(0);
+    let index = app.path().join("app/index.tsx");
+    std::fs::write(&index, format!("{}\nconst = ;\n", std::fs::read_to_string(&index).unwrap())).unwrap();
+
+    let refused = common::serve_command(app.path(), data.path()).output().unwrap();
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(1), "{stderr}");
+    assert!(stderr.lines().any(|l| l.starts_with("error: ") && l.contains("index.tsx")), "{stderr}");
+    let status = migrate("status", app.path(), &["--data", text(data.path()), "--json"]).json();
+    assert_eq!(status["packages"][1]["pending"], json!(["0002_add_pinned.sql"]));
+    let conn = rusqlite::Connection::open(data.path().join("db/data.sqlite")).unwrap();
+    let pinned: i64 =
+        conn.query_row("SELECT count(*) FROM pragma_table_info('notes_notes') WHERE name = 'pinned'", [], |r| r.get(0)).unwrap();
+    assert_eq!(pinned, 0, "the migration did not run");
+}
+
 /// A rename needs a decision; the printed flag makes it, and the values are kept.
 #[tokio::test]
 async fn a_renamed_field_keeps_its_values_with_the_printed_rename_flag() {

@@ -190,7 +190,7 @@ A hand-written migration uses the same format. A migration with no `-- down` sec
 ### Runner
 
 - A `_migrations` table stores, for each applied migration: package, name, a SHA-256 of the file's bytes, and the time.
-- At start, `serve` runs core's pending migrations, then each package's pending migrations in name order.
+- At start, `serve` runs core's pending migrations, then each package's pending migrations in name order. Before it opens the database, it does everything that can fail without it: the schemas, the server bundle and the web build. So such a failure applies no migration.
 - All pending migrations of one start run in one transaction. If one fails, none is applied, and the error names the package, the file and the SQL error.
 - Foreign keys are enforced (`PRAGMA foreign_keys = ON`) on every connection that serves clients. The migration runner is the one exception: it sets `PRAGMA foreign_keys = OFF` before it begins the migration transaction, runs `PRAGMA foreign_key_check` before the commit (a violation fails the migration and rolls it back), and sets `PRAGMA foreign_keys = ON` after the transaction ends, on success and on failure. This is the procedure of the SQLite documentation for a table rebuild. With foreign keys on, `DROP TABLE` runs the delete actions and removes or nulls the rows of referencing tables (proved in section 12). The runner checks that the pragma reads back as off before it begins, and as on afterwards; if not, it stops.
 - Change capture is off while migrations run, so a rebuild's copy and drop produce no change events.

@@ -139,15 +139,17 @@ fn add_dev_users(conn: &mut rusqlite::Connection, ids: &[UserId]) -> rusqlite::R
 /// line to stdout: `{"event":"ready","url":...,"seq":...}`.
 ///
 /// The order at start: take the data-directory lock; evaluate the schemas (core and packages) and
-/// build the server code; open the database; run the pending migrations of core and the packages
-/// (one transaction); compare the tables with the schema; add the `dev_users` that `users` lacks; build
-/// the web app; listen.
+/// build the server code; build the web app; open the database; run the pending migrations of core
+/// and the packages (one transaction); compare the tables with the schema; add the `dev_users` that
+/// `users` lacks; listen. Everything that can fail without the database runs before the migrations,
+/// so that such a failure leaves the database as it was.
 ///
 /// # Errors
 ///
-/// A data directory that another server holds, an app that fails to build or load, a migration that
-/// fails or is refused (the database is then unchanged), tables that do not match the schema, a web
-/// build that fails, or a port that cannot be bound. Nothing is printed to stdout then.
+/// A data directory that another server holds, an app that fails to build or load, a web build that
+/// fails (each before any migration runs), a migration that fails or is refused (the database is then
+/// unchanged), tables that do not match the schema, or a port that cannot be bound. Nothing is printed
+/// to stdout then.
 pub async fn serve(app_dir: &Path, data: &Path, port: u16, dev_users: &[UserId]) -> anyhow::Result<()> {
     // First, before anything reads or writes the data directory; held until the process ends.
     let _lock = lock_data_dir(data)?;
@@ -155,6 +157,9 @@ pub async fn serve(app_dir: &Path, data: &Path, port: u16, dev_users: &[UserId])
     let app = App::load(app_dir).await?;
     let bundle = build_server(&app).await?;
     let migrations = migrations_of(&app)?;
+    // The web output is inside the data directory, which the lock holds.
+    let web = data.join("web");
+    build_web(&app, &web, false).await?;
 
     let hub = Hub::new();
     let (hooks, load_failure) = hooks::factory(bundle, HOOK_TIME_LIMIT);
@@ -193,8 +198,6 @@ pub async fn serve(app_dir: &Path, data: &Path, port: u16, dev_users: &[UserId])
         tracing::info!(given = dev_users.len(), added, "dev users");
     }
 
-    let web = data.join("web");
-    build_web(&app, &web, false).await?;
     let seq = database.seq().map_err(|e| anyhow::anyhow!("cannot read the sequence number: {e}"))?;
     hub.attach(Arc::new(database));
 
