@@ -513,3 +513,60 @@ async fn an_object_for_a_json_field_is_stored_and_reaches_a_snapshot_and_another
     let stored: Vec<Value> = snapshot["rows"].as_array().unwrap().iter().map(|row| row["data"].clone()).collect();
     assert_eq!(stored, expected);
 }
+
+fn nested(depth: usize) -> Value {
+    (0..depth).fold(json!(1), |inner, _| json!([inner]))
+}
+
+#[tokio::test]
+async fn a_json_value_nested_too_deep_gets_a_write_result_and_64_deep_is_stored() {
+    let server = serve().await;
+    let mut client = Client::connect(server.port, "alice").await;
+    let insert_doc =
+        |id: &str, depth: usize| json!([{"op": "insert", "collection": "notes/docs", "row": {"id": id, "data": nested(depth)}}]);
+
+    // Deeper than serde_json's recursion limit: the frame does not parse, and the write still settles.
+    let result = client.write("w1", insert_doc("d1", 130)).await;
+    assert_eq!((result["ok"].clone(), result["error"]["code"].clone()), (json!(false), json!("invalid_message")), "{result}");
+
+    let result = client.write("w2", insert_doc("d2", 65)).await;
+    assert_eq!((result["ok"].clone(), result["error"]["code"].clone()), (json!(false), json!("invalid_row")), "{result}");
+    let message = result["error"]["message"].as_str().unwrap();
+    assert!(message.contains("\"data\"") && message.contains("64"), "{result}");
+
+    let result = client.write("w3", insert_doc("d3", 64)).await;
+    assert_eq!(result["ok"], true, "{result}");
+    client.send(json!({"t": "sub", "id": "s1", "collection": "notes/docs", "where": null})).await;
+    let snapshot = loop {
+        let message = client.next().await;
+        if message["t"] == "snapshot" {
+            break message;
+        }
+    };
+    assert_eq!(snapshot["rows"][0]["id"], "d3");
+    assert_eq!(snapshot["rows"][0]["data"], nested(64));
+}
+
+#[tokio::test]
+async fn a_json_value_keeps_its_key_order_and_the_number_text_inside_it() {
+    let server = serve().await;
+    let mut client = Client::connect(server.port, "alice").await;
+    // Sent as text, so that the frame has exactly these numbers and this key order.
+    client
+        .send_text(
+            r#"{"t":"write","id":"w1","ops":[{"op":"insert","collection":"notes/docs","row":{"id":"d1","data":{"b":1,"a":1.50}}},{"op":"insert","collection":"notes/docs","row":{"id":"d2","data":1.50}}]}"#.into(),
+        )
+        .await;
+    let result = client.next().await;
+    assert_eq!((result["t"].clone(), result["ok"].clone()), (json!("writeResult"), json!(true)), "{result}");
+    client.send(json!({"t": "sub", "id": "s1", "collection": "notes/docs", "where": null})).await;
+    let snapshot = loop {
+        let message = client.next().await;
+        if message["t"] == "snapshot" {
+            break message;
+        }
+    };
+    // Inside an object or an array a number keeps its text; a json field's top-level number is read as a number.
+    assert_eq!(snapshot["rows"][0]["data"].to_string(), r#"{"b":1,"a":1.50}"#);
+    assert_eq!(snapshot["rows"][1]["data"].to_string(), "1.5");
+}

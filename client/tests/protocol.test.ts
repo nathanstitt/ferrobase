@@ -49,3 +49,26 @@ describe('checkWriteOps', () => {
         expect(checkWriteOps(insert({ id: 'i1', title: { a: 1 } }), jsonData)?.code).toBe('invalid_row')
     })
 })
+
+describe('the depth of a json value', () => {
+    function nested(depth: number): unknown {
+        let value: unknown = 1
+        for (let i = 0; i < depth; i++) {
+            value = [value]
+        }
+        return value
+    }
+
+    it('may be 64 and no more: 65 rejects locally with invalid_row', () => {
+        expect(checkWriteOps(insert({ id: 'i1', data: nested(64) }), jsonData)).toBeNull()
+        const error = checkWriteOps(insert({ id: 'i1', data: nested(65) }), jsonData)
+        expect(error?.code).toBe('invalid_row')
+        expect(error?.message).toContain('"data"')
+        expect(error?.message).toContain('64')
+        let object: unknown = null
+        for (let i = 0; i < 65; i++) {
+            object = { k: object }
+        }
+        expect(checkWriteOps(update({ data: object }), jsonData)?.code).toBe('invalid_row')
+    })
+})

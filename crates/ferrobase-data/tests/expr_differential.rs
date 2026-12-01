@@ -1,13 +1,62 @@
 //! `Expr::eval` and SQLite must give the same answer for every tree and every row, also for nulls.
-use ferrobase_data::{Expr, Row, Scalar, User, Value};
+//!
+//! The row that `eval` gets is the row that the server evaluates: the generated values are stored in
+//! a `STRICT` table and read back through `Value::from_stored`, the conversion of snapshots and of the
+//! change feed. The SQL runs on the same stored row.
+use ferrobase_data::{CollectionName, Expr, FieldType, OnDelete, Row, Scalar, User, Value};
 use proptest::prelude::*;
 
-/// The columns: text, int, real, bool, date, enum. Each is nullable or not at random.
-const FIELDS: &[&str] = &["t", "n", "r", "b", "d", "e"];
+/// The columns: text, int, real, bool, date, enum, and two relations. Each is nullable or not at random.
+const FIELDS: &[&str] = &["t", "n", "r", "b", "d", "e", "p", "q"];
 
 const ENUM_VALUES: &[&str] = &["a", "B", "draft", "é"];
 
+/// Texts that differ only in case, non-ASCII ones (a composed and a decomposed é), and the user ids.
+const TEXTS: &[&str] = &["", "1", "a", "A", "B", "alice", "ALICE", "Alice", "é", "É", "e\u{301}", "x'y", "draft", "bob", "p1"];
+
+/// The ids of the parent rows that a relation can point to; they overlap the texts and the user ids.
+const PARENT_IDS: &[&str] = &["alice", "ALICE", "bob", "é", "p1"];
+
+/// The calling user: "nobody" is in no row.
+const USER_IDS: &[&str] = &["alice", "ALICE", "bob", "é", "nobody"];
+
 const MAX_DATE: i64 = 8_640_000_000_000_000;
+
+fn field_type(column: &str) -> FieldType {
+    match column {
+        "t" => FieldType::Text,
+        "n" => FieldType::Int,
+        "r" => FieldType::Real,
+        "b" => FieldType::Bool,
+        "d" => FieldType::Date,
+        "e" => FieldType::Enum(ENUM_VALUES.iter().map(|value| (*value).to_string()).collect()),
+        _ => FieldType::Relation { target: CollectionName::parse("app/parent").unwrap(), on_delete: OnDelete::Restrict },
+    }
+}
+
+fn text() -> impl Strategy<Value = Scalar> {
+    proptest::sample::select(TEXTS).prop_map(|s| Scalar::Text(s.to_string()))
+}
+
+/// Reals include -0.0 and large magnitudes. NaN is not here: SQLite stores a NaN as NULL, so no
+/// stored row holds one.
+fn real() -> impl Strategy<Value = f64> {
+    prop_oneof![
+        (-5i32..5).prop_map(|i| f64::from(i) / 2.0),
+        Just(-0.0f64),
+        Just(9007199254740992.0),
+        Just(9007199254740994.0),
+        Just(-9007199254740994.0),
+        Just(9.3e18),
+        Just(-9.3e18),
+        Just(9223372036854775807.0),
+        Just(8.64e15),
+        Just(1e300),
+        Just(-1e300),
+        Just(f64::MAX),
+        Just(f64::MIN_POSITIVE),
+    ]
+}
 
 fn scalar() -> impl Strategy<Value = Scalar> {
     prop_oneof![
@@ -26,39 +75,18 @@ fn scalar() -> impl Strategy<Value = Scalar> {
             Just(1_764_460_800_000),
         ]
         .prop_map(Scalar::Int),
-        (-5i32..5).prop_map(|i| Scalar::Real(f64::from(i) / 2.0)),
-        prop_oneof![
-            Just(9007199254740992.0f64),
-            Just(9007199254740994.0),
-            Just(-9007199254740994.0),
-            Just(9.3e18),
-            Just(-9.3e18),
-            Just(9223372036854775807.0),
-            Just(8.64e15),
-        ]
-        .prop_map(Scalar::Real),
-        prop_oneof![
-            Just(""),
-            Just("1"),
-            Just("a"),
-            Just("A"),
-            Just("B"),
-            Just("alice"),
-            Just("ALICE"),
-            Just("é"),
-            Just("x'y"),
-            Just("draft")
-        ]
-        .prop_map(|s| Scalar::Text(s.to_string())),
+        real().prop_map(Scalar::Real),
+        text(),
+        proptest::sample::select(USER_IDS).prop_map(|s| Scalar::Text(s.to_string())),
     ]
 }
 
 fn operand() -> impl Strategy<Value = Expr> {
     prop_oneof![
-        proptest::sample::select(FIELDS).prop_map(|f| Expr::Field(f.to_string())),
-        Just(Expr::User("id".to_string())),
-        scalar().prop_map(Expr::Value),
-        Just(Expr::Value(Scalar::Null)),
+        3 => proptest::sample::select(FIELDS).prop_map(|f| Expr::Field(f.to_string())),
+        1 => Just(Expr::User("id".to_string())),
+        2 => scalar().prop_map(Expr::Value),
+        1 => Just(Expr::Value(Scalar::Null)),
     ]
 }
 
@@ -88,30 +116,32 @@ fn expr() -> impl Strategy<Value = Expr> {
 /// One column: whether it is nullable, and its value: null (only when nullable), or a value of the column's type.
 fn cell(column: &'static str) -> BoxedStrategy<(bool, Scalar)> {
     let value: BoxedStrategy<Scalar> = match column {
-        "t" => scalar().prop_filter("text", |s| matches!(s, Scalar::Text(_))).boxed(),
+        "t" => text().boxed(),
         "n" => scalar().prop_filter("int", |s| matches!(s, Scalar::Int(_))).boxed(),
-        "r" => scalar().prop_filter("real", |s| matches!(s, Scalar::Real(_))).boxed(),
-        // a bool is stored as 0 or 1, and a row holds it as an integer read back from SQLite
-        "b" => any::<bool>().prop_map(|b| Scalar::Int(i64::from(b))).boxed(),
+        "r" => real().prop_map(Scalar::Real).boxed(),
+        "b" => any::<bool>().prop_map(Scalar::Bool).boxed(),
         "d" => prop_oneof![(-MAX_DATE..=MAX_DATE), Just(MAX_DATE), Just(-MAX_DATE), Just(0i64), (-5i64..5)].prop_map(Scalar::Int).boxed(),
-        _ => proptest::sample::select(ENUM_VALUES).prop_map(|s| Scalar::Text(s.to_string())).boxed(),
+        "e" => proptest::sample::select(ENUM_VALUES).prop_map(|s| Scalar::Text(s.to_string())).boxed(),
+        _ => proptest::sample::select(PARENT_IDS).prop_map(|s| Scalar::Text(s.to_string())).boxed(),
     };
     (any::<bool>(), proptest::bool::weighted(0.4), value)
         .prop_map(|(nullable, null, value)| (nullable, if nullable && null { Scalar::Null } else { value }))
         .boxed()
 }
 
-/// A one-row table: for each column of `FIELDS`, whether it is nullable and its value.
+/// A one-row table: for each column of `FIELDS`, whether it is nullable and the value to store; and the calling user.
 #[derive(Debug, Clone)]
 struct Table {
     nullable: Vec<bool>,
     cells: Vec<Scalar>,
+    user: String,
 }
 
 fn table() -> impl Strategy<Value = Table> {
-    FIELDS.iter().map(|column| cell(column)).collect::<Vec<_>>().prop_map(|columns| {
+    let columns = FIELDS.iter().map(|column| cell(column)).collect::<Vec<_>>();
+    (columns, proptest::sample::select(USER_IDS)).prop_map(|(columns, user)| {
         let (nullable, cells) = columns.into_iter().unzip();
-        Table { nullable, cells }
+        Table { nullable, cells, user: user.to_string() }
     })
 }
 
@@ -125,22 +155,41 @@ fn ddl(nullable: &[bool]) -> String {
         "b INTEGER CHECK (b IN (0, 1))",
         "d INTEGER",
         "e TEXT CHECK (e IN ('a', 'B', 'draft', 'é'))",
+        "p TEXT REFERENCES parent(id) ON DELETE RESTRICT",
+        "q TEXT COLLATE NOCASE REFERENCES parent(id) ON DELETE RESTRICT",
     ];
     let columns: Vec<String> = columns
         .iter()
         .zip(nullable)
         .map(|(column, null)| if *null { (*column).to_string() } else { format!("{column} NOT NULL") })
         .collect();
-    format!("CREATE TABLE x ({}) STRICT", columns.join(", "))
+    let parents: Vec<String> = PARENT_IDS.iter().map(|id| format!("('{id}')")).collect();
+    format!(
+        "PRAGMA foreign_keys = ON; CREATE TABLE parent (id TEXT PRIMARY KEY) STRICT; INSERT INTO parent VALUES {};
+         CREATE TABLE x ({}) STRICT;",
+        parents.join(", "),
+        columns.join(", ")
+    )
 }
 
-/// The value that `eval` and SQLite give for `expr` on the table's row. Panics when the SQL gives NULL.
+/// The value that `eval` and SQLite give for `expr` on the table's stored row. Panics when the SQL gives NULL.
 fn both(expr: &Expr, table: &Table) -> (bool, bool) {
-    let row: Row = FIELDS.iter().zip(&table.cells).map(|(k, v)| (k.to_string(), Value::from(v.clone()))).collect();
-    let user = User { id: "alice".into() };
     let db = rusqlite::Connection::open_in_memory().unwrap();
     db.execute_batch(&ddl(&table.nullable)).unwrap();
-    db.execute("INSERT INTO x VALUES (?, ?, ?, ?, ?, ?)", rusqlite::params_from_iter(&table.cells)).unwrap();
+    db.execute("INSERT INTO x VALUES (?, ?, ?, ?, ?, ?, ?, ?)", rusqlite::params_from_iter(&table.cells)).unwrap();
+    let row: Row = db
+        .query_row(&format!("SELECT {} FROM x", FIELDS.join(", ")), [], |stored| {
+            Ok(FIELDS
+                .iter()
+                .enumerate()
+                .map(|(index, column)| {
+                    let value = Value::from_stored(&field_type(column), stored.get_ref(index).unwrap()).expect("a stored value converts");
+                    (column.to_string(), value)
+                })
+                .collect())
+        })
+        .unwrap();
+    let user = User { id: table.user.as_str().into() };
     let (sql, params) = expr.to_sql(&user);
     let from_sqlite: Option<i64> =
         db.query_row(&format!("SELECT {sql} FROM x"), rusqlite::params_from_iter(params.iter()), |row| row.get(0)).unwrap();
@@ -160,7 +209,7 @@ proptest! {
     /// Two-valued null: `eq(field, null)` is true exactly for NULL; `eq(field, value)` is false for NULL;
     /// `ne` is the negation of `eq`; an ordering with NULL on either side is false; `not` of a false comparison is true.
     #[test]
-    fn null_is_two_valued_in_both_evaluators(column in 0usize..6, literal in scalar(), op in 2u8..6, table in table()) {
+    fn null_is_two_valued_in_both_evaluators(column in 0usize..8, literal in scalar(), op in 2u8..6, table in table()) {
         let is_null = matches!(table.cells[column], Scalar::Null);
         let field = || Expr::Field(FIELDS[column].to_string());
         let null = || Expr::Value(Scalar::Null);

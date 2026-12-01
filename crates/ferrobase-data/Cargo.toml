@@ -15,8 +15,6 @@ serde_json.workspace = true
 [dev-dependencies]
 proptest.workspace = true
 tempfile.workspace = true
-# Cargo unifies features across the workspace, so some crate can turn this on; our tests always run with it.
-serde_json = { workspace = true, features = ["arbitrary_precision"] }
 
 [lints]
 workspace = true

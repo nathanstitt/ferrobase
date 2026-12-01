@@ -61,12 +61,21 @@ function isScalarValue(value: unknown): boolean {
     return value === null || typeof value === 'string' || typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))
 }
 
-/** True for a value that JSON carries as it is: a scalar, or an array or a plain object of such values, with no cycle. */
-function isJsonValue(value: unknown, parents: Set<object>): boolean {
+/**
+ * The deepest nesting of arrays and objects that a `json` value may have: `[[1]]` is 2 deep, a plain
+ * value 0. The server has the same limit (`MAX_JSON_DEPTH` in ferrobase-data).
+ */
+export const MAX_JSON_DEPTH = 64
+
+/**
+ * True for a value that JSON carries as it is: a scalar, or an array or a plain object of such values,
+ * with no cycle and nested at most `MAX_JSON_DEPTH` deep. `depth` is the nesting of `value` itself.
+ */
+function isJsonValue(value: unknown, depth: number, parents: Set<object>): boolean {
     if (isScalarValue(value)) {
         return true
     }
-    if (typeof value !== 'object' || value === null || parents.has(value)) {
+    if (typeof value !== 'object' || value === null || parents.has(value) || depth > MAX_JSON_DEPTH) {
         return false
     }
     const items = Array.isArray(value)
@@ -78,7 +87,7 @@ function isJsonValue(value: unknown, parents: Set<object>): boolean {
         return false
     }
     parents.add(value)
-    const ok = items.every((item) => isJsonValue(item, parents))
+    const ok = items.every((item) => isJsonValue(item, depth + 1, parents))
     parents.delete(value)
     return ok
 }
@@ -89,7 +98,7 @@ function isJsonValue(value: unknown, parents: Set<object>): boolean {
  */
 export function invalidField(row: Record<string, unknown>, jsonFields: ReadonlySet<string>): string | null {
     for (const [field, value] of Object.entries(row)) {
-        const ok = jsonFields.has(field) ? isJsonValue(value, new Set()) : isScalarValue(value)
+        const ok = jsonFields.has(field) ? isJsonValue(value, 1, new Set()) : isScalarValue(value)
         if (!ok) {
             return field
         }
@@ -107,7 +116,9 @@ export function checkWriteOps(ops: readonly WriteOp[], jsonFields: ReadonlySet<s
         const values = op.op === 'insert' ? op.row : op.op === 'update' ? op.set : null
         const field = values === null ? null : invalidField(values, jsonFields)
         if (field !== null) {
-            const allowed = jsonFields.has(field) ? 'a JSON value' : 'a string, a finite number, a boolean or null'
+            const allowed = jsonFields.has(field)
+                ? `a JSON value nested at most ${MAX_JSON_DEPTH} deep`
+                : 'a string, a finite number, a boolean or null'
             return new FerrobaseError('invalid_row', `collection "${op.collection}": field "${field}" must be ${allowed}`)
         }
     }

@@ -68,19 +68,121 @@ pub enum WriteOp {
     },
 }
 
-/// The answer to a frame that does not parse as a `ClientMessage`: its shape is wrong, because any
-/// JSON value parses as a row value. A `write` with a string `id` gets a `writeResult` with
-/// `invalid_message`, so that the client can settle that write; any other frame gets an `error`, which
-/// carries the frame's `id` when it has a string one.
+/// The answer to a frame that does not parse as a `ClientMessage`. A `write` with a string `id` gets
+/// a `writeResult` with `invalid_message`, so that the client can settle that write; any other frame
+/// gets an `error`, which carries the frame's `id` when it has a string one. The `t` and the `id` are
+/// read by `frame_head`, which finds them in any frame, also one that is too deep or cut short.
 pub fn parse_failure(text: &str, parse_error: &serde_json::Error) -> ServerMessage {
-    let frame: serde_json::Value = serde_json::from_str(text).unwrap_or(serde_json::Value::Null);
-    let id = frame.get("id").and_then(serde_json::Value::as_str).map(String::from);
+    let FrameHead { t, id } = frame_head(text);
     let message = parse_error.to_string();
-    match (frame.get("t").and_then(serde_json::Value::as_str), id) {
+    match (t.as_deref(), id) {
         (Some("write"), Some(id)) => {
             ServerMessage::WriteResult { id, ok: false, seq: None, error: Some(ErrorBody { code: "invalid_message".into(), message }) }
         }
         (_, id) => ServerMessage::Error { code: "invalid_message".into(), message, id },
+    }
+}
+
+/// The string values of the top-level keys `t` and `id` of a frame.
+#[derive(Debug, Default)]
+struct FrameHead {
+    t: Option<String>,
+    id: Option<String>,
+}
+
+/// Reads the top-level keys of a JSON object in order and keeps what it found before an error, so a
+/// frame that is cut short or too deep still gives its `t` and `id`. Every other value is skipped as
+/// `IgnoredAny`, which serde_json skips with a loop and a heap stack, not by recursion, and with no
+/// depth limit (the tests of this module check it with 100 000 nested arrays).
+fn frame_head(text: &str) -> FrameHead {
+    let mut head = FrameHead::default();
+    // The error is the frame's parse error, which the caller has already; what was read stays in `head`.
+    let _ = serde::de::DeserializeSeed::deserialize(HeadSeed(&mut head), &mut serde_json::Deserializer::from_str(text));
+    head
+}
+
+struct HeadSeed<'a>(&'a mut FrameHead);
+
+impl<'de> serde::de::DeserializeSeed<'de> for HeadSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for HeadSeed<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a JSON object")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while let Some(key) = map.next_key::<String>()? {
+            match key.as_str() {
+                "t" => self.0.t = map.next_value::<TextOrSkipped>()?.0,
+                "id" => self.0.id = map.next_value::<TextOrSkipped>()?.0,
+                _ => {
+                    map.next_value::<serde::de::IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A string, or `None` for any other value, which is skipped without recursion.
+struct TextOrSkipped(Option<String>);
+
+impl<'de> Deserialize<'de> for TextOrSkipped {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<TextOrSkipped, D::Error> {
+        deserializer.deserialize_any(TextOrSkippedVisitor)
+    }
+}
+
+struct TextOrSkippedVisitor;
+
+impl<'de> serde::de::Visitor<'de> for TextOrSkippedVisitor {
+    type Value = TextOrSkipped;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("any JSON value")
+    }
+
+    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<TextOrSkipped, E> {
+        Ok(TextOrSkipped(Some(value.to_string())))
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<TextOrSkipped, E> {
+        Ok(TextOrSkipped(None))
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<TextOrSkipped, E> {
+        Ok(TextOrSkipped(None))
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<TextOrSkipped, E> {
+        Ok(TextOrSkipped(None))
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<TextOrSkipped, E> {
+        Ok(TextOrSkipped(None))
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<TextOrSkipped, E> {
+        Ok(TextOrSkipped(None))
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<TextOrSkipped, A::Error> {
+        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+        Ok(TextOrSkipped(None))
+    }
+
+    /// Also a number when serde_json's `arbitrary_precision` is on: it comes as a one-entry map.
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<TextOrSkipped, A::Error> {
+        while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+        Ok(TextOrSkipped(None))
     }
 }
 
@@ -233,5 +335,59 @@ mod tests {
         );
         let delete = ServerMessage::Change { sub: "s1".into(), seq: 3, event: Event::Delete, row: None, id: Some("n1".into()) };
         assert_eq!(serde_json::to_string(&delete).unwrap(), r#"{"t":"change","sub":"s1","seq":3,"event":"delete","id":"n1"}"#);
+    }
+
+    fn head(text: &str) -> (Option<String>, Option<String>) {
+        let head = frame_head(text);
+        (head.t, head.id)
+    }
+
+    fn found(t: &str, id: &str) -> (Option<String>, Option<String>) {
+        (Some(t.into()), Some(id.into()))
+    }
+
+    #[test]
+    fn the_head_of_a_frame_is_read_past_strings_with_escapes_and_braces_and_nested_values() {
+        assert_eq!(head(r#"{"x":"}{\"]\\","t":"write","id":"w\"1"}"#), found("write", "w\"1"));
+        assert_eq!(head(r#"{"x":[[{"a":{"t":"no","id":"no"}}]],"t":"write","id":"w1"}"#), found("write", "w1"));
+        assert_eq!(head(r#"{"t":5,"id":{"a":[1]}}"#), (None, None));
+        assert_eq!(head("[1, 2]"), (None, None));
+        assert_eq!(head("not json"), (None, None));
+    }
+
+    #[test]
+    fn the_head_of_a_truncated_frame_keeps_what_came_before_the_end() {
+        assert_eq!(head(r#"{"t":"write","id":"w1","ops":[[[{"op":"#), found("write", "w1"));
+        assert_eq!(head(r#"{"t":"write","ops":[],"id":"w1""#), found("write", "w1"));
+    }
+
+    #[test]
+    fn the_head_of_a_large_frame_is_read() {
+        let text = format!(r#"{{"t":"write","ops":"{}","id":"w1"}}"#, "x".repeat(1 << 20));
+        assert_eq!(head(&text), found("write", "w1"));
+        let items = vec!["[1,{\"a\":\"b\"}]"; 100_000].join(",");
+        assert_eq!(head(&format!(r#"{{"ops":[{items}],"t":"write","id":"w1"}}"#)), found("write", "w1"));
+    }
+
+    #[test]
+    fn the_head_of_a_frame_with_100000_nested_arrays_is_read_without_a_stack_overflow() {
+        let deep = format!("{}{}", "[".repeat(100_000), "]".repeat(100_000));
+        let started = std::time::Instant::now();
+        assert_eq!(head(&format!(r#"{{"t":"write","ops":{deep},"id":"w1"}}"#)), found("write", "w1"));
+        assert_eq!(head(&format!(r#"{{"t":"write","id":{deep}}}"#)), (Some("write".into()), None));
+        assert_eq!(head(&format!(r#"{{"t":"write","id":"w1","ops":{}"#, "[".repeat(100_000))), found("write", "w1"));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn a_write_frame_too_deep_to_parse_gets_a_write_result_with_its_id() {
+        let deep = format!("{}1{}", "[".repeat(200), "]".repeat(200));
+        let text =
+            format!(r#"{{"t":"write","id":"w1","ops":[{{"op":"insert","collection":"notes/docs","row":{{"id":"d1","data":{deep}}}}}]}}"#);
+        let error = serde_json::from_str::<ClientMessage>(&text).unwrap_err();
+        let answer = serde_json::to_value(parse_failure(&text, &error)).unwrap();
+        assert_eq!(answer["t"], "writeResult");
+        assert_eq!(answer["id"], "w1");
+        assert_eq!(answer["error"]["code"], "invalid_message");
     }
 }

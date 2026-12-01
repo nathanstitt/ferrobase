@@ -3,7 +3,58 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::names::UserId;
+use crate::{names::UserId, schema::FieldType};
+
+/// The valid range of a `date`: the range of a JavaScript `Date`, in milliseconds either side of 1970.
+pub(crate) const MAX_DATE: i64 = 8_640_000_000_000_000;
+
+/// The deepest nesting of arrays and objects that a `json` value may have: `[[1]]` is 2 deep, a plain
+/// value 0. It keeps every stored value well inside serde_json's recursion limit of 128, which a frame
+/// that carries the value must also pass.
+pub const MAX_JSON_DEPTH: usize = 64;
+
+/// True when the value nests arrays and objects deeper than `MAX_JSON_DEPTH`. It walks the value with
+/// a stack on the heap, so a value built in Rust (by a hook) of any depth cannot overflow the call stack.
+pub(crate) fn too_deep(value: &serde_json::Value) -> bool {
+    let mut pending: Vec<(&serde_json::Value, usize)> = vec![(value, 0)];
+    while let Some((value, depth)) = pending.pop() {
+        let inner = depth + 1;
+        match value {
+            serde_json::Value::Array(_) | serde_json::Value::Object(_) if inner > MAX_JSON_DEPTH => return true,
+            serde_json::Value::Array(items) => pending.extend(items.iter().map(|item| (item, inner))),
+            serde_json::Value::Object(fields) => pending.extend(fields.values().map(|field| (field, inner))),
+            _ => {}
+        }
+    }
+    false
+}
+
+/// A stored value that its field cannot hold: the table lacks a constraint, or raw SQL wrote it.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum StoredValueError {
+    /// A stored text value is not valid UTF-8.
+    #[error("a stored text value is not valid UTF-8")]
+    Utf8(#[source] std::str::Utf8Error),
+    /// The SQLite type of the value does not fit the field type.
+    #[error("a stored {stored} value does not fit the field type {expected}")]
+    Mismatch {
+        /// SQLite's type of the stored value.
+        stored: rusqlite::types::Type,
+        /// The field type.
+        expected: &'static str,
+    },
+    /// The value has the right SQLite type, but the field cannot hold it: a bool other than 0 or 1, a
+    /// date outside the range of a JavaScript `Date`, or text that is not one of the enum values.
+    #[error("a stored value is not a value of the field type {expected}")]
+    OutOfRange {
+        /// The field type.
+        expected: &'static str,
+    },
+    /// The stored text of a `json` field is not valid JSON.
+    #[error("a stored value of a json field is not valid JSON")]
+    Json(#[source] serde_json::Error),
+}
 
 /// A literal of a rule or a filter, and a value that a rule compares. In JSON it is a plain value:
 /// null, a boolean, a number or a string.
@@ -89,6 +140,46 @@ impl Value {
     }
 }
 
+impl Value {
+    /// The value that SQLite stored for a field of this type, as a row holds it: 0 and 1 become a
+    /// boolean, an integer for a real field a real, and the text of a `json` field its JSON value.
+    /// The one conversion for snapshots and for change events, so that both give the same row.
+    ///
+    /// # Errors
+    ///
+    /// A value that the field cannot hold: another SQLite type, a bool other than 0 or 1, a date out of
+    /// range, text that is not an enum value or not valid UTF-8, or json text that does not parse.
+    pub fn from_stored(field_type: &FieldType, stored: rusqlite::types::ValueRef<'_>) -> Result<Value, StoredValueError> {
+        use rusqlite::types::ValueRef;
+        let text = |t| std::str::from_utf8(t).map_err(StoredValueError::Utf8);
+        let out_of_range = || StoredValueError::OutOfRange { expected: field_type.name() };
+        Ok(match (stored, field_type) {
+            (ValueRef::Null, _) => Value::Null,
+            (ValueRef::Integer(i), FieldType::Int) => Value::Int(i),
+            (ValueRef::Integer(i), FieldType::Date) if (-MAX_DATE..=MAX_DATE).contains(&i) => Value::Int(i),
+            (ValueRef::Integer(0), FieldType::Bool) => Value::Bool(false),
+            (ValueRef::Integer(1), FieldType::Bool) => Value::Bool(true),
+            (ValueRef::Integer(_), FieldType::Date | FieldType::Bool) => return Err(out_of_range()),
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "a real field holds an f64 like SQLite's REAL; an integer beyond 2^53 rounds, as SQLite rounds it"
+            )]
+            (ValueRef::Integer(i), FieldType::Real) => Value::Real(i as f64),
+            (ValueRef::Real(r), FieldType::Real) => Value::Real(r),
+            (ValueRef::Text(t), FieldType::Text | FieldType::Relation { .. }) => Value::Text(text(t)?.to_string()),
+            (ValueRef::Text(t), FieldType::Enum(values)) => {
+                let t = text(t)?;
+                if !values.iter().any(|value| value == t) {
+                    return Err(out_of_range());
+                }
+                Value::Text(t.to_string())
+            }
+            (ValueRef::Text(t), FieldType::Json) => Value::Json(serde_json::from_str(text(t)?).map_err(StoredValueError::Json)?),
+            (other, expected) => return Err(StoredValueError::Mismatch { stored: other.data_type(), expected: expected.name() }),
+        })
+    }
+}
+
 impl From<Scalar> for Value {
     fn from(scalar: Scalar) -> Value {
         match scalar {
@@ -156,5 +247,47 @@ impl rusqlite::ToSql for Value {
             Value::Text(value) => ToSqlOutput::Borrowed(ValueRef::Text(value.as_bytes())),
             Value::Json(value) => ToSqlOutput::Owned(Sql::Text(value.to_string())),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::types::ValueRef;
+
+    use super::*;
+    use crate::schema::FieldType;
+
+    fn stored(field_type: &FieldType, value: ValueRef<'_>) -> Option<Value> {
+        Value::from_stored(field_type, value).ok()
+    }
+
+    #[test]
+    fn a_stored_value_converts_by_its_field_type() {
+        let enum_type = FieldType::Enum(vec!["a".into()]);
+        assert_eq!(stored(&FieldType::Bool, ValueRef::Integer(1)), Some(Value::Bool(true)));
+        assert_eq!(stored(&FieldType::Bool, ValueRef::Integer(0)), Some(Value::Bool(false)));
+        assert_eq!(stored(&FieldType::Real, ValueRef::Integer(2)), Some(Value::Real(2.0)));
+        assert_eq!(stored(&FieldType::Date, ValueRef::Integer(5)), Some(Value::Int(5)));
+        assert_eq!(stored(&enum_type, ValueRef::Text(b"a")), Some(Value::Text("a".into())));
+        assert_eq!(stored(&FieldType::Json, ValueRef::Text(b"[1]")), Some(Value::Json(serde_json::json!([1]))));
+        assert_eq!(stored(&FieldType::Json, ValueRef::Null), Some(Value::Null));
+    }
+
+    #[test]
+    fn a_stored_value_that_the_field_cannot_hold_does_not_convert() {
+        let enum_type = FieldType::Enum(vec!["a".into()]);
+        for (field_type, value) in [
+            (&FieldType::Bool, ValueRef::Integer(2)),
+            (&FieldType::Bool, ValueRef::Text(b"true")),
+            (&FieldType::Int, ValueRef::Real(1.5)),
+            (&FieldType::Text, ValueRef::Integer(1)),
+            (&FieldType::Text, ValueRef::Blob(b"x")),
+            (&FieldType::Text, ValueRef::Text(b"\xff")),
+            (&FieldType::Json, ValueRef::Text(b"not json")),
+            (&FieldType::Date, ValueRef::Integer(MAX_DATE + 1)),
+            (&enum_type, ValueRef::Text(b"b")),
+        ] {
+            assert!(Value::from_stored(field_type, value).is_err(), "{field_type:?} {value:?}");
+        }
     }
 }

@@ -18,5 +18,5 @@ pub use database::{
 };
 pub use expr::{Expr, ExprError};
 pub use names::{CollectionName, NameError, PackageName, RowId, UserId};
-pub use scalar::{NotAScalar, Row, Scalar, User, Value};
+pub use scalar::{MAX_JSON_DEPTH, NotAScalar, Row, Scalar, StoredValueError, User, Value};
 pub use schema::{Collection, Field, FieldType, Index, OnDelete, Rules, Schema, SchemaError};

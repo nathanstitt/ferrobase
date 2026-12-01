@@ -4,21 +4,25 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 
-use rusqlite::{Connection, hooks::PreUpdateCase, types::ValueRef};
+use rusqlite::{
+    Connection,
+    hooks::PreUpdateCase,
+    types::{Value as Stored, ValueRef},
+};
 
 use crate::{
     database::Change,
     names::CollectionName,
     scalar::{Row, Value},
-    schema::{FieldType, Schema},
+    schema::{Collection, Schema},
 };
 
 /// The values of one table row, by column index, as SQLite reported them.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RawChange {
     pub table: String,
-    pub old: Option<Vec<Value>>,
-    pub new: Option<Vec<Value>>,
+    pub old: Option<Vec<Stored>>,
+    pub new: Option<Vec<Stored>>,
 }
 
 /// The buffer that the preupdate hook fills. The writer thread takes it after a commit.
@@ -32,14 +36,10 @@ fn lock(buffer: &Mutex<Vec<RawChange>>) -> MutexGuard<'_, Vec<RawChange>> {
     buffer.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-// The hook can only be given a value that SQLite itself stored. The schema has no blob type, so a blob becomes null.
-fn copy_value(value: rusqlite::Result<ValueRef<'_>>) -> Value {
-    match value {
-        Ok(ValueRef::Integer(i)) => Value::Int(i),
-        Ok(ValueRef::Real(r)) => Value::Real(r),
-        Ok(ValueRef::Text(t)) => Value::Text(String::from_utf8_lossy(t).into_owned()),
-        Ok(ValueRef::Null | ValueRef::Blob(_)) | Err(_) => Value::Null,
-    }
+/// The hook copies the value as SQLite has it; `to_changes` converts it by the field type. A column
+/// index that SQLite does not give (it never happens for an index below the column count) becomes null.
+fn copy_value(value: rusqlite::Result<ValueRef<'_>>) -> Stored {
+    value.map_or(Stored::Null, Stored::from)
 }
 
 impl Capture {
@@ -95,28 +95,39 @@ pub fn load_columns(conn: &Connection, schema: &Schema) -> rusqlite::Result<BTre
     Ok(columns)
 }
 
-/// A row with the same keys as a snapshot row: the schema's fields and `_version`. A column that
-/// the migration has and the schema does not declare stays on the server.
-fn to_row(values: Vec<Value>, names: &[String], collection: &crate::schema::Collection) -> Row {
-    names
-        .iter()
-        .zip(values)
-        .filter(|(name, _)| collection.fields.contains_key(*name) || *name == "_version")
-        .map(|(name, value)| {
-            let value = match (collection.fields.get(name).map(|field| &field.field_type), value) {
-                (Some(FieldType::Bool), Value::Int(i)) => Value::Bool(i != 0),
-                #[expect(
-                    clippy::cast_precision_loss,
-                    reason = "a real field holds an f64 like SQLite's REAL; an integer beyond 2^53 rounds, as SQLite rounds it"
-                )]
-                (Some(FieldType::Real), Value::Int(i)) => Value::Real(i as f64),
-                // The column holds JSON text; text that does not parse stays text, as SQLite stored it.
-                (Some(FieldType::Json), Value::Text(text)) => serde_json::from_str(&text).map_or(Value::Text(text), Value::Json),
-                (_, value) => value,
-            };
-            (name.clone(), value)
-        })
-        .collect()
+/// A row with the same keys as a snapshot row: the schema's fields and `_version`, each value
+/// converted by `Value::from_stored` as for a snapshot. A column that the migration has and the schema
+/// does not declare stays on the server.
+///
+/// A value that does not convert (the table lacks a constraint, or a trigger or raw SQL wrote it) makes
+/// the whole row `None`, with an error in the log: the row is never sent with a wrong-typed value, and
+/// rules are never evaluated on one. A change with no new row is a delete for a subscription that saw
+/// the old row, so the row leaves the clients' view; its snapshot fails with a storage error too.
+fn to_row(values: Vec<Stored>, names: &[String], name: &CollectionName, collection: &Collection) -> Option<Row> {
+    let mut row = Row::new();
+    for (column, stored) in names.iter().zip(values) {
+        let value = if column == "_version" {
+            match stored {
+                Stored::Integer(version) => Value::Int(version),
+                _ => {
+                    tracing::error!(collection = %name, field = "_version", "a change has a _version that is not an integer; its row is not sent");
+                    return None;
+                }
+            }
+        } else if let Some(field) = collection.fields.get(column) {
+            match Value::from_stored(&field.field_type, ValueRef::from(&stored)) {
+                Ok(value) => value,
+                Err(error) => {
+                    tracing::error!(collection = %name, field = %column, error = %error, "a change has a value that its field cannot hold; its row is not sent");
+                    return None;
+                }
+            }
+        } else {
+            continue;
+        };
+        row.insert(column.clone(), value);
+    }
+    Some(row)
 }
 
 /// Maps the captured value lists to rows, in the order SQLite made the changes. A table that is not a collection is skipped.
@@ -131,11 +142,10 @@ pub fn to_changes(
             let name = tables.get(&change.table)?;
             let collection = schema.collections.get(name)?;
             let names = columns.get(name)?;
-            Some(Change {
-                old: change.old.map(|values| to_row(values, names, collection)),
-                new: change.new.map(|values| to_row(values, names, collection)),
-                collection: name.clone(),
-            })
+            let old = change.old.and_then(|values| to_row(values, names, name, collection));
+            let new = change.new.and_then(|values| to_row(values, names, name, collection));
+            // Neither row converts: there is nothing that can be sent.
+            (old.is_some() || new.is_some()).then(|| Change { old, new, collection: name.clone() })
         })
         .collect()
 }

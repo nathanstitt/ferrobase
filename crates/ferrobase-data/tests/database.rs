@@ -1131,3 +1131,86 @@ fn a_hook_can_change_a_json_field_and_its_plain_values_are_normalized() {
     db.write(&alice(), vec![insert_item(item("i1"))]).unwrap();
     assert_eq!(stored_item(&db, "i1")["ratio"], Value::Real(4.0));
 }
+
+/// A table without the CHECK constraints, and triggers that store values that the fields cannot hold.
+const LOOSE: &str = "CREATE TABLE app_people (id TEXT PRIMARY KEY, name TEXT NOT NULL, _version INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE app_items (id TEXT PRIMARY KEY, title TEXT NOT NULL, note TEXT, count INTEGER NOT NULL DEFAULT 3, ratio REAL,
+    done INTEGER NOT NULL DEFAULT 0, due INTEGER, state TEXT NOT NULL DEFAULT 'draft', data TEXT, meta TEXT NOT NULL,
+    person TEXT REFERENCES app_people(id), _version INTEGER NOT NULL DEFAULT 1);
+CREATE TRIGGER bad_done AFTER INSERT ON app_items WHEN NEW.title = 'bad done' BEGIN UPDATE app_items SET done = 2 WHERE id = NEW.id; END;
+CREATE TRIGGER bad_data AFTER INSERT ON app_items WHEN NEW.title = 'bad data' BEGIN UPDATE app_items SET data = 'not json' WHERE id = NEW.id; END;";
+
+#[test]
+fn a_stored_value_that_does_not_convert_is_a_storage_error_in_a_snapshot_and_drops_that_row_from_a_change() {
+    for (title, field) in [("bad done", "done"), ("bad data", "data")] {
+        let dir = tempfile::tempdir().unwrap();
+        let migrations = dir.path().join("migrations");
+        std::fs::create_dir_all(&migrations).unwrap();
+        std::fs::write(migrations.join("0001_app.sql"), LOOSE).unwrap();
+        let commits = Arc::new(Mutex::new(Vec::new()));
+        let sink = commits.clone();
+        let options = Options { hooks: plain(), on_commit: Box::new(move |commit| sink.lock().unwrap().push(commit)) };
+        let db = Database::open(&dir.path().join("data"), types_schema(), options).unwrap();
+        db.migrate("app", &migrations).unwrap();
+        let mut row = item("i1");
+        row.insert("title".into(), Value::Text(title.into()));
+        db.write(&alice(), vec![insert_item(row)]).unwrap();
+
+        let error = db.query(&alice(), &items(), None).unwrap_err();
+        assert_eq!(error.code(), "storage", "{title}");
+        assert!(error.to_string().contains(&format!("\"{field}\"")), "{error}");
+
+        let commits = commits.lock().unwrap();
+        let changes = &commits[0].changes;
+        assert_eq!(changes.len(), 2, "the insert and the trigger's update");
+        assert!(changes[0].new.is_some(), "the inserted row converts");
+        assert!(changes[1].old.is_some(), "the row before the trigger converts");
+        assert_eq!(changes[1].new, None, "{title}: the row after the trigger cannot be sent with a wrong-typed value");
+    }
+}
+
+fn nested(depth: usize) -> serde_json::Value {
+    (0..depth).fold(serde_json::json!(1), |inner, _| serde_json::json!([inner]))
+}
+
+#[test]
+fn a_json_value_may_be_nested_64_deep_and_no_deeper() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = open_types(dir.path(), plain());
+    let mut row = item("i1");
+    row.insert("data".into(), Value::Json(nested(64)));
+    db.write(&alice(), vec![insert_item(row)]).unwrap();
+    assert_eq!(stored_item(&db, "i1")["data"], Value::Json(nested(64)));
+    let mut deep = item("i2");
+    deep.insert("data".into(), Value::Json(nested(65)));
+    let error = db.write(&alice(), vec![insert_item(deep)]).unwrap_err();
+    assert_eq!(error.code(), "invalid_row");
+    assert!(error.to_string().contains("\"data\"") && error.to_string().contains("64"), "{error}");
+    let object = (0..65).fold(serde_json::json!(null), |inner, _| serde_json::json!({ "k": inner }));
+    assert_invalid(db.write(&alice(), vec![update_item("i1", values(&[("data", Value::Json(object))]))]), "data");
+}
+
+#[test]
+fn a_json_object_keeps_its_key_order_and_its_number_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, commits) = open_types(dir.path(), plain());
+    let json: serde_json::Value = serde_json::from_str(r#"{"b":1,"a":2,"n":[1.50,1e3,100000000000000000000000]}"#).unwrap();
+    let mut row = item("i1");
+    row.insert("data".into(), Value::Json(json));
+    db.write(&alice(), vec![insert_item(row)]).unwrap();
+    let text = |value: &Value| serde_json::to_string(value).unwrap();
+    // serde_json keeps a number's text, except that its parser writes an exponent with its sign.
+    let expected = r#"{"b":1,"a":2,"n":[1.50,1e+3,100000000000000000000000]}"#;
+    assert_eq!(text(&stored_item(&db, "i1")["data"]), expected);
+    assert_eq!(text(&commits.lock().unwrap()[0].changes[0].new.as_ref().unwrap()["data"]), expected);
+}
+
+#[test]
+fn an_insert_hook_cannot_change_the_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = open_types(dir.path(), set_field("id", Value::Text("other".into())));
+    let error = db.write(&alice(), vec![insert_item(item("i1"))]).unwrap_err();
+    assert_eq!(error.code(), "invalid_row");
+    assert!(error.to_string().contains("a hook cannot change id"), "{error}");
+    assert!(db.query(&alice(), &items(), None).unwrap().rows.is_empty());
+}

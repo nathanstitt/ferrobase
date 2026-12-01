@@ -10,13 +10,13 @@ use std::{
     thread::JoinHandle,
 };
 
-use rusqlite::{Connection, TransactionBehavior, types::ValueRef};
+use rusqlite::{Connection, TransactionBehavior};
 
 use crate::{
     capture::{Capture, load_columns, table_names, to_changes},
     expr::{Expr, ExprError},
     names::{CollectionName, RowId},
-    scalar::{Row, Scalar, User, Value},
+    scalar::{MAX_DATE, MAX_JSON_DEPTH, Row, Scalar, User, Value, too_deep},
     schema::{Collection, Field, FieldType, Schema, SchemaError},
 };
 
@@ -397,17 +397,6 @@ fn join_problems(problems: &[TableProblem]) -> String {
     problems.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")
 }
 
-/// A stored value that does not fit its field.
-#[derive(Debug, thiserror::Error)]
-enum ValueError {
-    #[error("a stored text value is not valid UTF-8")]
-    Utf8(#[source] std::string::FromUtf8Error),
-    #[error("a stored {stored:?} value does not fit the field type {expected}")]
-    Mismatch { stored: rusqlite::types::Type, expected: &'static str },
-    #[error("a stored value of a json field is not valid JSON")]
-    Json(#[source] serde_json::Error),
-}
-
 /// The error and each of its sources, joined with ": ", for an error that keeps its cause as text.
 fn chain_text(error: &dyn std::error::Error) -> String {
     let mut text = error.to_string();
@@ -462,9 +451,6 @@ fn allow(collection: &CollectionName, op: &'static str, rule: Option<&Expr>, row
     }
 }
 
-/// The valid range of a `date`: the range of a JavaScript `Date`, in milliseconds either side of 1970.
-const MAX_DATE: i64 = 8_640_000_000_000_000;
-
 fn type_name(field_type: &FieldType) -> String {
     match field_type {
         FieldType::Text | FieldType::Relation { .. } => "text".into(),
@@ -476,7 +462,7 @@ fn type_name(field_type: &FieldType) -> String {
             let list: Vec<String> = values.iter().map(|value| format!("\"{value}\"")).collect();
             format!("one of {}", list.join(", "))
         }
-        FieldType::Json => "a JSON value".into(),
+        FieldType::Json => format!("a JSON value nested at most {MAX_JSON_DEPTH} deep"),
     }
 }
 
@@ -486,11 +472,11 @@ fn value_problem(field: &Field, value: &Value) -> Option<String> {
         (_, Value::Null) => return (!field.nullable()).then(|| "cannot be null".into()),
         (FieldType::Date, Value::Int(ms)) => (-MAX_DATE..=MAX_DATE).contains(ms),
         (FieldType::Enum(values), Value::Text(text)) => values.contains(text),
+        (FieldType::Json, Value::Json(json)) => !too_deep(json),
         (FieldType::Text | FieldType::Relation { .. }, Value::Text(_))
         | (FieldType::Int, Value::Int(_))
         | (FieldType::Real, Value::Real(_))
-        | (FieldType::Bool, Value::Bool(_))
-        | (FieldType::Json, Value::Json(_)) => true,
+        | (FieldType::Bool, Value::Bool(_)) => true,
         _ => false,
     };
     (!fits).then(|| format!("must be {}", type_name(&field.field_type)))
@@ -680,9 +666,14 @@ fn apply(conn: &Connection, schema: &Schema, hooks: &mut dyn Hooks, user: &User,
             normalize(spec, &mut row);
             allow(&collection, "create", spec.rules.create.as_ref(), &row, user)?;
             check_types(&collection, spec, &row, true)?;
+            let id = id_text(&row);
             let mut row = run_hook(|| hooks.before_create(&collection, row))?;
             normalize(spec, &mut row);
             check_types(&collection, spec, &row, true)?;
+            // The create rule ran on the row with this id.
+            if id_text(&row) != id {
+                return Err(WriteError::InvalidRow { collection, message: "field \"id\": a hook cannot change id".into() });
+            }
             check_relations(conn, &collection, spec, &row, None)?;
             insert_row(conn, &collection, spec, &row)
         }
@@ -705,7 +696,7 @@ fn apply(conn: &Connection, schema: &Schema, hooks: &mut dyn Hooks, user: &User,
             normalize(spec, &mut new);
             check_types(&collection, spec, &new, true)?;
             if id_text(&new) != id {
-                return Err(WriteError::InvalidRow { collection, message: "field \"id\" cannot be changed".into() });
+                return Err(WriteError::InvalidRow { collection, message: "field \"id\": a hook cannot change id".into() });
             }
             check_relations(conn, &collection, spec, &new, Some(&old))?;
             update_row(conn, &collection, spec, &id, &new)
@@ -872,24 +863,6 @@ fn writer_loop(
     }
 }
 
-fn read_value(value: ValueRef<'_>, field_type: &FieldType) -> Result<Value, ValueError> {
-    let text = |t: &[u8]| String::from_utf8(t.to_vec()).map_err(ValueError::Utf8);
-    Ok(match (value, field_type) {
-        (ValueRef::Null, _) => Value::Null,
-        (ValueRef::Integer(i), FieldType::Int | FieldType::Date) => Value::Int(i),
-        (ValueRef::Integer(i), FieldType::Bool) => Value::Bool(i != 0),
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "a real field holds an f64 like SQLite's REAL; an integer beyond 2^53 rounds, as SQLite rounds it"
-        )]
-        (ValueRef::Integer(i), FieldType::Real) => Value::Real(i as f64),
-        (ValueRef::Real(r), FieldType::Real) => Value::Real(r),
-        (ValueRef::Text(t), FieldType::Text | FieldType::Enum(_) | FieldType::Relation { .. }) => Value::Text(text(t)?),
-        (ValueRef::Text(t), FieldType::Json) => Value::Json(serde_json::from_str(&text(t)?).map_err(ValueError::Json)?),
-        (other, expected) => return Err(ValueError::Mismatch { stored: other.data_type(), expected: expected.name() }),
-    })
-}
-
 fn select_rows(
     conn: &Connection,
     name: &CollectionName,
@@ -905,7 +878,7 @@ fn select_rows(
     while let Some(raw) = rows.next().map_err(storage)? {
         let mut row = Row::new();
         for (index, (field, spec)) in collection.fields.iter().enumerate() {
-            let value = read_value(raw.get_ref(index).map_err(storage)?, &spec.field_type)
+            let value = Value::from_stored(&spec.field_type, raw.get_ref(index).map_err(storage)?)
                 .map_err(|e| QueryError::Storage(format!("collection \"{name}\", field \"{field}\": {}", chain_text(&e))))?;
             row.insert(field.clone(), value);
         }
