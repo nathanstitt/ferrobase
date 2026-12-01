@@ -1,0 +1,6 @@
+warning: linker stderr: ld: duplicate symbol '_js_malloc' in:
+         ld: duplicate symbol '_JS_NewBigUint64' in:
+         ld: duplicate symbol '_lre_is_id_continue' in:
+         ld: duplicate symbol '_JS_Invoke' in:
+         ld: duplicate symbol '_JS_RunGC' in:
+... 131 duplicate symbol lines in all (tailwind 0.6.0 with default features)

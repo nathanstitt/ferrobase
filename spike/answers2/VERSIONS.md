@@ -39,3 +39,13 @@ As the first spike (`spike/Cargo.lock`), plus:
 | adb | 1.0.41 |
 | Node / pnpm (fixture, references and Maestro-free tooling only) | 25.2.0 / 12.9.1 |
 | Maestro | 2.6.1 |
+
+## Q6 (uniwind on native)
+| Item | Version |
+|---|---|
+| uniwind (fixture) | 1.14.0 (the version that part 5a pins) |
+| tailwindcss (the app's) / Tailwind that uniwind's native path compiles with | 4.3.5 / 4.3.3 (uniwind's own `@tailwindcss/node` 4.3.3 depends on `tailwindcss` 4.3.3) |
+| lightningcss npm that uniwind's native processor uses | 1.30.1 (Rust crate 1.0.0-alpha.67) |
+| Metro / `@react-native/metro-config` (reference generator only) | 0.87.3 / 0.88.0 |
+| `tailwind` crate / `tailwind-scanner` crate | =0.6.1 with `default-features = false` / =0.6.0 (as part 5a) |
+| `lightningcss` crate / `serde-content` / `rquickjs` | 1.0.0-alpha.72 / =0.1.2 / 0.15.0 |

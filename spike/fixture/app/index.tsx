@@ -94,6 +94,9 @@ export default function Home() {
             <Link testID="go-depfix" href="/depfix">
                 <Text>Depfix</Text>
             </Link>
+            <Link testID="go-q6" href="/q6">
+                <Text>Q6 uniwind</Text>
+            </Link>
         </View>
     )
 }

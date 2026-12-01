@@ -76,10 +76,10 @@ async fn bundle(app: &Path) -> anyhow::Result<String> {
     Ok(std::fs::read_to_string(out_dir.join("uniwind.js"))?)
 }
 
-/// Class-name candidates, from the Rust port of Tailwind's scanner (`tailwind::scanner`, third party).
+/// Class-name candidates, from the Rust port of Tailwind's scanner (`tailwind-scanner`, third party).
 /// It applies `.gitignore`, as Tailwind's own scanner does.
 pub fn scan(app: &Path) -> String {
-    use tailwind::scanner::{PublicSourceEntry, Scanner};
+    use tailwindcss_oxide::{PublicSourceEntry, Scanner};
     let mut scanner = Scanner::new(vec![PublicSourceEntry {
         base: app.display().to_string(),
         pattern: "**/*".to_string(),

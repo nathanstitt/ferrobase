@@ -1,0 +1,141 @@
+--- reference
++++ adapter
+@@ -13,2 +13,2 @@
+-"--font-sans": vars => `-apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica Neue, Noto Sans, Arial, sans-serif, Apple Color Emoji, Segoe UI Emoji, Segoe UI Symbol, Noto Color Emoji`,
+-"--font-mono": vars => `ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, Liberation Mono, Courier New, monospace`,
++"--font-sans": vars => `-apple-system,  BlinkMacSystemFont,  Segoe UI,  Roboto,  Helvetica Neue, 
+      Noto Sans,  Arial,  sans-serif,  Apple Color Emoji,  Segoe UI Emoji, 
+      Segoe UI Symbol,  Noto Color Emoji`,
++"--font-mono": vars => `ui-monospace,  SFMono-Regular,  Menlo,  Monaco,  Consolas,  Liberation Mono, 
+      Courier New,  monospace`,
+@@ -31 +31 @@
+-"--text-xs--line-height": vars => 1 / 0.75,
++"--text-xs--line-height": vars => 1  /  0.75,
+@@ -33 +33 @@
+-"--text-sm--line-height": vars => 1.25 / 0.875,
++"--text-sm--line-height": vars => 1.25  /  0.875,
+@@ -35 +35 @@
+-"--text-base--line-height": vars => 1.5 / 1,
++"--text-base--line-height": vars => 1.5  /  1,
+@@ -37 +37 @@
+-"--text-lg--line-height": vars => 1.75 / 1.125,
++"--text-lg--line-height": vars => 1.75  /  1.125,
+@@ -39 +39 @@
+-"--text-2xl--line-height": vars => 2 / 1.5,
++"--text-2xl--line-height": vars => 2  /  1.5,
+@@ -43 +43 @@
+-"--tracking-tight": vars => vars["--uniwind-em"]?.(vars) * -0.02500000037252903,
++"--tracking-tight": vars => vars["--uniwind-em"]?.(vars) * -0.025,
+@@ -68,3 +68,3 @@
+-"mt-2": [{"entries": [["marginTop", function(vars) { return vars["--spacing"]?.(vars) * 2 }]], "matches": function(rt, context, props, state, vars) { return true }, "dataAttributeNames": null, "dependencies": [9], "importantProperties": [], "complexity": 6, "importantComplexity": 100}]
+-
+-"ml-3": [{"entries": [["marginLeft", function(vars) { return vars["--spacing"]?.(vars) * 3 }]], "matches": function(rt, context, props, state, vars) { return true }, "dataAttributeNames": null, "dependencies": [9], "importantProperties": [], "complexity": 7, "importantComplexity": 101}]
++"mt-2": [{"entries": [["marginTop", function(vars) { return vars["--spacing"]?.(vars)  *  2 }]], "matches": function(rt, context, props, state, vars) { return true }, "dataAttributeNames": null, "dependencies": [9], "importantProperties": [], "complexity": 6, "importantComplexity": 100}]
++
++"ml-3": [{"entries": [["marginLeft", function(vars) { return vars["--spacing"]?.(vars)  *  3 }]], "matches": function(rt, context, props, state, vars) { return true }, "dataAttributeNames": null, "dependencies": [9], "importantProperties": [], "complexity": 7, "importantComplexity": 101}]
+@@ -76,20 +76,20 @@
+-"size-10": [{"entries": [["width", function(vars) { return vars["--spacing"]?.(vars) * 10 }]
+- ["height", function(vars) { return vars["--spacing"]?.(vars) * 10 }]], "matches": function(rt, context, props, state, vars) { return true }, "dataAttributeNames": null, "dependencies": [9], "importantProperties": [], "complexity": 10, "importantComplexity": 104}]
+-
+-"h-8": [{"entries": [["height", function(vars) { return vars["--spacing"]?.(vars) * 8 }]], "matches": function(rt, context, props, state, vars) { return true }, "dataAttributeNames": null, "dependencies": [9], "importantProperties": [], "complexity": 11, "importantComplexity": 105}]
+-
+-"h-12": [{"entries": [["height", function(vars) { return vars["--spacing"]?.(vars) * 12 }]], "matches": function(rt, context, props, state, vars) { return true }, "dataAttributeNames": null, "dependencies": [9], "importantProperties": [], "complexity": 12, "importantComplexity": 106}]
+-
+-"h-16": [{"entries": [["height", function(vars) { return vars["--spacing"]?.(vars) * 16 }]], "matches": function(rt, context, props, state, vars) { return true }, "dataAttributeNames": null, "dependencies": [9], "importantProperties": [], "complexity": 13, "importantComplexity": 107}]
+-
+-"h-24": [{"entries": [["height", function(vars) { return vars["--spacing"]?.(vars) * 24 }]], "matches": function(rt, context, props, state, vars) { return true }, "dataAttributeNames": null, "dependencies": [9], "importantProperties": [], "complexity": 14, "importantComplexity": 108}]
+-
+-"w-12": [{"entries": [["width", function(vars) { return vars["--spacing"]?.(vars) * 12 }]], "matches": function(rt, context, props, state, vars) { return true }, "dataAttributeNames": null, "dependencies": [9], "importantProperties": [], "complexity": 15, "importantComplexity": 109}]
+-
+-"w-16": [{"entries": [["width", function(vars) { return vars["--spacing"]?.(vars) * 16 }]], "matches": function(rt, context, props, state, vars) { return true }, "dataAttributeNames": null, "dependencies": [9], "importantProperties": [], "complexity": 16, "importantComplexity": 110}]
+-
+-"w-20": [{"entries": [["width", function(vars) { return vars["--spacing"]?.(vars) * 20 }]], "matches": function(rt, context, props, state, vars) { return true }, "dataAttributeNames": null, "dependencies": [9], "importantProperties": [], "complexity": 17, "importantComplexity": 111}]
+-
+-"w-24": [{"entries": [["width", function(vars) { return vars["--spacing"]?.(vars) * 24 }]], "matches": function(rt, context, props, state, vars) { return true }, "dataAttributeNames": null, "dependencies": [9], "importantProperties": [], "complexity": 18, "importantComplexity": 112}]
+-
+-"w-40": [{"entries": [["width", function(vars) { return vars["--spacing"]?.(vars) * 40 }]], "matches": function(rt, context, props, state, vars) { return true }, "dataAttributeNames": null, "dependencies": [9], "importantProperties": [], "complexity": 19, "importantComplexity": 113}]
++"size-10": [{"entries": [["width", function(vars) { return vars["--spacing"]?.(vars)  *  10 }]
++ ["height", function(vars) { return vars["--spacing"]?.(vars)  *  10 }]], "matches": function(rt, context, props, state, vars) { return true }, "dataAttributeNames": null, "dependencies": [9], "importantProperties": [], "complexity": 10, "importantComplexity": 104}]
++
++"h-8": [{"entries": [["height", function(vars) { return vars["--spacing"]?.(vars)  *  8 }]], "matches": function(rt, context, props, state, vars) { return true }, "dataAttributeNames": null, "dependencies": [9], "importantProperties": [], "complexity": 11, "importantComplexity": 105}]
++
++"h-12": [{"entries": [["height", function(vars) { return vars["--spacing"]?.(vars)  *  12 }]], "matches": function(rt, context, props, state, vars) { return true }, "dataAttributeNames": null, "dependencies": [9], "importantProperties": [], "complexity": 12, "importantComplexity": 106}]
++
++"h-16": [{"entries": [["height", function(vars) { return vars["--spacing"]?.(vars)  *  16 }]], "matches": function(rt, context, props, state, vars) { return true }, "dataAttributeNames": null, "dependencies": [9], "importantProperties": [], "complexity": 13, "importantComplexity": 107}]
++
++"h-24": [{"entries": [["height", function(vars) { return vars["--spacing"]?.(vars)  *  24 }]], "matches": function(rt, context, props, state, vars) { return true }, "dataAttributeNames": null, "dependencies": [9], "importantProperties": [], "complexity": 14, "importantComplexity": 108}]
++
++"w-12": [{"entries": [["width", function(vars) { return vars["--spacing"]?.(vars)  *  12 }]], "matches": function(rt, context, props, state, vars) { return true }, "dataAttributeNames": null, "dependencies": [9], "importantProperties": [], "complexity": 15, "importantComplexity": 109}]
++
++"w-16": [{"entries": [["width", function(vars) { return vars["--spacing"]?.(vars)  *  16 }]], "matches": function(rt, context, props, state, vars) { return true }, "dataAttributeNames": null, "dependencies": [9], "importantProperties": [], "complexity": 16, "importantComplexity": 110}]
++
++"w-20": [{"entries": [["width", function(vars) { return vars["--spacing"]?.(vars)  *  20 }]], "matches": function(rt, context, props, state, vars) { return true }, "dataAttributeNames": null, "dependencies": [9], "importantProperties": [], "complexity": 17, "importantComplexity": 111}]
++
++"w-24": [{"entries": [["width", function(vars) { return vars["--spacing"]?.(vars)  *  24 }]], "matches": function(rt, context, props, state, vars) { return true }, "dataAttributeNames": null, "dependencies": [9], "importantProperties": [], "complexity": 18, "importantComplexity": 112}]
++
++"w-40": [{"entries": [["width", function(vars) { return vars["--spacing"]?.(vars)  *  40 }]], "matches": function(rt, context, props, state, vars) { return true }, "dataAttributeNames": null, "dependencies": [9], "importantProperties": [], "complexity": 19, "importantComplexity": 113}]
+@@ -117,3 +117,3 @@
+-"gap-2": [{"entries": [["gap", function(vars) { return vars["--spacing"]?.(vars) * 2 }]], "matches": function(rt, context, props, state, vars) { return true }, "dataAttributeNames": null, "dependencies": [9], "importantProperties": [], "complexity": 28, "importantComplexity": 122}]
+-
+-"gap-3": [{"entries": [["gap", function(vars) { return vars["--spacing"]?.(vars) * 3 }]], "matches": function(rt, context, props, state, vars) { return true }, "dataAttributeNames": null, "dependencies": [9], "importantProperties": [], "complexity": 29, "importantComplexity": 123}]
++"gap-2": [{"entries": [["gap", function(vars) { return vars["--spacing"]?.(vars)  *  2 }]], "matches": function(rt, context, props, state, vars) { return true }, "dataAttributeNames": null, "dependencies": [9], "importantProperties": [], "complexity": 28, "importantComplexity": 122}]
++
++"gap-3": [{"entries": [["gap", function(vars) { return vars["--spacing"]?.(vars)  *  3 }]], "matches": function(rt, context, props, state, vars) { return true }, "dataAttributeNames": null, "dependencies": [9], "importantProperties": [], "complexity": 29, "importantComplexity": 123}]
+@@ -127 +127 @@
+-"rounded-full": [{"entries": [["borderRadius", function(vars) { return 99999 }]], "matches": function(rt, context, props, state, vars) { return true }, "dataAttributeNames": null, "dependencies": null, "importantProperties": [], "complexity": 33, "importantComplexity": 127}]
++"rounded-full": [{"entries": [["borderRadius", function(vars) { return "null" }]], "matches": function(rt, context, props, state, vars) { return true }, "dataAttributeNames": null, "dependencies": null, "importantProperties": [], "complexity": 33, "importantComplexity": 127}]
+@@ -170,9 +170,9 @@
+-"p-4": [{"entries": [["padding", function(vars) { return vars["--spacing"]?.(vars) * 4 }]], "matches": function(rt, context, props, state, vars) { return true }, "dataAttributeNames": null, "dependencies": [9], "importantProperties": [], "complexity": 53, "importantComplexity": 147}]
+-
+-"px-2": [{"entries": [["paddingHorizontal", function(vars) { return vars["--spacing"]?.(vars) * 2 }]], "matches": function(rt, context, props, state, vars) { return true }, "dataAttributeNames": null, "dependencies": [9], "importantProperties": [], "complexity": 54, "importantComplexity": 148}]
+-
+-"px-3": [{"entries": [["paddingHorizontal", function(vars) { return vars["--spacing"]?.(vars) * 3 }]], "matches": function(rt, context, props, state, vars) { return true }, "dataAttributeNames": null, "dependencies": [9], "importantProperties": [], "complexity": 55, "importantComplexity": 149}]
+-
+-"px-4": [{"entries": [["paddingHorizontal", function(vars) { return vars["--spacing"]?.(vars) * 4 }]], "matches": function(rt, context, props, state, vars) { return true }, "dataAttributeNames": null, "dependencies": [9], "importantProperties": [], "complexity": 56, "importantComplexity": 150}]
+-
+-"py-0.5": [{"entries": [["paddingVertical", function(vars) { return vars["--spacing"]?.(vars) * 0.5 }]], "matches": function(rt, context, props, state, vars) { return true }, "dataAttributeNames": null, "dependencies": [9], "importantProperties": [], "complexity": 57, "importantComplexity": 151}]
++"p-4": [{"entries": [["padding", function(vars) { return vars["--spacing"]?.(vars)  *  4 }]], "matches": function(rt, context, props, state, vars) { return true }, "dataAttributeNames": null, "dependencies": [9], "importantProperties": [], "complexity": 53, "importantComplexity": 147}]
++
++"px-2": [{"entries": [["paddingHorizontal", function(vars) { return vars["--spacing"]?.(vars)  *  2 }]], "matches": function(rt, context, props, state, vars) { return true }, "dataAttributeNames": null, "dependencies": [9], "importantProperties": [], "complexity": 54, "importantComplexity": 148}]
++
++"px-3": [{"entries": [["paddingHorizontal", function(vars) { return vars["--spacing"]?.(vars)  *  3 }]], "matches": function(rt, context, props, state, vars) { return true }, "dataAttributeNames": null, "dependencies": [9], "importantProperties": [], "complexity": 55, "importantComplexity": 149}]
++
++"px-4": [{"entries": [["paddingHorizontal", function(vars) { return vars["--spacing"]?.(vars)  *  4 }]], "matches": function(rt, context, props, state, vars) { return true }, "dataAttributeNames": null, "dependencies": [9], "importantProperties": [], "complexity": 56, "importantComplexity": 150}]
++
++"py-0.5": [{"entries": [["paddingVertical", function(vars) { return vars["--spacing"]?.(vars)  *  0.5 }]], "matches": function(rt, context, props, state, vars) { return true }, "dataAttributeNames": null, "dependencies": [9], "importantProperties": [], "complexity": 57, "importantComplexity": 151}]
+@@ -182,9 +182,9 @@
+-"py-2": [{"entries": [["paddingVertical", function(vars) { return vars["--spacing"]?.(vars) * 2 }]], "matches": function(rt, context, props, state, vars) { return true }, "dataAttributeNames": null, "dependencies": [9], "importantProperties": [], "complexity": 59, "importantComplexity": 153}]
+-
+-"pt-16": [{"entries": [["paddingTop", function(vars) { return vars["--spacing"]?.(vars) * 16 }]], "matches": function(rt, context, props, state, vars) { return true }, "dataAttributeNames": null, "dependencies": [9], "importantProperties": [], "complexity": 60, "importantComplexity": 154}]
+-
+-"pr-4": [{"entries": [["paddingRight", function(vars) { return vars["--spacing"]?.(vars) * 4 }]], "matches": function(rt, context, props, state, vars) { return true }, "dataAttributeNames": null, "dependencies": [9], "importantProperties": [], "complexity": 61, "importantComplexity": 155}]
+-
+-"pb-4": [{"entries": [["paddingBottom", function(vars) { return vars["--spacing"]?.(vars) * 4 }]], "matches": function(rt, context, props, state, vars) { return true }, "dataAttributeNames": null, "dependencies": [9], "importantProperties": [], "complexity": 62, "importantComplexity": 156}]
+-
+-"pl-3": [{"entries": [["paddingLeft", function(vars) { return vars["--spacing"]?.(vars) * 3 }]], "matches": function(rt, context, props, state, vars) { return true }, "dataAttributeNames": null, "dependencies": [9], "importantProperties": [], "complexity": 63, "importantComplexity": 157}]
++"py-2": [{"entries": [["paddingVertical", function(vars) { return vars["--spacing"]?.(vars)  *  2 }]], "matches": function(rt, context, props, state, vars) { return true }, "dataAttributeNames": null, "dependencies": [9], "importantProperties": [], "complexity": 59, "importantComplexity": 153}]
++
++"pt-16": [{"entries": [["paddingTop", function(vars) { return vars["--spacing"]?.(vars)  *  16 }]], "matches": function(rt, context, props, state, vars) { return true }, "dataAttributeNames": null, "dependencies": [9], "importantProperties": [], "complexity": 60, "importantComplexity": 154}]
++
++"pr-4": [{"entries": [["paddingRight", function(vars) { return vars["--spacing"]?.(vars)  *  4 }]], "matches": function(rt, context, props, state, vars) { return true }, "dataAttributeNames": null, "dependencies": [9], "importantProperties": [], "complexity": 61, "importantComplexity": 155}]
++
++"pb-4": [{"entries": [["paddingBottom", function(vars) { return vars["--spacing"]?.(vars)  *  4 }]], "matches": function(rt, context, props, state, vars) { return true }, "dataAttributeNames": null, "dependencies": [9], "importantProperties": [], "complexity": 62, "importantComplexity": 156}]
++
++"pl-3": [{"entries": [["paddingLeft", function(vars) { return vars["--spacing"]?.(vars)  *  3 }]], "matches": function(rt, context, props, state, vars) { return true }, "dataAttributeNames": null, "dependencies": [9], "importantProperties": [], "complexity": 63, "importantComplexity": 157}]
+@@ -214,2 +214,2 @@
+-"leading-6": [{"entries": [["--tw-leading", function(vars) { return vars["--spacing"]?.(vars) * 6 }]
+- ["lineHeight", function(vars) { return vars["--spacing"]?.(vars) * 6 }]], "matches": function(rt, context, props, state, vars) { return true }, "dataAttributeNames": null, "dependencies": [9], "importantProperties": [], "complexity": 70, "importantComplexity": 164}]
++"leading-6": [{"entries": [["--tw-leading", function(vars) { return vars["--spacing"]?.(vars)  *  6 }]
++ ["lineHeight", function(vars) { return vars["--spacing"]?.(vars)  *  6 }]], "matches": function(rt, context, props, state, vars) { return true }, "dataAttributeNames": null, "dependencies": [9], "importantProperties": [], "complexity": 70, "importantComplexity": 164}]
+@@ -247 +247 @@
+-"active:w-56": [{"entries": [["width", function(vars) { return vars["--spacing"]?.(vars) * 56 }]], "matches": function(rt, context, props, state, vars) { return state?.isPressed === true }, "dataAttributeNames": null, "dependencies": [9], "importantProperties": [], "complexity": 89, "importantCompl
++"active:w-56": [{"entries": [["width", function(vars) { return vars["--spacing"]?.(vars)  *  56 }]], "matches": function(rt, context, props, state, vars) { return state?.isPressed === true }, "dataAttributeNames": null, "dependencies": [9], "importantProperties": [], "complexity": 89, "importantCom
+@@ -251 +251 @@
+-"disabled:w-32": [{"entries": [["width", function(vars) { return vars["--spacing"]?.(vars) * 32 }]], "matches": function(rt, context, props, state, vars) { return state?.isDisabled === true }, "dataAttributeNames": null, "dependencies": [9], "importantProperties": [], "complexity": 91, "importantCo
++"disabled:w-32": [{"entries": [["width", function(vars) { return vars["--spacing"]?.(vars)  *  32 }]], "matches": function(rt, context, props, state, vars) { return state?.isDisabled === true }, "dataAttributeNames": null, "dependencies": [9], "importantProperties": [], "complexity": 91, "important
+@@ -257 +257 @@
+-"md:w-64": [{"entries": [["width", function(vars) { return vars["--spacing"]?.(vars) * 64 }]], "matches": function(rt, context, props, state, vars) { return rt.screen.width >= (768) }, "dataAttributeNames": null, "dependencies": [3, 9], "importantProperties": [], "complexity": 84, "importantComplex
++"md:w-64": [{"entries": [["width", function(vars) { return vars["--spacing"]?.(vars)  *  64 }]], "matches": function(rt, context, props, state, vars) { return rt.screen.width >= (768) }, "dataAttributeNames": null, "dependencies": [3, 9], "importantProperties": [], "complexity": 84, "importantCompl
+@@ -266 +266 @@
+- }),}), ['light', 'dark', 'ocean', 'sunset'], '4a42ada0c447ab19edd8d20ee0c5f53885010ead04131941204abac9eb8c1bdd');
++ }),}), ['light', 'dark', 'ocean', 'sunset'], '3e1f0ffe4e36a75f66d74895362aa2a94af3b71b43912421fc67cc73069b0c4f');

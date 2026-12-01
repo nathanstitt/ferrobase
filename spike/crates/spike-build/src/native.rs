@@ -18,6 +18,12 @@ const ENTRY: &str = "virtual:one-entry-native";
 const ENTRY_RESOLVED: &str = "\0one-entry-native";
 const ASSET_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp"];
 const PRELUDE: &str = include_str!("native_prelude.js");
+/// uniwind's `SUPPORTED_COMPONENTS` (resolvers.ts 43-67).
+const UNIWIND_COMPONENTS: &[&str] = &[
+    "ActivityIndicator", "Button", "FlatList", "Image", "ImageBackground", "InputAccessoryView", "KeyboardAvoidingView", "Modal",
+    "Pressable", "RefreshControl", "SafeAreaView", "ScrollView", "SectionList", "Switch", "Text", "TextInput", "TouchableHighlight",
+    "TouchableNativeFeedback", "TouchableOpacity", "TouchableWithoutFeedback", "View", "VirtualizedList", "createOrderedCSSStyleSheet",
+];
 
 #[derive(Debug)]
 struct NativePlugin {
@@ -121,18 +127,46 @@ impl Plugin for NativePlugin {
         if args.specifier == ENTRY {
             return Ok(Some(HookResolveIdOutput::from_id(ENTRY_RESOLVED)));
         }
-        // Port of uniwind's Metro `nativeResolver`: app code and packages get uniwind's components
-        // (which accept `className`) for `react-native`; uniwind and React Native get the real module.
-        let importer = args.importer.unwrap_or("");
-        let is_internal = ["/node_modules/uniwind/", "/node_modules/react-native/", "/node_modules/@react-native/"]
-            .iter()
-            .any(|dir| importer.contains(dir));
-        if self.css_module.is_some() && args.specifier == "react-native" && !is_internal {
-            let resolved = _ctx.resolve("uniwind/components", args.importer, None).await?;
-            return match resolved {
-                Ok(id) => Ok(Some(HookResolveIdOutput::from_resolved_id(id))),
-                Err(error) => Err(anyhow::anyhow!("cannot resolve uniwind/components: {error:?}")),
-            };
+        // Port of uniwind's Metro `nativeResolver` (uniwind/src/bundler/adapters/metro/resolvers.ts 69-108):
+        // app code and packages get uniwind's components (which accept `className`) for `react-native`, and
+        // for a file of `react-native/Libraries` that is one of uniwind's components (e.g. `.../View/View`).
+        // uniwind itself and React Native get the real module, except React Native's Animated components
+        // (`Animated/components/`), which get uniwind's (so `Animated.View` accepts `className`).
+        let Some(importer) = args.importer else { return Ok(None) };
+        if self.css_module.is_none() || importer.contains("/node_modules/uniwind/") {
+            return Ok(None);
+        }
+        let from_react_native = importer.contains("/node_modules/react-native/") || importer.contains("/node_modules/@react-native/");
+        if from_react_native && !importer.contains("/Animated/components/") {
+            return Ok(None);
+        }
+        let redirect = |target: String| async move {
+            match _ctx.resolve(&target, Some(importer), None).await? {
+                Ok(id) => {
+                    if let Ok(list) = std::env::var("SPIKE_UNIWIND_REDIRECTS") {
+                        use std::io::Write;
+                        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(list)?;
+                        f.write_all(format!("{} {} -> {}\n", importer, args.specifier, id.id).as_bytes())?;
+                    }
+                    Ok(Some(HookResolveIdOutput::from_resolved_id(id)))
+                }
+                Err(error) => Err(anyhow::anyhow!("cannot resolve {target}: {error:?}")),
+            }
+        };
+        if args.specifier == "react-native" {
+            return redirect("uniwind/components".to_string()).await;
+        }
+        if args.specifier.starts_with('.') || args.specifier.starts_with("react-native/") {
+            if let Ok(resolved) = _ctx.resolve(args.specifier, Some(importer), None).await? {
+                let path = resolved.id.to_string();
+                if path.contains("/react-native/Libraries/") {
+                    let file = path.rsplit('/').next().unwrap_or("");
+                    let module = file.split('.').next().unwrap_or("");
+                    if UNIWIND_COMPONENTS.contains(&module) {
+                        return redirect(format!("uniwind/components/{module}")).await;
+                    }
+                }
+            }
         }
         Ok(None)
     }
