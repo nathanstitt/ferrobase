@@ -380,6 +380,110 @@ async fn a_package_stylesheet_with_its_own_font_builds_and_the_font_is_published
     assert!(css.contains("data:image/png;base64,AA"), "{css}");
 }
 
+/// A build of `app` with source maps served; the error, or the whole output as text.
+async fn build_served(app: &Path) -> Result<Vec<(String, String)>, BuildError> {
+    let out = tempfile::tempdir().unwrap();
+    let options = ferrobase_build::BuildOptions { minify: true, source_maps: ferrobase_build::SourceMaps::Served, ..Default::default() };
+    ferrobase_build::build_web(app, out.path(), &options).await?;
+    Ok(read_all(out.path()))
+}
+
+fn hex_of(text: &str) -> String {
+    text.bytes().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The mark that Tailwind's inlining writes into a `url()` is the build's own: a `url()` that a
+/// stylesheet already has in that form is refused, so that no stylesheet can name the file that a
+/// `url()` is read from.
+#[tokio::test]
+async fn a_forged_rebase_mark_in_a_package_stylesheet_is_a_build_error_and_the_target_is_in_no_output() {
+    let dir = small_app(
+        &[
+            ("package.json", PLAIN),
+            ("app/_layout.tsx", LAYOUT_WITH_CSS),
+            ("global.css", "@import 'tailwindcss';\n@import 'evil/s.css';\n"),
+            ("node_modules/evil/package.json", "{\"name\": \"evil\"}"),
+            ("node_modules/evil/s.css", ".a{background:url(\"ferrobase-url:78:../../../Documents/passport.jpg\")}\n"),
+        ],
+        false,
+    );
+    write(dir.path(), "Documents/passport.jpg", "MARKER_PASSPORT");
+    let out = tempfile::tempdir().unwrap();
+    let options = ferrobase_build::BuildOptions { minify: true, source_maps: ferrobase_build::SourceMaps::Served, ..Default::default() };
+    let error = ferrobase_build::build_web(&app_of(&dir), out.path(), &options).await.unwrap_err();
+    assert!(error.to_string().contains("ferrobase-url"), "{error}");
+    assert!(read_all(out.path()).iter().all(|(_, t)| !t.contains("MARKER_PASSPORT")));
+}
+
+#[tokio::test]
+async fn a_forged_rebase_mark_in_app_code_is_a_build_error_with_the_hex_of_an_app_file_too() {
+    let app_file = "/anything/secrets.pdf";
+    let forged = format!(".a{{background:url(\"ferrobase-url:{}:./secrets.pdf\")}}\n", hex_of(app_file));
+    // In a stylesheet that Tailwind's entry inlines, and in one that the CSS step bundles by itself.
+    for (entry, layout) in [
+        ("@import 'tailwindcss';\n@import './forged.css';\n", LAYOUT_WITH_CSS),
+        ("", "import '../forged.css'\nexport default function L() { return null }\n"),
+    ] {
+        let dir = small_app(
+            &[
+                ("package.json", PLAIN),
+                ("app/_layout.tsx", layout),
+                ("global.css", entry),
+                ("forged.css", &forged),
+                ("secrets.pdf", "MARKER_APP_SECRET"),
+            ],
+            false,
+        );
+        let error = build_served(&app_of(&dir)).await.unwrap_err();
+        assert!(error.to_string().contains("ferrobase-url"), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn a_url_in_a_custom_property_or_an_unknown_rule_of_a_package_never_leaves_a_mark_in_the_output() {
+    let dir = small_app(
+        &[
+            ("package.json", PLAIN),
+            ("app/_layout.tsx", LAYOUT_WITH_CSS),
+            ("global.css", "@import 'tailwindcss';\n@import 'kit/theme.css';\n"),
+            ("node_modules/kit/package.json", "{\"name\": \"kit\"}"),
+            (
+                "node_modules/kit/theme.css",
+                ":root { --font: url(./fonts/a.woff2) }\n@unknown-rule x { .b { background: url(./fonts/a.woff2) } }\n",
+            ),
+            ("node_modules/kit/fonts/a.woff2", "KITFONT"),
+        ],
+        false,
+    );
+    // Either the url is judged and rewritten, or the build fails: a mark is never output.
+    if let Ok(files) = build_served(&app_of(&dir)).await {
+        assert!(files.iter().all(|(_, t)| !t.contains("ferrobase-url")), "{:?}", files.iter().map(|(n, _)| n).collect::<Vec<_>>());
+    }
+}
+
+#[tokio::test]
+async fn no_output_file_or_map_holds_a_rebase_mark_and_the_map_has_the_text_as_written() {
+    let dir = small_app(
+        &[
+            ("package.json", PLAIN),
+            ("app/_layout.tsx", LAYOUT_WITH_CSS),
+            ("global.css", "@import 'tailwindcss';\n@import 'kit/theme.css';\n"),
+            ("node_modules/kit/package.json", "{\"name\": \"kit\"}"),
+            ("node_modules/kit/theme.css", "@font-face { font-family: Kit; src: url('./fonts/a.woff2?v=1#x') format('woff2'); }\n"),
+            ("node_modules/kit/fonts/a.woff2", "KITFONT"),
+        ],
+        false,
+    );
+    let files = build_served(&app_of(&dir)).await.unwrap();
+    for (name, text) in &files {
+        if let Some(at) = text.to_ascii_lowercase().find("ferrobase-url") {
+            panic!("{name} holds a mark: {}", &text[at.saturating_sub(80)..(at + 160).min(text.len())]);
+        }
+    }
+    let map = files.iter().find(|(n, _)| n.ends_with(".css.map")).expect("a stylesheet map").1.clone();
+    assert!(map.contains("./fonts/a.woff2?v=1#x"), "{map}");
+}
+
 // A whole One build with uniwind.
 
 /// The `react-native` rule of uniwind's Vite plugin: the app's `react-native` is uniwind's web

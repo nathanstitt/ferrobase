@@ -846,11 +846,12 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions) -> Re
     // One stylesheet for the whole app, in import order; none when no CSS is imported.
     let css_files: Vec<PathBuf> = bundled.css_files.iter().map(|f| canonical(f)).collect();
     // Tailwind entries become their compiled CSS, at their place in the stylesheet.
-    let (compiled, style_warnings) = tailwind_styles(app, &css_files, uniwind.as_ref(), minify).await?;
+    let marks = css::UrlMarks::new();
+    let (compiled, style_warnings) = tailwind_styles(app, &css_files, uniwind.as_ref(), minify, &marks).await?;
     warnings.extend(style_warnings);
     let mut stylesheets = Vec::new();
     let maps_wanted = !matches!(source_maps, SourceMaps::None);
-    if let Some(sheet) = css::bundle_css(app, &css_files, &compiled, minify, maps_wanted, &bundled.assets)? {
+    if let Some(sheet) = css::bundle_css(app, &css_files, &compiled, &marks, minify, maps_wanted, &bundled.assets)? {
         // The file is named by its text without the comment, which names the map, which is named by the file.
         let name = crate::assets::asset_file_name("app", "css", sheet.code.as_bytes());
         let map = sheet.map.as_deref().map(|map| (map, format!("{name}.map")));
@@ -964,7 +965,8 @@ pub async fn tailwind_entry_css(app: &Path, entry: &Path, minify: bool) -> Resul
     let app = app.canonicalize().map_err(|source| BuildError::AppDir { path: app.to_path_buf(), source })?;
     let entry = entry.canonicalize().map_err(io("read", entry))?;
     let uniwind = Uniwind::detect(&app)?;
-    let (mut compiled, warnings) = tailwind_styles(&app, std::slice::from_ref(&entry), uniwind.as_ref(), minify).await?;
+    let (mut compiled, warnings) =
+        tailwind_styles(&app, std::slice::from_ref(&entry), uniwind.as_ref(), minify, &css::UrlMarks::new()).await?;
     let css = compiled.remove(&entry).ok_or_else(|| BuildError::Tailwind {
         file: display(&app, &entry),
         reason: "the file has no @import \"tailwindcss\" or \"uniwind\"".into(),
@@ -981,6 +983,7 @@ async fn tailwind_styles(
     css_files: &[PathBuf],
     uniwind: Option<&Uniwind>,
     minify: bool,
+    marks: &css::UrlMarks,
 ) -> Result<(BTreeMap<PathBuf, String>, Vec<String>), BuildError> {
     let mut uniwind_entries = Vec::new();
     let mut plain_entries = Vec::new();
@@ -1011,7 +1014,7 @@ async fn tailwind_styles(
         }
         (Some(adapter), [entry]) => {
             let started = std::time::Instant::now();
-            let css = adapter.web_css(app, entry, minify).await?;
+            let css = adapter.web_css(app, entry, minify, marks).await?;
             let file = display(app, entry);
             tracing::debug!(file, ms = started.elapsed().as_millis(), "uniwind and Tailwind");
             warnings.extend(css.warnings);
@@ -1032,7 +1035,7 @@ async fn tailwind_styles(
         check_version(app, "tailwindcss", TAILWIND_VERSION)?;
     }
     for entry in plain_entries {
-        let css = tailwind::plain_css(app, &entry, minify)?;
+        let css = tailwind::plain_css(app, &entry, minify, marks)?;
         compiled.insert(entry, css);
     }
     Ok((compiled, warnings))

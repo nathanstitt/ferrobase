@@ -82,6 +82,7 @@ pub(crate) fn imports_package(css: &str, package: &str) -> bool {
 pub(crate) struct Stylesheets<'a> {
     app: &'a Path,
     overlay: &'a BTreeMap<PathBuf, String>,
+    marks: &'a crate::css::UrlMarks,
     resolver: Resolver,
     /// The files read, in order, and the first refusal or failure.
     read: RefCell<Vec<PathBuf>>,
@@ -90,7 +91,7 @@ pub(crate) struct Stylesheets<'a> {
 
 impl<'a> Stylesheets<'a> {
     /// A reader for the app, with `overlay` (canonical path → text) before the disk.
-    pub(crate) fn new(app: &'a Path, overlay: &'a BTreeMap<PathBuf, String>) -> Self {
+    pub(crate) fn new(app: &'a Path, overlay: &'a BTreeMap<PathBuf, String>, marks: &'a crate::css::UrlMarks) -> Self {
         // `@tailwindcss/node` resolves a stylesheet with the `style` condition and field, and `.css`.
         let resolver = Resolver::new(ResolveOptions {
             extensions: vec![".css".into()],
@@ -98,7 +99,7 @@ impl<'a> Stylesheets<'a> {
             main_fields: vec!["style".into()],
             ..ResolveOptions::default()
         });
-        Self { app, overlay, resolver, read: RefCell::new(Vec::new()), failure: RefCell::new(None) }
+        Self { app, overlay, marks, resolver, read: RefCell::new(Vec::new()), failure: RefCell::new(None) }
     }
 
     /// The files read so far.
@@ -127,8 +128,9 @@ impl<'a> Stylesheets<'a> {
                 check_not_hidden(self.app, &canonical).map_err(|refusal| format!("the @import \"{id}\": {refusal}"))?;
                 let text =
                     std::fs::read_to_string(&canonical).map_err(|e| format!("cannot read {}: {e}", display(self.app, &canonical)))?;
+                crate::css::check_no_marks(&text).map_err(|reason| format!("{}: {reason}", display(self.app, &canonical)))?;
                 // The compiled entry holds this text: its relative `url()`s keep the file that they belong to.
-                crate::css::rebase_urls(&text, &canonical)
+                crate::css::rebase_urls(&text, self.marks, &canonical)
             }
         };
         self.read.borrow_mut().push(path.clone());
@@ -222,11 +224,17 @@ fn check_scanner_environment(debug: Option<&str>, file: &str) -> Result<(), Buil
 ///
 /// `BuildError::Tailwind` for a CSS error, an `@import` that does not resolve or is outside what the
 /// build reads, a plugin or `@config` (not supported), and a source outside the app.
-pub(crate) fn compile_entry(app: &Path, entry: &Path, overlay: &BTreeMap<PathBuf, String>) -> Result<String, BuildError> {
+pub(crate) fn compile_entry(
+    app: &Path,
+    entry: &Path,
+    overlay: &BTreeMap<PathBuf, String>,
+    marks: &crate::css::UrlMarks,
+) -> Result<String, BuildError> {
     let file = display(app, entry);
     let fail = |reason: String| BuildError::Tailwind { file: file.clone(), reason };
     let css = std::fs::read_to_string(entry).map_err(io("read", entry))?;
-    let stylesheets = Stylesheets::new(app, overlay);
+    crate::css::check_no_marks(&css).map_err(fail)?;
+    let stylesheets = Stylesheets::new(app, overlay, marks);
     let mut compiler = stylesheets.compile(&css, entry.parent().unwrap_or(app)).map_err(fail)?;
     if compiler.features & tailwind::FEATURES_JS_PLUGIN_COMPAT != 0 {
         return Err(fail("@plugin and @config are not supported in this version: they run JavaScript of a package".into()));
@@ -279,8 +287,8 @@ pub(crate) fn optimize(css: &str, minify: bool) -> Result<String, String> {
 /// # Errors
 ///
 /// As [`compile_entry`]; a Lightning CSS failure is `BuildError::Tailwind` too.
-pub(crate) fn plain_css(app: &Path, entry: &Path, minify: bool) -> Result<String, BuildError> {
-    let compiled = compile_entry(app, entry, &BTreeMap::new())?;
+pub(crate) fn plain_css(app: &Path, entry: &Path, minify: bool, marks: &crate::css::UrlMarks) -> Result<String, BuildError> {
+    let compiled = compile_entry(app, entry, &BTreeMap::new(), marks)?;
     optimize(&compiled, minify).map_err(|reason| BuildError::Tailwind { file: display(app, entry), reason })
 }
 

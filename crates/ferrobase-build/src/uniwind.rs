@@ -186,7 +186,13 @@ impl Uniwind {
     ///
     /// The bundle of uniwind's build code fails (`BuildError::Uniwind`), the script fails
     /// (`BuildError::BuildScript`), a read is refused, or Tailwind fails (`BuildError::Tailwind`).
-    pub(crate) async fn web_css(&self, app: &Path, entry: &Path, minify: bool) -> Result<UniwindCss, BuildError> {
+    pub(crate) async fn web_css(
+        &self,
+        app: &Path,
+        entry: &Path,
+        minify: bool,
+        marks: &crate::css::UrlMarks,
+    ) -> Result<UniwindCss, BuildError> {
         let script = bundle(&self.package).await?;
         let host = Host::new(app);
         let sandbox = Sandbox::new(SCRIPT_LIMIT).map_err(|source| BuildError::BuildScript { step: "start", source })?;
@@ -204,7 +210,7 @@ impl Uniwind {
         run.map_err(|source| BuildError::BuildScript { step: "uniwind's theme artifact", source })?;
 
         let overlay = host.written.borrow().clone();
-        let compiled = tailwind::compile_entry(app, entry, &overlay)?;
+        let compiled = tailwind::compile_entry(app, entry, &overlay, marks)?;
         let fail = |reason: String| BuildError::Tailwind { file: display(app, entry), reason };
         let optimized = tailwind::optimize(&compiled, minify).map_err(fail)?;
 
@@ -379,7 +385,9 @@ impl Host {
         // The base is a path from the script, so it gets the rule of `__readFile` before anything is opened.
         check_build_read(app, &base)
             .map_err(|refusal| format!("uniwind's build code gave a base directory that the build does not grant: {refusal}"))?;
-        let stylesheets = tailwind::Stylesheets::new(app, overlay);
+        // Only the names of the files that Tailwind reads are used here: the marks of this table go nowhere.
+        let marks = crate::css::UrlMarks::new();
+        let stylesheets = tailwind::Stylesheets::new(app, overlay, &marks);
         stylesheets.compile(css, &base)?;
         Ok(stylesheets.files().iter().map(|f| f.display().to_string()).collect())
     }

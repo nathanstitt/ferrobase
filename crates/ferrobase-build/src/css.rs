@@ -95,7 +95,9 @@ impl SourceProvider for Provider<'_> {
         // Every path here came from `resolve`, which applied the read rule; the entry's files were checked
         // when code imported them.
         let canonical = file.canonicalize().map_err(|e| ProviderError(format!("cannot read {}: {e}", name_of(self.app, file))))?;
-        self.disk.read(&canonical).map_err(|e| ProviderError(format!("cannot read {}: {e}", name_of(self.app, &canonical))))
+        let text = self.disk.read(&canonical).map_err(|e| ProviderError(format!("cannot read {}: {e}", name_of(self.app, &canonical))))?;
+        check_no_marks(text).map_err(|reason| ProviderError(format!("{}: {reason}", name_of(self.app, &canonical))))?;
+        Ok(text)
     }
 
     fn resolve(&self, specifier: &str, from: &Path) -> Result<ResolveResult, ProviderError> {
@@ -170,27 +172,70 @@ fn leaves_alone(url: &str) -> bool {
     })
 }
 
-/// The scheme of a `url()` that Tailwind's compile inlined from another file: `ferrobase-url:<hex of the
-/// path of that file>:<the URL as written>`. See [`rebase_urls`].
+/// The scheme of a `url()` that Tailwind's compile inlined from another file:
+/// `ferrobase-url:<nonce>:<index>:<the URL as written>`. The nonce is random for one build and the index
+/// names the canonical file in the build's [`UrlMarks`]; no path is in the mark. See [`rebase_urls`].
 const REBASE_SCHEME: &str = "ferrobase-url:";
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+/// The marks of one build: a random nonce, and the canonical files that the marked `url()`s belong to.
+/// The nonce never reaches the output, so the output stays the same from build to build.
+pub(crate) struct UrlMarks {
+    nonce: String,
+    files: std::sync::Mutex<Vec<PathBuf>>,
 }
 
-fn unhex(text: &str) -> Option<String> {
-    let bytes: Option<Vec<u8>> = (0..text.len() / 2).map(|i| u8::from_str_radix(text.get(2 * i..2 * i + 2)?, 16).ok()).collect();
-    String::from_utf8(bytes?).ok()
+impl UrlMarks {
+    /// A table with a new random nonce (128 bits from the random keys that the standard library's `RandomState` takes from the OS).
+    pub(crate) fn new() -> Self {
+        use std::hash::{BuildHasher, Hasher};
+        let mut nonce = String::new();
+        for _ in 0..2 {
+            let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+            hasher.write_u8(0);
+            nonce.push_str(&format!("{:016x}", hasher.finish()));
+        }
+        Self { nonce, files: std::sync::Mutex::new(Vec::new()) }
+    }
+
+    fn files(&self) -> std::sync::MutexGuard<'_, Vec<PathBuf>> {
+        self.files.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// `<nonce>:<index>` for `file` (a canonical path).
+    fn tag(&self, file: &Path) -> String {
+        let mut files = self.files();
+        let index = files.iter().position(|f| f == file).unwrap_or_else(|| {
+            files.push(file.to_path_buf());
+            files.len() - 1
+        });
+        format!("{}:{index}", self.nonce)
+    }
+
+    fn origin(&self, nonce: &str, index: &str) -> Option<PathBuf> {
+        if nonce != self.nonce {
+            return None;
+        }
+        self.files().get(index.parse::<usize>().ok()?).cloned()
+    }
+}
+
+/// Refuses a stylesheet source that holds the text of the mark scheme (in any letter case): the mark is the
+/// build's own, so a source that has it is a forgery or a mistake.
+pub(crate) fn check_no_marks(text: &str) -> Result<(), String> {
+    if text.to_ascii_lowercase().contains(REBASE_SCHEME) {
+        return Err(format!("it holds the text {REBASE_SCHEME}, which the build uses inside; remove it"));
+    }
+    Ok(())
 }
 
 /// The text of the stylesheet `file` (a canonical path) for Tailwind's compile to inline into another
-/// file: each relative `url()` becomes `url("ferrobase-url:<file>:<url>")`, so that the CSS step, which
-/// sees the compiled entry only, still knows which file the URL is relative to and applies the read rule
-/// with that file as the importer (`@tailwindcss/node` rebases such URLs for the same reason). `url()`
+/// file: each relative `url()` becomes `url("ferrobase-url:<nonce>:<index>:<url>")`, so that the CSS step,
+/// which sees the compiled entry only, still knows which file the URL is relative to and applies the read
+/// rule with that file as the importer (`@tailwindcss/node` rebases such URLs for the same reason). `url()`
 /// in comments and strings, `@import url(...)`, and URLs that stay as they are (`data:`, `https:`, `/x`, `#x`)
-/// are not touched.
-pub(crate) fn rebase_urls(css: &str, file: &Path) -> String {
-    let tag = hex(file.to_string_lossy().as_bytes());
+/// are not touched. The caller has refused a text that already holds the scheme ([`check_no_marks`]).
+pub(crate) fn rebase_urls(css: &str, marks: &UrlMarks, file: &Path) -> String {
+    let tag = marks.tag(file);
     let bytes = css.as_bytes();
     let mut out = String::with_capacity(css.len());
     let (mut i, mut copied) = (0, 0);
@@ -251,16 +296,29 @@ pub(crate) fn rebase_urls(css: &str, file: &Path) -> String {
     out
 }
 
-/// The file and the URL of a `url()` that [`rebase_urls`] marked, else `css_file` and `url` as given.
-fn unrebase<'a>(url: &'a str, css_file: &'a str) -> (std::borrow::Cow<'a, str>, &'a str) {
-    let Some(rest) = url.strip_prefix(REBASE_SCHEME) else { return (css_file.into(), url) };
-    match rest.split_once(':') {
-        Some((tag, rel)) => match unhex(tag) {
-            Some(file) => (file.into(), rel),
-            None => (css_file.into(), url),
-        },
-        None => (css_file.into(), url),
+/// The file and the URL of a `url()` that [`rebase_urls`] marked, else `css_file` and `url` as given. A
+/// `url()` that has the scheme is honoured only in a compiled Tailwind entry (`in_compiled`), with this
+/// build's nonce and a known index; any other use of the scheme is an error.
+fn unrebase<'a>(
+    url: &'a str,
+    css_file: &'a str,
+    marks: &UrlMarks,
+    in_compiled: bool,
+) -> Result<(std::borrow::Cow<'a, str>, &'a str), String> {
+    let has_scheme =
+        url.len() >= REBASE_SCHEME.len() && url.as_bytes()[..REBASE_SCHEME.len()].eq_ignore_ascii_case(REBASE_SCHEME.as_bytes());
+    if !has_scheme {
+        return Ok((css_file.into(), url));
     }
+    let forged = || format!("url({url}) uses {REBASE_SCHEME}, which the build uses inside and no stylesheet may write");
+    if !in_compiled {
+        return Err(forged());
+    }
+    let rest = &url[REBASE_SCHEME.len()..];
+    let (nonce, rest) = rest.split_once(':').ok_or_else(forged)?;
+    let (index, relative) = rest.split_once(':').ok_or_else(forged)?;
+    let origin = marks.origin(nonce, index).ok_or_else(forged)?;
+    Ok((origin.to_string_lossy().into_owned().into(), relative))
 }
 
 fn error_at(app: &Path, file: &str, line: usize, column: usize, message: impl Into<String>) -> BuildError {
@@ -292,26 +350,24 @@ fn replace_with_map(code: &mut String, from: &str, to: &str, mut map: Option<&mu
     }
 }
 
-/// `text` with each mark of [`rebase_urls`] taken out: the original `url("<url>")`. The text of a file
-/// goes into a source map as it is, and a mark holds the path of this machine.
+/// `text` with each mark of [`rebase_urls`] taken out: `ferrobase-url:<nonce>:<index>:` is removed, which
+/// leaves the `url()` as it was written (quoted, or unquoted after the compile's minify). The text of a
+/// file goes into a source map as it is, and a mark holds the nonce of this build.
 fn strip_rebase_marks(text: &str) -> String {
-    let opening = format!("url(\"{REBASE_SCHEME}");
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(at) = rest.find(&opening) {
+    while let Some(at) = rest.find(REBASE_SCHEME) {
         out.push_str(&rest[..at]);
-        let after = &rest[at + opening.len()..];
-        // `<hex>:<url as css string content>"`, then `)`.
-        let Some(colon) = after.find(':') else { break };
-        let body = &after[colon + 1..];
-        let mut end = 0;
-        let bytes = body.as_bytes();
-        while end < bytes.len() && bytes[end] != b'"' {
-            end += if bytes[end] == b'\\' { 2 } else { 1 };
+        let after = &rest[at + REBASE_SCHEME.len()..];
+        let body = after.split_once(':').and_then(|(_, tail)| tail.split_once(':')).map(|(_, body)| body);
+        match body {
+            Some(body) => rest = body,
+            None => {
+                // Not a mark of ours: leave the text, the check of the printed CSS refuses what remains.
+                out.push_str(REBASE_SCHEME);
+                rest = after;
+            }
         }
-        out.push_str("url(\"");
-        out.push_str(&body[..end.min(body.len())]);
-        rest = &body[end.min(body.len())..];
     }
     out.push_str(rest);
     out
@@ -330,6 +386,7 @@ pub(crate) fn bundle_css(
     app: &Path,
     files: &[PathBuf],
     compiled: &BTreeMap<PathBuf, String>,
+    marks: &UrlMarks,
     minify: bool,
     source_map: bool,
     sink: &AssetSink,
@@ -387,13 +444,31 @@ pub(crate) fn bundle_css(
                 replace_with_map(&mut code, &format!("\"{}\"", import.placeholder), &to, map.as_mut());
             }
             Dependency::Url(url) => {
-                let value =
-                    rewrite_url(app, sink, &url.url, &url.loc.file_path, url.loc.start.line as usize, url.loc.start.column as usize)?;
+                let in_compiled = compiled.contains_key(Path::new(&url.loc.file_path));
+                let value = rewrite_url(
+                    app,
+                    sink,
+                    marks,
+                    in_compiled,
+                    &url.url,
+                    &url.loc.file_path,
+                    (url.loc.start.line as usize, url.loc.start.column as usize),
+                )?;
                 let replacement = if plain_url(&value) { format!("url({value})") } else { format!("url(\"{}\")", css_escape(&value)) };
                 replace_with_map(&mut code, &format!("url(\"{}\")", url.placeholder), &replacement, map.as_mut());
                 replace_with_map(&mut code, &format!("url({})", url.placeholder), &replacement, map.as_mut());
             }
         }
+    }
+    // A `url()` that the printer did not report (in a custom property or an unknown rule) still has its mark.
+    if code.to_ascii_lowercase().contains(REBASE_SCHEME) {
+        return Err(error_at(
+            app,
+            &files[0].to_string_lossy(),
+            1,
+            1,
+            "a url() in a custom property or an unknown rule of a stylesheet that Tailwind inlined cannot be judged and rewritten; write it in a rule of a known property",
+        ));
     }
     if code.trim().is_empty() {
         return Ok(None);
@@ -434,8 +509,16 @@ fn source_map_json(
 }
 
 /// The URL that a `url()` of `css_file` gets in the output.
-fn rewrite_url(app: &Path, sink: &AssetSink, url: &str, css_file: &str, line: usize, column: usize) -> Result<String, BuildError> {
-    let (css_file, url) = unrebase(url, css_file);
+fn rewrite_url(
+    app: &Path,
+    sink: &AssetSink,
+    marks: &UrlMarks,
+    in_compiled: bool,
+    url: &str,
+    css_file: &str,
+    (line, column): (usize, usize),
+) -> Result<String, BuildError> {
+    let (css_file, url) = unrebase(url, css_file, marks, in_compiled).map_err(|message| error_at(app, css_file, line, column, message))?;
     let css_file = css_file.as_ref();
     if leaves_alone(url) {
         return Ok(url.to_string());
@@ -476,19 +559,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rebase_marks_relative_urls_only_and_the_mark_reads_back() {
+    fn rebase_marks_relative_urls_only_and_the_mark_reads_back_for_this_build_only() {
         let file = Path::new("/p/node_modules/kit/theme.css");
-        let tag = hex(file.to_string_lossy().as_bytes());
+        let marks = UrlMarks::new();
+        let tag = marks.tag(file);
         let css = "@import url(./x.css);\n/* url(./c.png) */ .a { content: 'url(./s.png)'; background: URL( './a.png' ), url(data:x), url(/r.png), url(\"https://h/x\"), url(b/c.png?v=1) }\n.b{--my-url(: 1}";
-        let out = rebase_urls(css, file);
+        let out = rebase_urls(css, &marks, file);
         assert_eq!(out.matches(REBASE_SCHEME).count(), 2, "{out}");
         assert!(out.contains(&format!("url(\"{REBASE_SCHEME}{tag}:./a.png\")")), "{out}");
         assert!(out.contains(&format!("url(\"{REBASE_SCHEME}{tag}:b/c.png?v=1\")")), "{out}");
+        assert!(!out.contains("p/node_modules"), "no path in a mark: {out}");
         assert!(out.starts_with("@import url(./x.css);") && out.contains("/* url(./c.png) */") && out.contains("'url(./s.png)'"));
         let marked = format!("{REBASE_SCHEME}{tag}:./a.png");
-        let (found, url) = unrebase(&marked, "/entry.css");
+        let (found, url) = unrebase(&marked, "/entry.css", &marks, true).unwrap();
         assert_eq!((found.as_ref(), url), ("/p/node_modules/kit/theme.css", "./a.png"));
-        assert_eq!(unrebase("./a.png", "/entry.css").1, "./a.png");
-        assert_eq!(rebase_urls("", file), "");
+        assert_eq!(unrebase("./a.png", "/entry.css", &marks, false).unwrap().1, "./a.png");
+        // Not in a compiled entry, with another build's nonce, with an unknown index, in another letter case, with a hex path.
+        assert!(unrebase(&marked, "/entry.css", &marks, false).is_err());
+        assert!(unrebase(&marked, "/entry.css", &UrlMarks::new(), true).is_err());
+        assert!(unrebase(&format!("{REBASE_SCHEME}{}:99:./a.png", marks.nonce), "/e.css", &marks, true).is_err());
+        assert!(unrebase(&marked.to_ascii_uppercase(), "/e.css", &marks, false).is_err());
+        assert!(unrebase("ferrobase-url:78:../x", "/e.css", &marks, true).is_err());
+        assert_eq!(rebase_urls("", &marks, file), "");
+        assert!(check_no_marks(".a{}").is_ok() && check_no_marks("url(FERROBASE-URL:x)").is_err());
     }
 }
