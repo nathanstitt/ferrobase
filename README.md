@@ -47,13 +47,13 @@ Cargo.toml                    # workspace
 rust-toolchain.toml
 crates/
     ferrobase-data/           # expression tree, schema, database, migrations, change feed
-    ferrobase-js/             # QuickJS runtime and hooks
+    ferrobase-js/             # QuickJS runtime: hooks and the pure schema evaluation
     ferrobase-sync/           # protocol types, subscription matching, WebSocket server
-    ferrobase-build/          # web SPA build and server-code bundle
+    ferrobase-build/          # web SPA build, server-code bundle and schema bundle
     ferrobase/                # the binary: CLI, HTTP server, start-up
 client/                       # @ferrobase/client (TypeScript)
 example/                      # the example One app
-    packages/notes/           # schema.json, migrations/, server.ts
+    packages/notes/           # schema.ts, migrations/, server.ts
 e2e/                          # Playwright tests against the binary
 spike/                        # the earlier spike and its answers
 ```

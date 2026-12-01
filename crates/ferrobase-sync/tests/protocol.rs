@@ -245,7 +245,7 @@ async fn a_frame_with_an_unknown_key_gets_invalid_message_with_its_id() {
 #[tokio::test]
 async fn an_endless_hook_fails_one_write_and_the_next_one_works() {
     const BUNDLE: &str =
-        "globalThis.__ferrobaseHooks = { notes: { beforeCreate(row) { if (row.title === 'loop') { for (;;) {} } return row } } }";
+        "globalThis.__ferrobaseHooks = { 'notes/notes': { beforeCreate(row) { if (row.title === 'loop') { for (;;) {} } return row } } }";
     let hooks: HooksFactory =
         Box::new(|| Box::new(ferrobase_js::HookRuntime::new(BUNDLE, Duration::from_millis(100)).unwrap()) as Box<dyn Hooks>);
     let server = start(SCHEMA, MIGRATION, hooks).await;

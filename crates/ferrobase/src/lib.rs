@@ -3,14 +3,16 @@
 mod app;
 mod hooks;
 mod http;
+mod schema;
 
 use std::{io::Write, path::Path, sync::Arc, time::Duration};
 
 use anyhow::{Context, bail};
 use app::App;
-use ferrobase_data::{Database, Options, User, UserId};
+use ferrobase_data::{CollectionName, Database, Options, User, UserId};
 use ferrobase_js::HookRuntime;
 use ferrobase_sync::server::Hub;
+pub use schema::load_schema;
 
 const HOOK_TIME_LIMIT: Duration = Duration::from_millis(100);
 
@@ -18,9 +20,10 @@ const HOOK_TIME_LIMIT: Duration = Duration::from_millis(100);
 ///
 /// # Errors
 ///
-/// An app that cannot be loaded, server code that fails to build or to load, or a web build that fails.
+/// An app that cannot be loaded (a schema that fails to build, to evaluate or to validate), server
+/// code that fails to build or to load, or a web build that fails.
 pub async fn build(app_dir: &Path, out: &Path) -> anyhow::Result<()> {
-    let app = App::load(app_dir)?;
+    let app = App::load(app_dir).await?;
     // The bundle is built and loaded to check it; `serve` builds its own, so it is not written.
     build_server(&app).await?;
     build_web(&app, out, true).await
@@ -58,14 +61,33 @@ fn lock_data_dir(data: &Path) -> anyhow::Result<std::fs::File> {
     }
 }
 
-/// Builds the server bundle and loads it once, so that an import, a throw at load or a wrong export
-/// shape fails here. The writer thread could not report a bundle that fails to load.
+/// Builds the server bundle and loads it once, so that an import, a throw at load, a wrong export
+/// shape or hooks for a collection that the package's schema does not declare fail here. The writer
+/// thread could not report a bundle that fails to load.
 async fn build_server(app: &App) -> anyhow::Result<String> {
     let bundle = ferrobase_build::build_server_bundle(&app.dir)
         .await
         .with_context(|| format!("the server code of {} failed to build", app.dir.display()))?;
-    HookRuntime::new(&bundle, HOOK_TIME_LIMIT).with_context(|| format!("the server code of {} failed to load", app.dir.display()))?;
+    let runtime =
+        HookRuntime::new(&bundle, HOOK_TIME_LIMIT).with_context(|| format!("the server code of {} failed to load", app.dir.display()))?;
+    let hooked = runtime.hooked_collections().with_context(|| format!("the server code of {} failed to load", app.dir.display()))?;
+    check_hooked_collections(app, &hooked)?;
     Ok(bundle)
+}
+
+/// Every collection with hooks, by its address `<package>/<collection>`, must be in the schema: a
+/// hook for a collection that does not exist would never run, and a write it was meant to check would pass.
+fn check_hooked_collections(app: &App, hooked: &[String]) -> anyhow::Result<()> {
+    for address in hooked {
+        let known = CollectionName::parse(address).is_ok_and(|name| app.schema.collections.contains_key(&name));
+        if !known {
+            let (package, collection) = address.split_once('/').unwrap_or(("", address));
+            bail!(
+                "packages/{package}/server.ts defines hooks for the collection \"{collection}\", which packages/{package}/schema.ts does not declare"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Builds the app of `app_dir`, opens and migrates its database in `data`, and serves it on
@@ -80,7 +102,7 @@ pub async fn serve(app_dir: &Path, data: &Path, port: u16) -> anyhow::Result<()>
     // First, before anything reads or writes the data directory; held until the process ends.
     let _lock = lock_data_dir(data)?;
     tracing::info!(data = %data.display(), "data directory locked");
-    let app = App::load(app_dir)?;
+    let app = App::load(app_dir).await?;
     let bundle = build_server(&app).await?;
     let web = data.join("web");
     build_web(&app, &web, false).await?;

@@ -1,0 +1,257 @@
+//! The schema bundle of a package: `schema.ts` and what it may import, bundled into one script whose
+//! value is the compiled schema, and that script run in the pure context of `ferrobase-js`.
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use ferrobase_build::build_schema_bundle;
+use ferrobase_js::evaluate_pure;
+
+const LIMIT: Duration = Duration::from_secs(5);
+
+fn repo() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
+}
+
+/// An app in a temporary directory whose `node_modules/@ferrobase/client` links to the repository's
+/// client, as the example's does (`link:../client`).
+fn app() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("node_modules/@ferrobase")).unwrap();
+    std::os::unix::fs::symlink(repo().join("client"), dir.path().join("node_modules/@ferrobase/client")).unwrap();
+    dir
+}
+
+fn write(app: &Path, relative: &str, text: &str) {
+    let file = app.join(relative);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(file, text).unwrap();
+}
+
+/// An app with one package `notes` whose `schema.ts` is `source`.
+fn app_with_schema(source: &str) -> tempfile::TempDir {
+    let app = app();
+    write(app.path(), "packages/notes/schema.ts", source);
+    app
+}
+
+const BUILDER: &str = "import { collection, defineSchema, text } from '@ferrobase/client/schema'\n";
+const EMPTY: &str = "export default defineSchema({ things: collection({ fields: { name: text() } }) })\n";
+
+async fn build_error(app: &Path) -> String {
+    format!("{:#}", build_schema_bundle(app, "notes").await.unwrap_err())
+}
+
+async fn evaluate(app: &Path) -> Result<String, String> {
+    let bundle = build_schema_bundle(app, "notes").await.map_err(|e| format!("build: {e:#}"))?;
+    evaluate_pure(&bundle, LIMIT).map_err(|e| format!("{e:#}"))
+}
+
+#[tokio::test]
+async fn the_fixture_schema_bundles_and_evaluates_to_its_compiled_json() {
+    let app = app();
+    for file in ["schema.ts", "fields.ts", "server.ts", "clean.ts"] {
+        let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture/packages/notes").join(file)).unwrap();
+        write(app.path(), &format!("packages/notes/{file}"), &text);
+    }
+    let bundle = build_schema_bundle(app.path(), "notes").await.unwrap();
+    assert!(!bundle.contains("import "), "the bundle must have no import left");
+    let json = evaluate_pure(&bundle, LIMIT).unwrap();
+    assert_eq!(
+        json,
+        concat!(
+            r#"{"formatVersion":1,"collections":{"notes":{"fields":{"#,
+            r#""title":{"type":"text","required":true},"private":{"type":"bool","required":false,"default":false},"owner":{"type":"text","required":true}},"#,
+            r#""indexes":[],"rules":{"read":{"or":[{"eq":[{"field":"private"},{"value":false}]},{"eq":[{"field":"owner"},{"user":"id"}]}]},"#,
+            r#""create":{"eq":[{"field":"owner"},{"user":"id"}]},"update":null,"delete":null}}}}"#
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_package_with_no_schema_ts_is_an_error_that_names_the_file() {
+    let app = app();
+    std::fs::create_dir_all(app.path().join("packages/notes")).unwrap();
+    let error = build_error(app.path()).await;
+    assert!(error.contains("packages/notes/schema.ts") && error.contains("does not exist"), "{error}");
+}
+
+#[tokio::test]
+async fn a_syntax_error_names_the_file() {
+    let app = app_with_schema(&format!("{BUILDER}export default defineSchema({{ notes: collection({{ fields: {{ \n"));
+    let error = build_error(app.path()).await;
+    assert!(error.contains("packages/notes/schema.ts"), "{error}");
+}
+
+#[tokio::test]
+async fn an_unresolved_relative_import_names_the_file_and_the_import() {
+    let app = app_with_schema(&format!("{BUILDER}import {{ x }} from './nope.ts'\n{EMPTY}"));
+    let error = build_error(app.path()).await;
+    assert!(error.contains("packages/notes/schema.ts") && error.contains("./nope.ts"), "{error}");
+}
+
+#[tokio::test]
+async fn a_missing_named_export_names_the_file_and_the_name() {
+    let app = app_with_schema(&format!("{BUILDER}import {{ notThere }} from './fields.ts'\nconsole.log(notThere)\n{EMPTY}"));
+    write(app.path(), "packages/notes/fields.ts", "export const here = 1\n");
+    let error = build_error(app.path()).await;
+    assert!(error.contains("schema.ts") && error.contains("notThere"), "{error}");
+}
+
+#[tokio::test]
+async fn no_default_export_names_the_file() {
+    let app = app_with_schema(&format!("{BUILDER}export const schema = defineSchema({{}})\n"));
+    let error = build_error(app.path()).await;
+    assert!(error.contains("packages/notes/schema.ts") && error.contains("default"), "{error}");
+}
+
+#[tokio::test]
+async fn a_default_export_not_made_by_define_schema_names_the_file() {
+    for export in [
+        "export default { compiled: { formatVersion: 1, collections: {} }, collections: {} }",
+        "const real = defineSchema({})\nexport default { ...real }",
+        "export default undefined",
+        "export default 5",
+        "export default defineSchema",
+    ] {
+        let app = app_with_schema(&format!("{BUILDER}{export}\n"));
+        let error = evaluate(app.path()).await.unwrap_err();
+        assert!(error.contains("packages/notes/schema.ts") && error.contains("defineSchema"), "{export}: {error}");
+    }
+}
+
+#[tokio::test]
+async fn a_missing_builder_names_the_file_and_the_import() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "packages/notes/schema.ts", &format!("{BUILDER}{EMPTY}"));
+    let error = build_error(dir.path()).await;
+    assert!(error.contains("packages/notes/schema.ts") && error.contains("\"@ferrobase/client/schema\""), "{error}");
+}
+
+#[tokio::test]
+async fn a_schema_may_import_files_of_its_own_package() {
+    let app = app_with_schema(&format!(
+        "{BUILDER}import {{ name }} from './parts/name.ts'\nexport default defineSchema({{ things: collection({{ fields: {{ name }} }}) }})\n"
+    ));
+    write(
+        app.path(),
+        "packages/notes/parts/name.ts",
+        "import { text } from '@ferrobase/client/schema'\nexport const name = text({ required: true })\n",
+    );
+    let json = evaluate(app.path()).await.unwrap();
+    assert!(json.contains(r#""name":{"type":"text","required":true}"#), "{json}");
+}
+
+#[tokio::test]
+async fn any_other_import_is_an_error_that_names_the_file_and_the_import() {
+    let cases = [
+        ("import fs from 'node:fs'\nconsole.log(fs)\n", "node:fs", "packages/notes/schema.ts"),
+        ("import fs from 'fs'\nconsole.log(fs)\n", "fs", "packages/notes/schema.ts"),
+        ("import React from 'react'\nconsole.log(React)\n", "react", "packages/notes/schema.ts"),
+        ("import * as client from '@ferrobase/client'\nconsole.log(client)\n", "@ferrobase/client", "packages/notes/schema.ts"),
+        ("import { x } from '../other/schema.ts'\nconsole.log(x)\n", "../other/schema.ts", "packages/notes/schema.ts"),
+        ("import { y } from './helper.ts'\nconsole.log(y)\n", "node:path", "packages/notes/helper.ts"),
+        ("const m = import('./helper.ts')\nconsole.log(m)\n", "./helper.ts", "packages/notes/schema.ts"),
+        ("const r = require('react')\nconsole.log(r)\n", "react", "packages/notes/schema.ts"),
+    ];
+    for (imports, import, file) in cases {
+        let app = app_with_schema(&format!("{BUILDER}{imports}{EMPTY}"));
+        write(app.path(), "packages/other/schema.ts", "export const x = 1\n");
+        write(app.path(), "packages/notes/helper.ts", "import path from 'node:path'\nexport const y = path\n");
+        let error = build_error(app.path()).await;
+        assert!(
+            error.contains(file) && error.contains(&format!("\"{import}\"")) && error.contains("a schema may import only"),
+            "{imports}: {error}"
+        );
+    }
+}
+
+/// Each impure global, used at the top of a real schema bundle.
+#[tokio::test]
+async fn a_schema_that_reads_the_clock_or_a_random_number_fails_and_says_it_must_be_pure() {
+    for expression in ["Date.now()", "new Date()", "Date()", "new Date(0)", "Math.random()", "new Function('return 1')()"] {
+        let app = app_with_schema(&format!("{BUILDER}globalThis.kept = {expression}\n{EMPTY}"));
+        let error = evaluate(app.path()).await.unwrap_err();
+        assert!(error.contains("a schema must be pure"), "{expression}: {error}");
+    }
+}
+
+#[tokio::test]
+async fn io_timers_and_host_objects_are_absent_in_a_schema_bundle() {
+    for name in [
+        "performance",
+        "fetch",
+        "setTimeout",
+        "setInterval",
+        "queueMicrotask",
+        "console",
+        "require",
+        "eval",
+        "WebAssembly",
+        "crypto",
+        "process",
+        "Deno",
+        "Bun",
+    ] {
+        let app = app_with_schema(&format!(
+            "{BUILDER}if (typeof globalThis.{name} !== 'undefined') throw new Error('{name} is present')\n{EMPTY}"
+        ));
+        evaluate(app.path()).await.unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
+    let app = app_with_schema(&format!("{BUILDER}const name = './x.ts'\nimport(name)\n{EMPTY}"));
+    let error = evaluate(app.path()).await.unwrap_err();
+    assert!(error.contains("import()"), "{error}");
+}
+
+#[tokio::test]
+async fn thirty_collections_evaluate_to_the_same_bytes_in_insertion_order() {
+    let collections: String = (0..30).rev().map(|i| format!("    c{i}: collection({{ fields: {{ name: text() }} }}),\n")).collect();
+    let app = app_with_schema(&format!("{BUILDER}export default defineSchema({{\n{collections}}})\n"));
+    let bundle = build_schema_bundle(app.path(), "notes").await.unwrap();
+    let first = evaluate_pure(&bundle, LIMIT).unwrap();
+    for _ in 0..2 {
+        assert_eq!(evaluate_pure(&bundle, LIMIT).unwrap(), first);
+    }
+    let parsed: serde_json::Value = serde_json::from_str(&first).unwrap();
+    let names: Vec<&String> = parsed["collections"].as_object().unwrap().keys().collect();
+    let expected: Vec<String> = (0..30).rev().map(|i| format!("c{i}")).collect();
+    assert_eq!(names, expected.iter().collect::<Vec<_>>());
+}
+
+/// The example's schema, as the interim `schema.json` held it before `schema.ts` replaced it.
+const EXAMPLE_COMPILED: &str = r#"{
+    "formatVersion": 1,
+    "collections": {
+        "notes": {
+            "fields": {
+                "title": { "type": "text", "required": true },
+                "private": { "type": "bool", "required": true },
+                "owner": { "type": "text", "required": true }
+            },
+            "indexes": [],
+            "rules": {
+                "read": { "or": [{ "eq": [{ "field": "private" }, { "value": false }] }, { "eq": [{ "field": "owner" }, { "user": "id" }] }] },
+                "create": { "eq": [{ "field": "owner" }, { "user": "id" }] },
+                "update": { "eq": [{ "field": "owner" }, { "user": "id" }] },
+                "delete": { "eq": [{ "field": "owner" }, { "user": "id" }] }
+            }
+        }
+    }
+}"#;
+
+#[tokio::test]
+async fn the_example_schema_is_the_interim_schema_json_and_gives_the_same_bytes_in_three_contexts() {
+    let example = repo().join("example");
+    let started = std::time::Instant::now();
+    let bundle = build_schema_bundle(&example, "notes").await.unwrap();
+    let built = started.elapsed();
+    let started = std::time::Instant::now();
+    let first = evaluate_pure(&bundle, LIMIT).unwrap();
+    let evaluated = started.elapsed();
+    println!("example schema: bundle {built:?}, evaluation {evaluated:?}, {} bytes", first.len());
+    for _ in 0..2 {
+        assert_eq!(evaluate_pure(&bundle, LIMIT).unwrap(), first);
+    }
+    let compiled: serde_json::Value = serde_json::from_str(&first).unwrap();
+    let expected: serde_json::Value = serde_json::from_str(EXAMPLE_COMPILED).unwrap();
+    assert_eq!(compiled, expected);
+}

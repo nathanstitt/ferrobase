@@ -11,6 +11,7 @@ import {
     gt,
     gte,
     int,
+    isSchema,
     json,
     lt,
     lte,
@@ -298,5 +299,16 @@ describe('defineSchema', () => {
     it('refuses the reserved collection names compiled and collections', () => {
         expect(() => defineSchema({ compiled: collection({ fields: {} }) })).toThrow(/"compiled".*reserved/)
         expect(() => defineSchema({ collections: collection({ fields: {} }) })).toThrow(/"collections".*reserved/)
+    })
+
+    it('marks its result so that isSchema can tell it from a look-alike', () => {
+        const schema = notes()
+        expect(isSchema(schema)).toBe(true)
+        expect(isSchema({ compiled: schema.compiled, collections: schema.collections })).toBe(false)
+        expect(isSchema({ ...schema })).toBe(false)
+        expect(isSchema(JSON.parse(JSON.stringify(schema)))).toBe(false)
+        for (const value of [undefined, null, 5, 'schema', [], () => schema]) {
+            expect(isSchema(value)).toBe(false)
+        }
     })
 })

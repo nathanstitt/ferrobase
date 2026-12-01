@@ -342,6 +342,15 @@ function refuseUncarriable(what: string, name: string): void {
 
 const RESERVED = ['compiled', 'collections']
 
+// The brand of a result of defineSchema, as for operands: the server's schema bundle checks the
+// default export of `schema.ts` with isSchema, so a hand-made `{ compiled }` is refused.
+const madeSchemas = new WeakSet<object>()
+
+/** True when `value` is a result of `defineSchema` (not a copy or a look-alike). */
+export function isSchema(value: unknown): boolean {
+    return typeof value === 'object' && value !== null && madeSchemas.has(value)
+}
+
 export function defineSchema<const S extends SchemaDefinition>(definitions: S): Schema<S> {
     const compiled: CompiledSchema = { formatVersion: 1, collections: {} }
     const handles: Record<string, CollectionHandle> = {}
@@ -354,7 +363,9 @@ export function defineSchema<const S extends SchemaDefinition>(definitions: S): 
         compiled.collections[name] = collectionCompiled
         handles[name] = { name, compiled: collectionCompiled } as CollectionHandle
     }
-    return Object.assign({ compiled, collections: handles }, handles) as unknown as Schema<S>
+    const schema = Object.assign({ compiled, collections: handles }, handles)
+    madeSchemas.add(schema)
+    return schema as unknown as Schema<S>
 }
 
 export type { Expr } from './protocol.ts'

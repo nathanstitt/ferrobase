@@ -704,6 +704,7 @@ dependencies = [
 name = "ferrobase-build"
 version = "0.0.1"
 dependencies = [
+ "anyhow",
  "ferrobase-data",
  "ferrobase-js",
  "rolldown",

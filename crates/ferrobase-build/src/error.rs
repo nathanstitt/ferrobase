@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use rolldown_error::BatchedBuildDiagnostic;
 
-/// Why `build_web` or `build_server_bundle` failed.
+/// Why `build_web`, `build_server_bundle` or `build_schema_bundle` failed.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum BuildError {
@@ -37,6 +37,15 @@ pub enum BuildError {
     /// Rolldown failed or warned of an unresolved import or a missing export.
     #[error("server bundle failed: {0}")]
     ServerBundle(String),
+    /// A package's `schema.ts` does not exist, does not parse, imports what a schema may not import,
+    /// or imports a name or a file that is not there.
+    #[error("the schema {file} cannot be built: {}", reasons.join("; "))]
+    SchemaBundle {
+        /// The schema file, relative to the app directory.
+        file: String,
+        /// One line for each problem, with the file and the import that it names.
+        reasons: Vec<String>,
+    },
 }
 
 /// A closure for `map_err` that makes a `BuildError::Io`.

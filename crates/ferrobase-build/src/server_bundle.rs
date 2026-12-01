@@ -42,10 +42,10 @@ fn server_files(app: &Path) -> Result<Vec<(String, PathBuf)>, BuildError> {
     Ok(found)
 }
 
-/// The entry module: it imports every package's hooks and merges them into `__ferrobaseHooks`.
-/// Two packages with hooks for one collection fail when the bundle loads, with both package
-/// names in the message: the build reads no package code, so only the script knows the keys.
-/// Names and paths enter the code as JSON string literals.
+/// The entry module: it imports every package's hooks and merges them into `__ferrobaseHooks`, keyed
+/// by the collection's address `<package>/<collection>`: a package writes its hooks under the short
+/// name, and the package is the directory that the file came from. So two packages can each have
+/// hooks for a collection of the same short name. Names and paths enter the code as JSON string literals.
 fn json_string(text: &str) -> String {
     serde_json::to_string(text).expect("a string always serializes")
 }
@@ -62,8 +62,8 @@ fn entry_code(files: &[(String, PathBuf)]) -> String {
 }
 
 /// The load-time checks of the entry. Every hook that is not recognised is an error, because a
-/// dropped hook lets a write through that the app developer meant to reject. The two tables have
-/// no prototype, so a collection named `constructor` is an ordinary key.
+/// dropped hook lets a write through that the app developer meant to reject. The table has no
+/// prototype, so a key such as `notes/constructor` is an ordinary key.
 const ENTRY_CHECKS: &str = r"
 // The prototype check matters: Object.keys ignores inherited keys, so an object that inherits its hooks would load with none.
 const isPlainObject = (value) => {
@@ -73,7 +73,6 @@ const isPlainObject = (value) => {
 }
 const describe = (value) => (typeof value === 'string' ? JSON.stringify(value) : typeof value === 'function' ? 'a function' : Array.isArray(value) ? 'an array' : String(value))
 const table = Object.create(null)
-const owners = Object.create(null)
 for (const [pkg, hooks] of sources) {
     if (!isPlainObject(hooks)) {
         throw new Error('Package ' + pkg + ': server.ts must export default defineHooks({...}), got ' + describe(hooks))
@@ -94,11 +93,7 @@ for (const [pkg, hooks] of sources) {
                 throw new Error('Package ' + pkg + ': collection ' + collection + ' hook ' + key + ' must be a function, got ' + describe(collectionHooks[key]))
             }
         }
-        if (collection in owners) {
-            throw new Error('Packages ' + owners[collection] + ' and ' + pkg + ' both define hooks for collection ' + collection)
-        }
-        owners[collection] = pkg
-        table[collection] = collectionHooks
+        table[pkg + '/' + collection] = collectionHooks
     }
 }
 globalThis.__ferrobaseHooks = table
@@ -138,7 +133,7 @@ impl Plugin for ServerPlugin {
 }
 
 /// One script from every `<app>/packages/*/server.ts`, for the hook runtime. It sets
-/// `globalThis.__ferrobaseHooks`. Imports are bundled, TypeScript is transformed by Rolldown.
+/// `globalThis.__ferrobaseHooks`, keyed by the address `<package>/<collection>`. Imports are bundled, TypeScript is transformed by Rolldown.
 /// Unlike the web build, nothing is shimmed: a missing export or an unresolved import is an
 /// error that names the import.
 ///

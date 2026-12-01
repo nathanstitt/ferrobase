@@ -1,8 +1,10 @@
-//! Builds with Rolldown, with no Node: the server-code bundle and the web SPA.
+//! Builds with Rolldown, with no Node: the server-code bundle, each package's schema bundle and the web SPA.
 mod error;
+mod schema_bundle;
 mod server_bundle;
 mod web;
 
 pub use error::BuildError;
+pub use schema_bundle::build_schema_bundle;
 pub use server_bundle::build_server_bundle;
 pub use web::{WebOutput, build_web};

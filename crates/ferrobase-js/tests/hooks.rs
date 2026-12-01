@@ -6,7 +6,7 @@ use ferrobase_js::HookRuntime;
 
 const BUNDLE: &str = r#"
 globalThis.__ferrobaseHooks = {
-    notes: {
+    'notes/notes': {
         beforeCreate(row) {
             const title = row.title.trim()
             if (!title) throw new Error('A note needs a title')
@@ -16,12 +16,12 @@ globalThis.__ferrobaseHooks = {
             return { ...row, title: row.title + ' (was ' + old.title + ')' }
         },
     },
-    loops: {
+    'notes/loops': {
         beforeCreate(row) {
             for (;;) {}
         },
     },
-    broken: {
+    'notes/broken': {
         beforeCreate(row) {
             return 5
         },
@@ -41,7 +41,7 @@ fn row(title: &str) -> Row {
     .into()
 }
 
-/// The collection `short` of the package `notes`: the hooks see the short name.
+/// The collection `short` of the package `notes`; the hook table is keyed by its address `notes/<short>`.
 fn name(short: &str) -> CollectionName {
     CollectionName::parse(&format!("notes/{short}")).unwrap()
 }
@@ -75,6 +75,15 @@ fn before_update_gets_the_new_and_the_old_row() {
 #[test]
 fn a_collection_with_no_hook_returns_the_row_unchanged() {
     assert_eq!(runtime().before_create(&name("other"), row("x")).unwrap(), row("x"));
+}
+
+#[test]
+fn hooks_are_found_by_the_address_not_the_short_name() {
+    let mut runtime = runtime();
+    let other_package = CollectionName::parse("other/notes").unwrap();
+    assert_eq!(runtime.before_create(&other_package, row("  padded  ")).unwrap(), row("  padded  "));
+    assert_eq!(runtime.before_update(&other_package, row("new"), &row("old")).unwrap(), row("new"));
+    assert_eq!(runtime.hooked_collections().unwrap(), ["notes/notes", "notes/loops", "notes/broken"]);
 }
 
 /// Review Focus 2.
@@ -114,13 +123,13 @@ fn empty_hook_cost() {
 fn a_bundle_that_loops_at_load_stops_at_the_load_limit() {
     let error =
         HookRuntime::with_limits("for (;;) {}", Duration::from_millis(100), Duration::from_millis(100)).err().expect("the load must fail");
-    assert!(error.to_string().contains("failed to load"), "{error}");
+    assert!(matches!(error, ferrobase_js::LoadError::Timeout(limit) if limit == Duration::from_millis(100)), "{error:?}");
 }
 
 #[test]
 fn the_load_limit_is_separate_from_the_call_limit() {
     // Loading takes longer than the 1 ms call limit; the generous load limit lets it finish.
-    let bundle = "const end = Date.now() + 30; while (Date.now() < end) {}\nglobalThis.__ferrobaseHooks = { slow: { beforeCreate(row) { return row } } }";
+    let bundle = "const end = Date.now() + 30; while (Date.now() < end) {}\nglobalThis.__ferrobaseHooks = { 'notes/slow': { beforeCreate(row) { return row } } }";
     let mut runtime = HookRuntime::with_limits(bundle, Duration::from_secs(5), Duration::from_millis(1)).unwrap();
     assert!(runtime.before_create(&name("slow"), row("x")).is_ok());
 }
@@ -137,15 +146,15 @@ fn a_whole_real_survives_a_collection_with_no_hook_but_not_a_hook() {
 
 const EXTRA: &str = r#"
 globalThis.__ferrobaseHooks = {
-    asyncs: { async beforeCreate(row) { return row } },
-    promised: { beforeCreate(row) { return Promise.resolve(row) } },
-    logs: {
+    'notes/asyncs': { async beforeCreate(row) { return row } },
+    'notes/promised': { beforeCreate(row) { return Promise.resolve(row) } },
+    'notes/logs': {
         beforeCreate(row) {
             console.log(5, { a: 1 }, undefined, 'text', null)
             return row
         },
     },
-    cyclic: {
+    'notes/cyclic': {
         beforeCreate(row) {
             const o = {}
             o.self = o
@@ -153,13 +162,13 @@ globalThis.__ferrobaseHooks = {
             return row
         },
     },
-    stubborn: {
+    'notes/stubborn': {
         beforeCreate(row) {
             try { for (;;) {} } catch (e) { for (;;) {} } finally { for (;;) {} }
         },
     },
-    throws: { beforeCreate(row) { throw 'plain string' } },
-    ok: { beforeCreate(row) { return row } },
+    'notes/throws': { beforeCreate(row) { throw 'plain string' } },
+    'notes/ok': { beforeCreate(row) { return row } },
 }
 "#;
 
@@ -210,12 +219,12 @@ fn before_update_on_a_collection_with_no_hook_returns_the_new_row() {
 
 const ODD: &str = r#"
 globalThis.__ferrobaseHooks = {
-    surrogates: { beforeCreate(row) { console.log('\uD800'); console.log('ok \uDC00 tail'); return row } },
-    symbol: { beforeCreate(row) { console.log(Symbol('s')); return row } },
-    bigint: { beforeCreate(row) { console.log(10n); return row } },
-    tojson: { beforeCreate(row) { console.log({ toJSON() { throw new Error('no') } }); return row } },
-    lone: { beforeCreate(row) { return { ...row, title: 'a\uD800b' } } },
-    echo: { beforeCreate(row) { return row } },
+    'notes/surrogates': { beforeCreate(row) { console.log('\uD800'); console.log('ok \uDC00 tail'); return row } },
+    'notes/symbol': { beforeCreate(row) { console.log(Symbol('s')); return row } },
+    'notes/bigint': { beforeCreate(row) { console.log(10n); return row } },
+    'notes/tojson': { beforeCreate(row) { console.log({ toJSON() { throw new Error('no') } }); return row } },
+    'notes/lone': { beforeCreate(row) { return { ...row, title: 'a\uD800b' } } },
+    'notes/echo': { beforeCreate(row) { return row } },
 }
 "#;
 
@@ -250,14 +259,14 @@ fn a_lone_surrogate_in_a_returned_row_is_reported_not_stored_silently() {
 
 const TYPED: &str = r#"
 globalThis.__ferrobaseHooks = {
-    docs: {
+    'notes/docs': {
         beforeCreate(row) {
             if (!Array.isArray(row.data.tags) || typeof row.data.meta !== 'object') throw new Error('json arrives as JSON text')
             if (typeof row.private !== 'boolean' || typeof row.due !== 'number') throw new Error('bool or date has the wrong type')
             return { ...row, data: { ...row.data, tags: [...row.data.tags, 'hooked'] }, list: [1, { two: 2 }] }
         },
     },
-    wrong: { beforeCreate(row) { return { ...row, title: { not: 'text' } } } },
+    'notes/wrong': { beforeCreate(row) { return { ...row, title: { not: 'text' } } } },
 }
 "#;
 
