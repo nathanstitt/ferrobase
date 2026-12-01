@@ -59,7 +59,7 @@ An app directory, as in the thin slice: `app/` (One's file routes), `packages/<n
 ```json
 {
     "formatVersion": 1,
-    "buildId": "<sha256 of the inputs>",
+    "buildId": "<sha256 of the output>",
     "entry": "assets/entry-ab12.js",
     "styles": ["assets/app-cd34.css"],
     "routes": { "/": "assets/route-index-ef56.js", "/notes/[id]": "assets/route-notes-id-0a1b.js" },
@@ -208,3 +208,9 @@ The build changed the plan in these places. Each item says what was decided and 
 - **The proof app is a generated app.** `crates/ferrobase-build/tests/support/generate_app.rs` writes it from a seed and a route count, and `cargo run -p ferrobase-build --example generate_app -- <dir> <routes> <seed>` writes it for the browser tests. It gets its `node_modules` by links to the installed packages of `example/` and the uniwind fixture, and a copy of uniwind, so no install runs for a generated app. The read rule is not changed for this.
 - **What the proof showed.** One's `Link` opens a path with a file extension (`/users/john.doe`) as a document load, not as a client navigation (`one/src/utils/url.ts`, `hasFileExtension`). The server answers it with the app, so it works. One's links preload a route when the pointer moves towards them, so a chunk can load before the click; the tests check that no route chunk loads at the first page load.
 - **Numbers.** The 300-route numbers and the size of the binary are in the README, from one local run.
+- **Route links are refused.** A route file that is a link to a `.ts` or `.tsx` file, and a link to a directory in `app/` (also `app/` itself), is a build error that names the route path. A route cannot be a link to a place outside the app's route directory, and a link to an ancestor would make the walk run for ever. The route table is also checked against `<app>/app` (defence in depth). This withdraws the earlier minor note that a symlink inside the app counts as inside.
+- **One list of packages for the server-code guard.** The server bundle and the web guard find the packages of `<app>/packages` by the same function, by canonical directory. A file is server code when its directory is one of those canonical directories and its stem is `server`, whatever the path that led to it. A package that is a link, also reached through `node_modules`, is guarded.
+- **The read rule covers uniwind's build code.** Every module of the bundle of uniwind's build code must lie inside uniwind's own root, or in the root of a package that an import names. A tampered uniwind cannot read the app's files into the sandbox.
+- **An alias cannot load a hidden file.** The hidden-file refusal runs for a tsconfig alias target too (`~/.git/config`).
+- **Limits fire during long steps.** The steps run in their own task, and a cancel token is asked right before the output swap (see section 7).
+- **`ONE_APP_NAME`** is `app` when `package.json` has no name, so that the bytes do not depend on the name of the directory. CI compares the build id of the generated app between the three targets.

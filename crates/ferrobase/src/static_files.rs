@@ -150,7 +150,8 @@ impl StaticSite {
     /// The answer to a request that no other route took. Only GET and HEAD are answered.
     pub async fn respond(&self, method: &Method, url_path: &str, headers: &HeaderMap) -> Response {
         if method != Method::GET && method != Method::HEAD {
-            return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "GET, HEAD")]).into_response();
+            return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "GET, HEAD"), (header::X_CONTENT_TYPE_OPTIONS, "nosniff")])
+                .into_response();
         }
         let head = method == Method::HEAD;
         let Some(key) = lookup_key(url_path) else {
@@ -186,14 +187,14 @@ async fn send(entry: &Entry, headers: &HeaderMap, head: bool) -> Response {
                 Ok(bytes) => bytes,
                 Err(reason) => {
                     tracing::error!(path = %path.display(), %reason, "a file of the build changed after the start");
-                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                    return server_error();
                 }
             },
         };
         let builder = builder.header(header::CONTENT_LENGTH, bytes.len());
         builder.body(if head { Body::empty() } else { Body::from(bytes) })
     };
-    built.unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    built.unwrap_or_else(|_| server_error())
 }
 
 /// Reads a file of the disk mode and checks its size and hash against the manifest.
@@ -207,6 +208,11 @@ async fn read_checked(path: &Path, entry: &Entry) -> Result<Bytes, String> {
 
 fn hex_sha256(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A 500 for a file that changed after the start. Every static response has `nosniff`.
+fn server_error() -> Response {
+    (StatusCode::INTERNAL_SERVER_ERROR, [(header::X_CONTENT_TYPE_OPTIONS, "nosniff")]).into_response()
 }
 
 fn not_found() -> Response {
@@ -403,6 +409,15 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_refused_method_has_nosniff_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let site = site(dir.path(), &[("index.html", "<html>")], 0);
+        let response = site.respond(&Method::POST, "/", &HeaderMap::new()).await;
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(response.headers().get(header::X_CONTENT_TYPE_OPTIONS).map(HeaderValue::as_bytes), Some(&b"nosniff"[..]));
+    }
+
+    #[tokio::test]
     async fn the_disk_mode_refuses_a_file_that_changed_after_the_start() {
         let dir = tempfile::tempdir().unwrap();
         let site = site(dir.path(), &[("index.html", "<html>"), ("assets/a-1.js", "one")], 0);
@@ -411,6 +426,7 @@ mod tests {
         std::fs::write(dir.path().join("assets/a-1.js"), "two").unwrap();
         let changed = site.respond(&Method::GET, "/assets/a-1.js", &HeaderMap::new()).await;
         assert_eq!(changed.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(changed.headers().get(header::X_CONTENT_TYPE_OPTIONS).map(HeaderValue::as_bytes), Some(&b"nosniff"[..]));
         std::fs::remove_file(dir.path().join("assets/a-1.js")).unwrap();
         let gone = site.respond(&Method::GET, "/assets/a-1.js", &HeaderMap::new()).await;
         assert_eq!(gone.status(), StatusCode::INTERNAL_SERVER_ERROR);
