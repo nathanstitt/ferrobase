@@ -210,3 +210,14 @@ fn parse_refuses_a_line_that_is_nearly_the_header() {
         );
     }
 }
+
+#[test]
+fn parse_refuses_savepoint_and_release() {
+    let with = |statement: &str| error(&format!("-- ferrobase migration, format 1\n-- up\nSELECT 1;\n{statement}\n"));
+    assert_eq!(with("SAVEPOINT a;"), "line 4: a migration cannot contain SAVEPOINT; the runner runs every migration in one transaction");
+    assert_eq!(with("release a;"), "line 4: a migration cannot contain RELEASE; the runner runs every migration in one transaction");
+    assert_eq!(
+        with("RELEASE SAVEPOINT a;"),
+        "line 4: a migration cannot contain RELEASE; the runner runs every migration in one transaction"
+    );
+}

@@ -23,7 +23,8 @@
 //!   (`--down`, `  -- down`, `-- Down`: as a comment it would put the down statements into the up
 //!   section); no `-- up`; SQL between the header and `-- up`; a `-- down` before `-- up`; a second `-- up` or `-- down`; a string, quoted identifier or
 //!   block comment with no end; a statement with no `;`; and a statement that the runner owns:
-//!   `BEGIN`, `COMMIT`, `END`, `ROLLBACK` (the runner runs every migration in one transaction),
+//!   `BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT`, `RELEASE` (the runner runs every migration in
+//!   one transaction),
 //!   `VACUUM` (it cannot run in a transaction), `ATTACH` and `DETACH` (a migration changes only the
 //!   main database), and `PRAGMA` (the runner manages foreign keys).
 use crate::{
@@ -230,11 +231,13 @@ fn markers(text: &str, from: usize) -> Result<Vec<(&'static str, usize, usize)>,
 }
 
 /// The statements that a migration cannot contain, and why.
-const FORBIDDEN: [(&str, &str); 8] = [
+const FORBIDDEN: [(&str, &str); 10] = [
     ("BEGIN", "the runner runs every migration in one transaction"),
     ("COMMIT", "the runner runs every migration in one transaction"),
     ("END", "the runner runs every migration in one transaction"),
     ("ROLLBACK", "the runner runs every migration in one transaction"),
+    ("SAVEPOINT", "the runner runs every migration in one transaction"),
+    ("RELEASE", "the runner runs every migration in one transaction"),
     ("VACUUM", "it cannot run inside a transaction"),
     ("ATTACH", "a migration changes only the main database"),
     ("DETACH", "a migration changes only the main database"),
