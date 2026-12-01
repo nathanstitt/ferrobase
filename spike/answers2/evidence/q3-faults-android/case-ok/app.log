@@ -1,0 +1,7 @@
+12-01 14:54:06.615 E/ReactNativeJS(12029): [spike-upd] start label=v2 updateId=e7643fb8-b4ca-4104-af6b-be5f3bbd7265 embedded=false createdAt=2026-12-01T20:44:59.000Z runtimeVersion=spike-1 hbc=99 bundleId=fixture-v2
+12-01 14:53:58.235 E/ReactNativeJS(11873): [spike-upd] start label=v1 updateId=e3d05745-08ff-419c-a656-11b06086b30d embedded=true createdAt=2026-12-01T19:31:01.079Z runtimeVersion=spike-1 hbc=99 bundleId=
+12-01 14:54:00.801 E/ReactNativeJS(11873): [spike-upd] check-start (button)
+12-01 14:54:00.810 E/ReactNativeJS(11873): [spike-upd] check available id=e7643fb8-b4ca-4104-af6b-be5f3bbd7265
+12-01 14:54:00.960 E/ReactNativeJS(11873): [spike-upd] fetch fetched
+12-01 14:54:00.960 E/ReactNativeJS(11873): [spike-upd] reload
+12-01 14:54:01.007 E/ReactNativeJS(11873): [spike-upd] start label=v2 updateId=e7643fb8-b4ca-4104-af6b-be5f3bbd7265 embedded=false createdAt=2026-12-01T20:44:59.000Z runtimeVersion=spike-1 hbc=99 bundleId=fixture-v2

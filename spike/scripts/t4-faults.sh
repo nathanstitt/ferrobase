@@ -7,7 +7,8 @@
 #   end=<last update log line>  cold=<label of the bundle that runs after a cold start>  crash=<count>
 # A case passes when the app never crashes and the cold start runs v1 (update failed) or v2 (update complete),
 # never anything else, and v2 only when the server log shows B's bundle with status 200 and full length.
-# Cases: ok slow manifest-delay-35 ctype corrupt cut kill swap-delete server-late
+# After a failed case (cold start runs v1) the script tries again with a good server and expects v2.
+# Cases: nowait ok slow manifest-delay-35 ctype corrupt cut kill swap-delete server-late
 # Must run outside the agent sandbox.
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 P="$1"; shift
@@ -89,6 +90,9 @@ for CASE in "$@"; do
         # a new deploy replaces the served directory while B downloads: B's files are gone, C is served
         ( sleep 12; rm -rf "$SRV/$P"; cp -R "$OUT/pub-v3/$P" "$SRV/$P"; echo "$(date -u +%H:%M:%S) swapped" >> "$R/notes" ) &
         maestro_flow update-fault
+    elif [ "$CASE" = nowait ]; then
+        # the first spike's flow before it waited for an end state: assertVisible build:v2 right after the tap
+        maestro_flow update-a-nowait; echo "nowait maestro exit $?" >> "$R/notes"
     elif [ "$CASE" = server-late ]; then
         # the app checks before the server listens; the server starts 20 s later
         ( sleep 20; python3 -I "$ROOT/scripts/update-server.py" --root "$SRV" --port $PORT --log "$R/requests.log" 2>/dev/null & echo $! > "$R/late.pid" ) &
@@ -108,13 +112,25 @@ for CASE in "$@"; do
         DATA=$(xcrun simctl get_app_container $U $APP data 2>/dev/null)
         ls -la "$DATA/Library/Application Support/one-updates" > "$R/updates-dir.txt" 2>&1
     fi
+    # a later good update must still work: no faults, B served, try again without clearing the app's data
+    AGAIN=-
+    COLDL0=$(grep -o "\[spike-upd\] start label=[a-z0-9]*" "$R/app-cold.log" | tail -1 | sed 's/.*label=//')
+    if [ "$COLDL0" = v1 ]; then
+        [ -z "$SRVPID" ] && serve
+        rm -f "$SRV/_faults.json"; rm -rf "$SRV/$P"; cp -R "$OUT/pub-v2/$P" "$SRV/$P"
+        [ "$P" = android ] && adb -s $A logcat -c
+        AG="$(date '+%Y-%m-%d %H:%M:%S')"
+        maestro_flow update-again; sleep 3
+        applog "$AG" "$R/app-again.log"
+        AGAIN=$(grep -q "start label=v2" "$R/app-again.log" && echo v2 || echo FAIL)
+    fi
     kill $SRVPID 2>/dev/null; wait $SRVPID 2>/dev/null
     END=$(grep -o "\[spike-upd\] \(check\|fetch\|error\|reload\)[^\"]*" "$R/app-update.log" | tail -1 | cut -c13-160)
     COLDL=$(grep -o "\[spike-upd\] start label=[a-z0-9]*" "$R/app-cold.log" | tail -1 | sed 's/.*label=//')
     CRASH=$(cat "$R/app-update.log" "$R/app-cold.log" | grep -ciE "Terminating app due to|FATAL EXCEPTION|SIGABRT|Unhandled JS Exception")
     FULL=$(grep -c " GET /$P/spike-1/assets/$LAUNCH 200 $SIZE " "$R/requests.log")
     ok=FAIL
-    if [ "$CRASH" = 0 ] && { [ "$COLDL" = v1 ] || { [ "$COLDL" = v2 ] && [ "$FULL" -ge 1 ]; }; }; then ok=pass; else FAILS=$((FAILS + 1)); fi
-    echo "$P $CASE: $ok cold=$COLDL end=[$END] crash=$CRASH bundle-complete-200=$FULL requests=$(wc -l < "$R/requests.log" | tr -d ' ')" | tee -a "$OUT/summary.txt"
+    if [ "$CRASH" = 0 ] && [ "$AGAIN" != FAIL ] && { [ "$COLDL" = v1 ] || { [ "$COLDL" = v2 ] && [ "$FULL" -ge 1 ]; }; }; then ok=pass; else FAILS=$((FAILS + 1)); fi
+    echo "$P $CASE: $ok cold=$COLDL end=[$END] crash=$CRASH later-good-update=$AGAIN bundle-complete-200=$FULL requests=$(wc -l < "$R/requests.log" | tr -d ' ')" | tee -a "$OUT/summary.txt"
 done
 [ "$FAILS" = 0 ]
