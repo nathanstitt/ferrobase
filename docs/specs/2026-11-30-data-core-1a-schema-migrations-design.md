@@ -135,7 +135,7 @@ The hand-written row type in `example/lib/db.ts` and the placeholder `example/fe
 
 Migrations stay the one source of truth. There is no snapshot file. A hand-written migration is compared in the same way as a generated one.
 
-The comparison covers: tables, columns, column types, `NOT NULL`, defaults, the primary key, foreign keys with their delete action, indexes with their column order and uniqueness, and `CHECK` constraints. The generator names each `CHECK` constraint (`ck_<table>_<field>`), and compares constraints by name and by normalized text.
+The comparison covers: tables, columns, column types, `NOT NULL`, defaults, the primary key, foreign keys with their delete action, indexes with their column order and uniqueness, and `CHECK` constraints. The generator names each `CHECK` constraint (`ck_<table>_<field>`). The comparison does not use the name: it compares constraints by their normalized text only, so a hand-written `CHECK` with no name and the same expression is equal to the generated one. The name appears only in messages. Column order and index names are not compared either.
 
 ### What it writes
 
