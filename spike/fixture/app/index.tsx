@@ -83,6 +83,9 @@ export default function Home() {
             <Link testID="go-native-views" href="/native-views">
                 <Text>Native views</Text>
             </Link>
+            <Link testID="go-depfix" href="/depfix">
+                <Text>Depfix</Text>
+            </Link>
         </View>
     )
 }

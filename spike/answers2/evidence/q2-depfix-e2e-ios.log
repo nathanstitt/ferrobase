@@ -1,0 +1,9 @@
+uniwind in QuickJS: bundle 30 ms, total 96 ms
+without patch: occurrences of the patched expression in the bundle: 0; 0 module(s) changed in memory
+without patch: flow depfix pass (3 steps completed)
+without patch: flow smoke pass (10 steps completed)
+with patch: occurrences of the patched expression in the bundle: 6; 1 module(s) changed in memory
+with patch: flow depfix pass (3 steps completed)
+with patch: flow smoke pass (10 steps completed)
+node_modules file unchanged: 6596381f75e0b38d255b4c670b6c22d79c06c4a6c296934363752402ba2c26a3
+ios: exit 0

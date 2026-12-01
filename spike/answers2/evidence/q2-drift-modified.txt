@@ -1,0 +1,5 @@
+REMOVED by One: qrcode
+CHANGED in One: react-native-maps
+NEW in One: react-native-new-thing (4 lines)
+One: 13 patches; reviewed: 13; drift: yes
+modified list: exit=1

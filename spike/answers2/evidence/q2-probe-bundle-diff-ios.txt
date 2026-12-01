@@ -1,0 +1,189 @@
+# diff <unpatched probe bundle> <probe bundle after One's applyBuiltInPatches> (iOS, spike-build --no-minify)
+62922d62921
+<         init_defineProperty();
+62926,62929d62924
+<             constructor(..._args){
+<                 super(..._args);
+<                 _defineProperty(this, "_hasWarnedInvalidRenderMask", false);
+<             }
+62952a62948,62950
+>             }
+>             constructor(...args){
+>                 super(...args), this._hasWarnedInvalidRenderMask = false;
+92458,92461d92455
+<                 _defineProperty(this, "context", void 0);
+<                 _defineProperty(this, "getNativeComponent", void 0);
+<                 _defineProperty(this, "getMapManagerCommand", void 0);
+<                 _defineProperty(this, "getUIManagerCommand", void 0);
+92586,92589d92579
+<                 _defineProperty(this, "context", void 0);
+<                 _defineProperty(this, "getNativeComponent", void 0);
+<                 _defineProperty(this, "getMapManagerCommand", void 0);
+<                 _defineProperty(this, "getUIManagerCommand", void 0);
+92640,92643d92629
+<                 _defineProperty(this, "context", void 0);
+<                 _defineProperty(this, "getNativeComponent", void 0);
+<                 _defineProperty(this, "getMapManagerCommand", void 0);
+<                 _defineProperty(this, "getUIManagerCommand", void 0);
+92680,92683d92665
+<                 _defineProperty(this, "context", void 0);
+<                 _defineProperty(this, "getNativeComponent", void 0);
+<                 _defineProperty(this, "getMapManagerCommand", void 0);
+<                 _defineProperty(this, "getUIManagerCommand", void 0);
+92724,92727d92705
+<                 _defineProperty(this, "context", void 0);
+<                 _defineProperty(this, "getNativeComponent", void 0);
+<                 _defineProperty(this, "getMapManagerCommand", void 0);
+<                 _defineProperty(this, "getUIManagerCommand", void 0);
+92761,92764d92738
+<                 _defineProperty(this, "context", void 0);
+<                 _defineProperty(this, "getNativeComponent", void 0);
+<                 _defineProperty(this, "getMapManagerCommand", void 0);
+<                 _defineProperty(this, "getUIManagerCommand", void 0);
+92793d92766
+<         init_defineProperty();
+92796,92802d92768
+<             constructor(..._args){
+<                 super(..._args);
+<                 _defineProperty(this, "context", void 0);
+<                 _defineProperty(this, "getNativeComponent", void 0);
+<                 _defineProperty(this, "getMapManagerCommand", void 0);
+<                 _defineProperty(this, "getUIManagerCommand", void 0);
+<             }
+92821d92786
+<         init_defineProperty();
+92824,92830d92788
+<             constructor(..._args){
+<                 super(..._args);
+<                 _defineProperty(this, "context", void 0);
+<                 _defineProperty(this, "getNativeComponent", void 0);
+<                 _defineProperty(this, "getMapManagerCommand", void 0);
+<                 _defineProperty(this, "getUIManagerCommand", void 0);
+<             }
+92849d92806
+<         init_defineProperty();
+92852,92858d92808
+<             constructor(..._args){
+<                 super(..._args);
+<                 _defineProperty(this, "context", void 0);
+<                 _defineProperty(this, "getNativeComponent", void 0);
+<                 _defineProperty(this, "getMapManagerCommand", void 0);
+<                 _defineProperty(this, "getUIManagerCommand", void 0);
+<             }
+92878d92827
+<         init_defineProperty();
+92881,92887d92829
+<             constructor(..._args){
+<                 super(..._args);
+<                 _defineProperty(this, "context", void 0);
+<                 _defineProperty(this, "getNativeComponent", void 0);
+<                 _defineProperty(this, "getMapManagerCommand", void 0);
+<                 _defineProperty(this, "getUIManagerCommand", void 0);
+<             }
+92919d92860
+<         init_defineProperty();
+92922,92928d92862
+<             constructor(..._args){
+<                 super(..._args);
+<                 _defineProperty(this, "context", void 0);
+<                 _defineProperty(this, "getNativeComponent", void 0);
+<                 _defineProperty(this, "getMapManagerCommand", void 0);
+<                 _defineProperty(this, "getUIManagerCommand", void 0);
+<             }
+94782c94716
+<             return punycode.ucs2.decode(str).length;
+---
+>             return (punycode.ucs2decode || punycode.ucs2.decode)(str).length;
+94933c94867
+<             input = punycode.ucs2.decode(input);
+---
+>             input = (punycode.ucs2decode || punycode.ucs2.decode)(input);
+95035c94969
+<             var decoded = punycode.ucs2.decode(input);
+---
+>             var decoded = (punycode.ucs2decode || punycode.ucs2.decode)(input);
+95128c95062
+<             this.input = punycode.ucs2.decode(this.input);
+---
+>             this.input = (punycode.ucs2decode || punycode.ucs2.decode)(this.input);
+95619c95553
+<             var decoded = punycode.ucs2.decode(username);
+---
+>             var decoded = (punycode.ucs2decode || punycode.ucs2.decode)(username);
+95624c95558
+<             var decoded = punycode.ucs2.decode(password);
+---
+>             var decoded = (punycode.ucs2decode || punycode.ucs2.decode)(password);
+102504c102438
+<         return _defineProperty(_IconButton, "propTypes", {
+---
+>         return _IconButton.propTypes = {
+102515c102449
+<         }), _defineProperty(_IconButton, "defaultProps", {
+---
+>         }, _IconButton.defaultProps = {
+102520c102454
+<         }), _IconButton;
+---
+>         }, _IconButton;
+102529d102462
+<         init_defineProperty();
+102626c102559
+<         _defineProperty(Icon, "propTypes", {
+---
+>         Icon.propTypes = {
+102633,102634c102566,102567
+<         });
+<         _defineProperty(Icon, "defaultProps", {
+---
+>         };
+>         Icon.defaultProps = {
+102637c102570
+<         });
+---
+>         };
+102715d102647
+<         init_defineProperty();
+
+# diff <in-memory SPIKE_DEPFIX=all> <One-patched> (iOS)
+62922d62921
+<         init_defineProperty();
+62926,62929d62924
+<             constructor(..._args){
+<                 super(..._args);
+<                 _defineProperty(this, "_hasWarnedInvalidRenderMask", false);
+<             }
+62952a62948,62950
+>             }
+>             constructor(...args){
+>                 super(...args), this._hasWarnedInvalidRenderMask = false;
+102440c102438
+<         return _defineProperty(_IconButton, "propTypes", {
+---
+>         return _IconButton.propTypes = {
+102451c102449
+<         }), _defineProperty(_IconButton, "defaultProps", {
+---
+>         }, _IconButton.defaultProps = {
+102456c102454
+<         }), _IconButton;
+---
+>         }, _IconButton;
+102465d102462
+<         init_defineProperty();
+102562c102559
+<         _defineProperty(Icon, "propTypes", {
+---
+>         Icon.propTypes = {
+102569,102570c102566,102567
+<         });
+<         _defineProperty(Icon, "defaultProps", {
+---
+>         };
+>         Icon.defaultProps = {
+102573c102570
+<         });
+---
+>         };
+102651d102647
+<         init_defineProperty();
