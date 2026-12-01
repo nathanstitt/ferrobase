@@ -6,13 +6,14 @@ use serde::{Deserialize, Deserializer};
 
 use crate::{
     database::normalize_value,
-    expr::Expr,
+    expr::{Columns, Expr, ExprError},
     names::{CollectionName, NameError, PackageName, short_name_ok},
-    scalar::{Value, value_problem},
+    rule::{ROW_ALIAS, RowRule, parse_field_rule, parse_row_rule},
+    scalar::{Row, Scalar, User, Value, value_problem},
 };
 
 /// The `formatVersion` of the compiled schema that this crate reads.
-pub const FORMAT_VERSION: u64 = 1;
+pub const FORMAT_VERSION: u64 = 2;
 
 /// The keywords of SQLite 3.50 (<https://www.sqlite.org/lang_keywords.html>), in upper case. A name
 /// of a collection, a field or a table must not be one of them. A test compares the list with what SQLite parses.
@@ -229,6 +230,10 @@ pub struct Field {
     pub required: bool,
     /// The value that an insert gets when it leaves the field out.
     pub default: Option<Value>,
+    /// Who may read the field's value: a condition on the user and the row. `None`: every user who may read the row.
+    pub read: Option<Expr>,
+    /// Who may change the field's value: a condition on the user and the row. `None`: every user who may write the row.
+    pub write: Option<Expr>,
 }
 
 impl Field {
@@ -251,17 +256,25 @@ pub struct Index {
 }
 
 /// The access rules of a collection. A missing rule denies: no reads, or no writes of that kind.
-#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Rules {
     /// Which rows a user may read.
-    pub read: Option<Expr>,
+    pub read: Option<RowRule>,
     /// Which rows a user may insert; checked on the new row.
-    pub create: Option<Expr>,
+    pub create: Option<RowRule>,
     /// Which rows a user may update; checked on the stored row and on the changed row.
-    pub update: Option<Expr>,
+    pub update: Option<RowRule>,
     /// Which rows a user may delete; checked on the stored row.
-    pub delete: Option<Expr>,
+    pub delete: Option<RowRule>,
+}
+
+impl Rules {
+    /// Each rule that is set, with its name.
+    fn named(&self) -> impl Iterator<Item = (&'static str, &RowRule)> {
+        [("read", &self.read), ("create", &self.create), ("update", &self.update), ("delete", &self.delete)]
+            .into_iter()
+            .filter_map(|(name, rule)| rule.as_ref().map(|rule| (name, rule)))
+    }
 }
 
 /// One collection of a schema: its fields, its indexes and its rules.
@@ -276,10 +289,187 @@ pub struct Collection {
     pub rules: Rules,
 }
 
+impl Collection {
+    /// True when any field has a read rule: when false, every user who may read a row may read all of it, and
+    /// `project` returns the row as it is.
+    #[must_use]
+    pub fn has_field_read_rules(&self) -> bool {
+        self.fields.values().any(|field| field.read.is_some())
+    }
+
+    /// The names of the fields that `user` may read in `row`: `id`, each field without a read rule, and each
+    /// field whose read rule is true. A rule sees the whole `row`, also the fields that it hides from `user`.
+    /// Give it the full row: a field that the row lacks reads as null, as in `Expr::eval`.
+    #[must_use]
+    pub fn visible_fields(&self, row: &Row, user: &User) -> BTreeSet<&str> {
+        self.fields
+            .iter()
+            .filter(|(name, field)| name.as_str() == "id" || field.read.as_ref().is_none_or(|rule| rule.eval(row, user)))
+            .map(|(name, _)| name.as_str())
+            .collect()
+    }
+
+    /// The row as `user` may see it: the fields of the collection that `user` may read (`visible_fields`),
+    /// and `_version`. Every other key is dropped, also one that is not a field of the collection.
+    ///
+    /// Give it the FULL row. The rules run on the row as given, so a row that was projected already, or that
+    /// lacks fields, can give other answers: a missing field reads as null, as in `Expr::eval`. It does not
+    /// panic for such a row; it is idempotent only when no rule reads a field that an earlier projection removed.
+    #[must_use]
+    pub fn project(&self, row: &Row, user: &User) -> Row {
+        let mut projected = Row::new();
+        for (name, field) in &self.fields {
+            if let Some(value) = row.get(name)
+                && (name == "id" || field.read.as_ref().is_none_or(|rule| rule.eval(row, user)))
+            {
+                projected.insert(name.clone(), value.clone());
+            }
+        }
+        if let Some(version) = row.get("_version") {
+            projected.insert("_version".into(), version.clone());
+        }
+        projected
+    }
+
+    /// The filter as it must run for a client: each reference to a field with a read rule becomes an
+    /// `Expr::Masked` operand, which reads the field when its rule is true for the row and the user, and
+    /// null when it is not. So a filter never sees a hidden value, in memory and in its inline SQL. A
+    /// query runs `filter_sql` instead, which gives the same answer with each rule in the SQL once. The read rule
+    /// itself is not masked: it sees the real values. A filter that names no field with a read rule comes
+    /// back unchanged. Give it a filter that `check_filter` accepted.
+    #[must_use]
+    pub fn masked_filter(&self, filter: &Expr) -> Expr {
+        let masks = |name: &str| self.fields.get(name).is_some_and(|field| field.read.is_some());
+        if !filter.row_fields().into_iter().any(masks) {
+            return filter.clone();
+        }
+        let mask = |name: &str| {
+            let rule = self.fields.get(name)?.read.as_ref()?;
+            Some(Expr::Masked { field: name.to_string(), rule: Box::new(rule.clone()) })
+        };
+        replace_fields(filter, &mask)
+    }
+
+    /// The SQL that a query runs for a client filter, in the form that keeps each read rule in the text
+    /// once. Give it a filter that `check_filter` accepted, and the collection's table name (a validated
+    /// name: it goes into the text quoted).
+    ///
+    /// When the filter names no field with a read rule, the source is the table, aliased [`ROW_ALIAS`],
+    /// and the condition is the filter's SQL. Else the source is a derived table that has every column of
+    /// the table and, for each such field `f` that the filter names, the masked value as the column
+    /// `"__m_f"` (`CASE WHEN <read rule of f> THEN "f" ELSE NULL END`); the condition reads `"__m_f"`
+    /// where the filter names `f`. So the rule is evaluated once per row, and its values are bound once,
+    /// however often the filter names the field: the SQL of a comparison repeats its operands. A schema
+    /// name matches `^[a-z]`, so no field is named `__m_...`.
+    ///
+    /// The source keeps the alias [`ROW_ALIAS`] and the real columns: a read rule and the selected
+    /// columns still see the real values. Run it as `SELECT ... FROM <source> WHERE ... <condition>`,
+    /// with `source_params` bound before the condition's.
+    #[must_use]
+    pub fn filter_sql(&self, table: &str, filter: &Expr, user: &User) -> FilterSql {
+        let masked: Vec<(&str, &Expr)> =
+            filter.row_fields().into_iter().filter_map(|name| Some((name, self.fields.get(name)?.read.as_ref()?))).collect();
+        if masked.is_empty() {
+            let condition = filter.condition_sql(user, &Columns::Alias(ROW_ALIAS));
+            return FilterSql {
+                source: format!("\"{table}\" AS {ROW_ALIAS}"),
+                source_params: Vec::new(),
+                condition: condition.text,
+                condition_params: condition.params,
+            };
+        }
+        let inner = Columns::Alias(MASK_ALIAS);
+        let mut columns = Vec::new();
+        let mut source_params = Vec::new();
+        for (name, rule) in &masked {
+            let rule = rule.condition_sql(user, &inner);
+            let column = inner.field(name);
+            columns.push(format!("(CASE WHEN {} THEN {} ELSE NULL END) AS \"{MASKED_PREFIX}{name}\"", rule.text, column.text));
+            source_params.extend(rule.params);
+            source_params.extend(column.params);
+        }
+        let renamed = |name: &str| masked.iter().any(|(masked, _)| *masked == name).then(|| Expr::Field(format!("{MASKED_PREFIX}{name}")));
+        let condition = replace_fields(filter, &renamed).condition_sql(user, &Columns::Alias(ROW_ALIAS));
+        FilterSql {
+            source: format!("(SELECT {MASK_ALIAS}.*, {} FROM \"{table}\" AS {MASK_ALIAS}) AS {ROW_ALIAS}", columns.join(", ")),
+            source_params,
+            condition: condition.text,
+            condition_params: condition.params,
+        }
+    }
+
+    /// Checks a client filter for `user`: `Expr::check` against the fields with no user values, and no
+    /// field that is hidden from `user` in every row (`statically_hidden`). The error names the field
+    /// and nothing of a row.
+    ///
+    /// # Errors
+    ///
+    /// The first problem found.
+    pub fn check_filter(&self, filter: &Expr, user: &User) -> Result<(), ExprError> {
+        filter.check(&self.fields, false)?;
+        match filter.row_fields().into_iter().find(|name| self.statically_hidden(name, user)) {
+            Some(field) => Err(ExprError::HiddenField { field: field.to_string() }),
+            None => Ok(()),
+        }
+    }
+
+    /// True when `field` has a read rule that names no field of the row (it reads only the user and
+    /// literals) and the rule is false for `user`: the field is hidden in every row. False when the field has
+    /// no read rule, when its rule names a row field, and when the collection has no such field.
+    #[must_use]
+    pub fn statically_hidden(&self, field: &str, user: &User) -> bool {
+        self.fields
+            .get(field)
+            .and_then(|field| field.read.as_ref())
+            .is_some_and(|rule| rule.row_fields().is_empty() && !rule.eval(&Row::new(), user))
+    }
+}
+
+/// The prefix of the column of a masked field in the source of `Collection::filter_sql`.
+const MASKED_PREFIX: &str = "__m_";
+
+/// The alias of the table inside the derived table of `Collection::filter_sql`.
+const MASK_ALIAS: &str = "m";
+
+/// The tree with each `Field` operand for which `replace` gives a node replaced by that node.
+fn replace_fields(expr: &Expr, replace: &dyn Fn(&str) -> Option<Expr>) -> Expr {
+    let boxed = |inner: &Expr| Box::new(replace_fields(inner, replace));
+    match expr {
+        Expr::Field(name) => replace(name).unwrap_or_else(|| expr.clone()),
+        Expr::User(_) | Expr::Value(_) | Expr::Masked { .. } => expr.clone(),
+        Expr::Eq(a, b) => Expr::Eq(boxed(a), boxed(b)),
+        Expr::Ne(a, b) => Expr::Ne(boxed(a), boxed(b)),
+        Expr::Lt(a, b) => Expr::Lt(boxed(a), boxed(b)),
+        Expr::Lte(a, b) => Expr::Lte(boxed(a), boxed(b)),
+        Expr::Gt(a, b) => Expr::Gt(boxed(a), boxed(b)),
+        Expr::Gte(a, b) => Expr::Gte(boxed(a), boxed(b)),
+        Expr::In(a, literals) => Expr::In(boxed(a), literals.clone()),
+        Expr::And(items) => Expr::And(items.iter().map(|item| replace_fields(item, replace)).collect()),
+        Expr::Or(items) => Expr::Or(items.iter().map(|item| replace_fields(item, replace)).collect()),
+        Expr::Not(inner) => Expr::Not(boxed(inner)),
+    }
+}
+
+/// The SQL of a client filter for a query: `Collection::filter_sql`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FilterSql {
+    /// What follows `FROM`: the table or a derived table, aliased [`ROW_ALIAS`].
+    pub source: String,
+    /// The values that `source` binds, in the order of its `?` marks.
+    pub source_params: Vec<Scalar>,
+    /// The filter's condition over the source, 0 or 1.
+    pub condition: String,
+    /// The values that `condition` binds, in the order of its `?` marks.
+    pub condition_params: Vec<Scalar>,
+}
+
 /// The collections of an app: the merged compiled schemas of core and of its packages.
-#[derive(Debug, Clone, PartialEq, Default)]
+///
+/// It holds nothing that is computed from the collections, so a change of `collections` can never
+/// leave such a value stale: `dependents_of` and `is_dependent` read the rules on each call.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Schema {
-    /// The collections by name.
+    /// The collections by name. Run `validate` after a change.
     pub collections: BTreeMap<CollectionName, Collection>,
 }
 
@@ -353,7 +543,17 @@ struct CompiledSchema {
 struct CompiledCollection {
     fields: BTreeMap<String, CompiledField>,
     indexes: Vec<Index>,
-    rules: Rules,
+    rules: CompiledRules,
+}
+
+/// The rule trees, read by `rule::parse_row_rule` once the collection's name is known.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CompiledRules {
+    read: Option<serde_json::Value>,
+    create: Option<serde_json::Value>,
+    update: Option<serde_json::Value>,
+    delete: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -367,6 +567,8 @@ struct CompiledField {
     values: Option<Vec<String>>,
     target: Option<String>,
     on_delete: Option<String>,
+    read: Option<serde_json::Value>,
+    write: Option<serde_json::Value>,
 }
 
 /// A key that is present is `Some`, also with the value `null`, so that `"default": null` is refused.
@@ -401,8 +603,13 @@ fn default_value(field_type: &FieldType, json: serde_json::Value) -> Result<Valu
 }
 
 /// The resolved field of the compiled schema. `local` holds the short names of the package's collections.
-fn compile_field(package: &PackageName, local: &BTreeSet<String>, compiled: CompiledField) -> Result<Field, String> {
-    let CompiledField { field_type, required, default, values, target, on_delete } = compiled;
+/// An error of a field rule names the rule (`<field>.read`, `<field>.write`); `name` is the field's name.
+fn compile_field(package: &PackageName, local: &BTreeSet<String>, name: &str, compiled: CompiledField) -> Result<Field, String> {
+    let CompiledField { field_type, required, default, values, target, on_delete, read, write } = compiled;
+    let field_rule = |kind: &str, json: Option<serde_json::Value>| {
+        json.map(|json| parse_field_rule(&json).map_err(|e| format!("rule \"{name}.{kind}\": {e}"))).transpose()
+    };
+    let (read, write) = (field_rule("read", read)?, field_rule("write", write)?);
     let only = |key: &str, owner: &str| format!("the key \"{key}\" is only for a field of type {owner}");
     if values.is_some() && field_type != "enum" {
         return Err(only("values", "enum"));
@@ -440,12 +647,12 @@ fn compile_field(package: &PackageName, local: &BTreeSet<String>, compiled: Comp
         other => return Err(format!("unknown type \"{other}\"")),
     };
     let default = default.map(|json| default_value(&field_type, json)).transpose()?;
-    Ok(Field { field_type, required, default })
+    Ok(Field { field_type, required, default, read, write })
 }
 
-/// The implicit `id` field of every collection.
+/// The implicit `id` field of every collection. It has no field rules.
 fn id_field() -> Field {
-    Field { field_type: FieldType::Text, required: true, default: None }
+    Field { field_type: FieldType::Text, required: true, default: None, read: None, write: None }
 }
 
 /// The checks of one field that need no other collection.
@@ -528,15 +735,60 @@ fn check_collection(name: &CollectionName, collection: &Collection) -> Result<()
                 Some(_) if !seen.insert(field_name.as_str()) => {
                     return Err(invalid(Some(field_name), "an index names the field more than once".into()));
                 }
+                // A user who cannot read the field could write a guessed value and learn from `conflict`
+                // that some row holds it.
+                Some(Field { read: Some(_), .. }) if index.unique => {
+                    return Err(invalid(
+                        Some(field_name),
+                        format!(
+                            "the unique index on ({}) holds the field \"{field_name}\", which has a read rule; a unique index cannot hold one (a plain index can)",
+                            index.fields.join(", ")
+                        ),
+                    ));
+                }
                 Some(_) => {}
             }
         }
     }
-    let rules = &collection.rules;
-    for (rule_name, rule) in [("read", &rules.read), ("create", &rules.create), ("update", &rules.update), ("delete", &rules.delete)] {
-        if let Some(rule) = rule {
-            rule.check(&collection.fields, true).map_err(|e| invalid(None, format!("rule \"{rule_name}\": {e}")))?;
+    for (rule_name, rule) in collection.rules.named() {
+        rule.check(&collection.fields).map_err(|e| invalid(None, format!("rule \"{rule_name}\": {e}")))?;
+    }
+    for (field_name, field) in &collection.fields {
+        for (kind, rule) in [("read", &field.read), ("write", &field.write)] {
+            if let Some(rule) = rule {
+                rule.check(&collection.fields, true)
+                    .map_err(|e| invalid(Some(field_name), format!("rule \"{field_name}.{kind}\": {e}")))?;
+                // A field rule that reads a hidden value would leak a predicate on it: through the key's
+                // presence (a read rule) or through the answer to a write (a write rule).
+                if let Some(named) =
+                    rule.row_fields().into_iter().find(|named| collection.fields.get(*named).is_some_and(|f| f.read.is_some()))
+                {
+                    return Err(invalid(
+                        Some(field_name),
+                        format!(
+                            "rule \"{field_name}.{kind}\" names the field \"{named}\", which has a read rule; a field rule can name only id, fields without a read rule, and the user"
+                        ),
+                    ));
+                }
+            }
         }
+    }
+    Ok(())
+}
+
+/// The checks of each `exists` of the collection's row rules against the collections that `only` accepts.
+fn check_exists_targets(
+    collections: &BTreeMap<CollectionName, Collection>,
+    name: &CollectionName,
+    collection: &Collection,
+    only: impl Fn(&CollectionName) -> bool,
+) -> Result<(), SchemaError> {
+    for (rule_name, rule) in collection.rules.named() {
+        rule.check_targets(|target| collections.get(target).map(|c| &c.fields), &only).map_err(|message| SchemaError::Invalid {
+            collection: name.to_string(),
+            field: None,
+            message: format!("rule \"{rule_name}\": {message}"),
+        })?;
     }
     Ok(())
 }
@@ -546,10 +798,15 @@ impl Schema {
     /// short name: a collection of this package when the package declares it, else a core collection.
     /// Whether the target exists is checked by `validate`, on the merged schema.
     ///
+    /// The collection of an `exists` is a short name, a collection of this package that must be in this
+    /// compiled schema (it is checked here), or `core/<name>`, a core collection that `validate` checks. In
+    /// the core schema a short name is a core collection.
+    ///
     /// # Errors
     ///
-    /// Text that is not a compiled schema, an unknown `formatVersion`, a declared `id` field, or a
-    /// collection that the checks of `validate` refuse (other than its relation targets).
+    /// Text that is not a compiled schema, an unknown `formatVersion`, a declared `id` field, a rule that
+    /// does not parse, or a collection that the checks of `validate` refuse (other than its relation
+    /// targets and the core collections of its `exists`).
     pub fn from_compiled(package: &PackageName, json: &str) -> Result<Schema, SchemaError> {
         let document: serde_json::Value = serde_json::from_str(json).map_err(SchemaError::Parse)?;
         match document.get("formatVersion") {
@@ -563,6 +820,13 @@ impl Schema {
         }
         let compiled: CompiledSchema = serde_json::from_value(document).map_err(SchemaError::Parse)?;
         let local: BTreeSet<String> = compiled.collections.keys().cloned().collect();
+        let resolve = |text: &str| -> Result<CollectionName, String> {
+            let (owner, short) = match text.strip_prefix("core/") {
+                Some(short) => (PackageName::core(), short),
+                None => (package.clone(), text),
+            };
+            CollectionName::new(&owner, short).map_err(|e| format!("exists names the collection \"{text}\": {e}"))
+        };
         let mut collections = BTreeMap::new();
         for (short, CompiledCollection { fields: compiled_fields, indexes, rules }) in compiled.collections {
             let name = CollectionName::new(package, &short).map_err(|source| SchemaError::Name {
@@ -576,25 +840,47 @@ impl Schema {
                 if field_name == "id" {
                     return Err(invalid(&field_name, "id is implicit: every collection has it, and a schema cannot declare it".into()));
                 }
-                let field = compile_field(package, &local, field).map_err(|message| invalid(&field_name, message))?;
+                let field = compile_field(package, &local, &field_name, field).map_err(|message| invalid(&field_name, message))?;
                 fields.insert(field_name, field);
             }
             fields.insert("id".into(), id_field());
+            let row_rule = |rule_name: &str, json: Option<serde_json::Value>| {
+                json.map(|json| {
+                    parse_row_rule(&json, &resolve).map_err(|message| SchemaError::Invalid {
+                        collection: name.to_string(),
+                        field: None,
+                        message: format!("rule \"{rule_name}\": {message}"),
+                    })
+                })
+                .transpose()
+            };
+            let rules = Rules {
+                read: row_rule("read", rules.read)?,
+                create: row_rule("create", rules.create)?,
+                update: row_rule("update", rules.update)?,
+                delete: row_rule("delete", rules.delete)?,
+            };
             let collection = Collection { fields, indexes, rules };
             check_collection(&name, &collection)?;
             collections.insert(name, collection);
         }
+        // An exists on a collection of this package must name one of this compiled schema.
+        for (name, collection) in &collections {
+            check_exists_targets(&collections, name, collection, |target| target.package() == name.package())?;
+        }
         Ok(Schema { collections })
     }
 
-    /// Checks every collection, the table names, and each relation. Names go into SQL text, so a
-    /// schema must pass this before use. Run it on the merged schema: a relation target can be a core collection.
+    /// Checks every collection, the table names, each relation and each `exists`. Names go into SQL text, so a schema must pass this
+    /// before use, and again after a change. Run it on the merged schema: a relation target or the
+    /// collection of an `exists` can be a core collection.
     ///
     /// # Errors
     ///
     /// The first collection with a bad name, field, index or rule; two collections with one table name;
-    /// or a relation to a collection that does not exist or that belongs to another package.
-    pub fn validate(&self) -> Result<(), SchemaError> {
+    /// a relation to a collection that does not exist or that belongs to another package; or an `exists`
+    /// on a collection that does not exist, that belongs to another package, or that lacks a field of a pair.
+    pub fn validate(&mut self) -> Result<(), SchemaError> {
         let mut tables = BTreeMap::new();
         for (name, collection) in &self.collections {
             check_collection(name, collection)?;
@@ -618,8 +904,39 @@ impl Schema {
                     return Err(invalid(format!("the relation target \"{target}\" does not exist")));
                 }
             }
+            for (rule_name, rule) in collection.rules.named() {
+                if let Some(target) =
+                    rule.dependencies().into_iter().find(|target| target.package().is_some() && target.package() != name.package())
+                {
+                    return Err(SchemaError::Invalid {
+                        collection: name.to_string(),
+                        field: None,
+                        message: format!("rule \"{rule_name}\": exists names the collection \"{target}\" of another package"),
+                    });
+                }
+            }
+            check_exists_targets(&self.collections, name, collection, |_| true)?;
         }
         Ok(())
+    }
+
+    /// The collections whose read rule names `collection` in an `exists`, sorted. A change to a row of
+    /// `collection` can change which of their rows a user may read. It reads the rules on each call, so
+    /// it is right also for a schema that was not validated or that changed after `validate`; the cost
+    /// is one pass over the read rules.
+    #[must_use]
+    pub fn dependents_of(&self, collection: &CollectionName) -> Vec<CollectionName> {
+        self.collections
+            .iter()
+            .filter(|(_, definition)| definition.rules.read.as_ref().is_some_and(|rule| rule.dependencies().contains(collection)))
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    /// True when the read rule of `collection` has an `exists`: a dependent collection.
+    #[must_use]
+    pub fn is_dependent(&self, collection: &CollectionName) -> bool {
+        self.collections.get(collection).and_then(|c| c.rules.read.as_ref()).is_some_and(|rule| rule.pure().is_none())
     }
 
     /// Adds the collections of another schema, after the checks that need no other collection.

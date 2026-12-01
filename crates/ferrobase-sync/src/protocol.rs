@@ -1,5 +1,5 @@
 //! JSON messages of the WebSocket protocol. The TypeScript client is written from the same table.
-use ferrobase_data::{CollectionName, Expr, NameError, Op, Row, RowId, UserId};
+use ferrobase_data::{CollectionName, NameError, Op, Row, RowId, UserId};
 use serde::{Deserialize, Serialize};
 
 /// A frame from a client. A key that a message does not have makes the frame fail to parse (`invalid_message`):
@@ -20,9 +20,11 @@ pub enum ClientMessage {
         /// The collection's address, such as `notes/notes`. It is parsed by the server, so that an
         /// address that does not parse gets `unknown_collection`, not `invalid_message`.
         collection: String,
-        /// A filter on the rows, or none for all that the read rule allows.
+        /// A filter on the rows (an `Expr` in its JSON form), or none for all that the read rule allows.
+        /// It is read by the server, so that a filter that is not an `Expr` (one with `exists` or
+        /// `other`) gets `invalid_expression`, as one that `Expr::check` refuses does.
         #[serde(default)]
-        r#where: Option<Expr>,
+        r#where: Option<serde_json::Value>,
     },
     /// Ends a subscription.
     Unsub {

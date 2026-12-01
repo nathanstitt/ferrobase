@@ -3,8 +3,9 @@
 //!
 //! The binary needs core's compiled schema with no JavaScript runtime at build time, so
 //! `core/schema.compiled.json` is checked in beside `core/schema.ts`. A test evaluates `schema.ts`
-//! and asserts that it equals the checked-in file; `core/migrations/0001_users.sql` is checked in the
-//! same way against the generator.
+//! and asserts that it equals the checked-in file. The core migrations are checked in and checked
+//! against the generator step by step: each file after the first is what the generator writes from the
+//! shape that the files before it make. A released file is history and is never written again.
 use ferrobase_data::{PackageName, Schema, SchemaError};
 use ferrobase_migrate::{MigrationFile, PackageMigrations};
 
@@ -12,7 +13,10 @@ use ferrobase_migrate::{MigrationFile, PackageMigrations};
 pub const COMPILED_SCHEMA: &str = include_str!("../core/schema.compiled.json");
 
 /// The core migration files, by file name.
-pub const MIGRATIONS: [(&str, &str); 1] = [("0001_users.sql", include_str!("../core/migrations/0001_users.sql"))];
+pub const MIGRATIONS: [(&str, &str); 2] = [
+    ("0001_users.sql", include_str!("../core/migrations/0001_users.sql")),
+    ("0002_role.sql", include_str!("../core/migrations/0002_role.sql")),
+];
 
 /// The core schema.
 ///

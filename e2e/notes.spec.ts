@@ -113,7 +113,26 @@ test('Bob has no delete button on Alice\'s note, and Alice can delete it for bot
     await expect(rowWithTitle(bob, 'Note five to delete')).toHaveCount(0)
 })
 
-test('a reload shows the stored notes', async ({ open }) => {
+// The screen shows Bob no delete button on Alice's note (the test above). That the server, and not only
+// the screen, refuses his delete is tested from a real client in client/tests/rules.test.ts: the UI has no
+// way to send it.
+test('Carol, an admin, has a delete button on Alice\'s note, and her delete removes it for Alice and Bob', async ({ open }) => {
+    const alice = await open('alice')
+    const bob = await open('bob')
+    const carol = await open('carol')
+    await add(alice, 'Note seven for the admin')
+    await expect(rowWithTitle(bob, 'Note seven for the admin')).toBeVisible()
+    // Carol can delete it but not change it: the update rule is the owner's only.
+    const carolsRow = rowWithTitle(carol, 'Note seven for the admin')
+    await expect(carolsRow.locator('[data-testid^="note-delete-"]')).toBeVisible()
+    await expect(carolsRow.locator('[data-testid^="note-toggle-private-"]')).toHaveCount(0)
+    await carolsRow.locator('[data-testid^="note-delete-"]').click()
+    await expect(rowWithTitle(alice, 'Note seven for the admin')).toHaveCount(0)
+    await expect(rowWithTitle(bob, 'Note seven for the admin')).toHaveCount(0)
+    await expect(carolsRow).toHaveCount(0)
+})
+
+test('a reload shows the stored notes',async ({ open }) => {
     const alice = await open('alice')
     await add(alice, 'Note six stays')
     await expect(rowWithTitle(alice, 'Note six stays')).toBeVisible()

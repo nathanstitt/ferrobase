@@ -16,11 +16,40 @@ use crate::{
     capture::{Capture, load_columns, raw_id, table_names, to_changes},
     expr::{Expr, ExprError},
     names::{CollectionName, RowId},
+    rule::{ROW_ALIAS, RowRule},
     scalar::{Row, Scalar, User, Value, value_problem},
     schema::{Collection, FieldType, Schema, SchemaError},
 };
 
 const READERS: usize = 4;
+
+/// The most idle readers that the pool keeps. A read when the pool is empty opens one more reader; when
+/// it ends and the pool holds this many already, the reader is closed.
+const MAX_IDLE_READERS: usize = 8;
+
+/// The most rows that `Database::query` returns for a dependent collection (a read rule with
+/// `exists`); a larger result is `QueryError::TooManyRows`. The change feed of such a subscription
+/// keeps state for each row, so the limit protects the server. Other collections have no limit.
+pub const MAX_DEPENDENT_ROWS: usize = 10_000;
+
+/// The most ids that `Database::query_ids` binds in one statement.
+const ID_CHUNK: usize = 500;
+
+/// The most values that the SQL of a query (the source, the read rule and the filter) may bind; a
+/// larger query is refused with `ExprError::FilterTooLarge`. With [`ID_CHUNK`] ids more it stays well
+/// below SQLite's limit of 32 766 bound values.
+const MAX_QUERY_PARAMS: usize = 20_000;
+
+/// What a query reads and which rows it keeps: `Database::condition`.
+struct Condition<'a> {
+    definition: &'a Collection,
+    /// What follows `FROM`, aliased [`ROW_ALIAS`].
+    source: String,
+    /// The read rule and the filter, over the source.
+    sql: String,
+    /// The values of the source, then of the condition.
+    params: Vec<Scalar>,
+}
 
 /// The row before a change.
 #[derive(Debug, Clone, PartialEq)]
@@ -133,7 +162,7 @@ impl Default for Options {
 /// The result of a query.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Snapshot {
-    /// The rows that the user may read and that match the filter, ordered by `id`.
+    /// The rows that the user may read and that match the filter, ordered by `id` byte by byte.
     pub rows: Vec<Row>,
     /// The sequence number of the last commit that the rows include.
     pub seq: u64,
@@ -149,9 +178,16 @@ pub enum QueryError {
     /// The schema has no collection of this name.
     #[error("unknown collection \"{0}\"")]
     UnknownCollection(CollectionName),
-    /// The filter does not pass `Expr::check` for the collection.
+    /// The filter does not pass `Collection::check_filter` for the collection and the user.
     #[error("invalid filter: {0}")]
     InvalidExpression(ExprError),
+    /// The query of a dependent collection has more than `limit` rows (`MAX_DEPENDENT_ROWS`); the
+    /// client must narrow its filter.
+    #[error("the result has more than {limit} rows; a filter must narrow it")]
+    TooManyRows {
+        /// The most rows that a query can return.
+        limit: usize,
+    },
     /// SQLite failed; the text holds the cause.
     #[error("storage error: {0}")]
     Storage(String),
@@ -164,6 +200,7 @@ impl QueryError {
         match self {
             QueryError::UnknownCollection(_) => "unknown_collection",
             QueryError::InvalidExpression(_) => "invalid_expression",
+            QueryError::TooManyRows { .. } => "too_many_rows",
             QueryError::Storage(_) => "storage",
         }
     }
@@ -224,6 +261,15 @@ pub enum WriteError {
         /// The rule: `create`, `update` or `delete`.
         op: &'static str,
     },
+    /// The write rule of a field denies this write: the write changes the field, and the rule is false
+    /// for the user. The message names the field and no value. Its code is `rule_denied`.
+    #[error("collection \"{collection}\": the field \"{field}\" cannot be written by this user")]
+    FieldDenied {
+        /// The collection.
+        collection: CollectionName,
+        /// The field.
+        field: String,
+    },
     /// A field is unknown, missing or of the wrong type, or a constraint of the table failed.
     #[error("collection \"{collection}\": {message}")]
     InvalidRow {
@@ -273,7 +319,7 @@ impl WriteError {
     pub fn code(&self) -> &'static str {
         match self {
             WriteError::UnknownCollection(_) => "unknown_collection",
-            WriteError::RuleDenied { .. } => "rule_denied",
+            WriteError::RuleDenied { .. } | WriteError::FieldDenied { .. } => "rule_denied",
             WriteError::InvalidRow { .. } => "invalid_row",
             WriteError::HookRejected(_) => "hook_rejected",
             WriteError::HookTimeout => "hook_timeout",
@@ -396,11 +442,168 @@ fn run_hook(call: impl FnOnce() -> Result<Row, HookError>) -> Result<Row, WriteE
     }
 }
 
-fn allow(collection: &CollectionName, op: &'static str, rule: Option<&Expr>, row: &Row, user: &User) -> Result<(), WriteError> {
+/// Whether `rule` allows `row` for `user`. A pure rule is evaluated in memory and runs no query. A rule
+/// with `exists` runs one `SELECT` on `conn` (the write's transaction), with the row's fields as bound
+/// values (`RowRule::to_candidate_sql`): its `exists` read the tables as the batch has left them so far,
+/// with the batch's earlier ops applied and this op not yet. With `exclude`, an `exists` on the rule's own
+/// collection leaves out the row with that id (the update checks). A SQLite failure is `storage`.
+fn rule_passes(
+    conn: &Connection,
+    schema: &Schema,
+    collection: &CollectionName,
+    rule: &RowRule,
+    user: &User,
+    row: &Row,
+    exclude: Option<&RowId>,
+) -> Result<bool, WriteError> {
     match rule {
-        Some(rule) if rule.eval(row, user) => Ok(()),
-        _ => Err(WriteError::RuleDenied { collection: collection.clone(), op }),
+        RowRule::Pure(expr) => Ok(expr.eval(row, user)),
+        RowRule::WithExists(_) => {
+            let (condition, params) = rule.to_candidate_sql(schema, collection, user, row, exclude);
+            // The text depends only on the rule, so the cached statement serves each check of it.
+            let value: Option<i64> = conn
+                .prepare_cached(&format!("SELECT {condition}"))
+                .and_then(|mut statement| statement.query_row(rusqlite::params_from_iter(params.iter()), |r| r.get(0)))
+                .map_err(write_storage)?;
+            match value {
+                Some(1) => Ok(true),
+                Some(0) => Ok(false),
+                other => Err(WriteError::Storage(format!("a rule condition gave {other:?}, not 0 or 1"))),
+            }
+        }
     }
+}
+
+/// A missing rule denies; else the rule must pass for `row` (`rule_passes`, with `exclude`).
+#[expect(clippy::too_many_arguments, reason = "each argument is one input of the check; a struct would only rename them")]
+fn allow(
+    conn: &Connection,
+    schema: &Schema,
+    collection: &CollectionName,
+    op: &'static str,
+    rule: Option<&RowRule>,
+    row: &Row,
+    user: &User,
+    exclude: Option<&RowId>,
+) -> Result<(), WriteError> {
+    match rule {
+        Some(rule) if rule_passes(conn, schema, collection, rule, user, row, exclude)? => Ok(()),
+        Some(_) | None => Err(WriteError::RuleDenied { collection: collection.clone(), op }),
+    }
+}
+
+/// The write rule of `field` in `spec`, when the field has one.
+fn write_rule<'a>(spec: &'a Collection, field: &str) -> Option<&'a Expr> {
+    spec.fields.get(field).and_then(|field| field.write.as_ref())
+}
+
+/// Checks the write rule of each field in `changed` (in name order) on `judged` for `user`: the stored
+/// row for an update, the new row for an insert. The first rule that is false denies the write with
+/// `WriteError::FieldDenied`, which names the field and no value. A pure condition: no query runs.
+fn check_field_writes<'a>(
+    collection: &CollectionName,
+    spec: &Collection,
+    changed: impl IntoIterator<Item = &'a str>,
+    judged: &Row,
+    user: &User,
+) -> Result<(), WriteError> {
+    for field in changed {
+        if write_rule(spec, field).is_some_and(|rule| !rule.eval(judged, user)) {
+            tracing::debug!(collection = %collection, field, "a field write rule denies a write");
+            return Err(WriteError::FieldDenied { collection: collection.clone(), field: field.to_string() });
+        }
+    }
+    Ok(())
+}
+
+/// The fields of `set` (normalized) whose write rule an update must check, in name order: each field
+/// with a write rule whose value in `set` differs from the stored value (`same_value`).
+///
+/// The comparison with the stored value is an answer about that value, so it is made only for a value
+/// that `user` can read. When `user` cannot read the stored row (its read rule is false, or the
+/// collection has none), every field in `set` that has a write rule is checked, whatever the value:
+/// else "the stored value passes, another value is denied" would tell a user the value of a field of a
+/// row that the user cannot read, also of a field with no read rule of its own. When the row is
+/// readable, the same holds for each field that `user` cannot read in it (`visible_fields`). The read
+/// rule runs (with `rule_passes`, and so as a query when it has `exists`) only when `set` names a field
+/// with a write rule. In the read rule an `exists` counts the row itself, as in every read.
+fn update_changes<'a>(
+    conn: &Connection,
+    schema: &Schema,
+    collection: &CollectionName,
+    spec: &Collection,
+    set: &'a Row,
+    old: &Row,
+    user: &User,
+) -> Result<Vec<&'a str>, WriteError> {
+    let protected: Vec<(&'a str, &'a Value)> =
+        set.iter().filter(|(name, _)| write_rule(spec, name).is_some()).map(|(name, value)| (name.as_str(), value)).collect();
+    if protected.is_empty() {
+        return Ok(Vec::new());
+    }
+    let readable = match spec.rules.read.as_ref() {
+        Some(rule) => rule_passes(conn, schema, collection, rule, user, old, None)?,
+        None => false,
+    };
+    if !readable {
+        return Ok(protected.into_iter().map(|(name, _)| name).collect());
+    }
+    let visible = spec.visible_fields(old, user);
+    Ok(protected
+        .into_iter()
+        .filter(|(name, value)| !visible.contains(name) || !old.get(*name).is_some_and(|stored| same_value(stored, value)))
+        .map(|(name, _)| name)
+        .collect())
+}
+
+/// Whether two normalized values are the same for a field write rule: `Value` equality (an integer sent
+/// for a real field is normalized to the same real), except that two `json` values compare by value
+/// (`same_json`), so that a row that a JavaScript client read and sends back unchanged is unchanged.
+fn same_value(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Json(a), Value::Json(b)) => same_json(a, b),
+        _ => a == b,
+    }
+}
+
+/// Structural equality of two JSON values in which two numbers are equal when they denote the same
+/// number, whatever their text: both are the same integer, or both parse to the same `f64` (`1.50` and
+/// `1.5`, `1` and `1.0`). The key order of an object does not count.
+fn same_json(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    use serde_json::Value as J;
+    match (a, b) {
+        (J::Number(x), J::Number(y)) => match (x.as_i128(), y.as_i128()) {
+            (Some(x), Some(y)) => x == y,
+            _ => x.as_f64().zip(y.as_f64()).is_some_and(|(x, y)| x == y),
+        },
+        (J::Array(x), J::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(x, y)| same_json(x, y)),
+        (J::Object(x), J::Object(y)) => x.len() == y.len() && x.iter().all(|(key, x)| y.get(key).is_some_and(|y| same_json(x, y))),
+        _ => a == b,
+    }
+}
+
+/// The fields that an insert sent (`sent`, the keys before defaults) whose write rule it must check, in
+/// name order: each field with a write rule whose value in the new row (normalized) differs from the
+/// value that the server would fill when the field is left out (`apply_defaults`: the default, else null
+/// for a field that can hold null). A required field with no default has no such value: its rule is
+/// checked whenever it is sent. "Differs" is `same_value`. The comparison is with the default of the
+/// schema, which every user knows, and not with a stored row, so nothing hidden can leak.
+fn insert_changes<'a>(spec: &Collection, sent: &'a BTreeSet<String>, row: &Row) -> Vec<&'a str> {
+    sent.iter()
+        .filter(|name| {
+            let Some(field) = spec.fields.get(name.as_str()) else { return false };
+            let filled = match &field.default {
+                Some(default) => Some(normalize_value(&field.field_type, default.clone())),
+                None => field.nullable().then_some(Value::Null),
+            };
+            let differs = match (filled.as_ref(), row.get(name.as_str())) {
+                (Some(filled), Some(value)) => !same_value(filled, value),
+                (filled, value) => filled != value,
+            };
+            field.write.is_some() && differs
+        })
+        .map(String::as_str)
+        .collect()
 }
 
 /// Each key must be a field with a value that fits it. With `complete`, every field must be present.
@@ -497,7 +700,9 @@ fn check_relations(conn: &Connection, name: &CollectionName, spec: &Collection, 
 }
 
 fn read_row(conn: &Connection, name: &CollectionName, spec: &Collection, id: &RowId) -> Result<Option<Row>, WriteError> {
-    let rows = select_rows(conn, name, spec, "\"id\" = ?", &[Scalar::Text(id.to_string())]).map_err(write_storage)?;
+    let condition = format!("{ROW_ALIAS}.\"id\" = ?");
+    let rows =
+        select_rows(conn, name, spec, &plain_source(name), &condition, &[Scalar::Text(id.to_string())], None).map_err(write_storage)?;
     Ok(rows.into_iter().next())
 }
 
@@ -631,9 +836,15 @@ fn apply(conn: &Connection, schema: &Schema, hooks: &mut dyn Hooks, user: &User,
     match op {
         Op::Insert { collection, mut row } => {
             let spec = unknown(schema, &collection)?;
+            let sent: BTreeSet<String> = row.keys().cloned().collect();
             apply_defaults(spec, &mut row);
             normalize(spec, &mut row);
-            allow(&collection, "create", spec.rules.create.as_ref(), &row, user)?;
+            // The create rule sees the new row after defaults and normalization, before the hook and before
+            // it is stored: an `exists` reads the batch's earlier ops, and one on this table does not see this row.
+            allow(conn, schema, &collection, "create", spec.rules.create.as_ref(), &row, user, None)?;
+            // Then the field write rules, on the new row, for the fields that the client sent with another
+            // value than the server fills; the hook's changes below are not checked.
+            check_field_writes(&collection, spec, insert_changes(spec, &sent, &row), &row, user)?;
             check_types(&collection, spec, &row, true)?;
             let id = id_text(&row);
             let mut row = run_hook(|| hooks.before_create(&collection, row))?;
@@ -650,17 +861,23 @@ fn apply(conn: &Connection, schema: &Schema, hooks: &mut dyn Hooks, user: &User,
             let spec = unknown(schema, &collection)?;
             let old = read_row(conn, &collection, spec, &id)?
                 .ok_or_else(|| WriteError::NotFound { collection: collection.clone(), id: id.clone() })?;
-            allow(&collection, "update", spec.rules.update.as_ref(), &old, user)?;
+            // First on the stored row: the user must be allowed to change the row as it is.
+            allow(conn, schema, &collection, "update", spec.rules.update.as_ref(), &old, user, Some(&id))?;
             if set.contains_key("id") {
                 return Err(WriteError::InvalidRow { collection, message: "field \"id\" cannot be changed".into() });
             }
             normalize(spec, &mut set);
-            check_types(&collection, spec, &set, false)?;
             let mut new = old.clone();
             new.remove("_version");
-            new.extend(set);
-            // Checked on the merged row too: otherwise a user could give a row away.
-            allow(&collection, "update", spec.rules.update.as_ref(), &new, user)?;
+            new.extend(set.iter().map(|(name, value)| (name.clone(), value.clone())));
+            // Checked on the merged row too, before the hook: otherwise a user could give a row away. The
+            // table still holds the old version of this row; in both checks an `exists` on this table
+            // leaves this row out, so that "no other row has my room and hour" asks about the other rows.
+            allow(conn, schema, &collection, "update", spec.rules.update.as_ref(), &new, user, Some(&id))?;
+            // The field write rules come after both row-rule checks, so that a user who cannot update the
+            // row learns nothing from them; they judge the stored row. Then the type check of `set`.
+            check_field_writes(&collection, spec, update_changes(conn, schema, &collection, spec, &set, &old, user)?, &old, user)?;
+            check_types(&collection, spec, &set, false)?;
             let mut new = run_hook(|| hooks.before_update(&collection, new, &old))?;
             normalize(spec, &mut new);
             check_types(&collection, spec, &new, true)?;
@@ -674,8 +891,8 @@ fn apply(conn: &Connection, schema: &Schema, hooks: &mut dyn Hooks, user: &User,
             let spec = unknown(schema, &collection)?;
             let old = read_row(conn, &collection, spec, &id)?
                 .ok_or_else(|| WriteError::NotFound { collection: collection.clone(), id: id.clone() })?;
-            // Only the named row's rule: see `Op::Delete`.
-            allow(&collection, "delete", spec.rules.delete.as_ref(), &old, user)?;
+            // Only the named row's rule, on the stored row before the delete and before its cascades: see `Op::Delete`.
+            allow(conn, schema, &collection, "delete", spec.rules.delete.as_ref(), &old, user, None)?;
             let start = feed.capture.recorded();
             // A `restrict` failure ends the batch here; its rollback undoes the statement's actions.
             delete_row(conn, &collection, &id)?;
@@ -710,7 +927,8 @@ enum WriterCommand {
     Shutdown,
 }
 
-/// A SQLite database: one writer thread for all writes, a small pool of reader connections for queries.
+/// A SQLite database: one writer thread for all writes, a small pool of reader connections for queries
+/// (it opens more readers under load, and keeps at most `MAX_IDLE_READERS` idle).
 ///
 /// Dropping it stops the writer thread after the commands that are queued.
 pub struct Database {
@@ -848,15 +1066,30 @@ fn writer_loop(
     }
 }
 
+/// The source of a query that reads the table of `name` as it is, aliased [`ROW_ALIAS`].
+fn plain_source(name: &CollectionName) -> String {
+    // The table name comes from a validated schema name, so it is safe as a quoted identifier.
+    format!("\"{}\" AS {ROW_ALIAS}", name.table())
+}
+
+/// The rows of `source` (the table of `name` or a derived table of it, aliased [`ROW_ALIAS`]) for
+/// which `condition` holds, ordered by `id` byte by byte, at most `limit` of them. `params` binds the
+/// source's values, then the condition's.
 fn select_rows(
     conn: &Connection,
     name: &CollectionName,
     collection: &Collection,
-    sql: &str,
+    source: &str,
+    condition: &str,
     params: &[Scalar],
+    limit: Option<usize>,
 ) -> Result<Vec<Row>, QueryError> {
-    let columns: Vec<String> = collection.fields.keys().map(|f| format!("\"{f}\"")).collect();
-    let text = format!("SELECT {}, \"_version\" FROM \"{}\" WHERE {sql} ORDER BY \"id\"", columns.join(", "), name.table());
+    let columns: Vec<String> = collection.fields.keys().map(|f| format!("{ROW_ALIAS}.\"{f}\"")).collect();
+    let limit = limit.map(|limit| format!(" LIMIT {limit}")).unwrap_or_default();
+    let text = format!(
+        "SELECT {}, {ROW_ALIAS}.\"_version\" FROM {source} WHERE {condition} ORDER BY {ROW_ALIAS}.\"id\" COLLATE BINARY{limit}",
+        columns.join(", ")
+    );
     let mut statement = conn.prepare(&text).map_err(storage)?;
     let mut rows = statement.query(rusqlite::params_from_iter(params.iter())).map_err(storage)?;
     let mut out = Vec::new();
@@ -874,6 +1107,15 @@ fn select_rows(
     Ok(out)
 }
 
+/// The rows as `user` may see them (`Collection::project`). A collection with no field read rule gives
+/// its rows as they are, with no copy.
+fn projected(collection: &Collection, user: &User, rows: Vec<Row>) -> Vec<Row> {
+    if !collection.has_field_read_rules() {
+        return rows;
+    }
+    rows.iter().map(|row| collection.project(row, user)).collect()
+}
+
 fn read_seq(conn: &Connection) -> Result<u64, QueryError> {
     let seq: i64 = conn.query_row("SELECT value FROM _meta WHERE key = 'seq'", [], |r| r.get(0)).map_err(storage)?;
     u64::try_from(seq).map_err(|e| storage(format!("the sequence number {seq} is out of range: {e}")))
@@ -887,7 +1129,7 @@ impl Database {
     /// # Errors
     ///
     /// An invalid schema, a directory or database file that cannot be opened, or a writer thread that cannot start.
-    pub fn open(dir: &Path, schema: Schema, options: Options) -> Result<Database, OpenError> {
+    pub fn open(dir: &Path, mut schema: Schema, options: Options) -> Result<Database, OpenError> {
         schema.validate()?;
         let (ready_tx, ready_rx) = mpsc::channel();
         let (writer, commands) = mpsc::channel();
@@ -946,7 +1188,8 @@ impl Database {
         answer.recv().map_err(|_| WriterError::Stopped)
     }
 
-    /// Takes a reader from the pool, or opens one more when all are in use.
+    /// Takes a reader from the pool, or opens one more when all are in use. Afterwards the pool keeps the
+    /// reader, unless it holds `MAX_IDLE_READERS` already: then the reader closes.
     fn with_reader<T>(&self, work: impl FnOnce(&Connection) -> Result<T, QueryError>) -> Result<T, QueryError> {
         let pooled = self.readers.lock().map_err(storage)?.pop();
         let conn = match pooled {
@@ -965,35 +1208,118 @@ impl Database {
         if !conn.is_autocommit() {
             return result;
         }
-        self.readers.lock().map_err(storage)?.push(conn);
+        let mut readers = self.readers.lock().map_err(storage)?;
+        // A burst opens readers beyond the bound; they close here, so the pool does not keep them.
+        if readers.len() < MAX_IDLE_READERS {
+            readers.push(conn);
+        }
+        drop(readers);
         result
     }
 
+    /// The source (what follows `FROM`, aliased [`ROW_ALIAS`]), and the read rule and the filter as one
+    /// condition over it, with the values of both in order; one code path for a pure rule and for a rule
+    /// with `exists`. The filter is masked here (`Collection::filter_sql`), so that no caller can let a
+    /// filter see a hidden value: each field with a read rule that it names is read from a derived table
+    /// that holds the masked value, so the field's rule is in the SQL once.
+    ///
+    /// A query whose SQL would bind more than [`MAX_QUERY_PARAMS`] values is refused with
+    /// `ExprError::FilterTooLarge`: `query_ids` binds at most [`ID_CHUNK`] ids more, and the total
+    /// stays below SQLite's limit (32 766), so no legal filter gets a storage error.
+    fn condition(&self, user: &User, collection: &CollectionName, filter: Option<&Expr>) -> Result<Condition<'_>, QueryError> {
+        let definition = self.schema.collections.get(collection).ok_or_else(|| QueryError::UnknownCollection(collection.clone()))?;
+        if let Some(filter) = filter {
+            definition.check_filter(filter, user).map_err(QueryError::InvalidExpression)?;
+        }
+        let (mut sql, rule_params) = match &definition.rules.read {
+            Some(rule) => rule.to_sql(&self.schema, collection, user),
+            None => ("(0)".to_string(), Vec::new()),
+        };
+        let mut source = plain_source(collection);
+        let mut params = Vec::new();
+        let mut filter_params = Vec::new();
+        if let Some(filter) = filter {
+            // `check_filter` passed, so the tree has the shape that `condition_sql` needs. The filter sees
+            // a field that is hidden from the user as null; the read rule above sees the real values.
+            let filter_sql = definition.filter_sql(&collection.table(), filter, user);
+            source = filter_sql.source;
+            params = filter_sql.source_params;
+            sql = format!("({sql}) AND ({})", filter_sql.condition);
+            filter_params = filter_sql.condition_params;
+        }
+        params.extend(rule_params);
+        params.extend(filter_params);
+        if params.len() > MAX_QUERY_PARAMS {
+            tracing::debug!(collection = %collection, params = params.len(), limit = MAX_QUERY_PARAMS, "a filter is too large");
+            return Err(QueryError::InvalidExpression(ExprError::FilterTooLarge { limit: MAX_QUERY_PARAMS }));
+        }
+        Ok(Condition { definition, source, sql, params })
+    }
+
     /// The rows of `collection` that the read rule lets `user` see and that match `filter`, with the
-    /// sequence number that they include. A collection without a read rule gives no rows.
+    /// sequence number that they include. Each row is projected for `user` (`Collection::project`): it
+    /// lacks the fields that `user` may not read, and `filter` sees such a field as null. A filter that
+    /// names a field that `user` can read in no row is refused. A collection without a read rule gives no rows. A read rule
+    /// with `exists` reads the other collections in the same read transaction as the rows and `seq`.
     ///
     /// # Errors
     ///
-    /// An unknown collection, a filter that `Expr::check` refuses, or a SQLite failure.
+    /// An unknown collection, a filter that `Collection::check_filter` refuses, more than [`MAX_DEPENDENT_ROWS`] rows
+    /// of a dependent collection (`QueryError::TooManyRows`), or a SQLite failure.
     pub fn query(&self, user: &User, collection: &CollectionName, filter: Option<&Expr>) -> Result<Snapshot, QueryError> {
-        let definition = self.schema.collections.get(collection).ok_or_else(|| QueryError::UnknownCollection(collection.clone()))?;
-        if let Some(filter) = filter {
-            filter.check(&definition.fields, false).map_err(QueryError::InvalidExpression)?;
-        }
-        let (mut sql, mut params) = match &definition.rules.read {
-            Some(rule) => rule.to_sql(user),
-            None => ("(0)".to_string(), Vec::new()),
-        };
-        if let Some(filter) = filter {
-            let (filter_sql, filter_params) = filter.to_sql(user);
-            sql = format!("({sql}) AND ({filter_sql})");
-            params.extend(filter_params);
-        }
-        self.with_reader(|conn| {
+        let Condition { definition, source, sql: condition, params } = self.condition(user, collection, filter)?;
+        let dependent = self.schema.is_dependent(collection);
+        // One row more than the limit tells a full result from a result that is too large.
+        let limit = dependent.then_some(MAX_DEPENDENT_ROWS + 1);
+        let snapshot = self.with_reader(|conn| {
+            // The first read of the transaction fixes its snapshot; the rows come from the same one.
             let seq = read_seq(conn)?;
-            let rows = select_rows(conn, collection, definition, &sql, &params)?;
-            Ok(Snapshot { rows, seq })
-        })
+            let rows = select_rows(conn, collection, definition, &source, &condition, &params, limit)?;
+            Ok(Snapshot { rows: projected(definition, user, rows), seq })
+        })?;
+        if dependent && snapshot.rows.len() > MAX_DEPENDENT_ROWS {
+            tracing::debug!(collection = %collection, dependent, limit = MAX_DEPENDENT_ROWS, "a query has too many rows");
+            return Err(QueryError::TooManyRows { limit: MAX_DEPENDENT_ROWS });
+        }
+        tracing::debug!(collection = %collection, dependent, rows = snapshot.rows.len(), seq = snapshot.seq, "query");
+        Ok(snapshot)
+    }
+
+    /// The rows among `ids` that the read rule lets `user` see and that match `filter`, with the
+    /// sequence number that they include: `query` restricted to `ids`, for the change feed. An id
+    /// that does not exist or that the user cannot see gives no row; an id given twice gives its row
+    /// once. The rows are projected and the filter masked as in `query`. The ids are bound in statements of at most 500, all in one read transaction; an empty
+    /// list gives no rows and the current sequence number. There is no row limit: `ids` bounds the result.
+    ///
+    /// # Errors
+    ///
+    /// An unknown collection, a filter that `Collection::check_filter` refuses, or a SQLite failure.
+    pub fn query_ids(
+        &self,
+        user: &User,
+        collection: &CollectionName,
+        filter: Option<&Expr>,
+        ids: &[RowId],
+    ) -> Result<Snapshot, QueryError> {
+        let Condition { definition, source, sql: condition, params } = self.condition(user, collection, filter)?;
+        // Sorted by bytes, as the rows are: the chunks' rows then follow each other in id order.
+        let unique: Vec<&RowId> = ids.iter().collect::<BTreeSet<_>>().into_iter().collect();
+        let snapshot = self.with_reader(|conn| {
+            // The first read of the transaction fixes its snapshot; every chunk reads the same one.
+            let seq = read_seq(conn)?;
+            let mut rows = Vec::new();
+            for chunk in unique.chunks(ID_CHUNK) {
+                let marks = vec!["?"; chunk.len()].join(", ");
+                let chunk_condition = format!("({condition}) AND {ROW_ALIAS}.\"id\" IN ({marks})");
+                let mut chunk_params = params.clone();
+                chunk_params.extend(chunk.iter().map(|id| Scalar::Text(id.to_string())));
+                rows.extend(select_rows(conn, collection, definition, &source, &chunk_condition, &chunk_params, None)?);
+            }
+            Ok(Snapshot { rows: projected(definition, user, rows), seq })
+        })?;
+        let dependent = self.schema.is_dependent(collection);
+        tracing::debug!(collection = %collection, dependent, ids = unique.len(), rows = snapshot.rows.len(), seq = snapshot.seq, "id query");
+        Ok(snapshot)
     }
 
     /// Applies the operations in one transaction and returns the commit's sequence number.
@@ -1051,11 +1377,37 @@ mod tests {
     #[test]
     fn after_open_the_writer_and_a_pooled_reader_enforce_foreign_keys() {
         let dir = tempfile::tempdir().unwrap();
-        let schema = Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), r#"{"formatVersion":1,"collections":{}}"#).unwrap();
+        let schema = Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), r#"{"formatVersion":2,"collections":{}}"#).unwrap();
         let db = Database::open(dir.path(), schema, Options::default()).unwrap();
         let read = |conn: &Connection| conn.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0));
         assert_eq!(db.with_writer(move |conn| read(conn).unwrap()).unwrap(), 1);
         assert_eq!(db.with_reader(|conn| read(conn).map_err(storage)).unwrap(), 1);
+    }
+
+    /// A burst of queries opens a reader for each; afterwards the pool keeps at most `MAX_IDLE_READERS`
+    /// of them and closes the others, so that the burst does not hold file descriptors for ever.
+    #[test]
+    fn after_a_burst_of_50_concurrent_reads_the_pool_keeps_at_most_the_bound() {
+        const BURST: usize = 50;
+        let dir = tempfile::tempdir().unwrap();
+        let schema = Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), r#"{"formatVersion":2,"collections":{}}"#).unwrap();
+        let db = Database::open(dir.path(), schema, Options::default()).unwrap();
+        // Every read waits until all 50 hold a reader, so 50 readers are open at once.
+        let all_open = std::sync::Barrier::new(BURST);
+        std::thread::scope(|scope| {
+            for _ in 0..BURST {
+                scope.spawn(|| {
+                    db.with_reader(|conn| {
+                        all_open.wait();
+                        read_seq(conn)
+                    })
+                    .unwrap()
+                });
+            }
+        });
+        let idle = db.readers.lock().unwrap().len();
+        assert!((1..=MAX_IDLE_READERS).contains(&idle), "{idle} idle readers");
+        assert_eq!(db.seq().unwrap(), 0, "a kept reader still works");
     }
 
     /// The constraints of the table are a backstop behind the checks of the write path: their

@@ -23,7 +23,7 @@ pub fn users() -> (CollectionName, Collection) {
 }
 
 fn id_field() -> Field {
-    Field { field_type: FieldType::Text, required: true, default: None }
+    Field { field_type: FieldType::Text, required: true, default: None, read: None, write: None }
 }
 
 /// A collection with these fields and the implicit `id`, and no rules.
@@ -105,7 +105,7 @@ fn build_field(spec: &FieldSpec, targets: &[CollectionName]) -> Field {
             (!json.is_null()).then_some(Value::Json(json))
         }
     };
-    let mut field = Field { field_type, required: spec.required, default };
+    let mut field = Field { field_type, required: spec.required, default, read: None, write: None };
     if let FieldType::Relation { target, .. } = &field.field_type {
         let on_delete = match spec.on_delete {
             0 => OnDelete::Restrict,
@@ -175,7 +175,7 @@ pub fn schema() -> impl Strategy<Value = Schema> {
 
 /// A compiled schema with no rules, from the JSON text of its collections.
 pub fn compiled(package: &PackageName, collections: &str) -> Schema {
-    Schema::from_compiled(package, &format!(r#"{{"formatVersion":1,"collections":{{{collections}}}}}"#)).expect("schema")
+    Schema::from_compiled(package, &format!(r#"{{"formatVersion":2,"collections":{{{collections}}}}}"#)).expect("schema")
 }
 
 const NO_RULES: &str = r#""rules":{"read":null,"create":null,"update":null,"delete":null}"#;

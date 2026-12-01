@@ -1,0 +1,170 @@
+//! The SQL of a query whose filter names fields with read rules: each such field's rule is in the SQL
+//! once (a derived table gives the masked value of the field as a column), so a large legal filter stays
+//! far below SQLite's limit on bound values, and a filter whose SQL would bind too many values is
+//! refused with `invalid_expression` before it runs.
+use std::path::Path;
+
+use ferrobase_data::{CollectionName, Database, Expr, ExprError, Op, Options, PackageName, QueryError, Row, RowId, Schema, User, Value};
+use serde_json::json;
+
+mod support;
+
+/// The literals `s0` to `s<n-1>`, as compiled literals.
+fn texts(n: usize) -> Vec<serde_json::Value> {
+    (0..n).map(|i| json!({ "value": format!("s{i}") })).collect()
+}
+
+/// `items`: `f` is readable when `status` is one of 40 texts (a rule that reads the row); `g0` to
+/// `g<wide-1>` are readable when `status` is one of 100 texts.
+fn schema(wide: usize) -> Schema {
+    let mut fields = serde_json::Map::new();
+    fields.insert("status".into(), json!({ "type": "text", "required": true }));
+    fields.insert("f".into(), json!({ "type": "int", "required": false, "read": { "in": [{ "field": "status" }, texts(40)] } }));
+    for i in 0..wide {
+        fields.insert(format!("g{i}"), json!({ "type": "int", "required": false, "read": { "in": [{ "field": "status" }, texts(100)] } }));
+    }
+    let all = json!({ "and": [] });
+    let compiled = json!({
+        "formatVersion": 2,
+        "collections": { "items": { "fields": fields, "indexes": [], "rules": { "read": all, "create": all, "update": all, "delete": all } } }
+    });
+    Schema::from_compiled(&PackageName::parse("app").unwrap(), &compiled.to_string()).unwrap()
+}
+
+fn items() -> CollectionName {
+    CollectionName::parse("app/items").unwrap()
+}
+
+fn alice() -> User {
+    User { id: "alice".into(), role: "member".into() }
+}
+
+fn open(dir: &Path, wide: usize) -> Database {
+    let db = Database::open(&dir.join("data"), schema(wide), Options::default()).unwrap();
+    let ddl = support::ddl(&schema(wide));
+    db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
+    db
+}
+
+fn item(id: &str, status: &str, f: i64) -> Op {
+    let row: Row = [("id", Value::Text(id.into())), ("status", Value::Text(status.into())), ("f", Value::Int(f))]
+        .into_iter()
+        .map(|(key, value)| (key.to_string(), value))
+        .collect();
+    Op::Insert { collection: items(), row }
+}
+
+fn expr(json: serde_json::Value) -> Expr {
+    serde_json::from_value(json).unwrap()
+}
+
+fn ids_of(rows: &[Row]) -> Vec<String> {
+    rows.iter()
+        .map(|row| match &row["id"] {
+            Value::Text(id) => id.clone(),
+            other => panic!("an id that is not text: {other:?}"),
+        })
+        .collect()
+}
+
+/// `i1`: f 5, visible; `i2`: f 5, hidden; `i3`: f 200, visible; `i4`: f 7, hidden.
+fn sample(db: &Database) {
+    db.write(&alice(), vec![item("i1", "s0", 5), item("i2", "zz", 5), item("i3", "s1", 200), item("i4", "zz", 7)]).unwrap();
+}
+
+fn all_ids() -> Vec<RowId> {
+    ["i1", "i2", "i3", "i4"].into_iter().map(RowId::from).collect()
+}
+
+/// The concrete case of the review: inline, each of the 100 literals repeated the 40-literal rule about
+/// three times, about 36 000 bound values, over SQLite's limit.
+#[test]
+fn a_filter_with_100_literals_on_a_field_whose_rule_has_40_literals_runs_in_query_and_query_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path(), 0);
+    sample(&db);
+    let literals: Vec<serde_json::Value> = (0..100).map(|i| json!({ "value": i })).collect();
+    let filter = expr(json!({ "in": [{ "field": "f" }, literals] }));
+    // the model: f is visible (status s0..s39) and is one of 0..99
+    let rows = db.query(&alice(), &items(), Some(&filter)).unwrap().rows;
+    assert_eq!(ids_of(&rows), ["i1"]);
+    let rows = db.query_ids(&alice(), &items(), Some(&filter), &all_ids()).unwrap().rows;
+    assert_eq!(ids_of(&rows), ["i1"]);
+}
+
+/// The review found no test of this combination: `query_ids` with a filter on a field whose rule reads
+/// the row gives `query` restricted to the ids.
+#[test]
+fn query_ids_with_a_filter_on_a_row_dependent_hidden_field_is_query_restricted_to_the_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path(), 0);
+    sample(&db);
+    let filters = [
+        json!({ "eq": [{ "field": "f" }, { "value": null }] }),
+        json!({ "eq": [{ "field": "f" }, { "value": 5 }] }),
+        json!({ "gt": [{ "field": "f" }, { "value": 6 }] }),
+        json!({ "or": [{ "eq": [{ "field": "f" }, { "value": 7 }] }, { "eq": [{ "field": "status" }, { "value": "zz" }] }] }),
+        json!({ "not": { "in": [{ "field": "f" }, [{ "value": 5 }, { "value": null }]] } }),
+    ];
+    for filter in filters {
+        let filter = expr(filter);
+        let full = db.query(&alice(), &items(), Some(&filter)).unwrap().rows;
+        for subset in [all_ids(), vec!["i2".into(), "i3".into()], vec!["i4".into(), "i1".into(), "i4".into()]] {
+            let expected: Vec<Row> =
+                full.iter().filter(|row| subset.iter().any(|id| row["id"] == Value::Text(id.to_string()))).cloned().collect();
+            assert_eq!(db.query_ids(&alice(), &items(), Some(&filter), &subset).unwrap().rows, expected, "{filter:?} {subset:?}");
+        }
+    }
+    // the hidden values read as null: i2 and i4 match the null test, not their real values
+    let null = expr(json!({ "eq": [{ "field": "f" }, { "value": null }] }));
+    assert_eq!(ids_of(&db.query(&alice(), &items(), Some(&null)).unwrap().rows), ["i2", "i4"]);
+}
+
+/// Each of 70 fields has a rule of 100 literals (about 300 bound values), so a filter that names all of
+/// them would bind about 21 000 values: over the budget, refused before it runs. 60 of them pass.
+#[test]
+fn a_filter_whose_sql_would_bind_too_many_values_is_invalid_expression() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path(), 70);
+    sample(&db);
+    let filter = |n: usize| {
+        expr(json!({ "and": (0..n).map(|i| json!({ "eq": [{ "field": format!("g{i}") }, { "value": null }] })).collect::<Vec<_>>() }))
+    };
+    let refused = db.query(&alice(), &items(), Some(&filter(70))).unwrap_err();
+    assert!(matches!(refused, QueryError::InvalidExpression(ExprError::FilterTooLarge { .. })), "{refused:?}");
+    assert_eq!(refused.code(), "invalid_expression");
+    assert!(refused.to_string().contains("the filter is too large for this collection"), "{refused}");
+    assert_eq!(db.query_ids(&alice(), &items(), Some(&filter(70)), &all_ids()).unwrap_err(), refused);
+    // the g fields are null in every row
+    assert_eq!(ids_of(&db.query(&alice(), &items(), Some(&filter(60))).unwrap().rows), ["i1", "i2", "i3", "i4"]);
+    assert_eq!(db.query_ids(&alice(), &items(), Some(&filter(60)), &all_ids()).unwrap().rows.len(), 4);
+}
+
+/// The derived table is flattened: the `id IN (...)` of `query_ids` still searches the primary key, and
+/// an `exists` of the read rule still searches the other table's index. The statement has the shape of
+/// `select_rows`: the selected columns, the source, the read rule, the filter, the id chunk.
+#[test]
+fn the_derived_table_keeps_the_search_by_id_and_the_index_of_an_exists() {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch(&support::ddl(&schema(0))).unwrap();
+    conn.execute_batch("CREATE TABLE mem (id TEXT PRIMARY KEY, status TEXT) STRICT; CREATE INDEX mem_status ON mem (status);").unwrap();
+    let schema = schema(0);
+    let filter = expr(json!({ "in": [{ "field": "f" }, [{ "value": 1 }, { "value": 2 }]] }));
+    let sql = schema.collections[&items()].filter_sql("app_items", &filter, &alice());
+    assert!(sql.source.starts_with("(SELECT m.*,"), "{}", sql.source);
+    let plan = |rule: &str| -> Vec<String> {
+        let text = format!(
+            "EXPLAIN QUERY PLAN SELECT r.\"f\", r.\"_version\" FROM {} WHERE ({rule}) AND ({}) AND r.\"id\" IN (?, ?) ORDER BY r.\"id\" COLLATE BINARY",
+            sql.source, sql.condition
+        );
+        let ids = vec![ferrobase_data::Scalar::Text("a".into()), ferrobase_data::Scalar::Text("b".into())];
+        let params: Vec<ferrobase_data::Scalar> = [sql.source_params.clone(), sql.condition_params.clone(), ids].concat();
+        let mut statement = conn.prepare(&text).unwrap();
+        statement.query_map(rusqlite::params_from_iter(params.iter()), |r| r.get::<_, String>(3)).unwrap().map(Result::unwrap).collect()
+    };
+    let by_id = "SEARCH m USING INDEX sqlite_autoindex_app_items_1 (id=?)";
+    assert_eq!(plan("(1)"), [by_id]);
+    let with_exists = plan(r#"(EXISTS (SELECT 1 FROM "mem" AS o0 WHERE o0."status" COLLATE BINARY IS r."status"))"#);
+    assert_eq!(with_exists[0], by_id, "{with_exists:#?}");
+    assert!(with_exists.iter().any(|detail| detail.starts_with("SEARCH o0 USING COVERING INDEX mem_status")), "{with_exists:#?}");
+}

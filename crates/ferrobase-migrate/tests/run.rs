@@ -616,11 +616,11 @@ const NO_RULES: &str = r#""rules":{"read":null,"create":null,"update":null,"dele
 fn sample_schema() -> Schema {
     let mut schema = Schema::from_compiled(
         &PackageName::core(),
-        &format!(r#"{{"formatVersion":1,"collections":{{"users":{{"fields":{{}},"indexes":[],{NO_RULES}}}}}}}"#),
+        &format!(r#"{{"formatVersion":2,"collections":{{"users":{{"fields":{{}},"indexes":[],{NO_RULES}}}}}}}"#),
     )
     .expect("core");
     let notes_json = format!(
-        r#"{{"formatVersion":1,"collections":{{"notes":{{"fields":{{"title":{{"type":"text","required":true}},"owner":{{"type":"relation","target":"users","onDelete":"cascade","required":true}}}},"indexes":[{{"fields":["owner"],"unique":false}}],{NO_RULES}}}}}}}"#
+        r#"{{"formatVersion":2,"collections":{{"notes":{{"fields":{{"title":{{"type":"text","required":true}},"owner":{{"type":"relation","target":"users","onDelete":"cascade","required":true}}}},"indexes":[{{"fields":["owner"],"unique":false}}],{NO_RULES}}}}}}}"#
     );
     schema.merge(Schema::from_compiled(&notes_package(), &notes_json).expect("notes")).expect("merge");
     schema.validate().expect("valid");
@@ -719,7 +719,7 @@ fn a_file_that_writes_its_own_ledger_row_fails_up_and_changes_nothing() {
 #[test]
 fn after_up_through_the_writer_foreign_keys_are_on_and_a_delete_cascades() {
     use ferrobase_data::{Database, Op, Options, User, Value};
-    let schema_json = r#"{"formatVersion":1,"collections":{
+    let schema_json = r#"{"formatVersion":2,"collections":{
         "parents":{"fields":{},"indexes":[],"rules":{"read":{"and":[]},"create":{"and":[]},"update":{"and":[]},"delete":{"and":[]}}},
         "kids":{"fields":{"parent":{"type":"relation","target":"parents","onDelete":"cascade","required":true}},"indexes":[],"rules":{"read":{"and":[]},"create":{"and":[]},"update":null,"delete":null}}}}"#;
     let schema = Schema::from_compiled(&notes_package(), schema_json).expect("schema");
@@ -736,7 +736,7 @@ fn after_up_through_the_writer_foreign_keys_are_on_and_a_delete_cascades() {
     db.with_writer(move |conn| up(conn, &migrations)).expect("writer").expect("up");
     assert_eq!(db.with_writer(|conn| foreign_keys(conn)).expect("writer"), 1);
 
-    let user = User { id: "alice".into() };
+    let user = User { id: "alice".into(), role: "member".into() };
     let row = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), Value::Text(v.to_string()))).collect();
     let parents = ferrobase_data::CollectionName::parse("notes/parents").expect("name");
     let kids = ferrobase_data::CollectionName::parse("notes/kids").expect("name");

@@ -12,7 +12,8 @@ export default defineSchema({
             read: (note) => or(eq(note.private, false), eq(note.owner, user.id)),
             create: (note) => eq(note.owner, user.id),
             update: (note) => eq(note.owner, user.id),
-            delete: (note) => eq(note.owner, user.id),
+            // An admin can delete any note.
+            delete: (note) => or(eq(note.owner, user.id), eq(user.role, 'admin')),
         },
     }),
 })

@@ -1,9 +1,17 @@
-import { useLiveQuery } from '@tanstack/react-db'
+import { eq, useLiveQuery } from '@tanstack/react-db'
 import { useState } from 'react'
 import { Pressable, StyleSheet, Switch, Text, TextInput, View } from 'react-native'
-import { type Note, notesCollection, userId } from '../lib/db'
+import { type Note, notesCollection, userId, usersCollection } from '../lib/db'
+
+// The user's own `users` row holds the role. Until it has loaded, the user is not an admin, so no extra delete buttons show.
+function useCurrentUser() {
+    const { data: users } = useLiveQuery((query) => query.from({ user: usersCollection }).where(({ user }) => eq(user.id, userId)))
+    const isAdmin = users[0]?.role === 'admin'
+    return { isAdmin }
+}
 
 function useNotes() {
+    const { isAdmin } = useCurrentUser()
     const { data: notes, isReady } = useLiveQuery((query) => query.from({ note: notesCollection }).orderBy(({ note }) => note.title))
     const [title, setTitle] = useState('')
     const [isPrivate, setIsPrivate] = useState(false)
@@ -34,53 +42,62 @@ function useNotes() {
             })
         )
 
-    return { notes, isReady, title, setTitle, isPrivate, setIsPrivate, error, hasError, addNote, deleteNote, togglePrivate }
+    return { notes, isReady, isAdmin, title, setTitle, isPrivate, setIsPrivate, error, hasError, addNote, deleteNote, togglePrivate }
 }
 
 interface NoteRowProps {
     note: Note
+    isAdmin: boolean
     onDelete: (id: string) => void
     onTogglePrivate: (note: Note) => void
 }
 
-function NoteRow({ note, onDelete, onTogglePrivate }: NoteRowProps) {
+// The buttons follow the rules of the notes schema: the owner changes a note; the owner or an admin deletes it.
+function NoteRow({ note, isAdmin, onDelete, onTogglePrivate }: NoteRowProps) {
     const isMine = note.owner === userId
+    const canDelete = isMine || isAdmin
     const toggleLabel = note.private ? 'Make public' : 'Make private'
     return (
         <View style={styles.row} testID={`note-row-${note.id}`}>
             <Text style={styles.rowTitle} testID={`note-title-${note.id}`}>
                 {note.title}
             </Text>
-            <OwnerActions
-                isVisible={isMine}
-                toggleLabel={toggleLabel}
-                onToggle={() => onTogglePrivate(note)}
-                onDelete={() => onDelete(note.id)}
-                id={note.id}
-            />
+            <View style={styles.actions}>
+                <ToggleButton isVisible={isMine} id={note.id} label={toggleLabel} onPress={() => onTogglePrivate(note)} />
+                <DeleteButton isVisible={canDelete} id={note.id} onPress={() => onDelete(note.id)} />
+            </View>
         </View>
     )
 }
 
-interface OwnerActionsProps {
+interface ToggleButtonProps {
     isVisible: boolean
     id: string
-    toggleLabel: string
-    onToggle: () => void
-    onDelete: () => void
+    label: string
+    onPress: () => void
 }
 
-function OwnerActions({ isVisible, id, toggleLabel, onToggle, onDelete }: OwnerActionsProps) {
+function ToggleButton({ isVisible, id, label, onPress }: ToggleButtonProps) {
     if (!isVisible) return null
     return (
-        <View style={styles.actions}>
-            <Pressable style={styles.button} onPress={onToggle} testID={`note-toggle-private-${id}`}>
-                <Text>{toggleLabel}</Text>
-            </Pressable>
-            <Pressable style={styles.button} onPress={onDelete} testID={`note-delete-${id}`}>
-                <Text>Delete</Text>
-            </Pressable>
-        </View>
+        <Pressable style={styles.button} onPress={onPress} testID={`note-toggle-private-${id}`}>
+            <Text>{label}</Text>
+        </Pressable>
+    )
+}
+
+interface DeleteButtonProps {
+    isVisible: boolean
+    id: string
+    onPress: () => void
+}
+
+function DeleteButton({ isVisible, id, onPress }: DeleteButtonProps) {
+    if (!isVisible) return null
+    return (
+        <Pressable style={styles.button} onPress={onPress} testID={`note-delete-${id}`}>
+            <Text>Delete</Text>
+        </Pressable>
     )
 }
 
@@ -110,8 +127,8 @@ function NotesCount({ isVisible, count }: NotesCountProps) {
 }
 
 export default function NotesScreen() {
-    const { notes, isReady, title, setTitle, isPrivate, setIsPrivate, error, hasError, addNote, deleteNote, togglePrivate } = useNotes()
-    const rows = notes.map((note) => <NoteRow key={note.id} note={note} onDelete={deleteNote} onTogglePrivate={togglePrivate} />)
+    const { notes, isReady, isAdmin, title, setTitle, isPrivate, setIsPrivate, error, hasError, addNote, deleteNote, togglePrivate } = useNotes()
+    const rows = notes.map((note) => <NoteRow key={note.id} note={note} isAdmin={isAdmin} onDelete={deleteNote} onTogglePrivate={togglePrivate} />)
 
     return (
         <View style={styles.screen}>

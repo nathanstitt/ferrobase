@@ -3,14 +3,19 @@ import {
     and,
     bool,
     collection,
+    core,
+    coreSchema,
     date,
     defineSchema,
     enumOf,
     eq,
+    exists,
     type FieldRef,
     gt,
     gte,
+    inList,
     int,
+    isNull,
     isSchema,
     json,
     lt,
@@ -20,6 +25,7 @@ import {
     or,
     real,
     relation,
+    type RuleExpr,
     text,
     user,
 } from '../src/schema.ts'
@@ -47,7 +53,7 @@ const notes = () =>
 describe('compiled schema', () => {
     it('compiles the example of the spec, with the keys in a fixed order', () => {
         const expected = {
-            formatVersion: 1,
+            formatVersion: 2,
             collections: {
                 notes: {
                     fields: {
@@ -188,6 +194,7 @@ describe('rules', () => {
             and: [{ eq: [{ value: 1 }, { value: 1 }] }, { not: { eq: [{ value: 1 }, { value: 2 }] } }],
         })
         expect(user.id).toEqual({ user: 'id' })
+        expect(user.role).toEqual({ user: 'role' })
     })
 
     it('throws, naming the collection and the field, when a rule reads a field that does not exist', () => {
@@ -266,6 +273,7 @@ describe('operands and expressions', () => {
     it('freezes the user marker', () => {
         expect(Object.isFrozen(user)).toBe(true)
         expect(Object.isFrozen(user.id)).toBe(true)
+        expect(Object.isFrozen(user.role)).toBe(true)
     })
 
     it('refuses an operand that is not a scalar, a field reference or the user marker, and names the helper', () => {
@@ -338,18 +346,28 @@ describe('rule proxy and rule results', () => {
 
     it('throws when a rule returns something that is not an expression', () => {
         expect(() => defineSchema({ notes: collection({ fields: {}, rules: { read: () => true as never } }) })).toThrow(
-            /rule notes\.read must return an expression/
+            /collection \"notes\": the read rule must return an expression/
         )
         expect(() => defineSchema({ notes: collection({ fields: {}, rules: { update: (row) => row as never } }) })).toThrow(
-            /rule notes\.update must return an expression/
+            /collection \"notes\": the update rule must return an expression/
         )
         expect(() => defineSchema({ notes: collection({ fields: {}, rules: { delete: (() => undefined) as never } }) })).toThrow(
-            /rule notes\.delete must return an expression/
+            /collection \"notes\": the delete rule must return an expression/
         )
     })
 })
 
 describe('defineSchema', () => {
+    it('refuses one collection definition under two names, naming both', () => {
+        const shared = collection({ fields: { a: text() } })
+        expect(() => defineSchema({ first: shared, second: shared })).toThrow(/"first".*"second"/)
+    })
+
+    it('accepts one collection definition in two separate schemas', () => {
+        const shared = collection({ fields: { a: text() } })
+        expect(defineSchema({ one: shared }).compiled.collections.one).toEqual(defineSchema({ two: shared }).compiled.collections.two)
+    })
+
     it('gives compiled and one handle for each collection, by name and under collections', () => {
         const schema = notes()
         expect(schema.notes.name).toBe('notes')
@@ -371,5 +389,436 @@ describe('defineSchema', () => {
         for (const value of [undefined, null, 5, 'schema', [], () => schema]) {
             expect(isSchema(value)).toBe(false)
         }
+    })
+})
+
+// ---- Part 1b: inList, isNull, user.role, exists, field rules ----
+
+type AnyRow = Record<'id' | 'title' | 'state' | 'n' | 'owner' | 'data' | 'project', FieldRef<'ordered'>>
+
+/** One collection `things` with a field of each kind, and the given rules (typed wide: the run-time checks are under test). */
+const things = (rules: Record<string, (row: AnyRow) => ReturnType<typeof eq>>) =>
+    defineSchema({
+        things: collection({
+            fields: {
+                title: text(),
+                state: enumOf(['draft', 'done']),
+                n: int(),
+                owner: relation('users'),
+                data: json(),
+            },
+            rules: rules as never,
+        }),
+    })
+
+describe('inList and isNull', () => {
+    it('compiles inList with several literals, with a null literal, and with an empty list', () => {
+        const { compiled } = things({
+            read: (row) => inList(row.state, ['draft', 'done']),
+            create: (row) => inList(row.n, [1, 2, null]),
+            update: (row) => inList(row.title, []),
+        })
+        expect(compiled.collections.things?.rules.read).toEqual({ in: [{ field: 'state' }, [{ value: 'draft' }, { value: 'done' }]] })
+        expect(compiled.collections.things?.rules.create).toEqual({ in: [{ field: 'n' }, [{ value: 1 }, { value: 2 }, { value: null }]] })
+        expect(compiled.collections.things?.rules.update).toEqual({ in: [{ field: 'title' }, []] })
+    })
+
+    it('allows 100 literals and refuses 101, naming the limit', () => {
+        const hundred = Array.from({ length: 100 }, (_, i) => i)
+        expect(() => things({ read: (row) => inList(row.n, hundred) })).not.toThrow()
+        expect(() => things({ read: (row) => inList(row.n, [...hundred, 100]) })).toThrow(/inList.*101.*100/)
+    })
+
+    it('refuses a first argument that is not a field, and a literal that is not a scalar', () => {
+        expect(() => inList('x' as never, ['x'])).toThrow(/inList/)
+        expect(() => inList(user.id as never, ['x'])).toThrow(/inList/)
+        expect(() => things({ read: (row) => inList(row.n, [{} as never]) })).toThrow(/inList/)
+        expect(() => things({ read: (row) => inList(row.n, 'abc' as never) })).toThrow(/inList/)
+    })
+
+    it('refuses a json field in inList, naming the collection and rule', () => {
+        expect(() => things({ delete: (row) => inList(row.data, [1]) })).toThrow(/collection "things": the delete rule compares the json field "data" with "in"/)
+    })
+
+    it('compiles isNull as eq with null', () => {
+        const { compiled } = things({ read: (row) => isNull(row.n) })
+        expect(compiled.collections.things?.rules.read).toEqual({ eq: [{ field: 'n' }, { value: null }] })
+    })
+})
+
+describe('user.role', () => {
+    it('compiles user.role', () => {
+        const { compiled } = things({ read: (row) => and(eq(user.role, 'admin'), eq(row.owner, user.id)) })
+        expect(compiled.collections.things?.rules.read).toEqual({
+            and: [{ eq: [{ user: 'role' }, { value: 'admin' }] }, { eq: [{ field: 'owner' }, { user: 'id' }] }],
+        })
+    })
+
+    it('refuses another user value: it reads as undefined', () => {
+        const name = (user as unknown as Record<string, unknown>).name
+        expect(name).toBeUndefined()
+        expect(() => things({ read: () => eq(name as never, 'x') })).toThrow(/eq.*undefined/)
+    })
+})
+
+const members = collection({
+    fields: {
+        project: relation('projects', { required: true }),
+        user: relation('users', { required: true }),
+        role: text(),
+        meta: json(),
+    },
+    rules: { read: (m) => eq(m.user, user.id) },
+})
+
+/** `notes` with the given read rule, in a schema with `members`. */
+const withMembers = (read: (note: AnyRow) => ReturnType<typeof eq>, extra: Record<string, ReturnType<typeof collection>> = {}) =>
+    defineSchema({
+        members,
+        notes: collection({
+            fields: { project: relation('projects', { required: true }), title: text(), data: json() },
+            rules: { read: read as never },
+        }),
+        ...extra,
+    })
+
+describe('exists', () => {
+    it('compiles one pair and an and of pairs, with each operand form on the side of the row', () => {
+        const one = withMembers((note) => exists(members, (m) => eq(m.project, note.project)))
+        expect(one.compiled.collections.notes?.rules.read).toEqual({
+            exists: { collection: 'members', where: [[{ other: 'project' }, { field: 'project' }]] },
+        })
+        const all = withMembers((note) =>
+            exists(members, (m) => and(eq(m.project, note.project), eq(m.user, user.id), eq(m.role, user.role), eq(m.role, 'owner'), eq(m.id, null)))
+        )
+        expect(all.compiled.collections.notes?.rules.read).toEqual({
+            exists: {
+                collection: 'members',
+                where: [
+                    [{ other: 'project' }, { field: 'project' }],
+                    [{ other: 'user' }, { user: 'id' }],
+                    [{ other: 'role' }, { user: 'role' }],
+                    [{ other: 'role' }, { value: 'owner' }],
+                    [{ other: 'id' }, { value: null }],
+                ],
+            },
+        })
+    })
+
+    it('puts the field of the other collection first when it is on the right', () => {
+        const { compiled } = withMembers((note) => exists(members, (m) => and(eq(note.project, m.project), eq('owner', m.role))))
+        expect(compiled.collections.notes?.rules.read).toEqual({
+            exists: {
+                collection: 'members',
+                where: [
+                    [{ other: 'project' }, { field: 'project' }],
+                    [{ other: 'role' }, { value: 'owner' }],
+                ],
+            },
+        })
+    })
+
+    it('can stand under or and not', () => {
+        const { compiled } = withMembers((note) => or(eq(note.title, 'x'), not(exists(members, (m) => eq(m.user, user.id)))))
+        expect(compiled.collections.notes?.rules.read).toEqual({
+            or: [
+                { eq: [{ field: 'title' }, { value: 'x' }] },
+                { not: { exists: { collection: 'members', where: [[{ other: 'user' }, { user: 'id' }]] } } },
+            ],
+        })
+    })
+
+    it('resolves a collection that is declared after the rule, two collections that refer to each other, and a self reference', () => {
+        const a = collection({
+            fields: { key: text() },
+            // A rule that names a collection whose rules name this one (or itself) needs its return type: TypeScript cannot infer a cycle.
+            rules: { read: (row): RuleExpr => exists(b, (other) => eq(other.key, row.key)) },
+        })
+        const b = collection({
+            fields: { key: text() },
+            rules: {
+                read: (row): RuleExpr => exists(a, (other) => eq(other.key, row.key)),
+                update: (row): RuleExpr => exists(b, (sibling) => eq(sibling.key, row.key)),
+            },
+        })
+        const { compiled } = defineSchema({ a, b })
+        expect(compiled.collections.a?.rules.read).toEqual({ exists: { collection: 'b', where: [[{ other: 'key' }, { field: 'key' }]] } })
+        expect(compiled.collections.b?.rules.read).toEqual({ exists: { collection: 'a', where: [[{ other: 'key' }, { field: 'key' }]] } })
+        expect(compiled.collections.b?.rules.update).toEqual({ exists: { collection: 'b', where: [[{ other: 'key' }, { field: 'key' }]] } })
+    })
+
+    it('names a core collection core/<name> in an app, and by its short name in the core schema', () => {
+        const app = defineSchema({ n: collection({ fields: {}, rules: { read: () => exists(core.users, (u) => eq(u.id, user.id)) } }) })
+        expect(app.compiled.collections.n?.rules.read).toEqual({ exists: { collection: 'core/users', where: [[{ other: 'id' }, { user: 'id' }]] } })
+        const expected = {
+            formatVersion: 2,
+            collections: {
+                users: {
+                    fields: { role: { type: 'text', required: true, default: 'member' } },
+                    indexes: [],
+                    rules: { read: { eq: [{ field: 'id' }, { user: 'id' }] }, create: null, update: null, delete: null },
+                },
+            },
+        }
+        expect(defineSchema(core).compiled).toEqual(expected)
+        expect(coreSchema.compiled).toEqual(expected)
+        expect(coreSchema.users.compiled).toBe(coreSchema.compiled.collections.users)
+        expect(isSchema(coreSchema)).toBe(true)
+        const selfRef = defineSchema({
+            users: core.users,
+            n: collection({ fields: {}, rules: { read: () => exists(core.users, (u) => eq(u.id, user.id)) } }),
+        })
+        expect(selfRef.compiled.collections.n?.rules.read).toEqual({ exists: { collection: 'users', where: [[{ other: 'id' }, { user: 'id' }]] } })
+    })
+
+    it('refuses a first argument that is not a collection definition, naming the collection and rule', () => {
+        const schema = withMembers((note) => eq(note.title, 'x'))
+        expect(() => withMembers(() => exists(schema.members as never, () => eq(user.id, 1)))).toThrow(
+            /collection "notes": the read rule.*exists.*collection definition/
+        )
+        expect(() => withMembers(() => exists('members' as never, () => eq(user.id, 1)))).toThrow(/collection "notes": the read rule.*exists/)
+    })
+
+    it('refuses a definition that is not in the schema and is not a core collection, naming the collection and rule', () => {
+        const stray = collection({ fields: { a: text() } })
+        expect(() => withMembers((note) => exists(stray, (s) => eq(s.a, note.title)))).toThrow(
+            /collection "notes": the read rule uses exists on a collection that is not in this schema/
+        )
+    })
+
+    it('throws, with the valid names, when the callback reads a field that the other collection does not have', () => {
+        expect(() => withMembers(() => exists(members, (m) => eq((m as unknown as Record<'nope', FieldRef<'ordered'>>).nope, 1)))).toThrow(
+            /collection "notes": the read rule.*"nope".*id, project, user, role, meta/
+        )
+    })
+
+    it('refuses a condition that is not eq or an and of eq', () => {
+        expect(() => withMembers(() => exists(members, (m) => ne(m.user, user.id)))).toThrow(/collection "notes": the read rule.*exists.*eq/)
+        expect(() => withMembers(() => exists(members, (m) => or(eq(m.user, user.id))))).toThrow(/collection "notes": the read rule.*exists.*eq/)
+        expect(() => withMembers(() => exists(members, (m) => and(eq(m.user, user.id), not(eq(m.role, 'x')))))).toThrow(
+            /collection "notes": the read rule.*exists.*eq/
+        )
+        expect(() => withMembers(() => exists(members, (m) => inList(m.role as never, ['x'])))).toThrow(/collection "notes": the read rule/)
+        expect(() => withMembers(() => exists(members, () => and()))).toThrow(/collection "notes": the read rule.*exists/)
+        expect(() => withMembers(() => exists(members, () => true as never))).toThrow(/collection "notes": the read rule.*exists/)
+    })
+
+    it('refuses a pair with no field of the other collection, and a pair with one on both sides', () => {
+        expect(() => withMembers((note) => exists(members, () => eq(note.title, 'x')))).toThrow(
+            /collection "notes": the read rule.*exists.*no field of the other collection/
+        )
+        expect(() => withMembers(() => exists(members, (m) => eq(m.user, m.project)))).toThrow(
+            /collection "notes": the read rule.*exists.*two fields of the other collection/
+        )
+    })
+
+    it('refuses exists inside exists', () => {
+        expect(() =>
+            withMembers((note) => exists(members, (m) => and(eq(m.project, note.project), exists(members, (m2) => eq(m2.user, user.id)))))
+        ).toThrow(/collection "notes": the read rule.*exists inside/)
+    })
+
+    it('refuses more than 4 exists in one rule', () => {
+        const one = () => exists(members, (m) => eq(m.user, user.id))
+        expect(() => withMembers(() => and(one(), one(), one(), one()))).not.toThrow()
+        expect(() => withMembers(() => and(one(), one(), or(one(), one()), one()))).toThrow(/collection "notes": the read rule has 5 exists; at most 4/)
+    })
+
+    it('refuses a field of the other collection outside its exists', () => {
+        let leaked: FieldRef<'ordered'> | undefined
+        expect(() =>
+            withMembers((note) =>
+                and(
+                    exists(members, (m) => {
+                        leaked = m.role as unknown as FieldRef<'ordered'>
+                        return eq(m.user, user.id)
+                    }),
+                    eq(note.title, leaked as FieldRef<'ordered'>)
+                )
+            )
+        ).toThrow(/collection "notes": the read rule uses the field "role" of the other collection of an exists outside that exists/)
+    })
+
+    it('refuses a field of the other collection of another exists in a pair', () => {
+        let leaked: FieldRef<'ordered'> | undefined
+        expect(() =>
+            withMembers((note) =>
+                and(
+                    exists(members, (m) => {
+                        leaked = m.role as unknown as FieldRef<'ordered'>
+                        return eq(m.project, note.project)
+                    }),
+                    exists(members, () => eq(leaked as never, 'x'))
+                )
+            )
+        ).toThrow(/collection "notes": the read rule.*another exists/)
+    })
+
+    it('refuses a json field on either side of a pair', () => {
+        expect(() => withMembers(() => exists(members, (m) => eq(m.meta as never, 1)))).toThrow(
+            /collection "notes": the read rule compares the json field "meta" of the other collection/
+        )
+        expect(() => withMembers((note) => exists(members, (m) => eq(m.role, note.data)))).toThrow(
+            /collection "notes": the read rule compares the json field "data" with "eq"/
+        )
+    })
+})
+
+describe('field rules', () => {
+    const admin = () => eq(user.role, 'admin')
+
+    it('compiles read and write on the field after default, and leaves them out when not given', () => {
+        const { compiled } = defineSchema({
+            people: collection({
+                fields: {
+                    name: text({ required: true }),
+                    salary: int({ default: 0 }),
+                    level: enumOf(['a', 'b']),
+                    boss: relation('people', { onDelete: 'setNull' }),
+                    notes: json(),
+                },
+                fieldRules: {
+                    salary: { read: (row) => or(eq(row.id, user.id), admin()), write: admin },
+                    level: { write: (row) => eq(row.name, 'x') },
+                    boss: { read: admin },
+                    notes: { read: admin },
+                },
+            }),
+        })
+        const fields = compiled.collections.people?.fields
+        expect(fields?.salary).toEqual({
+            type: 'int',
+            required: false,
+            default: 0,
+            read: { or: [{ eq: [{ field: 'id' }, { user: 'id' }] }, { eq: [{ user: 'role' }, { value: 'admin' }] }] },
+            write: { eq: [{ user: 'role' }, { value: 'admin' }] },
+        })
+        expect(Object.keys(fields?.salary ?? {})).toEqual(['type', 'required', 'default', 'read', 'write'])
+        expect(Object.keys(fields?.level ?? {})).toEqual(['type', 'values', 'required', 'write'])
+        expect(fields?.level).toMatchObject({ write: { eq: [{ field: 'name' }, { value: 'x' }] } })
+        expect(Object.keys(fields?.boss ?? {})).toEqual(['type', 'target', 'onDelete', 'required', 'read'])
+        expect(Object.keys(fields?.notes ?? {})).toEqual(['type', 'required', 'read'])
+        expect(fields?.name).toEqual({ type: 'text', required: true })
+    })
+
+    it('refuses a key of fieldRules that is not a field, id included, naming the collection and the key', () => {
+        expect(() => defineSchema({ people: collection({ fields: { name: text() }, fieldRules: { nope: { read: admin } } }) as never })).toThrow(
+            /collection "people": fieldRules has the key "nope", which is not a field of the collection \(fields: name\)/
+        )
+        expect(() => defineSchema({ people: collection({ fields: { name: text() }, fieldRules: { id: { read: admin } } }) as never })).toThrow(
+            /collection "people": fieldRules has the key "id"/
+        )
+    })
+
+    it('throws, with the valid names, when a field rule reads a field that the collection does not have', () => {
+        expect(() =>
+            defineSchema({
+                people: collection({
+                    fields: { name: text() },
+                    fieldRules: { name: { read: (row) => eq((row as unknown as Record<'nope', FieldRef<'ordered'>>).nope, 1) } },
+                }),
+            })
+        ).toThrow(/collection "people": the name.read rule reads the field "nope".*id, name/)
+    })
+
+    it('refuses exists in a field rule', () => {
+        expect(() =>
+            defineSchema({
+                members,
+                people: collection({ fields: { name: text() }, fieldRules: { name: { write: () => exists(members, (m) => eq(m.user, user.id)) } } }),
+            })
+        ).toThrow(/collection "people": the name.write rule uses exists; a field rule cannot/)
+    })
+
+    it('refuses a json field in a field rule, and an ordering of a bool field', () => {
+        expect(() =>
+            defineSchema({ people: collection({ fields: { data: json(), name: text() }, fieldRules: { name: { read: (row) => eq(row.data as never, 1) } } }) })
+        ).toThrow(/collection "people": the name.read rule compares the json field "data" with "eq"/)
+        expect(() =>
+            defineSchema({ people: collection({ fields: { b: bool(), name: text() }, fieldRules: { name: { read: (row) => lt(row.b as never, 1) } } }) })
+        ).toThrow(/collection "people": the name.read rule compares the bool field "b" with "lt"/)
+    })
+
+    it('refuses a field rule that names a field with a read rule, itself included, naming the collection, the rule and the field', () => {
+        const people = (fieldRules: Record<string, unknown>) =>
+            defineSchema({ people: collection({ fields: { name: text(), salary: int() }, fieldRules: fieldRules as never }) as never })
+        expect(() => people({ salary: { read: (row: { salary: never }) => gt(row.salary, 5) } })).toThrow(
+            /collection "people": the salary\.read rule names the field "salary", which has a read rule; a field rule can name only id, fields without a read rule, and the user/
+        )
+        expect(() => people({ salary: { read: admin }, name: { read: (row: { salary: never }) => eq(row.salary, 1) } })).toThrow(
+            /collection "people": the name\.read rule names the field "salary", which has a read rule/
+        )
+        expect(() => people({ salary: { read: admin, write: (row: { salary: never }) => eq(row.salary, 0) } })).toThrow(
+            /collection "people": the salary\.write rule names the field "salary", which has a read rule/
+        )
+        expect(() => people({ salary: { read: admin }, name: { write: (row: { salary: never }) => eq(row.salary, 0) } })).toThrow(
+            /collection "people": the name\.write rule names the field "salary"/
+        )
+    })
+
+    it('allows a field rule over id, fields without a read rule and the user, and a row rule over any field', () => {
+        const { compiled } = defineSchema({
+            people: collection({
+                fields: { name: text(), salary: int() },
+                fieldRules: { salary: { read: (row) => or(eq(row.id, user.id), eq(row.name, 'x')), write: (row) => eq(row.name, 'x') } },
+                rules: { read: (row) => gt(row.salary, 5), update: (row) => gt(row.salary, 5) },
+            }),
+        })
+        expect(compiled.collections.people?.fields.salary?.write).toEqual({ eq: [{ field: 'name' }, { value: 'x' }] })
+    })
+
+    it('refuses a unique index on a field with a read rule, from unique: true or from an index, and allows a plain index', () => {
+        const hidden = { code: { read: admin } }
+        expect(() => defineSchema({ things: collection({ fields: { code: text({ unique: true }), title: text() }, fieldRules: hidden }) })).toThrow(
+            /collection "things": the unique index on \(code\) holds the field "code", which has a read rule; a unique index cannot hold one \(a plain index can\)/
+        )
+        expect(() =>
+            defineSchema({
+                things: collection({ fields: { code: text(), title: text() }, indexes: [{ fields: ['title', 'code'], unique: true }], fieldRules: hidden }),
+            })
+        ).toThrow(/collection "things": the unique index on \(title, code\) holds the field "code"/)
+        const { compiled } = defineSchema({
+            things: collection({
+                fields: { code: text(), title: text({ unique: true }) },
+                indexes: [{ fields: ['title', 'code'] }],
+                fieldRules: hidden,
+            }),
+        })
+        expect(compiled.collections.things?.indexes).toEqual([
+            { fields: ['title', 'code'], unique: false },
+            { fields: ['title'], unique: true },
+        ])
+    })
+
+    it('throws when a field rule returns something that is not an expression', () => {
+        expect(() => defineSchema({ people: collection({ fields: { name: text() }, fieldRules: { name: { read: () => true as never } } }) })).toThrow(
+            /collection \"people\": the name\.read rule must return an expression/
+        )
+    })
+})
+
+describe('the same bytes on two evaluations', () => {
+    it('compiles a schema that uses every new form to the same JSON twice', () => {
+        const build = () => {
+            const m = collection({
+                fields: { project: relation('projects', { required: true }), user: relation('users', { required: true }) },
+                rules: { read: (row) => eq(row.user, user.id) },
+            })
+            const n = collection({
+                fields: {
+                    project: relation('projects', { required: true }),
+                    state: enumOf(['draft', 'done'], { default: 'draft' }),
+                    salary: int(),
+                },
+                fieldRules: { salary: { read: () => eq(user.role, 'admin'), write: () => eq(user.role, 'admin') } },
+                rules: {
+                    read: (note) => exists(m, (o) => and(eq(o.project, note.project), eq(o.user, user.id))),
+                    create: (note) => inList(note.state, ['draft', 'done']),
+                    update: (note) => or(isNull(note.salary), exists(core.users, (u) => eq(u.id, user.id))),
+                },
+            })
+            return JSON.stringify(defineSchema({ members: m, notes: n }).compiled)
+        }
+        expect(build()).toBe(build())
     })
 })
