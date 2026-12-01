@@ -3,7 +3,10 @@
 //!
 //! An `Expr` is pure: it reads only the row and the user. A row rule that reads another collection
 //! (`exists`) is a `RowRule::WithExists` of the `rule` module, which has no in-memory evaluation.
-use std::{cmp::Ordering, collections::BTreeMap};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -267,6 +270,30 @@ impl Expr {
             }
             Expr::And(items) | Expr::Or(items) => 1 + items.iter().map(Expr::node_count).sum::<usize>(),
             Expr::Not(inner) => 1 + inner.node_count(),
+        }
+    }
+
+    /// The names of the row fields that the tree reads: each `Field` operand and the field of each `In`.
+    /// A tree that reads only the user and literals gives an empty set.
+    #[must_use]
+    pub fn row_fields(&self) -> BTreeSet<&str> {
+        let mut names = BTreeSet::new();
+        self.collect_row_fields(&mut names);
+        names
+    }
+
+    fn collect_row_fields<'a>(&'a self, names: &mut BTreeSet<&'a str>) {
+        match self {
+            Expr::Field(name) => {
+                names.insert(name);
+            }
+            Expr::User(_) | Expr::Value(_) => {}
+            Expr::Eq(a, b) | Expr::Ne(a, b) | Expr::Lt(a, b) | Expr::Lte(a, b) | Expr::Gt(a, b) | Expr::Gte(a, b) => {
+                a.collect_row_fields(names);
+                b.collect_row_fields(names);
+            }
+            Expr::In(a, _) | Expr::Not(a) => a.collect_row_fields(names),
+            Expr::And(items) | Expr::Or(items) => items.iter().for_each(|item| item.collect_row_fields(names)),
         }
     }
 

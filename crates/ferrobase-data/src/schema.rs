@@ -9,7 +9,7 @@ use crate::{
     expr::Expr,
     names::{CollectionName, NameError, PackageName, short_name_ok},
     rule::{RowRule, parse_field_rule, parse_row_rule},
-    scalar::{Value, value_problem},
+    scalar::{Row, User, Value, value_problem},
 };
 
 /// The `formatVersion` of the compiled schema that this crate reads.
@@ -287,6 +287,55 @@ pub struct Collection {
     pub indexes: Vec<Index>,
     /// The access rules.
     pub rules: Rules,
+}
+
+impl Collection {
+    /// True when any field has a read rule: when false, every user who may read a row may read all of it, and
+    /// `project` returns the row as it is.
+    #[must_use]
+    pub fn has_field_read_rules(&self) -> bool {
+        self.fields.values().any(|field| field.read.is_some())
+    }
+
+    /// The names of the fields that `user` may read in `row`: `id`, each field without a read rule, and each
+    /// field whose read rule is true. A rule sees the whole `row`, also the fields that it hides from `user`.
+    /// Give it the full row: a field that the row lacks reads as null, as in `Expr::eval`.
+    #[must_use]
+    pub fn visible_fields(&self, row: &Row, user: &User) -> BTreeSet<&str> {
+        self.fields
+            .iter()
+            .filter(|(name, field)| name.as_str() == "id" || field.read.as_ref().is_none_or(|rule| rule.eval(row, user)))
+            .map(|(name, _)| name.as_str())
+            .collect()
+    }
+
+    /// A copy of `row` without the fields that `user` may not read. A key that is not a field of the
+    /// collection stays: `_version` is a key of a stored row and is kept.
+    ///
+    /// Give it the FULL row. The rules run on the row as given, so a row that was projected already, or that
+    /// lacks fields, can give other answers: a missing field reads as null, as in `Expr::eval`. It does not
+    /// panic for such a row; it is idempotent only when no rule reads a field that an earlier projection removed.
+    #[must_use]
+    pub fn project(&self, row: &Row, user: &User) -> Row {
+        let mut projected = row.clone();
+        for (name, field) in &self.fields {
+            if name != "id" && field.read.as_ref().is_some_and(|rule| !rule.eval(row, user)) {
+                projected.remove(name);
+            }
+        }
+        projected
+    }
+
+    /// True when `field` has a read rule that names no field of the row (it reads only the user and
+    /// literals) and the rule is false for `user`: the field is hidden in every row. False when the field has
+    /// no read rule, when its rule names a row field, and when the collection has no such field.
+    #[must_use]
+    pub fn statically_hidden(&self, field: &str, user: &User) -> bool {
+        self.fields
+            .get(field)
+            .and_then(|field| field.read.as_ref())
+            .is_some_and(|rule| rule.row_fields().is_empty() && !rule.eval(&Row::new(), user))
+    }
 }
 
 /// The collections of an app: the merged compiled schemas of core and of its packages.
