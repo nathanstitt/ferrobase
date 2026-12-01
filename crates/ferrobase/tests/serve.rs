@@ -1,49 +1,15 @@
 //! Starts the real binary on the example app and talks to it.
+mod common;
+
 use std::{
     io::{BufRead, BufReader},
     path::Path,
-    process::{Child, Command, Stdio},
-    sync::OnceLock,
+    process::Stdio,
 };
 
+use common::{DEV_USERS, EXAMPLE, Server, copy_dir, example_copy, ferrobase, serve_command, start_app};
 use ferrobase_sync::test_support::Client;
 use serde_json::json;
-
-const EXAMPLE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../example");
-
-struct Server {
-    child: Child,
-    url: String,
-}
-
-impl Server {
-    fn port(&self) -> u16 {
-        self.url.rsplit(':').next().unwrap().parse().unwrap()
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-/// The no-Node proof runs the binary with a `PATH` that names one empty directory. The server needs no
-/// external program, so any tool on the machine, in any directory, stays out of reach.
-fn empty_path_dir() -> &'static Path {
-    static DIR: OnceLock<tempfile::TempDir> = OnceLock::new();
-    let dir = DIR.get_or_init(|| tempfile::tempdir().unwrap());
-    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "the PATH directory of the no-Node proof must stay empty");
-    dir.path()
-}
-
-/// A command with no program on the PATH: the build inside the binary must not need Node or any other tool.
-fn ferrobase(args: &[&str]) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_ferrobase"));
-    command.args(args).env_clear().env("PATH", empty_path_dir());
-    command
-}
 
 fn start() -> (Server, tempfile::TempDir) {
     let data = tempfile::tempdir().unwrap();
@@ -52,26 +18,6 @@ fn start() -> (Server, tempfile::TempDir) {
 
 fn start_on(data: &Path) -> Server {
     start_app(Path::new(EXAMPLE), data)
-}
-
-/// The users that the tests act as; each server start adds them with `--dev-user`.
-const DEV_USERS: [&str; 4] = ["--dev-user", "alice", "--dev-user", "bob"];
-
-/// `serve` of `app` on `data`, port 0, with the insecure flag and the dev users.
-fn serve_command(app: &Path, data: &Path) -> Command {
-    let mut command =
-        ferrobase(&["serve", "--app", app.to_str().unwrap(), "--data", data.to_str().unwrap(), "--port", "0", "--insecure-dev-auth"]);
-    command.args(DEV_USERS);
-    command
-}
-
-fn start_app(app: &Path, data: &Path) -> Server {
-    let mut child = serve_command(app, data).stdout(Stdio::piped()).spawn().unwrap();
-    let mut line = String::new();
-    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
-    let ready: serde_json::Value = serde_json::from_str(&line).expect(&line);
-    assert_eq!(ready["event"], "ready");
-    Server { child, url: ready["url"].as_str().unwrap().to_string() }
 }
 
 #[test]
@@ -129,26 +75,6 @@ fn serve_names_a_missing_app_directory() {
         &["serve", "--app", "/no/such/app", "--data", data.path().to_str().unwrap(), "--port", "0", "--insecure-dev-auth"],
         "/no/such/app",
     );
-}
-
-/// A copy of the whole example app but its `node_modules` and build output, for a test that breaks one file.
-fn example_copy() -> tempfile::TempDir {
-    let app = tempfile::tempdir().unwrap();
-    for entry in std::fs::read_dir(EXAMPLE).unwrap() {
-        let entry = entry.unwrap();
-        let name = entry.file_name();
-        if name == "node_modules" || name == "dist" {
-            continue;
-        }
-        if entry.path().is_dir() {
-            copy_dir(&entry.path(), &app.path().join(&name));
-        } else {
-            std::fs::copy(entry.path(), app.path().join(&name)).unwrap();
-        }
-    }
-    // The copy needs the example's dependencies to build.
-    std::os::unix::fs::symlink(Path::new(EXAMPLE).join("node_modules").canonicalize().unwrap(), app.path().join("node_modules")).unwrap();
-    app
 }
 
 fn serve_fails(app: &Path, port: u16, needles: &[&str]) {
@@ -476,19 +402,6 @@ fn only_the_index_page_is_marked_no_store() {
     let script = index.split("src=\"").nth(1).unwrap().split('"').next().unwrap().to_string();
     let asset = ureq::get(&format!("{}{script}", server.url)).call().unwrap();
     assert_eq!(asset.header("Cache-Control"), None);
-}
-
-fn copy_dir(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for entry in std::fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        let target = to.join(entry.file_name());
-        if entry.path().is_dir() {
-            copy_dir(&entry.path(), &target);
-        } else {
-            std::fs::copy(entry.path(), target).unwrap();
-        }
-    }
 }
 
 #[tokio::test]
