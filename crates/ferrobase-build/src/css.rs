@@ -170,6 +170,99 @@ fn leaves_alone(url: &str) -> bool {
     })
 }
 
+/// The scheme of a `url()` that Tailwind's compile inlined from another file: `ferrobase-url:<hex of the
+/// path of that file>:<the URL as written>`. See [`rebase_urls`].
+const REBASE_SCHEME: &str = "ferrobase-url:";
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn unhex(text: &str) -> Option<String> {
+    let bytes: Option<Vec<u8>> = (0..text.len() / 2).map(|i| u8::from_str_radix(text.get(2 * i..2 * i + 2)?, 16).ok()).collect();
+    String::from_utf8(bytes?).ok()
+}
+
+/// The text of the stylesheet `file` (a canonical path) for Tailwind's compile to inline into another
+/// file: each relative `url()` becomes `url("ferrobase-url:<file>:<url>")`, so that the CSS step, which
+/// sees the compiled entry only, still knows which file the URL is relative to and applies the read rule
+/// with that file as the importer (`@tailwindcss/node` rebases such URLs for the same reason). `url()`
+/// in comments and strings, `@import url(...)`, and URLs that stay as they are (`data:`, `https:`, `/x`, `#x`)
+/// are not touched.
+pub(crate) fn rebase_urls(css: &str, file: &Path) -> String {
+    let tag = hex(file.to_string_lossy().as_bytes());
+    let bytes = css.as_bytes();
+    let mut out = String::with_capacity(css.len());
+    let (mut i, mut copied) = (0, 0);
+    while i < bytes.len() {
+        match bytes[i] {
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i = css[i + 2..].find("*/").map_or(bytes.len(), |end| i + 2 + end + 2);
+            }
+            quote @ (b'"' | b'\'') => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != quote && bytes[i] != b'\n' {
+                    i += if bytes[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
+            }
+            b'u' | b'U'
+                if bytes[i..].len() > 4
+                    && bytes[i..i + 4].eq_ignore_ascii_case(b"url(")
+                    && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'-' | b'_'))) =>
+            {
+                let skip = |mut at: usize| {
+                    while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+                        at += 1;
+                    }
+                    at
+                };
+                let start = skip(i + 4);
+                let (value, end) = match bytes.get(start) {
+                    Some(&quote @ (b'"' | b'\'')) => {
+                        let mut at = start + 1;
+                        while at < bytes.len() && bytes[at] != quote && bytes[at] != b'\n' {
+                            at += if bytes[at] == b'\\' { 2 } else { 1 };
+                        }
+                        (css.get(start + 1..at), skip(at + 1))
+                    }
+                    Some(_) => {
+                        let at = css[start..].find(')').map_or(bytes.len(), |n| start + n);
+                        (css.get(start..at).map(str::trim_end), at)
+                    }
+                    None => (None, start),
+                };
+                let before = css[..i].trim_end().as_bytes();
+                let is_import = before.len() >= 7 && before[before.len() - 7..].eq_ignore_ascii_case(b"@import");
+                match value {
+                    Some(value) if bytes.get(end) == Some(&b')') && !value.is_empty() && !leaves_alone(value) && !is_import => {
+                        out.push_str(&css[copied..i]);
+                        out.push_str(&format!("url(\"{REBASE_SCHEME}{tag}:{}\")", css_escape(value)));
+                        i = end + 1;
+                        copied = i;
+                    }
+                    _ => i += 4,
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    out.push_str(&css[copied.min(css.len())..]);
+    out
+}
+
+/// The file and the URL of a `url()` that [`rebase_urls`] marked, else `css_file` and `url` as given.
+fn unrebase<'a>(url: &'a str, css_file: &'a str) -> (std::borrow::Cow<'a, str>, &'a str) {
+    let Some(rest) = url.strip_prefix(REBASE_SCHEME) else { return (css_file.into(), url) };
+    match rest.split_once(':') {
+        Some((tag, rel)) => match unhex(tag) {
+            Some(file) => (file.into(), rel),
+            None => (css_file.into(), url),
+        },
+        None => (css_file.into(), url),
+    }
+}
+
 fn error_at(app: &Path, file: &str, line: usize, column: usize, message: impl Into<String>) -> BuildError {
     BuildError::Css { file: name_of(app, Path::new(file)), line, column, message: message.into() }
 }
@@ -256,6 +349,8 @@ pub(crate) fn bundle_css(
 
 /// The URL that a `url()` of `css_file` gets in the output.
 fn rewrite_url(app: &Path, sink: &AssetSink, url: &str, css_file: &str, line: usize, column: usize) -> Result<String, BuildError> {
+    let (css_file, url) = unrebase(url, css_file);
+    let css_file = css_file.as_ref();
     if leaves_alone(url) {
         return Ok(url.to_string());
     }
@@ -288,4 +383,26 @@ fn rewrite_url(app: &Path, sink: &AssetSink, url: &str, css_file: &str, line: us
     }
     let name = sink.emit(&target)?;
     Ok(format!("/assets/{name}{suffix}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rebase_marks_relative_urls_only_and_the_mark_reads_back() {
+        let file = Path::new("/p/node_modules/kit/theme.css");
+        let tag = hex(file.to_string_lossy().as_bytes());
+        let css = "@import url(./x.css);\n/* url(./c.png) */ .a { content: 'url(./s.png)'; background: URL( './a.png' ), url(data:x), url(/r.png), url(\"https://h/x\"), url(b/c.png?v=1) }\n.b{--my-url(: 1}";
+        let out = rebase_urls(css, file);
+        assert_eq!(out.matches(REBASE_SCHEME).count(), 2, "{out}");
+        assert!(out.contains(&format!("url(\"{REBASE_SCHEME}{tag}:./a.png\")")), "{out}");
+        assert!(out.contains(&format!("url(\"{REBASE_SCHEME}{tag}:b/c.png?v=1\")")), "{out}");
+        assert!(out.starts_with("@import url(./x.css);") && out.contains("/* url(./c.png) */") && out.contains("'url(./s.png)'"));
+        let marked = format!("{REBASE_SCHEME}{tag}:./a.png");
+        let (found, url) = unrebase(&marked, "/entry.css");
+        assert_eq!((found.as_ref(), url), ("/p/node_modules/kit/theme.css", "./a.png"));
+        assert_eq!(unrebase("./a.png", "/entry.css").1, "./a.png");
+        assert_eq!(rebase_urls("", file), "");
+    }
 }

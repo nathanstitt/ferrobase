@@ -124,7 +124,10 @@ impl<'a> Stylesheets<'a> {
                 // file reads app files and packages by name, a package file its own package.
                 let importer = Path::new(base).join("_");
                 let canonical = check_read(self.app, &importer, id, &path).map_err(|refusal| format!("the @import \"{id}\": {refusal}"))?;
-                std::fs::read_to_string(&canonical).map_err(|e| format!("cannot read {}: {e}", display(self.app, &canonical)))?
+                let text =
+                    std::fs::read_to_string(&canonical).map_err(|e| format!("cannot read {}: {e}", display(self.app, &canonical)))?;
+                // The compiled entry holds this text: its relative `url()`s keep the file that they belong to.
+                crate::css::rebase_urls(&text, &canonical)
             }
         };
         self.read.borrow_mut().push(path.clone());

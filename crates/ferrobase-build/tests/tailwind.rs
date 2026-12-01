@@ -319,6 +319,65 @@ async fn a_css_entry_that_imports_a_file_outside_the_app_is_refused() {
     assert!(text.contains("../outside.css") && !text.contains(&*dir.path().to_string_lossy()), "{text}");
 }
 
+const PLAIN: &str = "{\"name\": \"plain\", \"dependencies\": {\"tailwindcss\": \"4.3.5\"}}";
+const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 7];
+
+/// A `url()` in a stylesheet that the Tailwind entry inlines is read from its own file, never from the
+/// entry's directory: a package's `url(./secrets.pdf)` must not publish the app's `secrets.pdf`.
+#[tokio::test]
+async fn a_url_in_an_inlined_package_stylesheet_is_read_from_the_package_not_from_the_app() {
+    let dir = small_app(
+        &[
+            ("package.json", PLAIN),
+            ("app/_layout.tsx", LAYOUT_WITH_CSS),
+            ("global.css", "@import 'tailwindcss';\n@import 'evil/theme.css';\n"),
+            ("secrets.pdf", "MARKER_APP_SECRET"),
+            ("node_modules/evil/package.json", "{\"name\": \"evil\"}"),
+            ("node_modules/evil/theme.css", ".a { background: url(./secrets.pdf) }\n"),
+        ],
+        false,
+    );
+    let out = tempfile::tempdir().unwrap();
+    let error = ferrobase_build::build_web(&app_of(&dir), out.path(), true, &BTreeMap::new()).await.unwrap_err();
+    let text = error.to_string();
+    assert!(text.contains("node_modules/evil/theme.css") && text.contains("secrets.pdf"), "{text}");
+    assert!(!out.path().join("assets").exists() || read_all(out.path()).iter().all(|(_, t)| !t.contains("MARKER_APP_SECRET")));
+}
+
+#[tokio::test]
+async fn a_package_stylesheet_with_its_own_font_builds_and_the_font_is_published_once() {
+    let dir = small_app(
+        &[
+            ("package.json", PLAIN),
+            ("app/_layout.tsx", LAYOUT_WITH_CSS),
+            (
+                "global.css",
+                "@import 'tailwindcss';\n@import 'kit/theme.css';\n@import './styles/part.css';\n.own { background: url(./logo.png) }\n",
+            ),
+            ("node_modules/kit/package.json", "{\"name\": \"kit\"}"),
+            (
+                "node_modules/kit/theme.css",
+                "@font-face { font-family: Kit; src: url('./fonts/a.woff2?v=1#x') format('woff2'); }\n.kit { cursor: url(data:image/png;base64,AA) }\n",
+            ),
+            ("node_modules/kit/fonts/a.woff2", "KITFONT"),
+            ("styles/part.css", ".part { background: url(img/p.png) }\n"),
+        ],
+        false,
+    );
+    std::fs::write(app_of(&dir).join("logo.png"), PNG).unwrap();
+    write(&app_of(&dir), "styles/img/p.png", "PIMAGE");
+    let (output, files, _out) = build(&app_of(&dir)).await.unwrap();
+    let css = stylesheet(&output, &files);
+    let fonts: Vec<&str> =
+        output.files.iter().map(String::as_str).filter(|f| f.starts_with("assets/a-") && f.ends_with(".woff2")).collect();
+    assert_eq!(fonts.len(), 1, "{:?}", output.files);
+    assert!(css.contains(&format!("/{}?v=1#x", fonts[0])), "{css}");
+    assert!(output.files.iter().any(|f| f.starts_with("assets/p-")), "{:?}", output.files);
+    assert!(output.files.iter().any(|f| f.starts_with("assets/logo-")), "{:?}", output.files);
+    assert!(!css.contains("ferrobase-url"), "{css}");
+    assert!(css.contains("data:image/png;base64,AA"), "{css}");
+}
+
 // A whole One build with uniwind.
 
 /// The `react-native` rule of uniwind's Vite plugin: the app's `react-native` is uniwind's web
