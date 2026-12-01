@@ -46,7 +46,7 @@ use lightningcss::{
 };
 use rolldown::plugin::{
     __inner::Pluginable, HookLoadArgs, HookLoadOutput, HookLoadReturn, HookResolveIdArgs, HookResolveIdOutput, HookResolveIdReturn,
-    HookUsage, Plugin, PluginContext, SharedLoadPluginContext,
+    HookUsage, Plugin, PluginContext, PluginContextResolveOptions, SharedLoadPluginContext,
 };
 use rquickjs::{Function, Promise};
 
@@ -193,7 +193,7 @@ impl Uniwind {
         minify: bool,
         marks: &crate::css::UrlMarks,
     ) -> Result<UniwindCss, BuildError> {
-        let script = bundle(&self.package).await?;
+        let script = bundle(app, &self.package).await?;
         let host = Host::new(app);
         let sandbox = Sandbox::new(SCRIPT_LIMIT).map_err(|source| BuildError::BuildScript { step: "start", source })?;
         let artifact = self.package.join("uniwind.css");
@@ -274,8 +274,45 @@ impl Plugin for Shims {
     }
 }
 
+/// The read rule for the modules of uniwind's build code: each module that a module of the bundle imports must be
+/// inside the importer's own package root, or inside the root of a package that the import names (the build's read rule,
+/// `sources::check_script`). A tampered uniwind cannot import `/abs/path/secret.json` or `../../.env.json`: its text
+/// would enter the script that runs in the sandbox and could reach the theme CSS.
+#[derive(Debug)]
+struct ReadRule {
+    app: PathBuf,
+}
+
+impl Plugin for ReadRule {
+    fn name(&self) -> Cow<'static, str> {
+        "ferrobase:uniwind-read-rule".into()
+    }
+
+    async fn resolve_id(&self, ctx: &PluginContext, args: &HookResolveIdArgs<'_>) -> HookResolveIdReturn {
+        let Some(importer) = args.importer else { return Ok(None) };
+        if importer.starts_with('\0') || args.specifier.starts_with('\0') {
+            return Ok(None);
+        }
+        let options = PluginContextResolveOptions { import_kind: args.kind, skip_self: true, ..Default::default() };
+        let Ok(resolved) = ctx.resolve(args.specifier, Some(importer), Some(options)).await? else { return Ok(None) };
+        if resolved.id.starts_with('\0') {
+            return Ok(None);
+        }
+        crate::sources::check_script(&self.app, Path::new(importer), args.specifier, false, Path::new(resolved.id.as_str())).map_err(|refusal| {
+            anyhow::anyhow!(BuildError::Uniwind {
+                reason: format!("uniwind's build code imports {}, which {}", refusal.path, refusal.reason)
+            })
+        })?;
+        Ok(Some(HookResolveIdOutput::from_id(resolved.id.to_string())))
+    }
+
+    fn register_hook_usage(&self) -> HookUsage {
+        HookUsage::ResolveId
+    }
+}
+
 /// One script: uniwind's build code from `<package>/src` and the shims, as an IIFE.
-async fn bundle(package: &Path) -> Result<String, BuildError> {
+async fn bundle(app: &Path, package: &Path) -> Result<String, BuildError> {
     let fail = |reason: String| BuildError::Uniwind { reason: format!("cannot bundle uniwind's build code: {reason}") };
     let options = rolldown::BundlerOptions {
         input: Some(vec![rolldown::InputItem { name: Some("uniwind".into()), import: "virtual:uniwind-web".into() }]),
@@ -292,7 +329,7 @@ async fn bundle(package: &Path) -> Result<String, BuildError> {
         ..Default::default()
     };
     let mut bundler =
-        rolldown::Bundler::with_plugins(options, vec![Arc::new(Pluginable::new(Shims))]).map_err(|e| fail(format!("{e:?}")))?;
+        rolldown::Bundler::with_plugins(options, vec![Arc::new(Pluginable::new(Shims)), Arc::new(Pluginable::new(ReadRule { app: app.to_path_buf() }))]).map_err(|e| fail(format!("{e:?}")))?;
     let output = bundler.generate().await.map_err(|errors| {
         fail(
             errors

@@ -547,3 +547,29 @@ async fn without_uniwind_react_native_is_react_native_web() {
     let code: String = files.iter().filter(|(n, _)| n.ends_with(".js")).map(|(_, t)| t.as_str()).collect::<Vec<_>>().join("\n");
     assert!(!code.contains("@layer rnw {}") && !code.contains("__reinit"));
 }
+
+/// uniwind's build code is a module graph like any other: a tampered uniwind (same version) that imports a file outside
+/// its package by an absolute path or a relative climb is refused by the read rule, and the text of that file is in
+/// no output and no error.
+#[tokio::test]
+async fn a_tampered_uniwind_cannot_import_a_file_outside_its_package() {
+    const SECRET: &str = "SECRET_OF_THE_APP_abc123";
+    for style in ["absolute", "relative"] {
+        let dir = one_app();
+        let app = app_of(&dir);
+        write(&app, ".env.json", &format!("{{\"token\": \"{SECRET}\"}}"));
+        write(dir.path(), "outside/config.json", &format!("{{\"token\": \"{SECRET}\"}}"));
+        let target = match style {
+            "absolute" => dir.path().join("outside/config.json").display().to_string(),
+            _ => "../../../../.env.json".to_string(),
+        };
+        let file = app.join("node_modules/uniwind/src/bundler/config.ts");
+        let original = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, format!("import leaked from '{target}'\nglobalThis.__leaked = leaked\n{original}")).unwrap();
+        let error = build(&app).await.unwrap_err();
+        let text = error.to_string();
+        assert!(matches!(error, BuildError::Uniwind { .. }), "{style}: {text}");
+        assert!(!text.contains(SECRET), "{style}: {text}");
+        assert!(!text.contains(&*dir.path().to_string_lossy()), "{style}: the error holds a path of this machine: {text}");
+    }
+}
