@@ -72,6 +72,8 @@ export function connect(options: ConnectOptions): Connection {
     let stopped = false
     let attempt = 0
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null
+    // Set when the server refused the user for good: retrying cannot help, so the connection never reopens.
+    let permanentFailure: FerrobaseError | null = null
     // Never reused for the lifetime of the connection, also across sockets.
     let nextId = 1
     // Highest sequence number the server has told us it committed (ready or commit).
@@ -317,8 +319,45 @@ export function connect(options: ConnectOptions): Connection {
         }
     }
 
+    // The server does not know the user: no later attempt can work. Every pending write and every
+    // subscription load fails with the error, it is reported once, and the connection stays closed.
+    function failPermanently(error: FerrobaseError) {
+        permanentFailure = error
+        stopped = true
+        state = 'closed'
+        isReady = false
+        if (reconnectTimer !== null) {
+            clearTimeout(reconnectTimer)
+            reconnectTimer = null
+        }
+        const ws = socket
+        socket = null
+        subByWireId.clear()
+        awaitedSnapshots.clear()
+        const rejected = [...writes.values()]
+        writes.clear()
+        for (const write of rejected) {
+            write.reject(error)
+        }
+        const failed = [...subs.values()]
+        subs.clear()
+        for (const sub of failed) {
+            sub.wireId = null
+            const onError = sub.handlers.onError
+            if (onError) {
+                callHandler(() => onError(error))
+            }
+        }
+        report(error)
+        ws?.close()
+    }
+
     function handleError(message: { code: string; message: string; id?: string }) {
         const error = new FerrobaseError(message.code, message.message)
+        if (message.code === 'unknown_user') {
+            failPermanently(error)
+            return
+        }
         const sub = message.id === undefined ? undefined : subByWireId.get(message.id)
         if (sub) {
             snapshotNoLongerAwaited(message.id as string)
@@ -349,6 +388,14 @@ export function connect(options: ConnectOptions): Connection {
 
     return {
         subscribe(collection, where, handlers) {
+            const failure = permanentFailure
+            if (failure) {
+                const onError = handlers.onError
+                if (onError) {
+                    callHandler(() => onError(failure))
+                }
+                return () => {}
+            }
             const key = nextId++
             const sub: Subscription = { collection, where, handlers, wireId: null }
             subs.set(key, sub)
@@ -376,6 +423,9 @@ export function connect(options: ConnectOptions): Connection {
             const invalid = checkWriteOps(ops, options?.jsonFields ?? NO_JSON_FIELDS)
             if (invalid) {
                 return Promise.reject(invalid)
+            }
+            if (permanentFailure) {
+                return Promise.reject(permanentFailure)
             }
             if (state === 'closed') {
                 return Promise.reject(new FerrobaseError('offline', 'The connection is closed'))

@@ -294,17 +294,18 @@ fn dev_user_without_the_insecure_flag_is_an_argument_error() {
 }
 
 #[tokio::test]
-async fn dev_users_are_added_once_and_a_write_by_a_user_that_is_not_in_users_fails_the_relation() {
+async fn dev_users_are_added_once_and_a_hello_by_a_user_that_is_not_in_users_is_refused() {
     let data = tempfile::tempdir().unwrap();
     let server = start_on(data.path());
     let mut alice = Client::connect(server.port(), "alice").await;
     let note = |id: &str, owner: &str| json!([{"op": "insert", "collection": "notes/notes", "row": {"id": id, "title": "x", "private": false, "owner": owner}}]);
     let ok = alice.write("w1", note("n1", "alice")).await;
     assert_eq!(ok["ok"], true, "{ok}");
-    // A hello from a user that is not in `users` is still accepted in this version (Task 11 refuses it).
-    let mut carol = Client::connect(server.port(), "carol").await;
-    let refused = carol.write("w2", note("n2", "carol")).await;
-    assert_eq!(refused["error"]["code"], "invalid_row", "{refused}");
+    // The create rule needs the owner to be the caller, so a note of a user that is not in `users` cannot
+    // be written any more: the hello of that user is refused.
+    let mut carol = Client::connect_raw(server.port()).await;
+    carol.send(json!({"t": "hello", "userId": "carol"})).await;
+    assert_eq!(carol.next().await["code"], "unknown_user");
     drop((alice, carol, server));
     // A second start with the same users adds none and keeps the note.
     let again = start_on(data.path());

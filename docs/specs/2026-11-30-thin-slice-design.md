@@ -143,7 +143,7 @@ Server to client:
 | `writeResult` | `id`, `ok`, `seq` (when ok), `error` `{ code, message }` (when not ok) |
 | `error` | `code`, `message`, `id` (the message that failed, if any) |
 
-Error codes: `invalid_message`, `not_ready`, `unknown_collection`, `invalid_expression`, `rule_denied`, `invalid_row`, `hook_rejected`, `hook_timeout`, `not_found`, `conflict`, `storage`. The client adds codes of its own:
+Error codes: `invalid_message`, `not_ready`, `unknown_user`, `unknown_collection`, `invalid_expression`, `rule_denied`, `invalid_row`, `hook_rejected`, `hook_timeout`, `not_found`, `conflict`, `storage`. The client adds codes of its own:
 
 | Code | Meaning |
 |---|---|
@@ -153,6 +153,7 @@ Error codes: `invalid_message`, `not_ready`, `unknown_collection`, `invalid_expr
 | `unsupported_expression` | A `where` that the client cannot translate to a tree |
 | `invalid_row` | Also from the client: a row value that is not a string, a finite number, a boolean or null. The client does not send that write |
 
+- A `hello` with a user id that is not in `users` gets an `error` with `unknown_user`; the connection stays open and not ready. A second `hello` on a ready connection gets `invalid_message`.
 - A `write` frame that does not parse, but has a string `id`, gets a `writeResult` with `ok: false`: `invalid_row` when a row value is not a scalar, else `invalid_message`. Another frame that does not parse gets an `error` with `invalid_message`, and with the frame's `id` when it has a string `id`. A frame or a write operation with a key that its message does not have does not parse.
 - A subscription sees a row if the `read` rule and its `where` both match.
 - For each changed row and each subscription on that collection, the server checks the old row and the new row: no→yes is `insert`, yes→yes is `update`, yes→no is `delete`.
@@ -166,6 +167,7 @@ Error codes: `invalid_message`, `not_ready`, `unknown_collection`, `invalid_expr
 
 - `connect({ url, userId })` gives a connection that sends `hello`, reconnects, and subscribes again after a reconnect.
 - `ferrobaseCollection({ connection, collection, getKey })` gives TanStack DB collection options with on-demand sync: each `loadSubset` becomes a `sub`; insert, update and delete handlers send a `write` and resolve when the write is settled.
+- When the server answers `hello` with `unknown_user`, the client rejects every pending write and subscription load with that code, reports it once, closes, and does not reconnect. Later writes reject with `unknown_user`.
 - A rejected write throws an error with the server's `code` and `message`; TanStack DB then reverts the optimistic change.
 - When the connection closes, each pending write ends in one of three ways:
   - The server committed it (a `writeResult` with `ok: true` came): it resolves after the reconnect, when the new snapshots are in.

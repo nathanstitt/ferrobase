@@ -338,4 +338,15 @@ describe('connection', () => {
             reporter.mockRestore()
         }
     })
+
+    it('a user that the server does not know gets unknown_user, also for later writes', async () => {
+        const reports: FerrobaseError[] = []
+        const mallory = connect({ url: server.wsUrl, userId: 'mallory', onProtocolError: (error) => reports.push(error) })
+        connections.push(mallory)
+        const isUnknownUser = (error: unknown) => error instanceof FerrobaseError && error.code === 'unknown_user'
+        await expect(mallory.write([{ op: 'insert', collection: 'notes/notes', row: note('n1', 'mallory') }])).rejects.toSatisfy(isUnknownUser)
+        await waitFor(() => mallory.status() === 'closed', 'mallory to be closed')
+        await expect(mallory.write([{ op: 'insert', collection: 'notes/notes', row: note('n2', 'mallory') }])).rejects.toSatisfy(isUnknownUser)
+        expect(reports.map((error) => error.code)).toEqual(['unknown_user'])
+    })
 })

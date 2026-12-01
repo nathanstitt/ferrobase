@@ -23,6 +23,20 @@ pub struct TestServer {
     _dir: tempfile::TempDir,
 }
 
+impl TestServer {
+    /// Adds users to `users`, as `--dev-user` does for the real server. Raw SQL on the writer: no commit goes out.
+    pub fn add_users(&self, ids: &[String]) {
+        let ids = ids.to_vec();
+        self.database
+            .with_writer(move |conn| {
+                for id in ids {
+                    conn.execute("INSERT INTO users (id) VALUES (?1)", [id]).unwrap();
+                }
+            })
+            .unwrap();
+    }
+}
+
 /// The package of the test server's schema: its collections have the addresses `notes/<collection>`.
 pub const PACKAGE: &str = "notes";
 

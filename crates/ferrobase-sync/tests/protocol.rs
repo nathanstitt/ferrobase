@@ -365,9 +365,11 @@ async fn commits_that_wait_behind_a_slow_snapshot_are_not_sent_twice() {
 #[tokio::test]
 async fn a_connection_that_ends_leaves_the_hub() {
     let server = serve().await;
+    let users: Vec<String> = (0..50).map(|n| format!("u{n}")).collect();
+    server.add_users(&users);
     let mut clients = Vec::new();
-    for n in 0..50 {
-        clients.push(Client::connect(server.port, &format!("u{n}")).await);
+    for user in &users {
+        clients.push(Client::connect(server.port, user).await);
     }
     assert_eq!(server.hub.connection_count(), 50);
     drop(clients);
@@ -726,4 +728,114 @@ async fn a_cascaded_row_that_does_not_convert_is_deleted_for_every_subscriber_of
 
     let seq = write_ok(&mut alice, "w2", delete_parent("p1")).await;
     assert_eq!(changes_until_commit(&mut bob, seq).await, vec![frame("all", "delete", "f1"), frame("other", "delete", "f1")]);
+}
+
+async fn hello_error(client: &mut Client, user: &str) -> Value {
+    client.send(json!({"t": "hello", "userId": user})).await;
+    client.next().await
+}
+
+#[tokio::test]
+async fn a_hello_from_an_unknown_user_gets_unknown_user_and_the_connection_stays_not_ready() {
+    let server = serve().await;
+    let mut client = Client::connect_raw(server.port).await;
+    let error = hello_error(&mut client, "mallory").await;
+    assert_eq!((error["t"].as_str(), error["code"].as_str()), (Some("error"), Some("unknown_user")), "{error}");
+    assert_eq!(server.hub.connection_count(), 0);
+    client.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes"})).await;
+    let error = client.next().await;
+    assert_eq!((error["code"].as_str(), error["id"].as_str()), (Some("not_ready"), Some("s1")), "{error}");
+    client.send(json!({"t": "write", "id": "w1", "ops": insert("n1", "a", "mallory", false)})).await;
+    assert_eq!(client.next().await["code"], "not_ready");
+    let ready = hello_error(&mut client, "alice").await;
+    assert_eq!(ready["t"], "ready", "{ready}");
+    assert_eq!(server.hub.connection_count(), 1);
+}
+
+#[tokio::test]
+async fn the_unknown_user_message_is_short_and_has_no_control_characters() {
+    let server = serve().await;
+    let mut client = Client::connect_raw(server.port).await;
+    let id = format!("x\n\u{1b}[31m{}", "y".repeat(500));
+    let error = hello_error(&mut client, &id).await;
+    assert_eq!(error["code"], "unknown_user", "{error}");
+    let message = error["message"].as_str().unwrap();
+    assert!(!message.chars().any(char::is_control), "{message:?}");
+    assert!(message.contains('x'), "{message:?}");
+    assert!(message.chars().count() < 120, "{message:?}");
+    assert!(!message.contains(&"y".repeat(100)), "{message:?}");
+}
+
+#[tokio::test]
+async fn a_second_hello_on_a_ready_connection_is_refused_and_keeps_the_first_user() {
+    let server = serve().await;
+    let mut alice = Client::connect(server.port, "alice").await;
+    let error = hello_error(&mut alice, "bob").await;
+    assert_eq!((error["code"].as_str(), error.get("id")), (Some("invalid_message"), None), "{error}");
+    // The connection still acts as alice: `users` gives her row, not bob's.
+    alice.send(json!({"t": "sub", "id": "s1", "collection": "users"})).await;
+    let snapshot = alice.next().await;
+    let ids: Vec<&Value> = snapshot["rows"].as_array().unwrap().iter().map(|row| &row["id"]).collect();
+    assert_eq!(ids, vec![&json!("alice")], "{snapshot}");
+}
+
+#[tokio::test]
+async fn a_sub_to_users_gives_the_row_of_the_caller_only() {
+    let server = serve().await;
+    let mut alice = Client::connect(server.port, "alice").await;
+    alice.send(json!({"t": "sub", "id": "s1", "collection": "users"})).await;
+    let snapshot = alice.next().await;
+    assert_eq!(snapshot["t"], "snapshot", "{snapshot}");
+    assert_eq!(snapshot["rows"], json!([{"id": "alice", "_version": 1}]), "{snapshot}");
+}
+
+#[tokio::test]
+async fn a_sub_to_users_that_names_another_user_gives_no_row_and_no_error() {
+    let server = serve().await;
+    let mut alice = Client::connect(server.port, "alice").await;
+    let filter = json!({"eq": [{"field": "id"}, {"value": "bob"}]});
+    alice.send(json!({"t": "sub", "id": "s1", "collection": "users", "where": filter})).await;
+    let snapshot = alice.next().await;
+    assert_eq!((snapshot["t"].as_str(), snapshot["rows"].clone()), (Some("snapshot"), json!([])), "{snapshot}");
+}
+
+#[tokio::test]
+async fn a_client_cannot_insert_update_or_delete_a_user() {
+    let server = serve().await;
+    let mut alice = Client::connect(server.port, "alice").await;
+    let attempts = [
+        json!([{"op": "insert", "collection": "users", "row": {"id": "carol"}}]),
+        json!([{"op": "insert", "collection": "users", "row": {"id": "alice"}}]),
+        json!([{"op": "update", "collection": "users", "id": "alice", "set": {}}]),
+        json!([{"op": "delete", "collection": "users", "id": "alice"}]),
+        json!([{"op": "delete", "collection": "users", "id": "bob"}]),
+    ];
+    for (n, ops) in attempts.into_iter().enumerate() {
+        let result = alice.write(&format!("w{n}"), ops).await;
+        assert_eq!((result["ok"].clone(), result["error"]["code"].clone()), (json!(false), json!("rule_denied")), "{n}: {result}");
+    }
+}
+
+#[tokio::test]
+async fn a_change_to_another_users_row_does_not_reach_a_subscription_to_users() {
+    use ferrobase_data::{Change, CollectionName, Commit, OldRow, Value as Data};
+    use std::{collections::BTreeMap, sync::Arc};
+
+    let server = serve().await;
+    let mut alice = Client::connect(server.port, "alice").await;
+    alice.send(json!({"t": "sub", "id": "s1", "collection": "users"})).await;
+    assert_eq!(alice.next().await["t"], "snapshot");
+    let row = |id: &str, version: i64| -> BTreeMap<String, Data> {
+        BTreeMap::from([("id".to_string(), Data::Text(id.to_string())), ("_version".to_string(), Data::Int(version))])
+    };
+    let change =
+        |id: &str| Change { collection: CollectionName::parse("users").unwrap(), old: OldRow::Row(row(id, 1)), new: Some(row(id, 2)) };
+    // No client can change a user, so the commits are given to the hub by hand, as the writer thread does.
+    let on_commit = server.hub.on_commit();
+    on_commit(Arc::new(Commit { seq: 1, changes: vec![change("bob")] }));
+    assert_eq!(alice.next().await, json!({"t": "commit", "seq": 1}));
+    on_commit(Arc::new(Commit { seq: 2, changes: vec![change("alice")] }));
+    let own = alice.next().await;
+    assert_eq!((own["t"].as_str(), own["row"]["id"].as_str()), (Some("change"), Some("alice")), "{own}");
+    assert_eq!(alice.next().await, json!({"t": "commit", "seq": 2}));
 }

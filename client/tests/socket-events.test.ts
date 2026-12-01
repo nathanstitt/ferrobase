@@ -88,4 +88,45 @@ describe('connection events on a fake socket', () => {
         expect(sockets).toHaveLength(2)
         expect(fresh.closeCalls).toBe(0)
     })
+
+    it('an unknown_user error closes the connection for good: no reconnect, one report, every pending call rejected', async () => {
+        vi.useFakeTimers()
+        const fakes = fakeSockets()
+        const reports: unknown[] = []
+        const connection = connect({
+            url: 'ws://fake/ws',
+            userId: 'mallory',
+            webSocketFactory: fakes.factory,
+            onProtocolError: (error) => reports.push(error),
+        })
+        connections.push(connection)
+        const { sockets } = fakes
+        const subscriptionErrors: unknown[] = []
+        connection.subscribe('notes/notes', null, {
+            onSnapshot: () => {},
+            onInsert: () => {},
+            onUpdate: () => {},
+            onDelete: () => {},
+            onError: (error) => subscriptionErrors.push(error),
+        })
+        const pending = connection.write([{ op: 'insert', collection: 'notes/notes', row: note('n1', 'mallory') }])
+        const rejection = expect(pending).rejects.toSatisfy((error: unknown) => error instanceof FerrobaseError && error.code === 'unknown_user')
+        const socket = first(sockets)
+        socket.fireOpen()
+        socket.receive({ t: 'error', code: 'unknown_user', message: 'unknown user "mallory"' })
+        await rejection
+        expect(connection.status()).toBe('closed')
+        expect(reports).toHaveLength(1)
+        expect(reports[0]).toSatisfy((error: unknown) => error instanceof FerrobaseError && error.code === 'unknown_user')
+        expect(subscriptionErrors).toHaveLength(1)
+        expect(socket.closeCalls).toBe(1)
+        socket.fireClose()
+        vi.advanceTimersByTime(LONG_WAIT_MS)
+        expect(sockets).toHaveLength(1)
+        expect(reports).toHaveLength(1)
+        await expect(connection.write([{ op: 'insert', collection: 'notes/notes', row: note('n2', 'mallory') }])).rejects.toSatisfy(
+            (error: unknown) => error instanceof FerrobaseError && error.code === 'unknown_user'
+        )
+        expect(sockets).toHaveLength(1)
+    })
 })
