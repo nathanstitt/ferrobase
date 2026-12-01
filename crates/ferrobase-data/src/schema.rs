@@ -665,6 +665,17 @@ fn check_collection(name: &CollectionName, collection: &Collection) -> Result<()
                 Some(_) if !seen.insert(field_name.as_str()) => {
                     return Err(invalid(Some(field_name), "an index names the field more than once".into()));
                 }
+                // A user who cannot read the field could write a guessed value and learn from `conflict`
+                // that some row holds it.
+                Some(Field { read: Some(_), .. }) if index.unique => {
+                    return Err(invalid(
+                        Some(field_name),
+                        format!(
+                            "the unique index on ({}) holds the field \"{field_name}\", which has a read rule; a unique index cannot hold one (a plain index can)",
+                            index.fields.join(", ")
+                        ),
+                    ));
+                }
                 Some(_) => {}
             }
         }

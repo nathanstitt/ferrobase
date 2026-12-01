@@ -265,6 +265,23 @@ fn an_index_on_a_field_that_does_not_exist_or_on_a_json_field_is_refused() {
     assert!(error.contains("notes/things") && error.contains("\"data\"") && error.contains("json"), "{error}");
 }
 
+/// A user who cannot read a field could write a guessed value and learn from `conflict` that some row
+/// holds it: a unique index cannot hold a field with a read rule. A plain index can.
+#[test]
+fn a_unique_index_on_a_field_with_a_read_rule_is_refused_and_a_plain_one_is_allowed() {
+    let fields = r#""code":{"type":"text","required":false,"read":{"eq":[{"user":"role"},{"value":"admin"}]}},"title":{"type":"text","required":false}"#;
+    let error = refused(&one(fields, r#"{"fields":["title","code"],"unique":true}"#, "null"));
+    assert!(
+        error.contains("notes/things")
+            && error.contains("the unique index on (title, code)")
+            && error.contains("\"code\"")
+            && error.contains("read rule"),
+        "{error}"
+    );
+    Schema::from_compiled(&package("notes"), &one(fields, r#"{"fields":["title","code"],"unique":false}"#, "null")).unwrap();
+    Schema::from_compiled(&package("notes"), &one(fields, r#"{"fields":["title"],"unique":true}"#, "null")).unwrap();
+}
+
 #[test]
 fn two_indexes_on_the_same_ordered_fields_are_refused() {
     let fields = r#""a":{"type":"text","required":false},"b":{"type":"int","required":false}"#;

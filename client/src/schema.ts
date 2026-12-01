@@ -634,6 +634,21 @@ function refuseFieldRulesOnHiddenFields(collectionName: string, fields: Readonly
     }
 }
 
+/**
+ * Refuses, as the server does, a unique index (declared, or from `unique: true` on a field) that holds a field with a
+ * read rule: a user who cannot read the field could write a guessed value and learn from `conflict` that a row holds it.
+ */
+function refuseUniqueOnHiddenFields(collectionName: string, fields: Readonly<Record<string, CompiledField>>, indexes: readonly CompiledIndex[]): void {
+    for (const index of indexes) {
+        const hidden = index.unique ? index.fields.find((name) => fields[name]?.read !== undefined) : undefined
+        if (hidden !== undefined) {
+            throw new Error(
+                `collection "${collectionName}": the unique index on (${index.fields.join(', ')}) holds the field "${hidden}", which has a read rule; a unique index cannot hold one (a plain index can)`
+            )
+        }
+    }
+}
+
 /** `never` when every key of `fieldRules` is a field; else a message, which `defineSchema` refuses. */
 type UnknownRuleKeys<F extends FieldMap, R> = [Exclude<keyof R, keyof F>] extends [never] ? never : 'fieldRules has a key that is not a field'
 
@@ -681,6 +696,7 @@ export function collection<F extends FieldMap, R = {}>(options: CollectionOption
             }
         }
         refuseFieldRulesOnHiddenFields(name, fields)
+        refuseUniqueOnHiddenFields(name, fields, indexes)
         return compiled
     }
     const definition = { compile }

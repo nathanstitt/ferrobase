@@ -767,6 +767,29 @@ describe('field rules', () => {
         expect(compiled.collections.people?.fields.salary?.write).toEqual({ eq: [{ field: 'name' }, { value: 'x' }] })
     })
 
+    it('refuses a unique index on a field with a read rule, from unique: true or from an index, and allows a plain index', () => {
+        const hidden = { code: { read: admin } }
+        expect(() => defineSchema({ things: collection({ fields: { code: text({ unique: true }), title: text() }, fieldRules: hidden }) })).toThrow(
+            /collection "things": the unique index on \(code\) holds the field "code", which has a read rule; a unique index cannot hold one \(a plain index can\)/
+        )
+        expect(() =>
+            defineSchema({
+                things: collection({ fields: { code: text(), title: text() }, indexes: [{ fields: ['title', 'code'], unique: true }], fieldRules: hidden }),
+            })
+        ).toThrow(/collection "things": the unique index on \(title, code\) holds the field "code"/)
+        const { compiled } = defineSchema({
+            things: collection({
+                fields: { code: text(), title: text({ unique: true }) },
+                indexes: [{ fields: ['title', 'code'] }],
+                fieldRules: hidden,
+            }),
+        })
+        expect(compiled.collections.things?.indexes).toEqual([
+            { fields: ['title', 'code'], unique: false },
+            { fields: ['title'], unique: true },
+        ])
+    })
+
     it('throws when a field rule returns something that is not an expression', () => {
         expect(() => defineSchema({ people: collection({ fields: { name: text() }, fieldRules: { name: { read: () => true as never } } }) })).toThrow(
             /collection \"people\": the name\.read rule must return an expression/
