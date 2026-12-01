@@ -160,6 +160,46 @@ pub(crate) fn check_read(app: &Path, importer: &Path, specifier: &str, target: &
     Err(Refusal { path: display(app, &canonical), reason: reason.into() })
 }
 
+/// Whether a module file is one that no import may load: a name that starts with a dot and has no
+/// extension (`.env`, `.npmrc`, `.netrc`). Its text can be valid JavaScript, and it is never code.
+pub(crate) fn is_hidden_without_extension(file: &Path) -> bool {
+    file.file_name().is_some_and(|name| {
+        let name = name.to_string_lossy();
+        name.starts_with('.') && Path::new(&*name).extension().is_none()
+    })
+}
+
+/// The read rule for a script that an import resolved to: [`check_read`], and a hidden file with no
+/// extension is refused whoever imports it. An import by a tsconfig alias (`by_alias`) from app code is allowed. A bare specifier whose target is a file of an installed
+/// package is also allowed when the package is not the one that the name finds from the importer: the
+/// resolver's `alias` and `browser` map one package to another (`react-native` to `react-native-web`).
+///
+/// # Errors
+///
+/// A [`Refusal`] that names the target.
+pub(crate) fn check_script(app: &Path, importer: &Path, specifier: &str, by_alias: bool, target: &Path) -> Result<PathBuf, Refusal> {
+    let canonical =
+        target.canonicalize().map_err(|_| Refusal { path: display(app, &normalize(target)), reason: "does not exist".into() })?;
+    if is_hidden_without_extension(&canonical) {
+        return Err(Refusal {
+            path: display(app, &canonical),
+            reason: "is a hidden file with no extension; it is no script and no import may load it".into(),
+        });
+    }
+    // A tsconfig `paths` alias from app code: its targets were checked to be inside the app (a link into
+    // `node_modules` that leads out of it is the app's own choice).
+    if by_alias && is_app_file(app, &importer.canonicalize().unwrap_or_else(|_| importer.to_path_buf())) {
+        return Ok(canonical);
+    }
+    match check_read(app, importer, specifier, target) {
+        Ok(path) => Ok(path),
+        Err(refusal) => {
+            let installed = canonical.components().any(|c| c.as_os_str() == "node_modules") && own_package_root(&canonical).is_some();
+            if package_name(specifier).is_some() && installed { Ok(canonical) } else { Err(refusal) }
+        }
+    }
+}
+
 /// Checks a read that build code in QuickJS asks for (`crate::uniwind`): the canonical path must be
 /// inside the app directory (not a hidden file or directory, except pnpm's `.pnpm`), or inside the root of a package of the app's `node_modules` (made
 /// canonical, so a linked package's real root counts). Returns the canonical path.

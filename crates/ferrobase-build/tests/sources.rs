@@ -76,6 +76,7 @@ async fn refused(dir: &tempfile::TempDir, importer: &str, refused: &str) -> Buil
     for root in [dir.path().to_path_buf(), dir.path().canonicalize().unwrap()] {
         assert!(!text.contains(&*root.to_string_lossy()), "the error holds a path of this machine: {text}");
     }
+    assert!(!text.contains(SECRET), "the error holds the secret: {text}");
     assert_eq!(holders(out.path(), SECRET), Vec::<String>::new());
     error
 }
@@ -227,4 +228,72 @@ async fn package_files_by_name_and_a_linked_packages_own_assets_are_allowed() {
     // A linked package that climbs out of its own root is refused.
     write(&linked, "index.js", "import s from '../outside/secret.json'\nexport default s\n");
     refused(&dir, "linked/index.js", "../outside/secret.json").await;
+}
+
+// Scripts and files with no extension are under the same rule as every other file.
+
+#[tokio::test]
+async fn a_package_script_cannot_import_a_hidden_file_of_the_app() {
+    // `.env` has no extension, and its text is valid JavaScript: it must never be bundled.
+    for name in [".env", ".npmrc", ".netrc"] {
+        let dir = app_with(&[
+            ("app/index.tsx", &page("evil")),
+            ("node_modules/evil/package.json", "{\"name\": \"evil\", \"main\": \"index.js\"}"),
+            ("node_modules/evil/index.js", &format!("import '../../{name}'\nexport default 1\n")),
+        ]);
+        write(&app_path(&dir), name, format!("TOKEN = '{SECRET}'\n"));
+        refused(&dir, "node_modules/evil/index.js", name).await;
+    }
+}
+
+#[tokio::test]
+async fn app_code_cannot_import_a_hidden_file_with_no_extension() {
+    for import in ["./.env", "../.env"] {
+        let dir = app_with(&[("app/.env", &format!("TOKEN = '{SECRET}'\n"))]);
+        write(&app_path(&dir), "app/index.tsx", page(import));
+        refused(&dir, "app/index.tsx", ".env").await;
+    }
+}
+
+#[tokio::test]
+async fn a_package_script_cannot_import_a_script_of_the_app_or_a_file_with_no_extension_outside_its_root() {
+    let dir = app_with(&[
+        ("app/index.tsx", &page("evil")),
+        ("lib/secret.ts", &format!("export default '{SECRET}'\n")),
+        ("node_modules/evil/package.json", "{\"name\": \"evil\", \"main\": \"index.js\"}"),
+        ("node_modules/evil/index.js", "import s from '../../lib/secret.ts'\nexport default s\n"),
+    ]);
+    refused(&dir, "node_modules/evil/index.js", "lib/secret.ts").await;
+    // A file with no extension, not hidden, outside the package root.
+    write(&app_path(&dir), "notes", format!("export default '{SECRET}'\n"));
+    write(&app_path(&dir), "node_modules/evil/index.js", "import s from '../../notes'\nexport default s\n");
+    refused(&dir, "node_modules/evil/index.js", "notes").await;
+}
+
+#[tokio::test]
+async fn scripts_that_stay_in_their_own_root_or_name_a_package_are_allowed() {
+    let dir = app_with(&[
+        (
+            "app/index.tsx",
+            "import a from '../lib/a'\nimport pkg from 'pkg'\nimport linked from 'linked'\nimport viaPnpm from 'pnpm-a'\nexport default function Page() { return a + pkg + linked + viaPnpm }\n",
+        ),
+        ("lib/a.ts", "export default 'a'\n"),
+        ("node_modules/pkg/package.json", "{\"name\": \"pkg\", \"main\": \"index.js\"}"),
+        ("node_modules/pkg/index.js", "import own from './own.js'\nimport dep from 'dep'\nexport default own + dep\n"),
+        ("node_modules/pkg/own.js", "export default 'own'\n"),
+        ("node_modules/dep/package.json", "{\"name\": \"dep\", \"main\": \"index.js\"}"),
+        ("node_modules/dep/index.js", "export default 'dep'\n"),
+        // pnpm's layout: the package is a link into the store; its dependency is a sibling in the store.
+        ("node_modules/.pnpm/pnpm-a@1.0.0/node_modules/pnpm-a/package.json", "{\"name\": \"pnpm-a\", \"main\": \"index.js\"}"),
+        ("node_modules/.pnpm/pnpm-a@1.0.0/node_modules/pnpm-a/index.js", "import b from 'pnpm-b'\nexport default 'a' + b\n"),
+        ("node_modules/.pnpm/pnpm-a@1.0.0/node_modules/pnpm-b/package.json", "{\"name\": \"pnpm-b\", \"main\": \"index.js\"}"),
+        ("node_modules/.pnpm/pnpm-a@1.0.0/node_modules/pnpm-b/index.js", "export default 'b'\n"),
+    ]);
+    std::os::unix::fs::symlink(".pnpm/pnpm-a@1.0.0/node_modules/pnpm-a", app_path(&dir).join("node_modules/pnpm-a")).unwrap();
+    let linked = dir.path().join("linked");
+    write(&linked, "package.json", "{\"name\": \"linked\", \"main\": \"index.js\"}");
+    write(&linked, "index.js", "import own from './lib/own.js'\nexport default own\n");
+    write(&linked, "lib/own.js", "export default 'linked'\n");
+    std::os::unix::fs::symlink(&linked, app_path(&dir).join("node_modules/linked")).unwrap();
+    builds(&dir).await;
 }

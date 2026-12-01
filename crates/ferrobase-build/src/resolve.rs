@@ -203,6 +203,12 @@ impl Tsconfig {
         Some((key.clone(), tried))
     }
 
+    /// Whether `specifier` matches a `paths` alias of the tsconfig. The targets of the aliases are checked at load
+    /// to be inside the app, so an alias import from app code needs no other check of its target's place.
+    pub(crate) fn has_alias(&self, specifier: &str) -> bool {
+        self.matched_alias(specifier).is_some()
+    }
+
     /// The paths that `baseUrl` maps a bare `specifier` to, when there is a `baseUrl`.
     fn base_url_candidate(&self, specifier: &str) -> Option<String> {
         self.config.compiler_options.base_url.as_ref().map(|base| relative(&self.app, &base.join(specifier)))

@@ -27,7 +27,7 @@ use crate::error::{BuildError, io};
 use crate::public::copy_public;
 use crate::resolve::{Tsconfig, explain_unresolved, web_resolve_options};
 use crate::routes::{RouteScan, chunk_name, route_table_files, route_table_module, scan_routes};
-use crate::sources::{Refusal, check_read, display, path_from};
+use crate::sources::{Refusal, check_read, check_script, display, is_hidden_without_extension, path_from};
 use crate::tailwind::{self, TAILWIND_VERSION, check_version};
 use crate::uniwind::Uniwind;
 
@@ -334,7 +334,22 @@ impl Plugin for OneEntryPlugin {
         let (path, query) = split_query(args.specifier);
         let url_form = query == "url" && (extension(path) == "css" || is_asset_extension(&extension(path)));
         let specifier = if url_form { path } else { args.specifier };
-        match ctx.resolve(specifier, Some(importer), Some(options)).await? {
+        let resolution = ctx.resolve(specifier, Some(importer), Some(options)).await?;
+        // The read rule covers every real file, scripts included: a script is no exception (an extensionless
+        // file such as `.env` is valid JavaScript). The server-code guard below speaks first for a server file.
+        if let Ok(resolved) = &resolution
+            && !importer.starts_with('\0')
+            && !resolved.id.starts_with('\0')
+            && is_script(resolved.id.as_str())
+            && !self.is_server_file(resolved.id.as_str())
+        {
+            let (importer_file, _) = split_query(importer);
+            let (file, _) = split_query(resolved.id.as_str());
+            let by_alias = self.tsconfig.as_ref().is_some_and(|t| t.has_alias(args.specifier));
+            check_script(&self.app, Path::new(importer_file), split_query(args.specifier).0, by_alias, Path::new(file))
+                .map_err(|refusal| self.refused_file(importer, args.specifier, refusal))?;
+        }
+        match resolution {
             Ok(resolved) if self.is_server_file(resolved.id.as_str()) => Err(self.refuse(importer, args.specifier)),
             Ok(resolved) if !importer.starts_with('\0') && !resolved.id.starts_with('\0') && !is_script(resolved.id.as_str()) => {
                 let id = self.checked_file(importer, args.specifier, resolved.id.as_str())?;
@@ -373,6 +388,17 @@ impl Plugin for OneEntryPlugin {
         }
         let (file, query) = split_query(args.id);
         let ext = extension(file);
+        // The second line of the read rule: no hidden file with no extension is ever loaded.
+        if !args.id.starts_with('\0') && is_hidden_without_extension(Path::new(file)) {
+            return Err(self.refused_file(
+                "(no importer)",
+                args.id,
+                Refusal {
+                    path: display(&self.app, Path::new(file)),
+                    reason: "is a hidden file with no extension; it is no script and no import may load it".into(),
+                },
+            ));
+        }
         if !args.id.starts_with('\0') && (ext == "css" || is_asset_extension(&ext)) {
             if ext == "css" && query.is_empty() {
                 // Out of the JS graph: the stylesheet is built from the list of files, after the bundle.
