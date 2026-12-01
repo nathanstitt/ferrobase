@@ -443,13 +443,31 @@ fn down_refuses_the_core_package_and_an_unknown_target() {
     unknown.assert_code(1);
     assert_eq!(unknown.json()["status"], "error");
     assert!(unknown.stderr.contains("0007_nothing"), "{}", unknown.stderr);
-    // `--to none` reverses every migration of the package, and the name with `.sql` is accepted.
+    // `--to none` reverses every migration of the package.
     let all = migrate("down", app.path(), &["--data", text(data.path()), "--package", "notes", "--to", "none", "--json"]);
     all.assert_code(0);
     assert_eq!(all.json(), json!({"status": "reversed", "package": "notes", "reversed": ["0001_init.sql"]}));
     let nothing = migrate("down", app.path(), &["--data", text(data.path()), "--package", "notes", "--to", "none"]);
     nothing.assert_code(0);
     assert_eq!(nothing.stdout, "nothing to reverse\n");
+}
+
+#[test]
+fn down_takes_the_target_with_or_without_the_sql_suffix() {
+    let app = example_copy();
+    add_pinned(app.path());
+    generate(app.path(), &["--name", "add_pinned"]).assert_code(0);
+    for target in ["0001_init.sql", "0001_init"] {
+        let data = tempfile::tempdir().unwrap();
+        drop(start_app(app.path(), data.path()));
+        let reversed = migrate("down", app.path(), &["--data", text(data.path()), "--package", "notes", "--to", target, "--json"]);
+        reversed.assert_code(0);
+        assert_eq!(
+            reversed.json(),
+            json!({"status": "reversed", "package": "notes", "reversed": ["0002_add_pinned.sql"]}),
+            "--to {target}"
+        );
+    }
 }
 
 // ---- the workflow ----
