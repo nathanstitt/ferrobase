@@ -862,6 +862,15 @@ fn a_field_rule_that_names_a_field_with_a_read_rule_is_refused() {
         error.contains("notes/people") && error.contains("rule \"name.read\"") && error.contains("names the field \"salary\""),
         "{error}"
     );
+    // a write rule on another field that names salary
+    let fields = format!(
+        r#""name":{{"type":"text","required":true,"write":{{"eq":[{{"field":"salary"}},{{"value":1}}]}}}},"salary":{{"type":"int","required":false,"read":{admin}}}"#
+    );
+    let error = refused(&compiled(&[("people", with_rules(&fields, ["null", "null", "null", "null"]))]));
+    assert!(
+        error.contains("notes/people") && error.contains("rule \"name.write\"") && error.contains("names the field \"salary\""),
+        "{error}"
+    );
 }
 
 #[test]

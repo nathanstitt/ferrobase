@@ -236,14 +236,14 @@ fn a_value_is_compared_after_normalization() {
 }
 
 #[test]
-fn a_json_value_is_compared_as_json_key_order_does_not_count_and_a_number_keeps_its_text() {
+fn a_json_value_is_compared_by_value_key_order_and_number_text_do_not_count() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
     sample(&db);
     let reordered: serde_json::Value = serde_json::from_str(r#"{"b": [1, 2], "a": 1}"#).unwrap();
     db.write(&alice(), vec![update("p1", &[("meta", Value::Json(reordered))])]).unwrap();
     let other_number: serde_json::Value = serde_json::from_str(r#"{"a": 1.0, "b": [1, 2]}"#).unwrap();
-    assert_eq!(db.write(&alice(), vec![update("p1", &[("meta", Value::Json(other_number))])]).unwrap_err(), denied("meta"));
+    db.write(&alice(), vec![update("p1", &[("meta", Value::Json(other_number))])]).unwrap();
     assert_eq!(db.write(&alice(), vec![update("p1", &[("meta", Value::Json(json!({"a": 2})))])]).unwrap_err(), denied("meta"));
 }
 
@@ -319,4 +319,134 @@ fn a_batch_with_one_denied_field_stores_nothing() {
     assert_eq!(db.seq().unwrap(), seq);
     assert_eq!(stored(&db, "p1").unwrap()["title"], text("a"));
     assert!(stored(&db, "p9").is_none());
+}
+
+/// `tasks`: only the owner reads a task; a worker updates every task; only an admin changes `status`
+/// (which has no read rule). `shared`: the same, but a user reads a row when a `members` row links the
+/// user to the row's project (a read rule with `exists`).
+const UNREADABLE: &str = r#"{
+    "formatVersion": 2,
+    "collections": {
+        "members": {
+            "fields": { "project": { "type": "text", "required": true }, "user": { "type": "text", "required": true } },
+            "indexes": [],
+            "rules": { "read": { "and": [] }, "create": { "and": [] }, "update": null, "delete": null }
+        },
+        "tasks": {
+            "fields": {
+                "owner": { "type": "text", "required": true },
+                "status": { "type": "text", "required": true, "write": { "eq": [{ "user": "role" }, { "value": "admin" }] } }
+            },
+            "indexes": [],
+            "rules": {
+                "read": { "eq": [{ "field": "owner" }, { "user": "id" }] },
+                "create": { "and": [] },
+                "update": { "or": [{ "eq": [{ "user": "role" }, { "value": "worker" }] }, { "eq": [{ "user": "role" }, { "value": "admin" }] }] },
+                "delete": null
+            }
+        },
+        "shared": {
+            "fields": {
+                "project": { "type": "text", "required": true },
+                "status": { "type": "text", "required": true, "write": { "eq": [{ "user": "role" }, { "value": "admin" }] } }
+            },
+            "indexes": [],
+            "rules": {
+                "read": { "exists": { "collection": "members", "where": [[{ "other": "project" }, { "field": "project" }], [{ "other": "user" }, { "user": "id" }]] } },
+                "create": { "and": [] },
+                "update": { "or": [{ "eq": [{ "user": "role" }, { "value": "worker" }] }, { "eq": [{ "user": "role" }, { "value": "admin" }] }] },
+                "delete": null
+            }
+        }
+    }
+}"#;
+
+fn unreadable_db(dir: &Path) -> Database {
+    let schema = Schema::from_compiled(&PackageName::parse("app").unwrap(), UNREADABLE).unwrap();
+    let ddl = support::ddl(&schema);
+    let db = Database::open(&dir.join("data"), schema, Options::default()).unwrap();
+    db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
+    db
+}
+
+fn in_app(collection: &str) -> CollectionName {
+    CollectionName::parse(&format!("app/{collection}")).unwrap()
+}
+
+fn set_status(collection: &str, id: &str, status: &str) -> Op {
+    Op::Update { collection: in_app(collection), id: id.into(), set: row(&[("status", text(status))]) }
+}
+
+fn worker(id: &str) -> User {
+    User { id: id.into(), role: "worker".into() }
+}
+
+/// For a user who cannot read the stored row, each write-protected field in `set` is checked whatever its
+/// value: else "same value passes, another value is denied" tells the user the stored value of a field of
+/// a row that the user cannot read, even when the field has no read rule of its own.
+fn assert_no_leak(db: &Database, collection: &str, id: &str) {
+    let same = db.write(&worker("bob"), vec![set_status(collection, id, "done")]).unwrap_err();
+    let other = db.write(&worker("bob"), vec![set_status(collection, id, "open")]).unwrap_err();
+    let expected = WriteError::FieldDenied { collection: in_app(collection), field: "status".into() };
+    assert_eq!((&same, &other), (&expected, &expected));
+    assert_eq!(same.to_string(), other.to_string());
+    assert_eq!(same.code(), "rule_denied");
+    db.write(&carol(), vec![set_status(collection, id, "open")]).unwrap();
+}
+
+#[test]
+fn a_user_who_cannot_read_the_row_gets_the_same_denial_for_the_stored_value_and_another_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = unreadable_db(dir.path());
+    let t1 =
+        Op::Insert { collection: in_app("tasks"), row: row(&[("id", text("t1")), ("owner", text("alice")), ("status", text("done"))]) };
+    db.write(&carol(), vec![t1]).unwrap();
+    assert_no_leak(&db, "tasks", "t1");
+}
+
+#[test]
+fn a_user_who_cannot_read_the_row_by_an_exists_read_rule_gets_the_same_denial_for_each_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = unreadable_db(dir.path());
+    let s1 =
+        Op::Insert { collection: in_app("shared"), row: row(&[("id", text("s1")), ("project", text("p1")), ("status", text("done"))]) };
+    // alice is a member of p1; bob is a member of p2 only
+    let alice_in_p1 =
+        Op::Insert { collection: in_app("members"), row: row(&[("id", text("m1")), ("project", text("p1")), ("user", text("alice"))]) };
+    let bob_in_p2 =
+        Op::Insert { collection: in_app("members"), row: row(&[("id", text("m2")), ("project", text("p2")), ("user", text("bob"))]) };
+    db.write(&carol(), vec![s1, alice_in_p1, bob_in_p2]).unwrap();
+    assert_no_leak(&db, "shared", "s1");
+    // a worker who can read the row keeps the write-back: the stored value passes, another is denied
+    let back = Op::Update { collection: in_app("shared"), id: "s1".into(), set: row(&[("status", text("open"))]) };
+    db.write(&worker("alice"), vec![back]).unwrap();
+    let error = db.write(&worker("alice"), vec![set_status("shared", "s1", "closed")]).unwrap_err();
+    assert_eq!(error, WriteError::FieldDenied { collection: in_app("shared"), field: "status".into() });
+}
+
+#[test]
+fn a_user_who_can_read_the_row_writes_back_the_stored_value_of_a_field_without_a_read_rule() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = unreadable_db(dir.path());
+    let t1 = Op::Insert { collection: in_app("tasks"), row: row(&[("id", text("t1")), ("owner", text("bob")), ("status", text("done"))]) };
+    db.write(&carol(), vec![t1]).unwrap();
+    db.write(&worker("bob"), vec![set_status("tasks", "t1", "done")]).unwrap();
+    let error = db.write(&worker("bob"), vec![set_status("tasks", "t1", "open")]).unwrap_err();
+    assert_eq!(error, WriteError::FieldDenied { collection: in_app("tasks"), field: "status".into() });
+}
+
+#[test]
+fn a_json_value_written_back_with_other_number_text_is_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let stored_meta: serde_json::Value = serde_json::from_str(r#"{"a": 1.50, "b": [1.0, 2]}"#).unwrap();
+    let p1 = insert(&[("id", text("p1")), ("owner", text("alice")), ("title", text("a")), ("meta", Value::Json(stored_meta))]);
+    db.write(&carol(), vec![p1]).unwrap();
+    // what a JavaScript client sends back for the row that it read
+    let sent_back: serde_json::Value = serde_json::from_str(r#"{"a": 1.5, "b": [1, 2.0]}"#).unwrap();
+    db.write(&alice(), vec![update("p1", &[("meta", Value::Json(sent_back))])]).unwrap();
+    let changed: serde_json::Value = serde_json::from_str(r#"{"a": 1.6, "b": [1, 2]}"#).unwrap();
+    assert_eq!(db.write(&alice(), vec![update("p1", &[("meta", Value::Json(changed))])]).unwrap_err(), denied("meta"));
+    let fewer: serde_json::Value = serde_json::from_str(r#"{"a": 1.5}"#).unwrap();
+    assert_eq!(db.write(&alice(), vec![update("p1", &[("meta", Value::Json(fewer))])]).unwrap_err(), denied("meta"));
 }

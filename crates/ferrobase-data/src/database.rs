@@ -513,27 +513,77 @@ fn check_field_writes<'a>(
 }
 
 /// The fields of `set` (normalized) whose write rule an update must check, in name order: each field
-/// with a write rule whose value in `set` differs from the stored value. "Differs" is `Value`
-/// inequality after normalization: an integer sent for a real field equals the same real, and two
-/// `json` values compare as JSON (the key order of an object does not count; a number keeps its text,
-/// so `1` and `1.0` differ). For a field that `user` cannot read in the stored row (`visible_fields`),
-/// the test is "present in `set`", whatever the value: else the answer would tell whether a sent value
-/// equals the hidden one.
-fn update_changes<'a>(spec: &Collection, set: &'a Row, old: &Row, user: &User) -> Vec<&'a str> {
+/// with a write rule whose value in `set` differs from the stored value (`same_value`).
+///
+/// The comparison with the stored value is an answer about that value, so it is made only for a value
+/// that `user` can read. When `user` cannot read the stored row (its read rule is false, or the
+/// collection has none), every field in `set` that has a write rule is checked, whatever the value:
+/// else "the stored value passes, another value is denied" would tell a user the value of a field of a
+/// row that the user cannot read, also of a field with no read rule of its own. When the row is
+/// readable, the same holds for each field that `user` cannot read in it (`visible_fields`). The read
+/// rule runs (with `rule_passes`, and so as a query when it has `exists`) only when `set` names a field
+/// with a write rule. In the read rule an `exists` counts the row itself, as in every read.
+fn update_changes<'a>(
+    conn: &Connection,
+    schema: &Schema,
+    collection: &CollectionName,
+    spec: &Collection,
+    set: &'a Row,
+    old: &Row,
+    user: &User,
+) -> Result<Vec<&'a str>, WriteError> {
     let protected: Vec<(&'a str, &'a Value)> =
         set.iter().filter(|(name, _)| write_rule(spec, name).is_some()).map(|(name, value)| (name.as_str(), value)).collect();
     if protected.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
+    }
+    let readable = match spec.rules.read.as_ref() {
+        Some(rule) => rule_passes(conn, schema, collection, rule, user, old, None)?,
+        None => false,
+    };
+    if !readable {
+        return Ok(protected.into_iter().map(|(name, _)| name).collect());
     }
     let visible = spec.visible_fields(old, user);
-    protected.into_iter().filter(|(name, value)| !visible.contains(name) || old.get(*name) != Some(*value)).map(|(name, _)| name).collect()
+    Ok(protected
+        .into_iter()
+        .filter(|(name, value)| !visible.contains(name) || !old.get(*name).is_some_and(|stored| same_value(stored, value)))
+        .map(|(name, _)| name)
+        .collect())
+}
+
+/// Whether two normalized values are the same for a field write rule: `Value` equality (an integer sent
+/// for a real field is normalized to the same real), except that two `json` values compare by value
+/// (`same_json`), so that a row that a JavaScript client read and sends back unchanged is unchanged.
+fn same_value(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Json(a), Value::Json(b)) => same_json(a, b),
+        _ => a == b,
+    }
+}
+
+/// Structural equality of two JSON values in which two numbers are equal when they denote the same
+/// number, whatever their text: both are the same integer, or both parse to the same `f64` (`1.50` and
+/// `1.5`, `1` and `1.0`). The key order of an object does not count.
+fn same_json(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    use serde_json::Value as J;
+    match (a, b) {
+        (J::Number(x), J::Number(y)) => match (x.as_i128(), y.as_i128()) {
+            (Some(x), Some(y)) => x == y,
+            _ => x.as_f64().zip(y.as_f64()).is_some_and(|(x, y)| x == y),
+        },
+        (J::Array(x), J::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(x, y)| same_json(x, y)),
+        (J::Object(x), J::Object(y)) => x.len() == y.len() && x.iter().all(|(key, x)| y.get(key).is_some_and(|y| same_json(x, y))),
+        _ => a == b,
+    }
 }
 
 /// The fields that an insert sent (`sent`, the keys before defaults) whose write rule it must check, in
 /// name order: each field with a write rule whose value in the new row (normalized) differs from the
 /// value that the server would fill when the field is left out (`apply_defaults`: the default, else null
 /// for a field that can hold null). A required field with no default has no such value: its rule is
-/// checked whenever it is sent. There is no stored row, so nothing hidden can leak.
+/// checked whenever it is sent. "Differs" is `same_value`. The comparison is with the default of the
+/// schema, which every user knows, and not with a stored row, so nothing hidden can leak.
 fn insert_changes<'a>(spec: &Collection, sent: &'a BTreeSet<String>, row: &Row) -> Vec<&'a str> {
     sent.iter()
         .filter(|name| {
@@ -542,7 +592,11 @@ fn insert_changes<'a>(spec: &Collection, sent: &'a BTreeSet<String>, row: &Row) 
                 Some(default) => Some(normalize_value(&field.field_type, default.clone())),
                 None => field.nullable().then_some(Value::Null),
             };
-            field.write.is_some() && filled.as_ref() != row.get(name.as_str())
+            let differs = match (filled.as_ref(), row.get(name.as_str())) {
+                (Some(filled), Some(value)) => !same_value(filled, value),
+                (filled, value) => filled != value,
+            };
+            field.write.is_some() && differs
         })
         .map(String::as_str)
         .collect()
@@ -818,7 +872,7 @@ fn apply(conn: &Connection, schema: &Schema, hooks: &mut dyn Hooks, user: &User,
             allow(conn, schema, &collection, "update", spec.rules.update.as_ref(), &new, user, Some(&id))?;
             // The field write rules come after both row-rule checks, so that a user who cannot update the
             // row learns nothing from them; they judge the stored row. Then the type check of `set`.
-            check_field_writes(&collection, spec, update_changes(spec, &set, &old, user), &old, user)?;
+            check_field_writes(&collection, spec, update_changes(conn, schema, &collection, spec, &set, &old, user)?, &old, user)?;
             check_types(&collection, spec, &set, false)?;
             let mut new = run_hook(|| hooks.before_update(&collection, new, &old))?;
             normalize(spec, &mut new);
