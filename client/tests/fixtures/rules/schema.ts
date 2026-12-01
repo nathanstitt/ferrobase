@@ -47,7 +47,9 @@ const reports = collection({
     },
 })
 
-// Everyone reads and updates every staff row. Only the owner and an admin read `salary`; only an admin changes it.
+// Everyone reads and updates every staff row. Only the owner and an admin read `salary`; only an admin
+// changes it. `owner` decides who reads `salary`, so only an admin changes `owner` too: else any user
+// could set the owner to herself and read the salary.
 const staff = collection({
     fields: {
         title: text({ required: true }),
@@ -55,6 +57,7 @@ const staff = collection({
         salary: int(),
     },
     fieldRules: {
+        owner: { write: isAdmin },
         salary: { read: (row) => or(eq(row.owner, user.id), isAdmin()), write: isAdmin },
     },
     rules: { read: () => and(), create: () => and(), update: () => and(), delete: () => and() },

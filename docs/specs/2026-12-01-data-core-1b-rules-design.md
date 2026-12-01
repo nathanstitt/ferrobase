@@ -80,6 +80,8 @@ collection({
 - `id` has no field rules.
 - A field rule (read or write) cannot name a field that has a read rule, itself included: such a rule would show or hide its field, or allow or deny a write, by a hidden value, and so leak a predicate on it. A field rule names only `id`, fields without a read rule, and the user's id and role; row rules may name any field. (So "only the owner may change `locked`" needs an `owner` field without a read rule.)
 
+- A field that a field read rule names decides who can read the protected field, so it needs its own write protection: a field write rule, or an update rule that keeps it. (With `salary.read = owner or admin` and an update rule that lets any user change `owner`, any user can set `owner` to the own id and then read `salary`.) Schema validation cannot decide this in general, so it gives no warning.
+
 ### Field read rule
 
 - A user who fails the rule for a row does not get that field: the key is absent from the row in a snapshot and in a change frame.

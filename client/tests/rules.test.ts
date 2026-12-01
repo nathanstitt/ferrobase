@@ -123,7 +123,7 @@ describe('rules', () => {
         void unused
     })
 
-    it('a field read rule: the owner and an admin get the value, another member does not get the key, and a change of owner moves it', async () => {
+    it('a field read rule: the owner and an admin get the value, another member does not get the key, a member cannot take the row, and an admin\'s change of owner moves it', async () => {
         const dave = staffFor('dave').rows
         const erin = staffFor('erin').rows
         const frank = staffFor('frank').rows
@@ -146,11 +146,21 @@ describe('rules', () => {
         expect(late.toArray).toHaveLength(1)
         expect('salary' in (late.toArray[0] ?? {})).toBe(false)
 
-        await erin.update('s1', (draft) => {
+        // The bypass: a member who sets the owner to herself would then read the salary. The field that
+        // the read rule names has its own write rule, so the take is denied and names that field.
+        const taken = frank.update('s1', (draft) => {
+            draft.owner = 'frank'
+        })
+        await expect(taken.isPersisted.promise).rejects.toSatisfy(isDenied('owner'))
+        await waitFor(() => views.frank.toArray[0]?.owner === 'erin', 'the take to roll back')
+        expect('salary' in (views.frank.toArray[0] ?? {})).toBe(false)
+
+        await dave.update('s1', (draft) => {
             draft.owner = 'frank'
         }).isPersisted.promise
         await waitFor(() => views.frank.toArray[0]?.salary === 5000, 'frank to gain the salary')
         await waitFor(() => views.erin.toArray[0]?.owner === 'frank' && !('salary' in (views.erin.toArray[0] ?? {})), 'the salary to leave erin\'s row')
+        await waitFor(() => views.dave.toArray[0]?.owner === 'frank', 'the admin\'s own view to show the new owner')
         expect(views.dave.toArray[0]).toMatchObject({ owner: 'frank', salary: 5000 })
     })
 

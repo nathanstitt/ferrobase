@@ -121,23 +121,29 @@ Each collection has four row rules: `read`, `create`, `update` and `delete`. A m
 
 A row rule can read the role of the user:
 
+<!-- test: readme-rules -->
 ```ts
-rules: {
-    delete: (note) => or(eq(note.owner, user.id), eq(user.role, 'admin')),
-}
+const notes = collection({
+    fields: { owner: relation('users', { required: true }) },
+    rules: { delete: (note) => or(eq(note.owner, user.id), eq(user.role, 'admin')) },
+})
 ```
 
 `inList` is true when a field equals one of the values:
 
+<!-- test: readme-rules -->
 ```ts
-rules: {
-    read: (ticket) => or(eq(ticket.owner, user.id), inList(ticket.state, ['open', 'closed'])),
-}
+const tickets = collection({
+    fields: { owner: relation('users', { required: true }), state: enumOf(['draft', 'open', 'closed'], { default: 'draft' }) },
+    rules: { read: (ticket) => or(eq(ticket.owner, user.id), inList(ticket.state, ['open', 'closed'])) },
+})
 ```
 
 `exists` is true when at least one row of another collection meets the condition. `exists` needs the definition of the other collection, so declare the collections as constants before `defineSchema`:
 
+<!-- test: readme-rules -->
 ```ts
+const projects = collection({ fields: { name: text({ required: true }) }, rules: { read: () => and() } })
 const members = collection({
     fields: { project: relation('projects', { required: true }), user: relation('users', { required: true }) },
     rules: { read: (m) => eq(m.user, user.id) },
@@ -153,15 +159,19 @@ The other collection can be a collection of the same package, or `core.users` (f
 
 `fieldRules` gives one field its own read rule and write rule:
 
+<!-- test: readme-rules -->
 ```ts
 const staff = collection({
     fields: { owner: relation('users', { required: true }), salary: int() },
     fieldRules: {
+        owner: { write: () => eq(user.role, 'admin') },
         salary: { read: (row) => or(eq(row.owner, user.id), eq(user.role, 'admin')), write: () => eq(user.role, 'admin') },
     },
     rules: { read: () => and(), update: () => and() },
 })
 ```
+
+A field that a field read rule names decides who can read the protected field, so it needs its own write protection. Here every user may update the row: without the write rule on `owner`, any user could set `owner` to the own id and then read `salary`.
 
 - A user who fails the read rule of a field gets the row without that key. The row type marks the field as optional (`salary?: number | null`). When a change of the row makes the field visible or hidden for a user, the user gets the new row.
 - The write rule is checked only when a write changes the value of the field. A client can send back a row that it read. A denied write is `rule_denied`, and the message names the field. For a user who cannot read the field, each write that holds the field is checked, also when it holds the current value: the rule tells the user nothing about the value.
