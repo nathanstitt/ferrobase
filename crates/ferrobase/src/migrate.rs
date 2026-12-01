@@ -1,0 +1,564 @@
+//! The commands that write, check, list and reverse migrations, and print schemas (spec section 8):
+//! `migrate generate`, `migrate check`, `migrate status`, `migrate down` and `schema print`.
+//!
+//! Each command returns an [`Outcome`]: the exit code, the text for stdout (the result only: plain text,
+//! or one JSON document with `--json`) and the text for stderr. An error is an `Err`; the binary prints
+//! it on stderr, and with `--json` also `{"status":"error","message":...}` on stdout, and exits with 1.
+//!
+//! Exit codes: 0 success, 1 failure, [`NEEDS_DECISION`] (3) for a change that needs a decision flag.
+//! Code 2 stays clap's code for a usage error, so that an agent can tell a typo from a needed decision.
+//!
+//! `generate` and `check` touch no data directory. The current shape of a package comes from its
+//! migration files: core's embedded migrations and the package's files run through the real runner
+//! ([`up`]) into a new in-memory database. The package's part of that shape is what its own
+//! migrations made or changed (the tables that are new or different after its files than after core's
+//! alone), and the tables of its collections. So a package whose `schema.ts` declares no collection
+//! still owns the tables that its migrations made, and its last collection can be dropped.
+use std::{
+    collections::BTreeSet,
+    fmt::Write as _,
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context, bail};
+use ferrobase_data::{PackageName, Schema};
+use ferrobase_migrate::{
+    Decisions, Down, GenerateError, Migration, MigrationFile, Needed, PackageMigrations, Shape, compare, generate_part, read_shape, render,
+    up, wanted_shape,
+};
+use rusqlite::{Connection, OpenFlags};
+use serde_json::{Value, json};
+
+use crate::{
+    app::{Package, packages},
+    core_package,
+};
+
+/// The exit code of `migrate generate` when a change needs a decision flag.
+pub const NEEDS_DECISION: u8 = 3;
+
+/// What a command prints, and its exit code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outcome {
+    /// The exit code.
+    pub code: u8,
+    /// The text for stdout.
+    pub stdout: String,
+    /// The text for stderr.
+    pub stderr: String,
+}
+
+impl Outcome {
+    fn success(stdout: String) -> Outcome {
+        Outcome { code: 0, stdout, stderr: String::new() }
+    }
+}
+
+/// The text of one JSON document on its own line.
+fn document(value: &Value) -> String {
+    format!("{value}\n")
+}
+
+/// The decision flags of `migrate generate`, each as its values in the order given.
+#[derive(Debug, Clone, Default)]
+pub struct DecisionFlags {
+    /// `--rename old:new`.
+    pub rename: Vec<String>,
+    /// `--allow-drop path`.
+    pub allow_drop: Vec<String>,
+    /// `--backfill collection.field=value`.
+    pub backfill: Vec<String>,
+    /// `--allow-cast collection.field`.
+    pub allow_cast: Vec<String>,
+    /// `--allow-lossy collection.field`.
+    pub allow_lossy: Vec<String>,
+}
+
+impl DecisionFlags {
+    /// Each flag and its value, in a fixed order.
+    fn pairs(&self) -> Vec<(&'static str, &str)> {
+        let groups: [(&'static str, &Vec<String>); 5] = [
+            ("--rename", &self.rename),
+            ("--allow-drop", &self.allow_drop),
+            ("--backfill", &self.backfill),
+            ("--allow-cast", &self.allow_cast),
+            ("--allow-lossy", &self.allow_lossy),
+        ];
+        groups.into_iter().flat_map(|(flag, values)| values.iter().map(move |value| (flag, value.as_str()))).collect()
+    }
+
+    fn decisions(&self) -> anyhow::Result<Decisions> {
+        let mut decisions = Decisions::default();
+        for (flag, value) in self.pairs() {
+            decisions.add(flag, value)?;
+        }
+        Ok(decisions)
+    }
+}
+
+/// The arguments of `migrate generate`.
+#[derive(Debug, Clone)]
+pub struct GenerateArgs {
+    /// The app directory, as given.
+    pub app: PathBuf,
+    /// The package.
+    pub package: String,
+    /// The name of the migration: `[a-z0-9_]+`.
+    pub name: String,
+    /// The decisions.
+    pub flags: DecisionFlags,
+    /// Print one JSON document.
+    pub json: bool,
+    /// Print the file instead of writing it.
+    pub dry_run: bool,
+}
+
+/// The package of the app with this name. Core is refused: its migrations are embedded in the binary.
+fn find_package(app: &Path, name: &str) -> anyhow::Result<Package> {
+    if name == PackageName::core().as_str() {
+        bail!(
+            "the migrations of the core package are embedded in the ferrobase binary and cannot be changed with this command; name a package of the app"
+        );
+    }
+    let all = packages(app)?;
+    all.into_iter()
+        .find(|package| package.name.as_str() == name)
+        .ok_or_else(|| anyhow::anyhow!("the app {} has no package \"{name}\": there is no directory packages/{name}", app.display()))
+}
+
+fn migrations_of(package: &Package) -> anyhow::Result<PackageMigrations> {
+    Ok(PackageMigrations::from_dir(package.name.clone(), &package.dir.join("migrations"))?)
+}
+
+/// The database that core's migrations and one package's migration files make, in memory.
+struct Current {
+    conn: Connection,
+    /// The shape after core's migrations alone.
+    core: Shape,
+}
+
+impl Current {
+    /// Runs core's migrations, reads the shape, then runs the package's files. The runner checks the
+    /// files first: names, numbers with no gap or duplicate, and that each parses.
+    fn build(package: &PackageMigrations) -> anyhow::Result<Current> {
+        let mut conn = Connection::open_in_memory().context("cannot open an in-memory database")?;
+        let core = core_package::migrations();
+        up(&mut conn, std::slice::from_ref(&core))?;
+        let core_shape = read_shape(&conn).context("cannot read the tables of the core migrations")?;
+        up(&mut conn, &[core, package.clone()])?;
+        Ok(Current { conn, core: core_shape })
+    }
+
+    /// Runs the files of `package` that are not applied yet.
+    fn apply(&mut self, package: &PackageMigrations) -> anyhow::Result<()> {
+        up(&mut self.conn, &[core_package::migrations(), package.clone()])?;
+        Ok(())
+    }
+
+    /// The package's part of the current shape: the tables and objects that are new or different
+    /// after the package's migrations, and the tables of the package's collections.
+    fn part(&self, schema: &Schema, package: &PackageName) -> anyhow::Result<Shape> {
+        let now = read_shape(&self.conn).context("cannot read the tables that the migrations make")?;
+        let declared: BTreeSet<String> =
+            schema.collections.keys().filter(|name| name.package() == Some(package)).map(ferrobase_data::CollectionName::table).collect();
+        let tables =
+            now.tables.into_iter().filter(|(name, table)| declared.contains(name) || self.core.tables.get(name) != Some(table)).collect();
+        let objects = now.objects.into_iter().filter(|object| !self.core.objects.contains(object)).collect();
+        Ok(Shape { tables, objects })
+    }
+}
+
+/// The tables that the schema wants for the package.
+fn wanted_part(schema: &Schema, package: &PackageName) -> anyhow::Result<Shape> {
+    Ok(wanted_shape(schema).context("cannot make the tables that the schema wants")?.for_package(schema, package))
+}
+
+/// True for a name of `[a-z0-9_]+`.
+fn valid_name(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// The text for a shell: as it is when it holds only safe characters, else in single quotes.
+fn shell_word(text: &str) -> String {
+    let safe = !text.is_empty() && text.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-./:=@%+,".contains(&b));
+    if safe { text.to_string() } else { format!("'{}'", text.replace('\'', r"'\''")) }
+}
+
+/// A flag text (`--backfill notes.state=draft`) as shell words.
+fn shell_flag(flag: &str) -> String {
+    match flag.split_once(' ') {
+        Some((name, value)) => format!("{name} {}", shell_word(value)),
+        None => shell_word(flag),
+    }
+}
+
+/// The `generate` command for a package, as a developer runs it.
+fn generate_command(app: &Path, package: &str, name: &str) -> String {
+    format!("ferrobase migrate generate --app {} --package {} --name {name}", shell_word(&app.display().to_string()), shell_word(package))
+}
+
+/// Writes the next migration of a package (see the module documentation).
+///
+/// # Errors
+///
+/// A name that is not `[a-z0-9_]+`, a decision flag of the wrong form, the core package or a package
+/// that is not there, a schema that does not load, migration files that the runner refuses, a decision
+/// that matches nothing or conflicts with another, a migration that does not give the wanted tables
+/// (a defect of the generator), and a file that cannot be written.
+pub async fn generate(args: &GenerateArgs) -> anyhow::Result<Outcome> {
+    if !valid_name(&args.name) {
+        bail!("--name must be one or more of a-z, 0-9 and _ ([a-z0-9_]+); {:?} is not", args.name);
+    }
+    let decisions = args.flags.decisions()?;
+    let package = find_package(&args.app, &args.package)?;
+    let schema = crate::load_schema(&args.app).await?;
+    let migrations = migrations_of(&package)?;
+    let mut current = Current::build(&migrations)?;
+    let part = current.part(&schema, &package.name)?;
+    let migration = match generate_part(&part, &schema, &package.name, &decisions) {
+        Ok(None) => {
+            let stdout = if args.json { document(&json!({"status": "no_changes"})) } else { "no changes\n".to_string() };
+            return Ok(Outcome::success(stdout));
+        }
+        Ok(Some(migration)) => migration,
+        Err(GenerateError::NeedsDecision(needed)) => return Ok(needs_decision(args, &needed)),
+        Err(error) => return Err(error.into()),
+    };
+    let text = render(&migration);
+    let number = migrations.files.len() + 1;
+    if number > 9999 {
+        bail!("package {}: a package has at most 9999 migrations", package.name);
+    }
+    let file_name = format!("{number:04}_{}.sql", args.name);
+    let path = format!("packages/{}/migrations/{file_name}", package.name);
+
+    // The new file must give the tables that the schema wants, through the real runner, before it is
+    // written: a defect of the generator must never leave a file that makes `serve` refuse to start.
+    let mut with_new = migrations.clone();
+    with_new.files.push(MigrationFile::new(file_name.clone(), text.as_bytes()));
+    verify(&mut current, &with_new, &schema, &package.name).with_context(|| {
+        format!(
+            "internal error: the migration that ferrobase generated for {path} does not make the tables that the schema wants, so it was not written. This is a bug of ferrobase: please report it with the change of the schema"
+        )
+    })?;
+
+    let stdout = if args.dry_run {
+        if args.json {
+            let mut value = written_json(&migration, &path, "dry_run");
+            value["text"] = Value::String(text);
+            document(&value)
+        } else {
+            text
+        }
+    } else {
+        write_new(&package.dir.join("migrations"), &file_name, &text)?;
+        if args.json { document(&written_json(&migration, &path, "written")) } else { format!("{path}\n") }
+    };
+    let stderr = if args.json { String::new() } else { warnings(&migration, &path) };
+    Ok(Outcome { code: 0, stdout, stderr })
+}
+
+/// Writes a new file in `dir`; an existing file is never overwritten.
+fn write_new(dir: &Path, file_name: &str, text: &str) -> anyhow::Result<()> {
+    std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    let target = dir.join(file_name);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&target)
+        .with_context(|| format!("cannot create {}", target.display()))?;
+    std::io::Write::write_all(&mut file, text.as_bytes()).with_context(|| format!("cannot write {}", target.display()))
+}
+
+/// Applies the new file on top of the current database and compares the package's tables with the
+/// tables that the schema wants.
+fn verify(current: &mut Current, with_new: &PackageMigrations, schema: &Schema, package: &PackageName) -> anyhow::Result<()> {
+    current.apply(with_new)?;
+    let differences = compare(&current.part(schema, package)?, &wanted_part(schema, package)?);
+    if !differences.is_empty() {
+        let lines: Vec<String> = differences.iter().map(ToString::to_string).collect();
+        bail!("after the migration: {}", lines.join("; "));
+    }
+    Ok(())
+}
+
+fn written_json(migration: &Migration, path: &str, status: &str) -> Value {
+    let (down, reason) = match &migration.down {
+        Down::Statements(_) => ("written", Value::Null),
+        Down::Omitted(reason) => ("omitted", Value::String(reason.clone())),
+    };
+    json!({
+        "status": status,
+        "path": path,
+        "statements": migration.up.len(),
+        "losesOnUp": migration.loses_on_up,
+        "losesOnDown": migration.loses_on_down,
+        "down": down,
+        "downOmittedReason": reason,
+    })
+}
+
+/// The warning block of a migration that loses data on its up step or has no down section.
+fn warnings(migration: &Migration, path: &str) -> String {
+    let mut text = String::new();
+    if !migration.loses_on_up.is_empty() {
+        let _ = writeln!(text, "warning: the up step of {path} loses the data of: {}", migration.loses_on_up.join(", "));
+    }
+    if let Down::Omitted(reason) = &migration.down {
+        let _ = writeln!(text, "warning: {path} has no down section, so `migrate down` cannot reverse it: {reason}");
+    }
+    text
+}
+
+/// The outcome of a change that needs decisions: each path, why, and the flags of each alternative.
+fn needs_decision(args: &GenerateArgs, needed: &[Needed]) -> Outcome {
+    // When each decision has one alternative, the complete command can be printed.
+    let command = needed.iter().all(|needed| needed.alternatives.len() == 1).then(|| {
+        let mut command = generate_command(&args.app, &args.package, &args.name);
+        let given = args.flags.pairs().into_iter().map(|(flag, value)| format!("{flag} {value}"));
+        let new = needed.iter().flat_map(|needed| needed.alternatives[0].flags.iter().cloned());
+        for flag in given.chain(new) {
+            command.push(' ');
+            command.push_str(&shell_flag(&flag));
+        }
+        command
+    });
+    if args.json {
+        let decisions: Vec<Value> = needed
+            .iter()
+            .map(|needed| {
+                let alternatives: Vec<Value> = needed
+                    .alternatives
+                    .iter()
+                    .map(|alternative| json!({"flags": alternative.flags, "explanation": alternative.explanation}))
+                    .collect();
+                json!({"path": needed.path.to_string(), "reason": needed.reason, "alternatives": alternatives})
+            })
+            .collect();
+        let value = json!({"status": "needs_decision", "decisions": decisions, "command": command});
+        return Outcome { code: NEEDS_DECISION, stdout: document(&value), stderr: String::new() };
+    }
+    let mut text = String::from(
+        "the change needs a decision: for each path, pass the flags of one alternative and run the command again. No file was written.\n",
+    );
+    for needed in needed {
+        let _ = writeln!(text, "\n{}: {}", needed.path, needed.reason);
+        for alternative in &needed.alternatives {
+            let _ = writeln!(text, "  {}", alternative.flags.join(" "));
+            let _ = writeln!(text, "      {}", alternative.explanation);
+        }
+    }
+    if let Some(command) = command {
+        let _ = writeln!(text, "\nrun: {command}");
+    }
+    Outcome { code: NEEDS_DECISION, stdout: String::new(), stderr: text }
+}
+
+/// Compares, for each package of the app (or one), the tables that its migration files make with the
+/// tables that its schema wants. Touches no data directory.
+///
+/// # Errors
+///
+/// A package that is not there, a schema that does not load, and migration files that the runner
+/// refuses (a bad name, a gap, a duplicate, a file that does not parse or whose SQL fails).
+pub async fn check(app: &Path, package: Option<&str>, json: bool) -> anyhow::Result<Outcome> {
+    let listed = match package {
+        Some(name) => vec![find_package(app, name)?],
+        None => packages(app)?,
+    };
+    let schema = crate::load_schema(app).await?;
+    let mut differing = Vec::new();
+    for package in &listed {
+        let current = Current::build(&migrations_of(package)?)?;
+        let differences = compare(&current.part(&schema, &package.name)?, &wanted_part(&schema, &package.name)?);
+        if !differences.is_empty() {
+            differing.push((package, differences.iter().map(ToString::to_string).collect::<Vec<_>>()));
+        }
+    }
+    if differing.is_empty() {
+        let stdout = if json {
+            document(&json!({"status": "ok"}))
+        } else {
+            let names: Vec<&str> = listed.iter().map(|package| package.name.as_str()).collect();
+            format!("the migrations match the schema: {}\n", if names.is_empty() { "no packages".to_string() } else { names.join(", ") })
+        };
+        return Ok(Outcome::success(stdout));
+    }
+    if json {
+        let packages: Vec<Value> =
+            differing.iter().map(|(package, differences)| json!({"package": package.name.as_str(), "differences": differences})).collect();
+        return Ok(Outcome { code: 1, stdout: document(&json!({"status": "differences", "packages": packages})), stderr: String::new() });
+    }
+    let mut text = String::new();
+    for (package, differences) in &differing {
+        let _ = writeln!(text, "error: the migrations of package {} do not match packages/{}/schema.ts:", package.name, package.name);
+        for difference in differences {
+            let _ = writeln!(text, "  {difference}");
+        }
+        let _ = writeln!(text, "run: {}", generate_command(app, package.name.as_str(), "<name>"));
+    }
+    Ok(Outcome { code: 1, stdout: String::new(), stderr: text })
+}
+
+/// The database file of a data directory.
+fn database_file(data: &Path) -> anyhow::Result<PathBuf> {
+    let file = data.join("db").join("data.sqlite");
+    if !file.is_file() {
+        bail!("there is no database at {}: no server has run on the data directory {}", file.display(), data.display());
+    }
+    Ok(file)
+}
+
+/// RFC 3339 in UTC with milliseconds, from milliseconds since the epoch.
+fn rfc3339(conn: &Connection, ms: i64) -> anyhow::Result<String> {
+    Ok(conn
+        .query_row("SELECT strftime('%Y-%m-%dT%H:%M:%S', ?1 / 1000, 'unixepoch') || printf('.%03dZ', ?1 % 1000)", [ms], |row| row.get(0))?)
+}
+
+/// Lists the applied and the pending migrations of core and each package. It opens the database
+/// read-only and takes no lock, so it runs beside a server; it never creates the database.
+///
+/// # Errors
+///
+/// A data directory with no database, a database or a ledger that cannot be read, and a migration file
+/// with a bad name.
+pub fn status(app: &Path, data: &Path, json: bool) -> anyhow::Result<Outcome> {
+    let file = database_file(data)?;
+    let mut all = vec![core_package::migrations()];
+    for package in packages(app)? {
+        all.push(migrations_of(&package)?);
+    }
+    let conn = Connection::open_with_flags(&file, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+        .with_context(|| format!("cannot open {} to read", file.display()))?;
+    let statuses = ferrobase_migrate::status(&conn, &all)?;
+    let mut packages_json = Vec::new();
+    let mut text = String::new();
+    for (status, migrations) in statuses.iter().zip(sorted(&all)) {
+        let _ = writeln!(text, "{}", status.package);
+        let mut applied = Vec::new();
+        for item in &status.applied {
+            let checksum = if item.checksum_ok {
+                "ok"
+            } else if migrations.files.iter().any(|file| file.name == item.name) {
+                "changed"
+            } else {
+                "missing"
+            };
+            let at = rfc3339(&conn, item.applied_at)?;
+            let _ = writeln!(text, "  applied  {}  {at}  checksum: {checksum}", item.name);
+            applied.push(json!({"name": item.name, "appliedAt": at, "checksum": checksum}));
+        }
+        for name in &status.pending {
+            let _ = writeln!(text, "  pending  {name}");
+        }
+        packages_json.push(json!({"package": status.package.as_str(), "applied": applied, "pending": status.pending}));
+    }
+    let stdout = if json { document(&json!({"status": "ok", "packages": packages_json})) } else { text };
+    Ok(Outcome::success(stdout))
+}
+
+/// The packages in the order of [`ferrobase_migrate::status`]: core first, then by name.
+fn sorted(all: &[PackageMigrations]) -> Vec<&PackageMigrations> {
+    let mut sorted: Vec<&PackageMigrations> = all.iter().collect();
+    sorted.sort_by(|a, b| (!a.package.is_core(), &a.package).cmp(&(!b.package.is_core(), &b.package)));
+    sorted
+}
+
+/// Reverses the applied migrations of a package that come after `to` (a file name with or without
+/// `.sql`, or `none` for all of them). It takes the data-directory lock, as `serve` does.
+///
+/// # Errors
+///
+/// The core package or a package that is not there, a data directory with no database or that a
+/// server holds, a target that is not applied, a migration with no down section, and a down step
+/// that fails (then nothing is changed).
+pub fn down(app: &Path, data: &Path, package: &str, to: &str, json: bool) -> anyhow::Result<Outcome> {
+    let package = find_package(app, package)?;
+    let file = database_file(data)?;
+    let _lock = crate::lock_data_dir(data)?;
+    let migrations = migrations_of(&package)?;
+    let mut conn = Connection::open_with_flags(&file, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+        .with_context(|| format!("cannot open {}", file.display()))?;
+    let target = if to == "none" { None } else { Some(to) };
+    let reversed = ferrobase_migrate::down(&mut conn, &migrations, target)?;
+    if json {
+        let names: Vec<&str> = reversed.iter().map(|item| item.name.as_str()).collect();
+        let value = json!({"status": "reversed", "package": package.name.as_str(), "reversed": names});
+        return Ok(Outcome::success(document(&value)));
+    }
+    if reversed.is_empty() {
+        return Ok(Outcome::success("nothing to reverse\n".to_string()));
+    }
+    let stdout: String = reversed.iter().map(|item| format!("reversed {}/{}\n", item.package, item.name)).collect();
+    let stderr = format!(
+        "note: the next `serve` applies the pending migrations of package {name} again. To leave them out, delete their files and undo their change in packages/{name}/schema.ts: until the schema and the migrations agree, `serve` refuses to start.\n",
+        name = package.name
+    );
+    Ok(Outcome { code: 0, stdout, stderr })
+}
+
+/// Prints the compiled schema of one package, as its `schema.ts` gives it: one line, or indented
+/// with `pretty`. The whole app's schema is loaded and validated first.
+///
+/// # Errors
+///
+/// A package that is not there or has no `schema.ts`, and a schema that does not load (the error names
+/// the file and the reason).
+pub async fn print_schema(app: &Path, package: &str, pretty: bool) -> anyhow::Result<Outcome> {
+    let package = find_package(app, package)?;
+    let (_, texts) = crate::schema::compiled_schemas(app, &packages(app)?).await?;
+    let Some((_, text)) = texts.into_iter().find(|(name, _)| *name == package.name) else {
+        bail!("the package {} has no packages/{}/schema.ts", package.name, package.name);
+    };
+    let stdout = if pretty {
+        let value: Value = serde_json::from_str(&text).context("the compiled schema is not JSON")?;
+        format!("{}\n", serde_json::to_string_pretty(&value)?)
+    } else {
+        format!("{}\n", text.trim_end())
+    };
+    Ok(Outcome::success(stdout))
+}
+
+/// Prints core's compiled schema exactly as the binary embeds it: the bytes of
+/// `crates/ferrobase/core/schema.compiled.json`.
+#[must_use]
+pub fn print_core_schema() -> Outcome {
+    Outcome::success(core_package::COMPILED_SCHEMA.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_word_with_a_character_that_a_shell_reads_is_quoted() {
+        assert_eq!(shell_word("notes.title:notes.name"), "notes.title:notes.name");
+        assert_eq!(shell_word("notes.priority=<value>"), "'notes.priority=<value>'");
+        assert_eq!(shell_word("notes.state=it's"), r"'notes.state=it'\''s'");
+        assert_eq!(shell_flag("--backfill notes.state=a b"), "--backfill 'notes.state=a b'");
+    }
+
+    #[test]
+    fn a_name_is_lower_case_letters_digits_and_underscores() {
+        assert!(valid_name("add_pinned2"));
+        for bad in ["", "Add", "a-b", "a b", "a.sql", "ä"] {
+            assert!(!valid_name(bad), "{bad}");
+        }
+    }
+
+    /// A migration that does not give the wanted tables is refused by the check that runs before the
+    /// file is written.
+    #[test]
+    fn verify_refuses_a_migration_that_does_not_make_the_wanted_tables() {
+        let schema = core_package::schema().expect("core");
+        let package = PackageName::parse("notes").expect("name");
+        let empty = PackageMigrations { package: package.clone(), files: Vec::new() };
+        let mut current = Current::build(&empty).expect("build");
+        let mut wrong = empty.clone();
+        wrong
+            .files
+            .push(MigrationFile::new("0001_wrong.sql", "-- ferrobase migration, format 1\n-- up\nCREATE TABLE notes_x (id TEXT);\n"));
+        let error = verify(&mut current, &wrong, &schema, &package).expect_err("refused");
+        assert!(error.to_string().contains("notes_x"), "{error}");
+    }
+}

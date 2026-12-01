@@ -2,7 +2,7 @@
 use std::{path::Path, time::Instant};
 
 use anyhow::Context;
-use ferrobase_data::Schema;
+use ferrobase_data::{PackageName, Schema};
 
 use crate::app::{Package, packages};
 
@@ -20,7 +20,14 @@ pub async fn load_schema(app: &Path) -> anyhow::Result<Schema> {
 
 /// As `load_schema`, for packages that the caller has listed already.
 pub(crate) async fn schema_of(app: &Path, packages: &[Package]) -> anyhow::Result<Schema> {
+    Ok(compiled_schemas(app, packages).await?.0)
+}
+
+/// As `load_schema`, and also the compiled schema (JSON text, as `schema.ts` gives it) of each package
+/// that has a `schema.ts`, in package-name order.
+pub(crate) async fn compiled_schemas(app: &Path, packages: &[Package]) -> anyhow::Result<(Schema, Vec<(PackageName, String)>)> {
     let mut schema = crate::core_package::schema().context("the core schema compiled into ferrobase is not valid")?;
+    let mut texts = Vec::new();
     for package in packages {
         let file = format!("packages/{}/schema.ts", package.name);
         if !package.dir.join("schema.ts").is_file() {
@@ -29,9 +36,10 @@ pub(crate) async fn schema_of(app: &Path, packages: &[Package]) -> anyhow::Resul
         let compiled = evaluate(app, package, &file).await?;
         let part = Schema::from_compiled(&package.name, &compiled).with_context(|| format!("the schema {file} is not valid"))?;
         schema.merge(part).with_context(|| format!("the schema {file} cannot be merged with the schemas before it"))?;
+        texts.push((package.name.clone(), compiled));
     }
     schema.validate().context("the schema of the app is not valid")?;
-    Ok(schema)
+    Ok((schema, texts))
 }
 
 /// Builds and evaluates one package's `schema.ts`; the result is the compiled schema's JSON text.

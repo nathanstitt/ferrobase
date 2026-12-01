@@ -1,9 +1,11 @@
-//! The logic of the `ferrobase` command: `build` builds an app, `serve` builds, migrates and serves it.
+//! The logic of the `ferrobase` command: `build` builds an app, `serve` builds, migrates and serves it,
+//! and [`migrate`] holds the commands that write, check, list and reverse migrations and print schemas.
 //! The binary parses the arguments, sets up the log and turns an error into the exit code.
 mod app;
 pub mod core_package;
 mod hooks;
 mod http;
+pub mod migrate;
 mod schema;
 
 use std::{io::Write, path::Path, sync::Arc, time::Duration};
@@ -45,7 +47,7 @@ async fn build_web(app: &App, out: &Path, minify: bool) -> anyhow::Result<()> {
 /// Takes an exclusive lock on `<data>/lock`, so that a second server cannot run on the same data
 /// directory: two writers would make two change feeds of one database, and the second start would
 /// clear the web files of the first. The OS drops the lock when the process ends, also on a crash.
-fn lock_data_dir(data: &Path) -> anyhow::Result<std::fs::File> {
+pub(crate) fn lock_data_dir(data: &Path) -> anyhow::Result<std::fs::File> {
     std::fs::create_dir_all(data).with_context(|| format!("cannot create the data directory {}", data.display()))?;
     let path = data.join("lock");
     let file = std::fs::OpenOptions::new()

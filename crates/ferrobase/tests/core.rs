@@ -68,7 +68,7 @@ fn the_core_migration_is_what_the_generator_gives() {
 async fn the_example_migration_is_what_the_generator_gives() {
     let schema = ferrobase::load_schema(Path::new(EXAMPLE)).await.expect("schema");
     let text = generated(&schema, &PackageName::parse("notes").expect("package"));
-    let refresh = "run the tests with FERROBASE_BLESS=1 to write it again (Task 12: ferrobase migrate generate)";
+    let refresh = "run the tests with FERROBASE_BLESS=1 to write it again (tests/migrate.rs checks that `ferrobase migrate generate` writes the same bytes)";
     assert_file(&Path::new(EXAMPLE).join("packages/notes/migrations/0001_init.sql"), &text, refresh);
 }
 
