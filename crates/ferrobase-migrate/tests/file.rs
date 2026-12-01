@@ -10,6 +10,7 @@ fn migration(up: &[&str], down: Option<&[&str]>) -> Migration {
         },
         loses_on_up: Vec::new(),
         loses_on_down: Vec::new(),
+        reads_json_on_down: Vec::new(),
     }
 }
 

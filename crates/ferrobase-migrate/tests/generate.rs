@@ -986,8 +986,16 @@ fn every_cast_between_field_kinds_gives_the_values_of_the_matrix() {
                         }
                         Back::NoDown | Back::FailsForeignKey => unreachable!(),
                     }
-                    // A lossy reverse cell is listed.
-                    assert_eq!(m.loses_on_down.contains(&"notes_notes.v".to_string()), cast(to, from).0, "{cell}: {:?}", m.loses_on_down);
+                    // A lossy reverse cell is listed, and so is the down of json to text, enum or relation, which
+                    // reads text that is valid JSON as JSON.
+                    let reads_json = from == "json" && matches!(to, "text" | "enum" | "relation");
+                    assert_eq!(m.reads_json_on_down.contains(&"notes_notes.v".to_string()), reads_json, "{cell}");
+                    assert_eq!(
+                        m.loses_on_down.contains(&"notes_notes.v".to_string()),
+                        cast(to, from).0 || reads_json,
+                        "{cell}: {:?}",
+                        m.loses_on_down
+                    );
                 }
                 (down, back) => panic!("{cell}: {down:?}, expected {back:?}"),
             }
@@ -1107,7 +1115,40 @@ fn the_down_of_json_to_text_gives_the_json_text_back() {
         rows(&conn, "SELECT v FROM notes_notes ORDER BY id"),
         [[text("{\"a\": 1}")], [text("\"s\"")], [Sql::Null], [text("\"abc\"")]]
     );
-    assert_eq!(m.loses_on_down, Vec::<String>::new());
+    // Text written after up that is valid JSON reads back as JSON, not as a string: listed as lost.
+    assert_eq!(m.loses_on_down, ["notes_notes.v"]);
+    assert_eq!(m.reads_json_on_down, ["notes_notes.v"]);
+    let file = render(&m);
+    let down_part = &file[file.find("-- down\n").expect("down")..];
+    assert!(down_part.contains("-- This step loses the data of: notes_notes.v\n"), "{file}");
+    assert!(down_part.contains("-- This step reads text that is valid JSON as JSON, not as a string: notes_notes.v\n"), "{file}");
+}
+
+/// The case of the review: text stored after the up of json to text, enum or relation that is valid
+/// JSON becomes that JSON value in the down, not a JSON string.
+#[test]
+fn the_down_of_json_to_text_reads_text_that_is_valid_json_as_json() {
+    let old = notes(r#""v": {"type": "json", "required": false}"#, "");
+    let new = notes(r#""v": {"type": "text", "required": false}"#, "");
+    let conn = database(&old, "");
+    let m = migration(&conn, &new, &["--allow-cast notes.v"]);
+    apply(&conn, &m.up).expect("up");
+    conn.execute_batch(r#"INSERT INTO notes_notes (id, v) VALUES ('n1', '123'), ('n2', 'null'), ('n3', '"q"')"#).expect("insert");
+    apply(&conn, down_statements(&m)).expect("down");
+    // The number 123, JSON null and the string q: the texts "123", "null" and "\"q\"" are gone.
+    let values = rows(&conn, "SELECT json_type(v), v ->> '$' FROM notes_notes ORDER BY id");
+    assert_eq!(values, [vec![text("integer"), Sql::Integer(123)], vec![text("null"), Sql::Null], vec![text("text"), text("q")]]);
+    let cells = [
+        (r#""type": "enum", "values": ["123", "null", "\"q\""]"#, &["--allow-cast notes.v", "--backfill notes.v=\"123\""][..]),
+        (r#""type": "relation", "target": "users", "onDelete": "restrict""#, &["--allow-cast notes.v"][..]),
+    ];
+    for (to, flags) in cells {
+        let new = notes(&format!(r#""v": {{{to}, "required": false}}"#), "");
+        let conn = database(&old, "");
+        let m = migration(&conn, &new, flags);
+        assert_eq!(m.loses_on_down, ["notes_notes.v"], "{to}");
+        assert_eq!(m.reads_json_on_down, ["notes_notes.v"], "{to}");
+    }
 }
 
 #[test]

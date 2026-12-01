@@ -89,7 +89,7 @@
 //!   real to text (SQLite writes 15 significant digits: `1.0000000000000002` becomes `1.0`); text to a
 //!   number (`'abc'` becomes 0); any kind to bool (every value other than 0 becomes 1).
 //! - Text to json is `json_quote` (null stays null): every text becomes a JSON string, so no value is lost. Json to text
-//!   keeps the JSON text. Bool to json gives `0` and `1`, which are JSON numbers.
+//!   keeps the JSON text (its down reads text that is valid JSON as JSON: see the down below). Bool to json gives `0` and `1`, which are JSON numbers.
 //! - Any kind to relation copies or casts to text; a value that is not an `id` of the target fails the
 //!   runner's `foreign_key_check`, which is the guard (and so for a new relation target).
 //! - To an enum: the values outside the enum need `--backfill` (the `CASE` above).
@@ -108,7 +108,10 @@
 //!   down of text, enum or relation to json (`json_quote`) gives the string's text back
 //!   (`CASE WHEN json_type(c) = 'text' THEN c ->> '$' ELSE c END`), and the down of json to text,
 //!   enum or relation (a copy) copies the JSON text back (text that is not JSON becomes a JSON
-//!   string). The test of every cast asserts the values after the down for every cell;
+//!   string). That down is lossy: text written after `up` that is valid JSON (`123`, `null`, `"q"`)
+//!   becomes that JSON value, not a JSON string, so the down lists the field in `loses_on_down` and
+//!   in `reads_json_on_down`, and the file says so in a comment. The test of every cast asserts the
+//!   values after the down for every cell;
 //! - a backfill reverses to nothing: a field that `up` made `NOT NULL` becomes nullable and keeps its values;
 //! - where the down needs a value (a field becomes `NOT NULL` again, an enum loses the values that
 //!   `up` added, a required field that `up` dropped comes back, a field becomes an enum again), it uses
@@ -154,6 +157,10 @@ pub struct Migration {
     pub loses_on_up: Vec<String>,
     /// The tables and columns whose data `down` drops or replaces.
     pub loses_on_down: Vec<String>,
+    /// The columns (`table.column`) whose `down` reads text that is valid JSON as JSON (the down of
+    /// json to text, enum or relation): text written after `up` such as `123` comes back as the
+    /// number. Each is in `loses_on_down` too.
+    pub reads_json_on_down: Vec<String>,
 }
 
 /// The down section of a migration.
@@ -283,16 +290,16 @@ pub fn generate(
     let up = emit(&forward, &Source::Schema(schema)).map_err(GenerateError::Ddl)?;
     let old = Source::Shape(&current);
     let backward = Planner::plan(&wanted, &current, &choices.reversed(), &names, &old)?;
-    let (down, loses_on_down) = if backward.needed.is_empty() {
+    let (down, loses_on_down, reads_json_on_down) = if backward.needed.is_empty() {
         match emit(&backward, &old) {
-            Ok(statements) => (Down::Statements(statements), backward.loses),
+            Ok(statements) => (Down::Statements(statements), backward.loses, backward.reads_json),
             Err(DdlError::NotWritable { table, reason }) => {
-                (Down::Omitted(format!("the down cannot write the table {table} as it was: {reason}")), Vec::new())
+                (Down::Omitted(format!("the down cannot write the table {table} as it was: {reason}")), Vec::new(), Vec::new())
             }
             Err(error) => return Err(GenerateError::Ddl(error)),
         }
     } else {
-        (Down::Omitted(backward.needed.iter().map(|needed| needed.reason.clone()).collect::<Vec<_>>().join("; ")), Vec::new())
+        (Down::Omitted(backward.needed.iter().map(|needed| needed.reason.clone()).collect::<Vec<_>>().join("; ")), Vec::new(), Vec::new())
     };
     tracing::debug!(
         package = %package,
@@ -303,7 +310,7 @@ pub fn generate(
         down = match &down { Down::Statements(statements) => statements.len(), Down::Omitted(_) => 0 },
         "generated a migration"
     );
-    Ok(Some(Migration { up, down, loses_on_up: forward.loses, loses_on_down }))
+    Ok(Some(Migration { up, down, loses_on_up: forward.loses, loses_on_down, reads_json_on_down }))
 }
 
 /// Maps the short names of decisions to the tables of the package.
@@ -619,6 +626,8 @@ struct Plan {
     ops: Vec<TableOp>,
     drops: Vec<String>,
     loses: Vec<String>,
+    /// The columns whose conversion reads text that is valid JSON as JSON.
+    reads_json: Vec<String>,
     needed: Vec<Needed>,
     used: Used,
 }
@@ -736,19 +745,22 @@ fn conversion(from: &Kind, to: &Kind, column: &str) -> (String, bool) {
 }
 
 /// The conversion of a down that inverts the up's conversion exactly, for the cells where the matrix
-/// would not: the up of text, enum or relation to json quoted each value as a JSON string, so the down
-/// gives the string's text back (`->>`); the up of json to text, enum or relation copied the JSON
-/// text, so the down copies it back. A value written after the up that the inverse does not fit (a
-/// JSON value that is not a string; text that is not JSON) keeps its text, or becomes a JSON string.
-fn inverse(from: &Kind, to: &Kind, column: &str) -> Option<String> {
+/// would not, and whether it reads text that is valid JSON as JSON. The up of text, enum or relation
+/// to json quoted each value as a JSON string, so the down gives the string's text back (`->>`); a
+/// JSON value written after the up that is not a string keeps its text. The up of json to text, enum
+/// or relation copied the JSON text, so the down copies it back; text written after the up that is not
+/// JSON becomes a JSON string, and text that is valid JSON (`123`, `null`, `"q"`) becomes that JSON
+/// value, not a string: the caller lists the column as lost and as read as JSON.
+fn inverse(from: &Kind, to: &Kind, column: &str) -> Option<(String, bool)> {
     use Kind::{Enum, Json, Relation, Text};
     match (from, to) {
         (Json, Text | Enum(_) | Relation) => {
-            Some(format!("CASE WHEN json_type({column}) = 'text' THEN {column} ->> '$' ELSE {column} END"))
+            Some((format!("CASE WHEN json_type({column}) = 'text' THEN {column} ->> '$' ELSE {column} END"), false))
         }
-        (Text | Enum(_) | Relation, Json) => {
-            Some(format!("CASE WHEN {column} IS NULL THEN NULL WHEN json_valid({column}) THEN {column} ELSE json_quote({column}) END"))
-        }
+        (Text | Enum(_) | Relation, Json) => Some((
+            format!("CASE WHEN {column} IS NULL THEN NULL WHEN json_valid({column}) THEN {column} ELSE json_quote({column}) END"),
+            true,
+        )),
         _ => None,
     }
 }
@@ -824,6 +836,8 @@ impl Planner<'_> {
         }
         planner.plan.loses.sort();
         planner.plan.loses.dedup();
+        planner.plan.reads_json.sort();
+        planner.plan.reads_json.dedup();
         planner.plan.needed.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(planner.plan)
     }
@@ -1037,10 +1051,16 @@ impl Planner<'_> {
         if !from.same(&to) {
             // The down (no explicit decisions) uses the inverse of the up's conversion where one exists.
             let derived = self.choices.explicit.is_none();
-            let (converted, lossy) = derived
-                .then(|| inverse(&from, &to, &expression))
-                .flatten()
-                .map_or_else(|| conversion(&from, &to, &expression), |inverse| (inverse, false));
+            let inverted = derived.then(|| inverse(&from, &to, &expression)).flatten();
+            let (converted, lossy) = match inverted {
+                Some((inverse, reads_json)) => {
+                    if reads_json {
+                        self.plan.reads_json.push(format!("{}.{}", key.0, key.1));
+                    }
+                    (inverse, reads_json)
+                }
+                None => conversion(&from, &to, &expression),
+            };
             expression = converted;
             lost = lossy;
             reasons.push(format!("the type changes from {} to {}", from.name(), to.name()));

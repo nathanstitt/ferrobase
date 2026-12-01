@@ -7,6 +7,7 @@
 //! CREATE TABLE ...;
 //! -- down
 //! -- This step loses the data of: notes_notes.pinned
+//! -- This step reads text that is valid JSON as JSON, not as a string: notes_notes.data
 //! DROP TABLE ...;
 //! ```
 //!
@@ -39,6 +40,7 @@ const HEADER: &str = "-- ferrobase migration, format ";
 const UP: &str = "-- up";
 const DOWN: &str = "-- down";
 const LOSES: &str = "-- This step loses the data of: ";
+const READS_JSON: &str = "-- This step reads text that is valid JSON as JSON, not as a string: ";
 
 /// The statements of a migration file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -155,6 +157,9 @@ pub fn render(migration: &Migration) -> String {
             out.push_str(DOWN);
             out.push('\n');
             loses(&mut out, &migration.loses_on_down);
+            if !migration.reads_json_on_down.is_empty() {
+                out.push_str(&format!("{READS_JSON}{}\n", comment_text(&migration.reads_json_on_down.join(", "))));
+            }
             for statement in statements {
                 out.push_str(statement);
                 out.push('\n');
