@@ -960,7 +960,7 @@ async fn a_write_under_a_rule_with_exists_is_checked_and_a_sub_whose_read_rule_h
     let joined = alice.write("w1", json!([{"op": "insert", "collection": "notes/members", "row": {"id": "m1", "user": "alice"}}])).await;
     assert_eq!(joined["ok"], true, "{joined}");
     assert_eq!(alice.next().await, json!({"t": "commit", "seq": 1}));
-    // the read rule has exists: a snapshot cannot be served yet (Task 6)
+    // the read rule has exists: the change feed of such a subscription does not exist yet (Task 7)
     alice.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes"})).await;
     let refused = alice.next().await;
     assert_eq!(

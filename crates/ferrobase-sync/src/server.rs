@@ -22,7 +22,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use ferrobase_data::{CollectionName, Commit, Database, Expr, Op, QueryError, RowRule, User, UserId, Value};
+use ferrobase_data::{CollectionName, Commit, Database, Expr, Op, RowRule, User, UserId, Value};
 use tokio::sync::{
     mpsc::{self, error::TrySendError},
     oneshot,
@@ -379,18 +379,14 @@ impl Connection {
                 return vec![error("invalid_expression", message, Some(id))];
             }
         };
-        let read_rule = match definition.rules.read.as_ref().map(RowRule::pure) {
-            None => None,
-            Some(Some(rule)) => Some(rule.clone()),
-            // The change feed cannot evaluate this rule in memory, so the subscription is not created;
-            // `query` refuses the collection the same way.
-            Some(None) => {
-                let failure = QueryError::Unsupported(collection);
-                let (code, message) = (failure.code(), failure.to_string());
-                record_failure(code, &message);
-                return vec![error(code, message, Some(id))];
-            }
-        };
+        // The change feed of a dependent collection does not exist yet, so the subscription is not
+        // created, although `query` could serve its snapshot.
+        if database.schema().is_dependent(&collection) {
+            let message = "a subscription to a collection whose read rule has exists is not supported yet";
+            record_failure("storage", message);
+            return vec![error("storage", message, Some(id))];
+        }
+        let read_rule = definition.rules.read.as_ref().and_then(RowRule::pure).cloned();
         let user = session.user.clone();
         let (query_collection, query_filter) = (collection.clone(), filter.clone());
         let snapshot = blocking(move || database.query(&user, &query_collection, query_filter.as_ref())).await;

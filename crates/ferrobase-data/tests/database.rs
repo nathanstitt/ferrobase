@@ -1796,16 +1796,18 @@ fn note_op(id: &str) -> Op {
 }
 
 #[test]
-fn a_query_of_a_collection_whose_read_rule_has_exists_is_unsupported() {
+fn a_query_of_a_collection_whose_read_rule_has_exists_evaluates_the_exists() {
     let dir = tempfile::tempdir().unwrap();
     let db = open_with_exists(dir.path(), [true, false, false, false]);
     db.write(&alice(), vec![note_op("n1")]).unwrap();
-    let error = db.query(&alice(), &notes(), None).unwrap_err();
-    assert_eq!(error, QueryError::Unsupported(notes()));
-    assert_eq!(error.code(), "storage");
-    assert!(error.to_string().contains("notes/notes") && error.to_string().contains("a rule with exists is not supported yet"), "{error}");
+    // no member row for alice yet: the exists is false
+    assert_eq!(db.query(&alice(), &notes(), None).unwrap().rows, vec![]);
     let members = CollectionName::parse("notes/members").unwrap();
-    assert!(db.query(&alice(), &members, None).is_ok(), "a collection with a pure read rule is served");
+    let member: Row = [("id".to_string(), Value::Text("m1".into())), ("user".to_string(), Value::Text("alice".into()))].into();
+    let seq = db.write(&alice(), vec![Op::Insert { collection: members, row: member }]).unwrap();
+    let snapshot = db.query(&alice(), &notes(), None).unwrap();
+    assert_eq!((snapshot.rows.len(), snapshot.seq), (1, seq));
+    assert_eq!(db.query(&bob(), &notes(), None).unwrap().rows, vec![], "bob has no member row");
 }
 
 #[test]

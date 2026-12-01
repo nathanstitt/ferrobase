@@ -14,14 +14,22 @@ use rusqlite::{Connection, TransactionBehavior};
 
 use crate::{
     capture::{Capture, load_columns, raw_id, table_names, to_changes},
-    expr::{Expr, ExprError},
+    expr::{Columns, Expr, ExprError},
     names::{CollectionName, RowId},
-    rule::RowRule,
+    rule::{ROW_ALIAS, RowRule},
     scalar::{Row, Scalar, User, Value, value_problem},
     schema::{Collection, FieldType, Schema, SchemaError},
 };
 
 const READERS: usize = 4;
+
+/// The most rows that `Database::query` returns for a dependent collection (a read rule with
+/// `exists`); a larger result is `QueryError::TooManyRows`. The change feed of such a subscription
+/// keeps state for each row, so the limit protects the server. Other collections have no limit.
+pub const MAX_DEPENDENT_ROWS: usize = 10_000;
+
+/// The most ids that `Database::query_ids` binds in one statement.
+const ID_CHUNK: usize = 500;
 
 /// The row before a change.
 #[derive(Debug, Clone, PartialEq)]
@@ -134,7 +142,7 @@ impl Default for Options {
 /// The result of a query.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Snapshot {
-    /// The rows that the user may read and that match the filter, ordered by `id`.
+    /// The rows that the user may read and that match the filter, ordered by `id` byte by byte.
     pub rows: Vec<Row>,
     /// The sequence number of the last commit that the rows include.
     pub seq: u64,
@@ -153,16 +161,17 @@ pub enum QueryError {
     /// The filter does not pass `Expr::check` for the collection.
     #[error("invalid filter: {0}")]
     InvalidExpression(ExprError),
-    /// The read rule has an `exists`, which this version cannot evaluate yet. Its code is `storage`.
-    #[error("collection \"{0}\": the read rule has exists; {UNSUPPORTED}")]
-    Unsupported(CollectionName),
+    /// The query of a dependent collection has more than `limit` rows (`MAX_DEPENDENT_ROWS`); the
+    /// client must narrow its filter.
+    #[error("the result has more than {limit} rows; a filter must narrow it")]
+    TooManyRows {
+        /// The most rows that a query can return.
+        limit: usize,
+    },
     /// SQLite failed; the text holds the cause.
     #[error("storage error: {0}")]
     Storage(String),
 }
-
-/// The message of `QueryError::Unsupported`.
-const UNSUPPORTED: &str = "a rule with exists is not supported yet";
 
 impl QueryError {
     /// The error code that a client sees.
@@ -171,7 +180,8 @@ impl QueryError {
         match self {
             QueryError::UnknownCollection(_) => "unknown_collection",
             QueryError::InvalidExpression(_) => "invalid_expression",
-            QueryError::Unsupported(_) | QueryError::Storage(_) => "storage",
+            QueryError::TooManyRows { .. } => "too_many_rows",
+            QueryError::Storage(_) => "storage",
         }
     }
 }
@@ -543,7 +553,8 @@ fn check_relations(conn: &Connection, name: &CollectionName, spec: &Collection, 
 }
 
 fn read_row(conn: &Connection, name: &CollectionName, spec: &Collection, id: &RowId) -> Result<Option<Row>, WriteError> {
-    let rows = select_rows(conn, name, spec, "\"id\" = ?", &[Scalar::Text(id.to_string())]).map_err(write_storage)?;
+    let condition = format!("{ROW_ALIAS}.\"id\" = ?");
+    let rows = select_rows(conn, name, spec, &condition, &[Scalar::Text(id.to_string())], None).map_err(write_storage)?;
     Ok(rows.into_iter().next())
 }
 
@@ -898,15 +909,24 @@ fn writer_loop(
     }
 }
 
+/// The rows of the table of `name` (aliased [`ROW_ALIAS`]) for which `condition` holds, ordered by `id`
+/// byte by byte, at most `limit` of them.
 fn select_rows(
     conn: &Connection,
     name: &CollectionName,
     collection: &Collection,
-    sql: &str,
+    condition: &str,
     params: &[Scalar],
+    limit: Option<usize>,
 ) -> Result<Vec<Row>, QueryError> {
-    let columns: Vec<String> = collection.fields.keys().map(|f| format!("\"{f}\"")).collect();
-    let text = format!("SELECT {}, \"_version\" FROM \"{}\" WHERE {sql} ORDER BY \"id\"", columns.join(", "), name.table());
+    let columns: Vec<String> = collection.fields.keys().map(|f| format!("{ROW_ALIAS}.\"{f}\"")).collect();
+    let limit = limit.map(|limit| format!(" LIMIT {limit}")).unwrap_or_default();
+    // The table name comes from a validated schema name, so it is safe as a quoted identifier.
+    let text = format!(
+        "SELECT {}, {ROW_ALIAS}.\"_version\" FROM \"{}\" AS {ROW_ALIAS} WHERE {condition} ORDER BY {ROW_ALIAS}.\"id\" COLLATE BINARY{limit}",
+        columns.join(", "),
+        name.table()
+    );
     let mut statement = conn.prepare(&text).map_err(storage)?;
     let mut rows = statement.query(rusqlite::params_from_iter(params.iter())).map_err(storage)?;
     let mut out = Vec::new();
@@ -1019,33 +1039,93 @@ impl Database {
         result
     }
 
-    /// The rows of `collection` that the read rule lets `user` see and that match `filter`, with the
-    /// sequence number that they include. A collection without a read rule gives no rows.
-    ///
-    /// # Errors
-    ///
-    /// An unknown collection, a filter that `Expr::check` refuses, a read rule with `exists`
-    /// (`QueryError::Unsupported`), or a SQLite failure.
-    pub fn query(&self, user: &User, collection: &CollectionName, filter: Option<&Expr>) -> Result<Snapshot, QueryError> {
+    /// The read rule and the filter of a query as one condition over the table aliased [`ROW_ALIAS`],
+    /// with its values; one code path for a pure rule and for a rule with `exists`.
+    fn condition(
+        &self,
+        user: &User,
+        collection: &CollectionName,
+        filter: Option<&Expr>,
+    ) -> Result<(&Collection, String, Vec<Scalar>), QueryError> {
         let definition = self.schema.collections.get(collection).ok_or_else(|| QueryError::UnknownCollection(collection.clone()))?;
         if let Some(filter) = filter {
             filter.check(&definition.fields, false).map_err(QueryError::InvalidExpression)?;
         }
-        let (mut sql, mut params) = match definition.rules.read.as_ref().map(RowRule::pure) {
-            Some(Some(rule)) => rule.to_sql(user),
-            Some(None) => return Err(QueryError::Unsupported(collection.clone())),
+        let (mut sql, mut params) = match &definition.rules.read {
+            Some(rule) => rule.to_sql(&self.schema, collection, user),
             None => ("(0)".to_string(), Vec::new()),
         };
         if let Some(filter) = filter {
-            let (filter_sql, filter_params) = filter.to_sql(user);
-            sql = format!("({sql}) AND ({filter_sql})");
-            params.extend(filter_params);
+            // `check` passed, so the tree has the shape that `condition_sql` needs.
+            let filter_sql = filter.condition_sql(user, &Columns::Alias(ROW_ALIAS));
+            sql = format!("({sql}) AND ({})", filter_sql.text);
+            params.extend(filter_sql.params);
         }
-        self.with_reader(|conn| {
+        Ok((definition, sql, params))
+    }
+
+    /// The rows of `collection` that the read rule lets `user` see and that match `filter`, with the
+    /// sequence number that they include. A collection without a read rule gives no rows. A read rule
+    /// with `exists` reads the other collections in the same read transaction as the rows and `seq`.
+    ///
+    /// # Errors
+    ///
+    /// An unknown collection, a filter that `Expr::check` refuses, more than [`MAX_DEPENDENT_ROWS`] rows
+    /// of a dependent collection (`QueryError::TooManyRows`), or a SQLite failure.
+    pub fn query(&self, user: &User, collection: &CollectionName, filter: Option<&Expr>) -> Result<Snapshot, QueryError> {
+        let (definition, condition, params) = self.condition(user, collection, filter)?;
+        let dependent = self.schema.is_dependent(collection);
+        // One row more than the limit tells a full result from a result that is too large.
+        let limit = dependent.then_some(MAX_DEPENDENT_ROWS + 1);
+        let snapshot = self.with_reader(|conn| {
+            // The first read of the transaction fixes its snapshot; the rows come from the same one.
             let seq = read_seq(conn)?;
-            let rows = select_rows(conn, collection, definition, &sql, &params)?;
+            let rows = select_rows(conn, collection, definition, &condition, &params, limit)?;
             Ok(Snapshot { rows, seq })
-        })
+        })?;
+        if dependent && snapshot.rows.len() > MAX_DEPENDENT_ROWS {
+            tracing::debug!(collection = %collection, dependent, limit = MAX_DEPENDENT_ROWS, "a query has too many rows");
+            return Err(QueryError::TooManyRows { limit: MAX_DEPENDENT_ROWS });
+        }
+        tracing::debug!(collection = %collection, dependent, rows = snapshot.rows.len(), seq = snapshot.seq, "query");
+        Ok(snapshot)
+    }
+
+    /// The rows among `ids` that the read rule lets `user` see and that match `filter`, with the
+    /// sequence number that they include: `query` restricted to `ids`, for the change feed. An id
+    /// that does not exist or that the user cannot see gives no row; an id given twice gives its row
+    /// once. The ids are bound in statements of at most 500, all in one read transaction; an empty
+    /// list gives no rows and the current sequence number. There is no row limit: `ids` bounds the result.
+    ///
+    /// # Errors
+    ///
+    /// An unknown collection, a filter that `Expr::check` refuses, or a SQLite failure.
+    pub fn query_ids(
+        &self,
+        user: &User,
+        collection: &CollectionName,
+        filter: Option<&Expr>,
+        ids: &[RowId],
+    ) -> Result<Snapshot, QueryError> {
+        let (definition, condition, params) = self.condition(user, collection, filter)?;
+        // Sorted by bytes, as the rows are: the chunks' rows then follow each other in id order.
+        let unique: Vec<&RowId> = ids.iter().collect::<BTreeSet<_>>().into_iter().collect();
+        let snapshot = self.with_reader(|conn| {
+            // The first read of the transaction fixes its snapshot; every chunk reads the same one.
+            let seq = read_seq(conn)?;
+            let mut rows = Vec::new();
+            for chunk in unique.chunks(ID_CHUNK) {
+                let marks = vec!["?"; chunk.len()].join(", ");
+                let chunk_condition = format!("({condition}) AND {ROW_ALIAS}.\"id\" IN ({marks})");
+                let mut chunk_params = params.clone();
+                chunk_params.extend(chunk.iter().map(|id| Scalar::Text(id.to_string())));
+                rows.extend(select_rows(conn, collection, definition, &chunk_condition, &chunk_params, None)?);
+            }
+            Ok(Snapshot { rows, seq })
+        })?;
+        let dependent = self.schema.is_dependent(collection);
+        tracing::debug!(collection = %collection, dependent, ids = unique.len(), rows = snapshot.rows.len(), seq = snapshot.seq, "id query");
+        Ok(snapshot)
     }
 
     /// Applies the operations in one transaction and returns the commit's sequence number.
