@@ -1,0 +1,62 @@
+## fixture (node_modules with One's patches, incl. the Task 5 launcher patch)
+app-config vite.config.ts 43ee5fe54f95c0b0f2986ac4928b9d67dd17c11e2b75f65a15be18b1f59bf7a0
+hermes-bytecode-version 99
+hermes-engine 260318099.0.4
+native @op-engineering/op-sqlite 18.2.5 d4a64eca956fc69efcbf9f5902b0ff9e8d68dbd38993ed93300c70b3d41240c1
+native @react-navigation/native 8.0.0-alpha.51 7a768e5ef01988f0c1fa2f3ceb7b95c521ddda3a7b7a4b17578ac65e8f0ec8b7
+native one 2.24.0 0172d4f66e0131cecde86526fd3a48fad235fb1d5f549564d8fd7662b21e960c
+native react-native 0.88.0 aca252be4c1c1407f64f92a3bf3898dc3cd5f58b48d934c1f896a90b25c5830d
+native react-native-nitro-image 0.15.2 65081cb508b8845c8f78626cabb0148c788d8042a68ae4d4afd5b8fd83213402
+native react-native-nitro-modules 0.37.1 86281a30788b5573fd09144782a161a3b1d9be42edbaf577489a82ffb7a66760
+native react-native-nitro-web-image 0.15.2 03063625430a08cdd8ba794fdc28fb801fe99ee8fa7eeb3f02f565d8afe64146
+native react-native-reanimated 4.7.2 22a7cc416fc9b5c0c6aff0b3a4992060d8d1ddb989466f4707a1b2a5f2f34efb
+native react-native-screens 4.30.1 31f9580843a0830d0dffe0688125ed39b0874e48f91b0ae76f3f59d7af4b495f
+native react-native-worklets 0.13.1 117d058357a8944d742d94b69b84c230bf7df82342549bf68f3d315b9fe3b3d7
+react-native 0.88.0
+0351b02325de91f4a17a
+
+## clean copy (pnpm install --offline --frozen-lockfile in /tmp/spike2-repro-1/fixture, no patch)
+app-config vite.config.ts 43ee5fe54f95c0b0f2986ac4928b9d67dd17c11e2b75f65a15be18b1f59bf7a0
+hermes-bytecode-version 99
+hermes-engine 260318099.0.4
+native @op-engineering/op-sqlite 18.2.5 d4a64eca956fc69efcbf9f5902b0ff9e8d68dbd38993ed93300c70b3d41240c1
+native @react-navigation/native 8.0.0-alpha.51 7a768e5ef01988f0c1fa2f3ceb7b95c521ddda3a7b7a4b17578ac65e8f0ec8b7
+native one 2.24.0 5846b238ed0941f89ec9c140b5fca477b4472b9d6044450d85070e8957cd69b5
+native react-native 0.88.0 aca252be4c1c1407f64f92a3bf3898dc3cd5f58b48d934c1f896a90b25c5830d
+native react-native-nitro-image 0.15.2 65081cb508b8845c8f78626cabb0148c788d8042a68ae4d4afd5b8fd83213402
+native react-native-nitro-modules 0.37.1 86281a30788b5573fd09144782a161a3b1d9be42edbaf577489a82ffb7a66760
+native react-native-nitro-web-image 0.15.2 03063625430a08cdd8ba794fdc28fb801fe99ee8fa7eeb3f02f565d8afe64146
+native react-native-reanimated 4.7.2 22a7cc416fc9b5c0c6aff0b3a4992060d8d1ddb989466f4707a1b2a5f2f34efb
+native react-native-screens 4.30.1 31f9580843a0830d0dffe0688125ed39b0874e48f91b0ae76f3f59d7af4b495f
+native react-native-worklets 0.13.1 117d058357a8944d742d94b69b84c230bf7df82342549bf68f3d315b9fe3b3d7
+react-native 0.88.0
+53f3c03a086b5923ce8b
+
+## same copy after: pnpm add react-native-maps@1.29.11
+app-config vite.config.ts 43ee5fe54f95c0b0f2986ac4928b9d67dd17c11e2b75f65a15be18b1f59bf7a0
+hermes-bytecode-version 99
+hermes-engine 260318099.0.4
+native @op-engineering/op-sqlite 18.2.5 d4a64eca956fc69efcbf9f5902b0ff9e8d68dbd38993ed93300c70b3d41240c1
+native @react-navigation/native 8.0.0-alpha.51 7a768e5ef01988f0c1fa2f3ceb7b95c521ddda3a7b7a4b17578ac65e8f0ec8b7
+native one 2.24.0 5846b238ed0941f89ec9c140b5fca477b4472b9d6044450d85070e8957cd69b5
+native react-native 0.88.0 aca252be4c1c1407f64f92a3bf3898dc3cd5f58b48d934c1f896a90b25c5830d
+native react-native-maps 1.29.11 e28f5b924d8e5f369d33087110b97f7dbaa05cb0259efa44be06187cdc08c6bb
+native react-native-nitro-image 0.15.2 65081cb508b8845c8f78626cabb0148c788d8042a68ae4d4afd5b8fd83213402
+native react-native-nitro-modules 0.37.1 86281a30788b5573fd09144782a161a3b1d9be42edbaf577489a82ffb7a66760
+native react-native-nitro-web-image 0.15.2 03063625430a08cdd8ba794fdc28fb801fe99ee8fa7eeb3f02f565d8afe64146
+native react-native-reanimated 4.7.2 22a7cc416fc9b5c0c6aff0b3a4992060d8d1ddb989466f4707a1b2a5f2f34efb
+native react-native-screens 4.30.1 31f9580843a0830d0dffe0688125ed39b0874e48f91b0ae76f3f59d7af4b495f
+native react-native-worklets 0.13.1 117d058357a8944d742d94b69b84c230bf7df82342549bf68f3d315b9fe3b3d7
+react-native 0.88.0
+0e7ec171384f6d00e042
+
+## diff
+7a8
+> native react-native-maps 1.29.11 e28f5b924d8e5f369d33087110b97f7dbaa05cb0259efa44be06187cdc08c6bb
+15c16
+< 53f3c03a086b5923ce8b
+---
+> 0e7ec171384f6d00e042
+
+## same copy, bytecode version 98 instead of 99
+2e2236e3ffa23dca7120

@@ -1,0 +1,147 @@
+{
+  "sources": [
+    {
+      "type": "file",
+      "filePath": ".gitignore",
+      "reasons": [
+        "bareGitIgnore"
+      ],
+      "hash": "223e03c218769e92a915129de6903801a15cb96c"
+    },
+    {
+      "type": "dir",
+      "filePath": "android",
+      "reasons": [
+        "bareNativeDir"
+      ],
+      "hash": "83ced51383a21007e38da01584b6eacf9057408a"
+    },
+    {
+      "type": "dir",
+      "filePath": "ios",
+      "reasons": [
+        "bareNativeDir"
+      ],
+      "hash": "39fd6fe909209c10945e5210b65319858c37a6f2"
+    },
+    {
+      "type": "contents",
+      "id": "packageJson:scripts",
+      "contents": "{\"dev\":\"one dev\",\"build\":\"one build\",\"serve\":\"one serve\",\"prebuild:native\":\"one prebuild\",\"ios\":\"one run:ios\",\"android\":\"one run:android\"}",
+      "reasons": [
+        "packageJson:scripts"
+      ],
+      "hash": "603cafc0618173aa4ffabec28823297225789ffb"
+    },
+    {
+      "type": "contents",
+      "id": "rncoreAutolinkingConfig",
+      "contents": "[{\"name\":\"@op-engineering/op-sqlite\",\"platforms\":{\"ios\":{\"version\":\"18.2.5\",\"configurations\":[],\"scriptPhases\":[]},\"android\":{\"packageImportPath\":\"import com.op.sqlite.OPSQLitePackage;\",\"packageInstance\":\"new OPSQLitePackage()\",\"buildTypes\":[],\"libraryName\":\"OPSQLiteSpec\",\"componentDescriptors\":[],\"cxxModuleCMakeListsModuleName\":null,\"cxxModuleCMakeListsPath\":null,\"cxxModuleHeaderName\":null,\"isPureCxxDependency\":false}}},{\"name\":\"@react-navigation/native\",\"platforms\":{\"ios\":{\"version\":\"8.0.0-alpha.51\",\"configurations\":[],\"scriptPhases\":[]},\"android\":{\"packageImportPath\":\"import org.reactnavigation.ReactNavigationPackage;\",\"packageInstance\":\"new ReactNavigationPackage()\",\"buildTypes\":[],\"libraryName\":\"ReactNavigationSpec\",\"componentDescriptors\":[\"ReactNavigationMaterialSymbolViewComponentDescriptor\",\"ReactNavigationSFSymbolViewComponentDescriptor\"],\"cxxModuleCMakeListsModuleName\":null,\"cxxModuleCMakeListsPath\":null,\"cxxModuleHeaderName\":null,\"isPureCxxDependency\":false}}},{\"name\":\"one\",\"platforms\":{\"ios\":{\"version\":\"2.24.0\",\"configurations\":[],\"scriptPhases\":[]},\"android\":{\"packageImportPath\":\"import dev.onejs.one.OnePackage;\",\"packageInstance\":\"new OnePackage()\",\"buildTypes\":[],\"libraryName\":\"OneNativeSpec\",\"componentDescriptors\":[\"OneClippingScrollViewDecoratorViewComponentDescriptor\",\"OneDOMHostComponentDescriptor\",\"OneKeyboardBackgroundViewComponentDescriptor\",\"OneKeyboardControllerViewComponentDescriptor\",\"OneKeyboardGestureAreaComponentDescriptor\",\"OneKeyboardToolbarGroupViewComponentDescriptor\",\"OneNativeAlertComponentDescriptor\",\"OneNativeAngularGradientComponentDescriptor\",\"OneNativeBlurComponentDescriptor\",\"OneNativeCanvasComponentDescriptor\",\"OneNativeCapsuleComponentDescriptor\",\"OneNativeChartComponentDescriptor\",\"OneNativeCircleComponentDescriptor\",\"OneNativeConcentricRectangleComponentDescriptor\",\"OneNativeConfirmationDialogComponentDescriptor\",\"OneNativeContentUnavailableViewComponentDescriptor\",\"OneNativeDividerComponentDescriptor\",\"OneNativeEdgeFadeComponentDescriptor\",\"OneNativeEllipseComponentDescriptor\",\"OneNativeEllipticalGradientComponentDescriptor\",\"OneNativeFileImporterComponentDescriptor\",\"OneNativeGeometryReaderComponentDescriptor\",\"OneNativeGlassComponentDescriptor\",\"OneNativeGridRowComponentDescriptor\",\"OneNativeGroupComponentDescriptor\",\"OneNativeHapticTapComponentDescriptor\",\"OneNativeKeyframeAnimatorComponentDescriptor\",\"OneNativeLazyHGridComponentDescriptor\",\"OneNativeLazyHStackComponentDescriptor\",\"OneNativeLazyVGridComponentDescriptor\",\"OneNativeLazyVStackComponentDescriptor\",\"OneNativeLinearGradientComponentDescriptor\",\"OneNativeLinkComponentDescriptor\",\"OneNativeListComponentDescriptor\",\"OneNativeLivePhotoViewComponentDescriptor\",\"OneNativeMapComponentDescriptor\",\"OneNativeMaskComponentDescriptor\",\"OneNativeMenuComponentDescriptor\",\"OneNativeMeshGradientComponentDescriptor\",\"OneNativeNavigationSplitViewColumnComponentDescriptor\",\"OneNativeNavigationSplitViewComponentDescriptor\",\"OneNativeNavigationStackComponentDescriptor\",\"OneNativeOutlineGroupComponentDescriptor\",\"OneNativeOutlineRowComponentDescriptor\",\"OneNativePhaseAnimatorComponentDescriptor\",\"OneNativePictureInPictureComponentDescriptor\",\"OneNativePortalHostViewComponentDescriptor\",\"OneNativeQuickLookComponentDescriptor\",\"OneNativeRadialGradientComponentDescriptor\",\"OneNativeRectangleComponentDescriptor\",\"OneNativeReservedRegionsProviderComponentDescriptor\",\"OneNativeRoundedRectangleComponentDescriptor\",\"OneNativeSafeAreaProviderComponentDescriptor\",\"OneNativeScrollViewComponentDescriptor\",\"OneNativeScrollViewReaderComponentDescriptor\",\"OneNativeSectionComponentDescriptor\",\"OneNativeSheetComponentDescriptor\",\"OneNativeSpacerComponentDescriptor\",\"OneNativeSwiftPagerComponentDescriptor\",\"OneNativeSwipeActionsComponentDescriptor\",\"OneNativeTabViewComponentDescriptor\",\"OneNativeTableCellComponentDescriptor\",\"OneNativeTableComponentDescriptor\",\"OneNativeTextEditorComponentDescriptor\",\"OneNativeToolbarComponentDescriptor\",\"OneNativeToolbarDefaultItemComponentDescriptor\",\"OneNativeToolbarItemComponentDescriptor\",\"OneNativeToolbarItemGroupComponentDescriptor\",\"OneNativeToolbarSpacerComponentDescriptor\",\"OneNativeUiMapComponentDescriptor\",\"OneNativeUnevenRoundedRectangleComponentDescriptor\",\"OneNativeVideoPlayerComponentDescriptor\",\"OneNativeWebViewComponentDescriptor\",\"OneOverKeyboardViewComponentDescriptor\",\"OnePortalComponentDescriptor\"],\"cxxModuleCMakeListsModuleName\":null,\"cxxModuleCMakeListsPath\":null,\"cxxModuleHeaderName\":null,\"isPureCxxDependency\":false}}},{\"name\":\"react-native-nitro-image\",\"platforms\":{\"ios\":{\"version\":\"0.15.2\",\"configurations\":[],\"scriptPhases\":[]},\"android\":{\"packageImportPath\":\"import com.margelo.nitro.image.NitroImagePackage;\",\"packageInstance\":\"new NitroImagePackage()\",\"buildTypes\":[],\"componentDescriptors\":[],\"cxxModuleCMakeListsModuleName\":null,\"cxxModuleCMakeListsPath\":null,\"cxxModuleHeaderName\":null,\"isPureCxxDependency\":false}}},{\"name\":\"react-native-nitro-modules\",\"platforms\":{\"ios\":{\"version\":\"0.37.1\",\"configurations\":[],\"scriptPhases\":[]},\"android\":{\"packageImportPath\":\"import com.margelo.nitro.NitroModulesPackage;\",\"packageInstance\":\"new NitroModulesPackage()\",\"buildTypes\":[],\"libraryName\":\"NitroModulesSpec\",\"componentDescriptors\":[],\"cxxModuleCMakeListsModuleName\":null,\"cxxModuleCMakeListsPath\":null,\"cxxModuleHeaderName\":null,\"isPureCxxDependency\":false}}},{\"name\":\"react-native-nitro-web-image\",\"platforms\":{\"ios\":{\"version\":\"0.15.2\",\"configurations\":[],\"scriptPhases\":[]},\"android\":{\"packageImportPath\":\"import com.margelo.nitro.web.image.NitroWebImagePackage;\",\"packageInstance\":\"new NitroWebImagePackage()\",\"buildTypes\":[],\"componentDescriptors\":[],\"cxxModuleCMakeListsModuleName\":null,\"cxxModuleCMakeListsPath\":null,\"cxxModuleHeaderName\":null,\"isPureCxxDependency\":false}}},{\"name\":\"react-native-reanimated\",\"platforms\":{\"ios\":{\"version\":\"4.7.2\",\"configurations\":[],\"scriptPhases\":[]},\"android\":{\"packageImportPath\":\"import com.swmansion.reanimated.ReanimatedPackage;\",\"packageInstance\":\"new ReanimatedPackage()\",\"buildTypes\":[],\"libraryName\":\"rnreanimated\",\"componentDescriptors\":[\"REASharedTransitionBoundaryComponentDescriptor\"],\"cxxModuleCMakeListsModuleName\":null,\"cxxModuleCMakeListsPath\":null,\"cxxModuleHeaderName\":null,\"isPureCxxDependency\":false}}},{\"name\":\"react-native-screens\",\"platforms\":{\"ios\":{\"version\":\"4.30.1\",\"configurations\":[],\"scriptPhases\":[]},\"android\":{\"packageImportPath\":\"import com.swmansion.rnscreens.RNScreensPackage;\",\"packageInstance\":\"new RNScreensPackage()\",\"buildTypes\":[],\"libraryName\":\"rnscreens\",\"componentDescriptors\":[\"RNSFormSheetHostComponentDescriptor\",\"RNSFullWindowOverlayComponentDescriptor\",\"RNSModalScreenComponentDescriptor\",\"RNSSafeAreaViewComponentDescriptor\",\"RNSScreenComponentDescriptor\",\"RNSScreenContainerComponentDescriptor\",\"RNSScreenContentWrapperComponentDescriptor\",\"RNSScreenFooterComponentDescriptor\",\"RNSScreenNavigationContainerComponentDescriptor\",\"RNSScreenStackComponentDescriptor\",\"RNSScreenStackHeaderConfigComponentDescriptor\",\"RNSScreenStackHeaderSubviewComponentDescriptor\",\"RNSSearchBarComponentDescriptor\",\"RNSStackHeaderConfigComponentDescriptor\",\"RNSStackHeaderSubviewComponentDescriptor\",\"RNSStackScreenComponentDescriptor\",\"RNSTabsHostComponentDescriptor\"],\"cxxModuleCMakeListsModuleName\":null,\"cxxModuleCMakeListsPath\":null,\"cxxModuleHeaderName\":null,\"isPureCxxDependency\":false}}},{\"name\":\"react-native-worklets\",\"platforms\":{\"ios\":{\"version\":\"0.13.1\",\"configurations\":[],\"scriptPhases\":[]},\"android\":{\"packageImportPath\":\"import com.swmansion.worklets.WorkletsPackage;\",\"packageInstance\":\"new WorkletsPackage()\",\"buildTypes\":[],\"libraryName\":\"rnworklets\",\"componentDescriptors\":[],\"cxxModuleCMakeListsModuleName\":null,\"cxxModuleCMakeListsPath\":null,\"cxxModuleHeaderName\":null,\"isPureCxxDependency\":false}}}]",
+      "reasons": [
+        "rncoreAutolinking"
+      ],
+      "hash": "1466411f5dc01a4bac84ee64547ea26a2916f44c"
+    },
+    {
+      "type": "package",
+      "name": "@op-engineering/op-sqlite",
+      "version": "18.2.5",
+      "filePath": "node_modules/@op-engineering/op-sqlite/package.json",
+      "reasons": [
+        "rncoreAutolinking"
+      ],
+      "hash": "d471e66b48e43e2dda7dea78ffe012867e49947e"
+    },
+    {
+      "type": "package",
+      "name": "@react-navigation/native",
+      "version": "8.0.0-alpha.51",
+      "filePath": "node_modules/@react-navigation/native/package.json",
+      "reasons": [
+        "rncoreAutolinking"
+      ],
+      "hash": "01721831e8fca3fc5f7e1adaffbc9ac74c89b79e"
+    },
+    {
+      "type": "package",
+      "name": "one",
+      "version": "2.24.0",
+      "filePath": "node_modules/one/package.json",
+      "reasons": [
+        "rncoreAutolinking"
+      ],
+      "hash": "05a7c69d7b09e9b52046e3e1fa6a1db68f364aa6"
+    },
+    {
+      "type": "package",
+      "name": "react-native-nitro-image",
+      "version": "0.15.2",
+      "filePath": "node_modules/react-native-nitro-image/package.json",
+      "reasons": [
+        "rncoreAutolinking"
+      ],
+      "hash": "58a1ea1a72ce8c202054bd9bbf51bc90271acd7d"
+    },
+    {
+      "type": "package",
+      "name": "react-native-nitro-modules",
+      "version": "0.37.1",
+      "filePath": "node_modules/react-native-nitro-modules/package.json",
+      "reasons": [
+        "rncoreAutolinking"
+      ],
+      "hash": "c63da1f70f6691f1d81202105177eeb6009abc41"
+    },
+    {
+      "type": "package",
+      "name": "react-native-nitro-web-image",
+      "version": "0.15.2",
+      "filePath": "node_modules/react-native-nitro-web-image/package.json",
+      "reasons": [
+        "rncoreAutolinking"
+      ],
+      "hash": "b227790f963c01e89bdbb9e1d865931a8fe8e828"
+    },
+    {
+      "type": "package",
+      "name": "react-native-reanimated",
+      "version": "4.7.2",
+      "filePath": "node_modules/react-native-reanimated/package.json",
+      "reasons": [
+        "rncoreAutolinking"
+      ],
+      "hash": "ab53ac3ce2c8281b7f375431e64ffb88ea126ecc"
+    },
+    {
+      "type": "package",
+      "name": "react-native-screens",
+      "version": "4.30.1",
+      "filePath": "node_modules/react-native-screens/package.json",
+      "reasons": [
+        "rncoreAutolinking"
+      ],
+      "hash": "c08499bd5fce3186fd0044cbf64a5fcedc0a8085"
+    },
+    {
+      "type": "package",
+      "name": "react-native-worklets",
+      "version": "0.13.1",
+      "filePath": "node_modules/react-native-worklets/package.json",
+      "reasons": [
+        "rncoreAutolinking"
+      ],
+      "hash": "af151f779c6847e09f8cc1ab8fa76b71fc506e66"
+    },
+    {
+      "type": "package",
+      "name": "react-native",
+      "version": "0.88.0",
+      "filePath": "node_modules/react-native/package.json",
+      "reasons": [
+        "package:react-native"
+      ],
+      "hash": "86834c60dcf089e60393c4faf5a5bdddc204b175"
+    }
+  ],
+  "hash": "349870fdc93d55a34fce79820ec70fd3e57e0e58"
+}
