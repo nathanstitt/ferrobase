@@ -9,7 +9,7 @@ export default defineConfig({
     workers: 1,
     fullyParallel: false,
     reporter: 'line',
-    use: { baseURL: `http://127.0.0.1:${port}` },
+    use: { baseURL: `http://127.0.0.1:${port}`, trace: 'retain-on-failure' },
     webServer: {
         command: './start-server.sh',
         url: `http://127.0.0.1:${port}`,
