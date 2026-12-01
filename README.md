@@ -209,7 +209,7 @@ crates/
     ferrobase/                # the binary: CLI, HTTP server, start-up
 client/                       # @ferrobase/client (TypeScript)
 example/                      # the example One app
-    lib/db.ts                 # the notes collection, typed from packages/notes/schema.ts
+    lib/db.ts                 # the notes collection and the own users row, typed from the schemas
     packages/notes/           # schema.ts, migrations/, server.ts
 e2e/                          # Playwright tests against the binary
 spike/                        # the earlier spike and its answers
