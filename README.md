@@ -31,7 +31,7 @@ The server writes its log to stderr; stdout has only the JSON ready line. Set `R
 
 The server binds to 127.0.0.1. The build of the web app runs inside the binary, so the running server needs no Node. One data directory serves one server at a time: a second `serve` with the same `--data` stops with an error.
 
-## Build the web app
+## Build for production
 
 ```bash
 ./target/release/ferrobase build --app example --out dist-web
@@ -49,15 +49,53 @@ The server binds to 127.0.0.1. The build of the web app runs inside the binary, 
 | `--max-memory <MB>` | A soft memory limit (see below). Default: none. |
 | `--json` | Print the result as one JSON object. |
 
-There is no module cache and no `--cache` flag: a build of 300 modules takes about 15 ms (see the design, section 6).
+There is no module cache and no `--cache` flag. A build is fast without one: see "Numbers" below, and the design, section 6.
+
+### What `build.json` holds
+
+`build.json` is the manifest of the output. Its fields, in this order: `buildId`, `entry` (the entry chunk), `files` (every file except `build.json`, with `bytes` and `sha256`), `formatVersion`, `routes` (One's route key to the chunk of that route) and `styles` (the stylesheets, in link order). The `buildId` is a hash of the output, of the options that change the output and of the public env values. The same app, options and public values give the same bytes and the same `buildId`, on any machine.
+
+### Env values
+
+Only a name with the prefix `FERROBASE_PUBLIC_` reaches a client file. The build reads the process environment, then `<app>/.env.production`, then `<app>/.env`. The first source that has a name wins. `.env.local` and the other `.env.*` files are not read. Use a value as `process.env.FERROBASE_PUBLIC_NAME` or `import.meta.env.FERROBASE_PUBLIC_NAME`. Any other name reads as `undefined`, and the build warns (`env_not_public`) when app code uses one. Code that reads the whole `process.env` object is a build error.
+
+### Source maps
+
+By default the build writes no source map, and no file has a `sourceMappingURL` comment. `--source-maps <dir>` writes one map for each `.js` and `.css` file into `<dir>`, outside `--out`. `ferrobase serve` also publishes no map by default. `ferrobase serve --source-maps` (a build at start, not `--prebuilt`) serves the maps at `/assets/<file>.map`. A map holds the source text of every client module that the bundle contains. Whoever can reach the server can then read that source. Use the flag for debugging only.
+
+### Not supported in this version
+
+- CSS modules, Sass and Less. Plain CSS and Tailwind CSS v4 (with uniwind) work.
+- Tailwind plugins and `@config`. Both are build errors.
+- `vite.config.ts` (or `.js`, `.mjs`) is not read. The build warns once (`vite_config_ignored`).
+- Server-side rendering, static generation, API routes, middleware and a custom `+html`. The output is a single-page app.
+- Native bundles and OTA updates (parts 5b and 5c of sub-project 5), and a dev mode with file watch (part 5d).
+- Tailwind scans `app/`, `lib/` and `packages/` of the app for class names, and no other directory. Put shared components in `lib/`. Use `@source` to add a directory inside the app.
+
+### Numbers
+
+A generated One app of 300 routes (`crates/ferrobase-build/tests/support/generate_app.rs`: nested layouts, route groups, dynamic segments, 20 shared components, Tailwind with uniwind, images, a font, one package). One local run on an Apple M4 Pro (macOS 27, arm64), release binary, each build a new process (`cargo test --release -p ferrobase --test build_numbers -- --ignored --nocapture`; CI runs the same test on the three targets and prints the numbers; it fails on an error, not on a number):
+
+| Measure | Value |
+|---|---|
+| Cold build (the first run, `durationMs` of the command) | 360 ms (935 ms wall time, with a cold file cache) |
+| Second build | 354 ms |
+| Peak memory (resident size) | 157,136 KiB (about 153 MiB) |
+| Chunks (`.js` files) | 370 |
+| Total output | 812,053 bytes in 376 files |
+| Entry chunk | 265,344 bytes |
+| `read_manifest` (reads and hashes every file) | 8 ms |
+| Size of the release binary | 50,339,200 bytes (48 MiB) |
+
+A server that builds at start needs about 160 MB of memory for an app of this size. These numbers come from one machine. Other machines differ.
 
 ### Output contract
 
 - Stdout has only the result. Progress, warnings and errors in text go to stderr. The command asks nothing.
 - Exit `0`: built. Stdout is the output path, or with `--json` one object: the fields of `build.json` (`buildId`, `entry`, `styles`, `routes`, `files`, `formatVersion`) and `out`, `durationMs`, `peakMemoryBytes` (the peak resident size of the process; left out where the platform gives none) and `warnings`.
-- Exit `1`: failed. Stderr has one `error:` line for each error, with `file:line:column:` first when it is known (the file is relative to the app). With `--json`, stdout is `{"error": {...}}`, with `code`, `message` and, when known, `file`, `line`, `column`. When there is more than one error, `errors` has all of them and `error` is the first one. The build reports at most 20 errors; `omittedErrors` counts the others, and stderr says `and N more`.
+- Exit `1`: failed. Stderr has one `error:` line for each error, with `file:line:column:` first when it is known (the file is relative to the app). `line` and `column` both count from 1. `column` counts characters (Unicode scalar values), not bytes. With `--json`, stdout is `{"error": {...}}`, with `code`, `message` and, when known, `file`, `line`, `column`. When there is more than one error, `errors` has all of them and `error` is the first one. The build reports at most 20 errors; `omittedErrors` counts the others, and stderr says `and N more`.
 - Exit `2`: a usage error (from the argument parser). Nothing is built.
-- A warning is `{ "code", "message", "file"?, "line"?, "column"? }`, on stderr as `warning: ...` and in the JSON. A `vite.config.ts`, `.js` or `.mjs` in the app gives one warning, `vite_config_ignored`: Ferrobase does not read it.
+- A warning is `{ "code", "message", "file"?, "line"?, "column"? }`, on stderr as `warning: ...` and in the JSON. A `vite.config.ts`, `.js` or `.mjs` in the app gives one warning, `vite_config_ignored`: Ferrobase does not read it. The warning codes are in the table below.
 - No message holds an absolute path of the build machine, except the paths that you gave on the command line (the output directory).
 
 ### Limits
@@ -81,6 +119,34 @@ There is no module cache and no `--cache` flag: a build of 300 modules takes abo
 | `io_error`, `app_dir_unreadable`, `random_source_failed` | A file operation or the operating system failed. |
 | `schema_bundle_failed`, `server_bundle_failed`, `app_invalid`, `server_code_invalid` | A schema or the server code of a package fails to build, to evaluate or to load. |
 | `time_limit`, `memory_limit`, `memory_limit_unsupported` | A limit. |
+
+Warning codes:
+
+| Code | What it says |
+|---|---|
+| `vite_config_ignored` | The app has a `vite.config.*` file. The build does not read it. |
+| `route_warning` | A route file that One accepts but that you should look at (two groups with one URL, for example). |
+| `route_without_component` | A route file has no component export. One renders nothing for it. |
+| `env_not_public` | App code uses an env name that does not start with `FERROBASE_PUBLIC_`. It reads as `undefined`. |
+| `style_warning` | A warning from the CSS step (Lightning CSS, Tailwind or uniwind). |
+
+Any other warning code comes from the bundler (Rolldown's kind in lower case). Those codes are not stable.
+
+## Serve a prebuilt build
+
+```bash
+./target/release/ferrobase serve --app example --data ./data --port 8080 --insecure-dev-auth --prebuilt dist-web
+```
+
+`--prebuilt <dir>` serves the web app from a directory that `ferrobase build` made. The server builds no web app at start, so a start is fast and cannot fail on a build. `--app` is still read, for the schemas and the server code.
+
+- At start the server checks the directory against its `build.json`: every listed file must exist with its size and SHA-256, and no other file may be there. If one check fails, the server does not start, and the error names the file. The server writes nothing into the directory. `--source-maps` is a usage error with `--prebuilt`.
+- The ready line on stdout holds the `buildId` of the build that is served.
+- Files under `assets/` have `Cache-Control: public, max-age=31536000, immutable`. `index.html` and the files of `public/` have `no-cache`. Every file has a strong `ETag`, `If-None-Match` gives 304, and `HEAD` works. Every response has `X-Content-Type-Options: nosniff`.
+- A path that is not a file of the build gets the app (`index.html`), so that client routes load by a direct URL. There are two exceptions. A path under `assets/`, and a path whose last part has an extension of a known static type (`/x.js`, `/x.JS`, `/logo.png`), get 404. A path with any other extension, or none (`/users/john.doe`, `/.env`), gets the app. A request that does not accept HTML (an `Accept` of `image/png`, for example) gets 404, not the app.
+- One's client asks for small preload files under `/assets/` when a pointer moves towards a link. The server answers those requests itself, as One's own server does.
+
+Without `--prebuilt`, `serve` builds the web app at start, with the same code as `ferrobase build`.
 
 ## Change the schema
 

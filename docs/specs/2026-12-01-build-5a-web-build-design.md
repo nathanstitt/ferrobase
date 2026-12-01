@@ -1,7 +1,7 @@
 # Build pipeline, part 5a: production web build: design
 
 Date: 2026-12-01
-Status: draft for review
+Status: built
 Parent: `docs/specs/2026-11-30-ferrobase-design.md`, section 8. Builds on the thin slice (`crates/ferrobase-build`).
 
 ## 1. Goal
@@ -127,7 +127,7 @@ A cache would also need an invalidation rule for the build pipeline, the options
 
 - One web build at a time for each server; a second request waits.
 - `ferrobase build --time-limit <seconds>` (default 600, decimals allowed, 0 is none) stops the whole command with the code `time_limit`, and the error names the step that ran (loading the app, building the server code, building the web app). The build future is dropped, so the temporary directory of the output writer is deleted and the output is as it was. A limit is checked when the build waits; build code in QuickJS has its own limits.
-- `ferrobase build --max-memory <MB>` (default none) is a soft limit. Rolldown runs in the process, so a hard cap would need a child process. A watchdog samples the highest resident size of the process every 50 ms (`getrusage`, `ru_maxrss`, through the `nix` crate: no `unsafe` in Ferrobase) and stops the build with the code `memory_limit`, as a time limit does. `peakMemoryBytes` in the JSON is the same value at the end. A platform with no such value (not Unix) gives no `peakMemoryBytes`, and `--max-memory` stops with `memory_limit_unsupported`. The docs state a minimum server size from the numbers of the 300-route fixture (Task 11).
+- `ferrobase build --max-memory <MB>` (default none) is a soft limit. Rolldown runs in the process, so a hard cap would need a child process. A watchdog samples the highest resident size of the process every 50 ms (`getrusage`, `ru_maxrss`, through the `nix` crate: no `unsafe` in Ferrobase) and stops the build with the code `memory_limit`, as a time limit does. `peakMemoryBytes` in the JSON is the same value at the end. A platform with no such value (not Unix) gives no `peakMemoryBytes`, and `--max-memory` stops with `memory_limit_unsupported`. The README states the numbers of the 300-route fixture and the size of the binary (section 9).
 
 ## 8. Errors and output of `ferrobase build`
 
@@ -144,7 +144,7 @@ A cache would also need an invalidation rule for the build pipeline, the options
 - A generator in the test support writes a fixture app with N route files (default 300), nested layouts, route groups, dynamic segments, 20 shared components, Tailwind classes, images and one package under `packages/`. It is deterministic.
 - A CI job builds the 300-route fixture on the three targets and prints: build time (cold: each build is a new process), peak memory, the count and total size of chunks, the size of the entry chunk. The job fails on an error, not on a number; the numbers go into the README.
 - Browser tests (Playwright) on a 12-route fixture: every route kind loads by direct URL and by client-side navigation; a route's chunk is fetched only when the route is opened; a 404 route; an image and a font load; Tailwind classes, a theme and dark mode apply; `FERROBASE_PUBLIC_` values are in the page and a secret is not in any file of the output.
-- The example app and its six browser tests keep passing, on the build-at-start path and on the `--prebuilt` path.
+- The example app and its six browser tests keep passing, on the build-at-start path and on the `--prebuilt` path (`e2e/playwright.prebuilt.config.ts` runs the same six tests against `ferrobase serve --prebuilt`).
 
 ## 10. Decisions made in this spec
 
@@ -185,3 +185,26 @@ A cache would also need an invalidation rule for the build pipeline, the options
    - **Measured (Task 6, release, macOS arm64):** the Tailwind and uniwind step for the fixture takes 29 ms on the first run in a process (bundle of uniwind's build code, QuickJS, compile, visitor) and 16 ms on the second. The release binary grows from 35,773,856 to 49,963,136 bytes (the `tailwind` and `tailwind-scanner` crates, QuickJS in the build crate, `serde-content`).
    - **Still not covered:** Tailwind plugins and `@config` (build errors), `url()` in a stylesheet that the Tailwind entry `@import`s from another directory (Tailwind inlines the file and the URL is then resolved from the entry's directory; `@tailwindcss/node` rewrites such URLs), and uniwind's native build (part 5c).
 4. **Lightning CSS and the `tailwind` crate versions** against Tailwind v4 output: the comparison check of section 5 is the guard.
+
+## 12. Changes made during the build
+
+The build changed the plan in these places. Each item says what was decided and why.
+
+- **No module cache.** Part 5a has no disk cache of modules. The build of 300 modules takes about 15 ms, and the only seam of the `rolldown` crate saves about 23 % of that. The cache moves to part 5d (web dev mode), where an in-process incremental build can use it. Section 6 has the numbers.
+- **One's preload files come from the server.** The names of One's per-route preload files hold a random key that One's client makes at each start, so a build cannot write them. `ferrobase serve` answers a missing preload path with One's small stub modules.
+- **One's rules win over stricter rules.** The same URL in two route groups is accepted, as One accepts it. A route file with no component export is a warning, not an error. A page beside a directory of the same name with an index page or a layout stays an error, because One fails on every page then.
+- **One definition of app code.** App code is a file inside the app directory and not under `node_modules`. Everything else is library code, also a linked package whose real path is outside the app. The unresolved-import error, the server-code guard, the component warning and the env checks all use this one definition.
+- **The server-code guard looks at the imported file.** A `server.ts` file of a package is refused in the web build whoever imports it: app code, a package in `node_modules` or a linked package.
+- **One read rule for every byte that the build reads.** An asset, `?url`, `.json` and `.txt` import, a CSS `@import` and a CSS `url()`, and every resolved module (scripts too) must lie inside the app, or inside the package root of the file that imports it. The rule works on canonical paths, so a link cannot move a file out of its place. A `url()` in an inlined stylesheet is judged with its own file as the importer.
+- **The Rust `tailwind` crate is the compile step.** Its output is byte-equal to uniwind's own Vite build, minified and not. Tailwind's own compiler in QuickJS was the fallback and is not shipped. QuickJS runs only uniwind's build code. The release binary grew from 28.3 MB to about 50 MB (Lightning CSS, `tailwind`, QuickJS).
+- **Tailwind refuses a `DEBUG` variable.** A `DEBUG` value in the environment makes Tailwind's scanner write a log file, so a Tailwind build with `DEBUG` set stops with an error.
+- **The build id is a hash of the output.** The id covers the pipeline version, the options that change the output, the public env values, and the path and SHA-256 of every output file. A list of input files can miss a file; the output cannot. A change of a lock file that changes no output keeps the id, which is right for updates.
+- **`serve` publishes no source maps by default.** A map holds the source text of every client module. `serve --source-maps` turns them on for debugging, and a prebuilt directory serves only the maps that its `build.json` lists.
+- **The output directory is replaced only when it is safe.** It must be absent, empty, or an earlier Ferrobase build: a `build.json` that parses as a manifest, with no file that the manifest does not list. Any other directory is refused and the error names the stray path, so a build cannot delete a directory of the user.
+- **The fallback rule.** A path that is not a file of the build gets `index.html`, except a path under `assets/` and a path whose last part has an extension of a known static type. A dot in a route parameter (`/users/john.doe`) is normal and gets the app.
+- **Positions.** `line` and `column` count from 1, and `column` counts characters. The error line on stderr always starts with `file:line:column:` when the place is known.
+- **Limits.** A time limit that a `Duration` cannot hold is a usage error. After a limit the process exits at once and does not wait for a build step that still runs. A build future that is dropped at any point leaves no staging directory and does not change the output (a sweep test checks this).
+- **A new e2e port variable.** `FERROBASE_E2E_PORT` (default 4200) sets the port of the browser tests, so that two checkouts can run them at the same time.
+- **The proof app is a generated app.** `crates/ferrobase-build/tests/support/generate_app.rs` writes it from a seed and a route count, and `cargo run -p ferrobase-build --example generate_app -- <dir> <routes> <seed>` writes it for the browser tests. It gets its `node_modules` by links to the installed packages of `example/` and the uniwind fixture, and a copy of uniwind, so no install runs for a generated app. The read rule is not changed for this.
+- **What the proof showed.** One's `Link` opens a path with a file extension (`/users/john.doe`) as a document load, not as a client navigation (`one/src/utils/url.ts`, `hasFileExtension`). The server answers it with the app, so it works. One's links preload a route when the pointer moves towards them, so a chunk can load before the click; the tests check that no route chunk loads at the first page load.
+- **Numbers.** The 300-route numbers and the size of the binary are in the README, from one local run.
