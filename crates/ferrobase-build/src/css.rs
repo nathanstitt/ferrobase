@@ -29,6 +29,7 @@ use oxc_resolver::{ResolveOptions, Resolver};
 use crate::{
     assets::{ASSET_EXTENSIONS, AssetSink, extension},
     error::BuildError,
+    sources::{check_read, display},
 };
 
 /// A browser version, as Lightning CSS stores it: `major << 16 | minor << 8`.
@@ -57,24 +58,9 @@ const ENTRY_NAME: &str = ".ferrobase-styles.css";
 /// The scheme of the specifiers in the entry: `ferrobase-css:<index>`.
 const ENTRY_SCHEME: &str = "ferrobase-css:";
 
-/// A file that CSS may read: inside the app, or below any `node_modules` directory (a linked package
-/// has its real path outside the app). `file` is canonical.
-fn allowed(app: &Path, file: &Path) -> bool {
-    file.starts_with(app) || file.components().any(|c| c.as_os_str() == "node_modules")
-}
-
-/// A path for an error message: relative to the app inside it; from the last `node_modules` below it;
-/// else as it is.
+/// A path for an error message (`crate::sources::display`): never absolute.
 fn name_of(app: &Path, file: &Path) -> String {
-    let text = |p: &Path| p.to_string_lossy().replace('\\', "/");
-    if let Ok(rel) = file.strip_prefix(app) {
-        return text(rel);
-    }
-    let parts: Vec<_> = file.components().collect();
-    match parts.iter().rposition(|c| c.as_os_str() == "node_modules") {
-        Some(at) => text(&parts[at..].iter().collect::<PathBuf>()),
-        None => text(file),
-    }
+    display(app, file)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -98,13 +84,9 @@ impl SourceProvider for Provider<'_> {
         if file == self.entry_path {
             return Ok(&self.entry_source);
         }
+        // Every path here came from `resolve`, which applied the read rule; the entry's files were checked
+        // when code imported them.
         let canonical = file.canonicalize().map_err(|e| ProviderError(format!("cannot read {}: {e}", name_of(self.app, file))))?;
-        if !allowed(self.app, &canonical) {
-            return Err(ProviderError(format!(
-                "{} is outside the app directory and not in a node_modules package; the build does not read it",
-                name_of(self.app, &canonical)
-            )));
-        }
         self.disk.read(&canonical).map_err(|e| ProviderError(format!("cannot read {}: {e}", name_of(self.app, &canonical))))
     }
 
@@ -124,14 +106,18 @@ impl SourceProvider for Provider<'_> {
         let dir = from.parent().unwrap_or(Path::new("."));
         let relative = dir.join(specifier);
         let explicit = specifier.starts_with("./") || specifier.starts_with("../");
+        let checked = |target: &Path, as_written: &str| {
+            check_read(self.app, from, as_written, target).map(ResolveResult::File).map_err(|refusal| ProviderError(refusal.to_string()))
+        };
         if explicit || relative.is_file() {
-            return relative
-                .canonicalize()
-                .map(ResolveResult::File)
-                .map_err(|_| ProviderError(format!("cannot find the @import {specifier}")));
+            if !relative.exists() {
+                return Err(ProviderError(format!("cannot find the @import {specifier}")));
+            }
+            // A bare name that is a file beside the importer is a relative path, not a package.
+            return checked(&relative, &format!("./{}", specifier.trim_start_matches("./")));
         }
         match self.packages.resolve(dir, specifier) {
-            Ok(resolution) => Ok(ResolveResult::File(resolution.full_path())),
+            Ok(resolution) => checked(&resolution.full_path(), specifier),
             Err(_) => {
                 Err(ProviderError(format!("cannot resolve the @import {specifier}, as a file or as a package file from node_modules")))
             }
@@ -263,19 +249,23 @@ fn rewrite_url(app: &Path, sink: &AssetSink, url: &str, css_file: &str, line: us
     }
     let fail = |message: String| error_at(app, css_file, line, column, message);
     let from = Path::new(css_file).parent().unwrap_or(Path::new("."));
-    let target = from.join(path_part).canonicalize().map_err(|_| fail(format!("url({url}) names a file that does not exist")))?;
-    if !allowed(app, &target) {
-        return Err(fail(format!(
-            "url({url}) names a file outside the app directory that is not in a node_modules package; the build does not copy it"
-        )));
+    let written = from.join(path_part);
+    if !written.exists() {
+        return Err(fail(format!("url({url}) names a file that does not exist")));
     }
+    // A `url()` is relative to its CSS file, never a package name.
+    let as_written =
+        if path_part.starts_with("./") || path_part.starts_with("../") { path_part.to_string() } else { format!("./{path_part}") };
+    let target = check_read(app, Path::new(css_file), &as_written, &written).map_err(|refusal| fail(format!("url({url}): {refusal}")))?;
     if !target.is_file() {
         return Err(fail(format!("url({url}) names a directory, not a file")));
     }
-    let ext = extension(path_part);
+    // The type of the file on disk: a symlink with an asset name cannot copy another type.
+    let ext = extension(&target.to_string_lossy());
     if !ASSET_EXTENSIONS.contains(&ext.as_str()) {
         return Err(fail(format!(
-            "url({url}) names a file of the type .{ext}, which the build does not copy; the types are {}",
+            "url({url}) names the file {} of the type .{ext}, which the build does not copy; the types are {}",
+            name_of(app, &target),
             ASSET_EXTENSIONS.join(", ")
         )));
     }

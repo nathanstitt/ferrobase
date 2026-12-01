@@ -6,7 +6,7 @@
 //! once to check it (a parse error, a target outside the app), and explains an import that did not
 //! resolve (the importer, the alias that matched and the paths that it tried, a native-only file).
 use std::{
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -16,6 +16,7 @@ use oxc_resolver::{
 use rolldown::ResolveOptions;
 
 use crate::error::BuildError;
+use crate::sources::{normalize, path_from};
 
 /// One's web order (`vxrn/src/constants.ts`, `webExtensions`): `.web.*` files first, then Vite's
 /// defaults without `.jsx`. No `.native`, `.ios` or `.android` file is ever in the list.
@@ -57,32 +58,6 @@ pub(crate) struct Tsconfig {
 /// `file` relative to `app` with `/`, as errors name files; a file outside the app keeps its path.
 fn relative(app: &Path, file: &Path) -> String {
     file.strip_prefix(app).unwrap_or(file).to_string_lossy().replace('\\', "/")
-}
-
-/// `path` as a path from `app`: `lib/x` inside it, `../shared/x` outside it. Both are normalized.
-fn path_from(app: &Path, path: &Path) -> String {
-    let (app, path) = (normalize(app), normalize(path));
-    let common = app.components().zip(path.components()).take_while(|(a, b)| a == b).count();
-    let ups = app.components().count() - common;
-    let rest: PathBuf = path.components().skip(common).collect();
-    let mut parts: Vec<String> = vec!["..".to_string(); ups];
-    parts.extend(rest.components().map(|c| c.as_os_str().to_string_lossy().into_owned()));
-    if parts.is_empty() { ".".to_string() } else { parts.join("/") }
-}
-
-/// Removes `.` and `..` components without touching the file system.
-fn normalize(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
 }
 
 /// The innermost failing file of a tsconfig error, and why it failed.

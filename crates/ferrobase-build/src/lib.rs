@@ -8,6 +8,7 @@ mod resolve;
 mod routes;
 mod schema_bundle;
 mod server_bundle;
+mod sources;
 mod web;
 
 pub use env::{BuildEnv, PUBLIC_PREFIX, process_environment};

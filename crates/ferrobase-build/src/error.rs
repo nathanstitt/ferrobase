@@ -144,6 +144,20 @@ pub enum BuildError {
         /// Why the build refuses it.
         reason: String,
     },
+    /// An import names a file that the importer may not read (see the rule in `sources.rs`): app code
+    /// that reads a file outside the app or under `node_modules` by path, or a package that reads a file
+    /// outside its own root by path.
+    #[error("{importer} imports {import}: the file {path} {reason}")]
+    FileRefused {
+        /// The importing file, relative to the app (or from its `node_modules` part).
+        importer: String,
+        /// The import as written; an absolute path is shown relative to the app.
+        import: String,
+        /// The refused file, relative to the app (or from its `node_modules` part), never absolute.
+        path: String,
+        /// Why.
+        reason: String,
+    },
     /// A file under `public/` that the build cannot copy as it is.
     #[error("public/{path}: {reason}")]
     Public {

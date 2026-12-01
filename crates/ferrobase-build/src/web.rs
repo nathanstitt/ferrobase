@@ -27,6 +27,7 @@ use crate::error::{BuildError, io};
 use crate::public::copy_public;
 use crate::resolve::{Tsconfig, explain_unresolved, web_resolve_options};
 use crate::routes::{RouteScan, chunk_name, route_table_files, route_table_module, scan_routes};
+use crate::sources::{Refusal, check_read, display, path_from};
 
 const ENTRY: &str = "virtual:one-entry";
 const ENTRY_RESOLVED: &str = "\0virtual:one-entry";
@@ -167,7 +168,50 @@ impl OneEntryPlugin {
                 &format!("the ?{query} form is not supported in this version; ?url gives the file's URL"),
             ));
         }
+        if ext == "css" && !query.is_empty() && query != "url" {
+            return Err(self.unsupported(
+                importer,
+                specifier,
+                &format!("a query (?{query}) on a CSS import is not supported in this version; import the file with no query, or with ?url for its URL"),
+            ));
+        }
         Ok(())
+    }
+
+    /// Records an import of a file that the read rule refuses (`crate::sources`) and makes the hook fail.
+    fn refused_file(&self, importer: &str, specifier: &str, refusal: Refusal) -> anyhow::Error {
+        let import = if Path::new(specifier).is_absolute() { path_from(&self.app, Path::new(specifier)) } else { specifier.to_string() };
+        let importer = display_name(&self.app, Path::new(importer));
+        let error = BuildError::FileRefused { importer: importer.clone(), import, path: refusal.path, reason: refusal.reason };
+        let message = error.to_string();
+        self.unsupported.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((format!("{importer}\0{specifier}"), error));
+        anyhow::anyhow!(message)
+    }
+
+    /// The read rule for a resolved import that is no script (an asset, `?url`, CSS, JSON, text): the
+    /// canonical target must be one that the importer may read, and its type (judged on the canonical
+    /// name, so a symlink cannot rename a file) must be one that the build copies or bundles. Returns the
+    /// module id: the canonical path, with the query of `resolved`.
+    fn checked_file(&self, importer: &str, specifier: &str, resolved: &str) -> Result<String, anyhow::Error> {
+        let (file, query) = split_query(resolved);
+        let (importer_file, _) = split_query(importer);
+        let specifier_path = split_query(specifier).0;
+        let canonical = check_read(&self.app, Path::new(importer_file), specifier_path, Path::new(file))
+            .map_err(|refusal| self.refused_file(importer, specifier, refusal))?;
+        let ext = extension(&canonical.to_string_lossy());
+        if ext != "css" && !is_asset_extension(&ext) && !CODE_EXTENSIONS.contains(&ext.as_str()) {
+            return Err(self.unsupported(
+                importer,
+                specifier,
+                &format!(
+                    "the file {} is of the type .{ext}, which is not supported; the build bundles code, plain CSS and these assets: {}",
+                    display(&self.app, &canonical),
+                    crate::assets::ASSET_EXTENSIONS.join(", ")
+                ),
+            ));
+        }
+        let id = canonical.to_string_lossy().into_owned();
+        Ok(if query.is_empty() { id } else { format!("{id}?{query}") })
     }
 
     /// A package's server file: `<app>/packages/<name>/server.<ext>`.
@@ -198,6 +242,13 @@ fn strip_prefix_ignoring_case<'a>(path: &'a Path, prefix: &Path) -> Option<&'a P
     Some(rest.as_path())
 }
 
+/// Whether the file of `id` is a script that Rolldown bundles as code (or has no extension, as some
+/// package entry files): the read rule of `crate::sources` covers every other file.
+fn is_script(id: &str) -> bool {
+    let ext = extension(split_query(id).0);
+    ext.is_empty() || matches!(ext.as_str(), "js" | "mjs" | "cjs" | "jsx" | "ts" | "mts" | "cts" | "tsx")
+}
+
 /// An id or specifier split at its first `?`: the path, and the query (empty when there is none).
 fn split_query(id: &str) -> (&str, &str) {
     id.split_once('?').unwrap_or((id, ""))
@@ -208,17 +259,10 @@ fn relative(app: &Path, file: &Path) -> String {
     file.strip_prefix(app).unwrap_or(file).to_string_lossy().replace('\\', "/")
 }
 
-/// The name of a file in an error: relative to the app inside it; the part after the last
-/// `node_modules` for a package outside it; else the path as it is.
+/// The name of a file in an error: relative to the app inside it; the part from the last
+/// `node_modules` for a package; else a path from the app (`../linked/x.js`). Never absolute.
 fn display_name(app: &Path, file: &Path) -> String {
-    if file.strip_prefix(app).is_ok() {
-        return relative(app, file);
-    }
-    let parts: Vec<_> = file.components().collect();
-    match parts.iter().rposition(|c| c.as_os_str() == "node_modules") {
-        Some(at) => parts[at..].iter().collect::<PathBuf>().to_string_lossy().replace('\\', "/"),
-        None => relative(app, file),
-    }
+    display(app, file)
 }
 
 impl Plugin for OneEntryPlugin {
@@ -252,6 +296,10 @@ impl Plugin for OneEntryPlugin {
         let specifier = if url_form { path } else { args.specifier };
         match ctx.resolve(specifier, Some(importer), Some(options)).await? {
             Ok(resolved) if self.is_server_file(resolved.id.as_str()) => Err(self.refuse(importer, args.specifier)),
+            Ok(resolved) if !importer.starts_with('\0') && !resolved.id.starts_with('\0') && !is_script(resolved.id.as_str()) => {
+                let id = self.checked_file(importer, args.specifier, resolved.id.as_str())?;
+                Ok(Some(HookResolveIdOutput::from_id(if url_form { format!("{}?url", split_query(&id).0) } else { id })))
+            }
             Ok(resolved) if url_form => Ok(Some(HookResolveIdOutput::from_id(format!("{}?url", resolved.id)))),
             Ok(resolved) if app_code => {
                 let ext = extension(resolved.id.as_str());
