@@ -43,7 +43,7 @@ This document is the spec for part 1a only.
 - The file has one default export, made by `defineSchema`.
 - The builder is ordinary TypeScript in the client package, at the import path `@ferrobase/client/schema`. It is not a virtual module. `tsc`, the web build and the server all read the same file.
 - The server bundles `schema.ts` with Rolldown in-process and evaluates it in QuickJS, with the same load limits as `server.ts`. The result is a JSON document, the **compiled schema**. Rust validates the compiled schema and uses only that.
-- The compiled schema has a `formatVersion`. The binary refuses a version that it does not know and names the client package version that it needs.
+- The compiled schema has a `formatVersion`. The binary refuses a version that it does not know. The error names the package whose schema has that version and the format version that the binary reads.
 - `schema.ts` must be pure: the same file gives the same compiled schema. It cannot read the clock, random numbers, the environment or the network. The QuickJS context for the schema has none of them.
 
 ### Example
@@ -83,7 +83,7 @@ A rule is a function from a row proxy to an expression. The builder calls it one
 | `bool` | `INTEGER` with `CHECK (x IN (0, 1))` | boolean | `boolean` | `eq`, `ne` |
 | `date` | `INTEGER`, milliseconds since 1970 UTC, with `CHECK (x BETWEEN -8640000000000000 AND 8640000000000000)`: the range of a JavaScript `Date` | number | `number` | all |
 | `enumOf([...])` | `TEXT` with `CHECK (x IN (...))` | string | a union of the literals | `eq`, `ne` |
-| `json` | `TEXT` with `CHECK (json_valid(x))` | any JSON value whose numbers a JavaScript number holds exactly: finite, and an integer that JavaScript writes as an integer is a safe integer (the server and the client refuse others). Without a hook the stored text keeps the sent number text and key order. A row passes through a hook as JavaScript values: number text is normalized (`1.50` becomes `1.5`), and object keys that look like integers move first, in number order | `unknown`, or the type argument of `json<T>()` | none |
+| `json` | `TEXT` with `CHECK (json_valid(x))` | any JSON value whose numbers a JavaScript number holds exactly: finite, and an integer that JavaScript writes as an integer is a safe integer (the server and the client refuse others). Without a hook the stored text keeps the sent number text and key order. A row passes through a hook as JavaScript values: number text is normalized (`1.50` becomes `1.5`), and object keys that look like integers move first, in number order. JSON `null` is SQL `NULL`, so a required `json<T>()` field cannot hold `null` (the server and the client refuse it), although its TypeScript type allows `null` when `T` includes it | `unknown`, or the type argument of `json<T>()` | none |
 | `relation(target)` | `TEXT` with `REFERENCES target(id)` | string | `string` | `eq`, `ne` |
 
 Field options:

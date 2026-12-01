@@ -146,6 +146,7 @@ fn a_relation_target_resolves_to_the_same_package_first_then_to_core() {
 fn an_unknown_format_version_is_refused_and_the_message_names_the_supported_one() {
     let error = refused(r#"{"formatVersion":2,"collections":{}}"#);
     assert!(error.contains('2') && error.contains("formatVersion 1"), "{error}");
+    assert!(error.contains("package \"notes\""), "the message names the package whose schema has another version: {error}");
     let error = refused(r#"{"collections":{}}"#);
     assert!(error.contains("formatVersion 1"), "{error}");
 }

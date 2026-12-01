@@ -290,9 +290,14 @@ pub enum SchemaError {
     /// The text is not JSON of the compiled schema's shape.
     #[error("the compiled schema is not valid")]
     Parse(#[source] serde_json::Error),
-    /// The `formatVersion` is missing or is one that this server cannot read.
-    #[error("the compiled schema has formatVersion {found}; this server reads formatVersion {FORMAT_VERSION}")]
+    /// The `formatVersion` is missing or is one that this server cannot read: the package's
+    /// `@ferrobase/client` writes another format than this server reads.
+    #[error(
+        "the compiled schema of package \"{package}\" has formatVersion {found}; this server reads formatVersion {FORMAT_VERSION}: use a @ferrobase/client version that writes it"
+    )]
     FormatVersion {
+        /// The package whose schema it is.
+        package: String,
         /// The value found, as JSON text (`null` when it is missing).
         found: String,
     },
@@ -549,7 +554,12 @@ impl Schema {
         let document: serde_json::Value = serde_json::from_str(json).map_err(SchemaError::Parse)?;
         match document.get("formatVersion") {
             Some(version) if version.as_u64() == Some(FORMAT_VERSION) => {}
-            other => return Err(SchemaError::FormatVersion { found: other.map_or_else(|| "null".into(), ToString::to_string) }),
+            other => {
+                return Err(SchemaError::FormatVersion {
+                    package: package.to_string(),
+                    found: other.map_or_else(|| "null".into(), ToString::to_string),
+                });
+            }
         }
         let compiled: CompiledSchema = serde_json::from_value(document).map_err(SchemaError::Parse)?;
         let local: BTreeSet<String> = compiled.collections.keys().cloned().collect();
