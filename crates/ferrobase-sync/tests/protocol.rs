@@ -1019,3 +1019,43 @@ async fn a_field_write_rule_denies_a_change_of_its_field_with_rule_denied_that_n
     let hidden = bob.write("w4", set(100)).await;
     assert_eq!(hidden["error"], denied["error"], "{hidden}");
 }
+
+#[tokio::test]
+async fn a_sub_beyond_the_limit_gets_too_many_subscriptions_with_its_id_and_an_unsub_frees_a_slot() {
+    use ferrobase_sync::server::MAX_SUBSCRIPTIONS;
+    let server = serve().await;
+    let mut alice = Client::connect(server.port, "alice").await;
+    let mut bob = Client::connect(server.port, "bob").await;
+    for i in 0..MAX_SUBSCRIPTIONS {
+        let snapshot = subscribe(&mut bob, &format!("s{i}"), Value::Null).await;
+        assert_eq!(snapshot["t"], "snapshot", "{snapshot}");
+    }
+    let refused = subscribe(&mut bob, "over", Value::Null).await;
+    assert_eq!(
+        (refused["t"].as_str(), refused["code"].as_str(), refused["id"].as_str()),
+        (Some("error"), Some("too_many_subscriptions"), Some("over")),
+        "{refused}"
+    );
+    assert!(refused["message"].as_str().unwrap().contains(&MAX_SUBSCRIPTIONS.to_string()), "{refused}");
+
+    // the other subscriptions keep working: each gets the insert, then the commit comes
+    alice.write("w1", insert("n1", "a", "alice", false)).await;
+    let mut subs = Vec::new();
+    for _ in 0..MAX_SUBSCRIPTIONS {
+        let change = bob.next().await;
+        assert_eq!((change["t"].as_str(), change["event"].as_str()), (Some("change"), Some("insert")), "{change}");
+        subs.push(change["sub"].as_str().unwrap().to_string());
+    }
+    subs.sort();
+    let mut expected: Vec<String> = (0..MAX_SUBSCRIPTIONS).map(|i| format!("s{i}")).collect();
+    expected.sort();
+    assert_eq!(subs, expected);
+    assert_eq!(bob.next().await, json!({"t": "commit", "seq": 1}));
+
+    // an unsub frees a slot; the refused id was never live, so it can be used now
+    bob.send(json!({"t": "unsub", "id": "s0"})).await;
+    let snapshot = subscribe(&mut bob, "over", Value::Null).await;
+    assert_eq!((snapshot["t"].as_str(), snapshot["sub"].as_str()), (Some("snapshot"), Some("over")), "{snapshot}");
+    let refused = subscribe(&mut bob, "again", Value::Null).await;
+    assert_eq!(refused["code"], "too_many_subscriptions", "{refused}");
+}

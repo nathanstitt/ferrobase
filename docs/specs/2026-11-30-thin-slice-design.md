@@ -143,7 +143,7 @@ Server to client:
 | `writeResult` | `id`, `ok`, `seq` (when ok), `error` `{ code, message }` (when not ok) |
 | `error` | `code`, `message`, `id` (the message that failed, if any) |
 
-Error codes: `invalid_message`, `not_ready`, `unknown_user`, `unknown_collection`, `invalid_expression`, `rule_denied`, `invalid_row`, `hook_rejected`, `hook_timeout`, `not_found`, `conflict`, `storage`, `too_many_rows`. `too_many_rows` is an `error` with a subscription's id: a subscription to a collection whose read rule has `exists` has more than 10 000 rows, so the server refuses it or ends it (data core 1b). The client adds codes of its own:
+Error codes: `invalid_message`, `not_ready`, `unknown_user`, `unknown_collection`, `invalid_expression`, `rule_denied`, `invalid_row`, `hook_rejected`, `hook_timeout`, `not_found`, `conflict`, `storage`, `too_many_rows`, `too_many_subscriptions`. `too_many_rows` is an `error` with a subscription's id: a subscription to a collection whose read rule has `exists` has more than 10 000 rows, so the server refuses it or ends it (data core 1b). `too_many_subscriptions` is an `error` with a `sub`'s id: the connection holds 100 live subscriptions already, so the server refuses that `sub` and changes nothing else; an `unsub` frees a slot. The client adds codes of its own:
 
 | Code | Meaning |
 |---|---|

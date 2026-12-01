@@ -43,6 +43,12 @@ use crate::{
 /// behind is dropped, because the writer thread must never wait for a client.
 pub const COMMIT_BUFFER: usize = 1024;
 
+/// The most live subscriptions that one connection holds. A `sub` beyond it gets an `error` frame with
+/// its id and the code `too_many_subscriptions`; an `unsub` frees a slot. Each subscription to a
+/// dependent collection costs a query after each commit that can change it, so the limit bounds the
+/// work that one connection can ask of the server.
+pub const MAX_SUBSCRIPTIONS: usize = 100;
+
 /// What the hub keeps for one connection.
 struct Feed {
     commits: mpsc::Sender<Arc<Commit>>,
@@ -441,6 +447,11 @@ impl Connection {
             let message = format!("subscription \"{id}\" exists already");
             record_failure("invalid_message", &message);
             return vec![error("invalid_message", message, Some(id))];
+        }
+        if session.subscriptions.len() >= MAX_SUBSCRIPTIONS {
+            let message = format!("a connection holds at most {MAX_SUBSCRIPTIONS} subscriptions; send unsub for one first");
+            record_failure("too_many_subscriptions", &message);
+            return vec![error("too_many_subscriptions", message, Some(id))];
         }
         let unknown = |message: String| {
             record_failure("unknown_collection", &message);

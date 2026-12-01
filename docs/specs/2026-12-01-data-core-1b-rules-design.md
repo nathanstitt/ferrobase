@@ -133,6 +133,7 @@ For a subscription to a dependent collection the server cannot decide in memory,
 - `formatVersion` is 2. The binary reads only 2.
 - A compiled field gains optional `read` and `write` rule trees. A compiled rule tree gains `in` and `exists`.
 - New error code `too_many_rows` (section 6).
+- New error code `too_many_subscriptions`: a connection holds at most 100 live subscriptions; a `sub` beyond them gets an `error` with its id and this code, and nothing else changes for the connection. An `unsub` frees a slot.
 - A row in a snapshot or a change frame can lack keys (hidden fields). Nothing else changes on the wire.
 - `Shape` and migrations do not change, except the core migration for `users.role`: rules are not in the database.
 
