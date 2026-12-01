@@ -26,6 +26,11 @@ const SCHEMA: &str = r#"{
             "fields": { "data": { "type": "json", "required": false } },
             "indexes": [],
             "rules": { "read": { "eq": [{ "field": "id" }, { "field": "id" }] }, "create": { "and": [] }, "update": null, "delete": null }
+        },
+        "secrets": {
+            "fields": { "text": { "type": "text", "required": true } },
+            "indexes": [],
+            "rules": { "read": { "eq": [{ "user": "role" }, { "value": "admin" }] }, "create": { "and": [] }, "update": null, "delete": null }
         }
     }
 }"#;
@@ -360,6 +365,40 @@ async fn commits_that_wait_behind_a_slow_snapshot_are_not_sent_twice() {
         bob.send(json!({"t": "unsub", "id": "a"})).await;
         bob.send(json!({"t": "unsub", "id": "b"})).await;
     }
+}
+
+/// The read rule of `secrets` is `user.role = 'admin'`: the snapshot (SQL) and the change feed (the
+/// in-memory evaluator) both see the role that the session read at `hello`.
+#[tokio::test]
+async fn a_rule_on_the_role_gives_rows_to_an_admin_and_none_to_a_member() {
+    let server = serve().await;
+    server.add_user_with_role("carol", "admin");
+    let mut carol = Client::connect(server.port, "carol").await;
+    let mut alice = Client::connect(server.port, "alice").await;
+    let secret = |id: &str| json!([{"op": "insert", "collection": "notes/secrets", "row": {"id": id, "text": "x"}}]);
+    let first = alice.write("w1", secret("s1")).await;
+    assert_eq!(first["ok"], true, "{first}");
+    assert_eq!(alice.next().await, json!({"t": "commit", "seq": 1}));
+    assert_eq!(carol.next().await, json!({"t": "commit", "seq": 1}));
+    let snapshot = |client: &'static str| json!({"t": "sub", "id": client, "collection": "notes/secrets"});
+    carol.send(snapshot("c")).await;
+    let carols = carol.next().await;
+    assert_eq!(carols["rows"].as_array().unwrap().len(), 1, "{carols}");
+    alice.send(snapshot("a")).await;
+    let alices = alice.next().await;
+    assert_eq!((alices["t"].clone(), alices["rows"].clone()), (json!("snapshot"), json!([])), "{alices}");
+
+    let second = alice.write("w2", secret("s2")).await;
+    assert_eq!(second["ok"], true, "{second}");
+    let change = carol.next().await;
+    assert_eq!(
+        (change["t"].clone(), change["sub"].clone(), change["row"]["id"].clone()),
+        (json!("change"), json!("c"), json!("s2")),
+        "{change}"
+    );
+    assert_eq!(carol.next().await, json!({"t": "commit", "seq": 2}));
+    assert_eq!(alice.next().await, json!({"t": "commit", "seq": 2}), "no change for a member");
+    alice.expect_none(Duration::from_millis(200)).await;
 }
 
 #[tokio::test]
@@ -780,13 +819,16 @@ async fn a_second_hello_on_a_ready_connection_is_refused_and_keeps_the_first_use
 }
 
 #[tokio::test]
-async fn a_sub_to_users_gives_the_row_of_the_caller_only() {
+async fn a_sub_to_users_gives_the_row_of_the_caller_only_with_the_role() {
     let server = serve().await;
-    let mut alice = Client::connect(server.port, "alice").await;
-    alice.send(json!({"t": "sub", "id": "s1", "collection": "users"})).await;
-    let snapshot = alice.next().await;
-    assert_eq!(snapshot["t"], "snapshot", "{snapshot}");
-    assert_eq!(snapshot["rows"], json!([{"id": "alice", "_version": 1}]), "{snapshot}");
+    server.add_user_with_role("carol", "admin");
+    for (user, role) in [("alice", "member"), ("carol", "admin")] {
+        let mut client = Client::connect(server.port, user).await;
+        client.send(json!({"t": "sub", "id": "s1", "collection": "users"})).await;
+        let snapshot = client.next().await;
+        assert_eq!(snapshot["t"], "snapshot", "{snapshot}");
+        assert_eq!(snapshot["rows"], json!([{"id": user, "role": role, "_version": 1}]), "{snapshot}");
+    }
 }
 
 #[tokio::test]

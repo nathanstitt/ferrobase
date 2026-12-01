@@ -10,6 +10,8 @@ The slice has NO authentication. The client sends a user id. The server accepts 
 
 `--dev-user <id>` adds the user `<id>` to `users` at start when it is not there. Give it once for each user. Without it, a fresh data directory has no users, and the server refuses each client with `unknown_user`.
 
+Each user has a role. A rule reads it as `user.role`. `--dev-user <id>:<role>` creates the user with that role, or sets the role of an existing user (for example `--dev-user carol:admin`). `--dev-user <id>` gives a new user the role `member` and does not change the role of an existing user. A role matches `[a-z][a-z0-9_]*` and has at most 32 characters. With `--dev-user`, a user id cannot contain `:`. The server reads the role when a client connects; a client that is connected keeps that role until it connects again.
+
 ## Quick start
 
 <!-- test: quick-start-serve -->

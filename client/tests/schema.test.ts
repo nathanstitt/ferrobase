@@ -4,6 +4,7 @@ import {
     bool,
     collection,
     core,
+    coreSchema,
     date,
     defineSchema,
     enumOf,
@@ -549,13 +550,20 @@ describe('exists', () => {
     it('names a core collection core/<name> in an app, and by its short name in the core schema', () => {
         const app = defineSchema({ n: collection({ fields: {}, rules: { read: () => exists(core.users, (u) => eq(u.id, user.id)) } }) })
         expect(app.compiled.collections.n?.rules.read).toEqual({ exists: { collection: 'core/users', where: [[{ other: 'id' }, { user: 'id' }]] } })
-        const coreSchema = defineSchema(core)
-        expect(coreSchema.compiled).toEqual({
+        const expected = {
             formatVersion: 2,
             collections: {
-                users: { fields: {}, indexes: [], rules: { read: { eq: [{ field: 'id' }, { user: 'id' }] }, create: null, update: null, delete: null } },
+                users: {
+                    fields: { role: { type: 'text', required: true, default: 'member' } },
+                    indexes: [],
+                    rules: { read: { eq: [{ field: 'id' }, { user: 'id' }] }, create: null, update: null, delete: null },
+                },
             },
-        })
+        }
+        expect(defineSchema(core).compiled).toEqual(expected)
+        expect(coreSchema.compiled).toEqual(expected)
+        expect(coreSchema.users.compiled).toBe(coreSchema.compiled.collections.users)
+        expect(isSchema(coreSchema)).toBe(true)
         const selfRef = defineSchema({
             users: core.users,
             n: collection({ fields: {}, rules: { read: () => exists(core.users, (u) => eq(u.id, user.id)) } }),

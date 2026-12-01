@@ -2,7 +2,13 @@
   "formatVersion": 2,
   "collections": {
     "users": {
-      "fields": {},
+      "fields": {
+        "role": {
+          "type": "text",
+          "required": true,
+          "default": "member"
+        }
+      },
       "indexes": [],
       "rules": {
         "read": {

@@ -7,7 +7,7 @@ use std::{
     process::Stdio,
 };
 
-use common::{DEV_USERS, EXAMPLE, Server, copy_dir, example_copy, ferrobase, serve_command, start_app};
+use common::{DEV_USERS, EXAMPLE, Server, copy_dir, example_copy, ferrobase, serve_command, start_app, start_app_with};
 use ferrobase_sync::test_support::Client;
 use serde_json::json;
 
@@ -243,6 +243,110 @@ async fn dev_users_are_added_once_and_a_hello_by_a_user_that_is_not_in_users_is_
     let users: Vec<String> =
         conn.prepare("SELECT id FROM users ORDER BY id").unwrap().query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
     assert_eq!(users, ["alice", "bob"]);
+}
+
+/// The id and role of each user, read from the database file of a server that has stopped.
+fn roles(data: &Path) -> Vec<(String, String)> {
+    let conn = rusqlite::Connection::open(data.join("db/data.sqlite")).unwrap();
+    conn.prepare("SELECT id, role FROM users ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
+    list.iter().map(|(id, role)| ((*id).to_string(), (*role).to_string())).collect()
+}
+
+/// Starts the example on `data` with more `--dev-user` flags, then stops it.
+fn start_and_stop(data: &Path, more: &[&str]) {
+    drop(start_app_with(Path::new(EXAMPLE), data, more));
+}
+
+/// `id:role` creates the user with the role, or sets the role of an existing user. A bare id never
+/// changes a role: it adds a missing user with the default role `member` and leaves an existing one.
+#[tokio::test]
+async fn a_dev_user_with_a_role_creates_or_sets_it_and_a_bare_id_never_changes_a_role() {
+    let data = tempfile::tempdir().unwrap();
+    let server = start_app_with(Path::new(EXAMPLE), data.path(), &["--dev-user", "carol:admin"]);
+    let mut carol = Client::connect(server.port(), "carol").await;
+    carol.send(json!({"t": "sub", "id": "s1", "collection": "users", "where": null})).await;
+    let snapshot = carol.next().await;
+    assert_eq!(snapshot["rows"], json!([{"id": "carol", "role": "admin", "_version": 1}]), "{snapshot}");
+    drop((carol, server));
+    assert_eq!(roles(data.path()), pairs(&[("alice", "member"), ("bob", "member"), ("carol", "admin")]));
+
+    start_and_stop(data.path(), &["--dev-user", "carol"]);
+    assert_eq!(roles(data.path()), pairs(&[("alice", "member"), ("bob", "member"), ("carol", "admin")]), "a bare id keeps the role");
+
+    start_and_stop(data.path(), &["--dev-user", "carol:member", "--dev-user", "alice:admin"]);
+    assert_eq!(roles(data.path()), pairs(&[("alice", "admin"), ("bob", "member"), ("carol", "member")]));
+    let conn = rusqlite::Connection::open(data.path().join("db/data.sqlite")).unwrap();
+    let version: i64 = conn.query_row("SELECT _version FROM users WHERE id = 'carol'", [], |r| r.get(0)).unwrap();
+    assert_eq!(version, 2, "a changed role raises the version of the row");
+}
+
+#[test]
+fn a_dev_user_with_a_bad_role_or_two_roles_for_one_id_is_an_argument_error() {
+    let long = format!("alice:{}", "a".repeat(33));
+    let cases: [(&[&str], &str); 6] = [
+        (&["--dev-user", "alice:Admin"], "[a-z][a-z0-9_]*"),
+        (&["--dev-user", "alice:"], "[a-z][a-z0-9_]*"),
+        (&["--dev-user", "alice:1st"], "[a-z][a-z0-9_]*"),
+        (&["--dev-user", long.as_str()], "32"),
+        (&["--dev-user", "team:alice:admin"], "cannot contain"),
+        (&["--dev-user", "alice:admin", "--dev-user", "alice:member"], "two roles"),
+    ];
+    // A missing app: an argument that clap wrongly accepted ends in exit 1 at once, not in a server that runs.
+    let data = tempfile::tempdir().unwrap();
+    let missing = data.path().join("no-app");
+    for (more, needle) in cases {
+        let mut args = vec![
+            "serve",
+            "--app",
+            missing.to_str().unwrap(),
+            "--data",
+            data.path().to_str().unwrap(),
+            "--port",
+            "0",
+            "--insecure-dev-auth",
+        ];
+        args.extend_from_slice(more);
+        let output = ferrobase(&args).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{more:?}: {stderr}");
+        assert!(stderr.contains("--dev-user") && stderr.contains(needle), "{more:?}: {stderr}");
+    }
+    // The same id twice with the same role is not a conflict.
+    start_and_stop(data.path(), &["--dev-user", "carol:admin", "--dev-user", "carol:admin"]);
+    assert_eq!(roles(data.path())[2], ("carol".to_string(), "admin".to_string()));
+}
+
+/// A data directory of a binary before roles: only core's `0001_users.sql` is applied, with users in it.
+#[test]
+fn a_data_directory_with_the_first_core_migration_only_gets_the_role_at_start() {
+    let data = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(data.path().join("db")).unwrap();
+    let mut conn = rusqlite::Connection::open(data.path().join("db/data.sqlite")).unwrap();
+    let core = ferrobase::core_package::migrations();
+    let first = ferrobase_migrate::PackageMigrations { package: core.package, files: core.files[..1].to_vec() };
+    ferrobase_migrate::up(&mut conn, &[first]).unwrap();
+    conn.execute_batch("INSERT INTO users (id) VALUES ('dave'), ('erin')").unwrap();
+    drop(conn);
+
+    start_and_stop(data.path(), &[]);
+    let all_members = pairs(&[("alice", "member"), ("bob", "member"), ("dave", "member"), ("erin", "member")]);
+    assert_eq!(roles(data.path()), all_members);
+    let status = ferrobase(&["migrate", "status", "--app", EXAMPLE, "--data", data.path().to_str().unwrap(), "--json"]).output().unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(json["packages"][0]["package"], "core");
+    let applied: Vec<&str> = json["packages"][0]["applied"].as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap()).collect();
+    assert_eq!(applied, ["0001_users.sql", "0002_role.sql"]);
+
+    start_and_stop(data.path(), &["--dev-user", "dave:admin"]);
+    assert_eq!(roles(data.path()), pairs(&[("alice", "member"), ("bob", "member"), ("dave", "admin"), ("erin", "member")]));
 }
 
 #[test]

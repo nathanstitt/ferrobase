@@ -2,7 +2,7 @@ import { and, createCollection, createLiveQueryCollection, eq, gt, gte, IR, inAr
 import { afterEach, beforeEach, describe, expect, expectTypeOf, it } from 'vitest'
 import schema from '../../example/packages/notes/schema.ts'
 import { type Connection, connect, type Expr, ferrobaseCollection, FerrobaseError, type FerrobaseRow, translateWhere, type WriteOp } from '../src/index.ts'
-import { collection, defineSchema, type InferInsert, json } from '../src/schema.ts'
+import { collection, coreSchema, defineSchema, type InferInsert, json } from '../src/schema.ts'
 import kinds from './fixtures/kinds/schema.ts'
 import { waitFor } from './helpers.ts'
 import { Gate } from './sockets.ts'
@@ -454,14 +454,14 @@ describe('ferrobaseCollection', () => {
         expect(local.boxes.compiled.fields.meta?.default).toEqual({})
     })
 
-    it('addresses a core collection by its name when the package is left out', async () => {
-        // The core schema as the client sees it: `users` with no declared fields.
-        const core = defineSchema({ users: collection({ fields: {} }) })
-        const users = createCollection(ferrobaseCollection({ connection: connectionFor('alice'), collection: core.users }))
+    it('reads the own users row with its role through the typed core collection, addressed by its name', async () => {
+        const users = createCollection(ferrobaseCollection({ connection: connectionFor('alice'), collection: coreSchema.users }))
+        expectTypeOf<FerrobaseRow<typeof coreSchema.users>>().toEqualTypeOf<{ id: string; role: string; readonly _version: number }>()
         const view = createLiveQueryCollection((q) => q.from({ user: users }))
         await view.preload()
         expect(subscribed.map((s) => s.collection)).toEqual(['users'])
-        expect(view.toArray.map((row) => row.id)).toEqual(['alice'])
+        expect(view.toArray).toHaveLength(1)
+        expect(view.toArray[0]).toMatchObject({ id: 'alice', role: 'member', _version: 1 })
     })
 })
 

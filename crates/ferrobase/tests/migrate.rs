@@ -417,7 +417,8 @@ async fn status_reads_beside_a_running_server_and_down_is_refused_while_it_runs(
     let json = status.json();
     assert_eq!(json["status"], "ok");
     assert_eq!(json["packages"][0]["package"], "core");
-    assert_eq!(json["packages"][0]["applied"][0]["name"], "0001_users.sql");
+    let core_applied: Vec<&str> = json["packages"][0]["applied"].as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap()).collect();
+    assert_eq!(core_applied, ["0001_users.sql", "0002_role.sql"]);
     assert_eq!(json["packages"][1]["package"], "notes");
     assert_eq!(json["packages"][1]["applied"][0]["checksum"], "ok");
     assert_eq!(json["packages"][1]["pending"], json!([]));
@@ -638,6 +639,7 @@ fn schema_print_gives_the_compiled_schema_of_a_package_and_of_core() {
     core.assert_code(0);
     let file = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/core/schema.compiled.json")).unwrap();
     assert_eq!(core.stdout, file, "byte-equal with the checked-in file");
+    assert_eq!(core.json()["collections"]["users"]["fields"]["role"], json!({"type": "text", "required": true, "default": "member"}));
 }
 
 #[test]

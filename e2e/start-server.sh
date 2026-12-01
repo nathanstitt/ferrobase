@@ -10,4 +10,4 @@ if [ -n "$(ls -A "$EMPTY")" ]; then
     exit 1
 fi
 DATA="$(mktemp -d)"
-exec env -i HOME="$HOME" PATH="$EMPTY" "$ROOT/target/release/ferrobase" serve --app "$ROOT/example" --data "$DATA" --port 4200 --insecure-dev-auth --dev-user alice --dev-user bob
+exec env -i HOME="$HOME" PATH="$EMPTY" "$ROOT/target/release/ferrobase" serve --app "$ROOT/example" --data "$DATA" --port 4200 --insecure-dev-auth --dev-user alice --dev-user bob --dev-user carol:admin

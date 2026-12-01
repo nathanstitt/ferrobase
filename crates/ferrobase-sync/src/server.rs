@@ -22,7 +22,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use ferrobase_data::{CollectionName, Commit, Database, Expr, Op, QueryError, RowRule, User, UserId};
+use ferrobase_data::{CollectionName, Commit, Database, Expr, Op, QueryError, RowRule, User, UserId, Value};
 use tokio::sync::{
     mpsc::{self, error::TrySendError},
     oneshot,
@@ -186,6 +186,9 @@ struct Subscription {
 
 /// The state after `hello`.
 struct Session {
+    /// The id and role, read from `users` once, at `hello`. The session keeps this role until the
+    /// connection ends: a change of the user's role reaches a new connection only. Part 1c
+    /// (authentication) closes or refreshes the sessions of a user whose role changes.
     user: User,
     /// The highest commit number that this connection has seen or that `ready` covered.
     last_commit: u64,
@@ -212,9 +215,6 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
     tokio::task::spawn_blocking(move || span.in_scope(work)).await
 }
 
-/// The role of every session. The server does not read a user's role from `users` yet.
-const SESSION_ROLE: &str = "member";
-
 /// The longest part of a user id that an error message shows.
 const SHOWN_ID_LIMIT: usize = 64;
 
@@ -227,19 +227,30 @@ fn shown(id: &str) -> String {
     text
 }
 
-/// True when `users` has a row for the id. The read is a query as that user: the rule of `users` lets
-/// a user read the row of that user, so the row is there exactly when the user exists. A schema with no
-/// `users` collection knows no user.
-async fn user_exists(database: &Arc<Database>, user_id: &UserId) -> Result<bool, String> {
+/// The user of a `hello`: the id, and the role that `users` holds for it; `None` when `users` has no
+/// row for the id. The read is a query as that user: the rule of `users` lets a user read the row of
+/// that user, so the row is there exactly when the user exists. A schema with no `users` collection
+/// knows no user.
+///
+/// The query runs before the role is known, as a user with an empty role. That is safe: the read rule
+/// of `users` names `user.id` only (core defines it, and no app can change it), and an empty role
+/// matches no role, because a role is never empty. A row whose `role` is not text (the schema makes it
+/// `TEXT NOT NULL`) is a storage error.
+async fn find_user(database: &Arc<Database>, user_id: &UserId) -> Result<Option<User>, String> {
     let users = CollectionName::parse("users").map_err(|failure| failure.to_string())?;
     if !database.schema().collections.contains_key(&users) {
-        return Ok(false);
+        return Ok(None);
     }
-    let (database, user) = (database.clone(), User { id: user_id.clone(), role: SESSION_ROLE.into() });
-    match blocking(move || database.query(&user, &users, None)).await {
-        Ok(Ok(snapshot)) => Ok(!snapshot.rows.is_empty()),
-        Ok(Err(failure)) => Err(failure.to_string()),
-        Err(failure) => Err(failure.to_string()),
+    let (database, lookup) = (database.clone(), User { id: user_id.clone(), role: String::new() });
+    let snapshot = match blocking(move || database.query(&lookup, &users, None)).await {
+        Ok(Ok(snapshot)) => snapshot,
+        Ok(Err(failure)) => return Err(failure.to_string()),
+        Err(failure) => return Err(failure.to_string()),
+    };
+    let Some(mut row) = snapshot.rows.into_iter().next() else { return Ok(None) };
+    match row.remove("role") {
+        Some(Value::Text(role)) => Ok(Some(User { id: user_id.clone(), role })),
+        _ => Err("the users row of this user has no text role".to_string()),
     }
 }
 
@@ -305,9 +316,9 @@ impl Connection {
             Ok(database) => database,
             Err(message) => return vec![message],
         };
-        match user_exists(&database, &user_id).await {
-            Ok(true) => {}
-            Ok(false) => {
+        let user = match find_user(&database, &user_id).await {
+            Ok(Some(user)) => user,
+            Ok(None) => {
                 tracing::debug!(user.id = %user_id, code = "unknown_user", "refused");
                 return vec![error("unknown_user", format!("unknown user \"{}\"", shown(user_id.as_str())), None)];
             }
@@ -315,7 +326,7 @@ impl Connection {
                 tracing::error!(error = %message, "cannot look up the user");
                 return vec![error("storage", message, None)];
             }
-        }
+        };
         let (registration, commits) = self.hub.register(self.id);
         let seq = match blocking(move || database.seq()).await {
             Ok(Ok(seq)) => seq,
@@ -330,12 +341,7 @@ impl Connection {
         };
         Span::current().record("user.id", user_id.as_str());
         tracing::debug!(seq, "ready");
-        self.session = Some(Session {
-            user: User { id: user_id, role: SESSION_ROLE.into() },
-            last_commit: seq,
-            subscriptions: BTreeMap::new(),
-            _registration: registration,
-        });
+        self.session = Some(Session { user, last_commit: seq, subscriptions: BTreeMap::new(), _registration: registration });
         self.new_commits = Some(commits);
         vec![ServerMessage::Ready { seq }]
     }

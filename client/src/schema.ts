@@ -736,14 +736,24 @@ export function defineSchema<const S extends SchemaDefinition>(definitions: S): 
  * The core collections, which every app has. `core.users` is the collection definition of `users`, for `exists`
  * in an app's rule; in an app's compiled schema it is named `core/users`. A user can read the row of that user;
  * no client can create, update or delete a user: a missing rule denies.
+ *
+ * `role` is the user's role, as a rule sees it in `user.role`. It is text of `[a-z][a-z0-9_]*`, at most 32
+ * characters; each app names its own roles, so it is not an enum. The server reads it at `hello`.
  */
-export const core: { readonly users: CollectionDefinition<{}, never> } = Object.freeze({
+export const core: { readonly users: CollectionDefinition<{ role: FieldSpec<string, true, true, 'ordered'> }, never> } = Object.freeze({
     users: collection({
-        fields: {},
+        fields: {
+            role: text({ required: true, default: 'member' }),
+        },
         rules: {
             read: (u) => eq(u.id, user.id),
         },
     }),
 })
 
-export type { Expr } from './protocol.ts'
+/**
+ * The core schema: `defineSchema(core)`. The server's core package is this schema, and an app subscribes to a core
+ * collection with its handle: `ferrobaseCollection({ connection, collection: coreSchema.users })` (no `package`:
+ * a core collection is addressed by its name).
+ */
+export const coreSchema: Schema<typeof core> = defineSchema(core)

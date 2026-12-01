@@ -24,7 +24,7 @@ pub struct TestServer {
 }
 
 impl TestServer {
-    /// Adds users to `users`, as `--dev-user` does for the real server. Raw SQL on the writer: no commit goes out.
+    /// Adds users with the default role `member` to `users`, as `--dev-user <id>` does for the real server. Raw SQL on the writer: no commit goes out.
     pub fn add_users(&self, ids: &[String]) {
         let ids = ids.to_vec();
         self.database
@@ -35,14 +35,20 @@ impl TestServer {
             })
             .unwrap();
     }
+
+    /// Adds a user with a role to `users`, as `--dev-user <id>:<role>` does. Raw SQL on the writer: no commit goes out.
+    pub fn add_user_with_role(&self, id: &str, role: &str) {
+        let (id, role) = (id.to_string(), role.to_string());
+        self.database.with_writer(move |conn| conn.execute("INSERT INTO users (id, role) VALUES (?1, ?2)", [id, role]).unwrap()).unwrap();
+    }
 }
 
 /// The package of the test server's schema: its collections have the addresses `notes/<collection>`.
 pub const PACKAGE: &str = "notes";
 
-/// The compiled core schema: the `users` collection. It must equal `crates/ferrobase/core/schema.compiled.json`;
+/// The compiled core schema: the `users` collection, with its `role`. It must equal `crates/ferrobase/core/schema.compiled.json`;
 /// a test of the `ferrobase` crate compares them.
-pub const CORE_SCHEMA: &str = r#"{"formatVersion":2,"collections":{"users":{"fields":{},"indexes":[],"rules":{"read":{"eq":[{"field":"id"},{"user":"id"}]},"create":null,"update":null,"delete":null}}}}"#;
+pub const CORE_SCHEMA: &str = r#"{"formatVersion":2,"collections":{"users":{"fields":{"role":{"type":"text","required":true,"default":"member"}},"indexes":[],"rules":{"read":{"eq":[{"field":"id"},{"user":"id"}]},"create":null,"update":null,"delete":null}}}}"#;
 
 /// The users that the test server has in `users`, as `--dev-user` gives them to the real server.
 pub const USERS: [&str; 2] = ["alice", "bob"];

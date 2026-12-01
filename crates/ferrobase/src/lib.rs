@@ -3,6 +3,7 @@
 //! The binary parses the arguments, sets up the log and turns an error into the exit code.
 mod app;
 pub mod core_package;
+pub mod dev_users;
 mod hooks;
 mod http;
 pub mod migrate;
@@ -12,6 +13,7 @@ use std::{io::Write, path::Path, sync::Arc, time::Duration};
 
 use anyhow::{Context, bail};
 use app::App;
+use dev_users::DevUser;
 use ferrobase_data::{CollectionName, Database, Options, User, UserId};
 use ferrobase_js::HookRuntime;
 use ferrobase_migrate::{PackageMigrations, ShapeCheckError, ShapeMismatch, check_shape, up};
@@ -123,17 +125,6 @@ fn mismatch_message(mismatch: &ShapeMismatch, db_dir: &Path) -> String {
     text
 }
 
-/// Adds each user id that `users` does not have, in one transaction, and returns how many it added.
-fn add_dev_users(conn: &mut rusqlite::Connection, ids: &[UserId]) -> rusqlite::Result<usize> {
-    let tx = conn.transaction()?;
-    let mut added = 0;
-    for id in ids {
-        added += tx.execute("INSERT INTO users (id) SELECT ?1 WHERE NOT EXISTS (SELECT 1 FROM users WHERE id = ?1)", [id.as_str()])?;
-    }
-    tx.commit()?;
-    Ok(added)
-}
-
 /// Builds the app of `app_dir`, opens and migrates its database in `data`, and serves it on
 /// 127.0.0.1:`port` (0 for a free port) until the process ends. When it is ready it prints one JSON
 /// line to stdout: `{"event":"ready","url":...,"seq":...}`.
@@ -141,8 +132,9 @@ fn add_dev_users(conn: &mut rusqlite::Connection, ids: &[UserId]) -> rusqlite::R
 /// The order at start: take the data-directory lock; evaluate the schemas (core and packages) and
 /// build the server code; build the web app; open the database; run the pending migrations of core
 /// and the packages (one transaction); compare the tables with the schema; add the `dev_users` that
-/// `users` lacks; listen. Everything that can fail without the database runs before the migrations,
-/// so that such a failure leaves the database as it was.
+/// `users` lacks and set the roles they give ([`dev_users`]); listen. Everything that can fail
+/// without the database runs before the migrations, so that such a failure leaves the database as it
+/// was.
 ///
 /// # Errors
 ///
@@ -150,7 +142,7 @@ fn add_dev_users(conn: &mut rusqlite::Connection, ids: &[UserId]) -> rusqlite::R
 /// fails (each before any migration runs), a migration that fails or is refused (the database is then
 /// unchanged), tables that do not match the schema, or a port that cannot be bound. Nothing is printed
 /// to stdout then.
-pub async fn serve(app_dir: &Path, data: &Path, port: u16, dev_users: &[UserId]) -> anyhow::Result<()> {
+pub async fn serve(app_dir: &Path, data: &Path, port: u16, dev_users: &[DevUser]) -> anyhow::Result<()> {
     // First, before anything reads or writes the data directory; held until the process ends.
     let _lock = lock_data_dir(data)?;
     tracing::info!(data = %data.display(), "data directory locked");
@@ -169,9 +161,10 @@ pub async fn serve(app_dir: &Path, data: &Path, port: u16, dev_users: &[UserId])
     let database = Database::open(&db_dir, app.schema.clone(), options)
         .with_context(|| format!("cannot open the database in {}", db_dir.display()))?;
     // `open` returns before the writer thread runs the hooks factory; the writer answers this empty
-    // batch only after the factory has run, so the failure slot is final after it.
+    // batch only after the factory has run, so the failure slot is final after it. An empty batch
+    // checks no rule, so its user has no id and no role.
     database
-        .write(&User { id: UserId::default(), role: "member".into() }, Vec::new())
+        .write(&User { id: UserId::default(), role: String::new() }, Vec::new())
         .map_err(|e| anyhow::anyhow!("the database writer is not ready: {e}"))?;
     if let Some(message) = load_failure.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
         bail!("the server code of {} failed to load: {message}", app.dir.display());
@@ -192,12 +185,13 @@ pub async fn serve(app_dir: &Path, data: &Path, port: u16, dev_users: &[UserId])
         }
     }
     if !dev_users.is_empty() {
-        let ids = dev_users.to_vec();
-        let added = database
-            .with_writer(move |conn| add_dev_users(conn, &ids))
+        let users = dev_users.to_vec();
+        let applied = database
+            .with_writer(move |conn| dev_users::apply(conn, &users))
             .context("the dev users were not added")?
             .context("cannot add the dev users")?;
-        tracing::info!(given = dev_users.len(), added, "dev users");
+        // Counts only: an id or a role is a value of a row.
+        tracing::info!(given = dev_users.len(), added = applied.added, roles_changed = applied.changed, "dev users");
     }
 
     let seq = database.seq().map_err(|e| anyhow::anyhow!("cannot read the sequence number: {e}"))?;
