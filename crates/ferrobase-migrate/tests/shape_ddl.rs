@@ -45,7 +45,7 @@ fn with_table_constraint(constraint: &str) -> (&'static str, String) {
 
 /// The databases of the shape and comparison tests that the generator can write back.
 fn writable() -> Vec<String> {
-    let title_index = "\nCREATE UNIQUE INDEX \"ix_app_things_title\" ON \"app_things\" (\"title\");";
+    let title_index = "\nCREATE UNIQUE INDEX \"ix_app_things:title\" ON \"app_things\" (\"title\");";
     let (check_from, check_to) = with_table_constraint("CHECK (\"flag\" IN (0, 1)) ON CONFLICT IGNORE");
     let (unique_from, unique_to) = with_table_constraint("UNIQUE (\"title\" COLLATE NOCASE)");
     let (pk_from, pk_to) = with_table_constraint("PRIMARY KEY (\"id\", \"title\")");
@@ -83,7 +83,7 @@ fn writable() -> Vec<String> {
         edited(&[(short_from, short_to.as_str())]),
         format!("{}\nCREATE INDEX \"extra\" ON \"app_things\" (\"n\");", edited(&[])),
         format!("{}\nCREATE INDEX \"zz_again\" ON \"app_things\" (\"owner\", \"state\");", edited(&[])),
-        edited(&[("CREATE UNIQUE INDEX \"ix_app_things_title\"", "CREATE INDEX \"ix_app_things_title\"")]),
+        edited(&[("CREATE UNIQUE INDEX \"ix_app_things:title\"", "CREATE INDEX \"ix_app_things:title\"")]),
         edited(&[("(\"owner\", \"state\");", "(\"owner\", \"state\") WHERE n > 0;")]),
         format!("{}\nCREATE INDEX lower_title ON app_things (lower(title), n DESC);", edited(&[])),
         edited(&[(" CONSTRAINT \"ck_app_things_flag\" CHECK (\"flag\" IN (0, 1))", ""), (check_from, check_to.as_str())]),

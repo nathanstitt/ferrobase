@@ -254,7 +254,7 @@ fn an_index_is_added_and_another_dropped_in_place() {
     let (conn, m) = up_case("add_and_drop_index", &old, NOTE_ROWS, &new, &[]);
     assert_eq!(
         m.up,
-        [r#"DROP INDEX "ix_notes_notes_title";"#, r#"CREATE INDEX "ix_notes_notes_due_title" ON "notes_notes" ("due", "title");"#]
+        [r#"DROP INDEX "ix_notes_notes:title";"#, r#"CREATE INDEX "ix_notes_notes:due,title" ON "notes_notes" ("due", "title");"#]
     );
     down_case(&conn, &m, &old);
 }
@@ -264,7 +264,7 @@ fn a_unique_index_is_added_in_place_and_fails_at_run_time_on_duplicates() {
     let old = notes(TITLE, "");
     let new = notes(TITLE, r#"{"fields": ["title"], "unique": true}"#);
     let (conn, m) = up_case("unique_index", &old, NOTE_ROWS, &new, &[]);
-    assert_eq!(m.up, [r#"CREATE UNIQUE INDEX "ix_notes_notes_title" ON "notes_notes" ("title");"#]);
+    assert_eq!(m.up, [r#"CREATE UNIQUE INDEX "ix_notes_notes:title" ON "notes_notes" ("title");"#]);
     down_case(&conn, &m, &old);
     // Two rows with one title: the migration fails and rolls back.
     conn.execute_batch("UPDATE notes_notes SET title = 'a'").expect("update");
@@ -478,7 +478,7 @@ fn a_renamed_collection_is_rebuilt_and_the_tables_that_reference_it_follow() {
     // The constraint and index names are those of the new table.
     let sql = rows(&conn, "SELECT group_concat(sql, ' ') FROM sqlite_schema");
     let Sql::Text(sql) = &sql[0][0] else { panic!("sql") };
-    assert!(sql.contains("ix_notes_memos_title") && !sql.contains("notes_notes") && !sql.contains("_new_"), "{sql}");
+    assert!(sql.contains("ix_notes_memos:title") && !sql.contains("notes_notes") && !sql.contains("_new_"), "{sql}");
     // The cascade works on the renamed table.
     conn.execute_batch("DELETE FROM notes_memos WHERE id = 'n1'").expect("delete");
     assert_eq!(rows(&conn, "SELECT id FROM notes_tags"), [[text("t2")]]);
@@ -1164,6 +1164,24 @@ fn a_required_field_that_may_be_a_rename_asks_for_its_backfill_only_after_the_dr
     assert_eq!(needed(&conn, &new, &[]), ["--rename notes.title:notes.name or --allow-drop notes.title"]);
     assert_eq!(needed(&conn, &new, &["--allow-drop notes.title"]), ["--backfill notes.name=<value>"]);
     let m = migration(&conn, &new, &["--rename notes.title:notes.name"]);
+    apply(&conn, &m.up).expect("up");
+    assert_shape(&conn, &new);
+}
+
+#[test]
+fn index_names_of_fields_and_tables_whose_names_join_to_the_same_text_do_not_collide() {
+    // `ix_<table>_<fields>` gave `ix_notes_a_b_c` for all three indexes.
+    let new = schema(&[
+        (
+            "a",
+            r#""b_c": {"type": "int", "required": false}, "b": {"type": "int", "required": false}, "c": {"type": "int", "required": false}"#,
+            r#"{"fields": ["b_c"], "unique": false}, {"fields": ["b", "c"], "unique": true}"#,
+        ),
+        ("a_b", r#""c": {"type": "int", "required": false}"#, r#"{"fields": ["c"], "unique": false}"#),
+    ]);
+    let old = notes("", "");
+    let conn = database(&old, "");
+    let m = migration(&conn, &new, &["--allow-drop notes"]);
     apply(&conn, &m.up).expect("up");
     assert_shape(&conn, &new);
 }

@@ -24,9 +24,11 @@
 //!   `json_valid(NULL)` are NULL, and SQLite fails a `CHECK` only when it is false (a test asserts
 //!   it on the bundled SQLite).
 //! - `NOT NULL` when the field cannot hold null; `DEFAULT <literal>` from [`crate::sql::literal`].
-//! - An index is `CREATE [UNIQUE] INDEX "ix_<table>_<field>_..." ON "<table>" ("<field>", ...);`.
-//!   Two indexes of one collection with the same name are an error. Names are not shortened:
-//!   SQLite has no practical length limit.
+//! - An index is `CREATE [UNIQUE] INDEX "ix_<table>:<field>,..." ON "<table>" ("<field>", ...);`.
+//!   A table or field name cannot hold `:` or `,`, so the name is unique for each table and field
+//!   list; with `_` as the separator, `notes_a` on `(b_c)`, `notes_a` on `(b, c)` and `notes_a_b` on
+//!   `(c)` had one name. Two indexes of one collection on the same fields are an error. Names are not
+//!   shortened: SQLite has no practical length limit. The comparison does not use index names.
 //! - A `REFERENCES` to a table that does not exist yet is allowed at `CREATE TABLE` time, so the
 //!   tables need no dependency order (a test asserts it).
 use std::collections::BTreeSet;
@@ -51,7 +53,7 @@ pub enum DdlError {
         /// The table name.
         table: String,
     },
-    /// Two indexes of one collection have the same name: the same fields, or field names that join to the same text.
+    /// Two indexes of one collection have the same name: the same fields.
     #[error("the table {table} has two indexes with the name {name}")]
     DuplicateIndex {
         /// The table name.
@@ -85,10 +87,10 @@ fn check_name(table: &str, field: &str) -> String {
     format!("ck_{table}_{field}")
 }
 
-/// The name of the index on these fields: `ix_<table>_<field1>_<field2>`.
+/// The name of the index on these fields: `ix_<table>:<field1>,<field2>`.
 #[must_use]
 pub fn index_name(table: &str, fields: &[String]) -> String {
-    format!("ix_{table}_{}", fields.join("_"))
+    format!("ix_{table}:{}", fields.join(","))
 }
 
 /// The `CREATE [UNIQUE] INDEX` statement of an index, with its `;`.

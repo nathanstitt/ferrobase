@@ -12,4 +12,4 @@ DROP TABLE "notes_notes";
 ALTER TABLE "_new_notes_notes" RENAME TO "notes_notes";
 -- down
 ALTER TABLE "notes_notes" ADD COLUMN "title" TEXT;
-CREATE INDEX "ix_notes_notes_title" ON "notes_notes" ("title");
+CREATE INDEX "ix_notes_notes:title" ON "notes_notes" ("title");

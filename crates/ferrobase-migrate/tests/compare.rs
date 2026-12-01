@@ -213,7 +213,7 @@ fn a_collation() {
         [
             "the column app_things.title has the collation NOCASE in the database and BINARY in the schema",
             "the table app_things has no unique index on (title)",
-            "the table app_things has the index ix_app_things_title, a unique index on (\"title\" COLLATE NOCASE), which the schema does not declare",
+            "the table app_things has the index ix_app_things:title, a unique index on (\"title\" COLLATE NOCASE), which the schema does not declare",
         ]
     );
 }
@@ -244,12 +244,12 @@ fn a_duplicate_index_is_extra() {
 
 #[test]
 fn a_non_unique_index_where_a_unique_one_is_wanted() {
-    let sql = edited(&[("CREATE UNIQUE INDEX \"ix_app_things_title\"", "CREATE INDEX \"ix_app_things_title\"")]);
+    let sql = edited(&[("CREATE UNIQUE INDEX \"ix_app_things:title\"", "CREATE INDEX \"ix_app_things:title\"")]);
     assert_eq!(
         sentences(&sql),
         [
             "the table app_things has no unique index on (title)",
-            "the table app_things has the index ix_app_things_title, an index on (title), which the schema does not declare",
+            "the table app_things has the index ix_app_things:title, an index on (title), which the schema does not declare",
         ]
     );
 }
@@ -261,7 +261,7 @@ fn a_partial_index() {
         sentences(&sql),
         [
             "the table app_things has no index on (owner, state)",
-            "the table app_things has the index ix_app_things_owner_state, an index on (owner, state) where \"n\" > 0, which the schema does not declare",
+            "the table app_things has the index ix_app_things:owner,state, an index on (owner, state) where \"n\" > 0, which the schema does not declare",
         ]
     );
 }
@@ -359,7 +359,7 @@ fn the_order_is_by_table_then_kind_then_name() {
 
 const ID_LINE: &str = "\"id\" TEXT PRIMARY KEY NOT NULL";
 const TITLE_LINE: &str = "\"title\" TEXT NOT NULL";
-const TITLE_INDEX: &str = "\nCREATE UNIQUE INDEX \"ix_app_things_title\" ON \"app_things\" (\"title\");";
+const TITLE_INDEX: &str = "\nCREATE UNIQUE INDEX \"ix_app_things:title\" ON \"app_things\" (\"title\");";
 
 fn with_table_constraint(constraint: &str) -> (&'static str, String) {
     (VERSION_LINE, format!("\"_version\" INTEGER NOT NULL DEFAULT 1,\n    {constraint}\n)"))

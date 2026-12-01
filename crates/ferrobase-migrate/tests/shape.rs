@@ -83,8 +83,8 @@ fn the_canonical_ddl_of_a_table_with_every_field_type() {
         create_statements(&every_type(), "notes_notes").expect("ddl"),
         [
             NOTES_DDL.to_string(),
-            r#"CREATE INDEX "ix_notes_notes_owner" ON "notes_notes" ("owner");"#.to_string(),
-            r#"CREATE UNIQUE INDEX "ix_notes_notes_owner_title" ON "notes_notes" ("owner", "title");"#.to_string(),
+            r#"CREATE INDEX "ix_notes_notes:owner" ON "notes_notes" ("owner");"#.to_string(),
+            r#"CREATE UNIQUE INDEX "ix_notes_notes:owner,title" ON "notes_notes" ("owner", "title");"#.to_string(),
         ]
     );
     assert_eq!(
@@ -157,7 +157,7 @@ fn the_wanted_shape_of_every_field_type_is_written_out() {
             with_check(with_default(column("state", "TEXT", true), "'draft'"), t, r#""state" IN ('draft', 'done')"#),
             column("title", "TEXT", true),
         ]),
-        indexes: vec![index("ix_notes_notes_owner", &["owner"], false), index("ix_notes_notes_owner_title", &["owner", "title"], true)],
+        indexes: vec![index("ix_notes_notes:owner", &["owner"], false), index("ix_notes_notes:owner,title", &["owner", "title"], true)],
         checks: BTreeSet::new(),
         strict: true,
         without_rowid: false,
@@ -171,7 +171,7 @@ fn the_wanted_shape_of_every_field_type_is_written_out() {
     // The names of the checks and the indexes are as the DDL writes them (equality leaves them out).
     let read = &wanted.tables["notes_notes"];
     assert_eq!(read.column("pinned").and_then(|c| c.check.clone()).and_then(|c| c.name).as_deref(), Some("ck_notes_notes_pinned"));
-    assert_eq!(read.indexes.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["ix_notes_notes_owner", "ix_notes_notes_owner_title"]);
+    assert_eq!(read.indexes.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["ix_notes_notes:owner", "ix_notes_notes:owner,title"]);
 }
 
 #[test]
@@ -257,7 +257,7 @@ fn two_indexes_with_one_name_are_an_error() {
     things.indexes.push(ferrobase_data::Index { fields: vec!["title".into()], unique: false });
     assert_eq!(
         create_statements(&schema, "app_things"),
-        Err(DdlError::DuplicateIndex { table: "app_things".into(), name: "ix_app_things_title".into() })
+        Err(DdlError::DuplicateIndex { table: "app_things".into(), name: "ix_app_things:title".into() })
     );
     assert!(matches!(wanted_shape(&schema), Err(ShapeError::Ddl(DdlError::DuplicateIndex { .. }))));
 }

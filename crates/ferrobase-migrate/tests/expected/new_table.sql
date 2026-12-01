@@ -13,8 +13,8 @@ CREATE TABLE "notes_notes" (
     "title" TEXT NOT NULL,
     "_version" INTEGER NOT NULL DEFAULT 1
 ) STRICT;
-CREATE INDEX "ix_notes_notes_owner" ON "notes_notes" ("owner");
-CREATE UNIQUE INDEX "ix_notes_notes_owner_title" ON "notes_notes" ("owner", "title");
+CREATE INDEX "ix_notes_notes:owner" ON "notes_notes" ("owner");
+CREATE UNIQUE INDEX "ix_notes_notes:owner,title" ON "notes_notes" ("owner", "title");
 -- down
 -- This step loses the data of: notes_notes
 DROP TABLE "notes_notes";
