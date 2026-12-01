@@ -776,6 +776,28 @@ fn open_reader(dir: &Path) -> Result<Connection, OpenError> {
     Ok(conn)
 }
 
+/// Puts the writer connection back in the state that the write path needs, after a `with_writer`
+/// closure: no open transaction, and foreign keys on (else cascades and set-null actions stop with no
+/// error). `Err` says what could not be restored.
+fn restore_writer(conn: &Connection) -> Result<(), String> {
+    if !conn.is_autocommit() {
+        tracing::warn!("a closure on the writer thread left a transaction open; it is rolled back");
+        conn.execute_batch("ROLLBACK").map_err(|e| format!("the open transaction does not roll back: {e}"))?;
+    }
+    let read = || {
+        conn.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0)).map_err(|e| format!("PRAGMA foreign_keys cannot be read: {e}"))
+    };
+    if read()? == 1 {
+        return Ok(());
+    }
+    tracing::warn!("a closure on the writer thread turned foreign keys off; they are turned on again");
+    conn.execute_batch("PRAGMA foreign_keys = ON").map_err(|e| format!("foreign keys cannot be turned on: {e}"))?;
+    match read()? {
+        1 => Ok(()),
+        found => Err(format!("foreign keys do not turn on (PRAGMA foreign_keys reads {found})")),
+    }
+}
+
 fn writer_loop(
     mut conn: Connection,
     schema: Arc<Schema>,
@@ -824,22 +846,31 @@ fn writer_loop(
                 capture.clear();
                 capture.set_enabled(false);
                 let ran = std::panic::catch_unwind(AssertUnwindSafe(|| job(&mut conn)));
+                if let Err(problem) = restore_writer(&conn) {
+                    // Serving clients on this connection would lose cascades or keep a transaction
+                    // open, so the writer stops: every later call gets its "stopped" error.
+                    tracing::error!(problem = %problem, "the writer connection cannot be restored after a closure; the writer stops");
+                    let _ = done.send(Err(WriterError::Stopped));
+                    break;
+                }
                 capture.set_enabled(true);
                 capture.clear();
-                let status = match ran {
-                    Err(payload) => {
+                // The closure may have made or changed tables, also when it panicked after that.
+                let columns_read = load_columns(&conn, &schema);
+                let status = match (ran, columns_read) {
+                    (Err(payload), fresh) => {
+                        if let Ok(fresh) = fresh {
+                            columns = fresh;
+                        }
                         let message = panic_message(payload);
                         tracing::error!(panic = %message, "a closure on the writer thread panicked");
                         Err(WriterError::Panicked(message))
                     }
-                    // The closure may have made or changed tables.
-                    Ok(()) => match load_columns(&conn, &schema) {
-                        Ok(fresh) => {
-                            columns = fresh;
-                            Ok(())
-                        }
-                        Err(error) => Err(WriterError::Columns(error)),
-                    },
+                    (Ok(()), Ok(fresh)) => {
+                        columns = fresh;
+                        Ok(())
+                    }
+                    (Ok(()), Err(error)) => Err(WriterError::Columns(error)),
                 };
                 let _ = done.send(status);
             }
@@ -925,13 +956,16 @@ impl Database {
     /// its result. For the migration runner and set-up; not for serving clients.
     ///
     /// Change capture is off while `work` runs: its writes make no commit, do not move the sequence
-    /// number, do not reach `on_commit`, and leave nothing for the next commit. Afterwards the writer
-    /// reads the table columns again, for the tables that `work` made or changed.
+    /// number, do not reach `on_commit`, and leave nothing for the next commit. Afterwards, also when
+    /// `work` panicked, the writer rolls back a transaction that `work` left open, turns foreign keys on
+    /// again if `work` turned them off, and reads the table columns again, for the tables that `work`
+    /// made or changed.
     ///
     /// # Errors
     ///
     /// [`WriterError::Panicked`] when `work` panics (the writer keeps running), [`WriterError::Columns`]
-    /// when the columns cannot be read afterwards, and [`WriterError::Stopped`].
+    /// when the columns cannot be read afterwards, and [`WriterError::Stopped`], also when the
+    /// connection cannot be restored: the writer thread then stops, and every later call fails.
     pub fn with_writer<T: Send + 'static>(&self, work: impl FnOnce(&mut Connection) -> T + Send + 'static) -> Result<T, WriterError> {
         let (reply, answer) = mpsc::channel();
         let (done, status) = mpsc::channel();
@@ -1043,6 +1077,16 @@ mod tests {
         let pragma = |conn: &Connection| conn.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0)).unwrap();
         assert_eq!(pragma(&open_writer_connection(dir.path()).unwrap()), 1);
         assert_eq!(pragma(&open_reader(dir.path()).unwrap()), 1);
+    }
+
+    #[test]
+    fn after_open_the_writer_and_a_pooled_reader_enforce_foreign_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let schema = Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), r#"{"formatVersion":1,"collections":{}}"#).unwrap();
+        let db = Database::open(dir.path(), schema, Options::default()).unwrap();
+        let read = |conn: &Connection| conn.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0));
+        assert_eq!(db.with_writer(move |conn| read(conn).unwrap()).unwrap(), 1);
+        assert_eq!(db.with_reader(|conn| read(conn).map_err(storage)).unwrap(), 1);
     }
 
     /// The constraints of the table are a backstop behind the checks of the write path: their

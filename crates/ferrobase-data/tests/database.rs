@@ -1585,3 +1585,75 @@ fn a_cascaded_row_that_does_not_convert_is_a_delete_with_its_id() {
     let toy = commit.changes.iter().find(|c| c.collection == rel("toys")).expect("the toy's change is not dropped");
     assert_eq!((&toy.old, &toy.new), (&unreadable("y1"), &None));
 }
+
+// ---- The writer connection after a `with_writer` closure (review of Task 9) ----
+
+fn cascades(db: &Database, commits: &Mutex<Vec<Arc<Commit>>>, parent: &str) {
+    let kid = format!("{parent}-kid");
+    db.write(&alice(), vec![add("parents", parent, &[]), add("kids", &kid, &[("parent", parent)])]).unwrap();
+    db.write(&alice(), vec![remove("parents", parent)]).unwrap();
+    assert!(stored(db, "kids", &kid).is_none(), "the kid of {parent} is deleted by the cascade");
+    assert_eq!(summary(&last_commit(commits)), vec![entry("kids", &kid, "delete"), entry("parents", parent, "delete")]);
+}
+
+#[test]
+fn a_closure_that_turns_foreign_keys_off_does_not_stop_the_cascades() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, commits) = open_relations(dir.path(), plain());
+    db.with_writer(|conn| conn.execute_batch("PRAGMA foreign_keys = OFF")).unwrap().unwrap();
+    cascades(&db, &commits, "p1");
+}
+
+#[test]
+fn a_transaction_that_a_closure_leaves_open_is_rolled_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, commits) = open_relations(dir.path(), plain());
+    db.with_writer(|conn| conn.execute_batch("BEGIN; INSERT INTO rel_parents (id) VALUES ('left');")).unwrap().unwrap();
+    assert!(stored(&db, "parents", "left").is_none());
+    cascades(&db, &commits, "p1");
+}
+
+#[test]
+fn a_closure_that_panics_in_a_transaction_is_rolled_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, commits) = open_relations(dir.path(), plain());
+    let error = db
+        .with_writer(|conn| {
+            conn.execute_batch("PRAGMA foreign_keys = OFF; BEGIN; INSERT INTO rel_parents (id) VALUES ('left');").unwrap();
+            panic!("in the transaction");
+        })
+        .unwrap_err();
+    assert!(matches!(error, ferrobase_data::WriterError::Panicked(_)), "{error}");
+    assert!(stored(&db, "parents", "left").is_none());
+    cascades(&db, &commits, "p1");
+}
+
+/// A schema whose `parents` have a field `extra` that the first tables do not have.
+fn with_extra() -> Schema {
+    let json = relations_json().replacen(
+        r#""name": { "type": "text", "required": false }"#,
+        r#""name": { "type": "text", "required": false }, "extra": { "type": "text", "required": false }"#,
+        1,
+    );
+    Schema::from_compiled(&PackageName::parse("rel").unwrap(), &json).unwrap()
+}
+
+/// The writer reads the columns again after each closure, also after one that panics.
+#[test]
+fn a_column_that_a_closure_adds_is_a_key_of_the_next_change() {
+    for panics in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let commits = Arc::new(Mutex::new(Vec::new()));
+        let sink = commits.clone();
+        let options = Options { hooks: plain(), on_commit: Box::new(move |commit| sink.lock().unwrap().push(commit)) };
+        let db = Database::open(&dir.path().join("data"), with_extra(), options).unwrap();
+        create_tables(&db, &support::ddl(&relations_schema()));
+        let _ = db.with_writer(move |conn| {
+            conn.execute_batch("ALTER TABLE rel_parents ADD COLUMN extra TEXT").unwrap();
+            assert!(!panics, "after the change");
+        });
+        db.write(&alice(), vec![add("parents", "p1", &[("extra", "x")])]).unwrap();
+        let commit = last_commit(&commits);
+        assert_eq!(commit.changes[0].new.as_ref().unwrap().get("extra"), Some(&text("x")), "panics: {panics}");
+    }
+}
