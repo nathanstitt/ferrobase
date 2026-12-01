@@ -75,6 +75,30 @@ pub enum BuildError {
         /// The import as written.
         import: String,
     },
+    /// App code reads `process.env` or `import.meta.env` as a whole object, which the web build cannot define safely.
+    #[error(
+        "{file}:{line}:{column}: {object} cannot be read as a whole in the web build; name the FERROBASE_PUBLIC_ values that the browser needs, or read the rest in a server hook"
+    )]
+    EnvObject {
+        /// The file, relative to the app.
+        file: String,
+        /// The line, from 1.
+        line: usize,
+        /// The column, from 1.
+        column: usize,
+        /// `process.env` or `import.meta.env`.
+        object: &'static str,
+    },
+    /// A line of `.env`, `.env.production` that is not `NAME=value`.
+    #[error("{file}:{line}: {reason}")]
+    EnvFile {
+        /// The file, relative to the app.
+        file: String,
+        /// The line, from 1.
+        line: usize,
+        /// What is wrong. It never holds a value.
+        reason: String,
+    },
     /// The app's `tsconfig.json`, or a file that it extends, cannot be read or parsed.
     #[error("cannot read the tsconfig {file}: {reason}")]
     Tsconfig {

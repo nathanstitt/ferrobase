@@ -20,6 +20,7 @@ use rolldown_error::{BuildDiagnostic, DiagnosticOptions};
 
 use tracing::Instrument;
 
+use crate::env::{BuildEnv, DefinedNames, EnvReport, PublicEnv, client_defines, scan_env_uses};
 use crate::error::{BuildError, io};
 use crate::resolve::{Tsconfig, explain_unresolved, web_resolve_options};
 use crate::routes::{RouteScan, chunk_name, route_table_files, route_table_module, scan_routes};
@@ -35,6 +36,8 @@ pub struct WebOutput {
     pub files: Vec<String>,
     /// One line for each Rolldown warning that does not stop the build.
     pub warnings: Vec<String>,
+    /// The public env values that the bundle defines, `(name, value)`, sorted by name. The build id hashes them.
+    pub public_env: Vec<(String, String)>,
 }
 
 /// The module that One's own server sends for a route artifact that does not exist
@@ -118,6 +121,10 @@ struct OneEntryPlugin {
     tsconfig: Option<Tsconfig>,
     /// One line for each import of app code that did not resolve.
     unresolved: Arc<Mutex<Vec<String>>>,
+    /// The names that the define list gives a value.
+    defined: DefinedNames,
+    /// What app code uses of `process.env` and `import.meta.env`.
+    env_report: Arc<Mutex<EnvReport>>,
 }
 
 /// The virtual module that the server build gives to the hook files.
@@ -197,7 +204,16 @@ impl Plugin for OneEntryPlugin {
     }
 
     /// Ports `one:remove-server-from-client`: the client has no AsyncLocalStorage.
+    ///
+    /// Also the env checks of app code (see `crate::env`): it reads the source, changes nothing.
     async fn transform(&self, _ctx: SharedTransformPluginContext, args: &HookTransformArgs<'_>) -> HookTransformReturn {
+        if args.code.contains("env") && is_app_code(&self.app, args.id) {
+            let uses = scan_env_uses(args.id, args.code);
+            if !uses.is_empty() {
+                let file = relative(&self.app, Path::new(args.id));
+                self.env_report.lock().unwrap_or_else(std::sync::PoisonError::into_inner).add(&file, &uses, &self.defined);
+            }
+        }
         const SERVER_IMPORT: &str = "import { AsyncLocalStorage } from \"node:async_hooks\"";
         if !args.id.contains("one-server-only") || !args.code.contains(SERVER_IMPORT) {
             return Ok(None);
@@ -209,41 +225,6 @@ impl Plugin for OneEntryPlugin {
     fn register_hook_usage(&self) -> HookUsage {
         HookUsage::ResolveId | HookUsage::Load | HookUsage::Transform
     }
-}
-
-/// Ports vxrn's client defines and Vite's define plugin: the `process.env.X` and `import.meta.env.X`
-/// values One reads, plus the `process.env` fallbacks that make an env name with no value read as undefined.
-fn defines(app_name: &str) -> Vec<(String, String)> {
-    let env = [
-        ("NODE_ENV", "\"production\"".to_string()),
-        ("VITE_ENVIRONMENT", "\"client\"".to_string()),
-        ("VITE_NATIVE", "\"\"".to_string()),
-        ("ONE_PLATFORM", "\"web\"".to_string()),
-        ("TAMAGUI_TARGET", "\"web\"".to_string()),
-        ("TAMAGUI_ENVIRONMENT", "\"client\"".to_string()),
-        ("ONE_DEFAULT_RENDER_MODE", "\"spa\"".to_string()),
-        ("TAMAGUI_REACT_19", "\"1\"".to_string()),
-        ("ONE_APP_NAME", json_string(app_name)),
-        ("REACT_NATIVE_VERSION", "\"0.88.0\"".to_string()),
-    ];
-    let mut out: Vec<(String, String)> = [
-        ("__DEV__", "false"),
-        ("import.meta.env.SSR", "false"),
-        ("import.meta.env.DEV", "false"),
-        ("import.meta.env.PROD", "true"),
-        ("import.meta.env.MODE", "\"production\""),
-    ]
-    .map(|(k, v)| (k.to_string(), v.to_string()))
-    .to_vec();
-    for (key, value) in env {
-        out.push((format!("process.env.{key}"), value.clone()));
-        out.push((format!("import.meta.env.{key}"), value));
-    }
-    out.extend(
-        [("process.env", "{}"), ("global.process.env", "{}"), ("globalThis.process.env", "{}"), ("import.meta.env", "{}")]
-            .map(|(k, v)| (k.to_string(), v.to_string())),
-    );
-    out
 }
 
 const HTML_HEAD: &str = r#"<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -285,6 +266,7 @@ fn options(
     shim: bool,
     route_chunks: Arc<BTreeMap<String, String>>,
     tsconfig: Option<&Tsconfig>,
+    defines: Vec<(String, String)>,
 ) -> BundlerOptions {
     BundlerOptions {
         input: Some(vec![InputItem { name: Some("entry".into()), import: ENTRY.into() }]),
@@ -296,7 +278,7 @@ fn options(
         format: Some(OutputFormat::Esm),
         shim_missing_exports: Some(shim),
         minify: Some(RawMinifyOptions::Bool(minify)),
-        define: Some(defines(&app_name(app)).into_iter().collect()),
+        define: Some(defines.into_iter().collect()),
         resolve: Some(web_resolve_options()),
         // Only the app's own tsconfig; none above it, so that the build does not depend on the machine.
         tsconfig: Some(tsconfig.map_or(TsConfig::Auto(false), |t| TsConfig::Manual(t.file().to_path_buf()))),
@@ -359,6 +341,8 @@ fn failure(diagnostics: &[BuildDiagnostic], app: &Path) -> BuildError {
 struct Bundled {
     output: rolldown::BundleOutput,
     assets: Vec<String>,
+    /// One warning for each env name of app code that is not defined.
+    env_warnings: Vec<String>,
 }
 
 /// The module id of each file of the route table (the absolute path that the entry's import resolves
@@ -380,11 +364,14 @@ async fn bundle(
     shim: bool,
     scan: &RouteScan,
     tsconfig: Option<&Tsconfig>,
+    public: &PublicEnv,
 ) -> Result<Result<Bundled, Vec<BuildDiagnostic>>, BuildError> {
     clear_output(out)?;
     let assets = Arc::new(Mutex::new(Vec::new()));
     let refused = Arc::new(Mutex::new(Vec::new()));
     let unresolved = Arc::new(Mutex::new(Vec::new()));
+    let env_report = Arc::new(Mutex::new(EnvReport::default()));
+    let defines = client_defines(&app_name(app), public);
     let plugin = Pluginable::new(OneEntryPlugin {
         app: app.to_path_buf(),
         out: out.to_path_buf(),
@@ -393,15 +380,21 @@ async fn bundle(
         refused: refused.clone(),
         tsconfig: tsconfig.cloned(),
         unresolved: unresolved.clone(),
+        defined: DefinedNames::of(&defines),
+        env_report: env_report.clone(),
     });
     let route_chunks = Arc::new(route_chunk_names(app, scan));
-    let mut bundler = Bundler::with_plugins(options(app, out, minify, shim, route_chunks, tsconfig), vec![Arc::new(plugin)])
+    let mut bundler = Bundler::with_plugins(options(app, out, minify, shim, route_chunks, tsconfig, defines), vec![Arc::new(plugin)])
         .map_err(BuildError::Bundler)?;
     let result = bundler.write().await;
     let mut refused = refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
     refused.sort();
     if let Some((importer, import)) = refused.into_iter().next() {
         return Err(BuildError::ServerCodeImported { importer, import });
+    }
+    let env_report = env_report.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(error) = env_report.error() {
+        return Err(error);
     }
     let mut unresolved = unresolved.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
     if !unresolved.is_empty() {
@@ -410,7 +403,11 @@ async fn bundle(
         return Err(BuildError::Web(unresolved));
     }
     Ok(match result {
-        Ok(output) => Ok(Bundled { output, assets: assets.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone() }),
+        Ok(output) => Ok(Bundled {
+            output,
+            assets: assets.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone(),
+            env_warnings: env_report.warnings(),
+        }),
         Err(errors) => Err(errors.into_vec()),
     })
 }
@@ -463,11 +460,11 @@ fn component_warnings(app: &Path, scan: &RouteScan, output: &[Output]) -> Vec<St
 /// A missing app directory, an output that cannot be written, a route error of `scan_routes`, app
 /// code that imports server code (`BuildError::ServerCodeImported`), or Rolldown errors
 /// (`BuildError::Web`, one line for each, with the file and place).
-pub async fn build_web(app: &Path, out: &Path, minify: bool) -> Result<WebOutput, BuildError> {
+pub async fn build_web(app: &Path, out: &Path, minify: bool, env: &BuildEnv) -> Result<WebOutput, BuildError> {
     let span =
         tracing::info_span!("web_build", app = %app.display(), duration_ms = tracing::field::Empty, warnings = tracing::field::Empty);
     let started = std::time::Instant::now();
-    let result = build_web_in_span(app, out, minify).instrument(span.clone()).await;
+    let result = build_web_in_span(app, out, minify, env).instrument(span.clone()).await;
     span.record("duration_ms", u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
     if let Ok(output) = &result {
         span.record("warnings", output.warnings.len());
@@ -475,7 +472,7 @@ pub async fn build_web(app: &Path, out: &Path, minify: bool) -> Result<WebOutput
     result
 }
 
-async fn build_web_in_span(app: &Path, out: &Path, minify: bool) -> Result<WebOutput, BuildError> {
+async fn build_web_in_span(app: &Path, out: &Path, minify: bool, env: &BuildEnv) -> Result<WebOutput, BuildError> {
     // Rolldown resolves the imports of a dependency against paths that must not depend on the working directory.
     let app = app.canonicalize().map_err(|source| BuildError::AppDir { path: app.to_path_buf(), source })?;
     let app = app.as_path();
@@ -483,13 +480,14 @@ async fn build_web_in_span(app: &Path, out: &Path, minify: bool) -> Result<WebOu
     let out = out.canonicalize().map_err(io("read", out))?;
     let scan = scan_routes(app)?;
     let tsconfig = Tsconfig::load(app)?;
+    let public = PublicEnv::load(app, env)?;
     tracing::debug!(routes = scan.routes.len(), files = route_table_files(&scan.routes).len(), "routes");
     let mut warnings = scan.warnings.clone();
-    let bundled = match bundle(app, &out, minify, false, &scan, tsconfig.as_ref()).await? {
+    let bundled = match bundle(app, &out, minify, false, &scan, tsconfig.as_ref(), &public).await? {
         Ok(bundled) => bundled,
         Err(errors) if errors.iter().all(|d| is_dependency_missing_export(d, app)) => {
             warnings.extend(errors.iter().map(|d| describe(d, app)));
-            bundle(app, &out, minify, true, &scan, tsconfig.as_ref()).await?.map_err(|errors| failure(&errors, app))?
+            bundle(app, &out, minify, true, &scan, tsconfig.as_ref(), &public).await?.map_err(|errors| failure(&errors, app))?
         }
         Err(errors) => return Err(failure(&errors, app)),
     };
@@ -505,6 +503,7 @@ async fn build_web_in_span(app: &Path, out: &Path, minify: bool) -> Result<WebOu
     if !fatal.is_empty() {
         return Err(failure(&fatal, app));
     }
+    warnings.extend(bundled.env_warnings);
     warnings.extend(component_warnings(app, &scan, &bundled.output.assets));
     let chunk_names: Vec<String> = bundled.output.assets.iter().map(|a| a.filename().to_string()).collect();
     write_html(&out, &chunk_names, &[])?;
@@ -513,7 +512,7 @@ async fn build_web_in_span(app: &Path, out: &Path, minify: bool) -> Result<WebOu
     files.extend(bundled.assets);
     files.sort();
     files.dedup();
-    Ok(WebOutput { files, warnings })
+    Ok(WebOutput { files, warnings, public_env: public.pairs() })
 }
 
 #[cfg(test)]
@@ -563,16 +562,6 @@ mod tests {
         assert_eq!(one_artifact_stub("/assets/notes_7_42_vxrn_loader.js"), Some("export function loader() { return undefined }"));
         assert_eq!(one_artifact_stub("/assets/_preload.js"), None);
         assert_eq!(one_artifact_stub("/assets/route-index-abc.js"), None);
-    }
-
-    #[test]
-    fn the_defines_carry_the_app_name_and_the_env_fallbacks() {
-        let list: std::collections::HashMap<_, _> = defines("My \"app\"").into_iter().collect();
-        assert_eq!(list["process.env.ONE_APP_NAME"], "\"My \\\"app\\\"\"");
-        assert_eq!(list["import.meta.env.ONE_APP_NAME"], "\"My \\\"app\\\"\"");
-        assert_eq!(list["process.env.NODE_ENV"], "\"production\"");
-        assert_eq!(list["process.env"], "{}");
-        assert_eq!(list["__DEV__"], "false");
     }
 
     #[test]

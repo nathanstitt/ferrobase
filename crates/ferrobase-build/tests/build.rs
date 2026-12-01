@@ -222,7 +222,7 @@ fn tiny_web_app(index: &str) -> tempfile::TempDir {
 async fn a_missing_export_inside_a_dependency_is_a_warning() {
     let app = tiny_web_app("import { value } from 'thirdparty'\nexport default function Page() { return value }\n");
     let out = tempfile::tempdir().unwrap();
-    let output = ferrobase_build::build_web(app.path(), out.path(), false).await.unwrap();
+    let output = ferrobase_build::build_web(app.path(), out.path(), false, &Default::default()).await.unwrap();
     assert!(output.warnings.iter().any(|w| w.contains("MISSING_EXPORT") && w.contains("notThere")), "{:?}", output.warnings);
     assert!(out.path().join("index.html").is_file());
 }
@@ -237,7 +237,7 @@ async fn a_missing_export_or_an_unresolved_import_in_app_code_is_an_error_that_n
     for (index, needle) in cases {
         let app = tiny_web_app(index);
         let out = tempfile::tempdir().unwrap();
-        let error = format!("{:#}", ferrobase_build::build_web(app.path(), out.path(), false).await.unwrap_err());
+        let error = format!("{:#}", ferrobase_build::build_web(app.path(), out.path(), false, &Default::default()).await.unwrap_err());
         assert!(error.contains("index.tsx") && error.contains(needle), "{error}");
     }
 }

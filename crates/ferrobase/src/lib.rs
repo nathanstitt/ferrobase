@@ -35,7 +35,7 @@ pub async fn build(app_dir: &Path, out: &Path) -> anyhow::Result<()> {
 
 /// Web build warnings go to stderr, one line each, and do not stop anything.
 async fn build_web(app: &App, out: &Path, minify: bool) -> anyhow::Result<()> {
-    let output = ferrobase_build::build_web(&app.dir, out, minify)
+    let output = ferrobase_build::build_web(&app.dir, out, minify, &ferrobase_build::process_environment())
         .await
         .with_context(|| format!("the web build of {} failed", app.dir.display()))?;
     for warning in output.warnings {

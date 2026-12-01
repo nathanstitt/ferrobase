@@ -298,7 +298,7 @@ async fn build_fixture() -> Built {
     let app = tempfile::tempdir().unwrap();
     copy_app(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture-routes"), app.path());
     let out = tempfile::tempdir().unwrap();
-    let output = ferrobase_build::build_web(app.path(), out.path(), true).await.unwrap();
+    let output = ferrobase_build::build_web(app.path(), out.path(), true, &Default::default()).await.unwrap();
     let files = read_all(out.path());
     // Every file of the result is on disk, and the walk finds nothing that the result does not list.
     let mut listed = output.files.clone();
@@ -409,7 +409,7 @@ async fn importing_server_code_from_the_app_is_a_build_error_that_names_the_impo
         let files: Vec<(&str, &str)> = files.iter().map(|(n, s)| (*n, s.as_str())).collect();
         let app = app_with(&files);
         let out = tempfile::tempdir().unwrap();
-        let error = ferrobase_build::build_web(app.path(), out.path(), false).await.unwrap_err();
+        let error = ferrobase_build::build_web(app.path(), out.path(), false, &Default::default()).await.unwrap_err();
         assert!(
             matches!(&error, BuildError::ServerCodeImported { importer: i, import: s } if i == importer && s == import),
             "{import}: {error}"
@@ -434,7 +434,7 @@ async fn server_code_behind_an_alias_or_a_dynamic_import_is_the_same_error_and_a
     ] {
         let app = app_with(&[("app/index.tsx", source), ("packages/notes/server.ts", server), ("tsconfig.json", tsconfig)]);
         let out = tempfile::tempdir().unwrap();
-        let error = ferrobase_build::build_web(app.path(), out.path(), false).await.unwrap_err();
+        let error = ferrobase_build::build_web(app.path(), out.path(), false, &Default::default()).await.unwrap_err();
         assert!(
             matches!(&error, BuildError::ServerCodeImported { importer, import: i } if importer == "app/index.tsx" && i == import),
             "{import}: {error}"
@@ -444,7 +444,7 @@ async fn server_code_behind_an_alias_or_a_dynamic_import_is_the_same_error_and_a
     let source = "import type { Hooks } from '../packages/notes/server'\nexport default function Page(): string { const h: Hooks | null = null; return String(h) }\n";
     let app = app_with(&[("app/index.tsx", source), ("packages/notes/server.ts", server), ("tsconfig.json", tsconfig)]);
     let out = tempfile::tempdir().unwrap();
-    ferrobase_build::build_web(app.path(), out.path(), false).await.unwrap();
+    ferrobase_build::build_web(app.path(), out.path(), false, &Default::default()).await.unwrap();
     let files = read_all(out.path());
     for marker in ["MARKER_SERVER_ONLY", "MARKER_SERVER_TYPE", "notes: {}"] {
         assert!(
@@ -463,14 +463,14 @@ async fn a_route_file_without_a_component_is_a_warning() {
         ("app/helpers.ts", "export const twice = (n: number) => n * 2\n"),
     ]);
     let out = tempfile::tempdir().unwrap();
-    let output = ferrobase_build::build_web(app.path(), out.path(), false).await.unwrap();
+    let output = ferrobase_build::build_web(app.path(), out.path(), false, &Default::default()).await.unwrap();
     assert_eq!(
         output.warnings,
         ["the route file app/helpers.ts exports no component; One renders nothing for it. Move helpers out of app/"]
     );
 
     // The same app with the minifier on: it may rename exports, and the warning must stay.
-    let output = ferrobase_build::build_web(app.path(), out.path(), true).await.unwrap();
+    let output = ferrobase_build::build_web(app.path(), out.path(), true, &Default::default()).await.unwrap();
     assert_eq!(
         output.warnings,
         ["the route file app/helpers.ts exports no component; One renders nothing for it. Move helpers out of app/"]
@@ -481,7 +481,7 @@ async fn a_route_file_without_a_component_is_a_warning() {
 
     // One also takes the first export whose name starts with a capital letter.
     let app = app_with(&[("app/index.tsx", "export function Page() { return null }\n")]);
-    let output = ferrobase_build::build_web(app.path(), out.path(), false).await.unwrap();
+    let output = ferrobase_build::build_web(app.path(), out.path(), false, &Default::default()).await.unwrap();
     assert!(output.warnings.is_empty(), "{:?}", output.warnings);
 }
 
@@ -492,7 +492,7 @@ async fn a_route_conflict_stops_the_web_build() {
         ("app/notes/index.tsx", "export default function B() { return null }\n"),
     ]);
     let out = tempfile::tempdir().unwrap();
-    let error = ferrobase_build::build_web(app.path(), out.path(), false).await.unwrap_err();
+    let error = ferrobase_build::build_web(app.path(), out.path(), false, &Default::default()).await.unwrap_err();
     assert!(matches!(error, BuildError::RouteConflict { .. }), "{error}");
 }
 

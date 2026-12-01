@@ -1,4 +1,5 @@
 //! Builds with Rolldown, with no Node: the server-code bundle, each package's schema bundle and the web SPA.
+mod env;
 mod error;
 mod resolve;
 mod routes;
@@ -6,6 +7,7 @@ mod schema_bundle;
 mod server_bundle;
 mod web;
 
+pub use env::{BuildEnv, PUBLIC_PREFIX, process_environment};
 pub use error::BuildError;
 pub use routes::{Route, RouteKind, RouteScan, route_table_module, scan_routes};
 pub use schema_bundle::{build_schema_bundle, build_schema_bundle_at};
