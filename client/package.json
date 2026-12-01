@@ -1,0 +1,22 @@
+{
+    "name": "@ferrobase/client",
+    "version": "0.0.0",
+    "private": true,
+    "type": "module",
+    "exports": {
+        ".": "./src/index.ts"
+    },
+    "scripts": {
+        "test": "vitest run",
+        "typecheck": "tsc --noEmit"
+    },
+    "peerDependencies": {
+        "@tanstack/db": "^0.15.2"
+    },
+    "devDependencies": {
+        "@tanstack/db": "^0.15.2",
+        "@types/node": "^26.6.11",
+        "typescript": "^7.0.2",
+        "vitest": "^5.1.2"
+    }
+}

@@ -1,0 +1,486 @@
+//! One expression tree for access rules and subscription filters.
+//! It compiles to SQL (for a query) and evaluates in memory (for a change event); both must agree.
+use std::{cmp::Ordering, collections::BTreeSet};
+
+use serde::{Deserialize, Serialize};
+
+pub use crate::scalar::User;
+use crate::scalar::{Row, Scalar};
+
+/// A rule or a filter, in its JSON form: `{"eq": [{"field": "owner"}, {"user": "id"}]}`.
+///
+/// A tree must pass `check` before `to_sql`; `eval` and `to_sql` give false for a tree that does not.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Expr {
+    /// The value of a field of the row.
+    Field(String),
+    /// A value of the calling user. The only key is `id`; a filter cannot use it.
+    User(String),
+    /// A literal.
+    Value(Scalar),
+    /// Equal. Null equals null; values of different kinds are never equal.
+    Eq(Box<Expr>, Box<Expr>),
+    /// Not equal: the negation of `Eq`.
+    Ne(Box<Expr>, Box<Expr>),
+    /// Less than. False when either side is null or the kinds differ, as for each ordering.
+    Lt(Box<Expr>, Box<Expr>),
+    /// Less than or equal.
+    Lte(Box<Expr>, Box<Expr>),
+    /// Greater than.
+    Gt(Box<Expr>, Box<Expr>),
+    /// Greater than or equal.
+    Gte(Box<Expr>, Box<Expr>),
+    /// All conditions; true when empty.
+    And(Vec<Expr>),
+    /// Any condition; false when empty.
+    Or(Vec<Expr>),
+    /// The negation of a condition.
+    Not(Box<Expr>),
+}
+
+/// The largest tree `check` accepts. Each comparison's SQL has a constant size, so the text is linear in this.
+const MAX_NODES: usize = 256;
+
+/// Why `Expr::check` refused a tree.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ExprError {
+    /// A field that the collection does not have.
+    #[error("unknown field \"{0}\"")]
+    UnknownField(String),
+    /// A `user` value in a filter: only rules may use one.
+    #[error("a filter cannot use a user value")]
+    UserNotAllowed,
+    /// A `user` key other than `id`.
+    #[error("unknown user value \"{0}\"; the only one is \"id\"")]
+    UnknownUserValue(String),
+    /// A comparison with a condition as an operand.
+    #[error("a comparison can only compare a field, a user value or a literal")]
+    NotAnOperand,
+    /// A field, user value or literal where a condition must be.
+    #[error("a filter or rule must be a comparison, or and/or/not of comparisons")]
+    NotACondition,
+    /// More than 256 nodes.
+    #[error("the expression has more than 256 nodes")]
+    TooLarge,
+}
+
+/// A value's kind for comparison. Values of different kinds are never equal and never ordered.
+#[derive(PartialEq)]
+enum Kind {
+    Null,
+    Number,
+    Text,
+}
+
+fn kind(value: &Scalar) -> Kind {
+    match value {
+        Scalar::Null => Kind::Null,
+        Scalar::Bool(_) | Scalar::Int(_) | Scalar::Real(_) => Kind::Number,
+        Scalar::Text(_) => Kind::Text,
+    }
+}
+
+/// Compares an integer with a real by their mathematical values, as SQLite does. `None` for NaN.
+fn compare_int_real(i: i64, r: f64) -> Option<Ordering> {
+    if r.is_nan() {
+        return None;
+    }
+    // 2^63 is exactly representable; every real inside the range converts to i64 after `trunc` without loss.
+    if r >= 9_223_372_036_854_775_808.0 {
+        return Some(Ordering::Less);
+    }
+    if r < -9_223_372_036_854_775_808.0 {
+        return Some(Ordering::Greater);
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the checks above keep r inside the i64 range and trunc leaves a whole number, so the cast is exact"
+    )]
+    let whole = r.trunc() as i64;
+    match i.cmp(&whole) {
+        Ordering::Equal => 0.0f64.partial_cmp(&r.fract()),
+        other => Some(other),
+    }
+}
+
+fn compare_numbers(a: &Scalar, b: &Scalar) -> Option<Ordering> {
+    let integer = |v: &Scalar| match v {
+        Scalar::Bool(x) => Some(i64::from(*x)),
+        Scalar::Int(x) => Some(*x),
+        _ => None,
+    };
+    match (integer(a), integer(b), a, b) {
+        (Some(x), Some(y), _, _) => Some(x.cmp(&y)),
+        (Some(x), None, _, Scalar::Real(y)) => compare_int_real(x, *y),
+        (None, Some(y), Scalar::Real(x), _) => compare_int_real(y, *x).map(Ordering::reverse),
+        (None, None, Scalar::Real(x), Scalar::Real(y)) => x.partial_cmp(y),
+        _ => None,
+    }
+}
+
+/// `None` when the two values are of different kinds or one is null.
+fn compare(a: &Scalar, b: &Scalar) -> Option<Ordering> {
+    match (kind(a), kind(b)) {
+        (Kind::Number, Kind::Number) => compare_numbers(a, b),
+        (Kind::Text, Kind::Text) => match (a, b) {
+            (Scalar::Text(x), Scalar::Text(y)) => Some(x.as_bytes().cmp(y.as_bytes())),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn equal(a: &Scalar, b: &Scalar) -> bool {
+    match (kind(a), kind(b)) {
+        (Kind::Null, Kind::Null) => true,
+        _ => compare(a, b) == Some(Ordering::Equal),
+    }
+}
+
+/// SQL text and the values it binds, in the order the `?` marks appear.
+struct Sql {
+    text: String,
+    params: Vec<Scalar>,
+}
+
+impl Sql {
+    fn new(text: impl Into<String>, params: Vec<Scalar>) -> Self {
+        Sql { text: text.into(), params }
+    }
+
+    /// The operand with SQLite's `BINARY` collation (byte order); a number ignores a collation.
+    fn binary(&self) -> Sql {
+        Sql::new(format!("{} COLLATE BINARY", self.text), self.params.clone())
+    }
+
+    /// SQL for a value's kind: 'n' for a number, else SQLite's type name.
+    /// The operand text appears twice, so its values are bound twice.
+    fn kind(&self) -> Sql {
+        let operand = &self.text;
+        let text = format!("(CASE typeof({operand}) WHEN 'integer' THEN 'n' WHEN 'real' THEN 'n' ELSE typeof({operand}) END)");
+        Sql::new(text, [self.params.clone(), self.params.clone()].concat())
+    }
+}
+
+/// Builds one SQL text from a template where `{}` marks each part, in order, and joins the values in the same order.
+fn join(template: &str, parts: &[&Sql]) -> Sql {
+    let mut text = String::new();
+    let mut params = Vec::new();
+    let mut pieces = template.split("{}");
+    text.push_str(pieces.next().unwrap_or_default());
+    for (part, piece) in parts.iter().zip(pieces) {
+        text.push_str(&part.text);
+        text.push_str(piece);
+        params.extend(part.params.iter().cloned());
+    }
+    Sql::new(text, params)
+}
+
+impl Expr {
+    fn node_count(&self) -> usize {
+        match self {
+            Expr::Field(_) | Expr::User(_) | Expr::Value(_) => 1,
+            Expr::Eq(a, b) | Expr::Ne(a, b) | Expr::Lt(a, b) | Expr::Lte(a, b) | Expr::Gt(a, b) | Expr::Gte(a, b) => {
+                1 + a.node_count() + b.node_count()
+            }
+            Expr::And(items) | Expr::Or(items) => 1 + items.iter().map(Expr::node_count).sum::<usize>(),
+            Expr::Not(inner) => 1 + inner.node_count(),
+        }
+    }
+
+    fn is_operand(&self) -> bool {
+        matches!(self, Expr::Field(_) | Expr::User(_) | Expr::Value(_))
+    }
+
+    /// The shape rule: an operand is a field, a user value or a literal; a condition is a comparison of two
+    /// operands, or and/or/not of conditions. `eval` and `to_sql` rely on it.
+    fn check_shape(&self) -> Result<(), ExprError> {
+        if self.node_count() > MAX_NODES {
+            return Err(ExprError::TooLarge);
+        }
+        self.check_condition()
+    }
+
+    fn check_condition(&self) -> Result<(), ExprError> {
+        match self {
+            Expr::Eq(a, b) | Expr::Ne(a, b) | Expr::Lt(a, b) | Expr::Lte(a, b) | Expr::Gt(a, b) | Expr::Gte(a, b) => {
+                if a.is_operand() && b.is_operand() { Ok(()) } else { Err(ExprError::NotAnOperand) }
+            }
+            Expr::And(items) | Expr::Or(items) => items.iter().try_for_each(Expr::check_condition),
+            Expr::Not(inner) => inner.check_condition(),
+            Expr::Field(_) | Expr::User(_) | Expr::Value(_) => Err(ExprError::NotACondition),
+        }
+    }
+
+    fn check_names(&self, fields: &BTreeSet<String>, allow_user: bool) -> Result<(), ExprError> {
+        match self {
+            Expr::Field(name) if !fields.contains(name) => Err(ExprError::UnknownField(name.clone())),
+            Expr::User(_) if !allow_user => Err(ExprError::UserNotAllowed),
+            Expr::User(key) if key != "id" => Err(ExprError::UnknownUserValue(key.clone())),
+            Expr::Field(_) | Expr::User(_) | Expr::Value(_) => Ok(()),
+            Expr::Eq(a, b) | Expr::Ne(a, b) | Expr::Lt(a, b) | Expr::Lte(a, b) | Expr::Gt(a, b) | Expr::Gte(a, b) => {
+                a.check_names(fields, allow_user)?;
+                b.check_names(fields, allow_user)
+            }
+            Expr::And(items) | Expr::Or(items) => items.iter().try_for_each(|item| item.check_names(fields, allow_user)),
+            Expr::Not(inner) => inner.check_names(fields, allow_user),
+        }
+    }
+
+    /// Checks the tree against a collection: its shape and size; each field exists; `user` only where it is permitted.
+    ///
+    /// # Errors
+    ///
+    /// The first problem found.
+    pub fn check(&self, fields: &BTreeSet<String>, allow_user: bool) -> Result<(), ExprError> {
+        self.check_shape()?;
+        self.check_names(fields, allow_user)
+    }
+
+    fn operand(&self, row: &Row, user: &User) -> Scalar {
+        match self {
+            Expr::Field(name) => row.get(name).cloned().unwrap_or(Scalar::Null),
+            Expr::User(_) => Scalar::Text(user.id.to_string()),
+            Expr::Value(value) => value.clone(),
+            _ => Scalar::Null,
+        }
+    }
+
+    /// A tree that `check` rejects for its shape or size is false: it fails closed.
+    #[must_use]
+    pub fn eval(&self, row: &Row, user: &User) -> bool {
+        self.check_shape().is_ok() && self.eval_condition(row, user)
+    }
+
+    fn eval_condition(&self, row: &Row, user: &User) -> bool {
+        let ordered =
+            |a: &Expr, b: &Expr, accept: fn(Ordering) -> bool| compare(&a.operand(row, user), &b.operand(row, user)).is_some_and(accept);
+        match self {
+            Expr::Eq(a, b) => equal(&a.operand(row, user), &b.operand(row, user)),
+            Expr::Ne(a, b) => !equal(&a.operand(row, user), &b.operand(row, user)),
+            Expr::Lt(a, b) => ordered(a, b, |o| o == Ordering::Less),
+            Expr::Lte(a, b) => ordered(a, b, |o| o != Ordering::Greater),
+            Expr::Gt(a, b) => ordered(a, b, |o| o == Ordering::Greater),
+            Expr::Gte(a, b) => ordered(a, b, |o| o != Ordering::Less),
+            Expr::And(items) => items.iter().all(|item| item.eval_condition(row, user)),
+            Expr::Or(items) => items.iter().any(|item| item.eval_condition(row, user)),
+            Expr::Not(inner) => !inner.eval_condition(row, user),
+            Expr::Field(_) | Expr::User(_) | Expr::Value(_) => false,
+        }
+    }
+
+    /// SQL text with `?` placeholders, and the values to bind, in order. A tree that `check` rejects for its
+    /// shape or size gives `(0)`: it fails closed. Call `check` first: a field name goes into the text as a quoted identifier.
+    #[must_use]
+    pub fn to_sql(&self, user: &User) -> (String, Vec<Scalar>) {
+        if self.check_shape().is_err() {
+            return ("(0)".to_string(), vec![]);
+        }
+        let sql = self.condition_sql(user);
+        (sql.text, sql.params)
+    }
+
+    fn operand_sql(&self, user: &User) -> Sql {
+        match self {
+            Expr::Field(name) => Sql::new(format!("\"{name}\""), vec![]),
+            Expr::User(_) => Sql::new("?", vec![Scalar::Text(user.id.to_string())]),
+            Expr::Value(value) => Sql::new("?", vec![value.clone()]),
+            _ => Sql::new("NULL", vec![]),
+        }
+    }
+
+    fn comparison_sql(a: &Expr, b: &Expr, user: &User, template: &str) -> Sql {
+        let (left, right) = (a.operand_sql(user), b.operand_sql(user));
+        let (left_kind, right_kind) = (left.kind(), right.kind());
+        // SQLite takes a comparison's collation from an explicit COLLATE first, else from a column
+        // operand: without this, a column declared `COLLATE NOCASE` would compare case-blind here and
+        // by bytes in `eval`. Both sides get it, so neither side's column collation can win.
+        let (left, right) = (left.binary(), right.binary());
+        // An ordering template also needs the left kind a second time, to refuse null; it names the parts in this order.
+        if template.contains("'null'") {
+            join(template, &[&left_kind, &right_kind, &left_kind, &left, &right])
+        } else {
+            join(template, &[&left_kind, &right_kind, &left, &right])
+        }
+    }
+
+    fn condition_sql(&self, user: &User) -> Sql {
+        let ordered = |a: &Expr, b: &Expr, op: &str| {
+            let template = format!("({{}} = {{}} AND {{}} <> 'null' AND {{}} {op} {{}})");
+            Expr::comparison_sql(a, b, user, &template)
+        };
+        let equal = |a: &Expr, b: &Expr| Expr::comparison_sql(a, b, user, "({} = {} AND {} IS {})");
+        let list = |items: &[Expr], glue: &str| {
+            let parts: Vec<Sql> = items.iter().map(|item| item.condition_sql(user)).collect();
+            let text = parts.iter().map(|part| part.text.as_str()).collect::<Vec<_>>().join(glue);
+            Sql::new(format!("({text})"), parts.into_iter().flat_map(|part| part.params).collect())
+        };
+        match self {
+            Expr::Eq(a, b) => equal(a, b),
+            Expr::Ne(a, b) => {
+                let inner = equal(a, b);
+                Sql::new(format!("(NOT {})", inner.text), inner.params)
+            }
+            Expr::Lt(a, b) => ordered(a, b, "<"),
+            Expr::Lte(a, b) => ordered(a, b, "<="),
+            Expr::Gt(a, b) => ordered(a, b, ">"),
+            Expr::Gte(a, b) => ordered(a, b, ">="),
+            Expr::And(items) if items.is_empty() => Sql::new("(1)", vec![]),
+            Expr::Or(items) if items.is_empty() => Sql::new("(0)", vec![]),
+            Expr::And(items) => list(items, " AND "),
+            Expr::Or(items) => list(items, " OR "),
+            Expr::Not(inner) => {
+                let inner = inner.condition_sql(user);
+                Sql::new(format!("(NOT {})", inner.text), inner.params)
+            }
+            Expr::Field(_) | Expr::User(_) | Expr::Value(_) => Sql::new("(0)", vec![]),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scalar::{Row, Scalar};
+
+    fn row(pairs: &[(&str, Scalar)]) -> Row {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()
+    }
+
+    fn user() -> User {
+        User { id: "alice".into() }
+    }
+
+    #[test]
+    fn json_form_round_trips() {
+        let json = r#"{"or":[{"eq":[{"field":"private"},{"value":false}]},{"eq":[{"field":"owner"},{"user":"id"}]}]}"#;
+        let expr: Expr = serde_json::from_str(json).unwrap();
+        assert_eq!(serde_json::to_string(&expr).unwrap(), json);
+    }
+
+    #[test]
+    fn eq_and_ne_are_null_safe() {
+        let both_null = Expr::Eq(Box::new(Expr::Field("a".into())), Box::new(Expr::Value(Scalar::Null)));
+        assert!(both_null.eval(&row(&[("a", Scalar::Null)]), &user()));
+        assert!(!both_null.eval(&row(&[("a", Scalar::Int(1))]), &user()));
+        let ne = Expr::Ne(Box::new(Expr::Field("a".into())), Box::new(Expr::Value(Scalar::Null)));
+        assert!(ne.eval(&row(&[("a", Scalar::Int(1))]), &user()));
+    }
+
+    #[test]
+    fn ordering_with_null_is_false() {
+        let lt = Expr::Lt(Box::new(Expr::Field("a".into())), Box::new(Expr::Value(Scalar::Int(5))));
+        assert!(!lt.eval(&row(&[("a", Scalar::Null)]), &user()));
+        assert!(lt.eval(&row(&[("a", Scalar::Int(4))]), &user()));
+    }
+
+    #[test]
+    fn text_and_number_are_never_equal() {
+        let eq = Expr::Eq(Box::new(Expr::Field("a".into())), Box::new(Expr::Value(Scalar::Int(1))));
+        assert!(!eq.eval(&row(&[("a", Scalar::Text("1".into()))]), &user()));
+    }
+
+    #[test]
+    fn int_and_real_compare_as_numbers_and_bool_is_zero_or_one() {
+        let eq = Expr::Eq(Box::new(Expr::Value(Scalar::Int(1))), Box::new(Expr::Value(Scalar::Real(1.0))));
+        assert!(eq.eval(&Row::new(), &user()));
+        let flag = Expr::Eq(Box::new(Expr::Field("b".into())), Box::new(Expr::Value(Scalar::Bool(true))));
+        assert!(flag.eval(&row(&[("b", Scalar::Int(1))]), &user()));
+    }
+
+    #[test]
+    fn empty_and_is_true_and_empty_or_is_false() {
+        assert!(Expr::And(vec![]).eval(&Row::new(), &user()));
+        assert!(!Expr::Or(vec![]).eval(&Row::new(), &user()));
+    }
+
+    #[test]
+    fn user_value_resolves() {
+        let mine = Expr::Eq(Box::new(Expr::Field("owner".into())), Box::new(Expr::User("id".into())));
+        assert!(mine.eval(&row(&[("owner", Scalar::Text("alice".into()))]), &user()));
+        assert!(!mine.eval(&row(&[("owner", Scalar::Text("bob".into()))]), &user()));
+    }
+
+    #[test]
+    fn check_rejects_an_unknown_field_and_a_user_node_in_a_filter() {
+        let fields: std::collections::BTreeSet<String> = ["title".to_string()].into();
+        let compare = |operand: Expr| Expr::Eq(Box::new(operand), Box::new(Expr::Value(Scalar::Null)));
+        assert_eq!(compare(Expr::Field("nope".into())).check(&fields, true), Err(ExprError::UnknownField("nope".into())));
+        assert_eq!(compare(Expr::User("id".into())).check(&fields, false), Err(ExprError::UserNotAllowed));
+        assert_eq!(compare(Expr::User("email".into())).check(&fields, true), Err(ExprError::UnknownUserValue("email".into())));
+    }
+
+    #[test]
+    fn to_sql_binds_every_value() {
+        let expr = Expr::Eq(Box::new(Expr::Field("title".into())), Box::new(Expr::Value(Scalar::Text("x'; DROP TABLE notes;--".into()))));
+        let (sql, params) = expr.to_sql(&user());
+        assert!(!sql.contains("DROP"), "{sql}");
+        assert!(params.contains(&Scalar::Text("x'; DROP TABLE notes;--".into())));
+    }
+
+    fn eq(a: Expr, b: Expr) -> Expr {
+        Expr::Eq(Box::new(a), Box::new(b))
+    }
+
+    fn fields() -> std::collections::BTreeSet<String> {
+        ["a".to_string()].into()
+    }
+
+    #[test]
+    fn check_rejects_a_condition_as_an_operand_and_an_operand_as_a_condition() {
+        let nested = eq(eq(Expr::Field("a".into()), Expr::Value(Scalar::Int(1))), Expr::Value(Scalar::Bool(true)));
+        assert_eq!(nested.check(&fields(), true), Err(ExprError::NotAnOperand));
+        assert_eq!(Expr::Field("a".into()).check(&fields(), true), Err(ExprError::NotACondition));
+        assert_eq!(Expr::Not(Box::new(Expr::Value(Scalar::Bool(true)))).check(&fields(), true), Err(ExprError::NotACondition));
+        assert_eq!(Expr::And(vec![Expr::User("id".into())]).check(&fields(), true), Err(ExprError::NotACondition));
+    }
+
+    fn chain(comparisons: usize) -> Expr {
+        let one = || eq(Expr::Field("a".into()), Expr::Value(Scalar::Int(1)));
+        Expr::And((0..comparisons).map(|_| one()).collect())
+    }
+
+    #[test]
+    fn check_rejects_more_than_256_nodes() {
+        // And is 1 node, each comparison is 3
+        assert_eq!(chain(85).check(&fields(), true), Ok(()));
+        assert_eq!(chain(86).check(&fields(), true), Err(ExprError::TooLarge));
+    }
+
+    #[test]
+    fn sql_of_a_tree_at_the_limit_is_small() {
+        let one = || Expr::Lt(Box::new(Expr::Value(Scalar::Int(1))), Box::new(Expr::Value(Scalar::Int(2))));
+        let widest = Expr::And((0..85).map(|_| one()).collect());
+        assert_eq!(widest.check(&fields(), true), Ok(()));
+        let (sql, params) = widest.to_sql(&user());
+        assert!(sql.len() < 64 * 1024, "{}", sql.len());
+        assert!(params.len() < 1000, "{}", params.len());
+        // a tree of Not nodes is the deepest at the limit
+        let mut deep = eq(Expr::Field("a".into()), Expr::Value(Scalar::Int(1)));
+        for _ in 0..253 {
+            deep = Expr::Not(Box::new(deep));
+        }
+        assert_eq!(deep.check(&fields(), true), Ok(()));
+        assert!(deep.to_sql(&user()).0.len() < 64 * 1024);
+    }
+
+    #[test]
+    fn eval_and_to_sql_fail_closed_on_a_tree_that_check_rejects() {
+        let nested = Expr::Not(Box::new(eq(eq(Expr::Field("a".into()), Expr::Value(Scalar::Int(1))), Expr::Value(Scalar::Bool(true)))));
+        let bare = Expr::Not(Box::new(Expr::Field("a".into())));
+        for bad in [nested, bare, chain(86), Expr::Value(Scalar::Bool(true))] {
+            assert!(!bad.eval(&row(&[("a", Scalar::Int(1))]), &user()));
+            assert_eq!(bad.to_sql(&user()), ("(0)".to_string(), vec![]));
+        }
+    }
+
+    #[test]
+    fn integers_compare_exactly_above_2_pow_53() {
+        let big = |x: i64| Expr::Value(Scalar::Int(x));
+        assert!(!eq(big(9007199254740993), big(9007199254740992)).eval(&Row::new(), &user()));
+        let real = Expr::Value(Scalar::Real(9007199254740992.0));
+        assert!(Expr::Gt(Box::new(big(9007199254740993)), Box::new(real)).eval(&Row::new(), &user()));
+    }
+}

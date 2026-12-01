@@ -1,0 +1,403 @@
+//! Starts the real binary on the example app and talks to it.
+use std::{
+    io::{BufRead, BufReader},
+    path::Path,
+    process::{Child, Command, Stdio},
+    sync::OnceLock,
+};
+
+use ferrobase_sync::test_support::Client;
+use serde_json::json;
+
+const EXAMPLE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../example");
+
+struct Server {
+    child: Child,
+    url: String,
+}
+
+impl Server {
+    fn port(&self) -> u16 {
+        self.url.rsplit(':').next().unwrap().parse().unwrap()
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The no-Node proof runs the binary with a `PATH` that names one empty directory. The server needs no
+/// external program, so any tool on the machine, in any directory, stays out of reach.
+fn empty_path_dir() -> &'static Path {
+    static DIR: OnceLock<tempfile::TempDir> = OnceLock::new();
+    let dir = DIR.get_or_init(|| tempfile::tempdir().unwrap());
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "the PATH directory of the no-Node proof must stay empty");
+    dir.path()
+}
+
+/// A command with no program on the PATH: the build inside the binary must not need Node or any other tool.
+fn ferrobase(args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ferrobase"));
+    command.args(args).env_clear().env("PATH", empty_path_dir());
+    command
+}
+
+fn start() -> (Server, tempfile::TempDir) {
+    let data = tempfile::tempdir().unwrap();
+    (start_on(data.path()), data)
+}
+
+fn start_on(data: &Path) -> Server {
+    let mut child = ferrobase(&["serve", "--app", EXAMPLE, "--data", data.to_str().unwrap(), "--port", "0", "--insecure-dev-auth"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let ready: serde_json::Value = serde_json::from_str(&line).expect(&line);
+    assert_eq!(ready["event"], "ready");
+    Server { child, url: ready["url"].as_str().unwrap().to_string() }
+}
+
+#[test]
+fn serve_gives_the_spa_for_a_route_and_404_for_a_missing_file() {
+    let (server, _data) = start();
+    let index = ureq::get(&format!("{}/", server.url)).call().unwrap().into_string().unwrap();
+    assert!(index.contains("<script type=\"module\""));
+    let route = ureq::get(&format!("{}/some/route", server.url)).call().unwrap();
+    assert_eq!(route.header("Cache-Control"), Some("no-store"));
+    assert_eq!(route.into_string().unwrap(), index);
+    let missing = ureq::get(&format!("{}/assets/nope.js", server.url)).call();
+    assert!(matches!(missing, Err(ureq::Error::Status(404, _))));
+}
+
+#[test]
+fn serve_refuses_to_start_without_the_insecure_flag() {
+    let output = ferrobase(&["serve", "--app", EXAMPLE, "--data", "/tmp/unused", "--port", "0"]).output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--insecure-dev-auth"));
+}
+
+#[test]
+fn build_writes_index_html_and_assets() {
+    let out = tempfile::tempdir().unwrap();
+    let output = ferrobase(&["build", "--app", EXAMPLE, "--out", out.path().to_str().unwrap()]).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(out.path().join("index.html").is_file());
+    let assets: Vec<_> = std::fs::read_dir(out.path().join("assets")).unwrap().collect();
+    assert!(!assets.is_empty());
+}
+
+#[test]
+fn build_accepts_a_relative_app_path() {
+    let out = tempfile::tempdir().unwrap();
+    let output = ferrobase(&["build", "--app", "example", "--out", out.path().to_str().unwrap()])
+        .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(out.path().join("index.html").is_file());
+}
+
+fn fails_with(args: &[&str], needle: &str) {
+    let output = ferrobase(args).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.lines().any(|l| l.starts_with("error: ") && l.contains(needle)), "{stderr}");
+    assert!(output.stdout.is_empty(), "no ready line: {}", String::from_utf8_lossy(&output.stdout));
+}
+
+#[test]
+fn serve_names_a_missing_app_directory() {
+    let data = tempfile::tempdir().unwrap();
+    fails_with(
+        &["serve", "--app", "/no/such/app", "--data", data.path().to_str().unwrap(), "--port", "0", "--insecure-dev-auth"],
+        "/no/such/app",
+    );
+}
+
+#[test]
+fn serve_names_the_collection_of_an_invalid_schema() {
+    let app = tempfile::tempdir().unwrap();
+    copy_dir(Path::new(EXAMPLE).join("app").as_path(), &app.path().join("app"));
+    let package = app.path().join("packages/bad");
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::write(package.join("schema.json"), r#"{"collections":{"Bad-Name":{"fields":{"id":"text"}}}}"#).unwrap();
+    let data = tempfile::tempdir().unwrap();
+    fails_with(
+        &["serve", "--app", app.path().to_str().unwrap(), "--data", data.path().to_str().unwrap(), "--port", "0", "--insecure-dev-auth"],
+        "Bad-Name",
+    );
+}
+
+/// A copy of the whole example app but its `node_modules` and build output, for a test that breaks one file.
+fn example_copy() -> tempfile::TempDir {
+    let app = tempfile::tempdir().unwrap();
+    for entry in std::fs::read_dir(EXAMPLE).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name();
+        if name == "node_modules" || name == "dist" {
+            continue;
+        }
+        if entry.path().is_dir() {
+            copy_dir(&entry.path(), &app.path().join(&name));
+        } else {
+            std::fs::copy(entry.path(), app.path().join(&name)).unwrap();
+        }
+    }
+    // The copy needs the example's dependencies to build.
+    std::os::unix::fs::symlink(Path::new(EXAMPLE).join("node_modules").canonicalize().unwrap(), app.path().join("node_modules")).unwrap();
+    app
+}
+
+fn serve_fails(app: &Path, port: u16, needles: &[&str]) {
+    let data = tempfile::tempdir().unwrap();
+    let port = port.to_string();
+    let output = ferrobase(&[
+        "serve",
+        "--app",
+        app.to_str().unwrap(),
+        "--data",
+        data.path().to_str().unwrap(),
+        "--port",
+        &port,
+        "--insecure-dev-auth",
+    ])
+    .output()
+    .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    for needle in needles {
+        assert!(stderr.lines().any(|l| l.starts_with("error: ") && l.contains(needle)), "missing {needle:?} in: {stderr}");
+    }
+    assert!(output.stdout.is_empty(), "no ready line: {}", String::from_utf8_lossy(&output.stdout));
+}
+
+#[test]
+fn serve_names_the_package_and_file_of_a_migration_with_a_sql_error() {
+    let app = example_copy();
+    std::fs::write(app.path().join("packages/notes/migrations/0002_bad.sql"), "THIS IS NOT SQL;").unwrap();
+    serve_fails(app.path(), 0, &["notes", "0002_bad"]);
+}
+
+#[test]
+fn serve_reports_a_server_ts_that_throws_at_load() {
+    let app = example_copy();
+    std::fs::write(app.path().join("packages/notes/server.ts"), "throw new Error('boom at load')\nexport default {}\n").unwrap();
+    serve_fails(app.path(), 0, &["boom at load"]);
+}
+
+#[test]
+fn serve_names_a_missing_import_of_a_server_ts() {
+    let app = example_copy();
+    std::fs::write(app.path().join("packages/notes/server.ts"), "import './no-such-file'\nexport default {}\n").unwrap();
+    serve_fails(app.path(), 0, &["no-such-file"]);
+}
+
+#[test]
+fn serve_names_the_collection_and_column_that_the_tables_lack() {
+    let app = example_copy();
+    let migration = app.path().join("packages/notes/migrations/0001_notes.sql");
+    let sql = std::fs::read_to_string(&migration).unwrap();
+    let without_version = sql.replace(",\n    _version INTEGER NOT NULL DEFAULT 1", "");
+    assert_ne!(without_version, sql, "the example migration declares _version");
+    std::fs::write(&migration, without_version).unwrap();
+    serve_fails(app.path(), 0, &["\"notes\"", "\"_version\""]);
+}
+
+#[test]
+fn serve_names_the_address_when_the_port_is_in_use() {
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port();
+    serve_fails(Path::new(EXAMPLE), port, &[&format!("127.0.0.1:{port}")]);
+}
+
+#[test]
+fn serve_names_a_schema_file_that_is_not_json() {
+    let app = example_copy();
+    std::fs::write(app.path().join("packages/notes/schema.json"), "this is not json").unwrap();
+    serve_fails(app.path(), 0, &["schema.json"]);
+}
+
+/// A raw HTTP request, because a client library cleans up `..` before it sends the path.
+fn raw_get(server: &Server, path: &str) -> (u16, String, String) {
+    use std::io::{Read, Write};
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", server.port())).unwrap();
+    write!(stream, "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+    let mut text = String::new();
+    stream.read_to_string(&mut text).unwrap();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap();
+    let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+    (status, head.to_string(), body.to_string())
+}
+
+#[test]
+fn a_path_never_leaves_the_web_directory() {
+    let (server, _data) = start();
+    let index = ureq::get(&format!("{}/", server.url)).call().unwrap().into_string().unwrap();
+    for path in ["/../db/data.sqlite", "/%2e%2e/db/data.sqlite", "//etc/passwd", "/..%2fdb/data.sqlite"] {
+        let (status, _, body) = raw_get(&server, path);
+        assert!(!body.starts_with("SQLite format"), "{path} gave the database");
+        assert!(!body.contains("root:"), "{path} gave a system file");
+        assert!((status == 404 && body.is_empty()) || (status == 200 && body == index), "{path}: {status} {body:?}");
+    }
+}
+
+#[test]
+fn only_the_index_page_is_marked_no_store() {
+    let (server, _data) = start();
+    let index = ureq::get(&format!("{}/", server.url)).call().unwrap().into_string().unwrap();
+    let script = index.split("src=\"").nth(1).unwrap().split('"').next().unwrap().to_string();
+    let asset = ureq::get(&format!("{}{script}", server.url)).call().unwrap();
+    assert_eq!(asset.header("Cache-Control"), None);
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.path().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_write_through_the_websocket_runs_the_typescript_hook() {
+    let (server, _data) = start();
+    let mut alice = Client::connect(server.port(), "alice").await;
+
+    let note = |id: &str, title: &str| json!([{"op": "insert", "collection": "notes", "row": {"id": id, "title": title, "private": false, "owner": "alice"}}]);
+
+    let ok = alice.write("w1", note("n1", "  padded  ")).await;
+    assert_eq!(ok["ok"], true, "{ok}");
+
+    alice.send(json!({"t": "sub", "id": "s1", "collection": "notes", "where": null})).await;
+    let snapshot = loop {
+        let message = alice.next().await;
+        if message["t"] == "snapshot" {
+            break message;
+        }
+    };
+    assert_eq!(snapshot["rows"][0]["title"], "padded");
+
+    let rejected = alice.write("w2", note("n2", "   ")).await;
+    assert_eq!(rejected["ok"], false);
+    assert_eq!(rejected["error"]["code"], "hook_rejected");
+    assert_eq!(rejected["error"]["message"], "A note needs a title");
+}
+
+#[tokio::test]
+async fn a_second_server_on_the_same_data_directory_refuses_to_start() {
+    let (first, data) = start();
+    let mut second = ferrobase(&["serve", "--app", EXAMPLE, "--data", data.path().to_str().unwrap(), "--port", "0", "--insecure-dev-auth"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // A second server that starts prints its ready line and keeps running; one that refuses ends its output.
+    let mut line = String::new();
+    BufReader::new(second.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    if !line.is_empty() {
+        let _ = second.kill();
+        let _ = second.wait();
+        panic!("the second server started: {line}");
+    }
+    let output = second.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let data_dir = data.path().to_str().unwrap();
+    assert!(stderr.lines().any(|l| l.starts_with("error: ") && l.contains(data_dir) && l.contains("another ferrobase server")), "{stderr}");
+
+    // The first server still serves its page and takes a write.
+    let index = ureq::get(&format!("{}/", first.url)).call().unwrap().into_string().unwrap();
+    assert!(index.contains("<script type=\"module\""));
+    let script = index.split("src=\"").nth(1).unwrap().split('"').next().unwrap().to_string();
+    assert!(ureq::get(&format!("{}{script}", first.url)).call().is_ok(), "the first server's assets are still there");
+    let mut alice = Client::connect(first.port(), "alice").await;
+    let ok = alice
+        .write(
+            "w1",
+            json!([{"op": "insert", "collection": "notes", "row": {"id": "n1", "title": "x", "private": false, "owner": "alice"}}]),
+        )
+        .await;
+    assert_eq!(ok["ok"], true, "{ok}");
+
+    // When the first server stops, the lock goes with it.
+    drop(alice);
+    drop(first);
+    let third = start_on(data.path());
+    let mut bob = Client::connect(third.port(), "bob").await;
+    bob.send(json!({"t": "sub", "id": "s1", "collection": "notes", "where": null})).await;
+    assert_eq!(bob.next().await["rows"][0]["id"], "n1");
+}
+
+fn build_fails(app: &Path, needles: &[&str]) {
+    let out = tempfile::tempdir().unwrap();
+    let output = ferrobase(&["build", "--app", app.to_str().unwrap(), "--out", out.path().to_str().unwrap()]).output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    for needle in needles {
+        assert!(stderr.lines().any(|l| l.starts_with("error: ") && l.contains(needle)), "missing {needle:?} in: {stderr}");
+    }
+}
+
+#[test]
+fn build_names_a_missing_import_of_a_server_ts() {
+    let app = example_copy();
+    std::fs::write(app.path().join("packages/notes/server.ts"), "import './no-such-file'\nexport default {}\n").unwrap();
+    build_fails(app.path(), &["no-such-file"]);
+}
+
+#[test]
+fn build_reports_a_server_ts_that_throws_at_load_or_has_a_wrong_export() {
+    let app = example_copy();
+    std::fs::write(app.path().join("packages/notes/server.ts"), "throw new Error('boom at load')\nexport default {}\n").unwrap();
+    build_fails(app.path(), &["boom at load"]);
+    std::fs::write(app.path().join("packages/notes/server.ts"), "export default 42\n").unwrap();
+    build_fails(app.path(), &["defineHooks"]);
+}
+
+/// Three broken forms of `app/index.tsx`, with what stderr must name for each.
+fn broken_index_pages() -> Vec<(&'static str, String, Vec<&'static str>)> {
+    let index = std::fs::read_to_string(Path::new(EXAMPLE).join("app/index.tsx")).unwrap();
+    vec![
+        ("a syntax error", format!("{index}\nconst = ;\n"), vec!["index.tsx"]),
+        (
+            "an unknown package",
+            format!("import missingPackage from 'no-such-pkg'\n{index}\nexport const probe = missingPackage\n"),
+            vec!["index.tsx", "no-such-pkg"],
+        ),
+        (
+            "a missing relative file",
+            format!("import missingFile from './no-such-file'\n{index}\nexport const probe = missingFile\n"),
+            vec!["index.tsx", "no-such-file"],
+        ),
+    ]
+}
+
+#[test]
+fn serve_stops_on_a_web_build_error_and_names_the_file() {
+    for (case, page, needles) in broken_index_pages() {
+        let app = example_copy();
+        std::fs::write(app.path().join("app/index.tsx"), page).unwrap();
+        eprintln!("case: {case}");
+        serve_fails(app.path(), 0, &needles);
+    }
+}
+
+#[test]
+fn build_stops_on_a_web_build_error_and_names_the_file() {
+    for (case, page, needles) in broken_index_pages() {
+        let app = example_copy();
+        std::fs::write(app.path().join("app/index.tsx"), page).unwrap();
+        eprintln!("case: {case}");
+        build_fails(app.path(), &needles);
+    }
+}

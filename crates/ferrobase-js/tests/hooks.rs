@@ -1,0 +1,244 @@
+//! The hook runtime: hook calls, time limits, console output and load errors.
+use std::time::{Duration, Instant};
+
+use ferrobase_data::{HookError, Hooks, Row, Scalar};
+use ferrobase_js::HookRuntime;
+
+const BUNDLE: &str = r#"
+globalThis.__ferrobaseHooks = {
+    notes: {
+        beforeCreate(row) {
+            const title = row.title.trim()
+            if (!title) throw new Error('A note needs a title')
+            return { ...row, title }
+        },
+        beforeUpdate(row, old) {
+            return { ...row, title: row.title + ' (was ' + old.title + ')' }
+        },
+    },
+    loops: {
+        beforeCreate(row) {
+            for (;;) {}
+        },
+    },
+    broken: {
+        beforeCreate(row) {
+            return 5
+        },
+    },
+}
+"#;
+
+fn row(title: &str) -> Row {
+    [
+        ("id".to_string(), Scalar::Text("n1".into())),
+        ("title".to_string(), Scalar::Text(title.into())),
+        ("private".to_string(), Scalar::Bool(true)),
+        ("count".to_string(), Scalar::Int(3)),
+        ("score".to_string(), Scalar::Real(1.5)),
+        ("nothing".to_string(), Scalar::Null),
+    ]
+    .into()
+}
+
+fn runtime() -> HookRuntime {
+    HookRuntime::new(BUNDLE, Duration::from_millis(100)).unwrap()
+}
+
+#[test]
+fn a_hook_changes_the_row_and_each_value_type_survives() {
+    let result = runtime().before_create(&"notes".into(), row("  hello  ")).unwrap();
+    assert_eq!(result["title"], Scalar::Text("hello".into()));
+    assert_eq!(result["private"], Scalar::Bool(true));
+    assert_eq!(result["count"], Scalar::Int(3));
+    assert_eq!(result["score"], Scalar::Real(1.5));
+    assert_eq!(result["nothing"], Scalar::Null);
+}
+
+#[test]
+fn a_thrown_error_rejects_with_its_message() {
+    let error = runtime().before_create(&"notes".into(), row("   ")).unwrap_err();
+    assert!(matches!(error, HookError::Rejected(message) if message == "A note needs a title"));
+}
+
+#[test]
+fn before_update_gets_the_new_and_the_old_row() {
+    let result = runtime().before_update(&"notes".into(), row("new"), &row("old")).unwrap();
+    assert_eq!(result["title"], Scalar::Text("new (was old)".into()));
+}
+
+#[test]
+fn a_collection_with_no_hook_returns_the_row_unchanged() {
+    assert_eq!(runtime().before_create(&"other".into(), row("x")).unwrap(), row("x"));
+}
+
+/// Review Focus 2.
+#[test]
+fn an_endless_hook_stops_at_the_time_limit_and_the_runtime_still_works() {
+    let mut runtime = runtime();
+    let started = Instant::now();
+    let error = runtime.before_create(&"loops".into(), row("x")).unwrap_err();
+    assert!(matches!(error, HookError::Timeout));
+    assert!(started.elapsed() < Duration::from_millis(1000), "{:?}", started.elapsed());
+    assert_eq!(runtime.before_create(&"notes".into(), row(" ok ")).unwrap()["title"], Scalar::Text("ok".into()));
+}
+
+#[test]
+fn a_hook_that_returns_a_non_object_is_rejected_with_a_clear_message() {
+    let error = runtime().before_create(&"broken".into(), row("x")).unwrap_err();
+    assert!(matches!(error, HookError::Rejected(message) if message.contains("must return the row")));
+}
+
+#[test]
+fn a_bundle_with_a_syntax_error_fails_at_load() {
+    assert!(HookRuntime::new("this is not javascript", Duration::from_millis(100)).is_err());
+}
+
+#[test]
+#[ignore = "a timing probe: run it by hand with --ignored --nocapture"]
+fn empty_hook_cost() {
+    let mut runtime = runtime();
+    let started = Instant::now();
+    for _ in 0..10_000 {
+        runtime.before_create(&"other".into(), row("x")).unwrap();
+    }
+    println!("mean empty hook call: {:?}", started.elapsed() / 10_000);
+}
+
+#[test]
+fn a_bundle_that_loops_at_load_stops_at_the_load_limit() {
+    let error =
+        HookRuntime::with_limits("for (;;) {}", Duration::from_millis(100), Duration::from_millis(100)).err().expect("the load must fail");
+    assert!(error.to_string().contains("failed to load"), "{error}");
+}
+
+#[test]
+fn the_load_limit_is_separate_from_the_call_limit() {
+    // Loading takes longer than the 1 ms call limit; the generous load limit lets it finish.
+    let bundle = "const end = Date.now() + 30; while (Date.now() < end) {}\nglobalThis.__ferrobaseHooks = { slow: { beforeCreate(row) { return row } } }";
+    let mut runtime = HookRuntime::with_limits(bundle, Duration::from_secs(5), Duration::from_millis(1)).unwrap();
+    assert!(runtime.before_create(&"slow".into(), row("x")).is_ok());
+}
+
+#[test]
+fn a_whole_real_survives_a_collection_with_no_hook_but_not_a_hook() {
+    let mut runtime = runtime();
+    let mut input = row("x");
+    input.insert("score".into(), Scalar::Real(2.0));
+    assert_eq!(runtime.before_create(&"other".into(), input.clone()).unwrap()["score"], Scalar::Real(2.0));
+    // JavaScript has one number type: JSON.stringify writes 2.0 as 2.
+    assert_eq!(runtime.before_create(&"notes".into(), input).unwrap()["score"], Scalar::Int(2));
+}
+
+const EXTRA: &str = r#"
+globalThis.__ferrobaseHooks = {
+    asyncs: { async beforeCreate(row) { return row } },
+    promised: { beforeCreate(row) { return Promise.resolve(row) } },
+    logs: {
+        beforeCreate(row) {
+            console.log(5, { a: 1 }, undefined, 'text', null)
+            return row
+        },
+    },
+    cyclic: {
+        beforeCreate(row) {
+            const o = {}
+            o.self = o
+            console.log(o, () => 1)
+            return row
+        },
+    },
+    stubborn: {
+        beforeCreate(row) {
+            try { for (;;) {} } catch (e) { for (;;) {} } finally { for (;;) {} }
+        },
+    },
+    throws: { beforeCreate(row) { throw 'plain string' } },
+    ok: { beforeCreate(row) { return row } },
+}
+"#;
+
+fn extra() -> HookRuntime {
+    HookRuntime::new(EXTRA, Duration::from_millis(100)).unwrap()
+}
+
+#[test]
+fn an_async_hook_is_rejected_not_stored_as_an_empty_row() {
+    for collection in ["asyncs", "promised"] {
+        let error = extra().before_create(&collection.into(), row("x")).unwrap_err();
+        assert!(matches!(&error, HookError::Rejected(m) if m.contains("must not be async")), "{collection}: {error:?}");
+    }
+}
+
+#[test]
+fn console_log_takes_any_arguments_and_never_rejects_the_write() {
+    assert_eq!(extra().before_create(&"logs".into(), row("x")).unwrap(), row("x"));
+    assert_eq!(extra().before_create(&"cyclic".into(), row("x")).unwrap(), row("x"));
+}
+
+#[test]
+fn try_catch_finally_cannot_defeat_the_time_limit() {
+    let mut runtime = extra();
+    let started = Instant::now();
+    assert!(matches!(runtime.before_create(&"stubborn".into(), row("x")).unwrap_err(), HookError::Timeout));
+    assert!(started.elapsed() < Duration::from_millis(1000));
+    assert_eq!(runtime.before_create(&"ok".into(), row("x")).unwrap(), row("x"));
+}
+
+#[test]
+fn after_a_hook_throws_the_next_call_succeeds() {
+    let mut runtime = extra();
+    assert!(runtime.before_create(&"throws".into(), row("x")).is_err());
+    assert_eq!(runtime.before_create(&"ok".into(), row("x")).unwrap(), row("x"));
+}
+
+#[test]
+fn a_thrown_string_is_rejected_with_its_text() {
+    let error = extra().before_create(&"throws".into(), row("x")).unwrap_err();
+    assert!(matches!(error, HookError::Rejected(m) if m.contains("plain string")));
+}
+
+#[test]
+fn before_update_on_a_collection_with_no_hook_returns_the_new_row() {
+    assert_eq!(extra().before_update(&"other".into(), row("new"), &row("old")).unwrap(), row("new"));
+}
+
+const ODD: &str = r#"
+globalThis.__ferrobaseHooks = {
+    surrogates: { beforeCreate(row) { console.log('\uD800'); console.log('ok \uDC00 tail'); return row } },
+    symbol: { beforeCreate(row) { console.log(Symbol('s')); return row } },
+    bigint: { beforeCreate(row) { console.log(10n); return row } },
+    tojson: { beforeCreate(row) { console.log({ toJSON() { throw new Error('no') } }); return row } },
+    lone: { beforeCreate(row) { return { ...row, title: 'a\uD800b' } } },
+    echo: { beforeCreate(row) { return row } },
+}
+"#;
+
+fn odd() -> HookRuntime {
+    HookRuntime::new(ODD, Duration::from_millis(100)).unwrap()
+}
+
+#[test]
+fn console_log_never_changes_a_hook_result() {
+    for collection in ["surrogates", "symbol", "bigint", "tojson"] {
+        let result = odd().before_create(&collection.into(), row("x"));
+        assert_eq!(result.unwrap(), row("x"), "{collection}");
+    }
+}
+
+#[test]
+fn emoji_and_nul_in_text_come_back_exactly() {
+    let title = "hi \u{1F600} a\u{0}b";
+    assert_eq!(odd().before_create(&"echo".into(), row(title)).unwrap(), row(title));
+}
+
+#[test]
+fn a_lone_surrogate_in_a_returned_row_is_reported_not_stored_silently() {
+    let result = odd().before_create(&"lone".into(), row("x"));
+    println!("lone surrogate result: {result:?}");
+    match result {
+        Err(HookError::Rejected(message)) => assert!(!message.is_empty()),
+        Ok(row) => panic!("stored silently: {:?}", row["title"]),
+        Err(other) => panic!("{other:?}"),
+    }
+}

@@ -1,0 +1,341 @@
+import { afterEach, beforeEach, describe, expect, it, type MockInstance, vi } from 'vitest'
+import { type Connection, connect, FerrobaseError, type Row } from '../src/index.ts'
+import { note, waitFor } from './helpers.ts'
+import { Gate } from './sockets.ts'
+import { startServer, type TestServer } from './server.ts'
+
+interface Collected {
+    snapshots: Row[][]
+    inserts: Row[]
+    updates: Row[]
+    deletes: string[]
+}
+
+function collector(): { handlers: Parameters<Connection['subscribe']>[2]; seen: Collected } {
+    const seen: Collected = { snapshots: [], inserts: [], updates: [], deletes: [] }
+    return {
+        seen,
+        handlers: {
+            onSnapshot: (rows) => seen.snapshots.push(rows),
+            onInsert: (row) => seen.inserts.push(row),
+            onUpdate: (row) => seen.updates.push(row),
+            onDelete: (id) => seen.deletes.push(id),
+        },
+    }
+}
+
+describe('connection', () => {
+    let server: TestServer
+    const connections: Connection[] = []
+
+    function open(userId: string, gate?: Gate): Connection {
+        const connection = connect({ url: server.wsUrl, userId, webSocketFactory: gate?.factory })
+        connections.push(connection)
+        return connection
+    }
+
+    beforeEach(async () => {
+        server = await startServer()
+    })
+
+    afterEach(async () => {
+        for (const connection of connections.splice(0)) {
+            connection.close()
+        }
+        await server.stop()
+    })
+
+    it('a subscription gets a snapshot and then inserts from another connection', async () => {
+        const alice = open('alice')
+        const bob = open('bob')
+        const { handlers, seen } = collector()
+        alice.subscribe('notes', null, handlers)
+        await waitFor(() => seen.snapshots.length === 1, 'the snapshot')
+        expect(seen.snapshots[0]).toEqual([])
+
+        await bob.write([{ op: 'insert', collection: 'notes', row: note('n1', 'bob') }])
+        await waitFor(() => seen.inserts.length === 1, 'the insert from bob')
+        expect(seen.inserts[0]).toMatchObject({ id: 'n1', owner: 'bob', title: 'Note n1' })
+    })
+
+    it('write resolves only after the change is in the stream', async () => {
+        const alice = open('alice')
+        const { handlers, seen } = collector()
+        alice.subscribe('notes', null, handlers)
+        await waitFor(() => seen.snapshots.length === 1, 'the snapshot')
+
+        await alice.write([{ op: 'insert', collection: 'notes', row: note('n1', 'alice') }])
+        expect(seen.inserts.map((row) => row.id)).toEqual(['n1'])
+    })
+
+    it('a rejected write rejects with the server code', async () => {
+        const alice = open('alice')
+        const result = alice.write([{ op: 'insert', collection: 'notes', row: note('n1', 'alice', { title: '   ' }) }])
+        await expect(result).rejects.toSatisfy(
+            (error: unknown) => error instanceof FerrobaseError && error.code === 'hook_rejected' && error.message === 'A note needs a title'
+        )
+    })
+
+    it('a row value that is not a scalar rejects with invalid_row', async () => {
+        const alice = open('alice')
+        const row = { ...note('n1', 'alice'), title: [] } as unknown as Row
+        const result = alice.write([{ op: 'insert', collection: 'notes', row }])
+        await expect(result).rejects.toSatisfy((error: unknown) => error instanceof FerrobaseError && error.code === 'invalid_row')
+        await alice.write([{ op: 'insert', collection: 'notes', row: note('n2', 'alice') }])
+    })
+
+    it('after a server restart the connection opens again and subscribes again', async () => {
+        const alice = open('alice')
+        const bob = open('bob')
+        const { handlers, seen } = collector()
+        alice.subscribe('notes', null, handlers)
+        await waitFor(() => seen.snapshots.length === 1, 'the first snapshot')
+        await waitFor(() => bob.status() === 'open', 'bob to be open')
+
+        await server.restart()
+        await waitFor(() => bob.status() === 'open', 'bob to be open again')
+        await waitFor(() => seen.snapshots.length === 2, 'the snapshot after the restart')
+        await bob.write([{ op: 'insert', collection: 'notes', row: note('n2', 'bob') }])
+
+        await waitFor(() => seen.inserts.some((row) => row.id === 'n2'), 'the insert after the restart')
+        expect(alice.status()).toBe('open')
+    })
+
+    it('a write while the connection is closed rejects with offline', async () => {
+        const alice = open('alice')
+        await waitFor(() => alice.status() === 'open', 'alice to be open')
+        await server.stop()
+        await waitFor(() => alice.status() === 'closed', 'alice to notice the close')
+
+        const result = alice.write([{ op: 'insert', collection: 'notes', row: note('n1', 'alice') }])
+        await expect(result).rejects.toSatisfy((error: unknown) => error instanceof FerrobaseError && error.code === 'offline')
+    })
+
+    it('a subscription to an unknown collection reports the server error', async () => {
+        const alice = open('alice')
+        let reported: FerrobaseError | null = null
+        alice.subscribe('nope', null, { ...collector().handlers, onError: (error) => (reported = error) })
+        await waitFor(() => reported !== null, 'the error of the sub')
+        expect((reported as FerrobaseError | null)?.code).toBe('unknown_collection')
+    })
+
+    it('a write that the server committed survives a close before its commit and settles after the new snapshot', async () => {
+        const gate = new Gate()
+        gate.dropped.add('commit')
+        const alice = open('alice', gate)
+        const { handlers, seen } = collector()
+        alice.subscribe('notes', null, handlers)
+        await waitFor(() => seen.snapshots.length === 1, 'the first snapshot')
+
+        let outcome: 'pending' | 'resolved' | 'rejected' = 'pending'
+        const result = alice
+            .write([{ op: 'insert', collection: 'notes', row: note('n1', 'alice') }])
+            .then(
+                () => (outcome = 'resolved'),
+                () => (outcome = 'rejected')
+            )
+        await waitFor(() => gate.delivered.includes('writeResult'), 'the write result', 5_000)
+        gate.offline = true
+        gate.current?.close()
+        await waitFor(() => alice.status() === 'closed', 'the close', 5_000)
+        expect(outcome).toBe('pending')
+
+        gate.offline = false
+        gate.dropped.clear()
+        await result
+        expect(outcome).toBe('resolved')
+        expect(seen.snapshots).toHaveLength(2)
+        expect(seen.snapshots[1]?.map((row) => row.id)).toEqual(['n1'])
+    })
+
+    it('a write that the caller closes after the server committed it resolves at once', async () => {
+        const gate = new Gate()
+        gate.dropped.add('commit')
+        const alice = open('alice', gate)
+        await waitFor(() => alice.status() === 'open', 'alice to be open')
+        const result = alice.write([{ op: 'insert', collection: 'notes', row: note('n1', 'alice') }])
+        await waitFor(() => gate.delivered.includes('writeResult'), 'the write result', 5_000)
+        alice.close()
+        await expect(result).resolves.toBeUndefined()
+    })
+
+    it('a write that was sent and has no answer when the connection closes rejects with unknown_outcome', async () => {
+        const gate = new Gate()
+        gate.dropped.add('writeResult')
+        gate.dropped.add('commit')
+        const alice = open('alice', gate)
+        await waitFor(() => alice.status() === 'open', 'alice to be open')
+        const result = alice.write([{ op: 'insert', collection: 'notes', row: note('n1', 'alice') }])
+        const rejection = expect(result).rejects.toSatisfy(
+            (error: unknown) =>
+                error instanceof FerrobaseError && error.code === 'unknown_outcome' && /may or may not/.test(error.message)
+        )
+        gate.offline = true
+        gate.current?.close()
+        await rejection
+    })
+
+    it('a carried write settles when the last awaited subscription is unsubscribed before its snapshot', async () => {
+        const gate = new Gate()
+        gate.dropped.add('commit')
+        const alice = open('alice', gate)
+        const { handlers, seen } = collector()
+        const unsubscribe = alice.subscribe('notes', null, handlers)
+        await waitFor(() => seen.snapshots.length === 1, 'the first snapshot')
+
+        let outcome: 'pending' | 'resolved' | 'rejected' = 'pending'
+        alice.write([{ op: 'insert', collection: 'notes', row: note('n1', 'alice') }]).then(
+            () => (outcome = 'resolved'),
+            () => (outcome = 'rejected')
+        )
+        await waitFor(() => gate.delivered.includes('writeResult'), 'the write result', 5_000)
+        gate.offline = true
+        gate.current?.close()
+        await waitFor(() => alice.status() === 'closed', 'the close', 5_000)
+
+        gate.offline = false
+        gate.dropped.add('snapshot')
+        await waitFor(() => alice.status() === 'open', 'ready after the reconnect', 5_000)
+        expect(outcome).toBe('pending')
+        unsubscribe()
+        await waitFor(() => outcome !== 'pending', 'the carried write to settle', 5_000)
+        expect(outcome).toBe('resolved')
+    })
+
+    it('a handler that throws does not break the connection and its error is reported', async () => {
+        const reported: FerrobaseError[] = []
+        const alice = connect({ url: server.wsUrl, userId: 'alice', onProtocolError: (error) => reported.push(error) })
+        connections.push(alice)
+        alice.subscribe('notes', null, {
+            ...collector().handlers,
+            onSnapshot: () => {
+                throw new Error('handler failed')
+            },
+        })
+        await waitFor(() => reported.length === 1, 'the handler error to be reported', 5_000)
+        expect(reported[0]?.message).toContain('handler failed')
+
+        await alice.write([{ op: 'insert', collection: 'notes', row: note('n1', 'alice') }])
+    })
+
+    it('a carried write settles although the onSnapshot handler throws', async () => {
+        const gate = new Gate()
+        gate.dropped.add('commit')
+        const reported: FerrobaseError[] = []
+        const alice = connect({
+            url: server.wsUrl,
+            userId: 'alice',
+            webSocketFactory: gate.factory,
+            onProtocolError: (error) => reported.push(error),
+        })
+        connections.push(alice)
+        let snapshots = 0
+        alice.subscribe('notes', null, {
+            ...collector().handlers,
+            onSnapshot: () => {
+                snapshots += 1
+                if (snapshots > 1) {
+                    throw new Error('handler failed')
+                }
+            },
+        })
+        await waitFor(() => snapshots === 1, 'the first snapshot')
+        let outcome: 'pending' | 'resolved' | 'rejected' = 'pending'
+        alice.write([{ op: 'insert', collection: 'notes', row: note('n1', 'alice') }]).then(
+            () => (outcome = 'resolved'),
+            () => (outcome = 'rejected')
+        )
+        await waitFor(() => gate.delivered.includes('writeResult'), 'the write result', 5_000)
+        gate.offline = true
+        gate.current?.close()
+        await waitFor(() => alice.status() === 'closed', 'the close', 5_000)
+        gate.offline = false
+        await waitFor(() => outcome !== 'pending', 'the carried write to settle', 5_000)
+        expect(outcome).toBe('resolved')
+        expect(reported).toHaveLength(1)
+    })
+
+    it('a write queued while the socket is connecting rejects with offline when it closes before ready', async () => {
+        const gate = new Gate()
+        gate.offline = true
+        const alice = open('alice', gate)
+        expect(alice.status()).toBe('connecting')
+        const result = alice.write([{ op: 'insert', collection: 'notes', row: note('n1', 'alice') }])
+        await expect(result).rejects.toSatisfy((error: unknown) => error instanceof FerrobaseError && error.code === 'offline')
+    })
+
+    // The default reporter is reportError when the runtime has it, else console.error.
+    function spyOnDefaultReporter(): MockInstance<(error: unknown) => void> {
+        const target = typeof globalThis.reportError === 'function' ? 'reportError' : 'error'
+        const owner: object = target === 'reportError' ? globalThis : console
+        return vi.spyOn(owner as Record<string, (error: unknown) => void>, target).mockImplementation(() => {})
+    }
+
+    it('a handler that throws and an onProtocolError that throws still leave the connection working', async () => {
+        const reporter = spyOnDefaultReporter()
+        try {
+            const gate = new Gate()
+            gate.dropped.add('commit')
+            const alice = connect({
+                url: server.wsUrl,
+                userId: 'alice',
+                webSocketFactory: gate.factory,
+                onProtocolError: () => {
+                    throw new Error('reporter failed')
+                },
+            })
+            connections.push(alice)
+            let snapshots = 0
+            alice.subscribe('notes', null, {
+                ...collector().handlers,
+                onSnapshot: () => {
+                    snapshots += 1
+                    throw new Error('handler failed')
+                },
+            })
+            await waitFor(() => snapshots === 1, 'the first snapshot')
+            let outcome: 'pending' | 'resolved' | 'rejected' = 'pending'
+            alice.write([{ op: 'insert', collection: 'notes', row: note('n1', 'alice') }]).then(
+                () => (outcome = 'resolved'),
+                () => (outcome = 'rejected')
+            )
+            await waitFor(() => gate.delivered.includes('writeResult'), 'the write result', 5_000)
+            gate.offline = true
+            gate.current?.close()
+            await waitFor(() => alice.status() === 'closed', 'the close', 5_000)
+            gate.offline = false
+            gate.dropped.clear()
+            await waitFor(() => outcome !== 'pending', 'the carried write to settle', 5_000)
+            expect(outcome).toBe('resolved')
+            await alice.write([{ op: 'insert', collection: 'notes', row: note('n2', 'alice') }])
+            expect(reporter).toHaveBeenCalled()
+        } finally {
+            reporter.mockRestore()
+        }
+    })
+
+    it('without onProtocolError a throwing handler goes to the default reporter once and the connection works', async () => {
+        const reporter = spyOnDefaultReporter()
+        try {
+            const alice = open('alice')
+            const bob = open('bob')
+            const { handlers, seen } = collector()
+            alice.subscribe('notes', null, {
+                ...handlers,
+                onInsert: () => {
+                    throw new Error('handler failed')
+                },
+            })
+            await waitFor(() => seen.snapshots.length === 1, 'the snapshot')
+            await bob.write([{ op: 'insert', collection: 'notes', row: note('n1', 'bob') }])
+            await waitFor(() => reporter.mock.calls.length === 1, 'the default reporter', 5_000)
+            const reported = reporter.mock.calls[0]?.[0]
+            expect(reported).toBeInstanceOf(FerrobaseError)
+            expect((reported as FerrobaseError).code).toBe('handler_failed')
+            // Her own insert reaches the throwing handler too, so the count is not asserted after it.
+            await alice.write([{ op: 'insert', collection: 'notes', row: note('n2', 'alice') }])
+        } finally {
+            reporter.mockRestore()
+        }
+    })
+})

@@ -1,0 +1,16 @@
+[package]
+name = "ferrobase-js"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+tracing.workspace = true
+thiserror.workspace = true
+rquickjs.workspace = true
+serde_json.workspace = true
+ferrobase-data = { path = "../ferrobase-data" }
+
+[lints]
+workspace = true

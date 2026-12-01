@@ -86,8 +86,9 @@ Crate boundaries: `ferrobase-data` knows nothing about the network or JS. `ferro
 ```
 
 - Field types: `text`, `int`, `real`, `bool`. Each collection has a `text` primary key `id`, made by the client.
-- The server adds two columns to each collection: `_version` (integer, +1 on each write) and no others.
+- Each collection's table has one column that is not a field: `_version` (integer, +1 on each write). The package's migration declares it (`_version INTEGER NOT NULL DEFAULT 1`); the server does not add it.
 - A rule that is absent denies the operation.
+- At start, after the migrations, the server checks each collection of the schema: it must have a table, a column for each field, and `_version`. If one is missing, the server stops with an error that names the collection and the column.
 
 ### Expression tree
 
@@ -114,7 +115,7 @@ Crate boundaries: `ferrobase-data` knows nothing about the network or JS. `ferro
 ### Writes and the change feed
 
 - All writes go through one writer thread. A write is a batch of operations in one transaction.
-- For each operation, in this order: the rule for the operation (on the new row for create, on the old row for update and delete), the type check, the hook, then the SQL statement.
+- For each operation, in this order: the rule for the operation (create: on the new row; update: on the old row and on the new row; delete: on the old row), the type check, the hook, then the SQL statement.
 - The preupdate hook records each changed row (old and new). At commit, the writer gives the batch the next sequence number and sends the changes, in order, to the change feed.
 - A failed operation rolls back the whole batch. The sequence number does not move.
 
@@ -142,12 +143,22 @@ Server to client:
 | `writeResult` | `id`, `ok`, `seq` (when ok), `error` `{ code, message }` (when not ok) |
 | `error` | `code`, `message`, `id` (the message that failed, if any) |
 
-Error codes: `invalid_message`, `not_ready`, `unknown_collection`, `invalid_expression`, `rule_denied`, `invalid_row`, `hook_rejected`, `hook_timeout`, `not_found`, `conflict`, `storage`. The client adds one of its own: `offline`, for a write while the connection is closed.
+Error codes: `invalid_message`, `not_ready`, `unknown_collection`, `invalid_expression`, `rule_denied`, `invalid_row`, `hook_rejected`, `hook_timeout`, `not_found`, `conflict`, `storage`. The client adds codes of its own:
 
+| Code | Meaning |
+|---|---|
+| `offline` | A write while the connection is closed, or a write that was not sent when the connection closed |
+| `unknown_outcome` | A write that was sent and had no `writeResult` when the connection closed. The server may or may not have stored it |
+| `handler_failed` | A subscription handler of the app threw. The client reports it and continues |
+| `unsupported_expression` | A `where` that the client cannot translate to a tree |
+| `invalid_row` | Also from the client: a row value that is not a string, a finite number, a boolean or null. The client does not send that write |
+
+- A `write` frame that does not parse, but has a string `id`, gets a `writeResult` with `ok: false`: `invalid_row` when a row value is not a scalar, else `invalid_message`. Another frame that does not parse gets an `error` with `invalid_message`, and with the frame's `id` when it has a string `id`. A frame or a write operation with a key that its message does not have does not parse.
 - A subscription sees a row if the `read` rule and its `where` both match.
 - For each changed row and each subscription on that collection, the server checks the old row and the new row: no→yes is `insert`, yes→yes is `update`, yes→no is `delete`.
 - Ordering: a `snapshot` carries the sequence number at which it was read. The server sends no `change` to a subscription for a sequence number at or below its snapshot's.
 - A write settles on the client when a `commit` with a sequence number at or above the `writeResult`'s arrives.
+- The server holds at most 1024 commits for each connection. When a connection does not read and falls further behind, the server closes it and the writes continue; the client reconnects and gets new snapshots.
 
 ## 7. Client
 
@@ -156,6 +167,10 @@ Error codes: `invalid_message`, `not_ready`, `unknown_collection`, `invalid_expr
 - `connect({ url, userId })` gives a connection that sends `hello`, reconnects, and subscribes again after a reconnect.
 - `ferrobaseCollection({ connection, collection, getKey })` gives TanStack DB collection options with on-demand sync: each `loadSubset` becomes a `sub`; insert, update and delete handlers send a `write` and resolve when the write is settled.
 - A rejected write throws an error with the server's `code` and `message`; TanStack DB then reverts the optimistic change.
+- When the connection closes, each pending write ends in one of three ways:
+  - The server committed it (a `writeResult` with `ok: true` came): it resolves after the reconnect, when the new snapshots are in.
+  - It was sent and no `writeResult` came: it rejects with `unknown_outcome`.
+  - It was not sent: it rejects with `offline`.
 
 ## 8. Server logic
 
@@ -183,7 +198,10 @@ export default defineHooks({
 
 ## 9. Build and hosting
 
-- `ferrobase build --app <dir> --out <dir>` builds the web SPA and the server bundle. `ferrobase serve --app <dir> --data <dir> --port <n> --insecure-dev-auth` builds both, applies migrations, and serves.
+- `ferrobase build --app <dir> --out <dir>` builds the web SPA and the server bundle. It loads the server bundle once to check it, as `serve` does, and does not write it to `<dir>`. `ferrobase serve --app <dir> --data <dir> --port <n> --insecure-dev-auth` builds both, applies migrations, and serves.
+- `serve` locks the data directory (an OS lock on `<data>/lock`) before it reads or writes anything there. A second `serve` with the same `--data` stops with an error that names the directory. The lock ends with the process.
+- An import that does not resolve fails the build, in the web SPA and in the server bundle. A missing export fails the server bundle. In the web SPA, a missing export fails the build when app code imports it; when a dependency (`node_modules`) imports it, it is a warning and the import is `undefined`.
+- The WebSocket at `/ws` refuses an upgrade with an `Origin` header whose host is not `localhost`, `127.0.0.1` or `[::1]`. Browsers do not apply the same-origin policy to WebSockets, and the slice has no auth.
 - The web build is the spike's web build (`spike/crates/spike-build/src/web.rs`), moved into `ferrobase-build` and cleaned: the One entry with the route map, platform file resolution, the `react-native-web` alias, env defines, One's server-code removal, assets with absolute URLs, one `index.html`.
 - The server serves the built files, falls back to `index.html` for a path with no file extension, and answers 404 for a missing file.
 - No Node, Bun or Deno runs in `ferrobase build` or `ferrobase serve`. The example app's `node_modules` is installed with pnpm before the build; the dependency store in Rust is sub-project 4.

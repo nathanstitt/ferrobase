@@ -1,0 +1,75 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+exclude = ["spike"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+# The floor that the rolldown crate needs.
+rust-version = "1.97"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1"
+tokio = { version = "1", features = ["full"] }
+rusqlite = { version = "0.37", features = ["bundled", "preupdate_hook"] }
+rquickjs = "=0.15.0"
+rolldown = "=1.3.2"
+rolldown_error = "=1.3.2"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+proptest = "1"
+axum = { version = "0.8", features = ["ws"] }
+tempfile = "3"
+tokio-tungstenite = "0.29"
+futures-util = "0.3"
+walkdir = "2"
+clap = { version = "4", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[workspace.lints.rust]
+# The workspace has no unsafe code; a dependency that needs it keeps it there.
+unsafe_code = "forbid"
+# No custom cfg is in use; a typo in a cfg name or a feature name is a warning.
+unexpected_cfgs = "warn"
+# Every public item says what it is for.
+missing_docs = "warn"
+
+[workspace.lints.rustdoc]
+broken_intra_doc_links = "warn"
+
+[workspace.lints.clippy]
+# The default groups, stated once. A CI warning fails the build (see .github/workflows/ci.yml).
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "warn", priority = -1 }
+style = { level = "warn", priority = -1 }
+complexity = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }
+# Selected pedantic lints.
+ignore_without_reason = "warn"
+manual_let_else = "warn"
+map_unwrap_or = "warn"
+needless_continue = "warn"
+redundant_closure_for_method_calls = "warn"
+semicolon_if_nothing_returned = "warn"
+unnested_or_patterns = "warn"
+implicit_clone = "warn"
+inefficient_to_string = "warn"
+cloned_instead_of_copied = "warn"
+redundant_else = "warn"
+missing_errors_doc = "warn"
+# Numeric casts: each `as` that remains states why it is correct (see num-cast-try-from).
+cast_lossless = "warn"
+cast_possible_truncation = "warn"
+cast_possible_wrap = "warn"
+cast_precision_loss = "warn"
+cast_sign_loss = "warn"
+
+[profile.release]
+debug = false
+# Thin LTO: most of the size and speed of fat LTO at a fraction of its link time. No `panic = "abort"`:
+# the writer thread catches a panic in a hook or in on_commit.
+lto = "thin"

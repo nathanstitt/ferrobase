@@ -1,0 +1,23 @@
+[package]
+name = "ferrobase-build"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+tracing.workspace = true
+thiserror.workspace = true
+rolldown.workspace = true
+rolldown_error.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+walkdir.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+ferrobase-data = { path = "../ferrobase-data" }
+ferrobase-js = { path = "../ferrobase-js" }
+
+[lints]
+workspace = true

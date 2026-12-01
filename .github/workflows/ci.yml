@@ -1,0 +1,72 @@
+name: ci
+on:
+    push:
+    pull_request:
+jobs:
+    rust:
+        strategy:
+            fail-fast: false
+            matrix:
+                os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+        runs-on: ${{ matrix.os }}
+        timeout-minutes: 90
+        steps:
+            - uses: actions/checkout@v4
+            - name: Install the pinned Rust toolchain
+              run: rustup show
+            - uses: Swatinem/rust-cache@v2
+            - run: cargo fmt --all --check
+            # build.warnings (Rust 1.97+) fails on a lint warning from this workspace only, not from a dependency.
+            - run: cargo clippy --workspace --all-targets
+              env:
+                  CARGO_BUILD_WARNINGS: deny
+            - uses: pnpm/action-setup@v4
+              with:
+                  version: 12
+            - uses: actions/setup-node@v4
+              with:
+                  node-version: 22
+            - run: pnpm install --frozen-lockfile
+              working-directory: client
+            - run: pnpm install --frozen-lockfile
+              working-directory: example
+            - run: pnpm install --frozen-lockfile
+              working-directory: e2e
+            - run: cargo test --workspace
+            - run: cargo build --release -p ferrobase
+            - run: pnpm exec tsc --noEmit
+              working-directory: client
+            - run: pnpm exec tsc --noEmit
+              working-directory: example
+            - run: pnpm exec vitest run
+              working-directory: client
+            - run: pnpm exec playwright install --with-deps chromium
+              working-directory: e2e
+            - run: pnpm exec playwright test
+              working-directory: e2e
+            - uses: actions/upload-artifact@v4
+              if: failure()
+              with:
+                  name: playwright-${{ matrix.os }}
+                  path: e2e/test-results
+                  if-no-files-found: ignore
+    hermes-linux:
+        strategy:
+            fail-fast: false
+            matrix:
+                os: [ubuntu-24.04, ubuntu-24.04-arm]
+        runs-on: ${{ matrix.os }}
+        timeout-minutes: 90
+        steps:
+            - run: sudo apt-get update && sudo apt-get install -y cmake ninja-build
+            - run: git clone --depth 1 --branch hermes-v260318099.0.4 https://github.com/facebook/hermes
+            - run: cmake -S hermes -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+            - run: cmake --build build --target hermesc
+            - name: Compile a file and check the bytecode version
+              run: |
+                  echo 'var x = 1;' > probe.js
+                  build/bin/hermesc -emit-binary -out probe.hbc probe.js
+                  VERSION=$(od -A n -t u4 -j 8 -N 4 probe.hbc | tr -d ' ')
+                  echo "bytecode version: $VERSION"
+                  test "$VERSION" = "99"
+            - run: ls -l build/bin/hermesc
