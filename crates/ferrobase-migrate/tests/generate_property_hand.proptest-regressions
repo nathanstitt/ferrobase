@@ -1,0 +1,10 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 65d1488a908b2535825a8f038f0c1dcd75d63c1ed6f4056ba3398d86c3b11eb3 # shrinks to Case { collections: 1, schema_seed: 6877376934645336460, edits: [(5, 3102036873443809329)], rows_seed: 0, decision_seed: 0 }
+cc ea35d53b3e2116c4ddc0e85cffec4cfa3f7b62655ace046b278a9d898d23ee67 # shrinks to Case { collections: 3, schema_seed: 2620175884779757805, edits: [(2, 2234716389196507)], rows_seed: 0, decision_seed: 5058640577140166113 }
+cc f728e587b831a81f7a634a02074ad3d588632686ab7472bea5eedb60098462ec # shrinks to Case { collections: 2, schema_seed: 4972233354149504400, edits: [(17, 7468675759817851833)], rows_seed: 0, decision_seed: 0 }
+cc f80b25dd2ea0ccf693682f12d1f3714f23281aed532137d61e464b6494520fb5 # shrinks to Case { collections: 4, schema_seed: 15996576132949005471, edits: [(0, 0)], rows_seed: 0, decision_seed: 0 }

@@ -1,0 +1,575 @@
+//! Property test of the generator (spec section 10): for random pairs of schemas A and B (B is A
+//! plus one to five random edits) and random rows valid for A, the decisions that the generator asks
+//! for are chosen at random, and then:
+//!
+//! 1. `up`, applied to a database at A with the rows, gives the shape of B, and the database enforces B;
+//! 2. `down` (when the migration has one) gives the shape of A again; when it has none, the reason is
+//!    one of the documented ones, and an independent model agrees that the down needs a value;
+//! 3. the values after `up` and after `down` match an independent model (`property::model`); after
+//!    `up` then `down`, every value of a field in both schemas that neither direction lists as lost
+//!    is the original value; after `up`, rows that the app writes with B's nulls (probe rows) keep, in
+//!    `down`, the value of every field of the same kind that `down` does not list as lost; rows are
+//!    never lost or duplicated;
+//! 4. `generate` on the result is `Ok(None)`, `generate` is deterministic, and `render` then `parse`
+//!    gives the same statements.
+//!
+//! A migration may fail at run time only where the model predicts it, through a named arm with a
+//! counter: (i) `foreign_key_check` (a cast into a relation or a new target leaves values with no
+//! row), (ii) a unique index on rows that collide, (iii) a `CHECK`. A failed migration must leave
+//! the database as it was. The counters are printed with the case count; an arm above 15% of the
+//! cases fails the test (the strategy would be too weak there).
+//!
+//! The second property starts from tables made by hand-written DDL (`property::hand`): the
+//! migration from hand-written A to canonical A must be `Ok(None)`, and the same properties hold.
+mod property;
+
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+};
+
+use ferrobase_data::{FieldType, Schema};
+use ferrobase_migrate::{
+    Decisions, Down, GenerateError, Migration, Needed, Shape, compare, generate, parse, read_shape, render, wanted_shape,
+};
+use property::{
+    db, hand,
+    model::{self, Cell, Expected, Kind, Mapping, Prediction},
+    pick::Picker,
+    rows::{Rows, rows_for, text_of},
+    schemas::{self, EDITS, EditSpec, package},
+};
+use proptest::{
+    prelude::*,
+    test_runner::{Config, FileFailurePersistence, TestCaseError, TestRunner},
+};
+use rusqlite::{Connection, types::Value as Sql};
+
+/// The input of one case.
+#[derive(Debug, Clone)]
+struct Case {
+    collections: usize,
+    schema_seed: u64,
+    edits: Vec<EditSpec>,
+    rows_seed: u64,
+    decision_seed: u64,
+}
+
+fn case() -> impl Strategy<Value = Case> {
+    (1usize..=4, any::<u64>(), proptest::collection::vec((0..EDITS, any::<u64>()), 1..=5), any::<u64>(), any::<u64>()).prop_map(
+        |(collections, schema_seed, edits, rows_seed, decision_seed)| Case { collections, schema_seed, edits, rows_seed, decision_seed },
+    )
+}
+
+/// The counters of one property.
+#[derive(Default)]
+struct Stats(RefCell<BTreeMap<String, usize>>);
+
+impl Stats {
+    fn add(&self, name: &str) {
+        *self.0.borrow_mut().entry(name.to_string()).or_default() += 1;
+    }
+
+    fn get(&self, name: &str) -> usize {
+        self.0.borrow().get(name).copied().unwrap_or(0)
+    }
+}
+
+/// The accepted-failure arms; each may take at most 15% of the cases.
+const ARMS: [&str; 6] = [
+    "arm (i) up fails foreign_key_check",
+    "arm (ii) up fails a unique index",
+    "arm (iii) up fails a CHECK",
+    "arm (i) down fails foreign_key_check",
+    "arm (ii) down fails a unique index",
+    "arm (iii) down fails a CHECK",
+];
+
+fn run(name: &str, cases: u32, hand: bool, regressions: &'static str) {
+    let stats = Stats::default();
+    let config = Config { cases, failure_persistence: Some(Box::new(FileFailurePersistence::Direct(regressions))), ..Config::default() };
+    let mut runner = TestRunner::new(config);
+    let result = runner.run(&case(), |input| {
+        stats.add("cases run (with shrinking)");
+        one_case(&input, hand, &stats).map_err(TestCaseError::fail)
+    });
+    let counts = stats.0.borrow().clone();
+    println!("{name}: {cases} cases");
+    for (counter, count) in &counts {
+        println!("  {counter}: {count}");
+    }
+    if let Err(error) = result {
+        panic!("{name}: {error}");
+    }
+    for arm in ARMS {
+        let count = stats.get(arm);
+        assert!(
+            count * 100 <= usize::try_from(cases).expect("cases") * 15,
+            "{name}: {arm} takes {count} of {cases} cases: the strategy is too weak there"
+        );
+    }
+}
+
+#[test]
+fn a_generated_migration_reaches_the_new_schema_keeps_the_values_and_reverses() {
+    run("canonical A", 500, false, concat!(env!("CARGO_MANIFEST_DIR"), "/tests/generate_property.proptest-regressions"));
+}
+
+#[test]
+fn a_migration_from_hand_written_tables_behaves_as_from_canonical_tables() {
+    run("hand-written A", 200, true, concat!(env!("CARGO_MANIFEST_DIR"), "/tests/generate_property_hand.proptest-regressions"));
+}
+
+/// The table of a collection's short name.
+fn table(collection: &str) -> String {
+    format!("{}_{collection}", schemas::PACKAGE)
+}
+
+fn collection_of<'s>(schema: &'s Schema, table_name: &str) -> Option<&'s ferrobase_data::Collection> {
+    schema.collections.iter().find(|(n, _)| n.table() == table_name).map(|(_, c)| c)
+}
+
+/// The database at A with the rows, by canonical or hand-written DDL.
+fn database_at(a: &Schema, rows: Option<&Rows>, hand: bool) -> Connection {
+    let conn = if hand { hand::database(a) } else { db::canonical(a) };
+    if let Some(rows) = rows {
+        property::rows::insert(&conn, rows);
+    }
+    conn
+}
+
+fn package_shape(shape: &Shape, schema: &Schema) -> Shape {
+    shape.for_package(schema, &package())
+}
+
+/// The differences between the database and the canonical shape of `schema`, for the package.
+fn shape_differences(conn: &Connection, schema: &Schema) -> Vec<String> {
+    let current = package_shape(&read_shape(conn).expect("read"), schema);
+    let wanted = package_shape(&wanted_shape(schema).expect("wanted"), schema);
+    compare(&current, &wanted).iter().map(ToString::to_string).collect()
+}
+
+/// Where each table and column of B comes from in A, by the decisions.
+fn up_mapping(a: &Schema, b: &Schema, decisions: &Decisions) -> Mapping {
+    let mut mapping = Mapping::default();
+    for name in b.collections.keys() {
+        let t = name.table();
+        if collection_of(a, &t).is_some() {
+            mapping.tables.insert(t.clone(), t);
+        } else if let Some((from, _)) = decisions.renames.iter().find(|(from, to)| from.field.is_none() && table(&to.collection) == t) {
+            mapping.tables.insert(t, table(&from.collection));
+        }
+    }
+    for (from, to) in &decisions.renames {
+        if let (Some(from_field), Some(to_field)) = (&from.field, &to.field) {
+            mapping.columns.insert((table(&to.collection), to_field.clone()), from_field.clone());
+        }
+    }
+    mapping
+}
+
+/// A backfill value for a field of B, as the JSON text of the flag, and its cell.
+fn backfill_for(b: &Schema, a_rows: &Rows, mapping: &Mapping, path: &str, p: &mut Picker) -> (String, Cell) {
+    let (collection, field_name) = path.split_once('.').expect("a field path");
+    let field = &collection_of(b, &table(collection)).expect("collection of B").fields[field_name];
+    let json = |v: serde_json::Value| v.to_string();
+    let text = match &field.field_type {
+        FieldType::Text => json(format!("bf{}", p.pick(&schemas::TEXTS)).into()),
+        FieldType::Int => p.pick(&schemas::INTS).to_string(),
+        FieldType::Real => format!("{:?}", p.pick(&schemas::REALS)),
+        FieldType::Bool => p.chance(1, 2).to_string(),
+        FieldType::Date => p.pick(&schemas::DATES).to_string(),
+        FieldType::Enum(values) => json(p.pick(values).clone().into()),
+        FieldType::Json => loop {
+            let candidate = *p.pick(&schemas::JSONS);
+            if candidate != "null" {
+                break candidate.to_string();
+            }
+        },
+        FieldType::Relation { target, .. } => {
+            let source = mapping.tables.get(&target.table()).cloned().unwrap_or_else(|| target.table());
+            let ids: Vec<String> =
+                a_rows.get(&source).map(|rows| rows.iter().map(|r| text_of(&r["id"]).to_string()).collect()).unwrap_or_default();
+            json(if ids.is_empty() { "missing".to_string() } else { p.pick(&ids).clone() }.into())
+        }
+    };
+    let json_value: serde_json::Value = serde_json::from_str(&text).expect("json");
+    let cell = match &field.field_type {
+        FieldType::Json => Cell::Json(json_value),
+        other => model::value_cell(other, &ferrobase_data::Value::from_json(json_value)),
+    };
+    (text, cell)
+}
+
+/// The decisions that the generator asks for, chosen at random, and the backfill cells.
+struct Decided {
+    decisions: Decisions,
+    backfill: BTreeMap<(String, String), Cell>,
+    result: Result<Option<Migration>, GenerateError>,
+    rounds: usize,
+}
+
+fn decide(current: &Shape, a: &Schema, b: &Schema, rows: &Rows, seed: u64, stats: &Stats) -> Result<Decided, String> {
+    let mut p = Picker::new(seed);
+    let mut decisions = Decisions::default();
+    let mut backfill = BTreeMap::new();
+    let mut claimed: BTreeSet<String> = BTreeSet::new();
+    for round in 0..20 {
+        let needed = match generate(current, b, &package(), &decisions) {
+            Err(GenerateError::NeedsDecision(needed)) => needed,
+            result => return Ok(Decided { decisions, backfill, result, rounds: round }),
+        };
+        for Needed { alternatives, path, .. } in &needed {
+            let allowed: Vec<&Vec<String>> = alternatives
+                .iter()
+                .map(|alternative| &alternative.flags)
+                .filter(|flags| {
+                    flags.iter().all(|flag| match flag.strip_prefix("--rename ") {
+                        Some(pair) => pair.split(':').all(|side| !claimed.contains(side)),
+                        None => true,
+                    })
+                })
+                .collect();
+            if allowed.is_empty() {
+                return Err(format!("no alternative of {path} is open: {alternatives:?}"));
+            }
+            let drops: Vec<&&Vec<String>> = allowed.iter().filter(|flags| flags.iter().any(|f| f.starts_with("--allow-drop"))).collect();
+            let flags = if !drops.is_empty() && p.chance(1, 2) { **p.pick(&drops) } else { *p.pick(&allowed) };
+            for flag in flags {
+                let (name, value) = flag.split_once(' ').expect("flag and value");
+                let value = if name == "--backfill" {
+                    let target = value.strip_suffix("=<value>").ok_or_else(|| format!("a backfill flag with a value: {flag}"))?;
+                    let mapping = up_mapping(a, b, &decisions);
+                    let (text, cell) = backfill_for(b, rows, &mapping, target, &mut p);
+                    let (collection, field) = target.split_once('.').expect("path");
+                    backfill.insert((table(collection), field.to_string()), cell);
+                    format!("{target}={text}")
+                } else {
+                    value.to_string()
+                };
+                if name == "--rename" {
+                    claimed.extend(value.split(':').map(str::to_string));
+                    stats.add(if value.contains('.') { "decision: rename a field" } else { "decision: rename a collection" });
+                } else {
+                    stats.add(&format!("decision: {}{}", name.trim_start_matches("--"), if value.contains('.') { " (field)" } else { "" }));
+                }
+                decisions.add(name, &value).map_err(|e| format!("the generator asked again for a decision it has: {e}"))?;
+            }
+        }
+    }
+    Err(format!("the generator keeps asking after 20 rounds; decisions {decisions:?}"))
+}
+
+/// The differences between expected and actual rows of every table of `schema`.
+fn row_differences(schema: &Schema, expected: &Expected, actual: &Rows) -> Vec<String> {
+    let mut out = Vec::new();
+    for name in schema.collections.keys() {
+        let t = name.table();
+        let (want, got) = (&expected.tables[&t], &actual[&t]);
+        if want.len() != got.len() {
+            out.push(format!("{t}: {} rows expected, {} found", want.len(), got.len()));
+            continue;
+        }
+        for (want_row, got_row) in want.iter().zip(got) {
+            for (column, cell) in want_row {
+                let value = got_row.get(column).unwrap_or(&Sql::Null);
+                if !cell.matches(value) {
+                    out.push(format!("{t}.{column} of {:?}: expected {cell:?}, found {value:?}", got_row["id"]));
+                }
+            }
+            if got_row.len() != want_row.len() {
+                out.push(format!(
+                    "{t}: columns {:?} expected, {:?} found",
+                    want_row.keys().collect::<Vec<_>>(),
+                    got_row.keys().collect::<Vec<_>>()
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// The kind of an error of a migration, if one of the accepted arms names it.
+fn arm_of(error: &str, prediction: Prediction) -> Option<&'static str> {
+    let possible = |p: Option<bool>| p != Some(false);
+    if error.contains("foreign_key_check reports") && possible(prediction.foreign_key) {
+        Some("(i)")
+    } else if error.contains("UNIQUE constraint failed") && possible(prediction.unique) {
+        Some("(ii)")
+    } else if error.contains("CHECK constraint failed") && possible(prediction.check) {
+        Some("(iii)")
+    } else {
+        None
+    }
+}
+
+fn arm_name(arm: &str, step: &str) -> String {
+    let what = match arm {
+        "(i)" => "fails foreign_key_check",
+        "(ii)" => "fails a unique index",
+        _ => "fails a CHECK",
+    };
+    format!("arm {arm} {step} {what}")
+}
+
+fn predicted_failure(prediction: Prediction) -> bool {
+    prediction.foreign_key == Some(true) || prediction.unique == Some(true) || prediction.check == Some(true)
+}
+
+/// True when a loss list names the table or the column.
+fn listed(loses: &[String], table_name: &str, column: &str) -> bool {
+    loses.iter().any(|entry| entry == table_name || *entry == format!("{table_name}.{column}"))
+}
+
+/// The value of a column of A for a down that needs one: A's default.
+fn a_default(a: &Schema) -> impl Fn(&str, &str) -> Option<Cell> + '_ {
+    move |t, c| {
+        let field = collection_of(a, t)?.fields.get(c)?;
+        field.default.as_ref().map(|d| model::value_cell(&field.field_type, d))
+    }
+}
+
+fn one_case(input: &Case, hand: bool, stats: &Stats) -> Result<(), String> {
+    let a = schemas::schema_a(input.collections, input.schema_seed);
+    let (b, notes) = schemas::schema_b(&a, &input.edits);
+    let rows = rows_for(&a, input.rows_seed);
+    let context = |m: Option<&Migration>, decisions: Option<&Decisions>| {
+        format!(
+            "\nA = {a:#?}\nedits = {notes:#?}\nrows = {rows:?}\ndecisions = {decisions:?}\nup = {:#?}\ndown = {:#?}\nloses = {:?} / {:?}",
+            m.map(|m| &m.up),
+            m.map(|m| &m.down),
+            m.map(|m| &m.loses_on_up),
+            m.map(|m| &m.loses_on_down)
+        )
+    };
+    stats.add(&format!("edits applied: {}", notes.len()));
+    if wanted_shape(&a).is_err() {
+        stats.add("refused: A has no wanted shape");
+        return Err(format!("the wanted shape of A cannot be made: {:?}{}", wanted_shape(&a).err(), context(None, None)));
+    }
+    let conn = database_at(&a, Some(&rows), hand);
+    if hand {
+        match generate(&read_shape(&conn).expect("read"), &a, &package(), &Decisions::default()) {
+            Ok(None) => {}
+            other => return Err(format!("hand-written A does not read as A: {other:?}{}", context(None, None))),
+        }
+    }
+    let current = read_shape(&conn).expect("read");
+    let decided = decide(&current, &a, &b, &rows, input.decision_seed, stats).map_err(|e| format!("{e}{}", context(None, None)))?;
+    stats.add(&format!("decision rounds: {}", decided.rounds));
+    let decisions = &decided.decisions;
+    let migration = match decided.result {
+        Ok(Some(migration)) => migration,
+        Ok(None) => {
+            stats.add("no change");
+            let differences = shape_differences(&conn, &b);
+            if !differences.is_empty() {
+                return Err(format!("generate says no change, and the shapes differ: {differences:?}{}", context(None, Some(decisions))));
+            }
+            return Ok(());
+        }
+        Err(error) => return Err(format!("generate refuses: {error}{}", context(None, Some(decisions)))),
+    };
+    stats.add("migrations");
+    let ctx = |extra: String| format!("{extra}{}", context(Some(&migration), Some(decisions)));
+
+    // Property 4: deterministic, and the file reads back.
+    let again = generate(&current, &b, &package(), decisions).map_err(|e| ctx(format!("second generate: {e}")))?;
+    if again.as_ref() != Some(&migration) {
+        return Err(ctx("generate is not deterministic".into()));
+    }
+    let parsed = parse(&render(&migration)).map_err(|e| ctx(format!("parse of the rendered file: {e}")))?;
+    let down_statements = match &migration.down {
+        Down::Statements(statements) => Some(statements.clone()),
+        Down::Omitted(_) => None,
+    };
+    if parsed.up != migration.up || parsed.down != down_statements {
+        return Err(ctx(format!("render then parse differs: {parsed:?}")));
+    }
+
+    // Property 3, the model of up.
+    let up_map = up_mapping(&a, &b, decisions);
+    let fill_up = |t: &str, c: &str| decided.backfill.get(&(t.to_string(), c.to_string())).cloned();
+    let expected_up = model::migrate(&a, &rows, &b, &up_map, &fill_up, false);
+    for cast in &expected_up.casts {
+        stats.add(&format!("cast {cast}"));
+    }
+    if !expected_up.needs.is_empty() {
+        return Err(ctx(format!("the model needs values that the generator did not ask for: {:?}", expected_up.needs)));
+    }
+    let prediction = model::predict(&b, &expected_up);
+
+    // Property 1 and 3 on up.
+    if let Err(error) = db::apply(&conn, &migration.up) {
+        let arm = arm_of(&error, prediction).ok_or_else(|| ctx(format!("up fails: {error}; the model predicts {prediction:?}")))?;
+        stats.add(&arm_name(arm, "up"));
+        let differences = shape_differences(&conn, &a);
+        if !differences.is_empty() || db::read_rows(&conn, &a) != rows {
+            return Err(ctx(format!("a failed up leaves the database changed: {differences:?}")));
+        }
+        return Ok(());
+    }
+    if predicted_failure(prediction) {
+        return Err(ctx(format!("up passes, and the model predicts a failure: {prediction:?}")));
+    }
+    let differences = shape_differences(&conn, &b);
+    if !differences.is_empty() {
+        return Err(ctx(format!("the shape after up is not B: {differences:?}")));
+    }
+    let after_up = db::read_rows(&conn, &b);
+    let wrong = row_differences(&b, &expected_up, &after_up);
+    if !wrong.is_empty() {
+        return Err(ctx(format!("the values after up are not the model's: {wrong:#?}")));
+    }
+    stats.add("cases with values checked after up");
+    match generate(&read_shape(&conn).expect("read"), &b, &package(), &Decisions::default()) {
+        Ok(None) => {}
+        other => return Err(ctx(format!("generate after up is not Ok(None): {other:?}"))),
+    }
+
+    // Property 1: the database enforces B (on a database with no rows, so that no row is in the way).
+    let empty = database_at(&a, None, hand);
+    db::apply(&empty, &migration.up).map_err(|e| ctx(format!("up fails on a database with no rows: {e}")))?;
+    db::enforces(&empty, &b).map_err(|e| ctx(format!("after up, the database does not enforce B: {e}")))?;
+
+    // Property 2 and 3 on down.
+    let down_map = up_map.reversed();
+    let fill_down = a_default(&a);
+    let expected_down = model::migrate(&b, &after_up, &a, &down_map, &fill_down, true);
+    let Down::Statements(down) = &migration.down else {
+        let Down::Omitted(reason) = &migration.down else { unreachable!() };
+        stats.add("down omitted");
+        if !(reason.starts_with("the down would") || reason.starts_with("the down cannot write")) {
+            return Err(ctx(format!("the down is omitted for a reason that is not documented: {reason}")));
+        }
+        if expected_down.needs.is_empty() {
+            return Err(ctx(format!("the down is omitted ({reason}), and the model needs no value for it")));
+        }
+        return Ok(());
+    };
+    stats.add("down written");
+    if !expected_down.needs.is_empty() {
+        return Err(ctx(format!("the down is written, and the model needs values for {:?}", expected_down.needs)));
+    }
+    let prediction_down = model::predict(&a, &expected_down);
+    let any_loss = !migration.loses_on_up.is_empty() || !migration.loses_on_down.is_empty();
+    match db::apply(&conn, down) {
+        Err(error) => {
+            let arm = arm_of(&error, prediction_down)
+                .ok_or_else(|| ctx(format!("down fails: {error}; the model predicts {prediction_down:?}")))?;
+            if !any_loss {
+                return Err(ctx(format!("down fails ({error}), and neither direction lists a loss")));
+            }
+            stats.add(&arm_name(arm, "down"));
+            let differences = shape_differences(&conn, &b);
+            if !differences.is_empty() {
+                return Err(ctx(format!("a failed down leaves the database changed: {differences:?}")));
+            }
+        }
+        Ok(()) => {
+            if predicted_failure(prediction_down) {
+                return Err(ctx(format!("down passes, and the model predicts a failure: {prediction_down:?}")));
+            }
+            let differences = shape_differences(&conn, &a);
+            if !differences.is_empty() {
+                return Err(ctx(format!("the shape after down is not A: {differences:?}")));
+            }
+            let after_down = db::read_rows(&conn, &a);
+            let wrong = row_differences(&a, &expected_down, &after_down);
+            if !wrong.is_empty() {
+                return Err(ctx(format!("the values after down are not the model's: {wrong:#?}")));
+            }
+            let wrong = round_trip(&a, &b, &up_map, &migration, &rows, &after_down);
+            if !wrong.is_empty() {
+                return Err(ctx(format!("up then down changes values that neither direction lists as lost: {wrong:#?}")));
+            }
+            stats.add("cases with values checked after down");
+        }
+    }
+
+    // Property 3 for rows written with B: probe rows with null where B allows it.
+    let probed = database_at(&a, Some(&rows), hand);
+    db::apply(&probed, &migration.up).map_err(|e| ctx(format!("up fails on a second database at A: {e}")))?;
+    let probes = db::insert_probes(&probed, &b);
+    stats.add(&format!("probe rows: {}", probes.min(3)));
+    let before = db::read_rows(&probed, &b);
+    let expected = model::migrate(&b, &before, &a, &down_map, &fill_down, true);
+    let prediction = model::predict(&a, &expected);
+    match db::apply(&probed, down) {
+        Err(error) => {
+            let arm = arm_of(&error, prediction)
+                .ok_or_else(|| ctx(format!("down after probes fails: {error}; the model predicts {prediction:?}")))?;
+            stats.add(&format!("{} (after probe rows)", arm_name(arm, "down")));
+        }
+        Ok(()) => {
+            if predicted_failure(prediction) {
+                return Err(ctx(format!("down after probes passes, and the model predicts a failure: {prediction:?}")));
+            }
+            let after = db::read_rows(&probed, &a);
+            let wrong = row_differences(&a, &expected, &after);
+            if !wrong.is_empty() {
+                return Err(ctx(format!("the values after the down of probe rows are not the model's: {wrong:#?}")));
+            }
+            let wrong = kept_by_down(&a, &b, &down_map, &migration, &before, &after);
+            if !wrong.is_empty() {
+                return Err(ctx(format!("down changes values of the same kind that it does not list as lost: {wrong:#?}")));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// After up then down: each value of a field in both A and B that neither direction lists as lost is
+/// the original value, and each table of A that B keeps has its rows.
+fn round_trip(a: &Schema, b: &Schema, up: &Mapping, migration: &Migration, original: &Rows, after: &Rows) -> Vec<String> {
+    let mut out = Vec::new();
+    for (b_table, a_table) in &up.tables {
+        let (before, now) = (&original[a_table], &after[a_table]);
+        if before.len() != now.len() {
+            out.push(format!("{a_table}: {} rows before, {} after", before.len(), now.len()));
+            continue;
+        }
+        let b_fields = &collection_of(b, b_table).expect("b").fields;
+        for b_field in b_fields.keys() {
+            let Some((_, a_field)) = up.source_column(a, b_table, b_field) else { continue };
+            let lost = listed(&migration.loses_on_up, b_table, b_field)
+                || listed(&migration.loses_on_up, a_table, &a_field)
+                || listed(&migration.loses_on_down, a_table, &a_field)
+                || listed(&migration.loses_on_down, b_table, b_field);
+            if lost {
+                continue;
+            }
+            for (old, new) in before.iter().zip(now) {
+                if old.get(&a_field) != new.get(&a_field) {
+                    out.push(format!("{a_table}.{a_field} of {:?}: {:?} became {:?}", old["id"], old.get(&a_field), new.get(&a_field)));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Down keeps each value of a field whose kind it does not change, unless it lists the field as lost.
+fn kept_by_down(a: &Schema, b: &Schema, down: &Mapping, migration: &Migration, before: &Rows, after: &Rows) -> Vec<String> {
+    let mut out = Vec::new();
+    for (a_table, b_table) in &down.tables {
+        let (old_rows, new_rows) = (&before[b_table], &after[a_table]);
+        let a_fields = &collection_of(a, a_table).expect("a").fields;
+        let b_fields = &collection_of(b, b_table).expect("b").fields;
+        for (a_field, field) in a_fields {
+            let Some((_, b_field)) = down.source_column(b, a_table, a_field) else { continue };
+            if !Kind::of(field).same(&Kind::of(&b_fields[&b_field]))
+                || listed(&migration.loses_on_down, a_table, a_field)
+                || listed(&migration.loses_on_down, b_table, &b_field)
+            {
+                continue;
+            }
+            for (old, new) in old_rows.iter().zip(new_rows) {
+                if old.get(&b_field) != new.get(a_field) {
+                    out.push(format!("{a_table}.{a_field} of {:?}: {:?} became {:?}", old["id"], old.get(&b_field), new.get(a_field)));
+                }
+            }
+        }
+    }
+    out
+}
