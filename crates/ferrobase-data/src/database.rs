@@ -721,6 +721,8 @@ fn apply(conn: &Connection, schema: &Schema, hooks: &mut dyn Hooks, user: &User,
             new.extend(set);
             // Checked on the merged row too, before the hook: otherwise a user could give a row away. The
             // table still holds the old version of this row, and an `exists` on this table sees that version.
+            // A known limit of this part: in both checks a rule such as "no other row has my room and hour"
+            // finds the stored row itself, so it denies every update of the row (tests/database.rs, slots).
             allow(conn, schema, &collection, "update", spec.rules.update.as_ref(), &new, user)?;
             let mut new = run_hook(|| hooks.before_update(&collection, new, &old))?;
             normalize(spec, &mut new);

@@ -458,6 +458,22 @@ fn row(cells: &[(&str, Value)]) -> Row {
     cells.iter().map(|(name, value)| (name.to_string(), value.clone())).collect()
 }
 
+/// A client can send a number for a text field; the create rule sees it before the type check.
+#[test]
+fn a_candidate_value_of_another_kind_never_equals_the_other_column() {
+    let (schema, conn) = fixture();
+    insert(&conn, "members", &[("id", text("m9")), ("project", text("1")), ("level", Scalar::Int(1))]);
+    let same_project = rule(exists("members", vec![("project", field("project"))]));
+    assert!(candidate(&conn, &schema, &same_project, &alice(), &row(&[("project", Value::Text("1".into()))])));
+    assert!(!candidate(&conn, &schema, &same_project, &alice(), &row(&[("project", Value::Int(1))])));
+    assert!(!candidate(&conn, &schema, &same_project, &alice(), &row(&[("project", Value::Bool(true))])));
+    // a text for an integer column is not the number either
+    let same_level = rule(exists("members", vec![("level", field("rank"))]));
+    assert!(candidate(&conn, &schema, &same_level, &alice(), &row(&[("rank", Value::Int(1))])));
+    assert!(candidate(&conn, &schema, &same_level, &alice(), &row(&[("rank", Value::Real(1.0))])));
+    assert!(!candidate(&conn, &schema, &same_level, &alice(), &row(&[("rank", Value::Text("1".into()))])));
+}
+
 #[test]
 fn a_candidate_binds_its_fields_and_reads_the_other_table() {
     let (schema, conn) = fixture();
@@ -586,11 +602,56 @@ fn operand() -> impl Strategy<Value = Operand> {
     ]
 }
 
-/// An exists on one of `targets`, with 1 to 3 pairs over random columns.
+/// The note column whose values come from the same pool as the column of `target`: a pair of the two
+/// is often true.
+fn partner(target: &str, column: &str) -> Option<&'static str> {
+    match (target, column) {
+        ("members" | "notes", "user" | "owner") | ("projects", "name") => Some("owner"),
+        ("members" | "notes", "project") | ("projects", "id") => Some("project"),
+        ("members", "level") | ("notes", "rank") => Some("rank"),
+        ("members", "score") | ("notes", "weight") => Some("weight"),
+        ("members", "admin") | ("notes", "flag") => Some("flag"),
+        ("notes", "id") => Some("parent"),
+        ("notes", "parent") => Some("id"),
+        _ => None,
+    }
+}
+
+/// A pair that a row of `target` often satisfies: a column with a partner, against the partner (or,
+/// for a number, the note column of the other numeric kind), a value of the column's own pool, or (for
+/// a text column of users) the user's id.
+fn matching_pair(target: &'static str) -> impl Strategy<Value = (&'static str, Operand)> {
+    let paired: Vec<&'static str> = columns(target).iter().copied().filter(|column| partner(target, column).is_some()).collect();
+    proptest::sample::select(paired).prop_flat_map(move |column| {
+        let own = partner(target, column).expect("a column with a partner");
+        let user_id = u32::from(own == "owner");
+        // an integer column against a real one, and the reverse: a guarded pair that is often true
+        let (cross, numeric) = match own {
+            "rank" => ("weight", 2),
+            "weight" => ("rank", 2),
+            _ => (own, 0),
+        };
+        prop_oneof![
+            3 => Just(field(own)),
+            numeric => Just(field(cross)),
+            2 => cell(column).prop_map(literal),
+            user_id => Just(Operand::User(UserValue::Id)),
+        ]
+        .prop_map(move |operand| (column, operand))
+    })
+}
+
+/// An exists on one of `targets`: a third of them with 1 to 3 pairs over random columns and operands,
+/// the others with 1 pair (or, for a third of them, 2) that rows often satisfy (`matching_pair`), so that an exists is often true.
 fn exists_node(targets: &'static [&'static str]) -> impl Strategy<Value = RuleTree> {
     proptest::sample::select(targets).prop_flat_map(|target| {
-        proptest::collection::vec((proptest::sample::select(columns(target)), operand()), 1..=3)
-            .prop_map(move |pairs| exists(target, pairs))
+        let random = proptest::collection::vec((proptest::sample::select(columns(target)), operand()), 1..=3).boxed();
+        let matching = prop_oneof![
+            2 => proptest::collection::vec(matching_pair(target), 1..=1),
+            1 => proptest::collection::vec(matching_pair(target), 2..=2),
+        ]
+        .boxed();
+        prop_oneof![1 => random, 2 => matching].prop_map(move |pairs| exists(target, pairs))
     })
 }
 
@@ -732,6 +793,33 @@ proptest! {
         let tables = BTreeMap::from([("members", members.as_slice()), ("notes", notes.as_slice()), ("projects", projects.as_slice())]);
         prop_assert_eq!(before, model(&tree, &cells, &tables, &user), "tree: {:?}", tree);
     }
+
+    /// A client's candidate row can hold a value of another kind than its field (a number for a text
+    /// relation): the create rule runs before the type check. Such a row cannot be stored, so the
+    /// candidate form is compared with the model only: by `eq`, values of different kinds are never equal.
+    #[test]
+    fn a_candidate_with_values_of_another_kind_gives_the_answer_of_the_model(
+        tree in rule_tree(&["members", "notes", "projects"]),
+        user in calling_user(),
+        members in table("members", "m", 0..=4),
+        notes in table("notes", "n", 0..=3),
+        projects in table("projects", "p", 0..=2),
+        new in any_cells("notes"),
+    ) {
+        let (schema, conn) = populated(&members, &notes, &projects);
+        let rule = rule(tree.clone());
+        let mut cells = BTreeMap::from([("id".to_string(), text("c"))]);
+        cells.extend(NOTE_COLUMNS[1..].iter().map(ToString::to_string).zip(new));
+        let answer = candidate(&conn, &schema, &rule, &user, &to_row(&cells));
+        let tables = BTreeMap::from([("members", members.as_slice()), ("notes", notes.as_slice()), ("projects", projects.as_slice())]);
+        prop_assert_eq!(answer, model(&tree, &cells, &tables, &user), "tree: {:?}, row: {:?}", tree, cells);
+    }
+}
+
+/// A candidate row of the collection whose values are, for a quarter of the fields, any scalar: often
+/// of another kind than the field.
+fn any_cells(collection: &'static str) -> impl Strategy<Value = Vec<Scalar>> {
+    columns(collection)[1..].iter().map(|column| prop_oneof![3 => cell(column), 1 => scalar().boxed()].boxed()).collect::<Vec<_>>()
 }
 
 /// The share of each pair form in 1000 rules of the differential strategy: both forms, and the false
@@ -753,4 +841,47 @@ fn the_rule_strategy_gives_plain_guarded_and_false_pairs() {
     }
     eprintln!("pairs in 1000 rules: {plain} plain, {guarded} guarded, {never} false");
     assert!(plain >= 300 && guarded >= 300 && never >= 100, "{plain} plain, {guarded} guarded, {never} false");
+}
+
+/// The `exists` nodes of a tree.
+fn exists_of(tree: &RuleTree) -> Vec<&Exists> {
+    match tree {
+        RuleTree::Condition(_) => Vec::new(),
+        RuleTree::Exists(node) => vec![node],
+        RuleTree::And(items) | RuleTree::Or(items) => items.iter().flat_map(exists_of).collect(),
+        RuleTree::Not(inner) => exists_of(inner),
+    }
+}
+
+/// The share of true `exists` in the cases of the differential property: over 1000 generated cases,
+/// each (note, exists node) pair is evaluated with the model. Both outcomes must be common, or the
+/// property checks little.
+#[test]
+fn the_differential_strategy_makes_an_exists_true_and_false_often() {
+    use proptest::strategy::ValueTree;
+    let mut runner = proptest::test_runner::TestRunner::deterministic();
+    let strategy = (
+        rule_tree(&["members", "notes", "projects"]),
+        calling_user(),
+        table("members", "m", 0..=4),
+        table("notes", "n", 1..=4),
+        table("projects", "p", 0..=2),
+    );
+    let (mut yes, mut no) = (0_usize, 0_usize);
+    for _ in 0..1000 {
+        let (tree, user, members, notes, projects) = strategy.new_tree(&mut runner).unwrap().current();
+        let tables = BTreeMap::from([("members", members.as_slice()), ("notes", notes.as_slice()), ("projects", projects.as_slice())]);
+        for node in exists_of(&tree) {
+            for row in &notes {
+                if model(&RuleTree::Exists(node.clone()), row, &tables, &user) {
+                    yes += 1;
+                } else {
+                    no += 1;
+                }
+            }
+        }
+    }
+    let total = yes + no;
+    eprintln!("exists evaluations: {yes} true, {no} false");
+    assert!(yes * 100 >= total * 15 && no * 100 >= total * 15, "{yes} true, {no} false");
 }

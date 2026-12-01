@@ -2022,3 +2022,70 @@ fn a_rule_with_exists_runs_one_select_for_each_check_and_a_pure_rule_none() {
     assert_eq!(rule_queries(&run(alice(), note_set("n1", &[("title", "b")]))), 2);
     assert_eq!(rule_queries(&run(alice(), team_remove("notes", "n1"))), 1);
 }
+
+// ---- A rule whose exists reads its own collection: "no double booking" ----
+
+fn slots_schema() -> Schema {
+    let free =
+        r#"{"not":{"exists":{"collection":"slots","where":[[{"other":"room"},{"field":"room"}],[{"other":"hour"},{"field":"hour"}]]}}}"#;
+    let json = format!(
+        r#"{{"formatVersion":2,"collections":{{
+            "slots":{{"fields":{{"room":{{"type":"text","required":true}},"hour":{{"type":"int","required":true}},"label":{{"type":"text","required":false}}}},
+                "indexes":[],"rules":{{"read":{{"and":[]}},"create":{free},"update":{free},"delete":{{"and":[]}}}}}}}}}}"#
+    );
+    Schema::from_compiled(&PackageName::parse("book").unwrap(), &json).unwrap()
+}
+
+fn slots() -> CollectionName {
+    CollectionName::parse("book/slots").unwrap()
+}
+
+fn slot(id: &str, room: &str, hour: i64) -> Op {
+    Op::Insert { collection: slots(), row: values(&[("id", text(id)), ("room", text(room)), ("hour", Value::Int(hour))]) }
+}
+
+fn slot_ids(db: &Database) -> Vec<Value> {
+    db.query(&alice(), &slots(), None).unwrap().rows.into_iter().map(|row| row["id"].clone()).collect()
+}
+
+fn open_slots(dir: &Path) -> Database {
+    let db = Database::open(&dir.join("data"), slots_schema(), Options::default()).unwrap();
+    create_tables(&db, &support::ddl(&slots_schema()));
+    db
+}
+
+#[test]
+fn a_create_rule_that_reads_its_own_collection_sees_the_stored_rows_and_not_the_new_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_slots(dir.path());
+    // a free slot: the new row does not see itself, although after the insert it exists
+    db.write(&alice(), vec![slot("s1", "a", 9)]).unwrap();
+    // the same room and hour again is denied; another hour passes
+    let error = db.write(&alice(), vec![slot("s2", "a", 9)]).unwrap_err();
+    assert_eq!(error, WriteError::RuleDenied { collection: slots(), op: "create" });
+    db.write(&alice(), vec![slot("s3", "a", 10)]).unwrap();
+    // in one batch the second insert sees the first one's row: the batch fails and stores nothing
+    let error = db.write(&alice(), vec![slot("s4", "b", 9), slot("s5", "b", 9)]).unwrap_err();
+    assert_eq!(error, WriteError::RuleDenied { collection: slots(), op: "create" });
+    assert_eq!(slot_ids(&db), vec![text("s1"), text("s3")]);
+}
+
+/// A known limit of this part: an update rule checks the stored row and the merged row, and an `exists`
+/// on the rule's own collection sees the stored (old) version of the same row in both checks. So "no other slot has my room and hour" is false for every
+/// stored slot, and the rule denies every update, also of another field or to a free slot. A rule
+/// cannot yet say "another row than this one" (no `ne` on the other row's id in a pair).
+#[test]
+fn an_update_rule_that_reads_its_own_collection_sees_the_old_version_of_the_same_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_slots(dir.path());
+    db.write(&alice(), vec![slot("s1", "a", 9)]).unwrap();
+    let update = |set: Row| db.write(&alice(), vec![Op::Update { collection: slots(), id: "s1".into(), set }]).unwrap_err();
+    let denied = WriteError::RuleDenied { collection: slots(), op: "update" };
+    assert_eq!(update(values(&[("label", text("standup"))])), denied, "another field, same room and hour");
+    assert_eq!(update(values(&[("hour", Value::Int(11))])), denied, "a free hour");
+    let stored = db.query(&alice(), &slots(), None).unwrap().rows;
+    assert_eq!(
+        (stored[0]["label"].clone(), stored[0]["hour"].clone(), stored[0]["_version"].clone()),
+        (Value::Null, Value::Int(9), Value::Int(1))
+    );
+}
