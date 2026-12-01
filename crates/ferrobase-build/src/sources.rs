@@ -91,11 +91,12 @@ fn package_name(specifier: &str) -> Option<&str> {
     }
     let mut parts = specifier.splitn(3, '/');
     let first = parts.next()?;
+    let name_part = |part: &str| !part.is_empty() && part != "." && part != "..";
     if first.starts_with('@') {
         let second = parts.next()?;
-        Some(&specifier[..first.len() + 1 + second.len()])
+        (first.len() > 1 && name_part(second)).then(|| &specifier[..first.len() + 1 + second.len()])
     } else {
-        Some(first)
+        name_part(first).then_some(first)
     }
 }
 
@@ -259,6 +260,12 @@ mod tests {
         assert_eq!(package_name("./a.png"), None);
         assert_eq!(package_name("../a.png"), None);
         assert_eq!(package_name("/abs/a.png"), None);
+        // `.` and `..` are no package names, also as the second part of a scope.
+        assert_eq!(package_name("@babel/.."), None);
+        assert_eq!(package_name("@babel/."), None);
+        assert_eq!(package_name("@babel//x"), None);
+        assert_eq!(package_name("@/x"), None);
+        assert_eq!(package_name("pkg//x"), Some("pkg"));
     }
 
     #[test]

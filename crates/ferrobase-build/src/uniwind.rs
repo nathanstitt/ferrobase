@@ -310,6 +310,34 @@ async fn bundle(package: &Path) -> Result<String, BuildError> {
         .ok_or_else(|| fail("no chunk".into()))
 }
 
+/// The most console lines, and bytes of them, that a run keeps; a further line is dropped.
+const MAX_LOG_LINES: usize = 1000;
+const MAX_LOG_BYTES: usize = 256 * 1024;
+/// The note that stands in the log where lines were dropped, once.
+const LOG_LIMIT_NOTE: &str = "console output passed the limit of 1000 lines or 256 KiB; the lines after it are dropped";
+/// The most refused reads that a run keeps (the first is the error; the rest only repeat it).
+const MAX_REFUSED: usize = 64;
+
+/// Adds `text` to `lines` unless the log holds `max_lines` lines or `max_bytes` bytes: then one note
+/// is added, and every further line is dropped.
+fn push_bounded(lines: &mut Vec<String>, text: String, max_lines: usize, max_bytes: usize) {
+    if lines.last().is_some_and(|last| last == LOG_LIMIT_NOTE) {
+        return;
+    }
+    let bytes: usize = lines.iter().map(String::len).sum();
+    if lines.len() >= max_lines || bytes + text.len() > max_bytes {
+        lines.push(LOG_LIMIT_NOTE.to_string());
+    } else {
+        lines.push(text);
+    }
+}
+
+fn push_refusal(refused: &mut Vec<Refusal>, refusal: Refusal) {
+    if refused.len() < MAX_REFUSED {
+        refused.push(refusal);
+    }
+}
+
 /// The state behind the host functions of one run.
 struct Host {
     app: PathBuf,
@@ -378,7 +406,7 @@ impl Host {
                     Err(refusal) => {
                         // A missing file is no refusal: uniwind asks whether its artifact exists.
                         if refusal.reason != "does not exist" {
-                            refused.borrow_mut().push(refusal);
+                            push_refusal(&mut refused.borrow_mut(), refusal);
                         }
                         None
                     }
@@ -434,7 +462,7 @@ impl Host {
         globals.set(
             "__log",
             Function::new(ctx.clone(), move |text: String| {
-                log.borrow_mut().push(strip_ansi(&text));
+                push_bounded(&mut log.borrow_mut(), strip_ansi(&text), MAX_LOG_LINES, MAX_LOG_BYTES);
             })?,
         )?;
         ctx.eval::<(), _>(PRELUDE)
@@ -617,6 +645,34 @@ mod tests {
         }
         let error = Host::dependencies(&app, &none, "@import './.env';", ".").unwrap_err();
         assert!(error.contains(".env") && error.contains("hidden"), "{error}");
+    }
+
+    #[test]
+    fn console_lines_are_bounded_and_one_note_says_so() {
+        let mut lines = Vec::new();
+        for i in 0..10 {
+            push_bounded(&mut lines, format!("line {i}"), 3, 1000);
+        }
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert_eq!(&lines[..3], ["line 0", "line 1", "line 2"]);
+        assert_eq!(lines[3], LOG_LIMIT_NOTE);
+        // The byte limit counts too.
+        let mut lines = Vec::new();
+        for _ in 0..10 {
+            push_bounded(&mut lines, "x".repeat(40), 100, 100);
+        }
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert_eq!(lines[2], LOG_LIMIT_NOTE);
+    }
+
+    #[test]
+    fn refused_reads_are_bounded() {
+        let mut refused = Vec::new();
+        for i in 0..(MAX_REFUSED + 10) {
+            push_refusal(&mut refused, Refusal { path: format!("f{i}"), reason: "x".into() });
+        }
+        assert_eq!(refused.len(), MAX_REFUSED);
+        assert_eq!(refused[0].path, "f0");
     }
 
     #[test]

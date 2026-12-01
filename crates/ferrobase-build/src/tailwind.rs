@@ -195,6 +195,25 @@ fn scan_sources(app: &Path, compiler: &tailwind::Compiler, file: &str) -> Result
     Ok(entries)
 }
 
+/// Whether the class scanner writes debug logs for this `DEBUG` value: the rule of `tailwind-scanner`
+/// (`SHOULD_TRACE`), which then creates `./.tailwindcss/logs` in the current directory.
+fn scanner_writes_logs(debug: Option<&str>) -> bool {
+    debug.is_some_and(|value| value == "*" || (value.contains("tailwindcss:oxide") && !value.contains("-tailwindcss:oxide")))
+}
+
+/// The scanner has no option to turn its logging off, and the build must not write outside its output,
+/// so a `DEBUG` that turns the logs on is an error.
+fn check_scanner_environment(debug: Option<&str>, file: &str) -> Result<(), BuildError> {
+    if scanner_writes_logs(debug) {
+        return Err(BuildError::Tailwind {
+            file: file.to_string(),
+            reason: "the environment variable DEBUG makes the class scanner write log files into the current directory; unset DEBUG for the build"
+                .into(),
+        });
+    }
+    Ok(())
+}
+
 /// The CSS of the Tailwind entry `entry` (a canonical file of the app) for the class names of the app's
 /// sources, before `optimize`: what `@tailwindcss/node`'s compile and `build` give. `overlay` holds
 /// files that exist only in memory (uniwind's artifact).
@@ -213,6 +232,7 @@ pub(crate) fn compile_entry(app: &Path, entry: &Path, overlay: &BTreeMap<PathBuf
         return Err(fail("@plugin and @config are not supported in this version: they run JavaScript of a package".into()));
     }
     let sources = scan_sources(app, &compiler, &file)?;
+    check_scanner_environment(std::env::var("DEBUG").ok().as_deref(), &file)?;
     let mut candidates = tailwindcss_oxide::Scanner::new(sources).scan();
     candidates.sort();
     candidates.dedup();
@@ -267,6 +287,29 @@ pub(crate) fn plain_css(app: &Path, entry: &Path, minify: bool) -> Result<String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_scanners_debug_logs_are_found_by_the_scanners_own_rule() {
+        for (value, on) in [
+            ("*", true),
+            ("tailwindcss:oxide", true),
+            ("a,tailwindcss:oxide:x", true),
+            ("-tailwindcss:oxide", false),
+            ("*,-tailwindcss:oxide", false),
+            ("express:*", false),
+            ("", false),
+        ] {
+            // The scanner's `SHOULD_TRACE`: `*`, or a value with the name and without its negation.
+            assert_eq!(scanner_writes_logs(Some(value)), on, "{value}");
+        }
+        assert!(!scanner_writes_logs(None));
+        let error = check_scanner_environment(Some("*"), "global.css").unwrap_err();
+        assert!(
+            matches!(&error, BuildError::Tailwind { file, reason } if file == "global.css" && reason.contains("unset DEBUG")),
+            "{error}"
+        );
+        assert!(check_scanner_environment(Some("x"), "global.css").is_ok());
+    }
 
     #[test]
     fn an_import_of_a_package_is_found_with_either_quote_and_not_in_a_comment() {
