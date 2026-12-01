@@ -1,7 +1,7 @@
 //! The web SPA build of a One app (onestack.dev), ported from the Vite build that One runs.
 use std::{
     borrow::Cow,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -10,9 +10,9 @@ use rolldown::{
     Bundler, BundlerOptions, BundlerTransformOptions, ChunkFilenamesOutputOption, Either, InputItem, JsxOptions, OutputFormat, Platform,
     RawMinifyOptions,
     plugin::{
-        __inner::Pluginable, HookLoadArgs, HookLoadOutput, HookLoadReturn, HookResolveIdArgs, HookResolveIdOutput, HookResolveIdReturn,
-        HookTransformArgs, HookTransformOutput, HookTransformReturn, HookUsage, Plugin, PluginContext, PluginContextResolveOptions,
-        SharedLoadPluginContext, SharedTransformPluginContext,
+        __inner::Pluginable, HookBuildEndArgs, HookLoadArgs, HookLoadOutput, HookLoadReturn, HookNoopReturn, HookResolveIdArgs,
+        HookResolveIdOutput, HookResolveIdReturn, HookTransformArgs, HookTransformOutput, HookTransformReturn, HookUsage, Plugin,
+        PluginContext, PluginContextResolveOptions, SharedLoadPluginContext, SharedTransformPluginContext,
     },
 };
 use rolldown_common::{Output, RollupPreRenderedChunk, TsConfig};
@@ -20,20 +20,29 @@ use rolldown_error::{BuildDiagnostic, DiagnosticOptions};
 
 use tracing::Instrument;
 
+use crate::assets::{AssetSink, CODE_EXTENSIONS, extension, is_asset_extension};
+use crate::css;
 use crate::env::{BuildEnv, DefinedNames, EnvReport, PublicEnv, client_defines, scan_env_uses};
 use crate::error::{BuildError, io};
+use crate::public::copy_public;
 use crate::resolve::{Tsconfig, explain_unresolved, web_resolve_options};
 use crate::routes::{RouteScan, chunk_name, route_table_files, route_table_module, scan_routes};
 
 const ENTRY: &str = "virtual:one-entry";
 const ENTRY_RESOLVED: &str = "\0virtual:one-entry";
-const ASSET_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "svg", "ttf", "otf", "woff", "woff2"];
 
 /// What a web build wrote, relative to the output directory, and what Rolldown warned about.
+///
+/// `files` lists every written file once; the other lists are subsets of it.
 #[derive(Debug, Default)]
 pub struct WebOutput {
     /// The files written, sorted, with `/` as separator.
     pub files: Vec<String>,
+    /// The stylesheets in link order, as paths relative to the output (`assets/app-<hash>.css`); all of them
+    /// are in `files`. Part 5a writes none (no CSS import) or one: all the app's CSS in import order.
+    pub stylesheets: Vec<String>,
+    /// The files copied from `public/`, as paths relative to the output, sorted; all of them are in `files`.
+    pub public_files: Vec<String>,
     /// One line for each Rolldown warning that does not stop the build.
     pub warnings: Vec<String>,
     /// The public env values that the bundle defines, `(name, value)`, sorted by name. The build id hashes them.
@@ -73,28 +82,6 @@ pub fn one_artifact_stub(url_path: &str) -> Option<&'static str> {
     }
 }
 
-/// Ports the Vite asset pipeline: `<name>-<content hash>.<ext>`. The same content gives the same name.
-fn asset_file_name(stem: &str, ext: &str, bytes: &[u8]) -> String {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    bytes.hash(&mut hasher);
-    format!("{stem}-{:016x}.{ext}", hasher.finish())
-}
-
-/// Copies an imported asset to `<out>/assets/<name>-<hash>.<ext>` and returns its file name.
-/// Rolldown's `Asset` module type gives a URL relative to the chunk, which a page at `/second` cannot use,
-/// so the module exports an absolute URL instead.
-fn emit_asset(file: &Path, out: &Path) -> Result<String, BuildError> {
-    let bytes = std::fs::read(file).map_err(io("read", file))?;
-    let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("asset");
-    let ext = file.extension().and_then(|s| s.to_str()).unwrap_or("bin");
-    let name = asset_file_name(stem, ext, &bytes);
-    std::fs::create_dir_all(out.join("assets")).map_err(io("create", out.join("assets")))?;
-    let target = out.join("assets").join(&name);
-    std::fs::write(&target, bytes).map_err(io("write", target))?;
-    Ok(name)
-}
-
 fn json_string(text: &str) -> String {
     serde_json::to_string(text).expect("a string always serializes")
 }
@@ -111,10 +98,18 @@ fn app_name(app: &Path) -> String {
 #[derive(Debug)]
 struct OneEntryPlugin {
     app: PathBuf,
-    out: PathBuf,
     /// The source of `virtual:one-entry`: One's route table and `createApp`.
     entry_code: String,
-    assets: Arc<Mutex<Vec<String>>>,
+    /// The assets of this build, imported from code.
+    assets: Arc<AssetSink>,
+    /// The CSS files that code imports (ids, as Rolldown resolved them), each loaded as an empty module.
+    css_files: Arc<Mutex<BTreeSet<String>>>,
+    /// The ids that the import order starts from: the entry, then each route file in route order.
+    roots: Vec<String>,
+    /// The CSS files in import order, set when the module graph is complete.
+    css_order: Arc<Mutex<Vec<String>>>,
+    /// The imports that this version refuses (styles, queries, file types), with the key to sort them by.
+    unsupported: Arc<Mutex<Vec<(String, BuildError)>>>,
     /// The imports of server code that were refused: `(importer relative to the app, import as written)`.
     refused: Arc<Mutex<Vec<(String, String)>>>,
     /// The app's tsconfig, for the message of an import that does not resolve.
@@ -138,12 +133,54 @@ impl OneEntryPlugin {
         anyhow::anyhow!(error)
     }
 
+    /// Records an import that this version does not support and makes the hook fail.
+    fn unsupported(&self, importer: &str, specifier: &str, reason: &str) -> anyhow::Error {
+        let importer = display_name(&self.app, Path::new(importer));
+        let error = BuildError::UnsupportedImport { importer: importer.clone(), import: specifier.to_string(), reason: reason.to_string() };
+        let message = error.to_string();
+        self.unsupported.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((format!("{importer}\0{specifier}"), error));
+        anyhow::anyhow!(message)
+    }
+
+    /// The imports of style and asset files that this version refuses, from the specifier alone.
+    fn check_specifier(&self, importer: &str, specifier: &str) -> Result<(), anyhow::Error> {
+        let (path, query) = split_query(specifier);
+        let ext = extension(path);
+        if matches!(ext.as_str(), "scss" | "sass" | "less" | "styl" | "stylus") {
+            return Err(self.unsupported(
+                importer,
+                specifier,
+                &format!("the .{ext} format is not supported in this version; use plain CSS"),
+            ));
+        }
+        if path.to_ascii_lowercase().ends_with(".module.css") {
+            return Err(self.unsupported(
+                importer,
+                specifier,
+                "CSS modules are not supported in this version; import plain CSS for its side effects",
+            ));
+        }
+        if (ext == "css" || is_asset_extension(&ext)) && matches!(query, "inline" | "raw") {
+            return Err(self.unsupported(
+                importer,
+                specifier,
+                &format!("the ?{query} form is not supported in this version; ?url gives the file's URL"),
+            ));
+        }
+        Ok(())
+    }
+
     /// A package's server file: `<app>/packages/<name>/server.<ext>`.
     fn is_server_file(&self, id: &str) -> bool {
         let Ok(rest) = Path::new(id).strip_prefix(&self.app) else { return false };
         let parts: Vec<_> = rest.components().map(|c| c.as_os_str().to_string_lossy()).collect();
         parts.len() == 3 && parts[0] == "packages" && Path::new(&*parts[2]).file_stem().is_some_and(|stem| stem == "server")
     }
+}
+
+/// An id or specifier split at its first `?`: the path, and the query (empty when there is none).
+fn split_query(id: &str) -> (&str, &str) {
+    id.split_once('?').unwrap_or((id, ""))
 }
 
 /// A path relative to the app, with `/`, as errors name files.
@@ -187,9 +224,29 @@ impl Plugin for OneEntryPlugin {
             return Err(self.refuse(importer, args.specifier));
         }
         let app_code = is_app_code(&self.app, importer);
+        self.check_specifier(importer, args.specifier)?;
         let options = PluginContextResolveOptions { import_kind: args.kind, skip_self: true, ..Default::default() };
-        match ctx.resolve(args.specifier, Some(importer), Some(options)).await? {
+        // `file.css?url` and `image.png?url`: the file's URL. The id keeps the query so that `load` sees it.
+        let (path, query) = split_query(args.specifier);
+        let url_form = query == "url" && (extension(path) == "css" || is_asset_extension(&extension(path)));
+        let specifier = if url_form { path } else { args.specifier };
+        match ctx.resolve(specifier, Some(importer), Some(options)).await? {
             Ok(resolved) if self.is_server_file(resolved.id.as_str()) => Err(self.refuse(importer, args.specifier)),
+            Ok(resolved) if url_form => Ok(Some(HookResolveIdOutput::from_id(format!("{}?url", resolved.id)))),
+            Ok(resolved) if app_code => {
+                let ext = extension(resolved.id.as_str());
+                if !ext.is_empty() && ext != "css" && !is_asset_extension(&ext) && !CODE_EXTENSIONS.contains(&ext.as_str()) {
+                    return Err(self.unsupported(
+                        importer,
+                        args.specifier,
+                        &format!(
+                            "the file type .{ext} is not supported; the build bundles code, plain CSS and these assets: {}",
+                            crate::assets::ASSET_EXTENSIONS.join(", ")
+                        ),
+                    ));
+                }
+                Ok(None)
+            }
             Ok(_) => Ok(None),
             // A library's own unresolved import stays Rolldown's to report.
             Err(_) if !app_code => Ok(None),
@@ -206,14 +263,25 @@ impl Plugin for OneEntryPlugin {
         if self.is_server_file(args.id) {
             return Err(self.refuse("(no importer)", args.id));
         }
-        let path = Path::new(args.id);
-        let is_asset = path.extension().and_then(|e| e.to_str()).is_some_and(|e| ASSET_EXTENSIONS.contains(&e));
-        if is_asset {
-            let name = emit_asset(path, &self.out)?;
-            // A poisoned list holds plain names, so its content is still usable.
-            self.assets.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(format!("assets/{name}"));
+        let (file, query) = split_query(args.id);
+        let ext = extension(file);
+        if !args.id.starts_with('\0') && (ext == "css" || is_asset_extension(&ext)) {
+            if ext == "css" && query.is_empty() {
+                // Out of the JS graph: the stylesheet is built from the list of files, after the bundle.
+                self.css_files.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(file.to_string());
+                return Ok(Some(HookLoadOutput {
+                    code: "export {}".into(),
+                    module_type: Some(rolldown_common::ModuleType::Js),
+                    ..Default::default()
+                }));
+            }
+            let name = self.assets.emit(Path::new(file))?;
             let url = json_string(&format!("/assets/{name}"));
-            return Ok(Some(HookLoadOutput { code: format!("export default {url}").into(), ..Default::default() }));
+            return Ok(Some(HookLoadOutput {
+                code: format!("export default {url}").into(),
+                module_type: Some(rolldown_common::ModuleType::Js),
+                ..Default::default()
+            }));
         }
         if args.id != ENTRY_RESOLVED {
             return Ok(None);
@@ -240,8 +308,33 @@ impl Plugin for OneEntryPlugin {
         Ok(Some(HookTransformOutput { code: Some(code), ..Default::default() }))
     }
 
+    /// The CSS files in import order: depth-first through the static imports, from the entry, then from
+    /// each route file in route order, each file once, at its first place. A file that no walk reached
+    /// (a dynamic import of a module that is no route) follows, sorted by path.
+    async fn build_end(&self, ctx: &PluginContext, _args: Option<&HookBuildEndArgs<'_>>) -> HookNoopReturn {
+        let css = self.css_files.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        let mut order: Vec<String> = Vec::new();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        for root in &self.roots {
+            let mut stack = vec![root.clone()];
+            while let Some(id) = stack.pop() {
+                if !seen.insert(id.clone()) {
+                    continue;
+                }
+                if css.contains(&id) {
+                    order.push(id);
+                } else if let Some(info) = ctx.get_module_info(&id) {
+                    stack.extend(info.imported_ids.iter().rev().map(ToString::to_string));
+                }
+            }
+        }
+        order.extend(css.into_iter().filter(|id| !seen.contains(id)));
+        *self.css_order.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = order;
+        Ok(())
+    }
+
     fn register_hook_usage(&self) -> HookUsage {
-        HookUsage::ResolveId | HookUsage::Load | HookUsage::Transform
+        HookUsage::ResolveId | HookUsage::Load | HookUsage::Transform | HookUsage::BuildEnd
     }
 }
 
@@ -358,7 +451,10 @@ fn failure(diagnostics: &[BuildDiagnostic], app: &Path) -> BuildError {
 
 struct Bundled {
     output: rolldown::BundleOutput,
-    assets: Vec<String>,
+    /// The assets that code imported.
+    assets: Arc<AssetSink>,
+    /// The CSS files that code imports, in import order.
+    css_files: Vec<String>,
     /// One warning for each env name of app code that is not defined.
     env_warnings: Vec<String>,
 }
@@ -385,16 +481,24 @@ async fn bundle(
     public: &PublicEnv,
 ) -> Result<Result<Bundled, Vec<BuildDiagnostic>>, BuildError> {
     clear_output(out)?;
-    let assets = Arc::new(Mutex::new(Vec::new()));
+    let assets = Arc::new(AssetSink::new(out));
+    let css_files = Arc::new(Mutex::new(BTreeSet::new()));
+    let css_order = Arc::new(Mutex::new(Vec::new()));
+    let unsupported = Arc::new(Mutex::new(Vec::new()));
     let refused = Arc::new(Mutex::new(Vec::new()));
     let unresolved = Arc::new(Mutex::new(Vec::new()));
     let env_report = Arc::new(Mutex::new(EnvReport::default()));
     let defines = client_defines(&app_name(app), public);
     let plugin = Pluginable::new(OneEntryPlugin {
         app: app.to_path_buf(),
-        out: out.to_path_buf(),
         entry_code: route_table_module(&scan.routes),
         assets: assets.clone(),
+        css_files: css_files.clone(),
+        roots: std::iter::once(ENTRY_RESOLVED.to_string())
+            .chain(scan.routes.iter().flat_map(|r| std::iter::once(&r.file).chain(&r.fallback)).map(|f| app.join(f).display().to_string()))
+            .collect(),
+        css_order: css_order.clone(),
+        unsupported: unsupported.clone(),
         refused: refused.clone(),
         tsconfig: tsconfig.cloned(),
         unresolved: unresolved.clone(),
@@ -410,6 +514,11 @@ async fn bundle(
     if let Some((importer, import)) = refused.into_iter().next() {
         return Err(BuildError::ServerCodeImported { importer, import });
     }
+    let mut unsupported = std::mem::take(&mut *unsupported.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    unsupported.sort_by(|a, b| a.0.cmp(&b.0));
+    if let Some((_, error)) = unsupported.into_iter().next() {
+        return Err(error);
+    }
     let env_report = env_report.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(error) = env_report.error() {
         return Err(error);
@@ -423,7 +532,8 @@ async fn bundle(
     Ok(match result {
         Ok(output) => Ok(Bundled {
             output,
-            assets: assets.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone(),
+            assets: assets.clone(),
+            css_files: css_order.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone(),
             env_warnings: env_report.warnings(),
         }),
         Err(errors) => Err(errors.into_vec()),
@@ -524,13 +634,28 @@ async fn build_web_in_span(app: &Path, out: &Path, minify: bool, env: &BuildEnv)
     warnings.extend(bundled.env_warnings);
     warnings.extend(component_warnings(app, &scan, &bundled.output.assets));
     let chunk_names: Vec<String> = bundled.output.assets.iter().map(|a| a.filename().to_string()).collect();
-    write_html(&out, &chunk_names, &[])?;
     let mut files = vec!["index.html".to_string()];
     files.extend(chunk_names.iter().map(|name| format!("assets/{name}")));
-    files.extend(bundled.assets);
+    // One stylesheet for the whole app, in import order; none when no CSS is imported.
+    let css_files: Vec<PathBuf> = bundled.css_files.iter().map(|f| canonical(f)).collect();
+    let mut stylesheets = Vec::new();
+    if let Some(sheet) = css::bundle_css(app, &css_files, minify, &bundled.assets)? {
+        let name = bundled.assets.emit_bytes("app", "css", sheet.0.as_bytes())?;
+        stylesheets.push(format!("assets/{name}"));
+    }
+    let hrefs: Vec<String> = stylesheets.iter().map(|s| format!("/{s}")).collect();
+    write_html(&out, &chunk_names, &hrefs)?;
+    files.extend(bundled.assets.files());
+    let public_files = copy_public(app, &out)?;
+    files.extend(public_files.iter().cloned());
     files.sort();
     files.dedup();
-    Ok(WebOutput { files, warnings, public_env: public.pairs() })
+    Ok(WebOutput { files, stylesheets, public_files, warnings, public_env: public.pairs() })
+}
+
+/// The canonical form of a path, or the path as it is when it cannot be made canonical.
+fn canonical(path: &str) -> PathBuf {
+    Path::new(path).canonicalize().unwrap_or_else(|_| PathBuf::from(path))
 }
 
 #[cfg(test)]
@@ -592,25 +717,6 @@ mod tests {
         assert_eq!(app_name(&app), "my-app");
         std::fs::write(app.join("package.json"), "{\"name\": \"notes-app\"}").unwrap();
         assert_eq!(app_name(&app), "notes-app");
-    }
-
-    #[test]
-    fn asset_names_have_name_hash_and_extension_and_follow_the_content() {
-        let a = asset_file_name("logo", "png", b"one");
-        assert_eq!(a, asset_file_name("logo", "png", b"one"));
-        assert_ne!(a, asset_file_name("logo", "png", b"two"));
-        let hash = a.strip_prefix("logo-").unwrap().strip_suffix(".png").unwrap();
-        assert_eq!(hash.len(), 16);
-        assert!(hash.chars().all(|c| c.is_ascii_hexdigit()));
-    }
-
-    #[test]
-    fn emit_asset_writes_the_named_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let src = dir.path().join("logo.svg");
-        std::fs::write(&src, "<svg/>").unwrap();
-        let name = emit_asset(&src, dir.path()).unwrap();
-        assert_eq!(std::fs::read(dir.path().join("assets").join(&name)).unwrap(), b"<svg/>");
     }
 
     #[test]

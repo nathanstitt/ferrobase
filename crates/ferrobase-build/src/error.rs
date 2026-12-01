@@ -120,6 +120,38 @@ pub enum BuildError {
         /// The target, relative to the app (`../shared/*`).
         target: String,
     },
+    /// A CSS file has a syntax error, an `@import` that does not resolve, or a `url()` that names a
+    /// file that is missing, outside the app or of a type that the build does not copy.
+    #[error("{file}:{line}:{column}: {message}")]
+    Css {
+        /// The CSS file, relative to the app (or the package path for a file outside it).
+        file: String,
+        /// The line, from 1.
+        line: usize,
+        /// The column, from 1.
+        column: usize,
+        /// What is wrong.
+        message: String,
+    },
+    /// An import that this version of the build does not support: a CSS module, a Sass, Less or Stylus
+    /// file, the `?inline` or `?raw` form of a CSS file or an asset, or a file type that is no code and no asset.
+    #[error("{importer} imports {import}: {reason}")]
+    UnsupportedImport {
+        /// The importing file, relative to the app when inside it.
+        importer: String,
+        /// The import as written.
+        import: String,
+        /// Why the build refuses it.
+        reason: String,
+    },
+    /// A file under `public/` that the build cannot copy as it is.
+    #[error("public/{path}: {reason}")]
+    Public {
+        /// The path relative to `public/`.
+        path: String,
+        /// Why, and for a collision, the file on the other side.
+        reason: String,
+    },
     /// A package's `schema.ts` does not exist, does not parse, imports what a schema may not import,
     /// or imports a name or a file that is not there.
     #[error("the schema {file} cannot be built: {}", reasons.join("; "))]

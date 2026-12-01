@@ -17,13 +17,15 @@ oxc = { workspace = true, features = ["ast_visit"] }
 serde_json.workspace = true
 tempfile.workspace = true
 walkdir.workspace = true
+sha2.workspace = true
+# Bundles and minifies the plain CSS of the web build; `bundler` resolves `@import`.
+lightningcss = { workspace = true, features = ["bundler"] }
 
 [dev-dependencies]
 # The in-process incremental build of the rolldown crate (`Bundler::incremental_write`) is behind this feature.
 rolldown = { workspace = true, features = ["experimental"] }
 oxc = { workspace = true, features = ["semantic", "transformer", "codegen"] }
 oxc_sourcemap.workspace = true
-lightningcss.workspace = true
 tailwind-scanner.workspace = true
 serde-content.workspace = true
 serde.workspace = true
