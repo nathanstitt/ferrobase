@@ -1,0 +1,145 @@
+# Data core, part 1b: full rules and validation: design
+
+Date: 2026-12-01
+Status: draft for review
+Parent: `docs/specs/2026-11-30-ferrobase-design.md`, section 4 ("Access rules", "Validation"). Builds on part 1a: `docs/specs/2026-11-30-data-core-1a-schema-migrations-design.md`.
+
+## 1. Goal
+
+A rule can read another table (`exists`), the role of the user, and a list of values (`inList`). A field can have its own read rule and write rule. The change feed stays correct for all of them: at every moment, what a client holds for a subscription equals what a new snapshot of that subscription returns.
+
+## 2. Not in part 1b
+
+- `@request` in rules. It has no useful content before auth (part 1c).
+- `exists` inside `exists`, and conditions in `exists` other than equalities joined by `and`.
+- `exists` in a client's subscription filter. A filter stays a tree of comparisons on the collection's own fields.
+- `exists` or other tables in a field rule. A field rule reads only the user and the row.
+- Text search operators (`like`, `contains`). They wait for FTS (part 1d).
+- A change of a user's role while the user is connected. The session keeps the role that it read at `hello`. Part 1c closes or refreshes sessions.
+- Relations and `exists` across packages (sub-project 4). An `exists` target is a collection of the same package or a core collection.
+
+## 3. Rule language
+
+### New forms
+
+| Builder | Compiled tree | Meaning |
+|---|---|---|
+| `inList(note.state, ['draft', 'done'])` | `{"in": [{"field": "state"}, [{"value": "draft"}, {"value": "done"}]]}` | The field equals one of the literals. An empty list is false. A `null` in the list matches a null field. At most 100 literals. |
+| `isNull(note.due)` | `{"eq": [{"field": "due"}, {"value": null}]}` | Sugar for `eq(x, null)`. |
+| `user.role` | `{"user": "role"}` | The role of the calling user (section 5). |
+| `exists(members, (m) => and(eq(m.project, note.project), eq(m.user, user.id)))` | `{"exists": {"collection": "notes/members", "where": [[{"other": "project"}, {"field": "project"}], [{"other": "user"}, {"user": "id"}]]}}` | At least one row of the other collection satisfies every pair. |
+
+`inList` follows the operator rules of `eq`: any field kind except `json`. `inList` is also valid in a client filter; the client translates TanStack DB's `inArray`.
+
+### `exists`
+
+- The first argument is a collection handle of the same schema file, or of core.
+- The condition is one `eq` or an `and` of `eq`s. Each `eq` compares a field of the OTHER collection (`{"other": name}`) with a field of the row, a user value, or a literal. At least one pair must name a field of the other collection on one side; each pair has exactly one `other` side.
+- The other collection's own read rule is NOT applied: a rule author states exactly which rows count. This is the same position as a SQL policy.
+- `exists` can stand anywhere a condition can: under `and`, `or`, `not`.
+- A rule can have at most 4 `exists` nodes.
+- `exists` is allowed in the four row rules (read, create, update, delete). It is refused in a field rule and in a client filter.
+- A collection whose read rule has an `exists` is a **dependent collection**. The collections that its `exists` nodes name are its **dependencies**.
+
+The builder needs the other collection's handle before `defineSchema` returns. A schema file therefore declares collections as constants first:
+
+```ts
+const members = collection({ fields: { project: relation('projects', { required: true, onDelete: 'cascade' }), user: relation('users', { required: true, onDelete: 'cascade' }) }, rules: { read: (m) => eq(m.user, user.id) } })
+const notes = collection({
+    fields: { project: relation('projects', { required: true, onDelete: 'cascade' }), title: text({ required: true }) },
+    rules: { read: (note) => exists(members, (m) => and(eq(m.project, note.project), eq(m.user, user.id))) },
+})
+export default defineSchema({ projects, members, notes })
+```
+
+`exists` records the collection definition object; `defineSchema` resolves it to a name and fails when the object is not one of the schema's collections or a core collection. Core exports its collection definitions from `@ferrobase/client/schema` as `core.users`.
+
+### Evaluation
+
+- **Snapshots:** the rule compiles to SQL. An `exists` becomes `EXISTS (SELECT 1 FROM <other table> o WHERE o.<f> = <row column | bound value> AND ...)`, with the two-valued null rules of part 1a (`IS`, kind guards, `COLLATE BINARY`). The result is 0 or 1, never NULL.
+- **Writes:** the server checks a row rule on a candidate row (a row to insert, a merged row, a row to delete). When the rule has no `exists`, it uses the in-memory evaluator, as now. When it has one, it evaluates the rule in SQL inside the write transaction, with the candidate row's values as bound parameters. The check therefore sees the earlier ops of the same batch.
+- **Change feed:** section 6.
+- The in-memory evaluator has no `exists`. Code that would evaluate a tree with `exists` in memory does not compile: the two kinds of rule have two types (a `RowRule` that may have `exists`, and a pure `Expr`).
+
+## 4. Field rules
+
+```ts
+salary: int({ read: (row) => or(eq(row.id, user.id), eq(user.role, 'admin')), write: (row) => eq(user.role, 'admin') })
+```
+
+- A field rule is a condition on the user and the row. No `exists`. It cannot name a `json` field.
+- `id` has no field rules.
+
+### Field read rule
+
+- A user who fails the rule for a row does not get that field: the key is absent from the row in a snapshot and in a change frame.
+- The row rule and the other field rules see the real value. Rules are server logic.
+- A hook sees the real value.
+- A client filter never sees a hidden value. For a row where the field is hidden, the filter evaluates the field as null, in SQL and in memory. When the field's read rule names no field of the row and is false for the user, a filter that names the field is refused with `invalid_expression`.
+- The client row type marks a field with a read rule as optional (`field?: T`).
+- A change of a row that changes whether a field is visible to a subscriber gives that subscriber an `update` frame, even when no visible value changed.
+- An `update` frame carries the whole visible row. The client replaces its copy, so a key that is absent in the frame is removed.
+
+### Field write rule
+
+- The rule is checked when a write changes the field's value. On update: the value in `set` differs from the stored value. On insert: the field is present in the row and its value differs from the value that the server would fill (the default, or null).
+- For an update the rule sees the STORED row; for an insert it sees the new row.
+- A failed field write rule is `rule_denied`, and the message names the field.
+- A client can send back a row that it read: fields with unchanged values pass.
+- A user who cannot read a field cannot learn its value through the write rule: the "differs from the stored value" test for a field that the user cannot read is replaced by "the field is present in `set`".
+- A hook's changes are not subject to field write rules.
+
+## 5. Roles
+
+- The core `users` table gets a `role` field: `text({ required: true, default: 'member' })`. A core migration adds it.
+- `user.role` is valid in a rule. No other user value is.
+- The server reads the user's row at `hello` and keeps `id` and `role` for the session.
+- `--dev-user alice:admin` creates the user with a role, or sets the role of an existing user. `--dev-user alice` uses `member`. A role matches `[a-z][a-z0-9_]*`.
+- A user can read the own `users` row, with `role`. No client can write `users`.
+
+## 6. Change feed for dependent collections
+
+For a collection whose read rule has no `exists`, nothing changes: the server decides each change in memory.
+
+For a subscription to a dependent collection the server cannot decide in memory, and a change to a dependency can change which rows are visible with no change to the rows themselves.
+
+- The server keeps, for each such subscription, the set of row ids that it has sent, each with a fingerprint of the visible row.
+- After a commit that changes the subscribed collection or one of its dependencies, the server computes the subscription's new state and sends the difference: an `insert` for a new id, an `update` for a changed fingerprint, a `delete` for an id that is gone. The frames carry the commit's sequence number and come before its `commit` frame.
+- A commit that changes only the subscribed collection is handled by a query of the changed ids only (`id IN (...)`), with the rule and the filter. A commit that changes a dependency is handled by a full query of the subscription.
+- The query reads the state of the database at that commit or later. The plan must state how frames of several commits stay in order and how a later state is never followed by an earlier one.
+- The cost of a dependency change is one query for each subscription to a dependent collection. The spec accepts this for part 1b. A limit protects the server: a subscription to a dependent collection holds at most 10 000 rows; a larger result is refused with `error` code `too_many_rows`, and the client must narrow its filter.
+- The guarantee, as a property test: for random schemas with `exists` rules, random users, random subscriptions and random batches of writes, the rows that a client holds after each commit equal a new snapshot of the subscription at that commit.
+
+## 7. Compiled schema and wire
+
+- `formatVersion` is 2. The binary reads only 2.
+- A compiled field gains optional `read` and `write` rule trees. A compiled rule tree gains `in` and `exists`.
+- New error code `too_many_rows` (section 6).
+- A row in a snapshot or a change frame can lack keys (hidden fields). Nothing else changes on the wire.
+- `Shape` and migrations do not change, except the core migration for `users.role`: rules are not in the database.
+
+## 8. Example
+
+The example gets one role rule, so that an end-to-end test covers `user.role`: an admin can delete any note. The delete rule becomes `or(eq(note.owner, user.id), eq(user.role, 'admin'))`. `e2e/start-server.sh` adds `--dev-user carol:admin`.
+
+## 9. Testing
+
+- **Builder (vitest):** compiled output and type tests for `inList`, `isNull`, `user.role`, `exists`, field rules; refusals (an `exists` to a collection that is not in the schema, `exists` in a field rule, a non-equality in `exists`).
+- **Schema (Rust):** each refusal names collection, rule and field.
+- **`in`:** the SQL-against-memory differential test gains `in`, with nulls and mixed kinds.
+- **`exists` in SQL:** fixed cases for each operand form and for null on either side; a differential test against a simple model in Rust that scans the other table.
+- **Writes:** each row rule kind with `exists`; a batch whose first op makes the second op's rule pass; a batch whose first op makes it fail.
+- **Feed (the property of section 6):** a protocol-level property test with a model client.
+- **Field rules:** snapshot and change projection; each visibility transition; the filter-as-null rule in SQL and in memory (differential); write rule cases; the no-leak case for a hidden field.
+- **End to end:** the browser suite gains "an admin deletes another user's note".
+
+## 10. Decisions made in this spec
+
+| Decision | Reason |
+|---|---|
+| `exists` does not apply the other collection's read rule | The rule author decides which rows count; applying a second rule gives a nested dependency that 1b forbids. |
+| Dependent subscriptions are recomputed by query | It is correct by construction. Incremental maintenance can replace it later behind the same property test. |
+| Rules with `exists` have their own type | The in-memory evaluator cannot be called on them by mistake. |
+| A hidden field is null to a filter | The filter then leaks nothing, and a subscription still works for the rows that the user can read in full. |
+| Field write rules are checked only on a change of value | A client can write back what it read. |
+| The session keeps the role from `hello` | Session refresh belongs to auth. |
