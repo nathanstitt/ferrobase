@@ -66,6 +66,11 @@ impl Plugin for Shims {
 
 /// One script: uniwind's build code from `<app>/node_modules/uniwind/src`, Tailwind's compiler and the shims.
 async fn bundle(app: &Path) -> String {
+    assert!(
+        app.join("node_modules/uniwind").is_dir(),
+        "{} has no node_modules/uniwind: run `pnpm install --frozen-lockfile` in that directory",
+        app.display()
+    );
     let out = tempfile::tempdir().unwrap();
     let options = rolldown::BundlerOptions {
         input: Some(vec![rolldown::InputItem { name: Some("uniwind".into()), import: "virtual:uniwind-web".into() }]),
