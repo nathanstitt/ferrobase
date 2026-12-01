@@ -43,6 +43,7 @@
 import type { CollectionConfig, IR, LoadSubsetOptions } from '@tanstack/db'
 import type { Connection } from './connection.ts'
 import { type Expr, FerrobaseError, type Row, type Scalar, type WriteOp } from './protocol.ts'
+import type { CollectionHandle, CompiledCollection, InferInsert, InferRow } from './schema.ts'
 import { type CollectionWrite, SubsetRows } from './subset-rows.ts'
 
 type Expression = IR.BasicExpression
@@ -117,27 +118,139 @@ interface MutationLike {
     changes: object
 }
 
-// The values are not checked here: `connection.write` rejects a row with a value that the field
-// cannot take (`invalid_row`), and the rejection reverts the optimistic change.
-function asRow(value: object): Row {
-    return value as Row
+// A row that the app reads has keys that are not fields: the server's `_version`, and TanStack DB's
+// virtual properties (`$synced`, `$key` and others; a field name never starts with `$`). A write
+// never sends them, so that a row read from the collection can be spread into an insert or an update.
+function withoutVersion(value: object): Row {
+    return Object.fromEntries(Object.entries(value).filter(([key]) => key !== '_version' && !key.startsWith('$'))) as Row
 }
 
 function toWriteOps(collection: string, mutations: readonly MutationLike[]): WriteOp[] {
-    return mutations.map((mutation): WriteOp => {
+    const ops: WriteOp[] = []
+    for (const mutation of mutations) {
         const id = String(mutation.key)
         switch (mutation.type) {
             case 'insert':
-                return { op: 'insert', collection, row: asRow(mutation.modified) }
-            case 'update':
-                return { op: 'update', collection, id, set: asRow(mutation.changes) }
+                ops.push({ op: 'insert', collection, row: withoutVersion(mutation.modified) })
+                break
+            case 'update': {
+                const set = withoutVersion(mutation.changes)
+                // A change of `_version` alone changes nothing on the server.
+                if (Object.keys(set).length > 0) {
+                    ops.push({ op: 'update', collection, id, set })
+                }
+                break
+            }
             case 'delete':
-                return { op: 'delete', collection, id }
+                ops.push({ op: 'delete', collection, id })
+                break
         }
-    })
+    }
+    return ops
 }
 
-const NO_JSON_FIELDS: ReadonlySet<string> = new Set()
+/** The largest date the server stores, in milliseconds from 1970 (as JavaScript's `Date`); the smallest is its negative. */
+const MAX_DATE = 8_640_000_000_000_000
+
+/**
+ * The first value of a row or a set that the schema refuses, as an `invalid_row` error that names the
+ * field: an unknown field, null for a field that cannot hold null, an enum value outside the list, or
+ * a date that is not an integer in range. The server checks the same and more; this gives a fast,
+ * clear error before the write leaves the client.
+ */
+function schemaProblem(address: string, definition: CompiledCollection, values: Row): FerrobaseError | null {
+    const invalid = (field: string, problem: string) => new FerrobaseError('invalid_row', `collection "${address}": field "${field}" ${problem}`)
+    for (const [name, value] of Object.entries(values)) {
+        if (name === 'id') {
+            continue
+        }
+        const field = definition.fields[name]
+        if (field === undefined) {
+            return invalid(name, `does not exist (fields: ${['id', ...Object.keys(definition.fields)].join(', ')})`)
+        }
+        if (value === null) {
+            if (field.required || field.default !== undefined) {
+                return invalid(name, field.required ? 'cannot be null: it is required' : 'cannot be null: it has a default')
+            }
+            continue
+        }
+        if (field.type === 'enum' && (typeof value !== 'string' || !field.values.includes(value))) {
+            return invalid(name, `must be one of ${field.values.join(', ')}`)
+        }
+        if (field.type === 'date' && (typeof value !== 'number' || !Number.isInteger(value) || Math.abs(value) > MAX_DATE)) {
+            return invalid(name, `must be a date: an integer of milliseconds from ${-MAX_DATE} to ${MAX_DATE}`)
+        }
+    }
+    return null
+}
+
+function checkOps(address: string, definition: CompiledCollection, ops: readonly WriteOp[]): FerrobaseError | null {
+    for (const op of ops) {
+        const values = op.op === 'insert' ? op.row : op.op === 'update' ? op.set : null
+        const problem = values === null ? null : schemaProblem(address, definition, values)
+        if (problem) {
+            return problem
+        }
+    }
+    return null
+}
+
+/**
+ * The row of the insert as the server will store it: each field that the insert leaves out gets its
+ * default, or null when it can hold null. So the optimistic row is the row that the server confirms.
+ * `_version` is 0 until the server's row replaces it.
+ */
+function filledRow(definition: CompiledCollection, value: Record<string, unknown>): Record<string, unknown> {
+    const row: Record<string, unknown> = { ...value }
+    for (const [name, field] of Object.entries(definition.fields)) {
+        if (!(name in row)) {
+            if (field.default !== undefined) {
+                row[name] = field.default
+            } else if (!field.required) {
+                row[name] = null
+            }
+        }
+    }
+    if (typeof row._version !== 'number') {
+        row._version = 0
+    }
+    return row
+}
+
+type Simplify<T> = { [K in keyof T]: T[K] } & {}
+
+/**
+ * The row of a collection as the app reads it: the fields of the schema, `id`, and the server's
+ * `_version`. A write never sends `_version`: the adapter removes it. An optimistic insert holds 0
+ * until the server's row arrives.
+ */
+export type FerrobaseRow<C extends CollectionHandle> = Simplify<InferRow<C> & { readonly _version: number }>
+
+/**
+ * A Standard Schema (https://standardschema.dev) for TanStack DB: it gives the collection its insert
+ * type (`InferInsert`, where a field with a default or that can hold null can be left out) apart from
+ * its row type, and fills the left-out fields into the optimistic row. It never fails: the adapter
+ * checks the values when it writes, so that a refusal is a FerrobaseError that reverts the change.
+ */
+export interface RowSchema<C extends CollectionHandle> {
+    readonly '~standard': {
+        readonly version: 1
+        readonly vendor: 'ferrobase'
+        readonly validate: (value: unknown) => { readonly value: FerrobaseRow<C> }
+        readonly types?: { readonly input: InferInsert<C>; readonly output: FerrobaseRow<C> }
+    }
+}
+
+function rowSchema<C extends CollectionHandle>(definition: CompiledCollection): RowSchema<C> {
+    return {
+        '~standard': {
+            version: 1,
+            vendor: 'ferrobase',
+            // TanStack DB gives an insert's row, or for an update the stored row with the changes merged in.
+            validate: (value) => ({ value: filledRow(definition, value as Record<string, unknown>) as FerrobaseRow<C> }),
+        },
+    }
+}
 
 interface Subset {
     key: string
@@ -146,22 +259,40 @@ interface Subset {
     ready: Promise<void>
 }
 
-export interface FerrobaseCollectionOptions {
+export interface FerrobaseCollectionOptions<C extends CollectionHandle> {
     connection: Connection
-    collection: string
+    /** The package that declares the collection, as its directory under `packages/`. Left out for a core collection, such as `users`. */
+    package?: string
+    /** A collection of the result of `defineSchema`, for example `schema.notes`. */
+    collection: C
 }
 
-export function ferrobaseCollection<T extends { id: string }>(
-    options: FerrobaseCollectionOptions
-): CollectionConfig<T, string> {
-    const { connection, collection: collectionName } = options
+/**
+ * The options of a TanStack DB collection that syncs one Ferrobase collection:
+ * `createCollection(ferrobaseCollection({ connection, package: 'notes', collection: schema.notes }))`.
+ * The address on the wire is `<package>/<name>`, or `<name>` for a core collection. The rows are
+ * `FerrobaseRow<C>` and an insert takes `InferInsert<C>`.
+ */
+export function ferrobaseCollection<C extends CollectionHandle>(
+    options: FerrobaseCollectionOptions<C>
+): CollectionConfig<FerrobaseRow<C>, string, RowSchema<C>> & { schema: RowSchema<C> } {
+    const { connection, collection: handle } = options
+    const address = options.package === undefined ? handle.name : `${options.package}/${handle.name}`
+    const definition = handle.compiled
+    const jsonFields: ReadonlySet<string> = new Set(Object.keys(definition.fields).filter((name) => definition.fields[name]?.type === 'json'))
+    type T = FerrobaseRow<C>
 
     function persist({ transaction }: { transaction: { mutations: readonly MutationLike[] } }): Promise<void> {
-        // The json fields come from the schema in a later task; until then no field takes an object.
-        return connection.write(toWriteOps(collectionName, transaction.mutations), { jsonFields: NO_JSON_FIELDS })
+        const ops = toWriteOps(address, transaction.mutations)
+        const problem = checkOps(address, definition, ops)
+        if (problem) {
+            return Promise.reject(problem)
+        }
+        return connection.write(ops, { jsonFields })
     }
 
     return {
+        schema: rowSchema<C>(definition),
         getKey: (row) => row.id,
         syncMode: 'on-demand',
         onInsert: persist,
@@ -204,7 +335,7 @@ export function ferrobaseCollection<T extends { id: string }>(
                     })
                     const subset: Subset = { key, refs: 1, unsubscribe: () => {}, ready }
                     subsets.set(key, subset)
-                    subset.unsubscribe = connection.subscribe(collectionName, where, {
+                    subset.unsubscribe = connection.subscribe(address, where, {
                         // Also runs after a reconnect: a diff, so the list does not flash.
                         onSnapshot: (rows) => resolveReady(apply(held.applySnapshot(key, rows))),
                         onInsert: (row) => void apply(held.applyInsert(key, row)),
