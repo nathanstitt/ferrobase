@@ -129,4 +129,31 @@ describe('connection events on a fake socket', () => {
         )
         expect(sockets).toHaveLength(1)
     })
+
+    it('an unknown_user error after a reconnect resolves a write that the server committed, and rejects a write that was never sent', async () => {
+        vi.useFakeTimers()
+        const fakes = fakeSockets()
+        const reports: unknown[] = []
+        const connection = connect({ url: 'ws://fake/ws', userId: 'alice', webSocketFactory: fakes.factory, onProtocolError: (error) => reports.push(error) })
+        connections.push(connection)
+        const { sockets } = fakes
+        const old = first(sockets)
+        old.fireOpen()
+        old.receive({ t: 'ready', seq: 0 })
+        const committed = connection.write([{ op: 'insert', collection: 'notes/notes', row: note('n1', 'alice') }])
+        const sent = old.frames().find((frame) => frame.t === 'write')
+        old.receive({ t: 'writeResult', id: sent?.id, ok: true, seq: 1 })
+        // The commit frame is lost: the socket closes first.
+        old.fireClose()
+        vi.advanceTimersByTime(FIRST_BACKOFF_MS)
+        const fresh = sockets[1]
+        if (!fresh) throw new Error('no second socket')
+        fresh.fireOpen()
+        const unsent = connection.write([{ op: 'insert', collection: 'notes/notes', row: note('n2', 'alice') }])
+        const unsentRejection = expect(unsent).rejects.toSatisfy((error: unknown) => error instanceof FerrobaseError && error.code === 'unknown_user')
+        fresh.receive({ t: 'error', code: 'unknown_user', message: 'unknown user "alice"' })
+        await expect(committed).resolves.toBeUndefined()
+        await unsentRejection
+        expect(reports).toHaveLength(1)
+    })
 })

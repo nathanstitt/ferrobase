@@ -319,8 +319,11 @@ export function connect(options: ConnectOptions): Connection {
         }
     }
 
-    // The server does not know the user: no later attempt can work. Every pending write and every
-    // subscription load fails with the error, it is reported once, and the connection stays closed.
+    // The server does not know the user: no later attempt can work. Each pending write settles by what
+    // the server is known to have done: a write that it committed (carried) resolves, as on a close by
+    // the caller; a sent write with no answer rejects with unknown_outcome; a write never sent rejects
+    // with the error. Every subscription load fails with the error, it is reported once, and the
+    // connection stays closed.
     function failPermanently(error: FerrobaseError) {
         permanentFailure = error
         stopped = true
@@ -334,10 +337,16 @@ export function connect(options: ConnectOptions): Connection {
         socket = null
         subByWireId.clear()
         awaitedSnapshots.clear()
-        const rejected = [...writes.values()]
+        const pending = [...writes.values()]
         writes.clear()
-        for (const write of rejected) {
-            write.reject(error)
+        for (const write of pending) {
+            if (write.carried || write.seq !== null) {
+                write.resolve()
+            } else if (write.sent) {
+                write.reject(new FerrobaseError('unknown_outcome', 'The server refused the user before it answered the write; the write may or may not be stored'))
+            } else {
+                write.reject(error)
+            }
         }
         const failed = [...subs.values()]
         subs.clear()
