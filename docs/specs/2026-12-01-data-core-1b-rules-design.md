@@ -1,7 +1,7 @@
 # Data core, part 1b: full rules and validation: design
 
 Date: 2026-12-01
-Status: draft for review
+Status: built
 Parent: `docs/specs/2026-11-30-ferrobase-design.md`, section 4 ("Access rules", "Validation"). Builds on part 1a: `docs/specs/2026-11-30-data-core-1a-schema-migrations-design.md`.
 
 ## 1. Goal
@@ -29,7 +29,7 @@ A rule can read another table (`exists`), the role of the user, and a list of va
 | `user.role` | `{"user": "role"}` | The role of the calling user (section 5). |
 | `exists(members, (m) => and(eq(m.project, note.project), eq(m.user, user.id)))` | `{"exists": {"collection": "members", "where": [[{"other": "project"}, {"field": "project"}], [{"other": "user"}, {"user": "id"}]]}}` | At least one row of the other collection satisfies every pair. The compiled name is the short name for a collection of the same schema, and `core/<name>` for a core collection. |
 
-`inList` follows the operator rules of `eq`: any field kind except `json`. `inList` is also valid in a client filter; the client translates TanStack DB's `inArray`.
+`inList` follows the operator rules of `eq`: any field kind except `json`. `inList` is also valid in a client filter; the client translates TanStack DB's `inArray`. TanStack DB evaluates `inArray(x, [null])` locally as false where the server matches a null field: for such a filter the client shows fewer rows than the server sends, never more.
 
 ### `exists`
 
@@ -149,9 +149,25 @@ The example gets one role rule, so that an end-to-end test covers `user.role`: a
 - **Writes:** each row rule kind with `exists`; a batch whose first op makes the second op's rule pass; a batch whose first op makes it fail.
 - **Feed (the property of section 6):** a protocol-level property test with a model client.
 - **Field rules:** snapshot and change projection; each visibility transition; the filter-as-null rule in SQL and in memory (differential); write rule cases; the no-leak case for a hidden field.
+- **Client against the real server (vitest):** `user.role` in a delete rule (a member's delete rolls back, an admin's reaches a second connection); a member row that another connection adds or deletes moves rows of an `exists` collection in and out of a live TanStack DB collection; a field read rule (the key is absent, and it moves with a change of owner); a field write rule (write-back, denial that names the field, the no-leak case); `inList` in a rule and `inArray` in a filter.
 - **End to end:** the browser suite gains "an admin deletes another user's note".
 
-## 10. Decisions made in this spec
+## 10. Changes made during the build
+
+Each line is a ruling of the build that changed or refined this design. The body above states the result.
+
+- Field rules are written at the collection level (`fieldRules: { salary: { read, write } }`), not inside the field builder: a field is built before its collection, so a rule inside it cannot type its `row`.
+- The builder owns the one definition of the core collections (`core.users`); the server's core schema re-uses it, so an `exists` to `core.users` and the server's core cannot drift. One collection definition under two names in one schema is refused.
+- An `exists` pair whose two operands have the same known kind (two STRICT columns of one type, or a column and a bound value of that type) is a plain null-safe equality, `(o."f" COLLATE BINARY IS <operand>)`, with no kind guard, so that SQLite uses an index on the other table's column. Other pairs keep the guarded form.
+- A storage error in the query of a dependent subscription closes the connection, not only that subscription; the client reconnects and takes new snapshots. `too_many_rows` still ends only the subscription.
+- In the two update checks, an `exists` on the rule's own collection leaves out the row being updated. The create check, the delete check and every read count the row.
+- A field rule (read or write) cannot name a field that has a read rule, itself included: such a rule leaks a predicate on the hidden value.
+- A unique index cannot hold a field that has a read rule: `conflict` on a guessed value would tell that some row holds it.
+- A masked filter reads each hidden field once, from a derived table, and a query that would bind more than 20 000 values is refused with `invalid_expression`.
+- A write that changes only fields that a subscriber cannot read gives that subscriber no frame; the subscriber's `_version` then skips numbers at the next visible change.
+- When the user cannot read the stored row, each field write rule of a field in `set` is checked whatever the value; and `json` values compare by value for "the value differs", not by number text.
+
+## 11. Decisions made in this spec
 
 | Decision | Reason |
 |---|---|

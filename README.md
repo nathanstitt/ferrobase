@@ -17,17 +17,18 @@ Each user has a role. A rule reads it as `user.role`. `--dev-user <id>:<role>` c
 <!-- test: quick-start-serve -->
 ```bash
 (cd example && pnpm install)
-cargo run --release -p ferrobase -- serve --app example --data /tmp/ferrobase-data --port 4200 --insecure-dev-auth --dev-user alice --dev-user bob
+cargo run --release -p ferrobase -- serve --app example --data /tmp/ferrobase-data --port 4200 --insecure-dev-auth --dev-user alice --dev-user bob --dev-user carol:admin
 ```
 
 Run these commands in the root of the repository.
 
-Open two browser windows:
+Open three browser windows:
 
 - http://127.0.0.1:4200/?user=alice
 - http://127.0.0.1:4200/?user=bob
+- http://127.0.0.1:4200/?user=carol
 
-A note that Alice adds appears on Bob's page. A private note stays hidden from Bob. A hook in `example/packages/notes/server.ts` trims each title.
+A note that Alice adds appears on Bob's page. A private note stays hidden from Bob. A hook in `example/packages/notes/server.ts` trims each title. Carol is an admin: she can delete the notes of each user.
 
 The server writes its log to stderr; stdout has only the JSON ready line. Set `RUST_LOG` to change the log filter, for example `RUST_LOG=debug` or `RUST_LOG=ferrobase_sync=debug`. The default is `info`.
 
@@ -114,6 +115,71 @@ export default defineHooks<typeof schema>({
 
 A row passes through a hook as JavaScript values. An `int` and a `date` are safe integers, so they stay exact. In a `json` value, the hook gets back normalized number text (`1.50` becomes `1.5`), and object keys that look like integers move first (`{"b": 1, "2": 2}` becomes `{"2": 2, "b": 1}`). A collection with no hook keeps the text and the key order that the client sent. The server refuses a `json` number that a JavaScript number cannot hold exactly: a number that is not finite, or an integer outside ±9007199254740991.
 
+## Rules
+
+Each collection has four row rules: `read`, `create`, `update` and `delete`. A missing rule denies. A rule is a condition on the row and the user. Rules run on the server only; they are not in the database, so a change of a rule needs no migration.
+
+A row rule can read the role of the user:
+
+```ts
+rules: {
+    delete: (note) => or(eq(note.owner, user.id), eq(user.role, 'admin')),
+}
+```
+
+`inList` is true when a field equals one of the values:
+
+```ts
+rules: {
+    read: (ticket) => or(eq(ticket.owner, user.id), inList(ticket.state, ['open', 'closed'])),
+}
+```
+
+`exists` is true when at least one row of another collection meets the condition. `exists` needs the definition of the other collection, so declare the collections as constants before `defineSchema`:
+
+```ts
+const members = collection({
+    fields: { project: relation('projects', { required: true }), user: relation('users', { required: true }) },
+    rules: { read: (m) => eq(m.user, user.id) },
+})
+const tasks = collection({
+    fields: { project: relation('projects', { required: true }), title: text({ required: true }) },
+    rules: { read: (task) => exists(members, (m) => and(eq(m.project, task.project), eq(m.user, user.id))) },
+})
+export default defineSchema({ projects, members, tasks })
+```
+
+The other collection can be a collection of the same package, or `core.users` (from `@ferrobase/client/schema`). Its own read rule does not apply: the condition says which rows count. When a rule of a collection uses `exists` on that same collection, TypeScript cannot infer the type of the rule function. Write the return type: `read: (row): RuleExpr => exists(slots, ...)`.
+
+`fieldRules` gives one field its own read rule and write rule:
+
+```ts
+const staff = collection({
+    fields: { owner: relation('users', { required: true }), salary: int() },
+    fieldRules: {
+        salary: { read: (row) => or(eq(row.owner, user.id), eq(user.role, 'admin')), write: () => eq(user.role, 'admin') },
+    },
+    rules: { read: () => and(), update: () => and() },
+})
+```
+
+- A user who fails the read rule of a field gets the row without that key. The row type marks the field as optional (`salary?: number | null`). When a change of the row makes the field visible or hidden for a user, the user gets the new row.
+- The write rule is checked only when a write changes the value of the field. A client can send back a row that it read. A denied write is `rule_denied`, and the message names the field. For a user who cannot read the field, each write that holds the field is checked, also when it holds the current value: the rule tells the user nothing about the value.
+- Row rules and hooks see every field.
+
+Limits:
+
+- `exists` is one level deep: there is no `exists` inside an `exists`.
+- The condition of an `exists` is equalities joined by `and`, at most 8 of them. A rule has at most 4 `exists`.
+- `exists` is not allowed in a field rule or in a client filter.
+- `inList` takes at most 100 values. `inArray` in a live query filter has the same limit.
+- A subscription to a collection whose read rule has `exists` holds at most 10 000 rows. A larger result is refused with `too_many_rows`; narrow the filter.
+- A field rule cannot name a field that has a read rule, itself included.
+- A unique index cannot hold a field that has a read rule.
+- A client filter sees a hidden field as null.
+- The server reads the role at `hello` and keeps it for the connection. A user gets a new role at the next connect.
+- In the two checks of an update, an `exists` on the rule's own collection leaves out the row that is updated. The create check, the delete check and reads count every row.
+
 ## Checks
 
 ```bash
@@ -154,4 +220,5 @@ spike/                        # the earlier spike and its answers
 - [Overall design](docs/specs/2026-11-30-ferrobase-design.md)
 - [Thin slice design](docs/specs/2026-11-30-thin-slice-design.md)
 - [Data core part 1a: schema file and migrations](docs/specs/2026-11-30-data-core-1a-schema-migrations-design.md)
+- [Data core part 1b: rules](docs/specs/2026-12-01-data-core-1b-rules-design.md)
 - [Spike summary](spike/answers/SUMMARY.md)
