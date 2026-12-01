@@ -6,7 +6,7 @@
 use std::{collections::BTreeSet, sync::Arc, thread};
 
 use ferrobase_data::{Database, Hooks, HooksFactory, NoHooks, Op, Row, User, Value as Data};
-use ferrobase_sync::test_support::{Client, Held, PROJECTS_SCHEMA, start_with_commit_buffer};
+use ferrobase_sync::test_support::{Client, Deletes, Held, PROJECTS_SCHEMA, start_with_commit_buffer};
 use serde_json::{Value, json};
 
 /// The number of commits that the writer makes.
@@ -117,12 +117,20 @@ fn next_op(random: &mut Lcg, state: &mut State) -> Op {
     }
 }
 
-/// Commits `COMMITS` batches of one op each, as `carol`, without pause.
-fn write_all(database: &Arc<Database>, seed: u64, mut state: State) {
+/// Commits `COMMITS` batches of one op each, as `carol`, without pause, and records each delete in
+/// `deletes` before the next write (a note id is used again after its delete).
+fn write_all(database: &Arc<Database>, seed: u64, mut state: State, deletes: &Deletes) {
     let mut random = Lcg(seed);
     for _ in 0..COMMITS {
         let op = next_op(&mut random, &mut state);
-        database.write(&carol(), vec![op]).unwrap_or_else(|failure| panic!("a write of the stress test failed: {failure}"));
+        let deleted = match &op {
+            Op::Delete { id, .. } => Some(id.to_string()),
+            _ => None,
+        };
+        let seq = database.write(&carol(), vec![op]).unwrap_or_else(|failure| panic!("a write of the stress test failed: {failure}"));
+        if let Some(id) = deleted {
+            deletes.lock().unwrap().insert(id, seq);
+        }
     }
 }
 
@@ -166,10 +174,11 @@ async fn under_concurrent_commits_every_client_ends_with_the_rows_of_a_new_snaps
         (member_user("bob"), vec![("b", "notes/notes", title_x)]),
         (carol(), vec![("c", "notes/notes", Value::Null), ("m", "notes/members", Value::Null)]),
     ];
+    let deletes = Deletes::default();
     let mut readers = Vec::new();
     for (user, subs) in &plan {
         let mut client = Client::connect(server.port, user.id.as_str()).await;
-        let mut held = Held::default();
+        let mut held = Held::with_deletes(deletes.clone());
         for (id, address, filter) in subs {
             client.send(json!({"t": "sub", "id": id, "collection": address, "where": filter})).await;
             let answer = client.next().await;
@@ -180,7 +189,7 @@ async fn under_concurrent_commits_every_client_ends_with_the_rows_of_a_new_snaps
     }
 
     let database = server.database.clone();
-    let writer = thread::spawn(move || write_all(&database, 0x5eed, state));
+    let writer = thread::spawn(move || write_all(&database, 0x5eed, state, &deletes));
     let mut models = Vec::new();
     for reader in readers {
         models.push(reader.await.unwrap());

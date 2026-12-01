@@ -2,7 +2,7 @@
 use std::{
     collections::{BTreeMap, VecDeque},
     future::IntoFuture,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -153,13 +153,20 @@ pub const PROJECTS_SCHEMA: &str = r#"{
     }
 }"#;
 
+/// The last sequence number at which a row of each id was deleted, as the test that writes records it
+/// (after the commit, before its next write). Ids of different collections must differ.
+pub type Deletes = Arc<Mutex<BTreeMap<String, u64>>>;
+
 /// The rows that one connection holds for each of its subscriptions, built from the server's frames as
 /// the client's `subset-rows` builds them: a snapshot replaces the rows, an insert adds, an update
 /// replaces (or adds), a delete removes, and an `error` with a subscription's id releases its rows.
 ///
 /// It also checks the order of the frames: the sequence number of `change` and `commit` frames never
 /// goes down; a subscription gets no change at or below its snapshot's number; an insert never comes for a
-/// row that is held. An update of a row that is not held and a delete of a row that is not held are
+/// row that is held; an update never carries a `_version` lower than the held copy's (a row never goes
+/// back in time, also inside a burst of commits), unless a row of that id was deleted after the copy came
+/// (`deletes`): a row made again with the same id starts at `_version` 1, and one query can read it in
+/// place of the delete. An update of a row that is not held and a delete of a row that is not held are
 /// counted (the real client takes the first as an insert and ignores the second).
 #[derive(Debug, Default)]
 pub struct Held {
@@ -171,6 +178,10 @@ pub struct Held {
     pub unknown_updates: usize,
     /// The number of `delete` frames for a row that the subscription did not hold.
     pub unknown_deletes: usize,
+    /// The deletes that the test has made, shared with the test's writer; empty when the test deletes nothing.
+    pub deletes: Deletes,
+    /// For each (sub, id) that is held: the seq of the frame that brought the copy.
+    held_since: BTreeMap<(String, String), u64>,
     snapshot_seqs: BTreeMap<String, u64>,
     /// The seq of the last `change` or `commit` frame.
     last_seq: u64,
@@ -180,6 +191,12 @@ pub struct Held {
 }
 
 impl Held {
+    /// A model client that reads the test's deletes from `deletes`.
+    #[must_use]
+    pub fn with_deletes(deletes: Deletes) -> Held {
+        Held { deletes, ..Held::default() }
+    }
+
     /// Applies one frame from the server.
     ///
     /// # Panics
@@ -190,8 +207,12 @@ impl Held {
         match message["t"].as_str() {
             Some("snapshot") => {
                 let sub = sub.expect("a snapshot has a sub");
-                let rows = message["rows"].as_array().expect("a snapshot has rows").iter().map(|row| (id_of(row), row.clone())).collect();
-                self.snapshot_seqs.insert(sub.clone(), message["seq"].as_u64().expect("a snapshot has a seq"));
+                let rows: BTreeMap<String, Value> =
+                    message["rows"].as_array().expect("a snapshot has rows").iter().map(|row| (id_of(row), row.clone())).collect();
+                let seq = message["seq"].as_u64().expect("a snapshot has a seq");
+                self.snapshot_seqs.insert(sub.clone(), seq);
+                self.held_since.retain(|(held_sub, _), _| *held_sub != sub);
+                self.held_since.extend(rows.keys().map(|id| ((sub.clone(), id.clone()), seq)));
                 self.subs.insert(sub, rows);
             }
             Some("change") => {
@@ -210,18 +231,31 @@ impl Held {
                     Some("insert") => {
                         let row = &message["row"];
                         assert!(rows.insert(id_of(row), row.clone()).is_none(), "an insert of a row that is held: {message}");
+                        self.held_since.insert((sub, id_of(row)), seq);
                     }
                     Some("update") => {
                         let row = &message["row"];
-                        if rows.insert(id_of(row), row.clone()).is_none() {
+                        let id = id_of(row);
+                        if let Some(old) = rows.get(&id) {
+                            let (before, after) = (old["_version"].as_u64(), row["_version"].as_u64());
+                            let since = self.held_since.get(&(sub.clone(), id.clone())).copied().unwrap_or_default();
+                            let deleted = self.deletes.lock().unwrap().get(&id).copied();
+                            assert!(
+                                after >= before || deleted.is_some_and(|deleted| deleted > since),
+                                "an update back in time, from _version {before:?} (held since seq {since}) to {after:?}, last delete {deleted:?}: {message}"
+                            );
+                        }
+                        if rows.insert(id.clone(), row.clone()).is_none() {
                             self.unknown_updates += 1;
                         }
+                        self.held_since.insert((sub, id), seq);
                     }
                     Some("delete") => {
                         let id = message["id"].as_str().expect("a delete has an id");
                         if rows.remove(id).is_none() {
                             self.unknown_deletes += 1;
                         }
+                        self.held_since.remove(&(sub, id.to_string()));
                     }
                     _ => panic!("an unknown event: {message}"),
                 }
