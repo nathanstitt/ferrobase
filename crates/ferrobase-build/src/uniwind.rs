@@ -344,6 +344,18 @@ impl Host {
         normalize(&app.join(path))
     }
 
+    /// The stylesheets that Tailwind's compile of `css` loads, with `base` (a path from build code) as its
+    /// base directory: the paths of the files that it read.
+    fn dependencies(app: &Path, overlay: &BTreeMap<PathBuf, String>, css: &str, base: &str) -> Result<Vec<String>, String> {
+        let base = Self::path(app, base);
+        // The base is a path from the script, so it gets the rule of `__readFile` before anything is opened.
+        check_build_read(app, &base)
+            .map_err(|refusal| format!("uniwind's build code gave a base directory that the build does not grant: {refusal}"))?;
+        let stylesheets = tailwind::Stylesheets::new(app, overlay);
+        stylesheets.compile(css, &base)?;
+        Ok(stylesheets.files().iter().map(|f| f.display().to_string()).collect())
+    }
+
     fn install(&self, ctx: &rquickjs::Ctx<'_>) -> rquickjs::Result<()> {
         let globals = ctx.globals();
         let process = rquickjs::Object::new(ctx.clone())?;
@@ -409,12 +421,8 @@ impl Host {
             "__tailwindDependencies",
             Function::new(ctx.clone(), move |css: String, base: String| -> String {
                 let overlay = written.borrow().clone();
-                let stylesheets = tailwind::Stylesheets::new(&app, &overlay);
-                match stylesheets.compile(&css, &Self::path(&app, &base)) {
-                    Ok(_) => {
-                        let files: Vec<String> = stylesheets.files().iter().map(|f| f.display().to_string()).collect();
-                        serde_json::to_string(&files).unwrap_or_else(|_| "[]".into())
-                    }
+                match Self::dependencies(&app, &overlay, &css, &base) {
+                    Ok(files) => serde_json::to_string(&files).unwrap_or_else(|_| "[]".into()),
                     Err(message) => {
                         failure.borrow_mut().get_or_insert(message);
                         "[]".into()
@@ -573,6 +581,42 @@ mod tests {
         assert!(!valid_theme("a'b"));
         assert!(!valid_theme(""));
         assert!(!valid_theme("a b"));
+    }
+
+    /// An app in `<tmp>/app` (canonical) with a hidden `.env` and a stylesheet; a file beside the app.
+    fn app_with_secrets() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().canonicalize().unwrap().join("app");
+        std::fs::create_dir_all(app.join("styles")).unwrap();
+        std::fs::write(app.join(".env"), "TOKEN=abc").unwrap();
+        std::fs::write(app.join("styles/ok.css"), ".ok { color: red }").unwrap();
+        std::fs::write(app.parent().unwrap().join("outside.css"), ".outside { color: red }").unwrap();
+        (dir, app)
+    }
+
+    #[test]
+    fn the_tailwind_dependencies_host_function_refuses_a_base_outside_the_app() {
+        let (_dir, app) = app_with_secrets();
+        let none = BTreeMap::new();
+        for base in ["..", "../..", "/", "/etc"] {
+            let error = Host::dependencies(&app, &none, "@import './outside.css';", base).unwrap_err();
+            assert!(error.contains("outside the app"), "{base}: {error}");
+        }
+        // A base inside the app works, and so does an import beside it.
+        let files = Host::dependencies(&app, &none, "@import './ok.css';", "styles").unwrap();
+        assert_eq!(files.len(), 1, "{files:?}");
+    }
+
+    #[test]
+    fn the_tailwind_dependencies_host_function_refuses_a_hidden_file_of_the_app() {
+        let (_dir, app) = app_with_secrets();
+        let none = BTreeMap::new();
+        for import in ["./.env", "./.env.css", "../.env", "/.env"] {
+            let error = Host::dependencies(&app, &none, &format!("@import '{import}';"), "styles").unwrap_err();
+            assert!(error.contains(".env"), "{import}: {error}");
+        }
+        let error = Host::dependencies(&app, &none, "@import './.env';", ".").unwrap_err();
+        assert!(error.contains(".env") && error.contains("hidden"), "{error}");
     }
 
     #[test]

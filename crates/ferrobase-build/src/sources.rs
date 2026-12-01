@@ -200,6 +200,25 @@ pub(crate) fn check_script(app: &Path, importer: &Path, specifier: &str, by_alia
     }
 }
 
+/// A hidden file or directory of the app (`.env`, `.git/`) is never build input; pnpm's store directory
+/// `.pnpm` is. `canonical` is a canonical path; one outside the app has no hidden part to judge here.
+///
+/// # Errors
+///
+/// A [`Refusal`] that names the path.
+pub(crate) fn check_not_hidden(app: &Path, canonical: &Path) -> Result<(), Refusal> {
+    let hidden = canonical.strip_prefix(app).is_ok_and(|rest| {
+        rest.components().any(|c| {
+            let name = c.as_os_str().to_string_lossy();
+            name.starts_with('.') && name != ".pnpm"
+        })
+    });
+    if hidden {
+        return Err(Refusal { path: display(app, canonical), reason: "is a hidden file of the app; build code does not read it".into() });
+    }
+    Ok(())
+}
+
 /// Checks a read that build code in QuickJS asks for (`crate::uniwind`): the canonical path must be
 /// inside the app directory (not a hidden file or directory, except pnpm's `.pnpm`), or inside the root of a package of the app's `node_modules` (made
 /// canonical, so a linked package's real root counts). Returns the canonical path.
@@ -209,16 +228,7 @@ pub(crate) fn check_script(app: &Path, importer: &Path, specifier: &str, by_alia
 /// A [`Refusal`] when the path does not exist or is elsewhere.
 pub(crate) fn check_build_read(app: &Path, path: &Path) -> Result<PathBuf, Refusal> {
     let canonical = path.canonicalize().map_err(|_| Refusal { path: display(app, &normalize(path)), reason: "does not exist".into() })?;
-    // A hidden file of the app (`.env`, `.git/`) is never build input; pnpm's store directory is.
-    let hidden = canonical.strip_prefix(app).is_ok_and(|rest| {
-        rest.components().any(|c| {
-            let name = c.as_os_str().to_string_lossy();
-            name.starts_with('.') && name != ".pnpm"
-        })
-    });
-    if hidden {
-        return Err(Refusal { path: display(app, &canonical), reason: "is a hidden file of the app; build code does not read it".into() });
-    }
+    check_not_hidden(app, &canonical)?;
     if canonical.starts_with(app) {
         return Ok(canonical);
     }
