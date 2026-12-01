@@ -1,5 +1,6 @@
 //! Builds with Rolldown, with no Node: the server-code bundle, each package's schema bundle and the web SPA.
 mod error;
+mod resolve;
 mod routes;
 mod schema_bundle;
 mod server_bundle;

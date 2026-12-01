@@ -75,6 +75,27 @@ pub enum BuildError {
         /// The import as written.
         import: String,
     },
+    /// The app's `tsconfig.json`, or a file that it extends, cannot be read or parsed.
+    #[error("cannot read the tsconfig {file}: {reason}")]
+    Tsconfig {
+        /// The file, relative to the app when it is inside the app.
+        file: String,
+        /// Why, with the line and column of a syntax error.
+        reason: String,
+    },
+    /// A `paths` target or the `baseUrl` of the tsconfig is outside the app directory. A package that
+    /// the app links through `node_modules` is not a `paths` alias: it is a normal package.
+    #[error(
+        "the tsconfig {file} maps {alias} to {target}, which is outside the app directory; use a package in node_modules for code outside the app"
+    )]
+    TsconfigOutsideApp {
+        /// The tsconfig that defines it, as for `Tsconfig`.
+        file: String,
+        /// The alias pattern, or `baseUrl`.
+        alias: String,
+        /// The target, relative to the app (`../shared/*`).
+        target: String,
+    },
     /// A package's `schema.ts` does not exist, does not parse, imports what a schema may not import,
     /// or imports a name or a file that is not there.
     #[error("the schema {file} cannot be built: {}", reasons.join("; "))]

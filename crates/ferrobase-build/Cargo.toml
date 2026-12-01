@@ -12,6 +12,7 @@ thiserror.workspace = true
 rolldown.workspace = true
 rolldown_common.workspace = true
 rolldown_error.workspace = true
+oxc_resolver.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 walkdir.workspace = true

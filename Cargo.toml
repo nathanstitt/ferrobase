@@ -19,6 +19,8 @@ rolldown = "=1.3.2"
 rolldown_error = "=1.3.2"
 # The same versions that the rolldown crate uses; tests reach them directly.
 rolldown_common = "=1.3.2"
+# The resolver of the rolldown crate: the web build reads the app's tsconfig with it, for the messages of an unresolved alias.
+oxc_resolver = "=11.24.3"
 oxc = "=0.158.0"
 oxc_sourcemap = "=9.0.0"
 # The uniwind adapter check (tests only): the CSS parser and printer, and the class-name scanner.

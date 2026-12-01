@@ -8,25 +8,24 @@ use std::{
 
 use rolldown::{
     Bundler, BundlerOptions, BundlerTransformOptions, ChunkFilenamesOutputOption, Either, InputItem, JsxOptions, OutputFormat, Platform,
-    RawMinifyOptions, ResolveOptions,
+    RawMinifyOptions,
     plugin::{
         __inner::Pluginable, HookLoadArgs, HookLoadOutput, HookLoadReturn, HookResolveIdArgs, HookResolveIdOutput, HookResolveIdReturn,
         HookTransformArgs, HookTransformOutput, HookTransformReturn, HookUsage, Plugin, PluginContext, PluginContextResolveOptions,
         SharedLoadPluginContext, SharedTransformPluginContext,
     },
 };
-use rolldown_common::{Output, RollupPreRenderedChunk};
+use rolldown_common::{Output, RollupPreRenderedChunk, TsConfig};
 use rolldown_error::{BuildDiagnostic, DiagnosticOptions};
 
 use tracing::Instrument;
 
 use crate::error::{BuildError, io};
+use crate::resolve::{Tsconfig, explain_unresolved, web_resolve_options};
 use crate::routes::{RouteScan, chunk_name, route_table_files, route_table_module, scan_routes};
 
 const ENTRY: &str = "virtual:one-entry";
 const ENTRY_RESOLVED: &str = "\0virtual:one-entry";
-/// vxrn's web resolve order: `.web.*` files win over the plain ones.
-const WEB_EXTENSIONS: &[&str] = &[".web.tsx", ".web.ts", ".web.mjs", ".web.js", ".mjs", ".js", ".ts", ".tsx", ".json"];
 const ASSET_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "svg", "ttf", "otf", "woff", "woff2"];
 
 /// What a web build wrote, relative to the output directory, and what Rolldown warned about.
@@ -115,6 +114,10 @@ struct OneEntryPlugin {
     assets: Arc<Mutex<Vec<String>>>,
     /// The imports of server code that were refused: `(importer relative to the app, import as written)`.
     refused: Arc<Mutex<Vec<(String, String)>>>,
+    /// The app's tsconfig, for the message of an import that does not resolve.
+    tsconfig: Option<Tsconfig>,
+    /// One line for each import of app code that did not resolve.
+    unresolved: Arc<Mutex<Vec<String>>>,
 }
 
 /// The virtual module that the server build gives to the hook files.
@@ -166,12 +169,15 @@ impl Plugin for OneEntryPlugin {
             return Err(self.refuse(importer, args.specifier));
         }
         let options = PluginContextResolveOptions { import_kind: args.kind, skip_self: true, ..Default::default() };
-        if let Ok(resolved) = ctx.resolve(args.specifier, Some(importer), Some(options)).await?
-            && self.is_server_file(resolved.id.as_str())
-        {
-            return Err(self.refuse(importer, args.specifier));
+        match ctx.resolve(args.specifier, Some(importer), Some(options)).await? {
+            Ok(resolved) if self.is_server_file(resolved.id.as_str()) => Err(self.refuse(importer, args.specifier)),
+            Ok(_) => Ok(None),
+            Err(_) => {
+                let line = explain_unresolved(&self.app, self.tsconfig.as_ref(), Path::new(importer), args.specifier);
+                self.unresolved.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(line.clone());
+                Err(anyhow::anyhow!(line))
+            }
         }
-        Ok(None)
     }
 
     async fn load(&self, _ctx: SharedLoadPluginContext, args: &HookLoadArgs<'_>) -> HookLoadReturn {
@@ -272,7 +278,14 @@ fn chunk_filenames(route_chunks: Arc<BTreeMap<String, String>>) -> ChunkFilename
 /// The Rolldown options of the web build: One's entry, web platform extensions, the
 /// `react-native-web` alias and the defines. `shim` turns a missing export into `undefined`
 /// instead of an error; see `build_web` for when it is on.
-fn options(app: &Path, out: &Path, minify: bool, shim: bool, route_chunks: Arc<BTreeMap<String, String>>) -> BundlerOptions {
+fn options(
+    app: &Path,
+    out: &Path,
+    minify: bool,
+    shim: bool,
+    route_chunks: Arc<BTreeMap<String, String>>,
+    tsconfig: Option<&Tsconfig>,
+) -> BundlerOptions {
     BundlerOptions {
         input: Some(vec![InputItem { name: Some("entry".into()), import: ENTRY.into() }]),
         entry_filenames: Some("entry-[hash].js".to_string().into()),
@@ -284,14 +297,9 @@ fn options(app: &Path, out: &Path, minify: bool, shim: bool, route_chunks: Arc<B
         shim_missing_exports: Some(shim),
         minify: Some(RawMinifyOptions::Bool(minify)),
         define: Some(defines(&app_name(app)).into_iter().collect()),
-        resolve: Some(ResolveOptions {
-            extensions: Some(WEB_EXTENSIONS.iter().map(ToString::to_string).collect()),
-            condition_names: Some(["vxrn-web", "browser", "import", "module", "default"].map(String::from).to_vec()),
-            main_fields: Some(["browser", "module", "main"].map(String::from).to_vec()),
-            alias_fields: Some(vec![vec!["browser".to_string()]]),
-            alias: Some(vec![("react-native".to_string(), vec![Some("react-native-web".to_string())])]),
-            ..Default::default()
-        }),
+        resolve: Some(web_resolve_options()),
+        // Only the app's own tsconfig; none above it, so that the build does not depend on the machine.
+        tsconfig: Some(tsconfig.map_or(TsConfig::Auto(false), |t| TsConfig::Manual(t.file().to_path_buf()))),
         transform: Some(BundlerTransformOptions {
             jsx: Some(Either::Right(JsxOptions { runtime: Some("automatic".into()), ..Default::default() })),
             ..Default::default()
@@ -366,25 +374,35 @@ async fn bundle(
     minify: bool,
     shim: bool,
     scan: &RouteScan,
+    tsconfig: Option<&Tsconfig>,
 ) -> Result<Result<Bundled, Vec<BuildDiagnostic>>, BuildError> {
     clear_output(out)?;
     let assets = Arc::new(Mutex::new(Vec::new()));
     let refused = Arc::new(Mutex::new(Vec::new()));
+    let unresolved = Arc::new(Mutex::new(Vec::new()));
     let plugin = Pluginable::new(OneEntryPlugin {
         app: app.to_path_buf(),
         out: out.to_path_buf(),
         entry_code: route_table_module(&scan.routes),
         assets: assets.clone(),
         refused: refused.clone(),
+        tsconfig: tsconfig.cloned(),
+        unresolved: unresolved.clone(),
     });
     let route_chunks = Arc::new(route_chunk_names(app, scan));
-    let mut bundler =
-        Bundler::with_plugins(options(app, out, minify, shim, route_chunks), vec![Arc::new(plugin)]).map_err(BuildError::Bundler)?;
+    let mut bundler = Bundler::with_plugins(options(app, out, minify, shim, route_chunks, tsconfig), vec![Arc::new(plugin)])
+        .map_err(BuildError::Bundler)?;
     let result = bundler.write().await;
     let mut refused = refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
     refused.sort();
     if let Some((importer, import)) = refused.into_iter().next() {
         return Err(BuildError::ServerCodeImported { importer, import });
+    }
+    let mut unresolved = unresolved.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    if !unresolved.is_empty() {
+        unresolved.sort();
+        unresolved.dedup();
+        return Err(BuildError::Web(unresolved));
     }
     Ok(match result {
         Ok(output) => Ok(Bundled { output, assets: assets.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone() }),
@@ -459,13 +477,14 @@ async fn build_web_in_span(app: &Path, out: &Path, minify: bool) -> Result<WebOu
     std::fs::create_dir_all(out).map_err(io("create", out))?;
     let out = out.canonicalize().map_err(io("read", out))?;
     let scan = scan_routes(app)?;
+    let tsconfig = Tsconfig::load(app)?;
     tracing::debug!(routes = scan.routes.len(), files = route_table_files(&scan.routes).len(), "routes");
     let mut warnings = scan.warnings.clone();
-    let bundled = match bundle(app, &out, minify, false, &scan).await? {
+    let bundled = match bundle(app, &out, minify, false, &scan, tsconfig.as_ref()).await? {
         Ok(bundled) => bundled,
         Err(errors) if errors.iter().all(is_dependency_missing_export) => {
             warnings.extend(errors.iter().map(|d| describe(d, app)));
-            bundle(app, &out, minify, true, &scan).await?.map_err(|errors| failure(&errors, app))?
+            bundle(app, &out, minify, true, &scan, tsconfig.as_ref()).await?.map_err(|errors| failure(&errors, app))?
         }
         Err(errors) => return Err(failure(&errors, app)),
     };

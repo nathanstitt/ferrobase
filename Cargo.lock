@@ -824,6 +824,7 @@ dependencies = [
  "ferrobase-js",
  "lightningcss",
  "oxc",
+ "oxc_resolver",
  "oxc_sourcemap",
  "rolldown",
  "rolldown_common",
