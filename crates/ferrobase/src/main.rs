@@ -2,7 +2,8 @@
 use std::path::PathBuf;
 
 use anyhow::bail;
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand, error::ErrorKind};
+use ferrobase_data::UserId;
 
 #[derive(Parser)]
 #[command(version, about = "The Ferrobase server framework")]
@@ -31,6 +32,10 @@ enum Command {
         /// Accept an unverified user id from each client.
         #[arg(long)]
         insecure_dev_auth: bool,
+        /// Add this user to `users` at start when it is missing (any number of times; only with
+        /// --insecure-dev-auth).
+        #[arg(long = "dev-user", value_name = "ID", value_parser = parse_user_id)]
+        dev_user: Vec<UserId>,
     },
 }
 
@@ -50,8 +55,24 @@ fn init_tracing() {
         .init();
 }
 
+/// A user id is any text that is not empty.
+fn parse_user_id(text: &str) -> Result<UserId, String> {
+    if text.is_empty() { Err("a user id cannot be empty".into()) } else { Ok(UserId::from(text)) }
+}
+
 fn main() {
     let cli = Cli::parse();
+    if let Command::Serve { insecure_dev_auth: false, dev_user, .. } = &cli.command
+        && !dev_user.is_empty()
+    {
+        // An argument error: clap prints it with the usage and exits with code 2.
+        Cli::command()
+            .error(
+                ErrorKind::MissingRequiredArgument,
+                "--dev-user needs --insecure-dev-auth: dev users exist only for development, with unverified user ids",
+            )
+            .exit();
+    }
     init_tracing();
     let result = tokio::runtime::Runtime::new().map_err(Into::into).and_then(|runtime| runtime.block_on(run(cli.command)));
     if let Err(error) = result {
@@ -63,13 +84,13 @@ fn main() {
 async fn run(command: Command) -> anyhow::Result<()> {
     match command {
         Command::Build { app, out } => ferrobase::build(&app, &out).await,
-        Command::Serve { app, data, port, insecure_dev_auth } => {
+        Command::Serve { app, data, port, insecure_dev_auth, dev_user } => {
             if !insecure_dev_auth {
                 bail!(
                     "the thin slice has no authentication. Start with --insecure-dev-auth to accept an unverified user id from each client. Do not use it outside development."
                 );
             }
-            ferrobase::serve(&app, &data, port).await
+            ferrobase::serve(&app, &data, port, &dev_user).await
         }
     }
 }

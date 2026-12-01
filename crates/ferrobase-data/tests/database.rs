@@ -1,4 +1,4 @@
-//! The database: rules, writes, hooks, migrations, the change feed and the table check.
+//! The database: rules, writes, hooks, `with_writer`, and the change feed.
 use std::{
     collections::BTreeMap,
     path::Path,
@@ -58,25 +58,22 @@ fn scores() -> CollectionName {
 
 const MIGRATION: &str = "CREATE TABLE notes_notes (id TEXT PRIMARY KEY, title TEXT NOT NULL, private INTEGER NOT NULL, owner TEXT NOT NULL, _version INTEGER NOT NULL DEFAULT 1); CREATE TABLE notes_scores (id TEXT PRIMARY KEY, points INTEGER NOT NULL, ratio REAL NOT NULL, owner TEXT NOT NULL, _version INTEGER NOT NULL DEFAULT 1);";
 
-/// A database in `dir` with the notes and scores tables migrated.
+/// Runs `sql` on the writer connection, as the migration runner does (the runner is in
+/// `ferrobase-migrate`, which depends on this crate).
+fn create_tables(db: &Database, sql: &str) {
+    let sql = sql.to_string();
+    db.with_writer(move |conn| conn.execute_batch(&sql)).unwrap().unwrap();
+}
+
+/// A database in `dir` with the notes and scores tables.
 pub fn open(dir: &Path) -> Database {
-    let migrations = dir.join("migrations");
-    std::fs::create_dir_all(&migrations).unwrap();
-    std::fs::write(migrations.join("0001_notes.sql"), MIGRATION).unwrap();
     let db = Database::open(&dir.join("data"), schema(), Options::default()).unwrap();
-    db.migrate("notes", &migrations).unwrap();
+    create_tables(&db, MIGRATION);
     db
 }
 
 fn alice() -> User {
     User { id: "alice".into() }
-}
-
-#[test]
-fn a_migration_runs_one_time() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = open(dir.path());
-    assert_eq!(db.migrate("notes", &dir.path().join("migrations")).unwrap(), Vec::<String>::new());
 }
 
 #[test]
@@ -171,18 +168,11 @@ fn merge_refuses_an_invalid_collection() {
 #[test]
 fn a_collection_with_no_read_rule_gives_no_rows() {
     let dir = tempfile::tempdir().unwrap();
-    let migrations = dir.path().join("migrations");
-    std::fs::create_dir_all(&migrations).unwrap();
-    std::fs::write(
-        migrations.join("0001_secrets.sql"),
-        "CREATE TABLE secrets_secrets (id TEXT PRIMARY KEY, body TEXT NOT NULL, _version INTEGER NOT NULL DEFAULT 1);",
-    )
-    .unwrap();
     let compiled = r#"{"formatVersion":1,"collections":{"secrets":{"fields":{"body":{"type":"text","required":true}},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
     let schema = Schema::from_compiled(&PackageName::parse("secrets").unwrap(), compiled).unwrap();
     let secrets = CollectionName::parse("secrets/secrets").unwrap();
     let db = Database::open(&dir.path().join("data"), schema, Options::default()).unwrap();
-    db.migrate("secrets", &migrations).unwrap();
+    create_tables(&db, "CREATE TABLE secrets_secrets (id TEXT PRIMARY KEY, body TEXT NOT NULL, _version INTEGER NOT NULL DEFAULT 1);");
     let conn = rusqlite::Connection::open(dir.path().join("data").join("data.sqlite")).unwrap();
     conn.execute_batch("INSERT INTO secrets_secrets (id, body) VALUES ('1','x');").unwrap();
     assert!(db.query(&alice(), &secrets, None).unwrap().rows.is_empty());
@@ -212,14 +202,11 @@ fn bob() -> User {
 
 /// Opens a database that records each commit.
 fn open_recording(dir: &Path, hooks: ferrobase_data::HooksFactory) -> (Database, Arc<Mutex<Vec<Arc<Commit>>>>) {
-    let migrations = dir.join("migrations");
-    std::fs::create_dir_all(&migrations).unwrap();
-    std::fs::write(migrations.join("0001_notes.sql"), MIGRATION).unwrap();
     let commits = Arc::new(Mutex::new(Vec::new()));
     let sink = commits.clone();
     let options = Options { hooks, on_commit: Box::new(move |commit| sink.lock().unwrap().push(commit)) };
     let db = Database::open(&dir.join("data"), schema(), options).unwrap();
-    db.migrate("notes", &migrations).unwrap();
+    create_tables(&db, MIGRATION);
     (db, commits)
 }
 
@@ -371,23 +358,44 @@ fn a_hooks_result_is_stored_with_no_second_rule_check() {
     assert_eq!(db.query(&bob(), &notes(), None).unwrap().rows[0]["owner"], Value::Text("bob".into()));
 }
 
+/// A table rebuild that copies 10 rows, as a migration does it, through `with_writer`: capture is off
+/// for the closure, so it makes no commit, does not move the sequence number, and leaves nothing for
+/// the next commit.
 #[test]
-fn a_migration_makes_no_change_event_and_does_not_move_the_sequence_number() {
+fn with_writer_makes_no_change_event_and_does_not_move_the_sequence_number() {
     let dir = tempfile::tempdir().unwrap();
-    let (db, commits) = open_recording(dir.path(), Box::new(|| Box::new(ferrobase_data::NoHooks)));
-    let migrations = dir.path().join("migrations");
-    std::fs::write(
-        migrations.join("0002_seed.sql"),
-        "INSERT INTO notes_notes (id, title, private, owner) VALUES ('seed', 'Seed', 0, 'alice');",
-    )
-    .unwrap();
-    db.migrate("notes", &migrations).unwrap();
-    assert_eq!(db.seq().unwrap(), 0);
-    assert!(commits.lock().unwrap().is_empty());
-    assert_eq!(db.write(&alice(), vec![insert("n1", "First", false, "alice")]).unwrap(), 1);
+    let (db, commits) = open_recording(dir.path(), plain());
+    let rows: Vec<Op> = (0..10).map(|n| insert(&format!("n{n}"), "x", false, "alice")).collect();
+    assert_eq!(db.write(&alice(), rows).unwrap(), 1);
+    let copied = db
+        .with_writer(|conn| {
+            conn.execute_batch(
+                "CREATE TABLE _new_notes (id TEXT PRIMARY KEY, title TEXT NOT NULL, private INTEGER NOT NULL, owner TEXT NOT NULL, _version INTEGER NOT NULL DEFAULT 1);
+                 INSERT INTO _new_notes SELECT id, title, private, owner, _version FROM notes_notes;
+                 DROP TABLE notes_notes;
+                 ALTER TABLE _new_notes RENAME TO notes_notes;",
+            )
+            .unwrap();
+            conn.query_row("SELECT count(*) FROM notes_notes", [], |r| r.get::<_, i64>(0)).unwrap()
+        })
+        .unwrap();
+    assert_eq!(copied, 10);
+    assert_eq!(db.seq().unwrap(), 1);
+    assert_eq!(commits.lock().unwrap().len(), 1, "the copy made no commit");
+    assert_eq!(db.write(&alice(), vec![insert("n10", "First", false, "alice")]).unwrap(), 2);
     let commits = commits.lock().unwrap();
-    assert_eq!(commits.len(), 1);
-    assert_eq!(commits[0].changes.len(), 1, "the migration's row change did not leak into the next commit");
+    assert_eq!(commits.len(), 2);
+    assert_eq!(ids(&commits[1]), vec![Value::Text("n10".into())], "the copy's inserts did not leak into the next commit");
+}
+
+#[test]
+fn a_panic_in_with_writer_is_an_error_and_the_writer_keeps_running_with_capture_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, commits) = open_recording(dir.path(), plain());
+    let error = db.with_writer(|_| -> () { panic!("boom in the closure") }).unwrap_err();
+    assert!(error.to_string().contains("boom in the closure"), "{error}");
+    assert_eq!(db.write(&alice(), vec![insert("n1", "x", false, "alice")]).unwrap(), 1);
+    assert_eq!(ids(&commits.lock().unwrap()[0]), vec![Value::Text("n1".into())], "capture is on again");
 }
 
 #[test]
@@ -435,16 +443,13 @@ fn a_panicking_hook_fails_that_batch_and_the_writer_keeps_running() {
     assert!(error.to_string().contains("the hook panicked: boom"), "{error}");
     assert!(db.query(&alice(), &notes(), None).unwrap().rows.is_empty());
     assert_eq!(db.write(&alice(), vec![insert("n1", "x", false, "alice")]).unwrap(), 1);
-    db.migrate("notes", &dir.path().join("migrations")).unwrap();
+    db.with_writer(|_| ()).unwrap();
     assert_eq!(commits.lock().unwrap().len(), 1);
 }
 
 #[test]
 fn a_panicking_on_commit_does_not_change_the_reply_or_stop_the_writer() {
     let dir = tempfile::tempdir().unwrap();
-    let migrations = dir.path().join("migrations");
-    std::fs::create_dir_all(&migrations).unwrap();
-    std::fs::write(migrations.join("0001_notes.sql"), MIGRATION).unwrap();
     let calls = Arc::new(Mutex::new(0));
     let counter = calls.clone();
     let options = Options {
@@ -459,7 +464,7 @@ fn a_panicking_on_commit_does_not_change_the_reply_or_stop_the_writer() {
         }),
     };
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
-    db.migrate("notes", &migrations).unwrap();
+    create_tables(&db, MIGRATION);
     assert_eq!(db.write(&alice(), vec![insert("n1", "x", false, "alice")]).unwrap(), 1);
     assert_eq!(db.query(&alice(), &notes(), None).unwrap().rows.len(), 1);
     assert_eq!(db.write(&alice(), vec![insert("n2", "y", false, "alice")]).unwrap(), 2);
@@ -635,15 +640,12 @@ fn a_hook_sees_an_integer_for_a_real_field_as_real() {
 
 /// Opens the notes schema on a table made by `migration` instead of the usual one.
 fn open_notes_table(dir: &Path, migration: &str) -> (Database, Arc<Mutex<Vec<Arc<Commit>>>>) {
-    let migrations = dir.join("migrations");
-    std::fs::create_dir_all(&migrations).unwrap();
-    std::fs::write(migrations.join("0001_notes.sql"), migration).unwrap();
     let commits = Arc::new(Mutex::new(Vec::new()));
     let sink = commits.clone();
     let options = Options { hooks: plain(), on_commit: Box::new(move |commit| sink.lock().unwrap().push(commit)) };
     let schema = schema();
     let db = Database::open(&dir.join("data"), schema, options).unwrap();
-    db.migrate("notes", &migrations).unwrap();
+    create_tables(&db, migration);
     (db, commits)
 }
 
@@ -687,36 +689,6 @@ fn a_change_carries_the_same_keys_as_a_snapshot_row_when_the_table_has_more_colu
     for row in [insert_change.new.as_ref(), update_change.old.as_ref(), update_change.new.as_ref()] {
         let keys: Vec<String> = row.expect("the row is sent").keys().cloned().collect();
         assert_eq!(keys, snapshot_keys);
-    }
-}
-
-fn check_message(migration: &str) -> Option<String> {
-    let dir = tempfile::tempdir().unwrap();
-    let (db, _) = open_notes_table(dir.path(), migration);
-    db.check_tables().err().map(|error| format!("{error:#}"))
-}
-
-#[test]
-fn the_table_check_names_the_collection_and_the_missing_column() {
-    assert_eq!(check_message(MIGRATION), None);
-    let scores = "CREATE TABLE notes_scores (id TEXT PRIMARY KEY, points INTEGER NOT NULL, ratio REAL NOT NULL, owner TEXT NOT NULL, _version INTEGER NOT NULL DEFAULT 1);";
-    let cases = [
-        (scores.to_string(), "\"notes/notes\"", "no table"),
-        (MIGRATION.replace("title TEXT NOT NULL, ", ""), "\"notes/notes\"", "\"title\""),
-        (
-            MIGRATION.replace("CREATE TABLE notes_notes (id TEXT PRIMARY KEY, ", "CREATE TABLE notes_notes (key TEXT PRIMARY KEY, "),
-            "\"notes/notes\"",
-            "\"id\"",
-        ),
-        (
-            MIGRATION.replace(", _version INTEGER NOT NULL DEFAULT 1); CREATE TABLE notes_scores", "); CREATE TABLE notes_scores"),
-            "\"notes/notes\"",
-            "\"_version\"",
-        ),
-    ];
-    for (migration, collection, column) in cases {
-        let message = check_message(&migration).unwrap_or_else(|| panic!("no error for {migration}"));
-        assert!(message.contains(collection) && message.contains(column), "{message}");
     }
 }
 
@@ -777,15 +749,11 @@ fn people() -> CollectionName {
 
 /// A database with the types schema, its tables made as the generator will make them, and the commits it records.
 fn open_types(dir: &Path, hooks: ferrobase_data::HooksFactory) -> (Database, Arc<Mutex<Vec<Arc<Commit>>>>) {
-    let migrations = dir.join("migrations");
-    std::fs::create_dir_all(&migrations).unwrap();
-    std::fs::write(migrations.join("0001_app.sql"), support::ddl(&types_schema())).unwrap();
     let commits = Arc::new(Mutex::new(Vec::new()));
     let sink = commits.clone();
     let options = Options { hooks, on_commit: Box::new(move |commit| sink.lock().unwrap().push(commit)) };
     let db = Database::open(&dir.join("data"), types_schema(), options).unwrap();
-    db.migrate("app", &migrations).unwrap();
-    db.check_tables().unwrap();
+    create_tables(&db, &support::ddl(&types_schema()));
     (db, commits)
 }
 
@@ -865,11 +833,9 @@ fn the_create_rule_and_the_hook_see_the_defaults() {
     );
     let schema = Schema::from_compiled(&PackageName::parse("app").unwrap(), &rule).unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let migrations = dir.path().join("migrations");
-    std::fs::create_dir_all(&migrations).unwrap();
-    std::fs::write(migrations.join("0001_app.sql"), support::ddl(&schema)).unwrap();
+    let ddl = support::ddl(&schema);
     let db = Database::open(&dir.path().join("data"), schema, Options::default()).unwrap();
-    db.migrate("app", &migrations).unwrap();
+    create_tables(&db, &ddl);
     db.write(&alice(), vec![insert_item(item("i1"))]).unwrap();
     let mut done = item("i2");
     done.insert("state".into(), Value::Text("done".into()));
@@ -1144,14 +1110,11 @@ CREATE TRIGGER bad_data AFTER INSERT ON app_items WHEN NEW.title = 'bad data' BE
 fn a_stored_value_that_does_not_convert_is_a_storage_error_in_a_snapshot_and_drops_that_row_from_a_change() {
     for (title, field) in [("bad done", "done"), ("bad data", "data")] {
         let dir = tempfile::tempdir().unwrap();
-        let migrations = dir.path().join("migrations");
-        std::fs::create_dir_all(&migrations).unwrap();
-        std::fs::write(migrations.join("0001_app.sql"), LOOSE).unwrap();
         let commits = Arc::new(Mutex::new(Vec::new()));
         let sink = commits.clone();
         let options = Options { hooks: plain(), on_commit: Box::new(move |commit| sink.lock().unwrap().push(commit)) };
         let db = Database::open(&dir.path().join("data"), types_schema(), options).unwrap();
-        db.migrate("app", &migrations).unwrap();
+        create_tables(&db, LOOSE);
         let mut row = item("i1");
         row.insert("title".into(), Value::Text(title.into()));
         db.write(&alice(), vec![insert_item(row)]).unwrap();

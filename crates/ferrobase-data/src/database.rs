@@ -1,4 +1,4 @@
-//! The SQLite database: one writer thread, a few reader connections, a migration ledger.
+//! The SQLite database: one writer thread and a few reader connections.
 use std::{
     collections::BTreeMap,
     panic::AssertUnwindSafe,
@@ -299,102 +299,19 @@ pub enum OpenError {
     WriterStopped,
 }
 
-/// Why `Database::migrate` failed. A failed migration file rolls back and stops the run.
+/// Why `Database::with_writer` failed.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
-pub enum MigrateError {
-    /// The migrations directory cannot be listed.
-    #[error("cannot read the migrations directory {}", dir.display())]
-    ReadDir {
-        /// The migrations directory.
-        dir: PathBuf,
-        /// The cause.
-        source: std::io::Error,
-    },
-    /// A `.sql` file has a name that is not UTF-8, so the ledger cannot record it.
-    #[error("the migration file name {} is not valid UTF-8", path.display())]
-    FileName {
-        /// The file.
-        path: PathBuf,
-    },
-    /// The `_migrations` ledger cannot be read.
-    #[error("cannot read the migration ledger for {name}")]
-    Ledger {
-        /// The file name of the migration.
-        name: String,
-        /// The cause.
-        source: rusqlite::Error,
-    },
-    /// A migration file cannot be read.
-    #[error("cannot read the migration {name}")]
-    ReadFile {
-        /// The file name of the migration.
-        name: String,
-        /// The cause.
-        source: std::io::Error,
-    },
-    /// The SQL of the file failed.
-    #[error("migration {name} of package \"{package}\" failed")]
-    Sql {
-        /// The package of the migration.
-        package: String,
-        /// The file name of the migration.
-        name: String,
-        /// The SQLite error.
-        source: rusqlite::Error,
-    },
-    /// Starting, recording or committing the migration's transaction failed.
-    #[error("migration {name}: cannot {step}")]
-    Transaction {
-        /// The file name of the migration.
-        name: String,
-        /// The step that failed.
-        step: &'static str,
-        /// The cause.
-        source: rusqlite::Error,
-    },
-    /// The columns cannot be read after the migrations, so change events could not be mapped.
-    #[error("cannot read the table columns after the migration")]
-    Columns(#[source] rusqlite::Error),
+pub enum WriterError {
     /// The writer thread has stopped.
     #[error("the writer thread has stopped")]
-    WriterStopped,
-}
-
-/// One way in which the tables differ from the schema.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[non_exhaustive]
-pub enum TableProblem {
-    /// The collection has no table.
-    #[error("collection \"{collection}\" has no table; a migration must create it")]
-    NoTable {
-        /// The collection.
-        collection: CollectionName,
-    },
-    /// The table lacks a column for a field, or `_version`.
-    #[error("collection \"{collection}\": the table has no column \"{column}\"; a migration must add it")]
-    NoColumn {
-        /// The collection.
-        collection: CollectionName,
-        /// The missing column.
-        column: String,
-    },
-}
-
-/// Why `Database::check_tables` failed.
-#[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
-pub enum TableCheckError {
-    /// The table definitions cannot be read.
-    #[error("cannot read the tables")]
-    Read(#[source] QueryError),
-    /// Each way in which the tables differ from the schema.
-    #[error("the tables do not match the schema: {}", join_problems(.0))]
-    Mismatch(Vec<TableProblem>),
-}
-
-fn join_problems(problems: &[TableProblem]) -> String {
-    problems.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")
+    Stopped,
+    /// The closure panicked; the text is the panic message. The writer keeps running.
+    #[error("the closure on the writer thread panicked: {0}")]
+    Panicked(String),
+    /// The columns cannot be read after the closure, so change events could not be mapped.
+    #[error("cannot read the table columns after the closure")]
+    Columns(#[source] rusqlite::Error),
 }
 
 /// The error and each of its sources, joined with ": ", for an error that keeps its cause as text.
@@ -726,7 +643,7 @@ fn write_batch(conn: &mut Connection, schema: &Schema, hooks: &mut dyn Hooks, us
 /// Each command carries the caller's span, so that the writer thread's events keep the caller's context.
 enum WriterCommand {
     Write { user: User, ops: Vec<Op>, span: tracing::Span, reply: Sender<Result<u64, WriteError>> },
-    Migrate { package: String, dir: PathBuf, span: tracing::Span, reply: Sender<Result<Vec<String>, MigrateError>> },
+    Run { job: Box<dyn FnOnce(&mut Connection) + Send>, span: tracing::Span, done: Sender<Result<(), WriterError>> },
     Shutdown,
 }
 
@@ -751,7 +668,6 @@ fn open_writer_connection(dir: &Path) -> Result<Connection, OpenError> {
     let conn = Connection::open(&path).map_err(|source| OpenError::Open { path: path.clone(), source })?;
     conn.execute_batch(
         "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;
-         CREATE TABLE IF NOT EXISTS _migrations (package TEXT NOT NULL, name TEXT NOT NULL, applied_at TEXT NOT NULL, PRIMARY KEY (package, name));
          CREATE TABLE IF NOT EXISTS _meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
          INSERT OR IGNORE INTO _meta (key, value) VALUES ('seq', 0);",
     )
@@ -764,44 +680,6 @@ fn open_reader(dir: &Path) -> Result<Connection, OpenError> {
     let conn = Connection::open(&path).map_err(|source| OpenError::Reader { path: path.clone(), source })?;
     conn.execute_batch("PRAGMA query_only = ON; PRAGMA foreign_keys = ON;").map_err(|source| OpenError::Reader { path, source })?;
     Ok(conn)
-}
-
-fn run_migrations(conn: &mut Connection, package: &str, dir: &Path) -> Result<Vec<String>, MigrateError> {
-    let mut names = Vec::new();
-    let read_dir = |source| MigrateError::ReadDir { dir: dir.to_path_buf(), source };
-    let entries = std::fs::read_dir(dir).map_err(read_dir)?;
-    for entry in entries {
-        let path = entry.map_err(read_dir)?.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("sql") {
-            continue;
-        }
-        let name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| MigrateError::FileName { path: path.clone() })?;
-        names.push(name.to_string());
-    }
-    names.sort();
-
-    let mut applied = Vec::new();
-    for name in names {
-        let done: bool = conn
-            .query_row("SELECT EXISTS (SELECT 1 FROM _migrations WHERE package = ?1 AND name = ?2)", [package, &name], |r| r.get(0))
-            .map_err(|source| MigrateError::Ledger { name: name.clone(), source })?;
-        if done {
-            continue;
-        }
-        let _span = tracing::info_span!("migration", package, file = %name).entered();
-        let sql = std::fs::read_to_string(dir.join(&name)).map_err(|source| MigrateError::ReadFile { name: name.clone(), source })?;
-        let step = |step: &'static str| {
-            let name = name.clone();
-            move |source| MigrateError::Transaction { name, step, source }
-        };
-        let tx = conn.transaction().map_err(step("start a transaction"))?;
-        tx.execute_batch(&sql).map_err(|source| MigrateError::Sql { package: package.to_string(), name: name.clone(), source })?;
-        tx.execute("INSERT INTO _migrations (package, name, applied_at) VALUES (?1, ?2, datetime('now'))", [package, &name])
-            .map_err(step("write the ledger row"))?;
-        tx.commit().map_err(step("commit"))?;
-        applied.push(name);
-    }
-    Ok(applied)
 }
 
 fn writer_loop(
@@ -844,19 +722,31 @@ fn writer_loop(
                 };
                 let _ = reply.send(answer);
             }
-            WriterCommand::Migrate { package, dir, span, reply } => {
+            WriterCommand::Run { job, span, done } => {
                 let _entered = span.enter();
-                let mut result = run_migrations(&mut conn, &package, &dir);
-                // A migration makes no change events: what its SQL changed is dropped.
+                // The closure's writes are not changes of clients: capture is off while it runs, and
+                // anything recorded before it is dropped.
                 capture.clear();
-                match load_columns(&conn, &schema) {
-                    Ok(fresh) => columns = fresh,
-                    Err(error) if result.is_ok() => {
-                        result = Err(MigrateError::Columns(error));
+                capture.set_enabled(false);
+                let ran = std::panic::catch_unwind(AssertUnwindSafe(|| job(&mut conn)));
+                capture.set_enabled(true);
+                capture.clear();
+                let status = match ran {
+                    Err(payload) => {
+                        let message = panic_message(payload);
+                        tracing::error!(panic = %message, "a closure on the writer thread panicked");
+                        Err(WriterError::Panicked(message))
                     }
-                    Err(_) => {}
-                }
-                let _ = reply.send(result);
+                    // The closure may have made or changed tables.
+                    Ok(()) => match load_columns(&conn, &schema) {
+                        Ok(fresh) => {
+                            columns = fresh;
+                            Ok(())
+                        }
+                        Err(error) => Err(WriterError::Columns(error)),
+                    },
+                };
+                let _ = done.send(status);
             }
             WriterCommand::Shutdown => break,
         }
@@ -896,7 +786,8 @@ fn read_seq(conn: &Connection) -> Result<u64, QueryError> {
 
 impl Database {
     /// Opens (or creates) the database in `dir` and starts the writer thread. The schema must be valid;
-    /// the tables are not checked here: run the migrations, then `check_tables`.
+    /// the tables are not checked here: the migration runner of `ferrobase-migrate` makes and checks
+    /// them, through [`Database::with_writer`].
     ///
     /// # Errors
     ///
@@ -935,23 +826,26 @@ impl Database {
         Ok(Database { dir: dir.to_path_buf(), schema, writer, writer_thread: Some(writer_thread), readers: Mutex::new(readers) })
     }
 
-    /// Applies the `.sql` files of `migrations_dir` that the ledger does not list for `package`, in name
-    /// order, each in its own transaction. Returns the names of the files it applied. A migration makes no commit.
+    /// Runs `work` on the writer thread with its connection, between two write batches, and returns
+    /// its result. For the migration runner and set-up; not for serving clients.
+    ///
+    /// Change capture is off while `work` runs: its writes make no commit, do not move the sequence
+    /// number, do not reach `on_commit`, and leave nothing for the next commit. Afterwards the writer
+    /// reads the table columns again, for the tables that `work` made or changed.
     ///
     /// # Errors
     ///
-    /// A file that cannot be read or whose SQL fails. The files before it stay applied.
-    pub fn migrate(&self, package: &str, migrations_dir: &Path) -> Result<Vec<String>, MigrateError> {
+    /// [`WriterError::Panicked`] when `work` panics (the writer keeps running), [`WriterError::Columns`]
+    /// when the columns cannot be read afterwards, and [`WriterError::Stopped`].
+    pub fn with_writer<T: Send + 'static>(&self, work: impl FnOnce(&mut Connection) -> T + Send + 'static) -> Result<T, WriterError> {
         let (reply, answer) = mpsc::channel();
-        self.writer
-            .send(WriterCommand::Migrate {
-                package: package.to_string(),
-                dir: migrations_dir.to_path_buf(),
-                span: tracing::Span::current(),
-                reply,
-            })
-            .map_err(|_| MigrateError::WriterStopped)?;
-        answer.recv().map_err(|_| MigrateError::WriterStopped)?
+        let (done, status) = mpsc::channel();
+        let job: Box<dyn FnOnce(&mut Connection) + Send> = Box::new(move |conn| {
+            let _ = reply.send(work(conn));
+        });
+        self.writer.send(WriterCommand::Run { job, span: tracing::Span::current(), done }).map_err(|_| WriterError::Stopped)?;
+        status.recv().map_err(|_| WriterError::Stopped)??;
+        answer.recv().map_err(|_| WriterError::Stopped)
     }
 
     /// Takes a reader from the pool, or opens one more when all are in use.
@@ -1023,45 +917,6 @@ impl Database {
     /// The schema that the database was opened with.
     pub fn schema(&self) -> &Schema {
         &self.schema
-    }
-
-    /// Checks, after the migrations, that each collection of the schema has a table with a column for
-    /// each declared field and a `_version` column. The migration declares them; the server reads and
-    /// writes them all, so a missing one would fail later, at the first query or write.
-    ///
-    /// # Errors
-    ///
-    /// `TableCheckError::Mismatch` with every missing table and column, or a failure to read them.
-    pub fn check_tables(&self) -> Result<(), TableCheckError> {
-        let schema = self.schema.clone();
-        let problems = self
-            .with_reader(|conn| {
-                let mut problems = Vec::new();
-                for (name, collection) in &schema.collections {
-                    // The table name comes from a validated schema name, so it is safe as a quoted identifier.
-                    let mut statement = conn.prepare(&format!("PRAGMA table_info(\"{}\")", name.table())).map_err(storage)?;
-                    let columns = statement
-                        .query_map([], |r| r.get::<_, String>(1))
-                        .map_err(storage)?
-                        .collect::<rusqlite::Result<Vec<_>>>()
-                        .map_err(storage)?;
-                    if columns.is_empty() {
-                        problems.push(TableProblem::NoTable { collection: name.clone() });
-                        continue;
-                    }
-                    for column in collection.fields.keys().map(String::as_str).chain(std::iter::once("_version")) {
-                        if !columns.iter().any(|c| c == column) {
-                            problems.push(TableProblem::NoColumn { collection: name.clone(), column: column.to_string() });
-                        }
-                    }
-                }
-                Ok(problems)
-            })
-            .map_err(TableCheckError::Read)?;
-        if !problems.is_empty() {
-            return Err(TableCheckError::Mismatch(problems));
-        }
-        Ok(())
     }
 
     /// The sequence number of the last commit.

@@ -1,7 +1,10 @@
 //! Records each row change that SQLite makes on the writer connection, with the old and the new values.
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use rusqlite::{
@@ -26,9 +29,17 @@ pub struct RawChange {
 }
 
 /// The buffer that the preupdate hook fills. The writer thread takes it after a commit.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Capture {
     buffer: Arc<Mutex<Vec<RawChange>>>,
+    /// False while `Database::with_writer` runs its closure: the hook records nothing.
+    enabled: Arc<AtomicBool>,
+}
+
+impl Default for Capture {
+    fn default() -> Self {
+        Capture { buffer: Arc::default(), enabled: Arc::new(AtomicBool::new(true)) }
+    }
 }
 
 fn lock(buffer: &Mutex<Vec<RawChange>>) -> MutexGuard<'_, Vec<RawChange>> {
@@ -46,8 +57,9 @@ impl Capture {
     /// Installs the hook on the writer connection. The hook only copies values: it runs no SQL.
     pub fn install(&self, conn: &Connection) {
         let buffer = self.buffer.clone();
+        let enabled = self.enabled.clone();
         conn.preupdate_hook(Some(move |_action, _db: &str, table: &str, case: &PreUpdateCase| {
-            if table.starts_with('_') {
+            if table.starts_with('_') || !enabled.load(Ordering::SeqCst) {
                 return;
             }
             let (old, new) = match case {
@@ -65,6 +77,11 @@ impl Capture {
             };
             lock(&buffer).push(RawChange { table: table.to_string(), old, new });
         }));
+    }
+
+    /// Turns recording on or off. The writer thread is the one caller, so the order is plain.
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::SeqCst);
     }
 
     pub fn clear(&self) {

@@ -1,5 +1,8 @@
-//! Test support: the DDL that the migration generator will write for a schema. Task 6 writes the real
-//! generator; until then the tests make their tables with this, in the same form.
+//! Test support: tables for a schema, in the form of the canonical DDL of the migration generator.
+//!
+//! The canonical DDL lives in `ferrobase-migrate` (`create_statements`), which depends on this crate,
+//! so this crate's tests cannot use it. A test in `ferrobase-migrate` (`tests/data_support_ddl.rs`)
+//! includes this file and checks that it makes the same shape as the canonical DDL for a sample schema.
 use ferrobase_data::{Field, FieldType, OnDelete, Schema, Value};
 
 fn quoted(text: &str) -> String {

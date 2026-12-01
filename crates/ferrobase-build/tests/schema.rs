@@ -217,7 +217,7 @@ async fn thirty_collections_evaluate_to_the_same_bytes_in_insertion_order() {
     assert_eq!(names, expected.iter().collect::<Vec<_>>());
 }
 
-/// The example's schema, as the interim `schema.json` held it before `schema.ts` replaced it.
+/// The example's compiled schema: `owner` is a relation to the core `users` since data core 1a, Task 9.
 const EXAMPLE_COMPILED: &str = r#"{
     "formatVersion": 1,
     "collections": {
@@ -225,7 +225,7 @@ const EXAMPLE_COMPILED: &str = r#"{
             "fields": {
                 "title": { "type": "text", "required": true },
                 "private": { "type": "bool", "required": true },
-                "owner": { "type": "text", "required": true }
+                "owner": { "type": "relation", "target": "users", "onDelete": "cascade", "required": true }
             },
             "indexes": [],
             "rules": {
@@ -239,7 +239,7 @@ const EXAMPLE_COMPILED: &str = r#"{
 }"#;
 
 #[tokio::test]
-async fn the_example_schema_is_the_interim_schema_json_and_gives_the_same_bytes_in_three_contexts() {
+async fn the_example_schema_compiles_to_the_expected_json_and_gives_the_same_bytes_in_three_contexts() {
     let example = repo().join("example");
     let started = std::time::Instant::now();
     let bundle = build_schema_bundle(&example, "notes").await.unwrap();

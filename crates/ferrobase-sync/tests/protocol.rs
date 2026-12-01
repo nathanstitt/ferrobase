@@ -30,14 +30,12 @@ const SCHEMA: &str = r#"{
     }
 }"#;
 
-const MIGRATION: &str = "CREATE TABLE notes_notes (id TEXT PRIMARY KEY, title TEXT NOT NULL, private INTEGER NOT NULL, owner TEXT NOT NULL, _version INTEGER NOT NULL DEFAULT 1); CREATE TABLE notes_docs (id TEXT PRIMARY KEY, data TEXT CHECK (json_valid(data)), _version INTEGER NOT NULL DEFAULT 1) STRICT;";
-
 fn no_hooks() -> HooksFactory {
     Box::new(|| Box::new(NoHooks) as Box<dyn Hooks>)
 }
 
 async fn serve() -> TestServer {
-    start(SCHEMA, MIGRATION, no_hooks()).await
+    start(SCHEMA, no_hooks()).await
 }
 
 fn insert(id: &str, title: &str, owner: &str, private: bool) -> Value {
@@ -248,7 +246,7 @@ async fn an_endless_hook_fails_one_write_and_the_next_one_works() {
         "globalThis.__ferrobaseHooks = { 'notes/notes': { beforeCreate(row) { if (row.title === 'loop') { for (;;) {} } return row } } }";
     let hooks: HooksFactory =
         Box::new(|| Box::new(ferrobase_js::HookRuntime::new(BUNDLE, Duration::from_millis(100)).unwrap()) as Box<dyn Hooks>);
-    let server = start(SCHEMA, MIGRATION, hooks).await;
+    let server = start(SCHEMA, hooks).await;
     let mut alice = Client::connect(server.port, "alice").await;
     let stuck = alice.write("w1", insert("n1", "loop", "alice", false)).await;
     assert_eq!((stuck["ok"].clone(), stuck["error"]["code"].clone()), (json!(false), json!("hook_timeout")), "{stuck}");
@@ -412,7 +410,7 @@ const COMMIT_BUFFER: usize = 4;
 
 #[tokio::test]
 async fn a_connection_that_does_not_read_is_closed_and_the_others_get_every_commit() {
-    let server = start_with_commit_buffer(SCHEMA, MIGRATION, no_hooks(), COMMIT_BUFFER).await;
+    let server = start_with_commit_buffer(SCHEMA, no_hooks(), COMMIT_BUFFER).await;
     let mut slow = Client::connect(server.port, "bob").await;
     assert_eq!(subscribe(&mut slow, "s1", Value::Null).await["t"], "snapshot");
     let mut fast = Client::connect(server.port, "alice").await;

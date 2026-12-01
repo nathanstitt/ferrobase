@@ -6,8 +6,7 @@ use ferrobase_data::Schema;
 
 use crate::app::{Package, packages};
 
-/// The merged and validated schema of the app in `app`: the core schema (it has no collections yet)
-/// first, then each package's `packages/<package>/schema.ts` in package-name order. A package with no
+/// The merged and validated schema of the app in `app`: the core schema (`users`) first, then each package's `packages/<package>/schema.ts` in package-name order. A package with no
 /// `schema.ts` has no collections.
 ///
 /// # Errors
@@ -21,7 +20,7 @@ pub async fn load_schema(app: &Path) -> anyhow::Result<Schema> {
 
 /// As `load_schema`, for packages that the caller has listed already.
 pub(crate) async fn schema_of(app: &Path, packages: &[Package]) -> anyhow::Result<Schema> {
-    let mut schema = core_schema();
+    let mut schema = crate::core_package::schema().context("the core schema compiled into ferrobase is not valid")?;
     for package in packages {
         let file = format!("packages/{}/schema.ts", package.name);
         if !package.dir.join("schema.ts").is_file() {
@@ -33,11 +32,6 @@ pub(crate) async fn schema_of(app: &Path, packages: &[Package]) -> anyhow::Resul
     }
     schema.validate().context("the schema of the app is not valid")?;
     Ok(schema)
-}
-
-/// The collections of the core, which come before every package's.
-fn core_schema() -> Schema {
-    Schema::default()
 }
 
 /// Builds and evaluates one package's `schema.ts`; the result is the compiled schema's JSON text.

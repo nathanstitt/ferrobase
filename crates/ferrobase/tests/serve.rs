@@ -54,12 +54,19 @@ fn start_on(data: &Path) -> Server {
     start_app(Path::new(EXAMPLE), data)
 }
 
+/// The users that the tests act as; each server start adds them with `--dev-user`.
+const DEV_USERS: [&str; 4] = ["--dev-user", "alice", "--dev-user", "bob"];
+
+/// `serve` of `app` on `data`, port 0, with the insecure flag and the dev users.
+fn serve_command(app: &Path, data: &Path) -> Command {
+    let mut command =
+        ferrobase(&["serve", "--app", app.to_str().unwrap(), "--data", data.to_str().unwrap(), "--port", "0", "--insecure-dev-auth"]);
+    command.args(DEV_USERS);
+    command
+}
+
 fn start_app(app: &Path, data: &Path) -> Server {
-    let mut child =
-        ferrobase(&["serve", "--app", app.to_str().unwrap(), "--data", data.to_str().unwrap(), "--port", "0", "--insecure-dev-auth"])
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
+    let mut child = serve_command(app, data).stdout(Stdio::piped()).spawn().unwrap();
     let mut line = String::new();
     BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
     let ready: serde_json::Value = serde_json::from_str(&line).expect(&line);
@@ -157,6 +164,7 @@ fn serve_fails(app: &Path, port: u16, needles: &[&str]) {
         &port,
         "--insecure-dev-auth",
     ])
+    .args(DEV_USERS)
     .output()
     .unwrap();
     assert_eq!(output.status.code(), Some(1));
@@ -168,10 +176,146 @@ fn serve_fails(app: &Path, port: u16, needles: &[&str]) {
 }
 
 #[test]
-fn serve_names_the_package_and_file_of_a_migration_with_a_sql_error() {
+fn serve_names_the_package_and_file_of_a_migration_with_a_sql_error_and_applies_nothing() {
+    let app = example_copy();
+    let bad = "-- ferrobase migration, format 1\n-- up\nINSERT INTO no_such_table VALUES (1);\n";
+    std::fs::write(app.path().join("packages/notes/migrations/0002_bad.sql"), bad).unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let output = serve_command(app.path(), data.path()).output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(output.stdout.is_empty(), "no ready line");
+    let error = stderr.lines().find(|l| l.starts_with("error: ")).unwrap_or_else(|| panic!("no error line: {stderr}"));
+    for needle in ["notes", "0002_bad.sql", "no_such_table"] {
+        assert!(error.contains(needle), "missing {needle:?} in: {stderr}");
+    }
+    // One transaction: neither core's nor notes' 0001 is applied.
+    let conn = rusqlite::Connection::open(data.path().join("db/data.sqlite")).unwrap();
+    let tables: Vec<String> = conn
+        .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(tables, ["_meta"], "{stderr}");
+}
+
+#[test]
+fn serve_names_the_file_of_a_migration_that_does_not_parse() {
     let app = example_copy();
     std::fs::write(app.path().join("packages/notes/migrations/0002_bad.sql"), "THIS IS NOT SQL;").unwrap();
-    serve_fails(app.path(), 0, &["notes", "0002_bad"]);
+    serve_fails(app.path(), 0, &["notes", "0002_bad.sql", "ferrobase migration"]);
+}
+
+#[test]
+fn serve_names_a_migration_file_with_a_bad_name() {
+    let app = example_copy();
+    std::fs::write(app.path().join("packages/notes/migrations/2_more.sql"), "").unwrap();
+    std::fs::write(app.path().join("packages/notes/migrations/README.md"), "ignored").unwrap();
+    serve_fails(app.path(), 0, &["notes", "2_more.sql", "NNNN_<name>.sql"]);
+}
+
+/// A shape mismatch prints each difference on its own line and the command to run for the package.
+fn mismatch_stderr(app: &Path) -> String {
+    let data = tempfile::tempdir().unwrap();
+    let output = serve_command(app, data.path()).output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(output.stdout.is_empty(), "no ready line: {}", String::from_utf8_lossy(&output.stdout));
+    stderr
+}
+
+#[test]
+fn serve_prints_each_difference_and_the_generate_command_when_the_tables_do_not_match() {
+    let app = example_copy();
+    let schema = app.path().join("packages/notes/schema.ts");
+    let source = std::fs::read_to_string(&schema).unwrap();
+    let pinned = source.replace("private: bool({ required: true }),", "private: bool({ required: true }),\n            pinned: bool(),");
+    assert_ne!(pinned, source);
+    std::fs::write(&schema, pinned).unwrap();
+    let stderr = mismatch_stderr(app.path());
+    eprintln!("{stderr}");
+    let lines: Vec<&str> = stderr.lines().collect();
+    let first = lines.iter().position(|l| l.starts_with("error: ")).unwrap_or_else(|| panic!("no error line: {stderr}"));
+    assert!(lines[first].contains("do not match the schema"), "{stderr}");
+    assert_eq!(lines[first + 1], "  the table notes_notes has no column pinned", "{stderr}");
+    assert_eq!(lines[first + 2], "run: ferrobase migrate generate --package notes --name <name>", "{stderr}");
+}
+
+#[test]
+fn serve_names_the_table_and_column_that_the_tables_lack() {
+    let app = example_copy();
+    let migration = app.path().join("packages/notes/migrations/0001_init.sql");
+    let sql = std::fs::read_to_string(&migration).unwrap();
+    let without_version = sql.replace(",\n    \"_version\" INTEGER NOT NULL DEFAULT 1", "");
+    assert_ne!(without_version, sql, "the example migration declares _version");
+    std::fs::write(&migration, without_version).unwrap();
+    let stderr = mismatch_stderr(app.path());
+    assert!(stderr.lines().any(|l| l == "  the table notes_notes has no column _version"), "{stderr}");
+    assert!(stderr.lines().any(|l| l == "run: ferrobase migrate generate --package notes --name <name>"), "{stderr}");
+}
+
+#[test]
+fn a_table_of_a_package_that_is_gone_is_named_with_its_package() {
+    let app = example_copy();
+    let journal = app.path().join("packages/journal");
+    copy_dir(&app.path().join("packages/notes"), &journal);
+    std::fs::remove_file(journal.join("server.ts")).unwrap();
+    let migration = journal.join("migrations/0001_init.sql");
+    std::fs::write(&migration, std::fs::read_to_string(&migration).unwrap().replace("notes_notes", "journal_notes")).unwrap();
+    let data = tempfile::tempdir().unwrap();
+    drop(start_app(app.path(), data.path()));
+    std::fs::remove_dir_all(&journal).unwrap();
+    let output = serve_command(app.path(), data.path()).output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr
+            .lines()
+            .any(|l| l
+                == "  the database has the table journal_notes, which the schema does not declare (no package `journal` is installed)"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("--package journal"), "{stderr}");
+}
+
+#[test]
+fn dev_user_without_the_insecure_flag_is_an_argument_error() {
+    let output = ferrobase(&["serve", "--app", EXAMPLE, "--data", "/tmp/unused", "--port", "0", "--dev-user", "alice"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--dev-user needs --insecure-dev-auth"), "{stderr}");
+    let output = ferrobase(&["serve", "--app", EXAMPLE, "--data", "/tmp/unused", "--port", "0", "--insecure-dev-auth", "--dev-user", ""])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("a user id cannot be empty"));
+}
+
+#[tokio::test]
+async fn dev_users_are_added_once_and_a_write_by_a_user_that_is_not_in_users_fails_the_relation() {
+    let data = tempfile::tempdir().unwrap();
+    let server = start_on(data.path());
+    let mut alice = Client::connect(server.port(), "alice").await;
+    let note = |id: &str, owner: &str| json!([{"op": "insert", "collection": "notes/notes", "row": {"id": id, "title": "x", "private": false, "owner": owner}}]);
+    let ok = alice.write("w1", note("n1", "alice")).await;
+    assert_eq!(ok["ok"], true, "{ok}");
+    // A hello from a user that is not in `users` is still accepted in this version (Task 11 refuses it).
+    let mut carol = Client::connect(server.port(), "carol").await;
+    let refused = carol.write("w2", note("n2", "carol")).await;
+    assert_eq!(refused["error"]["code"], "invalid_row", "{refused}");
+    drop((alice, carol, server));
+    // A second start with the same users adds none and keeps the note.
+    let again = start_on(data.path());
+    let mut bob = Client::connect(again.port(), "bob").await;
+    bob.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null})).await;
+    assert_eq!(bob.next().await["rows"][0]["id"], "n1");
+    drop((bob, again));
+    let conn = rusqlite::Connection::open(data.path().join("db/data.sqlite")).unwrap();
+    let users: Vec<String> =
+        conn.prepare("SELECT id FROM users ORDER BY id").unwrap().query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+    assert_eq!(users, ["alice", "bob"]);
 }
 
 #[test]
@@ -186,17 +330,6 @@ fn serve_names_a_missing_import_of_a_server_ts() {
     let app = example_copy();
     std::fs::write(app.path().join("packages/notes/server.ts"), "import './no-such-file'\nexport default {}\n").unwrap();
     serve_fails(app.path(), 0, &["no-such-file"]);
-}
-
-#[test]
-fn serve_names_the_collection_and_column_that_the_tables_lack() {
-    let app = example_copy();
-    let migration = app.path().join("packages/notes/migrations/0001_notes.sql");
-    let sql = std::fs::read_to_string(&migration).unwrap();
-    let without_version = sql.replace(",\n    _version INTEGER NOT NULL DEFAULT 1", "");
-    assert_ne!(without_version, sql, "the example migration declares _version");
-    std::fs::write(&migration, without_version).unwrap();
-    serve_fails(app.path(), 0, &["\"notes/notes\"", "\"_version\""]);
 }
 
 #[test]
@@ -227,20 +360,7 @@ fn printed_once(stderr: &str, needles: &[&str]) {
 /// `serve` and `build` of `app` both fail and name each needle once, and `serve` prints no ready line.
 fn serve_and_build_fail(app: &Path, needles: &[&str]) {
     let data = tempfile::tempdir().unwrap();
-    let mut serve = ferrobase(&[
-        "serve",
-        "--app",
-        app.to_str().unwrap(),
-        "--data",
-        data.path().to_str().unwrap(),
-        "--port",
-        "0",
-        "--insecure-dev-auth",
-    ])
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .spawn()
-    .unwrap();
+    let mut serve = serve_command(app, data.path()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     // A server that starts prints its ready line and keeps running; one that fails ends its output.
     let mut line = String::new();
     BufReader::new(serve.stdout.take().unwrap()).read_line(&mut line).unwrap();
@@ -402,7 +522,7 @@ async fn a_hook_runs_only_for_the_collection_of_its_own_package() {
     let journal = app.path().join("packages/journal");
     copy_dir(&app.path().join("packages/notes"), &journal);
     std::fs::remove_file(journal.join("server.ts")).unwrap();
-    let migration = journal.join("migrations/0001_notes.sql");
+    let migration = journal.join("migrations/0001_init.sql");
     let sql = std::fs::read_to_string(&migration).unwrap().replace("notes_notes", "journal_notes");
     std::fs::write(&migration, sql).unwrap();
     let data = tempfile::tempdir().unwrap();
@@ -427,11 +547,7 @@ async fn a_hook_runs_only_for_the_collection_of_its_own_package() {
 #[tokio::test]
 async fn a_second_server_on_the_same_data_directory_refuses_to_start() {
     let (first, data) = start();
-    let mut second = ferrobase(&["serve", "--app", EXAMPLE, "--data", data.path().to_str().unwrap(), "--port", "0", "--insecure-dev-auth"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut second = serve_command(Path::new(EXAMPLE), data.path()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     // A second server that starts prints its ready line and keeps running; one that refuses ends its output.
     let mut line = String::new();
     BufReader::new(second.stdout.take().unwrap()).read_line(&mut line).unwrap();

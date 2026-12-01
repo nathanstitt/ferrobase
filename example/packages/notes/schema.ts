@@ -1,12 +1,12 @@
-import { bool, collection, defineSchema, eq, or, text, user } from '@ferrobase/client/schema'
+import { bool, collection, defineSchema, eq, or, relation, text, user } from '@ferrobase/client/schema'
 
 export default defineSchema({
     notes: collection({
         fields: {
             title: text({ required: true }),
             private: bool({ required: true }),
-            // A user id. It becomes a relation to `users` when the core adds that collection.
-            owner: text({ required: true }),
+            // The user who owns the note; deleting the user deletes the notes.
+            owner: relation('users', { required: true, onDelete: 'cascade' }),
         },
         rules: {
             read: (note) => or(eq(note.private, false), eq(note.owner, user.id)),

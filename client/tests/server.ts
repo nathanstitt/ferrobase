@@ -38,8 +38,12 @@ interface Started {
 
 const START_DEADLINE_MS = 60_000
 
+// The users that the client tests act as: `owner` is a relation to `users`, so each must exist.
+const DEV_USERS = ['alice', 'bob']
+
 function launch(dataDir: string, port: number): Promise<Started> {
-    const child = spawn(binary, ['serve', '--app', exampleApp(), '--data', dataDir, '--port', String(port), '--insecure-dev-auth'], {
+    const devUsers = DEV_USERS.flatMap((user) => ['--dev-user', user])
+    const child = spawn(binary, ['serve', '--app', exampleApp(), '--data', dataDir, '--port', String(port), '--insecure-dev-auth', ...devUsers], {
         stdio: ['ignore', 'pipe', 'inherit'],
     })
     running.add(child)
