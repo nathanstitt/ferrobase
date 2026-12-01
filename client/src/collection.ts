@@ -121,8 +121,9 @@ interface MutationLike {
 // A row that the app reads has keys that are not fields: the server's `_version`, and TanStack DB's
 // virtual properties (`$synced`, `$key` and others; a field name never starts with `$`). A write
 // never sends them, so that a row read from the collection can be spread into an insert or an update.
+// A key whose value is `undefined` is left out too, as `InferInsert` allows (`due: form.due`).
 function withoutVersion(value: object): Row {
-    return Object.fromEntries(Object.entries(value).filter(([key]) => key !== '_version' && !key.startsWith('$'))) as Row
+    return Object.fromEntries(Object.entries(value).filter(([key, field]) => key !== '_version' && !key.startsWith('$') && field !== undefined)) as Row
 }
 
 function toWriteOps(collection: string, mutations: readonly MutationLike[]): WriteOp[] {
@@ -135,7 +136,7 @@ function toWriteOps(collection: string, mutations: readonly MutationLike[]): Wri
                 break
             case 'update': {
                 const set = withoutVersion(mutation.changes)
-                // A change of `_version` alone changes nothing on the server.
+                // A change of `_version` alone, or of keys that are all `undefined`, changes nothing on the server.
                 if (Object.keys(set).length > 0) {
                     ops.push({ op: 'update', collection, id, set })
                 }
@@ -202,16 +203,22 @@ function checkOps(address: string, definition: CompiledCollection, ops: readonly
 }
 
 /**
- * The row of the insert as the server will store it: each field that the insert leaves out gets its
- * default, or null when it can hold null. So the optimistic row is the row that the server confirms.
- * `_version` is 0 until the server's row replaces it.
+ * The row of the insert as the server will store it: each field that the insert leaves out (or gives
+ * as `undefined`) gets its default, or null when it can hold null. So the optimistic row is the row
+ * that the server confirms. Each row gets its own copy of a default, so that a change of a json value
+ * in one row changes no other row and not the schema. `_version` is 0 until the server's row replaces it.
+ *
+ * For an update, TanStack DB gives the stored row (which has a numeric `_version`) with the changes
+ * merged in. A field that the update sets to `undefined` then stays `undefined`: the update leaves it
+ * out (`toWriteOps` drops it), so it must not become the default or null.
  */
 function filledRow(definition: CompiledCollection, value: Record<string, unknown>): Record<string, unknown> {
-    const row: Record<string, unknown> = { ...value }
+    const stored = typeof value._version === 'number'
+    const row: Record<string, unknown> = stored ? { ...value } : Object.fromEntries(Object.entries(value).filter(([, field]) => field !== undefined))
     for (const [name, field] of Object.entries(definition.fields)) {
         if (!(name in row)) {
             if (field.default !== undefined) {
-                row[name] = field.default
+                row[name] = structuredClone(field.default)
             } else if (!field.required) {
                 row[name] = null
             }
@@ -293,6 +300,10 @@ export function ferrobaseCollection<C extends CollectionHandle>(
         const problem = checkOps(address, definition, ops)
         if (problem) {
             return Promise.reject(problem)
+        }
+        // An update whose keys were all `undefined` sends nothing.
+        if (ops.length === 0) {
+            return Promise.resolve()
         }
         return connection.write(ops, { jsonFields })
     }

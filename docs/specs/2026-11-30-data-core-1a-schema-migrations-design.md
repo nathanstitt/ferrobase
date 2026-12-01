@@ -116,7 +116,7 @@ const notes = createCollection(ferrobaseCollection({ connection, package: 'notes
 ```
 
 - The row type is `FerrobaseRow<C>`: `InferRow<C>` and the server's `_version` as a read-only field. A write never sends `_version`, so a row read from the collection can be spread into an insert or an update.
-- An insert takes `InferInsert<C>`: a field with a default, or a field that can hold `null`, can be left out. The optimistic row gets the defaults and the nulls at once, so it is the row that the server confirms. Its `_version` is 0 until the server's row arrives.
+- An insert takes `InferInsert<C>`: a field with a default, or a field that can hold `null`, can be left out. A field whose value is `undefined` counts as left out, on an insert and on an update (an update with no other key sends nothing). The optimistic row gets the defaults (each row its own copy) and the nulls at once, so it is the row that the server confirms. Its `_version` is 0 until the server's row arrives.
 - `package` is left out for a core collection: the address is then the collection's name, for example `users`.
 - Before a write leaves the client, the adapter refuses with `invalid_row` an unknown field, `null` for a field that cannot hold it, an enum value outside the list, and an `int` or a `date` that is not an integer in its range. Only a `json` field takes an object or an array. The server checks the same and more.
 

@@ -2,7 +2,7 @@ import { and, createCollection, createLiveQueryCollection, eq, gt, gte, lt, lte,
 import { afterEach, beforeEach, describe, expect, expectTypeOf, it } from 'vitest'
 import schema from '../../example/packages/notes/schema.ts'
 import { type Connection, connect, type Expr, ferrobaseCollection, FerrobaseError, type FerrobaseRow, type WriteOp } from '../src/index.ts'
-import { collection, defineSchema, type InferInsert } from '../src/schema.ts'
+import { collection, defineSchema, type InferInsert, json } from '../src/schema.ts'
 import kinds from './fixtures/kinds/schema.ts'
 import { waitFor } from './helpers.ts'
 import { Gate } from './sockets.ts'
@@ -370,6 +370,46 @@ describe('ferrobaseCollection', () => {
             (error: unknown) => error instanceof FerrobaseError && error.code === 'invalid_row' && /field "state" must be one of/.test(error.message)
         )
         expect(view.toArray[0]?.state).toBe('draft')
+    })
+
+    it('treats a field whose value is undefined as left out, on insert and on update', async () => {
+        const things = thingsFor('alice')
+        const view = createLiveQueryCollection((q) => q.from({ thing: things }))
+        await view.preload()
+        const form: { due?: number } = {}
+        const transaction = things.insert({ id: 't1', title: 'T', owner: 'alice', due: form.due, count: undefined })
+        expect(view.toArray[0]).toMatchObject({ due: null, count: 0 })
+        await transaction.isPersisted.promise
+        expect(view.toArray[0]).toMatchObject({ due: null, count: 0, _version: 1 })
+        expect(written.at(-1)?.[0]).toMatchObject({ op: 'insert', row: { due: null, count: 0 } })
+
+        await things.update('t1', (draft) => {
+            draft.due = 86_400_000
+        }).isPersisted.promise
+        await things.update('t1', (draft) => {
+            Object.assign(draft, { title: 'U', due: undefined })
+        }).isPersisted.promise
+        expect(written.at(-1)).toEqual([{ op: 'update', collection: 'kinds/things', id: 't1', set: { title: 'U' } }])
+        const before = written.length
+        await things.update('t1', (draft) => {
+            Object.assign(draft, { due: undefined })
+        }).isPersisted.promise
+        expect(written).toHaveLength(before)
+        expect(view.toArray[0]).toMatchObject({ title: 'U', due: 86_400_000, _version: 3 })
+    })
+
+    it('puts a copy of a json default into each optimistic row', () => {
+        const local = defineSchema({ boxes: collection({ fields: { tags: json<string[]>({ default: [] }), meta: json<{ a?: number }>({ default: {} }) } }) })
+        const options = ferrobaseCollection({ connection: connectionFor('alice'), package: 'kinds', collection: local.boxes })
+        const validate = options.schema['~standard'].validate
+        const first = validate({ id: 'b1' }).value
+        const second = validate({ id: 'b2' }).value
+        first.tags.push('changed')
+        first.meta.a = 1
+        expect(second.tags).toEqual([])
+        expect(second.meta).toEqual({})
+        expect(local.boxes.compiled.fields.tags?.default).toEqual([])
+        expect(local.boxes.compiled.fields.meta?.default).toEqual({})
     })
 
     it('addresses a core collection by its name when the package is left out', async () => {

@@ -95,7 +95,7 @@ notes.insert({ id: crypto.randomUUID(), title: 'Milk', private: false, owner: 'a
 ```
 
 - The address on the wire is `<package>/<collection>`, here `notes/notes`. Leave out `package` for a core collection such as `users`.
-- An insert takes `InferInsert`: a field with a default, or a field that can hold `null`, can be left out. The new row shows the defaults at once.
+- An insert takes `InferInsert`: a field with a default, or a field that can hold `null`, can be left out. A field whose value is `undefined` counts as left out, also in an update. The new row shows the defaults at once.
 - `_version` comes from the server. A write never sends it, so a row read from the collection can be spread into an update.
 - A value that the schema refuses (an unknown field, `null` for a required field, an enum value outside the list, an `int` or a `date` that is not an integer in its range) rejects the write with `invalid_row` before it leaves the client.
 
