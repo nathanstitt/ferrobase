@@ -106,6 +106,8 @@ fn app_name(app: &Path) -> String {
 #[derive(Debug)]
 struct OneEntryPlugin {
     app: PathBuf,
+    /// The canonical directories of the app's packages: a file in one of them with the stem `server` is server code.
+    package_roots: BTreeSet<PathBuf>,
     /// The app's uniwind setup, when it lists uniwind: its resolver rule and its `config.js` suffix apply.
     uniwind: Option<Uniwind>,
     /// The source of `virtual:one-entry`: One's route table and `createApp`.
@@ -264,24 +266,8 @@ impl OneEntryPlugin {
     fn is_server_file(&self, id: &str) -> bool {
         let (file, _) = split_query(id);
         let canonical = Path::new(file).canonicalize().unwrap_or_else(|_| PathBuf::from(file));
-        let Some(rest) = strip_prefix_ignoring_case(&canonical, &self.app) else { return false };
-        let parts: Vec<_> = rest.components().map(|c| c.as_os_str().to_string_lossy()).collect();
-        parts.len() == 3
-            && parts[0].eq_ignore_ascii_case("packages")
-            && Path::new(&*parts[2]).file_stem().is_some_and(|stem| stem.to_string_lossy().eq_ignore_ascii_case("server"))
+        crate::server_bundle::is_server_code(&self.package_roots, &canonical)
     }
-}
-
-/// `path` without the leading `prefix`, comparing each component with no regard to ASCII case.
-fn strip_prefix_ignoring_case<'a>(path: &'a Path, prefix: &Path) -> Option<&'a Path> {
-    let mut rest = path.components();
-    for expected in prefix.components() {
-        let actual = rest.next()?;
-        if !actual.as_os_str().to_string_lossy().eq_ignore_ascii_case(&expected.as_os_str().to_string_lossy()) {
-            return None;
-        }
-    }
-    Some(rest.as_path())
 }
 
 /// Whether the file of `id` is a script that Rolldown bundles as code (or has no extension, as some
@@ -694,6 +680,7 @@ async fn bundle(inputs: &BuildInputs<'_>, shim: bool) -> Result<Result<Bundled, 
     let defines = client_defines(&app_name(app), public);
     let plugin = Pluginable::new(OneEntryPlugin {
         app: app.to_path_buf(),
+        package_roots: crate::server_bundle::package_roots(app)?,
         uniwind: uniwind.cloned(),
         entry_code: route_table_module(&scan.routes),
         assets: assets.clone(),

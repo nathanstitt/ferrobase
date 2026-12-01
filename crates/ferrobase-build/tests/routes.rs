@@ -495,6 +495,33 @@ async fn a_library_that_imports_server_code_is_refused_whether_installed_or_link
     }
 }
 
+/// A package that is a link (`packages/notes` and `node_modules/@acme/notes` both lead to one directory
+/// outside the app) has its `server.ts` judged by the real directory: it is server code and is refused.
+#[tokio::test]
+async fn server_code_of_a_package_reached_through_a_link_is_refused() {
+    let app = app_with_modules(&[
+        ("app/index.tsx", "import { DB } from '@acme/notes'\nexport default function Page() { return String(DB) }\n"),
+        ("package.json", "{\"name\": \"t\", \"type\": \"module\"}"),
+    ]);
+    let outside = tempfile::tempdir().unwrap();
+    let shared = outside.path().join("notes");
+    std::fs::create_dir(&shared).unwrap();
+    std::fs::write(shared.join("package.json"), r#"{"name": "@acme/notes", "version": "1.0.0", "type": "module", "main": "index.ts"}"#).unwrap();
+    std::fs::write(shared.join("index.ts"), "export const DB = 'public'\nexport * from './server'\n").unwrap();
+    std::fs::write(shared.join("server.ts"), SERVER_WITH_SECRET).unwrap();
+    std::fs::create_dir_all(app.path().join("packages")).unwrap();
+    std::os::unix::fs::symlink(&shared, app.path().join("packages/notes")).unwrap();
+    std::fs::create_dir_all(app.path().join("node_modules/@acme")).unwrap();
+    std::os::unix::fs::symlink(&shared, app.path().join("node_modules/@acme/notes")).unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let error = ferrobase_build::build_web(app.path(), out.path(), &ferrobase_build::BuildOptions::default()).await.unwrap_err();
+    assert!(matches!(&error, BuildError::ServerCodeImported { import, .. } if import.contains("server")), "{error}");
+    assert!(read_all(out.path()).iter().all(|(_, code)| !code.contains("MARKER_DB")));
+    // The server bundle finds the same package.
+    let bundle = ferrobase_build::build_server_bundle(app.path()).await.unwrap();
+    assert!(bundle.contains("\"notes\""), "the server bundle holds the package");
+}
+
 /// The guard judges the resolved path, so a tsconfig alias, a dynamic import and a `.ts` extension do not get round it.
 #[tokio::test]
 async fn server_code_behind_an_alias_or_a_dynamic_import_is_the_same_error_and_a_type_import_is_not() {

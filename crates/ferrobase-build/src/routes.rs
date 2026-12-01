@@ -232,10 +232,10 @@ fn shape(pattern: &str) -> String {
 fn route_glob(app: &Path) -> Result<Vec<String>, BuildError> {
     let root = app.join("app");
     // The route tree is the app's own files. A link (to a file, to a directory, to an ancestor) could put
-    // any file of the machine into the bundle as app code, or make the walk run for ever, so no link is followed.
+    // any file of the machine into the bundle as app code, or make the walk run for ever, so no link to a directory or to a script is followed.
     let refuse = |path: &Path| BuildError::InvalidRouteFile {
         file: relative(app, path),
-        reason: "a route cannot be a link; a link could lead out of the app's route directory, so every file of app/ must be a real file or directory".into(),
+        reason: "a route cannot be a link; a link could lead out of the app's route directory, so a route file or directory must be a real one".into(),
     };
     if std::fs::symlink_metadata(&root).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err(refuse(&root));
@@ -249,10 +249,15 @@ fn route_glob(app: &Path) -> Result<Vec<String>, BuildError> {
             let path = e.path().map_or_else(|| root.clone(), Path::to_path_buf);
             io("read", path)(e.into())
         })?;
-        if entry.path_is_symlink() {
-            return Err(refuse(entry.path()));
-        }
         let name = entry.file_name().to_string_lossy();
+        // A link that could be a route (a `.ts` or `.tsx` name, or a directory that the walk would enter) is refused. Any
+        // other link is no route; the read rule judges it if code imports it.
+        if entry.path_is_symlink() {
+            if entry.path().is_dir() || name.ends_with(".ts") || name.ends_with(".tsx") {
+                return Err(refuse(entry.path()));
+            }
+            continue;
+        }
         if entry.file_type().is_file() && (name.ends_with(".ts") || name.ends_with(".tsx")) {
             files.push(relative(app, entry.path()));
         }

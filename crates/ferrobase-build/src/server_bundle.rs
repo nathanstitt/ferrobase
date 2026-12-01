@@ -25,9 +25,9 @@ const SERVER_MODULE: &str = "ferrobase:server";
 const SERVER_MODULE_RESOLVED: &str = "\0ferrobase:server";
 const SERVER_MODULE_CODE: &str = "export const defineHooks = (hooks) => hooks\n";
 
-/// The `<app>/packages/*/server.ts` files, in package-name order, as `(package name, file)`.
-/// A package directory without a `server.ts` is skipped.
-fn server_files(app: &Path) -> Result<Vec<(String, PathBuf)>, BuildError> {
+/// The directories of `<app>/packages`, in name order, as `(package name, directory)`. A link to a directory counts as
+/// a package. This is the one list of packages: the server bundle and the web build's guard both use it.
+pub(crate) fn package_dirs(app: &Path) -> Result<Vec<(String, PathBuf)>, BuildError> {
     let dir = app.join("packages");
     let mut found = Vec::new();
     if !dir.is_dir() {
@@ -35,14 +35,32 @@ fn server_files(app: &Path) -> Result<Vec<(String, PathBuf)>, BuildError> {
     }
     for entry in std::fs::read_dir(&dir).map_err(io("read", &dir))? {
         let path = entry.map_err(io("read", &dir))?.path();
-        let file = path.join("server.ts");
-        if path.is_dir() && file.is_file() {
+        if path.is_dir() {
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            found.push((name, file));
+            found.push((name, path));
         }
     }
     found.sort();
     Ok(found)
+}
+
+/// The canonical directory of each package of the app. A package that is a link has its real directory here,
+/// wherever it is: a file is server code by this set, not by where its path points.
+pub(crate) fn package_roots(app: &Path) -> Result<std::collections::BTreeSet<PathBuf>, BuildError> {
+    Ok(package_dirs(app)?.into_iter().filter_map(|(_, dir)| dir.canonicalize().ok()).collect())
+}
+
+/// Whether `canonical` (a canonical path) is a package's server code: its directory is a package root and its
+/// stem is `server` (ASCII case-blind), whatever the extension.
+pub(crate) fn is_server_code(roots: &std::collections::BTreeSet<PathBuf>, canonical: &Path) -> bool {
+    canonical.parent().is_some_and(|parent| roots.contains(parent))
+        && canonical.file_stem().is_some_and(|stem| stem.to_string_lossy().eq_ignore_ascii_case("server"))
+}
+
+/// The `<app>/packages/*/server.ts` files, in package-name order, as `(package name, file)`.
+/// A package directory without a `server.ts` is skipped.
+fn server_files(app: &Path) -> Result<Vec<(String, PathBuf)>, BuildError> {
+    Ok(package_dirs(app)?.into_iter().map(|(name, dir)| (name, dir.join("server.ts"))).filter(|(_, file)| file.is_file()).collect())
 }
 
 /// The entry module: it imports every package's hooks and merges them into `__ferrobaseHooks`, keyed
