@@ -1154,3 +1154,16 @@ fn a_down_that_makes_a_field_not_null_again_lists_it_as_lost() {
     apply(&conn, down_statements(&m)).expect("down");
     assert_eq!(rows(&conn, "SELECT v FROM notes_notes ORDER BY id"), [[text("a")], [text("d")]]);
 }
+
+#[test]
+fn a_required_field_that_may_be_a_rename_asks_for_its_backfill_only_after_the_drop() {
+    let old = notes(TITLE, "");
+    let new = notes(r#""name": {"type": "text", "required": true}"#, "");
+    let conn = database(&old, NOTE_ROWS);
+    // Both decisions printed together could not both be passed: the rename makes the backfill unused.
+    assert_eq!(needed(&conn, &new, &[]), ["--rename notes.title:notes.name or --allow-drop notes.title"]);
+    assert_eq!(needed(&conn, &new, &["--allow-drop notes.title"]), ["--backfill notes.name=<value>"]);
+    let m = migration(&conn, &new, &["--rename notes.title:notes.name"]);
+    apply(&conn, &m.up).expect("up");
+    assert_shape(&conn, &new);
+}

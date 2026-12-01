@@ -852,10 +852,15 @@ impl Planner<'_> {
         let kept: BTreeSet<&str> = sources.iter().filter_map(|(_, source)| source.map(|s| s.name.as_str())).collect();
         let fresh: Vec<&Column> = sources.iter().filter(|(_, source)| source.is_none()).map(|(column, _)| *column).collect();
         let mut rebuild = old != new || !renamed.is_empty();
+        // The new columns that an undecided gone column may be renamed to: a backfill for one of them
+        // is asked only after the decision, which may make it unused.
+        let mut offered: BTreeSet<String> = BTreeSet::new();
         for gone in current.columns.iter().filter(|column| !kept.contains(column.name.as_str())) {
             rebuild = true;
             match &self.choices.explicit {
                 Some(explicit) if !explicit.drop_columns.contains(&(old.to_string(), gone.name.clone())) => {
+                    let kind = Kind::of(gone);
+                    offered.extend(fresh.iter().filter(|column| Kind::of(column).same(&kind)).map(|column| column.name.clone()));
                     self.gone_column(old, new, gone, &fresh);
                 }
                 _ => self.plan.loses.push(format!("{old}.{}", gone.name)),
@@ -865,6 +870,7 @@ impl Planner<'_> {
         for (column, source) in &sources {
             let key = (new.to_string(), column.name.clone());
             match source {
+                None if offered.contains(&column.name) => {}
                 None if column.not_null && column.default.is_none() && !column.primary_key => {
                     if let Some(value) = self.value_for(&key, column, Why::NewRequired, &mut Vec::new(), &mut Vec::new()) {
                         copies.push((column.name.clone(), value));
