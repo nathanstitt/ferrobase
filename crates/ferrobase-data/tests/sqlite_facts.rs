@@ -252,22 +252,94 @@ fn foreign_keys_off_cannot_be_set_inside_a_transaction() {
     assert_eq!(int(&conn, "PRAGMA foreign_keys"), 0, "outside a transaction the pragma works");
 }
 
-#[test]
-fn rebuild_with_foreign_keys_off_before_the_transaction_keeps_the_child_rows() {
-    let conn = conn_b();
-    conn.execute_batch("PRAGMA foreign_keys = OFF; BEGIN").expect("begin");
+const PARENT_TARGETS: [&str; 3] = ["child_cascade->parent", "child_restrict->parent", "child_null->parent"];
+
+fn plain_rebuild(conn: &Connection) {
     for sql in [PARENT_NEW, COPY_NEW, "DROP TABLE parent", "ALTER TABLE parent_new RENAME TO parent"] {
         conn.execute_batch(sql).unwrap_or_else(|e| panic!("`{sql}` fails: {e}"));
     }
+}
+
+#[test]
+fn rebuild_with_foreign_keys_off_before_the_transaction_keeps_the_child_rows() {
+    let conn = conn_b();
+    conn.execute_batch("PRAGMA foreign_keys = OFF").expect("pragma");
+    assert_eq!(int(&conn, "PRAGMA foreign_keys"), 0, "off before BEGIN");
+    conn.execute_batch("BEGIN").expect("begin");
+    assert_eq!(int(&conn, "PRAGMA foreign_keys"), 0, "still off inside the transaction");
+    plain_rebuild(&conn);
     assert_eq!(child_rows(&conn), KEPT, "no foreign-key action runs");
-    assert_eq!(fk_targets(&conn), ["child_cascade->parent", "child_restrict->parent", "child_null->parent"]);
+    assert_eq!(fk_targets(&conn), PARENT_TARGETS);
     assert!(strings(&conn, "SELECT \"table\" FROM pragma_foreign_key_check").is_empty());
     conn.execute_batch("COMMIT").expect("the commit succeeds");
     conn.execute_batch("PRAGMA foreign_keys = ON").expect("pragma");
+    assert_eq!(int(&conn, "PRAGMA foreign_keys"), 1);
     assert_eq!(child_rows(&conn), KEPT);
-    // The new table enforces the keys again.
-    conn.execute("DELETE FROM parent WHERE id = 'p2'", []).expect("delete");
-    assert_eq!(int(&conn, "SELECT count(*) FROM child_cascade"), 1, "CASCADE works on the rebuilt table");
+    assert_eq!(fk_targets(&conn), PARENT_TARGETS, "the targets stay after the commit");
+    assert!(strings(&conn, "SELECT \"table\" FROM pragma_foreign_key_check").is_empty());
+
+    // The rebuilt table enforces the keys again.
+    let error = conn.execute("INSERT INTO child_cascade VALUES ('c9', 'missing')", []).expect_err("no such parent");
+    assert!(error.to_string().contains("FOREIGN KEY constraint failed"), "{error}");
+    let error = conn.execute("DELETE FROM parent WHERE id = 'p1'", []).expect_err("RESTRICT blocks");
+    assert!(error.to_string().contains("FOREIGN KEY constraint failed"), "{error}");
+    assert_eq!(child_rows(&conn), KEPT, "the failed delete changes nothing");
+    conn.execute("DELETE FROM child_restrict", []).expect("delete");
+    conn.execute("DELETE FROM parent WHERE id = 'p1'", []).expect("delete");
+    assert_eq!(child_rows(&conn), ["child_cascade:c2/p2", "child_null:n1/NULL"], "CASCADE deletes c1 and SET NULL nulls n1");
+}
+
+#[test]
+fn hook_with_foreign_keys_off_sees_the_copy_but_not_the_drop() {
+    let conn = conn_b();
+    let events = record(&conn);
+    conn.execute_batch("PRAGMA foreign_keys = OFF; BEGIN").expect("begin");
+    plain_rebuild(&conn);
+    conn.execute_batch("COMMIT").expect("commit");
+    let mut seen = taken(&events);
+    seen.sort();
+    // The copy reports an insert per row. The DROP reports nothing: no foreign-key action runs.
+    assert_eq!(seen, ["parent_new:insert:p1", "parent_new:insert:p2"]);
+}
+
+#[test]
+fn foreign_keys_on_with_only_a_cascade_child_loses_the_rows_and_the_commit_succeeds() {
+    assert_single_child_rebuild("ON DELETE CASCADE");
+}
+
+#[test]
+fn foreign_keys_on_with_only_a_set_null_child_nulls_the_column_and_the_commit_succeeds() {
+    assert_single_child_rebuild("ON DELETE SET NULL");
+}
+
+/// Sequence 1 with foreign keys on and one referencing table: the rows vanish or turn null, and the commit succeeds.
+fn assert_single_child_rebuild(action: &str) {
+    let conn = Connection::open_in_memory().expect("open");
+    conn.execute_batch(&format!(
+        "PRAGMA foreign_keys = ON;
+         CREATE TABLE parent(id TEXT PRIMARY KEY, v TEXT);
+         CREATE TABLE child(id TEXT PRIMARY KEY, parent TEXT REFERENCES parent(id) {action});
+         INSERT INTO parent VALUES ('p1', 'a');
+         INSERT INTO child VALUES ('c1', 'p1');
+         BEGIN; PRAGMA defer_foreign_keys = ON;"
+    ))
+    .expect("setup");
+    plain_rebuild(&conn);
+    let after_rebuild = strings(&conn, "SELECT id || '/' || ifnull(parent, 'NULL') FROM child");
+    if action.contains("CASCADE") {
+        assert!(after_rebuild.is_empty(), "the row is deleted: {after_rebuild:?}");
+    } else {
+        assert_eq!(after_rebuild, ["c1/NULL"], "the column is nulled");
+    }
+    // Silent data loss: this commit succeeds, because with one referencing table the deferred counter ends at zero.
+    conn.execute_batch("COMMIT").expect("the commit succeeds");
+    assert!(strings(&conn, "SELECT \"table\" FROM pragma_foreign_key_check").is_empty());
+    let stored = strings(&conn, "SELECT id || '/' || ifnull(parent, 'NULL') FROM child");
+    if action.contains("CASCADE") {
+        assert!(stored.is_empty(), "the child row is gone for good: {stored:?}");
+    } else {
+        assert_eq!(stored, ["c1/NULL"], "the child column is null for good");
+    }
 }
 
 #[test]
@@ -321,7 +393,8 @@ fn strict_tables_enforce_types_and_keep_constraint_names() {
     )
     .expect("create");
     // Text that is not an integer is refused; text that reads as an integer is converted.
-    assert!(conn.execute("INSERT INTO t(id, n) VALUES ('a', 'abc')", []).is_err(), "text in an INTEGER column fails");
+    let error = conn.execute("INSERT INTO t(id, n) VALUES ('a', 'abc')", []).expect_err("text in an INTEGER column fails");
+    assert!(error.to_string().contains("cannot store TEXT value in INTEGER column"), "{error}");
     conn.execute("INSERT INTO t(id, n) VALUES ('b', '12')", []).expect("insert");
     assert_eq!(strings(&conn, "SELECT typeof(n) FROM t WHERE id = 'b'"), ["integer"]);
     // An integer in a REAL column is stored as a real.
