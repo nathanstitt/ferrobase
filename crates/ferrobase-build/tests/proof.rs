@@ -128,3 +128,26 @@ async fn a_12_route_app_builds_to_the_same_bytes_with_a_manifest_that_verifies()
     }
     assert!(all.contains("from-the-options"));
 }
+
+#[tokio::test]
+async fn two_directories_with_different_names_give_the_same_bytes_when_package_json_has_no_name() {
+    let mut trees = Vec::new();
+    for name in ["first-directory", "another-name-2"] {
+        let work = tempfile::tempdir().unwrap();
+        let app = work.path().join(name);
+        write_app(&app, &Spec { routes: KIND_ROUTES, seed: 3 }).unwrap();
+        // The generated package.json has a name only to list uniwind: drop the name.
+        let text = std::fs::read_to_string(app.join("package.json")).unwrap().replace("\"name\": \"generated-app\",", "");
+        std::fs::write(app.join("package.json"), text).unwrap();
+        // A page that reads the name, as One's runtime does.
+        std::fs::write(app.join("app/name.tsx"), "export default function Name() { return String(process.env.ONE_APP_NAME) }\n").unwrap();
+        link_node_modules(&app, &repo_root()).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let options = ferrobase_build::BuildOptions { minify: true, ..Default::default() };
+        ferrobase_build::build_web(&app, out.path(), &options).await.unwrap();
+        let tree = read_tree(out.path());
+        assert!(tree.values().any(|b| b.windows(3).any(|w| w == b"app")), "the name is in the output");
+        trees.push(tree);
+    }
+    assert_eq!(trees[0], trees[1]);
+}

@@ -76,6 +76,8 @@ fn the_build_of_300_routes_prints_its_numbers() {
     let total: u64 = manifest.files.values().map(|f| f.bytes).sum();
     let entry = manifest.files[&manifest.entry].bytes;
     let mb = |bytes: u64| format!("{} KiB", bytes / 1024);
+    // Seed 1 and 300 routes make one app on every machine: CI compares this id between the three targets.
+    println!("buildId: {}", manifest.build_id);
     println!("routes: {ROUTES} pages (from {} route entries in the manifest)", manifest.routes.len());
     println!("cold build (new process, first run): {} ms in the command, {} ms wall", cold["durationMs"], cold_wall.as_millis());
     println!("second build (new process): {} ms in the command, {} ms wall", second["durationMs"], second_wall.as_millis());

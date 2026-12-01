@@ -94,13 +94,14 @@ fn json_string(text: &str) -> String {
     serde_json::to_string(text).expect("a string always serializes")
 }
 
-/// `ONE_APP_NAME` is the `name` of `<app>/package.json`; without it, the app directory's name.
+/// `ONE_APP_NAME` is the `name` of `<app>/package.json`; without it, the fixed name `app`. The name of the app
+/// directory is not used: it differs from machine to machine, and the output must not.
 fn app_name(app: &Path) -> String {
     let from_package = std::fs::read_to_string(app.join("package.json"))
         .ok()
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
         .and_then(|json| json.get("name").and_then(|n| n.as_str()).map(String::from));
-    from_package.or_else(|| app.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_default()
+    from_package.unwrap_or_else(|| "app".to_string())
 }
 
 #[derive(Debug)]
@@ -1131,13 +1132,14 @@ mod tests {
     }
 
     #[test]
-    fn the_app_name_comes_from_package_json_or_the_directory() {
+    fn the_app_name_comes_from_package_json_or_is_fixed() {
         let dir = tempfile::tempdir().unwrap();
         let app = dir.path().join("my-app");
         std::fs::create_dir_all(&app).unwrap();
-        assert_eq!(app_name(&app), "my-app");
+        // The directory's name is a property of the machine: it is never in the output.
+        assert_eq!(app_name(&app), "app");
         std::fs::write(app.join("package.json"), "{}").unwrap();
-        assert_eq!(app_name(&app), "my-app");
+        assert_eq!(app_name(&app), "app");
         std::fs::write(app.join("package.json"), "{\"name\": \"notes-app\"}").unwrap();
         assert_eq!(app_name(&app), "notes-app");
     }
