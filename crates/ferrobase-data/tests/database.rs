@@ -1656,6 +1656,39 @@ fn a_cascaded_row_that_does_not_convert_is_a_delete_with_its_id() {
     assert_eq!((&toy.old, &toy.new), (&unreadable("y1"), &None));
 }
 
+/// Text that is not UTF-8, written by another connection (no capture there) into a row that a
+/// cascade then deletes: the preupdate hook copies it as bytes, the delete reaches the subscribers
+/// with the row's id, and the writer keeps working.
+#[test]
+fn a_cascaded_row_with_text_that_is_not_utf8_is_a_delete_with_its_id() {
+    const SCHEMA: &str = r#"{"formatVersion":1,"collections":{
+        "owners":{"fields":{},"indexes":[],"rules":{"read":{"and":[]},"create":{"and":[]},"update":{"and":[]},"delete":{"and":[]}}},
+        "notes":{"fields":{"owner":{"type":"relation","target":"owners","onDelete":"cascade","required":true},"body":{"type":"text","required":false}},
+            "indexes":[],"rules":{"read":{"and":[]},"create":{"and":[]},"update":{"and":[]},"delete":{"and":[]}}}}}"#;
+    let schema = Schema::from_compiled(&PackageName::parse("app").unwrap(), SCHEMA).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let commits = Arc::new(Mutex::new(Vec::new()));
+    let sink = commits.clone();
+    let options = Options { hooks: plain(), on_commit: Box::new(move |commit| sink.lock().unwrap().push(commit)) };
+    let db = Database::open(&dir.path().join("data"), schema.clone(), options).unwrap();
+    create_tables(&db, &support::ddl(&schema));
+    let (owners, notes) = (CollectionName::parse("app/owners").unwrap(), CollectionName::parse("app/notes").unwrap());
+    db.write(&alice(), vec![Op::Insert { collection: owners.clone(), row: values(&[("id", Value::Text("o1".into()))]) }]).unwrap();
+    let note = values(&[("id", Value::Text("n1".into())), ("owner", Value::Text("o1".into())), ("body", Value::Text("x".into()))]);
+    db.write(&alice(), vec![Op::Insert { collection: notes.clone(), row: note }]).unwrap();
+    let raw = rusqlite::Connection::open(dir.path().join("data").join("data.sqlite")).unwrap();
+    raw.execute_batch("UPDATE app_notes SET body = CAST(x'ff' AS TEXT) WHERE id = 'n1'").unwrap();
+    drop(raw);
+
+    db.write(&alice(), vec![Op::Delete { collection: owners.clone(), id: "o1".into() }]).unwrap();
+    let commit = last_commit(&commits);
+    let note = commit.changes.iter().find(|c| c.collection == notes).expect("the note's delete is not lost");
+    assert_eq!((&note.old, &note.new), (&ferrobase_data::OldRow::Unreadable { id: "n1".into() }, &None));
+    assert!(commit.changes.iter().any(|c| c.collection == owners && c.new.is_none()), "{:?}", commit.changes);
+    db.write(&alice(), vec![Op::Insert { collection: owners.clone(), row: values(&[("id", Value::Text("o2".into()))]) }]).unwrap();
+    assert_eq!(db.query(&alice(), &owners, None).unwrap().rows.len(), 1, "the writer keeps working");
+}
+
 // ---- The writer connection after a `with_writer` closure (review of Task 9) ----
 
 fn cascades(db: &Database, commits: &Mutex<Vec<Arc<Commit>>>, parent: &str) {

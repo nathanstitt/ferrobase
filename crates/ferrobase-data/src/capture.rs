@@ -7,11 +7,7 @@ use std::{
     },
 };
 
-use rusqlite::{
-    Connection,
-    hooks::PreUpdateCase,
-    types::{Value as Stored, ValueRef},
-};
+use rusqlite::{Connection, hooks::PreUpdateCase, types::ValueRef};
 
 use crate::{
     database::{Change, OldRow},
@@ -19,6 +15,42 @@ use crate::{
     scalar::{Row, Value},
     schema::{Collection, Schema},
 };
+
+/// One value as SQLite reported it. Text is kept as its bytes: SQLite does not check that text is
+/// UTF-8 (raw SQL can write any bytes), and the hook must not fail. `to_changes` converts it, where
+/// text that is not UTF-8 is a value that does not convert.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Stored {
+    Null,
+    Integer(i64),
+    Real(f64),
+    Text(Vec<u8>),
+    Blob(Vec<u8>),
+}
+
+impl From<ValueRef<'_>> for Stored {
+    fn from(value: ValueRef<'_>) -> Stored {
+        match value {
+            ValueRef::Null => Stored::Null,
+            ValueRef::Integer(int) => Stored::Integer(int),
+            ValueRef::Real(real) => Stored::Real(real),
+            ValueRef::Text(bytes) => Stored::Text(bytes.to_vec()),
+            ValueRef::Blob(bytes) => Stored::Blob(bytes.to_vec()),
+        }
+    }
+}
+
+impl<'a> From<&'a Stored> for ValueRef<'a> {
+    fn from(value: &'a Stored) -> ValueRef<'a> {
+        match value {
+            Stored::Null => ValueRef::Null,
+            Stored::Integer(int) => ValueRef::Integer(*int),
+            Stored::Real(real) => ValueRef::Real(*real),
+            Stored::Text(bytes) => ValueRef::Text(bytes),
+            Stored::Blob(bytes) => ValueRef::Blob(bytes),
+        }
+    }
+}
 
 /// The values of one table row, by column index, as SQLite reported them.
 #[derive(Debug, Clone, PartialEq)]
@@ -158,11 +190,11 @@ fn to_row(values: Vec<Stored>, names: &[String], name: &CollectionName, collecti
     Some(row)
 }
 
-/// The `id` of the row of a captured change, when its table is a collection and the `id` is text.
+/// The `id` of the row of a captured change, when its table is a collection and the `id` is UTF-8 text.
 pub fn raw_id<'a>(change: &'a RawChange, names: &[String]) -> Option<&'a str> {
     let index = names.iter().position(|column| column == "id")?;
     match change.old.as_ref().or(change.new.as_ref())?.get(index)? {
-        Stored::Text(id) => Some(id),
+        Stored::Text(id) => std::str::from_utf8(id).ok(),
         _ => None,
     }
 }
@@ -246,7 +278,7 @@ mod tests {
 
     /// The values of a row of `app_items`, in the column order `id, name, done, _version`.
     fn stored(id: &str, name: &str, done: i64, version: i64) -> Vec<Stored> {
-        vec![Stored::Text(id.into()), Stored::Text(name.into()), Stored::Integer(done), Stored::Integer(version)]
+        vec![Stored::Text(id.into()), Stored::Text(name.as_bytes().to_vec()), Stored::Integer(done), Stored::Integer(version)]
     }
 
     fn raw(old: Option<Vec<Stored>>, new: Option<Vec<Stored>>) -> RawChange {
@@ -320,5 +352,9 @@ mod tests {
         assert_eq!(repaired, vec![change(OldRow::Unreadable { id: "i1".into() }, Some(row("i1", "a", 2)))]);
         // An insert whose row does not convert was never sent: there is nothing to send.
         assert_eq!(convert(vec![raw(None, Some(bad()))]), vec![]);
+        // Text that is not UTF-8 does not convert either.
+        let mut not_utf8 = stored("i1", "a", 0, 1);
+        not_utf8[1] = Stored::Text(vec![0xff]);
+        assert_eq!(convert(vec![raw(Some(not_utf8), None)]), vec![change(OldRow::Unreadable { id: "i1".into() }, None)]);
     }
 }
