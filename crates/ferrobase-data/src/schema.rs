@@ -339,19 +339,13 @@ impl Collection {
 }
 
 /// The collections of an app: the merged compiled schemas of core and of its packages.
-#[derive(Debug, Clone, Default)]
+///
+/// It holds nothing that is computed from the collections, so a change of `collections` can never
+/// leave such a value stale: `dependents_of` and `is_dependent` read the rules on each call.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Schema {
     /// The collections by name. Run `validate` after a change.
     pub collections: BTreeMap<CollectionName, Collection>,
-    /// For each collection, the collections whose read rule names it in an `exists`, sorted. `validate` computes it.
-    dependents: BTreeMap<CollectionName, Vec<CollectionName>>,
-}
-
-/// Two schemas are equal when their collections are; the rest is computed from them.
-impl PartialEq for Schema {
-    fn eq(&self, other: &Schema) -> bool {
-        self.collections == other.collections
-    }
 }
 
 /// Why a schema was refused.
@@ -726,11 +720,10 @@ impl Schema {
         for (name, collection) in &collections {
             check_exists_targets(&collections, name, collection, |target| target.package() == name.package())?;
         }
-        Ok(Schema { collections, dependents: BTreeMap::new() })
+        Ok(Schema { collections })
     }
 
-    /// Checks every collection, the table names, each relation and each `exists`, and computes the
-    /// dependent collections (see `dependents_of`). Names go into SQL text, so a schema must pass this
+    /// Checks every collection, the table names, each relation and each `exists`. Names go into SQL text, so a schema must pass this
     /// before use, and again after a change. Run it on the merged schema: a relation target or the
     /// collection of an `exists` can be a core collection.
     ///
@@ -776,22 +769,20 @@ impl Schema {
             }
             check_exists_targets(&self.collections, name, collection, |_| true)?;
         }
-        let mut dependents: BTreeMap<CollectionName, Vec<CollectionName>> = BTreeMap::new();
-        for (name, collection) in &self.collections {
-            for target in collection.rules.read.as_ref().map(RowRule::dependencies).unwrap_or_default() {
-                // The collections are visited in order, so each list is sorted.
-                dependents.entry(target).or_default().push(name.clone());
-            }
-        }
-        self.dependents = dependents;
         Ok(())
     }
 
     /// The collections whose read rule names `collection` in an `exists`, sorted. A change to a row of
-    /// `collection` can change which of their rows a user may read. Computed by `validate`.
+    /// `collection` can change which of their rows a user may read. It reads the rules on each call, so
+    /// it is right also for a schema that was not validated or that changed after `validate`; the cost
+    /// is one pass over the read rules.
     #[must_use]
-    pub fn dependents_of(&self, collection: &CollectionName) -> &[CollectionName] {
-        self.dependents.get(collection).map_or(&[], Vec::as_slice)
+    pub fn dependents_of(&self, collection: &CollectionName) -> Vec<CollectionName> {
+        self.collections
+            .iter()
+            .filter(|(_, definition)| definition.rules.read.as_ref().is_some_and(|rule| rule.dependencies().contains(collection)))
+            .map(|(name, _)| name.clone())
+            .collect()
     }
 
     /// True when the read rule of `collection` has an `exists`: a dependent collection.

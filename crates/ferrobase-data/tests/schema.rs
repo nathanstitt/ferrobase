@@ -847,3 +847,30 @@ fn dependents_of_lists_the_collections_whose_read_rule_names_a_collection() {
     assert!(schema.is_dependent(&address("notes/notes")) && schema.is_dependent(&address("notes/files")));
     assert!(!schema.is_dependent(&address("notes/tasks")) && !schema.is_dependent(&address("notes/members")));
 }
+
+/// The change feed asks `dependents_of` which subscriptions a commit can change: an empty answer for a
+/// schema that was never validated, or that changed after `validate`, would silently stop that feed.
+#[test]
+fn dependents_of_is_right_for_a_merged_schema_that_was_not_validated_and_after_a_change() {
+    let fields = r#""user":{"type":"text","required":false}"#;
+    let on_members = exists_on("members", r#"[{"other":"user"},{"user":"id"}]"#);
+    let members = ("members", with_rules(fields, ["null", "null", "null", "null"]));
+    let package_schema = Schema::from_compiled(
+        &package("notes"),
+        &compiled(&[members.clone(), ("notes", with_rules(fields, [&on_members, "null", "null", "null"]))]),
+    )
+    .unwrap();
+    assert_eq!(package_schema.dependents_of(&address("notes/members")), [address("notes/notes")], "not validated");
+    let mut schema = Schema::default();
+    schema.merge(package_schema).unwrap();
+    assert_eq!(schema.dependents_of(&address("notes/members")), [address("notes/notes")], "merged, not validated");
+
+    schema.validate().unwrap();
+    let files = Schema::from_compiled(
+        &package("notes"),
+        &compiled(&[members, ("files", with_rules(fields, [&on_members, "null", "null", "null"]))]),
+    )
+    .unwrap();
+    schema.collections.extend(files.collections);
+    assert_eq!(schema.dependents_of(&address("notes/members")), [address("notes/files"), address("notes/notes")]);
+}
