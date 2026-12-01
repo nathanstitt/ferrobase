@@ -378,3 +378,37 @@ async fn the_same_environment_gives_the_same_bytes() {
     let third = build(&dir, &env(&[("FERROBASE_PUBLIC_C", "4")])).await;
     assert_ne!(first.files, third.files);
 }
+
+// The forms through `globalThis` and `global`, and the names that One needs.
+
+#[tokio::test]
+async fn a_public_value_read_through_globalthis_or_global_reaches_the_page() {
+    let source = "export const a = globalThis.process.env.FERROBASE_PUBLIC_G\nexport const b = global.process.env.FERROBASE_PUBLIC_G\nexport default function Page() { return a + b }\n";
+    let dir = app_with(&[("app/index.tsx", source), (".env", "FERROBASE_PUBLIC_G=value-g\n")]);
+    for minify in [false, true] {
+        let built = try_build(&dir, minify, &env(&[])).await.unwrap();
+        let route = built.files.iter().find(|(n, _)| n.contains("route-index")).expect("the route chunk");
+        let text = String::from_utf8_lossy(&route.1);
+        assert!(text.matches("value-g").count() >= 2 && !text.contains("FERROBASE_PUBLIC_G"), "minify {minify}: {text}");
+        assert!(built.output.warnings.iter().all(|w| !w.contains("FERROBASE_PUBLIC_G")), "{:?}", built.output.warnings);
+    }
+}
+
+#[tokio::test]
+async fn a_name_that_one_needs_is_the_builds_constant_never_the_environments_value() {
+    let source = "export const a = [process.env.ONE_PLATFORM, process.env.TAMAGUI_TARGET, import.meta.env.ONE_APP_NAME, process.env.ONE_APP_NAME].join()\nexport default function Page() { return a }\n";
+    let dir = app_with(&[("app/index.tsx", source)]);
+    let environment =
+        env(&[("ONE_PLATFORM", SECRET), ("TAMAGUI_TARGET", SECRET), ("ONE_APP_NAME", SECRET), ("TAMAGUI_ENVIRONMENT", SECRET)]);
+    let built = build(&dir, &environment).await;
+    assert!(holds(&built.files, SECRET).is_empty(), "{:?}", holds(&built.files, SECRET));
+    let literals = built.literals();
+    assert!(literals.contains("web") && literals.contains("envapp"), "{literals:?}");
+}
+
+#[tokio::test]
+async fn an_app_that_uses_no_env_holds_no_secret_of_the_environment() {
+    let dir = app_with(&[("app/index.tsx", "export default function Page() { return 'plain' }\n")]);
+    let built = build(&dir, &env(&[("SECRET_TOKEN", SECRET), ("DATABASE_URL", SECRET)])).await;
+    assert!(holds(&built.files, SECRET).is_empty(), "{:?}", holds(&built.files, SECRET));
+}

@@ -295,7 +295,10 @@ pub(crate) fn client_defines(app_name: &str, public: &PublicEnv) -> Vec<(String,
         ONE_CLIENT_ENV.iter().map(|(k, v)| ((*k).to_string(), js_string(v))).chain([("ONE_APP_NAME".to_string(), js_string(app_name))]);
     let public = public.values.iter().map(|(k, v)| (k.clone(), js_string(v)));
     for (name, value) in one.chain(public) {
-        list.insert(format!("process.env.{name}"), value.clone());
+        // The scanner takes `globalThis.process.env.NAME` and `global.process.env.NAME` as the same name.
+        for prefix in ["", "globalThis.", "global."] {
+            list.insert(format!("{prefix}process.env.{name}"), value.clone());
+        }
         list.insert(format!("import.meta.env.{name}"), value);
     }
     list.into_iter().collect()
