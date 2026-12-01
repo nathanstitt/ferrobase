@@ -221,8 +221,11 @@ fn render_report(args: &BuildArgs, report: &BuildReport) -> Outcome {
 /// `{"error": <the first>}` and, when there is more than one, `"errors"` (the reported ones, the first among
 /// them) and, when some were left out, `"omittedErrors"`.
 fn render_failure(json: bool, failure: &BuildFailure) -> Outcome {
-    let shown = &failure.errors[..failure.errors.len().min(MAX_ERRORS)];
-    let omitted = failure.errors.len() - shown.len();
+    // A failure with no diagnostic must still give one, with a code.
+    let fallback = [Diagnostic::new("build_failed", "the build failed with no message")];
+    let all = if failure.errors.is_empty() { &fallback[..] } else { &failure.errors[..] };
+    let shown = &all[..all.len().min(MAX_ERRORS)];
+    let omitted = all.len() - shown.len();
     let mut stderr: String = shown.iter().map(|e| format!("error: {e}\n")).collect();
     if omitted > 0 {
         stderr.push_str(&format!("error: and {omitted} more\n"));
@@ -249,6 +252,19 @@ mod tests {
 
     fn failure(count: usize) -> BuildFailure {
         BuildFailure { errors: (0..count).map(|n| Diagnostic::new("c", format!("m{n}")).in_file("a.ts").at(n + 1, 1)).collect() }
+    }
+
+    #[test]
+    fn a_failure_with_no_diagnostic_gives_a_fallback_and_no_panic() {
+        let outcome = render_failure(true, &BuildFailure { errors: vec![] });
+        let value: serde_json::Value = serde_json::from_str(&outcome.stdout).unwrap();
+        assert_eq!(value["error"]["code"], "build_failed");
+        assert_eq!(outcome.code, 1);
+        assert!(outcome.stderr.starts_with("error: "));
+        // The error of the web build with an empty list keeps its own code.
+        let errors = ferrobase_build::BuildError::Web(vec![]).diagnostics();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].code, "web_build_failed");
     }
 
     #[test]

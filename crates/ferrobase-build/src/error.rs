@@ -317,7 +317,8 @@ impl BuildError {
             }
         };
         match self {
-            BuildError::Web(all) => all.clone(),
+            // A failed web build always names at least one message; an empty list still gives the error's code.
+            BuildError::Web(all) if !all.is_empty() => all.clone(),
             BuildError::Css { file, line, column, message } => {
                 vec![Diagnostic::new(self.code(), message.clone()).in_file(file.clone()).at(*line, *column)]
             }
@@ -353,6 +354,7 @@ impl BuildError {
             | BuildError::OutputDir { .. }
             | BuildError::SourceMapsDir { .. }
             | BuildError::Random { .. }
+            | BuildError::Web(_)
             | BuildError::RouteChunk { .. } => vec![whole(None)],
         }
     }
