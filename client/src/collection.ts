@@ -35,10 +35,12 @@
 //    builder are `eq gt gte lt lte in like ilike and or not isNull isUndefined upper lower length
 //    concat add subtract multiply divide coalesce caseWhen` (query/builder/functions.js,
 //    `operators`); there is no `ne` (it is `not(eq(..))`). The slice translates `eq gt gte lt lte
-//    and or not`. Every other function, a comparison operand that is not a field or a literal, a
-//    nested path and a literal that is not a string, number, boolean or null fail with a
-//    FerrobaseError (code `unsupported_expression`) that names it. A dropped part would show wrong
-//    rows, because the filter narrows what the server sends.
+//    and or not`, and `inArray(field, [...])`, which is `Func { name: 'in', args: [PropRef, Value] }`
+//    with the array as the Value's `value` (functions.js, `inArray`). Every other function, a
+//    comparison operand that is not a field or a literal, a nested path, a literal that is not a
+//    string, number, boolean or null, and an `inArray` with more than 100 values or with a list that
+//    is not a literal array fail with a FerrobaseError (code `unsupported_expression`) that names it.
+//    A dropped part would show wrong rows, because the filter narrows what the server sends.
 
 import type { CollectionConfig, IR, LoadSubsetOptions } from '@tanstack/db'
 import type { Connection } from './connection.ts'
@@ -51,8 +53,14 @@ type Expression = IR.BasicExpression
 const COMPARISONS = ['eq', 'gt', 'gte', 'lt', 'lte'] as const
 type Comparison = (typeof COMPARISONS)[number]
 
+/** The most values that an `inArray` filter can list: the server's limit for `in`. */
+const MAX_IN_VALUES = 100
+
 function unsupported(what: string): FerrobaseError {
-    return new FerrobaseError('unsupported_expression', `A where filter cannot use ${what}; Ferrobase filters allow field and literal comparisons (eq, gt, gte, lt, lte) combined with and, or, not`)
+    return new FerrobaseError(
+        'unsupported_expression',
+        `A where filter cannot use ${what}; Ferrobase filters allow field and literal comparisons (eq, gt, gte, lt, lte) and inArray with up to ${MAX_IN_VALUES} literals, combined with and, or, not`
+    )
 }
 
 function isComparison(name: string): name is Comparison {
@@ -79,6 +87,32 @@ function translateOperand(node: Expression, operator: string): Expr {
     throw unsupported(`the function "${node.name}" as an operand of ${operator}`)
 }
 
+/** `inArray(field, [...])`: a field and a literal array of at most `MAX_IN_VALUES` scalars. */
+function translateIn(args: Expression[]): Expr {
+    const [first, second] = args
+    if (args.length !== 2 || !first || !second) {
+        throw unsupported(`inArray with ${args.length} arguments`)
+    }
+    if (first.type !== 'ref') {
+        throw unsupported('inArray whose first argument is not a field')
+    }
+    const list: unknown = second.type === 'val' ? second.value : undefined
+    if (!Array.isArray(list)) {
+        throw unsupported('inArray with a list that is not a literal array')
+    }
+    const values: readonly unknown[] = list
+    if (values.length > MAX_IN_VALUES) {
+        throw unsupported(`inArray with ${values.length} values (at most ${MAX_IN_VALUES})`)
+    }
+    const literals = values.map((value): Expr => {
+        if (!isScalar(value)) {
+            throw unsupported(`the literal of type ${value === undefined ? 'undefined' : typeof value} in inArray`)
+        }
+        return { value }
+    })
+    return { in: [translateOperand(first, 'inArray'), literals] }
+}
+
 function translateNode(node: Expression): Expr {
     if (node.type !== 'func') {
         throw unsupported(`a bare ${node.type === 'ref' ? 'field' : 'literal'} as a condition`)
@@ -100,6 +134,8 @@ function translateNode(node: Expression): Expr {
                 throw unsupported(`not with ${node.args.length} arguments`)
             }
             return { not: translateNode(first) }
+        case 'in':
+            return translateIn(node.args)
         default:
             throw unsupported(`the operator "${node.name}"`)
     }

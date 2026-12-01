@@ -1,7 +1,7 @@
-import { and, createCollection, createLiveQueryCollection, eq, gt, gte, lt, lte, not, or, upper } from '@tanstack/db'
+import { and, createCollection, createLiveQueryCollection, eq, gt, gte, IR, inArray, lt, lte, not, or, upper } from '@tanstack/db'
 import { afterEach, beforeEach, describe, expect, expectTypeOf, it } from 'vitest'
 import schema from '../../example/packages/notes/schema.ts'
-import { type Connection, connect, type Expr, ferrobaseCollection, FerrobaseError, type FerrobaseRow, type WriteOp } from '../src/index.ts'
+import { type Connection, connect, type Expr, ferrobaseCollection, FerrobaseError, type FerrobaseRow, translateWhere, type WriteOp } from '../src/index.ts'
 import { collection, defineSchema, type InferInsert, json } from '../src/schema.ts'
 import kinds from './fixtures/kinds/schema.ts'
 import { waitFor } from './helpers.ts'
@@ -168,6 +168,48 @@ describe('ferrobaseCollection', () => {
                 ],
             },
         ])
+    })
+
+    it('inArray reaches the server as in, gives the rows in the list and stays live when a row enters the list', async () => {
+        const alice = notesFor('alice')
+        await everything(alice).preload()
+        await alice.insert(newNote('n1', 'alice', 'Keep')).isPersisted.promise
+        await alice.insert(newNote('n2', 'alice', 'Other')).isPersisted.promise
+        const bob = notesFor('bob')
+        const listed = createLiveQueryCollection((q) => q.from({ note: bob }).where(({ note }) => inArray(note.title, ['Keep', 'Also'])))
+        await listed.preload()
+        expect(subscribed.at(-1)).toEqual({ collection: 'notes/notes', where: { in: [{ field: 'title' }, [{ value: 'Keep' }, { value: 'Also' }]] } })
+        await waitFor(() => listed.toArray.length === 1, 'the note in the list')
+        expect(listed.toArray.map((row) => row.id)).toEqual(['n1'])
+
+        await alice.insert(newNote('n3', 'alice', 'Also')).isPersisted.promise
+        await waitFor(() => listed.toArray.length === 2, 'a new note in the list')
+        await alice.update('n2', (draft) => {
+            draft.title = 'Keep'
+        }).isPersisted.promise
+        await waitFor(() => listed.toArray.length === 3, 'a note that enters the list')
+        await alice.update('n1', (draft) => {
+            draft.title = 'Gone'
+        }).isPersisted.promise
+        await waitFor(() => listed.toArray.length === 2, 'a note that leaves the list')
+        expect(listed.toArray.map((row) => row.id).sort()).toEqual(['n2', 'n3'])
+    })
+
+    it('inArray with more than 100 values, or with a list that is not a literal, fails with unsupported_expression', async () => {
+        const alice = notesFor('alice')
+        const hundred = Array.from({ length: 100 }, (_, i) => `t${i}`)
+        const atLimit = createLiveQueryCollection((q) => q.from({ note: alice }).where(({ note }) => inArray(note.title, hundred)))
+        await atLimit.preload()
+        const tooMany = createLiveQueryCollection((q) => q.from({ note: alice }).where(({ note }) => inArray(note.title, [...hundred, 'x'])))
+        await expect(tooMany.preload()).rejects.toSatisfy(
+            (error: unknown) => error instanceof FerrobaseError && error.code === 'unsupported_expression' && /101/.test(error.message)
+        )
+        const notALiteral = createLiveQueryCollection((q) => q.from({ note: alice }).where(({ note }) => inArray(note.title, note.owner as never)))
+        await expect(notALiteral.preload()).rejects.toSatisfy((error: unknown) => error instanceof FerrobaseError && error.code === 'unsupported_expression')
+        const notAScalar = createLiveQueryCollection((q) => q.from({ note: alice }).where(({ note }) => inArray(note.title, [{}] as never)))
+        await expect(notAScalar.preload()).rejects.toSatisfy((error: unknown) => error instanceof FerrobaseError && error.code === 'unsupported_expression')
+        // only the filter at the limit reached the connection
+        expect(subscribed).toHaveLength(1)
     })
 
     it('a filtered view drops a row that leaves the filter while an unfiltered view keeps it', async () => {
@@ -420,5 +462,38 @@ describe('ferrobaseCollection', () => {
         await view.preload()
         expect(subscribed.map((s) => s.collection)).toEqual(['users'])
         expect(view.toArray.map((row) => row.id)).toEqual(['alice'])
+    })
+})
+
+describe('translateWhere', () => {
+    const field = (name: string) => new IR.PropRef([name])
+    const refused = (where: IR.BasicExpression) => {
+        try {
+            translateWhere(where)
+        } catch (error) {
+            return error instanceof FerrobaseError ? error : undefined
+        }
+        return undefined
+    }
+
+    it('translates in with a literal list, nulls and an empty list included', () => {
+        const where = new IR.Func('in', [field('title'), new IR.Value(['a', 1, true, null])])
+        expect(translateWhere(where)).toEqual({ in: [{ field: 'title' }, [{ value: 'a' }, { value: 1 }, { value: true }, { value: null }]] })
+        expect(translateWhere(new IR.Func('not', [new IR.Func('in', [field('title'), new IR.Value([])])]))).toEqual({ not: { in: [{ field: 'title' }, []] } })
+    })
+
+    it('refuses in with a first argument that is not a field, a list that is not a literal array, or a value that is not a scalar', () => {
+        for (const where of [
+            new IR.Func('in', [new IR.Value('x'), new IR.Value(['x'])]),
+            new IR.Func('in', [field('title'), new IR.Value('abc')]),
+            new IR.Func('in', [field('title'), field('owner')]),
+            new IR.Func('in', [field('title'), new IR.Value([['nested']])]),
+            new IR.Func('in', [field('title')]),
+            new IR.Func('in', [field('title'), new IR.Value(Array.from({ length: 101 }, (_, i) => i))]),
+        ]) {
+            expect(refused(where)?.code).toBe('unsupported_expression')
+        }
+        const hundred = Array.from({ length: 100 }, (_, i) => i)
+        expect(translateWhere(new IR.Func('in', [field('title'), new IR.Value(hundred)]))).toEqual({ in: [{ field: 'title' }, hundred.map((value) => ({ value }))] })
     })
 })
