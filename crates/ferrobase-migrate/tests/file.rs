@@ -221,3 +221,20 @@ fn parse_refuses_savepoint_and_release() {
         "line 4: a migration cannot contain RELEASE; the runner runs every migration in one transaction"
     );
 }
+
+#[test]
+fn render_writes_no_control_character_into_a_comment() {
+    let mut m = migration(&["SELECT 1;"], Some(&["SELECT 2;"]));
+    m.loses_on_up = vec!["notes_x\nDROP TABLE notes_notes;".into()];
+    m.loses_on_down = vec!["notes_y\r\nDROP TABLE notes_notes;\u{b}".into()];
+    let text = render(&m);
+    assert!(!text.lines().any(|line| line.starts_with("DROP")), "{text}");
+    let p = parsed(&text);
+    assert_eq!(p.up, ["SELECT 1;"]);
+    assert_eq!(p.down, Some(vec!["SELECT 2;".to_string()]));
+    let mut omitted = migration(&["SELECT 1;"], None);
+    omitted.down = Down::Omitted("a reason\nDROP TABLE notes_notes;\r".into());
+    let text = render(&omitted);
+    assert!(!text.lines().any(|line| line.starts_with("DROP")), "{text}");
+    assert_eq!(parsed(&text).up, ["SELECT 1;"]);
+}

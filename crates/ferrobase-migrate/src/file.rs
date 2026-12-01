@@ -130,13 +130,19 @@ pub enum FileError {
     },
 }
 
+/// Text for a comment line: each control character (a newline would end the comment and start a
+/// statement line) becomes a space. A table name read from a hand-written database can hold one.
+fn comment_text(text: &str) -> String {
+    text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
+}
+
 /// The text of a migration file. The same migration always gives the same bytes.
 #[must_use]
 pub fn render(migration: &Migration) -> String {
     let mut out = format!("{HEADER}{FORMAT}\n{UP}\n");
     let loses = |out: &mut String, loses: &[String]| {
         if !loses.is_empty() {
-            out.push_str(&format!("{LOSES}{}\n", loses.join(", ")));
+            out.push_str(&format!("{LOSES}{}\n", comment_text(&loses.join(", "))));
         }
     };
     loses(&mut out, &migration.loses_on_up);
@@ -154,7 +160,7 @@ pub fn render(migration: &Migration) -> String {
                 out.push('\n');
             }
         }
-        Down::Omitted(reason) => out.push_str(&format!("-- This migration has no down section: {}\n", reason.replace('\n', " "))),
+        Down::Omitted(reason) => out.push_str(&format!("-- This migration has no down section: {}\n", comment_text(reason))),
     }
     out
 }
