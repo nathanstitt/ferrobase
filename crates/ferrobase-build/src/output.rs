@@ -84,8 +84,9 @@ pub enum SourceMaps {
 
 /// The options of `build_web`.
 ///
-/// The limit on the time of a build (`time_limit`) is not part of this version: the build does not
-/// enforce one yet.
+/// There is no time or memory limit here: the caller stops a build by dropping the future of `build_web`, and
+/// the temporary directory is then deleted (`ferrobase build` does this for `--time-limit` and `--max-memory`).
+/// There is no cache option: part 5a has no module cache.
 #[derive(Debug, Clone, Default)]
 pub struct BuildOptions {
     /// Minify the JavaScript and the CSS.

@@ -22,6 +22,7 @@ use tracing::Instrument;
 
 use crate::assets::{AssetSink, CODE_EXTENSIONS, extension, is_asset_extension};
 use crate::css;
+use crate::diagnostic::{Diagnostic, locate_specifier};
 use crate::env::{DefinedNames, EnvReport, PublicEnv, client_defines, scan_env_uses};
 use crate::error::{BuildError, io};
 use crate::output::{BuildManifest, BuildOptions, Destination, ManifestParts, SourceMaps, write_manifest};
@@ -47,8 +48,9 @@ pub struct WebOutput {
     pub stylesheets: Vec<String>,
     /// The files copied from `public/`, as paths relative to the output, sorted; all of them are in `files`.
     pub public_files: Vec<String>,
-    /// One line for each Rolldown warning that does not stop the build.
-    pub warnings: Vec<String>,
+    /// The warnings that do not stop the build: Rolldown's, the route scan's, the env check's, the
+    /// stylesheets' and `vite_config_ignored`. Each has a stable code and, when known, its place.
+    pub warnings: Vec<Diagnostic>,
     /// The public env values that the bundle defines, `(name, value)`, sorted by name. The build id hashes them.
     pub public_env: Vec<(String, String)>,
     /// The manifest, as written to `build.json`.
@@ -123,7 +125,7 @@ struct OneEntryPlugin {
     /// The app's tsconfig, for the message of an import that does not resolve.
     tsconfig: Option<Tsconfig>,
     /// One line for each import of app code that did not resolve.
-    unresolved: Arc<Mutex<Vec<String>>>,
+    unresolved: Arc<Mutex<Vec<Diagnostic>>>,
     /// The names that the define list gives a value.
     defined: DefinedNames,
     /// What app code uses of `process.env` and `import.meta.env`.
@@ -377,9 +379,18 @@ impl Plugin for OneEntryPlugin {
             // A library's own unresolved import stays Rolldown's to report.
             Err(_) if !app_code => Ok(None),
             Err(_) => {
-                let line = explain_unresolved(&self.app, self.tsconfig.as_ref(), Path::new(importer), args.specifier);
-                self.unresolved.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(line.clone());
-                Err(anyhow::anyhow!(line))
+                let message = explain_unresolved(&self.app, self.tsconfig.as_ref(), Path::new(importer), args.specifier);
+                let file = crate::resolve::relative(&self.app, Path::new(importer));
+                let mut found = Diagnostic::new("unresolved_import", message.clone()).in_file(file.clone());
+                // Rolldown's own diagnostic has no place for an import that this plugin refused, so the place
+                // is the first quoted use of the specifier in the importer's text.
+                if let Some((line, column)) =
+                    std::fs::read_to_string(importer).ok().and_then(|source| locate_specifier(&source, args.specifier))
+                {
+                    found = found.at(line, column);
+                }
+                self.unresolved.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(found);
+                Err(anyhow::anyhow!("{file}: {message}"))
             }
         }
     }
@@ -621,7 +632,7 @@ fn is_dependency_missing_export(diagnostic: &BuildDiagnostic, app: &Path) -> boo
 }
 
 fn failure(diagnostics: &[BuildDiagnostic], app: &Path) -> BuildError {
-    BuildError::Web(diagnostics.iter().map(|d| describe(d, app)).collect())
+    BuildError::Web(diagnostics.iter().map(|d| Diagnostic::from_rolldown(d, app)).collect())
 }
 
 struct Bundled {
@@ -631,7 +642,7 @@ struct Bundled {
     /// The CSS files that code imports, in import order.
     css_files: Vec<String>,
     /// One warning for each env name of app code that is not defined.
-    env_warnings: Vec<String>,
+    env_warnings: Vec<Diagnostic>,
 }
 
 /// The module id of each file of the route table (the absolute path that the entry's import resolves
@@ -706,7 +717,7 @@ async fn bundle(inputs: &BuildInputs<'_>, shim: bool) -> Result<Result<Bundled, 
     }
     let mut unresolved = unresolved.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
     if !unresolved.is_empty() {
-        unresolved.sort();
+        unresolved.sort_by(|a, b| (&a.file, a.line, a.column, &a.message).cmp(&(&b.file, b.line, b.column, &b.message)));
         unresolved.dedup();
         return Err(BuildError::Web(unresolved));
     }
@@ -733,7 +744,7 @@ fn has_component(exports: &[impl AsRef<str>]) -> bool {
 /// A warning for each route file that the web loads and that exports no component (its chunk's
 /// export list says so): One renders nothing for it. A `.web` file's plain sibling is not checked:
 /// the web never loads it.
-fn component_warnings(app: &Path, scan: &RouteScan, output: &[Output]) -> Vec<String> {
+fn component_warnings(app: &Path, scan: &RouteScan, output: &[Output]) -> Vec<Diagnostic> {
     let routes: BTreeMap<String, String> =
         scan.routes.iter().map(|r| (app.join(&r.file).display().to_string(), r.file.to_string_lossy().replace('\\', "/"))).collect();
     let mut missing: Vec<&String> = output
@@ -748,8 +759,26 @@ fn component_warnings(app: &Path, scan: &RouteScan, output: &[Output]) -> Vec<St
     missing.sort();
     missing
         .into_iter()
-        .map(|file| format!("the route file {file} exports no component; One renders nothing for it. Move helpers out of app/"))
+        .map(|file| {
+            Diagnostic::new(
+                "route_without_component",
+                "the route file exports no component; One renders nothing for it. Move helpers out of app/",
+            )
+            .in_file(file.clone())
+        })
         .collect()
+}
+
+/// The one warning that the app has a Vite config, which the build does not read: the first of
+/// `vite.config.ts`, `.js` and `.mjs` that exists.
+fn vite_config_warning(app: &Path) -> Option<Diagnostic> {
+    ["vite.config.ts", "vite.config.js", "vite.config.mjs"].into_iter().find(|name| app.join(name).is_file()).map(|name| {
+        Diagnostic::new(
+            "vite_config_ignored",
+            format!("{name} is not read: Ferrobase builds with its own settings and runs no Vite plugin; remove the file, or keep it for tools that need it"),
+        )
+        .in_file(name)
+    })
 }
 
 /// Builds the app's web SPA into `out`: `index.html`, `assets/*`, the files of `public/` and the manifest
@@ -805,7 +834,8 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions) -> Re
     let tsconfig = Tsconfig::load(app)?;
     let public = PublicEnv::load(app, env)?;
     tracing::debug!(routes = scan.routes.len(), files = route_table_files(&scan.routes).len(), "routes");
-    let mut warnings = scan.warnings.clone();
+    let mut warnings: Vec<Diagnostic> = scan.warnings.iter().map(|w| Diagnostic::new("route_warning", w.clone())).collect();
+    warnings.extend(vite_config_warning(app));
     let uniwind = Uniwind::detect(app)?;
     // The build writes into these directories, beside the destinations; a failure deletes them.
     let stage = destination.stage()?;
@@ -822,7 +852,7 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions) -> Re
     let bundled = match bundle(&inputs, false).await? {
         Ok(bundled) => bundled,
         Err(errors) if errors.iter().all(|d| is_dependency_missing_export(d, app)) => {
-            warnings.extend(errors.iter().map(|d| describe(d, app)));
+            warnings.extend(errors.iter().map(|d| Diagnostic::from_rolldown(d, app)));
             bundle(&inputs, true).await?.map_err(|errors| failure(&errors, app))?
         }
         Err(errors) => return Err(failure(&errors, app)),
@@ -837,7 +867,7 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions) -> Re
             // right everywhere except on the edited line, so the warning is no news for the user.
             "SOURCEMAP_BROKEN" => {}
             "UNRESOLVED_IMPORT" => fatal.push(warning),
-            _ => warnings.push(describe(&warning, app)),
+            _ => warnings.push(Diagnostic::from_rolldown(&warning, app)),
         }
     }
     if !fatal.is_empty() {
@@ -854,7 +884,7 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions) -> Re
     // Tailwind entries become their compiled CSS, at their place in the stylesheet.
     let marks = css::UrlMarks::new()?;
     let (compiled, style_warnings) = tailwind_styles(app, &css_files, uniwind.as_ref(), minify, &marks).await?;
-    warnings.extend(style_warnings);
+    warnings.extend(style_warnings.into_iter().map(|w| Diagnostic::new("style_warning", w)));
     let mut stylesheets = Vec::new();
     let maps_wanted = !matches!(source_maps, SourceMaps::None);
     if let Some(sheet) = css::bundle_css(app, &css_files, &compiled, &marks, minify, maps_wanted, &bundled.assets)? {

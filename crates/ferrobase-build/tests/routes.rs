@@ -307,7 +307,7 @@ async fn build_fixture() -> Built {
     listed.sort();
     assert_eq!(files.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(), listed);
     assert_no_machine_path(&files, &[app.path(), out.path(), &std::env::temp_dir()]);
-    Built { files, warnings: output.warnings }
+    Built { files, warnings: output.warnings.iter().map(ToString::to_string).collect() }
 }
 
 #[tokio::test]
@@ -549,8 +549,12 @@ async fn a_route_file_without_a_component_is_a_warning() {
         .await
         .unwrap();
     assert_eq!(
-        output.warnings,
-        ["the route file app/helpers.ts exports no component; One renders nothing for it. Move helpers out of app/"]
+        output.warnings.iter().map(|w| (w.code.as_str(), w.file.as_deref(), w.to_string())).collect::<Vec<_>>(),
+        [(
+            "route_without_component",
+            Some("app/helpers.ts"),
+            "app/helpers.ts: the route file exports no component; One renders nothing for it. Move helpers out of app/".to_string()
+        )]
     );
 
     // The same app with the minifier on: it may rename exports, and the warning must stay.
@@ -558,8 +562,12 @@ async fn a_route_file_without_a_component_is_a_warning() {
         .await
         .unwrap();
     assert_eq!(
-        output.warnings,
-        ["the route file app/helpers.ts exports no component; One renders nothing for it. Move helpers out of app/"]
+        output.warnings.iter().map(|w| (w.code.as_str(), w.file.as_deref(), w.to_string())).collect::<Vec<_>>(),
+        [(
+            "route_without_component",
+            Some("app/helpers.ts"),
+            "app/helpers.ts: the route file exports no component; One renders nothing for it. Move helpers out of app/".to_string()
+        )]
     );
     // The fixture, whose route files all have components, gives no such warning with the minifier on.
     let built = build_fixture().await;

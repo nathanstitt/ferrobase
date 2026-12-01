@@ -213,7 +213,7 @@ async fn an_app_that_does_not_list_uniwind_does_not_touch_it() {
     );
     let (output, files, _out) = build(&app_of(&dir)).await.unwrap();
     assert!(output.stylesheets.is_empty());
-    assert_eq!(output.warnings, Vec::<String>::new());
+    assert!(output.warnings.is_empty(), "{:?}", output.warnings);
     assert!(files.iter().all(|(_, text)| !text.contains("__reinit")));
 }
 
@@ -529,7 +529,7 @@ async fn a_one_app_with_uniwind_gets_its_resolver_rule_its_themes_and_its_css() 
     for needle in [".ocean", ".forest", "prefers-color-scheme:dark", ".md\\:p-8", ".hover\\:bg-red-600", "border-width:1px"] {
         assert!(css.contains(needle), "{needle} is not in the stylesheet");
     }
-    assert_eq!(output.warnings, Vec::<String>::new());
+    assert!(output.warnings.is_empty(), "{:?}", output.warnings);
     // Two builds give the same bytes.
     let (_, again, _out2) = build(&app_of(&dir)).await.unwrap();
     assert_eq!(files, again);

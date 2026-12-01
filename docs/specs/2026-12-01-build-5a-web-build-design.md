@@ -126,15 +126,18 @@ A cache would also need an invalidation rule for the build pipeline, the options
 ## 7. Limits and build resources
 
 - One web build at a time for each server; a second request waits.
-- `--max-memory <MB>` for `build` (default: no limit). The plan measures peak memory on the proof app and the docs state a minimum server size.
-- A build has a time limit (default 10 minutes) and stops with an error that says which step was running.
+- `ferrobase build --time-limit <seconds>` (default 600, decimals allowed, 0 is none) stops the whole command with the code `time_limit`, and the error names the step that ran (loading the app, building the server code, building the web app). The build future is dropped, so the temporary directory of the output writer is deleted and the output is as it was. A limit is checked when the build waits; build code in QuickJS has its own limits.
+- `ferrobase build --max-memory <MB>` (default none) is a soft limit. Rolldown runs in the process, so a hard cap would need a child process. A watchdog samples the highest resident size of the process every 50 ms (`getrusage`, `ru_maxrss`, through the `nix` crate: no `unsafe` in Ferrobase) and stops the build with the code `memory_limit`, as a time limit does. `peakMemoryBytes` in the JSON is the same value at the end. A platform with no such value (not Unix) gives no `peakMemoryBytes`, and `--max-memory` stops with `memory_limit_unsupported`. The docs state a minimum server size from the numbers of the 300-route fixture (Task 11).
 
 ## 8. Errors and output of `ferrobase build`
 
-- Exit 0 and one line on stdout with the output path; `--json` prints `build.json`'s content plus `durationMs` and `peakMemoryBytes`.
-- Exit 1 on an error; each error names a file relative to the app, a line and column when known, and the reason, once. Warnings go to stderr.
-- A build never executes code from `node_modules` on the host: no plugin, no config file, no postinstall output. The only JavaScript that runs is uniwind's build code and the app's schema and server bundles, each in QuickJS with limits.
-- `vite.config.ts` in an app is not read. If it exists, the build prints one note that says so.
+- `ferrobase build --app <dir> --out <dir> [--source-maps <dir>] [--no-minify] [--max-memory <MB>] [--time-limit <s>] [--json]`. It writes the web output, and builds and loads the schemas and the server code to check them (it does not write those). No `--cache` (section 6).
+- Stdout has only the result; progress, warnings and errors in text go to stderr; nothing is asked. Exit 0 and one line with the output path, or with `--json` one object: the fields of `build.json` plus `out`, `durationMs`, `peakMemoryBytes` and `warnings`.
+- Exit 1 on an error. Stderr has one `error:` line for each error, with `file:line:column:` first when known. With `--json`, stdout has `{"error": {code, message, file?, line?, column?}}`; with more than one error, `errors` holds all of them (at most 20; `omittedErrors` counts the rest) and `error` is the first. Exit 2 is a usage error.
+- Each `BuildError` variant has one stable `snake_case` code (`BuildError::code`, a match with no catch-all arm); Rolldown's syntax errors, unresolved imports and missing exports have the codes `syntax_error`, `unresolved_import` and `missing_export`, with file, line and column. The README has the table.
+- A message holds paths relative to the app, never an absolute path of the build machine; the only absolute paths are those that the user gave (the output directory).
+- A warning is `{code, message, file?, line?, column?}`. A build never executes code from `node_modules` on the host: no plugin, no config file, no postinstall output. The only JavaScript that runs is uniwind's build code and the app's schema and server bundles, each in QuickJS with limits.
+- `vite.config.ts`, `.js` or `.mjs` in an app is not read. If one exists, the build gives one warning, `vite_config_ignored`.
 
 ## 9. Proof app and numbers
 

@@ -225,7 +225,7 @@ async fn a_missing_export_inside_a_dependency_is_a_warning() {
     let output = ferrobase_build::build_web(app.path(), out.path(), &ferrobase_build::BuildOptions { minify: false, ..Default::default() })
         .await
         .unwrap();
-    assert!(output.warnings.iter().any(|w| w.contains("MISSING_EXPORT") && w.contains("notThere")), "{:?}", output.warnings);
+    assert!(output.warnings.iter().any(|w| w.code == "missing_export" && w.message.contains("notThere")), "{:?}", output.warnings);
     assert!(out.path().join("index.html").is_file());
 }
 

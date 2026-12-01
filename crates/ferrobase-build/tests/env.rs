@@ -61,8 +61,8 @@ struct Built {
 }
 
 impl Built {
-    fn warnings_about(&self, needle: &str) -> Vec<&String> {
-        self.output.warnings.iter().filter(|w| w.contains(needle)).collect()
+    fn warnings_about(&self, needle: &str) -> Vec<&ferrobase_build::Diagnostic> {
+        self.output.warnings.iter().filter(|w| w.message.contains(needle)).collect()
     }
 
     /// Every string literal of every `.js` file: what a page can read.
@@ -152,7 +152,7 @@ async fn a_public_value_is_in_the_output_and_the_page_can_read_it() {
     let built = build(&dir, &env(&[])).await;
     assert!(built.literals().contains("https://x.example"));
     assert!(!holds(&built.files, "https://x.example").is_empty());
-    assert!(built.output.warnings.iter().all(|w| !w.contains("FERROBASE_PUBLIC_API")), "{:?}", built.output.warnings);
+    assert!(built.output.warnings.iter().all(|w| !w.message.contains("FERROBASE_PUBLIC_API")), "{:?}", built.output.warnings);
     assert_eq!(built.output.public_env, [("FERROBASE_PUBLIC_API".to_string(), "https://x.example".to_string())]);
     // Neither form is left in the route's chunk, and the values are never in the HTML.
     for (name, bytes) in &built.files {
@@ -222,7 +222,7 @@ async fn node_env_and_the_mode_are_production() {
     let route = built.files.iter().find(|(n, _)| n.contains("route-index")).expect("the route chunk");
     let text = String::from_utf8_lossy(&route.1);
     assert!(text.contains("= true") && text.contains("= false"), "{text}");
-    assert!(built.output.warnings.iter().all(|w| !w.contains("not public")), "{:?}", built.output.warnings);
+    assert!(built.output.warnings.iter().all(|w| !w.message.contains("not public")), "{:?}", built.output.warnings);
 }
 
 // What is not defined.
@@ -241,13 +241,13 @@ async fn a_name_that_is_not_public_warns_once_with_the_first_file_and_becomes_un
     let secret = built.warnings_about("process.env.SECRET_KEY");
     assert_eq!(secret.len(), 1, "{:?}", built.output.warnings);
     assert!(
-        secret[0].starts_with("app/about.tsx:1: process.env.SECRET_KEY is not public; the web build replaces it with undefined. Rename it to FERROBASE_PUBLIC_... if the browser needs it, or read it in a server hook."),
+        secret[0].to_string().starts_with("app/about.tsx:1: process.env.SECRET_KEY is not public; the web build replaces it with undefined. Rename it to FERROBASE_PUBLIC_... if the browser needs it, or read it in a server hook."),
         "{}",
         secret[0]
     );
     let other = built.warnings_about("import.meta.env.OTHER_KEY");
     assert_eq!(other.len(), 1, "{:?}", built.output.warnings);
-    assert!(other[0].starts_with("app/index.tsx:2: "), "{}", other[0]);
+    assert!(other[0].to_string().starts_with("app/index.tsx:2: "), "{}", other[0]);
     assert!(holds(&built.files, SECRET).is_empty());
     // The same names, run again: the same warnings.
     let again = build(&dir, &env(&[])).await;
@@ -259,7 +259,7 @@ async fn the_names_that_one_needs_and_the_public_names_give_no_warning() {
     let source = "export const a = [process.env.ONE_PLATFORM, process.env.TAMAGUI_TARGET, import.meta.env.ONE_APP_NAME, process.env.FERROBASE_PUBLIC_Z, import.meta.env.SSR].join()\nexport default function Page() { return a }\n";
     let dir = app_with(&[("app/index.tsx", source), (".env", "FERROBASE_PUBLIC_Z=z\n")]);
     let built = build(&dir, &env(&[])).await;
-    assert!(built.output.warnings.iter().all(|w| !w.contains("not public")), "{:?}", built.output.warnings);
+    assert!(built.output.warnings.iter().all(|w| !w.message.contains("not public")), "{:?}", built.output.warnings);
 }
 
 #[tokio::test]
@@ -319,7 +319,7 @@ async fn a_library_gets_undefined_names_and_an_empty_object_with_no_warning_and_
         }
         for minify in [false, true] {
             let built = try_build(&dir, minify, &environment).await.unwrap_or_else(|e| panic!("{place}: {e}"));
-            assert!(built.output.warnings.iter().all(|w| !w.contains("env")), "{place}: {:?}", built.output.warnings);
+            assert!(built.output.warnings.iter().all(|w| !w.message.contains("env")), "{place}: {:?}", built.output.warnings);
             for secret in [SECRET, "/home/someone"] {
                 assert!(holds(&built.files, secret).is_empty(), "{place}: {secret}");
             }
@@ -395,7 +395,7 @@ async fn a_public_value_read_through_globalthis_or_global_reaches_the_page() {
         let route = built.files.iter().find(|(n, _)| n.contains("route-index")).expect("the route chunk");
         let text = String::from_utf8_lossy(&route.1);
         assert!(text.matches("value-g").count() >= 2 && !text.contains("FERROBASE_PUBLIC_G"), "minify {minify}: {text}");
-        assert!(built.output.warnings.iter().all(|w| !w.contains("FERROBASE_PUBLIC_G")), "{:?}", built.output.warnings);
+        assert!(built.output.warnings.iter().all(|w| !w.message.contains("FERROBASE_PUBLIC_G")), "{:?}", built.output.warnings);
     }
 }
 

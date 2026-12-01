@@ -31,6 +31,57 @@ The server writes its log to stderr; stdout has only the JSON ready line. Set `R
 
 The server binds to 127.0.0.1. The build of the web app runs inside the binary, so the running server needs no Node. One data directory serves one server at a time: a second `serve` with the same `--data` stops with an error.
 
+## Build the web app
+
+```bash
+./target/release/ferrobase build --app example --out dist-web
+```
+
+`build` writes a complete web build to `--out`: `index.html`, `assets/` (hashed names, one chunk for each route), the files of `public/`, and `build.json`, which lists every file with its size and SHA-256. It also builds and loads the schemas and the server code of the packages, to check them; it does not write those. No Node runs. Serve the result with `ferrobase serve --prebuilt dist-web ...`.
+
+| Flag | Meaning |
+|---|---|
+| `--app <dir>` | The app directory. |
+| `--out <dir>` | The output directory. It must be absent, empty, or an earlier Ferrobase build; it is replaced only when the build succeeds. |
+| `--source-maps <dir>` | Write the source maps to this directory. The output has none, and no `sourceMappingURL`. Default: no maps. |
+| `--no-minify` | Do not minify. |
+| `--time-limit <s>` | Stop after this many seconds (a decimal is allowed; `0` is no limit; default 600). |
+| `--max-memory <MB>` | A soft memory limit (see below). Default: none. |
+| `--json` | Print the result as one JSON object. |
+
+There is no module cache and no `--cache` flag: a build of 300 modules takes about 15 ms (see the design, section 6).
+
+### Output contract
+
+- Stdout has only the result. Progress, warnings and errors in text go to stderr. The command asks nothing.
+- Exit `0`: built. Stdout is the output path, or with `--json` one object: the fields of `build.json` (`buildId`, `entry`, `styles`, `routes`, `files`, `formatVersion`) and `out`, `durationMs`, `peakMemoryBytes` (the peak resident size of the process; left out where the platform gives none) and `warnings`.
+- Exit `1`: failed. Stderr has one `error:` line for each error, with `file:line:column:` first when it is known (the file is relative to the app). With `--json`, stdout is `{"error": {...}}`, with `code`, `message` and, when known, `file`, `line`, `column`. When there is more than one error, `errors` has all of them and `error` is the first one. The build reports at most 20 errors; `omittedErrors` counts the others, and stderr says `and N more`.
+- Exit `2`: a usage error (from the argument parser). Nothing is built.
+- A warning is `{ "code", "message", "file"?, "line"?, "column"? }`, on stderr as `warning: ...` and in the JSON. A `vite.config.ts`, `.js` or `.mjs` in the app gives one warning, `vite_config_ignored`: Ferrobase does not read it.
+- No message holds an absolute path of the build machine, except the paths that you gave on the command line (the output directory).
+
+### Limits
+
+- `--time-limit` stops the whole command (schemas, server code and web build). The build future is dropped, which deletes the temporary directory: the output is as it was, and the error has the code `time_limit` and names the step. A limit is checked when the build waits; QuickJS build code has its own limits (30 s, 64 MiB).
+- `--max-memory` is a soft limit. A watchdog reads the highest resident size of the process (`getrusage`, `ru_maxrss`) every 50 ms; above the limit, the build stops with the code `memory_limit`, as for a time limit. A build can pass the limit between two samples. The resident size includes the binary and its start-up memory (about 8 MB). On a platform with no such value the flag stops with `memory_limit_unsupported`.
+
+### Error codes
+
+| Code | What is wrong |
+|---|---|
+| `syntax_error`, `unresolved_import`, `missing_export` | Rolldown found a syntax error, an import that does not resolve, or an import of a name that app code does not export. They have file, line and column. Any other Rolldown kind has its own name in lower case. |
+| `css_error` | A CSS syntax error, an `@import` or `url()` that cannot be read. |
+| `route_conflict`, `invalid_route_file`, `missing_platform_fallback` | The route files of `app/` that One's router cannot hold. |
+| `server_code_imported`, `unsupported_import`, `file_refused` | An import that the web build refuses. |
+| `env_object`, `env_file_invalid` | `process.env` read as a whole; a bad line in `.env`. |
+| `tsconfig_unreadable`, `tsconfig_outside_app` | The tsconfig. |
+| `tailwind_error`, `uniwind_error`, `package_missing`, `unsupported_version`, `build_script_failed` | Tailwind and uniwind (also: `DEBUG` set in the environment of a Tailwind build). |
+| `public_file_error`, `route_chunk_missing`, `no_entry_chunk`, `bundler_setup_failed`, `web_build_failed` | `public/` files; the output of Rolldown. |
+| `output_not_a_build`, `output_dir_invalid`, `source_maps_dir_invalid` | The output or source map directory is refused; the message names the path that is not part of a build. |
+| `io_error`, `app_dir_unreadable`, `random_source_failed` | A file operation or the operating system failed. |
+| `schema_bundle_failed`, `server_bundle_failed`, `app_invalid`, `server_code_invalid` | A schema or the server code of a package fails to build, to evaluate or to load. |
+| `time_limit`, `memory_limit`, `memory_limit_unsupported` | A limit. |
+
 ## Change the schema
 
 Each package keeps its tables in `packages/<package>/schema.ts` and its migrations in `packages/<package>/migrations/`.

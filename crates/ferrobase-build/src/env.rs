@@ -59,6 +59,7 @@ use oxc::{
     span::{GetSpan, SourceType},
 };
 
+use crate::diagnostic::Diagnostic;
 use crate::error::{BuildError, io};
 
 /// The environment of a build: the names and values of the process environment, as a map.
@@ -503,14 +504,17 @@ impl EnvReport {
     }
 
     /// One warning for each name that is not defined, sorted.
-    pub(crate) fn warnings(&self) -> Vec<String> {
+    pub(crate) fn warnings(&self) -> Vec<Diagnostic> {
         self.undefined
             .iter()
             .map(|((object, name), (file, line))| {
-                format!(
-                    "{file}:{line}: {}.{name} is not public; the web build replaces it with undefined. Rename it to {PUBLIC_PREFIX}... if the browser needs it, or read it in a server hook.",
+                let message = format!(
+                    "{}.{name} is not public; the web build replaces it with undefined. Rename it to {PUBLIC_PREFIX}... if the browser needs it, or read it in a server hook.",
                     object.text()
-                )
+                );
+                let mut found = Diagnostic::new("env_not_public", message).in_file(file.clone());
+                found.line = Some(*line);
+                found
             })
             .collect()
     }
@@ -705,6 +709,7 @@ mod tests {
         assert_eq!(report.warnings().len(), 1);
         assert!(
             report.warnings()[0]
+                .to_string()
                 .starts_with("app/a.tsx:2: process.env.SECRET_KEY is not public; the web build replaces it with undefined.")
         );
         assert!(matches!(report.error(), Some(BuildError::EnvObject { file, line: 4, .. }) if file == "app/a.tsx"));

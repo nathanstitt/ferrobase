@@ -1,6 +1,7 @@
 //! Builds with Rolldown, with no Node: the server-code bundle, each package's schema bundle and the web SPA.
 mod assets;
 mod css;
+mod diagnostic;
 mod env;
 mod error;
 mod output;
@@ -15,6 +16,7 @@ mod tailwind;
 mod uniwind;
 mod web;
 
+pub use diagnostic::Diagnostic;
 pub use env::{BuildEnv, PUBLIC_PREFIX, process_environment};
 pub use error::BuildError;
 pub use output::{BuildManifest, BuildOptions, FORMAT_VERSION, FileEntry, ManifestError, PIPELINE_VERSION, SourceMaps, read_manifest};

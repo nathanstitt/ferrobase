@@ -3,6 +3,8 @@ use std::path::PathBuf;
 
 use rolldown_error::BatchedBuildDiagnostic;
 
+use crate::diagnostic::Diagnostic;
+
 /// Why `build_web`, `build_server_bundle` or `build_schema_bundle` failed.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -28,9 +30,10 @@ pub enum BuildError {
     /// Rolldown refused the options.
     #[error("cannot set up the bundler")]
     Bundler(#[source] BatchedBuildDiagnostic),
-    /// Rolldown reported errors; each line names the file and the place.
-    #[error("web build failed: {}", .0.join("; "))]
-    Web(Vec<String>),
+    /// Rolldown, or the build's own checks of the imports, reported errors: a syntax error, an import that
+    /// does not resolve, a missing export. Each one has its code, file, line and column.
+    #[error("web build failed: {}", .0.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))]
+    Web(Vec<Diagnostic>),
     /// Rolldown wrote no entry chunk, so `index.html` has nothing to load.
     #[error("no entry chunk in the output")]
     NoEntryChunk,
@@ -255,8 +258,222 @@ pub enum BuildError {
     },
 }
 
+impl BuildError {
+    /// The stable name of this kind of error, in `snake_case`. A program can match on it. The match has no
+    /// catch-all arm, so a new variant does not compile until it has a code. A `Web` error has the code
+    /// `web_build_failed`; each of its diagnostics has a finer code of its own (see
+    /// [`BuildError::diagnostics`]).
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        match self {
+            BuildError::AppDir { .. } => "app_dir_unreadable",
+            BuildError::Io { .. } => "io_error",
+            BuildError::Bundler(_) => "bundler_setup_failed",
+            BuildError::Web(_) => "web_build_failed",
+            BuildError::NoEntryChunk => "no_entry_chunk",
+            BuildError::ServerBundle(_) => "server_bundle_failed",
+            BuildError::RouteConflict { .. } => "route_conflict",
+            BuildError::InvalidRouteFile { .. } => "invalid_route_file",
+            BuildError::MissingPlatformFallback { .. } => "missing_platform_fallback",
+            BuildError::ServerCodeImported { .. } => "server_code_imported",
+            BuildError::EnvObject { .. } => "env_object",
+            BuildError::EnvFile { .. } => "env_file_invalid",
+            BuildError::Tsconfig { .. } => "tsconfig_unreadable",
+            BuildError::TsconfigOutsideApp { .. } => "tsconfig_outside_app",
+            BuildError::Css { .. } => "css_error",
+            BuildError::UnsupportedImport { .. } => "unsupported_import",
+            BuildError::FileRefused { .. } => "file_refused",
+            BuildError::PackageMissing { .. } => "package_missing",
+            BuildError::UnsupportedVersion { .. } => "unsupported_version",
+            BuildError::Tailwind { .. } => "tailwind_error",
+            BuildError::Uniwind { .. } => "uniwind_error",
+            BuildError::BuildScript { .. } => "build_script_failed",
+            BuildError::Public { .. } => "public_file_error",
+            BuildError::OutputNotABuild { .. } => "output_not_a_build",
+            BuildError::OutputDir { .. } => "output_dir_invalid",
+            BuildError::SourceMapsDir { .. } => "source_maps_dir_invalid",
+            BuildError::Random { .. } => "random_source_failed",
+            BuildError::RouteChunk { .. } => "route_chunk_missing",
+            BuildError::SchemaBundle { .. } => "schema_bundle_failed",
+        }
+    }
+
+    /// The errors as diagnostics: one for most variants, one for each Rolldown error of `Web`. The place
+    /// is the file, line and column that the error names, when it names them; the file is relative to the
+    /// app. The message has the causes of the error after it.
+    #[must_use]
+    pub fn diagnostics(&self) -> Vec<Diagnostic> {
+        let whole = |file: Option<&str>| {
+            let mut message = self.to_string();
+            let mut cause = std::error::Error::source(self);
+            while let Some(error) = cause {
+                message.push_str(&format!(": {error}"));
+                cause = error.source();
+            }
+            let found = Diagnostic::new(self.code(), message);
+            match file {
+                Some(file) => found.in_file(file),
+                None => found,
+            }
+        };
+        match self {
+            BuildError::Web(all) => all.clone(),
+            BuildError::Css { file, line, column, message } => {
+                vec![Diagnostic::new(self.code(), message.clone()).in_file(file.clone()).at(*line, *column)]
+            }
+            BuildError::EnvObject { file, line, column, .. } => {
+                let text = self.to_string();
+                let message = text.strip_prefix(&format!("{file}:{line}:{column}: ")).unwrap_or(&text);
+                vec![Diagnostic::new(self.code(), message).in_file(file.clone()).at(*line, *column)]
+            }
+            BuildError::EnvFile { file, line, reason } => {
+                vec![Diagnostic::new(self.code(), reason.clone()).in_file(file.clone()).at(*line, 1)]
+            }
+            BuildError::RouteConflict { first, .. } => vec![whole(Some(first))],
+            BuildError::InvalidRouteFile { file, .. }
+            | BuildError::MissingPlatformFallback { file, .. }
+            | BuildError::Tsconfig { file, .. }
+            | BuildError::TsconfigOutsideApp { file, .. }
+            | BuildError::Tailwind { file, .. }
+            | BuildError::SchemaBundle { file, .. } => vec![whole(Some(file))],
+            BuildError::ServerCodeImported { importer, .. }
+            | BuildError::UnsupportedImport { importer, .. }
+            | BuildError::FileRefused { importer, .. } => vec![whole(Some(importer))],
+            BuildError::Public { path, .. } => vec![whole(Some(&format!("public/{path}")))],
+            BuildError::AppDir { .. }
+            | BuildError::Io { .. }
+            | BuildError::Bundler(_)
+            | BuildError::NoEntryChunk
+            | BuildError::ServerBundle(_)
+            | BuildError::PackageMissing { .. }
+            | BuildError::UnsupportedVersion { .. }
+            | BuildError::Uniwind { .. }
+            | BuildError::BuildScript { .. }
+            | BuildError::OutputNotABuild { .. }
+            | BuildError::OutputDir { .. }
+            | BuildError::SourceMapsDir { .. }
+            | BuildError::Random { .. }
+            | BuildError::RouteChunk { .. } => vec![whole(None)],
+        }
+    }
+}
+
 /// A closure for `map_err` that makes a `BuildError::Io`.
 pub(crate) fn io(action: &'static str, path: impl Into<PathBuf>) -> impl FnOnce(std::io::Error) -> BuildError {
     let path = path.into();
     move |source| BuildError::Io { action, path, source }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One value of each variant. The match inside has no catch-all arm: a new variant does not compile
+    /// until it is listed here, and `every_variant_has_its_own_code_in_snake_case` then checks its code.
+    fn one_of_each() -> Vec<BuildError> {
+        let text = || "x".to_string();
+        let io = || std::io::Error::other("cause");
+        let all = vec![
+            BuildError::AppDir { path: "a".into(), source: io() },
+            BuildError::Io { action: "read", path: "a".into(), source: io() },
+            BuildError::Bundler(BatchedBuildDiagnostic::new(vec![])),
+            BuildError::Web(vec![]),
+            BuildError::NoEntryChunk,
+            BuildError::ServerBundle(text()),
+            BuildError::RouteConflict { pattern: text(), first: text(), second: text() },
+            BuildError::InvalidRouteFile { file: text(), reason: text() },
+            BuildError::MissingPlatformFallback { file: text(), fallback: text() },
+            BuildError::ServerCodeImported { importer: text(), import: text() },
+            BuildError::EnvObject { file: text(), line: 1, column: 1, object: "process.env" },
+            BuildError::EnvFile { file: text(), line: 1, reason: text() },
+            BuildError::Tsconfig { file: text(), reason: text() },
+            BuildError::TsconfigOutsideApp { file: text(), alias: text(), target: text() },
+            BuildError::Css { file: text(), line: 1, column: 1, message: text() },
+            BuildError::UnsupportedImport { importer: text(), import: text(), reason: text() },
+            BuildError::FileRefused { importer: text(), import: text(), path: text(), reason: text() },
+            BuildError::PackageMissing { package: text() },
+            BuildError::UnsupportedVersion { package: text(), installed: text(), supported: text() },
+            BuildError::Tailwind { file: text(), reason: text() },
+            BuildError::Uniwind { reason: text() },
+            BuildError::BuildScript { step: "x", source: crate::ScriptError::Thrown(text()) },
+            BuildError::Public { path: text(), reason: text() },
+            BuildError::OutputNotABuild { path: "a".into(), unexpected: text() },
+            BuildError::OutputDir { path: "a".into(), reason: text() },
+            BuildError::SourceMapsDir { path: "a".into(), reason: text() },
+            BuildError::Random { source: getrandom::Error::UNSUPPORTED },
+            BuildError::RouteChunk { route: text() },
+            BuildError::SchemaBundle { file: text(), reasons: vec![] },
+        ];
+        // Compile-time check that the list is complete: this match names every variant.
+        for error in &all {
+            match error {
+                BuildError::AppDir { .. }
+                | BuildError::Io { .. }
+                | BuildError::Bundler(_)
+                | BuildError::Web(_)
+                | BuildError::NoEntryChunk
+                | BuildError::ServerBundle(_)
+                | BuildError::RouteConflict { .. }
+                | BuildError::InvalidRouteFile { .. }
+                | BuildError::MissingPlatformFallback { .. }
+                | BuildError::ServerCodeImported { .. }
+                | BuildError::EnvObject { .. }
+                | BuildError::EnvFile { .. }
+                | BuildError::Tsconfig { .. }
+                | BuildError::TsconfigOutsideApp { .. }
+                | BuildError::Css { .. }
+                | BuildError::UnsupportedImport { .. }
+                | BuildError::FileRefused { .. }
+                | BuildError::PackageMissing { .. }
+                | BuildError::UnsupportedVersion { .. }
+                | BuildError::Tailwind { .. }
+                | BuildError::Uniwind { .. }
+                | BuildError::BuildScript { .. }
+                | BuildError::Public { .. }
+                | BuildError::OutputNotABuild { .. }
+                | BuildError::OutputDir { .. }
+                | BuildError::SourceMapsDir { .. }
+                | BuildError::Random { .. }
+                | BuildError::RouteChunk { .. }
+                | BuildError::SchemaBundle { .. } => {}
+            }
+        }
+        all
+    }
+
+    #[test]
+    fn every_variant_has_its_own_code_in_snake_case() {
+        let errors = one_of_each();
+        let mut codes: Vec<&str> = errors.iter().map(BuildError::code).collect();
+        for code in &codes {
+            assert!(
+                !code.is_empty()
+                    && code.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+                    && !code.starts_with('_')
+                    && !code.ends_with('_'),
+                "{code} is not snake_case"
+            );
+        }
+        let count = codes.len();
+        codes.sort_unstable();
+        codes.dedup();
+        assert_eq!(codes.len(), count, "two variants share a code");
+    }
+
+    #[test]
+    fn the_diagnostics_of_an_error_carry_its_code_and_a_relative_file() {
+        for error in one_of_each() {
+            for diagnostic in error.diagnostics() {
+                if !matches!(error, BuildError::Web(_)) {
+                    assert_eq!(diagnostic.code, error.code());
+                }
+                assert!(!diagnostic.file.as_deref().is_some_and(|f| f.starts_with('/')), "{diagnostic:?}");
+            }
+        }
+        let css = BuildError::Css { file: "a.css".into(), line: 2, column: 5, message: "bad".into() };
+        assert_eq!(css.diagnostics(), vec![Diagnostic::new("css_error", "bad").in_file("a.css").at(2, 5)]);
+        let conflict = BuildError::RouteConflict { pattern: "/a".into(), first: "app/a.ts".into(), second: "app/a.tsx".into() };
+        assert_eq!(conflict.diagnostics()[0].file.as_deref(), Some("app/a.ts"));
+        assert!(conflict.diagnostics()[0].message.contains("app/a.tsx"));
+    }
 }

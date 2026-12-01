@@ -56,7 +56,7 @@ pub(crate) struct Tsconfig {
 }
 
 /// `file` relative to `app` with `/`, as errors name files; a file outside the app keeps its path.
-fn relative(app: &Path, file: &Path) -> String {
+pub(crate) fn relative(app: &Path, file: &Path) -> String {
     file.strip_prefix(app).unwrap_or(file).to_string_lossy().replace('\\', "/")
 }
 
@@ -244,11 +244,10 @@ fn native_files(app: &Path, bases: &[PathBuf]) -> Vec<String> {
     found
 }
 
-/// One line for an import of app code that did not resolve: the importer (relative to the app), the
-/// specifier, and when they apply the tsconfig alias that matched with the paths that it tried, and
-/// the native files that exist for it (the web build never uses them).
+/// The text for an import of app code that did not resolve: the specifier and, when they apply, the
+/// tsconfig alias that matched with the paths that it tried, and the native files that exist for it (the web build never uses them).
 pub(crate) fn explain_unresolved(app: &Path, tsconfig: Option<&Tsconfig>, importer: &Path, specifier: &str) -> String {
-    let mut line = format!("{}: cannot resolve \"{specifier}\"", relative(app, importer));
+    let mut line = format!("cannot resolve \"{specifier}\"");
     let mut bases = Vec::new();
     if specifier.starts_with('.') {
         bases.push(importer.parent().unwrap_or(app).join(specifier));

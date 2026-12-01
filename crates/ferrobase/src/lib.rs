@@ -1,10 +1,13 @@
-//! The logic of the `ferrobase` command: `build` builds an app, `serve` builds, migrates and serves it,
-//! and [`migrate`] holds the commands that write, check, list and reverse migrations and print schemas.
+//! The logic of the `ferrobase` command: [`build_command`] builds an app, `serve` builds, migrates and
+//! serves it, and [`migrate`] holds the commands that write, check, list and reverse migrations and print
+//! schemas.
 //! The binary parses the arguments, sets up the log and turns an error into the exit code.
 mod app;
+pub mod build_command;
 pub mod core_package;
 mod hooks;
 mod http;
+pub mod memory;
 pub mod migrate;
 mod schema;
 mod static_files;
@@ -23,19 +26,6 @@ use static_files::StaticSite;
 
 const HOOK_TIME_LIMIT: Duration = Duration::from_millis(100);
 
-/// Builds the web app of `app_dir` into `out`, and builds and loads the server code to check it.
-///
-/// # Errors
-///
-/// An app that cannot be loaded (a schema that fails to build, to evaluate or to validate), server
-/// code that fails to build or to load, or a web build that fails.
-pub async fn build(app_dir: &Path, out: &Path) -> anyhow::Result<()> {
-    let app = App::load(app_dir).await?;
-    // The bundle is built and loaded to check it; `serve` builds its own, so it is not written.
-    build_server(&app).await?;
-    build_web(&app, out, true, SourceMaps::None).await
-}
-
 /// Web build warnings go to stderr, one line each, and do not stop anything.
 async fn build_web(app: &App, out: &Path, minify: bool, source_maps: SourceMaps) -> anyhow::Result<()> {
     let options = BuildOptions { minify, source_maps, env: ferrobase_build::process_environment() };
@@ -43,7 +33,7 @@ async fn build_web(app: &App, out: &Path, minify: bool, source_maps: SourceMaps)
         .await
         .with_context(|| format!("the web build of {} failed", app.dir.display()))?;
     for warning in output.warnings {
-        tracing::warn!(diagnostic = %warning.replace('\n', " "), "web build warning");
+        tracing::warn!(diagnostic = %warning.to_string().replace('\n', " "), code = %warning.code, "web build warning");
     }
     Ok(())
 }
