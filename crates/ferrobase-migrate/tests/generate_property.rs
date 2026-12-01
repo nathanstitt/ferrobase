@@ -76,13 +76,16 @@ impl Stats {
 }
 
 /// The accepted-failure arms; each may take at most 15% of the cases.
-const ARMS: [&str; 6] = [
+const ARMS: [&str; 9] = [
     "arm (i) up fails foreign_key_check",
     "arm (ii) up fails a unique index",
     "arm (iii) up fails a CHECK",
     "arm (i) down fails foreign_key_check",
     "arm (ii) down fails a unique index",
     "arm (iii) down fails a CHECK",
+    "arm (i) down fails foreign_key_check (after probe rows)",
+    "arm (ii) down fails a unique index (after probe rows)",
+    "arm (iii) down fails a CHECK (after probe rows)",
 ];
 
 fn run(name: &str, cases: u32, hand: bool, regressions: &'static str) {
@@ -407,7 +410,8 @@ fn one_case(input: &Case, hand: bool, stats: &Stats) -> Result<(), String> {
         if !differences.is_empty() || db::read_rows(&conn, &a) != rows {
             return Err(ctx(format!("a failed up leaves the database changed: {differences:?}")));
         }
-        return Ok(());
+        // The rows were in the way: the statements still run on a database at A with no rows.
+        return statements_without_rows(&a, &b, &migration, hand, stats).map_err(ctx);
     }
     if predicted_failure(prediction) {
         return Err(ctx(format!("up passes, and the model predicts a failure: {prediction:?}")));
@@ -462,7 +466,7 @@ fn one_case(input: &Case, hand: bool, stats: &Stats) -> Result<(), String> {
             }
             stats.add(&arm_name(arm, "down"));
             let differences = shape_differences(&conn, &b);
-            if !differences.is_empty() {
+            if !differences.is_empty() || db::read_rows(&conn, &b) != after_up {
                 return Err(ctx(format!("a failed down leaves the database changed: {differences:?}")));
             }
         }
@@ -500,6 +504,9 @@ fn one_case(input: &Case, hand: bool, stats: &Stats) -> Result<(), String> {
             let arm = arm_of(&error, prediction)
                 .ok_or_else(|| ctx(format!("down after probes fails: {error}; the model predicts {prediction:?}")))?;
             stats.add(&format!("{} (after probe rows)", arm_name(arm, "down")));
+            if !shape_differences(&probed, &b).is_empty() || db::read_rows(&probed, &b) != before {
+                return Err(ctx("a failed down after probe rows leaves the database changed".into()));
+            }
         }
         Ok(()) => {
             if predicted_failure(prediction) {
@@ -516,6 +523,30 @@ fn one_case(input: &Case, hand: bool, stats: &Stats) -> Result<(), String> {
             }
         }
     }
+    Ok(())
+}
+
+/// After an accepted failure of `up` on the rows: the same migration on a database at A with no rows
+/// gives B, `generate` there is `Ok(None)`, and the down (when there is one) gives A again.
+fn statements_without_rows(a: &Schema, b: &Schema, migration: &Migration, hand: bool, stats: &Stats) -> Result<(), String> {
+    let empty = database_at(a, None, hand);
+    db::apply(&empty, &migration.up).map_err(|e| format!("up fails on a database with no rows: {e}"))?;
+    let differences = shape_differences(&empty, b);
+    if !differences.is_empty() {
+        return Err(format!("with no rows, the shape after up is not B: {differences:?}"));
+    }
+    match generate(&read_shape(&empty).expect("read"), b, &package(), &Decisions::default()) {
+        Ok(None) => {}
+        other => return Err(format!("with no rows, generate after up is not Ok(None): {other:?}")),
+    }
+    if let Down::Statements(down) = &migration.down {
+        db::apply(&empty, down).map_err(|e| format!("with no rows, down fails: {e}"))?;
+        let differences = shape_differences(&empty, a);
+        if !differences.is_empty() {
+            return Err(format!("with no rows, the shape after down is not A: {differences:?}"));
+        }
+    }
+    stats.add("failed up checked again with no rows");
     Ok(())
 }
 
