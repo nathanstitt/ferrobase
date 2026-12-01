@@ -218,7 +218,8 @@ function filledRow(definition: CompiledCollection, value: Record<string, unknown
     for (const [name, field] of Object.entries(definition.fields)) {
         if (!(name in row)) {
             if (field.default !== undefined) {
-                row[name] = structuredClone(field.default)
+                // A default is a JSON value. A JSON copy runs on every engine; `structuredClone` is not in all of them.
+                row[name] = JSON.parse(JSON.stringify(field.default))
             } else if (!field.required) {
                 row[name] = null
             }
