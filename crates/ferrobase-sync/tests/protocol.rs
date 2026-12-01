@@ -976,3 +976,46 @@ async fn a_write_under_a_rule_with_exists_is_checked_and_a_sub_whose_read_rule_h
     let members = subscribe_to(&mut alice, "s2", "members", Value::Null).await;
     assert_eq!(members["rows"].as_array().unwrap().len(), 1, "{members}");
 }
+
+/// `pay`: `salary` is readable by the owner and an admin, and writable by an admin.
+const FIELD_WRITE: &str = r#"{
+    "formatVersion": 2,
+    "collections": {
+        "pay": {
+            "fields": {
+                "owner": { "type": "text", "required": true },
+                "title": { "type": "text", "required": true },
+                "salary": {
+                    "type": "int", "required": false,
+                    "read": { "or": [{ "eq": [{ "field": "owner" }, { "user": "id" }] }, { "eq": [{ "user": "role" }, { "value": "admin" }] }] },
+                    "write": { "eq": [{ "user": "role" }, { "value": "admin" }] }
+                }
+            },
+            "indexes": [],
+            "rules": { "read": { "and": [] }, "create": { "and": [] }, "update": { "and": [] }, "delete": null }
+        }
+    }
+}"#;
+
+#[tokio::test]
+async fn a_field_write_rule_denies_a_change_of_its_field_with_rule_denied_that_names_the_field() {
+    let server = start(FIELD_WRITE, no_hooks()).await;
+    server.add_user_with_role("carol", "admin");
+    let mut carol = Client::connect(server.port, "carol").await;
+    let row = json!({"id": "p1", "owner": "alice", "title": "a", "salary": 100});
+    let stored = carol.write("w1", json!([{"op": "insert", "collection": "notes/pay", "row": row}])).await;
+    assert_eq!(stored["ok"], true, "{stored}");
+    let mut alice = Client::connect(server.port, "alice").await;
+    let set = |salary: i64| json!([{"op": "update", "collection": "notes/pay", "id": "p1", "set": {"title": "b", "salary": salary}}]);
+    // the stored value is no change; another value is denied, and the message names the field, not a value
+    let same = alice.write("w2", set(100)).await;
+    assert_eq!(same["ok"], true, "{same}");
+    let denied = alice.write("w3", set(200)).await;
+    assert_eq!((denied["ok"].clone(), denied["error"]["code"].clone()), (json!(false), json!("rule_denied")), "{denied}");
+    let message = denied["error"]["message"].as_str().unwrap();
+    assert!(message.contains("\"salary\"") && !message.contains("200") && !message.contains("100"), "{message}");
+    // bob cannot read salary: the true value is denied too
+    let mut bob = Client::connect(server.port, "bob").await;
+    let hidden = bob.write("w4", set(100)).await;
+    assert_eq!(hidden["error"], denied["error"], "{hidden}");
+}

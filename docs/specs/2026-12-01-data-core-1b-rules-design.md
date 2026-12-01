@@ -98,6 +98,8 @@ collection({
 - A client can send back a row that it read: fields with unchanged values pass.
 - A user who cannot read a field cannot learn its value through the write rule: the "differs from the stored value" test for a field that the user cannot read is replaced by "the field is present in `set`".
 - A hook's changes are not subject to field write rules.
+- "Differs" is `Value` inequality after normalization: an integer for a real field equals the same real; two `json` values compare as JSON (key order does not count, a number keeps its text: `1` and `1.0` differ).
+- Order of the checks: the row rule (on update: the stored row, then the merged row), then the field write rules in field-name order, then the type check, then the hook. A user who fails the row rule gets its denial, with no field named.
 
 ## 5. Roles
 

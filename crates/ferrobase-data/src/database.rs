@@ -241,6 +241,15 @@ pub enum WriteError {
         /// The rule: `create`, `update` or `delete`.
         op: &'static str,
     },
+    /// The write rule of a field denies this write: the write changes the field, and the rule is false
+    /// for the user. The message names the field and no value. Its code is `rule_denied`.
+    #[error("collection \"{collection}\": the field \"{field}\" cannot be written by this user")]
+    FieldDenied {
+        /// The collection.
+        collection: CollectionName,
+        /// The field.
+        field: String,
+    },
     /// A field is unknown, missing or of the wrong type, or a constraint of the table failed.
     #[error("collection \"{collection}\": {message}")]
     InvalidRow {
@@ -290,7 +299,7 @@ impl WriteError {
     pub fn code(&self) -> &'static str {
         match self {
             WriteError::UnknownCollection(_) => "unknown_collection",
-            WriteError::RuleDenied { .. } => "rule_denied",
+            WriteError::RuleDenied { .. } | WriteError::FieldDenied { .. } => "rule_denied",
             WriteError::InvalidRow { .. } => "invalid_row",
             WriteError::HookRejected(_) => "hook_rejected",
             WriteError::HookTimeout => "hook_timeout",
@@ -457,6 +466,66 @@ fn allow(
         Some(rule) if rule_passes(conn, schema, collection, rule, user, row)? => Ok(()),
         Some(_) | None => Err(WriteError::RuleDenied { collection: collection.clone(), op }),
     }
+}
+
+/// The write rule of `field` in `spec`, when the field has one.
+fn write_rule<'a>(spec: &'a Collection, field: &str) -> Option<&'a Expr> {
+    spec.fields.get(field).and_then(|field| field.write.as_ref())
+}
+
+/// Checks the write rule of each field in `changed` (in name order) on `judged` for `user`: the stored
+/// row for an update, the new row for an insert. The first rule that is false denies the write with
+/// `WriteError::FieldDenied`, which names the field and no value. A pure condition: no query runs.
+fn check_field_writes<'a>(
+    collection: &CollectionName,
+    spec: &Collection,
+    changed: impl IntoIterator<Item = &'a str>,
+    judged: &Row,
+    user: &User,
+) -> Result<(), WriteError> {
+    for field in changed {
+        if write_rule(spec, field).is_some_and(|rule| !rule.eval(judged, user)) {
+            tracing::debug!(collection = %collection, field, "a field write rule denies a write");
+            return Err(WriteError::FieldDenied { collection: collection.clone(), field: field.to_string() });
+        }
+    }
+    Ok(())
+}
+
+/// The fields of `set` (normalized) whose write rule an update must check, in name order: each field
+/// with a write rule whose value in `set` differs from the stored value. "Differs" is `Value`
+/// inequality after normalization: an integer sent for a real field equals the same real, and two
+/// `json` values compare as JSON (the key order of an object does not count; a number keeps its text,
+/// so `1` and `1.0` differ). For a field that `user` cannot read in the stored row (`visible_fields`),
+/// the test is "present in `set`", whatever the value: else the answer would tell whether a sent value
+/// equals the hidden one.
+fn update_changes<'a>(spec: &Collection, set: &'a Row, old: &Row, user: &User) -> Vec<&'a str> {
+    let protected: Vec<(&'a str, &'a Value)> =
+        set.iter().filter(|(name, _)| write_rule(spec, name).is_some()).map(|(name, value)| (name.as_str(), value)).collect();
+    if protected.is_empty() {
+        return Vec::new();
+    }
+    let visible = spec.visible_fields(old, user);
+    protected.into_iter().filter(|(name, value)| !visible.contains(name) || old.get(*name) != Some(*value)).map(|(name, _)| name).collect()
+}
+
+/// The fields that an insert sent (`sent`, the keys before defaults) whose write rule it must check, in
+/// name order: each field with a write rule whose value in the new row (normalized) differs from the
+/// value that the server would fill when the field is left out (`apply_defaults`: the default, else null
+/// for a field that can hold null). A required field with no default has no such value: its rule is
+/// checked whenever it is sent. There is no stored row, so nothing hidden can leak.
+fn insert_changes<'a>(spec: &Collection, sent: &'a BTreeSet<String>, row: &Row) -> Vec<&'a str> {
+    sent.iter()
+        .filter(|name| {
+            let Some(field) = spec.fields.get(name.as_str()) else { return false };
+            let filled = match &field.default {
+                Some(default) => Some(normalize_value(&field.field_type, default.clone())),
+                None => field.nullable().then_some(Value::Null),
+            };
+            field.write.is_some() && filled.as_ref() != row.get(name.as_str())
+        })
+        .map(String::as_str)
+        .collect()
 }
 
 /// Each key must be a field with a value that fits it. With `complete`, every field must be present.
@@ -688,11 +757,15 @@ fn apply(conn: &Connection, schema: &Schema, hooks: &mut dyn Hooks, user: &User,
     match op {
         Op::Insert { collection, mut row } => {
             let spec = unknown(schema, &collection)?;
+            let sent: BTreeSet<String> = row.keys().cloned().collect();
             apply_defaults(spec, &mut row);
             normalize(spec, &mut row);
             // The create rule sees the new row after defaults and normalization, before the hook and before
             // it is stored: an `exists` reads the batch's earlier ops, and one on this table does not see this row.
             allow(conn, schema, &collection, "create", spec.rules.create.as_ref(), &row, user)?;
+            // Then the field write rules, on the new row, for the fields that the client sent with another
+            // value than the server fills; the hook's changes below are not checked.
+            check_field_writes(&collection, spec, insert_changes(spec, &sent, &row), &row, user)?;
             check_types(&collection, spec, &row, true)?;
             let id = id_text(&row);
             let mut row = run_hook(|| hooks.before_create(&collection, row))?;
@@ -715,15 +788,16 @@ fn apply(conn: &Connection, schema: &Schema, hooks: &mut dyn Hooks, user: &User,
                 return Err(WriteError::InvalidRow { collection, message: "field \"id\" cannot be changed".into() });
             }
             normalize(spec, &mut set);
-            check_types(&collection, spec, &set, false)?;
             let mut new = old.clone();
             new.remove("_version");
-            new.extend(set);
+            new.extend(set.iter().map(|(name, value)| (name.clone(), value.clone())));
             // Checked on the merged row too, before the hook: otherwise a user could give a row away. The
             // table still holds the old version of this row, and an `exists` on this table sees that version.
-            // A known limit of this part: in both checks a rule such as "no other row has my room and hour"
-            // finds the stored row itself, so it denies every update of the row (tests/database.rs, slots).
             allow(conn, schema, &collection, "update", spec.rules.update.as_ref(), &new, user)?;
+            // The field write rules come after both row-rule checks, so that a user who cannot update the
+            // row learns nothing from them; they judge the stored row. Then the type check of `set`.
+            check_field_writes(&collection, spec, update_changes(spec, &set, &old, user), &old, user)?;
+            check_types(&collection, spec, &set, false)?;
             let mut new = run_hook(|| hooks.before_update(&collection, new, &old))?;
             normalize(spec, &mut new);
             check_types(&collection, spec, &new, true)?;
