@@ -44,14 +44,23 @@ pub fn compile(data_dir: &Path, version: u32, input: &Path, output: &Path) -> an
         std::fs::write(&helper, bytes)?;
         std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755))?;
     }
-    let result = Command::new(&helper).args(["-emit-binary", "-O", "-out"]).arg(output).arg(input).output()?;
+    // Spike 2 (Q4): hermesc writes the input path into the bytecode, so the same bundle compiled from two directories
+    // gave two different files. Compile from the input's directory with a bare file name.
+    let output = std::path::absolute(output)?;
+    let (cwd, name) = (input.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")), input.file_name().unwrap_or_default());
+    let result = Command::new(&helper).current_dir(cwd).args(["-emit-binary", "-O", "-out"]).arg(&output).arg(name).output()?;
     anyhow::ensure!(
         result.status.success(),
         "hermesc-{version} failed ({}): {}",
         result.status,
         String::from_utf8_lossy(&result.stderr).chars().take(2000).collect::<String>()
     );
-    let written = bytecode_version(output)?;
+    let written = bytecode_version(&output)?;
     anyhow::ensure!(written == version, "hermesc-{version} wrote bytecode version {written}");
     Ok(())
+}
+
+/// Spike 2: the compiler executable for a bytecode version (an input of the bundle id).
+pub fn compiler_bytes(version: u32) -> Option<&'static [u8]> {
+    COMPILERS.iter().find(|(v, _)| *v == version).map(|(_, bytes)| *bytes)
 }

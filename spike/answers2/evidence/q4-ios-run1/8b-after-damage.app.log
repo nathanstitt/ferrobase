@@ -1,0 +1,4 @@
+2026-12-01 14:06:01.476 E  Fixture[71281:2621509] [com.facebook.react.log:javascript] [spike-upd] start label=v1 updateId=759235a6-2fe1-48d6-becc-30f72ee81c8c embedded=true createdAt=2026-12-01T19:59:51.904Z runtimeVersion=0351b02325de91f4a17a hbc=99 bundleId=
+2026-12-01 14:06:01.490 E  Fixture[71281:2621509] [com.facebook.react.log:javascript] [spike-upd] check-start url=http://localhost:4180/hbc-99
+2026-12-01 14:06:01.510 E  Fixture[71281:2621509] [com.facebook.react.log:javascript] [spike-upd] check available id=b323c74f53316cc7d544
+2026-12-01 14:06:01.518 E  Fixture[71281:2621509] [com.facebook.react.log:javascript] [spike-upd] error E_UPDATES_FETCH Updates.fetch: a downloaded file failed its hash check.

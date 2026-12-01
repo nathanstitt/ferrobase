@@ -1,0 +1,14 @@
+ios bundle id: 4240a1e41889414cff8d / 4240a1e41889414cff8d
+ios uniwind.out: 5db1aa9da4fef44b / 5db1aa9da4fef44b (4823 bytes)
+ios bundle.js: bc527e64008fb9d0 / bc527e64008fb9d0 (3287156 bytes)
+ios main.jsbundle: 4b5bedd9e818e0c6 / 4b5bedd9e818e0c6 (4587812 bytes)
+ios assets: same (4 files)
+ios bundle.js lines with the app path 1: 0
+ios bundle.js lines with the app path 2: 0
+android bundle id: 53eea9fe533e6c9ab3a0 / 53eea9fe533e6c9ab3a0
+android uniwind.out: 5db1aa9da4fef44b / 5db1aa9da4fef44b (4823 bytes)
+android bundle.js: 09094e403d39d516 / 09094e403d39d516 (2912841 bytes)
+android main.jsbundle: fba1f16d77969e16 / fba1f16d77969e16 (3909417 bytes)
+android assets: same (4 files)
+android bundle.js lines with the app path 1: 0
+android bundle.js lines with the app path 2: 0

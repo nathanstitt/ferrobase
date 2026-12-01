@@ -1,0 +1,3 @@
+2026-12-01 14:05:27.983 E  Fixture[70956:2620d7f] [com.facebook.react.log:javascript] [spike-upd] start label=A updateId=b323c74f53316cc7d544 embedded=false createdAt=2026-12-01T20:03:30.000Z runtimeVersion=0351b02325de91f4a17a hbc=99 bundleId=b323c74f53316cc7d544
+2026-12-01 14:05:27.996 E  Fixture[70956:2620d7f] [com.facebook.react.log:javascript] [spike-upd] check-start url=http://localhost:4180/hbc-99
+2026-12-01 14:05:28.014 E  Fixture[70956:2620d7f] [com.facebook.react.log:javascript] [spike-upd] error Network request failed: Could not connect to the server.

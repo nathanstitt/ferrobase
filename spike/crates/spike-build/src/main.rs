@@ -1,3 +1,4 @@
+mod bundle_id;
 mod compiler_bench;
 mod dev;
 mod hermes;
@@ -81,6 +82,12 @@ async fn main() -> anyhow::Result<()> {
             let app = PathBuf::from(required(&args, "--app")?).canonicalize()?;
             dev::hmr_probe(&app, &PathBuf::from("/tmp/spike-hmr")).await
         }
+        Some("bundle-id") => {
+            let app = PathBuf::from(required(&args, "--app")?).canonicalize()?;
+            let version: u32 = required(&args, "--bytecode-version")?.parse()?;
+            println!("{}", bundle_id::compute(&app, &required(&args, "--platform")?, version)?);
+            Ok(())
+        }
         Some("publish") => {
             let assets_dir = arg(&args, "--assets-dir").map(PathBuf::from);
             let id = publish::publish(
@@ -91,6 +98,8 @@ async fn main() -> anyhow::Result<()> {
                     bundle: &PathBuf::from(required(&args, "--bundle")?),
                     assets_dir: assets_dir.as_deref(),
                     bundle_id: &arg(&args, "--bundle-id").unwrap_or_default(),
+                    id: arg(&args, "--id").as_deref(),
+                    created_at: arg(&args, "--created-at").as_deref(),
                 },
             )?;
             println!("{id}");
