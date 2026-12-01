@@ -26,11 +26,50 @@ The server writes its log to stderr; stdout has only the JSON ready line. Set `R
 
 The server binds to 127.0.0.1. The build of the web app runs inside the binary, so the running server needs no Node. One data directory serves one server at a time: a second `serve` with the same `--data` stops with an error.
 
+## Change the schema
+
+Each package keeps its tables in `packages/<package>/schema.ts` and its migrations in `packages/<package>/migrations/`. To change the tables:
+
+1. Edit `schema.ts`.
+2. Run `ferrobase migrate generate --app . --package <package> --name <what>`. It writes `packages/<package>/migrations/NNNN_<what>.sql` with the next number and prints its path. When the migrations and the schema already agree, it prints `no changes` and writes nothing.
+3. Read the file. Commit it with the change of `schema.ts`.
+
+The server applies pending migrations at the next start. It refuses to start when the tables and the schema disagree.
+
+`--name` is one or more of `a-z`, `0-9` and `_`. `--dry-run` prints the file and writes nothing.
+
+### Decisions
+
+The generator does not guess. When a change can lose data or has two meanings, it writes nothing, exits with code 3, and prints the flags of each alternative. Run the command again with the flags of one alternative for each path. Each flag can be given more than once.
+
+- `--rename notes.title:notes.name`: the field `title` is now called `name`. Its values are kept. `--rename notes:memos` renames a collection.
+- `--allow-drop notes.title`: remove the field and its values. `--allow-drop notes` removes a collection.
+- `--backfill notes.priority=0`: the value that the migration writes into rows that need one. The value is a JSON literal; other text is a text value.
+- `--allow-cast notes.count`: change the type of the field and convert each value.
+- `--allow-lossy notes.count`: the conversion can lose values. Give it with `--allow-cast`.
+
+### Exit codes and JSON
+
+- `0`: success.
+- `1`: failure. The error is on stderr.
+- `2`: a usage error, such as a missing argument.
+- `3`: the change needs a decision (`migrate generate` only). The plan named code 2 for this. Code 2 is the usage error code of the argument parser, so a decision has its own code.
+
+Each `migrate` command has `--json`. Then stdout holds one JSON document with a `status` field, also for an error: `{"status":"error","message":"..."}`. Without `--json`, stdout holds only the result. Logs go to stderr at level `warn`; `RUST_LOG` changes the level.
+
+### Other commands
+
+- `ferrobase migrate check --app .` compares the migration files of each package with its `schema.ts`. It prints each difference and the `generate` command to run, and exits with code 1. It reads no data directory. CI runs it on the example.
+- `ferrobase migrate status --app . --data <dir>` lists the applied and the pending migrations of each package. It reads the database and does not lock it, so it runs beside a server.
+- `ferrobase migrate down --app . --data <dir> --package <package> --to <name>` reverses the migrations after `<name>`. `--to none` reverses all migrations of the package. It locks the data directory, so it cannot run beside a server. The next start applies the reversed migrations again. To keep them out, delete their files and undo the change of `schema.ts`.
+- `ferrobase schema print --app . --package <package>` prints the compiled schema of a package as JSON. `--pretty` indents it. `ferrobase schema print --core` prints the core schema that the binary contains.
+
 ## Checks
 
 ```bash
 cargo test --workspace
 cargo build --release -p ferrobase
+./target/release/ferrobase migrate check --app example
 (cd client && pnpm exec vitest run && pnpm exec tsc --noEmit)
 (cd example && pnpm exec tsc --noEmit)
 (cd e2e && pnpm exec playwright test)
