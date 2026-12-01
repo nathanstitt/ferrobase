@@ -401,11 +401,12 @@ fn a_foreign_key_violation_names_the_table_and_rowid_of_each_row_up_to_ten() {
     let (conn, _) = spied();
     let inserts: Vec<String> = (1..=12).map(|n| format!("INSERT INTO c VALUES ('c{n}', 'missing');")).collect();
     let error = run_statements(&conn, &inserts).expect_err("violations");
-    let RunError::ForeignKeys { violations, total } = &error else { panic!("{error:?}") };
+    let RunError::ForeignKeys { violations, total, files } = &error else { panic!("{error:?}") };
     assert_eq!(*total, 12);
     assert_eq!(violations.len(), 10);
     assert!(violations.iter().all(|v| v.table == "c" && v.parent == "p"), "{violations:?}");
     assert_eq!(violations[0].rowid, Some(1));
+    assert!(files.is_empty(), "run_statements runs no file");
     let text = error.to_string();
     assert!(text.contains("c row 1") && text.contains("c row 10") && !text.contains("c row 11") && text.contains("2 more"), "{text}");
     let count: i64 = conn.query_row("SELECT count(*) FROM c", [], |r| r.get(0)).expect("count");
@@ -638,4 +639,39 @@ fn check_shape_reports_a_missing_table() {
     up(&mut conn, &[core(vec![generated(&schema, &PackageName::core())])]).expect("up");
     let error = check_shape(&conn, &schema).expect_err("no notes table");
     assert!(error.to_string().contains("the database has no table notes_notes"), "{error}");
+}
+
+/// The check runs once after every file, so the error lists the files that ran in the transaction.
+#[test]
+fn a_foreign_key_violation_of_up_lists_the_pending_files_that_ran() {
+    let mut conn = open();
+    let bad = file(
+        "0001_init.sql",
+        "CREATE TABLE notes_notes (id TEXT PRIMARY KEY, owner TEXT NOT NULL REFERENCES users (id), _version INTEGER NOT NULL DEFAULT 1) STRICT; INSERT INTO notes_notes (id, owner) VALUES ('n1', 'nobody');",
+        None,
+    );
+    let error = up(&mut conn, &[core(vec![users_file()]), notes(vec![bad])]).expect_err("violation");
+    let RunError::ForeignKeys { files, .. } = &error else { panic!("{error:?}") };
+    let names: Vec<(String, String)> = files.iter().map(|f| (f.package.to_string(), f.name.clone())).collect();
+    assert_eq!(names, vec![(PackageName::core().to_string(), "0001_users.sql".into()), ("notes".into(), "0001_init.sql".into())]);
+    let text = error.to_string();
+    assert!(text.contains("0001_users.sql") && text.contains("notes/0001_init.sql"), "{text}");
+}
+
+/// A file that writes its own ledger row makes the runner's ledger insert fail: nothing of the
+/// transaction stays, core's pending file included.
+#[test]
+fn a_file_that_writes_its_own_ledger_row_fails_up_and_changes_nothing() {
+    let mut conn = open();
+    let before = content(&conn);
+    let sneaky = file(
+        "0001_init.sql",
+        "CREATE TABLE notes_notes (id TEXT PRIMARY KEY, _version INTEGER NOT NULL DEFAULT 1) STRICT; INSERT INTO _migrations (package, name, checksum, applied_at) VALUES ('notes', '0001_init.sql', 'x', 0);",
+        None,
+    );
+    let error = up(&mut conn, &[core(vec![users_file()]), notes(vec![sneaky])]).expect_err("the ledger insert fails");
+    assert!(matches!(error, RunError::Step { .. }), "{error:?}");
+    assert_eq!(content(&conn), before);
+    assert!(ledger(&conn).is_empty());
+    assert_eq!(foreign_keys(&conn), 1);
 }

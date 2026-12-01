@@ -153,6 +153,14 @@ fn violations_text(violations: &[Violation], total: usize) -> String {
     text
 }
 
+fn files_text(files: &[Applied]) -> String {
+    if files.is_empty() {
+        return String::new();
+    }
+    let names: Vec<String> = files.iter().map(|file| format!("{}/{}", file.package, file.name)).collect();
+    format!("; the migrations that ran: {}", names.join(", "))
+}
+
 /// Why the runner stopped. Every error of `up` and `down` leaves the database as it was, except
 /// [`RunError::ConnectionUnusable`].
 #[derive(Debug, thiserror::Error)]
@@ -271,13 +279,16 @@ pub enum RunError {
         #[source]
         source: rusqlite::Error,
     },
-    /// `PRAGMA foreign_key_check` reports rows whose foreign key points to no row.
-    #[error("PRAGMA foreign_key_check reports {total} rows whose relation points to no row: {}", violations_text(.violations, *.total))]
+    /// `PRAGMA foreign_key_check` reports rows whose foreign key points to no row. The check runs once,
+    /// after every file of the transaction, so it cannot tell which file made the rows.
+    #[error("PRAGMA foreign_key_check reports {total} rows whose relation points to no row: {}{}", violations_text(.violations, *.total), files_text(.files))]
     ForeignKeys {
         /// The first rows, at most 10.
         violations: Vec<Violation>,
         /// The number of rows.
         total: usize,
+        /// The migration files that ran in the transaction, in order; empty for [`run_statements`].
+        files: Vec<Applied>,
     },
     /// The connection is inside a transaction.
     #[error("a migration cannot run inside an open transaction")]
@@ -457,7 +468,8 @@ struct Work {
 /// transaction with the foreign-key procedure.
 fn run_files(conn: &Connection, work: &[Work], record: bool) -> Result<(), RunError> {
     let applied_at = now_ms();
-    in_migration_transaction(conn, |conn| {
+    let files: Vec<Applied> = work.iter().map(|item| Applied { package: item.package.clone(), name: item.name.clone() }).collect();
+    in_migration_transaction(conn, &files, |conn| {
         conn.execute_batch(LEDGER).map_err(step("create the migration ledger"))?;
         for item in work {
             for statement in &item.statements {
@@ -608,7 +620,7 @@ pub fn status(conn: &Connection, packages: &[PackageMigrations]) -> Result<Vec<P
 /// [`RunError::TransactionOpen`], and the pragma errors. On every error but
 /// [`RunError::ConnectionUnusable`], nothing is changed.
 pub fn run_statements(conn: &Connection, statements: &[String]) -> Result<(), RunError> {
-    in_migration_transaction(conn, |conn| {
+    in_migration_transaction(conn, &[], |conn| {
         for (index, statement) in statements.iter().enumerate() {
             conn.execute_batch(statement).map_err(|source| RunError::Statement { number: index + 1, source })?;
         }
@@ -655,8 +667,13 @@ impl Drop for Restore<'_> {
 
 /// The foreign-key procedure: (a) no open transaction; (b) foreign keys off; (c) read back as off;
 /// (d) `BEGIN IMMEDIATE`; (e) the work; (f) `foreign_key_check`; (g) `COMMIT`; (h) on every path out,
-/// a rollback if the transaction is still open, and foreign keys on, read back.
-fn in_migration_transaction<T>(conn: &Connection, work: impl FnOnce(&Connection) -> Result<T, RunError>) -> Result<T, RunError> {
+/// a rollback if the transaction is still open, and foreign keys on, read back. `files` are the
+/// migration files that `work` runs, for the error of (f).
+fn in_migration_transaction<T>(
+    conn: &Connection,
+    files: &[Applied],
+    work: impl FnOnce(&Connection) -> Result<T, RunError>,
+) -> Result<T, RunError> {
     if !conn.is_autocommit() {
         return Err(RunError::TransactionOpen);
     }
@@ -669,7 +686,7 @@ fn in_migration_transaction<T>(conn: &Connection, work: impl FnOnce(&Connection)
         }
         conn.execute_batch("BEGIN IMMEDIATE").map_err(step("begin the migration transaction"))?;
         let out = work(conn)?;
-        check_foreign_keys(conn)?;
+        check_foreign_keys(conn, files)?;
         conn.execute_batch("COMMIT").map_err(step("commit the migration transaction"))?;
         Ok(out)
     })();
@@ -680,7 +697,7 @@ fn in_migration_transaction<T>(conn: &Connection, work: impl FnOnce(&Connection)
     }
 }
 
-fn check_foreign_keys(conn: &Connection) -> Result<(), RunError> {
+fn check_foreign_keys(conn: &Connection, files: &[Applied]) -> Result<(), RunError> {
     let rows: Vec<Violation> = conn
         .prepare("SELECT \"table\", rowid, parent FROM pragma_foreign_key_check")
         .and_then(|mut statement| {
@@ -691,7 +708,7 @@ fn check_foreign_keys(conn: &Connection) -> Result<(), RunError> {
         return Ok(());
     }
     let total = rows.len();
-    Err(RunError::ForeignKeys { violations: rows.into_iter().take(MAX_VIOLATIONS).collect(), total })
+    Err(RunError::ForeignKeys { violations: rows.into_iter().take(MAX_VIOLATIONS).collect(), total, files: files.to_vec() })
 }
 
 /// One difference of [`check_shape`], with the package of its table.
@@ -814,7 +831,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch("PRAGMA foreign_keys = ON; CREATE TABLE t (x);").unwrap();
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _: Result<(), RunError> = in_migration_transaction(&conn, |conn| {
+            let _: Result<(), RunError> = in_migration_transaction(&conn, &[], |conn| {
                 conn.execute_batch("INSERT INTO t VALUES (1)").unwrap();
                 panic!("boom");
             });
