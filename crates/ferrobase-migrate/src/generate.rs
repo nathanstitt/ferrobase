@@ -120,7 +120,9 @@
 //! `DEFERRABLE` clause). A migration with no down is valid (spec section 7).
 //!
 //! `loses_on_up` lists, as `table` or `table.column`, the tables and columns that `up` drops, and the
-//! columns whose values a lossy cast or a backfill of an enum replaces.
+//! columns whose values a lossy cast or a backfill of an enum replaces, and the columns that become
+//! `NOT NULL` with a default or a backfill for their nulls (a round trip cannot give the nulls back).
+//! `loses_on_down` lists the same for the down.
 use std::collections::{BTreeMap, BTreeSet};
 
 use ferrobase_data::{Field, FieldType, PackageName, Schema, Value};
@@ -1042,6 +1044,8 @@ impl Planner<'_> {
             };
             if let Some(value) = value {
                 expression = format!("COALESCE({expression}, {value})");
+                // The nulls become the value: a round trip cannot give them back.
+                lost = true;
             }
         }
         if !flags.is_empty() {

@@ -1121,3 +1121,36 @@ fn the_down_of_json_to_text_gives_the_json_text_back() {
     );
     assert_eq!(m.loses_on_down, Vec::<String>::new());
 }
+
+#[test]
+fn a_field_that_becomes_not_null_with_a_default_lists_the_filled_nulls_as_lost_on_up() {
+    let old = notes(r#""v": {"type": "text", "required": false}"#, "");
+    let new = notes(r#""v": {"type": "text", "required": false, "default": "x"}"#, "");
+    let conn = database(&old, "INSERT INTO notes_notes (id, v) VALUES ('n1', NULL), ('n2', 'y');");
+    let m = migration(&conn, &new, &[]);
+    assert_eq!(m.loses_on_up, ["notes_notes.v"]);
+    apply(&conn, &m.up).expect("up");
+    assert_eq!(rows(&conn, "SELECT v FROM notes_notes ORDER BY id"), [[text("x")], [text("y")]]);
+}
+
+#[test]
+fn a_field_that_becomes_required_with_a_backfill_lists_the_filled_nulls_as_lost_on_up() {
+    let old = notes(r#""v": {"type": "text", "required": false}"#, "");
+    let new = notes(r#""v": {"type": "text", "required": true}"#, "");
+    let conn = database(&old, "INSERT INTO notes_notes (id, v) VALUES ('n1', NULL);");
+    let m = migration(&conn, &new, &["--backfill notes.v=\"z\""]);
+    assert_eq!(m.loses_on_up, ["notes_notes.v"]);
+}
+
+#[test]
+fn a_down_that_makes_a_field_not_null_again_lists_it_as_lost() {
+    let old = notes(r#""v": {"type": "text", "required": false, "default": "d"}"#, "");
+    let new = notes(r#""v": {"type": "text", "required": false}"#, "");
+    let conn = database(&old, "INSERT INTO notes_notes (id, v) VALUES ('n1', 'a');");
+    let m = migration(&conn, &new, &[]);
+    assert_eq!(m.loses_on_down, ["notes_notes.v"]);
+    apply(&conn, &m.up).expect("up");
+    conn.execute_batch("INSERT INTO notes_notes (id, v) VALUES ('n2', NULL)").expect("insert");
+    apply(&conn, down_statements(&m)).expect("down");
+    assert_eq!(rows(&conn, "SELECT v FROM notes_notes ORDER BY id"), [[text("a")], [text("d")]]);
+}

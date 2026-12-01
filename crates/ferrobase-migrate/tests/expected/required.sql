@@ -1,5 +1,6 @@
 -- ferrobase migration, format 1
 -- up
+-- This step loses the data of: notes_notes.title
 CREATE TABLE "_new_notes_notes" (
     "id" TEXT PRIMARY KEY NOT NULL,
     "title" TEXT NOT NULL,
