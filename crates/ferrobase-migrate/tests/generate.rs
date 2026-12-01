@@ -989,3 +989,18 @@ fn every_cast_between_field_kinds_gives_the_values_of_the_matrix() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------------
+// Defects found by the property test (`tests/generate_property.rs`), each as its smallest case.
+
+#[test]
+fn a_nullable_text_that_becomes_a_required_enum_asks_for_one_backfill() {
+    let old = notes(r#""state": {"type": "text", "required": false}"#, "");
+    let new = notes(r#""state": {"type": "enum", "values": ["a", "b"], "required": true}"#, "");
+    let conn = database(&old, "INSERT INTO notes_notes (id, state) VALUES ('n1', 'a'), ('n2', NULL), ('n3', 'x');");
+    assert_eq!(needed(&conn, &new, &[]), ["--allow-cast notes.state --backfill notes.state=<value>"]);
+    let m = migration(&conn, &new, &["--allow-cast notes.state", "--backfill notes.state=b"]);
+    apply(&conn, &m.up).expect("up");
+    assert_shape(&conn, &new);
+    assert_eq!(rows(&conn, "SELECT state FROM notes_notes ORDER BY id"), [[text("a")], [text("b")], [text("b")]]);
+}

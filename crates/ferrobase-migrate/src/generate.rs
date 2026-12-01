@@ -996,6 +996,8 @@ impl Planner<'_> {
                     nulls_filled = column.not_null;
                 } else {
                     explanations.push(format!("the up step writes the value into the rows of {path} that hold another value"));
+                    // The one backfill that it asks for also fills the nulls, through the CASE.
+                    nulls_filled = column.not_null;
                 }
             }
         }
