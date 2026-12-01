@@ -307,6 +307,10 @@ interface Subset {
     refs: number
     unsubscribe: () => void
     ready: Promise<void>
+    // The first snapshot has come: an error now ends rows that the app holds.
+    established: boolean
+    // The server ended the subscription after its first snapshot; its rows stay until the demand ends.
+    failed: boolean
 }
 
 export interface FerrobaseCollectionOptions<C extends CollectionHandle> {
@@ -356,7 +360,7 @@ export function ferrobaseCollection<C extends CollectionHandle>(
             // An `update` frame carries the whole visible row: `full` makes TanStack DB replace the stored row
             // (its default, `partial`, merges), so a field that becomes hidden leaves the row.
             rowUpdateMode: 'full',
-            sync: ({ begin, write, commit, markReady }) => {
+            sync: ({ begin, write, commit, markReady, markError }) => {
                 const subsets = new Map<string, Subset>()
                 const held = new SubsetRows()
 
@@ -389,19 +393,31 @@ export function ferrobaseCollection<C extends CollectionHandle>(
                         resolveReady = resolve
                         rejectReady = reject
                     })
-                    const subset: Subset = { key, refs: 1, unsubscribe: () => {}, ready }
+                    const subset: Subset = { key, refs: 1, unsubscribe: () => {}, ready, established: false, failed: false }
                     subsets.set(key, subset)
                     subset.unsubscribe = connection.subscribe(address, where, {
                         // Also runs after a reconnect: a diff, so the list does not flash.
-                        onSnapshot: (rows) => resolveReady(apply(held.applySnapshot(key, rows))),
+                        onSnapshot: (rows) => {
+                            subset.established = true
+                            resolveReady(apply(held.applySnapshot(key, rows)))
+                        },
                         onInsert: (row) => void apply(held.applyInsert(key, row)),
                         onUpdate: (row) => void apply(held.applyUpdate(key, row)),
                         onDelete: (id) => void apply(held.applyDelete(key, id)),
                         onError: (error) => {
-                            // A refusal after the first snapshot leaves rows that nothing updates any more.
-                            subsets.delete(key)
-                            void apply(held.release(key))
-                            rejectReady(error)
+                            if (!subset.established) {
+                                // A refusal of the first `sub`: the load rejects, and there are no rows.
+                                subsets.delete(key)
+                                void apply(held.release(key))
+                                rejectReady(error)
+                                return
+                            }
+                            // The server ended a subscription whose rows the app shows: nothing updates them
+                            // any more. They stay (stale rows that are labelled are better than a false
+                            // empty list), and the collection enters TanStack DB's error state, which its
+                            // live queries share; `preload()` then rejects with this error.
+                            subset.failed = true
+                            markError(error)
                         },
                     })
                     return ready
@@ -420,6 +436,10 @@ export function ferrobaseCollection<C extends CollectionHandle>(
                     subsets.delete(key)
                     subset.unsubscribe()
                     void apply(held.release(key))
+                    // The demand for the last ended subscription is gone: the collection is usable again.
+                    if (subset.failed && ![...subsets.values()].some((other) => other.failed)) {
+                        markReady()
+                    }
                 }
 
                 markReady()

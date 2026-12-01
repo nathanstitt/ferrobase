@@ -17,7 +17,9 @@ export interface SubscriptionHandlers {
     /**
      * The server refused the `sub` (for example an unknown collection or a bad filter), or ended it later
      * (`too_many_rows` when the rows pass the server's limit, `storage` when its query failed). The
-     * subscription is over: it is not sent again after a reconnect.
+     * subscription is over: it is not sent again after a reconnect. An error that ends a subscription
+     * after its first snapshot (also at its `sub` after a reconnect) also goes to `onProtocolError`, so
+     * that the app always learns of it.
      */
     onError?(error: FerrobaseError): void
 }
@@ -42,7 +44,10 @@ export interface Connection {
 export interface ConnectOptions {
     url: string
     userId: string
-    /** Frames that are not valid and errors that answer no message. */
+    /**
+     * Frames that are not valid, errors that answer no message, and each error that ends a subscription
+     * after its first snapshot (in addition to that subscription's `onError`).
+     */
     onProtocolError?(error: FerrobaseError): void
     /** Makes the socket. A test seam, to control the order of frames and of closes. */
     webSocketFactory?: (url: string) => WebSocket
@@ -54,6 +59,8 @@ interface Subscription {
     handlers: SubscriptionHandlers
     // The id of the current `sub` on the wire. A new one is made after each reconnect.
     wireId: string | null
+    // Its first snapshot has come (on any socket): an error that ends it then is always reported.
+    established: boolean
 }
 
 interface PendingWrite {
@@ -280,6 +287,7 @@ export function connect(options: ConnectOptions): Connection {
             {
                 const sub = subByWireId.get(message.sub)
                 if (sub) {
+                    sub.established = true
                     callHandler(() => sub.handlers.onSnapshot(message.rows))
                     snapshotNoLongerAwaited(message.sub)
                 }
@@ -385,8 +393,12 @@ export function connect(options: ConnectOptions): Connection {
             const onError = sub.handlers.onError
             if (onError) {
                 callHandler(() => onError(error))
-                return
             }
+            // An app can hold the rows of an established subscription with no other sign that it ended.
+            if (sub.established || !onError) {
+                report(error)
+            }
+            return
         }
         const write = message.id === undefined ? undefined : writes.get(message.id)
         if (write && message.id !== undefined) {
@@ -410,7 +422,7 @@ export function connect(options: ConnectOptions): Connection {
                 return () => {}
             }
             const key = nextId++
-            const sub: Subscription = { collection, where, handlers, wireId: null }
+            const sub: Subscription = { collection, where, handlers, wireId: null, established: false }
             subs.set(key, sub)
             if (isReady) {
                 sendSub(sub)

@@ -159,24 +159,90 @@ describe('connection events on a fake socket', () => {
         expect(reports).toHaveLength(1)
     })
 
-    it('a too_many_rows error for a live subscription calls its onError once and releases its rows', async () => {
-        const { connection, sockets } = openFake()
+    function openFakeReporting() {
+        const fakes = fakeSockets()
+        const reports: FerrobaseError[] = []
+        const connection = connect({ url: 'ws://fake/ws', userId: 'alice', webSocketFactory: fakes.factory, onProtocolError: (error) => reports.push(error) })
+        connections.push(connection)
+        return { connection, sockets: fakes.sockets, reports }
+    }
+
+    it('an error frame that ends an established subscription calls its onError and onProtocolError, each once', () => {
+        const { connection, sockets, reports } = openFakeReporting()
         const socket = first(sockets)
         socket.fireOpen()
         socket.receive({ t: 'ready', seq: 0 })
         const errors: FerrobaseError[] = []
-        const counted: Connection = {
-            ...connection,
-            subscribe: (collection, where, handlers) =>
-                connection.subscribe(collection, where, {
-                    ...handlers,
-                    onError: (error) => {
-                        errors.push(error)
-                        handlers.onError?.(error)
-                    },
-                }),
-        }
-        const notes = createCollection(ferrobaseCollection({ connection: counted, package: 'notes', collection: schema.notes }))
+        connection.subscribe('notes/notes', null, {
+            onSnapshot: () => {},
+            onInsert: () => {},
+            onUpdate: () => {},
+            onDelete: () => {},
+            onError: (error) => errors.push(error),
+        })
+        const sub = socket.frames().find((frame) => frame.t === 'sub')
+        socket.receive({ t: 'snapshot', sub: sub?.id, rows: [], seq: 0 })
+        expect(reports).toHaveLength(0)
+
+        socket.receive({ t: 'error', code: 'too_many_rows', message: 'the result has more than 10000 rows', id: sub?.id })
+        expect(errors.map((error) => error.code)).toEqual(['too_many_rows'])
+        expect(reports.map((error) => error.code)).toEqual(['too_many_rows'])
+        expect(reports[0]).toBe(errors[0])
+    })
+
+    it('an error at the sub after a reconnect ends an established subscription: onError and onProtocolError, each once', async () => {
+        vi.useFakeTimers()
+        const { connection, sockets, reports } = openFakeReporting()
+        const socket = first(sockets)
+        socket.fireOpen()
+        socket.receive({ t: 'ready', seq: 0 })
+        const errors: FerrobaseError[] = []
+        connection.subscribe('notes/notes', null, {
+            onSnapshot: () => {},
+            onInsert: () => {},
+            onUpdate: () => {},
+            onDelete: () => {},
+            onError: (error) => errors.push(error),
+        })
+        const sub = socket.frames().find((frame) => frame.t === 'sub')
+        socket.receive({ t: 'snapshot', sub: sub?.id, rows: [], seq: 0 })
+        socket.fireClose()
+        vi.advanceTimersByTime(FIRST_BACKOFF_MS)
+        const fresh = sockets[1]
+        if (!fresh) throw new Error('no second socket')
+        fresh.fireOpen()
+        fresh.receive({ t: 'ready', seq: 0 })
+        const again = fresh.frames().find((frame) => frame.t === 'sub')
+        fresh.receive({ t: 'error', code: 'too_many_subscriptions', message: 'a connection holds at most 100 subscriptions', id: again?.id })
+        expect(errors.map((error) => error.code)).toEqual(['too_many_subscriptions'])
+        expect(reports.map((error) => error.code)).toEqual(['too_many_subscriptions'])
+    })
+
+    it('a refusal of a first sub calls its onError only: the load rejects, nothing is reported', () => {
+        const { connection, sockets, reports } = openFakeReporting()
+        const socket = first(sockets)
+        socket.fireOpen()
+        socket.receive({ t: 'ready', seq: 0 })
+        const errors: FerrobaseError[] = []
+        connection.subscribe('notes/nothing', null, {
+            onSnapshot: () => {},
+            onInsert: () => {},
+            onUpdate: () => {},
+            onDelete: () => {},
+            onError: (error) => errors.push(error),
+        })
+        const sub = socket.frames().find((frame) => frame.t === 'sub')
+        socket.receive({ t: 'error', code: 'unknown_collection', message: 'unknown collection', id: sub?.id })
+        expect(errors.map((error) => error.code)).toEqual(['unknown_collection'])
+        expect(reports).toHaveLength(0)
+    })
+
+    async function establishedNotes() {
+        const { connection, sockets, reports } = openFakeReporting()
+        const socket = first(sockets)
+        socket.fireOpen()
+        socket.receive({ t: 'ready', seq: 0 })
+        const notes = createCollection(ferrobaseCollection({ connection, package: 'notes', collection: schema.notes }))
         const view = createLiveQueryCollection((q) => q.from({ note: notes }))
         const loading = view.preload()
         await waitFor(() => socket.frames().some((frame) => frame.t === 'sub'), 'the sub frame')
@@ -185,16 +251,43 @@ describe('connection events on a fake socket', () => {
         socket.receive({ t: 'snapshot', sub: sub?.id, rows, seq: 0 })
         await loading
         expect(view.toArray.map((row) => row.id).sort()).toEqual(['n1', 'n2'])
+        return { sockets, socket, sub, notes, view, reports }
+    }
 
+    it('a too_many_rows error for a live subscription puts the collection in the error state and keeps its rows', async () => {
+        const { socket, sub, notes, view, reports } = await establishedNotes()
         const code: ServerErrorCode = 'too_many_rows'
         socket.receive({ t: 'error', code, message: 'the result has more than 10000 rows; a filter must narrow it', id: sub?.id })
-        await waitFor(() => view.toArray.length === 0, 'the rows to be released')
-        expect(errors).toHaveLength(1)
-        expect(errors[0]).toSatisfy((error: unknown) => error instanceof FerrobaseError && error.code === 'too_many_rows')
+        await waitFor(() => notes.status === 'error', 'the collection to enter the error state')
+        await waitFor(() => view.status === 'error', 'the live query to enter the error state')
+        // Not an empty ready list: the rows that the client had stay, labelled by the error state.
+        expect(notes.toArray.map((row) => row.id).sort()).toEqual(['n1', 'n2'])
+        expect(view.toArray.map((row) => row.id).sort()).toEqual(['n1', 'n2'])
+        await expect(notes.preload()).rejects.toSatisfy((error: unknown) => error instanceof FerrobaseError && error.code === 'too_many_rows')
+        expect(reports.map((error) => error.code)).toEqual(['too_many_rows'])
         // A late frame of the ended subscription changes nothing.
         socket.receive({ t: 'change', sub: sub?.id, seq: 1, event: 'insert', row: { ...note('n3', 'alice'), _version: 1 } })
         socket.receive({ t: 'commit', seq: 1 })
-        expect(view.toArray).toHaveLength(0)
-        expect(errors).toHaveLength(1)
+        expect(notes.toArray.map((row) => row.id).sort()).toEqual(['n1', 'n2'])
+        // When the live query ends, its rows go and the collection is usable again.
+        await view.cleanup()
+        await waitFor(() => notes.status === 'ready', 'the collection to recover')
+        expect(notes.toArray).toHaveLength(0)
+    })
+
+    it('a too_many_subscriptions error at the sub after a reconnect puts the collection in the error state', async () => {
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+        const { sockets, socket, notes, reports } = await establishedNotes()
+        socket.fireClose()
+        vi.advanceTimersByTime(FIRST_BACKOFF_MS)
+        const fresh = sockets[1]
+        if (!fresh) throw new Error('no second socket')
+        fresh.fireOpen()
+        fresh.receive({ t: 'ready', seq: 0 })
+        const again = fresh.frames().find((frame) => frame.t === 'sub')
+        fresh.receive({ t: 'error', code: 'too_many_subscriptions', message: 'a connection holds at most 100 subscriptions', id: again?.id })
+        expect(notes.status).toBe('error')
+        expect(notes.toArray.map((row) => row.id).sort()).toEqual(['n1', 'n2'])
+        expect(reports.map((error) => error.code)).toEqual(['too_many_subscriptions'])
     })
 })

@@ -173,12 +173,15 @@ Limits:
 - The condition of an `exists` is equalities joined by `and`, at most 8 of them. A rule has at most 4 `exists`.
 - `exists` is not allowed in a field rule or in a client filter.
 - `inList` takes at most 100 values. `inArray` in a live query filter has the same limit.
-- A subscription to a collection whose read rule has `exists` holds at most 10 000 rows. A larger result is refused with `too_many_rows`; narrow the filter.
+- A subscription to a collection whose read rule has `exists` holds at most 10 000 rows. A larger result is refused with `too_many_rows`; narrow the filter. Any user who can add rows that another user can see can push that user's unfiltered subscription over 10 000 rows, so an app with a large collection must subscribe with a filter.
+- A connection holds at most 100 subscriptions. A subscription beyond them is refused with `too_many_subscriptions`.
 - A field rule cannot name a field that has a read rule, itself included.
 - A unique index cannot hold a field that has a read rule.
 - A client filter sees a hidden field as null.
 - The server reads the role at `hello` and keeps it for the connection. A user gets a new role at the next connect.
 - In the two checks of an update, an `exists` on the rule's own collection leaves out the row that is updated. The create check, the delete check and reads count every row.
+
+When the server ends a live subscription (`too_many_rows` when other users' writes take it past 10 000 rows; also `too_many_subscriptions` or `storage` at its `sub` after a reconnect), the TanStack DB collection enters the status `error`, and its live queries too. The rows that the app had stay, but nothing updates them, and a write through the collection throws; `collection.preload()` rejects with the `FerrobaseError`, and the connection's `onProtocolError` gets it. The collection is `ready` again when the live query that read that subscription ends. A refusal of the first `sub` rejects the load of the live query instead.
 
 ## Checks
 
