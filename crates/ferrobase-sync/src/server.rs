@@ -22,7 +22,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use ferrobase_data::{CollectionName, Commit, Database, Expr, Op, User, UserId};
+use ferrobase_data::{CollectionName, Commit, Database, Expr, Op, QueryError, RowRule, User, UserId};
 use tokio::sync::{
     mpsc::{self, error::TrySendError},
     oneshot,
@@ -178,6 +178,8 @@ fn origin_allowed(origin: &str) -> bool {
 struct Subscription {
     collection: CollectionName,
     filter: Option<Expr>,
+    /// The collection's read rule, which `event_for` evaluates in memory: a pure one. A subscription to a
+    /// collection whose read rule has `exists` is not created.
     read_rule: Option<Expr>,
     snapshot_seq: u64,
 }
@@ -210,6 +212,9 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
     tokio::task::spawn_blocking(move || span.in_scope(work)).await
 }
 
+/// The role of every session. The server does not read a user's role from `users` yet.
+const SESSION_ROLE: &str = "member";
+
 /// The longest part of a user id that an error message shows.
 const SHOWN_ID_LIMIT: usize = 64;
 
@@ -230,7 +235,7 @@ async fn user_exists(database: &Arc<Database>, user_id: &UserId) -> Result<bool,
     if !database.schema().collections.contains_key(&users) {
         return Ok(false);
     }
-    let (database, user) = (database.clone(), User { id: user_id.clone() });
+    let (database, user) = (database.clone(), User { id: user_id.clone(), role: SESSION_ROLE.into() });
     match blocking(move || database.query(&user, &users, None)).await {
         Ok(Ok(snapshot)) => Ok(!snapshot.rows.is_empty()),
         Ok(Err(failure)) => Err(failure.to_string()),
@@ -325,13 +330,17 @@ impl Connection {
         };
         Span::current().record("user.id", user_id.as_str());
         tracing::debug!(seq, "ready");
-        self.session =
-            Some(Session { user: User { id: user_id }, last_commit: seq, subscriptions: BTreeMap::new(), _registration: registration });
+        self.session = Some(Session {
+            user: User { id: user_id, role: SESSION_ROLE.into() },
+            last_commit: seq,
+            subscriptions: BTreeMap::new(),
+            _registration: registration,
+        });
         self.new_commits = Some(commits);
         vec![ServerMessage::Ready { seq }]
     }
 
-    async fn subscribe(&mut self, id: String, address: String, filter: Option<Expr>) -> Vec<ServerMessage> {
+    async fn subscribe(&mut self, id: String, address: String, filter: Option<serde_json::Value>) -> Vec<ServerMessage> {
         let database = match self.database() {
             Ok(database) => database,
             Err(message) => return vec![message],
@@ -353,7 +362,26 @@ impl Connection {
         let Some(definition) = database.schema().collections.get(&collection) else {
             return unknown(format!("unknown collection \"{collection}\""));
         };
-        let read_rule = definition.rules.read.clone();
+        let filter = match filter.map(serde_json::from_value::<Expr>).transpose() {
+            Ok(filter) => filter,
+            Err(failure) => {
+                let message = format!("invalid filter: {failure}");
+                record_failure("invalid_expression", &message);
+                return vec![error("invalid_expression", message, Some(id))];
+            }
+        };
+        let read_rule = match definition.rules.read.as_ref().map(RowRule::pure) {
+            None => None,
+            Some(Some(rule)) => Some(rule.clone()),
+            // The change feed cannot evaluate this rule in memory, so the subscription is not created;
+            // `query` refuses the collection the same way.
+            Some(None) => {
+                let failure = QueryError::Unsupported(collection);
+                let (code, message) = (failure.code(), failure.to_string());
+                record_failure(code, &message);
+                return vec![error(code, message, Some(id))];
+            }
+        };
         let user = session.user.clone();
         let (query_collection, query_filter) = (collection.clone(), filter.clone());
         let snapshot = blocking(move || database.query(&user, &query_collection, query_filter.as_ref())).await;

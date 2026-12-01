@@ -11,7 +11,7 @@ use ferrobase_data::{
 };
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 1,
+    "formatVersion": 2,
     "collections": {
         "notes": {
             "fields": {
@@ -73,7 +73,7 @@ pub fn open(dir: &Path) -> Database {
 }
 
 fn alice() -> User {
-    User { id: "alice".into() }
+    User { id: "alice".into(), role: "member".into() }
 }
 
 #[test]
@@ -108,7 +108,7 @@ fn a_filter_cannot_use_a_user_value_or_an_unknown_field() {
 fn a_schema_with_a_bad_name_or_a_rule_on_an_unknown_field_is_refused() {
     let compiled = |name: &str, read: &str| {
         format!(
-            r#"{{"formatVersion":1,"collections":{{"{name}":{{"fields":{{}},"indexes":[],"rules":{{"read":{read},"create":null,"update":null,"delete":null}}}}}}}}"#
+            r#"{{"formatVersion":2,"collections":{{"{name}":{{"fields":{{}},"indexes":[],"rules":{{"read":{read},"create":null,"update":null,"delete":null}}}}}}}}"#
         )
     };
     let package = PackageName::parse("notes").unwrap();
@@ -138,10 +138,12 @@ fn the_read_rule_hides_rows_and_the_filter_narrows_them() {
 }
 
 fn hand_built(collection: &str, field: &str) -> Schema {
-    let text = Field { field_type: FieldType::Text, required: true, default: None };
+    let text = Field { field_type: FieldType::Text, required: true, default: None, read: None, write: None };
     let fields = BTreeMap::from([("id".to_string(), text.clone()), (field.to_string(), text)]);
     let name = CollectionName::parse(collection).unwrap();
-    Schema { collections: BTreeMap::from([(name, Collection { fields, indexes: Vec::new(), rules: Rules::default() })]) }
+    let mut schema = Schema::default();
+    schema.collections.insert(name, Collection { fields, indexes: Vec::new(), rules: Rules::default() });
+    schema
 }
 
 #[test]
@@ -168,7 +170,7 @@ fn merge_refuses_an_invalid_collection() {
 #[test]
 fn a_collection_with_no_read_rule_gives_no_rows() {
     let dir = tempfile::tempdir().unwrap();
-    let compiled = r#"{"formatVersion":1,"collections":{"secrets":{"fields":{"body":{"type":"text","required":true}},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
+    let compiled = r#"{"formatVersion":2,"collections":{"secrets":{"fields":{"body":{"type":"text","required":true}},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
     let schema = Schema::from_compiled(&PackageName::parse("secrets").unwrap(), compiled).unwrap();
     let secrets = CollectionName::parse("secrets/secrets").unwrap();
     let db = Database::open(&dir.path().join("data"), schema, Options::default()).unwrap();
@@ -197,7 +199,7 @@ fn insert(id: &str, title: &str, private: bool, owner: &str) -> Op {
 }
 
 fn bob() -> User {
-    User { id: "bob".into() }
+    User { id: "bob".into(), role: "member".into() }
 }
 
 /// Opens a database that records each commit.
@@ -657,7 +659,7 @@ fn a_nocase_column_still_compares_by_bytes_in_a_query() {
     let (db, _) = open_notes_table(dir.path(), NOCASE_MIGRATION);
     db.write(&alice(), vec![insert("n1", "B", true, "alice")]).unwrap();
     // The read rule is `private = false OR owner = user.id`: "ALICE" is not "alice".
-    assert_eq!(db.query(&User { id: "ALICE".into() }, &notes(), None).unwrap().rows.len(), 0);
+    assert_eq!(db.query(&User { id: "ALICE".into(), role: "member".into() }, &notes(), None).unwrap().rows.len(), 0);
     let title = |op: fn(Box<Expr>, Box<Expr>) -> Expr, value: &str| {
         op(Box::new(Expr::Field("title".into())), Box::new(Expr::Value(Scalar::Text(value.into()))))
     };
@@ -709,7 +711,7 @@ mod support;
 
 /// Every rule is true: these tests are about values, not access.
 const TYPES: &str = r#"{
-    "formatVersion": 1,
+    "formatVersion": 2,
     "collections": {
         "people": {
             "fields": { "name": { "type": "text", "required": true } },
@@ -1292,7 +1294,7 @@ fn relations_json() -> String {
         ("ys", collection(vec![("x", relation("xs", "cascade"))], &all)),
     ];
     let collections: Vec<String> = collections.iter().map(|(name, spec)| format!(r#""{name}": {spec}"#)).collect();
-    format!(r#"{{ "formatVersion": 1, "collections": {{ {} }} }}"#, collections.join(", "))
+    format!(r#"{{ "formatVersion": 2, "collections": {{ {} }} }}"#, collections.join(", "))
 }
 
 fn relations_schema() -> Schema {
@@ -1661,7 +1663,7 @@ fn a_cascaded_row_that_does_not_convert_is_a_delete_with_its_id() {
 /// with the row's id, and the writer keeps working.
 #[test]
 fn a_cascaded_row_with_text_that_is_not_utf8_is_a_delete_with_its_id() {
-    const SCHEMA: &str = r#"{"formatVersion":1,"collections":{
+    const SCHEMA: &str = r#"{"formatVersion":2,"collections":{
         "owners":{"fields":{},"indexes":[],"rules":{"read":{"and":[]},"create":{"and":[]},"update":{"and":[]},"delete":{"and":[]}}},
         "notes":{"fields":{"owner":{"type":"relation","target":"owners","onDelete":"cascade","required":true},"body":{"type":"text","required":false}},
             "indexes":[],"rules":{"read":{"and":[]},"create":{"and":[]},"update":{"and":[]},"delete":{"and":[]}}}}}"#;
@@ -1759,4 +1761,80 @@ fn a_column_that_a_closure_adds_is_a_key_of_the_next_change() {
         let commit = last_commit(&commits);
         assert_eq!(commit.changes[0].new.as_ref().unwrap().get("extra"), Some(&text("x")), "panics: {panics}");
     }
+}
+
+// ---- Data core 1b, Task 2: a rule with exists is not evaluated yet, and is never taken as allow ----
+
+/// `members` has pure rules; each rule of `notes` is pure or has an exists on `members`, as `exists_in` says.
+fn with_exists(exists_in: [bool; 4]) -> Schema {
+    let exists = r#"{"exists":{"collection":"members","where":[[{"other":"user"},{"user":"id"}]]}}"#;
+    let all = r#"{"and":[]}"#;
+    let [read, create, update, delete] = exists_in.map(|with| if with { exists } else { all });
+    let json = format!(
+        r#"{{"formatVersion":2,"collections":{{
+            "members":{{"fields":{{"user":{{"type":"text","required":true}}}},"indexes":[],"rules":{{"read":{all},"create":{all},"update":null,"delete":null}}}},
+            "notes":{{"fields":{{"title":{{"type":"text","required":true}}}},"indexes":[],"rules":{{"read":{read},"create":{create},"update":{update},"delete":{delete}}}}}}}}}"#
+    );
+    Schema::from_compiled(&PackageName::parse("notes").unwrap(), &json).unwrap()
+}
+
+fn open_with_exists(dir: &Path, exists_in: [bool; 4]) -> Database {
+    let db = Database::open(&dir.join("data"), with_exists(exists_in), Options::default()).unwrap();
+    create_tables(
+        &db,
+        "CREATE TABLE notes_members (id TEXT PRIMARY KEY, user TEXT NOT NULL, _version INTEGER NOT NULL DEFAULT 1);
+         CREATE TABLE notes_notes (id TEXT PRIMARY KEY, title TEXT NOT NULL, _version INTEGER NOT NULL DEFAULT 1);",
+    );
+    db
+}
+
+fn note_op(id: &str) -> Op {
+    Op::Insert {
+        collection: notes(),
+        row: [("id".to_string(), Value::Text(id.into())), ("title".to_string(), Value::Text("a".into()))].into(),
+    }
+}
+
+#[test]
+fn a_query_of_a_collection_whose_read_rule_has_exists_is_unsupported() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_with_exists(dir.path(), [true, false, false, false]);
+    db.write(&alice(), vec![note_op("n1")]).unwrap();
+    let error = db.query(&alice(), &notes(), None).unwrap_err();
+    assert_eq!(error, QueryError::Unsupported(notes()));
+    assert_eq!(error.code(), "storage");
+    assert!(error.to_string().contains("notes/notes") && error.to_string().contains("a rule with exists is not supported yet"), "{error}");
+    let members = CollectionName::parse("notes/members").unwrap();
+    assert!(db.query(&alice(), &members, None).is_ok(), "a collection with a pure read rule is served");
+}
+
+#[test]
+fn a_write_whose_rule_has_exists_is_unsupported_and_stores_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let unsupported = |op: &'static str| WriteError::Unsupported { collection: notes(), op };
+    let db = open_with_exists(dir.path(), [false, true, false, false]);
+    let error = db.write(&alice(), vec![note_op("n1")]).unwrap_err();
+    assert_eq!(error, unsupported("create"));
+    assert_eq!(error.code(), "storage");
+    assert!(error.to_string().contains("create") && error.to_string().contains("a rule with exists is not supported yet"), "{error}");
+    assert!(db.query(&alice(), &notes(), None).unwrap().rows.is_empty());
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_with_exists(dir.path(), [false, false, true, true]);
+    db.write(&alice(), vec![note_op("n1")]).unwrap();
+    let set = [("title".to_string(), Value::Text("b".into()))].into();
+    let update = Op::Update { collection: notes(), id: "n1".into(), set };
+    assert_eq!(db.write(&alice(), vec![update]).unwrap_err(), unsupported("update"));
+    assert_eq!(db.write(&alice(), vec![Op::Delete { collection: notes(), id: "n1".into() }]).unwrap_err(), unsupported("delete"));
+    let rows = db.query(&alice(), &notes(), None).unwrap().rows;
+    assert_eq!((rows.len(), &rows[0]["title"]), (1, &Value::Text("a".into())), "the row is unchanged");
+}
+
+#[test]
+fn a_collection_with_exists_in_its_read_rule_is_dependent_after_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_with_exists(dir.path(), [true, true, false, false]);
+    let members = CollectionName::parse("notes/members").unwrap();
+    assert_eq!(db.schema().dependents_of(&members), [notes()]);
+    assert!(db.schema().is_dependent(&notes()) && !db.schema().is_dependent(&members));
 }

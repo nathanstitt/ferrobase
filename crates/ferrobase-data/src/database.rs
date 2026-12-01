@@ -16,6 +16,7 @@ use crate::{
     capture::{Capture, load_columns, raw_id, table_names, to_changes},
     expr::{Expr, ExprError},
     names::{CollectionName, RowId},
+    rule::RowRule,
     scalar::{Row, Scalar, User, Value, value_problem},
     schema::{Collection, FieldType, Schema, SchemaError},
 };
@@ -152,10 +153,16 @@ pub enum QueryError {
     /// The filter does not pass `Expr::check` for the collection.
     #[error("invalid filter: {0}")]
     InvalidExpression(ExprError),
+    /// The read rule has an `exists`, which this version cannot evaluate yet. Its code is `storage`.
+    #[error("collection \"{0}\": the read rule has exists; {UNSUPPORTED}")]
+    Unsupported(CollectionName),
     /// SQLite failed; the text holds the cause.
     #[error("storage error: {0}")]
     Storage(String),
 }
+
+/// The message of `QueryError::Unsupported` and `WriteError::Unsupported`.
+const UNSUPPORTED: &str = "a rule with exists is not supported yet";
 
 impl QueryError {
     /// The error code that a client sees.
@@ -164,7 +171,7 @@ impl QueryError {
         match self {
             QueryError::UnknownCollection(_) => "unknown_collection",
             QueryError::InvalidExpression(_) => "invalid_expression",
-            QueryError::Storage(_) => "storage",
+            QueryError::Unsupported(_) | QueryError::Storage(_) => "storage",
         }
     }
 }
@@ -262,6 +269,14 @@ pub enum WriteError {
         /// The `id` that is taken.
         id: RowId,
     },
+    /// The rule for this kind of write has an `exists`, which this version cannot evaluate yet. Its code is `storage`.
+    #[error("collection \"{collection}\": the {op} rule has exists; {UNSUPPORTED}")]
+    Unsupported {
+        /// The collection.
+        collection: CollectionName,
+        /// The rule: `create`, `update` or `delete`.
+        op: &'static str,
+    },
     /// SQLite failed, or the writer thread stopped; the text holds the cause.
     #[error("storage error: {0}")]
     Storage(String),
@@ -279,7 +294,7 @@ impl WriteError {
             WriteError::HookTimeout => "hook_timeout",
             WriteError::NotFound { .. } => "not_found",
             WriteError::Conflict { .. } | WriteError::Referenced { .. } => "conflict",
-            WriteError::Storage(_) => "storage",
+            WriteError::Unsupported { .. } | WriteError::Storage(_) => "storage",
         }
     }
 }
@@ -396,10 +411,14 @@ fn run_hook(call: impl FnOnce() -> Result<Row, HookError>) -> Result<Row, WriteE
     }
 }
 
-fn allow(collection: &CollectionName, op: &'static str, rule: Option<&Expr>, row: &Row, user: &User) -> Result<(), WriteError> {
-    match rule {
-        Some(rule) if rule.eval(row, user) => Ok(()),
-        _ => Err(WriteError::RuleDenied { collection: collection.clone(), op }),
+/// A missing rule denies. A rule with `exists` is refused as unsupported: it is never taken as "allow".
+fn allow(collection: &CollectionName, op: &'static str, rule: Option<&RowRule>, row: &Row, user: &User) -> Result<(), WriteError> {
+    let denied = || WriteError::RuleDenied { collection: collection.clone(), op };
+    match rule.map(RowRule::pure) {
+        None => Err(denied()),
+        Some(None) => Err(WriteError::Unsupported { collection: collection.clone(), op }),
+        Some(Some(rule)) if rule.eval(row, user) => Ok(()),
+        Some(Some(_)) => Err(denied()),
     }
 }
 
@@ -887,7 +906,7 @@ impl Database {
     /// # Errors
     ///
     /// An invalid schema, a directory or database file that cannot be opened, or a writer thread that cannot start.
-    pub fn open(dir: &Path, schema: Schema, options: Options) -> Result<Database, OpenError> {
+    pub fn open(dir: &Path, mut schema: Schema, options: Options) -> Result<Database, OpenError> {
         schema.validate()?;
         let (ready_tx, ready_rx) = mpsc::channel();
         let (writer, commands) = mpsc::channel();
@@ -974,14 +993,16 @@ impl Database {
     ///
     /// # Errors
     ///
-    /// An unknown collection, a filter that `Expr::check` refuses, or a SQLite failure.
+    /// An unknown collection, a filter that `Expr::check` refuses, a read rule with `exists`
+    /// (`QueryError::Unsupported`), or a SQLite failure.
     pub fn query(&self, user: &User, collection: &CollectionName, filter: Option<&Expr>) -> Result<Snapshot, QueryError> {
         let definition = self.schema.collections.get(collection).ok_or_else(|| QueryError::UnknownCollection(collection.clone()))?;
         if let Some(filter) = filter {
             filter.check(&definition.fields, false).map_err(QueryError::InvalidExpression)?;
         }
-        let (mut sql, mut params) = match &definition.rules.read {
-            Some(rule) => rule.to_sql(user),
+        let (mut sql, mut params) = match definition.rules.read.as_ref().map(RowRule::pure) {
+            Some(Some(rule)) => rule.to_sql(user),
+            Some(None) => return Err(QueryError::Unsupported(collection.clone())),
             None => ("(0)".to_string(), Vec::new()),
         };
         if let Some(filter) = filter {
@@ -1051,7 +1072,7 @@ mod tests {
     #[test]
     fn after_open_the_writer_and_a_pooled_reader_enforce_foreign_keys() {
         let dir = tempfile::tempdir().unwrap();
-        let schema = Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), r#"{"formatVersion":1,"collections":{}}"#).unwrap();
+        let schema = Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), r#"{"formatVersion":2,"collections":{}}"#).unwrap();
         let db = Database::open(dir.path(), schema, Options::default()).unwrap();
         let read = |conn: &Connection| conn.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0));
         assert_eq!(db.with_writer(move |conn| read(conn).unwrap()).unwrap(), 1);

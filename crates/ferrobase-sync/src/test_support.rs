@@ -42,7 +42,7 @@ pub const PACKAGE: &str = "notes";
 
 /// The compiled core schema: the `users` collection. It must equal `crates/ferrobase/core/schema.compiled.json`;
 /// a test of the `ferrobase` crate compares them.
-pub const CORE_SCHEMA: &str = r#"{"formatVersion":1,"collections":{"users":{"fields":{},"indexes":[],"rules":{"read":{"eq":[{"field":"id"},{"user":"id"}]},"create":null,"update":null,"delete":null}}}}"#;
+pub const CORE_SCHEMA: &str = r#"{"formatVersion":2,"collections":{"users":{"fields":{},"indexes":[],"rules":{"read":{"eq":[{"field":"id"},{"user":"id"}]},"create":null,"update":null,"delete":null}}}}"#;
 
 /// The users that the test server has in `users`, as `--dev-user` gives them to the real server.
 pub const USERS: [&str; 2] = ["alice", "bob"];

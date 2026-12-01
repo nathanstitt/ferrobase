@@ -70,7 +70,7 @@ mod tests {
     }
 
     fn bob() -> User {
-        User { id: "bob".into() }
+        User { id: "bob".into(), role: "member".into() }
     }
 
     #[test]

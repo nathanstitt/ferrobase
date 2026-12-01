@@ -284,11 +284,13 @@ impl TryFrom<&Value> for Scalar {
 /// A row: field name to value. A stored row also has `_version`, the number of changes it has had.
 pub type Row = BTreeMap<String, Value>;
 
-/// The calling user. The slice has only an id.
+/// The calling user, as the rules see it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct User {
     /// The user's id, as the rules see it in `{"user": "id"}`.
     pub id: UserId,
+    /// The user's role, as the rules see it in `{"user": "role"}`: a text.
+    pub role: String,
 }
 
 impl rusqlite::ToSql for Scalar {

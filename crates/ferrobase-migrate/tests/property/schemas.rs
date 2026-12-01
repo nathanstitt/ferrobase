@@ -52,7 +52,7 @@ fn name(short: &str) -> CollectionName {
 }
 
 fn id_field() -> Field {
-    Field { field_type: FieldType::Text, required: true, default: None }
+    Field { field_type: FieldType::Text, required: true, default: None, read: None, write: None }
 }
 
 /// The number of field kinds: text, int, real, bool, date, enum, json, relation.
@@ -116,7 +116,7 @@ pub fn field_of_kind(kind: usize, p: &mut Picker, targets: &[CollectionName]) ->
     let required = p.chance(1, 3);
     let relation = matches!(field_type, FieldType::Relation { .. });
     let default = (!relation && p.chance(1, 3)).then(|| value_of(&field_type, p));
-    let mut field = Field { field_type, required, default };
+    let mut field = Field { field_type, required, default, read: None, write: None };
     if let FieldType::Relation { target, .. } = &field.field_type {
         field.field_type = FieldType::Relation { target: target.clone(), on_delete: on_delete(p, field.nullable()) };
     }

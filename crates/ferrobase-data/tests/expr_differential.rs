@@ -2,7 +2,8 @@
 //!
 //! The row that `eval` gets is the row that the server evaluates: the generated values are stored in
 //! a `STRICT` table and read back through `Value::from_stored`, the conversion of snapshots and of the
-//! change feed. The SQL runs on the same stored row.
+//! change feed. The SQL runs on the same stored row. The trees hold `in` with mixed literals and nulls, and the
+//! user values `id` and `role`.
 use ferrobase_data::{CollectionName, Expr, FieldType, OnDelete, Row, Scalar, User, Value};
 use proptest::prelude::*;
 
@@ -19,6 +20,9 @@ const PARENT_IDS: &[&str] = &["alice", "ALICE", "bob", "é", "p1"];
 
 /// The calling user: "nobody" is in no row.
 const USER_IDS: &[&str] = &["alice", "ALICE", "bob", "é", "nobody"];
+
+/// The role of the calling user; "draft" and "a" are also texts and enum values, so a comparison with a field can be true.
+const ROLES: &[&str] = &["member", "admin", "draft", "a"];
 
 const MAX_DATE: i64 = 8_640_000_000_000_000;
 
@@ -81,6 +85,7 @@ fn scalar() -> impl Strategy<Value = Scalar> {
         real().prop_map(Scalar::Real),
         text(),
         proptest::sample::select(USER_IDS).prop_map(|s| Scalar::Text(s.to_string())),
+        proptest::sample::select(ROLES).prop_map(|s| Scalar::Text(s.to_string())),
     ]
 }
 
@@ -88,6 +93,7 @@ fn operand() -> impl Strategy<Value = Expr> {
     prop_oneof![
         3 => proptest::sample::select(FIELDS).prop_map(|f| Expr::Field(f.to_string())),
         1 => Just(Expr::User("id".to_string())),
+        1 => Just(Expr::User("role".to_string())),
         2 => scalar().prop_map(Expr::Value),
         1 => Just(Expr::Value(Scalar::Null)),
     ]
@@ -105,8 +111,15 @@ fn comparison(op: u8, a: Expr, b: Expr) -> Expr {
     }
 }
 
+/// `in` on any column with 0 to 5 literals of mixed kinds, nulls among them.
+fn in_list() -> impl Strategy<Value = Expr> {
+    (proptest::sample::select(FIELDS), proptest::collection::vec(scalar(), 0..=5))
+        .prop_map(|(column, literals)| Expr::In(Box::new(Expr::Field(column.to_string())), literals))
+}
+
 fn expr() -> impl Strategy<Value = Expr> {
-    let leaf = (operand(), operand(), 0u8..6).prop_map(|(a, b, op)| comparison(op, a, b));
+    let comparisons = (operand(), operand(), 0u8..6).prop_map(|(a, b, op)| comparison(op, a, b));
+    let leaf = prop_oneof![3 => comparisons, 1 => in_list()];
     leaf.prop_recursive(3, 16, 3, |inner| {
         prop_oneof![
             proptest::collection::vec(inner.clone(), 0..3).prop_map(Expr::And),
@@ -144,19 +157,20 @@ fn cell(column: &'static str) -> BoxedStrategy<(bool, Scalar)> {
         .boxed()
 }
 
-/// A one-row table: for each column of `FIELDS`, whether it is nullable and the value to store; and the calling user.
+/// A one-row table: for each column of `FIELDS`, whether it is nullable and the value to store; and the calling user and role.
 #[derive(Debug, Clone)]
 struct Table {
     nullable: Vec<bool>,
     cells: Vec<Scalar>,
     user: String,
+    role: String,
 }
 
 fn table() -> impl Strategy<Value = Table> {
     let columns = FIELDS.iter().map(|column| cell(column)).collect::<Vec<_>>();
-    (columns, proptest::sample::select(USER_IDS)).prop_map(|(columns, user)| {
+    (columns, proptest::sample::select(USER_IDS), proptest::sample::select(ROLES)).prop_map(|(columns, user, role)| {
         let (nullable, cells) = columns.into_iter().unzip();
-        Table { nullable, cells, user: user.to_string() }
+        Table { nullable, cells, user: user.to_string(), role: role.to_string() }
     })
 }
 
@@ -204,7 +218,7 @@ fn both(expr: &Expr, table: &Table) -> (bool, bool) {
                 .collect())
         })
         .unwrap();
-    let user = User { id: table.user.as_str().into() };
+    let user = User { id: table.user.as_str().into(), role: table.role.clone() };
     let (sql, params) = expr.to_sql(&user);
     let from_sqlite: Option<i64> =
         db.query_row(&format!("SELECT {sql} FROM x"), rusqlite::params_from_iter(params.iter()), |row| row.get(0)).unwrap();
@@ -219,6 +233,18 @@ proptest! {
     fn eval_agrees_with_sqlite(expr in expr(), table in table()) {
         let (from_eval, from_sqlite) = both(&expr, &table);
         prop_assert_eq!(from_sqlite, from_eval, "expr: {:?}", expr);
+    }
+
+    /// `in` is the `or` of an `eq` with each literal, in both evaluators; its negation is the plain negation.
+    #[test]
+    fn in_is_the_or_of_eq_with_each_literal(column in 0usize..8, literals in proptest::collection::vec(scalar(), 0..=5), table in table()) {
+        let field = || Box::new(Expr::Field(FIELDS[column].to_string()));
+        let in_list = Expr::In(field(), literals.clone());
+        let or_of_eq = Expr::Or(literals.into_iter().map(|literal| Expr::Eq(field(), Box::new(Expr::Value(literal)))).collect());
+        let (eval, sql) = both(&in_list, &table);
+        prop_assert_eq!((eval, sql), both(&or_of_eq, &table));
+        prop_assert_eq!(eval, sql);
+        prop_assert_eq!(both(&Expr::Not(Box::new(in_list)), &table), (!eval, !sql));
     }
 
     /// Two-valued null: `eq(field, null)` is true exactly for NULL; `eq(field, value)` is false for NULL;

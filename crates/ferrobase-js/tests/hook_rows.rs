@@ -11,7 +11,7 @@ use ferrobase_data::{CollectionName, Database, MAX_INT, Op, Options, PackageName
 use ferrobase_js::HookRuntime;
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 1,
+    "formatVersion": 2,
     "collections": {
         "hooked": {
             "fields": { "n": { "type": "int", "required": false }, "data": { "type": "json", "required": false } },
@@ -42,7 +42,7 @@ fn open(dir: &std::path::Path) -> Database {
 }
 
 fn alice() -> User {
-    User { id: "alice".into() }
+    User { id: "alice".into(), role: "member".into() }
 }
 
 fn collection(short: &str) -> CollectionName {
