@@ -6,14 +6,19 @@ Ferrobase is a server framework for apps that run on web and native from one cod
 
 This repository holds a thin slice of the design. It has one example app that runs from end to end on macOS, Linux x64 and Linux arm64.
 
-The slice has NO authentication. The client sends a user id and the server trusts it. The server starts only with the flag `--insecure-dev-auth`. Use it on a development machine only. Do not use it in production.
+The slice has NO authentication. The client sends a user id. The server accepts that id when the user is in the table `users`; it does not verify that the client is that user. The server starts only with the flag `--insecure-dev-auth`. Use it on a development machine only. Do not use it in production.
+
+`--dev-user <id>` adds the user `<id>` to `users` at start when it is not there. Give it once for each user. Without it, a fresh data directory has no users, and the server refuses each client with `unknown_user`.
 
 ## Quick start
 
+<!-- test: quick-start-serve -->
 ```bash
 (cd example && pnpm install)
-cargo run --release -p ferrobase -- serve --app example --data /tmp/ferrobase-data --port 4200 --insecure-dev-auth
+cargo run --release -p ferrobase -- serve --app example --data /tmp/ferrobase-data --port 4200 --insecure-dev-auth --dev-user alice --dev-user bob
 ```
+
+Run these commands in the root of the repository.
 
 Open two browser windows:
 
@@ -28,10 +33,17 @@ The server binds to 127.0.0.1. The build of the web app runs inside the binary, 
 
 ## Change the schema
 
-Each package keeps its tables in `packages/<package>/schema.ts` and its migrations in `packages/<package>/migrations/`. To change the tables:
+Each package keeps its tables in `packages/<package>/schema.ts` and its migrations in `packages/<package>/migrations/`.
 
-1. Edit `schema.ts`.
-2. Run `ferrobase migrate generate --app . --package <package> --name <what>`. It writes `packages/<package>/migrations/NNNN_<what>.sql` with the next number and prints its path. When the migrations and the schema already agree, it prints `no changes` and writes nothing.
+The `ferrobase` commands below are run in the root of the repository, on the example app (`--app example`). Each command takes `--app <dir>`, the directory of the app. Before you start:
+
+1. Build the binary: `cargo build --release -p ferrobase`. The binary is `./target/release/ferrobase`. You can also put it on your `PATH`.
+2. Install the packages of the app: `(cd example && pnpm install)`. The commands read `schema.ts` with the schema builder from `example/node_modules`.
+
+To change the tables:
+
+1. Edit `example/packages/<package>/schema.ts`.
+2. Run `./target/release/ferrobase migrate generate --app example --package <package> --name <what>`. It writes `example/packages/<package>/migrations/NNNN_<what>.sql` with the next number and prints its path. When the migrations and the schema already agree, it prints `no changes` and writes nothing.
 3. Read the file. Commit it with the change of `schema.ts`.
 
 The server applies pending migrations at the next start. It refuses to start when the tables and the schema disagree.
@@ -53,16 +65,18 @@ The generator does not guess. When a change can lose data or has two meanings, i
 - `0`: success.
 - `1`: failure. The error is on stderr.
 - `2`: a usage error, such as a missing argument.
-- `3`: the change needs a decision (`migrate generate` only). The plan named code 2 for this. Code 2 is the usage error code of the argument parser, so a decision has its own code.
+- `3`: the change needs a decision (`migrate generate` only).
 
 Each `migrate` command has `--json`. Then stdout holds one JSON document with a `status` field, also for an error: `{"status":"error","message":"..."}`. Without `--json`, stdout holds only the result. Logs go to stderr at level `warn`; `RUST_LOG` changes the level.
 
 ### Other commands
 
-- `ferrobase migrate check --app .` compares the migration files of each package with its `schema.ts`. It prints each difference and the `generate` command to run, and exits with code 1. It reads no data directory. CI runs it on the example.
-- `ferrobase migrate status --app . --data <dir>` lists the applied and the pending migrations of each package. It reads the database and does not lock it, so it runs beside a server.
-- `ferrobase migrate down --app . --data <dir> --package <package> --to <name>` reverses the migrations after `<name>`. `--to none` reverses all migrations of the package. It locks the data directory, so it cannot run beside a server. The next start applies the reversed migrations again. To keep them out, delete their files and undo the change of `schema.ts`.
-- `ferrobase schema print --app . --package <package>` prints the compiled schema of a package as JSON. `--pretty` indents it. `ferrobase schema print --core` prints the core schema that the binary contains.
+In these commands, `ferrobase` is `./target/release/ferrobase` or the binary on your `PATH`.
+
+- `ferrobase migrate check --app example` compares the migration files of each package with its `schema.ts`. It prints each difference and the `generate` command to run, and exits with code 1. It reads no data directory. CI runs it on the example.
+- `ferrobase migrate status --app example --data <dir>` lists the applied and the pending migrations of each package. It reads the database and does not lock it, so it runs beside a server.
+- `ferrobase migrate down --app example --data <dir> --package <package> --to <name>` reverses the migrations after `<name>`. `--to none` reverses all migrations of the package. It locks the data directory, so it cannot run beside a server. The next start applies the reversed migrations again. To keep them out, delete their files and undo the change of `schema.ts`.
+- `ferrobase schema print --app example --package <package>` prints the compiled schema of a package as JSON. `--pretty` indents it. `ferrobase schema print --core` prints the core schema that the binary contains.
 
 ## Use a collection in the app
 
@@ -117,7 +131,8 @@ CI runs all checks on Linux x64, Linux arm64 and macOS. A separate CI job builds
 Cargo.toml                    # workspace
 rust-toolchain.toml
 crates/
-    ferrobase-data/           # expression tree, schema, database, migrations, change feed
+    ferrobase-data/           # expression tree, schema, database, change feed
+    ferrobase-migrate/        # table shapes, canonical DDL, migration files, generator, runner, shape check
     ferrobase-js/             # QuickJS runtime: hooks and the pure schema evaluation
     ferrobase-sync/           # protocol types, subscription matching, WebSocket server
     ferrobase-build/          # web SPA build, server-code bundle and schema bundle
