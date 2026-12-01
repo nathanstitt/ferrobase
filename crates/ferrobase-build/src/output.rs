@@ -7,9 +7,20 @@
 //! new directory to `<name>`, and the old one is deleted. A failure before the swap deletes the new
 //! directory and leaves the output as it was. A build that is killed leaves a `.building-*` or `.old-*`
 //! directory; the next build removes the directories of exactly that pattern beside its output, and
-//! nothing else. The output directory must be absent, empty, or a Ferrobase build (it has a `build.json`,
-//! or it is the output of the thin slice: an `index.html` of the SPA and an `assets/` directory), so that
-//! `--out .` or `--out ~` can never delete files that are not the build's own.
+//! nothing else. The output directory must be absent, empty, or a Ferrobase build, so that `--out .` or
+//! `--out ~` can never delete files that are not the build's own. A directory is a Ferrobase build when
+//! its `build.json` is a manifest of a format that this crate knows and every entry of the directory is
+//! `build.json` or a file that the manifest lists (or a directory above one; the hashes need not match, so
+//! a damaged build can be replaced, but an added file or directory cannot), or when it is exactly the
+//! output of the thin slice: an `index.html` of the SPA and an `assets/` directory. An output inside the
+//! `app/`, `lib/`, `packages/`, `public/` or `node_modules/` directory of the app is refused. A source map
+//! directory is replaced when it is absent, empty, or holds only `.map` files beside the marker file
+//! `.ferrobase-maps`, which the build writes into it.
+//!
+//! **Recovery.** A crash between the two renames of the swap leaves no output and one `.<name>.old-*`
+//! directory: the last good output. When the output is absent, the next build renames the newest such
+//! directory back (the newest by modification time, then by the greater name) before it removes the other
+//! leftovers, so that a build that fails still leaves the last good output.
 //!
 //! **Build id.** SHA-256 over the pipeline version, the version of this crate, the options that change the
 //! output (`minify`, the source map mode but not the directory), the public env pairs, and the sorted list
@@ -39,12 +50,22 @@ pub const PIPELINE_VERSION: u32 = 1;
 /// The `formatVersion` that this crate writes and reads.
 pub const FORMAT_VERSION: u32 = 1;
 
+/// The size above which a `build.json` is no manifest: 16 MiB (the 300-route output has about 100 KB).
+pub(crate) const MANIFEST_LIMIT: u64 = 16 * 1024 * 1024;
+
 /// The name of the manifest, in the output root.
 pub(crate) const MANIFEST_NAME: &str = "build.json";
 
 /// A string that the `index.html` of the SPA holds (One's flag for an SPA), which marks the output of the
 /// thin slice, which had no manifest.
 pub(crate) const SPA_MARKER: &str = "__vxrnIsSPA";
+
+/// The file that marks a source map directory as the build's own.
+pub(crate) const MAPS_MARKER: &str = ".ferrobase-maps";
+
+/// The directories of the app that hold its sources: an output inside one of them would delete sources or
+/// be read as sources.
+const SOURCE_DIRS: [&str; 5] = ["app", "lib", "packages", "public", "node_modules"];
 
 /// Where `build_web` puts source maps.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -291,6 +312,9 @@ impl Destination {
     pub(crate) fn output(path: &Path, app: &Path) -> Result<Self, BuildError> {
         let destination = Self::at(path)?;
         let refuse = |reason: &str| BuildError::OutputDir { path: destination.path.clone(), reason: reason.into() };
+        if let Some(dir) = SOURCE_DIRS.iter().find(|dir| destination.path.starts_with(app.join(dir))) {
+            return Err(refuse(&format!("it is inside the {dir}/ directory of the app, which holds sources")));
+        }
         if exists(&destination.path) {
             let meta = std::fs::symlink_metadata(&destination.path).map_err(io("read", &destination.path))?;
             if meta.file_type().is_symlink() {
@@ -304,12 +328,13 @@ impl Destination {
                     "it holds the app directory (or is it); the build replaces the whole output directory and would delete the app",
                 ));
             }
-            if !is_build_or_empty(&destination.path)? {
-                return Err(BuildError::OutputNotABuild { path: destination.path.clone() });
+            if let Some(unexpected) = first_unexpected(&destination.path)? {
+                return Err(BuildError::OutputNotABuild { path: destination.path.clone(), unexpected });
             }
         } else if app.starts_with(&destination.path) {
             return Err(refuse("it holds the app directory"));
         }
+        destination.recover();
         destination.remove_leftovers();
         Ok(destination)
     }
@@ -331,20 +356,33 @@ impl Destination {
             if meta.file_type().is_symlink() || !meta.is_dir() {
                 return Err(refuse("it is a symlink or a file, not a directory"));
             }
-            for entry in walkdir::WalkDir::new(&destination.path).follow_links(false) {
+            let marked = std::fs::symlink_metadata(destination.path.join(MAPS_MARKER)).is_ok_and(|m| m.is_file());
+            let mut first = None;
+            for entry in walkdir::WalkDir::new(&destination.path).follow_links(false).sort_by_file_name().min_depth(1) {
                 let entry = entry.map_err(|e| {
                     let at = e.path().map_or_else(|| destination.path.clone(), Path::to_path_buf);
                     io("read", at)(e.into_io_error().unwrap_or_else(|| std::io::Error::other("cannot walk the directory")))
                 })?;
-                if !entry.file_type().is_dir() && !(entry.file_type().is_file() && entry.path().extension().is_some_and(|e| e == "map")) {
-                    let relative = entry.path().strip_prefix(&destination.path).unwrap_or(entry.path());
+                let relative = entry.path().strip_prefix(&destination.path).unwrap_or(entry.path()).to_path_buf();
+                let own = entry.file_type().is_dir()
+                    || (entry.file_type().is_file()
+                        && (relative == Path::new(MAPS_MARKER) || entry.path().extension().is_some_and(|e| e == "map")));
+                first.get_or_insert_with(|| relative.clone());
+                if !own {
                     return Err(refuse(&format!(
                         "it holds {}, which is no source map; the build replaces the whole directory, so use an empty one or one of an earlier build",
                         relative.display()
                     )));
                 }
             }
+            if let (Some(first), false) = (first, marked) {
+                return Err(refuse(&format!(
+                    "it holds {} and has no {MAPS_MARKER} file, which the build writes into the directory that it makes; the build replaces the whole directory, so use an empty one or one of an earlier build",
+                    first.display()
+                )));
+            }
         }
+        destination.recover();
         destination.remove_leftovers();
         Ok(destination)
     }
@@ -354,6 +392,32 @@ impl Destination {
         let parent = path.parent().map(Path::to_path_buf).unwrap_or_default();
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         Ok(Self { path, parent, name })
+    }
+
+    /// A crash between the two renames of a swap leaves no destination and the last good one as a
+    /// `.<name>.old-*` directory. When the destination is absent, the newest such directory (by modification
+    /// time, then by the greater name) is renamed back. The others are for `remove_leftovers`.
+    fn recover(&self) {
+        if exists(&self.path) {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(&self.parent) else { return };
+        let newest = entries
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
+            .filter(|entry| {
+                is_leftover(&entry.file_name().to_string_lossy(), &self.name) && entry.file_name().to_string_lossy().contains(".old-")
+            })
+            .map(|entry| (entry.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH), entry.file_name(), entry.path()))
+            .max();
+        if let Some((_, _, old)) = newest {
+            match std::fs::rename(&old, &self.path) {
+                Ok(()) => {
+                    tracing::warn!(path = %self.path.display(), "a build was killed while it replaced the output; the last good output is back");
+                }
+                Err(error) => tracing::warn!(path = %old.display(), %error, "cannot put the last good output back"),
+            }
+        }
     }
 
     /// Removes the directories of a killed build: exactly `.<name>.building-*` and `.<name>.old-*` in the
@@ -417,24 +481,71 @@ impl Destination {
     }
 }
 
-/// Whether `dir` is empty, or holds a Ferrobase build: a `build.json`, or the thin slice's output, an
-/// `index.html` of the SPA and an `assets/` directory.
-fn is_build_or_empty(dir: &Path) -> Result<bool, BuildError> {
-    let mut entries = std::fs::read_dir(dir).map_err(io("read", dir))?;
-    if entries.next().is_none() {
-        return Ok(true);
+/// The manifest of `dir` when it has a `build.json` that parses as a manifest of the format that this crate
+/// reads. A `build.json` of another tool (Cordova has one) is not one.
+fn known_manifest(dir: &Path) -> Option<BuildManifest> {
+    let path = dir.join(MANIFEST_NAME);
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > MANIFEST_LIMIT {
+        return None;
     }
-    if std::fs::symlink_metadata(dir.join(MANIFEST_NAME)).is_ok_and(|m| m.is_file()) {
-        return Ok(true);
+    let value: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
+    if value.get("formatVersion") != Some(&serde_json::json!(FORMAT_VERSION)) {
+        return None;
+    }
+    serde_json::from_value(value).ok()
+}
+
+/// `None` when the build may replace `dir`: it is empty, a build of this format with nothing in it that the
+/// manifest does not list, or the output of the thin slice. Else the first path that is not the build's own
+/// (relative, with `/`; for a directory with no known manifest, its first entry by name).
+fn first_unexpected(dir: &Path) -> Result<Option<String>, BuildError> {
+    let walk = |dir: &Path| walkdir::WalkDir::new(dir).follow_links(false).sort_by_file_name().min_depth(1).into_iter();
+    let relative = |entry: &walkdir::DirEntry| entry.path().strip_prefix(dir).unwrap_or(entry.path()).to_string_lossy().replace('\\', "/");
+    let read_error = |e: walkdir::Error| {
+        let at = e.path().map_or_else(|| dir.to_path_buf(), Path::to_path_buf);
+        io("read", at)(e.into_io_error().unwrap_or_else(|| std::io::Error::other("cannot walk the directory")))
+    };
+    let mut top = Vec::new();
+    for entry in walk(dir).filter(|e| e.as_ref().map_or(true, |e| e.depth() == 1)) {
+        top.push(entry.map_err(read_error)?);
+    }
+    let Some(first) = top.first() else { return Ok(None) };
+    if let Some(manifest) = known_manifest(dir) {
+        let mut parents = std::collections::BTreeSet::new();
+        for file in manifest.files.keys() {
+            for (at, _) in file.match_indices('/') {
+                parents.insert(file[..at].to_string());
+            }
+        }
+        for entry in walk(dir) {
+            let entry = entry.map_err(read_error)?;
+            let name = relative(&entry);
+            let own = if entry.file_type().is_dir() {
+                parents.contains(&name)
+            } else {
+                entry.file_type().is_file() && (name == MANIFEST_NAME || manifest.files.contains_key(&name))
+            };
+            if !own {
+                return Ok(Some(name));
+            }
+        }
+        return Ok(None);
     }
     let index = dir.join("index.html");
+    let names: Vec<String> = top.iter().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
     let assets = std::fs::symlink_metadata(dir.join("assets")).is_ok_and(|m| m.is_dir());
     let spa = std::fs::symlink_metadata(&index).is_ok_and(|m| m.is_file())
         && std::fs::File::open(&index).is_ok_and(|file| {
             let mut head = String::new();
             file.take(64 * 1024).read_to_string(&mut head).is_ok() && head.contains(SPA_MARKER)
         });
-    Ok(assets && spa)
+    if assets && spa && names == ["assets", "index.html"] {
+        return Ok(None);
+    }
+    // Not the thin slice either: name the first entry that it would not have.
+    let stray = names.iter().find(|name| !matches!(name.as_str(), "index.html" | "assets"));
+    Ok(Some(stray.cloned().unwrap_or_else(|| first.file_name().to_string_lossy().into_owned())))
 }
 
 // The reader.

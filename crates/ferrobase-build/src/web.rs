@@ -810,6 +810,12 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions) -> Re
     // The build writes into these directories, beside the destinations; a failure deletes them.
     let stage = destination.stage()?;
     let maps_stage = maps_destination.as_ref().map(Destination::stage).transpose()?;
+    if let Some(maps) = &maps_stage {
+        // The marker that tells the next build that it may replace this directory.
+        let marker = maps.path().join(crate::output::MAPS_MARKER);
+        std::fs::write(&marker, "Source maps of a Ferrobase build; the next build replaces this directory.\n")
+            .map_err(io("write", marker))?;
+    }
     let out = stage.path();
     let inputs =
         BuildInputs { app, out, minify, source_maps, scan: &scan, tsconfig: tsconfig.as_ref(), public: &public, uniwind: uniwind.as_ref() };

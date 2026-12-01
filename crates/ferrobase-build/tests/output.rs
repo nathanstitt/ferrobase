@@ -449,7 +449,11 @@ async fn a_directory_that_is_not_a_build_is_never_replaced() {
     let error = ferrobase_build::build_web(&app, &out, &options(true, SourceMaps::None)).await.unwrap_err();
     assert!(matches!(error, BuildError::OutputNotABuild { .. }), "{error}");
     let text = error.to_string();
-    assert!(text.contains("is not empty and is not a Ferrobase build; choose another directory"), "{text}");
+    assert!(text.contains("is not empty and is not a Ferrobase build"), "{text}");
+    assert!(
+        text.contains("docs is not one of its files") && text.contains("choose another directory"),
+        "the first unexpected path: {text}"
+    );
     assert!(text.contains(&*out.to_string_lossy()), "{text}");
     assert_same_trees("refused", &before, &walk(&out));
     assert_eq!(names(root.path()), ["app", "mine"]);
@@ -496,17 +500,119 @@ async fn an_earlier_output_of_the_thin_slice_without_a_manifest_is_replaced() {
     // What the build wrote before there was a manifest: `index.html` of One's SPA, and `assets/`.
     write(&out, "index.html", "<!DOCTYPE html><html><head><script>globalThis['__vxrnIsSPA'] = true</script></head></html>");
     write(&out, "assets/entry-old.js", "old");
-    write(&out, "stale.txt", "a public file of that build");
     ferrobase_build::build_web(&app, &out, &options(true, SourceMaps::None)).await.unwrap();
-    assert!(!out.join("assets/entry-old.js").exists() && !out.join("stale.txt").exists());
+    assert!(!out.join("assets/entry-old.js").exists());
     read_manifest(&out).unwrap();
-    // An empty directory is fine too, and so is a directory with a build.json and anything else.
+    // The thin slice's shape is exactly those two entries: a third one at the top is not the build's own.
+    let other = root.path().join("other");
+    write(&other, "index.html", "<!DOCTYPE html><html><script>globalThis['__vxrnIsSPA'] = true</script></html>");
+    write(&other, "assets/entry-old.js", "old");
+    write(&other, "stale.txt", "mine");
+    let before = walk(&other);
+    let error = ferrobase_build::build_web(&app, &other, &options(true, SourceMaps::None)).await.unwrap_err();
+    assert!(matches!(&error, BuildError::OutputNotABuild { .. }) && error.to_string().contains("stale.txt"), "{error}");
+    assert_same_trees("refused", &before, &walk(&other));
+    // An empty directory is fine, and so is a build of this version, also a damaged one.
     let empty = root.path().join("empty");
     std::fs::create_dir(&empty).unwrap();
     ferrobase_build::build_web(&app, &empty, &options(true, SourceMaps::None)).await.unwrap();
-    write(&empty, "extra.txt", "x");
+    let route = manifest_json(&empty)["files"].as_object().unwrap().keys().find(|n| n.contains("route-index")).unwrap().clone();
+    std::fs::write(empty.join(&route), "damaged").unwrap();
+    std::fs::remove_file(empty.join("index.html")).unwrap();
     ferrobase_build::build_web(&app, &empty, &options(true, SourceMaps::None)).await.unwrap();
-    assert!(!empty.join("extra.txt").exists());
+    read_manifest(&empty).unwrap();
+}
+
+/// A directory with files that are not the build's own is never replaced, and each such file is byte-identical afterwards.
+fn refused_and_untouched(error: &BuildError, dir: &Path, before: &BTreeMap<String, Vec<u8>>, own_dirs: &[String], needle: &str) {
+    assert!(matches!(error, BuildError::OutputNotABuild { .. }), "{error}");
+    assert!(error.to_string().contains(needle), "{needle}: {error}");
+    assert_same_trees("refused", before, &walk(dir));
+    assert_eq!(own_dirs, dirs(dir).as_slice());
+}
+
+#[tokio::test]
+async fn a_project_with_its_own_build_json_is_never_replaced() {
+    let root = tempfile::tempdir().unwrap();
+    let app = good_app(root.path());
+    let project = root.path().join("cordova");
+    write(&project, "build.json", "{\"android\": {\"release\": {}}}");
+    write(&project, "src/main.js", "console.log(1)");
+    write(&project, ".git/HEAD", "ref: refs/heads/main");
+    let (before, before_dirs) = (walk(&project), dirs(&project));
+    let error = ferrobase_build::build_web(&app, &project, &options(true, SourceMaps::None)).await.unwrap_err();
+    refused_and_untouched(&error, &project, &before, &before_dirs, "");
+    // A manifest of a format that this version does not know is no build of it either.
+    write(&project, "build.json", "{\"formatVersion\": 99, \"files\": {}}");
+    let (before, before_dirs) = (walk(&project), dirs(&project));
+    let error = ferrobase_build::build_web(&app, &project, &options(true, SourceMaps::None)).await.unwrap_err();
+    refused_and_untouched(&error, &project, &before, &before_dirs, ".git is not one of its files");
+}
+
+#[tokio::test]
+async fn a_build_output_with_an_added_file_or_directory_is_refused_and_the_first_one_is_named() {
+    let root = tempfile::tempdir().unwrap();
+    let app = good_app(root.path());
+    let out = root.path().join("site");
+    ferrobase_build::build_web(&app, &out, &options(true, SourceMaps::None)).await.unwrap();
+    for (name, file) in [("CNAME", true), (".git/HEAD", true), ("extra-dir", false), ("assets/mine.txt", true)] {
+        if file {
+            write(&out, name, "mine");
+        } else {
+            std::fs::create_dir(out.join(name)).unwrap();
+        }
+        let (before, before_dirs) = (walk(&out), dirs(&out));
+        let error = ferrobase_build::build_web(&app, &out, &options(true, SourceMaps::None)).await.unwrap_err();
+        refused_and_untouched(&error, &out, &before, &before_dirs, name.split('/').next().unwrap());
+        if file {
+            std::fs::remove_file(out.join(name)).unwrap();
+        } else {
+            std::fs::remove_dir(out.join(name)).unwrap();
+        }
+        let _ = std::fs::remove_dir(out.join(".git"));
+    }
+    ferrobase_build::build_web(&app, &out, &options(true, SourceMaps::None)).await.unwrap();
+}
+
+#[tokio::test]
+async fn an_output_inside_the_source_directories_of_the_app_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let app = good_app(root.path());
+    for dir in ["app", "lib", "packages", "public", "node_modules"] {
+        std::fs::create_dir_all(app.join(dir)).unwrap();
+        let before = walk(&app);
+        for out in [app.join(dir), app.join(dir).join("site")] {
+            let error = ferrobase_build::build_web(&app, &out, &options(true, SourceMaps::None)).await.unwrap_err();
+            assert!(matches!(&error, BuildError::OutputDir { .. } | BuildError::OutputNotABuild { .. }), "{}: {error}", out.display());
+            assert_same_trees(dir, &before, &walk(&app));
+            assert!(!app.join(dir).join("site").exists(), "{dir}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_output_of_a_killed_swap_is_put_back_before_the_next_build_cleans_up() {
+    let root = tempfile::tempdir().unwrap();
+    let app = good_app(root.path());
+    let out = root.path().join("site");
+    ferrobase_build::build_web(&app, &out, &options(true, SourceMaps::None)).await.unwrap();
+    let good = walk(&out);
+    // The state after a crash between the two renames: the output is gone, the old one is beside it.
+    std::fs::rename(&out, root.path().join(".site.old-4242-0")).unwrap();
+    // A build that fails: the last good output is back.
+    write(&app, "app/_layout.tsx", "import './broken.css'\nexport default function L() { return null }\n");
+    write(&app, "app/broken.css", ".a { color: red; } }}} @@");
+    ferrobase_build::build_web(&app, &out, &options(true, SourceMaps::None)).await.unwrap_err();
+    assert_same_trees("the restored output", &good, &walk(&out));
+    assert_eq!(names(root.path()), ["app", "site"]);
+    // Two old directories: the newest by modification time (then by the greater name) comes back, the other is removed.
+    std::fs::rename(&out, root.path().join(".site.old-1-0")).unwrap();
+    write(root.path(), ".site.old-1-1/index.html", "older");
+    let old = std::fs::File::open(root.path().join(".site.old-1-1")).unwrap();
+    old.set_modified(std::time::SystemTime::UNIX_EPOCH).unwrap();
+    ferrobase_build::build_web(&app, &out, &options(true, SourceMaps::None)).await.unwrap_err();
+    assert_same_trees("the newest old output", &good, &walk(&out));
+    assert_eq!(names(root.path()), ["app", "site"]);
 }
 
 // Source maps.
@@ -656,7 +762,9 @@ async fn a_map_directory_gets_the_maps_under_the_same_paths_and_the_output_has_n
     assert!(result.manifest.files.keys().all(|n| !n.ends_with(".map")));
     let in_maps = walk(&maps);
     let expected: Vec<String> = scripts_and_styles(&files).iter().map(|n| format!("{n}.map")).collect();
-    assert_eq!(in_maps.keys().cloned().collect::<Vec<_>>(), expected);
+    // The marker says that the build wrote the directory.
+    assert!(in_maps.contains_key(".ferrobase-maps"));
+    assert_eq!(in_maps.keys().filter(|n| *n != ".ferrobase-maps").cloned().collect::<Vec<_>>(), expected);
     for name in &expected {
         assert_clean_map(name, &map_of(&maps, name.strip_suffix(".map").unwrap()), &[root.path()]);
     }
@@ -666,7 +774,7 @@ async fn a_map_directory_gets_the_maps_under_the_same_paths_and_the_output_has_n
     ferrobase_build::build_web(&app, &out, &options(true, SourceMaps::Directory(maps.clone()))).await.unwrap();
     let again = walk(&maps);
     assert_eq!(
-        again.keys().cloned().collect::<Vec<_>>(),
+        again.keys().filter(|n| *n != ".ferrobase-maps").cloned().collect::<Vec<_>>(),
         scripts_and_styles(&walk(&out)).iter().map(|n| format!("{n}.map")).collect::<Vec<_>>()
     );
     assert_eq!(names(root.path()), ["app", "maps", "out"]);
@@ -706,6 +814,32 @@ async fn a_map_directory_that_is_not_a_map_directory_or_is_around_the_output_is_
     assert!(maps.join("notes.txt").is_file());
     assert_same_trees("the output after a refused map directory", &before, &walk(&out));
     assert_eq!(names(root.path()), ["app", "mine", "out"]);
+}
+
+#[tokio::test]
+async fn a_map_directory_is_replaced_only_when_it_holds_maps_beside_the_marker_of_the_build() {
+    let root = tempfile::tempdir().unwrap();
+    let app = good_app(root.path());
+    let out = root.path().join("out");
+    // Maps with no marker are somebody's files.
+    let maps = root.path().join("maps");
+    write(&maps, "assets/theirs.js.map", "{}");
+    let before = walk(&maps);
+    let error = ferrobase_build::build_web(&app, &out, &options(true, SourceMaps::Directory(maps.clone()))).await.unwrap_err();
+    assert!(matches!(error, BuildError::SourceMapsDir { .. }), "{error}");
+    assert_same_trees("refused", &before, &walk(&maps));
+    assert!(!out.exists());
+    // A build writes the marker; the next build replaces the directory.
+    std::fs::remove_dir_all(&maps).unwrap();
+    ferrobase_build::build_web(&app, &out, &options(true, SourceMaps::Directory(maps.clone()))).await.unwrap();
+    assert!(maps.join(".ferrobase-maps").is_file());
+    ferrobase_build::build_web(&app, &out, &options(true, SourceMaps::Directory(maps.clone()))).await.unwrap();
+    // Another file beside the marker makes it refused again.
+    write(&maps, "notes.txt", "mine");
+    let before = walk(&maps);
+    let error = ferrobase_build::build_web(&app, &out, &options(true, SourceMaps::Directory(maps.clone()))).await.unwrap_err();
+    assert!(matches!(error, BuildError::SourceMapsDir { .. }), "{error}");
+    assert_same_trees("refused", &before, &walk(&maps));
 }
 
 #[tokio::test]

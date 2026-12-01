@@ -206,12 +206,14 @@ pub enum BuildError {
         /// Why, and for a collision, the file on the other side.
         reason: String,
     },
-    /// The output directory is not empty and holds no Ferrobase build, so the build would delete files that
-    /// are not its own.
-    #[error("the output directory {} is not empty and is not a Ferrobase build; choose another directory", path.display())]
+    /// The output directory is not empty and holds no Ferrobase build (or a build with a file that is not its
+    /// own), so the build would delete files that are not its own.
+    #[error("the output directory {} is not empty and is not a Ferrobase build: {unexpected} is not one of its files; choose another directory", path.display())]
     OutputNotABuild {
         /// The output directory.
         path: PathBuf,
+        /// The first path (relative to the directory) that is not part of a Ferrobase build.
+        unexpected: String,
     },
     /// The output directory cannot be used: a file, a symlink, or a directory that holds or is the app.
     #[error("cannot use {} as the output directory: {reason}", path.display())]
