@@ -8,6 +8,9 @@
 //!
 //! [`generate`] writes the next migration of a package from the current shape, the schema and the
 //! developer's [`Decisions`]; [`render`] gives its file text and [`parse`] reads a file back.
+//!
+//! [`up`] and [`down`] run the migration files of the packages and keep the `_migrations` ledger;
+//! [`check_shape`] compares the tables of a database with a schema at start-up.
 mod compare;
 mod ddl;
 mod decisions;
@@ -15,6 +18,7 @@ mod file;
 mod generate;
 pub mod lex;
 mod read;
+mod run;
 mod shape;
 pub mod sql;
 
@@ -26,4 +30,8 @@ pub use decisions::{Alternative, Decisions, FlagError, Needed, Path};
 pub use file::{FORMAT, FileError, ParsedMigration, parse, render};
 pub use generate::{Down, GenerateError, Migration, generate};
 pub use read::{ShapeError, read_shape};
+pub use run::{
+    Applied, AppliedStatus, MigrationFile, Mismatch, PackageMigrations, PackageStatus, RunError, ShapeCheckError, ShapeMismatch, Violation,
+    check_shape, checksum, down, run_statements, status, up,
+};
 pub use shape::{Check, Clause, Column, ConstraintKind, IndexShape, ObjectKind, Reference, SchemaObject, Shape, Table};

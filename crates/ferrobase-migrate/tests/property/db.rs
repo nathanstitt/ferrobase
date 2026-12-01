@@ -1,7 +1,7 @@
 //! The database side of the property test: a database at the canonical DDL, the runner of statements,
 //! the rows of the tables, probe rows, and the writes that show that a database enforces a schema.
 use ferrobase_data::{Collection, FieldType, Schema};
-use ferrobase_migrate::{create_statements, sql::ident, sql::literal};
+use ferrobase_migrate::{create_statements, run_statements, sql::ident, sql::literal};
 use rusqlite::{Connection, types::Value as Sql};
 
 use super::rows::{Row, Rows, text_of};
@@ -18,35 +18,29 @@ pub fn canonical(schema: &Schema) -> Connection {
     conn
 }
 
-fn foreign_keys(conn: &Connection) -> i64 {
-    conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0)).expect("pragma")
-}
-
-/// Runs statements as the runner does: `PRAGMA foreign_keys = OFF` before one transaction, every
-/// statement in it, `PRAGMA foreign_key_check` before the commit (a row fails the migration), and
-/// `PRAGMA foreign_keys = ON` after the transaction ends, on success and on failure.
+/// Runs statements through the runner's own procedure ([`run_statements`]): foreign keys off before
+/// one transaction, `foreign_key_check` before the commit, foreign keys on after it, on every path.
 ///
 /// # Errors
 ///
-/// The statement and SQLite's error, or the count of rows that `foreign_key_check` reports.
+/// The error of the runner with its sources, as text.
 pub fn apply(conn: &Connection, statements: &[String]) -> Result<(), String> {
-    conn.execute_batch("PRAGMA foreign_keys = OFF").expect("off");
-    assert_eq!(foreign_keys(conn), 0, "foreign keys read as off before the transaction");
-    conn.execute_batch("BEGIN").expect("begin");
-    let result = (|| {
-        for statement in statements {
-            conn.execute_batch(statement).map_err(|e| format!("{statement}: {e}"))?;
-        }
-        let violations: i64 = conn.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get(0)).expect("check");
-        if violations > 0 {
-            return Err(format!("foreign_key_check reports {violations} rows"));
-        }
-        Ok(())
-    })();
-    conn.execute_batch(if result.is_ok() { "COMMIT" } else { "ROLLBACK" }).expect("end");
-    conn.execute_batch("PRAGMA foreign_keys = ON").expect("on");
-    assert_eq!(foreign_keys(conn), 1, "foreign keys read as on after the transaction");
+    let result = run_statements(conn, statements).map_err(|e| chain(&e));
+    let on: i64 = conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0)).expect("pragma");
+    assert_eq!(on, 1, "foreign keys read as on after the transaction");
     result
+}
+
+/// The error and its sources, joined with ": ".
+pub fn chain(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        text.push_str(": ");
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    text
 }
 
 /// Every row of the tables of `schema`, by id.

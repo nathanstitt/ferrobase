@@ -8,7 +8,8 @@ use std::collections::BTreeMap;
 
 use ferrobase_data::{PackageName, Schema};
 use ferrobase_migrate::{
-    Decisions, Down, GenerateError, Migration, Needed, compare, create_statements, generate, parse, read_shape, render, wanted_shape,
+    Decisions, Down, GenerateError, Migration, Needed, compare, create_statements, generate, parse, read_shape, render, run_statements,
+    wanted_shape,
 };
 use rusqlite::{Connection, types::Value as Sql};
 
@@ -51,32 +52,19 @@ fn database(schema: &Schema, rows: &str) -> Connection {
     conn
 }
 
-fn foreign_keys(conn: &Connection) -> i64 {
-    conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0)).expect("pragma")
-}
-
-/// Runs statements as the runner of Task 9 does: `PRAGMA foreign_keys = OFF` before one transaction,
-/// every statement in it, `PRAGMA foreign_key_check` before the commit (a row fails the migration),
-/// and `PRAGMA foreign_keys = ON` after the transaction ends, on success and on failure.
+/// Runs statements as the runner does, through its own procedure ([`run_statements`]).
 fn apply(conn: &Connection, statements: &[String]) -> Result<(), String> {
-    conn.execute_batch("PRAGMA foreign_keys = OFF").expect("off");
-    assert_eq!(foreign_keys(conn), 0, "foreign keys read as off before the transaction");
-    conn.execute_batch("BEGIN").expect("begin");
-    let result = (|| {
-        for statement in statements {
-            conn.execute_batch(statement).map_err(|e| format!("{statement}: {e}"))?;
+    let result = run_statements(conn, statements).map_err(|e| {
+        let mut text = e.to_string();
+        let mut source = std::error::Error::source(&e);
+        while let Some(cause) = source {
+            text.push_str(&format!(": {cause}"));
+            source = cause.source();
         }
-        assert_eq!(foreign_keys(conn), 0, "foreign keys read as off inside the transaction");
-        let mut check = conn.prepare("PRAGMA foreign_key_check").expect("check");
-        let violations = check.query_map([], |r| r.get::<_, String>(0)).expect("rows").count();
-        if violations > 0 {
-            return Err(format!("foreign_key_check reports {violations} rows"));
-        }
-        Ok(())
-    })();
-    conn.execute_batch(if result.is_ok() { "COMMIT" } else { "ROLLBACK" }).expect("end");
-    conn.execute_batch("PRAGMA foreign_keys = ON").expect("on");
-    assert_eq!(foreign_keys(conn), 1, "foreign keys read as on after the transaction");
+        text
+    });
+    let on: i64 = conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0)).expect("pragma");
+    assert_eq!(on, 1, "foreign keys read as on after the transaction");
     result
 }
 
