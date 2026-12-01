@@ -259,16 +259,29 @@ pub async fn generate(args: &GenerateArgs) -> anyhow::Result<Outcome> {
     Ok(Outcome { code: 0, stdout, stderr })
 }
 
-/// Writes a new file in `dir`; an existing file is never overwritten.
+/// Writes a new file in `dir`; an existing file is never overwritten. The text goes to a temporary
+/// file first (its name does not end in `.sql`, so the runner ignores it), is synced, and is then
+/// linked to its name, which fails when the name exists. So a crash or a full disk never leaves a
+/// partial migration file. The temporary file is removed on every path.
 fn write_new(dir: &Path, file_name: &str, text: &str) -> anyhow::Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
     let target = dir.join(file_name);
+    let temporary = dir.join(format!(".{file_name}.{}.tmp", std::process::id()));
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&target)
-        .with_context(|| format!("cannot create {}", target.display()))?;
-    std::io::Write::write_all(&mut file, text.as_bytes()).with_context(|| format!("cannot write {}", target.display()))
+        .open(&temporary)
+        .with_context(|| format!("cannot create {}", temporary.display()))?;
+    let result = (|| {
+        std::io::Write::write_all(&mut file, text.as_bytes()).with_context(|| format!("cannot write {}", temporary.display()))?;
+        file.sync_all().with_context(|| format!("cannot write {}", temporary.display()))?;
+        std::fs::hard_link(&temporary, &target).with_context(|| format!("cannot create {}", target.display()))
+    })();
+    drop(file);
+    // This call made the temporary file, so it removes it; a failure to remove it is reported only when all else worked.
+    let removed = std::fs::remove_file(&temporary);
+    result?;
+    removed.with_context(|| format!("cannot remove the temporary file {}", temporary.display()))
 }
 
 /// Applies the new file on top of the current database and compares the package's tables with the
@@ -537,6 +550,22 @@ mod tests {
         assert_eq!(shell_word("notes.priority=<value>"), "'notes.priority=<value>'");
         assert_eq!(shell_word("notes.state=it's"), r"'notes.state=it'\''s'");
         assert_eq!(shell_flag("--backfill notes.state=a b"), "--backfill 'notes.state=a b'");
+    }
+
+    #[test]
+    fn write_new_never_overwrites_and_leaves_no_temporary_file() {
+        let dir = tempfile::tempdir().expect("dir");
+        std::fs::write(dir.path().join("0002_x.sql"), "old").expect("write");
+        assert!(write_new(dir.path(), "0002_x.sql", "new").is_err());
+        assert_eq!(std::fs::read_to_string(dir.path().join("0002_x.sql")).expect("read"), "old");
+        write_new(dir.path(), "0003_y.sql", "text").expect("written");
+        assert_eq!(std::fs::read_to_string(dir.path().join("0003_y.sql")).expect("read"), "text");
+        let mut names: Vec<String> = std::fs::read_dir(dir.path())
+            .expect("list")
+            .map(|entry| entry.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["0002_x.sql", "0003_y.sql"]);
     }
 
     #[test]
