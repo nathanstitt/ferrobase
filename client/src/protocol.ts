@@ -5,6 +5,7 @@ export type Row = Record<string, Scalar>
 
 export type Expr =
     | { field: string }
+    | { user: string }
     | { value: Scalar }
     | { eq: [Expr, Expr] }
     | { ne: [Expr, Expr] }
