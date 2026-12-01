@@ -20,16 +20,19 @@ walkdir.workspace = true
 sha2.workspace = true
 # Bundles and minifies the plain CSS of the web build; `bundler` resolves `@import`.
 lightningcss = { workspace = true, features = ["bundler"] }
+# Tailwind CSS v4: the compile step (a Rust port of Tailwind's compiler) and the class-name scan.
+tailwind.workspace = true
+tailwind-scanner.workspace = true
+# uniwind's build code runs in QuickJS; its CSS AST crosses as JSON (`serde-content`: see uniwind.rs).
+rquickjs.workspace = true
+serde.workspace = true
+serde-content.workspace = true
 
 [dev-dependencies]
 # The in-process incremental build of the rolldown crate (`Bundler::incremental_write`) is behind this feature.
 rolldown = { workspace = true, features = ["experimental"] }
 oxc = { workspace = true, features = ["semantic", "transformer", "codegen"] }
 oxc_sourcemap.workspace = true
-tailwind-scanner.workspace = true
-serde-content.workspace = true
-serde.workspace = true
-rquickjs.workspace = true
 tokio.workspace = true
 ferrobase-data = { path = "../ferrobase-data" }
 ferrobase-js = { path = "../ferrobase-js" }

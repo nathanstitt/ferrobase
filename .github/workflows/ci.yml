@@ -32,7 +32,7 @@ jobs:
               working-directory: example
             - run: pnpm install --frozen-lockfile
               working-directory: e2e
-            # uniwind and Tailwind for the uniwind adapter check in crates/ferrobase-build/tests/facts.rs.
+            # uniwind and Tailwind for the uniwind adapter check in crates/ferrobase-build/tests/tailwind.rs (and its browser test).
             - run: pnpm install --frozen-lockfile
               working-directory: crates/ferrobase-build/tests/fixture-uniwind
             - run: cargo test --workspace

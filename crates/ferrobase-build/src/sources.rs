@@ -1,5 +1,6 @@
 //! The one rule for every file whose bytes the web build copies or inlines: an asset import from code,
-//! `?url`, `.json` and `.txt` modules, a CSS `@import` and a CSS `url()` target.
+//! `?url`, `.json` and `.txt` modules, a CSS `@import`, a CSS `url()` target, and the file reads of
+//! build code (Tailwind's `@import`s, and uniwind's build code in QuickJS: [`check_build_read`]).
 //!
 //! The path is made canonical (symlinks followed, the case on disk), then it must be:
 //!
@@ -157,6 +158,42 @@ pub(crate) fn check_read(app: &Path, importer: &Path, specifier: &str, target: &
         "is outside the importing package's root; a package may read its own files, and another package's files by that package's name"
     };
     Err(Refusal { path: display(app, &canonical), reason: reason.into() })
+}
+
+/// Checks a read that build code in QuickJS asks for (`crate::uniwind`): the canonical path must be
+/// inside the app directory (not a hidden file or directory, except pnpm's `.pnpm`), or inside the root of a package of the app's `node_modules` (made
+/// canonical, so a linked package's real root counts). Returns the canonical path.
+///
+/// # Errors
+///
+/// A [`Refusal`] when the path does not exist or is elsewhere.
+pub(crate) fn check_build_read(app: &Path, path: &Path) -> Result<PathBuf, Refusal> {
+    let canonical = path.canonicalize().map_err(|_| Refusal { path: display(app, &normalize(path)), reason: "does not exist".into() })?;
+    // A hidden file of the app (`.env`, `.git/`) is never build input; pnpm's store directory is.
+    let hidden = canonical.strip_prefix(app).is_ok_and(|rest| {
+        rest.components().any(|c| {
+            let name = c.as_os_str().to_string_lossy();
+            name.starts_with('.') && name != ".pnpm"
+        })
+    });
+    if hidden {
+        return Err(Refusal { path: display(app, &canonical), reason: "is a hidden file of the app; build code does not read it".into() });
+    }
+    if canonical.starts_with(app) {
+        return Ok(canonical);
+    }
+    // A linked package: the path through the app's node_modules names the package.
+    let through_modules = normalize(path).strip_prefix(app.join("node_modules")).ok().and_then(|rest| {
+        let name = rest.to_string_lossy().replace('\\', "/");
+        package_name(&name).and_then(|name| named_package_root(app, name))
+    });
+    if through_modules.is_some_and(|root| canonical.starts_with(root)) {
+        return Ok(canonical);
+    }
+    Err(Refusal {
+        path: display(app, &canonical),
+        reason: "is outside the app directory and its node_modules packages; build code may read nothing else".into(),
+    })
 }
 
 #[cfg(test)]

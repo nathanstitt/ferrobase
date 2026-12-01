@@ -28,6 +28,8 @@ use crate::public::copy_public;
 use crate::resolve::{Tsconfig, explain_unresolved, web_resolve_options};
 use crate::routes::{RouteScan, chunk_name, route_table_files, route_table_module, scan_routes};
 use crate::sources::{Refusal, check_read, display, path_from};
+use crate::tailwind::{self, TAILWIND_VERSION, check_version};
+use crate::uniwind::Uniwind;
 
 const ENTRY: &str = "virtual:one-entry";
 const ENTRY_RESOLVED: &str = "\0virtual:one-entry";
@@ -99,6 +101,8 @@ fn app_name(app: &Path) -> String {
 #[derive(Debug)]
 struct OneEntryPlugin {
     app: PathBuf,
+    /// The app's uniwind setup, when it lists uniwind: its resolver rule and its `config.js` suffix apply.
+    uniwind: Option<Uniwind>,
     /// The source of `virtual:one-entry`: One's route table and `createApp`.
     entry_code: String,
     /// The assets of this build, imported from code.
@@ -176,6 +180,39 @@ impl OneEntryPlugin {
             ));
         }
         Ok(())
+    }
+
+    /// uniwind's resolver rule on the web (its Vite plugin, `resolveId` and the `react-native` alias):
+    /// `react-native` is uniwind's web components, except from uniwind's own `dist`, where it is
+    /// `react-native-web`; react-native-web's own `./createOrderedCSSStyleSheet` import is uniwind's
+    /// version of the file. `None` when the rule does not apply (no uniwind, or another import).
+    async fn uniwind_rule(
+        &self,
+        ctx: &PluginContext,
+        importer: &str,
+        args: &HookResolveIdArgs<'_>,
+    ) -> Result<Option<String>, anyhow::Error> {
+        let Some(uniwind) = &self.uniwind else { return Ok(None) };
+        let importer_path = importer.replace('\\', "/");
+        let stylesheet = args.specifier == "./createOrderedCSSStyleSheet"
+            || args.specifier.replace('\\', "/").ends_with("react-native-web/dist/exports/StyleSheet/dom/createOrderedCSSStyleSheet.js");
+        if stylesheet && importer_path.contains("react-native-web/dist/exports/StyleSheet") {
+            return Ok(Some(uniwind.ordered_stylesheet().display().to_string()));
+        }
+        if args.specifier != "react-native" {
+            return Ok(None);
+        }
+        if !uniwind.is_own_dist(importer) {
+            return Ok(Some(uniwind.components().display().to_string()));
+        }
+        let options = PluginContextResolveOptions { import_kind: args.kind, skip_self: true, ..Default::default() };
+        match ctx.resolve("react-native-web", Some(importer), Some(options)).await? {
+            Ok(resolved) => Ok(Some(resolved.id.to_string())),
+            Err(_) => Err(anyhow::anyhow!(
+                "{}: cannot resolve react-native-web, which uniwind's web components need",
+                display(&self.app, Path::new(importer))
+            )),
+        }
     }
 
     /// Records an import of a file that the read rule refuses (`crate::sources`) and makes the hook fail.
@@ -287,6 +324,9 @@ impl Plugin for OneEntryPlugin {
         if args.specifier == SERVER_MODULE {
             return Err(self.refuse(importer, args.specifier));
         }
+        if let Some(id) = self.uniwind_rule(ctx, importer, args).await? {
+            return Ok(Some(HookResolveIdOutput::from_id(id)));
+        }
         let app_code = is_app_code(&self.app, importer);
         self.check_specifier(importer, args.specifier)?;
         let options = PluginContextResolveOptions { import_kind: args.kind, skip_self: true, ..Default::default() };
@@ -367,6 +407,9 @@ impl Plugin for OneEntryPlugin {
                 let file = relative(&self.app, Path::new(args.id));
                 self.env_report.lock().unwrap_or_else(std::sync::PoisonError::into_inner).add(&file, &uses, &self.defined);
             }
+        }
+        if let Some(suffix) = self.uniwind.as_ref().and_then(|u| u.config_suffix(args.id)) {
+            return Ok(Some(HookTransformOutput { code: Some(format!("{}{suffix}", args.code)), ..Default::default() }));
         }
         const SERVER_IMPORT: &str = "import { AsyncLocalStorage } from \"node:async_hooks\"";
         if !args.id.contains("one-server-only") || !args.code.contains(SERVER_IMPORT) {
@@ -539,15 +582,19 @@ fn route_chunk_names(app: &Path, scan: &RouteScan) -> BTreeMap<String, String> {
     names
 }
 
-async fn bundle(
-    app: &Path,
-    out: &Path,
+/// What one web build reads, the same for both bundle runs (with and without shimmed exports).
+struct BuildInputs<'a> {
+    app: &'a Path,
+    out: &'a Path,
     minify: bool,
-    shim: bool,
-    scan: &RouteScan,
-    tsconfig: Option<&Tsconfig>,
-    public: &PublicEnv,
-) -> Result<Result<Bundled, Vec<BuildDiagnostic>>, BuildError> {
+    scan: &'a RouteScan,
+    tsconfig: Option<&'a Tsconfig>,
+    public: &'a PublicEnv,
+    uniwind: Option<&'a Uniwind>,
+}
+
+async fn bundle(inputs: &BuildInputs<'_>, shim: bool) -> Result<Result<Bundled, Vec<BuildDiagnostic>>, BuildError> {
+    let BuildInputs { app, out, minify, scan, tsconfig, public, uniwind } = *inputs;
     clear_output(out)?;
     let assets = Arc::new(AssetSink::new(out));
     let css_files = Arc::new(Mutex::new(BTreeSet::new()));
@@ -559,6 +606,7 @@ async fn bundle(
     let defines = client_defines(&app_name(app), public);
     let plugin = Pluginable::new(OneEntryPlugin {
         app: app.to_path_buf(),
+        uniwind: uniwind.cloned(),
         entry_code: route_table_module(&scan.routes),
         assets: assets.clone(),
         css_files: css_files.clone(),
@@ -679,11 +727,14 @@ async fn build_web_in_span(app: &Path, out: &Path, minify: bool, env: &BuildEnv)
     let public = PublicEnv::load(app, env)?;
     tracing::debug!(routes = scan.routes.len(), files = route_table_files(&scan.routes).len(), "routes");
     let mut warnings = scan.warnings.clone();
-    let bundled = match bundle(app, &out, minify, false, &scan, tsconfig.as_ref(), &public).await? {
+    let uniwind = Uniwind::detect(app)?;
+    let inputs =
+        BuildInputs { app, out: &out, minify, scan: &scan, tsconfig: tsconfig.as_ref(), public: &public, uniwind: uniwind.as_ref() };
+    let bundled = match bundle(&inputs, false).await? {
         Ok(bundled) => bundled,
         Err(errors) if errors.iter().all(|d| is_dependency_missing_export(d, app)) => {
             warnings.extend(errors.iter().map(|d| describe(d, app)));
-            bundle(app, &out, minify, true, &scan, tsconfig.as_ref(), &public).await?.map_err(|errors| failure(&errors, app))?
+            bundle(&inputs, true).await?.map_err(|errors| failure(&errors, app))?
         }
         Err(errors) => return Err(failure(&errors, app)),
     };
@@ -706,8 +757,11 @@ async fn build_web_in_span(app: &Path, out: &Path, minify: bool, env: &BuildEnv)
     files.extend(chunk_names.iter().map(|name| format!("assets/{name}")));
     // One stylesheet for the whole app, in import order; none when no CSS is imported.
     let css_files: Vec<PathBuf> = bundled.css_files.iter().map(|f| canonical(f)).collect();
+    // Tailwind entries become their compiled CSS, at their place in the stylesheet.
+    let (compiled, style_warnings) = tailwind_styles(app, &css_files, uniwind.as_ref(), minify).await?;
+    warnings.extend(style_warnings);
     let mut stylesheets = Vec::new();
-    if let Some(sheet) = css::bundle_css(app, &css_files, minify, &bundled.assets)? {
+    if let Some(sheet) = css::bundle_css(app, &css_files, &compiled, minify, &bundled.assets)? {
         let name = bundled.assets.emit_bytes("app", "css", sheet.0.as_bytes())?;
         stylesheets.push(format!("assets/{name}"));
     }
@@ -719,6 +773,100 @@ async fn build_web_in_span(app: &Path, out: &Path, minify: bool, env: &BuildEnv)
     files.sort();
     files.dedup();
     Ok(WebOutput { files, stylesheets, public_files, warnings, public_env: public.pairs() })
+}
+
+/// The CSS that the build makes for one Tailwind entry, before it joins the app's stylesheet.
+#[derive(Debug)]
+pub struct EntryCss {
+    /// The CSS.
+    pub css: String,
+    /// The console lines of uniwind's build code, as warnings.
+    pub warnings: Vec<String>,
+}
+
+/// The CSS of the Tailwind entry `entry` of `app`, as the web build makes it before the CSS step joins
+/// it to the app's stylesheet: with uniwind's adapter when the app lists uniwind and the file has
+/// `@import "uniwind"`, else Tailwind alone. `tests/tailwind.rs` compares it with uniwind's Vite build.
+///
+/// # Errors
+///
+/// As `build_web` for the styles: a version or setup error of uniwind, a Tailwind error, a refused read.
+pub async fn tailwind_entry_css(app: &Path, entry: &Path, minify: bool) -> Result<EntryCss, BuildError> {
+    let app = app.canonicalize().map_err(|source| BuildError::AppDir { path: app.to_path_buf(), source })?;
+    let entry = entry.canonicalize().map_err(io("read", entry))?;
+    let uniwind = Uniwind::detect(&app)?;
+    let (mut compiled, warnings) = tailwind_styles(&app, std::slice::from_ref(&entry), uniwind.as_ref(), minify).await?;
+    let css = compiled.remove(&entry).ok_or_else(|| BuildError::Tailwind {
+        file: display(&app, &entry),
+        reason: "the file has no @import \"tailwindcss\" or \"uniwind\"".into(),
+    })?;
+    Ok(EntryCss { css, warnings })
+}
+
+/// The Tailwind entries among `css_files` (canonical, in import order) and their CSS: the file with
+/// `@import "uniwind"` through the uniwind adapter (when the app lists uniwind it must have exactly one),
+/// each other file with `@import "tailwindcss"` through Tailwind alone. An app with neither gets an empty
+/// map and no Tailwind work. Also uniwind's console lines, as warnings.
+async fn tailwind_styles(
+    app: &Path,
+    css_files: &[PathBuf],
+    uniwind: Option<&Uniwind>,
+    minify: bool,
+) -> Result<(BTreeMap<PathBuf, String>, Vec<String>), BuildError> {
+    let mut uniwind_entries = Vec::new();
+    let mut plain_entries = Vec::new();
+    for file in css_files {
+        // A file that cannot be read is the CSS step's error, with its message.
+        let Ok(text) = std::fs::read_to_string(file) else { continue };
+        if tailwind::imports_package(&text, "uniwind") {
+            uniwind_entries.push(file.clone());
+        } else if tailwind::imports_package(&text, "tailwindcss") {
+            plain_entries.push(file.clone());
+        }
+    }
+    let mut compiled = BTreeMap::new();
+    let mut warnings = Vec::new();
+    match (uniwind, uniwind_entries.as_slice()) {
+        (None, [first, ..]) => {
+            return Err(BuildError::Uniwind {
+                reason: format!(
+                    "{} has @import \"uniwind\", but the app's package.json does not list uniwind in its dependencies",
+                    display(app, first)
+                ),
+            });
+        }
+        (Some(_), []) => {
+            return Err(BuildError::Uniwind {
+                reason: "the app's package.json lists uniwind, but no CSS file that the app imports has @import \"uniwind\"; import the CSS entry (with @import \"tailwindcss\" and @import \"uniwind\") from app/_layout.tsx".into(),
+            });
+        }
+        (Some(adapter), [entry]) => {
+            let started = std::time::Instant::now();
+            let css = adapter.web_css(app, entry, minify).await?;
+            let file = display(app, entry);
+            tracing::debug!(file, ms = started.elapsed().as_millis(), "uniwind and Tailwind");
+            warnings.extend(css.warnings);
+            compiled.insert(entry.clone(), css.css);
+        }
+        (Some(_), [first, second, ..]) => {
+            return Err(BuildError::Uniwind {
+                reason: format!(
+                    "two CSS files have @import \"uniwind\" ({} and {}); uniwind has one CSS entry",
+                    display(app, first),
+                    display(app, second)
+                ),
+            });
+        }
+        (None, []) => {}
+    }
+    if !plain_entries.is_empty() {
+        check_version(app, "tailwindcss", TAILWIND_VERSION)?;
+    }
+    for entry in plain_entries {
+        let css = tailwind::plain_css(app, &entry, minify)?;
+        compiled.insert(entry, css);
+    }
+    Ok((compiled, warnings))
 }
 
 /// The canonical form of a path, or the path as it is when it cannot be made canonical.

@@ -158,6 +158,46 @@ pub enum BuildError {
         /// Why.
         reason: String,
     },
+    /// The app uses Tailwind or uniwind, and a package that it needs is not in its `node_modules`.
+    #[error("the package {package} is not installed in the app's node_modules; install it (the build reads its files)")]
+    PackageMissing {
+        /// The package name.
+        package: String,
+    },
+    /// The installed version of uniwind or tailwindcss is not the one that the build supports: the
+    /// adapter depends on that version's files.
+    #[error("{package} {installed} is installed, but this build supports {package} {supported} only; install {package}@{supported}")]
+    UnsupportedVersion {
+        /// The package name.
+        package: String,
+        /// The installed version (empty when its `package.json` has none).
+        installed: String,
+        /// The supported version.
+        supported: String,
+    },
+    /// A Tailwind entry (a CSS file with `@import "tailwindcss"`) cannot be compiled.
+    #[error("{file}: Tailwind: {reason}")]
+    Tailwind {
+        /// The CSS entry, relative to the app.
+        file: String,
+        /// What is wrong.
+        reason: String,
+    },
+    /// The uniwind setup of the app is not valid, or uniwind's build code asked for what it does not get.
+    #[error("uniwind: {reason}")]
+    Uniwind {
+        /// What is wrong.
+        reason: String,
+    },
+    /// Build code in QuickJS (uniwind's) failed.
+    #[error("uniwind's build code failed in step \"{step}\"")]
+    BuildScript {
+        /// The step that ran.
+        step: &'static str,
+        /// The failure.
+        #[source]
+        source: crate::ScriptError,
+    },
     /// A file under `public/` that the build cannot copy as it is.
     #[error("public/{path}: {reason}")]
     Public {

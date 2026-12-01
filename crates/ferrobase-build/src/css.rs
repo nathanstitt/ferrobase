@@ -16,7 +16,10 @@
 //!
 //! A file that the CSS reads (`@import`, `url()`) must be inside the app directory or under a
 //! `node_modules` directory: the build never copies other files of the machine into the output.
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 use lightningcss::{
     bundler::{Bundler, FileProvider, ResolveResult, SourceProvider},
@@ -73,6 +76,8 @@ struct Provider<'a> {
     entry_path: PathBuf,
     entry_source: String,
     files: &'a [PathBuf],
+    /// Files whose text the build made (a compiled Tailwind entry), served in place of the disk.
+    compiled: &'a BTreeMap<PathBuf, String>,
     disk: FileProvider,
     packages: Resolver,
 }
@@ -83,6 +88,9 @@ impl SourceProvider for Provider<'_> {
     fn read<'a>(&'a self, file: &Path) -> Result<&'a str, ProviderError> {
         if file == self.entry_path {
             return Ok(&self.entry_source);
+        }
+        if let Some(text) = self.compiled.get(file) {
+            return Ok(text);
         }
         // Every path here came from `resolve`, which applied the read rule; the entry's files were checked
         // when code imported them.
@@ -169,14 +177,22 @@ fn error_at(app: &Path, file: &str, line: usize, column: usize, message: impl In
 /// What the CSS step made: the stylesheet text, or `None` when the files hold no rule.
 pub(crate) struct Stylesheet(pub(crate) String);
 
-/// Bundles `files` (canonical paths, in import order) into one stylesheet. Returns `None` for no
+/// Bundles `files` (canonical paths, in import order) into one stylesheet. A file in `compiled` (a
+/// Tailwind entry) gives its compiled CSS in place of its text, at its place; `url()` and minification
+/// then apply to it as to any file. Returns `None` for no
 /// files, or for files that print to nothing.
 ///
 /// # Errors
 ///
 /// `BuildError::Css` for a syntax error, an `@import` that does not resolve and a `url()` that names a
 /// missing file, a file outside the app or a type that is no asset.
-pub(crate) fn bundle_css(app: &Path, files: &[PathBuf], minify: bool, sink: &AssetSink) -> Result<Option<Stylesheet>, BuildError> {
+pub(crate) fn bundle_css(
+    app: &Path,
+    files: &[PathBuf],
+    compiled: &BTreeMap<PathBuf, String>,
+    minify: bool,
+    sink: &AssetSink,
+) -> Result<Option<Stylesheet>, BuildError> {
     if files.is_empty() {
         return Ok(None);
     }
@@ -186,6 +202,7 @@ pub(crate) fn bundle_css(app: &Path, files: &[PathBuf], minify: bool, sink: &Ass
         entry_path: app.join(ENTRY_NAME),
         entry_source,
         files,
+        compiled,
         disk: FileProvider::new(),
         packages: Resolver::new(ResolveOptions {
             extensions: vec![".css".into()],

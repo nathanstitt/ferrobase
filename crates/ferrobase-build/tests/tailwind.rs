@@ -1,0 +1,360 @@
+//! Tailwind CSS v4 and the uniwind adapter in the web build (design, section 5 step 5 and section 11
+//! risk 3).
+//!
+//! The reference is the CSS of uniwind's own Vite plugin for `tests/fixture-uniwind`, checked in under
+//! `tests/fixture-uniwind-expected/` and made by `tools/regenerate-uniwind-expected.mjs` (Node; a developer
+//! runs it, never a test). The compile step of the build is the Rust `tailwind` crate; the first test is
+//! the comparison that decided it, and it re-checks every later version of the crate.
+//!
+//! The fixture needs its own `node_modules` (`pnpm install --frozen-lockfile` in it). For a whole One
+//! build, `one_app` makes a copy with the example's `node_modules` and uniwind and tailwindcss added.
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    time::Instant,
+};
+
+use ferrobase_build::BuildError;
+
+fn manifest_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf()
+}
+
+fn fixture() -> PathBuf {
+    let dir = manifest_dir().join("tests/fixture-uniwind");
+    assert!(dir.join("node_modules/uniwind").is_dir(), "{} has no node_modules: run `pnpm install --frozen-lockfile` in it", dir.display());
+    dir
+}
+
+fn expected(file: &str) -> String {
+    std::fs::read_to_string(manifest_dir().join("tests/fixture-uniwind-expected").join(file)).unwrap()
+}
+
+fn write(root: &Path, name: &str, text: &str) {
+    let file = root.join(name);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(file, text).unwrap();
+}
+
+/// Copies `from` to `to`, without any `node_modules` directory.
+fn copy_tree(from: &Path, to: &Path) {
+    for entry in walkdir::WalkDir::new(from).into_iter().filter_entry(|e| e.file_name() != "node_modules") {
+        let entry = entry.unwrap();
+        let target = to.join(entry.path().strip_prefix(from).unwrap());
+        if entry.file_type().is_dir() {
+            std::fs::create_dir_all(&target).unwrap();
+        } else {
+            std::fs::copy(entry.path(), &target).unwrap();
+        }
+    }
+}
+
+/// A `node_modules` directory in `app` with a link to each entry of the example's.
+fn example_modules(app: &Path) {
+    let modules = app.join("node_modules");
+    std::fs::create_dir_all(&modules).unwrap();
+    for entry in std::fs::read_dir(manifest_dir().join("../../example/node_modules")).unwrap() {
+        let entry = entry.unwrap();
+        std::os::unix::fs::symlink(entry.path(), modules.join(entry.file_name())).unwrap();
+    }
+}
+
+/// A copy of `tests/fixture-uniwind` that is a whole One app: the example's `node_modules`, a copy of
+/// uniwind (its real path must be inside the app, so that its `react` and `react-native-web` resolve
+/// from the app), and links to tailwindcss and uniwind's `culori`.
+fn one_app() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path().join("app");
+    copy_tree(&fixture(), &app);
+    example_modules(&app);
+    let source = fixture().join("node_modules");
+    copy_tree(&source.join("uniwind"), &app.join("node_modules/uniwind"));
+    for name in ["tailwindcss", "culori"] {
+        std::os::unix::fs::symlink(source.join(name), app.join("node_modules").join(name)).unwrap();
+    }
+    dir
+}
+
+fn app_of(dir: &tempfile::TempDir) -> PathBuf {
+    dir.path().join("app")
+}
+
+/// Every file under `out` as text, sorted by path.
+fn read_all(out: &Path) -> Vec<(String, String)> {
+    let mut files: Vec<(String, String)> = walkdir::WalkDir::new(out)
+        .into_iter()
+        .map(Result::unwrap)
+        .filter(|e| e.file_type().is_file())
+        .map(|e| {
+            (
+                e.path().strip_prefix(out).unwrap().to_string_lossy().into_owned(),
+                String::from_utf8_lossy(&std::fs::read(e.path()).unwrap()).into_owned(),
+            )
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+async fn build(app: &Path) -> Result<(ferrobase_build::WebOutput, Vec<(String, String)>, tempfile::TempDir), BuildError> {
+    let out = tempfile::tempdir().unwrap();
+    let output = ferrobase_build::build_web(app, out.path(), true, &BTreeMap::new()).await?;
+    let files = read_all(out.path());
+    Ok((output, files, out))
+}
+
+fn stylesheet(output: &ferrobase_build::WebOutput, files: &[(String, String)]) -> String {
+    assert_eq!(output.stylesheets.len(), 1, "{:?}", output.stylesheets);
+    files.iter().find(|(n, _)| *n == output.stylesheets[0]).unwrap().1.clone()
+}
+
+// The compile step, and the adapter against uniwind's own Vite build.
+
+/// The comparison of the design's section 11 (risk 3): the adapter with the Rust `tailwind` crate as
+/// Tailwind's compile step gives the CSS of uniwind's Vite plugin, byte for byte, minified and not.
+/// The fixture has uniwind's light and dark themes, two of its own, dark mode by the system setting,
+/// theme, hover, active and breakpoint variants, and each of uniwind's CSS functions (`hairlineWidth`,
+/// `pixelRatio`, `fontScale`, `platform-color`: its `Function` visitors).
+#[tokio::test]
+async fn the_adapter_with_the_rust_compile_step_gives_the_css_of_uniwinds_vite_build() {
+    let app = fixture();
+    for (minify, file) in [(false, "web.unminified.css"), (true, "web.css")] {
+        let started = Instant::now();
+        let css = ferrobase_build::tailwind_entry_css(&app, &app.join("global.css"), minify).await.unwrap();
+        eprintln!("{file}: Tailwind and uniwind step {} ms", started.elapsed().as_millis());
+        std::fs::write(Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("uniwind-{file}")), &css.css).unwrap();
+        assert!(
+            css.css == expected(file),
+            "{file} differs: diff target/tmp/uniwind-{file} crates/ferrobase-build/tests/fixture-uniwind-expected/{file}"
+        );
+        assert_eq!(css.warnings, Vec::<String>::new());
+    }
+}
+
+#[tokio::test]
+async fn two_runs_give_the_same_bytes_and_no_path_of_the_machine() {
+    let app = fixture();
+    let first = ferrobase_build::tailwind_entry_css(&app, &app.join("global.css"), true).await.unwrap().css;
+    let second = ferrobase_build::tailwind_entry_css(&app, &app.join("global.css"), true).await.unwrap().css;
+    assert_eq!(first, second);
+    let root = manifest_dir().join("../..").canonicalize().unwrap();
+    assert!(!first.contains(&*root.to_string_lossy()));
+    assert!(!first.contains("/Users/") && !first.contains("/home/"), "a path in the CSS");
+}
+
+// Versions.
+
+/// An app whose `node_modules` has a stand-in `package` of `version` beside the real other package.
+fn app_with_version(package: &str, version: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path().join("app");
+    write(&app, "package.json", "{\"name\": \"v\", \"dependencies\": {\"uniwind\": \"*\", \"tailwindcss\": \"*\"}}");
+    write(&app, "app/_layout.tsx", "import '../global.css'\nexport default function L() { return null }\n");
+    write(&app, "global.css", "@import 'tailwindcss';\n@import 'uniwind';\n");
+    write(&app, "node_modules/one/package.json", "{\"name\": \"one\", \"main\": \"index.js\"}");
+    write(&app, "node_modules/one/index.js", "export function createApp() {}\nexport function registerPreloadedRoute() {}\n");
+    let source = fixture().join("node_modules");
+    for name in ["uniwind", "tailwindcss"] {
+        if name == package {
+            write(&app, &format!("node_modules/{name}/package.json"), &format!("{{\"name\": \"{name}\", \"version\": \"{version}\"}}"));
+        } else {
+            std::fs::create_dir_all(app.join("node_modules")).unwrap();
+            std::os::unix::fs::symlink(source.join(name), app.join("node_modules").join(name)).unwrap();
+        }
+    }
+    dir
+}
+
+#[tokio::test]
+async fn another_uniwind_or_tailwind_version_is_an_error_that_names_both_versions() {
+    for (package, installed, supported) in [("uniwind", "1.13.0", "1.14.0"), ("tailwindcss", "4.2.0", "4.3.5")] {
+        let dir = app_with_version(package, installed);
+        let error = build(&app_of(&dir)).await.unwrap_err();
+        assert!(
+            matches!(&error, BuildError::UnsupportedVersion { package: p, installed: i, supported: s } if p == package && i == installed && s == supported),
+            "{error}"
+        );
+        let text = error.to_string();
+        assert!(text.contains(installed) && text.contains(supported), "{text}");
+    }
+}
+
+// Activation.
+
+/// An app with a stand-in `one` package, the given files and links to the fixture's tailwindcss (and
+/// uniwind when `with_uniwind`).
+fn small_app(files: &[(&str, &str)], with_uniwind: bool) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path().join("app");
+    write(&app, "node_modules/one/package.json", "{\"name\": \"one\", \"main\": \"index.js\"}");
+    write(&app, "node_modules/one/index.js", "export function createApp() {}\nexport function registerPreloadedRoute() {}\n");
+    let source = fixture().join("node_modules");
+    std::os::unix::fs::symlink(source.join("tailwindcss"), app.join("node_modules/tailwindcss")).unwrap();
+    if with_uniwind {
+        std::os::unix::fs::symlink(source.join("uniwind"), app.join("node_modules/uniwind")).unwrap();
+    }
+    for (name, text) in files {
+        write(&app, name, text);
+    }
+    dir
+}
+
+const LAYOUT_WITH_CSS: &str = "import '../global.css'\nexport default function L() { return null }\n";
+
+#[tokio::test]
+async fn an_app_that_does_not_list_uniwind_does_not_touch_it() {
+    // A broken uniwind in node_modules (another version) does not matter when package.json does not list it.
+    let dir = small_app(
+        &[
+            ("package.json", "{\"name\": \"plain\"}"),
+            ("app/index.tsx", "export default function P() { return null }\n"),
+            ("node_modules/uniwind/package.json", "{\"name\": \"uniwind\", \"version\": \"0.0.1\"}"),
+        ],
+        false,
+    );
+    let (output, files, _out) = build(&app_of(&dir)).await.unwrap();
+    assert!(output.stylesheets.is_empty());
+    assert_eq!(output.warnings, Vec::<String>::new());
+    assert!(files.iter().all(|(_, text)| !text.contains("__reinit")));
+}
+
+#[tokio::test]
+async fn uniwind_needs_one_css_entry_and_a_css_entry_needs_uniwind_listed() {
+    let listed = "{\"name\": \"u\", \"dependencies\": {\"uniwind\": \"1.14.0\", \"tailwindcss\": \"4.3.5\"}}";
+    // Listed, but no imported CSS has `@import "uniwind"`.
+    let dir = small_app(&[("package.json", listed), ("app/index.tsx", "export default function P() { return null }\n")], true);
+    let error = build(&app_of(&dir)).await.unwrap_err();
+    assert!(matches!(&error, BuildError::Uniwind { reason } if reason.contains("@import \"uniwind\"")), "{error}");
+    // A CSS file with `@import "uniwind"` in an app that does not list it.
+    let dir = small_app(
+        &[
+            ("package.json", "{\"name\": \"u\"}"),
+            ("app/_layout.tsx", LAYOUT_WITH_CSS),
+            ("global.css", "@import 'tailwindcss';\n@import 'uniwind';\n"),
+        ],
+        true,
+    );
+    let error = build(&app_of(&dir)).await.unwrap_err();
+    assert!(
+        matches!(&error, BuildError::Uniwind { reason } if reason.contains("global.css") && reason.contains("package.json")),
+        "{error}"
+    );
+    // Options that uniwind's plugin does not have, and a theme name that is no identifier.
+    for options in ["{\"cssEntryFile\": \"./x.css\"}", "{\"extraThemes\": [\"a'b\"]}"] {
+        let manifest = format!("{{\"name\": \"u\", \"dependencies\": {{\"uniwind\": \"1\"}}, \"uniwind\": {options}}}");
+        let dir =
+            small_app(&[("package.json", &manifest), ("app/_layout.tsx", LAYOUT_WITH_CSS), ("global.css", "@import 'uniwind';\n")], true);
+        let error = build(&app_of(&dir)).await.unwrap_err();
+        assert!(matches!(&error, BuildError::Uniwind { .. }), "{options}: {error}");
+    }
+}
+
+/// Plain Tailwind v4 (no uniwind) comes out of the same compile step: the classes of `app/`, `lib/` and
+/// `packages/`, not those of `node_modules` unless an `@source` names the package.
+#[tokio::test]
+async fn plain_tailwind_compiles_the_classes_of_the_app_sources() {
+    let files = [
+        ("package.json", "{\"name\": \"plain\", \"dependencies\": {\"tailwindcss\": \"4.3.5\"}}"),
+        ("app/_layout.tsx", LAYOUT_WITH_CSS),
+        ("app/index.tsx", "export default function P() { return 'bg-red-500' }\n"),
+        ("lib/a.ts", "export const a = 'text-center'\n"),
+        ("packages/notes/b.tsx", "export const b = 'font-bold'\n"),
+        ("scripts/c.ts", "export const c = 'italic'\n"),
+        ("node_modules/kit/index.js", "export const k = 'underline'\n"),
+        ("global.css", "@import 'tailwindcss';\n"),
+    ];
+    let dir = small_app(&files, false);
+    let (output, built, _out) = build(&app_of(&dir)).await.unwrap();
+    let css = stylesheet(&output, &built);
+    for class in [".bg-red-500", ".text-center", ".font-bold"] {
+        assert!(css.contains(class), "{class} is not in the CSS");
+    }
+    for class in [".italic", ".underline"] {
+        assert!(!css.contains(class), "{class} is in the CSS");
+    }
+    // `@source` adds a package; a source outside the app is an error.
+    write(&app_of(&dir), "global.css", "@import 'tailwindcss';\n@source './node_modules/kit';\n");
+    let (output, built, _out) = build(&app_of(&dir)).await.unwrap();
+    assert!(stylesheet(&output, &built).contains(".underline"));
+    write(&app_of(&dir), "global.css", "@import 'tailwindcss';\n@source '../elsewhere';\n");
+    let error = build(&app_of(&dir)).await.unwrap_err();
+    assert!(
+        matches!(&error, BuildError::Tailwind { file, reason } if file == "global.css" && reason.contains("outside the app")),
+        "{error}"
+    );
+}
+
+/// uniwind's build code reads only what the build grants: an `@import` of a file outside the app is
+/// refused (Tailwind's compile and uniwind's theme scan both read it).
+#[tokio::test]
+async fn a_css_entry_that_imports_a_file_outside_the_app_is_refused() {
+    let listed = "{\"name\": \"u\", \"dependencies\": {\"uniwind\": \"1.14.0\", \"tailwindcss\": \"4.3.5\"}}";
+    let dir = small_app(
+        &[
+            ("package.json", listed),
+            ("app/_layout.tsx", LAYOUT_WITH_CSS),
+            ("global.css", "@import 'tailwindcss';\n@import 'uniwind';\n@import '../outside.css';\n"),
+        ],
+        true,
+    );
+    write(dir.path(), "outside.css", ".marker-outside { color: red }\n");
+    let error = build(&app_of(&dir)).await.unwrap_err();
+    let text = error.to_string();
+    // uniwind's theme scan in QuickJS asks first; the host refuses the read.
+    assert!(matches!(&error, BuildError::Uniwind { reason } if reason.contains("does not grant")), "{text}");
+    assert!(text.contains("../outside.css") && !text.contains(&*dir.path().to_string_lossy()), "{text}");
+    // Without uniwind, Tailwind's compile refuses it.
+    let dir = small_app(
+        &[
+            ("package.json", "{\"name\": \"p\", \"dependencies\": {\"tailwindcss\": \"4.3.5\"}}"),
+            ("app/_layout.tsx", LAYOUT_WITH_CSS),
+            ("global.css", "@import 'tailwindcss';\n@import '../outside.css';\n"),
+        ],
+        false,
+    );
+    write(dir.path(), "outside.css", ".marker-outside { color: red }\n");
+    let error = build(&app_of(&dir)).await.unwrap_err();
+    let text = error.to_string();
+    assert!(matches!(&error, BuildError::Tailwind { file, .. } if file == "global.css"), "{text}");
+    assert!(text.contains("../outside.css") && !text.contains(&*dir.path().to_string_lossy()), "{text}");
+}
+
+// A whole One build with uniwind.
+
+/// The `react-native` rule of uniwind's Vite plugin: the app's `react-native` is uniwind's web
+/// components (they set `dataSet` from `className`), uniwind's own `react-native` is react-native-web,
+/// and react-native-web's ordered stylesheet is uniwind's (an `@layer rnw`). uniwind's `config.js` gets
+/// the app's themes. The stylesheet holds the adapter's CSS.
+#[tokio::test]
+async fn a_one_app_with_uniwind_gets_its_resolver_rule_its_themes_and_its_css() {
+    let dir = one_app();
+    let (output, files, _out) = build(&app_of(&dir)).await.unwrap_or_else(|e| panic!("{e}"));
+    let code: String = files.iter().filter(|(n, _)| n.ends_with(".js")).map(|(_, t)| t.as_str()).collect::<Vec<_>>().join("\n");
+    assert!(code.contains("dataSet"), "uniwind's components are not in the bundle");
+    assert!(code.contains("@layer rnw {}"), "uniwind's createOrderedCSSStyleSheet is not in the bundle");
+    // `Uniwind.__reinit(() => ({}), ['light', 'dark', 'ocean', 'forest'])`, minified.
+    let call = code.find("__reinit(()=>({}),[").map_or_else(|| panic!("no __reinit call"), |at| &code[at..(at + 80).min(code.len())]);
+    let names: Vec<&str> = call.split(['[', ']']).nth(1).unwrap_or_default().split(',').map(|n| n.trim_matches(['`', '"', '\''])).collect();
+    assert_eq!(names, ["light", "dark", "ocean", "forest"], "{call}");
+    let css = stylesheet(&output, &files);
+    for needle in [".ocean", ".forest", "prefers-color-scheme:dark", ".md\\:p-8", ".hover\\:bg-red-600", "border-width:1px"] {
+        assert!(css.contains(needle), "{needle} is not in the stylesheet");
+    }
+    assert_eq!(output.warnings, Vec::<String>::new());
+    // Two builds give the same bytes.
+    let (_, again, _out2) = build(&app_of(&dir)).await.unwrap();
+    assert_eq!(files, again);
+}
+
+/// Without uniwind, `react-native` is react-native-web as before: no uniwind component.
+#[tokio::test]
+async fn without_uniwind_react_native_is_react_native_web() {
+    let dir = one_app();
+    let app = app_of(&dir);
+    write(&app, "package.json", "{\"name\": \"plain\", \"type\": \"module\"}");
+    write(&app, "app/_layout.tsx", "import { Slot } from 'one'\nexport default function L() { return <Slot /> }\n");
+    write(&app, "app/index.tsx", "import { View } from 'react-native'\nexport default function P() { return <View /> }\n");
+    let (_, files, _out) = build(&app).await.unwrap_or_else(|e| panic!("{e}"));
+    let code: String = files.iter().filter(|(n, _)| n.ends_with(".js")).map(|(_, t)| t.as_str()).collect::<Vec<_>>().join("\n");
+    assert!(!code.contains("@layer rnw {}") && !code.contains("__reinit"));
+}

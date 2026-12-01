@@ -1,5 +1,5 @@
 // Writes the CSS that uniwind's own Vite plugin gives for crates/ferrobase-build/tests/fixture-uniwind,
-// the reference of the uniwind adapter's check (`cargo test -p ferrobase-build --test facts`).
+// the reference of the uniwind adapter's check (`cargo test -p ferrobase-build --test tailwind`).
 //
 // A developer tool: it needs Node and the fixture's node_modules (`pnpm install --frozen-lockfile` in the
 // fixture), and no build or test runs it. Run it from anywhere after a change of the pinned uniwind or
@@ -21,6 +21,8 @@ const load = (name, file) => import(pathToFileURL(join(fixture, 'node_modules', 
 const { build } = await load('vite', 'dist/node/index.js')
 const { default: tailwindcss } = await load('@tailwindcss/vite', 'dist/index.mjs')
 const { uniwind } = await load('uniwind', 'dist/vite/index.mjs')
+// The plugin's options, from the same place that Ferrobase reads them: the `uniwind` key of package.json.
+const { extraThemes = [] } = JSON.parse(readFileSync(join(fixture, 'package.json'), 'utf8')).uniwind ?? {}
 const version = (name) => JSON.parse(readFileSync(join(fixture, 'node_modules', name, 'package.json'), 'utf8')).version
 
 // uniwind reads its CSS entry relative to the working directory.
@@ -32,7 +34,7 @@ for (const [file, cssMinify] of [['web.css', true], ['web.unminified.css', false
         root: fixture,
         configFile: false,
         logLevel: 'warn',
-        plugins: [tailwindcss(), uniwind({ cssEntryFile: './global.css', extraThemes: ['ocean', 'forest'], dtsFile: join(outDir, 'uniwind-types.d.ts') })],
+        plugins: [tailwindcss(), uniwind({ cssEntryFile: './global.css', extraThemes, dtsFile: join(outDir, 'uniwind-types.d.ts') })],
         build: { outDir, emptyOutDir: true, cssMinify },
     })
     const assets = join(outDir, 'assets')

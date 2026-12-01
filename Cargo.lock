@@ -910,6 +910,7 @@ dependencies = [
  "serde-content",
  "serde_json",
  "sha2",
+ "tailwind",
  "tailwind-scanner",
  "tempfile",
  "thiserror",
@@ -4007,6 +4008,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "tailwind"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a11c3ed3494dc3a445bd575a1b8b137f4a53072d626315e8d2927e4587b1a11b"
+dependencies = [
+ "indexmap",
+ "rustc-hash",
 ]
 
 [[package]]

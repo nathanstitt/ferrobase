@@ -316,12 +316,20 @@
 @layer components;
 
 @layer utilities {
+  .w-ratio {
+    width: calc(24px*1px);
+  }
+
   .flex-1 {
     flex: 1;
   }
 
   .rounded-xl {
     border-radius: var(--radius-xl);
+  }
+
+  .border-hairline {
+    border-width: 1px;
   }
 
   .bg-red-500 {
@@ -336,9 +344,17 @@
     padding: calc(var(--spacing) * 4);
   }
 
+  .text-scaled {
+    font-size: calc(1.25*1rem);
+  }
+
   .font-bold {
     --tw-font-weight: var(--font-weight-bold);
     font-weight: var(--font-weight-bold);
+  }
+
+  .text-brand {
+    color: #2563eb;
   }
 
   .text-ink {
