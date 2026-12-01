@@ -1,5 +1,5 @@
 //! Which event, if any, a change is for one subscription.
-use ferrobase_data::{Change, Expr, Row, RowId, Scalar, User};
+use ferrobase_data::{Change, Expr, Row, RowId, User, Value};
 
 use crate::protocol::Event;
 
@@ -10,7 +10,7 @@ fn visible(read_rule: Option<&Expr>, filter: Option<&Expr>, user: &User, row: &R
 
 fn id_of(row: &Row) -> RowId {
     match row.get("id") {
-        Some(Scalar::Text(id)) => RowId::from(id.as_str()),
+        Some(Value::Text(id)) => RowId::from(id.as_str()),
         _ => RowId::default(),
     }
 }
@@ -31,17 +31,17 @@ pub fn event_for(read_rule: Option<&Expr>, filter: Option<&Expr>, user: &User, c
 
 #[cfg(test)]
 mod tests {
-    use ferrobase_data::{Change, Expr, Row, Scalar, User};
+    use ferrobase_data::{Change, CollectionName, Expr, Row, User, Value};
 
     use super::*;
     use crate::protocol::Event;
 
     fn note(private: bool, owner: &str, title: &str) -> Row {
         [
-            ("id".to_string(), Scalar::Text("n1".into())),
-            ("title".to_string(), Scalar::Text(title.into())),
-            ("private".to_string(), Scalar::Bool(private)),
-            ("owner".to_string(), Scalar::Text(owner.into())),
+            ("id".to_string(), Value::Text("n1".into())),
+            ("title".to_string(), Value::Text(title.into())),
+            ("private".to_string(), Value::Bool(private)),
+            ("owner".to_string(), Value::Text(owner.into())),
         ]
         .into()
     }
@@ -51,7 +51,7 @@ mod tests {
     }
 
     fn change(old: Option<Row>, new: Option<Row>) -> Change {
-        Change { collection: "notes".into(), old, new }
+        Change { collection: CollectionName::parse("notes/notes").unwrap(), old, new }
     }
 
     fn bob() -> User {
@@ -80,7 +80,7 @@ mod tests {
     fn an_update_of_a_visible_row_is_an_update_and_of_a_hidden_row_is_nothing() {
         let rule = read_rule();
         let update = event_for(Some(&rule), None, &bob(), &change(Some(note(false, "alice", "a")), Some(note(false, "alice", "b"))));
-        assert!(matches!(update, Some((Event::Update, Some(row), _)) if row["title"] == Scalar::Text("b".into())));
+        assert!(matches!(update, Some((Event::Update, Some(row), _)) if row["title"] == Value::Text("b".into())));
         assert!(event_for(Some(&rule), None, &bob(), &change(Some(note(true, "alice", "a")), Some(note(true, "alice", "b")))).is_none());
     }
 

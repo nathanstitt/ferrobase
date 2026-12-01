@@ -19,4 +19,4 @@ const wsUrl = `${scheme}://${location?.host ?? '127.0.0.1:4200'}/ws`
 
 export const connection = connect({ url: wsUrl, userId })
 
-export const notesCollection = createCollection(ferrobaseCollection<Note>({ connection, collection: 'notes' }))
+export const notesCollection = createCollection(ferrobaseCollection<Note>({ connection, collection: 'notes/notes' }))

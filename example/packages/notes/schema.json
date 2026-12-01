@@ -1,7 +1,13 @@
 {
+    "formatVersion": 1,
     "collections": {
         "notes": {
-            "fields": { "id": "text", "title": "text", "private": "bool", "owner": "text" },
+            "fields": {
+                "title": { "type": "text", "required": true },
+                "private": { "type": "bool", "required": true },
+                "owner": { "type": "text", "required": true }
+            },
+            "indexes": [],
             "rules": {
                 "read": { "or": [{ "eq": [{ "field": "private" }, { "value": false }] }, { "eq": [{ "field": "owner" }, { "user": "id" }] }] },
                 "create": { "eq": [{ "field": "owner" }, { "user": "id" }] },

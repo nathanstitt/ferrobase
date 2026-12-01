@@ -103,7 +103,7 @@ pub async fn serve(app_dir: &Path, data: &Path, port: u16) -> anyhow::Result<()>
         let migrations = package.dir.join("migrations");
         if migrations.is_dir() {
             let applied = database
-                .migrate(&package.name, &migrations)
+                .migrate(package.name.as_str(), &migrations)
                 .with_context(|| format!("the migrations of package \"{}\" failed", package.name))?;
             tracing::info!(package = %package.name, applied = applied.len(), "migrations done");
         }

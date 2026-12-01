@@ -36,7 +36,7 @@ describe('connection events on a fake socket', () => {
         if (!socket) throw new Error('no socket')
         socket.fireOpen()
         socket.receive({ t: 'ready', seq: 0 })
-        const result = connection.write([{ op: 'insert', collection: 'notes', row: note('n1', 'alice') }])
+        const result = connection.write([{ op: 'insert', collection: 'notes/notes', row: note('n1', 'alice') }])
         const sent = socket.frames().find((frame) => frame.t === 'write')
         socket.receive({ t: 'error', code: 'invalid_message', message: 'bad write', id: sent?.id })
         await expect(result).rejects.toSatisfy(
@@ -47,7 +47,7 @@ describe('connection events on a fake socket', () => {
     it('an error before open, with no close, rejects a queued write with offline and schedules one reconnect', async () => {
         vi.useFakeTimers()
         const { connection, sockets } = openFake()
-        const result = connection.write([{ op: 'insert', collection: 'notes', row: note('n1', 'alice') }])
+        const result = connection.write([{ op: 'insert', collection: 'notes/notes', row: note('n1', 'alice') }])
         const rejection = expect(result).rejects.toSatisfy((error: unknown) => error instanceof FerrobaseError && error.code === 'offline')
         first(sockets).fireError()
         await rejection

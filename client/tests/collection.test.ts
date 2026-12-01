@@ -30,7 +30,7 @@ describe('ferrobaseCollection', () => {
             status: () => real.status(),
             close: () => real.close(),
         }
-        return createCollection(ferrobaseCollection<Note>({ connection, collection: 'notes' }))
+        return createCollection(ferrobaseCollection<Note>({ connection, collection: 'notes/notes' }))
     }
 
     function everything(notes: ReturnType<typeof notesFor>) {
@@ -122,7 +122,7 @@ describe('ferrobaseCollection', () => {
             q.from({ note: alice }).where(({ note }) => eq(note.private, false))
         )
         await view.preload()
-        expect(subscribed).toEqual([{ collection: 'notes', where: { eq: [{ field: 'private' }, { value: false }] } }])
+        expect(subscribed).toEqual([{ collection: 'notes/notes', where: { eq: [{ field: 'private' }, { value: false }] } }])
     })
 
     it('an operator that cannot be translated fails with its name', async () => {

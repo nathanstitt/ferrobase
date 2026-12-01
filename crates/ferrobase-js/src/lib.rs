@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use ferrobase_data::{CollectionName, HookError, Hooks, Row, Scalar};
+use ferrobase_data::{CollectionName, HookError, Hooks, Row, Value as RowValue};
 use rquickjs::{Context, Ctx, Function, Runtime};
 use serde_json::Value;
 
@@ -169,13 +169,15 @@ impl HookRuntime {
     }
 }
 
+/// A package's `server.ts` names its hooks by the short name of the collection, as the bundle's
+/// `__ferrobaseHooks` table keeps them.
 impl Hooks for HookRuntime {
     fn before_create(&mut self, collection: &CollectionName, row: Row) -> Result<Row, HookError> {
-        self.call(collection.as_str(), "beforeCreate", &row, None)
+        self.call(collection.short(), "beforeCreate", &row, None)
     }
 
     fn before_update(&mut self, collection: &CollectionName, new: Row, old: &Row) -> Result<Row, HookError> {
-        self.call(collection.as_str(), "beforeUpdate", &new, Some(old))
+        self.call(collection.short(), "beforeUpdate", &new, Some(old))
     }
 }
 
@@ -188,17 +190,17 @@ fn parse_row(json: &str) -> Result<Row, String> {
     fields
         .into_iter()
         .map(|(name, value)| {
-            let scalar = match value {
-                Value::Null => Scalar::Null,
-                Value::Bool(b) => Scalar::Bool(b),
-                Value::String(text) => Scalar::Text(text),
+            let value = match value {
+                Value::Null => RowValue::Null,
+                Value::Bool(b) => RowValue::Bool(b),
+                Value::String(text) => RowValue::Text(text),
                 Value::Number(n) => match n.as_i64() {
-                    Some(int) => Scalar::Int(int),
-                    None => Scalar::Real(n.as_f64().ok_or_else(|| format!("{name} is not a usable number"))?),
+                    Some(int) => RowValue::Int(int),
+                    None => RowValue::Real(n.as_f64().ok_or_else(|| format!("{name} is not a usable number"))?),
                 },
                 Value::Array(_) | Value::Object(_) => return Err(format!("{name} must be a string, number, boolean or null")),
             };
-            Ok((name, scalar))
+            Ok((name, value))
         })
         .collect()
 }

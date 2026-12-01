@@ -88,8 +88,8 @@ A rule is a function from a row proxy to an expression. The builder calls it one
 
 Field options:
 
-- `required: true` gives `NOT NULL`. A field that is not required can hold `null`, and its TypeScript type includes `null`.
-- `default` is a literal of the field's type. It becomes the column `DEFAULT`, and the server uses it when an insert leaves the field out.
+- `required: true` gives `NOT NULL`. A field that is not required and has no default can hold `null`, and its TypeScript type includes `null`.
+- `default` is a literal of the field's type. It becomes the column `DEFAULT`, and the server uses it when an insert leaves the field out. A field with a default is `NOT NULL` and can never hold `null`, also when it is not required.
 - `unique: true` gives a unique index on that one field.
 - `relation` has `onDelete`: `restrict` (the default), `cascade` or `setNull`. `setNull` is refused on a required field.
 

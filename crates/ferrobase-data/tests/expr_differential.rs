@@ -1,5 +1,5 @@
 //! `Expr::eval` and SQLite must give the same answer for every tree and every row.
-use ferrobase_data::{Expr, Row, Scalar, User};
+use ferrobase_data::{Expr, Row, Scalar, User, Value};
 use proptest::prelude::*;
 
 const FIELDS: &[&str] = &["t", "n", "r", "b"];
@@ -72,7 +72,7 @@ proptest! {
         let r = if matches!(r, Scalar::Real(_)) { r } else { Scalar::Null };
         let b = if let Scalar::Bool(value) = b { Scalar::Int(i64::from(value)) } else { Scalar::Null };
         let row: Row = [("t", t.clone()), ("n", n.clone()), ("r", r.clone()), ("b", b.clone())]
-            .into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+            .into_iter().map(|(k, v)| (k.to_string(), Value::from(v))).collect();
         let user = User { id: "alice".into() };
 
         let db = rusqlite::Connection::open_in_memory().unwrap();

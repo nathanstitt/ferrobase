@@ -125,7 +125,8 @@ fn serve_names_the_collection_of_an_invalid_schema() {
     copy_dir(Path::new(EXAMPLE).join("app").as_path(), &app.path().join("app"));
     let package = app.path().join("packages/bad");
     std::fs::create_dir_all(&package).unwrap();
-    std::fs::write(package.join("schema.json"), r#"{"collections":{"Bad-Name":{"fields":{"id":"text"}}}}"#).unwrap();
+    let compiled = r#"{"formatVersion":1,"collections":{"Bad-Name":{"fields":{},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
+    std::fs::write(package.join("schema.json"), compiled).unwrap();
     let data = tempfile::tempdir().unwrap();
     fails_with(
         &["serve", "--app", app.path().to_str().unwrap(), "--data", data.path().to_str().unwrap(), "--port", "0", "--insecure-dev-auth"],
@@ -205,7 +206,7 @@ fn serve_names_the_collection_and_column_that_the_tables_lack() {
     let without_version = sql.replace(",\n    _version INTEGER NOT NULL DEFAULT 1", "");
     assert_ne!(without_version, sql, "the example migration declares _version");
     std::fs::write(&migration, without_version).unwrap();
-    serve_fails(app.path(), 0, &["\"notes\"", "\"_version\""]);
+    serve_fails(app.path(), 0, &["\"notes/notes\"", "\"_version\""]);
 }
 
 #[test]
@@ -213,6 +214,13 @@ fn serve_names_the_address_when_the_port_is_in_use() {
     let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = taken.local_addr().unwrap().port();
     serve_fails(Path::new(EXAMPLE), port, &[&format!("127.0.0.1:{port}")]);
+}
+
+#[test]
+fn serve_names_a_package_directory_that_is_not_a_valid_package_name() {
+    let app = example_copy();
+    std::fs::create_dir_all(app.path().join("packages/my_notes")).unwrap();
+    serve_fails(app.path(), 0, &["my_notes"]);
 }
 
 #[test]
@@ -273,12 +281,12 @@ async fn a_write_through_the_websocket_runs_the_typescript_hook() {
     let (server, _data) = start();
     let mut alice = Client::connect(server.port(), "alice").await;
 
-    let note = |id: &str, title: &str| json!([{"op": "insert", "collection": "notes", "row": {"id": id, "title": title, "private": false, "owner": "alice"}}]);
+    let note = |id: &str, title: &str| json!([{"op": "insert", "collection": "notes/notes", "row": {"id": id, "title": title, "private": false, "owner": "alice"}}]);
 
     let ok = alice.write("w1", note("n1", "  padded  ")).await;
     assert_eq!(ok["ok"], true, "{ok}");
 
-    alice.send(json!({"t": "sub", "id": "s1", "collection": "notes", "where": null})).await;
+    alice.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null})).await;
     let snapshot = loop {
         let message = alice.next().await;
         if message["t"] == "snapshot" {
@@ -324,7 +332,7 @@ async fn a_second_server_on_the_same_data_directory_refuses_to_start() {
     let ok = alice
         .write(
             "w1",
-            json!([{"op": "insert", "collection": "notes", "row": {"id": "n1", "title": "x", "private": false, "owner": "alice"}}]),
+            json!([{"op": "insert", "collection": "notes/notes", "row": {"id": "n1", "title": "x", "private": false, "owner": "alice"}}]),
         )
         .await;
     assert_eq!(ok["ok"], true, "{ok}");
@@ -334,7 +342,7 @@ async fn a_second_server_on_the_same_data_directory_refuses_to_start() {
     drop(first);
     let third = start_on(data.path());
     let mut bob = Client::connect(third.port(), "bob").await;
-    bob.send(json!({"t": "sub", "id": "s1", "collection": "notes", "where": null})).await;
+    bob.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null})).await;
     assert_eq!(bob.next().await["rows"][0]["id"], "n1");
 }
 

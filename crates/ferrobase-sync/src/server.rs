@@ -31,7 +31,7 @@ use tracing::{Instrument, Span, field::Empty};
 
 use crate::{
     matching::event_for,
-    protocol::{ClientMessage, ErrorBody, Event, ServerMessage, parse_failure},
+    protocol::{ClientMessage, ErrorBody, Event, ServerMessage, collection_name, parse_failure},
 };
 
 /// The most commits that one connection's channel holds. A connection whose task falls this far
@@ -292,7 +292,7 @@ impl Connection {
         vec![ServerMessage::Ready { seq }]
     }
 
-    async fn subscribe(&mut self, id: String, collection: CollectionName, filter: Option<Expr>) -> Vec<ServerMessage> {
+    async fn subscribe(&mut self, id: String, address: String, filter: Option<Expr>) -> Vec<ServerMessage> {
         let database = match self.database() {
             Ok(database) => database,
             Err(message) => return vec![message],
@@ -303,10 +303,16 @@ impl Connection {
             record_failure("invalid_message", &message);
             return vec![error("invalid_message", message, Some(id))];
         }
-        let Some(definition) = database.schema().collections.get(&collection) else {
-            let message = format!("unknown collection \"{collection}\"");
+        let unknown = |message: String| {
             record_failure("unknown_collection", &message);
-            return vec![error("unknown_collection", message, Some(id))];
+            vec![error("unknown_collection", message, Some(id.clone()))]
+        };
+        let collection = match collection_name(&address) {
+            Ok(collection) => collection,
+            Err(failure) => return unknown(failure.to_string()),
+        };
+        let Some(definition) = database.schema().collections.get(&collection) else {
+            return unknown(format!("unknown collection \"{collection}\""));
         };
         let read_rule = definition.rules.read.clone();
         let user = session.user.clone();
@@ -338,7 +344,19 @@ impl Connection {
         };
         let Some(session) = self.session.as_ref() else { return Vec::new() };
         let user = session.user.clone();
-        let ops: Vec<Op> = ops.into_iter().map(Op::from).collect();
+        let ops = match ops.into_iter().map(Op::try_from).collect::<Result<Vec<Op>, _>>() {
+            Ok(ops) => ops,
+            Err(failure) => {
+                let message = failure.to_string();
+                record_failure("unknown_collection", &message);
+                return vec![ServerMessage::WriteResult {
+                    id,
+                    ok: false,
+                    seq: None,
+                    error: Some(ErrorBody { code: "unknown_collection".into(), message }),
+                }];
+            }
+        };
         let result = blocking(move || database.write(&user, ops)).await;
         let (code, message) = match result {
             Ok(Ok(seq)) => {

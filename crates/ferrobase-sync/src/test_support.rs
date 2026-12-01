@@ -1,7 +1,7 @@
 //! A test server and a WebSocket test client. Compiled only with the `test-support` feature.
 use std::{collections::VecDeque, future::IntoFuture, sync::Arc, time::Duration};
 
-use ferrobase_data::{Database, HooksFactory, Options, Schema};
+use ferrobase_data::{Database, HooksFactory, Options, PackageName, Schema};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
@@ -20,7 +20,11 @@ pub struct TestServer {
     _dir: tempfile::TempDir,
 }
 
-/// Serves a new database on a free port. The migration is applied for the package `test`.
+/// The package of the test server's schema and migration: its collections have the addresses `notes/<collection>`.
+pub const PACKAGE: &str = "notes";
+
+/// Serves a new database on a free port. `schema_json` is the compiled schema of the package `notes`,
+/// and the migration is applied for that package.
 pub async fn start(schema_json: &str, migration_sql: &str, hooks: HooksFactory) -> TestServer {
     start_with_hub(schema_json, migration_sql, hooks, Hub::new()).await
 }
@@ -34,10 +38,11 @@ async fn start_with_hub(schema_json: &str, migration_sql: &str, hooks: HooksFact
     let dir = tempfile::tempdir().unwrap();
     let migrations = dir.path().join("migrations");
     std::fs::create_dir_all(&migrations).unwrap();
-    std::fs::write(migrations.join("0001_test.sql"), migration_sql).unwrap();
+    std::fs::write(migrations.join("0001_notes.sql"), migration_sql).unwrap();
     let options = Options { hooks, on_commit: hub.on_commit() };
-    let database = Database::open(&dir.path().join("data"), Schema::from_json(schema_json).unwrap(), options).unwrap();
-    database.migrate("test", &migrations).unwrap();
+    let schema = Schema::from_compiled(&PackageName::parse(PACKAGE).unwrap(), schema_json).unwrap();
+    let database = Database::open(&dir.path().join("data"), schema, options).unwrap();
+    database.migrate(PACKAGE, &migrations).unwrap();
     database.check_tables().unwrap();
     hub.attach(Arc::new(database));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

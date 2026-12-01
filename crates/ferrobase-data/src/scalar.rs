@@ -1,11 +1,12 @@
-//! The values of a row.
+//! The values of a row, and the literal values of a rule.
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::names::UserId;
 
-/// One value of a row. In JSON it is a plain value: null, a boolean, a number or a string.
+/// A literal of a rule or a filter, and a value that a rule compares. In JSON it is a plain value:
+/// null, a boolean, a number or a string.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum Scalar {
@@ -28,22 +29,89 @@ pub enum Scalar {
 impl<'de> Deserialize<'de> for Scalar {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Scalar, D::Error> {
         use serde::de::Error;
-        match serde_json::Value::deserialize(deserializer)? {
-            serde_json::Value::Null => Ok(Scalar::Null),
-            serde_json::Value::Bool(value) => Ok(Scalar::Bool(value)),
-            serde_json::Value::String(value) => Ok(Scalar::Text(value)),
-            serde_json::Value::Number(number) => match (number.as_i64(), number.as_f64()) {
-                (Some(int), _) => Ok(Scalar::Int(int)),
-                (None, Some(real)) => Ok(Scalar::Real(real)),
-                (None, None) => Err(D::Error::custom("a row value must be a string, a number, a boolean or null")),
-            },
-            _ => Err(D::Error::custom("a row value must be a string, a number, a boolean or null")),
+        scalar_from_json(serde_json::Value::deserialize(deserializer)?).map_err(D::Error::custom)
+    }
+}
+
+const NOT_A_SCALAR: &str = "a row value must be a string, a number, a boolean or null";
+
+/// A JSON value as a `Scalar`; an array, an object or a number that is not usable is refused.
+fn scalar_from_json(value: serde_json::Value) -> Result<Scalar, &'static str> {
+    match value {
+        serde_json::Value::Null => Ok(Scalar::Null),
+        serde_json::Value::Bool(value) => Ok(Scalar::Bool(value)),
+        serde_json::Value::String(value) => Ok(Scalar::Text(value)),
+        serde_json::Value::Number(number) => match (number.as_i64(), number.as_f64()) {
+            (Some(int), _) => Ok(Scalar::Int(int)),
+            (None, Some(real)) => Ok(Scalar::Real(real)),
+            (None, None) => Err(NOT_A_SCALAR),
+        },
+        serde_json::Value::Array(_) | serde_json::Value::Object(_) => Err(NOT_A_SCALAR),
+    }
+}
+
+/// One value of a row. In JSON it is the plain value: null, a boolean, a number, a string, or for a
+/// `json` field any JSON value.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum Value {
+    /// Null.
+    Null,
+    /// A boolean; SQLite stores it as 0 or 1.
+    Bool(bool),
+    /// An integer; also the value of a `date` field (milliseconds since 1970 UTC).
+    Int(i64),
+    /// A floating-point number.
+    Real(f64),
+    /// Text; also the value of an `enum` field and of a `relation` field.
+    Text(String),
+    /// The value of a `json` field. SQLite stores it as its JSON text.
+    Json(serde_json::Value),
+}
+
+/// Written by hand, for the reason given on `Scalar`'s Deserialize. An array or an object is refused:
+/// no client or hook can send a `json` value yet.
+impl<'de> Deserialize<'de> for Value {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Value, D::Error> {
+        use serde::de::Error;
+        scalar_from_json(serde_json::Value::deserialize(deserializer)?).map(Value::from).map_err(D::Error::custom)
+    }
+}
+
+impl From<Scalar> for Value {
+    fn from(scalar: Scalar) -> Value {
+        match scalar {
+            Scalar::Null => Value::Null,
+            Scalar::Bool(value) => Value::Bool(value),
+            Scalar::Int(value) => Value::Int(value),
+            Scalar::Real(value) => Value::Real(value),
+            Scalar::Text(value) => Value::Text(value),
         }
     }
 }
 
+/// A `json` value is not a `Scalar`: a rule cannot compare one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("a json value cannot be a rule operand")]
+pub struct NotAScalar;
+
+impl TryFrom<&Value> for Scalar {
+    type Error = NotAScalar;
+
+    fn try_from(value: &Value) -> Result<Scalar, NotAScalar> {
+        Ok(match value {
+            Value::Null => Scalar::Null,
+            Value::Bool(value) => Scalar::Bool(*value),
+            Value::Int(value) => Scalar::Int(*value),
+            Value::Real(value) => Scalar::Real(*value),
+            Value::Text(value) => Scalar::Text(value.clone()),
+            Value::Json(_) => return Err(NotAScalar),
+        })
+    }
+}
+
 /// A row: field name to value. A stored row also has `_version`, the number of changes it has had.
-pub type Row = BTreeMap<String, Scalar>;
+pub type Row = BTreeMap<String, Value>;
 
 /// The calling user. The slice has only an id.
 #[derive(Debug, Clone, PartialEq)]
@@ -54,13 +122,28 @@ pub struct User {
 
 impl rusqlite::ToSql for Scalar {
     fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
-        use rusqlite::types::{ToSqlOutput, Value, ValueRef};
+        use rusqlite::types::{ToSqlOutput, Value as Sql, ValueRef};
         Ok(match self {
-            Scalar::Null => ToSqlOutput::Owned(Value::Null),
-            Scalar::Bool(value) => ToSqlOutput::Owned(Value::Integer(i64::from(*value))),
-            Scalar::Int(value) => ToSqlOutput::Owned(Value::Integer(*value)),
-            Scalar::Real(value) => ToSqlOutput::Owned(Value::Real(*value)),
+            Scalar::Null => ToSqlOutput::Owned(Sql::Null),
+            Scalar::Bool(value) => ToSqlOutput::Owned(Sql::Integer(i64::from(*value))),
+            Scalar::Int(value) => ToSqlOutput::Owned(Sql::Integer(*value)),
+            Scalar::Real(value) => ToSqlOutput::Owned(Sql::Real(*value)),
             Scalar::Text(value) => ToSqlOutput::Borrowed(ValueRef::Text(value.as_bytes())),
+        })
+    }
+}
+
+/// A `json` value is stored as its JSON text.
+impl rusqlite::ToSql for Value {
+    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
+        use rusqlite::types::{ToSqlOutput, Value as Sql, ValueRef};
+        Ok(match self {
+            Value::Null => ToSqlOutput::Owned(Sql::Null),
+            Value::Bool(value) => ToSqlOutput::Owned(Sql::Integer(i64::from(*value))),
+            Value::Int(value) => ToSqlOutput::Owned(Sql::Integer(*value)),
+            Value::Real(value) => ToSqlOutput::Owned(Sql::Real(*value)),
+            Value::Text(value) => ToSqlOutput::Borrowed(ValueRef::Text(value.as_bytes())),
+            Value::Json(value) => ToSqlOutput::Owned(Sql::Text(value.to_string())),
         })
     }
 }

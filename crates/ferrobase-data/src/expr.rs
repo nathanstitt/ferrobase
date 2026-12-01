@@ -239,12 +239,13 @@ impl Expr {
         self.check_names(fields, allow_user)
     }
 
-    fn operand(&self, row: &Row, user: &User) -> Scalar {
+    /// `None` for a `json` value: it is never an operand, so a comparison with one is false.
+    fn operand(&self, row: &Row, user: &User) -> Option<Scalar> {
         match self {
-            Expr::Field(name) => row.get(name).cloned().unwrap_or(Scalar::Null),
-            Expr::User(_) => Scalar::Text(user.id.to_string()),
-            Expr::Value(value) => value.clone(),
-            _ => Scalar::Null,
+            Expr::Field(name) => row.get(name).map_or(Some(Scalar::Null), |value| Scalar::try_from(value).ok()),
+            Expr::User(_) => Some(Scalar::Text(user.id.to_string())),
+            Expr::Value(value) => Some(value.clone()),
+            _ => Some(Scalar::Null),
         }
     }
 
@@ -255,11 +256,12 @@ impl Expr {
     }
 
     fn eval_condition(&self, row: &Row, user: &User) -> bool {
+        let operands = |a: &Expr, b: &Expr| a.operand(row, user).zip(b.operand(row, user));
         let ordered =
-            |a: &Expr, b: &Expr, accept: fn(Ordering) -> bool| compare(&a.operand(row, user), &b.operand(row, user)).is_some_and(accept);
+            |a: &Expr, b: &Expr, accept: fn(Ordering) -> bool| operands(a, b).is_some_and(|(x, y)| compare(&x, &y).is_some_and(accept));
         match self {
-            Expr::Eq(a, b) => equal(&a.operand(row, user), &b.operand(row, user)),
-            Expr::Ne(a, b) => !equal(&a.operand(row, user), &b.operand(row, user)),
+            Expr::Eq(a, b) => operands(a, b).is_some_and(|(x, y)| equal(&x, &y)),
+            Expr::Ne(a, b) => operands(a, b).is_some_and(|(x, y)| !equal(&x, &y)),
             Expr::Lt(a, b) => ordered(a, b, |o| o == Ordering::Less),
             Expr::Lte(a, b) => ordered(a, b, |o| o != Ordering::Greater),
             Expr::Gt(a, b) => ordered(a, b, |o| o == Ordering::Greater),
@@ -343,10 +345,10 @@ impl Expr {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scalar::{Row, Scalar};
+    use crate::scalar::{Row, Scalar, Value};
 
     fn row(pairs: &[(&str, Scalar)]) -> Row {
-        pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()
+        pairs.iter().map(|(k, v)| (k.to_string(), Value::from(v.clone()))).collect()
     }
 
     fn user() -> User {
@@ -388,6 +390,15 @@ mod tests {
         assert!(eq.eval(&Row::new(), &user()));
         let flag = Expr::Eq(Box::new(Expr::Field("b".into())), Box::new(Expr::Value(Scalar::Bool(true))));
         assert!(flag.eval(&row(&[("b", Scalar::Int(1))]), &user()));
+    }
+
+    #[test]
+    fn a_comparison_with_a_json_value_is_false() {
+        let data: Row = [("data".to_string(), Value::Json(serde_json::json!({"a": 1})))].into();
+        let field = || Box::new(Expr::Field("data".into()));
+        assert!(!Expr::Eq(field(), Box::new(Expr::Value(Scalar::Null))).eval(&data, &user()));
+        assert!(!Expr::Ne(field(), Box::new(Expr::Value(Scalar::Null))).eval(&data, &user()));
+        assert!(!Expr::Lt(field(), Box::new(Expr::Value(Scalar::Int(1)))).eval(&data, &user()));
     }
 
     #[test]

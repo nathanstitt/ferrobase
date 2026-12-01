@@ -1,5 +1,5 @@
 //! JSON messages of the WebSocket protocol. The TypeScript client is written from the same table.
-use ferrobase_data::{CollectionName, Expr, Op, Row, RowId, UserId};
+use ferrobase_data::{CollectionName, Expr, NameError, Op, Row, RowId, UserId};
 use serde::{Deserialize, Serialize};
 
 /// A frame from a client. A key that a message does not have makes the frame fail to parse (`invalid_message`):
@@ -17,8 +17,9 @@ pub enum ClientMessage {
     Sub {
         /// The client's id for the subscription.
         id: String,
-        /// The collection.
-        collection: CollectionName,
+        /// The collection's address, such as `notes/notes`. It is parsed by the server, so that an
+        /// address that does not parse gets `unknown_collection`, not `invalid_message`.
+        collection: String,
         /// A filter on the rows, or none for all that the read rule allows.
         #[serde(default)]
         r#where: Option<Expr>,
@@ -43,15 +44,15 @@ pub enum ClientMessage {
 pub enum WriteOp {
     /// Adds a row.
     Insert {
-        /// The collection.
-        collection: CollectionName,
+        /// The collection's address; see `ClientMessage::Sub`.
+        collection: String,
         /// The whole row, with its `id`.
         row: Row,
     },
     /// Changes some fields of a row.
     Update {
-        /// The collection.
-        collection: CollectionName,
+        /// The collection's address; see `ClientMessage::Sub`.
+        collection: String,
         /// The row's `id`.
         id: RowId,
         /// The fields to change.
@@ -59,8 +60,8 @@ pub enum WriteOp {
     },
     /// Removes a row.
     Delete {
-        /// The collection.
-        collection: CollectionName,
+        /// The collection's address; see `ClientMessage::Sub`.
+        collection: String,
         /// The row's `id`.
         id: RowId,
     },
@@ -121,13 +122,35 @@ pub fn parse_failure(text: &str, parse_error: &serde_json::Error) -> ServerMessa
     }
 }
 
-impl From<WriteOp> for Op {
-    fn from(op: WriteOp) -> Op {
-        match op {
-            WriteOp::Insert { collection, row } => Op::Insert { collection, row },
-            WriteOp::Update { collection, id, set } => Op::Update { collection, id, set },
-            WriteOp::Delete { collection, id } => Op::Delete { collection, id },
-        }
+/// An address that does not parse names no collection: the server answers `unknown_collection`.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("unknown collection \"{address}\"")]
+pub struct UnknownCollection {
+    /// The address as the client sent it.
+    pub address: String,
+    /// Why it does not parse.
+    #[source]
+    pub source: NameError,
+}
+
+/// Parses the `collection` of a frame.
+///
+/// # Errors
+///
+/// `UnknownCollection` for an address that does not parse.
+pub fn collection_name(address: &str) -> Result<CollectionName, UnknownCollection> {
+    CollectionName::parse(address).map_err(|source| UnknownCollection { address: address.to_string(), source })
+}
+
+impl TryFrom<WriteOp> for Op {
+    type Error = UnknownCollection;
+
+    fn try_from(op: WriteOp) -> Result<Op, UnknownCollection> {
+        Ok(match op {
+            WriteOp::Insert { collection, row } => Op::Insert { collection: collection_name(&collection)?, row },
+            WriteOp::Update { collection, id, set } => Op::Update { collection: collection_name(&collection)?, id, set },
+            WriteOp::Delete { collection, id } => Op::Delete { collection: collection_name(&collection)?, id },
+        })
     }
 }
 
@@ -223,10 +246,10 @@ mod tests {
     fn client_messages_parse_from_the_documented_json() {
         let hello: ClientMessage = serde_json::from_str(r#"{"t":"hello","userId":"alice"}"#).unwrap();
         assert!(matches!(hello, ClientMessage::Hello { user_id } if user_id == "alice"));
-        let sub: ClientMessage = serde_json::from_str(r#"{"t":"sub","id":"s1","collection":"notes","where":null}"#).unwrap();
+        let sub: ClientMessage = serde_json::from_str(r#"{"t":"sub","id":"s1","collection":"notes/notes","where":null}"#).unwrap();
         assert!(matches!(sub, ClientMessage::Sub { r#where: None, .. }));
         let write: ClientMessage = serde_json::from_str(
-            r#"{"t":"write","id":"w1","ops":[{"op":"insert","collection":"notes","row":{"id":"n1"}},{"op":"update","collection":"notes","id":"n1","set":{"title":"x"}},{"op":"delete","collection":"notes","id":"n1"}]}"#,
+            r#"{"t":"write","id":"w1","ops":[{"op":"insert","collection":"notes/notes","row":{"id":"n1"}},{"op":"update","collection":"notes/notes","id":"n1","set":{"title":"x"}},{"op":"delete","collection":"notes/notes","id":"n1"}]}"#,
         )
         .unwrap();
         assert!(matches!(write, ClientMessage::Write { ops, .. } if ops.len() == 3));

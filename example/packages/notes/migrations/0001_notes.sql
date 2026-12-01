@@ -1,4 +1,4 @@
-CREATE TABLE notes (
+CREATE TABLE notes_notes (
     id TEXT PRIMARY KEY,
     title TEXT NOT NULL,
     private INTEGER NOT NULL,

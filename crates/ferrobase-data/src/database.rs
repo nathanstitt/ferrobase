@@ -13,10 +13,10 @@ use std::{
 use rusqlite::{Connection, TransactionBehavior, types::ValueRef};
 
 use crate::{
-    capture::{Capture, load_columns, to_changes},
+    capture::{Capture, load_columns, table_names, to_changes},
     expr::{Expr, ExprError},
     names::{CollectionName, RowId},
-    scalar::{Row, Scalar, User},
+    scalar::{Row, Scalar, User, Value},
     schema::{Collection, FieldType, Schema, SchemaError},
 };
 
@@ -394,8 +394,10 @@ fn join_problems(problems: &[TableProblem]) -> String {
 enum ValueError {
     #[error("a stored text value is not valid UTF-8")]
     Utf8(#[source] std::string::FromUtf8Error),
-    #[error("a stored {stored:?} value does not fit the field type {expected:?}")]
-    Mismatch { stored: rusqlite::types::Type, expected: FieldType },
+    #[error("a stored {stored:?} value does not fit the field type {expected}")]
+    Mismatch { stored: rusqlite::types::Type, expected: &'static str },
+    #[error("a stored value of a json field is not valid JSON")]
+    Json(#[source] serde_json::Error),
 }
 
 /// The error and each of its sources, joined with ": ", for an error that keeps its cause as text.
@@ -452,23 +454,25 @@ fn allow(collection: &CollectionName, op: &'static str, rule: Option<&Expr>, row
     }
 }
 
-fn type_name(field_type: FieldType) -> &'static str {
+fn type_name(field_type: &FieldType) -> &'static str {
     match field_type {
-        FieldType::Text => "text",
-        FieldType::Int => "an integer",
+        FieldType::Text | FieldType::Enum(_) | FieldType::Relation { .. } => "text",
+        FieldType::Int | FieldType::Date => "an integer",
         FieldType::Real => "a number",
         FieldType::Bool => "a boolean",
+        FieldType::Json => "a JSON value",
     }
 }
 
-fn fits(field_type: FieldType, value: &Scalar) -> bool {
+fn fits(field_type: &FieldType, value: &Value) -> bool {
     matches!(
         (field_type, value),
-        (_, Scalar::Null)
-            | (FieldType::Text, Scalar::Text(_))
-            | (FieldType::Int, Scalar::Int(_))
-            | (FieldType::Real, Scalar::Real(_) | Scalar::Int(_))
-            | (FieldType::Bool, Scalar::Bool(_))
+        (_, Value::Null)
+            | (FieldType::Text | FieldType::Enum(_) | FieldType::Relation { .. }, Value::Text(_))
+            | (FieldType::Int | FieldType::Date, Value::Int(_))
+            | (FieldType::Real, Value::Real(_) | Value::Int(_))
+            | (FieldType::Bool, Value::Bool(_))
+            | (FieldType::Json, Value::Json(_))
     )
 }
 
@@ -476,14 +480,14 @@ fn fits(field_type: FieldType, value: &Scalar) -> bool {
 fn check_types(name: &CollectionName, spec: &Collection, row: &Row, complete: bool) -> Result<(), WriteError> {
     let invalid = |message: String| WriteError::InvalidRow { collection: name.clone(), message };
     for (field, value) in row {
-        let Some(field_type) = spec.fields.get(field) else {
+        let Some(spec_field) = spec.fields.get(field) else {
             return Err(invalid(format!("field \"{field}\" does not exist")));
         };
-        if !fits(*field_type, value) {
-            return Err(invalid(format!("field \"{field}\" must be {}", type_name(*field_type))));
+        if !fits(&spec_field.field_type, value) {
+            return Err(invalid(format!("field \"{field}\" must be {}", type_name(&spec_field.field_type))));
         }
     }
-    if matches!(row.get("id"), Some(Scalar::Null)) {
+    if matches!(row.get("id"), Some(Value::Null)) {
         return Err(invalid("field \"id\" must not be null".into()));
     }
     if complete && let Some(field) = spec.fields.keys().find(|field| !row.contains_key(*field)) {
@@ -499,8 +503,8 @@ fn check_types(name: &CollectionName, spec: &Collection, row: &Row, complete: bo
 )]
 fn normalize(spec: &Collection, row: &mut Row) {
     for (field, value) in row.iter_mut() {
-        if let (Some(FieldType::Real), Scalar::Int(int)) = (spec.fields.get(field), &*value) {
-            *value = Scalar::Real(*int as f64);
+        if let (Some(FieldType::Real), Value::Int(int)) = (spec.fields.get(field).map(|f| &f.field_type), &*value) {
+            *value = Value::Real(*int as f64);
         }
     }
 }
@@ -533,7 +537,7 @@ fn insert_row(conn: &Connection, name: &CollectionName, spec: &Collection, row: 
     let fields: Vec<&String> = spec.fields.keys().collect();
     let columns: Vec<String> = fields.iter().map(|f| format!("\"{f}\"")).collect();
     let marks = vec!["?"; fields.len()].join(", ");
-    let text = format!("INSERT INTO \"{name}\" ({}) VALUES ({marks})", columns.join(", "));
+    let text = format!("INSERT INTO \"{}\" ({}) VALUES ({marks})", name.table(), columns.join(", "));
     let id = id_text(row);
     conn.execute(&text, rusqlite::params_from_iter(fields.iter().map(|f| &row[*f]))).map_err(|e| sqlite_error(name, &id, e))?;
     Ok(())
@@ -542,7 +546,7 @@ fn insert_row(conn: &Connection, name: &CollectionName, spec: &Collection, row: 
 /// The row's `id`; empty when it has none, which `check_types` refuses before a write.
 fn id_text(row: &Row) -> RowId {
     match row.get("id") {
-        Some(Scalar::Text(id)) => RowId::from(id.as_str()),
+        Some(Value::Text(id)) => RowId::from(id.as_str()),
         _ => RowId::default(),
     }
 }
@@ -551,15 +555,15 @@ fn update_row(conn: &Connection, name: &CollectionName, spec: &Collection, id: &
     let fields: Vec<&String> = spec.fields.keys().filter(|f| *f != "id").collect();
     let mut assignments: Vec<String> = fields.iter().map(|f| format!("\"{f}\" = ?")).collect();
     assignments.push("\"_version\" = \"_version\" + 1".into());
-    let text = format!("UPDATE \"{name}\" SET {} WHERE \"id\" = ?", assignments.join(", "));
-    let id_value = Scalar::Text(id.to_string());
+    let text = format!("UPDATE \"{}\" SET {} WHERE \"id\" = ?", name.table(), assignments.join(", "));
+    let id_value = Value::Text(id.to_string());
     let params = fields.iter().map(|f| &new[*f]).chain(std::iter::once(&id_value));
     let changed = conn.execute(&text, rusqlite::params_from_iter(params)).map_err(|e| sqlite_error(name, id, e))?;
     expect_one(changed, name, id)
 }
 
 fn delete_row(conn: &Connection, name: &CollectionName, id: &RowId) -> Result<(), WriteError> {
-    let text = format!("DELETE FROM \"{name}\" WHERE \"id\" = ?");
+    let text = format!("DELETE FROM \"{}\" WHERE \"id\" = ?", name.table());
     let changed = conn.execute(&text, [id.as_str()]).map_err(|e| sqlite_error(name, id, e))?;
     expect_one(changed, name, id)
 }
@@ -718,6 +722,7 @@ fn writer_loop(
     let mut hooks = hooks();
     let capture = Capture::default();
     capture.install(&conn);
+    let tables = table_names(&schema);
     while let Ok(command) = commands.recv() {
         match command {
             WriterCommand::Write { ops, reply, .. } if ops.is_empty() => {
@@ -731,7 +736,7 @@ fn writer_loop(
                 let answer = match result {
                     Ok(seq) => {
                         let raw = capture.take();
-                        let commit = Arc::new(Commit { seq, changes: to_changes(raw, &schema, &columns) });
+                        let commit = Arc::new(Commit { seq, changes: to_changes(raw, &schema, &tables, &columns) });
                         // The commit is durable: a failing listener must not turn it into an error.
                         if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(|| on_commit(commit))) {
                             tracing::error!(seq, panic = %panic_message(payload), "the on_commit callback panicked");
@@ -764,19 +769,21 @@ fn writer_loop(
     }
 }
 
-fn read_value(value: ValueRef<'_>, field_type: FieldType) -> Result<Scalar, ValueError> {
+fn read_value(value: ValueRef<'_>, field_type: &FieldType) -> Result<Value, ValueError> {
+    let text = |t: &[u8]| String::from_utf8(t.to_vec()).map_err(ValueError::Utf8);
     Ok(match (value, field_type) {
-        (ValueRef::Null, _) => Scalar::Null,
-        (ValueRef::Integer(i), FieldType::Int) => Scalar::Int(i),
-        (ValueRef::Integer(i), FieldType::Bool) => Scalar::Bool(i != 0),
+        (ValueRef::Null, _) => Value::Null,
+        (ValueRef::Integer(i), FieldType::Int | FieldType::Date) => Value::Int(i),
+        (ValueRef::Integer(i), FieldType::Bool) => Value::Bool(i != 0),
         #[expect(
             clippy::cast_precision_loss,
             reason = "a real field holds an f64 like SQLite's REAL; an integer beyond 2^53 rounds, as SQLite rounds it"
         )]
-        (ValueRef::Integer(i), FieldType::Real) => Scalar::Real(i as f64),
-        (ValueRef::Real(r), FieldType::Real) => Scalar::Real(r),
-        (ValueRef::Text(t), FieldType::Text) => Scalar::Text(String::from_utf8(t.to_vec()).map_err(ValueError::Utf8)?),
-        (other, expected) => return Err(ValueError::Mismatch { stored: other.data_type(), expected }),
+        (ValueRef::Integer(i), FieldType::Real) => Value::Real(i as f64),
+        (ValueRef::Real(r), FieldType::Real) => Value::Real(r),
+        (ValueRef::Text(t), FieldType::Text | FieldType::Enum(_) | FieldType::Relation { .. }) => Value::Text(text(t)?),
+        (ValueRef::Text(t), FieldType::Json) => Value::Json(serde_json::from_str(&text(t)?).map_err(ValueError::Json)?),
+        (other, expected) => return Err(ValueError::Mismatch { stored: other.data_type(), expected: expected.name() }),
     })
 }
 
@@ -788,19 +795,19 @@ fn select_rows(
     params: &[Scalar],
 ) -> Result<Vec<Row>, QueryError> {
     let columns: Vec<String> = collection.fields.keys().map(|f| format!("\"{f}\"")).collect();
-    let text = format!("SELECT {}, \"_version\" FROM \"{name}\" WHERE {sql} ORDER BY \"id\"", columns.join(", "));
+    let text = format!("SELECT {}, \"_version\" FROM \"{}\" WHERE {sql} ORDER BY \"id\"", columns.join(", "), name.table());
     let mut statement = conn.prepare(&text).map_err(storage)?;
     let mut rows = statement.query(rusqlite::params_from_iter(params.iter())).map_err(storage)?;
     let mut out = Vec::new();
     while let Some(raw) = rows.next().map_err(storage)? {
         let mut row = Row::new();
-        for (index, (field, field_type)) in collection.fields.iter().enumerate() {
-            let value = read_value(raw.get_ref(index).map_err(storage)?, *field_type)
+        for (index, (field, spec)) in collection.fields.iter().enumerate() {
+            let value = read_value(raw.get_ref(index).map_err(storage)?, &spec.field_type)
                 .map_err(|e| QueryError::Storage(format!("collection \"{name}\", field \"{field}\": {}", chain_text(&e))))?;
             row.insert(field.clone(), value);
         }
         let version: i64 = raw.get(collection.fields.len()).map_err(storage)?;
-        row.insert("_version".into(), Scalar::Int(version));
+        row.insert("_version".into(), Value::Int(version));
         out.push(row);
     }
     Ok(out)
@@ -955,8 +962,8 @@ impl Database {
             .with_reader(|conn| {
                 let mut problems = Vec::new();
                 for (name, collection) in &schema.collections {
-                    // The name passed the schema's name check, so it is safe as a quoted identifier.
-                    let mut statement = conn.prepare(&format!("PRAGMA table_info(\"{name}\")")).map_err(storage)?;
+                    // The table name comes from a validated schema name, so it is safe as a quoted identifier.
+                    let mut statement = conn.prepare(&format!("PRAGMA table_info(\"{}\")", name.table())).map_err(storage)?;
                     let columns = statement
                         .query_map([], |r| r.get::<_, String>(1))
                         .map_err(storage)?

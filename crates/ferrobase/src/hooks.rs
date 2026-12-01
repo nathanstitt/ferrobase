@@ -49,15 +49,19 @@ pub fn factory(bundle: String, limit: Duration) -> (HooksFactory, LoadFailure) {
 mod tests {
     use super::*;
 
+    fn notes() -> CollectionName {
+        CollectionName::parse("notes/notes").unwrap()
+    }
+
     #[test]
     fn a_bundle_that_fails_to_load_gives_hooks_that_reject_every_write_and_a_message() {
         let (factory, failure) = factory("throw new Error('boom at load')".into(), Duration::from_millis(100));
         let mut hooks = factory();
         let message = failure.lock().unwrap().clone().expect("the failure is reported");
         assert!(message.contains("boom at load"), "{message}");
-        let Err(HookError::Rejected(text)) = hooks.before_create(&"notes".into(), Row::new()) else { panic!("must reject") };
+        let Err(HookError::Rejected(text)) = hooks.before_create(&notes(), Row::new()) else { panic!("must reject") };
         assert!(text.starts_with("the server code failed to load: ") && text.contains("boom at load"), "{text}");
-        assert!(matches!(hooks.before_update(&"notes".into(), Row::new(), &Row::new()), Err(HookError::Rejected(_))));
+        assert!(matches!(hooks.before_update(&notes(), Row::new(), &Row::new()), Err(HookError::Rejected(_))));
     }
 
     #[test]

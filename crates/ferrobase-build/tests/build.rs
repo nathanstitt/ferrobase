@@ -9,13 +9,14 @@ async fn the_server_bundle_is_one_script_that_defines_the_hooks() {
     assert!(bundle.contains("__ferrobaseHooks"));
     // The bundle must run in the hook runtime: the cross-crate check.
     let mut runtime = ferrobase_js::HookRuntime::new(&bundle, std::time::Duration::from_millis(100)).unwrap();
-    let row: ferrobase_data::Row = [
-        ("id".to_string(), ferrobase_data::Scalar::Text("n1".into())),
-        ("title".to_string(), ferrobase_data::Scalar::Text("  hi  ".into())),
-    ]
-    .into();
+    let row: ferrobase_data::Row =
+        [("id".to_string(), ferrobase_data::Value::Text("n1".into())), ("title".to_string(), ferrobase_data::Value::Text("  hi  ".into()))]
+            .into();
     use ferrobase_data::Hooks;
-    assert_eq!(runtime.before_create(&"notes".into(), row).unwrap()["title"], ferrobase_data::Scalar::Text("hi".into()));
+    assert_eq!(
+        runtime.before_create(&ferrobase_data::CollectionName::parse("notes/notes").unwrap(), row).unwrap()["title"],
+        ferrobase_data::Value::Text("hi".into())
+    );
 }
 
 #[tokio::test]
@@ -129,8 +130,11 @@ async fn a_collection_named_constructor_works_and_a_bad_collection_name_fails() 
     let bundle = ferrobase_build::build_server_bundle(dir.path()).await.unwrap();
     let mut runtime = ferrobase_js::HookRuntime::new(&bundle, std::time::Duration::from_millis(100)).unwrap();
     use ferrobase_data::Hooks;
-    let row: ferrobase_data::Row = [("id".to_string(), ferrobase_data::Scalar::Text("n1".into()))].into();
-    assert_eq!(runtime.before_create(&"constructor".into(), row).unwrap()["title"], ferrobase_data::Scalar::Text("set".into()));
+    let row: ferrobase_data::Row = [("id".to_string(), ferrobase_data::Value::Text("n1".into()))].into();
+    assert_eq!(
+        runtime.before_create(&ferrobase_data::CollectionName::parse("notes/constructor").unwrap(), row).unwrap()["title"],
+        ferrobase_data::Value::Text("set".into())
+    );
 
     let hooks = "import { defineHooks } from 'ferrobase:server'\n";
     let error = load_error(&format!("{hooks}export default defineHooks({{ Invoices: {{ beforeCreate: (row) => row }} }})\n")).await;
@@ -174,8 +178,11 @@ async fn a_package_directory_name_is_never_run_as_code() {
     let bundle = ferrobase_build::build_server_bundle(dir.path()).await.unwrap();
     let mut runtime = ferrobase_js::HookRuntime::new(&bundle, std::time::Duration::from_millis(100)).unwrap();
     use ferrobase_data::Hooks;
-    let row: ferrobase_data::Row = [("id".to_string(), ferrobase_data::Scalar::Text("n1".into()))].into();
-    assert_eq!(runtime.before_create(&"invoices".into(), row).unwrap()["hacked"], ferrobase_data::Scalar::Text("undefined".into()));
+    let row: ferrobase_data::Row = [("id".to_string(), ferrobase_data::Value::Text("n1".into()))].into();
+    assert_eq!(
+        runtime.before_create(&ferrobase_data::CollectionName::parse("notes/invoices").unwrap(), row).unwrap()["hacked"],
+        ferrobase_data::Value::Text("undefined".into())
+    );
 }
 
 /// A web app with no real dependency: a stand-in `one` package gives the two names that the entry imports.
