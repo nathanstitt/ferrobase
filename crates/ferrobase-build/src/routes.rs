@@ -231,15 +231,27 @@ fn shape(pattern: &str) -> String {
 /// The files under `<app>/app` that One's web glob takes, as paths relative to the app, sorted.
 fn route_glob(app: &Path) -> Result<Vec<String>, BuildError> {
     let root = app.join("app");
+    // The route tree is the app's own files. A link (to a file, to a directory, to an ancestor) could put
+    // any file of the machine into the bundle as app code, or make the walk run for ever, so no link is followed.
+    let refuse = |path: &Path| BuildError::InvalidRouteFile {
+        file: relative(app, path),
+        reason: "a route cannot be a link; a link could lead out of the app's route directory, so every file of app/ must be a real file or directory".into(),
+    };
+    if std::fs::symlink_metadata(&root).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(refuse(&root));
+    }
     if !root.is_dir() {
         return Ok(Vec::new());
     }
     let mut files = Vec::new();
-    for entry in walkdir::WalkDir::new(&root).follow_links(true) {
+    for entry in walkdir::WalkDir::new(&root).follow_links(false) {
         let entry = entry.map_err(|e| {
             let path = e.path().map_or_else(|| root.clone(), Path::to_path_buf);
             io("read", path)(e.into())
         })?;
+        if entry.path_is_symlink() {
+            return Err(refuse(entry.path()));
+        }
         let name = entry.file_name().to_string_lossy();
         if entry.file_type().is_file() && (name.ends_with(".ts") || name.ends_with(".tsx")) {
             files.push(relative(app, entry.path()));

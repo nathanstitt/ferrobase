@@ -631,3 +631,70 @@ async fn server_code_imported_with_other_letter_case_is_refused() {
         assert!(files.iter().all(|(_, code)| !code.contains("MARKER_SERVER_ONLY")), "{import}: the marker is in an output file");
     }
 }
+
+// A route file or directory that is a link is refused: the route tree is the app's own files.
+
+fn link_error(setup: impl FnOnce(&Path, &Path)) -> BuildError {
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("secret.tsx"), "export default function S() { return 'MARKER_OUTSIDE_ROUTE' }\n").unwrap();
+    let dir = tree(&["app/index.tsx"]);
+    setup(dir.path(), outside.path());
+    scan_routes(dir.path()).expect_err("a link in the route tree must be refused")
+}
+
+fn assert_link_refused(error: &BuildError, path: &str) {
+    match error {
+        BuildError::InvalidRouteFile { file, reason } => {
+            assert_eq!(file, path);
+            assert!(reason.contains("link") && reason.contains("route directory"), "{reason}");
+            assert!(!reason.contains("/tmp") && !reason.contains("/var/"), "{reason}");
+        }
+        other => panic!("expected InvalidRouteFile, got {other}"),
+    }
+}
+
+#[test]
+fn a_linked_directory_in_the_route_tree_is_refused() {
+    let error = link_error(|app, outside| std::os::unix::fs::symlink(outside, app.join("app/shared")).unwrap());
+    assert_link_refused(&error, "app/shared");
+}
+
+#[test]
+fn a_linked_file_in_the_route_tree_is_refused() {
+    let error = link_error(|app, outside| std::os::unix::fs::symlink(outside.join("secret.tsx"), app.join("app/x.tsx")).unwrap());
+    assert_link_refused(&error, "app/x.tsx");
+}
+
+#[test]
+fn a_link_to_an_ancestor_is_refused_not_walked() {
+    let error = link_error(|app, _| std::os::unix::fs::symlink(app, app.join("app/loop")).unwrap());
+    assert_link_refused(&error, "app/loop");
+}
+
+#[test]
+fn a_link_inside_the_route_tree_is_refused_too() {
+    let error = link_error(|app, _| std::os::unix::fs::symlink(app.join("app/index.tsx"), app.join("app/again.tsx")).unwrap());
+    assert_link_refused(&error, "app/again.tsx");
+}
+
+#[test]
+fn an_app_directory_that_is_a_link_is_refused() {
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("index.tsx"), "export default function S() { return null }\n").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(outside.path(), dir.path().join("app")).unwrap();
+    assert_link_refused(&scan_routes(dir.path()).unwrap_err(), "app");
+}
+
+#[tokio::test]
+async fn a_build_with_a_linked_route_fails_and_writes_nothing() {
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("secret.tsx"), "export default function S() { return 'MARKER_OUTSIDE_ROUTE' }\n").unwrap();
+    let dir = tree(&["app/index.tsx"]);
+    std::os::unix::fs::symlink(outside.path(), dir.path().join("app/shared")).unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let target = out.path().join("web");
+    let error = ferrobase_build::build_web(dir.path(), &target, &ferrobase_build::BuildOptions::default()).await.unwrap_err();
+    assert!(matches!(error, BuildError::InvalidRouteFile { ref file, .. } if file == "app/shared"), "{error}");
+    assert!(!target.exists(), "a failed build writes no output");
+}

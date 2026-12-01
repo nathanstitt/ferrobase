@@ -321,7 +321,19 @@ impl Plugin for OneEntryPlugin {
         let Some(importer) = args.importer else { return Ok(None) };
         if importer == ENTRY_RESOLVED {
             if let Some(file) = args.specifier.strip_prefix("./") {
-                return Ok(Some(HookResolveIdOutput::from_id(self.app.join(file).display().to_string())));
+                // Defence in depth: the scan refuses links in `app/`, and the route table is still checked here: a
+                // route file must be a real file inside `<app>/app`, and not under a `node_modules` directory.
+                let target = self.app.join(file);
+                let root = self.app.join("app").canonicalize();
+                let inside = target
+                    .canonicalize()
+                    .ok()
+                    .zip(root.ok())
+                    .is_some_and(|(t, root)| t.starts_with(&root) && !t.components().any(|c| c.as_os_str() == "node_modules"));
+                if !inside {
+                    anyhow::bail!("the route file {file} is not a file inside the route directory app/ (a route cannot be a link to another place)");
+                }
+                return Ok(Some(HookResolveIdOutput::from_id(target.display().to_string())));
             }
             return Ok(None);
         }
