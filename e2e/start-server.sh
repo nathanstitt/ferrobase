@@ -12,4 +12,10 @@ if [ -n "$(ls -A "$EMPTY")" ]; then
     exit 1
 fi
 DATA="$(mktemp -d)"
+# FERROBASE_E2E_PREBUILT=1: build into a directory first and serve it with --prebuilt (playwright.prebuilt.config.ts).
+if [ "${FERROBASE_E2E_PREBUILT:-}" = "1" ]; then
+    WEB="$(mktemp -d)/web"
+    env -i HOME="$HOME" PATH="$EMPTY" "$ROOT/target/release/ferrobase" build --app "$ROOT/example" --out "$WEB" >/dev/null
+    exec env -i HOME="$HOME" PATH="$EMPTY" "$ROOT/target/release/ferrobase" serve --app "$ROOT/example" --data "$DATA" --port "$PORT" --insecure-dev-auth --dev-user alice --dev-user bob --prebuilt "$WEB"
+fi
 exec env -i HOME="$HOME" PATH="$EMPTY" "$ROOT/target/release/ferrobase" serve --app "$ROOT/example" --data "$DATA" --port "$PORT" --insecure-dev-auth --dev-user alice --dev-user bob
