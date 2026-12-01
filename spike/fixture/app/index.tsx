@@ -5,6 +5,7 @@ import { Image, type ImageSourcePropType, Linking, Pressable, Text, View } from 
 import logo from '../assets/logo.png'
 import { buildLabel } from '../lib/build-label'
 import { platformName } from '../lib/platform'
+import { errorText, log, startUpdateFlow, takeUpdate } from '../lib/spike-updates'
 
 // Vite types an image import as a URL string (web); the native build gives an asset id.
 const logoSource = logo as unknown as ImageSourcePropType
@@ -20,19 +21,17 @@ const writeUpdatesUrl = async (url: string) => {
     await One.FileSystem.writeFile(`${documents}${separator}ferrobase-updates-url`, url)
 }
 
-const takeUpdate = async () => {
-    const check = await One.Updates.check()
-    if (check.type !== 'available') return `none`
-    await One.Updates.fetch()
-    await One.Updates.reload()
-    return 'reloading'
-}
 
 export default function Home() {
     const [lazy, setLazy] = useState('')
     const [updateResult, setUpdateResult] = useState('')
     // A test starts the app with `fixture:///?server=<url>` to set the server with no "connect" screen.
     const [serverUrl, setServerUrl] = useState('')
+    // Spike 2 (Tasks 5 and 6): a binary whose runtimeVersion is a fingerprint asks its server at each start.
+    const [updateApp, setUpdateApp] = useState<string | undefined>()
+    useEffect(() => {
+        if (One.Updates.runtimeVersion !== 'spike-1') startUpdateFlow().then(setUpdateApp)
+    }, [])
     useEffect(() => {
         Linking.getInitialURL().then((url) => {
             const match = url?.match(/[?&]server=([^&]+)/)
@@ -44,12 +43,21 @@ export default function Home() {
             if (url) await writeUpdatesUrl(url)
             setUpdateResult(await takeUpdate())
         } catch (error) {
+            log(`error ${errorText(error)}`)
             setUpdateResult(`error:${String(error)}`)
         }
     }
     const load = async () => {
         const mod = await import('../lib/lazy')
         setLazy(mod.lazyResult)
+    }
+    if (updateApp) {
+        // The server has no bundle for this binary: a plain screen, and the bundle that runs stays.
+        return (
+            <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24 }}>
+                <Text testID="update-app">{`Update the app. ${updateApp}`}</Text>
+            </View>
+        )
     }
     return (
         <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', gap: 12 }}>

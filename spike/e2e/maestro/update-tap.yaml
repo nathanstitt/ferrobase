@@ -1,0 +1,8 @@
+# Spike 2, Task 4 faults: tap "Update" and return at once (the script stops the app during the download).
+appId: ${APP_ID}
+---
+- launchApp:
+    clearState: true
+- assertVisible: "build:v1"
+- tapOn:
+    id: "update-check"
