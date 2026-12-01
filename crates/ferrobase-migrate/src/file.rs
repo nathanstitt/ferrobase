@@ -19,8 +19,9 @@
 //!   into statements at the `;` tokens of [`crate::lex`] that are not inside a trigger body: in a
 //!   `CREATE TRIGGER`, `BEGIN` and `CASE` open a block that `END` closes. Each statement is its exact
 //!   text, from its first token to its `;`; comments between statements are dropped.
-//! - `parse` refuses: no header; another format number; no `-- up`; SQL between the header and
-//!   `-- up`; a `-- down` before `-- up`; a second `-- up` or `-- down`; a string, quoted identifier or
+//! - `parse` refuses: no header; another format number; a line that is nearly a marker or the header
+//!   (`--down`, `  -- down`, `-- Down`: as a comment it would put the down statements into the up
+//!   section); no `-- up`; SQL between the header and `-- up`; a `-- down` before `-- up`; a second `-- up` or `-- down`; a string, quoted identifier or
 //!   block comment with no end; a statement with no `;`; and a statement that the runner owns:
 //!   `BEGIN`, `COMMIT`, `END`, `ROLLBACK` (the runner runs every migration in one transaction),
 //!   `VACUUM` (it cannot run in a transaction), `ATTACH` and `DETACH` (a migration changes only the
@@ -82,6 +83,16 @@ pub enum FileError {
         line: usize,
         /// The marker.
         marker: &'static str,
+    },
+    /// A line that is nearly a marker or the header: another case, or other spaces.
+    #[error("line {line}: \"{found}\" is nearly the line \"{marker}\"; write the marker exactly")]
+    NearMarker {
+        /// The line.
+        line: usize,
+        /// The line as written, without the spaces around it.
+        found: String,
+        /// The exact marker.
+        marker: String,
     },
     /// A string, quoted identifier or comment with no end.
     #[error("line {line}: the {what} has no end")]
@@ -152,6 +163,18 @@ fn line_of(text: &str, at: usize) -> usize {
     text[..at].matches('\n').count() + 1
 }
 
+/// The marker that a line nearly is: `--`, any spaces, `up` or `down` in any case, any spaces, with
+/// spaces before it, and not the exact marker. Such a line, taken as a comment, would put the down
+/// statements into the up section.
+fn near_marker(line: &str) -> Option<&'static str> {
+    let rest = line.trim().strip_prefix("--")?;
+    match rest.trim().to_ascii_lowercase().as_str() {
+        "up" => Some(UP),
+        "down" => Some(DOWN),
+        _ => None,
+    }
+}
+
 /// The section markers of the text after the header: each `-- up` or `-- down` that is a whole line
 /// at the top level, as (marker, offset of the line, offset after the line).
 fn markers(text: &str, from: usize) -> Result<Vec<(&'static str, usize, usize)>, FileError> {
@@ -167,6 +190,9 @@ fn markers(text: &str, from: usize) -> Result<Vec<(&'static str, usize, usize)>,
                 found.push((if line == UP { UP } else { DOWN }, i, (end + 1).min(text.len())));
                 i = end + 1;
                 continue;
+            }
+            if let Some(marker) = near_marker(line) {
+                return Err(FileError::NearMarker { line: line_of(text, i), found: line.trim().to_string(), marker: marker.to_string() });
             }
         }
         line_start = false;
@@ -272,7 +298,15 @@ pub fn parse(text: &str) -> Result<ParsedMigration, FileError> {
     match header.strip_prefix(HEADER) {
         Some(number) if number == FORMAT.to_string() => {}
         Some(number) => return Err(FileError::UnknownFormat { found: number.to_string() }),
-        None => return Err(FileError::NoHeader),
+        None => {
+            let found = header.trim();
+            let near =
+                found.strip_prefix("--").is_some_and(|rest| rest.trim_start().to_ascii_lowercase().starts_with("ferrobase migration"));
+            if near {
+                return Err(FileError::NearMarker { line: 1, found: found.to_string(), marker: format!("{HEADER}{FORMAT}") });
+            }
+            return Err(FileError::NoHeader);
+        }
     }
     let body = (header_end + 1).min(text.len());
     let found = markers(text, body)?;

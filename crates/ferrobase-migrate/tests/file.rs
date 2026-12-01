@@ -166,3 +166,47 @@ fn parse_refuses_a_statement_with_no_semicolon() {
 fn a_migration_may_have_an_empty_up_section_and_no_down() {
     assert_eq!(parsed("-- ferrobase migration, format 1\n-- up\n"), ParsedMigration { up: vec![], down: None });
 }
+
+#[test]
+fn parse_refuses_a_line_that_is_nearly_a_section_marker() {
+    // Without the refusal the down statements of such a file are parsed into its up section.
+    for (line, marker) in [
+        ("--down", "-- down"),
+        ("  -- down", "-- down"),
+        ("-- Down", "-- down"),
+        ("-- DOWN", "-- down"),
+        ("--   down  ", "-- down"),
+        ("\t-- down", "-- down"),
+    ] {
+        assert_eq!(
+            error(&format!("-- ferrobase migration, format 1\n-- up\nCREATE TABLE \"t\" (\"a\" TEXT);\n{line}\nDROP TABLE \"t\";\n")),
+            format!("line 4: \"{}\" is nearly the line \"{marker}\"; write the marker exactly", line.trim()),
+            "{line:?}"
+        );
+    }
+    for line in ["--up", "-- UP", "  -- up", "-- Up "] {
+        assert_eq!(
+            error(&format!("-- ferrobase migration, format 1\n{line}\nSELECT 1;\n")),
+            format!("line 2: \"{}\" is nearly the line \"-- up\"; write the marker exactly", line.trim()),
+            "{line:?}"
+        );
+    }
+    // A comment with more words is no marker.
+    assert_eq!(parsed("-- ferrobase migration, format 1\n-- up\n-- down here, the table\nSELECT 1;\n").up, ["SELECT 1;"]);
+}
+
+#[test]
+fn parse_refuses_a_line_that_is_nearly_the_header() {
+    for header in [
+        "--ferrobase migration, format 1",
+        "-- Ferrobase Migration, Format 1",
+        "  -- ferrobase migration, format 1",
+        "-- FERROBASE MIGRATION, FORMAT 1",
+    ] {
+        assert_eq!(
+            error(&format!("{header}\n-- up\nSELECT 1;\n")),
+            format!("line 1: \"{}\" is nearly the line \"-- ferrobase migration, format 1\"; write the marker exactly", header.trim()),
+            "{header:?}"
+        );
+    }
+}
