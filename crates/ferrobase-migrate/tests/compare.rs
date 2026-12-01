@@ -1,0 +1,358 @@
+//! `compare`: one test for each kind of difference and each column change, with the exact sentence
+//! that a developer sees, and the order of the list.
+#[expect(dead_code, reason = "this file uses only the fixture of the support module, not its strategy")]
+mod support;
+
+use ferrobase_migrate::{ColumnChange, Difference, Shape, compare, create_statements, read_shape, wanted_shape};
+use rusqlite::Connection;
+use support::things;
+
+/// The canonical SQL of `app_things` with each `(from, to)` replaced; each `from` must occur.
+fn edited(edits: &[(&str, &str)]) -> String {
+    let mut sql = create_statements(&things(), "app_things").expect("ddl").join("\n");
+    for (from, to) in edits {
+        assert!(sql.contains(from), "the canonical DDL has no {from:?}:\n{sql}");
+        sql = sql.replacen(from, to, 1);
+    }
+    sql
+}
+
+/// The shape of a database with the canonical `users` and the given SQL.
+fn shape_of(sql: &str) -> Shape {
+    let conn = Connection::open_in_memory().expect("open");
+    for statement in create_statements(&things(), "users").expect("ddl") {
+        conn.execute_batch(&statement).expect("users");
+    }
+    conn.execute_batch(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    read_shape(&conn).expect("read")
+}
+
+fn differences_of(sql: &str) -> Vec<Difference> {
+    compare(&shape_of(sql), &wanted_shape(&things()).expect("shape"))
+}
+
+/// The sentences of the differences between a database with this SQL and the schema `things`.
+fn sentences(sql: &str) -> Vec<String> {
+    differences_of(sql).iter().map(ToString::to_string).collect()
+}
+
+const VERSION_LINE: &str = "\"_version\" INTEGER NOT NULL DEFAULT 1\n)";
+
+#[test]
+fn equal_shapes_have_no_difference() {
+    assert_eq!(sentences(&edited(&[])), Vec::<String>::new());
+}
+
+#[test]
+fn a_missing_table() {
+    assert_eq!(sentences(""), ["the database has no table app_things"]);
+    assert_eq!(differences_of(""), [Difference::TableMissing { table: "app_things".into() }]);
+}
+
+#[test]
+fn an_extra_table() {
+    let sql = format!("{}\nCREATE TABLE app_old (id TEXT PRIMARY KEY NOT NULL) STRICT;", edited(&[]));
+    assert_eq!(sentences(&sql), ["the database has the table app_old, which the schema does not declare"]);
+}
+
+#[test]
+fn a_table_that_is_not_strict() {
+    let sql = edited(&[(") STRICT;", ");")]);
+    assert_eq!(differences_of(&sql), [Difference::Strict { table: "app_things".into(), current: false }]);
+    assert_eq!(sentences(&sql), ["the table app_things is not STRICT in the database and is STRICT in the schema"]);
+}
+
+#[test]
+fn a_without_rowid_table() {
+    let sql = edited(&[(") STRICT;", ") STRICT, WITHOUT ROWID;")]);
+    assert_eq!(sentences(&sql), ["the table app_things is WITHOUT ROWID in the database and has a rowid in the schema"]);
+}
+
+#[test]
+fn a_missing_column() {
+    let sql = edited(&[("    \"n\" INTEGER NOT NULL DEFAULT 0,\n", "")]);
+    assert_eq!(sentences(&sql), ["the table app_things has no column n"]);
+}
+
+#[test]
+fn an_extra_column() {
+    let sql = edited(&[(VERSION_LINE, "\"_version\" INTEGER NOT NULL DEFAULT 1,\n    \"extra\" TEXT\n)")]);
+    assert_eq!(sentences(&sql), ["the table app_things has the column extra, which the schema does not declare"]);
+}
+
+#[test]
+fn another_type() {
+    let sql = edited(&[("\"n\" INTEGER", "\"n\" TEXT")]);
+    assert_eq!(
+        differences_of(&sql),
+        [Difference::ColumnChanged {
+            table: "app_things".into(),
+            column: "n".into(),
+            what: vec![ColumnChange::Type { current: "TEXT".into(), wanted: "INTEGER".into() }]
+        }]
+    );
+    assert_eq!(sentences(&sql), ["the column app_things.n is TEXT in the database and INTEGER in the schema"]);
+}
+
+#[test]
+fn a_missing_not_null() {
+    let sql = edited(&[("\"title\" TEXT NOT NULL", "\"title\" TEXT")]);
+    assert_eq!(sentences(&sql), ["the column app_things.title can hold null in the database and is NOT NULL in the schema"]);
+}
+
+#[test]
+fn an_extra_not_null() {
+    let sql = edited(&[("\"state\" TEXT", "\"state\" TEXT NOT NULL")]);
+    assert_eq!(sentences(&sql), ["the column app_things.state is NOT NULL in the database and can hold null in the schema"]);
+}
+
+#[test]
+fn another_default() {
+    let sql = edited(&[("\"n\" INTEGER NOT NULL DEFAULT 0", "\"n\" INTEGER NOT NULL DEFAULT 5")]);
+    assert_eq!(sentences(&sql), ["the column app_things.n has the default 5 in the database and the default 0 in the schema"]);
+}
+
+#[test]
+fn a_missing_default() {
+    let sql = edited(&[("\"n\" INTEGER NOT NULL DEFAULT 0", "\"n\" INTEGER NOT NULL")]);
+    assert_eq!(sentences(&sql), ["the column app_things.n has no default in the database and the default 0 in the schema"]);
+}
+
+#[test]
+fn a_double_quoted_default_is_not_a_string_default() {
+    // With SQLite's double-quoted-string misfeature, DEFAULT "x" stores the text x. It depends on a
+    // compile option, so the comparison does not treat it as 'x' and says what differs.
+    let sql = edited(&[("DEFAULT 'x'", "DEFAULT \"x\"")]);
+    assert_eq!(sentences(&sql), ["the column app_things.label has the default \"x\" in the database and the default 'x' in the schema"]);
+}
+
+#[test]
+fn a_missing_check() {
+    let sql = edited(&[(" CONSTRAINT \"ck_app_things_flag\" CHECK (\"flag\" IN (0, 1))", "")]);
+    assert_eq!(
+        differences_of(&sql),
+        [Difference::ColumnChanged {
+            table: "app_things".into(),
+            column: "flag".into(),
+            what: vec![ColumnChange::Check { current: None, wanted: Some("\"flag\" IN (0, 1)".into()) }]
+        }]
+    );
+    assert_eq!(sentences(&sql), ["the column app_things.flag has no check in the database and the check \"flag\" IN (0, 1) in the schema"]);
+}
+
+#[test]
+fn a_check_with_other_values() {
+    let sql = edited(&[("CHECK (\"flag\" IN (0, 1))", "CHECK (\"flag\" IN (0, 1, 2))")]);
+    assert_eq!(
+        sentences(&sql),
+        ["the column app_things.flag has the check \"flag\" IN (0, 1, 2) in the database and the check \"flag\" IN (0, 1) in the schema"]
+    );
+}
+
+#[test]
+fn another_delete_action() {
+    let sql = edited(&[("ON DELETE RESTRICT", "ON DELETE CASCADE")]);
+    assert_eq!(sentences(&sql), ["the column app_things.owner has ON DELETE CASCADE in the database and ON DELETE RESTRICT in the schema"]);
+}
+
+#[test]
+fn an_update_action() {
+    let sql = edited(&[("ON DELETE RESTRICT", "ON DELETE RESTRICT ON UPDATE CASCADE")]);
+    assert_eq!(
+        sentences(&sql),
+        ["the column app_things.owner has ON UPDATE CASCADE in the database and ON UPDATE NO ACTION in the schema"]
+    );
+}
+
+#[test]
+fn a_reference_to_another_table() {
+    let sql = edited(&[("REFERENCES \"users\"(\"id\")", "REFERENCES \"teams\"(\"id\")")]);
+    assert_eq!(sentences(&sql), ["the column app_things.owner references teams.id in the database and users.id in the schema"]);
+}
+
+#[test]
+fn a_missing_reference() {
+    let sql = edited(&[(" REFERENCES \"users\"(\"id\") ON DELETE RESTRICT", "")]);
+    assert_eq!(
+        differences_of(&sql),
+        [Difference::ColumnChanged {
+            table: "app_things".into(),
+            column: "owner".into(),
+            what: vec![ColumnChange::ReferenceTarget { current: None, wanted: Some(("users".into(), "id".into())) }]
+        }]
+    );
+    assert_eq!(sentences(&sql), ["the column app_things.owner references nothing in the database and users.id in the schema"]);
+}
+
+#[test]
+fn a_composite_primary_key() {
+    let sql = edited(&[
+        ("\"id\" TEXT PRIMARY KEY NOT NULL", "\"id\" TEXT NOT NULL"),
+        (VERSION_LINE, "\"_version\" INTEGER NOT NULL DEFAULT 1,\n    PRIMARY KEY (\"id\", \"title\")\n)"),
+    ]);
+    assert_eq!(sentences(&sql), ["the column app_things.title is in the primary key in the database and not in the schema"]);
+}
+
+#[test]
+fn a_generated_column() {
+    let sql = edited(&[("\"n\" INTEGER NOT NULL DEFAULT 0", "\"n\" INTEGER NOT NULL GENERATED ALWAYS AS (0) STORED")]);
+    assert_eq!(
+        sentences(&sql),
+        [
+            "the column app_things.n has no default in the database and the default 0 in the schema, and is a generated column in the database and an ordinary column in the schema"
+        ]
+    );
+}
+
+#[test]
+fn a_collation() {
+    let sql = edited(&[("\"title\" TEXT NOT NULL", "\"title\" TEXT NOT NULL COLLATE NOCASE")]);
+    // The unique index on the column takes the column's collation.
+    assert_eq!(
+        sentences(&sql),
+        [
+            "the column app_things.title has the collation NOCASE in the database and BINARY in the schema",
+            "the table app_things has no unique index on (title)",
+            "the table app_things has the index ix_app_things_title, a unique index on (\"title\" COLLATE NOCASE), which the schema does not declare",
+        ]
+    );
+}
+
+#[test]
+fn an_extra_table_check() {
+    let sql = edited(&[(
+        VERSION_LINE,
+        "\"_version\" INTEGER NOT NULL DEFAULT 1,\n    CONSTRAINT \"short\" CHECK (\"n\" < length(\"title\"))\n)",
+    )]);
+    assert_eq!(sentences(&sql), ["the table app_things has the check short \"n\" < length(\"title\"), which the schema does not declare"]);
+}
+
+#[test]
+fn an_extra_index() {
+    let sql = format!("{}\nCREATE INDEX \"extra\" ON \"app_things\" (\"n\");", edited(&[]));
+    assert_eq!(sentences(&sql), ["the table app_things has the index extra, an index on (n), which the schema does not declare"]);
+}
+
+#[test]
+fn a_duplicate_index_is_extra() {
+    let sql = format!("{}\nCREATE INDEX \"zz_again\" ON \"app_things\" (\"owner\", \"state\");", edited(&[]));
+    assert_eq!(
+        sentences(&sql),
+        ["the table app_things has the index zz_again, an index on (owner, state), which the schema does not declare"]
+    );
+}
+
+#[test]
+fn a_non_unique_index_where_a_unique_one_is_wanted() {
+    let sql = edited(&[("CREATE UNIQUE INDEX \"ix_app_things_title\"", "CREATE INDEX \"ix_app_things_title\"")]);
+    assert_eq!(
+        sentences(&sql),
+        [
+            "the table app_things has no unique index on (title)",
+            "the table app_things has the index ix_app_things_title, an index on (title), which the schema does not declare",
+        ]
+    );
+}
+
+#[test]
+fn a_partial_index() {
+    let sql = edited(&[("(\"owner\", \"state\");", "(\"owner\", \"state\") WHERE n > 0;")]);
+    assert_eq!(
+        sentences(&sql),
+        [
+            "the table app_things has no index on (owner, state)",
+            "the table app_things has the index ix_app_things_owner_state, an index on (owner, state) where \"n\" > 0, which the schema does not declare",
+        ]
+    );
+}
+
+#[test]
+fn an_index_with_an_expression_or_desc() {
+    let sql = format!("{}\nCREATE INDEX lower_title ON app_things (lower(title), n DESC);", edited(&[]));
+    assert_eq!(
+        sentences(&sql),
+        ["the table app_things has the index lower_title, an index on (lower(\"title\"), \"n\" DESC), which the schema does not declare"]
+    );
+}
+
+#[test]
+fn a_trigger() {
+    let sql = format!("{}\nCREATE TRIGGER t AFTER INSERT ON app_things BEGIN SELECT 1; END;", edited(&[]));
+    assert_eq!(sentences(&sql), ["the database has the trigger t on app_things, which the schema does not declare"]);
+}
+
+#[test]
+fn a_view() {
+    let sql = format!("{}\nCREATE VIEW v AS SELECT 1;", edited(&[]));
+    assert_eq!(sentences(&sql), ["the database has the view v, which the schema does not declare"]);
+}
+
+#[test]
+fn a_virtual_table() {
+    let sql = format!("{}\nCREATE VIRTUAL TABLE app_search USING fts5(body);", edited(&[]));
+    assert_eq!(sentences(&sql), ["the database has the virtual table app_search, which the schema does not declare"]);
+}
+
+#[test]
+fn the_reverse_direction_names_what_the_schema_side_has() {
+    // compare(wanted, current) with a database that has more: each kind reads from the other side.
+    let sql = format!(
+        "{}\nCREATE VIEW v AS SELECT 1;",
+        edited(&[
+            (") STRICT;", ");"),
+            (VERSION_LINE, "\"_version\" INTEGER NOT NULL DEFAULT 1,\n    CHECK (\"n\" < length(\"title\"))\n)")
+        ])
+    );
+    let current = shape_of(&sql);
+    let wanted = wanted_shape(&things()).expect("shape");
+    let reverse: Vec<String> = compare(&wanted, &current).iter().map(ToString::to_string).collect();
+    assert_eq!(
+        reverse,
+        [
+            "the table app_things is STRICT in the database and is not STRICT in the schema",
+            "the table app_things has no check \"n\" < length(\"title\"), which the schema declares",
+            "the schema declares the view v, which the database does not have",
+        ]
+    );
+}
+
+#[test]
+fn several_changes_of_one_column_make_one_sentence() {
+    let sql = edited(&[("\"n\" INTEGER NOT NULL DEFAULT 0", "\"n\" TEXT")]);
+    assert_eq!(
+        sentences(&sql),
+        [
+            "the column app_things.n is TEXT in the database and INTEGER in the schema, and can hold null in the database and is NOT NULL in the schema, and has no default in the database and the default 0 in the schema"
+        ]
+    );
+}
+
+#[test]
+fn the_order_is_by_table_then_kind_then_name() {
+    let sql = format!(
+        "{}\nCREATE INDEX \"extra\" ON \"app_things\" (\"a_extra\");\nCREATE TABLE app_old (id TEXT PRIMARY KEY NOT NULL) STRICT;\nCREATE TRIGGER a_trigger AFTER INSERT ON users BEGIN SELECT 1; END;",
+        edited(&[
+            ("    \"n\" INTEGER NOT NULL DEFAULT 0,\n", ""),
+            ("\"title\" TEXT NOT NULL", "\"title\" TEXT"),
+            ("\"label\" TEXT NOT NULL DEFAULT 'x'", "\"label\" TEXT NOT NULL DEFAULT 'y'"),
+            (") STRICT;", ");"),
+            (VERSION_LINE, "\"_version\" INTEGER NOT NULL DEFAULT 1,\n    \"b_extra\" TEXT,\n    \"a_extra\" TEXT\n)"),
+        ])
+    );
+    let first = sentences(&sql);
+    assert_eq!(
+        first,
+        [
+            "the database has the table app_old, which the schema does not declare",
+            "the table app_things is not STRICT in the database and is STRICT in the schema",
+            "the table app_things has no column n",
+            "the table app_things has the column a_extra, which the schema does not declare",
+            "the table app_things has the column b_extra, which the schema does not declare",
+            "the column app_things.label has the default 'y' in the database and the default 'x' in the schema",
+            "the column app_things.title can hold null in the database and is NOT NULL in the schema",
+            "the table app_things has the index extra, an index on (a_extra), which the schema does not declare",
+            "the database has the trigger a_trigger on users, which the schema does not declare",
+        ]
+    );
+    assert_eq!(sentences(&sql), first, "the same shapes give the same list");
+}

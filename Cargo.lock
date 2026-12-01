@@ -742,6 +742,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrobase-migrate"
+version = "0.0.1"
+dependencies = [
+ "ferrobase-data",
+ "proptest",
+ "rusqlite",
+ "serde_json",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
 name = "ferrobase-sync"
 version = "0.0.1"
 dependencies = [

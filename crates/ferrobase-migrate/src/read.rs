@@ -1,0 +1,394 @@
+//! Reads the [`Shape`] of a SQLite database.
+//!
+//! Most of the shape comes from the pragmas: `pragma_table_list` (tables, views, virtual tables,
+//! `STRICT`, `WITHOUT ROWID`), `pragma_table_xinfo` (columns, types, `NOT NULL`, defaults, the primary
+//! key, generated columns), `pragma_foreign_key_list` and `pragma_index_list` with
+//! `pragma_index_xinfo`. No pragma reports `CHECK` constraints, column collations or the `WHERE` of a
+//! partial index, so they come from the stored SQL in `sqlite_schema`, read with the tokenizer of
+//! [`crate::lex`]: the column definitions and table constraints are the items of the outer
+//! parentheses split at their commas, and each `CHECK ( ... )` group in them is one constraint.
+//!
+//! Decisions:
+//! - Tables whose name starts with `_` (the ledgers `_meta` and `_migrations`) or `sqlite_` are not read.
+//!   The shadow tables of a virtual table are not read; the virtual table is recorded as a
+//!   [`SchemaObject`], as are views and triggers.
+//! - A `CHECK` belongs to a column when the only column that it names is that one, wherever it is
+//!   written (on the column or as a table constraint); any other `CHECK` is a table check.
+//! - A foreign key with more than one column, or a column with two foreign keys, is an error that
+//!   names the table: the shape has no place for it, and dropping it would hide it.
+//! - `REFERENCES t` with no column list means the primary key of `t`; `pragma_foreign_key_list` then
+//!   reports no column, and the reader puts in the name of `t`'s one primary key column.
+//! - A composite primary key, a `WITHOUT ROWID` table and a generated column are recorded (on the
+//!   columns and the table) and compare as differences.
+use std::collections::{BTreeMap, BTreeSet};
+
+use rusqlite::{Connection, OptionalExtension};
+
+use crate::{
+    lex::{self, LexError, Token, TokenKind},
+    shape::{Check, Column, IndexShape, ObjectKind, Reference, SchemaObject, Shape, Table},
+};
+
+/// Why the shape of a database cannot be read or built.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ShapeError {
+    /// SQLite refused a query.
+    #[error("cannot read the database schema")]
+    Sqlite(#[source] rusqlite::Error),
+    /// The stored SQL of a table or an index does not tokenize, or has no column list.
+    #[error("cannot read the stored SQL of {object}: {message}")]
+    Sql {
+        /// The table or index.
+        object: String,
+        /// What is wrong.
+        message: String,
+    },
+    /// A foreign key of the table has more than one column.
+    #[error("the table {table} has a foreign key of more than one column, which Ferrobase does not support")]
+    CompositeForeignKey {
+        /// The table.
+        table: String,
+    },
+    /// A column of the table has more than one foreign key.
+    #[error("the column {table}.{column} has more than one foreign key, which Ferrobase does not support")]
+    SeveralForeignKeys {
+        /// The table.
+        table: String,
+        /// The column.
+        column: String,
+    },
+    /// `REFERENCES t` with no column, where `t` does not exist or has no single-column primary key.
+    #[error("the column {table}.{column} references {target} with no column, and {target} has no single-column primary key")]
+    UnresolvedReference {
+        /// The table.
+        table: String,
+        /// The column.
+        column: String,
+        /// The table that the column points to.
+        target: String,
+    },
+    /// The canonical DDL of the schema cannot be made.
+    #[error("cannot make the tables of the schema")]
+    Ddl(#[source] crate::ddl::DdlError),
+    /// The canonical DDL of the schema does not run.
+    #[error("the canonical DDL of the table {table} does not run")]
+    Build {
+        /// The table.
+        table: String,
+        /// SQLite's error.
+        #[source]
+        source: rusqlite::Error,
+    },
+}
+
+impl From<rusqlite::Error> for ShapeError {
+    fn from(error: rusqlite::Error) -> ShapeError {
+        ShapeError::Sqlite(error)
+    }
+}
+
+fn ignored(name: &str) -> bool {
+    name.starts_with('_') || name.starts_with("sqlite_")
+}
+
+/// Reads the shape of the `main` database of the connection.
+///
+/// # Errors
+///
+/// A query that SQLite refuses, stored SQL that does not tokenize, and a foreign key that the shape
+/// cannot hold (see the module documentation).
+pub fn read_shape(conn: &Connection) -> Result<Shape, ShapeError> {
+    let mut shape = Shape::default();
+    let listed: Vec<(String, String, bool, bool)> = conn
+        .prepare("SELECT name, type, wr, strict FROM pragma_table_list WHERE schema = 'main' ORDER BY name")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<Result<_, _>>()?;
+    for (name, kind, without_rowid, strict) in listed {
+        if ignored(&name) {
+            continue;
+        }
+        match kind.as_str() {
+            "table" => {
+                let table = read_table(conn, &name, strict, without_rowid)?;
+                shape.tables.insert(name, table);
+            }
+            "view" => shape.objects.push(SchemaObject { kind: ObjectKind::View, table: name.clone(), name }),
+            "virtual" => shape.objects.push(SchemaObject { kind: ObjectKind::VirtualTable, table: name.clone(), name }),
+            // A shadow table belongs to a virtual table, which is recorded.
+            _ => {}
+        }
+    }
+    let triggers: Vec<(String, String)> = conn
+        .prepare("SELECT name, tbl_name FROM sqlite_schema WHERE type = 'trigger'")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    shape.objects.extend(triggers.into_iter().map(|(name, table)| SchemaObject { kind: ObjectKind::Trigger, name, table }));
+    shape.objects.sort();
+    let indexes: usize = shape.tables.values().map(|table| table.indexes.len()).sum();
+    tracing::debug!(tables = shape.tables.len(), indexes, "read the database shape");
+    Ok(shape)
+}
+
+fn stored_sql(conn: &Connection, name: &str) -> Result<Option<String>, ShapeError> {
+    Ok(conn.query_row("SELECT sql FROM sqlite_schema WHERE name = ?1", [name], |r| r.get(0)).optional()?.flatten())
+}
+
+fn sql_error(object: &str, error: &LexError) -> ShapeError {
+    ShapeError::Sql { object: object.to_string(), message: error.to_string() }
+}
+
+fn read_table(conn: &Connection, name: &str, strict: bool, without_rowid: bool) -> Result<Table, ShapeError> {
+    let object = format!("the table {name}");
+    let sql = stored_sql(conn, name)?.unwrap_or_default();
+    let parsed = parse_create_table(&sql).map_err(|message| ShapeError::Sql { object: object.clone(), message })?;
+
+    let mut columns: Vec<Column> = conn
+        .prepare("SELECT name, type, \"notnull\", dflt_value, pk, hidden FROM pragma_table_xinfo(?1) ORDER BY cid")?
+        .query_map([name], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, bool>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+            ))
+        })?
+        .map(|row| {
+            let (column, sql_type, not_null, default, pk, hidden) = row?;
+            let sql_type = match sql_type.to_ascii_uppercase().as_str() {
+                "INT" => "INTEGER".to_string(),
+                other => other.to_string(),
+            };
+            let default = default.map(|text| lex::normalize(&text)).transpose().map_err(|e| sql_error(&object, &e))?;
+            let collation = parsed.collations.iter().find(|(c, _)| c.eq_ignore_ascii_case(&column)).map(|(_, coll)| coll.clone());
+            Ok(Column {
+                name: column,
+                sql_type,
+                not_null,
+                default,
+                primary_key: pk > 0,
+                references: None,
+                check: None,
+                collation,
+                generated: matches!(hidden, 2 | 3),
+            })
+        })
+        .collect::<Result<_, ShapeError>>()?;
+
+    read_foreign_keys(conn, name, &mut columns)?;
+
+    let mut by_column: BTreeMap<usize, Vec<Check>> = BTreeMap::new();
+    let mut checks = BTreeSet::new();
+    for raw in parsed.checks {
+        let named: BTreeSet<usize> =
+            raw.mentions.iter().filter_map(|mention| columns.iter().position(|c| c.name.eq_ignore_ascii_case(mention))).collect();
+        let check = Check { text: raw.text, name: raw.name };
+        match named.iter().copied().collect::<Vec<_>>()[..] {
+            [only] => by_column.entry(only).or_default().push(check),
+            _ => {
+                checks.insert(check);
+            }
+        }
+    }
+    for (index, mut list) in by_column {
+        list.sort();
+        columns[index].check = Some(if let [one] = &list[..] {
+            one.clone()
+        } else {
+            let text = list.iter().map(|c| format!("({})", c.text)).collect::<Vec<_>>().join(" AND ");
+            let names: Vec<&str> = list.iter().filter_map(|c| c.name.as_deref()).collect();
+            Check { text, name: (!names.is_empty()).then(|| names.join(", ")) }
+        });
+    }
+
+    let indexes = read_indexes(conn, name)?;
+    Ok(Table { columns, indexes, checks, strict, without_rowid })
+}
+
+fn read_foreign_keys(conn: &Connection, table: &str, columns: &mut [Column]) -> Result<(), ShapeError> {
+    type Row = (i64, String, String, Option<String>, String, String);
+    let rows: Vec<Row> = conn
+        .prepare("SELECT id, \"table\", \"from\", \"to\", on_update, on_delete FROM pragma_foreign_key_list(?1) ORDER BY id, seq")?
+        .query_map([table], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut per_key: BTreeMap<i64, Vec<Row>> = BTreeMap::new();
+    for row in rows {
+        per_key.entry(row.0).or_default().push(row);
+    }
+    for (_, mut key) in per_key {
+        if key.len() != 1 {
+            return Err(ShapeError::CompositeForeignKey { table: table.to_string() });
+        }
+        let (_, target, from, to, on_update, on_delete) = key.remove(0);
+        let to = match to {
+            Some(to) => to,
+            None => primary_key_column(conn, &target)?.ok_or_else(|| ShapeError::UnresolvedReference {
+                table: table.to_string(),
+                column: from.clone(),
+                target: target.clone(),
+            })?,
+        };
+        let Some(column) = columns.iter_mut().find(|c| c.name.eq_ignore_ascii_case(&from)) else {
+            // SQLite refuses this at CREATE time; an error, not a skip, if it ever reports one.
+            return Err(ShapeError::Sql {
+                object: format!("the table {table}"),
+                message: format!("a foreign key names the column {from}, which the table does not have"),
+            });
+        };
+        if column.references.is_some() {
+            return Err(ShapeError::SeveralForeignKeys { table: table.to_string(), column: column.name.clone() });
+        }
+        column.references = Some(Reference { table: target, column: to, on_delete, on_update });
+    }
+    Ok(())
+}
+
+/// The one primary key column of `table`, or `None` when the table does not exist or its key has
+/// another number of columns.
+fn primary_key_column(conn: &Connection, table: &str) -> Result<Option<String>, ShapeError> {
+    let keys: Vec<String> =
+        conn.prepare("SELECT name FROM pragma_table_info(?1) WHERE pk > 0")?.query_map([table], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    Ok(match <[String; 1]>::try_from(keys) {
+        Ok([key]) => Some(key),
+        Err(_) => None,
+    })
+}
+
+fn read_indexes(conn: &Connection, table: &str) -> Result<Vec<IndexShape>, ShapeError> {
+    let listed: Vec<(String, bool, String, bool)> = conn
+        .prepare("SELECT name, \"unique\", origin, partial FROM pragma_index_list(?1)")?
+        .query_map([table], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut indexes = Vec::new();
+    for (name, unique, origin, partial) in listed {
+        if origin == "pk" {
+            continue;
+        }
+        let keys: Vec<(i64, Option<String>, bool, String)> = conn
+            .prepare("SELECT cid, name, \"desc\", coll FROM pragma_index_xinfo(?1) WHERE key = 1 ORDER BY seqno")?
+            .query_map([&name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<Result<_, _>>()?;
+        let plain = keys.iter().all(|(cid, _, desc, coll)| *cid >= 0 && !desc && coll.eq_ignore_ascii_case("BINARY"));
+        let columns: Vec<String> =
+            keys.iter().map(|(_, column, _, _)| column.clone().unwrap_or_else(|| "<expression>".to_string())).collect();
+        let sql = stored_sql(conn, &name)?;
+        let object = format!("the index {name}");
+        let parsed = sql.as_deref().map(parse_create_index).transpose().map_err(|message| ShapeError::Sql { object, message })?;
+        // Each column key from the pragma (with a collation that is not BINARY, also one that the
+        // column gives, and DESC); each expression key as the index's SQL writes it.
+        let key_texts: Vec<String> = parsed.as_ref().map(|(keys, _)| keys.clone()).unwrap_or_default();
+        let special = (!plain).then(|| {
+            keys.iter()
+                .enumerate()
+                .map(|(position, (_, column, desc, coll))| match column {
+                    None => key_texts.get(position).cloned().unwrap_or_else(|| "<expression>".to_string()),
+                    Some(column) => {
+                        let mut key = crate::sql::ident(column);
+                        if !coll.eq_ignore_ascii_case("BINARY") {
+                            key.push_str(&format!(" COLLATE {}", coll.to_ascii_uppercase()));
+                        }
+                        if *desc {
+                            key.push_str(" DESC");
+                        }
+                        key
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        });
+        let partial = if partial { parsed.and_then(|(_, condition)| condition) } else { None };
+        indexes.push(IndexShape { name, columns, unique, partial, special });
+    }
+    indexes.sort_by(|a, b| a.cmp(b).then_with(|| a.name.cmp(&b.name)));
+    Ok(indexes)
+}
+
+/// A `CHECK` found in the stored SQL: its normalized text, its name, and the names it mentions.
+struct RawCheck {
+    text: String,
+    name: Option<String>,
+    mentions: Vec<String>,
+}
+
+/// What the pragmas do not report about a table.
+struct ParsedTable {
+    checks: Vec<RawCheck>,
+    /// Column name and collation (upper case), for each column with a `COLLATE` other than `BINARY`.
+    collations: Vec<(String, String)>,
+}
+
+const TABLE_CONSTRAINTS: [&str; 5] = ["CONSTRAINT", "PRIMARY", "UNIQUE", "CHECK", "FOREIGN"];
+
+fn parse_create_table(sql: &str) -> Result<ParsedTable, String> {
+    let tokens = lex::tokenize(sql).map_err(|e| e.to_string())?;
+    let open = tokens.iter().position(|t| t.kind == TokenKind::LParen).ok_or("no column list")?;
+    let close = lex::closing(&tokens, open).ok_or("the column list has no end")?;
+    let mut parsed = ParsedTable { checks: Vec::new(), collations: Vec::new() };
+    for item in split_items(&tokens[open + 1..close]) {
+        let Some(first) = item.first() else { continue };
+        let column = (!TABLE_CONSTRAINTS.iter().any(|k| first.is_word(k))).then(|| first.name()).flatten();
+        let mut i = 0;
+        while i < item.len() {
+            let token = item[i];
+            if token.kind == TokenKind::LParen {
+                i = lex::closing(item, i).ok_or("unbalanced parentheses")? + 1;
+                continue;
+            }
+            if token.is_word("CHECK") && item.get(i + 1).is_some_and(|t| t.kind == TokenKind::LParen) {
+                let end = lex::closing(item, i + 1).ok_or("a CHECK has no end")?;
+                let inner = &item[i + 2..end];
+                let name = (i >= 2 && item[i - 2].is_word("CONSTRAINT")).then(|| item[i - 1].name()).flatten();
+                parsed.checks.push(RawCheck { text: lex::normalize_tokens(inner), name, mentions: lex::identifiers(inner) });
+                i = end + 1;
+                continue;
+            }
+            if token.is_word("COLLATE")
+                && let (Some(column), Some(collation)) = (&column, item.get(i + 1).and_then(Token::name))
+                && !collation.eq_ignore_ascii_case("BINARY")
+            {
+                parsed.collations.push((column.clone(), collation.to_ascii_uppercase()));
+            }
+            i += 1;
+        }
+    }
+    Ok(parsed)
+}
+
+/// The items of a list: the tokens between the commas that are not inside parentheses.
+fn split_items<'t, 'a>(tokens: &'t [Token<'a>]) -> Vec<&'t [Token<'a>]> {
+    let mut items = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0;
+    for (index, token) in tokens.iter().enumerate() {
+        match token.kind {
+            TokenKind::LParen => depth += 1,
+            TokenKind::RParen => depth = depth.saturating_sub(1),
+            TokenKind::Comma if depth == 0 => {
+                items.push(&tokens[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    items.push(&tokens[start..]);
+    items
+}
+
+/// The keys and the `WHERE` condition of a `CREATE INDEX`, normalized.
+fn parse_create_index(sql: &str) -> Result<(Vec<String>, Option<String>), String> {
+    let tokens = lex::tokenize(sql).map_err(|e| e.to_string())?;
+    let open = tokens.iter().position(|t| t.kind == TokenKind::LParen).ok_or("no key list")?;
+    let close = lex::closing(&tokens, open).ok_or("the key list has no end")?;
+    let keys = split_items(&tokens[open + 1..close]).into_iter().map(lex::normalize_tokens).collect();
+    let rest = &tokens[close + 1..];
+    let condition = rest.iter().position(|t| t.is_word("WHERE")).map(|at| {
+        let mut condition = &rest[at + 1..];
+        while condition.last().is_some_and(|t| t.kind == TokenKind::Semicolon) {
+            condition = &condition[..condition.len() - 1];
+        }
+        lex::normalize_tokens(condition)
+    });
+    Ok((keys, condition))
+}
