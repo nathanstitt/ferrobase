@@ -300,6 +300,8 @@ fn a_usage_error_exits_2_and_the_cache_flag_does_not_exist() {
         vec!["build", "--app", EXAMPLE, "--out", target, "--cache", "x"],
         vec!["build", "--app", EXAMPLE, "--out", target, "--time-limit", "soon"],
         vec!["build", "--app", EXAMPLE, "--out", target, "--time-limit", "-1"],
+        // Too large for a `Duration`: a usage error, not a panic (exit 101).
+        vec!["build", "--app", EXAMPLE, "--out", target, "--json", "--time-limit", "1e30"],
         vec!["build", "--app", EXAMPLE, "--out", target, "--max-memory", "lots"],
     ] {
         let output = ferrobase(&args).output().unwrap();

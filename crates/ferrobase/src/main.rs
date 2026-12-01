@@ -222,10 +222,10 @@ fn init_tracing(default: &str) {
         .init();
 }
 
-/// A number of seconds: a finite number, not negative.
+/// A number of seconds: a finite number, not negative, that a `Duration` can hold.
 fn parse_seconds(text: &str) -> Result<f64, String> {
     match text.parse::<f64>() {
-        Ok(seconds) if seconds.is_finite() && seconds >= 0.0 => Ok(seconds),
+        Ok(seconds) if seconds >= 0.0 && std::time::Duration::try_from_secs_f64(seconds).is_ok() => Ok(seconds),
         _ => Err(format!("{text:?} is not a number of seconds (0 or more)")),
     }
 }
