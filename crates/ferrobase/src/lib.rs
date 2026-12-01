@@ -63,12 +63,10 @@ pub(crate) fn lock_data_dir(data: &Path) -> anyhow::Result<std::fs::File> {
 /// shape or hooks for a collection that the package's schema does not declare fail here. The writer
 /// thread could not report a bundle that fails to load.
 async fn build_server(app: &App) -> anyhow::Result<String> {
-    let bundle = ferrobase_build::build_server_bundle(&app.dir)
-        .await
-        .with_context(|| format!("the server code of {} failed to build", app.dir.display()))?;
-    let runtime =
-        HookRuntime::new(&bundle, HOOK_TIME_LIMIT).with_context(|| format!("the server code of {} failed to load", app.dir.display()))?;
-    let hooked = runtime.hooked_collections().with_context(|| format!("the server code of {} failed to load", app.dir.display()))?;
+    // The messages name no path of the machine: the files of the app are named relative to it.
+    let bundle = ferrobase_build::build_server_bundle(&app.dir).await.context("the server code failed to build")?;
+    let runtime = HookRuntime::new(&bundle, HOOK_TIME_LIMIT).context("the server code failed to load")?;
+    let hooked = runtime.hooked_collections().context("the server code failed to load")?;
     check_hooked_collections(app, &hooked)?;
     Ok(bundle)
 }

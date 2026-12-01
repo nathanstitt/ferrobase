@@ -37,9 +37,9 @@ pub enum BuildError {
     /// Rolldown wrote no entry chunk, so `index.html` has nothing to load.
     #[error("no entry chunk in the output")]
     NoEntryChunk,
-    /// Rolldown failed or warned of an unresolved import or a missing export.
-    #[error("server bundle failed: {0}")]
-    ServerBundle(String),
+    /// Rolldown failed or warned of an unresolved import or a missing export in the server code.
+    #[error("server bundle failed: {}", .0.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))]
+    ServerBundle(Vec<Diagnostic>),
     /// Two route files that One's router cannot hold together: one route with other extensions or
     /// render-mode suffixes (`app/x.ts` and `app/x.tsx`, `app/about.tsx` and `app/about+ssg.tsx`, two
     /// layouts of one directory; One's development mode refuses them), or a page beside a directory
@@ -318,7 +318,7 @@ impl BuildError {
         };
         match self {
             // A failed web build always names at least one message; an empty list still gives the error's code.
-            BuildError::Web(all) if !all.is_empty() => all.clone(),
+            BuildError::Web(all) | BuildError::ServerBundle(all) if !all.is_empty() => all.clone(),
             BuildError::Css { file, line, column, message } => {
                 vec![Diagnostic::new(self.code(), message.clone()).in_file(file.clone()).at(*line, *column)]
             }
@@ -345,7 +345,6 @@ impl BuildError {
             | BuildError::Io { .. }
             | BuildError::Bundler(_)
             | BuildError::NoEntryChunk
-            | BuildError::ServerBundle(_)
             | BuildError::PackageMissing { .. }
             | BuildError::UnsupportedVersion { .. }
             | BuildError::Uniwind { .. }
@@ -355,6 +354,7 @@ impl BuildError {
             | BuildError::SourceMapsDir { .. }
             | BuildError::Random { .. }
             | BuildError::Web(_)
+            | BuildError::ServerBundle(_)
             | BuildError::RouteChunk { .. } => vec![whole(None)],
         }
     }
@@ -381,7 +381,7 @@ mod tests {
             BuildError::Bundler(BatchedBuildDiagnostic::new(vec![])),
             BuildError::Web(vec![]),
             BuildError::NoEntryChunk,
-            BuildError::ServerBundle(text()),
+            BuildError::ServerBundle(vec![]),
             BuildError::RouteConflict { pattern: text(), first: text(), second: text() },
             BuildError::InvalidRouteFile { file: text(), reason: text() },
             BuildError::MissingPlatformFallback { file: text(), fallback: text() },

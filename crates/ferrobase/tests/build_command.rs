@@ -449,6 +449,63 @@ fn json_output_has_no_absolute_path_of_the_machine() {
     }
 }
 
+/// Builds `app` by its absolute path, from a cwd that is another directory, and checks that no byte on stdout, and no `error:` line on stderr, names the app, its real path, the temp directory or a home
+/// directory. Returns the JSON error.
+fn error_without_paths(app: &tempfile::TempDir) -> Value {
+    let cwd = tempfile::tempdir().unwrap();
+    let mut command = ferrobase(&["build", "--app", app.path().to_str().unwrap(), "--out", "web-out", "--json"]);
+    command.current_dir(cwd.path());
+    let output = command.output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "stdout: {}\nstderr: {}", stdout(&output), stderr(&output));
+    let canonical = app.path().canonicalize().unwrap();
+    let temp = std::env::temp_dir();
+    // The log lines of `tracing` on stderr name the app (a span field); the `error:` lines do not.
+    let error_lines: String = stderr(&output).lines().filter(|l| l.starts_with("error: ")).collect::<Vec<_>>().join("\n");
+    for text in [stdout(&output), error_lines] {
+        for root in [
+            app.path().to_str().unwrap(),
+            canonical.to_str().unwrap(),
+            cwd.path().to_str().unwrap(),
+            temp.to_str().unwrap().trim_end_matches('/'),
+            "/Users/",
+            "/home/",
+            "/private/",
+            "/var/folders",
+        ] {
+            assert!(!text.contains(root), "{root} is in: {text}");
+        }
+    }
+    json(&output)["error"].clone()
+}
+
+#[test]
+fn a_server_file_with_an_unresolved_import_has_no_absolute_path_and_a_place() {
+    let app = example_copy();
+    write(app.path(), "packages/notes/server.ts", "import { x } from './nowhere'\nexport default {}\n");
+    let error = error_without_paths(&app);
+    assert_eq!(error["code"], "server_bundle_failed", "{error}");
+    assert_eq!(error["file"], "packages/notes/server.ts", "{error}");
+    assert_eq!((error["line"].as_u64(), error["column"].as_u64()), (Some(1), Some(19)), "{error}");
+    assert!(error["message"].as_str().unwrap().contains("./nowhere"), "{error}");
+}
+
+#[test]
+fn a_broken_schema_has_no_absolute_path() {
+    let app = example_copy();
+    write(app.path(), "packages/notes/schema.ts", "export default {\n");
+    let error = error_without_paths(&app);
+    assert!(error["message"].as_str().unwrap().contains("schema.ts"), "{error}");
+}
+
+#[test]
+fn a_hook_file_that_throws_at_load_has_no_absolute_path() {
+    let app = example_copy();
+    write(app.path(), "packages/notes/server.ts", "throw new Error('boom at load')\nexport default {}\n");
+    let error = error_without_paths(&app);
+    assert_eq!(error["code"], "server_code_invalid", "{error}");
+    assert!(error["message"].as_str().unwrap().contains("boom at load"), "{error}");
+}
+
 /// An app that has Tailwind: the example, with a `node_modules` of its own that links each package of the
 /// example's and adds `tailwindcss` from the test fixture of the build crate.
 fn tailwind_app(css: &str) -> tempfile::TempDir {

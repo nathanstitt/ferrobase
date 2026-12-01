@@ -23,12 +23,12 @@ pub(crate) fn packages(dir: &Path) -> anyhow::Result<Vec<Package>> {
     let mut packages = Vec::new();
     let packages_dir = dir.join("packages");
     if packages_dir.is_dir() {
-        for entry in std::fs::read_dir(&packages_dir).with_context(|| format!("cannot read {}", packages_dir.display()))? {
+        for entry in std::fs::read_dir(&packages_dir).context("cannot read the directory packages")? {
             let path = entry?.path();
             if path.is_dir() {
                 let text = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 let name = PackageName::parse(&text)
-                    .with_context(|| format!("the package directory {} does not have a valid package name", path.display()))?;
+                    .with_context(|| format!("the package directory packages/{text} does not have a valid package name"))?;
                 packages.push(Package { name, dir: path });
             }
         }

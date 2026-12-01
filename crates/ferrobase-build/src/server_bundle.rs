@@ -14,7 +14,10 @@ use rolldown::{
 
 use tracing::Instrument;
 
-use crate::error::{BuildError, io};
+use crate::{
+    diagnostic::Diagnostic,
+    error::{BuildError, io},
+};
 
 const ENTRY: &str = "virtual:ferrobase-hooks";
 const ENTRY_RESOLVED: &str = "\0virtual:ferrobase-hooks";
@@ -132,6 +135,22 @@ impl Plugin for ServerPlugin {
     }
 }
 
+/// The error for Rolldown's diagnostics: each has its message with the app as the working directory, and
+/// its file (relative to the app), line and column when Rolldown gives them. The code of each is
+/// `server_bundle_failed`.
+fn server_bundle_error<D: std::borrow::Borrow<rolldown_error::BuildDiagnostic>>(diagnostics: &[D], app: &Path) -> BuildError {
+    BuildError::ServerBundle(
+        diagnostics
+            .iter()
+            .map(|d| {
+                let mut found = Diagnostic::from_rolldown(d.borrow(), app);
+                found.code = "server_bundle_failed".to_string();
+                found
+            })
+            .collect(),
+    )
+}
+
 /// One script from every `<app>/packages/*/server.ts`, for the hook runtime. It sets
 /// `globalThis.__ferrobaseHooks`, keyed by the address `<package>/<collection>`. Imports are bundled, TypeScript is transformed by Rolldown.
 /// Unlike the web build, nothing is shimmed: a missing export or an unresolved import is an
@@ -178,13 +197,12 @@ async fn build_server_bundle_in_span(app: &Path, span: &tracing::Span) -> Result
     };
     let plugin = Pluginable::new(ServerPlugin { entry_code: entry_code(&files) });
     let mut bundler = Bundler::with_plugins(options, vec![std::sync::Arc::new(plugin)]).map_err(BuildError::Bundler)?;
-    let output = bundler.write().await.map_err(|e| BuildError::ServerBundle(format!("{e:?}")))?;
+    let output = bundler.write().await.map_err(|errors| server_bundle_error(&errors.into_vec(), app))?;
     span.record("warnings", output.warnings.len());
-    for warning in &output.warnings {
-        let text = format!("{warning:?}");
-        if text.contains("UNRESOLVED_IMPORT") || text.contains("MISSING_EXPORT") {
-            return Err(BuildError::ServerBundle(text));
-        }
+    let fatal: Vec<_> =
+        output.warnings.iter().filter(|w| matches!(w.kind().to_string().as_str(), "UNRESOLVED_IMPORT" | "MISSING_EXPORT")).collect();
+    if !fatal.is_empty() {
+        return Err(server_bundle_error(&fatal, app));
     }
     let file = out.path().join("hooks.js");
     std::fs::read_to_string(&file).map_err(io("read", file))
