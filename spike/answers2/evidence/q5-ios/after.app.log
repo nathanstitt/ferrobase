@@ -1,0 +1,3 @@
+2026-12-01 14:41:33.641 E  Fixture[5206:265c57f] [com.facebook.react.log:javascript] [spike-upd] start label=F updateId=eaa1d809ab46cc9ce8fd embedded=false createdAt=2026-12-01T20:39:59.000Z runtimeVersion=5e9a21c0075632d98638 hbc=99 bundleId=eaa1d809ab46cc9ce8fd
+2026-12-01 14:41:33.660 E  Fixture[5206:265c57f] [com.facebook.react.log:javascript] [spike-upd] check-start url=http://localhost:4180/hbc-99
+2026-12-01 14:41:33.682 E  Fixture[5206:265c57f] [com.facebook.react.log:javascript] [spike-upd] update-app status=426 error=update-app message=This server has no bundle for this app binary. Install the current version of the app.

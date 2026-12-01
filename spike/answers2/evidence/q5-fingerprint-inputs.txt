@@ -1,4 +1,4 @@
-## fixture (node_modules with One's patches, incl. the Task 5 launcher patch)
+## fixture (node_modules with One's patches, incl. the first Task 5 launcher patch, before the stage() fix; the binaries with the fix have 5e9a21c0075632d98638)
 app-config vite.config.ts 43ee5fe54f95c0b0f2986ac4928b9d67dd17c11e2b75f65a15be18b1f59bf7a0
 hermes-bytecode-version 99
 hermes-engine 260318099.0.4

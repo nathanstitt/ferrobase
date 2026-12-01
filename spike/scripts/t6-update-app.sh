@@ -46,7 +46,7 @@ sleep 1
 
 applog() {
     if [ "$P" = ios ]; then xcrun simctl spawn $U log show --start "$1" --predicate 'process == "Fixture"' --style compact 2>/dev/null
-    else adb -s $AD logcat -d -v time; fi | grep -E "spike-upd|OneUpdates|FATAL|Terminating app|Unhandled JS" > "$2"
+    else adb -s $AD logcat -d -v time | grep -v "unknown:ReactNative"; fi | grep -E "spike-upd|OneUpdates|FATAL|Terminating app|Unhandled JS" > "$2"
 }
 install_clean() {
     if [ "$P" = ios ]; then
