@@ -166,6 +166,10 @@ fn error_of(app: &Path) -> Value {
     let first = text.lines().find(|l| l.starts_with("error: ")).unwrap_or_else(|| panic!("no error line: {text}"));
     if let Some(file) = error["file"].as_str() {
         assert!(first.starts_with(&format!("error: {file}")), "{first}");
+        // A known place is always on the line, whatever the message says.
+        if let (Some(line), Some(column)) = (error["line"].as_u64(), error["column"].as_u64()) {
+            assert!(first.starts_with(&format!("error: {file}:{line}:{column}: ")), "{first}");
+        }
     }
     error
 }
@@ -200,6 +204,28 @@ fn a_missing_export_in_app_code_names_file_line_and_column() {
     assert_eq!(error["line"], 1, "{error}");
     assert!(error["column"].as_u64().unwrap() >= 1);
     assert!(error["message"].as_str().unwrap().contains("zzz"));
+}
+
+/// `line` and `column` are 1-based and `column` counts characters (not bytes, not UTF-16 units): a place after
+/// non-ASCII text is the same for Rolldown's errors and for the unresolved-import error.
+#[test]
+fn columns_count_characters_after_non_ascii_text_for_each_kind_of_error() {
+    // Syntax error: the `=` after `const ` on line 2.
+    let app = app_with_index("export default function Page() {\n  const note = '\u{e9}\u{20ac}'; const = 1\n}\n");
+    let error = error_of(app.path());
+    assert_eq!(error["code"], "syntax_error", "{error}");
+    assert_eq!((error["line"].as_u64(), error["column"].as_u64()), (Some(2), Some(28)), "{error}");
+    // Missing export: `zzz`, after a comment with two non-ASCII characters (5 bytes).
+    let app = app_with_index("/* \u{e9}\u{20ac} */ import { zzz } from '../lib/there'\nexport default function Page() { return zzz }\n");
+    write(app.path(), "lib/there.ts", "export const other = 1\n");
+    let error = error_of(app.path());
+    assert_eq!(error["code"], "missing_export", "{error}");
+    assert_eq!((error["line"].as_u64(), error["column"].as_u64()), (Some(1), Some(19)), "{error}");
+    // Unresolved import: the opening quote of the specifier, after non-ASCII text (28 characters; 31 bytes).
+    let app = app_with_index("/* \u{e9}\u{20ac} */ import thing from './nope'\nexport default function Page() { return thing }\n");
+    let error = error_of(app.path());
+    assert_eq!(error["code"], "unresolved_import", "{error}");
+    assert_eq!((error["line"].as_u64(), error["column"].as_u64()), (Some(1), Some(28)), "{error}");
 }
 
 #[test]

@@ -3,7 +3,8 @@ use rolldown_error::{BuildDiagnostic, DiagnosticOptions};
 use std::{fmt, path::Path};
 
 /// A warning or an error of a build, in a form that a program can read: a stable `code`, the `message`,
-/// and the file (relative to the app, with `/`), line and column (both from 1) when they are known.
+/// and the file (relative to the app, with `/`), line and column when they are known. `line` and `column`
+/// both count from 1, and `column` counts characters (Unicode scalar values), not bytes and not UTF-16 units.
 ///
 /// Its `Display` is the text for a person: `file:line:column: message`, with the parts that are known.
 /// The JSON form leaves out the fields that are not known.
@@ -19,7 +20,7 @@ pub struct Diagnostic {
     /// The line in the file, from 1.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub line: Option<usize>,
-    /// The column in the line, from 1.
+    /// The column in the line, from 1, in characters.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub column: Option<usize>,
 }
@@ -72,15 +73,23 @@ impl Diagnostic {
 
 impl fmt::Display for Diagnostic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut message = self.message.as_str();
         match (&self.file, self.line, self.column) {
-            // A message that begins with its file already names the place; any other message gets the place in front.
-            (Some(file), _, _) if self.message.starts_with(file.as_str()) => {}
-            (Some(file), Some(line), Some(column)) => write!(f, "{file}:{line}:{column}: ")?,
-            (Some(file), Some(line), None) => write!(f, "{file}:{line}: ")?,
+            // A message with no line that begins with its file already names the place.
+            (Some(file), None, _) if message.starts_with(file.as_str()) => {}
             (Some(file), None, _) => write!(f, "{file}: ")?,
+            // With a line, the place always comes first; a `file: ` that the message begins with is dropped, so that
+            // the file is named once.
+            (Some(file), Some(line), column) => {
+                message = message.strip_prefix(&format!("{file}: ")).unwrap_or(message);
+                match column {
+                    Some(column) => write!(f, "{file}:{line}:{column}: ")?,
+                    None => write!(f, "{file}:{line}: ")?,
+                }
+            }
             (None, ..) => {}
         }
-        f.write_str(&self.message)
+        f.write_str(message)
     }
 }
 
@@ -106,6 +115,16 @@ mod tests {
         assert_eq!(file.to_string(), "app/a.tsx: bad");
         assert_eq!(file.clone().at(3, 9).to_string(), "app/a.tsx:3:9: bad");
         assert_eq!(Diagnostic::new("x", "app/a.tsx: bad").in_file("app/a.tsx").to_string(), "app/a.tsx: bad");
+    }
+
+    #[test]
+    fn a_known_place_is_never_lost_even_when_the_message_begins_with_the_file() {
+        let found = Diagnostic::new("x", "app/a.tsx: bad").in_file("app/a.tsx").at(3, 9);
+        assert_eq!(found.to_string(), "app/a.tsx:3:9: bad");
+        let named = Diagnostic::new("x", "app/a.tsx has a problem").in_file("app/a.tsx").at(3, 9);
+        assert_eq!(named.to_string(), "app/a.tsx:3:9: app/a.tsx has a problem");
+        // The JSON message is unchanged.
+        assert_eq!(serde_json::to_value(&found).unwrap()["message"], "app/a.tsx: bad");
     }
 
     #[test]
