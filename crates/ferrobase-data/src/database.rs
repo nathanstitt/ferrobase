@@ -407,11 +407,18 @@ fn run_hook(call: impl FnOnce() -> Result<Row, HookError>) -> Result<Row, WriteE
 /// with `exists` runs one `SELECT` on `conn` (the write's transaction), with the row's fields as bound
 /// values (`RowRule::to_candidate_sql`): its `exists` read the tables as the batch has left them so far,
 /// with the batch's earlier ops applied and this op not yet. A SQLite failure is `storage`.
-fn rule_passes(conn: &Connection, schema: &Schema, rule: &RowRule, user: &User, row: &Row) -> Result<bool, WriteError> {
+fn rule_passes(
+    conn: &Connection,
+    schema: &Schema,
+    collection: &CollectionName,
+    rule: &RowRule,
+    user: &User,
+    row: &Row,
+) -> Result<bool, WriteError> {
     match rule {
         RowRule::Pure(expr) => Ok(expr.eval(row, user)),
         RowRule::WithExists(_) => {
-            let (condition, params) = rule.to_candidate_sql(schema, user, row);
+            let (condition, params) = rule.to_candidate_sql(schema, collection, user, row);
             // The text depends only on the rule, so the cached statement serves each check of it.
             let value: Option<i64> = conn
                 .prepare_cached(&format!("SELECT {condition}"))
@@ -437,7 +444,7 @@ fn allow(
     user: &User,
 ) -> Result<(), WriteError> {
     match rule {
-        Some(rule) if rule_passes(conn, schema, rule, user, row)? => Ok(()),
+        Some(rule) if rule_passes(conn, schema, collection, rule, user, row)? => Ok(()),
         Some(_) | None => Err(WriteError::RuleDenied { collection: collection.clone(), op }),
     }
 }

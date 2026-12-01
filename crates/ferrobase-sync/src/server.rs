@@ -232,9 +232,12 @@ fn shown(id: &str) -> String {
 /// that user, so the row is there exactly when the user exists. A schema with no `users` collection
 /// knows no user.
 ///
-/// The query runs before the role is known, as a user with an empty role. That is safe: the read rule
-/// of `users` names `user.id` only (core defines it, and no app can change it), and an empty role
-/// matches no role, because a role is never empty. A row whose `role` is not text (the schema makes it
+/// The query runs before the role is known, as a user with an empty role. That is safe ONLY while the
+/// core read rule of `users` does not name `user.role`: today it names `user.id` only (core defines it,
+/// and no app can change it), and an empty role matches no role, because a role is never empty. A core
+/// `users` read rule that names the role would make this lookup return no row, and every `hello` would
+/// get `unknown_user`. The protocol test `a_sub_to_users_gives_the_row_of_the_caller_only_with_the_role`
+/// guards this. A row whose `role` is not text (the schema makes it
 /// `TEXT NOT NULL`) is a storage error.
 async fn find_user(database: &Arc<Database>, user_id: &UserId) -> Result<Option<User>, String> {
     let users = CollectionName::parse("users").map_err(|failure| failure.to_string())?;

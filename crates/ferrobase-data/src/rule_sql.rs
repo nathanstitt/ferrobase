@@ -1,17 +1,28 @@
 //! The SQL of a row rule, also of one with `exists`: for a query over the collection's table, and for one
 //! candidate row whose fields are bound values.
 //!
-//! A pair of an `exists` is the SQL of `eq` (`expr::equal_sql`): the column of the other table is one
-//! operand, and a field of the row, a user value or a literal is the other. So a pair has the semantics
-//! of `Expr::Eq`: null equals null, values of different kinds are never equal, an int equals a real of
-//! the same value, a bool is the number 0 or 1, and text compares by bytes.
+//! A pair of an `exists` has the semantics of `Expr::Eq`: null equals null, values of different kinds
+//! are never equal, an int equals a real of the same value, a bool is the number 0 or 1, and text
+//! compares by bytes. It has one of three forms:
+//!
+//! - Plain, `(o."f" COLLATE BINARY IS <operand>)`, when the operand has the column's storage class or is
+//!   null: a row column of the same class (the tables are `STRICT`, so a column holds only its class or
+//!   NULL), or a bound value of that class. `IS` is null-safe and, with one class on both sides, no
+//!   affinity conversion takes place. SQLite can use an index of the other table for it. The explicit
+//!   `COLLATE BINARY` keeps text compared by bytes also on a column declared with another collation
+//!   (the migration check refuses one, but the rule does not depend on it), and it does not stop the
+//!   index: SQLite skips a `COLLATE` when it matches an index on a column.
+//! - False, `(0)`, when the operand is a bound non-null value of another kind: it can never be equal.
+//! - Guarded (`expr::equal_sql`, the SQL of `eq`) in every other case: an integer against a real (a
+//!   numeric comparison across classes), and a row column of another class (both can be null).
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     expr::{Columns, Expr, MAX_NODES, Sql, equal_sql},
+    names::CollectionName,
     rule::{Exists, MAX_EXISTS, MAX_PAIRS, Operand, ROW_ALIAS, RowRule, RuleTree, UserValue},
     scalar::{Row, Scalar, User},
-    schema::{FieldType, Schema},
+    schema::{Collection, Field, FieldType, Schema},
 };
 
 /// The SQL of a rule that is not valid: false.
@@ -20,7 +31,7 @@ fn fails_closed() -> (String, Vec<Scalar>) {
 }
 
 impl RowRule {
-    /// SQL for a query over the collection's table: a condition that is 0 or 1, never NULL, and the
+    /// SQL for a query over the table of `collection`, the rule's own collection: a condition that is 0 or 1, never NULL, and the
     /// values to bind, in the order of the `?` marks. The query must name the table with the alias
     /// [`ROW_ALIAS`] (`SELECT ... FROM "<table>" AS r WHERE <condition>`), so that an `exists` on the same
     /// table can tell the row from the rows that it scans.
@@ -29,12 +40,16 @@ impl RowRule {
     /// `N` from 0 in tree order. The other collection's read rule is not applied. The user's id and role
     /// and every literal are bound values.
     ///
-    /// A rule that `Schema::validate` would refuse fails closed and gives `(0)`: a condition that
-    /// `Expr::check` refuses for its shape or size, too many nodes or `exists`, an `exists` with no pair
-    /// or too many, or one whose collection or field the schema lacks or whose field is a `json` field.
+    /// The tables must be `STRICT`, as the migrations make them: a pair whose two sides have one storage
+    /// class compiles to a plain `IS` (see the module documentation).
+    ///
+    /// A rule that `Schema::validate` would refuse fails closed and gives `(0)`: a `collection` that the
+    /// schema lacks, a condition that `Expr::check` refuses for its shape or size, too many nodes or
+    /// `exists`, an `exists` with no pair or too many, or a pair with a field (of either collection) that
+    /// the schema lacks or that is a `json` field.
     #[must_use]
-    pub fn to_sql(&self, schema: &Schema, user: &User) -> (String, Vec<Scalar>) {
-        self.sql(schema, user, &Columns::Alias(ROW_ALIAS))
+    pub fn to_sql(&self, schema: &Schema, collection: &CollectionName, user: &User) -> (String, Vec<Scalar>) {
+        self.sql(schema, collection, user, &Columns::Alias(ROW_ALIAS))
     }
 
     /// SQL for one candidate row, which is not in the table or whose stored version does not count:
@@ -47,7 +62,7 @@ impl RowRule {
     /// A `json` value in a field that the rule reads cannot be bound as an operand (a rule cannot
     /// compare a json field): the rule then fails closed and gives `(0)`. It fails closed as `to_sql` does, too.
     #[must_use]
-    pub fn to_candidate_sql(&self, schema: &Schema, user: &User, row: &Row) -> (String, Vec<Scalar>) {
+    pub fn to_candidate_sql(&self, schema: &Schema, collection: &CollectionName, user: &User, row: &Row) -> (String, Vec<Scalar>) {
         let mut values = BTreeMap::new();
         for name in self.row_fields() {
             let value = match row.get(name) {
@@ -59,7 +74,7 @@ impl RowRule {
             };
             values.insert(name.to_string(), value);
         }
-        self.sql(schema, user, &Columns::Bound(&values))
+        self.sql(schema, collection, user, &Columns::Bound(&values))
     }
 
     /// The fields of the row that the rule reads: in its pure conditions and in its pairs.
@@ -79,18 +94,28 @@ impl RowRule {
         }
     }
 
-    fn sql(&self, schema: &Schema, user: &User, columns: &Columns<'_>) -> (String, Vec<Scalar>) {
+    fn sql(&self, schema: &Schema, collection: &CollectionName, user: &User, columns: &Columns<'_>) -> (String, Vec<Scalar>) {
+        let Some(own) = schema.collections.get(collection) else { return fails_closed() };
         let sql = match self {
             RowRule::Pure(expr) if expr.check_shape().is_ok() => expr.condition_sql(user, columns),
-            RowRule::WithExists(tree) if compiles(tree, schema) => tree_sql(tree, user, columns, &mut 0),
+            RowRule::WithExists(tree) if compiles(tree, schema, own) => {
+                let context = Context { schema, own, user, columns };
+                tree_sql(tree, &context, &mut 0)
+            }
             RowRule::Pure(_) | RowRule::WithExists(_) => return fails_closed(),
         };
         (sql.text, sql.params)
     }
 }
 
-/// True when the tree has the shape that `RowRule::check` and `check_targets` accept against `schema`.
-fn compiles(tree: &RuleTree, schema: &Schema) -> bool {
+/// A field that a pair can compare: it exists and is not a `json` field.
+fn comparable(fields: &std::collections::BTreeMap<String, Field>, name: &str) -> bool {
+    fields.get(name).is_some_and(|field| field.field_type != FieldType::Json)
+}
+
+/// True when the tree has the shape that `RowRule::check` and `check_targets` accept against `schema`,
+/// for the collection `own`.
+fn compiles(tree: &RuleTree, schema: &Schema, own: &Collection) -> bool {
     let nodes = tree.exists_nodes();
     tree.node_count() <= MAX_NODES
         && nodes.len() <= MAX_EXISTS
@@ -98,8 +123,71 @@ fn compiles(tree: &RuleTree, schema: &Schema) -> bool {
         && nodes.into_iter().all(|exists| {
             let Some(other) = schema.collections.get(&exists.collection) else { return false };
             (1..=MAX_PAIRS).contains(&exists.pairs.len())
-                && exists.pairs.iter().all(|(name, _)| other.fields.get(name).is_some_and(|field| field.field_type != FieldType::Json))
+                && exists.pairs.iter().all(|(name, operand)| {
+                    comparable(&other.fields, name) && !matches!(operand, Operand::Field(field) if !comparable(&own.fields, field))
+                })
         })
+}
+
+/// What one rule's SQL is generated for.
+struct Context<'a> {
+    schema: &'a Schema,
+    /// The rule's own collection.
+    own: &'a Collection,
+    user: &'a User,
+    /// Where a field of the rule's row is read.
+    columns: &'a Columns<'a>,
+}
+
+/// SQLite's storage class of a value in a `STRICT` table.
+#[derive(Clone, Copy, PartialEq)]
+enum Class {
+    Integer,
+    Real,
+    Text,
+}
+
+/// The class of a column of this type. `None` for `json`, which a pair cannot compare.
+fn column_class(field_type: &FieldType) -> Option<Class> {
+    match field_type {
+        FieldType::Text | FieldType::Enum(_) | FieldType::Relation { .. } => Some(Class::Text),
+        FieldType::Int | FieldType::Date | FieldType::Bool => Some(Class::Integer),
+        FieldType::Real => Some(Class::Real),
+        FieldType::Json => None,
+    }
+}
+
+/// What is known of the operand side of a pair, for the choice of its form.
+enum Side {
+    /// A bound null.
+    Null,
+    /// A bound value of this class (a bool binds as an integer).
+    Value(Class),
+    /// A column of the row, of this class; it may also hold null.
+    Column(Class),
+    /// Nothing that the plain form can rely on.
+    Unknown,
+}
+
+fn value_side(value: &Scalar) -> Side {
+    match value {
+        Scalar::Null => Side::Null,
+        Scalar::Bool(_) | Scalar::Int(_) => Side::Value(Class::Integer),
+        Scalar::Real(_) => Side::Value(Class::Real),
+        Scalar::Text(_) => Side::Value(Class::Text),
+    }
+}
+
+fn side(operand: &Operand, context: &Context<'_>) -> Side {
+    match (operand, context.columns) {
+        (Operand::Field(name), Columns::Bound(values)) => values.get(name).map_or(Side::Null, value_side),
+        (Operand::Field(name), Columns::Alias(_) | Columns::Bare) => {
+            context.own.fields.get(name).and_then(|field| column_class(&field.field_type)).map_or(Side::Unknown, Side::Column)
+        }
+        // The user's id and role are text.
+        (Operand::User(_), _) => Side::Value(Class::Text),
+        (Operand::Value(value), _) => value_side(value),
+    }
 }
 
 /// The operand of a pair as an `Expr` operand, so that it gets the SQL of an `eq` operand.
@@ -112,15 +200,36 @@ fn operand_expr(operand: &Operand) -> Expr {
     }
 }
 
+/// One pair, in the form of the module documentation. `other` is the column of the other table and
+/// `class` its class.
+fn pair_sql(other: &Sql, class: Option<Class>, operand: &Operand, context: &Context<'_>) -> Sql {
+    let value = operand_expr(operand).operand_sql(context.user, context.columns);
+    let numeric = |a: Class, b: Class| matches!((a, b), (Class::Integer, Class::Real) | (Class::Real, Class::Integer));
+    match (class, side(operand, context)) {
+        (Some(_), Side::Null) => plain(other, &value),
+        (Some(column), Side::Value(found) | Side::Column(found)) if column == found => plain(other, &value),
+        (Some(column), Side::Value(found)) if !numeric(column, found) => Sql::new("(0)", vec![]),
+        _ => equal_sql(other, &value),
+    }
+}
+
+fn plain(other: &Sql, value: &Sql) -> Sql {
+    Sql::new(format!("({} COLLATE BINARY IS {})", other.text, value.text), [other.params.clone(), value.params.clone()].concat())
+}
+
 /// `(EXISTS (SELECT 1 FROM "<table>" AS o<N> WHERE <pair> AND ...))`. `next` is the number of the next alias.
-fn exists_sql(exists: &Exists, user: &User, columns: &Columns<'_>, next: &mut usize) -> Sql {
+fn exists_sql(exists: &Exists, context: &Context<'_>, next: &mut usize) -> Sql {
     let alias = format!("o{next}");
     *next += 1;
     let other = Columns::Alias(&alias);
+    let fields = context.schema.collections.get(&exists.collection).map(|collection| &collection.fields);
     let pairs: Vec<Sql> = exists
         .pairs
         .iter()
-        .map(|(name, operand)| equal_sql(&other.field(name), &operand_expr(operand).operand_sql(user, columns)))
+        .map(|(name, operand)| {
+            let class = fields.and_then(|fields| fields.get(name)).and_then(|field| column_class(&field.field_type));
+            pair_sql(&other.field(name), class, operand, context)
+        })
         .collect();
     let condition = pairs.iter().map(|pair| pair.text.as_str()).collect::<Vec<_>>().join(" AND ");
     // The table name comes from a validated schema name, so it is safe as a quoted identifier.
@@ -128,21 +237,21 @@ fn exists_sql(exists: &Exists, user: &User, columns: &Columns<'_>, next: &mut us
     Sql::new(text, pairs.into_iter().flat_map(|pair| pair.params).collect())
 }
 
-fn tree_sql(tree: &RuleTree, user: &User, columns: &Columns<'_>, next: &mut usize) -> Sql {
+fn tree_sql(tree: &RuleTree, context: &Context<'_>, next: &mut usize) -> Sql {
     let mut list = |items: &[RuleTree], glue: &str| {
-        let parts: Vec<Sql> = items.iter().map(|item| tree_sql(item, user, columns, next)).collect();
+        let parts: Vec<Sql> = items.iter().map(|item| tree_sql(item, context, next)).collect();
         let text = parts.iter().map(|part| part.text.as_str()).collect::<Vec<_>>().join(glue);
         Sql::new(format!("({text})"), parts.into_iter().flat_map(|part| part.params).collect())
     };
     match tree {
-        RuleTree::Condition(expr) => expr.condition_sql(user, columns),
-        RuleTree::Exists(exists) => exists_sql(exists, user, columns, next),
+        RuleTree::Condition(expr) => expr.condition_sql(context.user, context.columns),
+        RuleTree::Exists(exists) => exists_sql(exists, context, next),
         RuleTree::And(items) if items.is_empty() => Sql::new("(1)", vec![]),
         RuleTree::Or(items) if items.is_empty() => Sql::new("(0)", vec![]),
         RuleTree::And(items) => list(items, " AND "),
         RuleTree::Or(items) => list(items, " OR "),
         RuleTree::Not(inner) => {
-            let inner = tree_sql(inner, user, columns, next);
+            let inner = tree_sql(inner, context, next);
             Sql::new(format!("(NOT {})", inner.text), inner.params)
         }
     }

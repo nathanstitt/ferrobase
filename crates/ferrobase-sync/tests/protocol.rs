@@ -818,6 +818,10 @@ async fn a_second_hello_on_a_ready_connection_is_refused_and_keeps_the_first_use
     assert_eq!(ids, vec![&json!("alice")], "{snapshot}");
 }
 
+/// The guard of `find_user` in the server: `hello` looks the user up with an empty role, which works
+/// only while the core `users` read rule does not name `user.role`. A member and an admin must both
+/// complete `hello` and read their own `users` row with the stored role; a read rule of `users` that
+/// names the role would make this test fail with `unknown_user`.
 #[tokio::test]
 async fn a_sub_to_users_gives_the_row_of_the_caller_only_with_the_role() {
     let server = serve().await;
@@ -849,6 +853,8 @@ async fn a_client_cannot_insert_update_or_delete_a_user() {
         json!([{"op": "insert", "collection": "users", "row": {"id": "carol"}}]),
         json!([{"op": "insert", "collection": "users", "row": {"id": "alice"}}]),
         json!([{"op": "update", "collection": "users", "id": "alice", "set": {}}]),
+        // escalation: a user cannot give herself a role
+        json!([{"op": "update", "collection": "users", "id": "alice", "set": {"role": "admin"}}]),
         json!([{"op": "delete", "collection": "users", "id": "alice"}]),
         json!([{"op": "delete", "collection": "users", "id": "bob"}]),
     ];
@@ -856,6 +862,9 @@ async fn a_client_cannot_insert_update_or_delete_a_user() {
         let result = alice.write(&format!("w{n}"), ops).await;
         assert_eq!((result["ok"].clone(), result["error"]["code"].clone()), (json!(false), json!("rule_denied")), "{n}: {result}");
     }
+    alice.send(json!({"t": "sub", "id": "s1", "collection": "users"})).await;
+    let snapshot = alice.next().await;
+    assert_eq!(snapshot["rows"], json!([{"id": "alice", "role": "member", "_version": 1}]), "the role is unchanged: {snapshot}");
 }
 
 #[tokio::test]
@@ -945,12 +954,13 @@ const WITH_EXISTS: &str = r#"{
 }"#;
 
 #[tokio::test]
-async fn a_collection_whose_rule_has_exists_is_refused_as_not_supported_yet() {
+async fn a_write_under_a_rule_with_exists_is_checked_and_a_sub_whose_read_rule_has_exists_is_still_refused() {
     let server = start(WITH_EXISTS, no_hooks()).await;
     let mut alice = Client::connect(server.port, "alice").await;
     let joined = alice.write("w1", json!([{"op": "insert", "collection": "notes/members", "row": {"id": "m1", "user": "alice"}}])).await;
     assert_eq!(joined["ok"], true, "{joined}");
     assert_eq!(alice.next().await, json!({"t": "commit", "seq": 1}));
+    // the read rule has exists: a snapshot cannot be served yet (Task 6)
     alice.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes"})).await;
     let refused = alice.next().await;
     assert_eq!(
@@ -959,9 +969,14 @@ async fn a_collection_whose_rule_has_exists_is_refused_as_not_supported_yet() {
         "{refused}"
     );
     assert!(refused["message"].as_str().unwrap().contains("exists is not supported yet"), "{refused}");
+    // the create rule has exists: alice is a member, so her note is stored
     let written = alice.write("w2", json!([{"op": "insert", "collection": "notes/notes", "row": {"id": "n1", "title": "a"}}])).await;
-    assert_eq!((written["ok"].clone(), written["error"]["code"].clone()), (json!(false), json!("storage")), "{written}");
-    assert!(written["error"]["message"].as_str().unwrap().contains("exists is not supported yet"), "{written}");
+    assert_eq!(written["ok"], true, "{written}");
+    assert_eq!(alice.next().await, json!({"t": "commit", "seq": 2}));
+    // bob is not a member: the same rule denies his note
+    let mut bob = Client::connect(server.port, "bob").await;
+    let denied = bob.write("w3", json!([{"op": "insert", "collection": "notes/notes", "row": {"id": "n2", "title": "b"}}])).await;
+    assert_eq!((denied["ok"].clone(), denied["error"]["code"].clone()), (json!(false), json!("rule_denied")), "{denied}");
     // the connection stays usable, and a collection with pure rules is served
     let members = subscribe_to(&mut alice, "s2", "members", Value::Null).await;
     assert_eq!(members["rows"].as_array().unwrap().len(), 1, "{members}");
