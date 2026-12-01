@@ -726,3 +726,23 @@ async fn a_build_with_a_linked_route_fails_and_writes_nothing() {
     assert!(matches!(error, BuildError::InvalidRouteFile { ref file, .. } if file == "app/shared"), "{error}");
     assert!(!target.exists(), "a failed build writes no output");
 }
+
+/// An app that itself lies below a directory named `node_modules` builds: the check of the route table looks at the
+/// part of the path below `<app>/app` only.
+#[tokio::test]
+async fn an_app_below_a_node_modules_directory_builds() {
+    let app = app_with_modules(&[
+        ("app/index.tsx", "export default function Page() { return 'MARKER_HOME' }\n"),
+        ("package.json", "{\"name\": \"t\", \"type\": \"module\"}"),
+    ]);
+    let holder = tempfile::tempdir().unwrap();
+    let moved = holder.path().join("node_modules/inner-app");
+    std::fs::create_dir_all(moved.parent().unwrap()).unwrap();
+    std::fs::rename(app.path(), &moved).unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let built = ferrobase_build::build_web(&moved, out.path(), &ferrobase_build::BuildOptions::default()).await;
+    let output = built.unwrap_or_else(|e| panic!("{e}"));
+    assert!(output.manifest.routes.contains_key("/index"));
+    // Put the directory back for the temp guard.
+    std::fs::rename(&moved, app.path()).unwrap();
+}

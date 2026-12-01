@@ -316,7 +316,7 @@ impl Plugin for OneEntryPlugin {
                     .canonicalize()
                     .ok()
                     .zip(root.ok())
-                    .is_some_and(|(t, root)| t.starts_with(&root) && !t.components().any(|c| c.as_os_str() == "node_modules"));
+                    .is_some_and(|(t, root)| t.strip_prefix(&root).is_ok_and(|rest| !rest.components().any(|c| c.as_os_str() == "node_modules")));
                 if !inside {
                     anyhow::bail!(
                         "the route file {file} is not a file inside the route directory app/ (a route cannot be a link to another place)"
