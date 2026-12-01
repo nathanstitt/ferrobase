@@ -1197,3 +1197,57 @@ fn a_nullable_field_that_becomes_an_enum_with_a_default_fills_its_nulls_with_the
     // any field that becomes NOT NULL with a default.
     assert_eq!(rows(&conn, "SELECT state FROM notes_notes ORDER BY id"), [[text("a")], [text("b")], [text("b")]]);
 }
+
+/// A database made by hand-written DDL: `users` and the table `notes_notes` with this column `v`.
+fn hand_written(column: &str, strict: bool) -> Connection {
+    let conn = Connection::open_in_memory().expect("open");
+    let strict = if strict { " STRICT" } else { "" };
+    conn.execute_batch(&format!(
+        "CREATE TABLE users (id TEXT PRIMARY KEY NOT NULL, _version INTEGER NOT NULL DEFAULT 1) STRICT;
+         CREATE TABLE notes_notes (id TEXT PRIMARY KEY NOT NULL, {column}, _version INTEGER NOT NULL DEFAULT 1){strict};
+         INSERT INTO notes_notes (id) VALUES ('n1');"
+    ))
+    .expect("hand-written tables");
+    conn
+}
+
+fn omitted_reason(m: &Migration) -> &str {
+    match &m.down {
+        Down::Omitted(reason) => reason,
+        Down::Statements(statements) => panic!("expected no down, got {statements:?}"),
+    }
+}
+
+#[test]
+fn a_down_does_not_use_a_hand_written_default_that_is_not_one_literal() {
+    // `DEFAULT "x"` is the string x in a DEFAULT clause, and the column x inside an expression.
+    let conn = hand_written(r#""v" TEXT NOT NULL DEFAULT "x""#, true);
+    let new = notes(r#""v": {"type": "text", "required": false}"#, "");
+    let m = migration(&conn, &new, &[]);
+    let reason = omitted_reason(&m);
+    assert!(reason.contains("notes.v") && reason.contains("\"x\""), "{reason}");
+    // A default that is one literal is used.
+    let conn = hand_written(r#""v" TEXT NOT NULL DEFAULT 'x'"#, true);
+    let m = migration(&conn, &new, &[]);
+    assert!(down_statements(&m).iter().any(|s| s.contains("COALESCE(\"v\", 'x')")), "{:?}", m.down);
+    for (sql_type, kind, literal) in [("INTEGER", "int", "-1"), ("REAL", "real", "+2.5"), ("INTEGER", "int", "TRUE")] {
+        let conn = hand_written(&format!(r#""v" {sql_type} NOT NULL DEFAULT {literal}"#), true);
+        let new = notes(&format!(r#""v": {{"type": "{kind}", "required": false}}"#), "");
+        let m = migration(&conn, &new, &[]);
+        apply(&conn, &m.up).expect("up");
+        conn.execute_batch("INSERT INTO notes_notes (id) VALUES ('n2')").expect("a null");
+        apply(&conn, down_statements(&m)).unwrap_or_else(|e| panic!("{literal}: {e}"));
+    }
+}
+
+#[test]
+fn a_down_casts_only_to_a_strict_type_name() {
+    let conn = hand_written(r#""v" VARCHAR(10)"#, false);
+    let new = notes(r#""v": {"type": "text", "required": false}"#, "");
+    let m = migration(&conn, &new, &["--allow-cast notes.v", "--allow-lossy notes.v"]);
+    let reason = omitted_reason(&m);
+    assert!(reason.contains("VARCHAR(10)"), "{reason}");
+    let conn = hand_written(r#""v" BLOB"#, true);
+    let m = migration(&conn, &new, &["--allow-cast notes.v", "--allow-lossy notes.v"]);
+    assert!(down_statements(&m).iter().any(|s| s.contains("CAST(\"v\" AS BLOB)")), "{:?}", m.down);
+}

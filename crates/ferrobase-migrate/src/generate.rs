@@ -117,7 +117,10 @@
 //! The migration has no down section ([`Down::Omitted`], with the reason in a comment of the file)
 //! when the down needs a value and the field had no default, or when a table of the old shape has
 //! something that [`crate::create_from_shape`] does not write (a generated column, a conflict or
-//! `DEFERRABLE` clause). A migration with no down is valid (spec section 7).
+//! `DEFERRABLE` clause). Text read from the old shape goes into a down's expressions only when it is
+//! safe there: an old default only when it is one literal (a hand-written `DEFAULT "x"` is a column
+//! name inside an expression), a declared type in `CAST` only when it is a type name of a STRICT table;
+//! else the down is omitted. A migration with no down is valid (spec section 7).
 //!
 //! `loses_on_up` lists, as `table` or `table.column`, the tables and columns that `up` drops, and the
 //! columns whose values a lossy cast or a backfill of an enum replaces, and the columns that become
@@ -670,6 +673,20 @@ impl Kind {
     }
 }
 
+/// The type names of a STRICT table: the declared types that a `CAST` may name.
+const STRICT_TYPES: [&str; 6] = ["INT", "INTEGER", "REAL", "TEXT", "BLOB", "ANY"];
+
+/// True for a default in normal form that is one literal value: a string, a number with an optional
+/// sign, `NULL`, `TRUE` or `FALSE`.
+fn one_literal(text: &str) -> bool {
+    let Ok(tokens) = lex::tokenize(text) else { return false };
+    match tokens.as_slice() {
+        [one] => matches!(one.kind, TokenKind::Str | TokenKind::Num) || ["NULL", "TRUE", "FALSE"].iter().any(|word| one.is_word(word)),
+        [sign, number] => sign.kind == TokenKind::Op && matches!(sign.text, "-" | "+") && number.kind == TokenKind::Num,
+        _ => false,
+    }
+}
+
 /// The values of a check `"c" IN ('a', 'b')` on the column `column`.
 fn enum_values(check: &str, column: &str) -> Option<Vec<String>> {
     let tokens = lex::tokenize(check).ok()?;
@@ -963,8 +980,8 @@ impl Planner<'_> {
                 None
             }
             None => {
-                if let Some(default) = &column.default {
-                    return Some(default.clone());
+                if column.default.is_some() {
+                    return self.default_value(key, column);
                 }
                 self.plan.needed.push(Needed {
                     path,
@@ -976,6 +993,26 @@ impl Planner<'_> {
         }
     }
 
+    /// The default of the column as a value for rows, when it is one literal. A default read from a
+    /// hand-written table (the down's old shape) can be another expression: `DEFAULT "x"` is the
+    /// string x in a `DEFAULT` clause and the column x inside an expression. Then the down needs a
+    /// value that it does not have (a `Needed` with no alternative), and is omitted.
+    fn default_value(&mut self, key: &Key, column: &Column) -> Option<String> {
+        let default = column.default.as_ref()?;
+        if one_literal(default) {
+            return Some(default.clone());
+        }
+        let path = self.names.path(&key.0, Some(&key.1));
+        self.plan.needed.push(Needed {
+            reason: format!(
+                "the down would write the old default {default} of {path} into rows, and that default is not one literal value"
+            ),
+            path,
+            alternatives: Vec::new(),
+        });
+        None
+    }
+
     /// The copy expression of a column that the old table has (see the module documentation).
     fn convert(&mut self, key: &Key, source: &Column, column: &Column) -> Result<String, GenerateError> {
         let path = self.names.path(&key.0, Some(&key.1));
@@ -983,6 +1020,20 @@ impl Planner<'_> {
         let mut expression = ident(&source.name);
         let (mut flags, mut reasons, mut explanations) = (Vec::new(), Vec::new(), Vec::new());
         let mut lost = false;
+        if let Kind::Other(sql_type) = &to
+            && !sql_type.is_empty()
+            && !STRICT_TYPES.contains(&sql_type.as_str())
+        {
+            // A declared type of a hand-written table goes into CAST only when it is a type name.
+            self.plan.needed.push(Needed {
+                reason: format!(
+                    "the down would convert {path} to the declared type {sql_type}, which is not a type name of a STRICT table"
+                ),
+                path,
+                alternatives: Vec::new(),
+            });
+            return Ok(ident(&source.name));
+        }
         if !from.same(&to) {
             // The down (no explicit decisions) uses the inverse of the up's conversion where one exists.
             let derived = self.choices.explicit.is_none();
@@ -1043,7 +1094,7 @@ impl Planner<'_> {
         }
         if column.not_null && !source.not_null && !nulls_filled {
             let value = match &column.default {
-                Some(default) => Some(default.clone()),
+                Some(_) => self.default_value(key, column),
                 None => {
                     let value = self.value_for(key, column, Why::BecomesRequired, &mut flags, &mut reasons);
                     if value.is_none() {
