@@ -1,4 +1,4 @@
-yes — for a screen with 86 classes, four themes (two follow the system), `active:`, `disabled:` and `md:`, the adapter (uniwind's own build code in QuickJS, Tailwind and Lightning CSS in Rust, no Node) writes a native style module that is byte-equal to the module that uniwind's Metro transformer writes, on iOS and Android; on the simulator and the emulator 73 scripted checks pass on each platform. Three corrections of the CSS AST were necessary. uniwind has no native code: no binary rebuild. The screenshots wait for the human.
+yes — for a screen with 86 classes, four themes (two follow the system), `active:`, `disabled:` and `md:`, the adapter (uniwind's own build code in QuickJS, Tailwind and Lightning CSS in Rust, no Node) writes a native style module that is byte-equal to the module that uniwind's Metro transformer writes, on iOS and Android; on the simulator and the emulator 73 scripted checks pass on each platform. Three corrections of the CSS AST were necessary. uniwind has no native code: no binary rebuild. The human looked at the 12 screenshots on 2026-12-01 and accepted them.
 
 # Q6: uniwind on native beyond nine classes
 
