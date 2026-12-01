@@ -266,12 +266,45 @@ impl Built {
     }
 }
 
+/// Every file under `out` (not only the files that the build result lists; a source map or a stray file counts), as text.
+fn read_all(out: &Path) -> Vec<(String, String)> {
+    let mut files: Vec<(String, String)> = walkdir::WalkDir::new(out)
+        .into_iter()
+        .map(Result::unwrap)
+        .filter(|e| e.file_type().is_file())
+        .map(|e| {
+            let text = String::from_utf8_lossy(&std::fs::read(e.path()).unwrap()).into_owned();
+            (e.path().strip_prefix(out).unwrap().to_string_lossy().replace('\\', "/"), text)
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+/// No file of the output holds the path of the app directory or of the output directory, in the
+/// form that the test gave or in its canonical form.
+fn assert_no_machine_path(files: &[(String, String)], roots: &[&Path]) {
+    for root in roots {
+        for root in [root.to_path_buf(), root.canonicalize().unwrap()] {
+            let root = root.to_string_lossy().into_owned();
+            for (name, code) in files {
+                assert!(!code.contains(&root) && !name.contains(&root), "{name} holds the path {root}");
+            }
+        }
+    }
+}
+
 async fn build_fixture() -> Built {
     let app = tempfile::tempdir().unwrap();
     copy_app(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture-routes"), app.path());
     let out = tempfile::tempdir().unwrap();
     let output = ferrobase_build::build_web(app.path(), out.path(), true).await.unwrap();
-    let files = output.files.iter().map(|f| (f.clone(), std::fs::read_to_string(out.path().join(f)).unwrap())).collect();
+    let files = read_all(out.path());
+    // Every file of the result is on disk, and the walk finds nothing that the result does not list.
+    let mut listed = output.files.clone();
+    listed.sort();
+    assert_eq!(files.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(), listed);
+    assert_no_machine_path(&files, &[app.path(), out.path(), &std::env::temp_dir()]);
     Built { files, warnings: output.warnings }
 }
 
@@ -331,9 +364,16 @@ async fn the_chunk_names_are_the_same_on_every_build() {
 /// Review focus 1: what of a package reaches the browser when a route imports its `schema.ts`.
 #[tokio::test]
 async fn no_server_code_reaches_the_web_and_the_schema_rules_do_by_design() {
+    // The fixture's route imports `packages/notes/schema.ts`, which is in the directory of `server.ts`,
+    // and the marker is in the source of `server.ts`: the check below is not about a file that is never reached.
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture-routes");
+    assert!(std::fs::read_to_string(fixture.join("packages/notes/server.ts")).unwrap().contains("MARKER_SERVER_ONLY"));
+    assert!(std::fs::read_to_string(fixture.join("app/notes/[id].tsx")).unwrap().contains("../../packages/notes/schema"));
     let built = build_fixture().await;
-    // `packages/notes/server.ts` (hooks: server logic, maybe secrets) is in no web file.
+    // `packages/notes/server.ts` (hooks: server logic, maybe secrets) is in no file of the output
+    // directory, a source map included.
     assert_eq!(built.holders("MARKER_SERVER_ONLY"), Vec::<&str>::new());
+    assert_eq!(built.holders("ferrobase:server"), Vec::<&str>::new());
     // Not web routes: an api route and a native file.
     assert_eq!(built.holders("MARKER_API_ROUTE"), Vec::<&str>::new());
     assert_eq!(built.holders("MARKER_PLATFORM_NATIVE"), Vec::<&str>::new());
@@ -378,6 +418,44 @@ async fn importing_server_code_from_the_app_is_a_build_error_that_names_the_impo
     }
 }
 
+/// The guard judges the resolved path, so a tsconfig alias, a dynamic import and a `.ts` extension do not get round it.
+#[tokio::test]
+async fn server_code_behind_an_alias_or_a_dynamic_import_is_the_same_error_and_a_type_import_is_not() {
+    let server =
+        "export default { notes: {} }\nexport type Hooks = { MARKER_SERVER_TYPE: string }\nexport const MARKER_SERVER_ONLY = 'x'\n";
+    let tsconfig = r#"{"compilerOptions": {"baseUrl": ".", "paths": {"~/*": ["./*"], "@server": ["./packages/notes/server.ts"]}}}"#;
+    for (import, source) in [
+        (
+            "~/packages/notes/server",
+            "import hooks from '~/packages/notes/server'\nexport default function Page() { return String(hooks) }\n",
+        ),
+        ("@server", "import hooks from '@server'\nexport default function Page() { return String(hooks) }\n"),
+        ("../packages/notes/server", "export default function Page() { return import('../packages/notes/server') }\n"),
+    ] {
+        let app = app_with(&[("app/index.tsx", source), ("packages/notes/server.ts", server), ("tsconfig.json", tsconfig)]);
+        let out = tempfile::tempdir().unwrap();
+        let error = ferrobase_build::build_web(app.path(), out.path(), false).await.unwrap_err();
+        assert!(
+            matches!(&error, BuildError::ServerCodeImported { importer, import: i } if importer == "app/index.tsx" && i == import),
+            "{import}: {error}"
+        );
+    }
+    // A type import is erased: allowed, and the server file is in no output file.
+    let source = "import type { Hooks } from '../packages/notes/server'\nexport default function Page(): string { const h: Hooks | null = null; return String(h) }\n";
+    let app = app_with(&[("app/index.tsx", source), ("packages/notes/server.ts", server), ("tsconfig.json", tsconfig)]);
+    let out = tempfile::tempdir().unwrap();
+    ferrobase_build::build_web(app.path(), out.path(), false).await.unwrap();
+    let files = read_all(out.path());
+    for marker in ["MARKER_SERVER_ONLY", "MARKER_SERVER_TYPE", "notes: {}"] {
+        assert!(
+            files.iter().all(|(_, code)| !code.contains(marker)),
+            "{marker} is in {:?}",
+            files.iter().map(|(n, _)| n).collect::<Vec<_>>()
+        );
+    }
+    assert_no_machine_path(&files, &[app.path(), out.path()]);
+}
+
 #[tokio::test]
 async fn a_route_file_without_a_component_is_a_warning() {
     let app = app_with(&[
@@ -390,6 +468,16 @@ async fn a_route_file_without_a_component_is_a_warning() {
         output.warnings,
         ["the route file app/helpers.ts exports no component; One renders nothing for it. Move helpers out of app/"]
     );
+
+    // The same app with the minifier on: it may rename exports, and the warning must stay.
+    let output = ferrobase_build::build_web(app.path(), out.path(), true).await.unwrap();
+    assert_eq!(
+        output.warnings,
+        ["the route file app/helpers.ts exports no component; One renders nothing for it. Move helpers out of app/"]
+    );
+    // The fixture, whose route files all have components, gives no such warning with the minifier on.
+    let built = build_fixture().await;
+    assert!(!built.warnings.iter().any(|w| w.contains("exports no component")), "{:?}", built.warnings);
 
     // One also takes the first export whose name starts with a capital letter.
     let app = app_with(&[("app/index.tsx", "export function Page() { return null }\n")]);
