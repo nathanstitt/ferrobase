@@ -21,11 +21,16 @@ const SCHEMA: &str = r#"{
                 "update": { "eq": [{ "field": "owner" }, { "user": "id" }] },
                 "delete": { "eq": [{ "field": "owner" }, { "user": "id" }] }
             }
+        },
+        "docs": {
+            "fields": { "data": { "type": "json", "required": false } },
+            "indexes": [],
+            "rules": { "read": { "eq": [{ "field": "id" }, { "field": "id" }] }, "create": null, "update": null, "delete": null }
         }
     }
 }"#;
 
-const MIGRATION: &str = "CREATE TABLE notes_notes (id TEXT PRIMARY KEY, title TEXT NOT NULL, private INTEGER NOT NULL, owner TEXT NOT NULL, _version INTEGER NOT NULL DEFAULT 1);";
+const MIGRATION: &str = "CREATE TABLE notes_notes (id TEXT PRIMARY KEY, title TEXT NOT NULL, private INTEGER NOT NULL, owner TEXT NOT NULL, _version INTEGER NOT NULL DEFAULT 1); CREATE TABLE notes_docs (id TEXT PRIMARY KEY, data TEXT, _version INTEGER NOT NULL DEFAULT 1);";
 
 fn no_hooks() -> HooksFactory {
     Box::new(|| Box::new(NoHooks) as Box<dyn Hooks>)
@@ -441,4 +446,18 @@ async fn a_write_to_an_address_that_does_not_parse_is_unknown_collection_and_sto
     assert_eq!((result["ok"].clone(), result["error"]["code"].clone()), (json!(false), json!("unknown_collection")), "{result}");
     assert!(result["error"]["message"].as_str().unwrap().contains("notes/Notes"), "{result}");
     assert_eq!(subscribe(&mut client, "s1", Value::Null).await["rows"], json!([]));
+}
+
+#[tokio::test]
+async fn a_filter_that_names_a_json_field_is_an_invalid_expression() {
+    let server = serve().await;
+    let mut client = Client::connect(server.port, "alice").await;
+    client
+        .send(json!({"t": "sub", "id": "s1", "collection": "notes/docs", "where": {"not": {"eq": [{"field": "data"}, {"value": 1}]}}}))
+        .await;
+    let refused = client.next().await;
+    assert_eq!((refused["code"].clone(), refused["id"].clone()), (json!("invalid_expression"), json!("s1")), "{refused}");
+    assert!(refused["message"].as_str().unwrap().contains("data"), "{refused}");
+    client.send(json!({"t": "sub", "id": "s2", "collection": "notes/docs", "where": null})).await;
+    assert_eq!(client.next().await["t"], "snapshot");
 }

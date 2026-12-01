@@ -910,7 +910,7 @@ impl Database {
     pub fn query(&self, user: &User, collection: &CollectionName, filter: Option<&Expr>) -> Result<Snapshot, QueryError> {
         let definition = self.schema.collections.get(collection).ok_or_else(|| QueryError::UnknownCollection(collection.clone()))?;
         if let Some(filter) = filter {
-            filter.check(&definition.field_names(), false).map_err(QueryError::InvalidExpression)?;
+            filter.check(&definition.fields, false).map_err(QueryError::InvalidExpression)?;
         }
         let (mut sql, mut params) = match &definition.rules.read {
             Some(rule) => rule.to_sql(user),

@@ -1,11 +1,14 @@
 //! One expression tree for access rules and subscription filters.
 //! It compiles to SQL (for a query) and evaluates in memory (for a change event); both must agree.
-use std::{cmp::Ordering, collections::BTreeSet};
+use std::{cmp::Ordering, collections::BTreeMap};
 
 use serde::{Deserialize, Serialize};
 
 pub use crate::scalar::User;
-use crate::scalar::{Row, Scalar};
+use crate::{
+    scalar::{Row, Scalar},
+    schema::{Field, FieldType},
+};
 
 /// A rule or a filter, in its JSON form: `{"eq": [{"field": "owner"}, {"user": "id"}]}`.
 ///
@@ -61,6 +64,12 @@ pub enum ExprError {
     /// A field, user value or literal where a condition must be.
     #[error("a filter or rule must be a comparison, or and/or/not of comparisons")]
     NotACondition,
+    /// A `json` field as an operand: a rule or a filter cannot compare a JSON value.
+    #[error("field \"{field}\" is a json field; a rule or a filter cannot compare it")]
+    JsonOperand {
+        /// The field.
+        field: String,
+    },
     /// More than 256 nodes.
     #[error("the expression has more than 256 nodes")]
     TooLarge,
@@ -214,12 +223,16 @@ impl Expr {
         }
     }
 
-    fn check_names(&self, fields: &BTreeSet<String>, allow_user: bool) -> Result<(), ExprError> {
+    fn check_names(&self, fields: &BTreeMap<String, Field>, allow_user: bool) -> Result<(), ExprError> {
         match self {
-            Expr::Field(name) if !fields.contains(name) => Err(ExprError::UnknownField(name.clone())),
+            Expr::Field(name) => match fields.get(name) {
+                None => Err(ExprError::UnknownField(name.clone())),
+                Some(Field { field_type: FieldType::Json, .. }) => Err(ExprError::JsonOperand { field: name.clone() }),
+                Some(_) => Ok(()),
+            },
             Expr::User(_) if !allow_user => Err(ExprError::UserNotAllowed),
             Expr::User(key) if key != "id" => Err(ExprError::UnknownUserValue(key.clone())),
-            Expr::Field(_) | Expr::User(_) | Expr::Value(_) => Ok(()),
+            Expr::User(_) | Expr::Value(_) => Ok(()),
             Expr::Eq(a, b) | Expr::Ne(a, b) | Expr::Lt(a, b) | Expr::Lte(a, b) | Expr::Gt(a, b) | Expr::Gte(a, b) => {
                 a.check_names(fields, allow_user)?;
                 b.check_names(fields, allow_user)
@@ -229,17 +242,19 @@ impl Expr {
         }
     }
 
-    /// Checks the tree against a collection: its shape and size; each field exists; `user` only where it is permitted.
+    /// Checks the tree against a collection's fields: its shape and size; each field exists and is not
+    /// a `json` field; `user` only where it is permitted.
     ///
     /// # Errors
     ///
     /// The first problem found.
-    pub fn check(&self, fields: &BTreeSet<String>, allow_user: bool) -> Result<(), ExprError> {
+    pub fn check(&self, fields: &BTreeMap<String, Field>, allow_user: bool) -> Result<(), ExprError> {
         self.check_shape()?;
         self.check_names(fields, allow_user)
     }
 
-    /// `None` for a `json` value: it is never an operand, so a comparison with one is false.
+    /// `None` for a `json` value: a comparison with one is false. `check` refuses a json field in a rule
+    /// or a filter, so this path is a defensive default that a checked tree never reaches.
     fn operand(&self, row: &Row, user: &User) -> Option<Scalar> {
         match self {
             Expr::Field(name) => row.get(name).map_or(Some(Scalar::Null), |value| Scalar::try_from(value).ok()),
@@ -416,7 +431,7 @@ mod tests {
 
     #[test]
     fn check_rejects_an_unknown_field_and_a_user_node_in_a_filter() {
-        let fields: std::collections::BTreeSet<String> = ["title".to_string()].into();
+        let fields = text_fields(&["title"]);
         let compare = |operand: Expr| Expr::Eq(Box::new(operand), Box::new(Expr::Value(Scalar::Null)));
         assert_eq!(compare(Expr::Field("nope".into())).check(&fields, true), Err(ExprError::UnknownField("nope".into())));
         assert_eq!(compare(Expr::User("id".into())).check(&fields, false), Err(ExprError::UserNotAllowed));
@@ -435,8 +450,21 @@ mod tests {
         Expr::Eq(Box::new(a), Box::new(b))
     }
 
-    fn fields() -> std::collections::BTreeSet<String> {
-        ["a".to_string()].into()
+    fn text_fields(names: &[&str]) -> BTreeMap<String, Field> {
+        names.iter().map(|name| (name.to_string(), Field { field_type: FieldType::Text, required: false, default: None })).collect()
+    }
+
+    fn fields() -> BTreeMap<String, Field> {
+        text_fields(&["a"])
+    }
+
+    #[test]
+    fn check_refuses_a_json_field_as_an_operand() {
+        let mut fields = fields();
+        fields.insert("data".into(), Field { field_type: FieldType::Json, required: false, default: None });
+        let not_eq = Expr::Not(Box::new(eq(Expr::Field("data".into()), Expr::Value(Scalar::Int(1)))));
+        assert_eq!(not_eq.check(&fields, false), Err(ExprError::JsonOperand { field: "data".into() }));
+        assert_eq!(eq(Expr::Field("a".into()), Expr::Value(Scalar::Int(1))).check(&fields, false), Ok(()));
     }
 
     #[test]

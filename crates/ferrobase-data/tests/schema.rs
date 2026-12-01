@@ -226,7 +226,8 @@ fn set_null_on_a_field_that_cannot_hold_null_is_refused() {
     refused_field(
         r#""owner":{"type":"relation","target":"users","onDelete":"setNull","required":false,"default":"u1"}"#,
         "owner",
-        "setNull",
+        // A relation cannot have a default at all, so this field is refused before the setNull check.
+        "a relation field cannot have a default",
     );
 }
 
@@ -412,4 +413,111 @@ fn the_keyword_list_matches_what_sqlite_parses() {
         assert!(!keywords.contains(&name.to_uppercase().as_str()), "{name}");
         conn.execute_batch(&format!("CREATE TABLE t ({name} TEXT); DROP TABLE t;")).unwrap();
     }
+}
+
+/// A compiled schema with one collection `things` with a json field `data`, and `rule` as the rule `kind`.
+fn json_rule(kind: &str, rule: &str) -> String {
+    let rules: Vec<String> = ["read", "create", "update", "delete"]
+        .iter()
+        .map(|name| format!(r#""{name}":{}"#, if *name == kind { rule } else { "null" }))
+        .collect();
+    format!(
+        r#"{{"formatVersion":1,"collections":{{"things":{{"fields":{{"data":{{"type":"json","required":false}},"title":{{"type":"text","required":false}}}},"indexes":[],"rules":{{{}}}}}}}}}"#,
+        rules.join(",")
+    )
+}
+
+#[test]
+fn a_rule_of_any_kind_that_names_a_json_field_is_refused() {
+    let names_data = r#"{"not":{"eq":[{"field":"data"},{"value":1}]}}"#;
+    for kind in ["read", "create", "update", "delete"] {
+        let error = refused(&json_rule(kind, names_data));
+        assert!(error.contains("notes/things") && error.contains(&format!("\"{kind}\"")) && error.contains("\"data\""), "{error}");
+    }
+    let names_title = r#"{"eq":[{"field":"title"},{"value":"x"}]}"#;
+    assert!(Schema::from_compiled(&package("notes"), &json_rule("read", names_title)).is_ok());
+}
+
+#[test]
+fn a_rule_with_a_user_value_other_than_id_is_refused() {
+    let error = refused(&json_rule("update", r#"{"eq":[{"field":"title"},{"user":"role"}]}"#));
+    assert!(error.contains("notes/things") && error.contains("\"update\"") && error.contains("role"), "{error}");
+}
+
+#[test]
+fn validate_refuses_two_collections_with_one_table_name() {
+    let core = r#"{"formatVersion":1,"collections":{"x_y":{"fields":{},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
+    let mut merged = Schema::from_compiled(&PackageName::core(), core).unwrap();
+    let package_y = r#"{"formatVersion":1,"collections":{"y":{"fields":{},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
+    merged.merge(Schema::from_compiled(&package("x"), package_y).unwrap()).unwrap();
+    let error = chain(&merged.validate().unwrap_err());
+    assert!(error.contains("\"x/y\"") && error.contains("\"x_y\"") && error.contains("table"), "{error}");
+}
+
+#[test]
+fn merge_refuses_a_schema_that_fails_its_own_check_and_keeps_the_first() {
+    let mut first = Schema::from_compiled(&package("notes"), &one(r#""title":{"type":"text","required":false}"#, "", "null")).unwrap();
+    let before = first.clone();
+    let mut bad = Schema::from_compiled(&package("billing"), &one(r#""title":{"type":"text","required":false}"#, "", "null")).unwrap();
+    let things = bad.collections.get_mut(&address("billing/things")).unwrap();
+    let title = things.fields.remove("title").unwrap();
+    things.fields.insert("select".into(), title);
+    let error = chain(&first.merge(bad).unwrap_err());
+    assert!(error.contains("billing/things") && error.contains("\"select\""), "{error}");
+    assert_eq!(first, before);
+}
+
+#[test]
+fn a_null_default_is_refused_on_every_type() {
+    for field_type in ["text", "int", "real", "bool", "date", "json"] {
+        refused_field(&format!(r#""f":{{"type":"{field_type}","required":false,"default":null}}"#), "f", "a default cannot be null");
+    }
+    refused_field(r#""f":{"type":"enum","values":["a"],"required":false,"default":null}"#, "f", "a default cannot be null");
+}
+
+#[test]
+fn a_default_on_a_relation_is_refused() {
+    refused_field(
+        r#""owner":{"type":"relation","target":"users","onDelete":"restrict","required":false,"default":"u1"}"#,
+        "owner",
+        "relation",
+    );
+}
+
+#[test]
+fn an_index_on_id_or_on_version_is_refused() {
+    let fields = r#""title":{"type":"text","required":false}"#;
+    let error = refused(&one(fields, r#"{"fields":["id"],"unique":true}"#, "null"));
+    assert!(error.contains("notes/things") && error.contains("\"id\"") && error.contains("primary key"), "{error}");
+    let error = refused(&one(fields, r#"{"fields":["title","_version"],"unique":false}"#, "null"));
+    assert!(error.contains("notes/things") && error.contains("\"_version\""), "{error}");
+}
+
+#[test]
+fn an_empty_enum_value_is_refused() {
+    refused_field(r#""state":{"type":"enum","values":["a",""],"required":false}"#, "state", "empty");
+}
+
+#[test]
+fn keys_of_another_type_and_bad_relations_are_refused() {
+    refused_field(r#""f":{"type":"text","values":["a"],"required":false}"#, "f", "values");
+    refused_field(r#""f":{"type":"text","target":"users","required":false}"#, "f", "target");
+    refused_field(r#""f":{"type":"int","onDelete":"cascade","required":false}"#, "f", "onDelete");
+    refused_field(r#""f":{"type":"relation","onDelete":"cascade","required":false}"#, "f", "target");
+    refused_field(r#""f":{"type":"relation","target":"users","onDelete":"nullify","required":false}"#, "f", "nullify");
+}
+
+#[test]
+fn unknown_keys_at_the_collection_rules_and_index_level_are_refused() {
+    let rules = r#""rules":{"read":null,"create":null,"update":null,"delete":null}"#;
+    let collection = |body: &str| format!(r#"{{"formatVersion":1,"collections":{{"things":{{{body}}}}}}}"#);
+    let error = refused(&collection(&format!(r#""fields":{{}},"indexes":[],{rules},"hooks":{{}}"#)));
+    assert!(error.contains("hooks"), "{error}");
+    let error =
+        refused(&collection(r#""fields":{},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null,"list":null}"#));
+    assert!(error.contains("list"), "{error}");
+    let error = refused(&collection(&format!(
+        r#""fields":{{"a":{{"type":"text","required":false}}}},"indexes":[{{"fields":["a"],"unique":false,"name":"i"}}],{rules}"#
+    )));
+    assert!(error.contains("name"), "{error}");
 }

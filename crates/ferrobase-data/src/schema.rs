@@ -275,13 +275,6 @@ pub struct Collection {
     pub rules: Rules,
 }
 
-impl Collection {
-    /// The names of the fields, for `Expr::check`.
-    pub fn field_names(&self) -> BTreeSet<String> {
-        self.fields.keys().cloned().collect()
-    }
-}
-
 /// The collections of an app: the merged compiled schemas of core and of its packages.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Schema {
@@ -375,13 +368,18 @@ fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<serde_js
     serde_json::Value::deserialize(deserializer).map(Some)
 }
 
+const NULL_DEFAULT: &str = "a default cannot be null; leave the default out";
+const RELATION_DEFAULT: &str = "a relation field cannot have a default";
+
 /// The default of a field as a row value, or why it does not fit the field's type.
 fn default_value(field_type: &FieldType, json: serde_json::Value) -> Result<Value, String> {
     use serde_json::Value as J;
     let wrong = |json: &J| format!("the default {json} is not a value of type {}", field_type.name());
     match (field_type, json) {
+        (_, J::Null) => Err(NULL_DEFAULT.into()),
+        (FieldType::Relation { .. }, _) => Err(RELATION_DEFAULT.into()),
         (FieldType::Json, json) => Ok(Value::Json(json)),
-        (FieldType::Text | FieldType::Relation { .. }, J::String(text)) => Ok(Value::Text(text)),
+        (FieldType::Text, J::String(text)) => Ok(Value::Text(text)),
         (FieldType::Enum(values), J::String(text)) => {
             if values.contains(&text) {
                 Ok(Value::Text(text))
@@ -450,15 +448,24 @@ fn field_problem(field: &Field) -> Option<String> {
         if values.is_empty() {
             return Some("an enum needs at least one value".into());
         }
+        if values.iter().any(String::is_empty) {
+            return Some("an enum value cannot be empty".into());
+        }
         let mut seen = BTreeSet::new();
         if let Some(duplicate) = values.iter().find(|value| !seen.insert(value.as_str())) {
             return Some(format!("the enum value \"{duplicate}\" is given more than once"));
         }
     }
     if let Some(default) = &field.default {
+        if matches!(default, Value::Null | Value::Json(serde_json::Value::Null)) {
+            return Some(NULL_DEFAULT.into());
+        }
+        if matches!(field.field_type, FieldType::Relation { .. }) {
+            return Some(RELATION_DEFAULT.into());
+        }
         let fits = match (&field.field_type, default) {
             (FieldType::Enum(values), Value::Text(text)) => values.contains(text),
-            (FieldType::Text | FieldType::Relation { .. }, Value::Text(_))
+            (FieldType::Text, Value::Text(_))
             | (FieldType::Int | FieldType::Date, Value::Int(_))
             | (FieldType::Real, Value::Real(_))
             | (FieldType::Bool, Value::Bool(_))
@@ -508,6 +515,9 @@ fn check_collection(name: &CollectionName, collection: &Collection) -> Result<()
         }
         let mut seen = BTreeSet::new();
         for field_name in &index.fields {
+            if field_name == "id" {
+                return Err(invalid(Some(field_name), "an index cannot name id: the primary key indexes it already".into()));
+            }
             match collection.fields.get(field_name) {
                 None => return Err(invalid(Some(field_name), "an index names a field that does not exist".into())),
                 Some(Field { field_type: FieldType::Json, .. }) => {
@@ -520,11 +530,10 @@ fn check_collection(name: &CollectionName, collection: &Collection) -> Result<()
             }
         }
     }
-    let fields = collection.field_names();
     let rules = &collection.rules;
     for (rule_name, rule) in [("read", &rules.read), ("create", &rules.create), ("update", &rules.update), ("delete", &rules.delete)] {
         if let Some(rule) = rule {
-            rule.check(&fields, true).map_err(|e| invalid(None, format!("rule \"{rule_name}\": {e}")))?;
+            rule.check(&collection.fields, true).map_err(|e| invalid(None, format!("rule \"{rule_name}\": {e}")))?;
         }
     }
     Ok(())
