@@ -351,6 +351,30 @@ fn check_prints_the_differences_and_the_generate_command_and_writes_nothing() {
     assert_eq!(migration_files(app.path()), ["0001_init.sql"]);
 }
 
+/// A package cannot change a core table: `check` and `generate` stop and name the file and the table,
+/// and never offer a decision about the core table.
+#[test]
+fn check_and_generate_refuse_a_package_migration_that_changes_a_core_table() {
+    let app = example_copy();
+    std::fs::write(
+        app.path().join(MIGRATIONS).join("0002_x.sql"),
+        "-- ferrobase migration, format 1\n-- up\nALTER TABLE users ADD COLUMN x TEXT;\n",
+    )
+    .unwrap();
+    let message = "the migration packages/notes/migrations/0002_x.sql changes the core table users; a package cannot change core tables";
+    let check = migrate("check", app.path(), &[]);
+    check.assert_code(1);
+    assert!(check.stderr.contains(message), "{}", check.stderr);
+    let generated = generate(app.path(), &["--name", "y"]);
+    generated.assert_code(1);
+    assert!(generated.stderr.contains(message), "{}", generated.stderr);
+    assert!(!generated.stderr.contains("--allow-drop"), "{}", generated.stderr);
+    let with_flag = generate(app.path(), &["--name", "y", "--allow-drop", "users"]);
+    with_flag.assert_code(1);
+    assert!(with_flag.stderr.contains(message), "{}", with_flag.stderr);
+    assert_eq!(migration_files(app.path()), ["0001_init.sql", "0002_x.sql"]);
+}
+
 #[test]
 fn check_refuses_a_migration_file_that_does_not_parse() {
     let app = example_copy();

@@ -12,6 +12,11 @@
 //!   that [`crate::parse`] refuses. Each error names the package and the file.
 //! - All pending files of one `up` run in one transaction: core first, then the packages in name order,
 //!   the files in number order. A failure rolls everything back.
+//! - A package cannot change a core table. The core tables are the tables that core's files make
+//!   (run alone in a scratch in-memory database). After each package file, their shape (columns,
+//!   constraints, indexes, and the triggers on them) must be what it was before the first package file
+//!   of the `up`; else the whole `up` fails and names the file and the table. This needs core's files in
+//!   the call, as `serve` and the commands always give them.
 //! - [`run_statements`] is the one place that runs migration SQL. It turns foreign keys off before
 //!   `BEGIN IMMEDIATE` (with foreign keys on, the `DROP TABLE` of a table rebuild deletes or nulls the
 //!   rows of the tables that reference it, and the commit succeeds), runs
@@ -270,6 +275,19 @@ pub enum RunError {
         #[source]
         source: rusqlite::Error,
     },
+    /// A package's migration changed, dropped, or added an index or a trigger to a table of core.
+    #[error("the migration packages/{package}/migrations/{file} changes the core table {table}; a package cannot change core tables")]
+    CoreTableChanged {
+        /// The package.
+        package: PackageName,
+        /// The file name.
+        file: String,
+        /// The core table.
+        table: String,
+    },
+    /// The shape of the core tables cannot be read, to check that a package did not change them.
+    #[error("cannot read the core tables to check that no package changes them")]
+    CoreShape(#[source] ShapeError),
     /// A statement of [`run_statements`] failed.
     #[error("statement {number} of the migration failed")]
     Statement {
@@ -464,20 +482,71 @@ struct Work {
     statements: Vec<String>,
 }
 
+/// The names of the tables that core's files make, run alone in a scratch in-memory database. Empty
+/// when `packages` has no core.
+fn core_tables(packages: &[PackageMigrations]) -> Result<BTreeSet<String>, RunError> {
+    let Some(core) = packages.iter().find(|migrations| migrations.package.is_core()) else {
+        return Ok(BTreeSet::new());
+    };
+    let scratch = Connection::open_in_memory().map_err(step("open a scratch database for the core tables"))?;
+    for file in &core.files {
+        for statement in parsed(&core.package, file)?.up {
+            scratch.execute_batch(&statement).map_err(|source| RunError::Sql {
+                package: core.package.clone(),
+                file: file.name.clone(),
+                source,
+            })?;
+        }
+    }
+    Ok(read_shape(&scratch).map_err(RunError::CoreShape)?.tables.into_keys().collect())
+}
+
+/// The part of the database that is core's: each core table (`None` when it is gone) and the
+/// triggers and other objects on the core tables.
+type CoreShape = (BTreeMap<String, Option<crate::Table>>, Vec<crate::SchemaObject>);
+
+fn core_shape(conn: &Connection, names: &BTreeSet<String>) -> Result<CoreShape, RunError> {
+    let shape = read_shape(conn).map_err(RunError::CoreShape)?;
+    let tables = names.iter().map(|name| (name.clone(), shape.tables.get(name).cloned())).collect();
+    let objects = shape.objects.into_iter().filter(|object| names.contains(&object.table)).collect();
+    Ok((tables, objects))
+}
+
+/// The first core table whose part of the shape differs.
+fn changed_core_table(before: &CoreShape, after: &CoreShape) -> Option<String> {
+    let table = before.0.iter().find(|(name, table)| after.0.get(*name) != Some(*table)).map(|(name, _)| name.clone());
+    table.or_else(|| {
+        let added = after.1.iter().find(|object| !before.1.contains(object));
+        let removed = before.1.iter().find(|object| !after.1.contains(object));
+        added.or(removed).map(|object| object.table.clone())
+    })
+}
+
 /// Runs the statements of each file and records it in (or removes it from) the ledger, in one
-/// transaction with the foreign-key procedure.
-fn run_files(conn: &Connection, work: &[Work], record: bool) -> Result<(), RunError> {
+/// transaction with the foreign-key procedure. With `core_tables`, a package file that changes one of
+/// them fails the transaction.
+fn run_files(conn: &Connection, work: &[Work], record: bool, core_tables: &BTreeSet<String>) -> Result<(), RunError> {
     let applied_at = now_ms();
     let files: Vec<Applied> = work.iter().map(|item| Applied { package: item.package.clone(), name: item.name.clone() }).collect();
     in_migration_transaction(conn, &files, |conn| {
         conn.execute_batch(LEDGER).map_err(step("create the migration ledger"))?;
+        // Taken before the first package file: core's files come first.
+        let mut core_before: Option<CoreShape> = None;
         for item in work {
+            if !item.package.is_core() && !core_tables.is_empty() && core_before.is_none() {
+                core_before = Some(core_shape(conn, core_tables)?);
+            }
             for statement in &item.statements {
                 conn.execute_batch(statement).map_err(|source| RunError::Sql {
                     package: item.package.clone(),
                     file: item.name.clone(),
                     source,
                 })?;
+            }
+            if let Some(before) = core_before.as_ref().filter(|_| !item.package.is_core())
+                && let Some(table) = changed_core_table(before, &core_shape(conn, core_tables)?)
+            {
+                return Err(RunError::CoreTableChanged { package: item.package.clone(), file: item.name.clone(), table });
             }
             if record {
                 conn.execute(
@@ -521,7 +590,8 @@ pub fn up(conn: &mut Connection, packages: &[PackageMigrations]) -> Result<Vec<A
     }
     span.record("pending", work.len());
     if !work.is_empty() {
-        run_files(conn, &work, true)?;
+        let core_tables = if work.iter().any(|item| !item.package.is_core()) { core_tables(packages)? } else { BTreeSet::new() };
+        run_files(conn, &work, true, &core_tables)?;
     }
     for item in &work {
         tracing::debug!(package = %item.package, name = %item.name, "migration applied");
@@ -569,7 +639,7 @@ pub fn down(conn: &mut Connection, package: &PackageMigrations, to: Option<&str>
         work.push(Work { package: package.package.clone(), name: checked.file.name.clone(), checksum: String::new(), statements });
     }
     if !work.is_empty() {
-        run_files(conn, &work, false)?;
+        run_files(conn, &work, false, &BTreeSet::new())?;
     }
     tracing::info!(reversed = work.len(), "migrations reversed");
     Ok(work.into_iter().map(|item| Applied { package: item.package, name: item.name }).collect())

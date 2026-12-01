@@ -202,6 +202,44 @@ fn refused(packages: &[PackageMigrations], needles: &[&str]) {
     assert_eq!(foreign_keys(&conn), 1);
 }
 
+/// A package cannot change a core table: an `ALTER`, a `DROP`, a new index or a trigger on one fails the
+/// whole `up`, names the file and the table, and leaves the database as it was.
+#[test]
+fn up_refuses_a_package_migration_that_changes_a_core_table() {
+    let changes = [
+        "ALTER TABLE users ADD COLUMN x TEXT;",
+        "DROP TABLE users;",
+        "CREATE INDEX ix_users_version ON users (_version);",
+        "CREATE TRIGGER users_touch AFTER INSERT ON users BEGIN SELECT 1; END;",
+    ];
+    for change in changes {
+        let second = file("0002_x.sql", change, None);
+        refused(
+            &[core(vec![users_file()]), notes(vec![notes_file(), second])],
+            &["the migration packages/notes/migrations/0002_x.sql changes the core table users; a package cannot change core tables"],
+        );
+    }
+    // On a new database too: nothing of core or of the package is applied.
+    let mut conn = open();
+    let second = file("0002_x.sql", "ALTER TABLE users ADD COLUMN x TEXT;", None);
+    let error = up(&mut conn, &[core(vec![users_file()]), notes(vec![notes_file(), second])]).expect_err("refused");
+    assert!(matches!(error, RunError::CoreTableChanged { .. }), "{error:?}");
+    assert!(ledger(&conn).is_empty());
+    assert!(read_shape(&conn).expect("shape").tables.is_empty());
+}
+
+#[test]
+fn a_package_table_may_reference_a_core_table() {
+    let mut conn = open();
+    let second = file(
+        "0002_tags.sql",
+        "CREATE TABLE notes_tags (id TEXT PRIMARY KEY, owner TEXT REFERENCES users (id) ON DELETE SET NULL, _version INTEGER NOT NULL DEFAULT 1) STRICT;",
+        None,
+    );
+    let applied = up(&mut conn, &[core(vec![users_file()]), notes(vec![notes_file(), second])]).expect("up");
+    assert_eq!(names(&applied), ["core/0001_users.sql", "notes/0001_init.sql", "notes/0002_tags.sql"]);
+}
+
 #[test]
 fn up_refuses_a_changed_applied_file() {
     let changed = file(

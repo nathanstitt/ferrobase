@@ -11,8 +11,8 @@
 //! `generate` and `check` touch no data directory. The current shape of a package comes from its
 //! migration files: core's embedded migrations and the package's files run through the real runner
 //! ([`up`]) into a new in-memory database. The package's part of that shape is what its own
-//! migrations made or changed (the tables that are new or different after its files than after core's
-//! alone), and the tables of its collections. So a package whose `schema.ts` declares no collection
+//! migrations made (the tables that are new after its files, never a core table: the runner refuses a
+//! package file that changes one), and the tables of its collections. So a package whose `schema.ts` declares no collection
 //! still owns the tables that its migrations made, and its last collection can be dropped.
 use std::{
     collections::BTreeSet,
@@ -155,15 +155,16 @@ impl Current {
         Ok(())
     }
 
-    /// The package's part of the current shape: the tables and objects that are new or different
-    /// after the package's migrations, and the tables of the package's collections.
+    /// The package's part of the current shape: the tables and objects that are new after the
+    /// package's migrations, and the tables of the package's collections. A core table is never in
+    /// it: the runner refuses a package file that changes one.
     fn part(&self, schema: &Schema, package: &PackageName) -> anyhow::Result<Shape> {
         let now = read_shape(&self.conn).context("cannot read the tables that the migrations make")?;
         let declared: BTreeSet<String> =
             schema.collections.keys().filter(|name| name.package() == Some(package)).map(ferrobase_data::CollectionName::table).collect();
-        let tables =
-            now.tables.into_iter().filter(|(name, table)| declared.contains(name) || self.core.tables.get(name) != Some(table)).collect();
-        let objects = now.objects.into_iter().filter(|object| !self.core.objects.contains(object)).collect();
+        let is_core = |table: &String| self.core.tables.contains_key(table);
+        let tables = now.tables.into_iter().filter(|(name, _)| declared.contains(name) || !is_core(name)).collect();
+        let objects = now.objects.into_iter().filter(|object| !self.core.objects.contains(object) && !is_core(&object.table)).collect();
         Ok(Shape { tables, objects })
     }
 }
