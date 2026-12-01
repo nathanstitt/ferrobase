@@ -24,12 +24,49 @@ const INITIAL_NOTES: usize = 6;
 
 #[derive(Debug, Clone)]
 enum Write {
-    MemberInsert { project: usize, user: usize },
-    MemberDelete { project: usize, user: usize },
-    NoteInsert { note: usize, project: usize, title: usize },
-    NoteTitle { note: usize, title: usize },
-    NoteMove { note: usize, project: usize },
-    NoteDelete { note: usize },
+    MemberInsert {
+        project: usize,
+        user: usize,
+    },
+    MemberDelete {
+        project: usize,
+        user: usize,
+    },
+    NoteInsert {
+        note: usize,
+        project: usize,
+        title: usize,
+    },
+    NoteTitle {
+        note: usize,
+        title: usize,
+    },
+    NoteMove {
+        note: usize,
+        project: usize,
+    },
+    NoteDelete {
+        note: usize,
+    },
+    /// A row of `threads`, which is dependent on itself.
+    ThreadInsert {
+        thread: usize,
+        user: usize,
+    },
+    ThreadDelete {
+        thread: usize,
+        user: usize,
+    },
+}
+
+/// The threads of `threads`: a thread's rows are readable by a user with a row in it.
+const THREADS: usize = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Subscribed {
+    Notes,
+    Members,
+    Threads,
 }
 
 #[derive(Debug, Clone)]
@@ -38,12 +75,13 @@ enum Filter {
     Title(usize),
     Titles(Vec<usize>),
     Project(usize),
+    Thread(usize),
 }
 
 #[derive(Debug, Clone)]
 struct Sub {
     connection: usize,
-    notes: bool,
+    collection: Subscribed,
     filter: Filter,
 }
 
@@ -67,6 +105,8 @@ struct Case {
     members: Vec<(usize, usize)>,
     /// (project, title) of the initial notes `n0`, `n1`, ...
     notes: Vec<(usize, usize)>,
+    /// (thread, user) of each initial `threads` row; duplicates are dropped.
+    threads: Vec<(usize, usize)>,
     subs: Vec<Sub>,
     batches: Vec<Batch>,
 }
@@ -80,11 +120,16 @@ fn write(projects: usize) -> impl Strategy<Value = Write> {
         2 => (note.clone(), title).prop_map(|(note, title)| Write::NoteTitle { note, title }),
         2 => (note.clone(), project).prop_map(|(note, project)| Write::NoteMove { note, project }),
         1 => note.prop_map(|note| Write::NoteDelete { note }),
+        2 => (0..THREADS, 0..USERS.len()).prop_map(|(thread, user)| Write::ThreadInsert { thread, user }),
+        1 => (0..THREADS, 0..USERS.len()).prop_map(|(thread, user)| Write::ThreadDelete { thread, user }),
     ]
 }
 
-fn filter(projects: usize, notes: bool) -> BoxedStrategy<Filter> {
-    if notes {
+fn filter(projects: usize, collection: Subscribed) -> BoxedStrategy<Filter> {
+    if collection == Subscribed::Threads {
+        return prop_oneof![2 => Just(Filter::None), 1 => (0..THREADS).prop_map(Filter::Thread)].boxed();
+    }
+    if collection == Subscribed::Notes {
         prop_oneof![
             3 => Just(Filter::None),
             1 => (0..TITLES.len()).prop_map(Filter::Title),
@@ -99,8 +144,10 @@ fn filter(projects: usize, notes: bool) -> BoxedStrategy<Filter> {
 
 fn case() -> impl Strategy<Value = Case> {
     (2..=3usize).prop_flat_map(|projects| {
-        let sub = (0..USERS.len(), prop::bool::weighted(0.75))
-            .prop_flat_map(move |(connection, notes)| filter(projects, notes).prop_map(move |filter| Sub { connection, notes, filter }));
+        let collection = prop_oneof![3 => Just(Subscribed::Notes), 1 => Just(Subscribed::Members), 1 => Just(Subscribed::Threads)];
+        let sub = (0..USERS.len(), collection).prop_flat_map(move |(connection, collection)| {
+            filter(projects, collection).prop_map(move |filter| Sub { connection, collection, filter })
+        });
         // Most batches have one write: any failed write fails its batch, and rule denials are frequent.
         let writes = prop_oneof![3 => prop::collection::vec(write(projects), 1..=1), 1 => prop::collection::vec(write(projects), 2..=3)];
         let batch = (0..USERS.len(), prop::bool::weighted(0.75), writes, prop::bool::weighted(0.3))
@@ -110,10 +157,19 @@ fn case() -> impl Strategy<Value = Case> {
             prop::array::uniform3(prop::bool::weighted(0.5)),
             prop::collection::vec((0..projects, 0..USERS.len()), 2..9),
             prop::collection::vec((0..projects, 0..TITLES.len()), 2..=INITIAL_NOTES),
+            prop::collection::vec((0..THREADS, 0..USERS.len()), 0..6),
             prop::collection::vec(sub, 1..=3),
             prop::collection::vec(batch, 1..=12),
         )
-            .prop_map(|(projects, admins, members, notes, subs, batches)| Case { projects, admins, members, notes, subs, batches })
+            .prop_map(|(projects, admins, members, notes, threads, subs, batches)| Case {
+                projects,
+                admins,
+                members,
+                notes,
+                threads,
+                subs,
+                batches,
+            })
     })
 }
 
@@ -127,6 +183,14 @@ fn member_id(project: usize, user: usize) -> String {
 
 fn note_id(note: usize) -> String {
     format!("n{note}")
+}
+
+fn thread_name(thread: usize) -> String {
+    format!("x{thread}")
+}
+
+fn post_id(thread: usize, user: usize) -> String {
+    format!("t{thread}{user}")
 }
 
 fn op(write: &Write) -> Value {
@@ -145,6 +209,10 @@ fn op(write: &Write) -> Value {
             json!({"op": "update", "collection": "notes/notes", "id": note_id(*note), "set": {"project": project_id(*project)}})
         }
         Write::NoteDelete { note } => json!({"op": "delete", "collection": "notes/notes", "id": note_id(*note)}),
+        Write::ThreadInsert { thread, user } => json!({"op": "insert", "collection": "notes/threads", "row": {
+            "id": post_id(*thread, *user), "thread": thread_name(*thread), "user": USERS[*user]
+        }}),
+        Write::ThreadDelete { thread, user } => json!({"op": "delete", "collection": "notes/threads", "id": post_id(*thread, *user)}),
     }
 }
 
@@ -156,6 +224,7 @@ fn filter_json(filter: &Filter) -> Value {
             json!({"in": [{"field": "title"}, titles.iter().map(|t| json!({"value": TITLES[*t]})).collect::<Vec<_>>()]})
         }
         Filter::Project(project) => json!({"eq": [{"field": "project"}, {"value": project_id(*project)}]}),
+        Filter::Thread(thread) => json!({"eq": [{"field": "thread"}, {"value": thread_name(*thread)}]}),
     }
 }
 
@@ -200,35 +269,52 @@ fn load(server: &TestServer, case: &Case) {
                 )
                 .unwrap();
             }
+            for (thread, user) in &case.threads {
+                tx.execute(
+                    "INSERT OR IGNORE INTO notes_threads (id, thread, user) VALUES (?1, ?2, ?3)",
+                    [post_id(*thread, *user), thread_name(*thread), USERS[*user].to_string()],
+                )
+                .unwrap();
+            }
             tx.commit().unwrap();
         })
         .unwrap();
 }
 
-/// The note ids and the (project, user) pairs of the member rows that exist now, read with SQL.
-fn stored(server: &TestServer) -> (Vec<usize>, Vec<(usize, usize)>) {
+/// What exists now, read with SQL.
+struct Stored {
+    notes: Vec<usize>,
+    /// (project, user) of each member row.
+    members: Vec<(usize, usize)>,
+    /// (thread, user) of each `threads` row.
+    posts: Vec<(usize, usize)>,
+}
+
+/// The two digits after the first character of an id, as a pair.
+fn pair_of(id: &str) -> (usize, usize) {
+    (id[1..2].parse().unwrap(), id[2..3].parse().unwrap())
+}
+
+fn stored(server: &TestServer) -> Stored {
     server
         .database
         .with_writer(|conn| {
             let mut notes = conn.prepare("SELECT id FROM notes_notes").unwrap();
             let notes: Vec<usize> =
                 notes.query_map([], |row| row.get::<_, String>(0)).unwrap().map(|id| id.unwrap()[1..].parse().unwrap()).collect();
-            let mut members = conn.prepare("SELECT id FROM notes_members").unwrap();
-            let members = members
-                .query_map([], |row| row.get::<_, String>(0))
-                .unwrap()
-                .map(|id| {
-                    let id = id.unwrap();
-                    (id[1..2].parse().unwrap(), id[2..3].parse().unwrap())
-                })
-                .collect();
-            (notes, members)
+            let pairs = |table: &str| -> Vec<(usize, usize)> {
+                let mut statement = conn.prepare(&format!("SELECT id FROM {table}")).unwrap();
+                statement.query_map([], |row| row.get::<_, String>(0)).unwrap().map(|id| pair_of(&id.unwrap())).collect()
+            };
+            let (members, posts) = (pairs("notes_members"), pairs("notes_threads"));
+            Stored { notes, members, posts }
         })
         .unwrap()
 }
 
 /// `write` moved to a row that exists (an update or a delete) or that does not (an insert), when there is one.
-fn fit(write: &Write, projects: usize, notes: &[usize], members: &[(usize, usize)]) -> Write {
+fn fit(write: &Write, projects: usize, stored: &Stored) -> Write {
+    let (notes, members) = (&stored.notes, &stored.members);
     let pick = |list: &[usize], seed: usize| (!list.is_empty()).then(|| list[seed % list.len()]);
     let free: Vec<usize> = (0..NOTE_IDS).filter(|note| !notes.contains(note)).collect();
     let pairs: Vec<(usize, usize)> = (0..projects).flat_map(|p| (0..USERS.len()).map(move |u| (p, u))).collect();
@@ -248,6 +334,18 @@ fn fit(write: &Write, projects: usize, notes: &[usize], members: &[(usize, usize
         Write::NoteInsert { note, .. } => *note = pick(&free, *note).unwrap_or(*note),
         Write::NoteTitle { note, .. } | Write::NoteMove { note, .. } | Write::NoteDelete { note } => {
             *note = pick(notes, *note).unwrap_or(*note);
+        }
+        Write::ThreadInsert { thread, user } => {
+            let absent: Vec<(usize, usize)> =
+                (0..THREADS).flat_map(|t| (0..USERS.len()).map(move |u| (t, u))).filter(|pair| !stored.posts.contains(pair)).collect();
+            if !absent.is_empty() {
+                (*thread, *user) = absent[(*thread * USERS.len() + *user) % absent.len()];
+            }
+        }
+        Write::ThreadDelete { thread, user } => {
+            if !stored.posts.is_empty() {
+                (*thread, *user) = stored.posts[(*thread * USERS.len() + *user) % stored.posts.len()];
+            }
         }
     }
     fitted
@@ -284,6 +382,7 @@ fn allowed_writers(server: &TestServer, users: &[User], write: &Write) -> Vec<us
             project_of(*note).map(|project| in_projects(vec![project])).unwrap_or_default()
         }
         Write::NoteMove { note, project } => project_of(*note).map(|old| in_projects(vec![old, project_id(*project)])).unwrap_or_default(),
+        Write::ThreadInsert { .. } | Write::ThreadDelete { .. } => (0..users.len()).collect(),
     }
 }
 
@@ -292,6 +391,7 @@ fn allowed_writers(server: &TestServer, users: &[User], write: &Write) -> Vec<us
 struct Coverage {
     commits: AtomicUsize,
     member_commits_with_a_dependent_sub: AtomicUsize,
+    thread_commits_with_a_thread_sub: AtomicUsize,
     groups_of_two_or_more: AtomicUsize,
     frames: AtomicUsize,
     deletes: AtomicUsize,
@@ -339,21 +439,26 @@ async fn run(case: Case, coverage: &Coverage) {
             }
         };
         let connection = &mut connections[position];
-        let (id, address, filter) =
-            (format!("s{index}"), if sub.notes { "notes/notes" } else { "notes/members" }, filter_json(&sub.filter));
+        let address = match sub.collection {
+            Subscribed::Notes => "notes/notes",
+            Subscribed::Members => "notes/members",
+            Subscribed::Threads => "notes/threads",
+        };
+        let (id, filter) = (format!("s{index}"), filter_json(&sub.filter));
         connection.client.send(json!({"t": "sub", "id": id, "collection": address, "where": filter})).await;
         let answer = connection.client.next().await;
         connection.held.apply(&answer);
         assert_eq!((answer["t"].as_str(), answer["sub"].as_str()), (Some("snapshot"), Some(id.as_str())), "{answer}");
         connection.subs.push((id, address, filter));
     }
-    let dependent_sub = case.subs.iter().any(|sub| sub.notes);
+    let dependent_sub = case.subs.iter().any(|sub| sub.collection == Subscribed::Notes);
+    let thread_sub = case.subs.iter().any(|sub| sub.collection == Subscribed::Threads);
     let mut pending = None;
     let mut group = 0;
     for batch in &case.batches {
         let writes: Vec<Write> = if batch.fitted {
-            let (notes, members) = stored(&server);
-            batch.writes.iter().map(|write| fit(write, case.projects, &notes, &members)).collect()
+            let now = stored(&server);
+            batch.writes.iter().map(|write| fit(write, case.projects, &now)).collect()
         } else {
             batch.writes.clone()
         };
@@ -366,6 +471,9 @@ async fn run(case: Case, coverage: &Coverage) {
             coverage.commits.fetch_add(1, Ordering::Relaxed);
             if dependent_sub && writes.iter().any(|write| matches!(write, Write::MemberInsert { .. } | Write::MemberDelete { .. })) {
                 coverage.member_commits_with_a_dependent_sub.fetch_add(1, Ordering::Relaxed);
+            }
+            if thread_sub && writes.iter().any(|write| matches!(write, Write::ThreadInsert { .. } | Write::ThreadDelete { .. })) {
+                coverage.thread_commits_with_a_thread_sub.fetch_add(1, Ordering::Relaxed);
             }
         }
         if !batch.back_to_back
@@ -402,15 +510,19 @@ fn every_client_holds_the_rows_of_a_new_snapshot_after_each_commit() {
         })
         .unwrap();
     let count = |counter: &AtomicUsize| counter.load(Ordering::Relaxed);
-    let (commits, member_commits, groups, frames, deletes) = (
+    let (commits, member_commits, thread_commits, groups, frames, deletes) = (
         count(&coverage.commits),
         count(&coverage.member_commits_with_a_dependent_sub),
+        count(&coverage.thread_commits_with_a_thread_sub),
         count(&coverage.groups_of_two_or_more),
         count(&coverage.frames),
         count(&coverage.deletes),
     );
     println!(
-        "commits {commits}, member commits with a dependent sub {member_commits}, back-to-back groups {groups}, frames {frames}, deletes {deletes}"
+        "commits {commits}, member commits with a dependent sub {member_commits}, thread commits with a thread sub {thread_commits}, back-to-back groups {groups}, frames {frames}, deletes {deletes}"
     );
-    assert!(commits >= 600 && member_commits >= 150 && groups >= 50 && frames >= 600 && deletes >= 100, "the strategy reaches too little");
+    assert!(
+        commits >= 600 && member_commits >= 150 && thread_commits >= 60 && groups >= 50 && frames >= 600 && deletes >= 100,
+        "the strategy reaches too little"
+    );
 }

@@ -71,6 +71,25 @@ pub struct Hub {
     commit_buffer: usize,
     next_id: AtomicU64,
     database: OnceLock<Arc<Database>>,
+    counters: Counters,
+}
+
+/// The counters behind `FeedCounts`.
+#[derive(Default)]
+struct Counters {
+    skipped_commits: AtomicU64,
+    ahead_reads: AtomicU64,
+}
+
+/// What the change feed of dependent subscriptions did, summed over all connections of a hub, for
+/// tests and diagnostics.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FeedCounts {
+    /// Commits that a queried subscription skipped, because an earlier full query had read their state already.
+    pub skipped_commits: u64,
+    /// Change-feed queries that read a state after the commit that they handled.
+    pub ahead_reads: u64,
 }
 
 impl Hub {
@@ -85,7 +104,13 @@ impl Hub {
     ///
     /// When `commits` is 0, at the first `hello`.
     pub fn with_commit_buffer(commits: usize) -> Arc<Hub> {
-        Arc::new(Hub { connections: Connections::default(), commit_buffer: commits, next_id: AtomicU64::new(1), database: OnceLock::new() })
+        Arc::new(Hub {
+            connections: Connections::default(),
+            commit_buffer: commits,
+            next_id: AtomicU64::new(1),
+            database: OnceLock::new(),
+            counters: Counters::default(),
+        })
     }
 
     /// For `ferrobase_data::Options`. It runs on the writer thread and never waits: a connection
@@ -109,6 +134,15 @@ impl Hub {
     /// When the hub has a database already.
     pub fn attach(self: &Arc<Self>, database: Arc<Database>) {
         assert!(self.database.set(database).is_ok(), "a hub takes one database");
+    }
+
+    /// What the change feed of dependent subscriptions did so far.
+    #[must_use]
+    pub fn feed_counts(&self) -> FeedCounts {
+        FeedCounts {
+            skipped_commits: self.counters.skipped_commits.load(Ordering::Relaxed),
+            ahead_reads: self.counters.ahead_reads.load(Ordering::Relaxed),
+        }
     }
 
     /// The number of connections that receive commits: those after `hello` that the hub has not dropped.
@@ -489,6 +523,7 @@ impl Connection {
     /// no frame: a transient failure heals when the client reconnects.
     async fn on_commit(&mut self, commit: &Commit) -> Vec<ServerMessage> {
         let database = self.hub.database.get().cloned();
+        let hub = self.hub.clone();
         let (Some(session), Some(database)) = (self.session.as_mut(), database) else { return Vec::new() };
         if commit.seq <= session.last_commit {
             return Vec::new();
@@ -507,6 +542,9 @@ impl Connection {
         let mut ended = Vec::new();
         for (id, subscription) in subscriptions.iter_mut() {
             if commit.seq <= subscription.synced_seq {
+                if matches!(subscription.tracking, Tracking::Queried { .. }) {
+                    hub.counters.skipped_commits.fetch_add(1, Ordering::Relaxed);
+                }
                 continue;
             }
             // The schema does not change while the server runs, and `subscribe` found the collection in it.
@@ -531,8 +569,13 @@ impl Connection {
                         subscription.synced_seq = commit.seq;
                         continue;
                     };
-                    let query =
-                        Query { database: &database, user, collection: &subscription.collection, filter: subscription.filter.as_ref() };
+                    let query = Query {
+                        database: &database,
+                        user,
+                        collection: &subscription.collection,
+                        filter: subscription.filter.as_ref(),
+                        counters: &hub.counters,
+                    };
                     match follow(query, id, commit.seq, sent, requery, &mut out).await {
                         Ok(seq) => subscription.synced_seq = seq,
                         Err(Ended { code: "storage", .. }) => {
@@ -560,6 +603,7 @@ struct Query<'a> {
     user: &'a User,
     collection: &'a CollectionName,
     filter: Option<&'a Expr>,
+    counters: &'a Counters,
 }
 
 /// Queries a queried subscription again for commit `seq`, pushes the `change` frames of the difference
@@ -601,6 +645,9 @@ async fn follow(
         Ok(Err(failure)) => return Err(end_with(query.collection, kind, failure.code(), failure.to_string())),
         Err(failure) => return Err(end_with(query.collection, kind, "storage", failure.to_string())),
     };
+    if snapshot.seq > seq {
+        query.counters.ahead_reads.fetch_add(1, Ordering::Relaxed);
+    }
     let rows = snapshot.rows.len();
     let mut frames = Vec::new();
     let Some(definition) = query.database.schema().collections.get(query.collection) else {

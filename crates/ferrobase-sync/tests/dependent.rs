@@ -541,3 +541,85 @@ async fn a_visible_row_that_does_not_convert_closes_the_connection_and_the_next_
         "{refused}"
     );
 }
+
+const THREADS: &str = "notes/threads";
+
+fn post(id: &str, thread: &str, user: &str) -> Value {
+    json!({"op": "insert", "collection": THREADS, "row": {"id": id, "thread": thread, "user": user}})
+}
+
+/// A read rule with `exists` on its own collection: a change of one row changes whether OTHER rows of
+/// the same collection are visible. The collection is its own dependency, so the commit makes a full query.
+#[tokio::test]
+async fn a_rule_with_exists_on_its_own_collection_shows_and_hides_the_other_rows_of_the_thread() {
+    let server = serve().await;
+    commit(&server, &carol(), json!([post("t1", "x", "carol"), post("t2", "x", "carol"), post("t3", "y", "carol")]));
+    let mut client = Client::connect(server.port, "alice").await;
+    let mut held = Held::default();
+    let snapshot = subscribe(&mut client, &mut held, "s", THREADS, &Value::Null).await;
+    assert_eq!(snapshot["rows"], json!([]));
+
+    let seq = commit(&server, &alice(), json!([post("a1", "x", "alice")]));
+    let frames = client.apply_until_commit(&mut held, seq).await;
+    assert_eq!(events(&frames, seq), [event("s", "insert", "a1"), event("s", "insert", "t1"), event("s", "insert", "t2")]);
+    assert_holds(&server, &held, "s", &alice(), THREADS, &Value::Null);
+
+    let seq = commit(&server, &carol(), json!([post("t4", "x", "carol"), post("t5", "y", "carol")]));
+    let frames = client.apply_until_commit(&mut held, seq).await;
+    assert_eq!(events(&frames, seq), [event("s", "insert", "t4")]);
+
+    let seq = commit(&server, &alice(), json!([delete(THREADS, "a1")]));
+    let frames = client.apply_until_commit(&mut held, seq).await;
+    assert_eq!(
+        events(&frames, seq),
+        [event("s", "delete", "a1"), event("s", "delete", "t1"), event("s", "delete", "t2"), event("s", "delete", "t4")]
+    );
+    assert_holds(&server, &held, "s", &alice(), THREADS, &Value::Null);
+}
+
+/// The delete of a project cascades to its members (a dependency) and to its notes (the collection) in
+/// one commit, and sets the `origin` of a note of another project to null: each subscriber gets the
+/// deletes of exactly the notes that it could read, and the update of the set-null note where it can read it.
+#[tokio::test]
+async fn a_project_delete_cascades_to_members_and_notes_and_sets_origin_to_null_in_one_commit() {
+    let server = serve().await;
+    commit(&server, &carol(), json!([member("b1", "p2", "bob")]));
+    let origin = json!({"op": "insert", "collection": NOTES, "row": {"id": "n4", "project": "p2", "title": "four", "owner": "carol", "origin": "p1"}});
+    commit(&server, &carol(), json!([origin]));
+    let mut alice_client = Client::connect(server.port, "alice").await;
+    let mut bob_client = Client::connect(server.port, "bob").await;
+    let (mut alice_held, mut bob_held) = (Held::default(), Held::default());
+    subscribe(&mut alice_client, &mut alice_held, "a", NOTES, &Value::Null).await;
+    subscribe(&mut bob_client, &mut bob_held, "b", NOTES, &Value::Null).await;
+
+    let seq = commit(&server, &carol(), json!([delete("notes/projects", "p1")]));
+    let frames = alice_client.apply_until_commit(&mut alice_held, seq).await;
+    assert_eq!(events(&frames, seq), [event("a", "delete", "n1"), event("a", "delete", "n2")], "alice reads p1 only");
+    let frames = bob_client.apply_until_commit(&mut bob_held, seq).await;
+    assert_eq!(events(&frames, seq), [event("b", "update", "n4")], "bob reads p2 only");
+    let update = frames.iter().find(|frame| frame["t"] == "change").unwrap();
+    assert_eq!(update["row"]["origin"], Value::Null, "{update}");
+    assert_holds(&server, &alice_held, "a", &alice(), NOTES, &Value::Null);
+    assert_holds(&server, &bob_held, "b", &bob(), NOTES, &Value::Null);
+}
+
+/// Commits that wait behind a full query whose read was ahead of them are skipped (`synced_seq`).
+#[tokio::test]
+async fn commits_after_a_full_query_that_read_their_state_are_skipped() {
+    let server = serve().await;
+    let mut client = Client::connect(server.port, "bob").await;
+    let mut held = Held::default();
+    subscribe(&mut client, &mut held, "s", NOTES, &Value::Null).await;
+    let before = server.hub.feed_counts();
+    // Written back to back: the connection task runs only after the last, so the full query of the
+    // first reads the state after the last.
+    let first = commit(&server, &carol(), json!([member("b1", "p1", "bob")]));
+    commit(&server, &carol(), json!([note("n5", "p1", "five")]));
+    let last = commit(&server, &carol(), json!([update("n1", json!({"title": "new"}))]));
+    let frames = client.apply_until_commit(&mut held, last).await;
+    assert_eq!(events(&frames, first), [event("s", "insert", "n1"), event("s", "insert", "n2"), event("s", "insert", "n5")]);
+    let after = server.hub.feed_counts();
+    assert!(after.skipped_commits >= before.skipped_commits + 2, "{before:?} {after:?}");
+    assert!(after.ahead_reads > before.ahead_reads, "{before:?} {after:?}");
+    assert_holds(&server, &held, "s", &bob(), NOTES, &Value::Null);
+}

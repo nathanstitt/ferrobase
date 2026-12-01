@@ -92,9 +92,13 @@ fn id_of(row: &Value) -> String {
 
 /// A compiled schema of the package `notes` with a dependent collection, for the tests of its change
 /// feed. `notes` is readable through membership: a note is visible to a user who has a `members` row
-/// for the note's project. A user reads the own `members` rows. An `admin` creates projects and creates
-/// and deletes members; a member of a project creates, updates (in the old and in the new project) and
-/// deletes its notes.
+/// for the note's project. A user reads the own `members` rows. An `admin` creates and deletes projects
+/// and creates and deletes members; a member of a project creates, updates (in the old and in the new
+/// project) and deletes its notes. A project's delete cascades to its members and notes, and sets the
+/// `origin` of a note that names it to null.
+///
+/// `threads` is dependent on itself: a row is readable by a user who has a row of the same `thread`. Every
+/// user creates and deletes rows.
 pub const PROJECTS_SCHEMA: &str = r#"{
     "formatVersion": 2,
     "collections": {
@@ -105,7 +109,7 @@ pub const PROJECTS_SCHEMA: &str = r#"{
                 "read": { "and": [] },
                 "create": { "eq": [{ "user": "role" }, { "value": "admin" }] },
                 "update": null,
-                "delete": null
+                "delete": { "eq": [{ "user": "role" }, { "value": "admin" }] }
             }
         },
         "members": {
@@ -125,7 +129,8 @@ pub const PROJECTS_SCHEMA: &str = r#"{
             "fields": {
                 "project": { "type": "relation", "target": "projects", "onDelete": "cascade", "required": true },
                 "title": { "type": "text", "required": true },
-                "owner": { "type": "text", "required": true }
+                "owner": { "type": "text", "required": true },
+                "origin": { "type": "relation", "target": "projects", "onDelete": "setNull", "required": false }
             },
             "indexes": [{ "fields": ["project"], "unique": false }],
             "rules": {
@@ -133,6 +138,16 @@ pub const PROJECTS_SCHEMA: &str = r#"{
                 "create": { "exists": { "collection": "members", "where": [[{ "other": "project" }, { "field": "project" }], [{ "other": "user" }, { "user": "id" }]] } },
                 "update": { "exists": { "collection": "members", "where": [[{ "other": "project" }, { "field": "project" }], [{ "other": "user" }, { "user": "id" }]] } },
                 "delete": { "exists": { "collection": "members", "where": [[{ "other": "project" }, { "field": "project" }], [{ "other": "user" }, { "user": "id" }]] } }
+            }
+        },
+        "threads": {
+            "fields": { "thread": { "type": "text", "required": true }, "user": { "type": "text", "required": true } },
+            "indexes": [],
+            "rules": {
+                "read": { "exists": { "collection": "threads", "where": [[{ "other": "thread" }, { "field": "thread" }], [{ "other": "user" }, { "user": "id" }]] } },
+                "create": { "and": [] },
+                "update": null,
+                "delete": { "and": [] }
             }
         }
     }
