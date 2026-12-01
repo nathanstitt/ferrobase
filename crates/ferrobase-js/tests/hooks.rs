@@ -247,3 +247,36 @@ fn a_lone_surrogate_in_a_returned_row_is_reported_not_stored_silently() {
         Err(other) => panic!("{other:?}"),
     }
 }
+
+const TYPED: &str = r#"
+globalThis.__ferrobaseHooks = {
+    docs: {
+        beforeCreate(row) {
+            if (!Array.isArray(row.data.tags) || typeof row.data.meta !== 'object') throw new Error('json arrives as JSON text')
+            if (typeof row.private !== 'boolean' || typeof row.due !== 'number') throw new Error('bool or date has the wrong type')
+            return { ...row, data: { ...row.data, tags: [...row.data.tags, 'hooked'] }, list: [1, { two: 2 }] }
+        },
+    },
+    wrong: { beforeCreate(row) { return { ...row, title: { not: 'text' } } } },
+}
+"#;
+
+#[test]
+fn a_hook_gets_json_fields_as_javascript_values_and_returns_them() {
+    let mut runtime = HookRuntime::new(TYPED, Duration::from_millis(100)).unwrap();
+    let mut input = row("x");
+    input.insert("data".into(), Value::Json(serde_json::json!({"tags": ["a"], "meta": {"k": null}})));
+    input.insert("due".into(), Value::Int(1_764_460_800_000));
+    let result = runtime.before_create(&name("docs"), input).unwrap();
+    assert_eq!(result["data"], Value::Json(serde_json::json!({"tags": ["a", "hooked"], "meta": {"k": null}})));
+    assert_eq!(result["list"], Value::Json(serde_json::json!([1, {"two": 2}])));
+    assert_eq!(result["due"], Value::Int(1_764_460_800_000));
+    assert_eq!(result["private"], Value::Bool(true));
+}
+
+#[test]
+fn an_object_for_a_plain_field_comes_back_as_a_json_value_for_the_type_check() {
+    // The hook layer does not know the schema: the database's type check refuses it (invalid_row).
+    let result = HookRuntime::new(TYPED, Duration::from_millis(100)).unwrap().before_create(&name("wrong"), row("x")).unwrap();
+    assert_eq!(result["title"], Value::Json(serde_json::json!({"not": "text"})));
+}

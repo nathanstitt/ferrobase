@@ -29,14 +29,13 @@ pub enum Scalar {
 impl<'de> Deserialize<'de> for Scalar {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Scalar, D::Error> {
         use serde::de::Error;
-        scalar_from_json(serde_json::Value::deserialize(deserializer)?).map_err(D::Error::custom)
+        scalar_from_json(serde_json::Value::deserialize(deserializer)?)
+            .map_err(|_| D::Error::custom("a literal must be a string, a number, a boolean or null"))
     }
 }
 
-const NOT_A_SCALAR: &str = "a row value must be a string, a number, a boolean or null";
-
-/// A JSON value as a `Scalar`; an array, an object or a number that is not usable is refused.
-fn scalar_from_json(value: serde_json::Value) -> Result<Scalar, &'static str> {
+/// A JSON value as a `Scalar`. An array, an object or a number that is not usable comes back as the error.
+fn scalar_from_json(value: serde_json::Value) -> Result<Scalar, serde_json::Value> {
     match value {
         serde_json::Value::Null => Ok(Scalar::Null),
         serde_json::Value::Bool(value) => Ok(Scalar::Bool(value)),
@@ -44,9 +43,9 @@ fn scalar_from_json(value: serde_json::Value) -> Result<Scalar, &'static str> {
         serde_json::Value::Number(number) => match (number.as_i64(), number.as_f64()) {
             (Some(int), _) => Ok(Scalar::Int(int)),
             (None, Some(real)) => Ok(Scalar::Real(real)),
-            (None, None) => Err(NOT_A_SCALAR),
+            (None, None) => Err(serde_json::Value::Number(number)),
         },
-        serde_json::Value::Array(_) | serde_json::Value::Object(_) => Err(NOT_A_SCALAR),
+        other @ (serde_json::Value::Array(_) | serde_json::Value::Object(_)) => Err(other),
     }
 }
 
@@ -69,12 +68,24 @@ pub enum Value {
     Json(serde_json::Value),
 }
 
-/// Written by hand, for the reason given on `Scalar`'s Deserialize. An array or an object is refused:
-/// no client or hook can send a `json` value yet.
+/// Written by hand, for the reason given on `Scalar`'s Deserialize. See `Value::from_json`: any JSON
+/// value reads, so a row parses whatever its values are, and the write path checks each value
+/// against its field.
 impl<'de> Deserialize<'de> for Value {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Value, D::Error> {
-        use serde::de::Error;
-        scalar_from_json(serde_json::Value::deserialize(deserializer)?).map(Value::from).map_err(D::Error::custom)
+        serde_json::Value::deserialize(deserializer).map(Value::from_json)
+    }
+}
+
+impl Value {
+    /// A JSON value from a client or a hook, before the schema is known: null, a boolean, a string or
+    /// a number becomes the plain value (a number that `as_i64` accepts is an `Int`, any other usable
+    /// number a `Real`); an array, an object or a number beyond f64 stays `Json`. The write path then
+    /// converts the value for its field: a plain value for a `json` field becomes `Json`, and `Json`
+    /// for any other field is refused.
+    #[must_use]
+    pub fn from_json(json: serde_json::Value) -> Value {
+        scalar_from_json(json).map_or_else(Value::Json, Value::from)
     }
 }
 

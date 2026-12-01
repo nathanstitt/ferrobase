@@ -1,0 +1,60 @@
+//! Test support: the DDL that the migration generator will write for a schema. Task 6 writes the real
+//! generator; until then the tests make their tables with this, in the same form.
+use ferrobase_data::{Field, FieldType, OnDelete, Schema, Value};
+
+fn quoted(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''"))
+}
+
+/// The SQL literal of a default.
+fn literal(value: &Value) -> String {
+    match value {
+        Value::Null => "NULL".into(),
+        Value::Bool(flag) => i64::from(*flag).to_string(),
+        Value::Int(int) => int.to_string(),
+        Value::Real(real) => format!("{real:?}"),
+        Value::Text(text) => quoted(text),
+        Value::Json(json) => quoted(&json.to_string()),
+    }
+}
+
+fn column(name: &str, field: &Field) -> String {
+    let mut sql = match &field.field_type {
+        FieldType::Text => format!("\"{name}\" TEXT"),
+        FieldType::Int | FieldType::Date => format!("\"{name}\" INTEGER"),
+        FieldType::Real => format!("\"{name}\" REAL"),
+        FieldType::Bool => format!("\"{name}\" INTEGER CHECK (\"{name}\" IN (0, 1))"),
+        FieldType::Enum(values) => {
+            let list: Vec<String> = values.iter().map(|value| quoted(value)).collect();
+            format!("\"{name}\" TEXT CHECK (\"{name}\" IN ({}))", list.join(", "))
+        }
+        FieldType::Json => format!("\"{name}\" TEXT CHECK (json_valid(\"{name}\"))"),
+        FieldType::Relation { target, on_delete } => {
+            let action = match on_delete {
+                OnDelete::Restrict => "RESTRICT",
+                OnDelete::Cascade => "CASCADE",
+                OnDelete::SetNull => "SET NULL",
+            };
+            format!("\"{name}\" TEXT REFERENCES \"{}\"(\"id\") ON DELETE {action}", target.table())
+        }
+    };
+    match &field.default {
+        Some(default) => sql.push_str(&format!(" NOT NULL DEFAULT {}", literal(default))),
+        None if field.required => sql.push_str(" NOT NULL"),
+        None => {}
+    }
+    sql
+}
+
+/// `CREATE TABLE` statements for every collection of the schema, as the generator will write them:
+/// `STRICT`, `id TEXT PRIMARY KEY`, the fields in name order, then `_version`.
+pub fn ddl(schema: &Schema) -> String {
+    let mut sql = String::new();
+    for (name, collection) in &schema.collections {
+        let mut columns = vec!["\"id\" TEXT PRIMARY KEY".to_string()];
+        columns.extend(collection.fields.iter().filter(|(field, _)| *field != "id").map(|(field, spec)| column(field, spec)));
+        columns.push("\"_version\" INTEGER NOT NULL DEFAULT 1".into());
+        sql.push_str(&format!("CREATE TABLE \"{}\" ({}) STRICT;\n", name.table(), columns.join(", ")));
+    }
+    sql
+}

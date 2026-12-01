@@ -20,10 +20,17 @@ export interface SubscriptionHandlers {
 
 export type ConnectionStatus = 'connecting' | 'open' | 'closed'
 
+export interface WriteOptions {
+    /** The fields of the written collection that are `json` fields: only they take an array or an object. None when left out. */
+    jsonFields?: ReadonlySet<string>
+}
+
+const NO_JSON_FIELDS: ReadonlySet<string> = new Set()
+
 export interface Connection {
     subscribe(collection: string, where: Expr | null, handlers: SubscriptionHandlers): () => void
     /** Resolves when the write is settled, rejects with a FerrobaseError. */
-    write(ops: WriteOp[]): Promise<void>
+    write(ops: WriteOp[], options?: WriteOptions): Promise<void>
     status(): ConnectionStatus
     close(): void
 }
@@ -361,12 +368,12 @@ export function connect(options: ConnectOptions): Connection {
             }
         },
 
-        write(ops) {
+        write(ops, options) {
             if (ops.length === 0) {
                 return Promise.resolve()
             }
             // A value that is not JSON-safe would make a frame the server cannot read.
-            const invalid = checkWriteOps(ops)
+            const invalid = checkWriteOps(ops, options?.jsonFields ?? NO_JSON_FIELDS)
             if (invalid) {
                 return Promise.reject(invalid)
             }

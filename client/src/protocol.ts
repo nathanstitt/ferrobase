@@ -1,7 +1,10 @@
 // Wire types of the sync protocol. The Rust side is crates/ferrobase-sync/src/protocol.rs.
 
 export type Scalar = string | number | boolean | null
-export type Row = Record<string, Scalar>
+/** The value of a `json` field: any value that JSON can carry. */
+export type JsonValue = Scalar | JsonValue[] | { [key: string]: JsonValue }
+/** A row on the wire. A value is a scalar, or for a `json` field any JSON value. */
+export type Row = Record<string, JsonValue>
 
 export type Expr =
     | { field: string }
@@ -58,26 +61,54 @@ function isScalarValue(value: unknown): boolean {
     return value === null || typeof value === 'string' || typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))
 }
 
-/** The first field of a row or a set whose value the server cannot store, or null when every value is a scalar. */
-export function invalidField(row: Record<string, unknown>): string | null {
+/** True for a value that JSON carries as it is: a scalar, or an array or a plain object of such values, with no cycle. */
+function isJsonValue(value: unknown, parents: Set<object>): boolean {
+    if (isScalarValue(value)) {
+        return true
+    }
+    if (typeof value !== 'object' || value === null || parents.has(value)) {
+        return false
+    }
+    const items = Array.isArray(value)
+        ? value
+        : Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null
+          ? Object.values(value)
+          : null
+    if (items === null) {
+        return false
+    }
+    parents.add(value)
+    const ok = items.every((item) => isJsonValue(item, parents))
+    parents.delete(value)
+    return ok
+}
+
+/**
+ * The first field of a row or a set whose value the server cannot store, or null when every value fits.
+ * A field in `jsonFields` takes any JSON value; any other field takes a scalar only.
+ */
+export function invalidField(row: Record<string, unknown>, jsonFields: ReadonlySet<string>): string | null {
     for (const [field, value] of Object.entries(row)) {
-        if (!isScalarValue(value)) {
+        const ok = jsonFields.has(field) ? isJsonValue(value, new Set()) : isScalarValue(value)
+        if (!ok) {
             return field
         }
     }
     return null
 }
 
-/** An `invalid_row` error for the first operation with a value that is not a string, a finite number, a boolean or null. */
-export function checkWriteOps(ops: readonly WriteOp[]): FerrobaseError | null {
+/**
+ * An `invalid_row` error for the first operation with a value that the server cannot store: a value
+ * that is not a string, a finite number, a boolean or null, except that a field in `jsonFields` takes
+ * any JSON value (an array or a plain object as well).
+ */
+export function checkWriteOps(ops: readonly WriteOp[], jsonFields: ReadonlySet<string>): FerrobaseError | null {
     for (const op of ops) {
         const values = op.op === 'insert' ? op.row : op.op === 'update' ? op.set : null
-        const field = values === null ? null : invalidField(values)
+        const field = values === null ? null : invalidField(values, jsonFields)
         if (field !== null) {
-            return new FerrobaseError(
-                'invalid_row',
-                `collection "${op.collection}": field "${field}" must be a string, a finite number, a boolean or null`
-            )
+            const allowed = jsonFields.has(field) ? 'a JSON value' : 'a string, a finite number, a boolean or null'
+            return new FerrobaseError('invalid_row', `collection "${op.collection}": field "${field}" must be ${allowed}`)
         }
     }
     return null

@@ -46,7 +46,8 @@ pub enum WriteOp {
     Insert {
         /// The collection's address; see `ClientMessage::Sub`.
         collection: String,
-        /// The whole row, with its `id`.
+        /// The whole row, with its `id`. A value is any JSON value: the write path checks it against its
+        /// field, and an array or an object fits only a `json` field (`invalid_row` for any other).
         row: Row,
     },
     /// Changes some fields of a row.
@@ -55,7 +56,7 @@ pub enum WriteOp {
         collection: String,
         /// The row's `id`.
         id: RowId,
-        /// The fields to change.
+        /// The fields to change, with values as in `Insert::row`.
         set: Row,
     },
     /// Removes a row.
@@ -67,47 +68,9 @@ pub enum WriteOp {
     },
 }
 
-/// The shape of a write operation with any JSON value in a row. A `write` whose operations parse
-/// as this but not as `WriteOp` has a row value that is not a scalar: `invalid_row`, not `invalid_message`.
-#[derive(Deserialize)]
-#[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
-enum OpShape {
-    Insert {
-        #[serde(rename = "collection")]
-        _collection: String,
-        #[serde(rename = "row")]
-        _row: serde_json::Map<String, serde_json::Value>,
-    },
-    Update {
-        #[serde(rename = "collection")]
-        _collection: String,
-        #[serde(rename = "id")]
-        _id: String,
-        #[serde(rename = "set")]
-        _set: serde_json::Map<String, serde_json::Value>,
-    },
-    Delete {
-        #[serde(rename = "collection")]
-        _collection: String,
-        #[serde(rename = "id")]
-        _id: String,
-    },
-}
-
-/// The shape of a `write` frame with any JSON value in a row: see `OpShape`.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WriteShape {
-    #[serde(rename = "t")]
-    _t: String,
-    #[serde(rename = "id")]
-    _id: String,
-    #[serde(rename = "ops")]
-    _ops: Vec<OpShape>,
-}
-
-/// The answer to a frame that does not parse as a `ClientMessage`. A `write` with a string `id` gets
-/// a `writeResult`, so that the client can settle that write; any other frame gets an `error`, which
+/// The answer to a frame that does not parse as a `ClientMessage`: its shape is wrong, because any
+/// JSON value parses as a row value. A `write` with a string `id` gets a `writeResult` with
+/// `invalid_message`, so that the client can settle that write; any other frame gets an `error`, which
 /// carries the frame's `id` when it has a string one.
 pub fn parse_failure(text: &str, parse_error: &serde_json::Error) -> ServerMessage {
     let frame: serde_json::Value = serde_json::from_str(text).unwrap_or(serde_json::Value::Null);
@@ -115,8 +78,7 @@ pub fn parse_failure(text: &str, parse_error: &serde_json::Error) -> ServerMessa
     let message = parse_error.to_string();
     match (frame.get("t").and_then(serde_json::Value::as_str), id) {
         (Some("write"), Some(id)) => {
-            let code = if serde_json::from_value::<WriteShape>(frame).is_ok() { "invalid_row" } else { "invalid_message" };
-            ServerMessage::WriteResult { id, ok: false, seq: None, error: Some(ErrorBody { code: code.into(), message }) }
+            ServerMessage::WriteResult { id, ok: false, seq: None, error: Some(ErrorBody { code: "invalid_message".into(), message }) }
         }
         (_, id) => ServerMessage::Error { code: "invalid_message".into(), message, id },
     }

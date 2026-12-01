@@ -730,3 +730,404 @@ fn a_change_names_the_collection_of_its_table() {
     let collections: Vec<&CollectionName> = commits[0].changes.iter().map(|change| &change.collection).collect();
     assert_eq!(collections, vec![&notes(), &scores()]);
 }
+
+// ---- Field types, defaults, nullable fields and relations (data core 1a, Task 4) ----
+
+mod support;
+
+/// Every rule is true: these tests are about values, not access.
+const TYPES: &str = r#"{
+    "formatVersion": 1,
+    "collections": {
+        "people": {
+            "fields": { "name": { "type": "text", "required": true } },
+            "indexes": [],
+            "rules": { "read": { "and": [] }, "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] } }
+        },
+        "items": {
+            "fields": {
+                "title": { "type": "text", "required": true },
+                "note": { "type": "text", "required": false },
+                "count": { "type": "int", "required": false, "default": 3 },
+                "ratio": { "type": "real", "required": false },
+                "done": { "type": "bool", "required": false, "default": false },
+                "due": { "type": "date", "required": false },
+                "state": { "type": "enum", "values": ["draft", "done"], "required": false, "default": "draft" },
+                "data": { "type": "json", "required": false },
+                "meta": { "type": "json", "required": true },
+                "person": { "type": "relation", "target": "people", "onDelete": "restrict", "required": false }
+            },
+            "indexes": [],
+            "rules": { "read": { "and": [] }, "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] } }
+        }
+    }
+}"#;
+
+fn types_schema() -> Schema {
+    Schema::from_compiled(&PackageName::parse("app").unwrap(), TYPES).unwrap()
+}
+
+fn items() -> CollectionName {
+    CollectionName::parse("app/items").unwrap()
+}
+
+fn people() -> CollectionName {
+    CollectionName::parse("app/people").unwrap()
+}
+
+/// A database with the types schema, its tables made as the generator will make them, and the commits it records.
+fn open_types(dir: &Path, hooks: ferrobase_data::HooksFactory) -> (Database, Arc<Mutex<Vec<Arc<Commit>>>>) {
+    let migrations = dir.join("migrations");
+    std::fs::create_dir_all(&migrations).unwrap();
+    std::fs::write(migrations.join("0001_app.sql"), support::ddl(&types_schema())).unwrap();
+    let commits = Arc::new(Mutex::new(Vec::new()));
+    let sink = commits.clone();
+    let options = Options { hooks, on_commit: Box::new(move |commit| sink.lock().unwrap().push(commit)) };
+    let db = Database::open(&dir.join("data"), types_schema(), options).unwrap();
+    db.migrate("app", &migrations).unwrap();
+    db.check_tables().unwrap();
+    (db, commits)
+}
+
+fn values(pairs: &[(&str, Value)]) -> Row {
+    pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()
+}
+
+/// The smallest item: the fields that are required and have no default.
+fn item(id: &str) -> Row {
+    values(&[("id", Value::Text(id.into())), ("title", Value::Text("t".into())), ("meta", Value::Json(serde_json::json!({})))])
+}
+
+fn insert_item(row: Row) -> Op {
+    Op::Insert { collection: items(), row }
+}
+
+fn update_item(id: &str, set: Row) -> Op {
+    Op::Update { collection: items(), id: id.into(), set }
+}
+
+fn stored_item(db: &Database, id: &str) -> Row {
+    let rows = db.query(&alice(), &items(), None).unwrap().rows;
+    rows.into_iter().find(|row| row["id"] == Value::Text(id.into())).expect("the row is stored")
+}
+
+/// Asserts an `invalid_row` whose message names `field`.
+fn assert_invalid(result: Result<u64, WriteError>, field: &str) {
+    let error = result.expect_err("the write must fail");
+    assert_eq!(error.code(), "invalid_row", "{error}");
+    assert!(error.to_string().contains(&format!("\"{field}\"")), "the message must name {field}: {error}");
+}
+
+#[test]
+fn a_missing_field_gets_its_default_or_null() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, commits) = open_types(dir.path(), plain());
+    db.write(&alice(), vec![insert_item(item("i1"))]).unwrap();
+    let row = stored_item(&db, "i1");
+    assert_eq!(row["count"], Value::Int(3));
+    assert_eq!(row["done"], Value::Bool(false));
+    assert_eq!(row["state"], Value::Text("draft".into()));
+    for field in ["note", "ratio", "due", "data", "person"] {
+        assert_eq!(row[field], Value::Null, "{field}");
+    }
+    let change = commits.lock().unwrap()[0].changes[0].new.clone().unwrap();
+    assert_eq!(change, row, "the change feed carries the same row as the snapshot");
+}
+
+#[test]
+fn the_create_rule_and_the_hook_see_the_defaults() {
+    struct Sees(Arc<Mutex<Vec<Row>>>);
+    impl Hooks for Sees {
+        fn before_create(&mut self, _c: &CollectionName, row: Row) -> Result<Row, HookError> {
+            self.0.lock().unwrap().push(row.clone());
+            Ok(row)
+        }
+        fn before_update(&mut self, _c: &CollectionName, new: Row, _old: &Row) -> Result<Row, HookError> {
+            Ok(new)
+        }
+    }
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = open_types(dir.path(), Box::new(move || Box::new(Sees(sink))));
+    db.write(&alice(), vec![insert_item(item("i1"))]).unwrap();
+    let row = &seen.lock().unwrap()[0];
+    assert_eq!(
+        (row["count"].clone(), row["state"].clone(), row["note"].clone()),
+        (Value::Int(3), Value::Text("draft".into()), Value::Null)
+    );
+
+    // A create rule on a defaulted field passes on a row that leaves the field out.
+    let (people_part, items_part) = TYPES.split_at(TYPES.find("\"items\"").unwrap());
+    let rule = format!(
+        "{people_part}{}",
+        items_part.replace(r#""create": { "and": [] }"#, r#""create": { "eq": [{ "field": "state" }, { "value": "draft" }] }"#)
+    );
+    let schema = Schema::from_compiled(&PackageName::parse("app").unwrap(), &rule).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let migrations = dir.path().join("migrations");
+    std::fs::create_dir_all(&migrations).unwrap();
+    std::fs::write(migrations.join("0001_app.sql"), support::ddl(&schema)).unwrap();
+    let db = Database::open(&dir.path().join("data"), schema, Options::default()).unwrap();
+    db.migrate("app", &migrations).unwrap();
+    db.write(&alice(), vec![insert_item(item("i1"))]).unwrap();
+    let mut done = item("i2");
+    done.insert("state".into(), Value::Text("done".into()));
+    assert_eq!(db.write(&alice(), vec![insert_item(done)]).unwrap_err().code(), "rule_denied");
+}
+
+#[test]
+fn a_missing_required_field_or_a_null_for_a_field_that_cannot_hold_null_is_an_invalid_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = open_types(dir.path(), plain());
+    let mut missing = item("i1");
+    missing.remove("title");
+    assert_invalid(db.write(&alice(), vec![insert_item(missing)]), "title");
+    // required, required json, and a field with a default: none can hold null
+    for field in ["title", "meta", "count", "state"] {
+        let mut row = item("i1");
+        row.insert(field.into(), Value::Null);
+        assert_invalid(db.write(&alice(), vec![insert_item(row)]), field);
+        let mut json_null = item("i1");
+        json_null.insert(field.into(), Value::Json(serde_json::Value::Null));
+        assert_invalid(db.write(&alice(), vec![insert_item(json_null)]), field);
+    }
+    let mut nulls = item("i1");
+    for field in ["note", "ratio", "due", "data", "person"] {
+        nulls.insert(field.into(), Value::Null);
+    }
+    db.write(&alice(), vec![insert_item(nulls)]).unwrap();
+}
+
+#[test]
+fn an_enum_value_outside_the_list_is_an_invalid_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = open_types(dir.path(), plain());
+    for bad in [Value::Text("Draft".into()), Value::Text(String::new()), Value::Int(1)] {
+        let mut row = item("i1");
+        row.insert("state".into(), bad);
+        assert_invalid(db.write(&alice(), vec![insert_item(row)]), "state");
+    }
+    let mut row = item("i1");
+    row.insert("state".into(), Value::Text("done".into()));
+    db.write(&alice(), vec![insert_item(row)]).unwrap();
+    assert_eq!(stored_item(&db, "i1")["state"], Value::Text("done".into()));
+}
+
+const MAX_DATE: i64 = 8_640_000_000_000_000;
+
+#[test]
+fn a_date_must_be_an_integer_inside_the_javascript_date_range() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = open_types(dir.path(), plain());
+    for bad in
+        [Value::Real(1.5), Value::Real(1000.0), Value::Text("2026-11-30".into()), Value::Int(MAX_DATE + 1), Value::Int(-MAX_DATE - 1)]
+    {
+        let mut row = item("i1");
+        row.insert("due".into(), bad.clone());
+        assert_invalid(db.write(&alice(), vec![insert_item(row)]), "due");
+    }
+    for (id, good) in [("i1", MAX_DATE), ("i2", -MAX_DATE), ("i3", 1_764_460_800_000)] {
+        let mut row = item(id);
+        row.insert("due".into(), Value::Int(good));
+        db.write(&alice(), vec![insert_item(row)]).unwrap();
+        assert_eq!(stored_item(&db, id)["due"], Value::Int(good));
+    }
+}
+
+#[test]
+fn a_json_field_takes_any_json_value_and_reads_back_equal() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, commits) = open_types(dir.path(), plain());
+    let cases = [
+        ("j1", serde_json::json!({"b": [1, 2.5, "x", null, {"c": true}], "a": {}})),
+        ("j2", serde_json::json!([1, [2, [3]], "four"])),
+        ("j3", serde_json::json!("text")),
+        ("j4", serde_json::json!(42)),
+        ("j5", serde_json::json!(-0.25)),
+        ("j6", serde_json::json!(false)),
+    ];
+    for (id, json) in &cases {
+        let mut row = item(id);
+        row.insert("data".into(), Value::Json(json.clone()));
+        row.insert("meta".into(), Value::Json(json.clone()));
+        db.write(&alice(), vec![insert_item(row)]).unwrap();
+    }
+    // A plain value from the wire or a hook (a string, a number, a boolean) is a json value too.
+    let mut plain_values = item("j7");
+    plain_values.insert("data".into(), Value::Text("text".into()));
+    plain_values.insert("meta".into(), Value::Int(42));
+    db.write(&alice(), vec![insert_item(plain_values)]).unwrap();
+    let mut null_data = item("j8");
+    null_data.insert("data".into(), Value::Json(serde_json::Value::Null));
+    db.write(&alice(), vec![insert_item(null_data)]).unwrap();
+
+    for (id, json) in &cases {
+        let row = stored_item(&db, id);
+        assert_eq!(row["data"], Value::Json(json.clone()), "{id}");
+        assert_eq!(row["meta"], Value::Json(json.clone()), "{id}");
+    }
+    assert_eq!(stored_item(&db, "j7")["data"], Value::Json(serde_json::json!("text")));
+    assert_eq!(stored_item(&db, "j7")["meta"], Value::Json(serde_json::json!(42)));
+    assert_eq!(stored_item(&db, "j8")["data"], Value::Null, "a json null in a nullable field is SQL NULL");
+    let commits = commits.lock().unwrap();
+    for (index, (id, json)) in cases.iter().enumerate() {
+        let change = commits[index].changes[0].new.clone().unwrap();
+        assert_eq!(change["data"], Value::Json(json.clone()), "the change of {id}");
+    }
+    // Stored as compact JSON text.
+    let conn = rusqlite::Connection::open(dir.path().join("data").join("data.sqlite")).unwrap();
+    let text: String = conn.query_row("SELECT data FROM app_items WHERE id = 'j2'", [], |r| r.get(0)).unwrap();
+    assert_eq!(text, r#"[1,[2,[3]],"four"]"#);
+    let null: Option<String> = conn.query_row("SELECT data FROM app_items WHERE id = 'j8'", [], |r| r.get(0)).unwrap();
+    assert_eq!(null, None);
+}
+
+#[test]
+fn a_bool_reads_back_as_a_boolean_and_an_int_or_text_for_it_is_an_invalid_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, commits) = open_types(dir.path(), plain());
+    let mut row = item("i1");
+    row.insert("done".into(), Value::Bool(true));
+    db.write(&alice(), vec![insert_item(row)]).unwrap();
+    assert_eq!(stored_item(&db, "i1")["done"], Value::Bool(true));
+    assert_eq!(commits.lock().unwrap()[0].changes[0].new.as_ref().unwrap()["done"], Value::Bool(true));
+    for bad in [Value::Int(1), Value::Text("true".into())] {
+        let mut row = item("i2");
+        row.insert("done".into(), bad);
+        assert_invalid(db.write(&alice(), vec![insert_item(row)]), "done");
+    }
+}
+
+#[test]
+fn an_object_or_array_for_a_field_that_is_not_json_is_an_invalid_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = open_types(dir.path(), plain());
+    for field in ["title", "note", "count", "ratio", "done", "due", "state", "person"] {
+        for bad in [serde_json::json!({"a": 1}), serde_json::json!([1])] {
+            let mut row = item("i1");
+            row.insert(field.into(), Value::Json(bad));
+            assert_invalid(db.write(&alice(), vec![insert_item(row)]), field);
+        }
+    }
+}
+
+fn person(id: &str) -> Op {
+    Op::Insert { collection: people(), row: values(&[("id", Value::Text(id.into())), ("name", Value::Text("P".into()))]) }
+}
+
+#[test]
+fn a_relation_to_a_row_that_does_not_exist_is_an_invalid_row_that_names_the_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = open_types(dir.path(), plain());
+    let mut row = item("i1");
+    row.insert("person".into(), Value::Text("nobody".into()));
+    assert_invalid(db.write(&alice(), vec![insert_item(row.clone())]), "person");
+    // In the same batch, after the target row: the check sees the batch's own writes.
+    db.write(&alice(), vec![person("p1"), insert_item(item("i0"))]).unwrap();
+    row.insert("person".into(), Value::Text("p1".into()));
+    db.write(&alice(), vec![insert_item(row)]).unwrap();
+    assert_eq!(stored_item(&db, "i1")["person"], Value::Text("p1".into()));
+    let set = values(&[("person", Value::Text("nobody".into()))]);
+    assert_invalid(db.write(&alice(), vec![update_item("i1", set)]), "person");
+    let mut later = item("i2");
+    later.insert("person".into(), Value::Text("p2".into()));
+    db.write(&alice(), vec![person("p2"), insert_item(later)]).unwrap();
+}
+
+#[test]
+fn a_delete_of_a_row_that_a_restrict_relation_references_is_a_conflict() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, commits) = open_types(dir.path(), plain());
+    let mut row = item("i1");
+    row.insert("person".into(), Value::Text("p1".into()));
+    db.write(&alice(), vec![person("p1"), insert_item(row)]).unwrap();
+    let delete = || Op::Delete { collection: people(), id: "p1".into() };
+    let error = db.write(&alice(), vec![delete()]).unwrap_err();
+    assert_eq!(error.code(), "conflict", "{error}");
+    assert!(error.to_string().contains("p1"), "{error}");
+    assert_eq!(commits.lock().unwrap().len(), 1);
+    db.write(&alice(), vec![Op::Delete { collection: items(), id: "i1".into() }, delete()]).unwrap();
+}
+
+#[test]
+fn an_update_follows_the_same_type_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = open_types(dir.path(), plain());
+    db.write(&alice(), vec![insert_item(item("i1"))]).unwrap();
+    let update = |field: &str, value: Value| db.write(&alice(), vec![update_item("i1", values(&[(field, value)]))]);
+    for field in ["nope", "id", "_version"] {
+        assert_invalid(update(field, Value::Text("x".into())), field);
+    }
+    assert_invalid(update("state", Value::Text("gone".into())), "state");
+    assert_invalid(update("due", Value::Int(MAX_DATE + 1)), "due");
+    assert_invalid(update("due", Value::Real(2.5)), "due");
+    assert_invalid(update("title", Value::Null), "title");
+    assert_invalid(update("count", Value::Null), "count");
+    assert_invalid(update("meta", Value::Json(serde_json::Value::Null)), "meta");
+    assert_invalid(update("title", Value::Json(serde_json::json!({"a": 1}))), "title");
+    update("note", Value::Text("n".into())).unwrap();
+    update("note", Value::Null).unwrap();
+    update("data", Value::Json(serde_json::json!({"k": [1]}))).unwrap();
+    update("ratio", Value::Int(2)).unwrap();
+    let row = stored_item(&db, "i1");
+    assert_eq!(row["note"], Value::Null);
+    assert_eq!(row["data"], Value::Json(serde_json::json!({"k": [1]})));
+    assert_eq!(row["ratio"], Value::Real(2.0));
+    update("data", Value::Json(serde_json::Value::Null)).unwrap();
+    assert_eq!(stored_item(&db, "i1")["data"], Value::Null);
+}
+
+/// A hook that sets one field of each row to a fixed value.
+struct SetField(&'static str, Value);
+
+impl Hooks for SetField {
+    fn before_create(&mut self, _c: &CollectionName, mut row: Row) -> Result<Row, HookError> {
+        row.insert(self.0.into(), self.1.clone());
+        Ok(row)
+    }
+    fn before_update(&mut self, _c: &CollectionName, mut new: Row, _old: &Row) -> Result<Row, HookError> {
+        new.insert(self.0.into(), self.1.clone());
+        Ok(new)
+    }
+}
+
+fn set_field(field: &'static str, value: Value) -> ferrobase_data::HooksFactory {
+    Box::new(move || Box::new(SetField(field, value)))
+}
+
+#[test]
+fn a_hooks_result_gets_the_same_type_check() {
+    let cases = [
+        ("state", Value::Text("gone".into())),
+        ("title", Value::Json(serde_json::json!({"a": 1}))),
+        ("due", Value::Int(MAX_DATE + 1)),
+        ("meta", Value::Null),
+        ("person", Value::Text("nobody".into())),
+        ("nope", Value::Int(1)),
+    ];
+    for (field, value) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, _) = open_types(dir.path(), set_field(field, value));
+        assert_invalid(db.write(&alice(), vec![insert_item(item("i1"))]), field);
+        assert!(db.query(&alice(), &items(), None).unwrap().rows.is_empty());
+    }
+}
+
+#[test]
+fn a_hook_can_change_a_json_field_and_its_plain_values_are_normalized() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, commits) = open_types(dir.path(), set_field("data", Value::Json(serde_json::json!({"set": ["by", "hook"]}))));
+    db.write(&alice(), vec![insert_item(item("i1"))]).unwrap();
+    assert_eq!(stored_item(&db, "i1")["data"], Value::Json(serde_json::json!({"set": ["by", "hook"]})));
+    db.write(&alice(), vec![update_item("i1", values(&[("note", Value::Text("n".into()))]))]).unwrap();
+    assert_eq!(
+        commits.lock().unwrap()[1].changes[0].new.as_ref().unwrap()["data"],
+        Value::Json(serde_json::json!({"set": ["by", "hook"]}))
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = open_types(dir.path(), set_field("ratio", Value::Int(4)));
+    db.write(&alice(), vec![insert_item(item("i1"))]).unwrap();
+    assert_eq!(stored_item(&db, "i1")["ratio"], Value::Real(4.0));
+}

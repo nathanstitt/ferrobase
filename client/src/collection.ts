@@ -117,8 +117,8 @@ interface MutationLike {
     changes: object
 }
 
-// The values are not checked here: `connection.write` rejects a row with a value that is not a
-// scalar (`invalid_row`), and the rejection reverts the optimistic change.
+// The values are not checked here: `connection.write` rejects a row with a value that the field
+// cannot take (`invalid_row`), and the rejection reverts the optimistic change.
 function asRow(value: object): Row {
     return value as Row
 }
@@ -136,6 +136,8 @@ function toWriteOps(collection: string, mutations: readonly MutationLike[]): Wri
         }
     })
 }
+
+const NO_JSON_FIELDS: ReadonlySet<string> = new Set()
 
 interface Subset {
     key: string
@@ -155,7 +157,8 @@ export function ferrobaseCollection<T extends { id: string }>(
     const { connection, collection: collectionName } = options
 
     function persist({ transaction }: { transaction: { mutations: readonly MutationLike[] } }): Promise<void> {
-        return connection.write(toWriteOps(collectionName, transaction.mutations))
+        // The json fields come from the schema in a later task; until then no field takes an object.
+        return connection.write(toWriteOps(collectionName, transaction.mutations), { jsonFields: NO_JSON_FIELDS })
     }
 
     return {

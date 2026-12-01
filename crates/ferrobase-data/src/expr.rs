@@ -70,6 +70,21 @@ pub enum ExprError {
         /// The field.
         field: String,
     },
+    /// An ordering operator (`lt`, `lte`, `gt`, `gte`) on a `bool`, `enum` or `relation` field: these
+    /// fields have `eq` and `ne` only.
+    #[error("field \"{field}\" cannot be compared with \"{operator}\"; a bool, enum or relation field has eq and ne only")]
+    OperatorNotAllowed {
+        /// The field.
+        field: String,
+        /// The operator.
+        operator: String,
+    },
+    /// A literal `null` with an ordering operator: an ordering with null is always false, so it is refused.
+    #[error("a null literal cannot be compared with \"{operator}\"; use eq or ne")]
+    NullOrdering {
+        /// The operator.
+        operator: String,
+    },
     /// More than 256 nodes.
     #[error("the expression has more than 256 nodes")]
     TooLarge,
@@ -233,17 +248,51 @@ impl Expr {
             Expr::User(_) if !allow_user => Err(ExprError::UserNotAllowed),
             Expr::User(key) if key != "id" => Err(ExprError::UnknownUserValue(key.clone())),
             Expr::User(_) | Expr::Value(_) => Ok(()),
-            Expr::Eq(a, b) | Expr::Ne(a, b) | Expr::Lt(a, b) | Expr::Lte(a, b) | Expr::Gt(a, b) | Expr::Gte(a, b) => {
+            Expr::Eq(a, b) | Expr::Ne(a, b) => {
                 a.check_names(fields, allow_user)?;
                 b.check_names(fields, allow_user)
+            }
+            Expr::Lt(a, b) | Expr::Lte(a, b) | Expr::Gt(a, b) | Expr::Gte(a, b) => {
+                a.check_names(fields, allow_user)?;
+                b.check_names(fields, allow_user)?;
+                let operator = self.operator();
+                for operand in [a, b] {
+                    match &**operand {
+                        Expr::Value(Scalar::Null) => return Err(ExprError::NullOrdering { operator: operator.into() }),
+                        Expr::Field(name)
+                            if fields.get(name).is_some_and(|field| {
+                                matches!(field.field_type, FieldType::Bool | FieldType::Enum(_) | FieldType::Relation { .. })
+                            }) =>
+                        {
+                            return Err(ExprError::OperatorNotAllowed { field: name.clone(), operator: operator.into() });
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(())
             }
             Expr::And(items) | Expr::Or(items) => items.iter().try_for_each(|item| item.check_names(fields, allow_user)),
             Expr::Not(inner) => inner.check_names(fields, allow_user),
         }
     }
 
+    /// The name of a comparison's operator in the JSON form; empty for another node.
+    fn operator(&self) -> &'static str {
+        match self {
+            Expr::Eq(..) => "eq",
+            Expr::Ne(..) => "ne",
+            Expr::Lt(..) => "lt",
+            Expr::Lte(..) => "lte",
+            Expr::Gt(..) => "gt",
+            Expr::Gte(..) => "gte",
+            _ => "",
+        }
+    }
+
     /// Checks the tree against a collection's fields: its shape and size; each field exists and is not
-    /// a `json` field; `user` only where it is permitted.
+    /// a `json` field; `user` only where it is permitted; an ordering operator (`lt`, `lte`, `gt`, `gte`)
+    /// has no `bool`, `enum` or `relation` field and no `null` literal as an operand. A literal of another
+    /// type than its field (a text field with a number) is allowed: the comparison is false.
     ///
     /// # Errors
     ///
@@ -512,6 +561,121 @@ mod tests {
         for bad in [nested, bare, chain(86), Expr::Value(Scalar::Bool(true))] {
             assert!(!bad.eval(&row(&[("a", Scalar::Int(1))]), &user()));
             assert_eq!(bad.to_sql(&user()), ("(0)".to_string(), vec![]));
+        }
+    }
+
+    fn typed_fields() -> BTreeMap<String, Field> {
+        let field = |field_type: FieldType| Field { field_type, required: false, default: None };
+        let target = crate::names::CollectionName::parse("app/people").unwrap();
+        [
+            ("t", field(FieldType::Text)),
+            ("n", field(FieldType::Int)),
+            ("r", field(FieldType::Real)),
+            ("d", field(FieldType::Date)),
+            ("b", field(FieldType::Bool)),
+            ("e", field(FieldType::Enum(vec!["a".into(), "b".into()]))),
+            ("p", field(FieldType::Relation { target, on_delete: crate::schema::OnDelete::Restrict })),
+            ("j", field(FieldType::Json)),
+        ]
+        .into_iter()
+        .map(|(name, field)| (name.to_string(), field))
+        .collect()
+    }
+
+    type Op = fn(Box<Expr>, Box<Expr>) -> Expr;
+
+    const ORDERING: [(Op, &str); 4] = [(Expr::Lt, "lt"), (Expr::Lte, "lte"), (Expr::Gt, "gt"), (Expr::Gte, "gte")];
+    const EQUALITY: [Op; 2] = [Expr::Eq, Expr::Ne];
+
+    fn compare(op: Op, a: Expr, b: Expr) -> Expr {
+        op(Box::new(a), Box::new(b))
+    }
+
+    fn field(name: &str) -> Expr {
+        Expr::Field(name.into())
+    }
+
+    #[test]
+    fn check_allows_every_comparison_on_text_int_real_and_date() {
+        for name in ["t", "n", "r", "d", "id"] {
+            let mut fields = typed_fields();
+            fields.insert("id".into(), Field { field_type: FieldType::Text, required: true, default: None });
+            for (op, _) in ORDERING {
+                assert_eq!(compare(op, field(name), Expr::Value(Scalar::Int(1))).check(&fields, true), Ok(()), "{name}");
+                assert_eq!(compare(op, Expr::User("id".into()), field(name)).check(&fields, true), Ok(()), "{name}");
+            }
+            for op in EQUALITY {
+                assert_eq!(compare(op, field(name), Expr::Value(Scalar::Int(1))).check(&fields, true), Ok(()), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn check_allows_only_eq_and_ne_on_bool_enum_and_relation() {
+        for name in ["b", "e", "p"] {
+            for op in EQUALITY {
+                assert_eq!(compare(op, field(name), Expr::Value(Scalar::Text("a".into()))).check(&typed_fields(), true), Ok(()));
+                assert_eq!(compare(op, field(name), field("t")).check(&typed_fields(), true), Ok(()));
+            }
+            for (op, operator) in ORDERING {
+                let refused = Err(ExprError::OperatorNotAllowed { field: name.into(), operator: operator.into() });
+                assert_eq!(compare(op, field(name), Expr::Value(Scalar::Int(1))).check(&typed_fields(), true), refused, "{name}");
+                // a two-field comparison follows the stricter field, on either side
+                assert_eq!(compare(op, field("t"), field(name)).check(&typed_fields(), true), refused, "{name}");
+                let nested = Expr::Not(Box::new(Expr::And(vec![compare(op, field(name), Expr::User("id".into()))])));
+                assert_eq!(nested.check(&typed_fields(), true), refused, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn check_refuses_a_json_field_with_every_operator() {
+        for op in EQUALITY.into_iter().chain(ORDERING.map(|(op, _)| op)) {
+            let refused = Err(ExprError::JsonOperand { field: "j".into() });
+            assert_eq!(compare(op, field("j"), Expr::Value(Scalar::Null)).check(&typed_fields(), true), refused);
+            assert_eq!(compare(op, field("t"), field("j")).check(&typed_fields(), true), refused);
+        }
+    }
+
+    #[test]
+    fn check_allows_a_null_literal_with_eq_and_ne_only() {
+        for name in ["t", "n", "b", "e", "p"] {
+            for op in EQUALITY {
+                assert_eq!(compare(op, field(name), Expr::Value(Scalar::Null)).check(&typed_fields(), true), Ok(()), "{name}");
+                assert_eq!(compare(op, Expr::Value(Scalar::Null), field(name)).check(&typed_fields(), true), Ok(()), "{name}");
+            }
+        }
+        for (op, operator) in ORDERING {
+            for (a, b) in [(field("n"), Expr::Value(Scalar::Null)), (Expr::Value(Scalar::Null), field("t"))] {
+                assert_eq!(compare(op, a, b).check(&typed_fields(), true), Err(ExprError::NullOrdering { operator: operator.into() }));
+            }
+        }
+    }
+
+    #[test]
+    fn check_allows_a_literal_of_another_type_and_it_evaluates_false() {
+        // A text field compared with a number is not refused at check time: the typeof guards make it false.
+        let text_with_number = compare(Expr::Eq, field("t"), Expr::Value(Scalar::Int(1)));
+        assert_eq!(text_with_number.check(&typed_fields(), true), Ok(()));
+        assert!(!text_with_number.eval(&row(&[("t", Scalar::Text("1".into()))]), &user()));
+        let number_with_text = compare(Expr::Lt, field("n"), Expr::Value(Scalar::Text("9".into())));
+        assert_eq!(number_with_text.check(&typed_fields(), true), Ok(()));
+        assert!(!number_with_text.eval(&row(&[("n", Scalar::Int(1))]), &user()));
+    }
+
+    #[test]
+    fn null_is_two_valued() {
+        let null_row = row(&[("n", Scalar::Null)]);
+        let one_row = row(&[("n", Scalar::Int(1))]);
+        let is_null = compare(Expr::Eq, field("n"), Expr::Value(Scalar::Null));
+        assert!(is_null.eval(&null_row, &user()) && !is_null.eval(&one_row, &user()));
+        let is_one = compare(Expr::Eq, field("n"), Expr::Value(Scalar::Int(1)));
+        assert!(!is_one.eval(&null_row, &user()));
+        assert!(compare(Expr::Ne, field("n"), Expr::Value(Scalar::Int(1))).eval(&null_row, &user()));
+        for (op, _) in ORDERING {
+            let ordered = compare(op, field("n"), Expr::Value(Scalar::Int(1)));
+            assert!(!ordered.eval(&null_row, &user()));
+            assert!(Expr::Not(Box::new(ordered)).eval(&null_row, &user()), "not of a false comparison is true");
         }
     }
 

@@ -25,12 +25,12 @@ const SCHEMA: &str = r#"{
         "docs": {
             "fields": { "data": { "type": "json", "required": false } },
             "indexes": [],
-            "rules": { "read": { "eq": [{ "field": "id" }, { "field": "id" }] }, "create": null, "update": null, "delete": null }
+            "rules": { "read": { "eq": [{ "field": "id" }, { "field": "id" }] }, "create": { "and": [] }, "update": null, "delete": null }
         }
     }
 }"#;
 
-const MIGRATION: &str = "CREATE TABLE notes_notes (id TEXT PRIMARY KEY, title TEXT NOT NULL, private INTEGER NOT NULL, owner TEXT NOT NULL, _version INTEGER NOT NULL DEFAULT 1); CREATE TABLE notes_docs (id TEXT PRIMARY KEY, data TEXT, _version INTEGER NOT NULL DEFAULT 1);";
+const MIGRATION: &str = "CREATE TABLE notes_notes (id TEXT PRIMARY KEY, title TEXT NOT NULL, private INTEGER NOT NULL, owner TEXT NOT NULL, _version INTEGER NOT NULL DEFAULT 1); CREATE TABLE notes_docs (id TEXT PRIMARY KEY, data TEXT CHECK (json_valid(data)), _version INTEGER NOT NULL DEFAULT 1) STRICT;";
 
 fn no_hooks() -> HooksFactory {
     Box::new(|| Box::new(NoHooks) as Box<dyn Hooks>)
@@ -172,9 +172,10 @@ async fn bad_messages_get_an_error_and_the_connection_stays_open() {
 }
 
 #[tokio::test]
-async fn a_write_that_does_not_parse_gets_a_write_result_with_its_id() {
+async fn a_write_with_a_bad_row_value_or_a_bad_shape_gets_a_write_result_with_its_id() {
     let server = serve().await;
     let mut client = Client::connect(server.port, "alice").await;
+    // An array parses as a row value; the write path refuses it for a text field.
     client
         .send(json!({"t": "write", "id": "w1", "ops": [{"op": "insert", "collection": "notes/notes", "row": {"id": "n1", "title": ["x"], "private": false, "owner": "alice"}}]}))
         .await;
@@ -460,4 +461,55 @@ async fn a_filter_that_names_a_json_field_is_an_invalid_expression() {
     assert!(refused["message"].as_str().unwrap().contains("data"), "{refused}");
     client.send(json!({"t": "sub", "id": "s2", "collection": "notes/docs", "where": null})).await;
     assert_eq!(client.next().await["t"], "snapshot");
+}
+
+#[tokio::test]
+async fn an_object_for_a_text_field_is_an_invalid_row_that_names_the_field() {
+    let server = serve().await;
+    let mut client = Client::connect(server.port, "alice").await;
+    for (index, bad) in [json!({"a": 1}), json!([1, 2])].into_iter().enumerate() {
+        let id = format!("w{index}");
+        let ops =
+            json!([{"op": "insert", "collection": "notes/notes", "row": {"id": "n1", "title": bad, "private": false, "owner": "alice"}}]);
+        let result = client.write(&id, ops).await;
+        assert_eq!((result["ok"].clone(), result["error"]["code"].clone()), (json!(false), json!("invalid_row")), "{result}");
+        assert!(result["error"]["message"].as_str().unwrap().contains("\"title\""), "{result}");
+    }
+    assert_eq!(subscribe(&mut client, "s1", Value::Null).await["rows"], json!([]));
+}
+
+#[tokio::test]
+async fn an_object_for_a_json_field_is_stored_and_reaches_a_snapshot_and_another_connection() {
+    let server = serve().await;
+    let mut alice = Client::connect(server.port, "alice").await;
+    let mut bob = Client::connect(server.port, "bob").await;
+    bob.send(json!({"t": "sub", "id": "s1", "collection": "notes/docs", "where": null})).await;
+    assert_eq!(bob.next().await["rows"], json!([]));
+    let data = json!({"tags": ["a", "b"], "size": 2.5, "nested": {"ok": true, "none": null}});
+    let ops = json!([
+        {"op": "insert", "collection": "notes/docs", "row": {"id": "d1", "data": data}},
+        {"op": "insert", "collection": "notes/docs", "row": {"id": "d2", "data": [1, "two"]}},
+        {"op": "insert", "collection": "notes/docs", "row": {"id": "d3", "data": "text"}},
+        {"op": "insert", "collection": "notes/docs", "row": {"id": "d4", "data": null}}
+    ]);
+    let result = alice.write("w1", ops).await;
+    assert_eq!(result["ok"], true, "{result}");
+    let mut changed = Vec::new();
+    for _ in 0..4 {
+        let change = bob.next().await;
+        assert_eq!((change["t"].clone(), change["event"].clone()), (json!("change"), json!("insert")), "{change}");
+        changed.push(change["row"]["data"].clone());
+    }
+    let expected = vec![data.clone(), json!([1, "two"]), json!("text"), Value::Null];
+    assert_eq!(changed, expected);
+    assert_eq!(bob.next().await, json!({"t": "commit", "seq": 1}));
+    alice.send(json!({"t": "sub", "id": "s2", "collection": "notes/docs", "where": null})).await;
+    let snapshot = loop {
+        let message = alice.next().await;
+        if message["t"] == "snapshot" {
+            break message;
+        }
+    };
+    let stored: Vec<Value> = snapshot["rows"].as_array().unwrap().iter().map(|row| row["data"].clone()).collect();
+    assert_eq!(stored, expected);
 }

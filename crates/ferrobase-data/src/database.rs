@@ -17,7 +17,7 @@ use crate::{
     expr::{Expr, ExprError},
     names::{CollectionName, RowId},
     scalar::{Row, Scalar, User, Value},
-    schema::{Collection, FieldType, Schema, SchemaError},
+    schema::{Collection, Field, FieldType, Schema, SchemaError},
 };
 
 const READERS: usize = 4;
@@ -211,6 +211,14 @@ pub enum WriteError {
         /// The `id` that was not found.
         id: RowId,
     },
+    /// The row cannot be deleted: a relation with `onDelete` restrict points to it. Its code is `conflict`.
+    #[error("collection \"{collection}\": the row with id \"{id}\" cannot be deleted: a relation with onDelete restrict points to it")]
+    Referenced {
+        /// The collection.
+        collection: CollectionName,
+        /// The `id` of the row.
+        id: RowId,
+    },
     /// A row with this `id` exists already.
     #[error("collection \"{collection}\": a row with id \"{id}\" exists already")]
     Conflict {
@@ -235,7 +243,7 @@ impl WriteError {
             WriteError::HookRejected(_) => "hook_rejected",
             WriteError::HookTimeout => "hook_timeout",
             WriteError::NotFound { .. } => "not_found",
-            WriteError::Conflict { .. } => "conflict",
+            WriteError::Conflict { .. } | WriteError::Referenced { .. } => "conflict",
             WriteError::Storage(_) => "storage",
         }
     }
@@ -454,41 +462,51 @@ fn allow(collection: &CollectionName, op: &'static str, rule: Option<&Expr>, row
     }
 }
 
-fn type_name(field_type: &FieldType) -> &'static str {
+/// The valid range of a `date`: the range of a JavaScript `Date`, in milliseconds either side of 1970.
+const MAX_DATE: i64 = 8_640_000_000_000_000;
+
+fn type_name(field_type: &FieldType) -> String {
     match field_type {
-        FieldType::Text | FieldType::Enum(_) | FieldType::Relation { .. } => "text",
-        FieldType::Int | FieldType::Date => "an integer",
-        FieldType::Real => "a number",
-        FieldType::Bool => "a boolean",
-        FieldType::Json => "a JSON value",
+        FieldType::Text | FieldType::Relation { .. } => "text".into(),
+        FieldType::Int => "an integer".into(),
+        FieldType::Real => "a number".into(),
+        FieldType::Bool => "a boolean".into(),
+        FieldType::Date => format!("a date: an integer of milliseconds from {} to {MAX_DATE}", -MAX_DATE),
+        FieldType::Enum(values) => {
+            let list: Vec<String> = values.iter().map(|value| format!("\"{value}\"")).collect();
+            format!("one of {}", list.join(", "))
+        }
+        FieldType::Json => "a JSON value".into(),
     }
 }
 
-fn fits(field_type: &FieldType, value: &Value) -> bool {
-    matches!(
-        (field_type, value),
-        (_, Value::Null)
-            | (FieldType::Text | FieldType::Enum(_) | FieldType::Relation { .. }, Value::Text(_))
-            | (FieldType::Int | FieldType::Date, Value::Int(_))
-            | (FieldType::Real, Value::Real(_) | Value::Int(_))
-            | (FieldType::Bool, Value::Bool(_))
-            | (FieldType::Json, Value::Json(_))
-    )
+/// Why a normalized value does not fit its field, or `None` when it fits.
+fn value_problem(field: &Field, value: &Value) -> Option<String> {
+    let fits = match (&field.field_type, value) {
+        (_, Value::Null) => return (!field.nullable()).then(|| "cannot be null".into()),
+        (FieldType::Date, Value::Int(ms)) => (-MAX_DATE..=MAX_DATE).contains(ms),
+        (FieldType::Enum(values), Value::Text(text)) => values.contains(text),
+        (FieldType::Text | FieldType::Relation { .. }, Value::Text(_))
+        | (FieldType::Int, Value::Int(_))
+        | (FieldType::Real, Value::Real(_))
+        | (FieldType::Bool, Value::Bool(_))
+        | (FieldType::Json, Value::Json(_)) => true,
+        _ => false,
+    };
+    (!fits).then(|| format!("must be {}", type_name(&field.field_type)))
 }
 
-/// Each key must be a field with a value of the field's type. With `complete`, every field must be present.
+/// Each key must be a field with a value that fits it. With `complete`, every field must be present.
+/// The values must be normalized first.
 fn check_types(name: &CollectionName, spec: &Collection, row: &Row, complete: bool) -> Result<(), WriteError> {
     let invalid = |message: String| WriteError::InvalidRow { collection: name.clone(), message };
     for (field, value) in row {
         let Some(spec_field) = spec.fields.get(field) else {
             return Err(invalid(format!("field \"{field}\" does not exist")));
         };
-        if !fits(&spec_field.field_type, value) {
-            return Err(invalid(format!("field \"{field}\" must be {}", type_name(&spec_field.field_type))));
+        if let Some(problem) = value_problem(spec_field, value) {
+            return Err(invalid(format!("field \"{field}\" {problem}")));
         }
-    }
-    if matches!(row.get("id"), Some(Value::Null)) {
-        return Err(invalid("field \"id\" must not be null".into()));
     }
     if complete && let Some(field) = spec.fields.keys().find(|field| !row.contains_key(*field)) {
         return Err(invalid(format!("field \"{field}\" is missing")));
@@ -496,17 +514,79 @@ fn check_types(name: &CollectionName, spec: &Collection, row: &Row, complete: bo
     Ok(())
 }
 
-/// JSON and JavaScript do not keep 2.0 apart from 2, so an integer for a real field becomes a real.
+/// Fills each field that an insert leaves out: with its default, else with null when the field can
+/// hold null. The server does this, not the column's `DEFAULT`, so that the create rule, the hook and
+/// the change feed see the row that is stored. A required field with no default stays missing, and the
+/// type check refuses it.
+fn apply_defaults(spec: &Collection, row: &mut Row) {
+    for (name, field) in &spec.fields {
+        if row.contains_key(name) {
+            continue;
+        }
+        if let Some(default) = &field.default {
+            row.insert(name.clone(), default.clone());
+        } else if field.nullable() {
+            row.insert(name.clone(), Value::Null);
+        }
+    }
+}
+
+/// The value as its field holds it, where JSON cannot keep the types apart: an integer for a real
+/// field becomes a real (JSON and JavaScript do not keep 2.0 apart from 2); a plain value for a `json`
+/// field becomes a JSON value, and a JSON `null` becomes null. A value that does not convert stays as
+/// it is, so that the rule sees it and the type check then refuses it.
 #[expect(
     clippy::cast_precision_loss,
     reason = "a real field holds an f64 like SQLite's REAL; an integer beyond 2^53 rounds, as SQLite rounds it"
 )]
+fn normalize_value(field_type: &FieldType, value: Value) -> Value {
+    use serde_json::Value as J;
+    match (field_type, value) {
+        (FieldType::Real, Value::Int(int)) => Value::Real(int as f64),
+        (FieldType::Json, Value::Json(J::Null)) => Value::Null,
+        (FieldType::Json, Value::Bool(flag)) => Value::Json(J::Bool(flag)),
+        (FieldType::Json, Value::Int(int)) => Value::Json(J::from(int)),
+        (FieldType::Json, Value::Real(real)) => serde_json::Number::from_f64(real).map_or(Value::Real(real), |n| Value::Json(J::Number(n))),
+        (FieldType::Json, Value::Text(text)) => Value::Json(J::String(text)),
+        (_, value) => value,
+    }
+}
+
 fn normalize(spec: &Collection, row: &mut Row) {
     for (field, value) in row.iter_mut() {
-        if let (Some(FieldType::Real), Value::Int(int)) = (spec.fields.get(field).map(|f| &f.field_type), &*value) {
-            *value = Value::Real(*int as f64);
+        if let Some(spec_field) = spec.fields.get(field) {
+            *value = normalize_value(&spec_field.field_type, std::mem::replace(value, Value::Null));
         }
     }
+}
+
+/// Checks that each relation of the row points to a row that exists, in the write's transaction, so
+/// that the error names the field (SQLite's foreign-key error does not). With `old`, a relation that
+/// the update does not change is not checked again. The check reads the target table without its read
+/// rule: it tells a user whether an id exists there, which the error code shows.
+fn check_relations(conn: &Connection, name: &CollectionName, spec: &Collection, row: &Row, old: Option<&Row>) -> Result<(), WriteError> {
+    for (field_name, field) in &spec.fields {
+        let FieldType::Relation { target, .. } = &field.field_type else { continue };
+        let Some(Value::Text(target_id)) = row.get(field_name) else { continue };
+        if old.is_some_and(|old| old.get(field_name) == row.get(field_name)) {
+            continue;
+        }
+        // A row may point to itself: SQLite checks the key at the end of the statement.
+        if target == name && row.get("id") == row.get(field_name) {
+            continue;
+        }
+        // The table name comes from a validated schema name, so it is safe as a quoted identifier.
+        let sql = format!("SELECT EXISTS (SELECT 1 FROM \"{}\" WHERE \"id\" = ?)", target.table());
+        let exists: bool = conn.query_row(&sql, [target_id], |r| r.get(0)).map_err(write_storage)?;
+        if !exists {
+            tracing::debug!(collection = %name, field = %field_name, target = %target, "a relation points to no row");
+            return Err(WriteError::InvalidRow {
+                collection: name.clone(),
+                message: format!("field \"{field_name}\": collection \"{target}\" has no row with id \"{target_id}\""),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn read_row(conn: &Connection, name: &CollectionName, spec: &Collection, id: &RowId) -> Result<Option<Row>, WriteError> {
@@ -514,20 +594,39 @@ fn read_row(conn: &Connection, name: &CollectionName, spec: &Collection, id: &Ro
     Ok(rows.into_iter().next())
 }
 
-fn sqlite_error(name: &CollectionName, id: &RowId, error: rusqlite::Error) -> WriteError {
-    match &error {
-        rusqlite::Error::SqliteFailure(failure, _)
-            if failure.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY
-                || failure.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE =>
-        {
+/// What a statement did, for the mapping of its SQLite error.
+#[derive(Clone, Copy, PartialEq)]
+enum Statement {
+    Insert,
+    Update,
+    Delete,
+}
+
+/// Maps a constraint failure to the client's code; any other failure is `storage`.
+fn sqlite_error(name: &CollectionName, id: &RowId, statement: Statement, error: rusqlite::Error) -> WriteError {
+    let rusqlite::Error::SqliteFailure(failure, message) = &error else {
+        return WriteError::Storage(format!("collection \"{name}\", id \"{id}\": {error}"));
+    };
+    let detail = || message.clone().unwrap_or_else(|| "a constraint failed".into());
+    match failure.extended_code {
+        rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY | rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE => {
             WriteError::Conflict { collection: name.clone(), id: id.clone() }
         }
-        rusqlite::Error::SqliteFailure(failure, message)
-            if failure.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_NOTNULL
-                || failure.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_CHECK =>
+        // An `ON DELETE RESTRICT` action fails with SQLITE_CONSTRAINT_TRIGGER, and a `NO ACTION` key with
+        // SQLITE_CONSTRAINT_FOREIGNKEY; both say "FOREIGN KEY constraint failed" (see tests/sqlite_facts.rs).
+        rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY | rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER
+            if statement == Statement::Delete && detail().contains("FOREIGN KEY") =>
         {
-            let detail = message.clone().unwrap_or_else(|| "a constraint failed".into());
-            WriteError::InvalidRow { collection: name.clone(), message: format!("row \"{id}\": {detail}") }
+            tracing::debug!(collection = %name, id = %id, "a restrict relation blocks a delete");
+            WriteError::Referenced { collection: name.clone(), id: id.clone() }
+        }
+        // SQLite's message does not name the column; `check_relations` names it before the statement runs.
+        rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY => WriteError::InvalidRow {
+            collection: name.clone(),
+            message: format!("row \"{id}\": a relation points to a row that does not exist ({})", detail()),
+        },
+        rusqlite::ffi::SQLITE_CONSTRAINT_NOTNULL | rusqlite::ffi::SQLITE_CONSTRAINT_CHECK | rusqlite::ffi::SQLITE_CONSTRAINT_DATATYPE => {
+            WriteError::InvalidRow { collection: name.clone(), message: format!("row \"{id}\": {}", detail()) }
         }
         _ => WriteError::Storage(format!("collection \"{name}\", id \"{id}\": {error}")),
     }
@@ -539,7 +638,8 @@ fn insert_row(conn: &Connection, name: &CollectionName, spec: &Collection, row: 
     let marks = vec!["?"; fields.len()].join(", ");
     let text = format!("INSERT INTO \"{}\" ({}) VALUES ({marks})", name.table(), columns.join(", "));
     let id = id_text(row);
-    conn.execute(&text, rusqlite::params_from_iter(fields.iter().map(|f| &row[*f]))).map_err(|e| sqlite_error(name, &id, e))?;
+    conn.execute(&text, rusqlite::params_from_iter(fields.iter().map(|f| &row[*f])))
+        .map_err(|e| sqlite_error(name, &id, Statement::Insert, e))?;
     Ok(())
 }
 
@@ -558,13 +658,13 @@ fn update_row(conn: &Connection, name: &CollectionName, spec: &Collection, id: &
     let text = format!("UPDATE \"{}\" SET {} WHERE \"id\" = ?", name.table(), assignments.join(", "));
     let id_value = Value::Text(id.to_string());
     let params = fields.iter().map(|f| &new[*f]).chain(std::iter::once(&id_value));
-    let changed = conn.execute(&text, rusqlite::params_from_iter(params)).map_err(|e| sqlite_error(name, id, e))?;
+    let changed = conn.execute(&text, rusqlite::params_from_iter(params)).map_err(|e| sqlite_error(name, id, Statement::Update, e))?;
     expect_one(changed, name, id)
 }
 
 fn delete_row(conn: &Connection, name: &CollectionName, id: &RowId) -> Result<(), WriteError> {
     let text = format!("DELETE FROM \"{}\" WHERE \"id\" = ?", name.table());
-    let changed = conn.execute(&text, [id.as_str()]).map_err(|e| sqlite_error(name, id, e))?;
+    let changed = conn.execute(&text, [id.as_str()]).map_err(|e| sqlite_error(name, id, Statement::Delete, e))?;
     expect_one(changed, name, id)
 }
 
@@ -576,12 +676,14 @@ fn apply(conn: &Connection, schema: &Schema, hooks: &mut dyn Hooks, user: &User,
     match op {
         Op::Insert { collection, mut row } => {
             let spec = unknown(schema, &collection)?;
+            apply_defaults(spec, &mut row);
             normalize(spec, &mut row);
             allow(&collection, "create", spec.rules.create.as_ref(), &row, user)?;
             check_types(&collection, spec, &row, true)?;
             let mut row = run_hook(|| hooks.before_create(&collection, row))?;
             normalize(spec, &mut row);
             check_types(&collection, spec, &row, true)?;
+            check_relations(conn, &collection, spec, &row, None)?;
             insert_row(conn, &collection, spec, &row)
         }
         Op::Update { collection, id, mut set } => {
@@ -605,6 +707,7 @@ fn apply(conn: &Connection, schema: &Schema, hooks: &mut dyn Hooks, user: &User,
             if id_text(&new) != id {
                 return Err(WriteError::InvalidRow { collection, message: "field \"id\" cannot be changed".into() });
             }
+            check_relations(conn, &collection, spec, &new, Some(&old))?;
             update_row(conn, &collection, spec, &id, &new)
         }
         Op::Delete { collection, id } => {
@@ -1003,6 +1106,52 @@ impl Drop for Database {
         let _ = self.writer.send(WriterCommand::Shutdown);
         if let Some(handle) = self.writer_thread.take() {
             let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_writer_and_each_reader_enforce_foreign_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let pragma = |conn: &Connection| conn.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(pragma(&open_writer_connection(dir.path()).unwrap()), 1);
+        assert_eq!(pragma(&open_reader(dir.path()).unwrap()), 1);
+    }
+
+    /// The constraints of the table are a backstop behind the checks of the write path: their
+    /// failures must keep the client's codes.
+    #[test]
+    fn a_constraint_failure_maps_to_invalid_row_or_conflict_never_to_storage() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE p (id TEXT PRIMARY KEY) STRICT;
+             CREATE TABLE c (id TEXT PRIMARY KEY, p TEXT REFERENCES p(id) ON DELETE RESTRICT,
+                 e TEXT CHECK (e IN ('a')), n INTEGER NOT NULL DEFAULT 0, j TEXT CHECK (json_valid(j))) STRICT;
+             INSERT INTO p VALUES ('p1'); INSERT INTO c (id, p) VALUES ('c1', 'p1');",
+        )
+        .unwrap();
+        let name = CollectionName::parse("app/c").unwrap();
+        let id = RowId::from("c2");
+        let failed = |sql: &str, statement: Statement| sqlite_error(&name, &id, statement, conn.execute(sql, []).unwrap_err());
+        let cases = [
+            ("INSERT INTO c (id, p) VALUES ('c2', 'nobody')", Statement::Insert, "invalid_row", "FOREIGN KEY"),
+            ("UPDATE c SET p = 'nobody'", Statement::Update, "invalid_row", "FOREIGN KEY"),
+            ("INSERT INTO c (id, e) VALUES ('c2', 'z')", Statement::Insert, "invalid_row", "e IN"),
+            ("INSERT INTO c (id, j) VALUES ('c2', '{')", Statement::Insert, "invalid_row", "json_valid"),
+            ("INSERT INTO c (id, n) VALUES ('c2', NULL)", Statement::Insert, "invalid_row", "c.n"),
+            ("INSERT INTO c (id, n) VALUES ('c2', 'text')", Statement::Insert, "invalid_row", "c.n"),
+            ("INSERT INTO c (id) VALUES ('c1')", Statement::Insert, "conflict", "exists already"),
+            ("DELETE FROM p WHERE id = 'p1'", Statement::Delete, "conflict", "onDelete restrict"),
+        ];
+        for (sql, statement, code, text) in cases {
+            let error = failed(sql, statement);
+            assert_eq!(error.code(), code, "{sql}: {error}");
+            assert!(error.to_string().contains(text), "{sql}: {error}");
         }
     }
 }

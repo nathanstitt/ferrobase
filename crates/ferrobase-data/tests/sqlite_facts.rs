@@ -419,3 +419,29 @@ fn strict_tables_enforce_types_and_keep_constraint_names() {
     assert!(stored.contains("CONSTRAINT flag_bool CHECK (flag IN (0, 1))"), "{stored}");
     assert!(stored.contains("STRICT"), "{stored}");
 }
+
+// ---- Fact G: the error codes of foreign-key failures ----
+
+#[test]
+fn a_restrict_delete_fails_with_the_trigger_code_and_a_missing_parent_with_the_foreign_key_code() {
+    let conn = Connection::open_in_memory().expect("open");
+    conn.execute_batch(
+        "PRAGMA foreign_keys = ON;
+         CREATE TABLE parent(id TEXT PRIMARY KEY) STRICT;
+         CREATE TABLE child(id TEXT PRIMARY KEY, parent TEXT REFERENCES parent(id) ON DELETE RESTRICT) STRICT;
+         CREATE TABLE loose(id TEXT PRIMARY KEY, parent TEXT REFERENCES parent(id)) STRICT;
+         INSERT INTO parent VALUES ('p1'), ('p2');
+         INSERT INTO child VALUES ('c1', 'p1');
+         INSERT INTO loose VALUES ('l1', 'p2');",
+    )
+    .expect("setup");
+    let code = |sql: &str| match conn.execute(sql, []) {
+        Err(rusqlite::Error::SqliteFailure(failure, message)) => (failure.extended_code, message.unwrap_or_default()),
+        other => panic!("{sql}: {other:?}"),
+    };
+    let fk = "FOREIGN KEY constraint failed".to_string();
+    assert_eq!(code("DELETE FROM parent WHERE id = 'p1'"), (rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER, fk.clone()));
+    assert_eq!(code("DELETE FROM parent WHERE id = 'p2'"), (rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY, fk.clone()));
+    assert_eq!(code("INSERT INTO child VALUES ('c2', 'nobody')"), (rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY, fk.clone()));
+    assert_eq!(code("UPDATE child SET parent = 'nobody'"), (rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY, fk));
+}

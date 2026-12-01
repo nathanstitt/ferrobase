@@ -17,10 +17,17 @@ fn a_row_reads_from_json_with_exact_integers_and_real_fractions() {
 }
 
 #[test]
-fn an_array_or_an_object_is_not_a_row_value() {
-    let error = serde_json::from_str::<Row>(r#"{"a":[1]}"#).unwrap_err().to_string();
-    assert!(error.contains("a row value must be a string, a number, a boolean or null"), "{error}");
-    assert!(serde_json::from_str::<Row>(r#"{"a":{"b":1}}"#).is_err());
+fn an_array_or_an_object_reads_as_a_json_value_and_the_write_path_checks_it() {
+    let row: Row = serde_json::from_str(r#"{"a":[1,{"b":null}],"c":{"d":"x"}}"#).unwrap();
+    assert_eq!(row["a"], Value::Json(serde_json::json!([1, {"b": null}])));
+    assert_eq!(row["c"], Value::Json(serde_json::json!({"d": "x"})));
+}
+
+#[test]
+fn a_literal_of_an_expression_cannot_be_an_array_or_an_object() {
+    let error = serde_json::from_str::<Expr>(r#"{"eq":[{"field":"a"},{"value":[1]}]}"#).unwrap_err().to_string();
+    assert!(error.contains("a literal must be a string, a number, a boolean or null"), "{error}");
+    assert!(serde_json::from_str::<Expr>(r#"{"eq":[{"field":"a"},{"value":{"b":1}}]}"#).is_err());
 }
 
 #[test]

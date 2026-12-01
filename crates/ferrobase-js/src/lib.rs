@@ -1,6 +1,7 @@
 //! Runs package server code (one bundled script) in QuickJS and exposes it as
 //! `ferrobase_data::Hooks`. A row crosses the boundary as JSON text only, so no
-//! value is ever part of script text.
+//! value is ever part of script text. A hook sees each value as JavaScript: a `json` field as the
+//! object, array or plain value it holds, a `bool` as a boolean and a `date` as a number.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -181,28 +182,13 @@ impl Hooks for HookRuntime {
     }
 }
 
-/// Converts by hand instead of deserializing `Row`: serde's untagged enums cannot read
-/// numbers when any crate in the build turns on serde_json's `arbitrary_precision`.
+/// Each value as `Value::from_json` reads it: an array or an object stays a JSON value, and the
+/// database's type check refuses it for a field that is not `json`, as for a client's row.
 fn parse_row(json: &str) -> Result<Row, String> {
     let Value::Object(fields) = serde_json::from_str(json).map_err(|e| e.to_string())? else {
         return Err("the hook result is not an object".into());
     };
-    fields
-        .into_iter()
-        .map(|(name, value)| {
-            let value = match value {
-                Value::Null => RowValue::Null,
-                Value::Bool(b) => RowValue::Bool(b),
-                Value::String(text) => RowValue::Text(text),
-                Value::Number(n) => match n.as_i64() {
-                    Some(int) => RowValue::Int(int),
-                    None => RowValue::Real(n.as_f64().ok_or_else(|| format!("{name} is not a usable number"))?),
-                },
-                Value::Array(_) | Value::Object(_) => return Err(format!("{name} must be a string, number, boolean or null")),
-            };
-            Ok((name, value))
-        })
-        .collect()
+    Ok(fields.into_iter().map(|(name, value)| (name, RowValue::from_json(value))).collect())
 }
 
 fn to_json(row: &Row) -> Result<String, HookError> {
