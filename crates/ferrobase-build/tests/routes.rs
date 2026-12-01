@@ -576,3 +576,25 @@ fn ones_preload_requests_get_ones_stub_modules() {
     assert_eq!(one_artifact_stub("/assets/x_preload.js"), None);
     assert_eq!(one_artifact_stub("/other/notes_7_123_preload.js"), None);
 }
+
+/// On a file system that ignores case (macOS, Windows), `../packages/notes/Server` opens `server.ts`:
+/// the guard judges the file on disk, not the case of the import. On a file system that keeps case
+/// apart, the import does not resolve. Either way the build fails and the server marker is in no file.
+#[tokio::test]
+async fn server_code_imported_with_other_letter_case_is_refused() {
+    let server = "export default { notes: {} }\nexport const MARKER_SERVER_ONLY = 'x'\n";
+    for import in ["../packages/notes/Server", "../packages/notes/SERVER.ts", "../Packages/notes/server"] {
+        let source = format!("import hooks from '{import}'\nexport default function Page() {{ return String(hooks) }}\n");
+        let app = app_with(&[("app/index.tsx", source.as_str()), ("packages/notes/server.ts", server)]);
+        let out = tempfile::tempdir().unwrap();
+        let result = ferrobase_build::build_web(app.path(), out.path(), false, &Default::default()).await;
+        // A file system that ignores case: the guard's error. One that keeps case apart: an unresolved import.
+        assert!(
+            matches!(&result, Err(BuildError::ServerCodeImported { .. } | BuildError::Web(_))),
+            "{import}: the build must fail: {:?}",
+            result.map(|o| o.files)
+        );
+        let files = read_all(out.path());
+        assert!(files.iter().all(|(_, code)| !code.contains("MARKER_SERVER_ONLY")), "{import}: the marker is in an output file");
+    }
+}

@@ -171,11 +171,31 @@ impl OneEntryPlugin {
     }
 
     /// A package's server file: `<app>/packages/<name>/server.<ext>`.
+    ///
+    /// The id is made canonical first: on a file system that ignores case, the resolver can return the
+    /// path as the import wrote it (`packages/notes/Server`), and the canonical path has the case on
+    /// disk. The fixed parts are also compared with no regard to ASCII case, as a second line.
     fn is_server_file(&self, id: &str) -> bool {
-        let Ok(rest) = Path::new(id).strip_prefix(&self.app) else { return false };
+        let (file, _) = split_query(id);
+        let canonical = Path::new(file).canonicalize().unwrap_or_else(|_| PathBuf::from(file));
+        let Some(rest) = strip_prefix_ignoring_case(&canonical, &self.app) else { return false };
         let parts: Vec<_> = rest.components().map(|c| c.as_os_str().to_string_lossy()).collect();
-        parts.len() == 3 && parts[0] == "packages" && Path::new(&*parts[2]).file_stem().is_some_and(|stem| stem == "server")
+        parts.len() == 3
+            && parts[0].eq_ignore_ascii_case("packages")
+            && Path::new(&*parts[2]).file_stem().is_some_and(|stem| stem.to_string_lossy().eq_ignore_ascii_case("server"))
     }
+}
+
+/// `path` without the leading `prefix`, comparing each component with no regard to ASCII case.
+fn strip_prefix_ignoring_case<'a>(path: &'a Path, prefix: &Path) -> Option<&'a Path> {
+    let mut rest = path.components();
+    for expected in prefix.components() {
+        let actual = rest.next()?;
+        if !actual.as_os_str().to_string_lossy().eq_ignore_ascii_case(&expected.as_os_str().to_string_lossy()) {
+            return None;
+        }
+    }
+    Some(rest.as_path())
 }
 
 /// An id or specifier split at its first `?`: the path, and the query (empty when there is none).
