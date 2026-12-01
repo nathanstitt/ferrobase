@@ -219,7 +219,7 @@ fn a_new_required_field_needs_a_backfill_that_fills_the_rows() {
     edit_schema(app.path(), "import { bool,", "import { bool, int,");
     let needs = generate(app.path(), &["--name", "add_priority"]);
     needs.assert_code(3);
-    assert!(needs.stderr.lines().any(|l| l.trim() == "--backfill notes.priority=<value>"), "{}", needs.stderr);
+    assert!(needs.stderr.lines().any(|l| l.trim() == "--backfill 'notes.priority=<value>'"), "{}", needs.stderr);
     // One alternative for each decision: the complete command, with the value to fill in quoted for a shell.
     let command = format!(
         "ferrobase migrate generate --app {} --package notes --name add_priority --backfill 'notes.priority=<value>'",

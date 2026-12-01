@@ -358,7 +358,8 @@ fn needs_decision(args: &GenerateArgs, needed: &[Needed]) -> Outcome {
     for needed in needed {
         let _ = writeln!(text, "\n{}: {}", needed.path, needed.reason);
         for alternative in &needed.alternatives {
-            let _ = writeln!(text, "  {}", alternative.flags.join(" "));
+            let flags: Vec<String> = alternative.flags.iter().map(|flag| shell_flag(flag)).collect();
+            let _ = writeln!(text, "  {}", flags.join(" "));
             let _ = writeln!(text, "      {}", alternative.explanation);
         }
     }
