@@ -232,7 +232,7 @@ const EXAMPLE_COMPILED: &str = r#"{
                 "read": { "or": [{ "eq": [{ "field": "private" }, { "value": false }] }, { "eq": [{ "field": "owner" }, { "user": "id" }] }] },
                 "create": { "eq": [{ "field": "owner" }, { "user": "id" }] },
                 "update": { "eq": [{ "field": "owner" }, { "user": "id" }] },
-                "delete": { "eq": [{ "field": "owner" }, { "user": "id" }] }
+                "delete": { "or": [{ "eq": [{ "field": "owner" }, { "user": "id" }] }, { "eq": [{ "user": "role" }, { "value": "admin" }] }] }
             }
         }
     }
