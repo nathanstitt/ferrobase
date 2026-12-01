@@ -78,11 +78,12 @@ collection({
 
 - A field rule is a condition on the user and the row. No `exists`. It cannot name a `json` field.
 - `id` has no field rules.
+- A field rule (read or write) cannot name a field that has a read rule, itself included: such a rule would show or hide its field, or allow or deny a write, by a hidden value, and so leak a predicate on it. A field rule names only `id`, fields without a read rule, and the user's id and role; row rules may name any field. (So "only the owner may change `locked`" needs an `owner` field without a read rule.)
 
 ### Field read rule
 
 - A user who fails the rule for a row does not get that field: the key is absent from the row in a snapshot and in a change frame.
-- The row rule and the other field rules see the real value. Rules are server logic.
+- The row rules see the real value. Rules are server logic. (A field rule cannot name a field with a read rule: see above.)
 - A hook sees the real value.
 - A client filter never sees a hidden value. For a row where the field is hidden, the filter evaluates the field as null, in SQL and in memory. When the field's read rule names no field of the row and is false for the user, a filter that names the field is refused with `invalid_expression`.
 - The client row type marks a field with a read rule as optional (`field?: T`).

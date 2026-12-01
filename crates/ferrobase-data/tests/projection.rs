@@ -13,6 +13,11 @@ fn user(id: &str, role: &str) -> User {
 
 /// The collection `notes/people`: `name` (no rule), `owner`, `salary`, `bonus` and `note`, each with the given read rule (or none).
 fn people(salary: &str, bonus: &str, note: &str) -> Collection {
+    compile(salary, bonus, note).unwrap()
+}
+
+/// `people`, or the validator's error.
+fn compile(salary: &str, bonus: &str, note: &str) -> Result<Collection, ferrobase_data::SchemaError> {
     let field = |kind: &str, read: &str| {
         let read = if read.is_empty() { String::new() } else { format!(r#","read":{read}"#) };
         format!(r#"{{"type":"{kind}","required":false{read}}}"#)
@@ -26,8 +31,8 @@ fn people(salary: &str, bonus: &str, note: &str) -> Collection {
     let json = format!(
         r#"{{"formatVersion":2,"collections":{{"people":{{"fields":{{{fields}}},"indexes":[],"rules":{{"read":null,"create":null,"update":null,"delete":null}}}}}}}}"#
     );
-    let schema = Schema::from_compiled(&PackageName::parse("notes").unwrap(), &json).unwrap();
-    schema.collections[&CollectionName::parse("notes/people").unwrap()].clone()
+    let schema = Schema::from_compiled(&PackageName::parse("notes").unwrap(), &json)?;
+    Ok(schema.collections[&CollectionName::parse("notes/people").unwrap()].clone())
 }
 
 fn row(owner: &str, salary: i64, bonus: i64) -> Row {
@@ -68,12 +73,15 @@ fn a_rule_on_the_user_id_against_another_field_of_the_row() {
     assert!(!people.project(&full, &user("u2", "member")).contains_key("salary"));
 }
 
+/// A rule that reads a field with a read rule (itself, or a field before or after it) would show or hide
+/// its field by a hidden value: the validator refuses it, so `project` never meets one.
 #[test]
-fn a_rule_that_reads_the_field_itself() {
-    let people = people(r#"{"ne":[{"field":"salary"},{"value":0}]}"#, "", "");
-    let me = user("u1", "member");
-    assert!(people.project(&row("u1", 5, 0), &me).contains_key("salary"));
-    assert!(!people.project(&row("u1", 0, 0), &me).contains_key("salary"));
+fn a_rule_that_reads_a_field_with_a_read_rule_is_refused() {
+    let refused = |salary: &str, bonus: &str, note: &str| compile(salary, bonus, note).unwrap_err().to_string();
+    assert!(refused(r#"{"ne":[{"field":"salary"},{"value":0}]}"#, "", "").contains("names the field \"salary\""));
+    // bonus (earlier) reads salary (later); note (later) reads bonus (earlier)
+    assert!(refused(ADMIN, r#"{"eq":[{"field":"salary"},{"value":10}]}"#, "").contains("rule \"bonus.read\""));
+    assert!(refused(ADMIN, ADMIN, r#"{"eq":[{"field":"bonus"},{"value":1}]}"#).contains("rule \"note.read\""));
 }
 
 #[test]
@@ -92,10 +100,10 @@ fn a_rule_with_not_and_with_in() {
 
 #[test]
 fn one_field_passes_and_one_fails() {
-    let people = people(ADMIN, OWNER, r#"{"eq":[{"field":"salary"},{"value":10}]}"#);
+    let people = people(ADMIN, OWNER, r#"{"eq":[{"field":"name"},{"value":"Ann"}]}"#);
     let full = row("u1", 10, 1);
     let me = user("u1", "member");
-    // salary hidden (not admin), bonus shown (owner), note shown: its rule sees the real salary, which is hidden from this user
+    // salary hidden (not admin), bonus shown (owner), note shown (its rule reads name)
     assert_eq!(keys(&people.project(&full, &me)), set(&["id", "name", "owner", "bonus", "note", "_version"]));
     assert_eq!(people.visible_fields(&full, &me), set(&["id", "name", "owner", "bonus", "note"]));
     let stranger = user("u2", "member");
@@ -142,20 +150,6 @@ fn project_keeps_only_the_visible_fields_of_the_schema_id_and_version() {
     assert_eq!(keys(&people.project(&full, &user("u1", "member"))), set(&["id", "name", "owner", "bonus", "note", "_version"]));
 }
 
-/// The fields are visited in name order (`bonus` before `salary`): a rule must see the full row, also a
-/// field that an earlier or a later rule hides.
-#[test]
-fn a_rule_reads_a_hidden_field_that_comes_before_or_after_it() {
-    // bonus (earlier) reads salary (later, hidden); note (later) reads bonus (earlier, hidden).
-    let people = people(ADMIN, r#"{"eq":[{"field":"salary"},{"value":10}]}"#, r#"{"eq":[{"field":"bonus"},{"value":1}]}"#);
-    let me = user("u1", "member");
-    let people_bonus_hidden = self::people(ADMIN, ADMIN, r#"{"eq":[{"field":"bonus"},{"value":1}]}"#);
-    assert_eq!(keys(&people.project(&row("u1", 10, 1), &me)), set(&["id", "name", "owner", "bonus", "note", "_version"]));
-    assert_eq!(keys(&people.project(&row("u1", 11, 1), &me)), set(&["id", "name", "owner", "note", "_version"]));
-    assert_eq!(keys(&people_bonus_hidden.project(&row("u1", 10, 1), &me)), set(&["id", "name", "owner", "note", "_version"]));
-    assert_eq!(keys(&people_bonus_hidden.project(&row("u1", 10, 2), &me)), set(&["id", "name", "owner", "_version"]));
-}
-
 #[test]
 fn has_field_read_rules_is_true_when_any_field_has_one() {
     assert!(!people("", "", "").has_field_read_rules());
@@ -188,10 +182,10 @@ fn statically_hidden_with_a_rule_on_the_user_only_inside_not_and_or() {
 const RULES: [&str; 6] = [
     ADMIN,
     OWNER,
-    r#"{"ne":[{"field":"salary"},{"value":0}]}"#,
-    r#"{"not":{"in":[{"field":"note"},[{"value":"hi"},{"value":null}]]}}"#,
-    r#"{"gt":[{"field":"bonus"},{"value":1}]}"#,
-    r#"{"or":[{"eq":[{"field":"salary"},{"field":"bonus"}]},{"eq":[{"user":"id"},{"value":"u1"}]}]}"#,
+    r#"{"ne":[{"field":"name"},{"value":"Ann"}]}"#,
+    r#"{"not":{"in":[{"field":"owner"},[{"value":"u1"},{"value":null}]]}}"#,
+    r#"{"eq":[{"field":"id"},{"value":"r1"}]}"#,
+    r#"{"or":[{"eq":[{"field":"owner"},{"field":"name"}]},{"eq":[{"user":"id"},{"value":"u1"}]}]}"#,
 ];
 
 proptest! {

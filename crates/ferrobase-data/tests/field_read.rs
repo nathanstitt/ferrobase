@@ -7,7 +7,8 @@ use ferrobase_data::{CollectionName, Database, Expr, ExprError, Op, Options, Pac
 mod support;
 
 /// `people`: every row is readable. `salary` is readable by the row's owner; `grade` by an admin (a rule
-/// that names no row field); `bonus` by a user who can see a salary over 50 (a rule that reads a hidden field).
+/// that names no row field); `bonus` by a user who is not the row's owner (a rule that reads a field with no read rule: a field
+/// rule cannot name a field that has a read rule).
 /// `pay`: the row's read rule reads `amount`, which nobody but an admin may read.
 const SCHEMA: &str = r#"{
     "formatVersion": 2,
@@ -18,7 +19,7 @@ const SCHEMA: &str = r#"{
                 "owner": { "type": "text", "required": true },
                 "salary": { "type": "int", "required": false, "read": { "eq": [{ "field": "owner" }, { "user": "id" }] } },
                 "grade": { "type": "int", "required": false, "read": { "eq": [{ "user": "role" }, { "value": "admin" }] } },
-                "bonus": { "type": "int", "required": false, "read": { "gt": [{ "field": "salary" }, { "value": 50 }] } }
+                "bonus": { "type": "int", "required": false, "read": { "ne": [{ "field": "owner" }, { "user": "id" }] } }
             },
             "indexes": [],
             "rules": { "read": { "and": [] }, "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] } }
@@ -110,12 +111,12 @@ fn a_snapshot_lacks_the_hidden_keys_for_each_user_and_each_row() {
     let db = open(dir.path());
     sample(&db);
     let rows = db.query(&alice(), &people(), None).unwrap().rows;
-    assert_eq!(keys(&rows[0]), set(&["id", "name", "owner", "salary", "bonus", "_version"]), "a1: own salary over 50");
-    assert_eq!(keys(&rows[1]), set(&["id", "name", "owner", "_version"]), "b1: no salary, so no bonus");
-    assert_eq!(keys(&rows[2]), set(&["id", "name", "owner", "bonus", "_version"]), "b2: bonus reads the hidden salary");
+    assert_eq!(keys(&rows[0]), set(&["id", "name", "owner", "salary", "_version"]), "a1: own salary, no own bonus");
+    assert_eq!(keys(&rows[1]), set(&["id", "name", "owner", "bonus", "_version"]), "b1: no salary, another's bonus");
+    assert_eq!(keys(&rows[2]), set(&["id", "name", "owner", "bonus", "_version"]), "b2: as b1");
     let admin = db.query(&user("carol", "admin"), &people(), None).unwrap().rows;
     assert_eq!(keys(&admin[0]), set(&["id", "name", "owner", "grade", "bonus", "_version"]));
-    assert_eq!(keys(&admin[1]), set(&["id", "name", "owner", "grade", "_version"]));
+    assert_eq!(keys(&admin[1]), set(&["id", "name", "owner", "grade", "bonus", "_version"]));
 }
 
 #[test]

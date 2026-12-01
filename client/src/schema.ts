@@ -590,6 +590,50 @@ function compileRule(scope: RuleScope, rule: string, fn: ((row: never) => unknow
     return compiled
 }
 
+/** The names of the row's fields that a compiled rule reads, in tree order. */
+function ruleFields(expr: RuleExpr): string[] {
+    if ('field' in expr) {
+        return [expr.field]
+    }
+    if ('user' in expr || 'value' in expr || 'other' in expr) {
+        return []
+    }
+    if ('and' in expr) {
+        return expr.and.flatMap(ruleFields)
+    }
+    if ('or' in expr) {
+        return expr.or.flatMap(ruleFields)
+    }
+    if ('not' in expr) {
+        return ruleFields(expr.not)
+    }
+    if ('in' in expr) {
+        return ruleFields(expr.in[0])
+    }
+    if ('exists' in expr) {
+        return expr.exists.where.flatMap(([, value]) => ruleFields(value))
+    }
+    const [, operands] = Object.entries(expr)[0] as [string, RuleExpr[]]
+    return operands.flatMap(ruleFields)
+}
+
+/**
+ * Refuses, as the server does, a field rule that names a field with a read rule (itself included): it would show
+ * or hide its field, or allow or deny a write, by a hidden value.
+ */
+function refuseFieldRulesOnHiddenFields(collectionName: string, fields: Readonly<Record<string, CompiledField>>): void {
+    for (const [fieldName, field] of Object.entries(fields)) {
+        for (const [kind, rule] of [['read', field.read], ['write', field.write]] as const) {
+            const named = rule === undefined ? undefined : ruleFields(rule).find((name) => fields[name]?.read !== undefined)
+            if (named !== undefined) {
+                throw new Error(
+                    `collection "${collectionName}": the ${fieldName}.${kind} rule names the field "${named}", which has a read rule; a field rule can name only id, fields without a read rule, and the user`
+                )
+            }
+        }
+    }
+}
+
 /** `never` when every key of `fieldRules` is a field; else a message, which `defineSchema` refuses. */
 type UnknownRuleKeys<F extends FieldMap, R> = [Exclude<keyof R, keyof F>] extends [never] ? never : 'fieldRules has a key that is not a field'
 
@@ -636,6 +680,7 @@ export function collection<F extends FieldMap, R = {}>(options: CollectionOption
                 target.write = write
             }
         }
+        refuseFieldRulesOnHiddenFields(name, fields)
         return compiled
     }
     const definition = { compile }

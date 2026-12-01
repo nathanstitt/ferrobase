@@ -677,6 +677,18 @@ fn check_collection(name: &CollectionName, collection: &Collection) -> Result<()
             if let Some(rule) = rule {
                 rule.check(&collection.fields, true)
                     .map_err(|e| invalid(Some(field_name), format!("rule \"{field_name}.{kind}\": {e}")))?;
+                // A field rule that reads a hidden value would leak a predicate on it: through the key's
+                // presence (a read rule) or through the answer to a write (a write rule).
+                if let Some(named) =
+                    rule.row_fields().into_iter().find(|named| collection.fields.get(*named).is_some_and(|f| f.read.is_some()))
+                {
+                    return Err(invalid(
+                        Some(field_name),
+                        format!(
+                            "rule \"{field_name}.{kind}\" names the field \"{named}\", which has a read rule; a field rule can name only id, fields without a read rule, and the user"
+                        ),
+                    ));
+                }
             }
         }
     }

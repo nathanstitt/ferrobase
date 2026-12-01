@@ -96,17 +96,18 @@ fn scalar() -> impl Strategy<Value = Scalar> {
     ]
 }
 
-/// An operand: a field, a literal, and with `allow_user` (a rule) a user value; a filter has none.
-fn operand(allow_user: bool) -> BoxedStrategy<Expr> {
-    let user = if allow_user { 1 } else { 0 };
-    prop_oneof![
-        3 => proptest::sample::select(FIELDS).prop_map(|f| Expr::Field(f.to_string())),
-        user => Just(Expr::User("id".to_string())),
-        user => Just(Expr::User("role".to_string())),
-        2 => scalar().prop_map(Expr::Value),
-        1 => Just(Expr::Value(Scalar::Null)),
-    ]
-    .boxed()
+/// An operand: a field of `fields`, a literal, and with `allow_user` (a rule) a user value; a filter has none.
+fn operand(fields: &[&'static str], allow_user: bool) -> BoxedStrategy<Expr> {
+    let mut options: Vec<(u32, BoxedStrategy<Expr>)> =
+        vec![(2, scalar().prop_map(Expr::Value).boxed()), (1, Just(Expr::Value(Scalar::Null)).boxed())];
+    if !fields.is_empty() {
+        options.push((3, proptest::sample::select(fields.to_vec()).prop_map(|f| Expr::Field(f.to_string())).boxed()));
+    }
+    if allow_user {
+        options.push((1, Just(Expr::User("id".to_string())).boxed()));
+        options.push((1, Just(Expr::User("role".to_string())).boxed()));
+    }
+    proptest::strategy::Union::new_weighted(options).boxed()
 }
 
 fn comparison(op: u8, a: Expr, b: Expr) -> Expr {
@@ -121,9 +122,9 @@ fn comparison(op: u8, a: Expr, b: Expr) -> Expr {
     }
 }
 
-/// `in` on any column with 0 to 5 literals of mixed kinds, nulls among them.
-fn in_list() -> impl Strategy<Value = Expr> {
-    (proptest::sample::select(FIELDS), proptest::collection::vec(scalar(), 0..=5))
+/// `in` on a column of `fields` (not empty) with 0 to 5 literals of mixed kinds, nulls among them.
+fn in_list(fields: &[&'static str]) -> impl Strategy<Value = Expr> + use<> {
+    (proptest::sample::select(fields.to_vec()), proptest::collection::vec(scalar(), 0..=5))
         .prop_map(|(column, literals)| Expr::In(Box::new(Expr::Field(column.to_string())), literals))
 }
 
@@ -131,10 +132,15 @@ fn expr() -> impl Strategy<Value = Expr> {
     tree(true)
 }
 
-/// A tree of comparisons and `in` under and/or/not; with `allow_user`, its operands can be user values.
+/// A tree of comparisons and `in` under and/or/not, over every column; with `allow_user`, its operands can be user values.
 fn tree(allow_user: bool) -> impl Strategy<Value = Expr> {
-    let comparisons = (operand(allow_user), operand(allow_user), 0u8..6).prop_map(|(a, b, op)| comparison(op, a, b));
-    let leaf = prop_oneof![3 => comparisons, 1 => in_list()];
+    tree_over(FIELDS, allow_user)
+}
+
+/// A tree as `tree`, whose fields are those of `fields` (which may be empty: then no field and no `in`).
+fn tree_over(fields: &[&'static str], allow_user: bool) -> impl Strategy<Value = Expr> + use<> {
+    let comparisons = (operand(fields, allow_user), operand(fields, allow_user), 0u8..6).prop_map(|(a, b, op)| comparison(op, a, b));
+    let leaf = if fields.is_empty() { comparisons.boxed() } else { prop_oneof![3 => comparisons, 1 => in_list(fields)].boxed() };
     leaf.prop_recursive(3, 16, 3, |inner| {
         prop_oneof![
             proptest::collection::vec(inner.clone(), 0..3).prop_map(Expr::And),
@@ -257,19 +263,23 @@ fn both(expr: &Expr, table: &Table) -> (bool, bool) {
     (expr.eval(&row, &user), from_sqlite(&db, expr, &user))
 }
 
-/// A read rule for `column`: any rule tree (over the user and the other columns), or a comparison of the column itself.
-fn read_rule(column: &'static str) -> BoxedStrategy<Expr> {
+/// A read rule over `free`, the columns without a read rule, and the user: any rule tree, or a role test.
+fn read_rule(free: &[&'static str]) -> BoxedStrategy<Expr> {
     prop_oneof![
-        3 => tree(true),
-        1 => (scalar(), 0u8..6).prop_map(move |(value, op)| comparison(op, Expr::Field(column.to_string()), Expr::Value(value))),
+        3 => tree_over(free, true),
         1 => proptest::sample::select(ROLES).prop_map(|role| comparison(0, Expr::User("role".into()), Expr::Value(Scalar::Text(role.into())))),
     ]
     .boxed()
 }
 
-/// A read rule or none for each column of `FIELDS`, in order.
+/// A read rule or none for each column of `FIELDS`, in order. As the schema validator requires, a read
+/// rule names no column that has a read rule (itself included): the columns with a rule are chosen
+/// first, and each rule is built over the others.
 fn read_rules() -> impl Strategy<Value = Vec<Option<Expr>>> {
-    FIELDS.iter().map(|column| proptest::option::weighted(0.6, read_rule(column))).collect::<Vec<_>>()
+    proptest::collection::vec(proptest::bool::weighted(0.6), FIELDS.len()).prop_flat_map(|ruled| {
+        let free: Vec<&'static str> = FIELDS.iter().zip(&ruled).filter(|(_, ruled)| !**ruled).map(|(column, _)| *column).collect();
+        ruled.iter().map(|ruled| if *ruled { read_rule(&free).prop_map(Some).boxed() } else { Just(None).boxed() }).collect::<Vec<_>>()
+    })
 }
 
 /// A collection with the columns of `FIELDS` and these read rules.
@@ -317,10 +327,9 @@ proptest! {
     }
 
     /// Review focus 1: a filter cannot probe a hidden value. Two rows that differ only in a field that is
-    /// hidden in both give the same answer to any filter, in SQLite and in memory. The field's value must
-    /// be read by no OTHER field's read rule: rules see real values (spec section 4), so such a rule can
-    /// show or hide that other field, and a filter on it can then tell the rows apart. That is the
-    /// schema author's rule, not a filter that sees a hidden value.
+    /// hidden in both give the same answer to any filter, in SQLite and in memory. It holds for every
+    /// schema: a field read rule cannot name a field that has a read rule (the validator refuses it), so
+    /// no rule can show or hide a field by a hidden value.
     #[test]
     fn two_rows_that_differ_only_in_a_hidden_field_give_one_answer_to_any_filter(
         filter in tree(false),
@@ -339,10 +348,9 @@ proptest! {
         let ((db, row), (second_db, second_row)) = (stored(&table), stored(&second));
         let user = user_of(&table);
         let hidden = |row: &Row| !collection.visible_fields(row, &user).contains(FIELDS[column]);
-        let read_by_another_rule = rules.iter().enumerate().any(|(index, rule)| {
-            index != column && rule.as_ref().is_some_and(|rule| rule.row_fields().contains(FIELDS[column]))
-        });
-        if !read_by_another_rule && hidden(&row) && hidden(&second_row) {
+        let ruled = |name: &str| FIELDS.iter().position(|column| *column == name).is_some_and(|index| rules[index].is_some());
+        prop_assert!(rules.iter().flatten().all(|rule| !rule.row_fields().into_iter().any(ruled)), "an invalid schema: {:?}", rules);
+        if hidden(&row) && hidden(&second_row) {
             prop_assert_eq!(masked.eval(&row, &user), masked.eval(&second_row, &user), "masked: {:?}", masked);
             prop_assert_eq!(from_sqlite(&db, &masked, &user), from_sqlite(&second_db, &masked, &user), "masked: {:?}", masked);
         }

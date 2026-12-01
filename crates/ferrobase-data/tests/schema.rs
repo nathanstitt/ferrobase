@@ -826,6 +826,39 @@ fn a_field_rule_with_exists_an_unknown_field_or_a_json_field_is_refused() {
     assert!(error.contains("null"), "{error}");
 }
 
+/// A field rule that names a field with a read rule would show or hide its field, or allow or deny a
+/// write, by a hidden value: the answer leaks a predicate on that value. So it is refused, for a read and
+/// for a write rule, also when the rule names its own field.
+#[test]
+fn a_field_rule_that_names_a_field_with_a_read_rule_is_refused() {
+    let admin = r#"{"eq":[{"user":"role"},{"value":"admin"}]}"#;
+    let error = refused_field_rule(r#","read":{"gt":[{"field":"salary"},{"value":5}]}"#, "salary.read");
+    assert!(error.contains("names the field \"salary\"") && error.contains("read rule"), "{error}");
+    let error = refused_field_rule(&format!(r#","read":{admin},"write":{{"eq":[{{"field":"salary"}},{{"value":0}}]}}"#), "salary.write");
+    assert!(error.contains("names the field \"salary\""), "{error}");
+    // a rule on another field that names salary
+    let fields = format!(
+        r#""name":{{"type":"text","required":true,"read":{{"eq":[{{"field":"salary"}},{{"value":1}}]}}}},"salary":{{"type":"int","required":false,"read":{admin}}}"#
+    );
+    let error = refused(&compiled(&[("people", with_rules(&fields, ["null", "null", "null", "null"]))]));
+    assert!(
+        error.contains("notes/people") && error.contains("rule \"name.read\"") && error.contains("names the field \"salary\""),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_field_rule_may_name_id_fields_without_a_read_rule_and_the_user_and_a_row_rule_may_name_any_field() {
+    let admin = r#"{"eq":[{"user":"role"},{"value":"admin"}]}"#;
+    let by_name = r#"{"or":[{"eq":[{"field":"id"},{"user":"id"}]},{"eq":[{"field":"name"},{"user":"role"}]}]}"#;
+    let fields = format!(
+        r#""name":{{"type":"text","required":true}},"salary":{{"type":"int","required":false,"read":{by_name},"write":{by_name}}},"grade":{{"type":"int","required":false,"read":{admin}}}"#
+    );
+    let row_rule = r#"{"gt":[{"field":"salary"},{"value":5}]}"#;
+    let json = compiled(&[("people", with_rules(&fields, [row_rule, row_rule, row_rule, row_rule]))]);
+    Schema::from_compiled(&package("notes"), &json).unwrap();
+}
+
 #[test]
 fn dependents_of_lists_the_collections_whose_read_rule_names_a_collection() {
     let on = |collection: &str| exists_on(collection, r#"[{"other":"user"},{"user":"id"}]"#);

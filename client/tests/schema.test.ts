@@ -679,7 +679,7 @@ describe('field rules', () => {
                 },
                 fieldRules: {
                     salary: { read: (row) => or(eq(row.id, user.id), admin()), write: admin },
-                    level: { write: (row) => eq(row.salary, 1) },
+                    level: { write: (row) => eq(row.name, 'x') },
                     boss: { read: admin },
                     notes: { read: admin },
                 },
@@ -695,7 +695,7 @@ describe('field rules', () => {
         })
         expect(Object.keys(fields?.salary ?? {})).toEqual(['type', 'required', 'default', 'read', 'write'])
         expect(Object.keys(fields?.level ?? {})).toEqual(['type', 'values', 'required', 'write'])
-        expect(fields?.level).toMatchObject({ write: { eq: [{ field: 'salary' }, { value: 1 }] } })
+        expect(fields?.level).toMatchObject({ write: { eq: [{ field: 'name' }, { value: 'x' }] } })
         expect(Object.keys(fields?.boss ?? {})).toEqual(['type', 'target', 'onDelete', 'required', 'read'])
         expect(Object.keys(fields?.notes ?? {})).toEqual(['type', 'required', 'read'])
         expect(fields?.name).toEqual({ type: 'text', required: true })
@@ -737,6 +737,34 @@ describe('field rules', () => {
         expect(() =>
             defineSchema({ people: collection({ fields: { b: bool(), name: text() }, fieldRules: { name: { read: (row) => lt(row.b as never, 1) } } }) })
         ).toThrow(/collection "people": the name.read rule compares the bool field "b" with "lt"/)
+    })
+
+    it('refuses a field rule that names a field with a read rule, itself included, naming the collection, the rule and the field', () => {
+        const people = (fieldRules: Record<string, unknown>) =>
+            defineSchema({ people: collection({ fields: { name: text(), salary: int() }, fieldRules: fieldRules as never }) as never })
+        expect(() => people({ salary: { read: (row: { salary: never }) => gt(row.salary, 5) } })).toThrow(
+            /collection "people": the salary\.read rule names the field "salary", which has a read rule; a field rule can name only id, fields without a read rule, and the user/
+        )
+        expect(() => people({ salary: { read: admin }, name: { read: (row: { salary: never }) => eq(row.salary, 1) } })).toThrow(
+            /collection "people": the name\.read rule names the field "salary", which has a read rule/
+        )
+        expect(() => people({ salary: { read: admin, write: (row: { salary: never }) => eq(row.salary, 0) } })).toThrow(
+            /collection "people": the salary\.write rule names the field "salary", which has a read rule/
+        )
+        expect(() => people({ salary: { read: admin }, name: { write: (row: { salary: never }) => eq(row.salary, 0) } })).toThrow(
+            /collection "people": the name\.write rule names the field "salary"/
+        )
+    })
+
+    it('allows a field rule over id, fields without a read rule and the user, and a row rule over any field', () => {
+        const { compiled } = defineSchema({
+            people: collection({
+                fields: { name: text(), salary: int() },
+                fieldRules: { salary: { read: (row) => or(eq(row.id, user.id), eq(row.name, 'x')), write: (row) => eq(row.name, 'x') } },
+                rules: { read: (row) => gt(row.salary, 5), update: (row) => gt(row.salary, 5) },
+            }),
+        })
+        expect(compiled.collections.people?.fields.salary?.write).toEqual({ eq: [{ field: 'name' }, { value: 'x' }] })
     })
 
     it('throws when a field rule returns something that is not an expression', () => {
