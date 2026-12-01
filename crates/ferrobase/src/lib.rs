@@ -7,6 +7,7 @@ mod hooks;
 mod http;
 pub mod migrate;
 mod schema;
+mod static_files;
 
 use std::{io::Write, path::Path, sync::Arc, time::Duration};
 
@@ -18,6 +19,7 @@ use ferrobase_js::HookRuntime;
 use ferrobase_migrate::{PackageMigrations, ShapeCheckError, ShapeMismatch, check_shape, up};
 use ferrobase_sync::server::Hub;
 pub use schema::load_schema;
+use static_files::StaticSite;
 
 const HOOK_TIME_LIMIT: Duration = Duration::from_millis(100);
 
@@ -136,9 +138,29 @@ fn add_dev_users(conn: &mut rusqlite::Connection, ids: &[UserId]) -> rusqlite::R
     Ok(added)
 }
 
+/// Verifies the web output in `dir` against its `build.json` and loads its files for serving. Returns the
+/// files and the build id.
+async fn load_web(dir: &Path) -> anyhow::Result<(Arc<StaticSite>, String)> {
+    let dir = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let manifest =
+            ferrobase_build::read_manifest(&dir).with_context(|| format!("the web build in {} cannot be served", dir.display()))?;
+        let site = StaticSite::load(&dir, &manifest).with_context(|| format!("the web build in {} cannot be served", dir.display()))?;
+        Ok((Arc::new(site), manifest.build_id))
+    })
+    .await
+    .context("the web files were not loaded")?
+}
+
 /// Builds the app of `app_dir`, opens and migrates its database in `data`, and serves it on
 /// 127.0.0.1:`port` (0 for a free port) until the process ends. When it is ready it prints one JSON
-/// line to stdout: `{"event":"ready","url":...,"seq":...}`.
+/// line to stdout: `{"event":"ready","url":...,"seq":...,"buildId":...}`.
+///
+/// With `prebuilt` (a directory made by `ferrobase build`), the web app is not built: the directory is
+/// verified against its `build.json` (see `ferrobase_build::read_manifest`) and served as it is, and
+/// the server writes nothing there. That covers the web output only: the schema and the server code
+/// still come from `app_dir`, and are built at start. Without it, the web app is built into
+/// `<data>/web` with source maps served.
 ///
 /// The order at start: take the data-directory lock; evaluate the schemas (core and packages) and
 /// build the server code; build the web app; open the database; run the pending migrations of core
@@ -155,16 +177,37 @@ fn add_dev_users(conn: &mut rusqlite::Connection, ids: &[UserId]) -> rusqlite::R
 ///
 /// The web build has no source maps. With `source_maps`, the maps are in the output and served at
 /// `/assets/*.map`: they hold the source text of every bundled client module, so that text becomes public.
-pub async fn serve(app_dir: &Path, data: &Path, port: u16, dev_users: &[UserId], source_maps: bool) -> anyhow::Result<()> {
+/// `source_maps` has no meaning with `prebuilt` (the directory has the maps that its manifest lists).
+pub async fn serve(
+    app_dir: &Path,
+    data: &Path,
+    port: u16,
+    dev_users: &[UserId],
+    source_maps: bool,
+    prebuilt: Option<&Path>,
+) -> anyhow::Result<()> {
     // First, before anything reads or writes the data directory; held until the process ends.
     let _lock = lock_data_dir(data)?;
     tracing::info!(data = %data.display(), "data directory locked");
+    // A directory that does not verify stops the start before anything is built: no fallback to a build.
+    let prebuilt_web = match prebuilt {
+        Some(dir) => Some(load_web(dir).await?),
+        None => None,
+    };
     let app = App::load(app_dir).await?;
     let bundle = build_server(&app).await?;
     let migrations = migrations_of(&app)?;
-    // The web output is inside the data directory, which the lock holds.
-    let web = data.join("web");
-    build_web(&app, &web, false, if source_maps { SourceMaps::Served } else { SourceMaps::None }).await?;
+    let (site, build_id, source) = match (prebuilt_web, prebuilt) {
+        (Some((site, build_id)), Some(dir)) => (site, build_id, format!("prebuilt {}", dir.display())),
+        _ => {
+            // The web output is inside the data directory, which the lock holds.
+            let web = data.join("web");
+            build_web(&app, &web, false, if source_maps { SourceMaps::Served } else { SourceMaps::None }).await?;
+            let (site, build_id) = load_web(&web).await?;
+            (site, build_id, "built now".to_string())
+        }
+    };
+    tracing::info!(%build_id, files = site.len(), %source, "web files ready");
 
     let hub = Hub::new();
     let (hooks, load_failure) = hooks::factory(bundle, HOOK_TIME_LIMIT);
@@ -210,10 +253,10 @@ pub async fn serve(app_dir: &Path, data: &Path, port: u16, dev_users: &[UserId],
         tokio::net::TcpListener::bind(("127.0.0.1", port)).await.with_context(|| format!("cannot listen on 127.0.0.1:{port}"))?;
     let url = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
     tracing::info!(%url, "listening");
-    let ready = serde_json::json!({"event": "ready", "url": url, "seq": seq});
+    let ready = serde_json::json!({"event": "ready", "url": url, "seq": seq, "buildId": build_id});
     println!("{ready}");
     std::io::stdout().flush()?;
-    axum::serve(listener, http::app_router(hub, web)).await?;
+    axum::serve(listener, http::app_router(hub, site)).await?;
     Ok(())
 }
 

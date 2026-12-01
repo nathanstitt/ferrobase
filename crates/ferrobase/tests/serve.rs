@@ -26,7 +26,7 @@ fn serve_gives_the_spa_for_a_route_and_404_for_a_missing_file() {
     let index = ureq::get(&format!("{}/", server.url)).call().unwrap().into_string().unwrap();
     assert!(index.contains("<script type=\"module\""));
     let route = ureq::get(&format!("{}/some/route", server.url)).call().unwrap();
-    assert_eq!(route.header("Cache-Control"), Some("no-store"));
+    assert_eq!(route.header("Cache-Control"), Some("no-cache"));
     assert_eq!(route.into_string().unwrap(), index);
     let missing = ureq::get(&format!("{}/assets/nope.js", server.url)).call();
     assert!(matches!(missing, Err(ureq::Error::Status(404, _))));
@@ -396,12 +396,13 @@ fn a_path_never_leaves_the_web_directory() {
 }
 
 #[test]
-fn only_the_index_page_is_marked_no_store() {
+fn the_index_page_is_no_cache_and_a_hashed_asset_is_immutable() {
     let (server, _data) = start();
     let index = ureq::get(&format!("{}/", server.url)).call().unwrap().into_string().unwrap();
     let script = index.split("src=\"").nth(1).unwrap().split('"').next().unwrap().to_string();
     let asset = ureq::get(&format!("{}{script}", server.url)).call().unwrap();
-    assert_eq!(asset.header("Cache-Control"), None);
+    assert_eq!(asset.header("Cache-Control"), Some("public, max-age=31536000, immutable"));
+    assert_eq!(ureq::get(&format!("{}/", server.url)).call().unwrap().header("Cache-Control"), Some("no-cache"));
 }
 
 #[tokio::test]

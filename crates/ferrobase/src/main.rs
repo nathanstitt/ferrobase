@@ -42,9 +42,15 @@ enum Command {
         #[arg(long = "dev-user", value_name = "ID", value_parser = parse_user_id)]
         dev_user: Vec<UserId>,
         /// Serve source maps at /assets/*.map. The maps hold the source text of every bundled client module:
-        /// that text becomes public to everyone who can reach the server. Off by default.
-        #[arg(long)]
+        /// that text becomes public to everyone who can reach the server. Off by default. Not with --prebuilt
+        /// (the maps of a prebuilt directory are those that its build.json lists).
+        #[arg(long, conflicts_with = "prebuilt")]
         source_maps: bool,
+        /// Serve the web app from this directory (made by `ferrobase build`) and build none. It covers the web
+        /// output only: --app is still read for the schema and the server code. The directory must match
+        /// its build.json exactly, or the server does not start. The server writes nothing there.
+        #[arg(long, value_name = "DIR")]
+        prebuilt: Option<PathBuf>,
     },
     /// Write, check, list and reverse migrations.
     Migrate {
@@ -228,13 +234,13 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
     let done = |()| Outcome { code: 0, stdout: String::new(), stderr: String::new() };
     match command {
         Command::Build { app, out } => ferrobase::build(&app, &out).await.map(done),
-        Command::Serve { app, data, port, insecure_dev_auth, dev_user, source_maps } => {
+        Command::Serve { app, data, port, insecure_dev_auth, dev_user, source_maps, prebuilt } => {
             if !insecure_dev_auth {
                 bail!(
                     "the thin slice has no authentication. Start with --insecure-dev-auth to accept an unverified user id from each client. Do not use it outside development."
                 );
             }
-            ferrobase::serve(&app, &data, port, &dev_user, source_maps).await.map(done)
+            ferrobase::serve(&app, &data, port, &dev_user, source_maps, prebuilt.as_deref()).await.map(done)
         }
         Command::Migrate { command } => match command {
             MigrateCommand::Generate { app, package, name, rename, allow_drop, backfill, allow_cast, allow_lossy, json, dry_run } => {

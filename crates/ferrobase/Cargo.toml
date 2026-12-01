@@ -19,6 +19,8 @@ ferrobase-sync = { path = "../ferrobase-sync" }
 ferrobase-build = { path = "../ferrobase-build" }
 ferrobase-migrate = { path = "../ferrobase-migrate" }
 rusqlite.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
 
 [dev-dependencies]
 rquickjs.workspace = true
