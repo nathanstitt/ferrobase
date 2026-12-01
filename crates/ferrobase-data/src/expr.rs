@@ -222,13 +222,58 @@ fn equal(a: &Scalar, b: &Scalar) -> bool {
 }
 
 /// SQL text and the values it binds, in the order the `?` marks appear.
-struct Sql {
-    text: String,
-    params: Vec<Scalar>,
+pub(crate) struct Sql {
+    /// The text, with a `?` for each value.
+    pub(crate) text: String,
+    /// The values, in the order of the `?` marks.
+    pub(crate) params: Vec<Scalar>,
+}
+
+/// Where the SQL of a `Field` operand reads the field's value.
+pub(crate) enum Columns<'a> {
+    /// The column, by its quoted name only: the query has one table.
+    Bare,
+    /// The column of the table with this alias: `r."owner"`.
+    Alias(&'a str),
+    /// A bound value: the field's value in this map, null when the map lacks it. For a candidate row
+    /// that is not in the table.
+    Bound(&'a BTreeMap<String, Scalar>),
+}
+
+impl Columns<'_> {
+    /// The SQL of the field `name`. The name must be a field of a validated schema: it goes into the text quoted.
+    pub(crate) fn field(&self, name: &str) -> Sql {
+        match self {
+            Columns::Bare => Sql::new(format!("\"{name}\""), vec![]),
+            Columns::Alias(alias) => Sql::new(format!("{alias}.\"{name}\""), vec![]),
+            Columns::Bound(values) => Sql::new("?", vec![values.get(name).cloned().unwrap_or(Scalar::Null)]),
+        }
+    }
+}
+
+/// The SQL of `eq` for two operands: the same kind (a number, text or null), and equal by `IS` with
+/// `BINARY` collation. It is 0 or 1, never NULL: null equals null, and values of different kinds are never equal.
+pub(crate) fn equal_sql(left: &Sql, right: &Sql) -> Sql {
+    comparison_sql(left, right, "({} = {} AND {} IS {})")
+}
+
+/// A comparison of two operands by a template; see `Expr::condition_sql`.
+fn comparison_sql(left: &Sql, right: &Sql, template: &str) -> Sql {
+    let (left_kind, right_kind) = (left.kind(), right.kind());
+    // SQLite takes a comparison's collation from an explicit COLLATE first, else from a column
+    // operand: without this, a column declared `COLLATE NOCASE` would compare case-blind here and
+    // by bytes in `eval`. Both sides get it, so neither side's column collation can win.
+    let (left, right) = (left.binary(), right.binary());
+    // An ordering template also needs the left kind a second time, to refuse null; it names the parts in this order.
+    if template.contains("'null'") {
+        join(template, &[&left_kind, &right_kind, &left_kind, &left, &right])
+    } else {
+        join(template, &[&left_kind, &right_kind, &left, &right])
+    }
 }
 
 impl Sql {
-    fn new(text: impl Into<String>, params: Vec<Scalar>) -> Self {
+    pub(crate) fn new(text: impl Into<String>, params: Vec<Scalar>) -> Self {
         Sql { text: text.into(), params }
     }
 
@@ -304,7 +349,7 @@ impl Expr {
     /// The shape rule: an operand is a field, a known user value or a literal; a condition is a comparison
     /// of two operands, an `in` of a field and at most `MAX_LITERALS` literals, or and/or/not of conditions.
     /// `eval` and `to_sql` rely on it.
-    fn check_shape(&self) -> Result<(), ExprError> {
+    pub(crate) fn check_shape(&self) -> Result<(), ExprError> {
         if self.node_count() > MAX_NODES {
             return Err(ExprError::TooLarge);
         }
@@ -453,13 +498,14 @@ impl Expr {
         if self.check_shape().is_err() {
             return ("(0)".to_string(), vec![]);
         }
-        let sql = self.condition_sql(user);
+        let sql = self.condition_sql(user, &Columns::Bare);
         (sql.text, sql.params)
     }
 
-    fn operand_sql(&self, user: &User) -> Sql {
+    /// The SQL of an operand: a field reads from `columns`; a user value and a literal are bound.
+    pub(crate) fn operand_sql(&self, user: &User, columns: &Columns<'_>) -> Sql {
         match self {
-            Expr::Field(name) => Sql::new(format!("\"{name}\""), vec![]),
+            Expr::Field(name) => columns.field(name),
             // `check_shape` refuses an unknown key, so the null is never used.
             Expr::User(key) => Sql::new("?", vec![user_value(key, user).unwrap_or(Scalar::Null)]),
             Expr::Value(value) => Sql::new("?", vec![value.clone()]),
@@ -467,29 +513,20 @@ impl Expr {
         }
     }
 
-    fn comparison_sql(a: &Expr, b: &Expr, user: &User, template: &str) -> Sql {
-        let (left, right) = (a.operand_sql(user), b.operand_sql(user));
-        let (left_kind, right_kind) = (left.kind(), right.kind());
-        // SQLite takes a comparison's collation from an explicit COLLATE first, else from a column
-        // operand: without this, a column declared `COLLATE NOCASE` would compare case-blind here and
-        // by bytes in `eval`. Both sides get it, so neither side's column collation can win.
-        let (left, right) = (left.binary(), right.binary());
-        // An ordering template also needs the left kind a second time, to refuse null; it names the parts in this order.
-        if template.contains("'null'") {
-            join(template, &[&left_kind, &right_kind, &left_kind, &left, &right])
-        } else {
-            join(template, &[&left_kind, &right_kind, &left, &right])
-        }
-    }
-
-    fn condition_sql(&self, user: &User) -> Sql {
+    /// The SQL of the condition, 0 or 1, with each field read from `columns`. The tree must pass `check_shape`.
+    pub(crate) fn condition_sql(&self, user: &User, columns: &Columns<'_>) -> Sql {
+        let operands = |a: &Expr, b: &Expr| (a.operand_sql(user, columns), b.operand_sql(user, columns));
         let ordered = |a: &Expr, b: &Expr, op: &str| {
             let template = format!("({{}} = {{}} AND {{}} <> 'null' AND {{}} {op} {{}})");
-            Expr::comparison_sql(a, b, user, &template)
+            let (left, right) = operands(a, b);
+            comparison_sql(&left, &right, &template)
         };
-        let equal = |a: &Expr, b: &Expr| Expr::comparison_sql(a, b, user, "({} = {} AND {} IS {})");
+        let equal = |a: &Expr, b: &Expr| {
+            let (left, right) = operands(a, b);
+            equal_sql(&left, &right)
+        };
         let list = |items: &[Expr], glue: &str| {
-            let parts: Vec<Sql> = items.iter().map(|item| item.condition_sql(user)).collect();
+            let parts: Vec<Sql> = items.iter().map(|item| item.condition_sql(user, columns)).collect();
             let text = parts.iter().map(|part| part.text.as_str()).collect::<Vec<_>>().join(glue);
             Sql::new(format!("({text})"), parts.into_iter().flat_map(|part| part.params).collect())
         };
@@ -515,7 +552,7 @@ impl Expr {
             Expr::And(items) => list(items, " AND "),
             Expr::Or(items) => list(items, " OR "),
             Expr::Not(inner) => {
-                let inner = inner.condition_sql(user);
+                let inner = inner.condition_sql(user, columns);
                 Sql::new(format!("(NOT {})", inner.text), inner.params)
             }
             Expr::Field(_) | Expr::User(_) | Expr::Value(_) => Sql::new("(0)", vec![]),

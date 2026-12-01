@@ -161,7 +161,7 @@ pub enum QueryError {
     Storage(String),
 }
 
-/// The message of `QueryError::Unsupported` and `WriteError::Unsupported`.
+/// The message of `QueryError::Unsupported`.
 const UNSUPPORTED: &str = "a rule with exists is not supported yet";
 
 impl QueryError {
@@ -269,14 +269,6 @@ pub enum WriteError {
         /// The `id` that is taken.
         id: RowId,
     },
-    /// The rule for this kind of write has an `exists`, which this version cannot evaluate yet. Its code is `storage`.
-    #[error("collection \"{collection}\": the {op} rule has exists; {UNSUPPORTED}")]
-    Unsupported {
-        /// The collection.
-        collection: CollectionName,
-        /// The rule: `create`, `update` or `delete`.
-        op: &'static str,
-    },
     /// SQLite failed, or the writer thread stopped; the text holds the cause.
     #[error("storage error: {0}")]
     Storage(String),
@@ -294,7 +286,7 @@ impl WriteError {
             WriteError::HookTimeout => "hook_timeout",
             WriteError::NotFound { .. } => "not_found",
             WriteError::Conflict { .. } | WriteError::Referenced { .. } => "conflict",
-            WriteError::Unsupported { .. } | WriteError::Storage(_) => "storage",
+            WriteError::Storage(_) => "storage",
         }
     }
 }
@@ -411,14 +403,42 @@ fn run_hook(call: impl FnOnce() -> Result<Row, HookError>) -> Result<Row, WriteE
     }
 }
 
-/// A missing rule denies. A rule with `exists` is refused as unsupported: it is never taken as "allow".
-fn allow(collection: &CollectionName, op: &'static str, rule: Option<&RowRule>, row: &Row, user: &User) -> Result<(), WriteError> {
-    let denied = || WriteError::RuleDenied { collection: collection.clone(), op };
-    match rule.map(RowRule::pure) {
-        None => Err(denied()),
-        Some(None) => Err(WriteError::Unsupported { collection: collection.clone(), op }),
-        Some(Some(rule)) if rule.eval(row, user) => Ok(()),
-        Some(Some(_)) => Err(denied()),
+/// Whether `rule` allows `row` for `user`. A pure rule is evaluated in memory and runs no query. A rule
+/// with `exists` runs one `SELECT` on `conn` (the write's transaction), with the row's fields as bound
+/// values (`RowRule::to_candidate_sql`): its `exists` read the tables as the batch has left them so far,
+/// with the batch's earlier ops applied and this op not yet. A SQLite failure is `storage`.
+fn rule_passes(conn: &Connection, schema: &Schema, rule: &RowRule, user: &User, row: &Row) -> Result<bool, WriteError> {
+    match rule {
+        RowRule::Pure(expr) => Ok(expr.eval(row, user)),
+        RowRule::WithExists(_) => {
+            let (condition, params) = rule.to_candidate_sql(schema, user, row);
+            // The text depends only on the rule, so the cached statement serves each check of it.
+            let value: Option<i64> = conn
+                .prepare_cached(&format!("SELECT {condition}"))
+                .and_then(|mut statement| statement.query_row(rusqlite::params_from_iter(params.iter()), |r| r.get(0)))
+                .map_err(write_storage)?;
+            match value {
+                Some(1) => Ok(true),
+                Some(0) => Ok(false),
+                other => Err(WriteError::Storage(format!("a rule condition gave {other:?}, not 0 or 1"))),
+            }
+        }
+    }
+}
+
+/// A missing rule denies; else the rule must pass for `row` (`rule_passes`).
+fn allow(
+    conn: &Connection,
+    schema: &Schema,
+    collection: &CollectionName,
+    op: &'static str,
+    rule: Option<&RowRule>,
+    row: &Row,
+    user: &User,
+) -> Result<(), WriteError> {
+    match rule {
+        Some(rule) if rule_passes(conn, schema, rule, user, row)? => Ok(()),
+        Some(_) | None => Err(WriteError::RuleDenied { collection: collection.clone(), op }),
     }
 }
 
@@ -652,7 +672,9 @@ fn apply(conn: &Connection, schema: &Schema, hooks: &mut dyn Hooks, user: &User,
             let spec = unknown(schema, &collection)?;
             apply_defaults(spec, &mut row);
             normalize(spec, &mut row);
-            allow(&collection, "create", spec.rules.create.as_ref(), &row, user)?;
+            // The create rule sees the new row after defaults and normalization, before the hook and before
+            // it is stored: an `exists` reads the batch's earlier ops, and one on this table does not see this row.
+            allow(conn, schema, &collection, "create", spec.rules.create.as_ref(), &row, user)?;
             check_types(&collection, spec, &row, true)?;
             let id = id_text(&row);
             let mut row = run_hook(|| hooks.before_create(&collection, row))?;
@@ -669,7 +691,8 @@ fn apply(conn: &Connection, schema: &Schema, hooks: &mut dyn Hooks, user: &User,
             let spec = unknown(schema, &collection)?;
             let old = read_row(conn, &collection, spec, &id)?
                 .ok_or_else(|| WriteError::NotFound { collection: collection.clone(), id: id.clone() })?;
-            allow(&collection, "update", spec.rules.update.as_ref(), &old, user)?;
+            // First on the stored row: the user must be allowed to change the row as it is.
+            allow(conn, schema, &collection, "update", spec.rules.update.as_ref(), &old, user)?;
             if set.contains_key("id") {
                 return Err(WriteError::InvalidRow { collection, message: "field \"id\" cannot be changed".into() });
             }
@@ -678,8 +701,9 @@ fn apply(conn: &Connection, schema: &Schema, hooks: &mut dyn Hooks, user: &User,
             let mut new = old.clone();
             new.remove("_version");
             new.extend(set);
-            // Checked on the merged row too: otherwise a user could give a row away.
-            allow(&collection, "update", spec.rules.update.as_ref(), &new, user)?;
+            // Checked on the merged row too, before the hook: otherwise a user could give a row away. The
+            // table still holds the old version of this row, and an `exists` on this table sees that version.
+            allow(conn, schema, &collection, "update", spec.rules.update.as_ref(), &new, user)?;
             let mut new = run_hook(|| hooks.before_update(&collection, new, &old))?;
             normalize(spec, &mut new);
             check_types(&collection, spec, &new, true)?;
@@ -693,8 +717,8 @@ fn apply(conn: &Connection, schema: &Schema, hooks: &mut dyn Hooks, user: &User,
             let spec = unknown(schema, &collection)?;
             let old = read_row(conn, &collection, spec, &id)?
                 .ok_or_else(|| WriteError::NotFound { collection: collection.clone(), id: id.clone() })?;
-            // Only the named row's rule: see `Op::Delete`.
-            allow(&collection, "delete", spec.rules.delete.as_ref(), &old, user)?;
+            // Only the named row's rule, on the stored row before the delete and before its cascades: see `Op::Delete`.
+            allow(conn, schema, &collection, "delete", spec.rules.delete.as_ref(), &old, user)?;
             let start = feed.capture.recorded();
             // A `restrict` failure ends the batch here; its rollback undoes the statement's actions.
             delete_row(conn, &collection, &id)?;

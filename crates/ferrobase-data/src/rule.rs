@@ -21,6 +21,9 @@ pub const MAX_EXISTS: usize = 4;
 /// The most pairs that one `exists` can have.
 pub const MAX_PAIRS: usize = 8;
 
+/// The alias that a query must give the rule's own table for `RowRule::to_sql`: `FROM "<table>" AS r`.
+pub const ROW_ALIAS: &str = "r";
+
 /// A value of the calling user that an `exists` pair can compare.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -80,7 +83,7 @@ pub enum RowRule {
 
 impl RuleTree {
     /// The `exists` nodes, in tree order.
-    fn exists_nodes(&self) -> Vec<&Exists> {
+    pub(crate) fn exists_nodes(&self) -> Vec<&Exists> {
         match self {
             RuleTree::Condition(_) => Vec::new(),
             RuleTree::Exists(exists) => vec![exists],
@@ -90,7 +93,7 @@ impl RuleTree {
     }
 
     /// The nodes, as `Expr` counts them; an `exists` is 1 node and 3 for each pair (an `eq` of two operands).
-    fn node_count(&self) -> usize {
+    pub(crate) fn node_count(&self) -> usize {
         match self {
             RuleTree::Condition(expr) => expr.node_count(),
             RuleTree::Exists(exists) => 1 + 3 * exists.pairs.len(),
@@ -111,7 +114,7 @@ impl RuleTree {
     }
 
     /// Each pure condition of the tree.
-    fn conditions(&self) -> Vec<&Expr> {
+    pub(crate) fn conditions(&self) -> Vec<&Expr> {
         match self {
             RuleTree::Condition(expr) => vec![expr],
             RuleTree::Exists(_) => Vec::new(),
