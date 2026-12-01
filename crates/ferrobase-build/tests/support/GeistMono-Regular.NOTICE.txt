@@ -1,0 +1,4 @@
+GeistMono-Regular.woff2 is the Geist Mono font by Vercel (copyright Vercel, in collaboration with
+basement.studio), under the SIL Open Font License 1.1: https://openfontlicense.org/
+The generated proof app (generate_app.rs) uses it as its one real font file, so that a browser test
+can check that the font loads and decodes.

@@ -1,0 +1,88 @@
+//! The numbers of the web build for a generated app of 300 routes (design 5a, section 9). The test is
+//! ignored: run it with `cargo test --release -p ferrobase --test build_numbers -- --ignored --nocapture`.
+//! It runs the real binary, so each build is a new process, and it prints the numbers. It asserts
+//! correctness only: both builds succeed, the two outputs are the same bytes, and the manifest verifies.
+#[path = "../../ferrobase-build/tests/support/generate_app.rs"]
+mod generate_app;
+
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    process::Command,
+    time::Instant,
+};
+
+use serde_json::Value;
+
+const ROUTES: usize = 300;
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn read_tree(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    let mut files = BTreeMap::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(next) = stack.pop() {
+        for entry in std::fs::read_dir(next).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                files.insert(path.strip_prefix(dir).unwrap().to_string_lossy().into_owned(), std::fs::read(&path).unwrap());
+            }
+        }
+    }
+    files
+}
+
+/// One build in a new process, with an empty environment and an empty `PATH`: the wall time and the JSON.
+fn build(app: &Path, out: &Path, empty_path: &Path) -> (std::time::Duration, Value) {
+    let started = Instant::now();
+    let output = Command::new(env!("CARGO_BIN_EXE_ferrobase"))
+        .args(["build", "--app"])
+        .arg(app)
+        .arg("--out")
+        .arg(out)
+        .arg("--json")
+        .env_clear()
+        .env("PATH", empty_path)
+        .output()
+        .unwrap();
+    let wall = started.elapsed();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    (wall, serde_json::from_slice(&output.stdout).unwrap())
+}
+
+#[test]
+#[ignore = "prints numbers for a 300-route build; run with --ignored in release mode"]
+fn the_build_of_300_routes_prints_its_numbers() {
+    let work = tempfile::tempdir().unwrap();
+    let empty_path = tempfile::tempdir().unwrap();
+    let app = work.path().join("app");
+    generate_app::generate_app(&app, &generate_app::Spec { routes: ROUTES, seed: 1 }).unwrap();
+    generate_app::link_node_modules(&app, &repo_root()).unwrap();
+    let (out_a, out_b) = (work.path().join("out-a"), work.path().join("out-b"));
+
+    let (cold_wall, cold) = build(&app, &out_a, empty_path.path());
+    let (second_wall, second) = build(&app, &out_b, empty_path.path());
+    assert_eq!(read_tree(&out_a), read_tree(&out_b), "two builds of one app give different bytes");
+
+    let started = Instant::now();
+    let manifest = ferrobase_build::read_manifest(&out_a).expect("the manifest verifies");
+    let read_manifest = started.elapsed();
+
+    let chunks = manifest.files.keys().filter(|name| name.ends_with(".js")).count();
+    let total: u64 = manifest.files.values().map(|f| f.bytes).sum();
+    let entry = manifest.files[&manifest.entry].bytes;
+    let mb = |bytes: u64| format!("{} KiB", bytes / 1024);
+    println!("routes: {ROUTES} pages (from {} route entries in the manifest)", manifest.routes.len());
+    println!("cold build (new process, first run): {} ms in the command, {} ms wall", cold["durationMs"], cold_wall.as_millis());
+    println!("second build (new process): {} ms in the command, {} ms wall", second["durationMs"], second_wall.as_millis());
+    println!("peak memory (resident, cold build): {}", cold["peakMemoryBytes"].as_u64().map_or("not given".into(), mb));
+    println!("peak memory (resident, second build): {}", second["peakMemoryBytes"].as_u64().map_or("not given".into(), mb));
+    println!("chunks (.js files): {chunks}");
+    println!("total output: {total} bytes in {} files ({})", manifest.files.len(), mb(total));
+    println!("entry chunk: {entry} bytes");
+    println!("read_manifest: {} ms", read_manifest.as_millis());
+}

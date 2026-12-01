@@ -37,6 +37,11 @@ jobs:
               working-directory: crates/ferrobase-build/tests/fixture-uniwind
             - run: cargo test --workspace
             - run: cargo build --release -p ferrobase
+            # The web build of a generated app of 300 routes (new process for each build): prints the times, the peak memory
+            # and the sizes; fails on an error (a failed build, or two builds with different bytes), never on a number.
+            # It needs the node_modules of example/ and of the uniwind fixture (installed above).
+            - name: web-build-numbers
+              run: cargo test --release -p ferrobase --test build_numbers -- --ignored --nocapture
             # The migration files of each package of the example must give the tables that its schema.ts wants.
             - run: ./target/release/ferrobase migrate check --app example
             - run: pnpm exec tsc --noEmit
