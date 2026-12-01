@@ -36,12 +36,25 @@
 //!   `stripGroupSegmentsFromPath`); `index` as the last part is the directory's own route; `[name]` is a
 //!   dynamic segment and `[...name]` a catch-all (`matchDynamicName`). Slot (`@name`) and intercept
 //!   (`(.)name`) segments are kept as written in the pattern; One resolves them at run time.
-//! - Two files for one route with one platform specificity are an error in One's development mode and
-//!   "the first one wins" in production (`getDirectoryTree`, lines 236 to 298). The scanner refuses
-//!   them always. It is stricter than One in two cases where One accepts files with different route
-//!   names that match the same URL: `notes.tsx` with `notes/index.tsx`, and one name in two groups,
-//!   `(a)/x.tsx` with `(b)/x.tsx`. It also refuses two dynamic names in one place, `[id].tsx` with
-//!   `[slug].tsx`, because no URL can choose between them.
+//! - One route of One's router is the path under `app/` with its groups, without the extension and
+//!   the render-mode suffixes (`getFileMeta`, `removeSupportedExtensions`). Two files for one route
+//!   with one platform specificity (`x.ts` and `x.tsx`, `about.tsx` and `about+ssg.tsx`, `_layout.tsx`
+//!   and `_layout+ssg.tsx`) are an error in One's development mode and "the first one wins" in
+//!   production (`getDirectoryTree`, lines 236 to 298). The scanner refuses them always
+//!   (`BuildError::RouteConflict`), as One's development mode does.
+//! - A page beside a directory of the same name that has an index page (`notes.tsx` and
+//!   `notes/index.tsx`) or a layout (`notes.tsx` and `notes/_layout.tsx`) builds with One, but One's
+//!   router throws on every page at run time ("Found conflicting screens with the same pattern",
+//!   `one/src/fork/getStateFromPath.ts`, line 345; "A navigator cannot contain multiple 'Screen'
+//!   components with the same name"; both seen in a browser). The scanner refuses them
+//!   (`BuildError::RouteConflict`). `notes.tsx` beside `notes/other.tsx` is two URLs and is accepted.
+//! - Different routes for the same URLs are accepted, as One accepts them, and each file has its own
+//!   chunk: one name in two groups (`(a)/x.tsx` and `(b)/x.tsx`), a `+not-found` in a group beside the
+//!   root one, two dynamic names in one place (`[id].tsx` and `[slug].tsx`). Their keys are in the
+//!   table in the order of One's glob (Vite sorts the files), so One's router decides which one a URL
+//!   opens; with One 2.24.0 a URL opens the first file of the pair in that order, and
+//!   `e2e/routes.spec.ts` pins that. The other file is never opened by a URL, so each pair gives a
+//!   warning that names both. `Route::route` tells such routes apart.
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -68,6 +81,11 @@ pub struct Route {
     /// Groups, `index`, the extension and the render-mode and platform suffixes are not in it.
     /// A layout's pattern is its directory and keeps its groups: `/`, `/notes`, `/(tabs)`.
     pub pattern: String,
+    /// One's name of the route, unique in the app: the path under `app/` with its groups, without
+    /// the extension and the render-mode and platform suffixes, with `/` first: `/(a)/x`,
+    /// `/notes/index`, `/notes/[id]`, `/notes/_layout`. Several routes may share a `pattern`
+    /// (`/(a)/x` and `/(b)/x` are both `/x`); this key tells them apart, for the manifest too.
+    pub route: String,
     /// The file that the web loads, relative to the app directory with `/`: `app/notes/[id].tsx`.
     pub file: PathBuf,
     /// Page, layout or not-found.
@@ -237,8 +255,8 @@ fn route_glob(app: &Path) -> Result<Vec<String>, BuildError> {
 /// # Errors
 ///
 /// `app/` that cannot be read (`BuildError::Io`); a file that One refuses
-/// (`BuildError::InvalidRouteFile`); two files for one route (`BuildError::RouteConflict`) or for the
-/// same URLs (`BuildError::DynamicRouteConflict`); a `.web` file without its plain sibling
+/// (`BuildError::InvalidRouteFile`); two files for one route of One's router
+/// (`BuildError::RouteConflict`); a `.web` file without its plain sibling
 /// (`BuildError::MissingPlatformFallback`).
 pub fn scan_routes(app: &Path) -> Result<RouteScan, BuildError> {
     let mut warnings = Vec::new();
@@ -299,27 +317,73 @@ pub fn scan_routes(app: &Path) -> Result<RouteScan, BuildError> {
                 wrapping.push(layout.clone());
             }
         }
-        routes.push(Route { pattern, file: PathBuf::from(file), kind, layouts: wrapping, fallback: fallback.map(PathBuf::from) });
+        let route = format!("/{route}");
+        routes.push(Route { pattern, route, file: PathBuf::from(file), kind, layouts: wrapping, fallback: fallback.map(PathBuf::from) });
     }
     routes.sort_by(|a, b| (a.pattern.as_bytes(), a.kind, &a.file).cmp(&(b.pattern.as_bytes(), b.kind, &b.file)));
-    check_conflicts(&routes)?;
+    check_screens(&routes)?;
+    warnings.extend(shared_url_warnings(&routes));
     Ok(RouteScan { routes, warnings })
 }
 
-/// Two pages (or two not-found routes) with one pattern, or with patterns that differ only in their dynamic names.
-fn check_conflicts(routes: &[Route]) -> Result<(), BuildError> {
-    let mut seen: BTreeMap<(RouteKind, String), &Route> = BTreeMap::new();
+/// The name of a route's screen in its navigator, as One gives it: a page's route key without a
+/// last `/index`, a layout's directory. Groups stay: `(a)/x` and `(b)/x` are two screens.
+fn screen(route: &Route) -> &str {
+    let key = route.route.as_str();
+    let key = if route.kind == RouteKind::Layout { key.strip_suffix("_layout").unwrap_or(key) } else { key };
+    let key = key.strip_suffix("index").filter(|k| k.ends_with('/')).unwrap_or(key);
+    if key.len() > 1 { key.strip_suffix('/').unwrap_or(key) } else { key }
+}
+
+/// Files that One's router refuses at run time, on every page (checked in a browser with One
+/// 2.24.0): a page beside a directory with an index page, `notes.tsx` and `notes/index.tsx` ("Found
+/// conflicting screens with the same pattern", `one/src/fork/getStateFromPath.ts`, line 345), and a
+/// page beside a directory with a layout, `notes.tsx` and `notes/_layout.tsx` ("A navigator cannot
+/// contain multiple 'Screen' components with the same name", React Navigation).
+fn check_screens(routes: &[Route]) -> Result<(), BuildError> {
+    let mut pages: BTreeMap<&str, &Route> = BTreeMap::new();
     for route in routes.iter().filter(|r| r.kind != RouteKind::Layout) {
-        if let Some(first) = seen.insert((route.kind, shape(&route.pattern)), route) {
-            let (first_file, second) = (first.file.to_string_lossy().into_owned(), route.file.to_string_lossy().into_owned());
-            return Err(if first.pattern == route.pattern {
-                BuildError::RouteConflict { pattern: route.pattern.clone(), first: first_file, second }
-            } else {
-                BuildError::DynamicRouteConflict { pattern: first.pattern.clone(), first: first_file, second }
-            });
+        if let Some(first) = pages.insert(screen(route), route) {
+            return Err(conflict(first, route));
+        }
+    }
+    for layout in routes.iter().filter(|r| r.kind == RouteKind::Layout) {
+        // The index page of the layout's own directory is its child, not a second screen.
+        if let Some(page) = pages.get(screen(layout)).filter(|p| !p.route.ends_with("/index")) {
+            return Err(conflict(layout, page));
         }
     }
     Ok(())
+}
+
+fn conflict(first: &Route, second: &Route) -> BuildError {
+    let pattern = if second.kind == RouteKind::Layout { first.pattern.clone() } else { second.pattern.clone() };
+    BuildError::RouteConflict { pattern, first: first.file.display().to_string(), second: second.file.display().to_string() }
+}
+
+/// A warning for each two pages (or not-found routes) that match the same URLs: the same pattern
+/// in two groups (`(a)/x` and `(b)/x`), or patterns that differ only in the names of their dynamic
+/// segments (`/notes/[id]` and `/notes/[slug]`). One accepts both, and a URL always opens the same
+/// one of them (`e2e/routes.spec.ts` pins which).
+fn shared_url_warnings(routes: &[Route]) -> Vec<String> {
+    let mut by_shape: BTreeMap<(RouteKind, String), Vec<&Route>> = BTreeMap::new();
+    for route in routes.iter().filter(|r| r.kind != RouteKind::Layout) {
+        by_shape.entry((route.kind, shape(&route.pattern))).or_default().push(route);
+    }
+    let mut warnings = Vec::new();
+    for mut group in by_shape.into_values() {
+        group.sort_by(|a, b| a.file.cmp(&b.file));
+        let Some((first, rest)) = group.split_first() else { continue };
+        for other in rest {
+            warnings.push(format!(
+                "{} and {}: both match the URLs of {}; a URL opens only one of them",
+                first.file.display(),
+                other.file.display(),
+                first.pattern
+            ));
+        }
+    }
+    warnings
 }
 
 fn json_string(text: &str) -> String {
@@ -377,7 +441,7 @@ mod tests {
     use super::*;
 
     fn route(pattern: &str, kind: RouteKind) -> Route {
-        Route { pattern: pattern.into(), file: PathBuf::new(), kind, layouts: Vec::new(), fallback: None }
+        Route { pattern: pattern.into(), route: String::new(), file: PathBuf::new(), kind, layouts: Vec::new(), fallback: None }
     }
 
     #[test]

@@ -37,22 +37,14 @@ pub enum BuildError {
     /// Rolldown failed or warned of an unresolved import or a missing export.
     #[error("server bundle failed: {0}")]
     ServerBundle(String),
-    /// Two route files give the same URL pattern, for example `app/notes.tsx` and `app/notes/index.tsx`,
-    /// or `app/(a)/x.tsx` and `app/(b)/x.tsx`, or two layouts of one directory.
+    /// Two route files that One's router cannot hold together: one route with other extensions or
+    /// render-mode suffixes (`app/x.ts` and `app/x.tsx`, `app/about.tsx` and `app/about+ssg.tsx`, two
+    /// layouts of one directory; One's development mode refuses them), or a page beside a directory
+    /// of the same name with an index page or a layout (`app/notes.tsx` and `app/notes/index.tsx` or
+    /// `app/notes/_layout.tsx`; One's router throws on every page at run time).
     #[error("the route files {first} and {second} are both the route {pattern}; remove or rename one of them")]
     RouteConflict {
         /// The pattern of both files.
-        pattern: String,
-        /// The first file, relative to the app.
-        first: String,
-        /// The second file, relative to the app.
-        second: String,
-    },
-    /// Two route files differ only in the names of their dynamic segments, for example
-    /// `app/notes/[id].tsx` and `app/notes/[slug].tsx`: no URL can choose between them.
-    #[error("the route files {first} and {second} match the same URLs ({pattern}); use one name for the dynamic segment")]
-    DynamicRouteConflict {
-        /// The pattern of the first file.
         pattern: String,
         /// The first file, relative to the app.
         first: String,
@@ -74,15 +66,6 @@ pub enum BuildError {
         file: String,
         /// The file that must exist, relative to the app.
         fallback: String,
-    },
-    /// A route file exports no component: no default export and no export whose name starts with
-    /// a capital letter (One's rule, `one/src/utils/getPageExport.ts`).
-    #[error(
-        "the route file {file} exports no component: every .ts and .tsx file under app/ is a route; give it a default export, or move it out of app/"
-    )]
-    RouteWithoutComponent {
-        /// The file, relative to the app.
-        file: String,
     },
     /// Web code imports a package's `server.ts` or the `ferrobase:server` module.
     #[error("{importer} imports {import}: server code cannot be imported by the app (it runs on the server only)")]

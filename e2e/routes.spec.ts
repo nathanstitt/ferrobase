@@ -143,3 +143,24 @@ for (const [path, texts, absent] of directLoads) {
         expect(errors).toEqual([])
     })
 }
+
+// Two route files for the same URLs, which One accepts: one name in two groups, and two dynamic
+// names in one directory. The table gives One the keys of its own glob, so One's router chooses;
+// these tests pin its choice (the first file of each pair), so that a One upgrade that changes it
+// fails here. The build warns that the other file is never opened by a URL.
+const sharedUrls: [string, string, string][] = [
+    ['/twin', 'MARKER_TWIN_A', 'MARKER_TWIN_B'],
+    ['/items/5', 'MARKER_ITEM_ID', 'MARKER_ITEM_SLUG'],
+]
+
+for (const [path, shown, hidden] of sharedUrls) {
+    test(`One opens one route of the two for ${path}`, async ({ page }) => {
+        const { requested, errors, failed } = watch(page)
+        await page.goto(`${base}${path}`)
+        await expect(page.getByText(shown)).toBeVisible()
+        await expect(page.getByText(hidden)).toHaveCount(0)
+        expect(requested).not.toContain(chunkWith(hidden))
+        expect(failed).toEqual([])
+        expect(errors).toEqual([])
+    })
+}

@@ -102,6 +102,7 @@ fn a_web_file_wins_and_keeps_its_platform_free_sibling() {
     let routes = scan_routes(dir.path()).unwrap().routes;
     assert_eq!(rows(&routes), [row("/", "app/index.web.tsx", Page, &[])]);
     assert_eq!(routes[0].fallback.as_deref(), Some(Path::new("app/index.tsx")));
+    assert_eq!(routes[0].route, "/index");
     // One's router needs both keys (it picks the .web one, and it throws without the plain one).
     let module = route_table_module(&routes);
     assert!(module.contains("\"/app/index.web.tsx\": () => import(\"./app/index.web.tsx\")"), "{module}");
@@ -141,33 +142,52 @@ fn files_that_ones_router_refuses_are_errors() {
 }
 
 #[test]
-fn two_files_for_one_pattern_are_an_error_that_names_both() {
+fn routes_that_one_accepts_for_one_url_are_accepted_with_a_warning_and_their_own_route_keys() {
+    // One renders these; e2e/routes.spec.ts shows that a URL opens only the first of each pair.
+    for (files, pattern, keys) in [
+        (["app/(a)/x.tsx", "app/(b)/x.tsx"], "/x", ["/(a)/x", "/(b)/x"]),
+        (["app/(site)/+not-found.tsx", "app/+not-found.tsx"], "/+not-found", ["/(site)/+not-found", "/+not-found"]),
+        (["app/notes/[id].tsx", "app/notes/[slug].tsx"], "/notes/[id]", ["/notes/[id]", "/notes/[slug]"]),
+        (["app/f/[...a].tsx", "app/f/[...b].tsx"], "/f/[...a]", ["/f/[...a]", "/f/[...b]"]),
+    ] {
+        let dir = tree(&files);
+        let scanned = scan_routes(dir.path()).unwrap();
+        assert_eq!(
+            scanned.warnings,
+            [format!("{} and {}: both match the URLs of {pattern}; a URL opens only one of them", files[0], files[1])],
+            "{files:?}"
+        );
+        let mut route_keys: Vec<&str> = scanned.routes.iter().map(|r| r.route.as_str()).collect();
+        route_keys.sort_unstable();
+        assert_eq!(route_keys, keys, "{files:?}");
+        // Both files are in the table, in the order of One's glob, so One's own sort decides.
+        let module = route_table_module(&scanned.routes);
+        let at: Vec<usize> = files.iter().map(|f| module.find(&format!("\"/{f}\": () => import(")).expect(f)).collect();
+        assert!(at[0] < at[1], "{module}");
+    }
+    // A page beside a directory with other pages and no layout: two URLs, no warning.
+    let dir = tree(&["app/notes.tsx", "app/notes/other.tsx"]);
+    let scanned = scan_routes(dir.path()).unwrap();
+    assert!(scanned.warnings.is_empty(), "{:?}", scanned.warnings);
+    assert_eq!(scanned.routes.len(), 2);
+}
+
+#[test]
+fn two_files_for_one_screen_of_one_are_an_error_that_names_both() {
     for (files, pattern) in [
-        (["app/notes.tsx", "app/notes/index.tsx"], "/notes"),
-        (["app/(a)/x.tsx", "app/(b)/x.tsx"], "/x"),
-        (["app/about.tsx", "app/about+ssg.tsx"], "/about"),
-        (["app/_layout.tsx", "app/_layout+ssg.tsx"], "/"),
-        (["app/+not-found.tsx", "app/(site)/+not-found.tsx"], "/+not-found"),
+        // One route of One's directory tree (`getDirectoryTree`): its dev mode refuses them.
+        (vec!["app/x.ts", "app/x.tsx"], "/x"),
+        (vec!["app/about.tsx", "app/about+ssg.tsx"], "/about"),
+        (vec!["app/(a)/about.tsx", "app/(a)/about+spa.tsx"], "/about"),
+        (vec!["app/_layout.tsx", "app/_layout+ssg.tsx"], "/"),
+        // One screen name or pattern twice in a navigator: One's router throws at run time, on every page.
+        (vec!["app/notes.tsx", "app/notes/index.tsx"], "/notes"),
+        (vec!["app/notes.tsx", "app/notes/_layout.tsx", "app/notes/other.tsx"], "/notes"),
     ] {
         let error = scan_error(&files);
         let BuildError::RouteConflict { pattern: p, first, second } = &error else { panic!("{files:?}: {error}") };
         assert_eq!(p, pattern, "{files:?}");
-        let mut named = [first.as_str(), second.as_str()];
-        named.sort_unstable();
-        let mut expected = files;
-        expected.sort_unstable();
-        assert_eq!(named, expected, "{error}");
-    }
-}
-
-#[test]
-fn a_dynamic_segment_conflict_is_an_error_that_names_both() {
-    for files in [["app/notes/[id].tsx", "app/notes/[slug].tsx"], ["app/f/[...a].tsx", "app/f/[...b].tsx"]] {
-        let error = scan_error(&files);
-        let BuildError::DynamicRouteConflict { first, second, .. } = &error else { panic!("{files:?}: {error}") };
-        let mut named = [first.as_str(), second.as_str()];
-        named.sort_unstable();
-        assert_eq!(named, files, "{error}");
+        assert!(files.contains(&first.as_str()) && files.contains(&second.as_str()) && first != second, "{files:?}: {error}");
     }
 }
 
@@ -271,6 +291,11 @@ async fn each_route_has_a_named_chunk_and_shared_code_is_in_a_shared_chunk() {
         ("MARKER_NOT_FOUND", "assets/route-not-found-"),
         ("MARKER_PLATFORM_WEB", "assets/route-platform-"),
         ("MARKER_PLATFORM_DEFAULT", "assets/route-platform-"),
+        // Routes that share a URL: each file has its own chunk; the names share the prefix.
+        ("MARKER_TWIN_A", "assets/route-twin-"),
+        ("MARKER_TWIN_B", "assets/route-twin-"),
+        ("MARKER_ITEM_ID", "assets/route-items-id-"),
+        ("MARKER_ITEM_SLUG", "assets/route-items-slug-"),
     ] {
         assert!(!entry.1.contains(marker), "the entry chunk {} has the code of {marker} ({entries:?})", entry.0);
         let holders = built.holders(marker);
@@ -354,18 +379,22 @@ async fn importing_server_code_from_the_app_is_a_build_error_that_names_the_impo
 }
 
 #[tokio::test]
-async fn a_route_file_without_a_component_is_a_build_error() {
+async fn a_route_file_without_a_component_is_a_warning() {
     let app = app_with(&[
         ("app/index.tsx", "export default function Page() { return null }\n"),
         ("app/helpers.ts", "export const twice = (n: number) => n * 2\n"),
     ]);
     let out = tempfile::tempdir().unwrap();
-    let error = ferrobase_build::build_web(app.path(), out.path(), false).await.unwrap_err();
-    assert!(matches!(&error, BuildError::RouteWithoutComponent { file } if file == "app/helpers.ts"), "{error}");
+    let output = ferrobase_build::build_web(app.path(), out.path(), false).await.unwrap();
+    assert_eq!(
+        output.warnings,
+        ["the route file app/helpers.ts exports no component; One renders nothing for it. Move helpers out of app/"]
+    );
 
     // One also takes the first export whose name starts with a capital letter.
     let app = app_with(&[("app/index.tsx", "export function Page() { return null }\n")]);
-    ferrobase_build::build_web(app.path(), out.path(), false).await.unwrap();
+    let output = ferrobase_build::build_web(app.path(), out.path(), false).await.unwrap();
+    assert!(output.warnings.is_empty(), "{:?}", output.warnings);
 }
 
 #[tokio::test]

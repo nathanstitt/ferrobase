@@ -401,9 +401,10 @@ fn has_component(exports: &[impl AsRef<str>]) -> bool {
     })
 }
 
-/// Each route file that the web loads must export a component; its chunk's export list says so. A
-/// `.web` file's plain sibling is not checked: the web never loads it.
-fn check_components(app: &Path, scan: &RouteScan, output: &[Output]) -> Result<(), BuildError> {
+/// A warning for each route file that the web loads and that exports no component (its chunk's
+/// export list says so): One renders nothing for it. A `.web` file's plain sibling is not checked:
+/// the web never loads it.
+fn component_warnings(app: &Path, scan: &RouteScan, output: &[Output]) -> Vec<String> {
     let routes: BTreeMap<String, String> =
         scan.routes.iter().map(|r| (app.join(&r.file).display().to_string(), r.file.to_string_lossy().replace('\\', "/"))).collect();
     let mut missing: Vec<&String> = output
@@ -416,10 +417,10 @@ fn check_components(app: &Path, scan: &RouteScan, output: &[Output]) -> Result<(
         .filter_map(|chunk| chunk.facade_module_id.as_ref().and_then(|id| routes.get(id.as_str())))
         .collect();
     missing.sort();
-    match missing.first() {
-        Some(file) => Err(BuildError::RouteWithoutComponent { file: (*file).clone() }),
-        None => Ok(()),
-    }
+    missing
+        .into_iter()
+        .map(|file| format!("the route file {file} exports no component; One renders nothing for it. Move helpers out of app/"))
+        .collect()
 }
 
 /// Builds the app's web SPA into `out`: `index.html` and `assets/*`.
@@ -427,7 +428,8 @@ fn check_components(app: &Path, scan: &RouteScan, output: &[Output]) -> Result<(
 ///
 /// The routes come from `app/` by One's rules (`scan_routes`); each route file is its own chunk,
 /// `assets/route-<name>-<hash>.js`, beside `assets/entry-<hash>.js` and the shared
-/// `assets/chunk-<hash>.js`. The files that the scan ignores are warnings.
+/// `assets/chunk-<hash>.js`. The files that the scan ignores, two dynamic names for one place, and a
+/// route file that exports no component are warnings.
 ///
 /// An import that does not resolve is an error. A missing export is an error when app code imports
 /// it; when only dependencies have missing exports, the build runs again with them shimmed (as
@@ -436,9 +438,8 @@ fn check_components(app: &Path, scan: &RouteScan, output: &[Output]) -> Result<(
 /// # Errors
 ///
 /// A missing app directory, an output that cannot be written, a route error of `scan_routes`, app
-/// code that imports server code (`BuildError::ServerCodeImported`), a route file with no component
-/// (`BuildError::RouteWithoutComponent`), or Rolldown errors (`BuildError::Web`, one line for each,
-/// with the file and place).
+/// code that imports server code (`BuildError::ServerCodeImported`), or Rolldown errors
+/// (`BuildError::Web`, one line for each, with the file and place).
 pub async fn build_web(app: &Path, out: &Path, minify: bool) -> Result<WebOutput, BuildError> {
     let span =
         tracing::info_span!("web_build", app = %app.display(), duration_ms = tracing::field::Empty, warnings = tracing::field::Empty);
@@ -480,7 +481,7 @@ async fn build_web_in_span(app: &Path, out: &Path, minify: bool) -> Result<WebOu
     if !fatal.is_empty() {
         return Err(failure(&fatal, app));
     }
-    check_components(app, &scan, &bundled.output.assets)?;
+    warnings.extend(component_warnings(app, &scan, &bundled.output.assets));
     let chunk_names: Vec<String> = bundled.output.assets.iter().map(|a| a.filename().to_string()).collect();
     write_html(&out, &chunk_names, &[])?;
     let mut files = vec!["index.html".to_string()];
