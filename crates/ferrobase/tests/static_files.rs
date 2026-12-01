@@ -282,7 +282,7 @@ fn a_path_that_is_not_in_the_manifest_never_reads_the_directory() {
 fn a_navigation_gets_the_index_and_a_missing_file_gets_404() {
     let started = start_prebuilt(prebuilt());
     let index = get(&started.server, "/").body;
-    for path in ["/some/route", "/notes/7", "/some/route/", "/a.b/c", "/users/john.doe", "/files/v1.2", "/u/a@b.com"] {
+    for path in ["/some/route", "/notes/7", "/some/route/", "/a.b/c", "/users/john.doe", "/files/v1.2", "/u/a@b.com", "/.env"] {
         let reply = navigate(&started.server, path);
         assert_eq!(reply.status, 200, "{path}");
         assert_eq!(reply.body, index, "{path}");
@@ -293,7 +293,7 @@ fn a_navigation_gets_the_index_and_a_missing_file_gets_404() {
     // A request for something other than a page gets no page.
     assert_eq!(request(&started.server, "GET", "/some/route", &[("Accept", "image/png")]).status, 404);
     assert_eq!(request(&started.server, "GET", "/some/route", &[("Accept", "application/json")]).status, 404);
-    for path in ["/assets/x.js", "/assets/dir/", "/foo.png", "/missing.css", "/assets/some/route"] {
+    for path in ["/assets/x.js", "/assets/dir/", "/foo.png", "/x.JS", "/missing.css", "/assets/some/route"] {
         let reply = navigate(&started.server, path);
         assert_eq!(reply.status, 404, "{path}");
         assert_ne!(reply.body, index, "{path}");
