@@ -13,6 +13,8 @@ rusqlite.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+# `trace`: a test counts the statements that a write runs.
+rusqlite = { workspace = true, features = ["trace"] }
 proptest.workspace = true
 tempfile.workspace = true
 

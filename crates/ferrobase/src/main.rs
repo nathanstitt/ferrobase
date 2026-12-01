@@ -8,8 +8,8 @@ use std::{io::Write, path::PathBuf, process::ExitCode};
 
 use anyhow::bail;
 use clap::{CommandFactory, Parser, Subcommand, error::ErrorKind};
+use ferrobase::dev_users::{DevUser, conflicting_roles};
 use ferrobase::migrate::{self, DecisionFlags, GenerateArgs, Outcome};
-use ferrobase_data::UserId;
 
 #[derive(Parser)]
 #[command(version, about = "The Ferrobase server framework")]
@@ -67,10 +67,12 @@ enum Command {
         /// Accept an unverified user id from each client.
         #[arg(long)]
         insecure_dev_auth: bool,
-        /// Add this user to `users` at start when it is missing (any number of times; only with
-        /// --insecure-dev-auth).
-        #[arg(long = "dev-user", value_name = "ID", value_parser = parse_user_id)]
-        dev_user: Vec<UserId>,
+        /// Add this user to `users` at start when it is missing. With `:ROLE`, create it with that role
+        /// or set the role of the existing user; without, a new user gets `member` and an existing one
+        /// keeps its role. A role matches [a-z][a-z0-9_]*, at most 32 characters; the id cannot contain
+        /// `:`. Any number of times; only with --insecure-dev-auth.
+        #[arg(long = "dev-user", value_name = "ID[:ROLE]", value_parser = DevUser::parse)]
+        dev_user: Vec<DevUser>,
         /// Serve source maps at /assets/*.map. The maps hold the source text of every bundled client module:
         /// that text becomes public to everyone who can reach the server. Off by default. Not with --prebuilt
         /// (the maps of a prebuilt directory are those that its build.json lists).
@@ -230,11 +232,6 @@ fn parse_seconds(text: &str) -> Result<f64, String> {
     }
 }
 
-/// A user id is any text that is not empty.
-fn parse_user_id(text: &str) -> Result<UserId, String> {
-    if text.is_empty() { Err("a user id cannot be empty".into()) } else { Ok(UserId::from(text)) }
-}
-
 fn main() -> ExitCode {
     let cli = Cli::parse();
     if let Command::Serve { insecure_dev_auth: false, dev_user, .. } = &cli.command
@@ -247,6 +244,11 @@ fn main() -> ExitCode {
                 "--dev-user needs --insecure-dev-auth: dev users exist only for development, with unverified user ids",
             )
             .exit();
+    }
+    if let Command::Serve { dev_user, .. } = &cli.command
+        && let Some(message) = conflicting_roles(dev_user)
+    {
+        Cli::command().error(ErrorKind::ArgumentConflict, message).exit();
     }
     init_tracing(cli.command.default_log_filter());
     let json = cli.command.json();

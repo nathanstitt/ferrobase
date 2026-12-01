@@ -5,6 +5,7 @@
 mod app;
 pub mod build_command;
 pub mod core_package;
+pub mod dev_users;
 mod hooks;
 mod http;
 pub mod memory;
@@ -16,6 +17,7 @@ use std::{io::Write, path::Path, sync::Arc, time::Duration};
 
 use anyhow::{Context, bail};
 use app::App;
+use dev_users::DevUser;
 use ferrobase_build::{BuildOptions, SourceMaps};
 use ferrobase_data::{CollectionName, Database, Options, User, UserId};
 use ferrobase_js::HookRuntime;
@@ -115,17 +117,6 @@ fn mismatch_message(mismatch: &ShapeMismatch, db_dir: &Path) -> String {
     text
 }
 
-/// Adds each user id that `users` does not have, in one transaction, and returns how many it added.
-fn add_dev_users(conn: &mut rusqlite::Connection, ids: &[UserId]) -> rusqlite::Result<usize> {
-    let tx = conn.transaction()?;
-    let mut added = 0;
-    for id in ids {
-        added += tx.execute("INSERT INTO users (id) SELECT ?1 WHERE NOT EXISTS (SELECT 1 FROM users WHERE id = ?1)", [id.as_str()])?;
-    }
-    tx.commit()?;
-    Ok(added)
-}
-
 /// Verifies the web output in `dir` against its `build.json` and loads its files for serving. Returns the
 /// files and the build id.
 async fn load_web(dir: &Path) -> anyhow::Result<(Arc<StaticSite>, String)> {
@@ -153,8 +144,9 @@ async fn load_web(dir: &Path) -> anyhow::Result<(Arc<StaticSite>, String)> {
 /// The order at start: take the data-directory lock; evaluate the schemas (core and packages) and
 /// build the server code; build the web app; open the database; run the pending migrations of core
 /// and the packages (one transaction); compare the tables with the schema; add the `dev_users` that
-/// `users` lacks; listen. Everything that can fail without the database runs before the migrations,
-/// so that such a failure leaves the database as it was.
+/// `users` lacks and set the roles they give ([`dev_users`]); listen. Everything that can fail
+/// without the database runs before the migrations, so that such a failure leaves the database as it
+/// was.
 ///
 /// # Errors
 ///
@@ -170,7 +162,7 @@ pub async fn serve(
     app_dir: &Path,
     data: &Path,
     port: u16,
-    dev_users: &[UserId],
+    dev_users: &[DevUser],
     source_maps: bool,
     prebuilt: Option<&Path>,
 ) -> anyhow::Result<()> {
@@ -205,8 +197,11 @@ pub async fn serve(
     let database = Database::open(&db_dir, app.schema.clone(), options)
         .with_context(|| format!("cannot open the database in {}", db_dir.display()))?;
     // `open` returns before the writer thread runs the hooks factory; the writer answers this empty
-    // batch only after the factory has run, so the failure slot is final after it.
-    database.write(&User { id: UserId::default() }, Vec::new()).map_err(|e| anyhow::anyhow!("the database writer is not ready: {e}"))?;
+    // batch only after the factory has run, so the failure slot is final after it. An empty batch
+    // checks no rule, so its user has no id and no role.
+    database
+        .write(&User { id: UserId::default(), role: String::new() }, Vec::new())
+        .map_err(|e| anyhow::anyhow!("the database writer is not ready: {e}"))?;
     if let Some(message) = load_failure.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
         bail!("the server code of {} failed to load: {message}", app.dir.display());
     }
@@ -226,12 +221,13 @@ pub async fn serve(
         }
     }
     if !dev_users.is_empty() {
-        let ids = dev_users.to_vec();
-        let added = database
-            .with_writer(move |conn| add_dev_users(conn, &ids))
+        let users = dev_users.to_vec();
+        let applied = database
+            .with_writer(move |conn| dev_users::apply(conn, &users))
             .context("the dev users were not added")?
             .context("cannot add the dev users")?;
-        tracing::info!(given = dev_users.len(), added, "dev users");
+        // Counts only: an id or a role is a value of a row.
+        tracing::info!(given = dev_users.len(), added = applied.added, roles_changed = applied.changed, "dev users");
     }
 
     let seq = database.seq().map_err(|e| anyhow::anyhow!("cannot read the sequence number: {e}"))?;

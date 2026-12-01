@@ -973,6 +973,7 @@ dependencies = [
  "ferrobase-migrate",
  "ferrobase-sync",
  "futures-util",
+ "proptest",
  "serde",
  "serde_json",
  "tempfile",

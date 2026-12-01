@@ -1,5 +1,5 @@
 //! The data layer of Ferrobase: the schema and its access rules, the expression tree for rules and
-//! filters, and a SQLite database with one writer thread and a change feed.
+//! filters, the row rules that can also read another collection (`exists`), and a SQLite database with one writer thread and a change feed.
 //!
 //! A server reads each package's compiled schema with [`Schema::from_compiled`], merges them, opens a
 //! [`Database`] with the merged [`Schema`], runs the migrations and checks the tables through
@@ -9,14 +9,17 @@ mod capture;
 pub mod database;
 pub mod expr;
 mod names;
+pub mod rule;
+mod rule_sql;
 pub mod scalar;
 pub mod schema;
 
 pub use database::{
-    Change, Commit, Database, HookError, Hooks, HooksFactory, NoHooks, OldRow, Op, OpenError, Options, QueryError, Snapshot, WriteError,
-    WriterError,
+    Change, Commit, Database, HookError, Hooks, HooksFactory, MAX_DEPENDENT_ROWS, NoHooks, OldRow, Op, OpenError, Options, QueryError,
+    Snapshot, WriteError, WriterError,
 };
 pub use expr::{Expr, ExprError};
 pub use names::{CollectionName, NameError, PackageName, RowId, UserId};
+pub use rule::{Exists, Operand, ROW_ALIAS, RowRule, RuleTree, UserValue};
 pub use scalar::{MAX_DATE, MAX_INT, MAX_JSON_DEPTH, NotAScalar, Row, Scalar, StoredValueError, User, Value};
-pub use schema::{Collection, Field, FieldType, Index, OnDelete, Rules, Schema, SchemaError};
+pub use schema::{Collection, Field, FieldType, FilterSql, Index, OnDelete, Rules, Schema, SchemaError};

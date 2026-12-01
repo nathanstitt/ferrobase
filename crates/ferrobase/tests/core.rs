@@ -1,10 +1,11 @@
 //! The checked-in files that the binary embeds or serves: the compiled core schema and the core
-//! migration, and the example's generated migration. Each must equal what the source and the
-//! generator give now. Set `FERROBASE_BLESS=1` to write them again; review the diff by eye.
+//! migrations, and the example's generated migration. Each must equal what the source and the
+//! generator give now (a released core migration is compared with what the generator gives from the
+//! files before it). Set `FERROBASE_BLESS=1` to write them again; review the diff by eye.
 use std::path::Path;
 
 use ferrobase_data::{PackageName, Schema};
-use ferrobase_migrate::{Decisions, Shape, generate, render};
+use ferrobase_migrate::{Decisions, MigrationFile, PackageMigrations, Shape, compare, generate, read_shape, render, up, wanted_shape};
 
 const CORE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/core");
 const EXAMPLE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../example");
@@ -23,7 +24,7 @@ fn assert_file(path: &Path, text: &str, refresh: &str) {
     assert!(found == text, "{} is not what the generator gives now; {refresh}\n--- now:\n{text}", path.display());
 }
 
-fn generated(schema: &Schema, package: &PackageName) -> String {
+fn generated_from_nothing(schema: &Schema, package: &PackageName) -> String {
     let migration = generate(&Shape::default(), schema, package, &Decisions::default()).expect("generate").expect("a migration");
     render(&migration)
 }
@@ -47,27 +48,59 @@ async fn core_schema_ts_evaluates_to_the_checked_in_compiled_schema() {
 }
 
 #[test]
-fn the_core_schema_has_users_that_a_user_reads_alone_and_no_client_writes() {
+fn the_core_schema_has_users_with_a_role_that_a_user_reads_alone_and_no_client_writes() {
     let schema = ferrobase::core_package::schema().expect("valid");
     let users = &schema.collections[&ferrobase_data::CollectionName::parse("users").expect("name")];
-    assert_eq!(users.fields.keys().collect::<Vec<_>>(), ["id"]);
+    assert_eq!(users.fields.keys().collect::<Vec<_>>(), ["id", "role"]);
+    let role = &users.fields["role"];
+    assert!(role.required, "a role is never null");
+    assert_eq!(role.default, Some(ferrobase_data::Value::Text("member".into())));
     assert!(users.rules.read.is_some());
     assert!(users.rules.create.is_none() && users.rules.update.is_none() && users.rules.delete.is_none());
 }
 
+/// The core migrations, in order, as the binary embeds them.
+fn core_files() -> Vec<MigrationFile> {
+    ferrobase::core_package::migrations().files
+}
+
+/// The shape that the first `count` core migrations make, through the runner.
+fn shape_after(count: usize) -> Shape {
+    let mut conn = rusqlite::Connection::open_in_memory().expect("database");
+    let first = PackageMigrations { package: PackageName::core(), files: core_files().into_iter().take(count).collect() };
+    up(&mut conn, &[first]).expect("the core migrations run");
+    read_shape(&conn).expect("shape")
+}
+
+/// A core migration is history once it is released: `0001_users.sql` was written from the core schema
+/// of its time and is never written again. Each later file is checked step by step: the generator,
+/// given the shape that the files before it make, writes exactly that file for the current schema.
+/// The last file is the one that `FERROBASE_BLESS=1` writes; an older file is compared only.
 #[test]
-fn the_core_migration_is_what_the_generator_gives() {
+fn each_core_migration_after_the_first_is_what_the_generator_gives_from_the_files_before_it() {
     let schema = ferrobase::core_package::schema().expect("valid");
-    let text = generated(&schema, &PackageName::core());
+    let files = core_files();
+    assert_eq!(files.iter().map(|file| file.name.as_str()).collect::<Vec<_>>(), ["0001_users.sql", "0002_role.sql"]);
+    let before_last = shape_after(files.len() - 1);
+    let migration = generate(&before_last, &schema, &PackageName::core(), &Decisions::default()).expect("generate");
+    let text = migration.map(|migration| render(&migration)).unwrap_or_default();
     let refresh = "run the tests with FERROBASE_BLESS=1 to write it again";
-    assert_file(&Path::new(CORE).join("migrations/0001_users.sql"), &text, refresh);
-    assert_eq!(ferrobase::core_package::migrations().files.len(), 1);
+    assert_file(&Path::new(CORE).join("migrations/0002_role.sql"), &text, refresh);
+}
+
+#[test]
+fn the_core_migrations_make_the_tables_that_the_core_schema_wants() {
+    let schema = ferrobase::core_package::schema().expect("valid");
+    let made = shape_after(core_files().len());
+    let wanted = wanted_shape(&schema).expect("wanted shape");
+    let differences = compare(&made.for_package(&schema, &PackageName::core()), &wanted.for_package(&schema, &PackageName::core()));
+    assert!(differences.is_empty(), "{differences:?}");
 }
 
 #[tokio::test]
 async fn the_example_migration_is_what_the_generator_gives() {
     let schema = ferrobase::load_schema(Path::new(EXAMPLE)).await.expect("schema");
-    let text = generated(&schema, &PackageName::parse("notes").expect("package"));
+    let text = generated_from_nothing(&schema, &PackageName::parse("notes").expect("package"));
     let refresh = "run the tests with FERROBASE_BLESS=1 to write it again (tests/migrate.rs checks that `ferrobase migrate generate` writes the same bytes)";
     assert_file(&Path::new(EXAMPLE).join("packages/notes/migrations/0001_init.sql"), &text, refresh);
 }

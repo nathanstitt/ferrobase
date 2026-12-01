@@ -4,8 +4,13 @@
 //! from its channel. A commit that arrives while a `sub` waits for its snapshot stays in the
 //! channel; after the snapshot it is handled, and the sequence number of the snapshot drops what
 //! the snapshot has already read.
+//!
+//! A subscription to a dependent collection (a read rule with `exists`) is not decided in memory: after
+//! a commit that can change it, the connection task queries its rows again and sends the difference from
+//! what it sent before. The query can read a state after the commit that it handles; the subscription's
+//! `synced_seq` then skips the commits that the query has read already (see `Subscription::synced_seq`).
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::{
         Arc, Mutex, MutexGuard, OnceLock,
         atomic::{AtomicU64, Ordering},
@@ -22,21 +27,36 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use ferrobase_data::{CollectionName, Commit, Database, Expr, Op, User, UserId};
+use ferrobase_data::{CollectionName, Commit, Database, Expr, MAX_DEPENDENT_ROWS, Op, QueryError, RowId, Snapshot, User, UserId, Value};
 use tokio::sync::{
+    Semaphore,
     mpsc::{self, error::TrySendError},
     oneshot,
 };
 use tracing::{Instrument, Span, field::Empty};
 
 use crate::{
-    matching::event_for,
+    matching::{changed_ids, diff, event_for, fingerprint, id_of},
     protocol::{ClientMessage, ErrorBody, Event, ServerMessage, collection_name, parse_failure},
 };
 
 /// The most commits that one connection's channel holds. A connection whose task falls this far
 /// behind is dropped, because the writer thread must never wait for a client.
 pub const COMMIT_BUFFER: usize = 1024;
+
+/// The most live subscriptions that one connection holds. A `sub` beyond it gets an `error` frame with
+/// its id and the code `too_many_subscriptions`; an `unsub` frees a slot. Each subscription to a
+/// dependent collection costs a query after each commit that can change it, so the limit bounds the
+/// work that one connection can ask of the server.
+pub const MAX_SUBSCRIPTIONS: usize = 100;
+
+/// The most change-feed queries (the queries of dependent subscriptions after a commit) that run at
+/// once, over all connections of a hub. They take a permit before their blocking task; writes, `hello`
+/// and the snapshot of a `sub` do not, so a flood of feed queries cannot make them wait for a thread.
+/// Four is the number of readers that the database opens at start: SQLite runs that many WAL reads side
+/// by side, and the threads that are left serve the writes and the other connections. A connection that
+/// waits for a permit is slower; its commits wait in its channel, which `COMMIT_BUFFER` bounds.
+pub const FEED_QUERY_PERMITS: usize = 4;
 
 /// What the hub keeps for one connection.
 struct Feed {
@@ -66,6 +86,33 @@ pub struct Hub {
     commit_buffer: usize,
     next_id: AtomicU64,
     database: OnceLock<Arc<Database>>,
+    counters: Arc<Counters>,
+    /// The permits of the change-feed queries: `FEED_QUERY_PERMITS`, or the count given to `with_limits`.
+    feed_permits: Arc<Semaphore>,
+}
+
+/// The counters behind `FeedCounts`.
+#[derive(Default)]
+struct Counters {
+    skipped_commits: AtomicU64,
+    ahead_reads: AtomicU64,
+    partly_ahead_reads: AtomicU64,
+    /// The highest commit number that `on_commit` has seen.
+    latest_commit: AtomicU64,
+}
+
+/// What the change feed of dependent subscriptions did, summed over all connections of a hub, for
+/// tests and diagnostics.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FeedCounts {
+    /// Commits that a queried subscription skipped, because an earlier full query had read their state already.
+    pub skipped_commits: u64,
+    /// Change-feed queries that read a state after the commit that they handled.
+    pub ahead_reads: u64,
+    /// Of `ahead_reads`, those whose state was not the newest either: a later commit had reached the
+    /// hub when the query ended. Such a query read some, not all, of the commits after its own.
+    pub partly_ahead_reads: u64,
 }
 
 impl Hub {
@@ -80,7 +127,33 @@ impl Hub {
     ///
     /// When `commits` is 0, at the first `hello`.
     pub fn with_commit_buffer(commits: usize) -> Arc<Hub> {
-        Arc::new(Hub { connections: Connections::default(), commit_buffer: commits, next_id: AtomicU64::new(1), database: OnceLock::new() })
+        Hub::with_limits(commits, FEED_QUERY_PERMITS)
+    }
+
+    /// A hub whose connections buffer at most `commits` commits each, and whose change-feed queries run
+    /// at most `feed_queries` at a time. `new` uses `COMMIT_BUFFER` and `FEED_QUERY_PERMITS`.
+    ///
+    /// # Panics
+    ///
+    /// When `commits` is 0, at the first `hello`. When `feed_queries` is 0, no change-feed query ever
+    /// runs: give at least 1.
+    pub fn with_limits(commits: usize, feed_queries: usize) -> Arc<Hub> {
+        Arc::new(Hub {
+            connections: Connections::default(),
+            commit_buffer: commits,
+            next_id: AtomicU64::new(1),
+            database: OnceLock::new(),
+            counters: Arc::default(),
+            feed_permits: Arc::new(Semaphore::new(feed_queries)),
+        })
+    }
+
+    /// Takes every free permit of the change-feed queries and holds them until the guard is dropped: when
+    /// no feed query runs, no feed query starts meanwhile. A test hook, to saturate the feed deterministically.
+    #[cfg(feature = "test-support")]
+    pub async fn hold_feed_permits(&self) -> tokio::sync::OwnedSemaphorePermit {
+        let all = u32::try_from(self.feed_permits.available_permits()).expect("the permit count fits u32");
+        self.feed_permits.clone().acquire_many_owned(all).await.expect("the hub never closes its semaphore")
     }
 
     /// For `ferrobase_data::Options`. It runs on the writer thread and never waits: a connection
@@ -89,7 +162,9 @@ impl Hub {
     #[must_use = "the callback does nothing until it is put in the database options"]
     pub fn on_commit(&self) -> Box<dyn Fn(Arc<Commit>) + Send> {
         let connections = self.connections.clone();
+        let counters = self.counters.clone();
         Box::new(move |commit| {
+            counters.latest_commit.fetch_max(commit.seq, Ordering::Relaxed);
             locked(&connections).retain(|_, feed| match feed.commits.try_send(commit.clone()) {
                 Ok(()) => true,
                 Err(TrySendError::Full(_) | TrySendError::Closed(_)) => false,
@@ -104,6 +179,16 @@ impl Hub {
     /// When the hub has a database already.
     pub fn attach(self: &Arc<Self>, database: Arc<Database>) {
         assert!(self.database.set(database).is_ok(), "a hub takes one database");
+    }
+
+    /// What the change feed of dependent subscriptions did so far.
+    #[must_use]
+    pub fn feed_counts(&self) -> FeedCounts {
+        FeedCounts {
+            skipped_commits: self.counters.skipped_commits.load(Ordering::Relaxed),
+            ahead_reads: self.counters.ahead_reads.load(Ordering::Relaxed),
+            partly_ahead_reads: self.counters.partly_ahead_reads.load(Ordering::Relaxed),
+        }
     }
 
     /// The number of connections that receive commits: those after `hello` that the hub has not dropped.
@@ -175,15 +260,51 @@ fn origin_allowed(origin: &str) -> bool {
     port_ok && matches!(host.to_ascii_lowercase().as_str(), "localhost" | "127.0.0.1" | "[::1]")
 }
 
+/// How a subscription follows the commits.
+enum Tracking {
+    /// A collection whose read rule has no `exists`: `event_for` decides each change in memory with the
+    /// collection's read rule (a pure one) and this filter: the client's filter MASKED for the
+    /// collection's field read rules (`Collection::masked_filter`), so that it never sees a hidden value.
+    InMemory { masked_filter: Option<Expr> },
+    /// A dependent collection: the rows are queried again after each commit that can change them.
+    /// `sent` holds the id of each row that the client holds, with the `fingerprint` of the row as
+    /// sent; `MAX_DEPENDENT_ROWS` bounds it.
+    Queried { sent: BTreeMap<RowId, u64> },
+}
+
 struct Subscription {
     collection: CollectionName,
+    /// The client's filter as it came. `Database::query` and `query_ids` mask it themselves.
     filter: Option<Expr>,
-    read_rule: Option<Expr>,
-    snapshot_seq: u64,
+    tracking: Tracking,
+    /// The client's rows for this subscription include every commit up to this sequence number, so a
+    /// commit at or below it is skipped. It starts at the snapshot's number. For a queried subscription
+    /// it moves to the number of the state that a full query read (which can be past the commit being
+    /// handled); after an id query it moves to the commit being handled only, because that query read
+    /// the later state for the changed ids alone (see `follow`).
+    synced_seq: u64,
+}
+
+/// What a commit asks of a queried subscription.
+enum Requery {
+    /// A dependency changed: query the whole subscription.
+    Full,
+    /// Only rows of the subscribed collection changed: query these ids.
+    Ids(BTreeSet<RowId>),
+}
+
+/// A query of the change feed that failed. For `storage` the connection closes; for any other code the
+/// subscription ends with an `error` frame of this code.
+struct Ended {
+    code: &'static str,
+    message: String,
 }
 
 /// The state after `hello`.
 struct Session {
+    /// The id and role, read from `users` once, at `hello`. The session keeps this role until the
+    /// connection ends: a change of the user's role reaches a new connection only. Part 1c
+    /// (authentication) closes or refreshes the sessions of a user whose role changes.
     user: User,
     /// The highest commit number that this connection has seen or that `ready` covered.
     last_commit: u64,
@@ -197,6 +318,9 @@ struct Connection {
     session: Option<Session>,
     /// Set by `hello`; the task loop takes it.
     new_commits: Option<FeedReceiver>,
+    /// Set when a change-feed query fails with a storage error: the task closes the socket and sends
+    /// nothing more, so that the client reconnects and takes new snapshots.
+    closing: bool,
 }
 
 fn error(code: &str, message: impl Into<String>, id: Option<String>) -> ServerMessage {
@@ -222,19 +346,33 @@ fn shown(id: &str) -> String {
     text
 }
 
-/// True when `users` has a row for the id. The read is a query as that user: the rule of `users` lets
-/// a user read the row of that user, so the row is there exactly when the user exists. A schema with no
-/// `users` collection knows no user.
-async fn user_exists(database: &Arc<Database>, user_id: &UserId) -> Result<bool, String> {
+/// The user of a `hello`: the id, and the role that `users` holds for it; `None` when `users` has no
+/// row for the id. The read is a query as that user: the rule of `users` lets a user read the row of
+/// that user, so the row is there exactly when the user exists. A schema with no `users` collection
+/// knows no user.
+///
+/// The query runs before the role is known, as a user with an empty role. That is safe ONLY while the
+/// core read rule of `users` does not name `user.role`: today it names `user.id` only (core defines it,
+/// and no app can change it), and an empty role matches no role, because a role is never empty. A core
+/// `users` read rule that names the role would make this lookup return no row, and every `hello` would
+/// get `unknown_user`. The protocol test `a_sub_to_users_gives_the_row_of_the_caller_only_with_the_role`
+/// guards this. A row whose `role` is not text (the schema makes it
+/// `TEXT NOT NULL`) is a storage error.
+async fn find_user(database: &Arc<Database>, user_id: &UserId) -> Result<Option<User>, String> {
     let users = CollectionName::parse("users").map_err(|failure| failure.to_string())?;
     if !database.schema().collections.contains_key(&users) {
-        return Ok(false);
+        return Ok(None);
     }
-    let (database, user) = (database.clone(), User { id: user_id.clone() });
-    match blocking(move || database.query(&user, &users, None)).await {
-        Ok(Ok(snapshot)) => Ok(!snapshot.rows.is_empty()),
-        Ok(Err(failure)) => Err(failure.to_string()),
-        Err(failure) => Err(failure.to_string()),
+    let (database, lookup) = (database.clone(), User { id: user_id.clone(), role: String::new() });
+    let snapshot = match blocking(move || database.query(&lookup, &users, None)).await {
+        Ok(Ok(snapshot)) => snapshot,
+        Ok(Err(failure)) => return Err(failure.to_string()),
+        Err(failure) => return Err(failure.to_string()),
+    };
+    let Some(mut row) = snapshot.rows.into_iter().next() else { return Ok(None) };
+    match row.remove("role") {
+        Some(Value::Text(role)) => Ok(Some(User { id: user_id.clone(), role })),
+        _ => Err("the users row of this user has no text role".to_string()),
     }
 }
 
@@ -300,9 +438,9 @@ impl Connection {
             Ok(database) => database,
             Err(message) => return vec![message],
         };
-        match user_exists(&database, &user_id).await {
-            Ok(true) => {}
-            Ok(false) => {
+        let user = match find_user(&database, &user_id).await {
+            Ok(Some(user)) => user,
+            Ok(None) => {
                 tracing::debug!(user.id = %user_id, code = "unknown_user", "refused");
                 return vec![error("unknown_user", format!("unknown user \"{}\"", shown(user_id.as_str())), None)];
             }
@@ -310,7 +448,7 @@ impl Connection {
                 tracing::error!(error = %message, "cannot look up the user");
                 return vec![error("storage", message, None)];
             }
-        }
+        };
         let (registration, commits) = self.hub.register(self.id);
         let seq = match blocking(move || database.seq()).await {
             Ok(Ok(seq)) => seq,
@@ -325,13 +463,12 @@ impl Connection {
         };
         Span::current().record("user.id", user_id.as_str());
         tracing::debug!(seq, "ready");
-        self.session =
-            Some(Session { user: User { id: user_id }, last_commit: seq, subscriptions: BTreeMap::new(), _registration: registration });
+        self.session = Some(Session { user, last_commit: seq, subscriptions: BTreeMap::new(), _registration: registration });
         self.new_commits = Some(commits);
         vec![ServerMessage::Ready { seq }]
     }
 
-    async fn subscribe(&mut self, id: String, address: String, filter: Option<Expr>) -> Vec<ServerMessage> {
+    async fn subscribe(&mut self, id: String, address: String, filter: Option<serde_json::Value>) -> Vec<ServerMessage> {
         let database = match self.database() {
             Ok(database) => database,
             Err(message) => return vec![message],
@@ -341,6 +478,11 @@ impl Connection {
             let message = format!("subscription \"{id}\" exists already");
             record_failure("invalid_message", &message);
             return vec![error("invalid_message", message, Some(id))];
+        }
+        if session.subscriptions.len() >= MAX_SUBSCRIPTIONS {
+            let message = format!("a connection holds at most {MAX_SUBSCRIPTIONS} subscriptions; send unsub for one first");
+            record_failure("too_many_subscriptions", &message);
+            return vec![error("too_many_subscriptions", message, Some(id))];
         }
         let unknown = |message: String| {
             record_failure("unknown_collection", &message);
@@ -353,7 +495,16 @@ impl Connection {
         let Some(definition) = database.schema().collections.get(&collection) else {
             return unknown(format!("unknown collection \"{collection}\""));
         };
-        let read_rule = definition.rules.read.clone();
+        let filter = match filter.map(serde_json::from_value::<Expr>).transpose() {
+            Ok(filter) => filter,
+            Err(failure) => {
+                let message = format!("invalid filter: {failure}");
+                record_failure("invalid_expression", &message);
+                return vec![error("invalid_expression", message, Some(id))];
+            }
+        };
+        let dependent = database.schema().is_dependent(&collection);
+        let definition = definition.clone();
         let user = session.user.clone();
         let (query_collection, query_filter) = (collection.clone(), filter.clone());
         let snapshot = blocking(move || database.query(&user, &query_collection, query_filter.as_ref())).await;
@@ -372,8 +523,16 @@ impl Connection {
         let span = Span::current();
         span.record("rows", snapshot.rows.len());
         span.record("seq", snapshot.seq);
-        session.subscriptions.insert(id.clone(), Subscription { collection, filter, read_rule, snapshot_seq: snapshot.seq });
-        vec![ServerMessage::Snapshot { sub: id, rows: snapshot.rows, seq: snapshot.seq }]
+        // The query projected the rows for the user, and refused a filter on a field that the user can read in no row.
+        let rows = snapshot.rows;
+        let tracking = if dependent {
+            // A rule with exists is never evaluated in memory: the feed queries the rows again.
+            Tracking::Queried { sent: rows.iter().map(|row| (id_of(row), fingerprint(&definition, row))).collect() }
+        } else {
+            Tracking::InMemory { masked_filter: filter.as_ref().map(|filter| definition.masked_filter(filter)) }
+        };
+        session.subscriptions.insert(id.clone(), Subscription { collection, filter, tracking, synced_seq: snapshot.seq });
+        vec![ServerMessage::Snapshot { sub: id, rows, seq: snapshot.seq }]
     }
 
     async fn write(&mut self, id: String, ops: Vec<crate::protocol::WriteOp>) -> Vec<ServerMessage> {
@@ -409,31 +568,185 @@ impl Connection {
         vec![ServerMessage::WriteResult { id, ok: false, seq: None, error: Some(ErrorBody { code: code.into(), message }) }]
     }
 
-    /// The changes of the commit for each subscription, then the `commit` marker.
-    fn on_commit(&mut self, commit: &Commit) -> Vec<ServerMessage> {
-        let Some(session) = self.session.as_mut() else { return Vec::new() };
+    /// The changes of the commit for each subscription, then the `commit` marker. A queried
+    /// subscription whose query has too many rows ends: it gets an `error` frame with its id, before the
+    /// marker. A query that fails with a storage error (or whose task fails) sets `closing` and gives
+    /// no frame: a transient failure heals when the client reconnects.
+    async fn on_commit(&mut self, commit: &Commit) -> Vec<ServerMessage> {
+        let database = self.hub.database.get().cloned();
+        let hub = self.hub.clone();
+        let (Some(session), Some(database)) = (self.session.as_mut(), database) else { return Vec::new() };
         if commit.seq <= session.last_commit {
             return Vec::new();
         }
+        let touched: BTreeSet<&CollectionName> = commit.changes.iter().map(|change| &change.collection).collect();
+        // The collections whose read rule reads a touched collection: their subscriptions need a full
+        // query. Only a connection with a queried subscription needs them.
+        let queried = session.subscriptions.values().any(|subscription| matches!(subscription.tracking, Tracking::Queried { .. }));
+        let affected: BTreeSet<CollectionName> = if queried {
+            touched.iter().flat_map(|collection| database.schema().dependents_of(collection)).collect()
+        } else {
+            BTreeSet::new()
+        };
+        let Session { user, subscriptions, .. } = session;
         let mut out = Vec::new();
-        for (id, subscription) in &session.subscriptions {
-            if subscription.snapshot_seq >= commit.seq {
+        let mut ended = Vec::new();
+        for (id, subscription) in subscriptions.iter_mut() {
+            if commit.seq <= subscription.synced_seq {
+                if matches!(subscription.tracking, Tracking::Queried { .. }) {
+                    hub.counters.skipped_commits.fetch_add(1, Ordering::Relaxed);
+                }
                 continue;
             }
-            for change in commit.changes.iter().filter(|change| change.collection == subscription.collection) {
-                let Some((event, row, row_id)) =
-                    event_for(subscription.read_rule.as_ref(), subscription.filter.as_ref(), &session.user, change)
-                else {
-                    continue;
-                };
-                let id_for_delete = (event == Event::Delete).then_some(row_id);
-                out.push(ServerMessage::Change { sub: id.clone(), seq: commit.seq, event, row, id: id_for_delete });
+            // The schema does not change while the server runs, and `subscribe` found the collection in it.
+            let Some(definition) = database.schema().collections.get(&subscription.collection) else { continue };
+            match &mut subscription.tracking {
+                Tracking::InMemory { masked_filter } => {
+                    for change in commit.changes.iter().filter(|change| change.collection == subscription.collection) {
+                        let Some((event, row, row_id)) = event_for(definition, masked_filter.as_ref(), user, change) else {
+                            continue;
+                        };
+                        let id_for_delete = (event == Event::Delete).then_some(row_id);
+                        out.push(ServerMessage::Change { sub: id.clone(), seq: commit.seq, event, row, id: id_for_delete });
+                    }
+                }
+                Tracking::Queried { sent } => {
+                    let requery = if affected.contains(&subscription.collection) {
+                        Requery::Full
+                    } else if touched.contains(&subscription.collection) {
+                        Requery::Ids(changed_ids(commit, &subscription.collection).into_iter().collect())
+                    } else {
+                        // Nothing that the rows read changed: they are those of this commit too.
+                        subscription.synced_seq = commit.seq;
+                        continue;
+                    };
+                    let query = Query {
+                        database: &database,
+                        user,
+                        collection: &subscription.collection,
+                        filter: subscription.filter.as_ref(),
+                        counters: &hub.counters,
+                        permits: &hub.feed_permits,
+                    };
+                    match follow(query, id, commit.seq, sent, requery, &mut out).await {
+                        Ok(seq) => subscription.synced_seq = seq,
+                        Err(Ended { code: "storage", .. }) => {
+                            self.closing = true;
+                            return Vec::new();
+                        }
+                        Err(failure) => ended.push((id.clone(), failure)),
+                    }
+                }
             }
+        }
+        for (id, Ended { code, message }) in ended {
+            subscriptions.remove(&id);
+            out.push(error(code, message, Some(id)));
         }
         out.push(ServerMessage::Commit { seq: commit.seq });
         session.last_commit = commit.seq;
         out
     }
+}
+
+/// The subscription that a change-feed query reads.
+struct Query<'a> {
+    database: &'a Arc<Database>,
+    user: &'a User,
+    collection: &'a CollectionName,
+    filter: Option<&'a Expr>,
+    counters: &'a Counters,
+    /// The hub's permits of the change-feed queries.
+    permits: &'a Arc<Semaphore>,
+}
+
+/// Queries a queried subscription again for commit `seq`, pushes the `change` frames of the difference
+/// from `sent` (labelled `seq`) to `out`, and returns the subscription's new `synced_seq`.
+///
+/// The query runs after the commit and reads the state at a number M >= `seq`. A full query gives every
+/// row at M, so the client's rows are then exactly the snapshot at M and the commits up to M can be
+/// skipped: it returns M. An id query gives the rows at M of the ids that commit `seq` changed and
+/// nothing about the rows that later commits changed, so it returns `seq`: each later commit is then
+/// handled for its own ids (its id query finds the same fingerprint and sends nothing for a row that
+/// this one sent already), and a later dependency change still makes its full query.
+///
+/// # Errors
+///
+/// `Ended` when the query fails, or when the subscription would hold more than `MAX_DEPENDENT_ROWS`
+/// rows (`too_many_rows`; no frame of this diff goes out then). A `storage` failure is also logged; the caller then closes the connection.
+async fn follow(
+    query: Query<'_>,
+    sub: &str,
+    seq: u64,
+    sent: &mut BTreeMap<RowId, u64>,
+    requery: Requery,
+    out: &mut Vec<ServerMessage>,
+) -> Result<u64, Ended> {
+    let (database, user, collection, filter) =
+        (query.database.clone(), query.user.clone(), query.collection.clone(), query.filter.cloned());
+    let (kind, scope) = match requery {
+        Requery::Full => ("full", None),
+        Requery::Ids(ids) => ("ids", Some(ids)),
+    };
+    let ids: Option<Vec<RowId>> = scope.as_ref().map(|ids| ids.iter().cloned().collect());
+    // The permit moves into the blocking task, so it is held exactly while the query runs, also when
+    // the connection's task ends meanwhile.
+    let Ok(permit) = query.permits.clone().acquire_owned().await else {
+        return Err(end_with(query.collection, kind, "storage", "the change feed's permits are closed".to_string()));
+    };
+    let result: Result<Result<Snapshot, QueryError>, _> = blocking(move || {
+        let _permit = permit;
+        match ids {
+            None => database.query(&user, &collection, filter.as_ref()),
+            Some(ids) => database.query_ids(&user, &collection, filter.as_ref(), &ids),
+        }
+    })
+    .await;
+    let snapshot = match result {
+        Ok(Ok(snapshot)) => snapshot,
+        Ok(Err(failure)) => return Err(end_with(query.collection, kind, failure.code(), failure.to_string())),
+        Err(failure) => return Err(end_with(query.collection, kind, "storage", failure.to_string())),
+    };
+    if snapshot.seq > seq {
+        query.counters.ahead_reads.fetch_add(1, Ordering::Relaxed);
+        if snapshot.seq < query.counters.latest_commit.load(Ordering::Relaxed) {
+            query.counters.partly_ahead_reads.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let rows = snapshot.rows.len();
+    let mut frames = Vec::new();
+    let Some(definition) = query.database.schema().collections.get(query.collection) else {
+        return Err(end_with(query.collection, kind, "unknown_collection", format!("unknown collection \"{}\"", query.collection)));
+    };
+    let counts = diff(definition, sub, seq, sent, snapshot.rows, scope.as_ref(), &mut frames);
+    // An id query has no row limit: rows that enter one by one can take the subscription past it.
+    if sent.len() > MAX_DEPENDENT_ROWS {
+        let failure = QueryError::TooManyRows { limit: MAX_DEPENDENT_ROWS };
+        return Err(end_with(query.collection, kind, failure.code(), failure.to_string()));
+    }
+    out.extend(frames);
+    tracing::debug!(
+        collection = %query.collection,
+        kind,
+        rows,
+        inserts = counts.inserts,
+        updates = counts.updates,
+        deletes = counts.deletes,
+        seq,
+        read_seq = snapshot.seq,
+        "diff"
+    );
+    Ok(if scope.is_some() { seq } else { snapshot.seq.max(seq) })
+}
+
+/// Logs the end of a queried subscription (names and codes only) and gives its `error` frame's content.
+fn end_with(collection: &CollectionName, kind: &str, code: &'static str, message: String) -> Ended {
+    if code == "storage" {
+        tracing::error!(collection = %collection, kind, code, "a change-feed query failed; the connection closes");
+    } else {
+        tracing::debug!(collection = %collection, kind, code, "a subscription ends");
+    }
+    Ended { code, message }
 }
 
 async fn next_commit(commits: &mut Option<mpsc::Receiver<Arc<Commit>>>) -> Option<Arc<Commit>> {
@@ -469,7 +782,7 @@ async fn send_all(socket: &mut WebSocket, messages: Vec<ServerMessage>) -> bool 
 
 async fn serve(mut socket: WebSocket, hub: Arc<Hub>, id: u64) {
     tracing::debug!("connection opened");
-    let mut connection = Connection { id, hub, session: None, new_commits: None };
+    let mut connection = Connection { id, hub, session: None, new_commits: None, closing: false };
     let mut commits = None;
     let mut closed = None;
     let commit_buffer = connection.hub.commit_buffer;
@@ -485,8 +798,11 @@ async fn serve(mut socket: WebSocket, hub: Arc<Hub>, id: u64) {
                 Some(Ok(Message::Binary(_))) => vec![error("invalid_message", "send text frames", None)],
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
             },
-            Some(commit) = next_commit(&mut commits) => connection.on_commit(&commit),
+            Some(commit) = next_commit(&mut commits) => connection.on_commit(&commit).await,
         };
+        if connection.closing {
+            break;
+        }
         if let Some(feed) = connection.new_commits.take() {
             commits = Some(feed.commits);
             closed = Some(feed.closed);

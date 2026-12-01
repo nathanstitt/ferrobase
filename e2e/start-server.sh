@@ -16,6 +16,6 @@ DATA="$(mktemp -d)"
 if [ "${FERROBASE_E2E_PREBUILT:-}" = "1" ]; then
     WEB="$(mktemp -d)/web"
     env -i HOME="$HOME" PATH="$EMPTY" "$ROOT/target/release/ferrobase" build --app "$ROOT/example" --out "$WEB" >/dev/null
-    exec env -i HOME="$HOME" PATH="$EMPTY" "$ROOT/target/release/ferrobase" serve --app "$ROOT/example" --data "$DATA" --port "$PORT" --insecure-dev-auth --dev-user alice --dev-user bob --prebuilt "$WEB"
+    exec env -i HOME="$HOME" PATH="$EMPTY" "$ROOT/target/release/ferrobase" serve --app "$ROOT/example" --data "$DATA" --port "$PORT" --insecure-dev-auth --dev-user alice --dev-user bob --dev-user carol:admin --prebuilt "$WEB"
 fi
-exec env -i HOME="$HOME" PATH="$EMPTY" "$ROOT/target/release/ferrobase" serve --app "$ROOT/example" --data "$DATA" --port "$PORT" --insecure-dev-auth --dev-user alice --dev-user bob
+exec env -i HOME="$HOME" PATH="$EMPTY" "$ROOT/target/release/ferrobase" serve --app "$ROOT/example" --data "$DATA" --port "$PORT" --insecure-dev-auth --dev-user alice --dev-user bob --dev-user carol:admin

@@ -1,9 +1,13 @@
 //! The compiled schema: what `from_compiled` accepts and refuses, the names, and the checks of the merged schema.
-use ferrobase_data::{CollectionName, FieldType, OnDelete, PackageName, Schema, SchemaError, Value};
+use std::collections::BTreeSet;
+
+use ferrobase_data::{
+    CollectionName, Expr, FieldType, OnDelete, Operand, PackageName, RowRule, Scalar, Schema, SchemaError, UserValue, Value,
+};
 
 /// The compiled JSON of the spec's example, as `client/tests/schema.test.ts` gives it.
 const EXAMPLE: &str = r#"{
-    "formatVersion": 1,
+    "formatVersion": 2,
     "collections": {
         "notes": {
             "fields": {
@@ -43,7 +47,7 @@ fn address(text: &str) -> CollectionName {
 /// A compiled schema with one collection `things` that has the given fields, indexes and read rule.
 fn one(fields: &str, indexes: &str, read: &str) -> String {
     format!(
-        r#"{{"formatVersion":1,"collections":{{"things":{{"fields":{{{fields}}},"indexes":[{indexes}],"rules":{{"read":{read},"create":null,"update":null,"delete":null}}}}}}}}"#
+        r#"{{"formatVersion":2,"collections":{{"things":{{"fields":{{{fields}}},"indexes":[{indexes}],"rules":{{"read":{read},"create":null,"update":null,"delete":null}}}}}}}}"#
     )
 }
 
@@ -76,7 +80,7 @@ fn refused_field(fields: &str, field: &str, what: &str) {
 
 /// The core schema with `users`, as Task 9 will compile it.
 fn core_users() -> Schema {
-    let json = r#"{"formatVersion":1,"collections":{"users":{"fields":{},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
+    let json = r#"{"formatVersion":2,"collections":{"users":{"fields":{},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
     Schema::from_compiled(&PackageName::core(), json).unwrap()
 }
 
@@ -112,7 +116,7 @@ fn the_example_validates_after_a_merge_with_the_core_users() {
 
 #[test]
 fn a_relation_to_a_collection_that_does_not_exist_is_refused_by_validate() {
-    let schema = Schema::from_compiled(&package("notes"), EXAMPLE).unwrap();
+    let mut schema = Schema::from_compiled(&package("notes"), EXAMPLE).unwrap();
     let error = schema.validate().unwrap_err().to_string();
     assert!(error.contains("notes/notes") && error.contains("\"owner\"") && error.contains("\"users\""), "{error}");
 }
@@ -131,7 +135,7 @@ fn a_relation_to_a_collection_of_another_package_is_refused_by_validate() {
 
 #[test]
 fn a_relation_target_resolves_to_the_same_package_first_then_to_core() {
-    let json = r#"{"formatVersion":1,"collections":{
+    let json = r#"{"formatVersion":2,"collections":{
         "users":{"fields":{},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}},
         "tags":{"fields":{"user":{"type":"relation","target":"users","onDelete":"restrict","required":false},
                           "member":{"type":"relation","target":"members","onDelete":"setNull","required":false}},
@@ -144,11 +148,13 @@ fn a_relation_target_resolves_to_the_same_package_first_then_to_core() {
 
 #[test]
 fn an_unknown_format_version_is_refused_and_the_message_names_the_supported_one() {
-    let error = refused(r#"{"formatVersion":2,"collections":{}}"#);
-    assert!(error.contains('2') && error.contains("formatVersion 1"), "{error}");
+    let error = refused(r#"{"formatVersion":1,"collections":{}}"#);
+    assert!(error.contains("formatVersion 1") && error.contains("formatVersion 2"), "{error}");
     assert!(error.contains("package \"notes\""), "the message names the package whose schema has another version: {error}");
+    let error = refused(r#"{"formatVersion":3,"collections":{}}"#);
+    assert!(error.contains('3') && error.contains("formatVersion 2"), "{error}");
     let error = refused(r#"{"collections":{}}"#);
-    assert!(error.contains("formatVersion 1"), "{error}");
+    assert!(error.contains("formatVersion 2"), "{error}");
 }
 
 #[test]
@@ -160,7 +166,7 @@ fn an_unknown_type_is_refused() {
 fn an_unknown_key_is_refused() {
     let error = refused(&one(r#""size":{"type":"int","required":false,"min":0}"#, "", "null"));
     assert!(error.contains("min"), "{error}");
-    let error = refused(r#"{"formatVersion":1,"collections":{},"extra":1}"#);
+    let error = refused(r#"{"formatVersion":2,"collections":{},"extra":1}"#);
     assert!(error.contains("extra"), "{error}");
 }
 
@@ -175,7 +181,7 @@ fn a_bad_field_name_is_refused() {
 fn a_bad_collection_name_is_refused() {
     for bad in ["Things", "_things", "sqlite_things", "table", "a-b"] {
         let json = format!(
-            r#"{{"formatVersion":1,"collections":{{"{bad}":{{"fields":{{}},"indexes":[],"rules":{{"read":null,"create":null,"update":null,"delete":null}}}}}}}}"#
+            r#"{{"formatVersion":2,"collections":{{"{bad}":{{"fields":{{}},"indexes":[],"rules":{{"read":null,"create":null,"update":null,"delete":null}}}}}}}}"#
         );
         let error = refused(&json);
         assert!(error.contains(bad), "{error}");
@@ -257,6 +263,23 @@ fn an_index_on_a_field_that_does_not_exist_or_on_a_json_field_is_refused() {
     assert!(error.contains("notes/things") && error.contains("\"nope\""), "{error}");
     let error = refused(&one(fields, r#"{"fields":["title","data"],"unique":true}"#, "null"));
     assert!(error.contains("notes/things") && error.contains("\"data\"") && error.contains("json"), "{error}");
+}
+
+/// A user who cannot read a field could write a guessed value and learn from `conflict` that some row
+/// holds it: a unique index cannot hold a field with a read rule. A plain index can.
+#[test]
+fn a_unique_index_on_a_field_with_a_read_rule_is_refused_and_a_plain_one_is_allowed() {
+    let fields = r#""code":{"type":"text","required":false,"read":{"eq":[{"user":"role"},{"value":"admin"}]}},"title":{"type":"text","required":false}"#;
+    let error = refused(&one(fields, r#"{"fields":["title","code"],"unique":true}"#, "null"));
+    assert!(
+        error.contains("notes/things")
+            && error.contains("the unique index on (title, code)")
+            && error.contains("\"code\"")
+            && error.contains("read rule"),
+        "{error}"
+    );
+    Schema::from_compiled(&package("notes"), &one(fields, r#"{"fields":["title","code"],"unique":false}"#, "null")).unwrap();
+    Schema::from_compiled(&package("notes"), &one(fields, r#"{"fields":["title"],"unique":true}"#, "null")).unwrap();
 }
 
 #[test]
@@ -453,7 +476,7 @@ fn json_rule(kind: &str, rule: &str) -> String {
         .map(|name| format!(r#""{name}":{}"#, if *name == kind { rule } else { "null" }))
         .collect();
     format!(
-        r#"{{"formatVersion":1,"collections":{{"things":{{"fields":{{"data":{{"type":"json","required":false}},"title":{{"type":"text","required":false}}}},"indexes":[],"rules":{{{}}}}}}}}}"#,
+        r#"{{"formatVersion":2,"collections":{{"things":{{"fields":{{"data":{{"type":"json","required":false}},"title":{{"type":"text","required":false}}}},"indexes":[],"rules":{{{}}}}}}}}}"#,
         rules.join(",")
     )
 }
@@ -470,16 +493,17 @@ fn a_rule_of_any_kind_that_names_a_json_field_is_refused() {
 }
 
 #[test]
-fn a_rule_with_a_user_value_other_than_id_is_refused() {
-    let error = refused(&json_rule("update", r#"{"eq":[{"field":"title"},{"user":"role"}]}"#));
-    assert!(error.contains("notes/things") && error.contains("\"update\"") && error.contains("role"), "{error}");
+fn a_rule_with_a_user_value_other_than_id_or_role_is_refused() {
+    let error = refused(&json_rule("update", r#"{"eq":[{"field":"title"},{"user":"name"}]}"#));
+    assert!(error.contains("notes/things") && error.contains("\"update\"") && error.contains("name"), "{error}");
+    assert!(Schema::from_compiled(&package("notes"), &json_rule("update", r#"{"eq":[{"field":"title"},{"user":"role"}]}"#)).is_ok());
 }
 
 #[test]
 fn validate_refuses_two_collections_with_one_table_name() {
-    let core = r#"{"formatVersion":1,"collections":{"x_y":{"fields":{},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
+    let core = r#"{"formatVersion":2,"collections":{"x_y":{"fields":{},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
     let mut merged = Schema::from_compiled(&PackageName::core(), core).unwrap();
-    let package_y = r#"{"formatVersion":1,"collections":{"y":{"fields":{},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
+    let package_y = r#"{"formatVersion":2,"collections":{"y":{"fields":{},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
     merged.merge(Schema::from_compiled(&package("x"), package_y).unwrap()).unwrap();
     let error = chain(&merged.validate().unwrap_err());
     assert!(error.contains("\"x/y\"") && error.contains("\"x_y\"") && error.contains("table"), "{error}");
@@ -541,7 +565,7 @@ fn keys_of_another_type_and_bad_relations_are_refused() {
 #[test]
 fn unknown_keys_at_the_collection_rules_and_index_level_are_refused() {
     let rules = r#""rules":{"read":null,"create":null,"update":null,"delete":null}"#;
-    let collection = |body: &str| format!(r#"{{"formatVersion":1,"collections":{{"things":{{{body}}}}}}}"#);
+    let collection = |body: &str| format!(r#"{{"formatVersion":2,"collections":{{"things":{{{body}}}}}}}"#);
     let error = refused(&collection(&format!(r#""fields":{{}},"indexes":[],{rules},"hooks":{{}}"#)));
     assert!(error.contains("hooks"), "{error}");
     let error =
@@ -551,4 +575,361 @@ fn unknown_keys_at_the_collection_rules_and_index_level_are_refused() {
         r#""fields":{{"a":{{"type":"text","required":false}}}},"indexes":[{{"fields":["a"],"unique":false,"name":"i"}}],{rules}"#
     )));
     assert!(error.contains("name"), "{error}");
+}
+
+// ---- Part 1b: in, user.role, exists, field rules ----
+
+/// A compiled collection with these fields, no indexes, and these four row rules (`null` for none).
+fn with_rules(fields: &str, [read, create, update, delete]: [&str; 4]) -> String {
+    format!(r#"{{"fields":{{{fields}}},"indexes":[],"rules":{{"read":{read},"create":{create},"update":{update},"delete":{delete}}}}}"#)
+}
+
+/// A compiled schema of format 2 with these collections (`"name": {...}` pairs).
+fn compiled(collections: &[(&str, String)]) -> String {
+    let body: Vec<String> = collections.iter().map(|(name, collection)| format!(r#""{name}":{collection}"#)).collect();
+    format!(r#"{{"formatVersion":2,"collections":{{{}}}}}"#, body.join(","))
+}
+
+/// The fields of `members` in `client/tests/schema.test.ts`, with text in place of the relations.
+const MEMBER_FIELDS: &str = r#""project":{"type":"text","required":true},"user":{"type":"text","required":true},"role":{"type":"text","required":false},"meta":{"type":"json","required":false}"#;
+
+/// The fields of `notes` in `client/tests/schema.test.ts`, with text in place of the relation.
+const NOTE_FIELDS: &str =
+    r#""project":{"type":"text","required":true},"title":{"type":"text","required":false},"data":{"type":"json","required":false}"#;
+
+/// The package `notes` with `members` (read: own rows) and `notes` with `read` as its read rule.
+fn members_and_notes(read: &str) -> String {
+    compiled(&[
+        ("members", with_rules(MEMBER_FIELDS, [r#"{"eq":[{"field":"user"},{"user":"id"}]}"#, "null", "null", "null"])),
+        ("notes", with_rules(NOTE_FIELDS, [read, "null", "null", "null"])),
+    ])
+}
+
+/// The error of `from_compiled` for the package `notes`; it must name the collection `notes/notes` and the read rule.
+fn refused_read(read: &str) -> String {
+    let error = refused(&members_and_notes(read));
+    assert!(error.contains("notes/notes") && error.contains("rule \"read\""), "{error}");
+    error
+}
+
+/// One exists on `members` with these pairs.
+fn exists_on(collection: &str, pairs: &str) -> String {
+    format!(r#"{{"exists":{{"collection":"{collection}","where":[{pairs}]}}}}"#)
+}
+
+fn notes_read(schema: &Schema) -> &RowRule {
+    schema.collections[&address("notes/notes")].rules.read.as_ref().unwrap()
+}
+
+#[test]
+fn the_in_forms_of_the_builder_are_read_as_pure_rules() {
+    let fields = r#""title":{"type":"text","required":false},"state":{"type":"enum","values":["draft","done"],"required":false},"n":{"type":"int","required":false},"owner":{"type":"text","required":false}"#;
+    let rules = [
+        r#"{"in":[{"field":"state"},[{"value":"draft"},{"value":"done"}]]}"#,
+        r#"{"in":[{"field":"n"},[{"value":1},{"value":2},{"value":null}]]}"#,
+        r#"{"in":[{"field":"title"},[]]}"#,
+        r#"{"and":[{"eq":[{"user":"role"},{"value":"admin"}]},{"eq":[{"field":"owner"},{"user":"id"}]}]}"#,
+    ];
+    let schema = Schema::from_compiled(&package("notes"), &compiled(&[("things", with_rules(fields, rules))])).unwrap();
+    let things = &schema.collections[&address("notes/things")];
+    let field = |name: &str| Box::new(Expr::Field(name.into()));
+    let text = |value: &str| Scalar::Text(value.into());
+    assert_eq!(things.rules.read, Some(RowRule::Pure(Expr::In(field("state"), vec![text("draft"), text("done")]))));
+    assert_eq!(things.rules.create, Some(RowRule::Pure(Expr::In(field("n"), vec![Scalar::Int(1), Scalar::Int(2), Scalar::Null]))));
+    assert_eq!(things.rules.update, Some(RowRule::Pure(Expr::In(field("title"), vec![]))));
+    let delete = things.rules.delete.as_ref().unwrap();
+    assert!(delete.pure().is_some() && delete.dependencies().is_empty(), "{delete:?}");
+}
+
+#[test]
+fn exists_of_the_builder_is_read_with_each_operand_form_and_names_resolved() {
+    let pairs = r#"[{"other":"project"},{"field":"project"}],[{"other":"user"},{"user":"id"}],[{"other":"role"},{"user":"role"}],[{"other":"role"},{"value":"owner"}],[{"other":"id"},{"value":null}]"#;
+    let schema = Schema::from_compiled(&package("notes"), &members_and_notes(&exists_on("members", pairs))).unwrap();
+    let rule = notes_read(&schema);
+    assert!(rule.pure().is_none(), "a rule with exists has no pure form");
+    assert_eq!(rule.dependencies(), BTreeSet::from([address("notes/members")]));
+    let RowRule::WithExists(ferrobase_data::RuleTree::Exists(exists)) = rule else { panic!("{rule:?}") };
+    assert_eq!(exists.collection, address("notes/members"));
+    assert_eq!(
+        exists.pairs,
+        vec![
+            ("project".to_string(), Operand::Field("project".into())),
+            ("user".to_string(), Operand::User(UserValue::Id)),
+            ("role".to_string(), Operand::User(UserValue::Role)),
+            ("role".to_string(), Operand::Value(Scalar::Text("owner".into()))),
+            ("id".to_string(), Operand::Value(Scalar::Null)),
+        ]
+    );
+}
+
+#[test]
+fn exists_under_or_and_not_makes_the_whole_rule_one_with_exists() {
+    let read = r#"{"or":[{"eq":[{"field":"title"},{"value":"x"}]},{"not":{"exists":{"collection":"members","where":[[{"other":"user"},{"user":"id"}]]}}}]}"#;
+    let schema = Schema::from_compiled(&package("notes"), &members_and_notes(read)).unwrap();
+    let rule = notes_read(&schema);
+    assert!(rule.pure().is_none());
+    assert_eq!(rule.dependencies(), BTreeSet::from([address("notes/members")]));
+    // and, or and not with no exists anywhere are a pure rule
+    let pure = r#"{"or":[{"eq":[{"field":"title"},{"value":"x"}]},{"not":{"and":[{"eq":[{"field":"project"},{"user":"id"}]}]}}]}"#;
+    let schema = Schema::from_compiled(&package("notes"), &members_and_notes(pure)).unwrap();
+    assert_eq!(notes_read(&schema).pure(), Some(&serde_json::from_str::<Expr>(pure).unwrap()));
+}
+
+#[test]
+fn a_core_name_in_exists_resolves_to_the_core_collection_and_a_short_name_in_core_to_core() {
+    let app = compiled(&[("n", with_rules("", [&exists_on("core/users", r#"[{"other":"id"},{"user":"id"}]"#), "null", "null", "null"]))]);
+    let app = Schema::from_compiled(&package("notes"), &app).unwrap();
+    let read = app.collections[&address("notes/n")].rules.read.as_ref().unwrap();
+    assert_eq!(read.dependencies(), BTreeSet::from([address("users")]));
+    let core = compiled(&[
+        ("users", with_rules("", ["null", "null", "null", "null"])),
+        ("n", with_rules("", [&exists_on("users", r#"[{"other":"id"},{"user":"id"}]"#), "null", "null", "null"])),
+    ]);
+    let core = Schema::from_compiled(&PackageName::core(), &core).unwrap();
+    assert_eq!(core.collections[&address("n")].rules.read.as_ref().unwrap().dependencies(), BTreeSet::from([address("users")]));
+    let mut merged = core_users();
+    merged.merge(app).unwrap();
+    merged.validate().unwrap();
+}
+
+#[test]
+fn exists_on_a_collection_that_does_not_exist_is_refused_with_the_collection_and_rule() {
+    let error = refused_read(&exists_on("nope", r#"[{"other":"id"},{"user":"id"}]"#));
+    assert!(error.contains("\"notes/nope\""), "{error}");
+    // a core collection is checked on the merged schema
+    let app =
+        Schema::from_compiled(&package("notes"), &members_and_notes(&exists_on("core/nope", r#"[{"other":"id"},{"user":"id"}]"#))).unwrap();
+    let mut merged = core_users();
+    merged.merge(app).unwrap();
+    let error = chain(&merged.validate().unwrap_err());
+    assert!(error.contains("notes/notes") && error.contains("rule \"read\"") && error.contains("\"nope\""), "{error}");
+}
+
+#[test]
+fn exists_on_a_core_collection_checks_its_fields_on_the_merged_schema() {
+    let app =
+        Schema::from_compiled(&package("notes"), &members_and_notes(&exists_on("core/users", r#"[{"other":"email"},{"user":"id"}]"#)))
+            .unwrap();
+    let mut merged = core_users();
+    merged.merge(app).unwrap();
+    let error = chain(&merged.validate().unwrap_err());
+    assert!(error.contains("notes/notes") && error.contains("rule \"read\"") && error.contains("\"email\""), "{error}");
+}
+
+#[test]
+fn an_unknown_field_on_either_side_of_a_pair_is_refused() {
+    let error = refused_read(&exists_on("members", r#"[{"other":"nope"},{"field":"project"}]"#));
+    assert!(error.contains("\"nope\"") && error.contains("notes/members"), "{error}");
+    let error = refused_read(&exists_on("members", r#"[{"other":"project"},{"field":"nope"}]"#));
+    assert!(error.contains("\"nope\""), "{error}");
+}
+
+#[test]
+fn a_json_field_on_either_side_of_a_pair_or_in_in_is_refused() {
+    let error = refused_read(&exists_on("members", r#"[{"other":"meta"},{"value":1}]"#));
+    assert!(error.contains("\"meta\"") && error.contains("json"), "{error}");
+    let error = refused_read(&exists_on("members", r#"[{"other":"role"},{"field":"data"}]"#));
+    assert!(error.contains("\"data\"") && error.contains("json"), "{error}");
+    let error = refused_read(r#"{"in":[{"field":"data"},[{"value":1}]]}"#);
+    assert!(error.contains("\"data\"") && error.contains("json"), "{error}");
+}
+
+#[test]
+fn a_pair_whose_sides_can_never_be_equal_is_allowed() {
+    let schema = Schema::from_compiled(&package("notes"), &members_and_notes(&exists_on("members", r#"[{"other":"role"},{"value":5}]"#)));
+    assert!(schema.is_ok(), "{schema:?}");
+}
+
+#[test]
+fn exists_nested_in_exists_or_in_a_comparison_is_refused() {
+    let nested = format!(r#"[{{"other":"user"}},{}]"#, exists_on("members", r#"[{"other":"user"},{"user":"id"}]"#));
+    let error = refused_read(&exists_on("members", &nested));
+    assert!(error.contains("exists"), "{error}");
+    let in_eq = format!(r#"{{"eq":[{},{{"value":true}}]}}"#, exists_on("members", r#"[{"other":"user"},{"user":"id"}]"#));
+    let error = refused_read(&in_eq);
+    assert!(error.contains("exists"), "{error}");
+}
+
+#[test]
+fn a_rule_has_at_most_4_exists_and_an_exists_has_1_to_8_pairs() {
+    let one = exists_on("members", r#"[{"other":"user"},{"user":"id"}]"#);
+    let four = format!(r#"{{"and":[{one},{one},{{"or":[{one},{one}]}}]}}"#);
+    assert!(Schema::from_compiled(&package("notes"), &members_and_notes(&four)).is_ok());
+    let five = format!(r#"{{"and":[{one},{one},{{"or":[{one},{one}]}},{{"not":{one}}}]}}"#);
+    let error = refused_read(&five);
+    assert!(error.contains('5') && error.contains('4'), "{error}");
+    let error = refused_read(&exists_on("members", ""));
+    assert!(error.contains("pair"), "{error}");
+    let pair = r#"[{"other":"user"},{"user":"id"}]"#;
+    let eight = [pair; 8].join(",");
+    assert!(Schema::from_compiled(&package("notes"), &members_and_notes(&exists_on("members", &eight))).is_ok());
+    let nine = [pair; 9].join(",");
+    let error = refused_read(&exists_on("members", &nine));
+    assert!(error.contains('9') && error.contains('8'), "{error}");
+}
+
+#[test]
+fn a_rule_with_exists_keeps_the_256_node_limit() {
+    // an exists is 1 node and 3 for each pair (an eq of two operands): 1 (and) + 4 * 4 + 79 * 3 (eq) = 254; one more eq is 257
+    let one = exists_on("members", r#"[{"other":"user"},{"user":"id"}]"#);
+    let comparison = r#"{"eq":[{"field":"title"},{"value":"x"}]}"#;
+    let rule = |comparisons: usize| {
+        let mut items = vec![one.clone(); 4];
+        items.extend(std::iter::repeat_n(comparison.to_string(), comparisons));
+        format!(r#"{{"and":[{}]}}"#, items.join(","))
+    };
+    assert!(Schema::from_compiled(&package("notes"), &members_and_notes(&rule(79))).is_ok());
+    let error = refused_read(&rule(80));
+    assert!(error.contains("256"), "{error}");
+}
+
+#[test]
+fn in_with_more_than_100_literals_or_without_a_field_first_is_refused() {
+    let literals = |count: usize| (0..count).map(|i| format!(r#"{{"value":{i}}}"#)).collect::<Vec<_>>().join(",");
+    assert!(
+        Schema::from_compiled(&package("notes"), &members_and_notes(&format!(r#"{{"in":[{{"field":"title"}},[{}]]}}"#, literals(100))))
+            .is_ok()
+    );
+    let error = refused_read(&format!(r#"{{"in":[{{"field":"title"}},[{}]]}}"#, literals(101)));
+    assert!(error.contains("101") && error.contains("100"), "{error}");
+    let error = refused_read(r#"{"in":[{"user":"id"},[{"value":"a"}]]}"#);
+    assert!(error.contains("in") && error.contains("field"), "{error}");
+}
+
+#[test]
+fn a_user_value_other_than_id_or_role_in_a_pair_is_refused() {
+    let error = refused_read(&exists_on("members", r#"[{"other":"user"},{"user":"name"}]"#));
+    assert!(error.contains("name"), "{error}");
+}
+
+/// A compiled `people` collection whose field `salary` has the given extra keys.
+fn people(salary: &str) -> String {
+    let fields = format!(
+        r#""name":{{"type":"text","required":true}},"data":{{"type":"json","required":false}},"salary":{{"type":"int","required":false,"default":0{salary}}}"#
+    );
+    compiled(&[("people", with_rules(&fields, ["null", "null", "null", "null"]))])
+}
+
+#[test]
+fn field_rules_are_read_onto_their_field() {
+    let read = r#"{"or":[{"eq":[{"field":"id"},{"user":"id"}]},{"eq":[{"user":"role"},{"value":"admin"}]}]}"#;
+    let write = r#"{"eq":[{"user":"role"},{"value":"admin"}]}"#;
+    let schema = Schema::from_compiled(&package("notes"), &people(&format!(r#","read":{read},"write":{write}"#))).unwrap();
+    let people = &schema.collections[&address("notes/people")];
+    assert_eq!(people.fields["salary"].read, Some(serde_json::from_str::<Expr>(read).unwrap()));
+    assert_eq!(people.fields["salary"].write, Some(serde_json::from_str::<Expr>(write).unwrap()));
+    assert_eq!((&people.fields["name"].read, &people.fields["name"].write), (&None, &None));
+}
+
+/// The error for `people` with the extra keys on `salary`; it names the collection, the field and the rule.
+fn refused_field_rule(salary: &str, rule: &str) -> String {
+    let error = refused(&people(salary));
+    assert!(error.contains("notes/people") && error.contains("\"salary\"") && error.contains(&format!("rule \"{rule}\"")), "{error}");
+    error
+}
+
+#[test]
+fn a_field_rule_with_exists_an_unknown_field_or_a_json_field_is_refused() {
+    let exists = exists_on("people", r#"[{"other":"name"},{"user":"id"}]"#);
+    let error = refused_field_rule(&format!(r#","write":{exists}"#), "salary.write");
+    assert!(error.contains("exists"), "{error}");
+    let error = refused_field_rule(r#","read":{"eq":[{"field":"nope"},{"value":1}]}"#, "salary.read");
+    assert!(error.contains("\"nope\""), "{error}");
+    let error = refused_field_rule(r#","read":{"eq":[{"field":"data"},{"value":1}]}"#, "salary.read");
+    assert!(error.contains("\"data\"") && error.contains("json"), "{error}");
+    let error = refused_field_rule(r#","write":{"in":[{"field":"data"},[]]}"#, "salary.write");
+    assert!(error.contains("\"data\""), "{error}");
+    let error = refused_field_rule(r#","read":{"lt":[{"field":"name"},{"value":null}]}"#, "salary.read");
+    assert!(error.contains("null"), "{error}");
+}
+
+/// A field rule that names a field with a read rule would show or hide its field, or allow or deny a
+/// write, by a hidden value: the answer leaks a predicate on that value. So it is refused, for a read and
+/// for a write rule, also when the rule names its own field.
+#[test]
+fn a_field_rule_that_names_a_field_with_a_read_rule_is_refused() {
+    let admin = r#"{"eq":[{"user":"role"},{"value":"admin"}]}"#;
+    let error = refused_field_rule(r#","read":{"gt":[{"field":"salary"},{"value":5}]}"#, "salary.read");
+    assert!(error.contains("names the field \"salary\"") && error.contains("read rule"), "{error}");
+    let error = refused_field_rule(&format!(r#","read":{admin},"write":{{"eq":[{{"field":"salary"}},{{"value":0}}]}}"#), "salary.write");
+    assert!(error.contains("names the field \"salary\""), "{error}");
+    // a rule on another field that names salary
+    let fields = format!(
+        r#""name":{{"type":"text","required":true,"read":{{"eq":[{{"field":"salary"}},{{"value":1}}]}}}},"salary":{{"type":"int","required":false,"read":{admin}}}"#
+    );
+    let error = refused(&compiled(&[("people", with_rules(&fields, ["null", "null", "null", "null"]))]));
+    assert!(
+        error.contains("notes/people") && error.contains("rule \"name.read\"") && error.contains("names the field \"salary\""),
+        "{error}"
+    );
+    // a write rule on another field that names salary
+    let fields = format!(
+        r#""name":{{"type":"text","required":true,"write":{{"eq":[{{"field":"salary"}},{{"value":1}}]}}}},"salary":{{"type":"int","required":false,"read":{admin}}}"#
+    );
+    let error = refused(&compiled(&[("people", with_rules(&fields, ["null", "null", "null", "null"]))]));
+    assert!(
+        error.contains("notes/people") && error.contains("rule \"name.write\"") && error.contains("names the field \"salary\""),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_field_rule_may_name_id_fields_without_a_read_rule_and_the_user_and_a_row_rule_may_name_any_field() {
+    let admin = r#"{"eq":[{"user":"role"},{"value":"admin"}]}"#;
+    let by_name = r#"{"or":[{"eq":[{"field":"id"},{"user":"id"}]},{"eq":[{"field":"name"},{"user":"role"}]}]}"#;
+    let fields = format!(
+        r#""name":{{"type":"text","required":true}},"salary":{{"type":"int","required":false,"read":{by_name},"write":{by_name}}},"grade":{{"type":"int","required":false,"read":{admin}}}"#
+    );
+    let row_rule = r#"{"gt":[{"field":"salary"},{"value":5}]}"#;
+    let json = compiled(&[("people", with_rules(&fields, [row_rule, row_rule, row_rule, row_rule]))]);
+    Schema::from_compiled(&package("notes"), &json).unwrap();
+}
+
+#[test]
+fn dependents_of_lists_the_collections_whose_read_rule_names_a_collection() {
+    let on = |collection: &str| exists_on(collection, r#"[{"other":"user"},{"user":"id"}]"#);
+    let fields = r#""user":{"type":"text","required":false}"#;
+    let json = compiled(&[
+        ("members", with_rules(fields, ["null", "null", "null", "null"])),
+        ("teams", with_rules(fields, ["null", "null", "null", "null"])),
+        ("notes", with_rules(fields, [&on("members"), "null", "null", "null"])),
+        ("files", with_rules(fields, [&format!(r#"{{"or":[{},{}]}}"#, on("members"), on("teams")), "null", "null", "null"])),
+        // an exists in a write rule does not make a dependent collection
+        ("tasks", with_rules(fields, [r#"{"eq":[{"field":"user"},{"user":"id"}]}"#, &on("teams"), "null", "null"])),
+    ]);
+    let mut schema = Schema::from_compiled(&package("notes"), &json).unwrap();
+    schema.validate().unwrap();
+    assert_eq!(schema.dependents_of(&address("notes/members")), [address("notes/files"), address("notes/notes")]);
+    assert_eq!(schema.dependents_of(&address("notes/teams")), [address("notes/files")]);
+    assert!(schema.dependents_of(&address("notes/notes")).is_empty());
+    assert!(schema.dependents_of(&address("notes/nope")).is_empty());
+    assert!(schema.is_dependent(&address("notes/notes")) && schema.is_dependent(&address("notes/files")));
+    assert!(!schema.is_dependent(&address("notes/tasks")) && !schema.is_dependent(&address("notes/members")));
+}
+
+/// The change feed asks `dependents_of` which subscriptions a commit can change: an empty answer for a
+/// schema that was never validated, or that changed after `validate`, would silently stop that feed.
+#[test]
+fn dependents_of_is_right_for_a_merged_schema_that_was_not_validated_and_after_a_change() {
+    let fields = r#""user":{"type":"text","required":false}"#;
+    let on_members = exists_on("members", r#"[{"other":"user"},{"user":"id"}]"#);
+    let members = ("members", with_rules(fields, ["null", "null", "null", "null"]));
+    let package_schema = Schema::from_compiled(
+        &package("notes"),
+        &compiled(&[members.clone(), ("notes", with_rules(fields, [&on_members, "null", "null", "null"]))]),
+    )
+    .unwrap();
+    assert_eq!(package_schema.dependents_of(&address("notes/members")), [address("notes/notes")], "not validated");
+    let mut schema = Schema::default();
+    schema.merge(package_schema).unwrap();
+    assert_eq!(schema.dependents_of(&address("notes/members")), [address("notes/notes")], "merged, not validated");
+
+    schema.validate().unwrap();
+    let files = Schema::from_compiled(
+        &package("notes"),
+        &compiled(&[members, ("files", with_rules(fields, [&on_members, "null", "null", "null"]))]),
+    )
+    .unwrap();
+    schema.collections.extend(files.collections);
+    assert_eq!(schema.dependents_of(&address("notes/members")), [address("notes/files"), address("notes/notes")]);
 }

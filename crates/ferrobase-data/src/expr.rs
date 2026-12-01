@@ -1,6 +1,12 @@
 //! One expression tree for access rules and subscription filters.
 //! It compiles to SQL (for a query) and evaluates in memory (for a change event); both must agree.
-use std::{cmp::Ordering, collections::BTreeMap};
+//!
+//! An `Expr` is pure: it reads only the row and the user. A row rule that reads another collection
+//! (`exists`) is a `RowRule::WithExists` of the `rule` module, which has no in-memory evaluation.
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -18,7 +24,7 @@ use crate::{
 pub enum Expr {
     /// The value of a field of the row.
     Field(String),
-    /// A value of the calling user. The only key is `id`; a filter cannot use it.
+    /// A value of the calling user: `id` or `role` (both text). A filter cannot use it.
     User(String),
     /// A literal.
     Value(Scalar),
@@ -34,16 +40,64 @@ pub enum Expr {
     Gt(Box<Expr>, Box<Expr>),
     /// Greater than or equal.
     Gte(Box<Expr>, Box<Expr>),
+    /// The field (the first part, which must be a `Field`) equals one of the literals by the rule of
+    /// `Eq`: null is in a list with null; an empty list is false. At most `MAX_LITERALS` literals. The
+    /// JSON form is `{"in": [{"field": "state"}, [{"value": "draft"}, {"value": null}]]}`.
+    In(Box<Expr>, #[serde(with = "literals")] Vec<Scalar>),
     /// All conditions; true when empty.
     And(Vec<Expr>),
     /// Any condition; false when empty.
     Or(Vec<Expr>),
     /// The negation of a condition.
     Not(Box<Expr>),
+    /// An operand: the value of `field` when `rule` is true for the row and the user, else null. It is
+    /// how a filter reads a field with a read rule, so that a hidden value reads as null (see
+    /// `Collection::masked_filter`). Only the server builds it: it has no JSON form (a client filter and a
+    /// compiled schema cannot hold it), and `check` refuses it.
+    #[serde(skip)]
+    Masked {
+        /// The field.
+        field: String,
+        /// The field's read rule: a pure condition that the schema checked.
+        rule: Box<Expr>,
+    },
 }
 
 /// The largest tree `check` accepts. Each comparison's SQL has a constant size, so the text is linear in this.
-const MAX_NODES: usize = 256;
+/// Each literal of an `In` is a node.
+pub(crate) const MAX_NODES: usize = 256;
+
+/// The most literals that an `In` can have.
+pub const MAX_LITERALS: usize = 100;
+
+/// The user values that a rule can read: `{"user": "id"}` and `{"user": "role"}`.
+const USER_KEYS: [&str; 2] = ["id", "role"];
+
+/// The JSON form of the literals of `In`: a list of `{"value": v}`.
+mod literals {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use crate::scalar::Scalar;
+
+    #[derive(Serialize)]
+    struct Borrowed<'a> {
+        value: &'a Scalar,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Owned {
+        value: Scalar,
+    }
+
+    pub(super) fn serialize<S: Serializer>(values: &[Scalar], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(values.iter().map(|value| Borrowed { value }))
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Scalar>, D::Error> {
+        Ok(Vec::<Owned>::deserialize(deserializer)?.into_iter().map(|literal| literal.value).collect())
+    }
+}
 
 /// Why `Expr::check` refused a tree.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -55,8 +109,8 @@ pub enum ExprError {
     /// A `user` value in a filter: only rules may use one.
     #[error("a filter cannot use a user value")]
     UserNotAllowed,
-    /// A `user` key other than `id`.
-    #[error("unknown user value \"{0}\"; the only one is \"id\"")]
+    /// A `user` key other than `id` and `role`.
+    #[error("unknown user value \"{0}\"; a rule can use \"id\" and \"role\"")]
     UnknownUserValue(String),
     /// A comparison with a condition as an operand.
     #[error("a comparison can only compare a field, a user value or a literal")]
@@ -88,6 +142,29 @@ pub enum ExprError {
     /// More than 256 nodes.
     #[error("the expression has more than 256 nodes")]
     TooLarge,
+    /// An `in` whose first part is not a field.
+    #[error("the first part of \"in\" must be a field")]
+    InNeedsAField,
+    /// An `in` with more than `MAX_LITERALS` literals.
+    #[error("\"in\" has {0} literals; at most {MAX_LITERALS}")]
+    TooManyLiterals(usize),
+    /// A masked operand, which only the server builds.
+    #[error("a filter or rule cannot hold a masked operand")]
+    MaskedNotAllowed,
+    /// A filter names a field that the user can read in no row: its read rule names no row field and is
+    /// false for the user.
+    #[error("field \"{field}\" is not readable for this user; a filter cannot name it")]
+    HiddenField {
+        /// The field.
+        field: String,
+    },
+    /// The SQL of the query, with this filter and the read rules of the fields that it names, would bind
+    /// more than `limit` values: SQLite could not run it.
+    #[error("the filter is too large for this collection: its query would bind more than {limit} values; name fewer fields or literals")]
+    FilterTooLarge {
+        /// The most values that a query can bind.
+        limit: usize,
+    },
 }
 
 /// A value's kind for comparison. Values of different kinds are never equal and never ordered.
@@ -156,6 +233,15 @@ fn compare(a: &Scalar, b: &Scalar) -> Option<Ordering> {
     }
 }
 
+/// The value of `{"user": key}`; `None` for a key that `check` refuses.
+fn user_value(key: &str, user: &User) -> Option<Scalar> {
+    match key {
+        "id" => Some(Scalar::Text(user.id.to_string())),
+        "role" => Some(Scalar::Text(user.role.clone())),
+        _ => None,
+    }
+}
+
 fn equal(a: &Scalar, b: &Scalar) -> bool {
     match (kind(a), kind(b)) {
         (Kind::Null, Kind::Null) => true,
@@ -164,13 +250,58 @@ fn equal(a: &Scalar, b: &Scalar) -> bool {
 }
 
 /// SQL text and the values it binds, in the order the `?` marks appear.
-struct Sql {
-    text: String,
-    params: Vec<Scalar>,
+pub(crate) struct Sql {
+    /// The text, with a `?` for each value.
+    pub(crate) text: String,
+    /// The values, in the order of the `?` marks.
+    pub(crate) params: Vec<Scalar>,
+}
+
+/// Where the SQL of a `Field` operand reads the field's value.
+pub(crate) enum Columns<'a> {
+    /// The column, by its quoted name only: the query has one table.
+    Bare,
+    /// The column of the table with this alias: `r."owner"`.
+    Alias(&'a str),
+    /// A bound value: the field's value in this map, null when the map lacks it. For a candidate row
+    /// that is not in the table.
+    Bound(&'a BTreeMap<String, Scalar>),
+}
+
+impl Columns<'_> {
+    /// The SQL of the field `name`. The name must be a field of a validated schema: it goes into the text quoted.
+    pub(crate) fn field(&self, name: &str) -> Sql {
+        match self {
+            Columns::Bare => Sql::new(format!("\"{name}\""), vec![]),
+            Columns::Alias(alias) => Sql::new(format!("{alias}.\"{name}\""), vec![]),
+            Columns::Bound(values) => Sql::new("?", vec![values.get(name).cloned().unwrap_or(Scalar::Null)]),
+        }
+    }
+}
+
+/// The SQL of `eq` for two operands: the same kind (a number, text or null), and equal by `IS` with
+/// `BINARY` collation. It is 0 or 1, never NULL: null equals null, and values of different kinds are never equal.
+pub(crate) fn equal_sql(left: &Sql, right: &Sql) -> Sql {
+    comparison_sql(left, right, "({} = {} AND {} IS {})")
+}
+
+/// A comparison of two operands by a template; see `Expr::condition_sql`.
+fn comparison_sql(left: &Sql, right: &Sql, template: &str) -> Sql {
+    let (left_kind, right_kind) = (left.kind(), right.kind());
+    // SQLite takes a comparison's collation from an explicit COLLATE first, else from a column
+    // operand: without this, a column declared `COLLATE NOCASE` would compare case-blind here and
+    // by bytes in `eval`. Both sides get it, so neither side's column collation can win.
+    let (left, right) = (left.binary(), right.binary());
+    // An ordering template also needs the left kind a second time, to refuse null; it names the parts in this order.
+    if template.contains("'null'") {
+        join(template, &[&left_kind, &right_kind, &left_kind, &left, &right])
+    } else {
+        join(template, &[&left_kind, &right_kind, &left, &right])
+    }
 }
 
 impl Sql {
-    fn new(text: impl Into<String>, params: Vec<Scalar>) -> Self {
+    pub(crate) fn new(text: impl Into<String>, params: Vec<Scalar>) -> Self {
         Sql { text: text.into(), params }
     }
 
@@ -203,9 +334,12 @@ fn join(template: &str, parts: &[&Sql]) -> Sql {
 }
 
 impl Expr {
-    fn node_count(&self) -> usize {
+    pub(crate) fn node_count(&self) -> usize {
         match self {
-            Expr::Field(_) | Expr::User(_) | Expr::Value(_) => 1,
+            // The rule of a masked operand was checked with the schema: a filter that `check` accepted
+            // keeps its size when it is masked.
+            Expr::Field(_) | Expr::User(_) | Expr::Value(_) | Expr::Masked { .. } => 1,
+            Expr::In(a, literals) => 1 + a.node_count() + literals.len(),
             Expr::Eq(a, b) | Expr::Ne(a, b) | Expr::Lt(a, b) | Expr::Lte(a, b) | Expr::Gt(a, b) | Expr::Gte(a, b) => {
                 1 + a.node_count() + b.node_count()
             }
@@ -214,13 +348,42 @@ impl Expr {
         }
     }
 
-    fn is_operand(&self) -> bool {
-        matches!(self, Expr::Field(_) | Expr::User(_) | Expr::Value(_))
+    /// The names of the row fields that the tree reads: each `Field` operand and the field of each `In`.
+    /// A tree that reads only the user and literals gives an empty set.
+    #[must_use]
+    pub fn row_fields(&self) -> BTreeSet<&str> {
+        let mut names = BTreeSet::new();
+        self.collect_row_fields(&mut names);
+        names
     }
 
-    /// The shape rule: an operand is a field, a user value or a literal; a condition is a comparison of two
-    /// operands, or and/or/not of conditions. `eval` and `to_sql` rely on it.
-    fn check_shape(&self) -> Result<(), ExprError> {
+    fn collect_row_fields<'a>(&'a self, names: &mut BTreeSet<&'a str>) {
+        match self {
+            Expr::Field(name) => {
+                names.insert(name);
+            }
+            Expr::User(_) | Expr::Value(_) => {}
+            Expr::Masked { field, rule } => {
+                names.insert(field);
+                rule.collect_row_fields(names);
+            }
+            Expr::Eq(a, b) | Expr::Ne(a, b) | Expr::Lt(a, b) | Expr::Lte(a, b) | Expr::Gt(a, b) | Expr::Gte(a, b) => {
+                a.collect_row_fields(names);
+                b.collect_row_fields(names);
+            }
+            Expr::In(a, _) | Expr::Not(a) => a.collect_row_fields(names),
+            Expr::And(items) | Expr::Or(items) => items.iter().for_each(|item| item.collect_row_fields(names)),
+        }
+    }
+
+    fn is_operand(&self) -> bool {
+        matches!(self, Expr::Field(_) | Expr::User(_) | Expr::Value(_) | Expr::Masked { .. })
+    }
+
+    /// The shape rule: an operand is a field, a known user value or a literal; a condition is a comparison
+    /// of two operands, an `in` of a field and at most `MAX_LITERALS` literals, or and/or/not of conditions.
+    /// `eval` and `to_sql` rely on it.
+    pub(crate) fn check_shape(&self) -> Result<(), ExprError> {
         if self.node_count() > MAX_NODES {
             return Err(ExprError::TooLarge);
         }
@@ -230,11 +393,34 @@ impl Expr {
     fn check_condition(&self) -> Result<(), ExprError> {
         match self {
             Expr::Eq(a, b) | Expr::Ne(a, b) | Expr::Lt(a, b) | Expr::Lte(a, b) | Expr::Gt(a, b) | Expr::Gte(a, b) => {
-                if a.is_operand() && b.is_operand() { Ok(()) } else { Err(ExprError::NotAnOperand) }
+                if !(a.is_operand() && b.is_operand()) {
+                    return Err(ExprError::NotAnOperand);
+                }
+                a.check_operand()?;
+                b.check_operand()
+            }
+            Expr::In(a, literals) => {
+                if !matches!(**a, Expr::Field(_) | Expr::Masked { .. }) {
+                    return Err(ExprError::InNeedsAField);
+                }
+                a.check_operand()?;
+                if literals.len() > MAX_LITERALS {
+                    return Err(ExprError::TooManyLiterals(literals.len()));
+                }
+                Ok(())
             }
             Expr::And(items) | Expr::Or(items) => items.iter().try_for_each(Expr::check_condition),
             Expr::Not(inner) => inner.check_condition(),
-            Expr::Field(_) | Expr::User(_) | Expr::Value(_) => Err(ExprError::NotACondition),
+            Expr::Field(_) | Expr::User(_) | Expr::Value(_) | Expr::Masked { .. } => Err(ExprError::NotACondition),
+        }
+    }
+
+    /// A user value must be one that `eval` and `to_sql` know; the rule of a masked operand must have the shape of a condition.
+    fn check_operand(&self) -> Result<(), ExprError> {
+        match self {
+            Expr::User(key) if !USER_KEYS.contains(&key.as_str()) => Err(ExprError::UnknownUserValue(key.clone())),
+            Expr::Masked { rule, .. } => rule.check_condition(),
+            _ => Ok(()),
         }
     }
 
@@ -245,9 +431,11 @@ impl Expr {
                 Some(Field { field_type: FieldType::Json, .. }) => Err(ExprError::JsonOperand { field: name.clone() }),
                 Some(_) => Ok(()),
             },
+            Expr::Masked { .. } => Err(ExprError::MaskedNotAllowed),
             Expr::User(_) if !allow_user => Err(ExprError::UserNotAllowed),
-            Expr::User(key) if key != "id" => Err(ExprError::UnknownUserValue(key.clone())),
             Expr::User(_) | Expr::Value(_) => Ok(()),
+            // `in` follows `eq`: any field but a json one, and any literal.
+            Expr::In(a, _) => a.check_names(fields, allow_user),
             Expr::Eq(a, b) | Expr::Ne(a, b) => {
                 a.check_names(fields, allow_user)?;
                 b.check_names(fields, allow_user)
@@ -285,14 +473,16 @@ impl Expr {
             Expr::Lte(..) => "lte",
             Expr::Gt(..) => "gt",
             Expr::Gte(..) => "gte",
+            Expr::In(..) => "in",
             _ => "",
         }
     }
 
     /// Checks the tree against a collection's fields: its shape and size; each field exists and is not
-    /// a `json` field; `user` only where it is permitted; an ordering operator (`lt`, `lte`, `gt`, `gte`)
-    /// has no `bool`, `enum` or `relation` field and no `null` literal as an operand. A literal of another
-    /// type than its field (a text field with a number) is allowed: the comparison is false.
+    /// a `json` field; `user` only where it is permitted, and only `id` and `role`; an ordering operator
+    /// (`lt`, `lte`, `gt`, `gte`) has no `bool`, `enum` or `relation` field and no `null` literal as an
+    /// operand; `in` follows `eq`. A literal of another type than its field (a text field with a number)
+    /// is allowed: the comparison is false.
     ///
     /// # Errors
     ///
@@ -307,8 +497,15 @@ impl Expr {
     fn operand(&self, row: &Row, user: &User) -> Option<Scalar> {
         match self {
             Expr::Field(name) => row.get(name).map_or(Some(Scalar::Null), |value| Scalar::try_from(value).ok()),
-            Expr::User(_) => Some(Scalar::Text(user.id.to_string())),
+            Expr::User(key) => user_value(key, user),
             Expr::Value(value) => Some(value.clone()),
+            Expr::Masked { field, rule } => {
+                if rule.eval_condition(row, user) {
+                    Expr::Field(field.clone()).operand(row, user)
+                } else {
+                    Some(Scalar::Null)
+                }
+            }
             _ => Some(Scalar::Null),
         }
     }
@@ -330,10 +527,11 @@ impl Expr {
             Expr::Lte(a, b) => ordered(a, b, |o| o != Ordering::Greater),
             Expr::Gt(a, b) => ordered(a, b, |o| o == Ordering::Greater),
             Expr::Gte(a, b) => ordered(a, b, |o| o != Ordering::Less),
+            Expr::In(a, literals) => a.operand(row, user).is_some_and(|x| literals.iter().any(|literal| equal(&x, literal))),
             Expr::And(items) => items.iter().all(|item| item.eval_condition(row, user)),
             Expr::Or(items) => items.iter().any(|item| item.eval_condition(row, user)),
             Expr::Not(inner) => !inner.eval_condition(row, user),
-            Expr::Field(_) | Expr::User(_) | Expr::Value(_) => false,
+            Expr::Field(_) | Expr::User(_) | Expr::Value(_) | Expr::Masked { .. } => false,
         }
     }
 
@@ -344,42 +542,42 @@ impl Expr {
         if self.check_shape().is_err() {
             return ("(0)".to_string(), vec![]);
         }
-        let sql = self.condition_sql(user);
+        let sql = self.condition_sql(user, &Columns::Bare);
         (sql.text, sql.params)
     }
 
-    fn operand_sql(&self, user: &User) -> Sql {
+    /// The SQL of an operand: a field reads from `columns`; a user value and a literal are bound.
+    pub(crate) fn operand_sql(&self, user: &User, columns: &Columns<'_>) -> Sql {
         match self {
-            Expr::Field(name) => Sql::new(format!("\"{name}\""), vec![]),
-            Expr::User(_) => Sql::new("?", vec![Scalar::Text(user.id.to_string())]),
+            Expr::Field(name) => columns.field(name),
+            // `check_shape` refuses an unknown key, so the null is never used.
+            Expr::User(key) => Sql::new("?", vec![user_value(key, user).unwrap_or(Scalar::Null)]),
             Expr::Value(value) => Sql::new("?", vec![value.clone()]),
+            // The column's value or NULL: its `typeof` is the column's type or 'null', so the kind guard of
+            // a comparison treats it as it treats the column. The rule is 0 or 1.
+            Expr::Masked { field, rule } => {
+                let rule = rule.condition_sql(user, columns);
+                let column = columns.field(field);
+                Sql::new(format!("(CASE WHEN {} THEN {} ELSE NULL END)", rule.text, column.text), [rule.params, column.params].concat())
+            }
             _ => Sql::new("NULL", vec![]),
         }
     }
 
-    fn comparison_sql(a: &Expr, b: &Expr, user: &User, template: &str) -> Sql {
-        let (left, right) = (a.operand_sql(user), b.operand_sql(user));
-        let (left_kind, right_kind) = (left.kind(), right.kind());
-        // SQLite takes a comparison's collation from an explicit COLLATE first, else from a column
-        // operand: without this, a column declared `COLLATE NOCASE` would compare case-blind here and
-        // by bytes in `eval`. Both sides get it, so neither side's column collation can win.
-        let (left, right) = (left.binary(), right.binary());
-        // An ordering template also needs the left kind a second time, to refuse null; it names the parts in this order.
-        if template.contains("'null'") {
-            join(template, &[&left_kind, &right_kind, &left_kind, &left, &right])
-        } else {
-            join(template, &[&left_kind, &right_kind, &left, &right])
-        }
-    }
-
-    fn condition_sql(&self, user: &User) -> Sql {
+    /// The SQL of the condition, 0 or 1, with each field read from `columns`. The tree must pass `check_shape`.
+    pub(crate) fn condition_sql(&self, user: &User, columns: &Columns<'_>) -> Sql {
+        let operands = |a: &Expr, b: &Expr| (a.operand_sql(user, columns), b.operand_sql(user, columns));
         let ordered = |a: &Expr, b: &Expr, op: &str| {
             let template = format!("({{}} = {{}} AND {{}} <> 'null' AND {{}} {op} {{}})");
-            Expr::comparison_sql(a, b, user, &template)
+            let (left, right) = operands(a, b);
+            comparison_sql(&left, &right, &template)
         };
-        let equal = |a: &Expr, b: &Expr| Expr::comparison_sql(a, b, user, "({} = {} AND {} IS {})");
+        let equal = |a: &Expr, b: &Expr| {
+            let (left, right) = operands(a, b);
+            equal_sql(&left, &right)
+        };
         let list = |items: &[Expr], glue: &str| {
-            let parts: Vec<Sql> = items.iter().map(|item| item.condition_sql(user)).collect();
+            let parts: Vec<Sql> = items.iter().map(|item| item.condition_sql(user, columns)).collect();
             let text = parts.iter().map(|part| part.text.as_str()).collect::<Vec<_>>().join(glue);
             Sql::new(format!("({text})"), parts.into_iter().flat_map(|part| part.params).collect())
         };
@@ -393,15 +591,22 @@ impl Expr {
             Expr::Lte(a, b) => ordered(a, b, "<="),
             Expr::Gt(a, b) => ordered(a, b, ">"),
             Expr::Gte(a, b) => ordered(a, b, ">="),
+            // Not SQL's `IN`, which is NULL for a list with NULL: the `eq` of each literal, joined by OR, is 0 or 1.
+            Expr::In(_, literals) if literals.is_empty() => Sql::new("(0)", vec![]),
+            Expr::In(a, literals) => {
+                let parts: Vec<Sql> = literals.iter().map(|literal| equal(a, &Expr::Value(literal.clone()))).collect();
+                let text = parts.iter().map(|part| part.text.as_str()).collect::<Vec<_>>().join(" OR ");
+                Sql::new(format!("({text})"), parts.into_iter().flat_map(|part| part.params).collect())
+            }
             Expr::And(items) if items.is_empty() => Sql::new("(1)", vec![]),
             Expr::Or(items) if items.is_empty() => Sql::new("(0)", vec![]),
             Expr::And(items) => list(items, " AND "),
             Expr::Or(items) => list(items, " OR "),
             Expr::Not(inner) => {
-                let inner = inner.condition_sql(user);
+                let inner = inner.condition_sql(user, columns);
                 Sql::new(format!("(NOT {})", inner.text), inner.params)
             }
-            Expr::Field(_) | Expr::User(_) | Expr::Value(_) => Sql::new("(0)", vec![]),
+            Expr::Field(_) | Expr::User(_) | Expr::Value(_) | Expr::Masked { .. } => Sql::new("(0)", vec![]),
         }
     }
 }
@@ -416,7 +621,7 @@ mod tests {
     }
 
     fn user() -> User {
-        User { id: "alice".into() }
+        User { id: "alice".into(), role: "member".into() }
     }
 
     #[test]
@@ -500,7 +705,10 @@ mod tests {
     }
 
     fn text_fields(names: &[&str]) -> BTreeMap<String, Field> {
-        names.iter().map(|name| (name.to_string(), Field { field_type: FieldType::Text, required: false, default: None })).collect()
+        names
+            .iter()
+            .map(|name| (name.to_string(), Field { field_type: FieldType::Text, required: false, default: None, read: None, write: None }))
+            .collect()
     }
 
     fn fields() -> BTreeMap<String, Field> {
@@ -510,7 +718,7 @@ mod tests {
     #[test]
     fn check_refuses_a_json_field_as_an_operand() {
         let mut fields = fields();
-        fields.insert("data".into(), Field { field_type: FieldType::Json, required: false, default: None });
+        fields.insert("data".into(), Field { field_type: FieldType::Json, required: false, default: None, read: None, write: None });
         let not_eq = Expr::Not(Box::new(eq(Expr::Field("data".into()), Expr::Value(Scalar::Int(1)))));
         assert_eq!(not_eq.check(&fields, false), Err(ExprError::JsonOperand { field: "data".into() }));
         assert_eq!(eq(Expr::Field("a".into()), Expr::Value(Scalar::Int(1))).check(&fields, false), Ok(()));
@@ -565,7 +773,7 @@ mod tests {
     }
 
     fn typed_fields() -> BTreeMap<String, Field> {
-        let field = |field_type: FieldType| Field { field_type, required: false, default: None };
+        let field = |field_type: FieldType| Field { field_type, required: false, default: None, read: None, write: None };
         let target = crate::names::CollectionName::parse("app/people").unwrap();
         [
             ("t", field(FieldType::Text)),
@@ -599,7 +807,7 @@ mod tests {
     fn check_allows_every_comparison_on_text_int_real_and_date() {
         for name in ["t", "n", "r", "d", "id"] {
             let mut fields = typed_fields();
-            fields.insert("id".into(), Field { field_type: FieldType::Text, required: true, default: None });
+            fields.insert("id".into(), Field { field_type: FieldType::Text, required: true, default: None, read: None, write: None });
             for (op, _) in ORDERING {
                 assert_eq!(compare(op, field(name), Expr::Value(Scalar::Int(1))).check(&fields, true), Ok(()), "{name}");
                 assert_eq!(compare(op, Expr::User("id".into()), field(name)).check(&fields, true), Ok(()), "{name}");
@@ -685,5 +893,96 @@ mod tests {
         assert!(!eq(big(9007199254740993), big(9007199254740992)).eval(&Row::new(), &user()));
         let real = Expr::Value(Scalar::Real(9007199254740992.0));
         assert!(Expr::Gt(Box::new(big(9007199254740993)), Box::new(real)).eval(&Row::new(), &user()));
+    }
+
+    fn is_in(field_name: &str, literals: Vec<Scalar>) -> Expr {
+        Expr::In(Box::new(field(field_name)), literals)
+    }
+
+    #[test]
+    fn in_json_form_round_trips() {
+        let json = r#"{"in":[{"field":"state"},[{"value":"draft"},{"value":null},{"value":1}]]}"#;
+        let expr: Expr = serde_json::from_str(json).unwrap();
+        assert_eq!(expr, is_in("state", vec![Scalar::Text("draft".into()), Scalar::Null, Scalar::Int(1)]));
+        assert_eq!(serde_json::to_string(&expr).unwrap(), json);
+        assert_eq!(serde_json::from_str::<Expr>(r#"{"in":[{"field":"n"},[]]}"#).unwrap(), is_in("n", vec![]));
+        assert!(serde_json::from_str::<Expr>(r#"{"in":[{"field":"n"},[{"field":"m"}]]}"#).is_err(), "a list item is a literal");
+    }
+
+    #[test]
+    fn in_is_true_when_the_field_equals_a_literal_by_the_rule_of_eq() {
+        let text = |value: &str| Scalar::Text(value.into());
+        let state = |value: Scalar| row(&[("t", value)]);
+        let list = is_in("t", vec![text("draft"), text("done")]);
+        assert!(list.eval(&state(text("draft")), &user()));
+        assert!(!list.eval(&state(text("DRAFT")), &user()), "text is compared by bytes");
+        assert!(!list.eval(&state(Scalar::Null), &user()), "null is not in a list without null");
+        assert!(is_in("t", vec![text("x"), Scalar::Null]).eval(&state(Scalar::Null), &user()), "null is in a list with null");
+        assert!(!is_in("t", vec![Scalar::Int(1)]).eval(&state(text("1")), &user()), "different kinds are never equal");
+        assert!(is_in("n", vec![Scalar::Real(2.0)]).eval(&row(&[("n", Scalar::Int(2))]), &user()), "int and real compare as numbers");
+        assert!(is_in("b", vec![Scalar::Int(1)]).eval(&row(&[("b", Scalar::Bool(true))]), &user()));
+        assert!(!is_in("t", vec![]).eval(&state(text("x")), &user()), "an empty list is false");
+        assert!(!is_in("t", vec![]).eval(&state(Scalar::Null), &user()));
+        assert!(Expr::Not(Box::new(is_in("t", vec![]))).eval(&state(Scalar::Null), &user()), "not is the plain negation");
+        assert!(Expr::Not(Box::new(list.clone())).eval(&state(Scalar::Null), &user()));
+    }
+
+    #[test]
+    fn check_allows_in_on_every_kind_but_json_and_refuses_another_first_operand_and_a_long_list() {
+        for name in ["t", "n", "r", "d", "b", "e", "p"] {
+            assert_eq!(
+                is_in(name, vec![Scalar::Null, Scalar::Int(1), Scalar::Text("a".into())]).check(&typed_fields(), false),
+                Ok(()),
+                "{name}"
+            );
+        }
+        assert_eq!(is_in("j", vec![Scalar::Int(1)]).check(&typed_fields(), true), Err(ExprError::JsonOperand { field: "j".into() }));
+        assert_eq!(is_in("nope", vec![]).check(&typed_fields(), true), Err(ExprError::UnknownField("nope".into())));
+        for first in [Expr::User("id".into()), Expr::Value(Scalar::Int(1)), eq(field("t"), Expr::Value(Scalar::Null))] {
+            assert_eq!(Expr::In(Box::new(first), vec![]).check(&typed_fields(), true), Err(ExprError::InNeedsAField));
+        }
+        let literals = |count: i64| (0..count).map(Scalar::Int).collect::<Vec<_>>();
+        assert_eq!(is_in("n", literals(100)).check(&typed_fields(), true), Ok(()));
+        assert_eq!(is_in("n", literals(101)).check(&typed_fields(), true), Err(ExprError::TooManyLiterals(101)));
+        // each literal is a node
+        assert_eq!(Expr::And(vec![is_in("n", literals(100)), is_in("n", literals(100))]).check(&typed_fields(), true), Ok(()));
+        let three = Expr::And(vec![is_in("n", literals(100)), is_in("n", literals(100)), is_in("n", literals(100))]);
+        assert_eq!(three.check(&typed_fields(), true), Err(ExprError::TooLarge));
+    }
+
+    #[test]
+    fn in_sql_binds_each_literal_and_an_empty_list_is_false() {
+        let (sql, params) = is_in("t", vec![Scalar::Text("x'; DROP TABLE notes;--".into()), Scalar::Null]).to_sql(&user());
+        assert!(!sql.contains("DROP") && !sql.contains(" IN "), "{sql}");
+        assert!(params.contains(&Scalar::Text("x'; DROP TABLE notes;--".into())) && params.contains(&Scalar::Null), "{params:?}");
+        assert_eq!(is_in("t", vec![]).to_sql(&user()), ("(0)".to_string(), vec![]));
+    }
+
+    #[test]
+    fn in_with_another_first_operand_or_a_long_list_fails_closed() {
+        let not_a_field = Expr::Not(Box::new(Expr::In(Box::new(Expr::Value(Scalar::Int(1))), vec![Scalar::Int(2)])));
+        let long = Expr::Not(Box::new(is_in("n", (0..101).map(Scalar::Int).collect())));
+        for bad in [not_a_field, long] {
+            assert!(!bad.eval(&row(&[("n", Scalar::Int(500))]), &user()));
+            assert_eq!(bad.to_sql(&user()), ("(0)".to_string(), vec![]));
+        }
+    }
+
+    #[test]
+    fn user_role_is_the_role_as_text() {
+        let admin = User { id: "alice".into(), role: "admin".into() };
+        let is_admin = eq(Expr::User("role".into()), Expr::Value(Scalar::Text("admin".into())));
+        assert!(is_admin.eval(&Row::new(), &admin));
+        assert!(!is_admin.eval(&Row::new(), &user()));
+        let (sql, params) = is_admin.to_sql(&admin);
+        assert!(params.contains(&Scalar::Text("admin".into())), "{sql} {params:?}");
+        let role_field = eq(field("t"), Expr::User("role".into()));
+        assert!(role_field.eval(&row(&[("t", Scalar::Text("member".into()))]), &user()));
+        assert_eq!(is_admin.check(&typed_fields(), true), Ok(()));
+        assert_eq!(is_admin.check(&typed_fields(), false), Err(ExprError::UserNotAllowed));
+        let name = eq(Expr::User("name".into()), Expr::Value(Scalar::Null));
+        assert_eq!(name.check(&typed_fields(), true), Err(ExprError::UnknownUserValue("name".into())));
+        assert!(!name.eval(&Row::new(), &user()), "an unknown user value fails closed");
+        assert_eq!(name.to_sql(&user()), ("(0)".to_string(), vec![]));
     }
 }

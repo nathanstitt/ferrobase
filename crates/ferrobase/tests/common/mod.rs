@@ -57,10 +57,15 @@ pub fn serve_command(app: &Path, data: &Path) -> Command {
 
 /// Starts `serve` of `app` on `data` and waits for its ready line.
 pub fn start_app(app: &Path, data: &Path) -> Server {
-    let mut child = serve_command(app, data).stdout(Stdio::piped()).spawn().unwrap();
+    start_app_with(app, data, &[])
+}
+
+/// Like `start_app`, with more arguments after the dev users (more `--dev-user` flags, for example).
+pub fn start_app_with(app: &Path, data: &Path, more: &[&str]) -> Server {
+    let mut child = serve_command(app, data).args(more).stdout(Stdio::piped()).spawn().unwrap();
     let mut line = String::new();
     BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
-    let ready: serde_json::Value = serde_json::from_str(&line).expect(&line);
+    let ready: serde_json::Value = serde_json::from_str(&line).unwrap_or_else(|_| panic!("no ready line: {line:?}"));
     assert_eq!(ready["event"], "ready");
     Server { child, url: ready["url"].as_str().unwrap().to_string() }
 }

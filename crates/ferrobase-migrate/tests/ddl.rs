@@ -24,16 +24,25 @@ fn cases() -> Vec<(String, Field)> {
     ];
     let mut cases = Vec::new();
     for (index, (field_type, default)) in types.into_iter().enumerate() {
-        cases.push((format!("f{index}_nullable"), Field { field_type: field_type.clone(), required: false, default: None }));
+        cases.push((
+            format!("f{index}_nullable"),
+            Field { field_type: field_type.clone(), required: false, default: None, read: None, write: None },
+        ));
         if !matches!(field_type, FieldType::Relation { on_delete: OnDelete::SetNull, .. }) {
-            cases.push((format!("f{index}_required"), Field { field_type: field_type.clone(), required: true, default: None }));
+            cases.push((
+                format!("f{index}_required"),
+                Field { field_type: field_type.clone(), required: true, default: None, read: None, write: None },
+            ));
         }
         if let Some(default) = default {
             cases.push((
                 format!("f{index}_default"),
-                Field { field_type: field_type.clone(), required: false, default: Some(default.clone()) },
+                Field { field_type: field_type.clone(), required: false, default: Some(default.clone()), read: None, write: None },
             ));
-            cases.push((format!("f{index}_required_default"), Field { field_type, required: true, default: Some(default) }));
+            cases.push((
+                format!("f{index}_required_default"),
+                Field { field_type, required: true, default: Some(default), read: None, write: None },
+            ));
         }
     }
     cases
@@ -72,7 +81,7 @@ fn an_int_and_a_date_column_check_their_range_and_a_nullable_one_takes_null() {
         (FieldType::Int, MAX_INT, r#"CONSTRAINT "ck_t_v" CHECK ("v" BETWEEN -9007199254740991 AND 9007199254740991)"#),
         (FieldType::Date, MAX_DATE, r#"CONSTRAINT "ck_t_v" CHECK ("v" BETWEEN -8640000000000000 AND 8640000000000000)"#),
     ] {
-        let field = Field { field_type, required: false, default: None };
+        let field = Field { field_type, required: false, default: None, read: None, write: None };
         let definition = column_definition("t", "v", &field).expect("definition");
         assert_eq!(definition, format!(r#""v" INTEGER {check}"#));
         let conn = Connection::open_in_memory().expect("open");

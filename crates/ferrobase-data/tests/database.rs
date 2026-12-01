@@ -11,7 +11,7 @@ use ferrobase_data::{
 };
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 1,
+    "formatVersion": 2,
     "collections": {
         "notes": {
             "fields": {
@@ -73,7 +73,7 @@ pub fn open(dir: &Path) -> Database {
 }
 
 fn alice() -> User {
-    User { id: "alice".into() }
+    User { id: "alice".into(), role: "member".into() }
 }
 
 #[test]
@@ -108,7 +108,7 @@ fn a_filter_cannot_use_a_user_value_or_an_unknown_field() {
 fn a_schema_with_a_bad_name_or_a_rule_on_an_unknown_field_is_refused() {
     let compiled = |name: &str, read: &str| {
         format!(
-            r#"{{"formatVersion":1,"collections":{{"{name}":{{"fields":{{}},"indexes":[],"rules":{{"read":{read},"create":null,"update":null,"delete":null}}}}}}}}"#
+            r#"{{"formatVersion":2,"collections":{{"{name}":{{"fields":{{}},"indexes":[],"rules":{{"read":{read},"create":null,"update":null,"delete":null}}}}}}}}"#
         )
     };
     let package = PackageName::parse("notes").unwrap();
@@ -138,10 +138,12 @@ fn the_read_rule_hides_rows_and_the_filter_narrows_them() {
 }
 
 fn hand_built(collection: &str, field: &str) -> Schema {
-    let text = Field { field_type: FieldType::Text, required: true, default: None };
+    let text = Field { field_type: FieldType::Text, required: true, default: None, read: None, write: None };
     let fields = BTreeMap::from([("id".to_string(), text.clone()), (field.to_string(), text)]);
     let name = CollectionName::parse(collection).unwrap();
-    Schema { collections: BTreeMap::from([(name, Collection { fields, indexes: Vec::new(), rules: Rules::default() })]) }
+    let mut schema = Schema::default();
+    schema.collections.insert(name, Collection { fields, indexes: Vec::new(), rules: Rules::default() });
+    schema
 }
 
 #[test]
@@ -168,7 +170,7 @@ fn merge_refuses_an_invalid_collection() {
 #[test]
 fn a_collection_with_no_read_rule_gives_no_rows() {
     let dir = tempfile::tempdir().unwrap();
-    let compiled = r#"{"formatVersion":1,"collections":{"secrets":{"fields":{"body":{"type":"text","required":true}},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
+    let compiled = r#"{"formatVersion":2,"collections":{"secrets":{"fields":{"body":{"type":"text","required":true}},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
     let schema = Schema::from_compiled(&PackageName::parse("secrets").unwrap(), compiled).unwrap();
     let secrets = CollectionName::parse("secrets/secrets").unwrap();
     let db = Database::open(&dir.path().join("data"), schema, Options::default()).unwrap();
@@ -197,7 +199,7 @@ fn insert(id: &str, title: &str, private: bool, owner: &str) -> Op {
 }
 
 fn bob() -> User {
-    User { id: "bob".into() }
+    User { id: "bob".into(), role: "member".into() }
 }
 
 /// Opens a database that records each commit.
@@ -657,7 +659,7 @@ fn a_nocase_column_still_compares_by_bytes_in_a_query() {
     let (db, _) = open_notes_table(dir.path(), NOCASE_MIGRATION);
     db.write(&alice(), vec![insert("n1", "B", true, "alice")]).unwrap();
     // The read rule is `private = false OR owner = user.id`: "ALICE" is not "alice".
-    assert_eq!(db.query(&User { id: "ALICE".into() }, &notes(), None).unwrap().rows.len(), 0);
+    assert_eq!(db.query(&User { id: "ALICE".into(), role: "member".into() }, &notes(), None).unwrap().rows.len(), 0);
     let title = |op: fn(Box<Expr>, Box<Expr>) -> Expr, value: &str| {
         op(Box::new(Expr::Field("title".into())), Box::new(Expr::Value(Scalar::Text(value.into()))))
     };
@@ -709,7 +711,7 @@ mod support;
 
 /// Every rule is true: these tests are about values, not access.
 const TYPES: &str = r#"{
-    "formatVersion": 1,
+    "formatVersion": 2,
     "collections": {
         "people": {
             "fields": { "name": { "type": "text", "required": true } },
@@ -1292,7 +1294,7 @@ fn relations_json() -> String {
         ("ys", collection(vec![("x", relation("xs", "cascade"))], &all)),
     ];
     let collections: Vec<String> = collections.iter().map(|(name, spec)| format!(r#""{name}": {spec}"#)).collect();
-    format!(r#"{{ "formatVersion": 1, "collections": {{ {} }} }}"#, collections.join(", "))
+    format!(r#"{{ "formatVersion": 2, "collections": {{ {} }} }}"#, collections.join(", "))
 }
 
 fn relations_schema() -> Schema {
@@ -1661,7 +1663,7 @@ fn a_cascaded_row_that_does_not_convert_is_a_delete_with_its_id() {
 /// with the row's id, and the writer keeps working.
 #[test]
 fn a_cascaded_row_with_text_that_is_not_utf8_is_a_delete_with_its_id() {
-    const SCHEMA: &str = r#"{"formatVersion":1,"collections":{
+    const SCHEMA: &str = r#"{"formatVersion":2,"collections":{
         "owners":{"fields":{},"indexes":[],"rules":{"read":{"and":[]},"create":{"and":[]},"update":{"and":[]},"delete":{"and":[]}}},
         "notes":{"fields":{"owner":{"type":"relation","target":"owners","onDelete":"cascade","required":true},"body":{"type":"text","required":false}},
             "indexes":[],"rules":{"read":{"and":[]},"create":{"and":[]},"update":{"and":[]},"delete":{"and":[]}}}}}"#;
@@ -1759,4 +1761,344 @@ fn a_column_that_a_closure_adds_is_a_key_of_the_next_change() {
         let commit = last_commit(&commits);
         assert_eq!(commit.changes[0].new.as_ref().unwrap().get("extra"), Some(&text("x")), "panics: {panics}");
     }
+}
+
+// ---- Data core 1b, Task 2: a read rule with exists is not evaluated yet, and is never taken as allow ----
+
+/// `members` has pure rules; each rule of `notes` is pure or has an exists on `members`, as `exists_in` says.
+fn with_exists(exists_in: [bool; 4]) -> Schema {
+    let exists = r#"{"exists":{"collection":"members","where":[[{"other":"user"},{"user":"id"}]]}}"#;
+    let all = r#"{"and":[]}"#;
+    let [read, create, update, delete] = exists_in.map(|with| if with { exists } else { all });
+    let json = format!(
+        r#"{{"formatVersion":2,"collections":{{
+            "members":{{"fields":{{"user":{{"type":"text","required":true}}}},"indexes":[],"rules":{{"read":{all},"create":{all},"update":null,"delete":null}}}},
+            "notes":{{"fields":{{"title":{{"type":"text","required":true}}}},"indexes":[],"rules":{{"read":{read},"create":{create},"update":{update},"delete":{delete}}}}}}}}}"#
+    );
+    Schema::from_compiled(&PackageName::parse("notes").unwrap(), &json).unwrap()
+}
+
+fn open_with_exists(dir: &Path, exists_in: [bool; 4]) -> Database {
+    let db = Database::open(&dir.join("data"), with_exists(exists_in), Options::default()).unwrap();
+    create_tables(
+        &db,
+        "CREATE TABLE notes_members (id TEXT PRIMARY KEY, user TEXT NOT NULL, _version INTEGER NOT NULL DEFAULT 1);
+         CREATE TABLE notes_notes (id TEXT PRIMARY KEY, title TEXT NOT NULL, _version INTEGER NOT NULL DEFAULT 1);",
+    );
+    db
+}
+
+fn note_op(id: &str) -> Op {
+    Op::Insert {
+        collection: notes(),
+        row: [("id".to_string(), Value::Text(id.into())), ("title".to_string(), Value::Text("a".into()))].into(),
+    }
+}
+
+#[test]
+fn a_query_of_a_collection_whose_read_rule_has_exists_evaluates_the_exists() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_with_exists(dir.path(), [true, false, false, false]);
+    db.write(&alice(), vec![note_op("n1")]).unwrap();
+    // no member row for alice yet: the exists is false
+    assert_eq!(db.query(&alice(), &notes(), None).unwrap().rows, vec![]);
+    let members = CollectionName::parse("notes/members").unwrap();
+    let member: Row = [("id".to_string(), Value::Text("m1".into())), ("user".to_string(), Value::Text("alice".into()))].into();
+    let seq = db.write(&alice(), vec![Op::Insert { collection: members, row: member }]).unwrap();
+    let snapshot = db.query(&alice(), &notes(), None).unwrap();
+    assert_eq!((snapshot.rows.len(), snapshot.seq), (1, seq));
+    assert_eq!(db.query(&bob(), &notes(), None).unwrap().rows, vec![], "bob has no member row");
+}
+
+#[test]
+fn a_collection_with_exists_in_its_read_rule_is_dependent_after_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_with_exists(dir.path(), [true, true, false, false]);
+    let members = CollectionName::parse("notes/members").unwrap();
+    assert_eq!(db.schema().dependents_of(&members), [notes()]);
+    assert!(db.schema().is_dependent(&notes()) && !db.schema().is_dependent(&members));
+}
+
+// ---- Data core 1b, Task 5: create, update and delete rules with exists, checked in the write transaction ----
+
+/// `members` can be created and deleted by an admin (a pure rule). A note can be created, updated and
+/// deleted by a member of its project (a rule with exists on `members`).
+fn team_schema() -> Schema {
+    let all = r#"{"and":[]}"#;
+    let admin = r#"{"eq":[{"user":"role"},{"value":"admin"}]}"#;
+    let member =
+        r#"{"exists":{"collection":"members","where":[[{"other":"project"},{"field":"project"}],[{"other":"user"},{"user":"id"}]]}}"#;
+    let project = r#"{"type":"relation","target":"projects","onDelete":"cascade","required":true}"#;
+    let json = format!(
+        r#"{{"formatVersion":2,"collections":{{
+            "projects":{{"fields":{{"name":{{"type":"text","required":false}}}},"indexes":[],"rules":{{"read":{all},"create":{all},"delete":{all}}}}},
+            "members":{{"fields":{{"project":{project},"user":{{"type":"text","required":true}}}},"indexes":[],"rules":{{"read":{all},"create":{admin},"delete":{admin}}}}},
+            "notes":{{"fields":{{"project":{project},"title":{{"type":"text","required":true}}}},"indexes":[],
+                "rules":{{"read":{all},"create":{member},"update":{member},"delete":{member}}}}}}}}}"#
+    );
+    Schema::from_compiled(&PackageName::parse("team").unwrap(), &json).unwrap()
+}
+
+fn team(collection: &str) -> CollectionName {
+    CollectionName::parse(&format!("team/{collection}")).unwrap()
+}
+
+fn root() -> User {
+    User { id: "root".into(), role: "admin".into() }
+}
+
+/// A database with projects p1 and p2, and alice a member of p1 (m_alice).
+fn open_team(dir: &Path, hooks: ferrobase_data::HooksFactory) -> (Database, Arc<Mutex<Vec<Arc<Commit>>>>) {
+    let commits = Arc::new(Mutex::new(Vec::new()));
+    let sink = commits.clone();
+    let options = Options { hooks, on_commit: Box::new(move |commit| sink.lock().unwrap().push(commit)) };
+    let db = Database::open(&dir.join("data"), team_schema(), options).unwrap();
+    create_tables(&db, &support::ddl(&team_schema()));
+    let seed = vec![team_add("projects", "p1", &[]), team_add("projects", "p2", &[]), member_add("m_alice", "p1", "alice")];
+    db.write(&root(), seed).unwrap();
+    (db, commits)
+}
+
+fn team_add(collection: &str, id: &str, fields: &[(&str, &str)]) -> Op {
+    let mut row = values(&[("id", text(id))]);
+    row.extend(fields.iter().map(|(field, value)| (field.to_string(), text(value))));
+    Op::Insert { collection: team(collection), row }
+}
+
+fn member_add(id: &str, project: &str, user: &str) -> Op {
+    team_add("members", id, &[("project", project), ("user", user)])
+}
+
+fn note_add(id: &str, project: &str) -> Op {
+    team_add("notes", id, &[("project", project), ("title", "a")])
+}
+
+fn note_set(id: &str, fields: &[(&str, &str)]) -> Op {
+    Op::Update {
+        collection: team("notes"),
+        id: id.into(),
+        set: fields.iter().map(|(field, value)| (field.to_string(), text(value))).collect(),
+    }
+}
+
+fn team_remove(collection: &str, id: &str) -> Op {
+    Op::Delete { collection: team(collection), id: id.into() }
+}
+
+fn team_row(db: &Database, collection: &str, id: &str) -> Option<Row> {
+    db.query(&root(), &team(collection), None).unwrap().rows.into_iter().find(|row| row["id"] == text(id))
+}
+
+fn assert_denied(result: Result<u64, WriteError>, collection: &str, op: &'static str) {
+    let error = result.unwrap_err();
+    assert_eq!(error, WriteError::RuleDenied { collection: team(collection), op }, "{error}");
+    assert_eq!(error.code(), "rule_denied");
+    assert!(error.to_string().contains(&format!("the {op} rule")), "{error}");
+}
+
+#[test]
+fn a_create_rule_with_exists_allows_a_member_and_denies_another_user_or_another_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = open_team(dir.path(), plain());
+    db.write(&alice(), vec![note_add("n1", "p1")]).unwrap();
+    assert!(team_row(&db, "notes", "n1").is_some());
+    assert_denied(db.write(&bob(), vec![note_add("n2", "p1")]), "notes", "create");
+    assert_denied(db.write(&alice(), vec![note_add("n3", "p2")]), "notes", "create");
+    assert!(team_row(&db, "notes", "n2").is_none() && team_row(&db, "notes", "n3").is_none());
+}
+
+#[test]
+fn a_member_inserted_earlier_in_the_batch_lets_the_note_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = open_team(dir.path(), plain());
+    assert_denied(db.write(&root(), vec![note_add("r1", "p2")]), "notes", "create");
+    // no member row for root existed before the batch: the create rule sees the batch's first op
+    db.write(&root(), vec![member_add("m_root", "p2", "root"), note_add("r1", "p2")]).unwrap();
+    assert!(team_row(&db, "members", "m_root").is_some() && team_row(&db, "notes", "r1").is_some());
+}
+
+#[test]
+fn a_member_deleted_earlier_in_the_batch_denies_the_note_and_nothing_of_the_batch_is_stored() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, commits) = open_team(dir.path(), plain());
+    db.write(&root(), vec![member_add("m_root", "p1", "root")]).unwrap();
+    let before = commits.lock().unwrap().len();
+    assert_denied(db.write(&root(), vec![team_remove("members", "m_root"), note_add("r1", "p1")]), "notes", "create");
+    assert!(team_row(&db, "members", "m_root").is_some(), "the delete of the failed batch is rolled back");
+    assert!(team_row(&db, "notes", "r1").is_none());
+    assert_eq!(commits.lock().unwrap().len(), before, "a failed batch makes no commit");
+}
+
+#[test]
+fn an_update_rule_with_exists_allows_a_member_and_checks_the_merged_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = open_team(dir.path(), plain());
+    db.write(&alice(), vec![note_add("n1", "p1")]).unwrap();
+    db.write(&alice(), vec![note_set("n1", &[("title", "b")])]).unwrap();
+    assert_denied(db.write(&bob(), vec![note_set("n1", &[("title", "c")])]), "notes", "update");
+    // the stored row passes (alice is a member of p1); the merged row is in p2, where she is not
+    assert_denied(db.write(&alice(), vec![note_set("n1", &[("project", "p2")])]), "notes", "update");
+    let stored = team_row(&db, "notes", "n1").unwrap();
+    assert_eq!((&stored["project"], &stored["title"]), (&text("p1"), &text("b")), "the row is unchanged");
+}
+
+#[test]
+fn an_update_of_a_note_in_a_project_that_the_user_left_is_denied_by_the_stored_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = open_team(dir.path(), plain());
+    db.write(&alice(), vec![note_add("n1", "p1")]).unwrap();
+    db.write(&root(), vec![member_add("m_alice2", "p2", "alice"), team_remove("members", "m_alice")]).unwrap();
+    // the merged row (in p2) would pass; the stored row (in p1) does not
+    assert_denied(db.write(&alice(), vec![note_set("n1", &[("project", "p2")])]), "notes", "update");
+    assert_eq!(team_row(&db, "notes", "n1").unwrap()["project"], text("p1"));
+}
+
+#[test]
+fn a_delete_rule_with_exists_is_checked_on_the_stored_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = open_team(dir.path(), plain());
+    db.write(&alice(), vec![note_add("n1", "p1")]).unwrap();
+    assert_denied(db.write(&bob(), vec![team_remove("notes", "n1")]), "notes", "delete");
+    db.write(&root(), vec![team_remove("members", "m_alice")]).unwrap();
+    assert_denied(db.write(&alice(), vec![team_remove("notes", "n1")]), "notes", "delete");
+    assert!(team_row(&db, "notes", "n1").is_some());
+    db.write(&root(), vec![member_add("m_alice3", "p1", "alice")]).unwrap();
+    db.write(&alice(), vec![team_remove("notes", "n1")]).unwrap();
+    assert!(team_row(&db, "notes", "n1").is_none());
+}
+
+#[test]
+fn a_hook_can_move_a_note_after_the_create_rule_with_exists_ran() {
+    struct MoveToP2;
+    impl Hooks for MoveToP2 {
+        fn before_create(&mut self, collection: &CollectionName, mut row: Row) -> Result<Row, HookError> {
+            if collection.short() == "notes" {
+                row.insert("project".into(), Value::Text("p2".into()));
+            }
+            Ok(row)
+        }
+        fn before_update(&mut self, _c: &CollectionName, new: Row, _old: &Row) -> Result<Row, HookError> {
+            Ok(new)
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = open_team(dir.path(), Box::new(|| Box::new(MoveToP2)));
+    // as for a pure rule: the rule runs on the client's row before the hook, and is not run again
+    db.write(&alice(), vec![note_add("n1", "p1")]).unwrap();
+    assert_eq!(team_row(&db, "notes", "n1").unwrap()["project"], text("p2"));
+}
+
+/// The statements that the writer connection runs, recorded by the trace callback of one test.
+static STATEMENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn record(event: rusqlite::trace::TraceEvent<'_>) {
+    if let rusqlite::trace::TraceEvent::Stmt(_, sql) = event {
+        STATEMENTS.lock().unwrap().push(sql.to_string());
+    }
+}
+
+#[test]
+fn a_rule_with_exists_runs_one_select_for_each_check_and_a_pure_rule_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = open_team(dir.path(), plain());
+    db.with_writer(|conn| conn.trace_v2(rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT, Some(record))).unwrap();
+    let run = |user: User, op: Op| {
+        STATEMENTS.lock().unwrap().clear();
+        db.write(&user, vec![op]).unwrap();
+        std::mem::take(&mut *STATEMENTS.lock().unwrap())
+    };
+    let rule_queries = |statements: &[String]| statements.iter().filter(|sql| sql.contains(" AS o0 ")).count();
+    // both inserts have one relation to check and one row to insert; only the note's rule has exists
+    let pure = run(root(), member_add("m_bob", "p1", "bob"));
+    let with_exists = run(alice(), note_add("n1", "p1"));
+    assert_eq!(rule_queries(&pure), 0, "{pure:#?}");
+    assert_eq!(rule_queries(&with_exists), 1, "{with_exists:#?}");
+    assert_eq!(with_exists.len(), pure.len() + 1, "{pure:#?} {with_exists:#?}");
+    assert!(
+        with_exists.iter().any(|sql| sql.starts_with("SELECT (EXISTS (SELECT 1 FROM \"team_members\" AS o0 WHERE")),
+        "{with_exists:#?}"
+    );
+    // an update checks the stored row and the merged row; a delete the stored row
+    assert_eq!(rule_queries(&run(alice(), note_set("n1", &[("title", "b")]))), 2);
+    assert_eq!(rule_queries(&run(alice(), team_remove("notes", "n1"))), 1);
+}
+
+// ---- A rule whose exists reads its own collection: "no double booking" ----
+
+fn slots_schema() -> Schema {
+    let free =
+        r#"{"not":{"exists":{"collection":"slots","where":[[{"other":"room"},{"field":"room"}],[{"other":"hour"},{"field":"hour"}]]}}}"#;
+    let json = format!(
+        r#"{{"formatVersion":2,"collections":{{
+            "slots":{{"fields":{{"room":{{"type":"text","required":true}},"hour":{{"type":"int","required":true}},"label":{{"type":"text","required":false}}}},
+                "indexes":[],"rules":{{"read":{{"and":[]}},"create":{free},"update":{free},"delete":{free}}}}}}}}}"#
+    );
+    Schema::from_compiled(&PackageName::parse("book").unwrap(), &json).unwrap()
+}
+
+fn slots() -> CollectionName {
+    CollectionName::parse("book/slots").unwrap()
+}
+
+fn slot(id: &str, room: &str, hour: i64) -> Op {
+    Op::Insert { collection: slots(), row: values(&[("id", text(id)), ("room", text(room)), ("hour", Value::Int(hour))]) }
+}
+
+fn slot_ids(db: &Database) -> Vec<Value> {
+    db.query(&alice(), &slots(), None).unwrap().rows.into_iter().map(|row| row["id"].clone()).collect()
+}
+
+fn open_slots(dir: &Path) -> Database {
+    let db = Database::open(&dir.join("data"), slots_schema(), Options::default()).unwrap();
+    create_tables(&db, &support::ddl(&slots_schema()));
+    db
+}
+
+#[test]
+fn a_create_rule_that_reads_its_own_collection_sees_the_stored_rows_and_not_the_new_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_slots(dir.path());
+    // a free slot: the new row does not see itself, although after the insert it exists
+    db.write(&alice(), vec![slot("s1", "a", 9)]).unwrap();
+    // the same room and hour again is denied; another hour passes
+    let error = db.write(&alice(), vec![slot("s2", "a", 9)]).unwrap_err();
+    assert_eq!(error, WriteError::RuleDenied { collection: slots(), op: "create" });
+    db.write(&alice(), vec![slot("s3", "a", 10)]).unwrap();
+    // in one batch the second insert sees the first one's row: the batch fails and stores nothing
+    let error = db.write(&alice(), vec![slot("s4", "b", 9), slot("s5", "b", 9)]).unwrap_err();
+    assert_eq!(error, WriteError::RuleDenied { collection: slots(), op: "create" });
+    assert_eq!(slot_ids(&db), vec![text("s1"), text("s3")]);
+}
+
+/// In both update checks (stored row and merged row) an `exists` on the rule's own collection leaves out
+/// the row being updated: "no other slot has my room and hour" asks about the OTHER slots.
+#[test]
+fn an_update_rule_that_reads_its_own_collection_leaves_out_the_row_being_updated() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_slots(dir.path());
+    db.write(&alice(), vec![slot("s1", "a", 9), slot("s2", "a", 10)]).unwrap();
+    let update = |set: Row| db.write(&alice(), vec![Op::Update { collection: slots(), id: "s1".into(), set }]);
+    // another field, same room and hour: only the row itself has them
+    update(values(&[("label", text("standup"))])).unwrap();
+    // onto a taken room and hour: s2 has them
+    assert_eq!(update(values(&[("hour", Value::Int(10))])).unwrap_err(), WriteError::RuleDenied { collection: slots(), op: "update" });
+    // to a free hour
+    update(values(&[("hour", Value::Int(11))])).unwrap();
+    let stored = db.query(&alice(), &slots(), None).unwrap().rows;
+    assert_eq!(
+        (stored[0]["label"].clone(), stored[0]["hour"].clone(), stored[0]["_version"].clone()),
+        (text("standup"), Value::Int(11), Value::Int(3))
+    );
+}
+
+/// The delete check keeps the plain form: an `exists` on the rule's own collection counts the row
+/// itself. So "no slot has my room and hour" is false for every stored slot, and the delete is denied.
+#[test]
+fn a_delete_rule_that_reads_its_own_collection_counts_the_row_itself() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_slots(dir.path());
+    db.write(&alice(), vec![slot("s1", "a", 9)]).unwrap();
+    let error = db.write(&alice(), vec![Op::Delete { collection: slots(), id: "s1".into() }]).unwrap_err();
+    assert_eq!(error, WriteError::RuleDenied { collection: slots(), op: "delete" });
+    assert_eq!(slot_ids(&db), vec![text("s1")]);
 }

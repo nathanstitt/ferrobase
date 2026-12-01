@@ -1,7 +1,12 @@
 //! A test server and a WebSocket test client. Compiled only with the `test-support` feature.
-use std::{collections::VecDeque, future::IntoFuture, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    future::IntoFuture,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
-use ferrobase_data::{Database, HooksFactory, Options, PackageName, Schema};
+use ferrobase_data::{CollectionName, Database, Expr, HooksFactory, Op, Options, PackageName, QueryError, Schema, User, WriteError};
 use ferrobase_migrate::{create_statements, run_statements};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -24,7 +29,7 @@ pub struct TestServer {
 }
 
 impl TestServer {
-    /// Adds users to `users`, as `--dev-user` does for the real server. Raw SQL on the writer: no commit goes out.
+    /// Adds users with the default role `member` to `users`, as `--dev-user <id>` does for the real server. Raw SQL on the writer: no commit goes out.
     pub fn add_users(&self, ids: &[String]) {
         let ids = ids.to_vec();
         self.database
@@ -35,14 +40,254 @@ impl TestServer {
             })
             .unwrap();
     }
+
+    /// Adds a user with a role to `users`, as `--dev-user <id>:<role>` does. Raw SQL on the writer: no commit goes out.
+    pub fn add_user_with_role(&self, id: &str, role: &str) {
+        let (id, role) = (id.to_string(), role.to_string());
+        self.database.with_writer(move |conn| conn.execute("INSERT INTO users (id, role) VALUES (?1, ?2)", [id, role]).unwrap()).unwrap();
+    }
+
+    /// Writes a batch as `user`, straight through the database: `ops` is the `ops` array of a `write`
+    /// frame. It blocks the calling thread until the commit, so a test on a current-thread runtime can
+    /// make several commits before any connection task runs. The commit goes out to the hub as any other.
+    ///
+    /// # Panics
+    ///
+    /// When `ops` is not an array of write operations.
+    ///
+    /// # Errors
+    ///
+    /// The write's error, such as `rule_denied`.
+    pub fn write_as(&self, user: &User, ops: Value) -> Result<u64, WriteError> {
+        let ops: Vec<crate::protocol::WriteOp> = serde_json::from_value(ops).unwrap();
+        let ops: Vec<Op> = ops.into_iter().map(|op| Op::try_from(op).unwrap()).collect();
+        self.database.write(user, ops)
+    }
+
+    /// The rows of a new snapshot of `address` for `user` with the JSON `filter`, as JSON by `id`: what a
+    /// client must hold for that subscription.
+    ///
+    /// # Panics
+    ///
+    /// When the address or the filter does not parse.
+    ///
+    /// # Errors
+    ///
+    /// The query's error, such as `too_many_rows`.
+    pub fn rows_of(&self, user: &User, address: &str, filter: &Value) -> Result<BTreeMap<String, Value>, QueryError> {
+        let collection = CollectionName::parse(address).unwrap();
+        let filter: Option<Expr> = serde_json::from_value(filter.clone()).unwrap();
+        let snapshot = self.database.query(user, &collection, filter.as_ref())?;
+        Ok(snapshot.rows.into_iter().map(|row| (id_of(&row_json(&row)), row_json(&row))).collect())
+    }
+}
+
+fn row_json(row: &ferrobase_data::Row) -> Value {
+    serde_json::to_value(row).unwrap()
+}
+
+fn id_of(row: &Value) -> String {
+    row["id"].as_str().expect("a row has a text id").to_string()
+}
+
+/// A compiled schema of the package `notes` with a dependent collection, for the tests of its change
+/// feed. `notes` is readable through membership: a note is visible to a user who has a `members` row
+/// for the note's project. A user reads the own `members` rows. An `admin` creates and deletes projects
+/// and creates and deletes members; a member of a project creates, updates (in the old and in the new
+/// project) and deletes its notes. A project's delete cascades to its members and notes, and sets the
+/// `origin` of a note that names it to null.
+///
+/// `threads` is dependent on itself: a row is readable by a user who has a row of the same `thread`. Every
+/// user creates and deletes rows.
+pub const PROJECTS_SCHEMA: &str = r#"{
+    "formatVersion": 2,
+    "collections": {
+        "projects": {
+            "fields": { "name": { "type": "text", "required": false } },
+            "indexes": [],
+            "rules": {
+                "read": { "and": [] },
+                "create": { "eq": [{ "user": "role" }, { "value": "admin" }] },
+                "update": null,
+                "delete": { "eq": [{ "user": "role" }, { "value": "admin" }] }
+            }
+        },
+        "members": {
+            "fields": {
+                "project": { "type": "relation", "target": "projects", "onDelete": "cascade", "required": true },
+                "user": { "type": "text", "required": true }
+            },
+            "indexes": [{ "fields": ["project"], "unique": false }],
+            "rules": {
+                "read": { "eq": [{ "field": "user" }, { "user": "id" }] },
+                "create": { "eq": [{ "user": "role" }, { "value": "admin" }] },
+                "update": null,
+                "delete": { "eq": [{ "user": "role" }, { "value": "admin" }] }
+            }
+        },
+        "notes": {
+            "fields": {
+                "project": { "type": "relation", "target": "projects", "onDelete": "cascade", "required": true },
+                "title": { "type": "text", "required": true },
+                "owner": { "type": "text", "required": true },
+                "origin": { "type": "relation", "target": "projects", "onDelete": "setNull", "required": false }
+            },
+            "indexes": [{ "fields": ["project"], "unique": false }],
+            "rules": {
+                "read": { "exists": { "collection": "members", "where": [[{ "other": "project" }, { "field": "project" }], [{ "other": "user" }, { "user": "id" }]] } },
+                "create": { "exists": { "collection": "members", "where": [[{ "other": "project" }, { "field": "project" }], [{ "other": "user" }, { "user": "id" }]] } },
+                "update": { "exists": { "collection": "members", "where": [[{ "other": "project" }, { "field": "project" }], [{ "other": "user" }, { "user": "id" }]] } },
+                "delete": { "exists": { "collection": "members", "where": [[{ "other": "project" }, { "field": "project" }], [{ "other": "user" }, { "user": "id" }]] } }
+            }
+        },
+        "threads": {
+            "fields": { "thread": { "type": "text", "required": true }, "user": { "type": "text", "required": true } },
+            "indexes": [],
+            "rules": {
+                "read": { "exists": { "collection": "threads", "where": [[{ "other": "thread" }, { "field": "thread" }], [{ "other": "user" }, { "user": "id" }]] } },
+                "create": { "and": [] },
+                "update": null,
+                "delete": { "and": [] }
+            }
+        }
+    }
+}"#;
+
+/// The last sequence number at which a row of each id was deleted, as the test that writes records it
+/// (after the commit, before its next write). Ids of different collections must differ.
+pub type Deletes = Arc<Mutex<BTreeMap<String, u64>>>;
+
+/// The rows that one connection holds for each of its subscriptions, built from the server's frames as
+/// the client's `subset-rows` builds them: a snapshot replaces the rows, an insert adds, an update
+/// replaces (or adds), a delete removes, and an `error` with a subscription's id releases its rows.
+///
+/// It also checks the order of the frames: the sequence number of `change` and `commit` frames never
+/// goes down; a subscription gets no change at or below its snapshot's number; an insert never comes for a
+/// row that is held; an update never carries a `_version` lower than the held copy's (a row never goes
+/// back in time, also inside a burst of commits), unless a row of that id was deleted after the copy came
+/// (`deletes`): a row made again with the same id starts at `_version` 1, and one query can read it in
+/// place of the delete. An update of a row that is not held and a delete of a row that is not held are
+/// counted (the real client takes the first as an insert and ignores the second).
+#[derive(Debug, Default)]
+pub struct Held {
+    /// The rows of each live subscription, as JSON by `id`.
+    pub subs: BTreeMap<String, BTreeMap<String, Value>>,
+    /// The subscriptions that ended with an `error`, with its code.
+    pub ended: BTreeMap<String, String>,
+    /// The number of `update` frames for a row that the subscription did not hold.
+    pub unknown_updates: usize,
+    /// The number of `delete` frames for a row that the subscription did not hold.
+    pub unknown_deletes: usize,
+    /// The deletes that the test has made, shared with the test's writer; empty when the test deletes nothing.
+    pub deletes: Deletes,
+    /// For each (sub, id) that is held: the seq of the frame that brought the copy.
+    held_since: BTreeMap<(String, String), u64>,
+    snapshot_seqs: BTreeMap<String, u64>,
+    /// The seq of the last `change` or `commit` frame.
+    last_seq: u64,
+    last_commit: u64,
+    /// The seq of the changes since the last `commit` frame.
+    change_seq: Option<u64>,
+}
+
+impl Held {
+    /// A model client that reads the test's deletes from `deletes`.
+    #[must_use]
+    pub fn with_deletes(deletes: Deletes) -> Held {
+        Held { deletes, ..Held::default() }
+    }
+
+    /// Applies one frame from the server.
+    ///
+    /// # Panics
+    ///
+    /// When the frame breaks an order rule of the protocol (see the type).
+    pub fn apply(&mut self, message: &Value) {
+        let sub = message["sub"].as_str().map(str::to_string);
+        match message["t"].as_str() {
+            Some("snapshot") => {
+                let sub = sub.expect("a snapshot has a sub");
+                let rows: BTreeMap<String, Value> =
+                    message["rows"].as_array().expect("a snapshot has rows").iter().map(|row| (id_of(row), row.clone())).collect();
+                let seq = message["seq"].as_u64().expect("a snapshot has a seq");
+                self.snapshot_seqs.insert(sub.clone(), seq);
+                self.held_since.retain(|(held_sub, _), _| *held_sub != sub);
+                self.held_since.extend(rows.keys().map(|id| ((sub.clone(), id.clone()), seq)));
+                self.subs.insert(sub, rows);
+            }
+            Some("change") => {
+                let sub = sub.expect("a change has a sub");
+                let seq = message["seq"].as_u64().expect("a change has a seq");
+                assert!(seq >= self.last_seq, "a change of seq {seq} after a frame of seq {}: {message}", self.last_seq);
+                assert!(seq > self.last_commit, "a change of seq {seq} after the commit of seq {}: {message}", self.last_commit);
+                assert!(self.change_seq.is_none_or(|first| first == seq), "changes of two seqs before one commit: {message}");
+                self.change_seq = Some(seq);
+                self.last_seq = seq;
+                let snapshot_seq =
+                    self.snapshot_seqs.get(&sub).copied().unwrap_or_else(|| panic!("a change before the snapshot: {message}"));
+                assert!(seq > snapshot_seq, "a change at or below the snapshot's seq {snapshot_seq}: {message}");
+                let rows = self.subs.get_mut(&sub).unwrap_or_else(|| panic!("a change for a subscription that is not live: {message}"));
+                match message["event"].as_str() {
+                    Some("insert") => {
+                        let row = &message["row"];
+                        assert!(rows.insert(id_of(row), row.clone()).is_none(), "an insert of a row that is held: {message}");
+                        self.held_since.insert((sub, id_of(row)), seq);
+                    }
+                    Some("update") => {
+                        let row = &message["row"];
+                        let id = id_of(row);
+                        if let Some(old) = rows.get(&id) {
+                            let (before, after) = (old["_version"].as_u64(), row["_version"].as_u64());
+                            let since = self.held_since.get(&(sub.clone(), id.clone())).copied().unwrap_or_default();
+                            let deleted = self.deletes.lock().unwrap().get(&id).copied();
+                            assert!(
+                                after >= before || deleted.is_some_and(|deleted| deleted > since),
+                                "an update back in time, from _version {before:?} (held since seq {since}) to {after:?}, last delete {deleted:?}: {message}"
+                            );
+                        }
+                        if rows.insert(id.clone(), row.clone()).is_none() {
+                            self.unknown_updates += 1;
+                        }
+                        self.held_since.insert((sub, id), seq);
+                    }
+                    Some("delete") => {
+                        let id = message["id"].as_str().expect("a delete has an id");
+                        if rows.remove(id).is_none() {
+                            self.unknown_deletes += 1;
+                        }
+                        self.held_since.remove(&(sub, id.to_string()));
+                    }
+                    _ => panic!("an unknown event: {message}"),
+                }
+            }
+            Some("commit") => {
+                let seq = message["seq"].as_u64().expect("a commit has a seq");
+                assert!(seq > self.last_commit, "a commit of seq {seq} after the commit of seq {}", self.last_commit);
+                assert!(seq >= self.last_seq, "a commit of seq {seq} after a change of seq {}", self.last_seq);
+                if let Some(change_seq) = self.change_seq.take() {
+                    assert_eq!(change_seq, seq, "the changes before the commit of seq {seq} carry seq {change_seq}");
+                }
+                self.last_commit = seq;
+                self.last_seq = seq;
+            }
+            Some("error") => {
+                if let Some(id) = message["id"].as_str()
+                    && self.subs.remove(id).is_some()
+                {
+                    self.ended.insert(id.to_string(), message["code"].as_str().unwrap_or_default().to_string());
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// The package of the test server's schema: its collections have the addresses `notes/<collection>`.
 pub const PACKAGE: &str = "notes";
 
-/// The compiled core schema: the `users` collection. It must equal `crates/ferrobase/core/schema.compiled.json`;
+/// The compiled core schema: the `users` collection, with its `role`. It must equal `crates/ferrobase/core/schema.compiled.json`;
 /// a test of the `ferrobase` crate compares them.
-pub const CORE_SCHEMA: &str = r#"{"formatVersion":1,"collections":{"users":{"fields":{},"indexes":[],"rules":{"read":{"eq":[{"field":"id"},{"user":"id"}]},"create":null,"update":null,"delete":null}}}}"#;
+pub const CORE_SCHEMA: &str = r#"{"formatVersion":2,"collections":{"users":{"fields":{"role":{"type":"text","required":true,"default":"member"}},"indexes":[],"rules":{"read":{"eq":[{"field":"id"},{"user":"id"}]},"create":null,"update":null,"delete":null}}}}"#;
 
 /// The users that the test server has in `users`, as `--dev-user` gives them to the real server.
 pub const USERS: [&str; 2] = ["alice", "bob"];
@@ -57,6 +302,11 @@ pub async fn start(schema_json: &str, hooks: HooksFactory) -> TestServer {
 /// Like `start`, with a hub whose connections buffer at most `commits` commits each.
 pub async fn start_with_commit_buffer(schema_json: &str, hooks: HooksFactory, commits: usize) -> TestServer {
     start_with_hub(schema_json, hooks, Hub::with_commit_buffer(commits)).await
+}
+
+/// Like `start`, with a hub whose change-feed queries run at most `feed_queries` at a time.
+pub async fn start_with_feed_permits(schema_json: &str, hooks: HooksFactory, feed_queries: usize) -> TestServer {
+    start_with_hub(schema_json, hooks, Hub::with_limits(crate::server::COMMIT_BUFFER, feed_queries)).await
 }
 
 async fn start_with_hub(schema_json: &str, hooks: HooksFactory, hub: Arc<Hub>) -> TestServer {
@@ -154,6 +404,24 @@ impl Client {
         assert!(self.backlog.is_empty(), "unexpected messages {:?}", self.backlog);
         if let Ok(frame) = tokio::time::timeout(wait, self.socket.next()).await {
             panic!("unexpected message {frame:?}");
+        }
+    }
+
+    /// Reads frames into `held` up to and with the `commit` frame of `seq`, and returns the frames read.
+    /// Panics when a commit of a higher seq comes first.
+    pub async fn apply_until_commit(&mut self, held: &mut Held, seq: u64) -> Vec<Value> {
+        let mut frames = Vec::new();
+        loop {
+            let message = self.next().await;
+            held.apply(&message);
+            let commit = (message["t"] == "commit").then(|| message["seq"].as_u64().expect("a commit has a seq"));
+            frames.push(message);
+            if let Some(commit) = commit {
+                assert!(commit <= seq, "the commit of seq {commit} came before the commit of seq {seq}");
+                if commit == seq {
+                    return frames;
+                }
+            }
         }
     }
 

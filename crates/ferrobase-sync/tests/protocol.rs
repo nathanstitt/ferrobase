@@ -6,7 +6,7 @@ use ferrobase_sync::test_support::{Client, TestServer, start, start_with_commit_
 use serde_json::{Value, json};
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 1,
+    "formatVersion": 2,
     "collections": {
         "notes": {
             "fields": {
@@ -26,6 +26,11 @@ const SCHEMA: &str = r#"{
             "fields": { "data": { "type": "json", "required": false } },
             "indexes": [],
             "rules": { "read": { "eq": [{ "field": "id" }, { "field": "id" }] }, "create": { "and": [] }, "update": null, "delete": null }
+        },
+        "secrets": {
+            "fields": { "text": { "type": "text", "required": true } },
+            "indexes": [],
+            "rules": { "read": { "eq": [{ "user": "role" }, { "value": "admin" }] }, "create": { "and": [] }, "update": null, "delete": null }
         }
     }
 }"#;
@@ -362,6 +367,40 @@ async fn commits_that_wait_behind_a_slow_snapshot_are_not_sent_twice() {
     }
 }
 
+/// The read rule of `secrets` is `user.role = 'admin'`: the snapshot (SQL) and the change feed (the
+/// in-memory evaluator) both see the role that the session read at `hello`.
+#[tokio::test]
+async fn a_rule_on_the_role_gives_rows_to_an_admin_and_none_to_a_member() {
+    let server = serve().await;
+    server.add_user_with_role("carol", "admin");
+    let mut carol = Client::connect(server.port, "carol").await;
+    let mut alice = Client::connect(server.port, "alice").await;
+    let secret = |id: &str| json!([{"op": "insert", "collection": "notes/secrets", "row": {"id": id, "text": "x"}}]);
+    let first = alice.write("w1", secret("s1")).await;
+    assert_eq!(first["ok"], true, "{first}");
+    assert_eq!(alice.next().await, json!({"t": "commit", "seq": 1}));
+    assert_eq!(carol.next().await, json!({"t": "commit", "seq": 1}));
+    let snapshot = |client: &'static str| json!({"t": "sub", "id": client, "collection": "notes/secrets"});
+    carol.send(snapshot("c")).await;
+    let carols = carol.next().await;
+    assert_eq!(carols["rows"].as_array().unwrap().len(), 1, "{carols}");
+    alice.send(snapshot("a")).await;
+    let alices = alice.next().await;
+    assert_eq!((alices["t"].clone(), alices["rows"].clone()), (json!("snapshot"), json!([])), "{alices}");
+
+    let second = alice.write("w2", secret("s2")).await;
+    assert_eq!(second["ok"], true, "{second}");
+    let change = carol.next().await;
+    assert_eq!(
+        (change["t"].clone(), change["sub"].clone(), change["row"]["id"].clone()),
+        (json!("change"), json!("c"), json!("s2")),
+        "{change}"
+    );
+    assert_eq!(carol.next().await, json!({"t": "commit", "seq": 2}));
+    assert_eq!(alice.next().await, json!({"t": "commit", "seq": 2}), "no change for a member");
+    alice.expect_none(Duration::from_millis(200)).await;
+}
+
 #[tokio::test]
 async fn a_connection_that_ends_leaves_the_hub() {
     let server = serve().await;
@@ -575,7 +614,7 @@ async fn a_json_value_keeps_its_key_order_and_the_number_text_inside_it() {
 
 /// `kids` hides a private kid from all but its owner. No child can be updated or deleted directly.
 const RELATIONS: &str = r#"{
-    "formatVersion": 1,
+    "formatVersion": 2,
     "collections": {
         "parents": {
             "fields": {},
@@ -779,14 +818,21 @@ async fn a_second_hello_on_a_ready_connection_is_refused_and_keeps_the_first_use
     assert_eq!(ids, vec![&json!("alice")], "{snapshot}");
 }
 
+/// The guard of `find_user` in the server: `hello` looks the user up with an empty role, which works
+/// only while the core `users` read rule does not name `user.role`. A member and an admin must both
+/// complete `hello` and read their own `users` row with the stored role; a read rule of `users` that
+/// names the role would make this test fail with `unknown_user`.
 #[tokio::test]
-async fn a_sub_to_users_gives_the_row_of_the_caller_only() {
+async fn a_sub_to_users_gives_the_row_of_the_caller_only_with_the_role() {
     let server = serve().await;
-    let mut alice = Client::connect(server.port, "alice").await;
-    alice.send(json!({"t": "sub", "id": "s1", "collection": "users"})).await;
-    let snapshot = alice.next().await;
-    assert_eq!(snapshot["t"], "snapshot", "{snapshot}");
-    assert_eq!(snapshot["rows"], json!([{"id": "alice", "_version": 1}]), "{snapshot}");
+    server.add_user_with_role("carol", "admin");
+    for (user, role) in [("alice", "member"), ("carol", "admin")] {
+        let mut client = Client::connect(server.port, user).await;
+        client.send(json!({"t": "sub", "id": "s1", "collection": "users"})).await;
+        let snapshot = client.next().await;
+        assert_eq!(snapshot["t"], "snapshot", "{snapshot}");
+        assert_eq!(snapshot["rows"], json!([{"id": user, "role": role, "_version": 1}]), "{snapshot}");
+    }
 }
 
 #[tokio::test]
@@ -807,6 +853,8 @@ async fn a_client_cannot_insert_update_or_delete_a_user() {
         json!([{"op": "insert", "collection": "users", "row": {"id": "carol"}}]),
         json!([{"op": "insert", "collection": "users", "row": {"id": "alice"}}]),
         json!([{"op": "update", "collection": "users", "id": "alice", "set": {}}]),
+        // escalation: a user cannot give herself a role
+        json!([{"op": "update", "collection": "users", "id": "alice", "set": {"role": "admin"}}]),
         json!([{"op": "delete", "collection": "users", "id": "alice"}]),
         json!([{"op": "delete", "collection": "users", "id": "bob"}]),
     ];
@@ -814,6 +862,9 @@ async fn a_client_cannot_insert_update_or_delete_a_user() {
         let result = alice.write(&format!("w{n}"), ops).await;
         assert_eq!((result["ok"].clone(), result["error"]["code"].clone()), (json!(false), json!("rule_denied")), "{n}: {result}");
     }
+    alice.send(json!({"t": "sub", "id": "s1", "collection": "users"})).await;
+    let snapshot = alice.next().await;
+    assert_eq!(snapshot["rows"], json!([{"id": "alice", "role": "member", "_version": 1}]), "the role is unchanged: {snapshot}");
 }
 
 #[tokio::test]
@@ -838,4 +889,206 @@ async fn a_change_to_another_users_row_does_not_reach_a_subscription_to_users() 
     let own = alice.next().await;
     assert_eq!((own["t"].as_str(), own["row"]["id"].as_str()), (Some("change"), Some("alice")), "{own}");
     assert_eq!(alice.next().await, json!({"t": "commit", "seq": 2}));
+}
+
+// ---- Data core 1b, Task 2: in, user.role, and rules with exists that are not evaluated yet ----
+
+#[tokio::test]
+async fn a_filter_with_in_gives_the_rows_in_the_list_and_stays_live() {
+    let server = serve().await;
+    let mut alice = Client::connect(server.port, "alice").await;
+    alice.write("w1", insert("n1", "a", "alice", false)).await;
+    alice.write("w2", insert("n2", "b", "alice", false)).await;
+    let mut bob = Client::connect(server.port, "bob").await;
+    let filter = json!({"in": [{"field": "title"}, [{"value": "a"}, {"value": null}, {"value": 1}, {"value": "c"}]]});
+    let snapshot = subscribe(&mut bob, "s1", filter).await;
+    assert_eq!(snapshot["rows"].as_array().unwrap().iter().map(|row| row["id"].clone()).collect::<Vec<_>>(), [json!("n1")], "{snapshot}");
+    alice.write("w3", insert("n3", "c", "alice", false)).await;
+    let change = bob.next().await;
+    assert_eq!((change["event"].clone(), change["row"]["id"].clone()), (json!("insert"), json!("n3")), "{change}");
+    assert_eq!(bob.next().await, json!({"t": "commit", "seq": 3}));
+    alice.write("w4", json!([{"op": "update", "collection": "notes/notes", "id": "n3", "set": {"title": "d"}}])).await;
+    let left = bob.next().await;
+    assert_eq!((left["event"].clone(), left["id"].clone()), (json!("delete"), json!("n3")), "{left}");
+}
+
+#[tokio::test]
+async fn a_filter_with_exists_other_or_a_user_value_is_an_invalid_expression() {
+    let server = serve().await;
+    let mut client = Client::connect(server.port, "alice").await;
+    let filters = [
+        json!({"exists": {"collection": "notes", "where": [[{"other": "owner"}, {"value": "alice"}]]}}),
+        json!({"not": {"exists": {"collection": "notes", "where": [[{"other": "owner"}, {"field": "owner"}]]}}}),
+        json!({"eq": [{"other": "owner"}, {"value": "alice"}]}),
+        json!({"eq": [{"field": "owner"}, {"user": "role"}]}),
+        json!({"in": [{"user": "id"}, [{"value": "alice"}]]}),
+    ];
+    for (index, filter) in filters.into_iter().enumerate() {
+        let id = format!("s{index}");
+        let refused = subscribe(&mut client, &id, filter.clone()).await;
+        assert_eq!((refused["code"].clone(), refused["id"].clone()), (json!("invalid_expression"), json!(id)), "{filter}: {refused}");
+    }
+    assert_eq!(subscribe(&mut client, "ok", Value::Null).await["t"], "snapshot", "the connection stays usable");
+}
+
+/// `members` is pure; `notes` reads and writes through `exists` on `members`, which Tasks 5 to 7 evaluate.
+const WITH_EXISTS: &str = r#"{
+    "formatVersion": 2,
+    "collections": {
+        "members": {
+            "fields": { "user": { "type": "text", "required": true } },
+            "indexes": [],
+            "rules": { "read": { "eq": [{ "field": "user" }, { "user": "id" }] }, "create": { "and": [] }, "update": null, "delete": null }
+        },
+        "notes": {
+            "fields": { "title": { "type": "text", "required": true } },
+            "indexes": [],
+            "rules": {
+                "read": { "exists": { "collection": "members", "where": [[{ "other": "user" }, { "user": "id" }]] } },
+                "create": { "exists": { "collection": "members", "where": [[{ "other": "user" }, { "user": "id" }]] } },
+                "update": null,
+                "delete": null
+            }
+        }
+    }
+}"#;
+
+#[tokio::test]
+async fn a_write_under_a_rule_with_exists_is_checked_and_a_sub_whose_read_rule_has_exists_gets_its_rows() {
+    let server = start(WITH_EXISTS, no_hooks()).await;
+    let mut alice = Client::connect(server.port, "alice").await;
+    let joined = alice.write("w1", json!([{"op": "insert", "collection": "notes/members", "row": {"id": "m1", "user": "alice"}}])).await;
+    assert_eq!(joined["ok"], true, "{joined}");
+    assert_eq!(alice.next().await, json!({"t": "commit", "seq": 1}));
+    // the read rule has exists: the subscription is served by the queried change feed
+    alice.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes"})).await;
+    let snapshot = alice.next().await;
+    assert_eq!((snapshot["t"].clone(), snapshot["rows"].clone()), (json!("snapshot"), json!([])), "{snapshot}");
+    // the create rule has exists: alice is a member, so her note is stored, and it reaches her subscription
+    let written = alice.write("w2", json!([{"op": "insert", "collection": "notes/notes", "row": {"id": "n1", "title": "a"}}])).await;
+    assert_eq!(written["ok"], true, "{written}");
+    assert_eq!(changes_until_commit(&mut alice, 2).await, vec![frame("s1", "insert", "n1")]);
+    // bob is not a member: the same rule denies his note
+    let mut bob = Client::connect(server.port, "bob").await;
+    let denied = bob.write("w3", json!([{"op": "insert", "collection": "notes/notes", "row": {"id": "n2", "title": "b"}}])).await;
+    assert_eq!((denied["ok"].clone(), denied["error"]["code"].clone()), (json!(false), json!("rule_denied")), "{denied}");
+    // the connection stays usable, and a collection with pure rules is served
+    let members = subscribe_to(&mut alice, "s2", "members", Value::Null).await;
+    assert_eq!(members["rows"].as_array().unwrap().len(), 1, "{members}");
+}
+
+/// `pay`: `salary` is readable by the owner and an admin, and writable by an admin.
+const FIELD_WRITE: &str = r#"{
+    "formatVersion": 2,
+    "collections": {
+        "pay": {
+            "fields": {
+                "owner": { "type": "text", "required": true },
+                "title": { "type": "text", "required": true },
+                "salary": {
+                    "type": "int", "required": false,
+                    "read": { "or": [{ "eq": [{ "field": "owner" }, { "user": "id" }] }, { "eq": [{ "user": "role" }, { "value": "admin" }] }] },
+                    "write": { "eq": [{ "user": "role" }, { "value": "admin" }] }
+                }
+            },
+            "indexes": [],
+            "rules": { "read": { "and": [] }, "create": { "and": [] }, "update": { "and": [] }, "delete": null }
+        }
+    }
+}"#;
+
+#[tokio::test]
+async fn a_field_write_rule_denies_a_change_of_its_field_with_rule_denied_that_names_the_field() {
+    let server = start(FIELD_WRITE, no_hooks()).await;
+    server.add_user_with_role("carol", "admin");
+    let mut carol = Client::connect(server.port, "carol").await;
+    let row = json!({"id": "p1", "owner": "alice", "title": "a", "salary": 100});
+    let stored = carol.write("w1", json!([{"op": "insert", "collection": "notes/pay", "row": row}])).await;
+    assert_eq!(stored["ok"], true, "{stored}");
+    let mut alice = Client::connect(server.port, "alice").await;
+    let set = |salary: i64| json!([{"op": "update", "collection": "notes/pay", "id": "p1", "set": {"title": "b", "salary": salary}}]);
+    // the stored value is no change; another value is denied, and the message names the field, not a value
+    let same = alice.write("w2", set(100)).await;
+    assert_eq!(same["ok"], true, "{same}");
+    let denied = alice.write("w3", set(200)).await;
+    assert_eq!((denied["ok"].clone(), denied["error"]["code"].clone()), (json!(false), json!("rule_denied")), "{denied}");
+    let message = denied["error"]["message"].as_str().unwrap();
+    assert!(message.contains("\"salary\"") && !message.contains("200") && !message.contains("100"), "{message}");
+    // bob cannot read salary: the true value is denied too
+    let mut bob = Client::connect(server.port, "bob").await;
+    let hidden = bob.write("w4", set(100)).await;
+    assert_eq!(hidden["error"], denied["error"], "{hidden}");
+}
+
+#[tokio::test]
+async fn a_sub_beyond_the_limit_gets_too_many_subscriptions_with_its_id_and_an_unsub_frees_a_slot() {
+    use ferrobase_sync::server::MAX_SUBSCRIPTIONS;
+    let server = serve().await;
+    let mut alice = Client::connect(server.port, "alice").await;
+    let mut bob = Client::connect(server.port, "bob").await;
+    for i in 0..MAX_SUBSCRIPTIONS {
+        let snapshot = subscribe(&mut bob, &format!("s{i}"), Value::Null).await;
+        assert_eq!(snapshot["t"], "snapshot", "{snapshot}");
+    }
+    let refused = subscribe(&mut bob, "over", Value::Null).await;
+    assert_eq!(
+        (refused["t"].as_str(), refused["code"].as_str(), refused["id"].as_str()),
+        (Some("error"), Some("too_many_subscriptions"), Some("over")),
+        "{refused}"
+    );
+    assert!(refused["message"].as_str().unwrap().contains(&MAX_SUBSCRIPTIONS.to_string()), "{refused}");
+
+    // the other subscriptions keep working: each gets the insert, then the commit comes
+    alice.write("w1", insert("n1", "a", "alice", false)).await;
+    let mut subs = Vec::new();
+    for _ in 0..MAX_SUBSCRIPTIONS {
+        let change = bob.next().await;
+        assert_eq!((change["t"].as_str(), change["event"].as_str()), (Some("change"), Some("insert")), "{change}");
+        subs.push(change["sub"].as_str().unwrap().to_string());
+    }
+    subs.sort();
+    let mut expected: Vec<String> = (0..MAX_SUBSCRIPTIONS).map(|i| format!("s{i}")).collect();
+    expected.sort();
+    assert_eq!(subs, expected);
+    assert_eq!(bob.next().await, json!({"t": "commit", "seq": 1}));
+
+    // an unsub frees a slot; the refused id was never live, so it can be used now
+    bob.send(json!({"t": "unsub", "id": "s0"})).await;
+    let snapshot = subscribe(&mut bob, "over", Value::Null).await;
+    assert_eq!((snapshot["t"].as_str(), snapshot["sub"].as_str()), (Some("snapshot"), Some("over")), "{snapshot}");
+    let refused = subscribe(&mut bob, "again", Value::Null).await;
+    assert_eq!(refused["code"], "too_many_subscriptions", "{refused}");
+}
+
+/// A stored value that does not convert makes the snapshot query fail with `storage`. The `error`
+/// frame's message names the collection, the field and the problem, never the stored value.
+#[tokio::test]
+async fn a_storage_error_frame_names_the_collection_and_field_but_no_stored_value() {
+    let server = serve().await;
+    server
+        .database
+        .with_writer(|conn| {
+            // Text that is not UTF-8 after a readable part; json text that does not parse, written past its CHECK.
+            conn.execute_batch(
+                "INSERT INTO notes_notes (id, title, private, owner) VALUES ('n1', CAST(x'5345435245542d5449544c45ff' AS TEXT), 0, 'alice');
+                 PRAGMA ignore_check_constraints = ON;
+                 INSERT INTO notes_docs (id, data) VALUES ('d1', 'SECRET-JSON {');
+                 PRAGMA ignore_check_constraints = OFF;",
+            )
+        })
+        .unwrap()
+        .unwrap();
+    let mut client = Client::connect(server.port, "alice").await;
+    for (id, collection, field) in [("s1", "notes/notes", "title"), ("s2", "notes/docs", "data")] {
+        client.send(json!({"t": "sub", "id": id, "collection": collection, "where": null})).await;
+        let refused = client.next().await;
+        assert_eq!(
+            (refused["t"].as_str(), refused["code"].as_str(), refused["id"].as_str()),
+            (Some("error"), Some("storage"), Some(id)),
+            "{refused}"
+        );
+        let message = refused["message"].as_str().unwrap();
+        assert!(message.contains(&format!("collection \"{collection}\"")) && message.contains(&format!("field \"{field}\"")), "{message}");
+        assert!(!message.contains("SECRET"), "the message holds the stored value: {message}");
+    }
 }

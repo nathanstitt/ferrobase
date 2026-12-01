@@ -103,7 +103,7 @@ One data directory holds the databases, files, bundles, the dependency store, th
 
 Part 1a built this section; its spec is `docs/specs/2026-11-30-data-core-1a-schema-migrations-design.md`.
 
-- Each package declares its collections in `packages/<package>/schema.ts`: fields, types, relations, indexes and access rules. Field rules and FTS fields come in parts 1b and 1d.
+- Each package declares its collections in `packages/<package>/schema.ts`: fields, types, relations, indexes and access rules. Field rules came in part 1b; FTS fields come in part 1d.
 - The schema builder is real code at `@ferrobase/client/schema`, not a virtual module. The app, `tsc` and the server read the same file.
 - The server bundles `schema.ts` and evaluates it in a pure QuickJS context, with no clock, random source or I/O. Rust validates the compiled JSON and uses only that.
 - The table of a collection is `<package>_<collection>`, and every table is `STRICT`. A core table has no prefix, for example `users`.
@@ -123,16 +123,20 @@ Part 1a built this section; its spec is `docs/specs/2026-11-30-data-core-1a-sche
 
 ### Access rules
 
-- One row rule for each operation: list/view, create, update, delete.
-- A rule is an expression tree, the same form as a query filter. It can use `@user`, `@row`, `@request`, and `exists` on other tables.
-- **Field rules:** each field can have a read rule and a write rule (hidden fields, read-only fields). A field rule can read only `@user` and `@row`.
-- The server compiles a rule to SQL (for list and subscribe, in the `WHERE` clause) and to an in-memory check (for change events).
-- Operators are limited to those that give the same result in SQLite and in the in-memory check. A differential test compares the two.
+Part 1b built this section; its spec is `docs/specs/2026-12-01-data-core-1b-rules-design.md`.
+
+- One row rule for each operation: read (list, view and subscribe), create, update, delete. A missing rule denies.
+- A rule is an expression tree, the same form as a query filter. It reads the row, `user.id`, `user.role` (read at `hello`, kept for the connection), literals and `inList` (at most 100 values). `@request` waits for part 1c.
+- `exists(other, ...)` reads another collection of the same package or a core collection: equalities joined by `and`, at most 8, and at most 4 `exists` in a rule. `exists` across packages waits for sub-project 4; `exists` inside `exists` and conditions other than equalities wait for a later part.
+- **Field rules:** a field can have a read rule (a user who fails it gets the row without the field) and a write rule (checked when a write changes the field). A field rule reads only the user and the row, and cannot name a field that has a read rule. A unique index cannot hold a field with a read rule. A client filter sees a hidden field as null.
+- The server compiles a rule to SQL (snapshots, and write checks with `exists`, as an `EXISTS` subquery) and to an in-memory check (change events and write checks without `exists`).
+- A subscription to a collection whose read rule has `exists` is recomputed by query after each commit that changes the collection or one of its dependencies, and holds at most 10 000 rows (`too_many_rows`). Incremental maintenance waits for a later part.
+- Operators are limited to those that give the same result in SQLite and in the in-memory check. Differential tests compare the two.
 - All values are bound parameters. The server never builds SQL text from a value.
 
 ### Validation
 
-- The server validates each record-API write against the schema (types, required fields, field write rules).
+- The server validates each record-API write against the schema, in this order: the row rule, the field write rules, the types and required fields, then the hook. A field write rule passes a field whose value is unchanged, so a client can send back a row that it read.
 
 ### Change capture
 
@@ -558,7 +562,7 @@ Sub-project 1 is built in five parts. Each part has its own spec, plan and build
 | Part | Contents | Depends on | State |
 |---|---|---|---|
 | 1a | Schema file, field types, relations, indexes, migration generator, migration runner, core `users` table | thin slice | built |
-| 1b | Full rules and validation: `@row`, `@request`, `exists` on other tables, field read and write rules | 1a | |
+| 1b | Full rules and validation: `inList`, `user.role`, `exists` on other tables, field read and write rules (`@request` moves to 1c) | 1a | built |
 | 1c | Auth: password, tokens, refresh, flows, MFA, OAuth, API tokens, first-run setup | 1a, 1b | |
 | 1d | FTS5 behind the engine interface | 1a | |
 | 1e | Other services: files, email, push, jobs, backups, ACME, configuration, secrets | 1a, 1c | |
