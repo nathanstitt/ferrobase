@@ -675,3 +675,41 @@ fn a_file_that_writes_its_own_ledger_row_fails_up_and_changes_nothing() {
     assert!(ledger(&conn).is_empty());
     assert_eq!(foreign_keys(&conn), 1);
 }
+
+/// The migration procedure turns foreign keys off and on again on the writer connection of the
+/// database: afterwards the writer still enforces them, and a client delete still cascades.
+#[test]
+fn after_up_through_the_writer_foreign_keys_are_on_and_a_delete_cascades() {
+    use ferrobase_data::{Database, Op, Options, User, Value};
+    let schema_json = r#"{"formatVersion":1,"collections":{
+        "parents":{"fields":{},"indexes":[],"rules":{"read":{"and":[]},"create":{"and":[]},"update":{"and":[]},"delete":{"and":[]}}},
+        "kids":{"fields":{"parent":{"type":"relation","target":"parents","onDelete":"cascade","required":true}},"indexes":[],"rules":{"read":{"and":[]},"create":{"and":[]},"update":null,"delete":null}}}}"#;
+    let schema = Schema::from_compiled(&notes_package(), schema_json).expect("schema");
+    let mut sql = String::new();
+    for name in schema.collections.keys() {
+        for statement in ferrobase_migrate::create_statements(&schema, &name.table()).expect("ddl") {
+            sql.push_str(&statement);
+            sql.push_str(";\n");
+        }
+    }
+    let dir = tempfile::tempdir().expect("dir");
+    let db = Database::open(dir.path(), schema, Options::default()).expect("open");
+    let migrations = vec![notes(vec![file("0001_init.sql", &sql, None)])];
+    db.with_writer(move |conn| up(conn, &migrations)).expect("writer").expect("up");
+    assert_eq!(db.with_writer(|conn| foreign_keys(conn)).expect("writer"), 1);
+
+    let user = User { id: "alice".into() };
+    let row = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), Value::Text(v.to_string()))).collect();
+    let parents = ferrobase_data::CollectionName::parse("notes/parents").expect("name");
+    let kids = ferrobase_data::CollectionName::parse("notes/kids").expect("name");
+    db.write(
+        &user,
+        vec![
+            Op::Insert { collection: parents.clone(), row: row(&[("id", "p1")]) },
+            Op::Insert { collection: kids.clone(), row: row(&[("id", "k1"), ("parent", "p1")]) },
+        ],
+    )
+    .expect("insert");
+    db.write(&user, vec![Op::Delete { collection: parents, id: "p1".into() }]).expect("delete");
+    assert!(db.query(&user, &kids, None).expect("query").rows.is_empty(), "the kid is deleted by the cascade");
+}
