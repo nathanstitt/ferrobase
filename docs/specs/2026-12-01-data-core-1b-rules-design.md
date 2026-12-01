@@ -79,6 +79,7 @@ collection({
 - A field rule is a condition on the user and the row. No `exists`. It cannot name a `json` field.
 - `id` has no field rules.
 - A field rule (read or write) cannot name a field that has a read rule, itself included: such a rule would show or hide its field, or allow or deny a write, by a hidden value, and so leak a predicate on it. A field rule names only `id`, fields without a read rule, and the user's id and role; row rules may name any field. (So "only the owner may change `locked`" needs an `owner` field without a read rule.)
+- A field write rule that names a plain field answers a predicate on the stored row, also for a row that the user cannot read: the same position as the row update rule. Rule authors should treat the fields that write rules name as visible to anyone who may update the row.
 
 - A field that a field read rule names decides who can read the protected field, so it needs its own write protection: a field write rule, or an update rule that keeps it. (With `salary.read = owner or admin` and an update rule that lets any user change `owner`, any user can set `owner` to the own id and then read `salary`.) Schema validation cannot decide this in general, so it gives no warning.
 
@@ -112,7 +113,7 @@ collection({
 - The core `users` table gets a `role` field: `text({ required: true, default: 'member' })`. A core migration adds it.
 - `user.role` is valid in a rule. No other user value is.
 - The server reads the user's row at `hello` and keeps `id` and `role` for the session.
-- `--dev-user alice:admin` creates the user with a role, or sets the role of an existing user. `--dev-user alice` uses `member`. A role matches `[a-z][a-z0-9_]*`.
+- `--dev-user alice:admin` creates the user with a role, or sets the role of an existing user. `--dev-user alice` (a bare id) creates the user with the default role `member` and never changes the role of an existing user. A role matches `[a-z][a-z0-9_]*` and has at most 32 characters.
 - A user can read the own `users` row, with `role`. No client can write `users`.
 
 ## 6. Change feed for dependent collections
@@ -136,6 +137,7 @@ For a subscription to a dependent collection the server cannot decide in memory,
 - A compiled field gains optional `read` and `write` rule trees. A compiled rule tree gains `in` and `exists`.
 - New error code `too_many_rows` (section 6).
 - New error code `too_many_subscriptions`: a connection holds at most 100 live subscriptions; a `sub` beyond them gets an `error` with its id and this code, and nothing else changes for the connection. An `unsub` frees a slot.
+- A `where` of a `sub` that does not parse as a filter tree gets an `error` with `invalid_expression` and the sub's id (it was `invalid_message`).
 - A row in a snapshot or a change frame can lack keys (hidden fields). Nothing else changes on the wire.
 - `Shape` and migrations do not change, except the core migration for `users.role`: rules are not in the database.
 

@@ -189,9 +189,11 @@ Limits:
 - A unique index cannot hold a field that has a read rule.
 - A client filter sees a hidden field as null.
 - The server reads the role at `hello` and keeps it for the connection. A user gets a new role at the next connect.
-- In the two checks of an update, an `exists` on the rule's own collection leaves out the row that is updated. The create check, the delete check and reads count every row.
+- In the two checks of an update, an `exists` on the rule's own collection leaves out the row that is updated. The create check, the delete check and reads count every row. This applies to every `exists` on the rule's own collection, also a positive one: for "I have a post in this thread" on update, write `or(eq(post.user, user.id), exists(posts, (o) => and(eq(o.thread, post.thread), eq(o.user, user.id))))`, so that the row itself counts through the first part.
 
 When the server ends a live subscription (`too_many_rows` when other users' writes take it past 10 000 rows; also `too_many_subscriptions` or `storage` at its `sub` after a reconnect), the TanStack DB collection enters the status `error`, and its live queries too. The rows that the app had stay, but nothing updates them, and a write through the collection throws; `collection.preload()` rejects with the `FerrobaseError`, and the connection's `onProtocolError` gets it. The collection is `ready` again when the live query that read that subscription ends. A refusal of the first `sub` rejects the load of the live query instead.
+
+The adapter syncs on demand: a collection that no live query reads holds no rows, so an update or a delete through it finds no row. Write through a collection that a live query is reading, or call `preload()` on a live query of it first.
 
 ## Checks
 

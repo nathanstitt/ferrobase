@@ -155,6 +155,7 @@ Error codes: `invalid_message`, `not_ready`, `unknown_user`, `unknown_collection
 
 - A `hello` with a user id that is not in `users` gets an `error` with `unknown_user`; the connection stays open and not ready. A second `hello` on a ready connection gets `invalid_message`.
 - A `write` frame that does not parse, but has a string `id`, gets a `writeResult` with `ok: false`: `invalid_row` when a row value is not a scalar, else `invalid_message`. Another frame that does not parse gets an `error` with `invalid_message`, and with the frame's `id` when it has a string `id`. A frame or a write operation with a key that its message does not have does not parse.
+- A `sub` whose `where` does not parse as a filter tree gets an `error` with `invalid_expression` and the sub's id (data core 1b; it was `invalid_message`).
 - A subscription sees a row if the `read` rule and its `where` both match.
 - For each changed row and each subscription on that collection, the server checks the old row and the new row: no→yes is `insert`, yes→yes is `update`, yes→no is `delete`.
 - Ordering: a `snapshot` carries the sequence number at which it was read. The server sends no `change` to a subscription for a sequence number at or below its snapshot's.
