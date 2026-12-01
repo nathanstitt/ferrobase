@@ -241,6 +241,18 @@ fn an_index_on_a_field_that_does_not_exist_or_on_a_json_field_is_refused() {
 }
 
 #[test]
+fn two_indexes_on_the_same_ordered_fields_are_refused() {
+    let fields = r#""a":{"type":"text","required":false},"b":{"type":"int","required":false}"#;
+    for second in [r#"{"fields":["a","b"],"unique":false}"#, r#"{"fields":["a","b"],"unique":true}"#] {
+        let error = refused(&one(fields, &format!(r#"{{"fields":["a","b"],"unique":false}},{second}"#), "null"));
+        assert!(error.contains("the collection notes/things has two indexes on (a, b)"), "{error}");
+    }
+    // The other order is another index.
+    let indexes = r#"{"fields":["a","b"],"unique":false},{"fields":["b","a"],"unique":false}"#;
+    Schema::from_compiled(&package("notes"), &one(fields, indexes, "null")).unwrap();
+}
+
+#[test]
 fn a_rule_that_fails_the_expression_check_is_refused() {
     let error = refused(&one(r#""title":{"type":"text","required":false}"#, "", r#"{"eq":[{"field":"nope"},{"value":1}]}"#));
     assert!(error.contains("notes/things") && error.contains("read") && error.contains("nope"), "{error}");

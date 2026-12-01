@@ -509,7 +509,11 @@ fn check_collection(name: &CollectionName, collection: &Collection) -> Result<()
             return Err(invalid(Some(field_name), problem));
         }
     }
-    for index in &collection.indexes {
+    for (position, index) in collection.indexes.iter().enumerate() {
+        // The generator names an index by its table and fields: a second one would collide.
+        if collection.indexes[..position].iter().any(|earlier| earlier.fields == index.fields) {
+            return Err(invalid(None, format!("the collection {name} has two indexes on ({})", index.fields.join(", "))));
+        }
         if index.fields.is_empty() {
             return Err(invalid(None, "an index needs at least one field".into()));
         }
