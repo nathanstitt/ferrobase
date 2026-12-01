@@ -3,10 +3,19 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::{names::UserId, schema::FieldType};
+use crate::{
+    names::UserId,
+    schema::{Field, FieldType},
+};
 
 /// The valid range of a `date`: the range of a JavaScript `Date`, in milliseconds either side of 1970.
-pub(crate) const MAX_DATE: i64 = 8_640_000_000_000_000;
+/// The smallest date is the negative of it. The table's `CHECK` holds the same range.
+pub const MAX_DATE: i64 = 8_640_000_000_000_000;
+
+/// The valid range of an `int`: JavaScript's `Number.MAX_SAFE_INTEGER` (2^53 - 1). Every client is
+/// JavaScript, and a hook gets a row as JavaScript values, so a larger integer would be rounded. The
+/// smallest int is the negative of it. The table's `CHECK` holds the same range.
+pub const MAX_INT: i64 = 9_007_199_254_740_991;
 
 /// The deepest nesting of arrays and objects that a `json` value may have: `[[1]]` is 2 deep, a plain
 /// value 0. It keeps every stored value well inside serde_json's recursion limit of 128, which a frame
@@ -29,6 +38,40 @@ pub(crate) fn too_deep(value: &serde_json::Value) -> bool {
     false
 }
 
+fn type_name(field_type: &FieldType) -> String {
+    match field_type {
+        FieldType::Text | FieldType::Relation { .. } => "text without a NUL character".into(),
+        FieldType::Int => format!("an integer from {} to {MAX_INT}", -MAX_INT),
+        FieldType::Real => "a number".into(),
+        FieldType::Bool => "a boolean".into(),
+        FieldType::Date => format!("a date: an integer of milliseconds from {} to {MAX_DATE}", -MAX_DATE),
+        FieldType::Enum(values) => {
+            let list: Vec<String> = values.iter().map(|value| format!("\"{value}\"")).collect();
+            format!("one of {}", list.join(", "))
+        }
+        FieldType::Json => format!("a JSON value nested at most {MAX_JSON_DEPTH} deep"),
+    }
+}
+
+/// Why a value does not fit its field, as `must be ...`, or `None` when it fits. The value must be
+/// normalized for its field first (the write path's `normalize_value`). The one rule for a row value
+/// (of an insert, an update or a hook) and for a default: the int and date ranges, the enum values,
+/// the depth of a json value, and text without a NUL character (SQL text functions stop at a NUL, and
+/// no SQL literal can hold one).
+pub(crate) fn value_problem(field: &Field, value: &Value) -> Option<String> {
+    let fits = match (&field.field_type, value) {
+        (_, Value::Null) => return (!field.nullable()).then(|| "cannot be null".into()),
+        (FieldType::Int, Value::Int(int)) => (-MAX_INT..=MAX_INT).contains(int),
+        (FieldType::Date, Value::Int(ms)) => (-MAX_DATE..=MAX_DATE).contains(ms),
+        (FieldType::Enum(values), Value::Text(text)) => values.contains(text),
+        (FieldType::Json, Value::Json(json)) => !too_deep(json),
+        (FieldType::Text | FieldType::Relation { .. }, Value::Text(text)) => !text.contains('\0'),
+        (FieldType::Real, Value::Real(_)) | (FieldType::Bool, Value::Bool(_)) => true,
+        _ => false,
+    };
+    (!fits).then(|| format!("must be {}", type_name(&field.field_type)))
+}
+
 /// A stored value that its field cannot hold: the table lacks a constraint, or raw SQL wrote it.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -44,8 +87,9 @@ pub enum StoredValueError {
         /// The field type.
         expected: &'static str,
     },
-    /// The value has the right SQLite type, but the field cannot hold it: a bool other than 0 or 1, a
-    /// date outside the range of a JavaScript `Date`, or text that is not one of the enum values.
+    /// The value has the right SQLite type, but the field cannot hold it: a bool other than 0 or 1, an
+    /// int outside JavaScript's safe integers, a date outside the range of a JavaScript `Date`, or
+    /// text that is not one of the enum values.
     #[error("a stored value is not a value of the field type {expected}")]
     OutOfRange {
         /// The field type.
@@ -147,19 +191,19 @@ impl Value {
     ///
     /// # Errors
     ///
-    /// A value that the field cannot hold: another SQLite type, a bool other than 0 or 1, a date out of
-    /// range, text that is not an enum value or not valid UTF-8, or json text that does not parse.
+    /// A value that the field cannot hold: another SQLite type, a bool other than 0 or 1, an int or a
+    /// date out of range, text that is not an enum value or not valid UTF-8, or json text that does not parse.
     pub fn from_stored(field_type: &FieldType, stored: rusqlite::types::ValueRef<'_>) -> Result<Value, StoredValueError> {
         use rusqlite::types::ValueRef;
         let text = |t| std::str::from_utf8(t).map_err(StoredValueError::Utf8);
         let out_of_range = || StoredValueError::OutOfRange { expected: field_type.name() };
         Ok(match (stored, field_type) {
             (ValueRef::Null, _) => Value::Null,
-            (ValueRef::Integer(i), FieldType::Int) => Value::Int(i),
+            (ValueRef::Integer(i), FieldType::Int) if (-MAX_INT..=MAX_INT).contains(&i) => Value::Int(i),
             (ValueRef::Integer(i), FieldType::Date) if (-MAX_DATE..=MAX_DATE).contains(&i) => Value::Int(i),
             (ValueRef::Integer(0), FieldType::Bool) => Value::Bool(false),
             (ValueRef::Integer(1), FieldType::Bool) => Value::Bool(true),
-            (ValueRef::Integer(_), FieldType::Date | FieldType::Bool) => return Err(out_of_range()),
+            (ValueRef::Integer(_), FieldType::Int | FieldType::Date | FieldType::Bool) => return Err(out_of_range()),
             #[expect(
                 clippy::cast_precision_loss,
                 reason = "a real field holds an f64 like SQLite's REAL; an integer beyond 2^53 rounds, as SQLite rounds it"
@@ -285,6 +329,8 @@ mod tests {
             (&FieldType::Text, ValueRef::Text(b"\xff")),
             (&FieldType::Json, ValueRef::Text(b"not json")),
             (&FieldType::Date, ValueRef::Integer(MAX_DATE + 1)),
+            (&FieldType::Int, ValueRef::Integer(MAX_INT + 1)),
+            (&FieldType::Int, ValueRef::Integer(-MAX_INT - 1)),
             (&enum_type, ValueRef::Text(b"b")),
         ] {
             assert!(Value::from_stored(field_type, value).is_err(), "{field_type:?} {value:?}");

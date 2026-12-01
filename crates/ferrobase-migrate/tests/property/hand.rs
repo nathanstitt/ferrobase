@@ -1,9 +1,9 @@
 //! A renderer of hand-written DDL for a schema: what a developer might write instead of the
 //! generator's canonical DDL. Lower-case keywords, unquoted identifiers, another column order
 //! (`_version` first, the fields in reverse order, `id` last), unnamed `CHECK`s (on the column for
-//! every second field, as a table constraint for the others), a column-level `UNIQUE` in place of a
+//! every second field, as a table constraint for the others; `+` before the upper bound of an int), a column-level `UNIQUE` in place of a
 //! unique index of one field, and other index names.
-use ferrobase_data::{FieldType, OnDelete, Schema, Value};
+use ferrobase_data::{FieldType, MAX_DATE, MAX_INT, OnDelete, Schema, Value};
 use ferrobase_migrate::sql::literal;
 use rusqlite::Connection;
 
@@ -39,6 +39,8 @@ pub fn statements(schema: &Schema) -> Vec<String> {
                     Some(format!("{field_name} in ({})", values.join(",")))
                 }
                 FieldType::Json => Some(format!("json_valid( {field_name} )")),
+                FieldType::Int => Some(format!("{field_name} between -{MAX_INT} and +{MAX_INT}")),
+                FieldType::Date => Some(format!("{field_name} between -{MAX_DATE} and {MAX_DATE}")),
                 _ => None,
             };
             if let Some(check) = check {

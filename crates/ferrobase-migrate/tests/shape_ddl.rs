@@ -61,7 +61,10 @@ fn writable() -> Vec<String> {
             .into(),
         edited(&[(") STRICT;", ");")]),
         edited(&[(") STRICT;", ") STRICT, WITHOUT ROWID;")]),
-        edited(&[("    \"n\" INTEGER NOT NULL DEFAULT 0,\n", "")]),
+        edited(&[(
+            "    \"n\" INTEGER NOT NULL DEFAULT 0 CONSTRAINT \"ck_app_things_n\" CHECK (\"n\" BETWEEN -9007199254740991 AND 9007199254740991),\n",
+            "",
+        )]),
         edited(&[(VERSION_LINE, "\"_version\" INTEGER NOT NULL DEFAULT 1,\n    \"extra\" TEXT\n)")]),
         edited(&[("\"n\" INTEGER", "\"n\" TEXT")]),
         edited(&[("\"n\" INTEGER", "\"n\" VARCHAR(10)"), (") STRICT;", ");")]),

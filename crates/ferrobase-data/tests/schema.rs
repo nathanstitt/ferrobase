@@ -195,6 +195,24 @@ fn a_default_of_the_wrong_type_is_refused() {
     refused_field(r#""due":{"type":"date","required":false,"default":"today"}"#, "due", "default");
 }
 
+/// A default meets the value rules of a row value: the int and date ranges, the enum values, the
+/// depth of a json value and text without a NUL character.
+#[test]
+fn a_default_that_the_write_path_would_refuse_is_refused_with_the_rule() {
+    refused_field(r#""size":{"type":"int","required":false,"default":9007199254740992}"#, "size", "9007199254740991");
+    refused_field(r#""size":{"type":"int","required":false,"default":-9007199254740992}"#, "size", "9007199254740991");
+    refused_field(r#""due":{"type":"date","required":false,"default":8640000000000001}"#, "due", "8640000000000000");
+    refused_field(r#""title":{"type":"text","required":false,"default":"a\u0000b"}"#, "title", "NUL");
+    refused_field(r#""state":{"type":"enum","values":["a"],"required":false,"default":"b"}"#, "state", "enum");
+    let deep = format!("{}1{}", "[".repeat(65), "]".repeat(65));
+    refused_field(&format!(r#""data":{{"type":"json","required":false,"default":{deep}}}"#), "data", "64");
+    let edge = format!("{}1{}", "[".repeat(64), "]".repeat(64));
+    let fields = format!(
+        r#""size":{{"type":"int","required":false,"default":9007199254740991}},"due":{{"type":"date","required":false,"default":-8640000000000000}},"data":{{"type":"json","required":false,"default":{edge}}}"#
+    );
+    Schema::from_compiled(&package("notes"), &one(&fields, "", "null")).unwrap();
+}
+
 #[test]
 fn defaults_of_every_type_are_kept() {
     let fields = r#""a":{"type":"text","required":false,"default":"x"},"b":{"type":"int","required":true,"default":3},

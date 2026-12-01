@@ -3,7 +3,7 @@
 -- This step loses the data of: notes_notes.title
 CREATE TABLE "_new_notes_notes" (
     "id" TEXT PRIMARY KEY NOT NULL,
-    "n" INTEGER,
+    "n" INTEGER CONSTRAINT "ck_notes_notes_n" CHECK ("n" BETWEEN -9007199254740991 AND 9007199254740991),
     "_version" INTEGER NOT NULL DEFAULT 1
 ) STRICT;
 INSERT INTO "_new_notes_notes" ("id", "n", "_version")

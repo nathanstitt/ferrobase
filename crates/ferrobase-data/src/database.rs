@@ -16,8 +16,8 @@ use crate::{
     capture::{Capture, load_columns, raw_id, table_names, to_changes},
     expr::{Expr, ExprError},
     names::{CollectionName, RowId},
-    scalar::{MAX_DATE, MAX_JSON_DEPTH, Row, Scalar, User, Value, too_deep},
-    schema::{Collection, Field, FieldType, Schema, SchemaError},
+    scalar::{Row, Scalar, User, Value, value_problem},
+    schema::{Collection, FieldType, Schema, SchemaError},
 };
 
 const READERS: usize = 4;
@@ -403,37 +403,6 @@ fn allow(collection: &CollectionName, op: &'static str, rule: Option<&Expr>, row
     }
 }
 
-fn type_name(field_type: &FieldType) -> String {
-    match field_type {
-        FieldType::Text | FieldType::Relation { .. } => "text".into(),
-        FieldType::Int => "an integer".into(),
-        FieldType::Real => "a number".into(),
-        FieldType::Bool => "a boolean".into(),
-        FieldType::Date => format!("a date: an integer of milliseconds from {} to {MAX_DATE}", -MAX_DATE),
-        FieldType::Enum(values) => {
-            let list: Vec<String> = values.iter().map(|value| format!("\"{value}\"")).collect();
-            format!("one of {}", list.join(", "))
-        }
-        FieldType::Json => format!("a JSON value nested at most {MAX_JSON_DEPTH} deep"),
-    }
-}
-
-/// Why a normalized value does not fit its field, or `None` when it fits.
-fn value_problem(field: &Field, value: &Value) -> Option<String> {
-    let fits = match (&field.field_type, value) {
-        (_, Value::Null) => return (!field.nullable()).then(|| "cannot be null".into()),
-        (FieldType::Date, Value::Int(ms)) => (-MAX_DATE..=MAX_DATE).contains(ms),
-        (FieldType::Enum(values), Value::Text(text)) => values.contains(text),
-        (FieldType::Json, Value::Json(json)) => !too_deep(json),
-        (FieldType::Text | FieldType::Relation { .. }, Value::Text(_))
-        | (FieldType::Int, Value::Int(_))
-        | (FieldType::Real, Value::Real(_))
-        | (FieldType::Bool, Value::Bool(_)) => true,
-        _ => false,
-    };
-    (!fits).then(|| format!("must be {}", type_name(&field.field_type)))
-}
-
 /// Each key must be a field with a value that fits it. With `complete`, every field must be present.
 /// The values must be normalized first.
 fn check_types(name: &CollectionName, spec: &Collection, row: &Row, complete: bool) -> Result<(), WriteError> {
@@ -477,7 +446,7 @@ fn apply_defaults(spec: &Collection, row: &mut Row) {
     clippy::cast_precision_loss,
     reason = "a real field holds an f64 like SQLite's REAL; an integer beyond 2^53 rounds, as SQLite rounds it"
 )]
-fn normalize_value(field_type: &FieldType, value: Value) -> Value {
+pub(crate) fn normalize_value(field_type: &FieldType, value: Value) -> Value {
     use serde_json::Value as J;
     match (field_type, value) {
         (FieldType::Real, Value::Int(int)) => Value::Real(int as f64),

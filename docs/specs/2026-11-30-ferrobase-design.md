@@ -107,6 +107,7 @@ Part 1a built this section; its spec is `docs/specs/2026-11-30-data-core-1a-sche
 - The schema builder is real code at `@ferrobase/client/schema`, not a virtual module. The app, `tsc` and the server read the same file.
 - The server bundles `schema.ts` and evaluates it in a pure QuickJS context, with no clock, random source or I/O. Rust validates the compiled JSON and uses only that.
 - The table of a collection is `<package>_<collection>`, and every table is `STRICT`. A core table has no prefix, for example `users`.
+- An `int` is a JavaScript safe integer (±(2^53 − 1)) and a `date` is in the range of a JavaScript `Date` (±8.64 × 10^15 ms). The table's `CHECK`, the server's write check, the client's check and the check of a default use the same ranges, so a change between `int` and `date` is a cast.
 - A client addresses a collection as `<package>/<collection>`, or `<collection>` for a core collection.
 - `ferrobase migrate generate` reads the current shape and the wanted shape from SQLite and writes the next migration. Migrations are append-only and are the source of truth for the database. There is no snapshot file.
 - The generator never prompts. A change that is ambiguous or loses data needs a decision flag (`--rename`, `--allow-drop`, `--backfill`, `--allow-cast`, `--allow-lossy`); without it, the command writes nothing and exits with code 3.

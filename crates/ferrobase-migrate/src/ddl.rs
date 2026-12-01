@@ -20,9 +20,11 @@
 //!   `REFERENCES "<target>"("id") ON DELETE ...`), so that `ALTER TABLE ADD COLUMN` takes the same
 //!   text as `CREATE TABLE`: see [`column_definition`].
 //! - A bool has `CHECK ("f" IN (0, 1))`, an enum `CHECK ("f" IN ('a', 'b'))`, a json field
-//!   `CHECK (json_valid("f"))`. For a nullable field, each of them passes NULL: `NULL IN (...)` and
-//!   `json_valid(NULL)` are NULL, and SQLite fails a `CHECK` only when it is false (a test asserts
-//!   it on the bundled SQLite).
+//!   `CHECK (json_valid("f"))`, an int `CHECK ("f" BETWEEN -9007199254740991 AND 9007199254740991)`
+//!   (JavaScript's safe integers) and a date `CHECK ("f" BETWEEN -8640000000000000 AND 8640000000000000)`
+//!   (the range of a JavaScript `Date`). For a nullable field, each of them passes NULL: `NULL IN (...)`,
+//!   `json_valid(NULL)` and `NULL BETWEEN ...` are NULL, and SQLite fails a `CHECK` only when it is
+//!   false (tests assert it on the bundled SQLite). `id` and `_version` have no check.
 //! - `NOT NULL` when the field cannot hold null; `DEFAULT <literal>` from [`crate::sql::literal`].
 //! - An index is `CREATE [UNIQUE] INDEX "ix_<table>:<field>,..." ON "<table>" ("<field>", ...);`.
 //!   A table or field name cannot hold `:` or `,`, so the name is unique for each table and field
@@ -33,7 +35,7 @@
 //!   tables need no dependency order (a test asserts it).
 use std::collections::BTreeSet;
 
-use ferrobase_data::{Collection, Field, FieldType, Index, OnDelete, Schema};
+use ferrobase_data::{Collection, Field, FieldType, Index, MAX_DATE, MAX_INT, OnDelete, Schema};
 use rusqlite::Connection;
 
 use crate::{
@@ -80,6 +82,11 @@ pub enum DdlError {
         /// What cannot be written.
         reason: String,
     },
+}
+
+/// The check of an `int` or a `date` column: `"c" BETWEEN -<max> AND <max>`.
+pub(crate) fn range_check(column: &str, max: i64) -> String {
+    format!("{column} BETWEEN -{max} AND {max}")
 }
 
 /// The name of the `CHECK` constraint of a field.
@@ -132,7 +139,9 @@ pub fn column_definition(table: &str, name: &str, field: &Field) -> Result<Strin
             Some(format!("{column} IN ({})", values.join(", ")))
         }
         FieldType::Json => Some(format!("json_valid({column})")),
-        _ => None,
+        FieldType::Int => Some(range_check(&column, MAX_INT)),
+        FieldType::Date => Some(range_check(&column, MAX_DATE)),
+        FieldType::Text | FieldType::Real | FieldType::Relation { .. } => None,
     };
     if let Some(check) = check {
         sql.push_str(&format!(" CONSTRAINT {} CHECK ({check})", ident(&check_name(table, name))));

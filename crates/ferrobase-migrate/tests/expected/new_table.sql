@@ -2,9 +2,9 @@
 -- up
 CREATE TABLE "notes_notes" (
     "id" TEXT PRIMARY KEY NOT NULL,
-    "count" INTEGER NOT NULL DEFAULT 0,
+    "count" INTEGER NOT NULL DEFAULT 0 CONSTRAINT "ck_notes_notes_count" CHECK ("count" BETWEEN -9007199254740991 AND 9007199254740991),
     "data" TEXT CONSTRAINT "ck_notes_notes_data" CHECK (json_valid("data")),
-    "due" INTEGER,
+    "due" INTEGER CONSTRAINT "ck_notes_notes_due" CHECK ("due" BETWEEN -8640000000000000 AND 8640000000000000),
     "owner" TEXT NOT NULL REFERENCES "users"("id") ON DELETE CASCADE,
     "parent" TEXT REFERENCES "notes_notes"("id") ON DELETE SET NULL,
     "pinned" INTEGER NOT NULL DEFAULT 0 CONSTRAINT "ck_notes_notes_pinned" CHECK ("pinned" IN (0, 1)),

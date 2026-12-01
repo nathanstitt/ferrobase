@@ -3,7 +3,8 @@
 //! Names come from small pools, so that renames and re-adds collide and names are prefixes of each
 //! other: collections `note`, `note_tags`, `a`, `a_b`, `ab`, `tags`; fields `a`, `a_b`, `ab`, `b`,
 //! `b_c`, `c`, `tags`, `title`. Values come from pools of adversarial values (quotes, `;`, `--`,
-//! newlines, non-ASCII, the limits of `i64`, integers above 2^53, large and tiny reals).
+//! newlines, non-ASCII, the edges of the int and date ranges, ints outside the date range, large and
+//! tiny reals).
 use std::collections::BTreeMap;
 
 use ferrobase_data::{Collection, CollectionName, Field, FieldType, Index, OnDelete, PackageName, Rules, Schema, Value};
@@ -21,8 +22,11 @@ pub const ENUM_VALUES: [&str; 8] = ["draft", "done", "it's", "a b", "x;--", "1",
 /// Text values.
 pub const TEXTS: [&str; 16] =
     ["", "'", "\"", ";", "--", "\n", "é漢字", "a'b;--\"\n", "0", "12abc", " 7", "-3.5e2x", "1e400", "draft", "1", "2.5"];
-/// Integer values.
-pub const INTS: [i64; 8] = [0, 1, -1, i64::MIN, i64::MAX, 9_007_199_254_740_993, -9_007_199_254_740_993, 42];
+/// The largest int: JavaScript's `Number.MAX_SAFE_INTEGER`; the smallest is its negative.
+pub const MAX_INT: i64 = 9_007_199_254_740_991;
+/// Integer values: the edges of the int range, and ints outside the date range, so that an edit of
+/// an int to a date meets them.
+pub const INTS: [i64; 8] = [0, 1, -1, MAX_INT, -MAX_INT, 9_000_000_000_000_000, -MAX_DATE - 1, 42];
 /// Real values (no NaN, no infinity, no -0.0).
 pub const REALS: [f64; 11] =
     [0.0, 0.1, -2.5, 1e300, -1e-300, 5e-324, 9_007_199_254_740_992.0, 1.000_000_000_000_000_2, 123_456_789.125, 2.5, 1.0];

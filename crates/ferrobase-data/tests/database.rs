@@ -901,6 +901,39 @@ fn a_date_must_be_an_integer_inside_the_javascript_date_range() {
     }
 }
 
+const MAX_INT: i64 = 9_007_199_254_740_991;
+
+#[test]
+fn an_int_must_be_an_integer_inside_the_javascript_safe_range() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = open_types(dir.path(), plain());
+    for bad in [Value::Int(MAX_INT + 1), Value::Int(-MAX_INT - 1), Value::Int(i64::MAX), Value::Real(1.5)] {
+        let mut row = item("i1");
+        row.insert("count".into(), bad.clone());
+        let result = db.write(&alice(), vec![insert_item(row)]);
+        let message = result.as_ref().err().map(ToString::to_string).unwrap_or_default();
+        assert!(message.contains("9007199254740991"), "the message names the limit: {message}");
+        assert_invalid(result, "count");
+    }
+    for (id, good) in [("i1", MAX_INT), ("i2", -MAX_INT), ("i3", 0)] {
+        let mut row = item(id);
+        row.insert("count".into(), Value::Int(good));
+        db.write(&alice(), vec![insert_item(row)]).unwrap();
+        assert_eq!(stored_item(&db, id)["count"], Value::Int(good));
+    }
+}
+
+#[test]
+fn text_with_a_nul_character_is_an_invalid_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = open_types(dir.path(), plain());
+    for (field, value) in [("title", "a\0b"), ("note", "\0"), ("state", "draft\0")] {
+        let mut row = item("i1");
+        row.insert(field.into(), Value::Text(value.into()));
+        assert_invalid(db.write(&alice(), vec![insert_item(row)]), field);
+    }
+}
+
 #[test]
 fn a_json_field_takes_any_json_value_and_reads_back_equal() {
     let dir = tempfile::tempdir().unwrap();

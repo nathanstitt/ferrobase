@@ -77,6 +77,9 @@ fn field_spec(targets: usize) -> impl Strategy<Value = FieldSpec> {
 /// The largest date: the range of a JavaScript `Date`.
 const MAX_DATE: i64 = 8_640_000_000_000_000;
 
+/// The largest int: JavaScript's `Number.MAX_SAFE_INTEGER`.
+const MAX_INT: i64 = 9_007_199_254_740_991;
+
 fn build_field(spec: &FieldSpec, targets: &[CollectionName]) -> Field {
     let field_type = match spec.kind {
         0 => FieldType::Text,
@@ -91,7 +94,7 @@ fn build_field(spec: &FieldSpec, targets: &[CollectionName]) -> Field {
     let default = match (&field_type, spec.with_default) {
         (FieldType::Relation { .. }, _) | (_, false) => None,
         (FieldType::Text, true) => Some(Value::Text(spec.text.clone())),
-        (FieldType::Int, true) => Some(Value::Int(spec.int)),
+        (FieldType::Int, true) => Some(Value::Int(spec.int.rem_euclid(2 * MAX_INT + 1) - MAX_INT)),
         (FieldType::Real, true) => Some(Value::Real(spec.real)),
         (FieldType::Bool, true) => Some(Value::Bool(spec.flag)),
         (FieldType::Date, true) => Some(Value::Int(spec.int.rem_euclid(2 * MAX_DATE + 1) - MAX_DATE)),

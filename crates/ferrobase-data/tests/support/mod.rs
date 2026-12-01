@@ -3,7 +3,7 @@
 //! The canonical DDL lives in `ferrobase-migrate` (`create_statements`), which depends on this crate,
 //! so this crate's tests cannot use it. A test in `ferrobase-migrate` (`tests/data_support_ddl.rs`)
 //! includes this file and checks that it makes the same shape as the canonical DDL for a sample schema.
-use ferrobase_data::{Field, FieldType, OnDelete, Schema, Value};
+use ferrobase_data::{Field, FieldType, MAX_DATE, MAX_INT, OnDelete, Schema, Value};
 
 fn quoted(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
@@ -24,7 +24,8 @@ fn literal(value: &Value) -> String {
 fn column(name: &str, field: &Field) -> String {
     let mut sql = match &field.field_type {
         FieldType::Text => format!("\"{name}\" TEXT"),
-        FieldType::Int | FieldType::Date => format!("\"{name}\" INTEGER"),
+        FieldType::Int => format!("\"{name}\" INTEGER CHECK (\"{name}\" BETWEEN -{MAX_INT} AND {MAX_INT})"),
+        FieldType::Date => format!("\"{name}\" INTEGER CHECK (\"{name}\" BETWEEN -{MAX_DATE} AND {MAX_DATE})"),
         FieldType::Real => format!("\"{name}\" REAL"),
         FieldType::Bool => format!("\"{name}\" INTEGER CHECK (\"{name}\" IN (0, 1))"),
         FieldType::Enum(values) => {

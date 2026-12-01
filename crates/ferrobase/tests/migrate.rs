@@ -551,6 +551,51 @@ async fn a_renamed_field_keeps_its_values_with_the_printed_rename_flag() {
     assert!(notes[0].get("title").is_none(), "{}", notes[0]);
 }
 
+/// An `int` field that becomes a `date` is a cast: `generate` sees it. A value outside the date range
+/// fails the column's CHECK when the migration runs, and nothing is applied; once the row is fixed,
+/// the migration applies and the collection reads.
+#[tokio::test]
+async fn an_int_that_becomes_a_date_is_a_cast_and_a_value_outside_the_date_range_stops_the_migration() {
+    let app = example_copy();
+    edit_schema(app.path(), "import { bool,", "import { bool, date, int,");
+    edit_schema(app.path(), PRIVATE, &format!("{PRIVATE}\n            n: int(),"));
+    generate(app.path(), &["--name", "add_n"]).assert_code(0);
+    let data = tempfile::tempdir().unwrap();
+    let server = start_app(app.path(), data.path());
+    let mut alice = Client::connect(server.port(), "alice").await;
+    for (id, n) in [("n1", 1_000_000_000_000_000_i64), ("n2", 9_000_000_000_000_000)] {
+        let row = json!({"id": id, "title": id, "private": false, "owner": "alice", "n": n});
+        let ok = alice.write(id, json!([{"op": "insert", "collection": "notes/notes", "row": row}])).await;
+        assert_eq!(ok["ok"], true, "{ok}");
+    }
+    drop((alice, server));
+
+    edit_schema(app.path(), "n: int(),", "n: date(),");
+    let needs = generate(app.path(), &["--name", "n_date"]);
+    needs.assert_code(3);
+    assert!(needs.stderr.lines().any(|l| l.trim() == "--allow-cast notes.n"), "{}", needs.stderr);
+    generate(app.path(), &["--name", "n_date", "--allow-cast", "notes.n"]).assert_code(0);
+
+    // 9 * 10^15 is an int and not a date: the CHECK of the date column refuses it, and the whole start rolls back.
+    let refused = common::serve_command(app.path(), data.path()).output().unwrap();
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("0003_n_date.sql") && stderr.contains("CHECK constraint failed") && stderr.contains("ck_notes_notes_n"),
+        "{stderr}"
+    );
+    let status = migrate("status", app.path(), &["--data", text(data.path()), "--json"]).json();
+    assert_eq!(status["packages"][1]["pending"], json!(["0003_n_date.sql"]));
+
+    let conn = rusqlite::Connection::open(data.path().join("db/data.sqlite")).unwrap();
+    conn.execute("UPDATE notes_notes SET n = 0 WHERE id = 'n2'", []).unwrap();
+    drop(conn);
+    let server = start_app(app.path(), data.path());
+    let notes = read_notes(server.port()).await;
+    let values: Vec<(&str, i64)> = notes.iter().map(|row| (row["id"].as_str().unwrap(), row["n"].as_i64().unwrap())).collect();
+    assert_eq!(values, [("n1", 1_000_000_000_000_000), ("n2", 0)]);
+}
+
 // ---- schema print ----
 
 #[test]

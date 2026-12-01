@@ -22,6 +22,9 @@ const USER_IDS: &[&str] = &["alice", "ALICE", "bob", "é", "nobody"];
 
 const MAX_DATE: i64 = 8_640_000_000_000_000;
 
+/// The largest int: JavaScript's `Number.MAX_SAFE_INTEGER`.
+const MAX_INT: i64 = 9_007_199_254_740_991;
+
 fn field_type(column: &str) -> FieldType {
     match column {
         "t" => FieldType::Text,
@@ -117,7 +120,19 @@ fn expr() -> impl Strategy<Value = Expr> {
 fn cell(column: &'static str) -> BoxedStrategy<(bool, Scalar)> {
     let value: BoxedStrategy<Scalar> = match column {
         "t" => text().boxed(),
-        "n" => scalar().prop_filter("int", |s| matches!(s, Scalar::Int(_))).boxed(),
+        // An int column holds JavaScript's safe integers: its CHECK refuses any other.
+        "n" => prop_oneof![
+            (-5i64..5),
+            Just(MAX_INT),
+            Just(-MAX_INT),
+            Just(MAX_INT - 1),
+            Just(MAX_DATE),
+            Just(-MAX_DATE),
+            Just(1_764_460_800_000),
+            (-MAX_INT..=MAX_INT)
+        ]
+        .prop_map(Scalar::Int)
+        .boxed(),
         "r" => real().prop_map(Scalar::Real).boxed(),
         "b" => any::<bool>().prop_map(Scalar::Bool).boxed(),
         "d" => prop_oneof![(-MAX_DATE..=MAX_DATE), Just(MAX_DATE), Just(-MAX_DATE), Just(0i64), (-5i64..5)].prop_map(Scalar::Int).boxed(),
@@ -150,10 +165,10 @@ fn table() -> impl Strategy<Value = Table> {
 fn ddl(nullable: &[bool]) -> String {
     let columns = [
         "t TEXT COLLATE NOCASE",
-        "n INTEGER",
+        "n INTEGER CHECK (n BETWEEN -9007199254740991 AND 9007199254740991)",
         "r REAL",
         "b INTEGER CHECK (b IN (0, 1))",
-        "d INTEGER",
+        "d INTEGER CHECK (d BETWEEN -8640000000000000 AND 8640000000000000)",
         "e TEXT CHECK (e IN ('a', 'B', 'draft', 'é'))",
         "p TEXT REFERENCES parent(id) ON DELETE RESTRICT",
         "q TEXT COLLATE NOCASE REFERENCES parent(id) ON DELETE RESTRICT",

@@ -213,7 +213,12 @@ fn a_nullable_column_is_added_in_place() {
     let old = notes(TITLE, "");
     let new = notes(&format!(r#"{TITLE}, "due": {{"type": "date", "required": false}}"#), "");
     let (conn, m) = up_case("add_nullable_column", &old, NOTE_ROWS, &new, &[]);
-    assert_eq!(m.up, [r#"ALTER TABLE "notes_notes" ADD COLUMN "due" INTEGER;"#]);
+    assert_eq!(
+        m.up,
+        [
+            r#"ALTER TABLE "notes_notes" ADD COLUMN "due" INTEGER CONSTRAINT "ck_notes_notes_due" CHECK ("due" BETWEEN -8640000000000000 AND 8640000000000000);"#
+        ]
+    );
     assert_eq!(
         rows(&conn, "SELECT id, title, due FROM notes_notes ORDER BY id"),
         [[text("n1"), text("a"), Sql::Null], [text("n2"), text("b"), Sql::Null]]
@@ -393,10 +398,25 @@ fn equal_shapes_give_no_migration_and_a_decision_for_them_matches_nothing() {
 }
 
 #[test]
-fn int_and_date_have_one_shape_so_the_change_is_not_seen() {
-    let old = notes(r#""due": {"type": "int", "required": false}"#, "");
-    let new = notes(r#""due": {"type": "date", "required": false}"#, "");
-    assert!(generated(&database(&old, ""), &new, &[]).expect("generate").is_none());
+fn an_int_that_becomes_a_date_is_a_cast_and_a_value_outside_the_date_range_fails_its_check() {
+    let int = notes(r#""due": {"type": "int", "required": false}"#, "");
+    let date = notes(r#""due": {"type": "date", "required": false}"#, "");
+    let conn = database(&int, "INSERT INTO notes_notes (id, due) VALUES ('n1', 1000000000000000), ('n2', 9000000000000000);");
+    assert_eq!(needed(&conn, &date, &[]), ["--allow-cast notes.due"]);
+    let m = migration(&conn, &date, &["--allow-cast notes.due"]);
+    assert_eq!(m.loses_on_up, Vec::<String>::new(), "a value is kept, or the migration fails");
+    let error = apply(&conn, &m.up).expect_err("9 * 10^15 is not a date");
+    assert!(error.contains("CHECK constraint failed: ck_notes_notes_due"), "{error}");
+    assert_shape(&conn, &int);
+    conn.execute_batch("UPDATE notes_notes SET due = 0 WHERE id = 'n2'").expect("fix");
+    apply(&conn, &m.up).expect("up");
+    assert_shape(&conn, &date);
+    assert_eq!(rows(&conn, "SELECT due FROM notes_notes ORDER BY id"), [[Sql::Integer(1_000_000_000_000_000)], [Sql::Integer(0)]]);
+    // A date is always an int: the way back keeps every value.
+    assert_eq!(needed(&conn, &int, &[]), ["--allow-cast notes.due"]);
+    assert_eq!(m.loses_on_down, Vec::<String>::new());
+    down_case(&conn, &m, &int);
+    assert_eq!(rows(&conn, "SELECT due FROM notes_notes ORDER BY id"), [[Sql::Integer(1_000_000_000_000_000)], [Sql::Integer(0)]]);
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -624,6 +644,10 @@ fn a_backfill_of_the_wrong_type_is_an_error() {
         error(&conn, &new, &["--backfill notes.priority=\"high\""]),
         "--backfill notes.priority=\"high\" does not fit the field: the value \"high\" is not a value of type int"
     );
+    assert_eq!(
+        error(&conn, &new, &["--backfill notes.priority=9007199254740992"]),
+        "--backfill notes.priority=9007199254740992 does not fit the field: the value 9007199254740992 is not a value of type int"
+    );
     let state = notes(&format!(r#"{TITLE}, "state": {{"type": "enum", "values": ["a"], "required": true}}"#), "");
     assert_eq!(
         error(&conn, &state, &["--backfill notes.state=b"]),
@@ -746,8 +770,8 @@ line two', {min}, -1e300, 'null', 0, 'n1', 'a'),
             ('n3', 'ünï ☃ 日本', ';', NULL, NULL, NULL, NULL, 'n2', 'a');
          INSERT INTO notes_tags (id, note) VALUES ('t1', 'n1'), ('t2', 'n2'), ('t3', 'n2');
          INSERT INTO notes_links (id, note) VALUES ('l1', 'n1'), ('l2', NULL), ('l3', 'n3');",
-        max = i64::MAX,
-        min = i64::MIN,
+        max = ferrobase_data::MAX_INT,
+        min = -ferrobase_data::MAX_INT,
     );
     let conn = database(&old, &rows_sql);
     let before: Vec<_> = ["notes_notes", "notes_tags", "notes_links", "users"].iter().map(|t| table_rows(&conn, t)).collect();
@@ -850,9 +874,10 @@ fn a_failed_rebuild_rolls_back_and_leaves_no_temporary_table_so_it_can_run_again
 // ---------------------------------------------------------------------------------------------------
 // The casts.
 
-const KINDS: [(&str, &str); 7] = [
+const KINDS: [(&str, &str); 8] = [
     ("text", r#"{"type": "text", "required": false}"#),
     ("int", r#"{"type": "int", "required": false}"#),
+    ("date", r#"{"type": "date", "required": false}"#),
     ("real", r#"{"type": "real", "required": false}"#),
     ("bool", r#"{"type": "bool", "required": false}"#),
     ("enum", r#"{"type": "enum", "values": ["a", "b"], "required": false}"#),
@@ -864,7 +889,9 @@ const KINDS: [(&str, &str); 7] = [
 fn samples(kind: &str) -> Vec<&'static str> {
     match kind {
         "text" => vec!["'abc'", "'12'", "''", "'b'", "NULL"],
-        "int" => vec!["0", "1", "42", "9223372036854775807", "NULL"],
+        // Inside the date range, so that int to date keeps every value (a test below takes one outside).
+        "int" => vec!["0", "1", "42", "-8640000000000000", "NULL"],
+        "date" => vec!["0", "1", "-8640000000000000", "8640000000000000", "NULL"],
         "real" => vec!["0.5", "1.0000000000000002", "-2.0", "NULL"],
         "bool" => vec!["0", "1", "NULL"],
         "enum" => vec!["'a'", "'b'", "NULL"],
@@ -888,38 +915,43 @@ fn cast(from: &str, to: &str) -> (bool, Vec<Sql>) {
         ("text", "enum") => (false, t(&["a", "a", "a", "b"])),
         ("text", "json") => (false, t(&["\"abc\"", "\"12\"", "\"\"", "\"b\""])),
         ("text", "relation") => (false, t(&["abc", "12", "", "b"])),
-        ("int", "text") => (false, t(&["0", "1", "42", "9223372036854775807"])),
-        ("int", "real") => (true, vec![R(0.0), R(1.0), R(42.0), R(9.223_372_036_854_776e18)]),
+        ("text", "date") => (true, vec![I(0), I(12), I(0), I(0)]),
+        ("int", "text" | "json" | "relation") => (false, t(&["0", "1", "42", "-8640000000000000"])),
+        ("int", "date") => (false, vec![I(0), I(1), I(42), I(-8_640_000_000_000_000)]),
+        ("int", "real") => (true, vec![R(0.0), R(1.0), R(42.0), R(-8.64e15)]),
         ("int", "bool") => (true, vec![I(0), I(1), I(1), I(1)]),
         ("int", "enum") => (false, t(&["a", "a", "a", "a"])),
-        ("int", "json") => (false, t(&["0", "1", "42", "9223372036854775807"])),
-        ("int", "relation") => (false, t(&["0", "1", "42", "9223372036854775807"])),
+        ("date", "text" | "json" | "relation") => (false, t(&["0", "1", "-8640000000000000", "8640000000000000"])),
+        ("date", "int") => (false, vec![I(0), I(1), I(-8_640_000_000_000_000), I(8_640_000_000_000_000)]),
+        ("date", "real") => (false, vec![R(0.0), R(1.0), R(-8.64e15), R(8.64e15)]),
+        ("date", "bool") => (true, vec![I(0), I(1), I(1), I(1)]),
+        ("date", "enum") => (false, t(&["a", "a", "a", "a"])),
         ("real", "text") => (true, t(&["0.5", "1.0", "-2.0"])),
-        ("real", "int") => (true, vec![I(0), I(1), I(-2)]),
+        ("real", "int" | "date") => (true, vec![I(0), I(1), I(-2)]),
         ("real", "bool") => (true, vec![I(1), I(1), I(1)]),
         ("real", "enum") => (true, t(&["a", "a", "a"])),
         ("real", "json") => (true, t(&["0.5", "1.0", "-2.0"])),
         ("real", "relation") => (true, t(&["0.5", "1.0", "-2.0"])),
         ("bool", "text") => (false, t(&["0", "1"])),
-        ("bool", "int") => (false, vec![I(0), I(1)]),
+        ("bool", "int" | "date") => (false, vec![I(0), I(1)]),
         ("bool", "real") => (false, vec![R(0.0), R(1.0)]),
         ("bool", "enum") => (false, t(&["a", "a"])),
         ("bool", "json") => (false, t(&["0", "1"])),
         ("bool", "relation") => (false, t(&["0", "1"])),
         ("enum", "text") => (false, t(&["a", "b"])),
-        ("enum", "int") => (true, vec![I(0), I(0)]),
+        ("enum", "int" | "date") => (true, vec![I(0), I(0)]),
         ("enum", "real") => (true, vec![R(0.0), R(0.0)]),
         ("enum", "bool") => (true, vec![I(0), I(0)]),
         ("enum", "json") => (false, t(&["\"a\"", "\"b\""])),
         ("enum", "relation") => (false, t(&["a", "b"])),
         ("json", "text") => (false, t(&["{\"a\":1}", "\"s\"", "3"])),
-        ("json", "int") => (true, vec![I(0), I(0), I(3)]),
+        ("json", "int" | "date") => (true, vec![I(0), I(0), I(3)]),
         ("json", "real") => (true, vec![R(0.0), R(0.0), R(3.0)]),
         ("json", "bool") => (true, vec![I(0), I(0), I(1)]),
         ("json", "enum") => (false, t(&["a", "a", "a"])),
         ("json", "relation") => (false, t(&["{\"a\":1}", "\"s\"", "3"])),
         ("relation", "text") => (false, t(&["u1"])),
-        ("relation", "int") => (true, vec![I(0)]),
+        ("relation", "int" | "date") => (true, vec![I(0)]),
         ("relation", "real") => (true, vec![R(0.0)]),
         ("relation", "bool") => (true, vec![I(0)]),
         ("relation", "enum") => (false, t(&["a"])),
@@ -1025,22 +1057,23 @@ fn back(from: &str, to: &str) -> Back {
     let t = |values: &[&str]| Values(values.iter().map(|v| text(v)).collect());
     match (from, to) {
         ("enum", _) => NoDown,
-        ("text", "int") => t(&["0", "12", "0", "0"]),
+        ("text", "int" | "date") => t(&["0", "12", "0", "0"]),
         ("text", "real") => t(&["0.0", "12.0", "0.0", "0.0"]),
         ("text", "bool") => t(&["0", "1", "0", "0"]),
         ("text", "enum") => t(&["a", "a", "a", "b"]),
-        ("int", "bool") => Values(vec![I(0), I(1), I(1), I(1)]),
+        ("int" | "date", "bool") => Values(vec![I(0), I(1), I(1), I(1)]),
+        ("date", "enum") => Values(vec![I(0), I(0), I(0), I(0)]),
         ("int", "enum") => Values(vec![I(0), I(0), I(0), I(0)]),
         ("real", "text" | "json" | "relation") => Values(vec![R(0.5), R(1.0), R(-2.0)]),
-        ("real", "int") => Values(vec![R(0.0), R(1.0), R(-2.0)]),
+        ("real", "int" | "date") => Values(vec![R(0.0), R(1.0), R(-2.0)]),
         ("real", "bool") => Values(vec![R(1.0), R(1.0), R(1.0)]),
         ("real", "enum") => Values(vec![R(0.0), R(0.0), R(0.0)]),
         ("bool", "enum") => Values(vec![I(0), I(0)]),
-        ("json", "int") => t(&["0", "0", "3"]),
+        ("json", "int" | "date") => t(&["0", "0", "3"]),
         ("json", "real") => t(&["0.0", "0.0", "3.0"]),
         ("json", "bool") => t(&["0", "0", "1"]),
         ("json", "enum") => t(&["\"a\"", "\"a\"", "\"a\""]),
-        ("relation", "int" | "real" | "bool" | "enum") => FailsForeignKey,
+        ("relation", "int" | "date" | "real" | "bool" | "enum") => FailsForeignKey,
         _ => Restores,
     }
 }

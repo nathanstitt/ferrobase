@@ -334,7 +334,7 @@ describe('ferrobaseCollection', () => {
         expect(written.flat().some((op) => (op.op === 'insert' ? op.row : op.op === 'update' ? op.set : {})._version !== undefined)).toBe(false)
     })
 
-    it('refuses before the write leaves the client: an unknown field, null for a field that cannot hold it, an enum value and a date', async () => {
+    it('refuses before the write leaves the client: an unknown field, null for a field that cannot hold it, an enum value, a date and an int', async () => {
         const things = thingsFor('alice')
         const view = createLiveQueryCollection((q) => q.from({ thing: things }))
         await view.preload()
@@ -346,6 +346,10 @@ describe('ferrobaseCollection', () => {
             [{ ...base, state: 'nope' }, /field "state" must be one of draft, done/],
             [{ ...base, due: 1.5 }, /field "due" must be a date/],
             [{ ...base, due: 8_640_000_000_000_001 }, /field "due" must be a date/],
+            [{ ...base, count: 1.5 }, /field "count" must be an integer from -9007199254740991 to 9007199254740991/],
+            [{ ...base, count: 9_007_199_254_740_992 }, /field "count" must be an integer from -9007199254740991 to 9007199254740991/],
+            [{ ...base, count: -9_007_199_254_740_992 }, /field "count" must be an integer/],
+            [{ ...base, count: '1' }, /field "count" must be an integer/],
             [{ ...base, title: { a: 1 } }, /field "title" must be a string, a finite number, a boolean or null/],
         ]
         for (const [row, message] of refusals) {

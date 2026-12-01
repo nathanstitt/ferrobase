@@ -45,9 +45,9 @@ fn every_type() -> Schema {
 const NOTES_DDL: &str = r#"CREATE TABLE "notes_notes" (
     "id" TEXT PRIMARY KEY NOT NULL,
     "archived" INTEGER CONSTRAINT "ck_notes_notes_archived" CHECK ("archived" IN (0, 1)),
-    "count" INTEGER NOT NULL DEFAULT 0,
+    "count" INTEGER NOT NULL DEFAULT 0 CONSTRAINT "ck_notes_notes_count" CHECK ("count" BETWEEN -9007199254740991 AND 9007199254740991),
     "data" TEXT CONSTRAINT "ck_notes_notes_data" CHECK (json_valid("data")),
-    "due" INTEGER,
+    "due" INTEGER CONSTRAINT "ck_notes_notes_due" CHECK ("due" BETWEEN -8640000000000000 AND 8640000000000000),
     "label" TEXT NOT NULL DEFAULT 'it''s',
     "mood" TEXT CONSTRAINT "ck_notes_notes_mood" CHECK ("mood" IN ('a', 'b')),
     "owner" TEXT NOT NULL REFERENCES "users"("id") ON DELETE CASCADE,
@@ -144,9 +144,9 @@ fn the_wanted_shape_of_every_field_type_is_written_out() {
     let notes = Table {
         columns: id_and_version(vec![
             with_check(column("archived", "INTEGER", false), t, r#""archived" IN (0, 1)"#),
-            with_default(column("count", "INTEGER", true), "0"),
+            with_check(with_default(column("count", "INTEGER", true), "0"), t, r#""count" BETWEEN -9007199254740991 AND 9007199254740991"#),
             with_check(column("data", "TEXT", false), t, r#"json_valid("data")"#),
-            column("due", "INTEGER", false),
+            with_check(column("due", "INTEGER", false), t, r#""due" BETWEEN -8640000000000000 AND 8640000000000000"#),
             with_default(column("label", "TEXT", true), "'it''s'"),
             with_check(column("mood", "TEXT", false), t, r#""mood" IN ('a', 'b')"#),
             with_reference(column("owner", "TEXT", true), "users", "CASCADE"),
@@ -347,7 +347,7 @@ fn assert_equal_to_canonical(sql: &str) {
 #[test]
 fn a_hand_written_table_in_another_form_reads_as_the_canonical_shape() {
     // Other letter case and spacing, comments, bare, back-ticked and bracketed names, another column
-    // order, unnamed checks with other spacing and redundant parentheses, REFERENCES with no column,
+    // order, unnamed checks with other spacing, redundant parentheses and a `+` before a number, REFERENCES with no column,
     // INT for INTEGER, a column UNIQUE for the unique index, another index name, DEFAULT (0) and +0.
     assert_equal_to_canonical(
         "create table app_things (
@@ -358,7 +358,7 @@ fn a_hand_written_table_in_another_form_reads_as_the_canonical_shape() {
             [owner] text references users on delete restrict,
             flag int not null default (0) check ((flag IN (0, 1))),
             label TEXT NOT NULL DEFAULT 'x',
-            n INT NOT NULL DEFAULT +0,
+            n INT NOT NULL DEFAULT +0 check (n between -9007199254740991 and +9007199254740991),
             data TEXT CHECK(JSON_VALID(data)),
             _version integer not null default 1
         ) strict;
@@ -371,7 +371,7 @@ fn a_hand_written_table_with_table_constraints_reads_as_the_canonical_shape() {
     assert_equal_to_canonical(
         r#"CREATE TABLE "app_things" ("id" TEXT NOT NULL, "data" TEXT, "flag" INTEGER NOT NULL DEFAULT 0, "label" TEXT NOT NULL DEFAULT 'x',
             "n" INTEGER NOT NULL DEFAULT 0, "owner" TEXT, "state" TEXT, "title" TEXT NOT NULL, "_version" INTEGER NOT NULL DEFAULT 1,
-            PRIMARY KEY ("id"), CHECK (flag IN (0,1)), CONSTRAINT other_name CHECK (json_valid(data)), CHECK ("state" IN ('a', 'b')),
+            PRIMARY KEY ("id"), CHECK (flag IN (0,1)), CHECK ((n BETWEEN -9007199254740991 AND 9007199254740991)), CONSTRAINT other_name CHECK (json_valid(data)), CHECK ("state" IN ('a', 'b')),
             FOREIGN KEY (owner) REFERENCES users(id) ON DELETE RESTRICT, UNIQUE (title)) STRICT;
            CREATE INDEX "x" ON app_things ("owner", "state");"#,
     );
@@ -434,7 +434,8 @@ fn assert_columns_follow_the_schema(shape: &ferrobase_migrate::Shape, schema: &S
             assert_eq!(column.not_null, !field.nullable(), "{name}.{field_name}");
             let default = field.default.as_ref().map(|value| literal(value).expect("literal"));
             assert_eq!(column.default, default, "{name}.{field_name}");
-            let wants_check = matches!(field.field_type, FieldType::Bool | FieldType::Enum(_) | FieldType::Json);
+            let wants_check =
+                matches!(field.field_type, FieldType::Bool | FieldType::Enum(_) | FieldType::Json | FieldType::Int | FieldType::Date);
             assert_eq!(column.check.is_some(), wants_check, "{name}.{field_name}");
             let target = match &field.field_type {
                 FieldType::Relation { target, .. } => Some(target.table()),

@@ -12,18 +12,20 @@
 //! are listed on [`cast`].
 use std::collections::{BTreeMap, BTreeSet};
 
-use ferrobase_data::{Field, FieldType, Schema, Value};
+use ferrobase_data::{Field, FieldType, MAX_DATE, MAX_INT, Schema, Value};
 use rusqlite::types::Value as Sql;
 
 use super::rows::{KeyPart, Rows, same_key, unique_key};
 
-/// The kind of a field as the shape shows it: a date is an int.
+/// The kind of a field as the shape shows it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Kind {
     /// Text.
     Text,
-    /// Int or date.
+    /// Int.
     Int,
+    /// Date: an integer with another range.
+    Date,
     /// Real.
     Real,
     /// Bool.
@@ -41,7 +43,8 @@ impl Kind {
     pub fn of(field: &Field) -> Kind {
         match &field.field_type {
             FieldType::Text => Kind::Text,
-            FieldType::Int | FieldType::Date => Kind::Int,
+            FieldType::Int => Kind::Int,
+            FieldType::Date => Kind::Date,
             FieldType::Real => Kind::Real,
             FieldType::Bool => Kind::Bool,
             FieldType::Enum(values) => Kind::Enum(values.clone()),
@@ -55,6 +58,7 @@ impl Kind {
         match self {
             Kind::Text => "text",
             Kind::Int => "int",
+            Kind::Date => "date",
             Kind::Real => "real",
             Kind::Bool => "bool",
             Kind::Enum(_) => "enum",
@@ -296,7 +300,7 @@ fn text_value(v: &Sql) -> String {
 
 /// The value of `CAST`/conversion of a non-null stored value from one kind to another.
 ///
-/// Exact cells: text-like to text-like (copy), int or bool to anything, real to int and to bool,
+/// Exact cells: text-like to text-like (copy), int, date or bool to anything, real to int, date and bool,
 /// real to text, json, relation and enum (the `%!.15g` text of SQLite), text, enum and relation to
 /// json (`json_quote`, compared as a JSON string), text-like to int, real and bool when the numeric
 /// prefix is short (at most 18 digits for an int, 15 significant digits and an exponent within 50 for
@@ -305,15 +309,15 @@ pub fn cast(v: &Sql, from: &Kind, to: &Kind) -> Cell {
     use Kind as K;
     let exact = Cell::Exact;
     match (from, to) {
-        (K::Int | K::Bool, K::Int) => exact(v.clone()),
-        (K::Int | K::Bool, K::Real) => exact(Sql::Real(int_to_real(int(v)))),
-        (K::Int | K::Bool, K::Bool) => exact(Sql::Integer(i64::from(int(v) != 0))),
-        (K::Int | K::Bool, _) => exact(Sql::Text(int(v).to_string())),
-        (K::Real, K::Int) => exact(Sql::Integer(real_to_int(real(v)))),
+        (K::Int | K::Date | K::Bool, K::Int | K::Date) => exact(v.clone()),
+        (K::Int | K::Date | K::Bool, K::Real) => exact(Sql::Real(int_to_real(int(v)))),
+        (K::Int | K::Date | K::Bool, K::Bool) => exact(Sql::Integer(i64::from(int(v) != 0))),
+        (K::Int | K::Date | K::Bool, _) => exact(Sql::Text(int(v).to_string())),
+        (K::Real, K::Int | K::Date) => exact(Sql::Integer(real_to_int(real(v)))),
         (K::Real, K::Real) => exact(v.clone()),
         (K::Real, K::Bool) => exact(Sql::Integer(i64::from(real(v) != 0.0))),
         (K::Real, _) => real_text(real(v)).map_or(Cell::AnyText, |t| exact(Sql::Text(t))),
-        (_, K::Int) => text_to_int(&text_value(v)).map_or(Cell::AnyInt, |i| exact(Sql::Integer(i))),
+        (_, K::Int | K::Date) => text_to_int(&text_value(v)).map_or(Cell::AnyInt, |i| exact(Sql::Integer(i))),
         (_, K::Real) => text_to_real(&text_value(v)).map_or(Cell::AnyReal, |r| exact(Sql::Real(r))),
         (_, K::Bool) => text_to_real(&text_value(v)).map_or(Cell::AnyBool, |r| exact(Sql::Integer(i64::from(r != 0.0)))),
         (K::Text | K::Enum(_) | K::Relation, K::Json) => Cell::Json(serde_json::Value::String(text_value(v))),
@@ -506,7 +510,7 @@ pub struct Prediction {
     pub foreign_key: Option<bool>,
     /// A unique index has two equal keys.
     pub unique: Option<bool>,
-    /// A value breaks a `CHECK` (enum, bool, json).
+    /// A value breaks a `CHECK` (enum, bool, json, the range of an int or a date).
     pub check: Option<bool>,
 }
 
@@ -547,6 +551,11 @@ pub fn predict(to: &Schema, expected: &Expected) -> Prediction {
                         prediction.check = tri_or(prediction.check, Some(serde_json::from_str::<serde_json::Value>(t).is_err()));
                     }
                     (FieldType::Json, Cell::AnyText) => prediction.check = tri_or(prediction.check, None),
+                    (FieldType::Int | FieldType::Date, Cell::Exact(Sql::Integer(i))) => {
+                        let max = if field.field_type == FieldType::Int { MAX_INT } else { MAX_DATE };
+                        prediction.check = tri_or(prediction.check, Some(!(-max..=max).contains(i)));
+                    }
+                    (FieldType::Int | FieldType::Date, Cell::AnyInt) => prediction.check = tri_or(prediction.check, None),
                     _ => {}
                 }
             }

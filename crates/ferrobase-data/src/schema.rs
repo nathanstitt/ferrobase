@@ -5,9 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Deserializer};
 
 use crate::{
+    database::normalize_value,
     expr::Expr,
     names::{CollectionName, NameError, PackageName, short_name_ok},
-    scalar::Value,
+    scalar::{Value, value_problem},
 };
 
 /// The `formatVersion` of the compiled schema that this crate reads.
@@ -463,17 +464,9 @@ fn field_problem(field: &Field) -> Option<String> {
         if matches!(field.field_type, FieldType::Relation { .. }) {
             return Some(RELATION_DEFAULT.into());
         }
-        let fits = match (&field.field_type, default) {
-            (FieldType::Enum(values), Value::Text(text)) => values.contains(text),
-            (FieldType::Text, Value::Text(_))
-            | (FieldType::Int | FieldType::Date, Value::Int(_))
-            | (FieldType::Real, Value::Real(_))
-            | (FieldType::Bool, Value::Bool(_))
-            | (FieldType::Json, _) => true,
-            _ => false,
-        };
-        if !fits {
-            return Some(format!("the default is not a value of type {}", field.field_type.name()));
+        // The rule of a row value: a default is what an insert that leaves the field out writes.
+        if let Some(problem) = value_problem(field, &normalize_value(&field.field_type, default.clone())) {
+            return Some(format!("the default {problem}"));
         }
     }
     if let FieldType::Relation { on_delete: OnDelete::SetNull, .. } = field.field_type

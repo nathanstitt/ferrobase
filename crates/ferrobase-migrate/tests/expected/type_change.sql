@@ -13,7 +13,7 @@ ALTER TABLE "_new_notes_notes" RENAME TO "notes_notes";
 -- This step loses the data of: notes_notes.count
 CREATE TABLE "_new_notes_notes" (
     "id" TEXT PRIMARY KEY NOT NULL,
-    "count" INTEGER,
+    "count" INTEGER CONSTRAINT "ck_notes_notes_count" CHECK ("count" BETWEEN -9007199254740991 AND 9007199254740991),
     "_version" INTEGER NOT NULL DEFAULT 1
 ) STRICT;
 INSERT INTO "_new_notes_notes" ("id", "count", "_version")

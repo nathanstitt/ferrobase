@@ -36,6 +36,10 @@ fn sentences(sql: &str) -> Vec<String> {
     differences_of(sql).iter().map(ToString::to_string).collect()
 }
 
+/// The whole line of the column `n` of the canonical DDL.
+const N_LINE: &str =
+    "    \"n\" INTEGER NOT NULL DEFAULT 0 CONSTRAINT \"ck_app_things_n\" CHECK (\"n\" BETWEEN -9007199254740991 AND 9007199254740991),\n";
+
 const VERSION_LINE: &str = "\"_version\" INTEGER NOT NULL DEFAULT 1\n)";
 
 #[test]
@@ -70,7 +74,7 @@ fn a_without_rowid_table() {
 
 #[test]
 fn a_missing_column() {
-    let sql = edited(&[("    \"n\" INTEGER NOT NULL DEFAULT 0,\n", "")]);
+    let sql = edited(&[(N_LINE, "")]);
     assert_eq!(sentences(&sql), ["the table app_things has no column n"]);
 }
 
@@ -332,7 +336,7 @@ fn the_order_is_by_table_then_kind_then_name() {
     let sql = format!(
         "{}\nCREATE INDEX \"extra\" ON \"app_things\" (\"a_extra\");\nCREATE TABLE app_old (id TEXT PRIMARY KEY NOT NULL) STRICT;\nCREATE TRIGGER a_trigger AFTER INSERT ON users BEGIN SELECT 1; END;",
         edited(&[
-            ("    \"n\" INTEGER NOT NULL DEFAULT 0,\n", ""),
+            (N_LINE, ""),
             ("\"title\" TEXT NOT NULL", "\"title\" TEXT"),
             ("\"label\" TEXT NOT NULL DEFAULT 'x'", "\"label\" TEXT NOT NULL DEFAULT 'y'"),
             (") STRICT;", ");"),

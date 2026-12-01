@@ -152,10 +152,13 @@ function toWriteOps(collection: string, mutations: readonly MutationLike[]): Wri
 /** The largest date the server stores, in milliseconds from 1970 (as JavaScript's `Date`); the smallest is its negative. */
 const MAX_DATE = 8_640_000_000_000_000
 
+/** The largest int the server stores (`Number.MAX_SAFE_INTEGER`); the smallest is its negative. A larger integer has no exact JavaScript number. */
+const MAX_INT = Number.MAX_SAFE_INTEGER
+
 /**
  * The first value of a row or a set that the schema refuses, as an `invalid_row` error that names the
  * field: an unknown field, null for a field that cannot hold null, an enum value outside the list, or
- * a date that is not an integer in range. The server checks the same and more; this gives a fast,
+ * an int or a date that is not an integer in its range. The server checks the same and more; this gives a fast,
  * clear error before the write leaves the client.
  */
 function schemaProblem(address: string, definition: CompiledCollection, values: Row): FerrobaseError | null {
@@ -176,6 +179,9 @@ function schemaProblem(address: string, definition: CompiledCollection, values: 
         }
         if (field.type === 'enum' && (typeof value !== 'string' || !field.values.includes(value))) {
             return invalid(name, `must be one of ${field.values.join(', ')}`)
+        }
+        if (field.type === 'int' && (typeof value !== 'number' || !Number.isInteger(value) || Math.abs(value) > MAX_INT)) {
+            return invalid(name, `must be an integer from ${-MAX_INT} to ${MAX_INT}`)
         }
         if (field.type === 'date' && (typeof value !== 'number' || !Number.isInteger(value) || Math.abs(value) > MAX_DATE)) {
             return invalid(name, `must be a date: an integer of milliseconds from ${-MAX_DATE} to ${MAX_DATE}`)

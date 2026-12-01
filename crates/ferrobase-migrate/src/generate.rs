@@ -69,25 +69,34 @@
 //!
 //! The kinds come from the shape: `TEXT` with a `REFERENCES` is a relation, with
 //! `CHECK (json_valid("c"))` json, with `CHECK ("c" IN ('a', ...))` an enum, else text; `INTEGER` with
-//! `CHECK ("c" IN (0, 1))` is a bool, else an int; `REAL` is a real. A `date` is an `INTEGER` with no
-//! check, so int and date have one shape: a change between them is not seen and needs no migration.
-//! Any other declared type is "other": a cast from or to it is `CAST` and lossy.
+//! `CHECK ("c" IN (0, 1))` is a bool, with the date range `CHECK ("c" BETWEEN -8640000000000000 AND
+//! 8640000000000000)` a date, else an int (the canonical int has the range of JavaScript's safe
+//! integers; a hand-written `INTEGER` with no check is an int too); `REAL` is a real. Any other
+//! declared type is "other": a cast from or to it is `CAST` and lossy.
 //!
-//! | from \ to | text | int | real | bool | enum | json | relation |
-//! |---|---|---|---|---|---|---|---|
-//! | text | | CAST, lossy | CAST, lossy | != 0, lossy | copy, backfill | json_quote | copy |
-//! | int | CAST | | CAST, lossy | != 0, lossy | CAST, backfill | CAST | CAST |
-//! | real | CAST, lossy | CAST, lossy | | != 0, lossy | CAST, lossy, backfill | CAST, lossy | CAST, lossy |
-//! | bool | CAST | copy | CAST | | CAST, backfill | CAST | CAST |
-//! | enum | copy | CAST, lossy | CAST, lossy | != 0, lossy | | json_quote | copy |
-//! | json | copy | CAST, lossy | CAST, lossy | != 0, lossy | copy, backfill | | copy |
-//! | relation | copy | CAST, lossy | CAST, lossy | != 0, lossy | copy, backfill | json_quote | |
+//! | from \ to | text | int | date | real | bool | enum | json | relation |
+//! |---|---|---|---|---|---|---|---|---|
+//! | text | | CAST, lossy | CAST, lossy | CAST, lossy | != 0, lossy | copy, backfill | json_quote | copy |
+//! | int | CAST | | copy | CAST, lossy | != 0, lossy | CAST, backfill | CAST | CAST |
+//! | date | CAST | copy | | CAST | != 0, lossy | CAST, backfill | CAST | CAST |
+//! | real | CAST, lossy | CAST, lossy | CAST, lossy | | != 0, lossy | CAST, lossy, backfill | CAST, lossy | CAST, lossy |
+//! | bool | CAST | copy | copy | CAST | | CAST, backfill | CAST | CAST |
+//! | enum | copy | CAST, lossy | CAST, lossy | CAST, lossy | != 0, lossy | | json_quote | copy |
+//! | json | copy | CAST, lossy | CAST, lossy | CAST, lossy | != 0, lossy | copy, backfill | | copy |
+//! | relation | copy | CAST, lossy | CAST, lossy | CAST, lossy | != 0, lossy | copy, backfill | json_quote | |
 //!
 //! - `CAST` is `CAST("c" AS <TEXT|INTEGER|REAL>)`. `!= 0` is `("c" != 0)` from a number and
 //!   `(CAST("c" AS REAL) != 0)` from text. A null stays null in every cell.
-//! - Lossy, because SQLite's conversion loses information for some values: int to real above 2^53;
-//!   real to text (SQLite writes 15 significant digits: `1.0000000000000002` becomes `1.0`); text to a
-//!   number (`'abc'` becomes 0); any kind to bool (every value other than 0 becomes 1).
+//! - Lossy, because SQLite's conversion loses information for some values: int to real above 2^53 (a
+//!   hand-written int column can hold one); real to text (SQLite writes 15 significant digits:
+//!   `1.0000000000000002` becomes `1.0`); text to a number (`'abc'` becomes 0); any kind to bool
+//!   (every value other than 0 becomes 1). A date is inside 2^53, so date to real is exact.
+//! - To int or date: a converted value outside the range of the new column fails the column's
+//!   `CHECK` when the migration runs, and the whole migration rolls back. The generator asks for no
+//!   backfill there: int to date is a copy that keeps each value or fails, never one that changes a
+//!   value (an int outside the date range must be changed by hand or by a hand-written migration
+//!   first). This is the guard of a relation (below), not the backfill of an enum. Date to int is a
+//!   copy: the date range is inside the int range.
 //! - Text to json is `json_quote` (null stays null): every text becomes a JSON string, so no value is lost. Json to text
 //!   keeps the JSON text (its down reads text that is valid JSON as JSON: see the down below). Bool to json gives `0` and `1`, which are JSON numbers.
 //! - Any kind to relation copies or casts to text; a value that is not an `id` of the target fails the
@@ -131,13 +140,14 @@
 //! `loses_on_down` lists the same for the down.
 use std::collections::{BTreeMap, BTreeSet};
 
-use ferrobase_data::{Field, FieldType, PackageName, Schema, Value};
+use ferrobase_data::{Field, FieldType, MAX_DATE, MAX_INT, PackageName, Schema, Value};
 
 use crate::{
     compare::{Difference, compare},
     ddl::{
-        DdlError, addable_in_place, automatic, column_definitions, create_table_statement, index_statement, index_statements, schema_field,
-        schema_index, shape_column_addable, shape_column_definition, shape_index_statement, shape_table_statement, wanted_shape,
+        DdlError, addable_in_place, automatic, column_definitions, create_table_statement, index_statement, index_statements, range_check,
+        schema_field, schema_index, shape_column_addable, shape_column_definition, shape_index_statement, shape_table_statement,
+        wanted_shape,
     },
     decisions::{Alternative, Decisions, Needed, Path, backfill_flag, rename_flag, value_text},
     lex::{self, TokenKind},
@@ -551,9 +561,6 @@ fn resolve(decisions: &Decisions, current: &Shape, wanted: &Shape, schema: &Sche
     Ok(choices)
 }
 
-/// The largest date: the range of a JavaScript `Date`, as `ferrobase-data` checks it.
-const MAX_DATE: i64 = 8_640_000_000_000_000;
-
 /// The backfill value as the field stores it, or why the field cannot hold it.
 fn backfill_value(field: &Field, value: &Value) -> Result<Value, String> {
     let shown = value_text(value);
@@ -561,11 +568,11 @@ fn backfill_value(field: &Field, value: &Value) -> Result<Value, String> {
     match (&field.field_type, value) {
         (_, Value::Null | Value::Json(serde_json::Value::Null)) => Err("a backfill cannot be null".into()),
         (FieldType::Text | FieldType::Relation { .. }, Value::Text(_))
-        | (FieldType::Int, Value::Int(_))
         | (FieldType::Real, Value::Real(_))
         | (FieldType::Bool, Value::Bool(_)) => Ok(value.clone()),
         (FieldType::Enum(values), Value::Text(text)) if values.contains(text) => Ok(value.clone()),
         (FieldType::Enum(_), Value::Text(_)) => Err(format!("the value {shown} is not one of the enum values")),
+        (FieldType::Int, Value::Int(int)) if (-MAX_INT..=MAX_INT).contains(int) => Ok(value.clone()),
         (FieldType::Date, Value::Int(ms)) if (-MAX_DATE..=MAX_DATE).contains(ms) => Ok(value.clone()),
         (FieldType::Real, Value::Int(int)) => int.to_string().parse::<f64>().map(Value::Real).map_err(|_| wrong()),
         (FieldType::Json, _) => serde_json::from_str(&shown).map(Value::Json).map_err(|_| wrong()),
@@ -657,6 +664,7 @@ struct Plan {
 enum Kind {
     Text,
     Int,
+    Date,
     Real,
     Bool,
     Enum(Vec<String>),
@@ -675,6 +683,7 @@ impl Kind {
             "TEXT" if is(format!("json_valid({name})")) => Kind::Json,
             "TEXT" => check.and_then(|check| enum_values(check, &column.name)).map_or(Kind::Text, Kind::Enum),
             "INTEGER" if is(format!("{name} IN (0, 1)")) => Kind::Bool,
+            "INTEGER" if is(range_check(&name, MAX_DATE)) => Kind::Date,
             "INTEGER" => Kind::Int,
             "REAL" => Kind::Real,
             other => Kind::Other(other.to_string()),
@@ -685,6 +694,7 @@ impl Kind {
         match self {
             Kind::Text => "text",
             Kind::Int => "int",
+            Kind::Date => "date",
             Kind::Real => "real",
             Kind::Bool => "bool",
             Kind::Enum(_) => "enum",
@@ -740,7 +750,7 @@ fn enum_values(check: &str, column: &str) -> Option<Vec<String>> {
 
 /// The expression that converts `column` (quoted) from one kind to another, and whether it can lose values.
 fn conversion(from: &Kind, to: &Kind, column: &str) -> (String, bool) {
-    use Kind::{Bool, Enum, Int, Json, Other, Real, Relation, Text};
+    use Kind::{Bool, Date, Enum, Int, Json, Other, Real, Relation, Text};
     let cast = |sql_type: &str| format!("CAST({column} AS {sql_type})");
     let copy = column.to_string();
     // json_quote(NULL) is the text 'null': null stays null.
@@ -748,13 +758,15 @@ fn conversion(from: &Kind, to: &Kind, column: &str) -> (String, bool) {
     match (from, to) {
         (_, Other(sql_type)) if sql_type.is_empty() => (copy, true),
         (_, Other(sql_type)) => (cast(sql_type), true),
-        (Int | Real, Bool) => (format!("({column} != 0)"), true),
+        (Int | Date | Real, Bool) => (format!("({column} != 0)"), true),
         (_, Bool) => (format!("(CAST({column} AS REAL) != 0)"), true),
-        (Bool, Int) => (copy, false),
-        (_, Int) => (cast("INTEGER"), true),
-        (Bool, Real) => (cast("REAL"), false),
+        // An integer kind into an integer kind keeps each value, or fails the CHECK of the new range.
+        (Bool | Date, Int) | (Bool | Int, Date) => (copy, false),
+        (_, Int | Date) => (cast("INTEGER"), true),
+        // A date is inside 2^53, so a real holds it exactly.
+        (Bool | Date, Real) => (cast("REAL"), false),
         (_, Real) => (cast("REAL"), true),
-        (Int | Bool, Text | Enum(_) | Json | Relation) => (cast("TEXT"), false),
+        (Int | Date | Bool, Text | Enum(_) | Json | Relation) => (cast("TEXT"), false),
         (Real, Text | Enum(_) | Json | Relation) => (cast("TEXT"), true),
         (Text | Enum(_) | Relation, Json) => (quote, false),
         (Other(_), Json) => (quote, true),

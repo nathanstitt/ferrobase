@@ -60,3 +60,30 @@ fn addable_in_place_says_what_alter_table_add_column_does_on_a_table_with_rows()
         }
     }
 }
+
+/// The largest `int` (JavaScript's `Number.MAX_SAFE_INTEGER`) and the largest `date` (the range of a
+/// JavaScript `Date`); the smallest of each is its negative.
+const MAX_INT: i64 = 9_007_199_254_740_991;
+const MAX_DATE: i64 = 8_640_000_000_000_000;
+
+#[test]
+fn an_int_and_a_date_column_check_their_range_and_a_nullable_one_takes_null() {
+    for (field_type, max, check) in [
+        (FieldType::Int, MAX_INT, r#"CONSTRAINT "ck_t_v" CHECK ("v" BETWEEN -9007199254740991 AND 9007199254740991)"#),
+        (FieldType::Date, MAX_DATE, r#"CONSTRAINT "ck_t_v" CHECK ("v" BETWEEN -8640000000000000 AND 8640000000000000)"#),
+    ] {
+        let field = Field { field_type, required: false, default: None };
+        let definition = column_definition("t", "v", &field).expect("definition");
+        assert_eq!(definition, format!(r#""v" INTEGER {check}"#));
+        let conn = Connection::open_in_memory().expect("open");
+        conn.execute_batch(&format!("CREATE TABLE t (id TEXT PRIMARY KEY NOT NULL, {definition}) STRICT;")).expect("create");
+        let insert = |value: Option<i64>| conn.execute("INSERT INTO t (id, v) VALUES (?1, ?2)", (format!("{value:?}"), value));
+        for value in [Some(max), Some(-max), Some(0), None] {
+            insert(value).unwrap_or_else(|e| panic!("{definition}: {value:?}: {e}"));
+        }
+        for value in [max + 1, -max - 1, i64::MAX, i64::MIN] {
+            let error = insert(Some(value)).expect_err(&format!("{definition}: {value}")).to_string();
+            assert!(error.contains("CHECK constraint failed: ck_t_v"), "{error}");
+        }
+    }
+}

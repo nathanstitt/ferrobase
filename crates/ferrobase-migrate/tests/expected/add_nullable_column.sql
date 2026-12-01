@@ -1,6 +1,6 @@
 -- ferrobase migration, format 1
 -- up
-ALTER TABLE "notes_notes" ADD COLUMN "due" INTEGER;
+ALTER TABLE "notes_notes" ADD COLUMN "due" INTEGER CONSTRAINT "ck_notes_notes_due" CHECK ("due" BETWEEN -8640000000000000 AND 8640000000000000);
 -- down
 -- This step loses the data of: notes_notes.due
 CREATE TABLE "_new_notes_notes" (

@@ -78,10 +78,10 @@ A rule is a function from a row proxy to an expression. The builder calls it one
 | Builder | Stored as | Value on the wire | TypeScript type | Rule operators |
 |---|---|---|---|---|
 | `text` | `TEXT` | string | `string` | all |
-| `int` | `INTEGER` | number | `number` | all |
+| `int` | `INTEGER` with `CHECK (x BETWEEN -9007199254740991 AND 9007199254740991)`: a JavaScript safe integer | number | `number` | all |
 | `real` | `REAL` | number | `number` | all |
 | `bool` | `INTEGER` with `CHECK (x IN (0, 1))` | boolean | `boolean` | `eq`, `ne` |
-| `date` | `INTEGER`, milliseconds since 1970 UTC | number | `number` | all |
+| `date` | `INTEGER`, milliseconds since 1970 UTC, with `CHECK (x BETWEEN -8640000000000000 AND 8640000000000000)`: the range of a JavaScript `Date` | number | `number` | all |
 | `enumOf([...])` | `TEXT` with `CHECK (x IN (...))` | string | a union of the literals | `eq`, `ne` |
 | `json` | `TEXT` with `CHECK (json_valid(x))` | any JSON value | `unknown`, or the type argument of `json<T>()` | none |
 | `relation(target)` | `TEXT` with `REFERENCES target(id)` | string | `string` | `eq`, `ne` |
@@ -89,7 +89,7 @@ A rule is a function from a row proxy to an expression. The builder calls it one
 Field options:
 
 - `required: true` gives `NOT NULL`. A field that is not required and has no default can hold `null`, and its TypeScript type includes `null`.
-- `default` is a literal of the field's type. It becomes the column `DEFAULT`, and the server uses it when an insert leaves the field out. A field with a default is `NOT NULL` and can never hold `null`, also when it is not required.
+- `default` is a literal of the field's type. It becomes the column `DEFAULT`, and the server uses it when an insert leaves the field out. The schema check applies to it the rules of a row value: the int and date ranges, the enum values, the json depth, and text without a NUL character. A field with a default is `NOT NULL` and can never hold `null`, also when it is not required.
 - `unique: true` gives a unique index on that one field.
 - `relation` has `onDelete`: `restrict` (the default), `cascade` or `setNull`. `setNull` is refused on a required field.
 
@@ -118,7 +118,7 @@ const notes = createCollection(ferrobaseCollection({ connection, package: 'notes
 - The row type is `FerrobaseRow<C>`: `InferRow<C>` and the server's `_version` as a read-only field. A write never sends `_version`, so a row read from the collection can be spread into an insert or an update.
 - An insert takes `InferInsert<C>`: a field with a default, or a field that can hold `null`, can be left out. The optimistic row gets the defaults and the nulls at once, so it is the row that the server confirms. Its `_version` is 0 until the server's row arrives.
 - `package` is left out for a core collection: the address is then the collection's name, for example `users`.
-- Before a write leaves the client, the adapter refuses with `invalid_row` an unknown field, `null` for a field that cannot hold it, an enum value outside the list, and a `date` that is not an integer in range. Only a `json` field takes an object or an array. The server checks the same and more.
+- Before a write leaves the client, the adapter refuses with `invalid_row` an unknown field, `null` for a field that cannot hold it, an enum value outside the list, and an `int` or a `date` that is not an integer in its range. Only a `json` field takes an object or an array. The server checks the same and more.
 
 The hand-written row type in `example/lib/db.ts` and the placeholder `example/ferrobase-server.d.ts` row type are removed. A hook in `server.ts` gets its row type from the schema with a type-only import, which the server bundle leaves out: `import type schema from './schema'` and `defineHooks<typeof schema>({...})`.
 
@@ -162,7 +162,7 @@ The generator never guesses and never asks a question at a prompt. When a change
 | A field or collection is gone | `--allow-drop notes.title` |
 | A new required field with no default, on any table | `--backfill notes.priority=0` (a literal that the up step writes into existing rows) |
 | A field becomes required and has no default | `--backfill` as above, for rows that hold `null` |
-| A type change | `--allow-cast notes.count` (the up step uses `CAST`), and the generator refuses a cast that SQLite cannot do without loss for every value (for example text to int) unless `--allow-lossy notes.count` is given |
+| A type change, also between `int` and `date` (their `CHECK`s differ) | `--allow-cast notes.count` (the up step uses `CAST`), and the generator refuses a cast that SQLite cannot do without loss for every value (for example text to int) unless `--allow-lossy notes.count` is given. A value that does not fit the range of a new `int` or `date` column fails its `CHECK` at run time, and the whole migration rolls back |
 | An enum loses a value | `--backfill notes.state=draft` for the rows that hold the removed value |
 | A new unique index | nothing; the migration fails at run time if rows conflict, and the whole migration rolls back |
 
@@ -291,3 +291,4 @@ Each line states what differs from the text above, or a detail that the text lef
 - `ferrobaseCollection` gives the row type `FerrobaseRow<C>` with a read-only `_version`, takes `InferInsert<C>` for inserts through a Standard Schema, and fills the defaults into the optimistic row (section 4, "Client types").
 - A package cannot change a core table: the runner refuses it (section 7).
 - `generate` writes through a synced temporary file; `migrate down --to` takes the name with or without `.sql`.
+- An `int` is limited to JavaScript's safe integers and a `date` to the range of a JavaScript `Date`, each with a `CHECK` on its column; the server, the client and the check of a default use the same ranges, and text with a NUL character is refused. `int` and `date` are now two shapes, so a change between them is a cast (a copy that fails the `CHECK` for a value outside the new range).
