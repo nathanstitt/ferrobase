@@ -245,6 +245,8 @@ pub(crate) fn check_script(app: &Path, importer: &Path, specifier: &str, by_alia
     // installed package (a package that the app links is the app's own choice).
     if by_alias && is_app_file(app, &importer.canonicalize().unwrap_or_else(|_| importer.to_path_buf())) {
         if is_app_file(app, &canonical) || in_installed_package(app, &canonical) {
+            // A hidden file or directory of the app (`.git/`, `.private/`) is never an import's data, by an alias either.
+            check_not_hidden(app, &canonical)?;
             return Ok(canonical);
         }
         return Err(Refusal {

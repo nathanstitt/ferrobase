@@ -309,3 +309,19 @@ async fn app_code_cannot_import_a_hidden_data_file_or_a_file_in_a_hidden_directo
         refused(&dir, "app/index.tsx", ".").await;
     }
 }
+
+/// A tsconfig alias (`~/*`, or the key `*`) does not get round the hidden-file refusal: `.git/config` is
+/// refused by the read rule, and its text is in no error and no output.
+#[tokio::test]
+async fn a_tsconfig_alias_cannot_load_a_hidden_file_of_the_app() {
+    for (paths, import, file) in [
+        (r#""~/*": ["./*"]"#, "~/.git/config", ".git/config"),
+        (r#""*": ["./*"]"#, ".git/config", ".git/config"),
+        (r#""~/*": ["./*"]"#, "~/.private/data", ".private/data.ts"),
+    ] {
+        let tsconfig = format!("{{\"compilerOptions\": {{\"baseUrl\": \".\", \"paths\": {{{paths}}}}}}}");
+        let dir = app_with(&[("tsconfig.json", &tsconfig), (file, &format!("export default '{SECRET}'\n"))]);
+        write(&app_path(&dir), "app/index.tsx", page(import));
+        refused(&dir, "app/index.tsx", file).await;
+    }
+}
