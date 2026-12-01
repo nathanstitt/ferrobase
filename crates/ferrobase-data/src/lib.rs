@@ -22,4 +22,4 @@ pub use expr::{Expr, ExprError};
 pub use names::{CollectionName, NameError, PackageName, RowId, UserId};
 pub use rule::{Exists, Operand, ROW_ALIAS, RowRule, RuleTree, UserValue};
 pub use scalar::{MAX_DATE, MAX_INT, MAX_JSON_DEPTH, NotAScalar, Row, Scalar, StoredValueError, User, Value};
-pub use schema::{Collection, Field, FieldType, Index, OnDelete, Rules, Schema, SchemaError};
+pub use schema::{Collection, Field, FieldType, FilterSql, Index, OnDelete, Rules, Schema, SchemaError};

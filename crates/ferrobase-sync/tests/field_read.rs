@@ -248,3 +248,34 @@ async fn a_dependent_collection_projects_its_snapshot_and_its_diff_and_a_hidden_
     let frames = changes_until_commit(&mut bob, seq).await;
     assert_eq!(frames[0]["row"]["secret"], "new", "{frames:?}");
 }
+
+/// A dependent collection's feed runs `query_ids` with the subscription's filter: a filter on a field
+/// whose rule reads the row sees the hidden value as null, in the snapshot and in each change.
+#[tokio::test]
+async fn a_dependent_collection_with_a_filter_on_a_row_dependent_hidden_field_sees_null_for_it() {
+    let server = serve().await;
+    let member =
+        |id: &str, user: &str| json!({"op": "insert", "collection": "notes/members", "row": {"id": id, "project": "p", "user": user}});
+    let doc = |id: &str, owner: &str, secret: Value| json!({"op": "insert", "collection": "notes/docs", "row": {"id": id, "project": "p", "owner": owner, "secret": secret}});
+    server.write_as(&carol(), json!([member("m1", "alice"), doc("d1", "alice", json!("a")), doc("d2", "bob", json!("b"))])).unwrap();
+    let mut alice = Client::connect(server.port, "alice").await;
+    // null, then 99 texts: a large filter that matches a null secret
+    let mut literals = vec![json!({"value": null})];
+    literals.extend((0..99).map(|i| json!({"value": format!("t{i}")})));
+    let filter = json!({"in": [{"field": "secret"}, literals]});
+    let snapshot = subscribe(&mut alice, "d", "docs", filter).await;
+    let ids = |rows: &Value| rows.as_array().unwrap().iter().map(|row| row["id"].clone()).collect::<Vec<_>>();
+    assert_eq!(ids(&snapshot["rows"]), [json!("d2")], "d1's secret is alice's and not null; d2's is hidden: {snapshot}");
+
+    // a change of the hidden value alone sends nothing
+    let seq = server.write_as(&carol(), update("docs", "d2", json!({"secret": "t1"}))).unwrap();
+    assert_eq!(changes_until_commit(&mut alice, seq).await, Vec::<Value>::new());
+    // a new doc of alice's with a null secret matches
+    let seq = server.write_as(&carol(), json!([doc("d3", "alice", Value::Null)])).unwrap();
+    let frames = changes_until_commit(&mut alice, seq).await;
+    assert_eq!((frames.len(), frames[0]["event"].clone(), frames[0]["row"]["id"].clone()), (1, json!("insert"), json!("d3")), "{frames:?}");
+    // d2 becomes alice's: its secret is visible and is not null, so it leaves the filter
+    let seq = server.write_as(&carol(), update("docs", "d2", json!({"owner": "alice", "secret": "z"}))).unwrap();
+    let frames = changes_until_commit(&mut alice, seq).await;
+    assert_eq!((frames.len(), frames[0]["event"].clone(), frames[0]["id"].clone()), (1, json!("delete"), json!("d2")), "{frames:?}");
+}

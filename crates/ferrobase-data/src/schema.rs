@@ -6,10 +6,10 @@ use serde::{Deserialize, Deserializer};
 
 use crate::{
     database::normalize_value,
-    expr::{Expr, ExprError},
+    expr::{Columns, Expr, ExprError},
     names::{CollectionName, NameError, PackageName, short_name_ok},
-    rule::{RowRule, parse_field_rule, parse_row_rule},
-    scalar::{Row, User, Value, value_problem},
+    rule::{ROW_ALIAS, RowRule, parse_field_rule, parse_row_rule},
+    scalar::{Row, Scalar, User, Value, value_problem},
 };
 
 /// The `formatVersion` of the compiled schema that this crate reads.
@@ -333,7 +333,8 @@ impl Collection {
 
     /// The filter as it must run for a client: each reference to a field with a read rule becomes an
     /// `Expr::Masked` operand, which reads the field when its rule is true for the row and the user, and
-    /// null when it is not. So a filter never sees a hidden value, in SQL and in memory. The read rule
+    /// null when it is not. So a filter never sees a hidden value, in memory and in its inline SQL. A
+    /// query runs `filter_sql` instead, which gives the same answer with each rule in the SQL once. The read rule
     /// itself is not masked: it sees the real values. A filter that names no field with a read rule comes
     /// back unchanged. Give it a filter that `check_filter` accepted.
     #[must_use]
@@ -342,27 +343,58 @@ impl Collection {
         if !filter.row_fields().into_iter().any(masks) {
             return filter.clone();
         }
-        self.mask(filter)
+        let mask = |name: &str| {
+            let rule = self.fields.get(name)?.read.as_ref()?;
+            Some(Expr::Masked { field: name.to_string(), rule: Box::new(rule.clone()) })
+        };
+        replace_fields(filter, &mask)
     }
 
-    fn mask(&self, expr: &Expr) -> Expr {
-        let boxed = |inner: &Expr| Box::new(self.mask(inner));
-        match expr {
-            Expr::Field(name) => match self.fields.get(name).and_then(|field| field.read.as_ref()) {
-                Some(rule) => Expr::Masked { field: name.clone(), rule: Box::new(rule.clone()) },
-                None => expr.clone(),
-            },
-            Expr::User(_) | Expr::Value(_) | Expr::Masked { .. } => expr.clone(),
-            Expr::Eq(a, b) => Expr::Eq(boxed(a), boxed(b)),
-            Expr::Ne(a, b) => Expr::Ne(boxed(a), boxed(b)),
-            Expr::Lt(a, b) => Expr::Lt(boxed(a), boxed(b)),
-            Expr::Lte(a, b) => Expr::Lte(boxed(a), boxed(b)),
-            Expr::Gt(a, b) => Expr::Gt(boxed(a), boxed(b)),
-            Expr::Gte(a, b) => Expr::Gte(boxed(a), boxed(b)),
-            Expr::In(a, literals) => Expr::In(boxed(a), literals.clone()),
-            Expr::And(items) => Expr::And(items.iter().map(|item| self.mask(item)).collect()),
-            Expr::Or(items) => Expr::Or(items.iter().map(|item| self.mask(item)).collect()),
-            Expr::Not(inner) => Expr::Not(boxed(inner)),
+    /// The SQL that a query runs for a client filter, in the form that keeps each read rule in the text
+    /// once. Give it a filter that `check_filter` accepted, and the collection's table name (a validated
+    /// name: it goes into the text quoted).
+    ///
+    /// When the filter names no field with a read rule, the source is the table, aliased [`ROW_ALIAS`],
+    /// and the condition is the filter's SQL. Else the source is a derived table that has every column of
+    /// the table and, for each such field `f` that the filter names, the masked value as the column
+    /// `"__m_f"` (`CASE WHEN <read rule of f> THEN "f" ELSE NULL END`); the condition reads `"__m_f"`
+    /// where the filter names `f`. So the rule is evaluated once per row, and its values are bound once,
+    /// however often the filter names the field: the SQL of a comparison repeats its operands. A schema
+    /// name matches `^[a-z]`, so no field is named `__m_...`.
+    ///
+    /// The source keeps the alias [`ROW_ALIAS`] and the real columns: a read rule and the selected
+    /// columns still see the real values. Run it as `SELECT ... FROM <source> WHERE ... <condition>`,
+    /// with `source_params` bound before the condition's.
+    #[must_use]
+    pub fn filter_sql(&self, table: &str, filter: &Expr, user: &User) -> FilterSql {
+        let masked: Vec<(&str, &Expr)> =
+            filter.row_fields().into_iter().filter_map(|name| Some((name, self.fields.get(name)?.read.as_ref()?))).collect();
+        if masked.is_empty() {
+            let condition = filter.condition_sql(user, &Columns::Alias(ROW_ALIAS));
+            return FilterSql {
+                source: format!("\"{table}\" AS {ROW_ALIAS}"),
+                source_params: Vec::new(),
+                condition: condition.text,
+                condition_params: condition.params,
+            };
+        }
+        let inner = Columns::Alias(MASK_ALIAS);
+        let mut columns = Vec::new();
+        let mut source_params = Vec::new();
+        for (name, rule) in &masked {
+            let rule = rule.condition_sql(user, &inner);
+            let column = inner.field(name);
+            columns.push(format!("(CASE WHEN {} THEN {} ELSE NULL END) AS \"{MASKED_PREFIX}{name}\"", rule.text, column.text));
+            source_params.extend(rule.params);
+            source_params.extend(column.params);
+        }
+        let renamed = |name: &str| masked.iter().any(|(masked, _)| *masked == name).then(|| Expr::Field(format!("{MASKED_PREFIX}{name}")));
+        let condition = replace_fields(filter, &renamed).condition_sql(user, &Columns::Alias(ROW_ALIAS));
+        FilterSql {
+            source: format!("(SELECT {MASK_ALIAS}.*, {} FROM \"{table}\" AS {MASK_ALIAS}) AS {ROW_ALIAS}", columns.join(", ")),
+            source_params,
+            condition: condition.text,
+            condition_params: condition.params,
         }
     }
 
@@ -391,6 +423,44 @@ impl Collection {
             .and_then(|field| field.read.as_ref())
             .is_some_and(|rule| rule.row_fields().is_empty() && !rule.eval(&Row::new(), user))
     }
+}
+
+/// The prefix of the column of a masked field in the source of `Collection::filter_sql`.
+const MASKED_PREFIX: &str = "__m_";
+
+/// The alias of the table inside the derived table of `Collection::filter_sql`.
+const MASK_ALIAS: &str = "m";
+
+/// The tree with each `Field` operand for which `replace` gives a node replaced by that node.
+fn replace_fields(expr: &Expr, replace: &dyn Fn(&str) -> Option<Expr>) -> Expr {
+    let boxed = |inner: &Expr| Box::new(replace_fields(inner, replace));
+    match expr {
+        Expr::Field(name) => replace(name).unwrap_or_else(|| expr.clone()),
+        Expr::User(_) | Expr::Value(_) | Expr::Masked { .. } => expr.clone(),
+        Expr::Eq(a, b) => Expr::Eq(boxed(a), boxed(b)),
+        Expr::Ne(a, b) => Expr::Ne(boxed(a), boxed(b)),
+        Expr::Lt(a, b) => Expr::Lt(boxed(a), boxed(b)),
+        Expr::Lte(a, b) => Expr::Lte(boxed(a), boxed(b)),
+        Expr::Gt(a, b) => Expr::Gt(boxed(a), boxed(b)),
+        Expr::Gte(a, b) => Expr::Gte(boxed(a), boxed(b)),
+        Expr::In(a, literals) => Expr::In(boxed(a), literals.clone()),
+        Expr::And(items) => Expr::And(items.iter().map(|item| replace_fields(item, replace)).collect()),
+        Expr::Or(items) => Expr::Or(items.iter().map(|item| replace_fields(item, replace)).collect()),
+        Expr::Not(inner) => Expr::Not(boxed(inner)),
+    }
+}
+
+/// The SQL of a client filter for a query: `Collection::filter_sql`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FilterSql {
+    /// What follows `FROM`: the table or a derived table, aliased [`ROW_ALIAS`].
+    pub source: String,
+    /// The values that `source` binds, in the order of its `?` marks.
+    pub source_params: Vec<Scalar>,
+    /// The filter's condition over the source, 0 or 1.
+    pub condition: String,
+    /// The values that `condition` binds, in the order of its `?` marks.
+    pub condition_params: Vec<Scalar>,
 }
 
 /// The collections of an app: the merged compiled schemas of core and of its packages.

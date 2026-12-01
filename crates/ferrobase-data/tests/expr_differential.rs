@@ -256,6 +256,19 @@ fn from_sqlite(db: &rusqlite::Connection, expr: &Expr, user: &User) -> bool {
     answer == 1
 }
 
+/// What SQLite gives for a client filter on the one row of `db`, in the SQL form that a query runs
+/// (`Collection::filter_sql`: a field with a read rule is read from a derived table that masks it).
+fn from_query_sql(db: &rusqlite::Connection, collection: &Collection, filter: &Expr, user: &User) -> bool {
+    let sql = collection.filter_sql("x", filter, user);
+    // Here the condition comes before the source in the text, so its values are bound first.
+    let params: Vec<Scalar> = [sql.condition_params, sql.source_params].concat();
+    let text = format!("SELECT {} FROM {}", sql.condition, sql.source);
+    let answer: Option<i64> = db.query_row(&text, rusqlite::params_from_iter(params.iter()), |row| row.get(0)).unwrap();
+    let answer = answer.unwrap_or_else(|| panic!("the SQL gave NULL: {text}"));
+    assert!(answer == 0 || answer == 1, "the SQL gave {answer}: {text}");
+    answer == 1
+}
+
 /// The value that `eval` and SQLite give for `expr` on the table's stored row. Panics when the SQL gives NULL.
 fn both(expr: &Expr, table: &Table) -> (bool, bool) {
     let (db, row) = stored(table);
@@ -310,7 +323,8 @@ proptest! {
     }
 
     /// Review focus 5: a filter sees a hidden field as null, in SQL and in memory. The masked filter gives
-    /// one answer in SQLite and in `eval`, and it is the answer of the plain filter on the masked row.
+    /// one answer in SQLite and in `eval`, and it is the answer of the plain filter on the masked row. The
+    /// SQL is the form that a query runs (`from_query_sql`); the inline masked form must agree too.
     #[test]
     fn a_masked_filter_agrees_with_sqlite_and_with_the_filter_on_the_masked_row(
         filter in tree(false),
@@ -322,6 +336,7 @@ proptest! {
         let (db, row) = stored(&table);
         let user = user_of(&table);
         let in_memory = masked.eval(&row, &user);
+        prop_assert_eq!(from_query_sql(&db, &collection, &filter, &user), in_memory, "masked: {:?}", masked);
         prop_assert_eq!(from_sqlite(&db, &masked, &user), in_memory, "masked: {:?}", masked);
         prop_assert_eq!(in_memory, filter.eval(&masked_row(&collection, &row, &user), &user), "masked: {:?}", masked);
     }
@@ -352,7 +367,12 @@ proptest! {
         prop_assert!(rules.iter().flatten().all(|rule| !rule.row_fields().into_iter().any(ruled)), "an invalid schema: {:?}", rules);
         if hidden(&row) && hidden(&second_row) {
             prop_assert_eq!(masked.eval(&row, &user), masked.eval(&second_row, &user), "masked: {:?}", masked);
-            prop_assert_eq!(from_sqlite(&db, &masked, &user), from_sqlite(&second_db, &masked, &user), "masked: {:?}", masked);
+            prop_assert_eq!(
+                from_query_sql(&db, &collection, &filter, &user),
+                from_query_sql(&second_db, &collection, &filter, &user),
+                "filter: {:?}",
+                filter
+            );
         }
     }
 

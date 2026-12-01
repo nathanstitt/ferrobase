@@ -158,6 +158,13 @@ pub enum ExprError {
         /// The field.
         field: String,
     },
+    /// The SQL of the query, with this filter and the read rules of the fields that it names, would bind
+    /// more than `limit` values: SQLite could not run it.
+    #[error("the filter is too large for this collection: its query would bind more than {limit} values; name fewer fields or literals")]
+    FilterTooLarge {
+        /// The most values that a query can bind.
+        limit: usize,
+    },
 }
 
 /// A value's kind for comparison. Values of different kinds are never equal and never ordered.
