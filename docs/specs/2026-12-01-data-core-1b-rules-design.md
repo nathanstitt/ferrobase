@@ -27,7 +27,7 @@ A rule can read another table (`exists`), the role of the user, and a list of va
 | `inList(note.state, ['draft', 'done'])` | `{"in": [{"field": "state"}, [{"value": "draft"}, {"value": "done"}]]}` | The field equals one of the literals. An empty list is false. A `null` in the list matches a null field. At most 100 literals. |
 | `isNull(note.due)` | `{"eq": [{"field": "due"}, {"value": null}]}` | Sugar for `eq(x, null)`. |
 | `user.role` | `{"user": "role"}` | The role of the calling user (section 5). |
-| `exists(members, (m) => and(eq(m.project, note.project), eq(m.user, user.id)))` | `{"exists": {"collection": "notes/members", "where": [[{"other": "project"}, {"field": "project"}], [{"other": "user"}, {"user": "id"}]]}}` | At least one row of the other collection satisfies every pair. |
+| `exists(members, (m) => and(eq(m.project, note.project), eq(m.user, user.id)))` | `{"exists": {"collection": "members", "where": [[{"other": "project"}, {"field": "project"}], [{"other": "user"}, {"user": "id"}]]}}` | At least one row of the other collection satisfies every pair. The compiled name is the short name for a collection of the same schema, and `core/<name>` for a core collection. |
 
 `inList` follows the operator rules of `eq`: any field kind except `json`. `inList` is also valid in a client filter; the client translates TanStack DB's `inArray`.
 
@@ -64,8 +64,16 @@ export default defineSchema({ projects, members, notes })
 ## 4. Field rules
 
 ```ts
-salary: int({ read: (row) => or(eq(row.id, user.id), eq(user.role, 'admin')), write: (row) => eq(user.role, 'admin') })
+collection({
+    fields: { salary: int() },
+    fieldRules: {
+        salary: { read: (row) => or(eq(row.id, user.id), eq(user.role, 'admin')), write: () => eq(user.role, 'admin') },
+    },
+    rules: { ... },
+})
 ```
+
+- Field rules are written at the collection level, in `fieldRules`, so that the rule's `row` has the types of the collection's fields. In the compiled schema each rule is on its field.
 
 - A field rule is a condition on the user and the row. No `exists`. It cannot name a `json` field.
 - `id` has no field rules.
