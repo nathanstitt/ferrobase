@@ -468,6 +468,8 @@ async fn an_alias_that_points_outside_the_app_is_an_error_that_names_the_alias_a
     // A target in the app's node_modules (a link to a package elsewhere) is inside the app.
     let outside = tempfile::tempdir().unwrap();
     write(outside.path(), "pkg/index.ts", &marker("M_LINKED_TARGET"));
+    // A linked package is a package: it has a `package.json` with a name.
+    write(outside.path(), "pkg/package.json", r#"{"name": "fx-link"}"#);
     let app = app_with(&[
         ("app/index.tsx", &page("@linked")),
         ("tsconfig.json", r#"{"compilerOptions": {"baseUrl": ".", "paths": {"@linked": ["./node_modules/fx-link/index.ts"]}}}"#),
@@ -602,4 +604,73 @@ async fn a_paths_target_that_climbs_out_through_node_modules_is_refused() {
     let app = app_with(&[("app/index.tsx", &page("./x")), ("app/x.ts", "export default 1\n"), ("tsconfig.json", tsconfig)]);
     let error = build_error(&app).await;
     assert!(error.contains("@out") && error.contains("outside the app"), "{error}");
+}
+
+/// A file beside the app's directory, which no import of the app may bundle. It is removed when the guard drops.
+struct Outside(PathBuf);
+
+impl Outside {
+    fn beside(app: &tempfile::TempDir, name: &str, text: &str) -> Self {
+        let path = app.path().parent().unwrap().join(format!("{name}-{}.ts", std::process::id()));
+        std::fs::write(&path, text).unwrap();
+        Self(path)
+    }
+
+    fn file_name(&self) -> String {
+        self.0.file_name().unwrap().to_string_lossy().into_owned()
+    }
+}
+
+impl Drop for Outside {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[tokio::test]
+async fn an_alias_import_that_climbs_out_of_the_app_is_refused_with_a_prefix_key_and_with_a_star_key() {
+    for (paths, specifier_of) in [(r#""@/*": ["./src/*"]"#, "@/../../"), (r#""*": ["./src/*"]"#, "sub/../../../")] {
+        let tsconfig = format!("{{\"compilerOptions\": {{\"baseUrl\": \".\", \"paths\": {{{paths}}}}}}}");
+        let app = app_with(&[("tsconfig.json", &tsconfig), ("src/ok.ts", &marker("M_OK")), ("src/sub/x.ts", &marker("M_SUB"))]);
+        let outside = Outside::beside(&app, "secrets", &marker("M_OUTSIDE_SECRET"));
+        write(app.path(), "app/index.tsx", &page(&format!("{specifier_of}{}", outside.file_name())));
+        let error = build_error(&app).await;
+        assert!(error.contains("secrets-") && error.contains("outside"), "{paths}: {error}");
+    }
+}
+
+#[tokio::test]
+async fn an_alias_import_of_a_dot_directory_of_node_modules_is_refused_and_normal_aliases_and_packages_work() {
+    let tsconfig = r##"{"compilerOptions": {"baseUrl": ".", "paths": {"cache/*": ["./node_modules/.cache/*"], "#/*": ["./src/*"]}}}"##;
+    let app = app_with(&[
+        ("tsconfig.json", tsconfig),
+        ("node_modules/.cache/stolen.ts", &marker("M_CACHE")),
+        ("app/index.tsx", &page("cache/stolen")),
+    ]);
+    let error = build_error(&app).await;
+    assert!(error.contains("node_modules/.cache/stolen.ts"), "{error}");
+    // A normal alias, a package by its name, and a package that has a `..` in no part of the import.
+    let app = app_with(&[
+        ("tsconfig.json", tsconfig),
+        ("src/util.ts", &marker("M_UTIL")),
+        ("node_modules/fx-pkg/package.json", r#"{"name": "fx-pkg", "main": "index.js"}"#),
+        ("node_modules/fx-pkg/index.js", &marker("M_PKG")),
+        ("app/index.tsx", "import a from '#/util'\nimport b from 'fx-pkg'\nexport default function P() { return String(a) + String(b) }\n"),
+    ]);
+    let built = build(&app).await;
+    assert!(built.has("M_UTIL") && built.has("M_PKG"));
+}
+
+#[tokio::test]
+async fn a_bare_specifier_with_a_dot_dot_part_gets_no_exception_for_a_directory_that_is_no_package() {
+    let app = app_with(&[
+        ("node_modules/.cache/stolen.js", &marker("M_CACHE")),
+        ("node_modules/fx-pkg/package.json", r#"{"name": "fx-pkg"}"#),
+        ("app/index.tsx", &page("fx-pkg/../.cache/stolen.js")),
+    ]);
+    // Either the resolver refuses the climb or the read rule does: the file is never bundled.
+    match try_build(&app).await {
+        Ok(built) => assert!(!built.has("M_CACHE")),
+        Err(error) => assert!(!error.to_string().is_empty()),
+    }
 }

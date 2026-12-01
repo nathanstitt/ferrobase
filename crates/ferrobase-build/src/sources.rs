@@ -187,10 +187,45 @@ pub(crate) fn is_hidden_without_extension(file: &Path) -> bool {
     })
 }
 
+/// Whether `canonical` (a canonical path) is a file of an installed package: below a directory that is a
+/// package root (a directory with a `package.json` that has a `name`, directly under a `node_modules`
+/// directory or a `@scope` directory of one; a dot-directory such as `node_modules/.cache` is no package),
+/// or, for a package that the app links (its real path is outside any `node_modules`), below the nearest
+/// directory with such a `package.json` when the app's `node_modules` finds a package of that name
+/// whose real root is that directory.
+fn in_installed_package(app: &Path, canonical: &Path) -> bool {
+    let parts: Vec<Component<'_>> = canonical.components().collect();
+    if let Some(at) = parts.iter().rposition(|c| c.as_os_str() == "node_modules") {
+        let first = parts.get(at + 1).map(|c| c.as_os_str().to_string_lossy().into_owned());
+        let Some(first) = first else { return false };
+        let scoped = first.starts_with('@');
+        if first.starts_with('.') || (scoped && first.len() == 1) {
+            return false;
+        }
+        let end = at + if scoped { 3 } else { 2 };
+        // The file is below the root, not the root itself.
+        if end >= parts.len() || parts[at + 1..end].iter().any(|c| c.as_os_str().to_string_lossy().starts_with('.')) {
+            return false;
+        }
+        let root: PathBuf = parts[..end].iter().collect();
+        return package_json_name(&root).is_some();
+    }
+    let Some(root) = canonical.ancestors().skip(1).find(|dir| package_json_name(dir).is_some()) else { return false };
+    package_json_name(root).and_then(|name| named_package_root(app, &name)).is_some_and(|found| found == root)
+}
+
+/// Whether a specifier has a `.` or `..` part: it climbs, so it is no plain package path.
+fn has_dot_part(specifier: &str) -> bool {
+    specifier.split('/').any(|part| part == ".." || part == ".")
+}
+
 /// The read rule for a script that an import resolved to: [`check_read`], and a hidden file with no
-/// extension is refused whoever imports it. An import by a tsconfig alias (`by_alias`) from app code is allowed. A bare specifier whose target is a file of an installed
-/// package is also allowed when the package is not the one that the name finds from the importer: the
-/// resolver's `alias` and `browser` map one package to another (`react-native` to `react-native-web`).
+/// extension is refused whoever imports it. An import by a tsconfig alias (`by_alias`) from app code is
+/// allowed when the canonical target is a file of the app or of an installed package (the alias may climb
+/// with `..` or have the key `*`: the target is judged, not the key). A bare specifier with no `.` or `..` part whose
+/// target is a file of an installed package is also allowed when the package is not the one that the name
+/// finds from the importer: the resolver's `alias` and `browser` map one package to another (`react-native`
+/// to `react-native-web`).
 ///
 /// # Errors
 ///
@@ -204,16 +239,25 @@ pub(crate) fn check_script(app: &Path, importer: &Path, specifier: &str, by_alia
             reason: "is a hidden file with no extension; it is no script and no import may load it".into(),
         });
     }
-    // A tsconfig `paths` alias from app code: its targets were checked to be inside the app (a link into
-    // `node_modules` that leads out of it is the app's own choice).
+    // A tsconfig `paths` alias from app code: the canonical target must be an app file or a file of an
+    // installed package (a package that the app links is the app's own choice).
     if by_alias && is_app_file(app, &importer.canonicalize().unwrap_or_else(|_| importer.to_path_buf())) {
-        return Ok(canonical);
+        if is_app_file(app, &canonical) || in_installed_package(app, &canonical) {
+            return Ok(canonical);
+        }
+        return Err(Refusal {
+            path: display(app, &canonical),
+            reason: "is outside the app directory and is no file of an installed package; a tsconfig alias may name the app's own files and packages' files".into(),
+        });
     }
     match check_read(app, importer, specifier, target) {
         Ok(path) => Ok(path),
         Err(refusal) => {
-            let installed = canonical.components().any(|c| c.as_os_str() == "node_modules") && own_package_root(&canonical).is_some();
-            if package_name(specifier).is_some() && installed { Ok(canonical) } else { Err(refusal) }
+            if package_name(specifier).is_some() && !has_dot_part(specifier) && in_installed_package(app, &canonical) {
+                Ok(canonical)
+            } else {
+                Err(refusal)
+            }
         }
     }
 }
