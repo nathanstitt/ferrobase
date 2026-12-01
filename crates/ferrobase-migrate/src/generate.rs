@@ -269,27 +269,47 @@ pub fn generate(
     package: &PackageName,
     decisions: &Decisions,
 ) -> Result<Option<Migration>, GenerateError> {
+    generate_part(&current.for_package(schema, package), schema, package, decisions)
+}
+
+/// As [`generate`], with `current` already the package's part of the current shape: the tables and
+/// objects that the caller gives to the package.
+///
+/// [`Shape::for_package`] gives a table to a package through the schema's collections, so a table
+/// of a package whose schema declares no collection goes to core, and [`generate`] cannot drop the
+/// last collection of a package. A caller that knows which tables the package's own migrations made
+/// gives them here; a table of the part that the schema does not want is then dropped (with
+/// `--allow-drop`).
+///
+/// # Errors
+///
+/// As [`generate`].
+pub fn generate_part(
+    current: &Shape,
+    schema: &Schema,
+    package: &PackageName,
+    decisions: &Decisions,
+) -> Result<Option<Migration>, GenerateError> {
     let wanted = wanted_shape(schema).map_err(GenerateError::Shape)?.for_package(schema, package);
-    let current = current.for_package(schema, package);
     if !current.objects.is_empty() {
-        return Err(GenerateError::ObjectsNotDeclared(current.objects));
+        return Err(GenerateError::ObjectsNotDeclared(current.objects.clone()));
     }
     let names = Names(package);
-    let choices = resolve(decisions, &current, &wanted, schema, &names)?;
-    if compare(&current, &wanted).is_empty() {
+    let choices = resolve(decisions, current, &wanted, schema, &names)?;
+    if compare(current, &wanted).is_empty() {
         // A decision for a change that does not exist matches nothing.
         choices.check_used(&Used::default())?;
         tracing::debug!(package = %package, tables = wanted.tables.len(), "no change");
         return Ok(None);
     }
-    let forward = Planner::plan(&current, &wanted, &choices, &names, &Source::Schema(schema))?;
+    let forward = Planner::plan(current, &wanted, &choices, &names, &Source::Schema(schema))?;
     choices.check_used(&forward.used)?;
     if !forward.needed.is_empty() {
         return Err(GenerateError::NeedsDecision(forward.needed));
     }
     let up = emit(&forward, &Source::Schema(schema)).map_err(GenerateError::Ddl)?;
-    let old = Source::Shape(&current);
-    let backward = Planner::plan(&wanted, &current, &choices.reversed(), &names, &old)?;
+    let old = Source::Shape(current);
+    let backward = Planner::plan(&wanted, current, &choices.reversed(), &names, &old)?;
     let (down, loses_on_down, reads_json_on_down) = if backward.needed.is_empty() {
         match emit(&backward, &old) {
             Ok(statements) => (Down::Statements(statements), backward.loses, backward.reads_json),

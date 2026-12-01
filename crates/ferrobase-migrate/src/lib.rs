@@ -28,7 +28,7 @@ pub use ddl::{
 };
 pub use decisions::{Alternative, Decisions, FlagError, Needed, Path};
 pub use file::{FORMAT, FileError, ParsedMigration, parse, render};
-pub use generate::{Down, GenerateError, Migration, generate};
+pub use generate::{Down, GenerateError, Migration, generate, generate_part};
 pub use read::{ShapeError, read_shape};
 pub use run::{
     Applied, AppliedStatus, MigrationFile, Mismatch, PackageMigrations, PackageStatus, RunError, ShapeCheckError, ShapeMismatch, Violation,

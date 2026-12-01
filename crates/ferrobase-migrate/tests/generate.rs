@@ -8,8 +8,8 @@ use std::collections::BTreeMap;
 
 use ferrobase_data::{PackageName, Schema};
 use ferrobase_migrate::{
-    Decisions, Down, GenerateError, Migration, Needed, compare, create_statements, generate, parse, read_shape, render, run_statements,
-    wanted_shape,
+    Decisions, Down, GenerateError, Migration, Needed, compare, create_statements, generate, generate_part, parse, read_shape, render,
+    run_statements, wanted_shape,
 };
 use rusqlite::{Connection, types::Value as Sql};
 
@@ -1279,4 +1279,31 @@ fn a_down_casts_only_to_a_strict_type_name() {
     let conn = hand_written(r#""v" BLOB"#, true);
     let m = migration(&conn, &new, &["--allow-cast notes.v", "--allow-lossy notes.v"]);
     assert!(down_statements(&m).iter().any(|s| s.contains("CAST(\"v\" AS BLOB)")), "{:?}", m.down);
+}
+
+/// `generate` gives a table to a package only through the schema's collections, so the table of a
+/// package whose schema declares no collection is not seen; `generate_part` takes the package's part
+/// of the current shape from the caller, and the last collection of a package can be dropped.
+#[test]
+fn the_last_collection_of_a_package_is_dropped_from_the_part_that_the_caller_gives() {
+    let old = notes(r#""title":{"type":"text","required":true}"#, "");
+    let conn = database(&old, "INSERT INTO notes_notes (id, title) VALUES ('n1', 'a');");
+    let empty = schema(&[]);
+    assert_eq!(generated(&conn, &empty, &[]).expect("generate"), None, "generate does not see the table");
+    let current = read_shape(&conn).expect("read");
+    let part = ferrobase_migrate::Shape {
+        tables: current.tables.iter().filter(|(name, _)| *name == "notes_notes").map(|(n, t)| (n.clone(), t.clone())).collect(),
+        objects: Vec::new(),
+    };
+    match generate_part(&part, &empty, &package(), &Decisions::default()) {
+        Err(GenerateError::NeedsDecision(needed)) => {
+            assert_eq!(needed.iter().map(Needed::flag).collect::<Vec<_>>(), ["--allow-drop notes"]);
+        }
+        other => panic!("expected NeedsDecision, got {other:?}"),
+    }
+    let m = generate_part(&part, &empty, &package(), &decisions(&["--allow-drop notes"])).expect("generate").expect("a migration");
+    assert_eq!(m.up, ["DROP TABLE \"notes_notes\";"]);
+    assert_eq!(m.loses_on_up, ["notes_notes"]);
+    apply(&conn, &m.up).expect("up");
+    assert_shape(&conn, &empty);
 }
