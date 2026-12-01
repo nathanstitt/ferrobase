@@ -1,0 +1,35 @@
+Running on iPhone 17 Pro Max - iOS 26.5 - 0093DC8B-A6DC-4CCF-90E3-DB6FDB777FEB
+ > Flow smoke
+Launch app "${APP_ID}" with clear state... COMPLETED
+Assert that id: home-title is visible... COMPLETED
+Assert that id: home-image is visible... COMPLETED
+Assert that "native" is visible... COMPLETED
+Assert that "hbc:99" is visible... COMPLETED
+Assert that "Lodash" is visible... COMPLETED
+Tap on id: load-button... COMPLETED
+Assert that "fixture:ab1A" is visible... COMPLETED
+Tap on id: go-second... COMPLETED
+Assert that id: second-box is visible... COMPLETED
+Running on iPhone 17 Pro Max - iOS 26.5 - 0093DC8B-A6DC-4CCF-90E3-DB6FDB777FEB
+ > Flow location-ios
+Launch app "${APP_ID}" with clear state... COMPLETED
+Set location (52.37, 4.9)... COMPLETED
+Tap on id: go-location... COMPLETED
+Tap on id: location-button... COMPLETED
+Assert that ".*:52\.37,4\.90" is visible... COMPLETED
+Running on iPhone 17 Pro Max - iOS 26.5 - 0093DC8B-A6DC-4CCF-90E3-DB6FDB777FEB
+ > Flow styled
+Launch app "${APP_ID}" with clear state... COMPLETED
+Tap on id: go-styled... COMPLETED
+Assert that id: styled-box is visible... COMPLETED
+Assert that "Styled" is visible... COMPLETED
+Take screenshot styled... COMPLETED
+Running on iPhone 17 Pro Max - iOS 26.5 - 0093DC8B-A6DC-4CCF-90E3-DB6FDB777FEB
+ > Flow deep-link
+Clear state of ${APP_ID}... COMPLETED
+Stop ${APP_ID}... COMPLETED
+Open fixture:///?server=http%3A%2F%2F10.0.2.2%3A4180... COMPLETED
+Run flow when "Open" is visible...
+Run flow when "Open" is visible... SKIPPED
+Assert that "srv:http://10.0.2.2:4180" is visible... COMPLETED
+Assert that id: home-title is visible... COMPLETED
