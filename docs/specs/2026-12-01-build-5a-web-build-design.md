@@ -1,0 +1,141 @@
+# Build pipeline, part 5a: production web build: design
+
+Date: 2026-12-01
+Status: draft for review
+Parent: `docs/specs/2026-11-30-ferrobase-design.md`, section 8. Builds on the thin slice (`crates/ferrobase-build`).
+
+## 1. Goal
+
+`ferrobase build` writes a complete, production-quality web build of an app: every route, code split by route, minified, with hashed assets, plain CSS, Tailwind with the uniwind adapter, env values, tsconfig paths and source maps. A module cache makes a second build do only the changed modules. `ferrobase serve --prebuilt <dir>` serves that build with no build at start.
+
+The thin slice builds one small example. Part 5a makes the web build correct for a real multi-screen app and gives numbers for time and memory.
+
+## 2. The parts of sub-project 5
+
+| Part | Contents | Depends on |
+|---|---|---|
+| 5a | Production web build (this document) | thin slice |
+| 5b | Native bundles: React Native transforms, block-scope lowering, Hermes bytecode, bundles for each (platform, fingerprint), uniwind on native | 5a, and a native spike |
+| 5c | OTA: One.Updates format, fingerprint, run-time update URL, "the connected server's bundle wins", channels, rollback | 5b, and a native spike |
+| 5d | Web dev mode: `ferrobase dev`, file watch, incremental rebuild, React Fast Refresh | 5a |
+| 5e | Native dev mode | 5b, 5d |
+
+A short native spike (view-config codegen, One's `node_modules` patches without One's build, the two launcher changes for updates) runs before the plans for 5b and 5c. It is not part of 5a.
+
+## 3. Not in part 5a
+
+- Native bundles and anything that needs a phone or a simulator.
+- Dev mode. `serve` keeps its full build at start for development and tests.
+- React Compiler. It is step 4 of the design's pipeline; it moves to its own small part after 5a, because it adds a second Oxc version and a separate parse and print step, and nothing in 5a depends on it.
+- A build of tinycld. The proof app is a generated fixture (section 9). A port of tinycld is separate work.
+- CSS modules, Sass, PostCSS plugins, Tailwind plugins.
+- One's `use dom`, route preloads, server-side rendering and API routes. The output is a single-page app.
+- The package system: the route tree and registry come from the app directory and its `packages/` directories as they are on disk, not from installed package manifests (sub-project 4).
+- Work that belongs to the data, sync or client-adapter code. Part 5a does not edit `crates/ferrobase-data`, `crates/ferrobase-sync`, `crates/ferrobase-migrate`, `client/src/collection.ts` or `client/src/connection.ts`, so that it merges with the data-core branches without conflicts.
+
+## 4. Inputs and outputs
+
+### Input
+
+An app directory, as in the thin slice: `app/` (One's file routes), `packages/<name>/`, `package.json`, `node_modules/`, `tsconfig.json`, optional `.env` files, optional `global.css`.
+
+### Output directory
+
+```
+<out>/
+    index.html
+    assets/
+        entry-<hash>.js            the app shell
+        route-<name>-<hash>.js     one chunk for each route file
+        chunk-<hash>.js            shared chunks
+        <name>-<hash>.css
+        <name>-<hash>.<ext>        images, fonts
+    build.json                     the manifest (below)
+    maps/                          source maps, only with --source-maps
+```
+
+`build.json`:
+
+```json
+{
+    "formatVersion": 1,
+    "buildId": "<sha256 of the inputs>",
+    "entry": "assets/entry-ab12.js",
+    "styles": ["assets/app-cd34.css"],
+    "routes": { "/": "assets/route-index-ef56.js", "/notes/[id]": "assets/route-notes-id-0a1b.js" },
+    "files": { "assets/entry-ab12.js": { "bytes": 123456, "sha256": "..." } }
+}
+```
+
+- Every file name under `assets/` has a content hash. The same inputs give the same bytes and the same names on every machine (no timestamps, no absolute paths, a fixed order).
+- `buildId` is a hash of the app's source files, the lock file, the Ferrobase build-pipeline version and the build options. Part 5c uses the same idea for native bundle ids.
+
+### Serving
+
+- `ferrobase serve --prebuilt <dir>` reads `build.json`, refuses a directory whose `formatVersion` it does not know or whose files do not match their hashes, and does no web build. Without the flag, `serve` builds at start, as now.
+- Files under `/assets/` get `Cache-Control: public, max-age=31536000, immutable`. `index.html` gets `no-cache` and an `ETag`. Every response gets `X-Content-Type-Options: nosniff`. Content types cover `.js`, `.css`, `.map`, `.json`, `.wasm`, images and fonts.
+- An unknown path that does not start with `/assets/` or `/ws` gets `index.html` (client-side routes). An unknown path under `/assets/` gets 404.
+
+## 5. Build steps
+
+1. **Routes.** Walk `app/` by One's file-route rules: `index`, nested directories, `[param]`, `[...rest]`, `_layout`, route groups `(name)`, `+not-found`. `+api` files are ignored with a warning. The build generates the route table that One's router reads at start, with one dynamic `import()` for each route file, so that each route is its own chunk.
+2. **Resolve.** Platform files for web (`.web.tsx` before `.tsx`); the `browser` and `import` conditions; `compilerOptions.paths` and `baseUrl` from `tsconfig.json`; the uniwind resolver rule (`react-native` resolves to uniwind's components where uniwind asks for it).
+3. **Transform.** TypeScript and JSX with Oxc inside Rolldown, with the automatic JSX runtime and production mode.
+4. **Env values.** `process.env.NODE_ENV` and `import.meta.env.MODE` are `production`. From `.env`, `.env.production` and the process environment, only names that start with `FERROBASE_PUBLIC_` are defined in the bundle, as `process.env.<NAME>` and `import.meta.env.<NAME>`. Any other `process.env.X` in app code is `undefined`, and the build prints one warning for each such name with its file. A value is never read from `.env.local` in a production build.
+5. **Styles.**
+   - A plain `.css` import is bundled and minified with Lightning CSS. `@import` and `url()` are resolved; a `url()` asset is hashed and copied.
+   - Tailwind v4: the Rust `tailwind` crate compiles the class names that its scanner finds in the app and package source.
+   - uniwind on web: uniwind's own build code runs in QuickJS, bundled by Rolldown from the app's `node_modules`; Rust gives it file access, the CSS parse and the class scan. Part 5a covers themes, variants and dark mode on web.
+   - A check compares the adapter's CSS with the CSS that uniwind's own Vite plugin writes for a fixture, for each pinned uniwind and Tailwind version. The expected files are checked in; a tool script regenerates them with Node (a development tool, not part of the build).
+6. **Assets.** An imported image or font is copied to `assets/` with a content hash; the import gives its URL. Files under `public/` are copied as they are, with no hash.
+7. **Bundle.** Rolldown, ES module output, code splitting by route, shared chunks, minify, tree shaking. A missing export or an unresolved import in app code is an error that names the file; inside `node_modules` a missing export stays a warning (thin slice rule).
+8. **Source maps.** With `--source-maps <dir>`, a map for each `.js` and `.css` file is written to that directory, and the files have no `sourceMappingURL` comment. Without the flag, no maps are written. In a `serve` that builds at start (development and tests), maps are served at `/assets/*.map`.
+9. **Write.** The output directory is written to a temporary directory beside it and then moved into place, so that a failed build leaves the old build untouched.
+
+## 6. Module cache
+
+- A cache directory (`<data>/build-cache` for `serve`, `--cache <dir>` or `<app>/.ferrobase/cache` for `build`) holds the result of each module transform, keyed on a hash of: the module's bytes, its resolved path relative to the app, the transform options, and the build-pipeline version.
+- A second build with no changes reads every module from the cache and writes the same output bytes.
+- A changed module is transformed again; unchanged modules are not.
+- The cache is safe to delete, and a cache entry that fails its check is ignored and rewritten. Two builds at the same time on one cache directory do not corrupt it.
+- The cache has a size limit (default 1 GB) and removes the least recently used entries.
+- The spec does not promise a speed-up from a part of Rolldown that Ferrobase cannot reach: the plan's first task measures what the `rolldown` crate at its pinned version lets a caller cache (the transform step, or more), and the cache is built at that seam. If the crate gives no seam, the cache moves to part 5d with the dev engine, and 5a states its build times without one.
+
+## 7. Limits and build resources
+
+- One web build at a time for each server; a second request waits.
+- `--max-memory <MB>` for `build` (default: no limit). The plan measures peak memory on the proof app and the docs state a minimum server size.
+- A build has a time limit (default 10 minutes) and stops with an error that says which step was running.
+
+## 8. Errors and output of `ferrobase build`
+
+- Exit 0 and one line on stdout with the output path; `--json` prints `build.json`'s content plus `durationMs` and `peakMemoryBytes`.
+- Exit 1 on an error; each error names a file relative to the app, a line and column when known, and the reason, once. Warnings go to stderr.
+- A build never executes code from `node_modules` on the host: no plugin, no config file, no postinstall output. The only JavaScript that runs is uniwind's build code and the app's schema and server bundles, each in QuickJS with limits.
+- `vite.config.ts` in an app is not read. If it exists, the build prints one note that says so.
+
+## 9. Proof app and numbers
+
+- A generator in the test support writes a fixture app with N route files (default 300), nested layouts, route groups, dynamic segments, 20 shared components, Tailwind classes, images and one package under `packages/`. It is deterministic.
+- A CI job builds the 300-route fixture on the three targets and prints: build time cold, build time with a warm cache, peak memory, the count and total size of chunks, the size of the entry chunk. The job fails on an error, not on a number; the numbers go into the README.
+- Browser tests (Playwright) on a 12-route fixture: every route kind loads by direct URL and by client-side navigation; a route's chunk is fetched only when the route is opened; a 404 route; an image and a font load; Tailwind classes, a theme and dark mode apply; `FERROBASE_PUBLIC_` values are in the page and a secret is not in any file of the output.
+- The example app and its six browser tests keep passing, on the build-at-start path and on the `--prebuilt` path.
+
+## 10. Decisions made in this spec
+
+| Decision | Reason |
+|---|---|
+| The proof app is a generated fixture | A port of tinycld is large work of its own; a generated app gives the route count and the numbers. |
+| React Compiler is not in 5a | It needs its own parse and print step with a second Oxc version; nothing in 5a depends on it. |
+| One public prefix for env values | A secret cannot reach a bundle by a naming mistake, and the rule is easy to audit. |
+| Source maps are never referenced from production files | A production site does not publish its source by default. |
+| `serve --prebuilt` | A production start must not depend on a build that can fail or take minutes. |
+| The output is written beside its target and moved | A failed build leaves the old build in place. |
+| The cache is built only at a seam that the pinned `rolldown` crate gives | A cache that re-implements the bundler's module graph is a second bundler. |
+
+## 11. Open risks
+
+1. **One's router and code splitting.** One's router may expect its own generated route manifest form. The plan's first task reads One 2.24's router entry and proves one lazy route in a browser before the rest is planned in detail.
+2. **The cache seam** (section 6).
+3. **uniwind themes on web** were not proved in the spike.
+4. **Lightning CSS and the `tailwind` crate versions** against Tailwind v4 output: the comparison check of section 5 is the guard.
