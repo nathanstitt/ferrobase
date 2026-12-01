@@ -42,6 +42,7 @@ jobs:
             # It needs the node_modules of example/ and of the uniwind fixture (installed above).
             - name: web-build-numbers
               run: |
+                  set -o pipefail
                   cargo test --release -p ferrobase --test build_numbers -- --ignored --nocapture | tee numbers.txt
                   grep '^buildId: ' numbers.txt | cut -d' ' -f2 > build-id.txt
                   test -s build-id.txt

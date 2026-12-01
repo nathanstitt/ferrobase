@@ -347,7 +347,13 @@ async fn bundle(app: &Path, package: &Path) -> Result<String, BuildError> {
     };
     let mut bundler = rolldown::Bundler::with_plugins(
         options,
-        vec![Arc::new(Pluginable::new(Shims)), Arc::new(Pluginable::new(ReadRule { app: app.to_path_buf(), package: package.canonicalize().unwrap_or_else(|_| package.to_path_buf()) }))],
+        vec![
+            Arc::new(Pluginable::new(Shims)),
+            Arc::new(Pluginable::new(ReadRule {
+                app: app.to_path_buf(),
+                package: package.canonicalize().unwrap_or_else(|_| package.to_path_buf()),
+            })),
+        ],
     )
     .map_err(|e| fail(format!("{e:?}")))?;
     let output = bundler.generate().await.map_err(|errors| {

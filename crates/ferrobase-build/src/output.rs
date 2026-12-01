@@ -910,6 +910,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_token_is_won_by_one_side_only() {
+        // The caller first: the build cannot commit.
+        let cancel = Cancel::new();
+        assert!(cancel.cancel() && cancel.is_cancelled());
+        assert!(!cancel.commit());
+        assert!(cancel.cancel(), "a second cancel stays cancelled");
+        // The build first: the caller learns that it lost, and the token is not cancelled.
+        let cancel = Cancel::new();
+        assert!(cancel.commit());
+        assert!(!cancel.cancel());
+        assert!(!cancel.is_cancelled());
+        // A second build with the same token commits again.
+        assert!(cancel.commit());
+    }
+
+    #[test]
     fn leftover_names_are_exactly_the_pattern_beside_the_output() {
         assert!(is_leftover(".site.building-12-0", "site"));
         assert!(is_leftover(".site.old-x-9", "site"));

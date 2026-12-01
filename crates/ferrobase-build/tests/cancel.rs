@@ -120,11 +120,3 @@ async fn a_cancelled_token_stops_the_build_before_the_swap_and_leaves_nothing() 
     assert!(!maps.exists());
     assert_eq!(names(&parent), vec!["web".to_string()]);
 }
-
-/// The two sides of the race cannot both win: after a build has committed, `cancel` says so.
-#[test]
-fn a_token_is_won_by_one_side_only() {
-    let cancel = ferrobase_build::Cancel::new();
-    assert!(cancel.cancel() && cancel.is_cancelled());
-    assert!(cancel.cancel());
-}
