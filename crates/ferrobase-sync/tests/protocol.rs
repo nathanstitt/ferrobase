@@ -1059,3 +1059,36 @@ async fn a_sub_beyond_the_limit_gets_too_many_subscriptions_with_its_id_and_an_u
     let refused = subscribe(&mut bob, "again", Value::Null).await;
     assert_eq!(refused["code"], "too_many_subscriptions", "{refused}");
 }
+
+/// A stored value that does not convert makes the snapshot query fail with `storage`. The `error`
+/// frame's message names the collection, the field and the problem, never the stored value.
+#[tokio::test]
+async fn a_storage_error_frame_names_the_collection_and_field_but_no_stored_value() {
+    let server = serve().await;
+    server
+        .database
+        .with_writer(|conn| {
+            // Text that is not UTF-8 after a readable part; json text that does not parse, written past its CHECK.
+            conn.execute_batch(
+                "INSERT INTO notes_notes (id, title, private, owner) VALUES ('n1', CAST(x'5345435245542d5449544c45ff' AS TEXT), 0, 'alice');
+                 PRAGMA ignore_check_constraints = ON;
+                 INSERT INTO notes_docs (id, data) VALUES ('d1', 'SECRET-JSON {');
+                 PRAGMA ignore_check_constraints = OFF;",
+            )
+        })
+        .unwrap()
+        .unwrap();
+    let mut client = Client::connect(server.port, "alice").await;
+    for (id, collection, field) in [("s1", "notes/notes", "title"), ("s2", "notes/docs", "data")] {
+        client.send(json!({"t": "sub", "id": id, "collection": collection, "where": null})).await;
+        let refused = client.next().await;
+        assert_eq!(
+            (refused["t"].as_str(), refused["code"].as_str(), refused["id"].as_str()),
+            (Some("error"), Some("storage"), Some(id)),
+            "{refused}"
+        );
+        let message = refused["message"].as_str().unwrap();
+        assert!(message.contains(&format!("collection \"{collection}\"")) && message.contains(&format!("field \"{field}\"")), "{message}");
+        assert!(!message.contains("SECRET"), "the message holds the stored value: {message}");
+    }
+}
