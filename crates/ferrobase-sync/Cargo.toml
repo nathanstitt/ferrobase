@@ -25,6 +25,7 @@ ferrobase-migrate = { path = "../ferrobase-migrate", optional = true }
 [dev-dependencies]
 ferrobase-sync = { path = ".", features = ["test-support"] }
 ferrobase-js = { path = "../ferrobase-js" }
+proptest.workspace = true
 
 [lints]
 workspace = true

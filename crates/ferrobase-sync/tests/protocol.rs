@@ -954,25 +954,20 @@ const WITH_EXISTS: &str = r#"{
 }"#;
 
 #[tokio::test]
-async fn a_write_under_a_rule_with_exists_is_checked_and_a_sub_whose_read_rule_has_exists_is_still_refused() {
+async fn a_write_under_a_rule_with_exists_is_checked_and_a_sub_whose_read_rule_has_exists_gets_its_rows() {
     let server = start(WITH_EXISTS, no_hooks()).await;
     let mut alice = Client::connect(server.port, "alice").await;
     let joined = alice.write("w1", json!([{"op": "insert", "collection": "notes/members", "row": {"id": "m1", "user": "alice"}}])).await;
     assert_eq!(joined["ok"], true, "{joined}");
     assert_eq!(alice.next().await, json!({"t": "commit", "seq": 1}));
-    // the read rule has exists: the change feed of such a subscription does not exist yet (Task 7)
+    // the read rule has exists: the subscription is served by the queried change feed
     alice.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes"})).await;
-    let refused = alice.next().await;
-    assert_eq!(
-        (refused["t"].clone(), refused["code"].clone(), refused["id"].clone()),
-        (json!("error"), json!("storage"), json!("s1")),
-        "{refused}"
-    );
-    assert!(refused["message"].as_str().unwrap().contains("exists is not supported yet"), "{refused}");
-    // the create rule has exists: alice is a member, so her note is stored
+    let snapshot = alice.next().await;
+    assert_eq!((snapshot["t"].clone(), snapshot["rows"].clone()), (json!("snapshot"), json!([])), "{snapshot}");
+    // the create rule has exists: alice is a member, so her note is stored, and it reaches her subscription
     let written = alice.write("w2", json!([{"op": "insert", "collection": "notes/notes", "row": {"id": "n1", "title": "a"}}])).await;
     assert_eq!(written["ok"], true, "{written}");
-    assert_eq!(alice.next().await, json!({"t": "commit", "seq": 2}));
+    assert_eq!(changes_until_commit(&mut alice, 2).await, vec![frame("s1", "insert", "n1")]);
     // bob is not a member: the same rule denies his note
     let mut bob = Client::connect(server.port, "bob").await;
     let denied = bob.write("w3", json!([{"op": "insert", "collection": "notes/notes", "row": {"id": "n2", "title": "b"}}])).await;

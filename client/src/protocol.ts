@@ -48,7 +48,28 @@ export type ServerMessage =
     | { t: 'writeResult'; id: string; ok: false; error: ErrorBody }
     | { t: 'error'; code: string; message: string; id?: string }
 
+/**
+ * The error codes that the server sends, in an `error` frame or in a failed `writeResult`.
+ * `too_many_rows`: a subscription to a collection whose read rule has `exists` holds at most 10 000 rows;
+ * the server refuses a larger one, or ends it when it grows past the limit. Narrow its filter.
+ */
+export type ServerErrorCode =
+    | 'invalid_message'
+    | 'not_ready'
+    | 'unknown_user'
+    | 'unknown_collection'
+    | 'invalid_expression'
+    | 'rule_denied'
+    | 'invalid_row'
+    | 'hook_rejected'
+    | 'hook_timeout'
+    | 'not_found'
+    | 'conflict'
+    | 'storage'
+    | 'too_many_rows'
+
 export class FerrobaseError extends Error {
+    /** A `ServerErrorCode`, or a code of the client (such as `offline` or `unknown_outcome`). */
     readonly code: string
 
     constructor(code: string, message: string) {

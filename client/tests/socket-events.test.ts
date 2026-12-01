@@ -1,7 +1,9 @@
+import { createCollection, createLiveQueryCollection } from '@tanstack/db'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { type Connection, connect, FerrobaseError } from '../src/index.ts'
+import schema from '../../example/packages/notes/schema.ts'
+import { type Connection, connect, FerrobaseError, ferrobaseCollection, type ServerErrorCode } from '../src/index.ts'
 import { fakeSockets } from './fake-socket.ts'
-import { note } from './helpers.ts'
+import { note, waitFor } from './helpers.ts'
 
 describe('connection events on a fake socket', () => {
     const connections: Connection[] = []
@@ -155,5 +157,44 @@ describe('connection events on a fake socket', () => {
         await expect(committed).resolves.toBeUndefined()
         await unsentRejection
         expect(reports).toHaveLength(1)
+    })
+
+    it('a too_many_rows error for a live subscription calls its onError once and releases its rows', async () => {
+        const { connection, sockets } = openFake()
+        const socket = first(sockets)
+        socket.fireOpen()
+        socket.receive({ t: 'ready', seq: 0 })
+        const errors: FerrobaseError[] = []
+        const counted: Connection = {
+            ...connection,
+            subscribe: (collection, where, handlers) =>
+                connection.subscribe(collection, where, {
+                    ...handlers,
+                    onError: (error) => {
+                        errors.push(error)
+                        handlers.onError?.(error)
+                    },
+                }),
+        }
+        const notes = createCollection(ferrobaseCollection({ connection: counted, package: 'notes', collection: schema.notes }))
+        const view = createLiveQueryCollection((q) => q.from({ note: notes }))
+        const loading = view.preload()
+        await waitFor(() => socket.frames().some((frame) => frame.t === 'sub'), 'the sub frame')
+        const sub = socket.frames().find((frame) => frame.t === 'sub')
+        const rows = [{ ...note('n1', 'alice'), _version: 1 }, { ...note('n2', 'bob'), _version: 1 }]
+        socket.receive({ t: 'snapshot', sub: sub?.id, rows, seq: 0 })
+        await loading
+        expect(view.toArray.map((row) => row.id).sort()).toEqual(['n1', 'n2'])
+
+        const code: ServerErrorCode = 'too_many_rows'
+        socket.receive({ t: 'error', code, message: 'the result has more than 10000 rows; a filter must narrow it', id: sub?.id })
+        await waitFor(() => view.toArray.length === 0, 'the rows to be released')
+        expect(errors).toHaveLength(1)
+        expect(errors[0]).toSatisfy((error: unknown) => error instanceof FerrobaseError && error.code === 'too_many_rows')
+        // A late frame of the ended subscription changes nothing.
+        socket.receive({ t: 'change', sub: sub?.id, seq: 1, event: 'insert', row: { ...note('n3', 'alice'), _version: 1 } })
+        socket.receive({ t: 'commit', seq: 1 })
+        expect(view.toArray).toHaveLength(0)
+        expect(errors).toHaveLength(1)
     })
 })

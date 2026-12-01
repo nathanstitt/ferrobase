@@ -1,7 +1,12 @@
 //! A test server and a WebSocket test client. Compiled only with the `test-support` feature.
-use std::{collections::VecDeque, future::IntoFuture, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    future::IntoFuture,
+    sync::Arc,
+    time::Duration,
+};
 
-use ferrobase_data::{Database, HooksFactory, Options, PackageName, Schema};
+use ferrobase_data::{CollectionName, Database, Expr, HooksFactory, Op, Options, PackageName, QueryError, Schema, User, WriteError};
 use ferrobase_migrate::{create_statements, run_statements};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -40,6 +45,191 @@ impl TestServer {
     pub fn add_user_with_role(&self, id: &str, role: &str) {
         let (id, role) = (id.to_string(), role.to_string());
         self.database.with_writer(move |conn| conn.execute("INSERT INTO users (id, role) VALUES (?1, ?2)", [id, role]).unwrap()).unwrap();
+    }
+
+    /// Writes a batch as `user`, straight through the database: `ops` is the `ops` array of a `write`
+    /// frame. It blocks the calling thread until the commit, so a test on a current-thread runtime can
+    /// make several commits before any connection task runs. The commit goes out to the hub as any other.
+    ///
+    /// # Panics
+    ///
+    /// When `ops` is not an array of write operations.
+    ///
+    /// # Errors
+    ///
+    /// The write's error, such as `rule_denied`.
+    pub fn write_as(&self, user: &User, ops: Value) -> Result<u64, WriteError> {
+        let ops: Vec<crate::protocol::WriteOp> = serde_json::from_value(ops).unwrap();
+        let ops: Vec<Op> = ops.into_iter().map(|op| Op::try_from(op).unwrap()).collect();
+        self.database.write(user, ops)
+    }
+
+    /// The rows of a new snapshot of `address` for `user` with the JSON `filter`, as JSON by `id`: what a
+    /// client must hold for that subscription.
+    ///
+    /// # Panics
+    ///
+    /// When the address or the filter does not parse.
+    ///
+    /// # Errors
+    ///
+    /// The query's error, such as `too_many_rows`.
+    pub fn rows_of(&self, user: &User, address: &str, filter: &Value) -> Result<BTreeMap<String, Value>, QueryError> {
+        let collection = CollectionName::parse(address).unwrap();
+        let filter: Option<Expr> = serde_json::from_value(filter.clone()).unwrap();
+        let snapshot = self.database.query(user, &collection, filter.as_ref())?;
+        Ok(snapshot.rows.into_iter().map(|row| (id_of(&row_json(&row)), row_json(&row))).collect())
+    }
+}
+
+fn row_json(row: &ferrobase_data::Row) -> Value {
+    serde_json::to_value(row).unwrap()
+}
+
+fn id_of(row: &Value) -> String {
+    row["id"].as_str().expect("a row has a text id").to_string()
+}
+
+/// A compiled schema of the package `notes` with a dependent collection, for the tests of its change
+/// feed. `notes` is readable through membership: a note is visible to a user who has a `members` row
+/// for the note's project. A user reads the own `members` rows. An `admin` creates projects and creates
+/// and deletes members; a member of a project creates, updates (in the old and in the new project) and
+/// deletes its notes.
+pub const PROJECTS_SCHEMA: &str = r#"{
+    "formatVersion": 2,
+    "collections": {
+        "projects": {
+            "fields": { "name": { "type": "text", "required": false } },
+            "indexes": [],
+            "rules": {
+                "read": { "and": [] },
+                "create": { "eq": [{ "user": "role" }, { "value": "admin" }] },
+                "update": null,
+                "delete": null
+            }
+        },
+        "members": {
+            "fields": {
+                "project": { "type": "relation", "target": "projects", "onDelete": "cascade", "required": true },
+                "user": { "type": "text", "required": true }
+            },
+            "indexes": [{ "fields": ["project"], "unique": false }],
+            "rules": {
+                "read": { "eq": [{ "field": "user" }, { "user": "id" }] },
+                "create": { "eq": [{ "user": "role" }, { "value": "admin" }] },
+                "update": null,
+                "delete": { "eq": [{ "user": "role" }, { "value": "admin" }] }
+            }
+        },
+        "notes": {
+            "fields": {
+                "project": { "type": "relation", "target": "projects", "onDelete": "cascade", "required": true },
+                "title": { "type": "text", "required": true },
+                "owner": { "type": "text", "required": true }
+            },
+            "indexes": [{ "fields": ["project"], "unique": false }],
+            "rules": {
+                "read": { "exists": { "collection": "members", "where": [[{ "other": "project" }, { "field": "project" }], [{ "other": "user" }, { "user": "id" }]] } },
+                "create": { "exists": { "collection": "members", "where": [[{ "other": "project" }, { "field": "project" }], [{ "other": "user" }, { "user": "id" }]] } },
+                "update": { "exists": { "collection": "members", "where": [[{ "other": "project" }, { "field": "project" }], [{ "other": "user" }, { "user": "id" }]] } },
+                "delete": { "exists": { "collection": "members", "where": [[{ "other": "project" }, { "field": "project" }], [{ "other": "user" }, { "user": "id" }]] } }
+            }
+        }
+    }
+}"#;
+
+/// The rows that one connection holds for each of its subscriptions, built from the server's frames as
+/// the client's `subset-rows` builds them: a snapshot replaces the rows, an insert adds, an update
+/// replaces (or adds), a delete removes, and an `error` with a subscription's id releases its rows.
+///
+/// It also checks the order of the frames: the sequence number of `change` and `commit` frames never
+/// goes down; a subscription gets no change at or below its snapshot's number; an insert never comes for a
+/// row that is held. An update of a row that is not held and a delete of a row that is not held are
+/// counted (the real client takes the first as an insert and ignores the second).
+#[derive(Debug, Default)]
+pub struct Held {
+    /// The rows of each live subscription, as JSON by `id`.
+    pub subs: BTreeMap<String, BTreeMap<String, Value>>,
+    /// The subscriptions that ended with an `error`, with its code.
+    pub ended: BTreeMap<String, String>,
+    /// The number of `update` frames for a row that the subscription did not hold.
+    pub unknown_updates: usize,
+    /// The number of `delete` frames for a row that the subscription did not hold.
+    pub unknown_deletes: usize,
+    snapshot_seqs: BTreeMap<String, u64>,
+    /// The seq of the last `change` or `commit` frame.
+    last_seq: u64,
+    last_commit: u64,
+    /// The seq of the changes since the last `commit` frame.
+    change_seq: Option<u64>,
+}
+
+impl Held {
+    /// Applies one frame from the server.
+    ///
+    /// # Panics
+    ///
+    /// When the frame breaks an order rule of the protocol (see the type).
+    pub fn apply(&mut self, message: &Value) {
+        let sub = message["sub"].as_str().map(str::to_string);
+        match message["t"].as_str() {
+            Some("snapshot") => {
+                let sub = sub.expect("a snapshot has a sub");
+                let rows = message["rows"].as_array().expect("a snapshot has rows").iter().map(|row| (id_of(row), row.clone())).collect();
+                self.snapshot_seqs.insert(sub.clone(), message["seq"].as_u64().expect("a snapshot has a seq"));
+                self.subs.insert(sub, rows);
+            }
+            Some("change") => {
+                let sub = sub.expect("a change has a sub");
+                let seq = message["seq"].as_u64().expect("a change has a seq");
+                assert!(seq >= self.last_seq, "a change of seq {seq} after a frame of seq {}: {message}", self.last_seq);
+                assert!(seq > self.last_commit, "a change of seq {seq} after the commit of seq {}: {message}", self.last_commit);
+                assert!(self.change_seq.is_none_or(|first| first == seq), "changes of two seqs before one commit: {message}");
+                self.change_seq = Some(seq);
+                self.last_seq = seq;
+                let snapshot_seq =
+                    self.snapshot_seqs.get(&sub).copied().unwrap_or_else(|| panic!("a change before the snapshot: {message}"));
+                assert!(seq > snapshot_seq, "a change at or below the snapshot's seq {snapshot_seq}: {message}");
+                let rows = self.subs.get_mut(&sub).unwrap_or_else(|| panic!("a change for a subscription that is not live: {message}"));
+                match message["event"].as_str() {
+                    Some("insert") => {
+                        let row = &message["row"];
+                        assert!(rows.insert(id_of(row), row.clone()).is_none(), "an insert of a row that is held: {message}");
+                    }
+                    Some("update") => {
+                        let row = &message["row"];
+                        if rows.insert(id_of(row), row.clone()).is_none() {
+                            self.unknown_updates += 1;
+                        }
+                    }
+                    Some("delete") => {
+                        let id = message["id"].as_str().expect("a delete has an id");
+                        if rows.remove(id).is_none() {
+                            self.unknown_deletes += 1;
+                        }
+                    }
+                    _ => panic!("an unknown event: {message}"),
+                }
+            }
+            Some("commit") => {
+                let seq = message["seq"].as_u64().expect("a commit has a seq");
+                assert!(seq > self.last_commit, "a commit of seq {seq} after the commit of seq {}", self.last_commit);
+                assert!(seq >= self.last_seq, "a commit of seq {seq} after a change of seq {}", self.last_seq);
+                if let Some(change_seq) = self.change_seq.take() {
+                    assert_eq!(change_seq, seq, "the changes before the commit of seq {seq} carry seq {change_seq}");
+                }
+                self.last_commit = seq;
+                self.last_seq = seq;
+            }
+            Some("error") => {
+                if let Some(id) = message["id"].as_str()
+                    && self.subs.remove(id).is_some()
+                {
+                    self.ended.insert(id.to_string(), message["code"].as_str().unwrap_or_default().to_string());
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -160,6 +350,24 @@ impl Client {
         assert!(self.backlog.is_empty(), "unexpected messages {:?}", self.backlog);
         if let Ok(frame) = tokio::time::timeout(wait, self.socket.next()).await {
             panic!("unexpected message {frame:?}");
+        }
+    }
+
+    /// Reads frames into `held` up to and with the `commit` frame of `seq`, and returns the frames read.
+    /// Panics when a commit of a higher seq comes first.
+    pub async fn apply_until_commit(&mut self, held: &mut Held, seq: u64) -> Vec<Value> {
+        let mut frames = Vec::new();
+        loop {
+            let message = self.next().await;
+            held.apply(&message);
+            let commit = (message["t"] == "commit").then(|| message["seq"].as_u64().expect("a commit has a seq"));
+            frames.push(message);
+            if let Some(commit) = commit {
+                assert!(commit <= seq, "the commit of seq {commit} came before the commit of seq {seq}");
+                if commit == seq {
+                    return frames;
+                }
+            }
         }
     }
 

@@ -14,7 +14,11 @@ export interface SubscriptionHandlers {
     onInsert(row: Row): void
     onUpdate(row: Row): void
     onDelete(id: string): void
-    /** The server refused the `sub` (for example an unknown collection or a bad filter). */
+    /**
+     * The server refused the `sub` (for example an unknown collection or a bad filter), or ended it later
+     * (`too_many_rows` when the rows pass the server's limit, `storage` when its query failed). The
+     * subscription is over: it is not sent again after a reconnect.
+     */
     onError?(error: FerrobaseError): void
 }
 

@@ -3,4 +3,4 @@ export type { FerrobaseCollectionOptions, FerrobaseRow, RowSchema } from './coll
 export { connect } from './connection.ts'
 export type { Connection, ConnectionStatus, ConnectOptions, SubscriptionHandlers, WriteOptions } from './connection.ts'
 export { FerrobaseError } from './protocol.ts'
-export type { Expr, JsonValue, Row, Scalar, WriteOp } from './protocol.ts'
+export type { Expr, JsonValue, Row, Scalar, ServerErrorCode, WriteOp } from './protocol.ts'
