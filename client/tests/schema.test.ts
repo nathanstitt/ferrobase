@@ -164,7 +164,7 @@ describe('compiled schema', () => {
 
 describe('rules', () => {
     it('calls a rule one time with a proxy that gives { field: name }, id included', () => {
-        const rule = vi.fn((row: Record<'id' | 'title', FieldRef>) => eq(row.id, row.title))
+        const rule = vi.fn((row: Record<'id' | 'title', FieldRef<'ordered'>>) => eq(row.id, row.title))
         const { compiled } = defineSchema({ n: collection({ fields: { title: text() }, rules: { read: rule } }) })
         expect(rule).toHaveBeenCalledTimes(1)
         expect(compiled.collections.n?.rules.read).toEqual({ eq: [{ field: 'id' }, { field: 'title' }] })
@@ -195,16 +195,60 @@ describe('rules', () => {
             defineSchema({
                 notes: collection({
                     fields: { title: text() },
-                    rules: { read: (row) => eq((row as unknown as { missing: FieldRef }).missing, 1) },
+                    rules: { read: (row) => eq((row as unknown as { missing: FieldRef<'ordered'> }).missing, 1) },
                 }),
             })
         ).toThrow(/notes.*read.*missing|notes.*missing/s)
     })
 })
 
+describe('operators that a field type does not allow', () => {
+    // The type is too wide on purpose: the types would refuse these rules, and the builder must refuse them at run time too.
+    type Row = Record<'id' | 'title' | 'private' | 'state' | 'owner' | 'due' | 'data', FieldRef<'ordered'>>
+    const build = (rule: (row: Row) => ReturnType<typeof eq>) =>
+        defineSchema({
+            things: collection({
+                fields: {
+                    title: text(),
+                    private: bool(),
+                    state: enumOf(['a', 'b']),
+                    owner: relation('users'),
+                    due: date(),
+                    data: json(),
+                },
+                rules: { update: rule as never },
+            }),
+        })
+
+    it('refuses an ordering operator on a bool, enum or relation field, and names the collection, rule, field and operator', () => {
+        expect(() => build((row) => lt(row.private, true))).toThrow(/collection "things": the update rule compares the bool field "private" with "lt"/)
+        expect(() => build((row) => gte('a', row.state))).toThrow(/collection "things": the update rule compares the enum field "state" with "gte"/)
+        expect(() => build((row) => or(eq(row.title, 'x'), gt(row.owner, 'x')))).toThrow(
+            /collection "things": the update rule compares the relation field "owner" with "gt"/
+        )
+    })
+
+    it('refuses a null literal with an ordering operator, and allows it with eq and ne', () => {
+        expect(() => build((row) => lte(row.due, null as never))).toThrow(/collection "things": the update rule compares null with "lte"; use eq or ne/)
+        expect(build((row) => and(eq(row.due, null), ne(row.title, null))).compiled.collections.things?.rules.update).toEqual({
+            and: [{ eq: [{ field: 'due' }, { value: null }] }, { ne: [{ field: 'title' }, { value: null }] }],
+        })
+    })
+
+    it('refuses a json field in any comparison', () => {
+        expect(() => build((row) => eq(row.data, 1))).toThrow(/collection "things": the update rule compares the json field "data" with "eq"/)
+        expect(() => build((row) => not(ne(1, row.data)))).toThrow(/the json field "data" with "ne"/)
+        expect(() => build((row) => lt(row.data, 1))).toThrow(/the json field "data" with "lt"/)
+    })
+
+    it('allows ordering on text, date, id and user.id', () => {
+        expect(() => build((row) => and(lt(row.title, 'm'), gt(row.due, 0), gte(row.id, user.id)))).not.toThrow()
+    })
+})
+
 describe('operands and expressions', () => {
-    const note = (): { title: FieldRef } => {
-        let row: { title: FieldRef } | undefined
+    const note = (): { title: FieldRef<'ordered'> } => {
+        let row: { title: FieldRef<'ordered'> } | undefined
         defineSchema({
             n: collection({
                 fields: { title: text() },
@@ -216,7 +260,7 @@ describe('operands and expressions', () => {
                 },
             }),
         })
-        return row as { title: FieldRef }
+        return row as { title: FieldRef<'ordered'> }
     }
 
     it('freezes the user marker', () => {
@@ -273,6 +317,23 @@ describe('rule proxy and rule results', () => {
         expect(seen.then).toBeUndefined()
         expect(seen.toJSON).toBeUndefined()
         expect(() => seen.constructor).toThrow(/"constructor".*id, title/)
+    })
+
+    it('gives a field reference for then and toJSON when the collection declares a field of that name', () => {
+        let seen: Record<string, unknown> = {}
+        defineSchema({
+            n: collection({
+                fields: { then: text(), toJSON: text() },
+                rules: {
+                    read: (row) => {
+                        seen = row as unknown as Record<string, unknown>
+                        return eq(row.id, 1)
+                    },
+                },
+            }),
+        })
+        expect(seen.then).toEqual({ field: 'then' })
+        expect(seen.toJSON).toEqual({ field: 'toJSON' })
     })
 
     it('throws when a rule returns something that is not an expression', () => {

@@ -1,15 +1,21 @@
 import { describe, expectTypeOf, it } from 'vitest'
 import {
+    and,
     bool,
     collection,
     date,
     defineSchema,
     enumOf,
     eq,
+    gt,
+    gte,
     type InferInsert,
     type InferRow,
     int,
     json,
+    lt,
+    lte,
+    ne,
     relation,
     text,
     user,
@@ -143,5 +149,55 @@ describe('what must not type-check', () => {
             })
         }
         void unused
+    })
+
+    it('refuses an ordering operator on a bool, enum or relation field, a null literal in an ordering, and a json field anywhere', () => {
+        const unused = () => {
+            const fields = {
+                title: text(),
+                private: bool(),
+                state: enumOf(['a', 'b']),
+                owner: relation('users'),
+                due: date(),
+                data: json(),
+            }
+            defineSchema({
+                // @ts-expect-error a bool field has eq and ne only
+                a: collection({ fields, rules: { read: (note) => lt(note.private, true) } }),
+                // @ts-expect-error an enum field has eq and ne only
+                b: collection({ fields, rules: { read: (note) => gte('a', note.state) } }),
+                // @ts-expect-error a relation field has eq and ne only
+                c: collection({ fields, rules: { read: (note) => gt(note.owner, 'x') } }),
+                // @ts-expect-error null cannot be ordered
+                d: collection({ fields, rules: { read: (note) => lte(note.due, null) } }),
+                // @ts-expect-error a json field cannot be compared
+                e: collection({ fields, rules: { read: (note) => eq(note.data, 1) } }),
+                // @ts-expect-error a json field cannot be compared
+                f: collection({ fields, rules: { read: (note) => ne(1, note.data) } }),
+            })
+        }
+        void unused
+    })
+
+    it('accepts eq and ne on every field type but json, null with eq, and ordering on text, number, date and id', () => {
+        const ok = defineSchema({
+            n: collection({
+                fields: { title: text(), private: bool(), state: enumOf(['a', 'b']), owner: relation('users'), due: date(), n: int() },
+                rules: {
+                    read: (note) =>
+                        and(
+                            eq(note.private, true),
+                            ne(note.state, 'a'),
+                            eq(note.owner, user.id),
+                            eq(note.due, null),
+                            lt(note.title, 'm'),
+                            gte(note.n, 1),
+                            gt(note.due, 0),
+                            lte(note.id, user.id)
+                        ),
+                },
+            }),
+        })
+        void ok
     })
 })
