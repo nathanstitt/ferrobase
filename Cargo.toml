@@ -21,6 +21,10 @@ rolldown_error = "=1.3.2"
 rolldown_common = "=1.3.2"
 oxc = "=0.158.0"
 oxc_sourcemap = "=9.0.0"
+# The uniwind adapter check (tests only): the CSS parser and printer, and the class-name scanner.
+lightningcss = { version = "=1.0.0-alpha.72", default-features = false, features = ["serde"] }
+tailwind-scanner = "=0.6.0"
+serde-content = "=0.1.2"
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 # Both features change the wire output, so every build of the product has them, not only the builds

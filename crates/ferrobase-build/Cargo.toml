@@ -21,6 +21,11 @@ rolldown = { workspace = true, features = ["experimental"] }
 rolldown_common.workspace = true
 oxc = { workspace = true, features = ["semantic", "transformer", "codegen"] }
 oxc_sourcemap.workspace = true
+lightningcss.workspace = true
+tailwind-scanner.workspace = true
+serde-content.workspace = true
+serde.workspace = true
+rquickjs.workspace = true
 tokio.workspace = true
 ferrobase-data = { path = "../ferrobase-data" }
 ferrobase-js = { path = "../ferrobase-js" }

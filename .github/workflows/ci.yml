@@ -32,6 +32,9 @@ jobs:
               working-directory: example
             - run: pnpm install --frozen-lockfile
               working-directory: e2e
+            # uniwind and Tailwind for the uniwind adapter check in crates/ferrobase-build/tests/facts.rs.
+            - run: pnpm install --frozen-lockfile
+              working-directory: crates/ferrobase-build/tests/fixture-uniwind
             - run: cargo test --workspace
             - run: cargo build --release -p ferrobase
             # The migration files of each package of the example must give the tables that its schema.ts wants.

@@ -1,0 +1,24 @@
+@import 'tailwindcss';
+@import 'uniwind';
+
+/* Two themes of the app's own (ocean, forest) beside uniwind's light and dark. */
+@layer theme {
+    :root {
+        @variant light {
+            --color-surface: #ffffff;
+            --color-ink: #111827;
+        }
+        @variant dark {
+            --color-surface: #0b0f19;
+            --color-ink: #f3f4f6;
+        }
+        @variant ocean {
+            --color-surface: #0a3d62;
+            --color-ink: #e0f2fe;
+        }
+        @variant forest {
+            --color-surface: #14532d;
+            --color-ink: #dcfce7;
+        }
+    }
+}

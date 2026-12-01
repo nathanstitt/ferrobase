@@ -378,3 +378,31 @@ async fn measure_the_cache_seam_on_300_modules() {
     println!("  output equal to the normal build:    {}", cached_output == reference);
     println!("  for scale, build_web of fixture-routes (One, 5 routes), second build: {}", ms(one_build));
 }
+
+// Fact C: uniwind's themes on the web, with uniwind's build code in QuickJS.
+
+#[path = "support/uniwind/mod.rs"]
+mod uniwind;
+
+fn uniwind_fixture() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture-uniwind")
+}
+
+fn uniwind_expected(file: &str) -> String {
+    std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture-uniwind-expected").join(file)).unwrap()
+}
+
+/// The fixture has uniwind's light and dark themes, two themes of its own, dark mode by the system
+/// setting, and classes with theme, hover, active and breakpoint variants. The expected files come from
+/// `tools/regenerate-uniwind-expected.mjs` (uniwind's Vite plugin in Node).
+#[tokio::test]
+async fn uniwind_in_quickjs_gives_the_web_css_of_its_vite_plugin() {
+    for (minify, file) in [(false, "web.unminified.css"), (true, "web.css")] {
+        let css = uniwind::web_css(&uniwind_fixture(), "./global.css", &["ocean", "forest"], minify).await;
+        std::fs::write(Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("uniwind-{file}")), &css).unwrap();
+        assert!(
+            css == uniwind_expected(file),
+            "{file} differs: diff target/tmp/uniwind-{file} crates/ferrobase-build/tests/fixture-uniwind-expected/{file}"
+        );
+    }
+}
