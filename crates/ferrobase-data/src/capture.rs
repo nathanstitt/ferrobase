@@ -14,8 +14,8 @@ use rusqlite::{
 };
 
 use crate::{
-    database::Change,
-    names::CollectionName,
+    database::{Change, OldRow},
+    names::{CollectionName, RowId},
     scalar::{Row, Value},
     schema::{Collection, Schema},
 };
@@ -84,6 +84,17 @@ impl Capture {
         self.enabled.store(enabled, Ordering::SeqCst);
     }
 
+    /// The number of changes recorded since the last `clear` or `take`.
+    pub fn recorded(&self) -> usize {
+        lock(&self.buffer).len()
+    }
+
+    /// Calls `visit` with each change recorded after the first `start`. The buffer is locked during
+    /// the calls, so `visit` must run no SQL on the writer connection: the hook would wait for the lock.
+    pub fn visit_since(&self, start: usize, visit: impl FnMut(&RawChange)) {
+        lock(&self.buffer).iter().skip(start).for_each(visit);
+    }
+
     pub fn clear(&self) {
         lock(&self.buffer).clear();
     }
@@ -116,10 +127,10 @@ pub fn load_columns(conn: &Connection, schema: &Schema) -> rusqlite::Result<BTre
 /// converted by `Value::from_stored` as for a snapshot. A column that the migration has and the schema
 /// does not declare stays on the server.
 ///
-/// A value that does not convert (the table lacks a constraint, or a trigger or raw SQL wrote it) makes
-/// the whole row `None`, with an error in the log: the row is never sent with a wrong-typed value, and
-/// rules are never evaluated on one. A change with no new row is a delete for a subscription that saw
-/// the old row, so the row leaves the clients' view; its snapshot fails with a storage error too.
+/// A value that does not convert (the table lacks a constraint, or raw SQL wrote it) makes the whole
+/// row `None`, with an error in the log: the row is never sent with a wrong-typed value, and rules are
+/// never evaluated on one. `to_changes` keeps the `id` of such an old row ([`OldRow::Unreadable`]); a
+/// new row that does not convert leaves the clients' view, and its snapshot fails with a storage error.
 fn to_row(values: Vec<Stored>, names: &[String], name: &CollectionName, collection: &Collection) -> Option<Row> {
     let mut row = Row::new();
     for (column, stored) in names.iter().zip(values) {
@@ -147,22 +158,167 @@ fn to_row(values: Vec<Stored>, names: &[String], name: &CollectionName, collecti
     Some(row)
 }
 
-/// Maps the captured value lists to rows, in the order SQLite made the changes. A table that is not a collection is skipped.
+/// The `id` of the row of a captured change, when its table is a collection and the `id` is text.
+pub fn raw_id<'a>(change: &'a RawChange, names: &[String]) -> Option<&'a str> {
+    let index = names.iter().position(|column| column == "id")?;
+    match change.old.as_ref().or(change.new.as_ref())?.get(index)? {
+        Stored::Text(id) => Some(id),
+        _ => None,
+    }
+}
+
+/// The changes of one row in a commit, merged: the values before the first change and after the last.
+struct Merged {
+    name: CollectionName,
+    id: Option<String>,
+    old: Option<Vec<Stored>>,
+    new: Option<Vec<Stored>>,
+}
+
+/// Maps the captured value lists to rows, one change per row, in the order of each row's first
+/// change. A table that is not a collection is skipped.
+///
+/// A row that SQLite changed more than once in the commit (a batch that inserts and then updates it,
+/// a set-null update and the version raise of `Database::write`, or a delete then an insert of the same
+/// `id`) gets one change: the row before its first change and the row after its last. So an insert
+/// then an update is an insert of the last row, an update then a delete is a delete of the first old
+/// row, an insert then a delete is no change, and a delete then an insert is an update. A row whose
+/// `id` is not text is not merged; the write path never stores one.
 pub fn to_changes(
     raw: Vec<RawChange>,
     schema: &Schema,
     tables: &BTreeMap<String, CollectionName>,
     columns: &BTreeMap<CollectionName, Vec<String>>,
 ) -> Vec<Change> {
-    raw.into_iter()
+    let mut merged: Vec<Merged> = Vec::new();
+    let mut positions: BTreeMap<(CollectionName, String), usize> = BTreeMap::new();
+    for change in raw {
+        let Some(name) = tables.get(&change.table) else { continue };
+        let Some(names) = columns.get(name) else { continue };
+        let id = raw_id(&change, names).map(str::to_string);
+        let key = id.clone().map(|id| (name.clone(), id));
+        if let Some(&position) = key.as_ref().and_then(|key| positions.get(key)) {
+            merged[position].new = change.new;
+            continue;
+        }
+        if let Some(key) = key {
+            positions.insert(key, merged.len());
+        }
+        merged.push(Merged { name: name.clone(), id, old: change.old, new: change.new });
+    }
+    merged
+        .into_iter()
         .filter_map(|change| {
-            let name = tables.get(&change.table)?;
-            let collection = schema.collections.get(name)?;
-            let names = columns.get(name)?;
-            let old = change.old.and_then(|values| to_row(values, names, name, collection));
-            let new = change.new.and_then(|values| to_row(values, names, name, collection));
-            // Neither row converts: there is nothing that can be sent.
-            (old.is_some() || new.is_some()).then(|| Change { old, new, collection: name.clone() })
+            let collection = schema.collections.get(&change.name)?;
+            let names = columns.get(&change.name)?;
+            let new = change.new.and_then(|values| to_row(values, names, &change.name, collection));
+            let old = match change.old {
+                None => OldRow::Absent,
+                Some(values) => match (to_row(values, names, &change.name, collection), change.id) {
+                    (Some(row), _) => OldRow::Row(row),
+                    // The clients that held the row must still lose it or get its new row.
+                    (None, Some(id)) => OldRow::Unreadable { id: RowId::from(id.as_str()) },
+                    (None, None) => {
+                        tracing::error!(collection = %change.name, "a changed row has no text id; its change is not sent");
+                        return None;
+                    }
+                },
+            };
+            // No row before and none to send after: no client holds it.
+            (old != OldRow::Absent || new.is_some()).then(|| Change { old, new, collection: change.name })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::names::PackageName;
+
+    fn schema() -> Schema {
+        let json = r#"{"formatVersion":1,"collections":{"items":{"fields":{"name":{"type":"text","required":false},"done":{"type":"bool","required":false}},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
+        Schema::from_compiled(&PackageName::parse("app").unwrap(), json).unwrap()
+    }
+
+    fn items() -> CollectionName {
+        CollectionName::parse("app/items").unwrap()
+    }
+
+    /// The values of a row of `app_items`, in the column order `id, name, done, _version`.
+    fn stored(id: &str, name: &str, done: i64, version: i64) -> Vec<Stored> {
+        vec![Stored::Text(id.into()), Stored::Text(name.into()), Stored::Integer(done), Stored::Integer(version)]
+    }
+
+    fn raw(old: Option<Vec<Stored>>, new: Option<Vec<Stored>>) -> RawChange {
+        RawChange { table: "app_items".into(), old, new }
+    }
+
+    fn convert(raw: Vec<RawChange>) -> Vec<Change> {
+        let schema = schema();
+        let columns = BTreeMap::from([(items(), vec!["id".into(), "name".into(), "done".into(), "_version".into()])]);
+        to_changes(raw, &schema, &table_names(&schema), &columns)
+    }
+
+    fn row(id: &str, name: &str, version: i64) -> Row {
+        [
+            ("id".to_string(), Value::Text(id.into())),
+            ("name".to_string(), Value::Text(name.into())),
+            ("done".to_string(), Value::Bool(false)),
+            ("_version".to_string(), Value::Int(version)),
+        ]
+        .into()
+    }
+
+    fn change(old: OldRow, new: Option<Row>) -> Change {
+        Change { collection: items(), old, new }
+    }
+
+    #[test]
+    fn the_changes_of_one_row_merge_into_one_with_the_first_old_row_and_the_last_new_row() {
+        let a1 = || stored("i1", "a", 0, 1);
+        let b2 = || stored("i1", "b", 0, 2);
+        let c3 = || stored("i1", "c", 0, 3);
+        let cases: Vec<(&str, Vec<RawChange>, Vec<Change>)> = vec![
+            (
+                "insert then update",
+                vec![raw(None, Some(a1())), raw(Some(a1()), Some(b2()))],
+                vec![change(OldRow::Absent, Some(row("i1", "b", 2)))],
+            ),
+            (
+                "update then update",
+                vec![raw(Some(a1()), Some(b2())), raw(Some(b2()), Some(c3()))],
+                vec![change(OldRow::Row(row("i1", "a", 1)), Some(row("i1", "c", 3)))],
+            ),
+            (
+                "update then delete",
+                vec![raw(Some(a1()), Some(b2())), raw(Some(b2()), None)],
+                vec![change(OldRow::Row(row("i1", "a", 1)), None)],
+            ),
+            ("insert then delete", vec![raw(None, Some(a1())), raw(Some(a1()), None)], vec![]),
+            (
+                "delete then insert",
+                vec![raw(Some(b2()), None), raw(None, Some(a1()))],
+                vec![change(OldRow::Row(row("i1", "b", 2)), Some(row("i1", "a", 1)))],
+            ),
+            (
+                "another row between keeps the position of the first change",
+                vec![raw(None, Some(a1())), raw(None, Some(stored("i2", "x", 0, 1))), raw(Some(a1()), Some(b2()))],
+                vec![change(OldRow::Absent, Some(row("i1", "b", 2))), change(OldRow::Absent, Some(row("i2", "x", 1)))],
+            ),
+        ];
+        for (case, raw, expected) in cases {
+            assert_eq!(convert(raw), expected, "{case}");
+        }
+    }
+
+    #[test]
+    fn an_old_row_that_does_not_convert_keeps_its_id() {
+        let bad = || stored("i1", "a", 2, 1);
+        let deleted = convert(vec![raw(Some(bad()), None)]);
+        assert_eq!(deleted, vec![change(OldRow::Unreadable { id: "i1".into() }, None)]);
+        let repaired = convert(vec![raw(Some(bad()), Some(stored("i1", "a", 0, 2)))]);
+        assert_eq!(repaired, vec![change(OldRow::Unreadable { id: "i1".into() }, Some(row("i1", "a", 2)))]);
+        // An insert whose row does not convert was never sent: there is nothing to send.
+        assert_eq!(convert(vec![raw(None, Some(bad()))]), vec![]);
+    }
 }

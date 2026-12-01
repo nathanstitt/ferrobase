@@ -18,6 +18,8 @@ pub struct TestServer {
     pub port: u16,
     /// The hub, to look at its connections.
     pub hub: Arc<Hub>,
+    /// The database, to change it outside the protocol (with `Database::with_writer`).
+    pub database: Arc<Database>,
     _dir: tempfile::TempDir,
 }
 
@@ -61,11 +63,12 @@ async fn start_with_hub(schema_json: &str, hooks: HooksFactory, hub: Arc<Hub>) -
             }
         })
         .unwrap();
-    hub.attach(Arc::new(database));
+    let database = Arc::new(database);
+    hub.attach(database.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(axum::serve(listener, router(hub.clone())).into_future());
-    TestServer { port, hub, _dir: dir }
+    TestServer { port, hub, database, _dir: dir }
 }
 
 /// A WebSocket client of the protocol, for tests. Each method panics when the socket fails.

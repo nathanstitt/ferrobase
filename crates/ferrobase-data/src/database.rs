@@ -1,6 +1,6 @@
 //! The SQLite database: one writer thread and a few reader connections.
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     panic::AssertUnwindSafe,
     path::{Path, PathBuf},
     sync::{
@@ -13,7 +13,7 @@ use std::{
 use rusqlite::{Connection, TransactionBehavior};
 
 use crate::{
-    capture::{Capture, load_columns, table_names, to_changes},
+    capture::{Capture, load_columns, raw_id, table_names, to_changes},
     expr::{Expr, ExprError},
     names::{CollectionName, RowId},
     scalar::{MAX_DATE, MAX_JSON_DEPTH, Row, Scalar, User, Value, too_deep},
@@ -22,14 +22,43 @@ use crate::{
 
 const READERS: usize = 4;
 
-/// One row change of a commit, with the row before and after it. Both rows have the schema's fields and `_version`.
+/// The row before a change.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OldRow {
+    /// There was no row: the change is an insert.
+    Absent,
+    /// The row, with the schema's fields and `_version`.
+    Row(Row),
+    /// A row was there, but a stored value does not convert to its field's type (the table lacks a
+    /// constraint, or raw SQL wrote the value). Only its `id` is known, so a rule or a filter cannot
+    /// be evaluated on it.
+    Unreadable {
+        /// The `id` of the row.
+        id: RowId,
+    },
+}
+
+impl OldRow {
+    /// The row, when there was one and it converts.
+    #[must_use]
+    pub fn row(&self) -> Option<&Row> {
+        match self {
+            OldRow::Row(row) => Some(row),
+            OldRow::Absent | OldRow::Unreadable { .. } => None,
+        }
+    }
+}
+
+/// One row change of a commit, with the row before and after it. A row has one change per commit:
+/// the row before the commit's first change of it, and the row after its last change.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Change {
     /// The collection of the row.
     pub collection: CollectionName,
-    /// The row before the change; `None` for an insert.
-    pub old: Option<Row>,
-    /// The row after the change; `None` for a delete.
+    /// The row before the change.
+    pub old: OldRow,
+    /// The row after the change, with the schema's fields and `_version`; `None` for a delete, and
+    /// when a stored value of the row does not convert (the row then leaves the clients' view).
     pub new: Option<Row>,
 }
 
@@ -38,7 +67,8 @@ pub struct Change {
 pub struct Commit {
     /// The sequence number of the commit. Each commit has the next number.
     pub seq: u64,
-    /// The row changes, in the order SQLite made them.
+    /// The row changes, one per row, in the order of each row's first change. They include the rows
+    /// that SQLite's foreign-key actions deleted or nulled.
     pub changes: Vec<Change>,
 }
 
@@ -162,7 +192,12 @@ pub enum Op {
         /// The fields to change and their new values.
         set: Row,
     },
-    /// Removes a row.
+    /// Removes a row. The `delete` rule is checked for this row only. The relations that point to it
+    /// act as SQLite's foreign keys define: a `cascade` row is deleted and a `setNull` field becomes
+    /// null, also when the user could not delete or update that row directly, and no hook runs for
+    /// them (`before_update` does not run for a set-null update, and there is no delete hook); a
+    /// `restrict` row fails the batch with `conflict`. Each of these rows is a change of the same commit,
+    /// and a set-null row's `_version` goes up by one.
     Delete {
         /// The collection.
         collection: CollectionName,
@@ -575,7 +610,55 @@ fn expect_one(changed: usize, name: &CollectionName, id: &RowId) -> Result<(), W
     if changed == 1 { Ok(()) } else { Err(WriteError::NotFound { collection: name.clone(), id: id.clone() }) }
 }
 
-fn apply(conn: &Connection, schema: &Schema, hooks: &mut dyn Hooks, user: &User, op: Op) -> Result<(), WriteError> {
+/// What the write path reads from the writer thread's change capture.
+struct Feed<'a> {
+    capture: &'a Capture,
+    tables: &'a BTreeMap<String, CollectionName>,
+    columns: &'a BTreeMap<CollectionName, Vec<String>>,
+}
+
+/// Raises by one the `_version` of each row that a `setNull` action of the delete statement changed;
+/// SQLite's action does not. `start` is the number of changes the capture had before the statement.
+///
+/// The writer runs no update during a delete op, so each update recorded since `start` is a
+/// foreign-key action: the schema's relations have only `ON DELETE` actions, and only `SET NULL`
+/// updates a row. This also covers rows that a cascade below the named row nulls. A row with two
+/// such fields is raised once. A row that the same statement also deletes is not found, and the
+/// update changes nothing. Each version update is captured too, and `to_changes` merges it with the
+/// action's change into one change: the row before the action, and the row after the raise.
+///
+/// Cost: one pass over the changes of this statement in memory, and one `UPDATE` by primary key per
+/// nulled row. A delete that nulls no row runs no extra statement.
+fn version_set_null_rows(conn: &Connection, feed: &Feed<'_>, start: usize) -> Result<(), WriteError> {
+    let mut deleted = 0_usize;
+    let mut nulled: BTreeSet<(CollectionName, String)> = BTreeSet::new();
+    feed.capture.visit_since(start, |change| match (&change.old, &change.new) {
+        (Some(_), None) => deleted += 1,
+        (Some(_), Some(_)) => {
+            // A table that is not a collection has no version to raise and sends no change.
+            let Some(name) = feed.tables.get(&change.table) else { return };
+            match feed.columns.get(name).and_then(|names| raw_id(change, names)) {
+                Some(id) => {
+                    nulled.insert((name.clone(), id.to_string()));
+                }
+                None => tracing::error!(collection = %name, "a row that a set-null action changed has no text id; its version stays"),
+            }
+        }
+        _ => {}
+    });
+    for (name, id) in &nulled {
+        // The table name comes from a validated schema name, so it is safe as a quoted identifier.
+        let sql = format!("UPDATE \"{}\" SET \"_version\" = \"_version\" + 1 WHERE \"id\" = ?", name.table());
+        conn.prepare_cached(&sql)
+            .and_then(|mut statement| statement.execute([id]))
+            .map_err(|e| sqlite_error(name, &RowId::from(id.as_str()), Statement::Update, e))?;
+    }
+    // The named row is one of the deletes.
+    tracing::debug!(cascaded = deleted.saturating_sub(1), set_null = nulled.len(), "a delete ran its relations' actions");
+    Ok(())
+}
+
+fn apply(conn: &Connection, schema: &Schema, hooks: &mut dyn Hooks, user: &User, feed: &Feed<'_>, op: Op) -> Result<(), WriteError> {
     match op {
         Op::Insert { collection, mut row } => {
             let spec = unknown(schema, &collection)?;
@@ -622,17 +705,28 @@ fn apply(conn: &Connection, schema: &Schema, hooks: &mut dyn Hooks, user: &User,
             let spec = unknown(schema, &collection)?;
             let old = read_row(conn, &collection, spec, &id)?
                 .ok_or_else(|| WriteError::NotFound { collection: collection.clone(), id: id.clone() })?;
+            // Only the named row's rule: see `Op::Delete`.
             allow(&collection, "delete", spec.rules.delete.as_ref(), &old, user)?;
-            delete_row(conn, &collection, &id)
+            let start = feed.capture.recorded();
+            // A `restrict` failure ends the batch here; its rollback undoes the statement's actions.
+            delete_row(conn, &collection, &id)?;
+            version_set_null_rows(conn, feed, start)
         }
     }
 }
 
 /// Runs the whole batch in one transaction. The transaction rolls back when it is dropped without a commit.
-fn write_batch(conn: &mut Connection, schema: &Schema, hooks: &mut dyn Hooks, user: &User, ops: Vec<Op>) -> Result<u64, WriteError> {
+fn write_batch(
+    conn: &mut Connection,
+    schema: &Schema,
+    hooks: &mut dyn Hooks,
+    user: &User,
+    feed: &Feed<'_>,
+    ops: Vec<Op>,
+) -> Result<u64, WriteError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(write_storage)?;
     for op in ops {
-        apply(&tx, schema, hooks, user, op)?;
+        apply(&tx, schema, hooks, user, feed, op)?;
     }
     let seq: i64 =
         tx.query_row("UPDATE _meta SET value = value + 1 WHERE key = 'seq' RETURNING value", [], |r| r.get(0)).map_err(write_storage)?;
@@ -704,7 +798,8 @@ fn writer_loop(
                 let _entered = span.enter();
                 // A change from before this batch must never reach this batch's commit.
                 capture.clear();
-                let result = write_batch(&mut conn, &schema, hooks.as_mut(), &user, ops);
+                let feed = Feed { capture: &capture, tables: &tables, columns: &columns };
+                let result = write_batch(&mut conn, &schema, hooks.as_mut(), &user, &feed, ops);
                 let answer = match result {
                     Ok(seq) => {
                         let raw = capture.take();

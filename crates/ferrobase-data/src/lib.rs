@@ -13,7 +13,7 @@ pub mod scalar;
 pub mod schema;
 
 pub use database::{
-    Change, Commit, Database, HookError, Hooks, HooksFactory, NoHooks, Op, OpenError, Options, QueryError, Snapshot, WriteError,
+    Change, Commit, Database, HookError, Hooks, HooksFactory, NoHooks, OldRow, Op, OpenError, Options, QueryError, Snapshot, WriteError,
     WriterError,
 };
 pub use expr::{Expr, ExprError};

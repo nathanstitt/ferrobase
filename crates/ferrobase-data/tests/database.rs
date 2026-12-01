@@ -224,7 +224,7 @@ fn an_insert_is_stored_and_gets_sequence_one_and_one_change() {
     let commits = commits.lock().unwrap();
     assert_eq!(commits.len(), 1);
     assert_eq!(commits[0].seq, 1);
-    assert!(commits[0].changes[0].old.is_none());
+    assert!(commits[0].changes[0].old == ferrobase_data::OldRow::Absent);
     assert_eq!(commits[0].changes[0].new.as_ref().unwrap()["id"], Value::Text("n1".into()));
 }
 
@@ -255,7 +255,7 @@ fn an_update_changes_the_row_raises_the_version_and_reports_old_and_new() {
     let set: Row = [("private".to_string(), Value::Bool(true))].into();
     assert_eq!(db.write(&alice(), vec![Op::Update { collection: notes(), id: "n1".into(), set }]).unwrap(), 2);
     let change = &commits.lock().unwrap()[1].changes[0];
-    assert_eq!(change.old.as_ref().unwrap()["private"], Value::Bool(false));
+    assert_eq!(change.old.row().unwrap()["private"], Value::Bool(false));
     assert_eq!(change.new.as_ref().unwrap()["private"], Value::Bool(true));
     assert_eq!(change.new.as_ref().unwrap()["_version"], Value::Int(2));
 }
@@ -410,7 +410,7 @@ fn a_delete_reports_the_old_row_and_a_batch_keeps_the_order_of_its_changes() {
     assert_eq!(ids, vec![Value::Text("n2".into()), Value::Text("n1".into())]);
     let deleted = &commits[1].changes[0];
     assert!(deleted.new.is_none());
-    assert_eq!(deleted.old.as_ref().unwrap()["id"], Value::Text("n1".into()));
+    assert_eq!(deleted.old.row().unwrap()["id"], Value::Text("n1".into()));
 }
 
 fn plain() -> ferrobase_data::HooksFactory {
@@ -686,7 +686,7 @@ fn a_change_carries_the_same_keys_as_a_snapshot_row_when_the_table_has_more_colu
     let commits = commits.lock().unwrap();
     let insert_change = &commits[0].changes[0];
     let update_change = &commits[1].changes[0];
-    for row in [insert_change.new.as_ref(), update_change.old.as_ref(), update_change.new.as_ref()] {
+    for row in [insert_change.new.as_ref(), update_change.old.row(), update_change.new.as_ref()] {
         let keys: Vec<String> = row.expect("the row is sent").keys().cloned().collect();
         assert_eq!(keys, snapshot_keys);
     }
@@ -1107,7 +1107,7 @@ CREATE TRIGGER bad_done AFTER INSERT ON app_items WHEN NEW.title = 'bad done' BE
 CREATE TRIGGER bad_data AFTER INSERT ON app_items WHEN NEW.title = 'bad data' BEGIN UPDATE app_items SET data = 'not json' WHERE id = NEW.id; END;";
 
 #[test]
-fn a_stored_value_that_does_not_convert_is_a_storage_error_in_a_snapshot_and_drops_that_row_from_a_change() {
+fn a_stored_value_that_does_not_convert_is_a_storage_error_in_a_snapshot_and_is_never_sent_in_a_change() {
     for (title, field) in [("bad done", "done"), ("bad data", "data")] {
         let dir = tempfile::tempdir().unwrap();
         let commits = Arc::new(Mutex::new(Vec::new()));
@@ -1124,11 +1124,9 @@ fn a_stored_value_that_does_not_convert_is_a_storage_error_in_a_snapshot_and_dro
         assert!(error.to_string().contains(&format!("\"{field}\"")), "{error}");
 
         let commits = commits.lock().unwrap();
-        let changes = &commits[0].changes;
-        assert_eq!(changes.len(), 2, "the insert and the trigger's update");
-        assert!(changes[0].new.is_some(), "the inserted row converts");
-        assert!(changes[1].old.is_some(), "the row before the trigger converts");
-        assert_eq!(changes[1].new, None, "{title}: the row after the trigger cannot be sent with a wrong-typed value");
+        // The insert and the trigger's update merge into one insert of the row after the trigger,
+        // which cannot be sent with a wrong-typed value: no client ever held the row, so nothing is sent.
+        assert_eq!(commits[0].changes, vec![], "{title}");
     }
 }
 
@@ -1176,4 +1174,414 @@ fn an_insert_hook_cannot_change_the_id() {
     assert_eq!(error.code(), "invalid_row");
     assert!(error.to_string().contains("a hook cannot change id"), "{error}");
     assert!(db.query(&alice(), &items(), None).unwrap().rows.is_empty());
+}
+
+// ---- Relations in the change feed: cascades, set-null updates and restrict (data core 1a, Task 10) ----
+
+const TRUE: &str = r#"{ "and": [] }"#;
+
+/// Every collection can be read and created. `kids`, `pets`, `grandkids` and `toys` have no update and no
+/// delete rule, so that only a relation's action can change or delete their rows.
+fn relations_json() -> String {
+    let all = format!(r#"{{ "read": {TRUE}, "create": {TRUE}, "update": {TRUE}, "delete": {TRUE} }}"#);
+    let locked = format!(r#"{{ "read": {TRUE}, "create": {TRUE}, "update": null, "delete": null }}"#);
+    let relation = |target: &str, on_delete: &str| {
+        format!(r#"{{ "type": "relation", "target": "{target}", "onDelete": "{on_delete}", "required": false }}"#)
+    };
+    let collection = |fields: Vec<(&str, String)>, rules: &str| {
+        let fields: Vec<String> = fields.into_iter().map(|(name, spec)| format!(r#""{name}": {spec}"#)).collect();
+        format!(r#"{{ "fields": {{ {} }}, "indexes": [], "rules": {rules} }}"#, fields.join(", "))
+    };
+    let flag = r#"{ "type": "bool", "required": false }"#.to_string();
+    let collections = [
+        ("parents", collection(vec![("name", r#"{ "type": "text", "required": false }"#.into())], &all)),
+        ("kids", collection(vec![("parent", relation("parents", "cascade")), ("flag", flag.clone())], &locked)),
+        ("pets", collection(vec![("parent", relation("parents", "cascade"))], &locked)),
+        (
+            "grandkids",
+            collection(
+                vec![("kid", relation("kids", "cascade")), ("pet", relation("pets", "cascade")), ("owner", relation("parents", "setNull"))],
+                &locked,
+            ),
+        ),
+        (
+            "toys",
+            collection(
+                vec![
+                    ("a", relation("parents", "setNull")),
+                    ("b", relation("parents", "setNull")),
+                    ("kid", relation("kids", "setNull")),
+                    ("flag", flag),
+                ],
+                &locked,
+            ),
+        ),
+        ("locks", collection(vec![("parent", relation("parents", "restrict"))], &all)),
+        ("nodes", collection(vec![("parent", relation("nodes", "cascade"))], &all)),
+        ("xs", collection(vec![("y", relation("ys", "cascade"))], &all)),
+        ("ys", collection(vec![("x", relation("xs", "cascade"))], &all)),
+    ];
+    let collections: Vec<String> = collections.iter().map(|(name, spec)| format!(r#""{name}": {spec}"#)).collect();
+    format!(r#"{{ "formatVersion": 1, "collections": {{ {} }} }}"#, collections.join(", "))
+}
+
+fn relations_schema() -> Schema {
+    Schema::from_compiled(&PackageName::parse("rel").unwrap(), &relations_json()).unwrap()
+}
+
+fn rel(collection: &str) -> CollectionName {
+    CollectionName::parse(&format!("rel/{collection}")).unwrap()
+}
+
+fn open_relations(dir: &Path, hooks: ferrobase_data::HooksFactory) -> (Database, Arc<Mutex<Vec<Arc<Commit>>>>) {
+    let commits = Arc::new(Mutex::new(Vec::new()));
+    let sink = commits.clone();
+    let options = Options { hooks, on_commit: Box::new(move |commit| sink.lock().unwrap().push(commit)) };
+    let db = Database::open(&dir.join("data"), relations_schema(), options).unwrap();
+    create_tables(&db, &support::ddl(&relations_schema()));
+    (db, commits)
+}
+
+fn text(value: &str) -> Value {
+    Value::Text(value.into())
+}
+
+/// An insert of a row with this `id` and these fields.
+fn add(collection: &str, id: &str, fields: &[(&str, &str)]) -> Op {
+    let mut row = values(&[("id", text(id))]);
+    row.extend(fields.iter().map(|(field, value)| (field.to_string(), text(value))));
+    Op::Insert { collection: rel(collection), row }
+}
+
+fn remove(collection: &str, id: &str) -> Op {
+    Op::Delete { collection: rel(collection), id: id.into() }
+}
+
+fn stored(db: &Database, collection: &str, id: &str) -> Option<Row> {
+    db.query(&alice(), &rel(collection), None).unwrap().rows.into_iter().find(|row| row["id"] == text(id))
+}
+
+fn last_commit(commits: &Mutex<Vec<Arc<Commit>>>) -> Arc<Commit> {
+    commits.lock().unwrap().last().cloned().expect("a commit")
+}
+
+fn kind(change: &ferrobase_data::Change) -> &'static str {
+    match (&change.old, &change.new) {
+        (ferrobase_data::OldRow::Absent, Some(_)) => "insert",
+        (_, Some(_)) => "update",
+        (_, None) => "delete",
+    }
+}
+
+fn change_id(change: &ferrobase_data::Change) -> String {
+    let row = change.new.as_ref().or(change.old.row()).expect("a row");
+    let Value::Text(id) = &row["id"] else { panic!("an id") };
+    id.clone()
+}
+
+/// The changes as (collection, id, kind), sorted.
+fn summary(commit: &Commit) -> Vec<(String, String, &'static str)> {
+    let mut out: Vec<_> = commit.changes.iter().map(|change| (change.collection.to_string(), change_id(change), kind(change))).collect();
+    out.sort();
+    out
+}
+
+fn entry(collection: &str, id: &str, kind: &'static str) -> (String, String, &'static str) {
+    (format!("rel/{collection}"), id.to_string(), kind)
+}
+
+fn find<'a>(commit: &'a Commit, collection: &str, id: &str) -> &'a ferrobase_data::Change {
+    let matching: Vec<_> = commit.changes.iter().filter(|c| c.collection == rel(collection) && change_id(c) == id).collect();
+    assert_eq!(matching.len(), 1, "{collection} {id}: one change per row per commit: {:?}", commit.changes);
+    matching[0]
+}
+
+#[test]
+fn a_delete_cascades_to_two_children_and_nulls_a_third_in_the_same_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, commits) = open_relations(dir.path(), plain());
+    db.write(
+        &alice(),
+        vec![
+            add("parents", "p1", &[("name", "P")]),
+            add("kids", "k1", &[("parent", "p1")]),
+            add("pets", "t1", &[("parent", "p1")]),
+            add("toys", "y1", &[("a", "p1")]),
+        ],
+    )
+    .unwrap();
+    db.write(&alice(), vec![remove("parents", "p1")]).unwrap();
+
+    let commit = last_commit(&commits);
+    assert_eq!(
+        summary(&commit),
+        vec![entry("kids", "k1", "delete"), entry("parents", "p1", "delete"), entry("pets", "t1", "delete"), entry("toys", "y1", "update")]
+    );
+    assert_eq!(find(&commit, "parents", "p1").old.row().unwrap()["name"], text("P"));
+    assert_eq!(find(&commit, "kids", "k1").old.row().unwrap()["parent"], text("p1"));
+    assert_eq!(find(&commit, "pets", "t1").old.row().unwrap()["parent"], text("p1"));
+    let toy = find(&commit, "toys", "y1");
+    let (old, new) = (toy.old.row().unwrap(), toy.new.as_ref().unwrap());
+    assert_eq!((old["a"].clone(), old["_version"].clone()), (text("p1"), Value::Int(1)));
+    assert_eq!((new["a"].clone(), new["_version"].clone()), (Value::Null, Value::Int(2)), "a set-null update raises the version by one");
+    let row = stored(&db, "toys", "y1").unwrap();
+    assert_eq!((row["a"].clone(), row["_version"].clone()), (Value::Null, Value::Int(2)));
+    assert!(stored(&db, "kids", "k1").is_none() && stored(&db, "pets", "t1").is_none());
+}
+
+#[test]
+fn a_row_with_two_set_null_relations_to_the_deleted_row_gets_one_change_and_one_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, commits) = open_relations(dir.path(), plain());
+    db.write(&alice(), vec![add("parents", "p1", &[]), add("toys", "y1", &[("a", "p1"), ("b", "p1")])]).unwrap();
+    db.write(&alice(), vec![remove("parents", "p1")]).unwrap();
+    let commit = last_commit(&commits);
+    assert_eq!(summary(&commit), vec![entry("parents", "p1", "delete"), entry("toys", "y1", "update")]);
+    let new = find(&commit, "toys", "y1").new.clone().unwrap();
+    assert_eq!((new["a"].clone(), new["b"].clone(), new["_version"].clone()), (Value::Null, Value::Null, Value::Int(2)));
+    assert_eq!(stored(&db, "toys", "y1").unwrap()["_version"], Value::Int(2));
+}
+
+#[test]
+fn a_restrict_relation_blocks_the_delete_and_nothing_of_it_persists() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, commits) = open_relations(dir.path(), plain());
+    db.write(
+        &alice(),
+        vec![
+            add("parents", "p1", &[]),
+            add("locks", "l1", &[("parent", "p1")]),
+            add("toys", "y1", &[("a", "p1")]),
+            add("kids", "k1", &[("parent", "p1")]),
+        ],
+    )
+    .unwrap();
+    let error = db.write(&alice(), vec![remove("parents", "p1")]).unwrap_err();
+    assert_eq!(error.code(), "conflict", "{error}");
+    assert_eq!(commits.lock().unwrap().len(), 1, "a blocked delete makes no commit");
+    let toy = stored(&db, "toys", "y1").unwrap();
+    assert_eq!((toy["a"].clone(), toy["_version"].clone()), (text("p1"), Value::Int(1)), "the set-null child keeps its value and version");
+    assert!(stored(&db, "kids", "k1").is_some() && stored(&db, "parents", "p1").is_some());
+
+    // The next commit has only its own changes.
+    db.write(&alice(), vec![remove("locks", "l1")]).unwrap();
+    assert_eq!(summary(&last_commit(&commits)), vec![entry("locks", "l1", "delete")]);
+}
+
+#[test]
+fn the_delete_rule_is_checked_for_the_named_row_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, commits) = open_relations(dir.path(), plain());
+    db.write(&alice(), vec![add("parents", "p1", &[]), add("kids", "k1", &[("parent", "p1")]), add("toys", "y1", &[("a", "p1")])]).unwrap();
+    // Neither child can be changed directly.
+    assert_eq!(db.write(&bob(), vec![remove("kids", "k1")]).unwrap_err().code(), "rule_denied");
+    let set_null = Op::Update { collection: rel("toys"), id: "y1".into(), set: values(&[("a", Value::Null)]) };
+    assert_eq!(db.write(&bob(), vec![set_null]).unwrap_err().code(), "rule_denied");
+    db.write(&bob(), vec![remove("parents", "p1")]).unwrap();
+    assert_eq!(
+        summary(&last_commit(&commits)),
+        vec![entry("kids", "k1", "delete"), entry("parents", "p1", "delete"), entry("toys", "y1", "update")]
+    );
+}
+
+/// Counts the calls of `before_update`.
+struct CountUpdates(Arc<Mutex<usize>>);
+
+impl Hooks for CountUpdates {
+    fn before_create(&mut self, _collection: &CollectionName, row: Row) -> Result<Row, HookError> {
+        Ok(row)
+    }
+
+    fn before_update(&mut self, _collection: &CollectionName, new: Row, _old: &Row) -> Result<Row, HookError> {
+        *self.0.lock().unwrap() += 1;
+        Ok(new)
+    }
+}
+
+#[test]
+fn no_hook_runs_for_a_set_null_update() {
+    let dir = tempfile::tempdir().unwrap();
+    let calls = Arc::new(Mutex::new(0));
+    let counter = calls.clone();
+    let (db, _) = open_relations(dir.path(), Box::new(move || Box::new(CountUpdates(counter))));
+    db.write(&alice(), vec![add("parents", "p1", &[]), add("toys", "y1", &[("a", "p1")])]).unwrap();
+    db.write(&alice(), vec![remove("parents", "p1")]).unwrap();
+    assert_eq!(stored(&db, "toys", "y1").unwrap()["a"], Value::Null);
+    assert_eq!(*calls.lock().unwrap(), 0);
+}
+
+#[test]
+fn a_cascade_of_three_levels_deletes_each_level_and_raises_the_version_of_a_row_nulled_below_the_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, commits) = open_relations(dir.path(), plain());
+    db.write(
+        &alice(),
+        vec![
+            add("parents", "p1", &[]),
+            add("kids", "k1", &[("parent", "p1")]),
+            add("grandkids", "g1", &[("kid", "k1")]),
+            add("toys", "y1", &[("kid", "k1")]),
+        ],
+    )
+    .unwrap();
+    db.write(&alice(), vec![remove("parents", "p1")]).unwrap();
+    let commit = last_commit(&commits);
+    assert_eq!(
+        summary(&commit),
+        vec![
+            entry("grandkids", "g1", "delete"),
+            entry("kids", "k1", "delete"),
+            entry("parents", "p1", "delete"),
+            entry("toys", "y1", "update")
+        ]
+    );
+    let new = find(&commit, "toys", "y1").new.clone().unwrap();
+    assert_eq!((new["kid"].clone(), new["_version"].clone()), (Value::Null, Value::Int(2)));
+    assert_eq!(stored(&db, "toys", "y1").unwrap()["_version"], Value::Int(2));
+}
+
+#[test]
+fn a_self_referencing_tree_of_depth_5_is_deleted_from_its_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, commits) = open_relations(dir.path(), plain());
+    let mut ops = vec![add("nodes", "n1", &[])];
+    for depth in 2..=5 {
+        let (id, parent) = (format!("n{depth}"), format!("n{}", depth - 1));
+        ops.push(add("nodes", &id, &[("parent", &parent)]));
+    }
+    // A second branch under n2.
+    ops.push(add("nodes", "m3", &[("parent", "n2")]));
+    db.write(&alice(), ops).unwrap();
+    db.write(&alice(), vec![remove("nodes", "n1")]).unwrap();
+    let expected: Vec<_> = ["m3", "n1", "n2", "n3", "n4", "n5"].iter().map(|id| entry("nodes", id, "delete")).collect();
+    assert_eq!(summary(&last_commit(&commits)), expected);
+    assert!(db.query(&alice(), &rel("nodes"), None).unwrap().rows.is_empty());
+}
+
+#[test]
+fn a_cycle_of_two_collections_ends_and_deletes_each_row_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, commits) = open_relations(dir.path(), plain());
+    db.write(
+        &alice(),
+        vec![
+            add("xs", "x1", &[]),
+            add("ys", "y1", &[("x", "x1")]),
+            Op::Update { collection: rel("xs"), id: "x1".into(), set: values(&[("y", text("y1"))]) },
+        ],
+    )
+    .unwrap();
+    db.write(&alice(), vec![remove("xs", "x1")]).unwrap();
+    assert_eq!(summary(&last_commit(&commits)), vec![entry("xs", "x1", "delete"), entry("ys", "y1", "delete")]);
+}
+
+#[test]
+fn a_row_on_two_cascade_paths_is_deleted_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, commits) = open_relations(dir.path(), plain());
+    db.write(
+        &alice(),
+        vec![
+            add("parents", "p1", &[]),
+            add("kids", "k1", &[("parent", "p1")]),
+            add("pets", "t1", &[("parent", "p1")]),
+            add("grandkids", "g1", &[("kid", "k1"), ("pet", "t1")]),
+        ],
+    )
+    .unwrap();
+    db.write(&alice(), vec![remove("parents", "p1")]).unwrap();
+    assert_eq!(
+        summary(&last_commit(&commits)),
+        vec![
+            entry("grandkids", "g1", "delete"),
+            entry("kids", "k1", "delete"),
+            entry("parents", "p1", "delete"),
+            entry("pets", "t1", "delete")
+        ]
+    );
+}
+
+#[test]
+fn a_row_nulled_and_deleted_by_the_same_delete_is_one_delete_with_the_first_old_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, commits) = open_relations(dir.path(), plain());
+    db.write(
+        &alice(),
+        vec![add("parents", "p1", &[]), add("kids", "k1", &[("parent", "p1")]), add("grandkids", "g1", &[("kid", "k1"), ("owner", "p1")])],
+    )
+    .unwrap();
+    db.write(&alice(), vec![remove("parents", "p1")]).unwrap();
+    let commit = last_commit(&commits);
+    let grandkid = find(&commit, "grandkids", "g1");
+    assert_eq!(kind(grandkid), "delete");
+    let old = grandkid.old.row().unwrap();
+    assert_eq!((old["owner"].clone(), old["_version"].clone()), (text("p1"), Value::Int(1)));
+}
+
+/// Point 4 of the task: one change per row per commit, through batches.
+#[test]
+fn a_row_with_several_changes_in_one_commit_has_one_change() {
+    fn named(name: &str) -> Row {
+        values(&[("id", text("p1")), ("name", text(name))])
+    }
+    fn rename(name: &str) -> Op {
+        Op::Update { collection: rel("parents"), id: "p1".into(), set: values(&[("name", text(name))]) }
+    }
+    let put = |name: &str| Op::Insert { collection: rel("parents"), row: named(name) };
+    // (the row before the batch, the batch, the expected (old name, new name, new version))
+    type Expected = Option<(Option<&'static str>, Option<(&'static str, i64)>)>;
+    let cases: Vec<(&str, Option<&str>, Vec<Op>, Expected)> = vec![
+        ("insert then update", None, vec![put("a"), rename("b")], Some((None, Some(("b", 2))))),
+        ("update then update", Some("a"), vec![rename("b"), rename("c")], Some((Some("a"), Some(("c", 3))))),
+        ("update then delete", Some("a"), vec![rename("b"), remove("parents", "p1")], Some((Some("a"), None))),
+        ("insert then delete", None, vec![put("a"), remove("parents", "p1")], None),
+        ("delete then insert", Some("a"), vec![remove("parents", "p1"), put("b")], Some((Some("a"), Some(("b", 1))))),
+    ];
+    for (case, before, batch, expected) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, commits) = open_relations(dir.path(), plain());
+        if let Some(name) = before {
+            db.write(&alice(), vec![put(name)]).unwrap();
+        }
+        db.write(&alice(), batch).unwrap();
+        let commit = last_commit(&commits);
+        let Some((old, new)) = expected else {
+            assert!(commit.changes.is_empty(), "{case}: {:?}", commit.changes);
+            continue;
+        };
+        assert_eq!(commit.changes.len(), 1, "{case}: {:?}", commit.changes);
+        let change = &commit.changes[0];
+        let old_name = change.old.row().map(|row| row["name"].clone());
+        assert_eq!(old_name, old.map(text), "{case}");
+        if old.is_some() {
+            assert_eq!(change.old.row().unwrap()["_version"], Value::Int(1), "{case}: the first old row");
+        }
+        let new_row = change.new.as_ref().map(|row| (row["name"].clone(), row["_version"].clone()));
+        assert_eq!(new_row, new.map(|(name, version)| (text(name), Value::Int(version))), "{case}");
+    }
+}
+
+/// Writes a value that the field cannot hold, past the CHECK, with capture off.
+fn corrupt(db: &Database, sql: &'static str) {
+    db.with_writer(move |conn| {
+        conn.execute_batch(&format!("PRAGMA ignore_check_constraints = ON; {sql}; PRAGMA ignore_check_constraints = OFF;"))
+    })
+    .unwrap()
+    .unwrap();
+}
+
+#[test]
+fn a_cascaded_row_that_does_not_convert_is_a_delete_with_its_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, commits) = open_relations(dir.path(), plain());
+    db.write(&alice(), vec![add("parents", "p1", &[]), add("kids", "k1", &[("parent", "p1")]), add("toys", "y1", &[("a", "p1")])]).unwrap();
+    corrupt(&db, "UPDATE rel_kids SET flag = 2 WHERE id = 'k1'; UPDATE rel_toys SET flag = 2 WHERE id = 'y1'");
+    db.write(&alice(), vec![remove("parents", "p1")]).unwrap();
+    let commit = last_commit(&commits);
+    let unreadable = |id: &str| ferrobase_data::OldRow::Unreadable { id: id.into() };
+    let kid = commit.changes.iter().find(|c| c.collection == rel("kids")).expect("the kid's delete is not dropped");
+    assert_eq!((&kid.old, &kid.new), (&unreadable("k1"), &None));
+    // The toy's rows before and after the set-null hold the bad value: it leaves the clients' view.
+    let toy = commit.changes.iter().find(|c| c.collection == rel("toys")).expect("the toy's change is not dropped");
+    assert_eq!((&toy.old, &toy.new), (&unreadable("y1"), &None));
 }

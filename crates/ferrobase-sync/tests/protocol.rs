@@ -568,3 +568,162 @@ async fn a_json_value_keeps_its_key_order_and_the_number_text_inside_it() {
     assert_eq!(snapshot["rows"][0]["data"].to_string(), r#"{"b":1,"a":1.50}"#);
     assert_eq!(snapshot["rows"][1]["data"].to_string(), "1.5");
 }
+
+// ---- Relations: cascaded deletes and set-null updates reach subscribers (data core 1a, Task 10) ----
+
+/// `kids` hides a private kid from all but its owner. No child can be updated or deleted directly.
+const RELATIONS: &str = r#"{
+    "formatVersion": 1,
+    "collections": {
+        "parents": {
+            "fields": {},
+            "indexes": [],
+            "rules": { "read": { "and": [] }, "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] } }
+        },
+        "kids": {
+            "fields": {
+                "parent": { "type": "relation", "target": "parents", "onDelete": "cascade", "required": true },
+                "private": { "type": "bool", "required": true },
+                "owner": { "type": "text", "required": true }
+            },
+            "indexes": [],
+            "rules": {
+                "read": { "or": [{ "eq": [{ "field": "private" }, { "value": false }] }, { "eq": [{ "field": "owner" }, { "user": "id" }] }] },
+                "create": { "and": [] }, "update": null, "delete": null
+            }
+        },
+        "toys": {
+            "fields": { "parent": { "type": "relation", "target": "parents", "onDelete": "setNull", "required": false } },
+            "indexes": [],
+            "rules": { "read": { "and": [] }, "create": { "and": [] }, "update": null, "delete": null }
+        },
+        "flags": {
+            "fields": {
+                "parent": { "type": "relation", "target": "parents", "onDelete": "cascade", "required": false },
+                "done": { "type": "bool", "required": false }
+            },
+            "indexes": [],
+            "rules": { "read": { "and": [] }, "create": { "and": [] }, "update": null, "delete": null }
+        }
+    }
+}"#;
+
+fn add(collection: &str, row: Value) -> Value {
+    json!({"op": "insert", "collection": format!("notes/{collection}"), "row": row})
+}
+
+fn delete_parent(id: &str) -> Value {
+    json!([{"op": "delete", "collection": "notes/parents", "id": id}])
+}
+
+async fn subscribe_to(client: &mut Client, id: &str, collection: &str, filter: Value) -> Value {
+    client.send(json!({"t": "sub", "id": id, "collection": format!("notes/{collection}"), "where": filter})).await;
+    let snapshot = client.next().await;
+    assert_eq!(snapshot["t"], "snapshot", "{snapshot}");
+    snapshot
+}
+
+/// The `change` frames up to the `commit` of `seq`, as (sub, event, row id), sorted. Every frame before it must be of that seq.
+async fn changes_until_commit(client: &mut Client, seq: u64) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    loop {
+        let message = client.next().await;
+        if message["t"] == "commit" {
+            assert_eq!(message["seq"], seq, "{message}");
+            out.sort();
+            return out;
+        }
+        assert_eq!((message["t"].as_str(), message["seq"].as_u64()), (Some("change"), Some(seq)), "{message}");
+        let id = if message["event"] == "delete" { &message["id"] } else { &message["row"]["id"] };
+        out.push((message["sub"].as_str().unwrap().into(), message["event"].as_str().unwrap().into(), id.as_str().unwrap().into()));
+    }
+}
+
+fn frame(sub: &str, event: &str, id: &str) -> (String, String, String) {
+    (sub.into(), event.into(), id.into())
+}
+
+/// Writes `ops` as Alice and returns the commit's sequence number, after Alice's own frames of earlier commits.
+async fn write_ok(client: &mut Client, id: &str, ops: Value) -> u64 {
+    let result = client.write(id, ops).await;
+    assert_eq!(result["ok"], true, "{result}");
+    result["seq"].as_u64().unwrap()
+}
+
+#[tokio::test]
+async fn a_cascaded_delete_reaches_each_subscriber_of_the_child_for_the_rows_it_could_read() {
+    let server = start(RELATIONS, no_hooks()).await;
+    let mut alice = Client::connect(server.port, "alice").await;
+    let mut bob = Client::connect(server.port, "bob").await;
+    let kid = |id: &str, private: bool| add("kids", json!({"id": id, "parent": "p1", "private": private, "owner": "alice"}));
+    let setup = write_ok(&mut alice, "w1", json!([add("parents", json!({"id": "p1"})), kid("k1", false), kid("k2", true)])).await;
+    assert_eq!(alice.next().await, json!({"t": "commit", "seq": setup}));
+    assert_eq!(bob.next().await, json!({"t": "commit", "seq": setup}));
+    assert_eq!(subscribe_to(&mut bob, "b", "kids", Value::Null).await["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(subscribe_to(&mut alice, "a", "kids", Value::Null).await["rows"].as_array().unwrap().len(), 2);
+
+    // The client that deletes gets its result and the same frames, all before the commit marker.
+    let seq = write_ok(&mut alice, "w2", delete_parent("p1")).await;
+    assert_eq!(changes_until_commit(&mut alice, seq).await, vec![frame("a", "delete", "k1"), frame("a", "delete", "k2")]);
+    assert_eq!(changes_until_commit(&mut bob, seq).await, vec![frame("b", "delete", "k1")], "nothing for a kid Bob could not read");
+    bob.expect_none(Duration::from_millis(200)).await;
+}
+
+#[tokio::test]
+async fn a_set_null_child_is_an_update_with_the_raised_version_or_a_delete_where_it_leaves_the_filter() {
+    let server = start(RELATIONS, no_hooks()).await;
+    let mut alice = Client::connect(server.port, "alice").await;
+    let mut bob = Client::connect(server.port, "bob").await;
+    let setup =
+        write_ok(&mut alice, "w1", json!([add("parents", json!({"id": "p1"})), add("toys", json!({"id": "y1", "parent": "p1"}))])).await;
+    assert_eq!(bob.next().await, json!({"t": "commit", "seq": setup}));
+    subscribe_to(&mut bob, "all", "toys", Value::Null).await;
+    let under_p1 = subscribe_to(&mut bob, "p1", "toys", json!({"eq": [{"field": "parent"}, {"value": "p1"}]})).await;
+    assert_eq!(under_p1["rows"][0]["id"], "y1");
+
+    let seq = write_ok(&mut alice, "w2", delete_parent("p1")).await;
+    let mut updated = None;
+    let mut frames = Vec::new();
+    loop {
+        let message = bob.next().await;
+        if message["t"] == "commit" {
+            assert_eq!(message["seq"], seq);
+            break;
+        }
+        assert_eq!(message["seq"], seq, "{message}");
+        if message["event"] == "update" {
+            updated = Some(message["row"].clone());
+        }
+        let id = if message["event"] == "delete" { &message["id"] } else { &message["row"]["id"] };
+        frames.push(frame(message["sub"].as_str().unwrap(), message["event"].as_str().unwrap(), id.as_str().unwrap()));
+    }
+    frames.sort();
+    assert_eq!(frames, vec![frame("all", "update", "y1"), frame("p1", "delete", "y1")]);
+    let row = updated.unwrap();
+    assert_eq!((row["parent"].clone(), row["_version"].clone()), (Value::Null, json!(2)), "{row}");
+}
+
+#[tokio::test]
+async fn a_cascaded_row_that_does_not_convert_is_deleted_for_every_subscriber_of_its_collection() {
+    let server = start(RELATIONS, no_hooks()).await;
+    let mut alice = Client::connect(server.port, "alice").await;
+    let mut bob = Client::connect(server.port, "bob").await;
+    let setup =
+        write_ok(&mut alice, "w1", json!([add("parents", json!({"id": "p1"})), add("flags", json!({"id": "f1", "parent": "p1"}))])).await;
+    assert_eq!(bob.next().await, json!({"t": "commit", "seq": setup}));
+    subscribe_to(&mut bob, "all", "flags", Value::Null).await;
+    subscribe_to(&mut bob, "other", "flags", json!({"eq": [{"field": "id"}, {"value": "f2"}]})).await;
+    // A bool column holding 2, written past the CHECK and outside capture.
+    server
+        .database
+        .with_writer(|conn| {
+            conn.execute_batch(
+                "PRAGMA ignore_check_constraints = ON; UPDATE notes_flags SET done = 2; PRAGMA ignore_check_constraints = OFF;",
+            )
+        })
+        .unwrap()
+        .unwrap();
+
+    let seq = write_ok(&mut alice, "w2", delete_parent("p1")).await;
+    assert_eq!(changes_until_commit(&mut bob, seq).await, vec![frame("all", "delete", "f1"), frame("other", "delete", "f1")]);
+}
