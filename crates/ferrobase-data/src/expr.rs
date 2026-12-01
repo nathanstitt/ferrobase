@@ -50,6 +50,17 @@ pub enum Expr {
     Or(Vec<Expr>),
     /// The negation of a condition.
     Not(Box<Expr>),
+    /// An operand: the value of `field` when `rule` is true for the row and the user, else null. It is
+    /// how a filter reads a field with a read rule, so that a hidden value reads as null (see
+    /// `Collection::masked_filter`). Only the server builds it: it has no JSON form (a client filter and a
+    /// compiled schema cannot hold it), and `check` refuses it.
+    #[serde(skip)]
+    Masked {
+        /// The field.
+        field: String,
+        /// The field's read rule: a pure condition that the schema checked.
+        rule: Box<Expr>,
+    },
 }
 
 /// The largest tree `check` accepts. Each comparison's SQL has a constant size, so the text is linear in this.
@@ -137,6 +148,16 @@ pub enum ExprError {
     /// An `in` with more than `MAX_LITERALS` literals.
     #[error("\"in\" has {0} literals; at most {MAX_LITERALS}")]
     TooManyLiterals(usize),
+    /// A masked operand, which only the server builds.
+    #[error("a filter or rule cannot hold a masked operand")]
+    MaskedNotAllowed,
+    /// A filter names a field that the user can read in no row: its read rule names no row field and is
+    /// false for the user.
+    #[error("field \"{field}\" is not readable for this user; a filter cannot name it")]
+    HiddenField {
+        /// The field.
+        field: String,
+    },
 }
 
 /// A value's kind for comparison. Values of different kinds are never equal and never ordered.
@@ -308,7 +329,9 @@ fn join(template: &str, parts: &[&Sql]) -> Sql {
 impl Expr {
     pub(crate) fn node_count(&self) -> usize {
         match self {
-            Expr::Field(_) | Expr::User(_) | Expr::Value(_) => 1,
+            // The rule of a masked operand was checked with the schema: a filter that `check` accepted
+            // keeps its size when it is masked.
+            Expr::Field(_) | Expr::User(_) | Expr::Value(_) | Expr::Masked { .. } => 1,
             Expr::In(a, literals) => 1 + a.node_count() + literals.len(),
             Expr::Eq(a, b) | Expr::Ne(a, b) | Expr::Lt(a, b) | Expr::Lte(a, b) | Expr::Gt(a, b) | Expr::Gte(a, b) => {
                 1 + a.node_count() + b.node_count()
@@ -333,6 +356,10 @@ impl Expr {
                 names.insert(name);
             }
             Expr::User(_) | Expr::Value(_) => {}
+            Expr::Masked { field, rule } => {
+                names.insert(field);
+                rule.collect_row_fields(names);
+            }
             Expr::Eq(a, b) | Expr::Ne(a, b) | Expr::Lt(a, b) | Expr::Lte(a, b) | Expr::Gt(a, b) | Expr::Gte(a, b) => {
                 a.collect_row_fields(names);
                 b.collect_row_fields(names);
@@ -343,7 +370,7 @@ impl Expr {
     }
 
     fn is_operand(&self) -> bool {
-        matches!(self, Expr::Field(_) | Expr::User(_) | Expr::Value(_))
+        matches!(self, Expr::Field(_) | Expr::User(_) | Expr::Value(_) | Expr::Masked { .. })
     }
 
     /// The shape rule: an operand is a field, a known user value or a literal; a condition is a comparison
@@ -362,13 +389,14 @@ impl Expr {
                 if !(a.is_operand() && b.is_operand()) {
                     return Err(ExprError::NotAnOperand);
                 }
-                a.check_user_key()?;
-                b.check_user_key()
+                a.check_operand()?;
+                b.check_operand()
             }
             Expr::In(a, literals) => {
-                if !matches!(**a, Expr::Field(_)) {
+                if !matches!(**a, Expr::Field(_) | Expr::Masked { .. }) {
                     return Err(ExprError::InNeedsAField);
                 }
+                a.check_operand()?;
                 if literals.len() > MAX_LITERALS {
                     return Err(ExprError::TooManyLiterals(literals.len()));
                 }
@@ -376,14 +404,15 @@ impl Expr {
             }
             Expr::And(items) | Expr::Or(items) => items.iter().try_for_each(Expr::check_condition),
             Expr::Not(inner) => inner.check_condition(),
-            Expr::Field(_) | Expr::User(_) | Expr::Value(_) => Err(ExprError::NotACondition),
+            Expr::Field(_) | Expr::User(_) | Expr::Value(_) | Expr::Masked { .. } => Err(ExprError::NotACondition),
         }
     }
 
-    /// A user value must be one that `eval` and `to_sql` know.
-    fn check_user_key(&self) -> Result<(), ExprError> {
+    /// A user value must be one that `eval` and `to_sql` know; the rule of a masked operand must have the shape of a condition.
+    fn check_operand(&self) -> Result<(), ExprError> {
         match self {
             Expr::User(key) if !USER_KEYS.contains(&key.as_str()) => Err(ExprError::UnknownUserValue(key.clone())),
+            Expr::Masked { rule, .. } => rule.check_condition(),
             _ => Ok(()),
         }
     }
@@ -395,6 +424,7 @@ impl Expr {
                 Some(Field { field_type: FieldType::Json, .. }) => Err(ExprError::JsonOperand { field: name.clone() }),
                 Some(_) => Ok(()),
             },
+            Expr::Masked { .. } => Err(ExprError::MaskedNotAllowed),
             Expr::User(_) if !allow_user => Err(ExprError::UserNotAllowed),
             Expr::User(_) | Expr::Value(_) => Ok(()),
             // `in` follows `eq`: any field but a json one, and any literal.
@@ -462,6 +492,13 @@ impl Expr {
             Expr::Field(name) => row.get(name).map_or(Some(Scalar::Null), |value| Scalar::try_from(value).ok()),
             Expr::User(key) => user_value(key, user),
             Expr::Value(value) => Some(value.clone()),
+            Expr::Masked { field, rule } => {
+                if rule.eval_condition(row, user) {
+                    Expr::Field(field.clone()).operand(row, user)
+                } else {
+                    Some(Scalar::Null)
+                }
+            }
             _ => Some(Scalar::Null),
         }
     }
@@ -487,7 +524,7 @@ impl Expr {
             Expr::And(items) => items.iter().all(|item| item.eval_condition(row, user)),
             Expr::Or(items) => items.iter().any(|item| item.eval_condition(row, user)),
             Expr::Not(inner) => !inner.eval_condition(row, user),
-            Expr::Field(_) | Expr::User(_) | Expr::Value(_) => false,
+            Expr::Field(_) | Expr::User(_) | Expr::Value(_) | Expr::Masked { .. } => false,
         }
     }
 
@@ -509,6 +546,13 @@ impl Expr {
             // `check_shape` refuses an unknown key, so the null is never used.
             Expr::User(key) => Sql::new("?", vec![user_value(key, user).unwrap_or(Scalar::Null)]),
             Expr::Value(value) => Sql::new("?", vec![value.clone()]),
+            // The column's value or NULL: its `typeof` is the column's type or 'null', so the kind guard of
+            // a comparison treats it as it treats the column. The rule is 0 or 1.
+            Expr::Masked { field, rule } => {
+                let rule = rule.condition_sql(user, columns);
+                let column = columns.field(field);
+                Sql::new(format!("(CASE WHEN {} THEN {} ELSE NULL END)", rule.text, column.text), [rule.params, column.params].concat())
+            }
             _ => Sql::new("NULL", vec![]),
         }
     }
@@ -555,7 +599,7 @@ impl Expr {
                 let inner = inner.condition_sql(user, columns);
                 Sql::new(format!("(NOT {})", inner.text), inner.params)
             }
-            Expr::Field(_) | Expr::User(_) | Expr::Value(_) => Sql::new("(0)", vec![]),
+            Expr::Field(_) | Expr::User(_) | Expr::Value(_) | Expr::Masked { .. } => Sql::new("(0)", vec![]),
         }
     }
 }

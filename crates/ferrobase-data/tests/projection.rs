@@ -129,6 +129,34 @@ fn project_of_a_partial_row_does_not_panic_and_a_missing_field_is_null() {
 }
 
 #[test]
+fn project_keeps_only_the_visible_fields_of_the_schema_id_and_version() {
+    let people = people(ADMIN, "", "");
+    let mut full = row("u1", 10, 1);
+    full.insert("secret".into(), Value::Text("not a field".into()));
+    let projected = people.project(&full, &user("u1", "admin"));
+    assert_eq!(
+        keys(&projected),
+        set(&["id", "name", "owner", "salary", "bonus", "note", "_version"]),
+        "a key that is not a field is dropped"
+    );
+    assert_eq!(keys(&people.project(&full, &user("u1", "member"))), set(&["id", "name", "owner", "bonus", "note", "_version"]));
+}
+
+/// The fields are visited in name order (`bonus` before `salary`): a rule must see the full row, also a
+/// field that an earlier or a later rule hides.
+#[test]
+fn a_rule_reads_a_hidden_field_that_comes_before_or_after_it() {
+    // bonus (earlier) reads salary (later, hidden); note (later) reads bonus (earlier, hidden).
+    let people = people(ADMIN, r#"{"eq":[{"field":"salary"},{"value":10}]}"#, r#"{"eq":[{"field":"bonus"},{"value":1}]}"#);
+    let me = user("u1", "member");
+    let people_bonus_hidden = self::people(ADMIN, ADMIN, r#"{"eq":[{"field":"bonus"},{"value":1}]}"#);
+    assert_eq!(keys(&people.project(&row("u1", 10, 1), &me)), set(&["id", "name", "owner", "bonus", "note", "_version"]));
+    assert_eq!(keys(&people.project(&row("u1", 11, 1), &me)), set(&["id", "name", "owner", "note", "_version"]));
+    assert_eq!(keys(&people_bonus_hidden.project(&row("u1", 10, 1), &me)), set(&["id", "name", "owner", "note", "_version"]));
+    assert_eq!(keys(&people_bonus_hidden.project(&row("u1", 10, 2), &me)), set(&["id", "name", "owner", "_version"]));
+}
+
+#[test]
 fn has_field_read_rules_is_true_when_any_field_has_one() {
     assert!(!people("", "", "").has_field_read_rules());
     assert!(people("", "", ADMIN).has_field_read_rules());

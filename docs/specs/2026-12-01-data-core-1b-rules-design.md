@@ -86,7 +86,9 @@ collection({
 - A client filter never sees a hidden value. For a row where the field is hidden, the filter evaluates the field as null, in SQL and in memory. When the field's read rule names no field of the row and is false for the user, a filter that names the field is refused with `invalid_expression`.
 - The client row type marks a field with a read rule as optional (`field?: T`).
 - A change of a row that changes whether a field is visible to a subscriber gives that subscriber an `update` frame, even when no visible value changed.
+- A write that changes only fields that a subscriber cannot read gives that subscriber no frame. The server compares the visible rows without `_version`, on the in-memory path and in the fingerprint of a dependent collection. The subscriber's copy then keeps an older `_version` until a later visible change sends the current one. A collection with no field read rule keeps the old behaviour: each write of a visible row is an `update`.
 - An `update` frame carries the whole visible row. The client replaces its copy, so a key that is absent in the frame is removed.
+- The server builds the filter that it runs: each field with a read rule becomes "the field when its rule is true, else null" (a `masked` operand that has no JSON form; a client filter that holds one is refused). There is no server-side sort, so a hidden value cannot change an order.
 
 ### Field write rule
 

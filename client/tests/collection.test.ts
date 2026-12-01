@@ -43,6 +43,10 @@ describe('ferrobaseCollection', () => {
         return createCollection(ferrobaseCollection({ connection: connectionFor(userId), package: 'kinds', collection: kinds.things }))
     }
 
+    function cardsFor(userId: string) {
+        return createCollection(ferrobaseCollection({ connection: connectionFor(userId), package: 'kinds', collection: kinds.cards }))
+    }
+
     function everything(notes: ReturnType<typeof notesFor>) {
         return createLiveQueryCollection((q) => q.from({ note: notes }))
     }
@@ -452,6 +456,47 @@ describe('ferrobaseCollection', () => {
         expect(second.meta).toEqual({})
         expect(local.boxes.compiled.fields.tags?.default).toEqual([])
         expect(local.boxes.compiled.fields.meta?.default).toEqual({})
+    })
+
+    it('an update frame replaces the row: a field that becomes hidden leaves the live row, and one that becomes visible enters it', async () => {
+        const alice = cardsFor('alice')
+        const bob = cardsFor('bob')
+        const alicesView = createLiveQueryCollection((q) => q.from({ card: alice }))
+        const bobsView = createLiveQueryCollection((q) => q.from({ card: bob }))
+        await alicesView.preload()
+        await bobsView.preload()
+
+        await alice.insert({ id: 'c1', title: 'Card', owner: 'alice', note: 'mine' }).isPersisted.promise
+        await waitFor(() => bobsView.toArray.length === 1, 'bob to see the card')
+        expect(alicesView.toArray[0]).toMatchObject({ note: 'mine' })
+        expect('note' in (bobsView.toArray[0] ?? {})).toBe(false)
+
+        await alice.update('c1', (draft) => {
+            draft.owner = 'bob'
+        }).isPersisted.promise
+        await waitFor(() => bobsView.toArray[0]?.note === 'mine', 'bob to gain the note')
+        await waitFor(() => alicesView.toArray[0]?.owner === 'bob', 'alice to see the new owner')
+        // TanStack DB's virtual keys start with `$`.
+        expect(Object.keys(alicesView.toArray[0] ?? {}).filter((key) => !key.startsWith('$')).sort()).toEqual(['_version', 'id', 'owner', 'title'])
+    })
+
+    it('treats a field with a read rule as optional: an insert and an update without it pass the local checks', async () => {
+        const alice = cardsFor('alice')
+        const bob = cardsFor('bob')
+        const bobsView = createLiveQueryCollection((q) => q.from({ card: bob }))
+        await bobsView.preload()
+        await alice.insert({ id: 'c1', title: 'Card', owner: 'alice', note: 'mine' }).isPersisted.promise
+        await waitFor(() => bobsView.toArray.length === 1, 'bob to see the card')
+
+        // Bob's row lacks `note`: his update must not put it back, also not as null.
+        const update = bob.update('c1', (draft) => {
+            draft.title = 'Renamed'
+        })
+        expect('note' in (bobsView.toArray[0] ?? {})).toBe(false)
+        await update.isPersisted.promise
+        expect(written.at(-1)).toEqual([{ op: 'update', collection: 'kinds/cards', id: 'c1', set: { title: 'Renamed' } }])
+        await bob.insert({ id: 'c2', title: 'Other', owner: 'bob' }).isPersisted.promise
+        await waitFor(() => bobsView.toArray.length === 2 && bobsView.toArray.every((card) => card.title !== 'Card'), 'bob to see both cards')
     })
 
     it('reads the own users row with its role through the typed core collection, addressed by its name', async () => {

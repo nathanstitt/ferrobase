@@ -6,7 +6,7 @@ use serde::{Deserialize, Deserializer};
 
 use crate::{
     database::normalize_value,
-    expr::Expr,
+    expr::{Expr, ExprError},
     names::{CollectionName, NameError, PackageName, short_name_ok},
     rule::{RowRule, parse_field_rule, parse_row_rule},
     scalar::{Row, User, Value, value_problem},
@@ -309,21 +309,76 @@ impl Collection {
             .collect()
     }
 
-    /// A copy of `row` without the fields that `user` may not read. A key that is not a field of the
-    /// collection stays: `_version` is a key of a stored row and is kept.
+    /// The row as `user` may see it: the fields of the collection that `user` may read (`visible_fields`),
+    /// and `_version`. Every other key is dropped, also one that is not a field of the collection.
     ///
     /// Give it the FULL row. The rules run on the row as given, so a row that was projected already, or that
     /// lacks fields, can give other answers: a missing field reads as null, as in `Expr::eval`. It does not
     /// panic for such a row; it is idempotent only when no rule reads a field that an earlier projection removed.
     #[must_use]
     pub fn project(&self, row: &Row, user: &User) -> Row {
-        let mut projected = row.clone();
+        let mut projected = Row::new();
         for (name, field) in &self.fields {
-            if name != "id" && field.read.as_ref().is_some_and(|rule| !rule.eval(row, user)) {
-                projected.remove(name);
+            if let Some(value) = row.get(name)
+                && (name == "id" || field.read.as_ref().is_none_or(|rule| rule.eval(row, user)))
+            {
+                projected.insert(name.clone(), value.clone());
             }
         }
+        if let Some(version) = row.get("_version") {
+            projected.insert("_version".into(), version.clone());
+        }
         projected
+    }
+
+    /// The filter as it must run for a client: each reference to a field with a read rule becomes an
+    /// `Expr::Masked` operand, which reads the field when its rule is true for the row and the user, and
+    /// null when it is not. So a filter never sees a hidden value, in SQL and in memory. The read rule
+    /// itself is not masked: it sees the real values. A filter that names no field with a read rule comes
+    /// back unchanged. Give it a filter that `check_filter` accepted.
+    #[must_use]
+    pub fn masked_filter(&self, filter: &Expr) -> Expr {
+        let masks = |name: &str| self.fields.get(name).is_some_and(|field| field.read.is_some());
+        if !filter.row_fields().into_iter().any(masks) {
+            return filter.clone();
+        }
+        self.mask(filter)
+    }
+
+    fn mask(&self, expr: &Expr) -> Expr {
+        let boxed = |inner: &Expr| Box::new(self.mask(inner));
+        match expr {
+            Expr::Field(name) => match self.fields.get(name).and_then(|field| field.read.as_ref()) {
+                Some(rule) => Expr::Masked { field: name.clone(), rule: Box::new(rule.clone()) },
+                None => expr.clone(),
+            },
+            Expr::User(_) | Expr::Value(_) | Expr::Masked { .. } => expr.clone(),
+            Expr::Eq(a, b) => Expr::Eq(boxed(a), boxed(b)),
+            Expr::Ne(a, b) => Expr::Ne(boxed(a), boxed(b)),
+            Expr::Lt(a, b) => Expr::Lt(boxed(a), boxed(b)),
+            Expr::Lte(a, b) => Expr::Lte(boxed(a), boxed(b)),
+            Expr::Gt(a, b) => Expr::Gt(boxed(a), boxed(b)),
+            Expr::Gte(a, b) => Expr::Gte(boxed(a), boxed(b)),
+            Expr::In(a, literals) => Expr::In(boxed(a), literals.clone()),
+            Expr::And(items) => Expr::And(items.iter().map(|item| self.mask(item)).collect()),
+            Expr::Or(items) => Expr::Or(items.iter().map(|item| self.mask(item)).collect()),
+            Expr::Not(inner) => Expr::Not(boxed(inner)),
+        }
+    }
+
+    /// Checks a client filter for `user`: `Expr::check` against the fields with no user values, and no
+    /// field that is hidden from `user` in every row (`statically_hidden`). The error names the field
+    /// and nothing of a row.
+    ///
+    /// # Errors
+    ///
+    /// The first problem found.
+    pub fn check_filter(&self, filter: &Expr, user: &User) -> Result<(), ExprError> {
+        filter.check(&self.fields, false)?;
+        match filter.row_fields().into_iter().find(|name| self.statically_hidden(name, user)) {
+            Some(field) => Err(ExprError::HiddenField { field: field.to_string() }),
+            None => Ok(()),
+        }
     }
 
     /// True when `field` has a read rule that names no field of the row (it reads only the user and

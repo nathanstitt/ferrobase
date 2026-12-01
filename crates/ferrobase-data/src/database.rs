@@ -158,7 +158,7 @@ pub enum QueryError {
     /// The schema has no collection of this name.
     #[error("unknown collection \"{0}\"")]
     UnknownCollection(CollectionName),
-    /// The filter does not pass `Expr::check` for the collection.
+    /// The filter does not pass `Collection::check_filter` for the collection and the user.
     #[error("invalid filter: {0}")]
     InvalidExpression(ExprError),
     /// The query of a dependent collection has more than `limit` rows (`MAX_DEPENDENT_ROWS`); the
@@ -946,6 +946,15 @@ fn select_rows(
     Ok(out)
 }
 
+/// The rows as `user` may see them (`Collection::project`). A collection with no field read rule gives
+/// its rows as they are, with no copy.
+fn projected(collection: &Collection, user: &User, rows: Vec<Row>) -> Vec<Row> {
+    if !collection.has_field_read_rules() {
+        return rows;
+    }
+    rows.iter().map(|row| collection.project(row, user)).collect()
+}
+
 fn read_seq(conn: &Connection) -> Result<u64, QueryError> {
     let seq: i64 = conn.query_row("SELECT value FROM _meta WHERE key = 'seq'", [], |r| r.get(0)).map_err(storage)?;
     u64::try_from(seq).map_err(|e| storage(format!("the sequence number {seq} is out of range: {e}")))
@@ -1042,7 +1051,8 @@ impl Database {
     }
 
     /// The read rule and the filter of a query as one condition over the table aliased [`ROW_ALIAS`],
-    /// with its values; one code path for a pure rule and for a rule with `exists`.
+    /// with its values; one code path for a pure rule and for a rule with `exists`. The filter is masked
+    /// (`Collection::masked_filter`) here, so that no caller can let a filter see a hidden value.
     fn condition(
         &self,
         user: &User,
@@ -1051,15 +1061,16 @@ impl Database {
     ) -> Result<(&Collection, String, Vec<Scalar>), QueryError> {
         let definition = self.schema.collections.get(collection).ok_or_else(|| QueryError::UnknownCollection(collection.clone()))?;
         if let Some(filter) = filter {
-            filter.check(&definition.fields, false).map_err(QueryError::InvalidExpression)?;
+            definition.check_filter(filter, user).map_err(QueryError::InvalidExpression)?;
         }
         let (mut sql, mut params) = match &definition.rules.read {
             Some(rule) => rule.to_sql(&self.schema, collection, user),
             None => ("(0)".to_string(), Vec::new()),
         };
         if let Some(filter) = filter {
-            // `check` passed, so the tree has the shape that `condition_sql` needs.
-            let filter_sql = filter.condition_sql(user, &Columns::Alias(ROW_ALIAS));
+            // `check_filter` passed, so the tree has the shape that `condition_sql` needs. The filter sees
+            // a field that is hidden from the user as null; the read rule above sees the real values.
+            let filter_sql = definition.masked_filter(filter).condition_sql(user, &Columns::Alias(ROW_ALIAS));
             sql = format!("({sql}) AND ({})", filter_sql.text);
             params.extend(filter_sql.params);
         }
@@ -1067,12 +1078,14 @@ impl Database {
     }
 
     /// The rows of `collection` that the read rule lets `user` see and that match `filter`, with the
-    /// sequence number that they include. A collection without a read rule gives no rows. A read rule
+    /// sequence number that they include. Each row is projected for `user` (`Collection::project`): it
+    /// lacks the fields that `user` may not read, and `filter` sees such a field as null. A filter that
+    /// names a field that `user` can read in no row is refused. A collection without a read rule gives no rows. A read rule
     /// with `exists` reads the other collections in the same read transaction as the rows and `seq`.
     ///
     /// # Errors
     ///
-    /// An unknown collection, a filter that `Expr::check` refuses, more than [`MAX_DEPENDENT_ROWS`] rows
+    /// An unknown collection, a filter that `Collection::check_filter` refuses, more than [`MAX_DEPENDENT_ROWS`] rows
     /// of a dependent collection (`QueryError::TooManyRows`), or a SQLite failure.
     pub fn query(&self, user: &User, collection: &CollectionName, filter: Option<&Expr>) -> Result<Snapshot, QueryError> {
         let (definition, condition, params) = self.condition(user, collection, filter)?;
@@ -1083,7 +1096,7 @@ impl Database {
             // The first read of the transaction fixes its snapshot; the rows come from the same one.
             let seq = read_seq(conn)?;
             let rows = select_rows(conn, collection, definition, &condition, &params, limit)?;
-            Ok(Snapshot { rows, seq })
+            Ok(Snapshot { rows: projected(definition, user, rows), seq })
         })?;
         if dependent && snapshot.rows.len() > MAX_DEPENDENT_ROWS {
             tracing::debug!(collection = %collection, dependent, limit = MAX_DEPENDENT_ROWS, "a query has too many rows");
@@ -1096,12 +1109,12 @@ impl Database {
     /// The rows among `ids` that the read rule lets `user` see and that match `filter`, with the
     /// sequence number that they include: `query` restricted to `ids`, for the change feed. An id
     /// that does not exist or that the user cannot see gives no row; an id given twice gives its row
-    /// once. The ids are bound in statements of at most 500, all in one read transaction; an empty
+    /// once. The rows are projected and the filter masked as in `query`. The ids are bound in statements of at most 500, all in one read transaction; an empty
     /// list gives no rows and the current sequence number. There is no row limit: `ids` bounds the result.
     ///
     /// # Errors
     ///
-    /// An unknown collection, a filter that `Expr::check` refuses, or a SQLite failure.
+    /// An unknown collection, a filter that `Collection::check_filter` refuses, or a SQLite failure.
     pub fn query_ids(
         &self,
         user: &User,
@@ -1123,7 +1136,7 @@ impl Database {
                 chunk_params.extend(chunk.iter().map(|id| Scalar::Text(id.to_string())));
                 rows.extend(select_rows(conn, collection, definition, &chunk_condition, &chunk_params, None)?);
             }
-            Ok(Snapshot { rows, seq })
+            Ok(Snapshot { rows: projected(definition, user, rows), seq })
         })?;
         let dependent = self.schema.is_dependent(collection);
         tracing::debug!(collection = %collection, dependent, ids = unique.len(), rows = snapshot.rows.len(), seq = snapshot.seq, "id query");

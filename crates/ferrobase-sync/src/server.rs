@@ -27,9 +27,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use ferrobase_data::{
-    CollectionName, Commit, Database, Expr, MAX_DEPENDENT_ROWS, Op, QueryError, RowId, RowRule, Snapshot, User, UserId, Value,
-};
+use ferrobase_data::{CollectionName, Commit, Database, Expr, MAX_DEPENDENT_ROWS, Op, QueryError, RowId, Snapshot, User, UserId, Value};
 use tokio::sync::{
     mpsc::{self, error::TrySendError},
     oneshot,
@@ -37,7 +35,7 @@ use tokio::sync::{
 use tracing::{Instrument, Span, field::Empty};
 
 use crate::{
-    matching::{changed_ids, diff, event_for, fingerprint, id_of, row_as_sent},
+    matching::{changed_ids, diff, event_for, fingerprint, id_of},
     protocol::{ClientMessage, ErrorBody, Event, ServerMessage, collection_name, parse_failure},
 };
 
@@ -184,9 +182,10 @@ fn origin_allowed(origin: &str) -> bool {
 
 /// How a subscription follows the commits.
 enum Tracking {
-    /// A collection whose read rule has no `exists`: `event_for` decides each change in memory with
-    /// this read rule (a pure one).
-    InMemory { read_rule: Option<Expr> },
+    /// A collection whose read rule has no `exists`: `event_for` decides each change in memory with the
+    /// collection's read rule (a pure one) and this filter: the client's filter MASKED for the
+    /// collection's field read rules (`Collection::masked_filter`), so that it never sees a hidden value.
+    InMemory { masked_filter: Option<Expr> },
     /// A dependent collection: the rows are queried again after each commit that can change them.
     /// `sent` holds the id of each row that the client holds, with the `fingerprint` of the row as
     /// sent; `MAX_DEPENDENT_ROWS` bounds it.
@@ -195,6 +194,7 @@ enum Tracking {
 
 struct Subscription {
     collection: CollectionName,
+    /// The client's filter as it came. `Database::query` and `query_ids` mask it themselves.
     filter: Option<Expr>,
     tracking: Tracking,
     /// The client's rows for this subscription include every commit up to this sequence number, so a
@@ -415,7 +415,7 @@ impl Connection {
             }
         };
         let dependent = database.schema().is_dependent(&collection);
-        let read_rule = definition.rules.read.as_ref().and_then(RowRule::pure).cloned();
+        let definition = definition.clone();
         let user = session.user.clone();
         let (query_collection, query_filter) = (collection.clone(), filter.clone());
         let snapshot = blocking(move || database.query(&user, &query_collection, query_filter.as_ref())).await;
@@ -434,12 +434,13 @@ impl Connection {
         let span = Span::current();
         span.record("rows", snapshot.rows.len());
         span.record("seq", snapshot.seq);
-        let rows: Vec<_> = snapshot.rows.into_iter().map(row_as_sent).collect();
+        // The query projected the rows for the user, and refused a filter on a field that the user can read in no row.
+        let rows = snapshot.rows;
         let tracking = if dependent {
             // A rule with exists is never evaluated in memory: the feed queries the rows again.
-            Tracking::Queried { sent: rows.iter().map(|row| (id_of(row), fingerprint(row))).collect() }
+            Tracking::Queried { sent: rows.iter().map(|row| (id_of(row), fingerprint(&definition, row))).collect() }
         } else {
-            Tracking::InMemory { read_rule }
+            Tracking::InMemory { masked_filter: filter.as_ref().map(|filter| definition.masked_filter(filter)) }
         };
         session.subscriptions.insert(id.clone(), Subscription { collection, filter, tracking, synced_seq: snapshot.seq });
         vec![ServerMessage::Snapshot { sub: id, rows, seq: snapshot.seq }]
@@ -502,20 +503,16 @@ impl Connection {
             if commit.seq <= subscription.synced_seq {
                 continue;
             }
+            // The schema does not change while the server runs, and `subscribe` found the collection in it.
+            let Some(definition) = database.schema().collections.get(&subscription.collection) else { continue };
             match &mut subscription.tracking {
-                Tracking::InMemory { read_rule } => {
+                Tracking::InMemory { masked_filter } => {
                     for change in commit.changes.iter().filter(|change| change.collection == subscription.collection) {
-                        let Some((event, row, row_id)) = event_for(read_rule.as_ref(), subscription.filter.as_ref(), user, change) else {
+                        let Some((event, row, row_id)) = event_for(definition, masked_filter.as_ref(), user, change) else {
                             continue;
                         };
                         let id_for_delete = (event == Event::Delete).then_some(row_id);
-                        out.push(ServerMessage::Change {
-                            sub: id.clone(),
-                            seq: commit.seq,
-                            event,
-                            row: row.map(row_as_sent),
-                            id: id_for_delete,
-                        });
+                        out.push(ServerMessage::Change { sub: id.clone(), seq: commit.seq, event, row, id: id_for_delete });
                     }
                 }
                 Tracking::Queried { sent } => {
@@ -596,7 +593,10 @@ async fn follow(
     };
     let rows = snapshot.rows.len();
     let mut frames = Vec::new();
-    let counts = diff(sub, seq, sent, snapshot.rows, scope.as_ref(), &mut frames);
+    let Some(definition) = query.database.schema().collections.get(query.collection) else {
+        return Err(end_with(query.collection, kind, "unknown_collection", format!("unknown collection \"{}\"", query.collection)));
+    };
+    let counts = diff(definition, sub, seq, sent, snapshot.rows, scope.as_ref(), &mut frames);
     // An id query has no row limit: rows that enter one by one can take the subscription past it.
     if sent.len() > MAX_DEPENDENT_ROWS {
         let failure = QueryError::TooManyRows { limit: MAX_DEPENDENT_ROWS };

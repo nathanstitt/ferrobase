@@ -4,7 +4,14 @@
 //! a `STRICT` table and read back through `Value::from_stored`, the conversion of snapshots and of the
 //! change feed. The SQL runs on the same stored row. The trees hold `in` with mixed literals and nulls, and the
 //! user values `id` and `role`.
-use ferrobase_data::{CollectionName, Expr, FieldType, OnDelete, Row, Scalar, User, Value};
+//!
+//! A client filter on a collection with field read rules is evaluated on the masked row: a field that
+//! its read rule hides from the user reads as null. `Collection::masked_filter` gives the tree that does
+//! this in both evaluators; the properties below check it against SQLite and against a model that masks
+//! the row first.
+use std::collections::BTreeMap;
+
+use ferrobase_data::{Collection, CollectionName, Expr, Field, FieldType, OnDelete, Row, Rules, Scalar, User, Value};
 use proptest::prelude::*;
 
 /// The columns: text, int, real, bool, date, enum, and two relations. Each is nullable or not at random.
@@ -89,14 +96,17 @@ fn scalar() -> impl Strategy<Value = Scalar> {
     ]
 }
 
-fn operand() -> impl Strategy<Value = Expr> {
+/// An operand: a field, a literal, and with `allow_user` (a rule) a user value; a filter has none.
+fn operand(allow_user: bool) -> BoxedStrategy<Expr> {
+    let user = if allow_user { 1 } else { 0 };
     prop_oneof![
         3 => proptest::sample::select(FIELDS).prop_map(|f| Expr::Field(f.to_string())),
-        1 => Just(Expr::User("id".to_string())),
-        1 => Just(Expr::User("role".to_string())),
+        user => Just(Expr::User("id".to_string())),
+        user => Just(Expr::User("role".to_string())),
         2 => scalar().prop_map(Expr::Value),
         1 => Just(Expr::Value(Scalar::Null)),
     ]
+    .boxed()
 }
 
 fn comparison(op: u8, a: Expr, b: Expr) -> Expr {
@@ -118,7 +128,12 @@ fn in_list() -> impl Strategy<Value = Expr> {
 }
 
 fn expr() -> impl Strategy<Value = Expr> {
-    let comparisons = (operand(), operand(), 0u8..6).prop_map(|(a, b, op)| comparison(op, a, b));
+    tree(true)
+}
+
+/// A tree of comparisons and `in` under and/or/not; with `allow_user`, its operands can be user values.
+fn tree(allow_user: bool) -> impl Strategy<Value = Expr> {
+    let comparisons = (operand(allow_user), operand(allow_user), 0u8..6).prop_map(|(a, b, op)| comparison(op, a, b));
     let leaf = prop_oneof![3 => comparisons, 1 => in_list()];
     leaf.prop_recursive(3, 16, 3, |inner| {
         prop_oneof![
@@ -201,8 +216,8 @@ fn ddl(nullable: &[bool]) -> String {
     )
 }
 
-/// The value that `eval` and SQLite give for `expr` on the table's stored row. Panics when the SQL gives NULL.
-fn both(expr: &Expr, table: &Table) -> (bool, bool) {
+/// The table in a new database, and its row as stored and read back through `Value::from_stored`.
+fn stored(table: &Table) -> (rusqlite::Connection, Row) {
     let db = rusqlite::Connection::open_in_memory().unwrap();
     db.execute_batch(&ddl(&table.nullable)).unwrap();
     db.execute("INSERT INTO x VALUES (?, ?, ?, ?, ?, ?, ?, ?)", rusqlite::params_from_iter(&table.cells)).unwrap();
@@ -218,13 +233,62 @@ fn both(expr: &Expr, table: &Table) -> (bool, bool) {
                 .collect())
         })
         .unwrap();
-    let user = User { id: table.user.as_str().into(), role: table.role.clone() };
-    let (sql, params) = expr.to_sql(&user);
-    let from_sqlite: Option<i64> =
+    (db, row)
+}
+
+fn user_of(table: &Table) -> User {
+    User { id: table.user.as_str().into(), role: table.role.clone() }
+}
+
+/// What SQLite gives for `expr` on the one row of `db`. Panics when the SQL gives NULL or another value than 0 or 1.
+fn from_sqlite(db: &rusqlite::Connection, expr: &Expr, user: &User) -> bool {
+    let (sql, params) = expr.to_sql(user);
+    let answer: Option<i64> =
         db.query_row(&format!("SELECT {sql} FROM x"), rusqlite::params_from_iter(params.iter()), |row| row.get(0)).unwrap();
-    let from_sqlite = from_sqlite.unwrap_or_else(|| panic!("the SQL gave NULL: {sql}"));
-    assert!(from_sqlite == 0 || from_sqlite == 1, "the SQL gave {from_sqlite}: {sql}");
-    (expr.eval(&row, &user), from_sqlite == 1)
+    let answer = answer.unwrap_or_else(|| panic!("the SQL gave NULL: {sql}"));
+    assert!(answer == 0 || answer == 1, "the SQL gave {answer}: {sql}");
+    answer == 1
+}
+
+/// The value that `eval` and SQLite give for `expr` on the table's stored row. Panics when the SQL gives NULL.
+fn both(expr: &Expr, table: &Table) -> (bool, bool) {
+    let (db, row) = stored(table);
+    let user = user_of(table);
+    (expr.eval(&row, &user), from_sqlite(&db, expr, &user))
+}
+
+/// A read rule for `column`: any rule tree (over the user and the other columns), or a comparison of the column itself.
+fn read_rule(column: &'static str) -> BoxedStrategy<Expr> {
+    prop_oneof![
+        3 => tree(true),
+        1 => (scalar(), 0u8..6).prop_map(move |(value, op)| comparison(op, Expr::Field(column.to_string()), Expr::Value(value))),
+        1 => proptest::sample::select(ROLES).prop_map(|role| comparison(0, Expr::User("role".into()), Expr::Value(Scalar::Text(role.into())))),
+    ]
+    .boxed()
+}
+
+/// A read rule or none for each column of `FIELDS`, in order.
+fn read_rules() -> impl Strategy<Value = Vec<Option<Expr>>> {
+    FIELDS.iter().map(|column| proptest::option::weighted(0.6, read_rule(column))).collect::<Vec<_>>()
+}
+
+/// A collection with the columns of `FIELDS` and these read rules.
+fn collection(rules: &[Option<Expr>]) -> Collection {
+    let fields: BTreeMap<String, Field> = FIELDS
+        .iter()
+        .zip(rules)
+        .map(|(column, read)| {
+            let field = Field { field_type: field_type(column), required: false, default: None, read: read.clone(), write: None };
+            (column.to_string(), field)
+        })
+        .collect();
+    Collection { fields, indexes: Vec::new(), rules: Rules::default() }
+}
+
+/// The model of a masked row: each field that the user may not read is null.
+fn masked_row(collection: &Collection, row: &Row, user: &User) -> Row {
+    let visible = collection.visible_fields(row, user);
+    row.iter().map(|(name, value)| (name.clone(), if visible.contains(name.as_str()) { value.clone() } else { Value::Null })).collect()
 }
 
 proptest! {
@@ -233,6 +297,55 @@ proptest! {
     fn eval_agrees_with_sqlite(expr in expr(), table in table()) {
         let (from_eval, from_sqlite) = both(&expr, &table);
         prop_assert_eq!(from_sqlite, from_eval, "expr: {:?}", expr);
+    }
+
+    /// Review focus 5: a filter sees a hidden field as null, in SQL and in memory. The masked filter gives
+    /// one answer in SQLite and in `eval`, and it is the answer of the plain filter on the masked row.
+    #[test]
+    fn a_masked_filter_agrees_with_sqlite_and_with_the_filter_on_the_masked_row(
+        filter in tree(false),
+        rules in read_rules(),
+        table in table(),
+    ) {
+        let collection = collection(&rules);
+        let masked = collection.masked_filter(&filter);
+        let (db, row) = stored(&table);
+        let user = user_of(&table);
+        let in_memory = masked.eval(&row, &user);
+        prop_assert_eq!(from_sqlite(&db, &masked, &user), in_memory, "masked: {:?}", masked);
+        prop_assert_eq!(in_memory, filter.eval(&masked_row(&collection, &row, &user), &user), "masked: {:?}", masked);
+    }
+
+    /// Review focus 1: a filter cannot probe a hidden value. Two rows that differ only in a field that is
+    /// hidden in both give the same answer to any filter, in SQLite and in memory. The field's value must
+    /// be read by no OTHER field's read rule: rules see real values (spec section 4), so such a rule can
+    /// show or hide that other field, and a filter on it can then tell the rows apart. That is the
+    /// schema author's rule, not a filter that sees a hidden value.
+    #[test]
+    fn two_rows_that_differ_only_in_a_hidden_field_give_one_answer_to_any_filter(
+        filter in tree(false),
+        rules in read_rules(),
+        table in table(),
+        other in table(),
+        column in 0usize..8,
+    ) {
+        let collection = collection(&rules);
+        let masked = collection.masked_filter(&filter);
+        let mut second = table.clone();
+        // A column that cannot hold null keeps a value.
+        if table.nullable[column] || !matches!(other.cells[column], Scalar::Null) {
+            second.cells[column] = other.cells[column].clone();
+        }
+        let ((db, row), (second_db, second_row)) = (stored(&table), stored(&second));
+        let user = user_of(&table);
+        let hidden = |row: &Row| !collection.visible_fields(row, &user).contains(FIELDS[column]);
+        let read_by_another_rule = rules.iter().enumerate().any(|(index, rule)| {
+            index != column && rule.as_ref().is_some_and(|rule| rule.row_fields().contains(FIELDS[column]))
+        });
+        if !read_by_another_rule && hidden(&row) && hidden(&second_row) {
+            prop_assert_eq!(masked.eval(&row, &user), masked.eval(&second_row, &user), "masked: {:?}", masked);
+            prop_assert_eq!(from_sqlite(&db, &masked, &user), from_sqlite(&second_db, &masked, &user), "masked: {:?}", masked);
+        }
     }
 
     /// `in` is the `or` of an `eq` with each literal, in both evaluators; its negation is the plain negation.

@@ -1,12 +1,18 @@
 //! Which events a commit gives one subscription. For a collection whose read rule has no `exists`,
 //! `event_for` decides each change in memory. For a dependent collection the server queries the rows
 //! again, and `diff` compares them with what the client holds.
+//!
+//! A row goes to a user projected (`Collection::project`): without the fields that the user may not
+//! read. Both paths compare rows by their VISIBLE CONTENT: for a collection with field read rules, the
+//! projected row without `_version`, so that a write that changes only fields the user cannot read sends
+//! that user nothing (its copy then keeps an older `_version`). For a collection without field read
+//! rules, the whole row with `_version`, as before: every write of a visible row is an update.
 use std::{
     collections::{BTreeMap, BTreeSet},
     hash::{DefaultHasher, Hasher},
 };
 
-use ferrobase_data::{Change, CollectionName, Commit, Expr, OldRow, Row, RowId, User, Value};
+use ferrobase_data::{Change, Collection, CollectionName, Commit, Expr, OldRow, Row, RowId, RowRule, User, Value};
 
 use crate::protocol::{Event, ServerMessage};
 
@@ -23,10 +29,16 @@ pub(crate) fn id_of(row: &Row) -> RowId {
     }
 }
 
-/// The event that `change` makes for a subscription with this read rule and filter, with the row
-/// to send (for an insert or an update) and the row's `id`; `None` when the subscription does not see it.
+/// The event that `change` makes for a subscription to `collection` (whose read rule must be pure) with
+/// this filter, with the row to send (for an insert or an update, projected for `user` by `row_as_sent`)
+/// and the row's `id`; `None` when the subscription does not see it, and when the row stays visible and
+/// its visible content (see the module) does not change. `filter` must be the MASKED filter
+/// (`Collection::masked_filter`): it is evaluated on the full rows and must not see a hidden value; the
+/// read rule sees the real values.
 #[must_use]
-pub fn event_for(read_rule: Option<&Expr>, filter: Option<&Expr>, user: &User, change: &Change) -> Option<(Event, Option<Row>, RowId)> {
+pub fn event_for(collection: &Collection, filter: Option<&Expr>, user: &User, change: &Change) -> Option<(Event, Option<Row>, RowId)> {
+    let read_rule = collection.rules.read.as_ref().and_then(RowRule::pure);
+    let sent = |row: &Row| Some(row_as_sent(collection, user, row));
     let after = change.new.as_ref().filter(|row| visible(read_rule, filter, user, row));
     let before = match &change.old {
         OldRow::Absent => false,
@@ -39,32 +51,53 @@ pub fn event_for(read_rule: Option<&Expr>, filter: Option<&Expr>, user: &User, c
             // subscriber that cannot read the row only that a row with this id existed and is gone.
             read_rule?;
             return Some(match after {
-                Some(row) => (Event::Update, Some(row.clone()), id_of(row)),
+                Some(row) => (Event::Update, sent(row), id_of(row)),
                 None => (Event::Delete, None, id.clone()),
             });
         }
     };
     match (before, after) {
-        (false, Some(row)) => Some((Event::Insert, Some(row.clone()), id_of(row))),
-        (true, Some(row)) => Some((Event::Update, Some(row.clone()), id_of(row))),
+        (false, Some(row)) => Some((Event::Insert, sent(row), id_of(row))),
+        (true, Some(row)) => {
+            if !collection.has_field_read_rules() {
+                return Some((Event::Update, Some(row.clone()), id_of(row)));
+            }
+            let new = row_as_sent(collection, user, row);
+            let old = change.old.row().map(|old| row_as_sent(collection, user, old));
+            if old.is_some_and(|old| same_visible_content(&old, &new)) {
+                return None;
+            }
+            Some((Event::Update, Some(new), id_of(row)))
+        }
         (true, None) => change.old.row().map(|row| (Event::Delete, None, id_of(row))),
         (false, None) => None,
     }
 }
 
-/// A database row as it goes to a client: every snapshot row, every row of a `diff` and every
-/// fingerprint goes through this one function. Today it is the row as stored.
-#[must_use]
-pub fn row_as_sent(row: Row) -> Row {
-    row
+/// True when two projected rows are equal apart from `_version`.
+fn same_visible_content(a: &Row, b: &Row) -> bool {
+    fn content(row: &Row) -> impl Iterator<Item = (&String, &Value)> {
+        row.iter().filter(|(key, _)| key.as_str() != "_version")
+    }
+    content(a).eq(content(b))
 }
 
-/// A 64-bit hash of a row as sent: of its JSON text, which has every key and value (`_version` too), in
-/// key order (a `Row` is sorted). The hasher is `DefaultHasher::new()`: SipHash with fixed keys, so equal
-/// rows give equal fingerprints for the life of the process, which is as long as a fingerprint lives.
-/// Two different rows give the same fingerprint with a chance of about 2^-64; the update is then lost.
+/// The row of a change as it goes to `user` in a `change` frame of the in-memory path: projected
+/// (`Collection::project`). Give it the FULL row of the commit. A collection with no field read rule
+/// gives the row as it is. The rows of `Database::query` and `Database::query_ids` (snapshots and the
+/// `diff` of a dependent collection) are projected by the data layer and do not go through this.
 #[must_use]
-pub fn fingerprint(row: &Row) -> u64 {
+pub fn row_as_sent(collection: &Collection, user: &User, row: &Row) -> Row {
+    if collection.has_field_read_rules() { collection.project(row, user) } else { row.clone() }
+}
+
+/// A 64-bit hash of the visible content of a row as sent (see the module): of its JSON text, which has
+/// every key and value in key order (a `Row` is sorted), and `_version` only when `collection` has no
+/// field read rule. The hasher is `DefaultHasher::new()`: SipHash with fixed keys, so equal rows give
+/// equal fingerprints for the life of the process, which is as long as a fingerprint lives. Two different
+/// rows give the same fingerprint with a chance of about 2^-64; the update is then lost.
+#[must_use]
+pub fn fingerprint(collection: &Collection, row: &Row) -> u64 {
     struct HashWriter<'a>(&'a mut DefaultHasher);
     impl std::io::Write for HashWriter<'_> {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -76,9 +109,16 @@ pub fn fingerprint(row: &Row) -> u64 {
         }
     }
     let mut hasher = DefaultHasher::new();
+    let without_version;
+    let content = if collection.has_field_read_rules() && row.contains_key("_version") {
+        without_version = row.iter().filter(|(key, _)| key.as_str() != "_version").map(|(k, v)| (k.clone(), v.clone())).collect::<Row>();
+        &without_version
+    } else {
+        row
+    };
     // A row that does not serialize cannot be sent either (the connection then closes), so the hash
     // of what was written before the failure is enough.
-    if serde_json::to_writer(HashWriter(&mut hasher), row).is_err() {
+    if serde_json::to_writer(HashWriter(&mut hasher), content).is_err() {
         hasher.write_u8(0xff);
     }
     hasher.finish()
@@ -111,13 +151,14 @@ pub struct DiffCounts {
     pub deletes: usize,
 }
 
-/// Compares the result of a query with `sent` (the ids that the client holds, with the fingerprint of
-/// each row as sent), pushes the `change` frames for subscription `sub` with sequence number `seq` to
+/// Compares the result of a query of `collection` (rows that the query projected already) with `sent`
+/// (the ids that the client holds, with the `fingerprint` of each row as sent), pushes the `change` frames for subscription `sub` with sequence number `seq` to
 /// `out`, and updates `sent`. An id of `rows` that `sent` lacks is an `insert`; one whose fingerprint
 /// differs is an `update`. A held id that `rows` lacks is a `delete`: among all held ids when `scope` is
 /// `None` (`rows` is the whole subscription), or among `scope` only (`rows` is the result of an id query
 /// for those ids).
 pub fn diff(
+    collection: &Collection,
     sub: &str,
     seq: u64,
     sent: &mut BTreeMap<RowId, u64>,
@@ -128,9 +169,8 @@ pub fn diff(
     let mut counts = DiffCounts::default();
     let mut found = BTreeSet::new();
     for row in rows {
-        let row = row_as_sent(row);
         let id = id_of(&row);
-        let print = fingerprint(&row);
+        let print = fingerprint(collection, &row);
         found.insert(id.clone());
         let (event, count) = match sent.insert(id, print) {
             None => (Event::Insert, &mut counts.inserts),
@@ -167,8 +207,20 @@ mod tests {
         .into()
     }
 
-    fn read_rule() -> Expr {
-        serde_json::from_str(r#"{"or":[{"eq":[{"field":"private"},{"value":false}]},{"eq":[{"field":"owner"},{"user":"id"}]}]}"#).unwrap()
+    /// `notes/notes`: readable when not private or owned; with `salary_rule`, a `salary` field readable by the owner.
+    fn notes(read: bool, salary_rule: bool) -> Collection {
+        let rule = r#"{"or":[{"eq":[{"field":"private"},{"value":false}]},{"eq":[{"field":"owner"},{"user":"id"}]}]}"#;
+        let salary = if salary_rule { r#","read":{"eq":[{"field":"owner"},{"user":"id"}]}"# } else { "" };
+        let json = format!(
+            r#"{{"formatVersion":2,"collections":{{"notes":{{"fields":{{"title":{{"type":"text","required":false}},"private":{{"type":"bool","required":false}},"owner":{{"type":"text","required":false}},"salary":{{"type":"int","required":false{salary}}}}},"indexes":[],"rules":{{"read":{},"create":null,"update":null,"delete":null}}}}}}}}"#,
+            if read { rule } else { "null" }
+        );
+        let schema = ferrobase_data::Schema::from_compiled(&ferrobase_data::PackageName::parse("notes").unwrap(), &json).unwrap();
+        schema.collections[&CollectionName::parse("notes/notes").unwrap()].clone()
+    }
+
+    fn plain() -> Collection {
+        notes(true, false)
     }
 
     fn change(old: Option<Row>, new: Option<Row>) -> Change {
@@ -181,51 +233,81 @@ mod tests {
 
     #[test]
     fn a_new_visible_row_is_an_insert_and_a_new_hidden_row_is_nothing() {
-        let rule = read_rule();
-        let visible = event_for(Some(&rule), None, &bob(), &change(None, Some(note(false, "alice", "a"))));
+        let visible = event_for(&plain(), None, &bob(), &change(None, Some(note(false, "alice", "a"))));
         assert!(matches!(visible, Some((Event::Insert, Some(_), id)) if id == "n1"));
-        assert!(event_for(Some(&rule), None, &bob(), &change(None, Some(note(true, "alice", "a")))).is_none());
+        assert!(event_for(&plain(), None, &bob(), &change(None, Some(note(true, "alice", "a")))).is_none());
     }
 
     /// Review Focus 3.
     #[test]
     fn an_update_that_hides_a_row_is_a_delete_and_one_that_shows_it_is_an_insert() {
-        let rule = read_rule();
-        let hidden = event_for(Some(&rule), None, &bob(), &change(Some(note(false, "alice", "a")), Some(note(true, "alice", "a"))));
+        let hidden = event_for(&plain(), None, &bob(), &change(Some(note(false, "alice", "a")), Some(note(true, "alice", "a"))));
         assert!(matches!(hidden, Some((Event::Delete, None, id)) if id == "n1"));
-        let shown = event_for(Some(&rule), None, &bob(), &change(Some(note(true, "alice", "a")), Some(note(false, "alice", "a"))));
+        let shown = event_for(&plain(), None, &bob(), &change(Some(note(true, "alice", "a")), Some(note(false, "alice", "a"))));
         assert!(matches!(shown, Some((Event::Insert, Some(_), _))));
     }
 
     #[test]
     fn an_update_of_a_visible_row_is_an_update_and_of_a_hidden_row_is_nothing() {
-        let rule = read_rule();
-        let update = event_for(Some(&rule), None, &bob(), &change(Some(note(false, "alice", "a")), Some(note(false, "alice", "b"))));
+        let update = event_for(&plain(), None, &bob(), &change(Some(note(false, "alice", "a")), Some(note(false, "alice", "b"))));
         assert!(matches!(update, Some((Event::Update, Some(row), _)) if row["title"] == Value::Text("b".into())));
-        assert!(event_for(Some(&rule), None, &bob(), &change(Some(note(true, "alice", "a")), Some(note(true, "alice", "b")))).is_none());
+        assert!(event_for(&plain(), None, &bob(), &change(Some(note(true, "alice", "a")), Some(note(true, "alice", "b")))).is_none());
+    }
+
+    fn paid(owner: &str, salary: i64, version: i64) -> Row {
+        let mut row = note(false, owner, "a");
+        row.insert("salary".into(), Value::Int(salary));
+        row.insert("_version".into(), Value::Int(version));
+        row
+    }
+
+    #[test]
+    fn with_a_field_read_rule_a_change_of_a_hidden_field_only_is_nothing_and_a_frame_carries_the_projected_row() {
+        let ruled = notes(true, true);
+        let hidden_change = change(Some(paid("alice", 1, 1)), Some(paid("alice", 2, 2)));
+        assert!(event_for(&ruled, None, &bob(), &hidden_change).is_none());
+        let alice = User { id: "alice".into(), role: "member".into() };
+        let seen = event_for(&ruled, None, &alice, &hidden_change);
+        assert!(
+            matches!(&seen, Some((Event::Update, Some(row), _)) if row["salary"] == Value::Int(2) && row["_version"] == Value::Int(2)),
+            "{seen:?}"
+        );
+        // the owner moves to bob: bob gains the key with no other visible change
+        let moved = event_for(&ruled, None, &bob(), &change(Some(paid("alice", 1, 1)), Some(paid("bob", 1, 2))));
+        assert!(matches!(&moved, Some((Event::Update, Some(row), _)) if row["salary"] == Value::Int(1)), "{moved:?}");
+        let inserted = event_for(&ruled, None, &bob(), &change(None, Some(paid("alice", 1, 1))));
+        assert!(matches!(&inserted, Some((Event::Insert, Some(row), _)) if !row.contains_key("salary")), "{inserted:?}");
+        // without field read rules every write of a visible row is an update, as before
+        assert!(matches!(event_for(&plain(), None, &bob(), &hidden_change), Some((Event::Update, Some(_), _))));
+    }
+
+    #[test]
+    fn with_a_field_read_rule_the_fingerprint_leaves_out_the_version() {
+        let ruled = notes(true, true);
+        assert_eq!(fingerprint(&ruled, &titled("a", "x", 1)), fingerprint(&ruled, &titled("a", "x", 2)));
+        assert_ne!(fingerprint(&ruled, &titled("a", "x", 1)), fingerprint(&ruled, &titled("a", "y", 1)));
+        assert_ne!(fingerprint(&plain(), &titled("a", "x", 1)), fingerprint(&plain(), &titled("a", "x", 2)));
     }
 
     #[test]
     fn a_deleted_visible_row_is_a_delete() {
-        let rule = read_rule();
         assert!(matches!(
-            event_for(Some(&rule), None, &bob(), &change(Some(note(false, "alice", "a")), None)),
+            event_for(&plain(), None, &bob(), &change(Some(note(false, "alice", "a")), None)),
             Some((Event::Delete, None, _))
         ));
     }
 
     #[test]
     fn the_filter_and_the_rule_must_both_match() {
-        let rule = read_rule();
         let filter: Expr = serde_json::from_str(r#"{"eq":[{"field":"title"},{"value":"a"}]}"#).unwrap();
         let leaves_filter =
-            event_for(Some(&rule), Some(&filter), &bob(), &change(Some(note(false, "alice", "a")), Some(note(false, "alice", "b"))));
+            event_for(&plain(), Some(&filter), &bob(), &change(Some(note(false, "alice", "a")), Some(note(false, "alice", "b"))));
         assert!(matches!(leaves_filter, Some((Event::Delete, None, _))));
     }
 
     #[test]
     fn a_collection_with_no_read_rule_gives_no_event() {
-        assert!(event_for(None, None, &bob(), &change(None, Some(note(false, "alice", "a")))).is_none());
+        assert!(event_for(&notes(false, false), None, &bob(), &change(None, Some(note(false, "alice", "a")))).is_none());
     }
 
     fn unreadable(new: Option<Row>) -> Change {
@@ -235,14 +317,13 @@ mod tests {
     /// The old row is unknown: whoever may have held the row must lose it, or keep the new row.
     #[test]
     fn an_unreadable_old_row_is_a_delete_for_every_subscriber_unless_the_new_row_is_visible() {
-        let rule = read_rule();
-        let deleted = event_for(Some(&rule), None, &bob(), &unreadable(None));
+        let deleted = event_for(&plain(), None, &bob(), &unreadable(None));
         assert!(matches!(&deleted, Some((Event::Delete, None, id)) if id == "n1"), "{deleted:?}");
-        let hidden = event_for(Some(&rule), None, &bob(), &unreadable(Some(note(true, "alice", "a"))));
+        let hidden = event_for(&plain(), None, &bob(), &unreadable(Some(note(true, "alice", "a"))));
         assert!(matches!(&hidden, Some((Event::Delete, None, id)) if id == "n1"), "{hidden:?}");
-        let shown = event_for(Some(&rule), None, &bob(), &unreadable(Some(note(false, "alice", "a"))));
+        let shown = event_for(&plain(), None, &bob(), &unreadable(Some(note(false, "alice", "a"))));
         assert!(matches!(&shown, Some((Event::Update, Some(row), _)) if row["title"] == Value::Text("a".into())), "{shown:?}");
-        assert!(event_for(None, None, &bob(), &unreadable(None)).is_none(), "no read rule: nobody held the row");
+        assert!(event_for(&notes(false, false), None, &bob(), &unreadable(None)).is_none(), "no read rule: nobody held the row");
     }
 
     fn titled(id: &str, title: &str, version: i64) -> Row {
@@ -268,7 +349,7 @@ mod tests {
     }
 
     fn held(rows: &[Row]) -> BTreeMap<RowId, u64> {
-        rows.iter().map(|row| (id_of(row), fingerprint(row))).collect()
+        rows.iter().map(|row| (id_of(row), fingerprint(&plain(), row))).collect()
     }
 
     #[test]
@@ -276,7 +357,7 @@ mod tests {
         let mut sent = held(&[titled("a", "x", 1), titled("b", "x", 1), titled("c", "x", 1)]);
         let mut out = Vec::new();
         let rows = vec![titled("a", "x", 1), titled("b", "y", 2), titled("d", "x", 1)];
-        let counts = diff("s", 7, &mut sent, rows.clone(), None, &mut out);
+        let counts = diff(&plain(), "s", 7, &mut sent, rows.clone(), None, &mut out);
         assert_eq!(frames(&out), [(Event::Update, "b".into()), (Event::Insert, "d".into()), (Event::Delete, "c".into())]);
         assert_eq!(counts, DiffCounts { inserts: 1, updates: 1, deletes: 1 });
         assert_eq!(sent, held(&rows));
@@ -286,12 +367,12 @@ mod tests {
     /// the fingerprint covers every key and value.
     #[test]
     fn the_fingerprint_changes_with_any_value_and_not_with_nothing() {
-        assert_eq!(fingerprint(&titled("a", "x", 1)), fingerprint(&titled("a", "x", 1)));
-        assert_ne!(fingerprint(&titled("a", "x", 1)), fingerprint(&titled("a", "y", 1)));
-        assert_ne!(fingerprint(&titled("a", "x", 1)), fingerprint(&titled("a", "x", 2)));
+        assert_eq!(fingerprint(&plain(), &titled("a", "x", 1)), fingerprint(&plain(), &titled("a", "x", 1)));
+        assert_ne!(fingerprint(&plain(), &titled("a", "x", 1)), fingerprint(&plain(), &titled("a", "y", 1)));
+        assert_ne!(fingerprint(&plain(), &titled("a", "x", 1)), fingerprint(&plain(), &titled("a", "x", 2)));
         let mut extra = titled("a", "x", 1);
         extra.insert("more".into(), Value::Null);
-        assert_ne!(fingerprint(&titled("a", "x", 1)), fingerprint(&extra), "a key more");
+        assert_ne!(fingerprint(&plain(), &titled("a", "x", 1)), fingerprint(&plain(), &extra), "a key more");
     }
 
     #[test]
@@ -299,7 +380,7 @@ mod tests {
         let mut sent = held(&[titled("a", "x", 1), titled("b", "x", 1)]);
         let mut out = Vec::new();
         let scope: BTreeSet<RowId> = ["a".into(), "c".into(), "e".into()].into();
-        let counts = diff("s", 7, &mut sent, vec![titled("e", "x", 1)], Some(&scope), &mut out);
+        let counts = diff(&plain(), "s", 7, &mut sent, vec![titled("e", "x", 1)], Some(&scope), &mut out);
         assert_eq!(frames(&out), [(Event::Insert, "e".into()), (Event::Delete, "a".into())], "b is out of scope; c was not held");
         assert_eq!(counts, DiffCounts { inserts: 1, updates: 0, deletes: 1 });
         assert_eq!(sent.keys().map(ToString::to_string).collect::<Vec<_>>(), ["b", "e"]);

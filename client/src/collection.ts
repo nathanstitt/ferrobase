@@ -353,6 +353,8 @@ export function ferrobaseCollection<C extends CollectionHandle>(
         onUpdate: persist,
         onDelete: persist,
         sync: {
+            // An `update` frame carries the whole visible row: `full` makes TanStack DB replace the stored row
+            // (its default, `partial`, merges), so a field that becomes hidden leaves the row.
             rowUpdateMode: 'full',
             sync: ({ begin, write, commit, markReady }) => {
                 const subsets = new Map<string, Subset>()
