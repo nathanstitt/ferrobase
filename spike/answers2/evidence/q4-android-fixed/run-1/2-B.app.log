@@ -1,0 +1,8 @@
+12-01 14:32:53.765 E/ReactNativeJS( 6763): [spike-upd] start label=A updateId=29e24dca59165b0f5e3f embedded=false createdAt=2026-12-01T20:32:20.000Z runtimeVersion=5e9a21c0075632d98638 hbc=99 bundleId=29e24dca59165b0f5e3f
+12-01 14:32:54.772 E/ReactNativeJS( 6763): [spike-upd] check-start url=http://localhost:4180/hbc-99
+12-01 14:32:55.396 E/ReactNativeJS( 6763): [spike-upd] check available id=15a2150c73f36f3e4975
+12-01 14:32:55.464 E/ReactNativeJS( 6763): [spike-upd] fetch fetched id=15a2150c73f36f3e4975
+12-01 14:32:55.464 E/ReactNativeJS( 6763): [spike-upd] reload
+12-01 14:32:55.747 E/ReactNativeJS( 6763): [spike-upd] start label=B updateId=15a2150c73f36f3e4975 embedded=false createdAt=2026-12-01T21:32:20.000Z runtimeVersion=5e9a21c0075632d98638 hbc=99 bundleId=15a2150c73f36f3e4975
+12-01 14:32:55.828 E/ReactNativeJS( 6763): [spike-upd] check-start url=http://localhost:4180/hbc-99
+12-01 14:32:55.921 E/ReactNativeJS( 6763): [spike-upd] check none

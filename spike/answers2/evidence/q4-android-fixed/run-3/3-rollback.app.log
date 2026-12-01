@@ -1,0 +1,9 @@
+12-01 14:37:54.085 E/ReactNativeJS( 8675): [spike-upd] start label=B updateId=15a2150c73f36f3e4975 embedded=false createdAt=2026-12-01T21:32:20.000Z runtimeVersion=5e9a21c0075632d98638 hbc=99 bundleId=15a2150c73f36f3e4975
+12-01 14:37:54.093 E/ReactNativeJS( 8675): [spike-upd] check-start url=http://localhost:4180/hbc-99
+12-01 14:37:54.134 E/ReactNativeJS( 8675): [spike-upd] check available id=29e24dca59165b0f5e3f
+12-01 14:37:54.141 I/OneUpdates( 8675): ferrobase: 29e24dca59165b0f5e3f is on disk, selected with no download
+12-01 14:37:54.141 E/ReactNativeJS( 8675): [spike-upd] fetch fetched id=29e24dca59165b0f5e3f
+12-01 14:37:54.141 E/ReactNativeJS( 8675): [spike-upd] reload
+12-01 14:37:54.296 E/ReactNativeJS( 8675): [spike-upd] start label=A updateId=29e24dca59165b0f5e3f embedded=false createdAt=2026-12-01T20:32:20.000Z runtimeVersion=5e9a21c0075632d98638 hbc=99 bundleId=29e24dca59165b0f5e3f
+12-01 14:37:54.303 E/ReactNativeJS( 8675): [spike-upd] check-start url=http://localhost:4180/hbc-99
+12-01 14:37:54.307 E/ReactNativeJS( 8675): [spike-upd] check none

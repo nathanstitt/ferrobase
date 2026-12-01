@@ -1,6 +1,6 @@
-diff --color -ru pa/android/src/main/java/com/margelo/nitro/one/OneUpdatesLauncher.kt pb/android/src/main/java/com/margelo/nitro/one/OneUpdatesLauncher.kt
+diff -ru a/android/src/main/java/com/margelo/nitro/one/OneUpdatesLauncher.kt b/android/src/main/java/com/margelo/nitro/one/OneUpdatesLauncher.kt
 --- a/android/src/main/java/com/margelo/nitro/one/OneUpdatesLauncher.kt	2026-12-01 13:33:47
-+++ b/android/src/main/java/com/margelo/nitro/one/OneUpdatesLauncher.kt	2026-12-01 13:33:47
++++ b/android/src/main/java/com/margelo/nitro/one/OneUpdatesLauncher.kt	2026-12-01 14:11:19
 @@ -94,7 +94,10 @@
  
      private data class LauncherState(
@@ -137,7 +137,17 @@ diff --color -ru pa/android/src/main/java/com/margelo/nitro/one/OneUpdatesLaunch
                      stage(manifest, json, url, promise)
                  }
              }
-@@ -1017,7 +1026,7 @@
+@@ -926,7 +935,8 @@
+         manifest.assets.forEach { files.add(Pair(it, it.path)) }
+         for ((asset, relative) in files) {
+             val destination = File(tmp, relative)
+-            val source = sources[asset.hash]
++            // Ferrobase spike: reuse a file on disk only when its bytes still have the hash (a damaged file is downloaded).
++            val source = sources[asset.hash]?.takeIf { sha256Base64Url(it) == asset.hash }
+             if (source != null) {
+                 try {
+                     destination.parentFile?.mkdirs()
+@@ -1017,7 +1027,7 @@
                          failed = false,
                          manifestJson = manifestJson
                      )
@@ -146,9 +156,9 @@ diff --color -ru pa/android/src/main/java/com/margelo/nitro/one/OneUpdatesLaunch
              } catch (_: Exception) {
                  tmp.deleteRecursively()
                  promise.reject(
-diff --color -ru pa/ios/Nitro/OneUpdatesLauncher.swift pb/ios/Nitro/OneUpdatesLauncher.swift
+diff -ru a/ios/Nitro/OneUpdatesLauncher.swift b/ios/Nitro/OneUpdatesLauncher.swift
 --- a/ios/Nitro/OneUpdatesLauncher.swift	2026-12-01 13:33:47
-+++ b/ios/Nitro/OneUpdatesLauncher.swift	2026-12-01 13:33:47
++++ b/ios/Nitro/OneUpdatesLauncher.swift	2026-12-01 14:11:19
 @@ -75,6 +75,9 @@
  struct OneUpdatesStateFile: Codable {
    var updates: [String: OneUpdatesStoredUpdate]
@@ -274,7 +284,17 @@ diff --color -ru pa/ios/Nitro/OneUpdatesLauncher.swift pb/ios/Nitro/OneUpdatesLa
        stage(manifest: manifest, manifestJson: json, manifestURL: url, promise: promise)
      }
      task.resume()
-@@ -909,7 +915,7 @@
+@@ -836,7 +842,8 @@
+         files: files, index: index + 1, manifest: manifest, manifestJson: manifestJson,
+         manifestURL: manifestURL, tmp: tmp, sources: sources, promise: promise)
+     }
+-    if let source = sources[asset.hash] {
++    // Ferrobase spike: reuse a file on disk only when its bytes still have the hash (a damaged file is downloaded).
++    if let source = sources[asset.hash], sha256Base64URL(of: source) == asset.hash {
+       do {
+         try FileManager.default.createDirectory(
+           at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+@@ -909,7 +916,7 @@
          failed: false,
          manifestJson: manifestJson
        )

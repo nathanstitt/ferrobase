@@ -1,0 +1,6 @@
+12-01 14:12:52.222 E/ReactNativeJS( 4369): [spike-upd] start label=A updateId=29e24dca59165b0f5e3f embedded=false createdAt=2026-12-01T20:10:59.000Z runtimeVersion=0351b02325de91f4a17a hbc=99 bundleId=29e24dca59165b0f5e3f
+12-01 14:12:52.226 E/unknown:ReactNative( 4369): console.error: [spike-upd] start label=A updateId=29e24dca59165b0f5e3f embedded=false createdAt=2026-12-01T20:10:59.000Z runtimeVersion=0351b02325de91f4a17a hbc=99 bundleId=29e24dca59165b0f5e3f, stack:
+12-01 14:12:52.246 E/ReactNativeJS( 4369): [spike-upd] check-start url=http://localhost:4180/hbc-99
+12-01 14:12:52.247 E/unknown:ReactNative( 4369): console.error: [spike-upd] check-start url=http://localhost:4180/hbc-99, stack:
+12-01 14:12:52.297 E/ReactNativeJS( 4369): [spike-upd] error Network request failed: unexpected end of stream on http://localhost:4180/...
+12-01 14:12:52.302 E/unknown:ReactNative( 4369): console.error: [spike-upd] error Network request failed: unexpected end of stream on http://localhost:4180/..., stack:
