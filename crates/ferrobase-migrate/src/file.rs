@@ -1,0 +1,301 @@
+//! The migration file (spec section 7): [`render`] writes it, [`parse`] reads it back.
+//!
+//! ```sql
+//! -- ferrobase migration, format 1
+//! -- up
+//! -- This step loses the data of: notes_old
+//! CREATE TABLE ...;
+//! -- down
+//! -- This step loses the data of: notes_notes.pinned
+//! DROP TABLE ...;
+//! ```
+//!
+//! - The first line is the header with the format number. Each section marker is a whole line,
+//!   `-- up` or `-- down`; the `-- down` section is optional. With no down section, `render` writes a
+//!   comment that says why.
+//! - `render` is deterministic: each statement as given, followed by `\n`; the file ends with `\n`.
+//! - `parse` scans the text with SQLite's quoting rules, so a marker inside a string, a quoted
+//!   identifier or a block comment, or after code on its line, is not a marker. It splits each section
+//!   into statements at the `;` tokens of [`crate::lex`] that are not inside a trigger body: in a
+//!   `CREATE TRIGGER`, `BEGIN` and `CASE` open a block that `END` closes. Each statement is its exact
+//!   text, from its first token to its `;`; comments between statements are dropped.
+//! - `parse` refuses: no header; another format number; no `-- up`; SQL between the header and
+//!   `-- up`; a `-- down` before `-- up`; a second `-- up` or `-- down`; a string, quoted identifier or
+//!   block comment with no end; a statement with no `;`; and a statement that the runner owns:
+//!   `BEGIN`, `COMMIT`, `END`, `ROLLBACK` (the runner runs every migration in one transaction),
+//!   `VACUUM` (it cannot run in a transaction), `ATTACH` and `DETACH` (a migration changes only the
+//!   main database), and `PRAGMA` (the runner manages foreign keys).
+use crate::{
+    generate::{Down, Migration},
+    lex::{self, LexError, Token, TokenKind},
+};
+
+/// The file format that this version writes and reads.
+pub const FORMAT: u32 = 1;
+
+const HEADER: &str = "-- ferrobase migration, format ";
+const UP: &str = "-- up";
+const DOWN: &str = "-- down";
+const LOSES: &str = "-- This step loses the data of: ";
+
+/// The statements of a migration file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedMigration {
+    /// The statements of the up section, each with its `;`.
+    pub up: Vec<String>,
+    /// The statements of the down section, or `None` when the file has none.
+    pub down: Option<Vec<String>>,
+}
+
+/// Why a migration file was refused. A line number counts from 1.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum FileError {
+    /// The first line is not the header.
+    #[error("the migration does not start with the line \"{HEADER}{FORMAT}\"")]
+    NoHeader,
+    /// The header names another format.
+    #[error("the migration has format {found}; this version of Ferrobase reads format {FORMAT}")]
+    UnknownFormat {
+        /// The format as written.
+        found: String,
+    },
+    /// No `-- up` line.
+    #[error("the migration has no line \"{UP}\"")]
+    NoUp,
+    /// SQL between the header and `-- up`.
+    #[error("line {line}: the migration has SQL before \"{UP}\"")]
+    TextBeforeUp {
+        /// The line of the SQL.
+        line: usize,
+    },
+    /// `-- down` before `-- up`.
+    #[error("line {line}: \"{DOWN}\" comes before \"{UP}\"")]
+    DownBeforeUp {
+        /// The line of `-- down`.
+        line: usize,
+    },
+    /// A second marker of a section.
+    #[error("line {line}: the migration has a second \"{marker}\"")]
+    SecondMarker {
+        /// The line of the second marker.
+        line: usize,
+        /// The marker.
+        marker: &'static str,
+    },
+    /// A string, quoted identifier or comment with no end.
+    #[error("line {line}: the {what} has no end")]
+    Unterminated {
+        /// The line where it starts.
+        line: usize,
+        /// `string`, `quoted identifier` or `comment`.
+        what: &'static str,
+    },
+    /// A statement with no `;` at its end.
+    #[error("line {line}: the statement has no ; at its end")]
+    NoSemicolon {
+        /// The line where the statement starts.
+        line: usize,
+    },
+    /// A statement that a migration cannot contain.
+    #[error("line {line}: a migration cannot contain {keyword}; {reason}")]
+    Forbidden {
+        /// The line of the statement.
+        line: usize,
+        /// The statement's first word, in upper case.
+        keyword: String,
+        /// Why.
+        reason: &'static str,
+    },
+    /// A section that does not tokenize.
+    #[error("line {line}: the SQL cannot be read")]
+    Lex {
+        /// The line of the section's start.
+        line: usize,
+        /// The tokenizer's error.
+        #[source]
+        source: LexError,
+    },
+}
+
+/// The text of a migration file. The same migration always gives the same bytes.
+#[must_use]
+pub fn render(migration: &Migration) -> String {
+    let mut out = format!("{HEADER}{FORMAT}\n{UP}\n");
+    let loses = |out: &mut String, loses: &[String]| {
+        if !loses.is_empty() {
+            out.push_str(&format!("{LOSES}{}\n", loses.join(", ")));
+        }
+    };
+    loses(&mut out, &migration.loses_on_up);
+    for statement in &migration.up {
+        out.push_str(statement);
+        out.push('\n');
+    }
+    match &migration.down {
+        Down::Statements(statements) => {
+            out.push_str(DOWN);
+            out.push('\n');
+            loses(&mut out, &migration.loses_on_down);
+            for statement in statements {
+                out.push_str(statement);
+                out.push('\n');
+            }
+        }
+        Down::Omitted(reason) => out.push_str(&format!("-- This migration has no down section: {}\n", reason.replace('\n', " "))),
+    }
+    out
+}
+
+/// The line of a byte offset, from 1.
+fn line_of(text: &str, at: usize) -> usize {
+    text[..at].matches('\n').count() + 1
+}
+
+/// The section markers of the text after the header: each `-- up` or `-- down` that is a whole line
+/// at the top level, as (marker, offset of the line, offset after the line).
+fn markers(text: &str, from: usize) -> Result<Vec<(&'static str, usize, usize)>, FileError> {
+    let bytes = text.as_bytes();
+    let mut found = Vec::new();
+    let mut i = from;
+    let mut line_start = true;
+    while i < bytes.len() {
+        if line_start {
+            let end = text[i..].find('\n').map_or(text.len(), |offset| i + offset);
+            let line = text[i..end].trim_end();
+            if line == UP || line == DOWN {
+                found.push((if line == UP { UP } else { DOWN }, i, (end + 1).min(text.len())));
+                i = end + 1;
+                continue;
+            }
+        }
+        line_start = false;
+        let unterminated = |what| FileError::Unterminated { line: line_of(text, i), what };
+        match bytes[i] {
+            b'\n' => {
+                line_start = true;
+                i += 1;
+            }
+            b'\'' | b'"' | b'`' | b'[' => {
+                let (close, what) = match bytes[i] {
+                    b'\'' => (b'\'', "string"),
+                    b'[' => (b']', "quoted identifier"),
+                    other => (other, "quoted identifier"),
+                };
+                let mut j = i + 1;
+                loop {
+                    match bytes.get(j) {
+                        None => return Err(unterminated(what)),
+                        Some(&b) if b == close && close != b']' && bytes.get(j + 1) == Some(&close) => j += 2,
+                        Some(&b) if b == close => break,
+                        Some(_) => j += 1,
+                    }
+                }
+                i = j + 1;
+            }
+            b'-' if bytes.get(i + 1) == Some(&b'-') => i = text[i..].find('\n').map_or(text.len(), |offset| i + offset),
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i = text[i + 2..].find("*/").map(|offset| i + 2 + offset + 2).ok_or_else(|| unterminated("comment"))?;
+            }
+            _ => i += 1,
+        }
+    }
+    Ok(found)
+}
+
+/// The statements that a migration cannot contain, and why.
+const FORBIDDEN: [(&str, &str); 8] = [
+    ("BEGIN", "the runner runs every migration in one transaction"),
+    ("COMMIT", "the runner runs every migration in one transaction"),
+    ("END", "the runner runs every migration in one transaction"),
+    ("ROLLBACK", "the runner runs every migration in one transaction"),
+    ("VACUUM", "it cannot run inside a transaction"),
+    ("ATTACH", "a migration changes only the main database"),
+    ("DETACH", "a migration changes only the main database"),
+    ("PRAGMA", "the runner manages foreign keys"),
+];
+
+/// True when the statement that starts with these tokens is `CREATE [TEMP|TEMPORARY] TRIGGER`.
+fn is_trigger(tokens: &[Token<'_>]) -> bool {
+    let words: Vec<&Token<'_>> = tokens.iter().take(3).collect();
+    match words.as_slice() {
+        [create, temp, trigger, ..] if create.is_word("CREATE") && (temp.is_word("TEMP") || temp.is_word("TEMPORARY")) => {
+            trigger.is_word("TRIGGER")
+        }
+        [create, trigger, ..] => create.is_word("CREATE") && trigger.is_word("TRIGGER"),
+        _ => false,
+    }
+}
+
+/// The statements of one section: `text[from..to]`.
+fn statements(text: &str, from: usize, to: usize) -> Result<Vec<String>, FileError> {
+    let section = &text[from..to];
+    let tokens = lex::tokenize(section).map_err(|source| FileError::Lex { line: line_of(text, from), source })?;
+    let mut out = Vec::new();
+    let mut start: Option<usize> = None;
+    let mut depth = 0usize;
+    for (index, token) in tokens.iter().enumerate() {
+        let first = *start.get_or_insert(index);
+        let trigger = is_trigger(&tokens[first..]);
+        if index == first {
+            if token.kind == TokenKind::Semicolon {
+                start = None;
+                continue;
+            }
+            if let Some((keyword, reason)) = FORBIDDEN.iter().find(|(keyword, _)| token.is_word(keyword)) {
+                return Err(FileError::Forbidden { line: line_of(text, from + token.start), keyword: (*keyword).to_string(), reason });
+            }
+        }
+        if trigger && (token.is_word("BEGIN") || token.is_word("CASE")) {
+            depth += 1;
+        } else if trigger && token.is_word("END") {
+            depth = depth.saturating_sub(1);
+        } else if token.kind == TokenKind::Semicolon && depth == 0 {
+            out.push(section[tokens[first].start..=token.start].to_string());
+            start = None;
+        }
+    }
+    if let Some(first) = start {
+        return Err(FileError::NoSemicolon { line: line_of(text, from + tokens[first].start) });
+    }
+    Ok(out)
+}
+
+/// Reads a migration file.
+///
+/// # Errors
+///
+/// Each refusal of the module documentation.
+pub fn parse(text: &str) -> Result<ParsedMigration, FileError> {
+    let header_end = text.find('\n').unwrap_or(text.len());
+    let header = text[..header_end].trim_end();
+    match header.strip_prefix(HEADER) {
+        Some(number) if number == FORMAT.to_string() => {}
+        Some(number) => return Err(FileError::UnknownFormat { found: number.to_string() }),
+        None => return Err(FileError::NoHeader),
+    }
+    let body = (header_end + 1).min(text.len());
+    let found = markers(text, body)?;
+    let mut up: Option<(usize, usize)> = None;
+    let mut down: Option<(usize, usize)> = None;
+    for (marker, line, after) in &found {
+        let line_number = line_of(text, *line);
+        match (*marker, up, down) {
+            (UP, None, None) => up = Some((*line, *after)),
+            (UP, _, _) => return Err(FileError::SecondMarker { line: line_number, marker: UP }),
+            (_, None, _) => return Err(FileError::DownBeforeUp { line: line_number }),
+            (_, Some(_), Some(_)) => return Err(FileError::SecondMarker { line: line_number, marker: DOWN }),
+            (_, Some(_), None) => down = Some((*line, *after)),
+        }
+    }
+    let Some((up_line, up_after)) = up else { return Err(FileError::NoUp) };
+    let before = lex::tokenize(&text[body..up_line]).map_err(|source| FileError::Lex { line: line_of(text, body), source })?;
+    if let Some(token) = before.first() {
+        return Err(FileError::TextBeforeUp { line: line_of(text, body + token.start) });
+    }
+    let up_end = down.map_or(text.len(), |(line, _)| line);
+    Ok(ParsedMigration {
+        up: statements(text, up_after, up_end)?,
+        down: down.map(|(_, after)| statements(text, after, text.len())).transpose()?,
+    })
+}

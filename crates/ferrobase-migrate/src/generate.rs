@@ -1,0 +1,1071 @@
+//! The generator: from the current shape of a package, its schema and the developer's decisions, the
+//! `up` statements, the `down` statements, and what each of them loses.
+//!
+//! # Planning
+//!
+//! The generator compares the package's part of the current shape with the wanted shape
+//! ([`Shape::for_package`], [`crate::compare`]) and plans table by table:
+//!
+//! - A table that the schema wants and the database does not have: `CREATE TABLE` and its indexes.
+//! - A table that the database has and the schema does not: `DROP TABLE`, with `--allow-drop`.
+//! - A table in both: either in-place steps, or ONE rebuild that reaches the wanted table in a single
+//!   step; never both. In place only when every difference is a new column that `ALTER TABLE ADD
+//!   COLUMN` can add ([`crate::addable_in_place`]), a new index or an extra index (not the automatic
+//!   index of a `UNIQUE` constraint, and not a new index whose name a kept index has). The steps run
+//!   in this order: `DROP INDEX`, `ADD COLUMN`, `CREATE INDEX`. Every other difference (a type,
+//!   `NOT NULL`, a default, a reference, a delete action, a `CHECK`, a collation, a clause, `STRICT`,
+//!   `WITHOUT ROWID`), a dropped column and a renamed column make a rebuild. `ALTER TABLE RENAME
+//!   COLUMN` and `DROP COLUMN` are not used: the rebuild is one tested path, and `DROP COLUMN` refuses a
+//!   column that an index, a constraint or a foreign key uses.
+//! - A renamed collection is always a rebuild into the new name, so that its constraint and index
+//!   names are those of the new name. A table that references the renamed table has another
+//!   reference target in the wanted shape, so the comparison makes it a rebuild too, in the same
+//!   migration: with foreign keys off, `DROP TABLE` does not touch it, and its old `REFERENCES` text
+//!   would dangle.
+//! - A view, a trigger or a virtual table of the package is refused before anything else
+//!   ([`GenerateError::ObjectsNotDeclared`]): the generator never drops what it did not make, and a
+//!   rebuild would drop a trigger of the table without a word.
+//!
+//! The order of `up`: new tables (in name order; a `REFERENCES` to a table that does not exist yet is
+//! legal), then rebuilds and in-place steps (tables in name order), then the dropped tables.
+//!
+//! # The rebuild
+//!
+//! ```sql
+//! CREATE TABLE "_new_<t>" (...) STRICT;   -- the canonical DDL; constraint names use <t>
+//! INSERT INTO "_new_<t>" (<columns>) SELECT <expressions> FROM "<old>";
+//! DROP TABLE "<old>";
+//! ALTER TABLE "_new_<t>" RENAME TO "<t>";
+//! CREATE INDEX ...;                        -- every wanted index of <t>
+//! ```
+//!
+//! - The runner runs it with foreign keys off, in one transaction, and runs `foreign_key_check` before
+//!   the commit (spec section 7). Then `DROP TABLE` runs no delete action, and the `REFERENCES "<t>"`
+//!   of other tables (and of `<t>` itself) name the renamed table again: the rename rewrites only the
+//!   references to `_new_<t>`, and none exists. Tests assert both with `pragma_foreign_key_list`.
+//! - The temporary name starts with `_`. A collection name cannot start with `_`, so no table of a
+//!   schema can have it, and [`crate::read_shape`] does not read it. A failed migration rolls back,
+//!   which removes the temporary table: no cleanup statement is needed (a test runs a failed rebuild
+//!   and then the same migration again).
+//! - No statement commits, and none is a `PRAGMA`, `BEGIN`, `COMMIT`, `VACUUM` or `ATTACH`.
+//!
+//! # Copy expressions
+//!
+//! A column of the new table gets, in the `SELECT` of the rebuild:
+//!
+//! - a column of the old table (same name, or the old name of a rename) with the same kind: `"c"`;
+//! - of another kind (with `--allow-cast`, and `--allow-lossy` for a lossy cell): the matrix below;
+//! - an enum that the old values may not fit (an enum that loses values, or another kind that becomes
+//!   an enum), with `--backfill`: `CASE WHEN e IN (<values>) THEN e ELSE <backfill> END`, with
+//!   `e IS NULL OR` in front for a field that can hold null, so that null stays null;
+//! - a column that becomes `NOT NULL`: `COALESCE(e, <default>)` when the field has a default, else
+//!   `COALESCE(e, <backfill>)` with `--backfill`;
+//! - a new column: its `--backfill` literal when it is `NOT NULL` with no default; else it is left out
+//!   of the column list, and SQLite writes its default or null.
+//!
+//! `id` and `_version` copy as they are. Every value goes through [`crate::sql::literal`].
+//!
+//! # The cast matrix
+//!
+//! The kinds come from the shape: `TEXT` with a `REFERENCES` is a relation, with
+//! `CHECK (json_valid("c"))` json, with `CHECK ("c" IN ('a', ...))` an enum, else text; `INTEGER` with
+//! `CHECK ("c" IN (0, 1))` is a bool, else an int; `REAL` is a real. A `date` is an `INTEGER` with no
+//! check, so int and date have one shape: a change between them is not seen and needs no migration.
+//! Any other declared type is "other": a cast from or to it is `CAST` and lossy.
+//!
+//! | from \ to | text | int | real | bool | enum | json | relation |
+//! |---|---|---|---|---|---|---|---|
+//! | text | | CAST, lossy | CAST, lossy | != 0, lossy | copy, backfill | json_quote | copy |
+//! | int | CAST | | CAST, lossy | != 0, lossy | CAST, backfill | CAST | CAST |
+//! | real | CAST, lossy | CAST, lossy | | != 0, lossy | CAST, lossy, backfill | CAST, lossy | CAST, lossy |
+//! | bool | CAST | copy | CAST | | CAST, backfill | CAST | CAST |
+//! | enum | copy | CAST, lossy | CAST, lossy | != 0, lossy | | json_quote | copy |
+//! | json | copy | CAST, lossy | CAST, lossy | != 0, lossy | copy, backfill | | copy |
+//! | relation | copy | CAST, lossy | CAST, lossy | != 0, lossy | copy, backfill | json_quote | |
+//!
+//! - `CAST` is `CAST("c" AS <TEXT|INTEGER|REAL>)`. `!= 0` is `("c" != 0)` from a number and
+//!   `(CAST("c" AS REAL) != 0)` from text. A null stays null in every cell.
+//! - Lossy, because SQLite's conversion loses information for some values: int to real above 2^53;
+//!   real to text (SQLite writes 15 significant digits: `1.0000000000000002` becomes `1.0`); text to a
+//!   number (`'abc'` becomes 0); any kind to bool (every value other than 0 becomes 1).
+//! - Text to json is `json_quote` (null stays null): every text becomes a JSON string, so no value is lost. Json to text
+//!   keeps the JSON text. Bool to json gives `0` and `1`, which are JSON numbers.
+//! - Any kind to relation copies or casts to text; a value that is not an `id` of the target fails the
+//!   runner's `foreign_key_check`, which is the guard (and so for a new relation target).
+//! - To an enum: the values outside the enum need `--backfill` (the `CASE` above).
+//!
+//! # The down section
+//!
+//! The down is planned by the same planner in the other direction: the current shape is the wanted
+//! shape after `up`, the wanted shape is the old one, and its DDL is written from the old shape by
+//! [`crate::create_from_shape`]. Its decisions are derived, never asked:
+//!
+//! - a rename reverses;
+//! - what `up` added (a table, a column) the down drops, and lists in `loses_on_down`; what `up`
+//!   dropped the down makes again, empty, or with null or the default;
+//! - a cast reverses with the matrix; a lossy reverse cast is listed in `loses_on_down`;
+//! - a backfill reverses to nothing: a field that `up` made `NOT NULL` becomes nullable and keeps its values;
+//! - where the down needs a value (a field becomes `NOT NULL` again, an enum loses the values that
+//!   `up` added, a required field that `up` dropped comes back, a field becomes an enum again), it uses
+//!   the old default of the field, and lists the field in `loses_on_down` when values are replaced.
+//!
+//! The migration has no down section ([`Down::Omitted`], with the reason in a comment of the file)
+//! when the down needs a value and the field had no default, or when a table of the old shape has
+//! something that [`crate::create_from_shape`] does not write (a generated column, a conflict or
+//! `DEFERRABLE` clause). A migration with no down is valid (spec section 7).
+//!
+//! `loses_on_up` lists, as `table` or `table.column`, the tables and columns that `up` drops, and the
+//! columns whose values a lossy cast or a backfill of an enum replaces.
+use std::collections::{BTreeMap, BTreeSet};
+
+use ferrobase_data::{Field, FieldType, PackageName, Schema, Value};
+
+use crate::{
+    compare::{Difference, compare},
+    ddl::{
+        DdlError, addable_in_place, automatic, column_definitions, create_table_statement, index_statement, index_statements, schema_field,
+        schema_index, shape_column_addable, shape_column_definition, shape_index_statement, shape_table_statement, wanted_shape,
+    },
+    decisions::{Alternative, Decisions, Needed, Path, backfill_flag, rename_flag, value_text},
+    lex::{self, TokenKind},
+    read::ShapeError,
+    shape::{Column, IndexShape, SchemaObject, Shape, Table},
+    sql::{LiteralError, ident, literal},
+};
+
+/// A migration as the generator writes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Migration {
+    /// The statements of the up section, each with its `;`.
+    pub up: Vec<String>,
+    /// The down section.
+    pub down: Down,
+    /// The tables and columns (`table`, `table.column`) whose data `up` drops or replaces.
+    pub loses_on_up: Vec<String>,
+    /// The tables and columns whose data `down` drops or replaces.
+    pub loses_on_down: Vec<String>,
+}
+
+/// The down section of a migration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Down {
+    /// The statements, each with its `;`.
+    Statements(Vec<String>),
+    /// No down section, and why.
+    Omitted(String),
+}
+
+/// Why no migration was written.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum GenerateError {
+    /// Changes that need the developer's decision.
+    #[error("the change needs a decision:{}", needed_lines(.0))]
+    NeedsDecision(Vec<Needed>),
+    /// A decision that names nothing that the change has.
+    #[error("{flag} matches nothing: {reason}")]
+    Unmatched {
+        /// The flag.
+        flag: String,
+        /// Why it matches nothing.
+        reason: String,
+    },
+    /// A rename to a name that the table or the database has already.
+    #[error("{flag} cannot rename to {target}: {reason}")]
+    RenameTargetExists {
+        /// The flag.
+        flag: String,
+        /// The new path.
+        target: Path,
+        /// What has the name already.
+        reason: String,
+    },
+    /// A backfill for a field whose rows need no value.
+    #[error("{flag} is not needed: {reason}")]
+    NotNeeded {
+        /// The flag.
+        flag: String,
+        /// Why no row needs a value.
+        reason: String,
+    },
+    /// A backfill value that the field cannot hold.
+    #[error("{flag} does not fit the field: {reason}")]
+    BackfillType {
+        /// The flag.
+        flag: String,
+        /// Why the value does not fit.
+        reason: String,
+    },
+    /// Two decisions for one path.
+    #[error("{path} has two decisions: {first} and {second}")]
+    TwoDecisions {
+        /// The path.
+        path: Path,
+        /// The first flag.
+        first: String,
+        /// The second flag.
+        second: String,
+    },
+    /// The package has views, triggers or virtual tables, which the schema cannot declare.
+    #[error("the database has {}, which the schema does not declare; the generator never drops what it did not make: remove {} with a hand-written migration", objects_text(.0), if .0.len() == 1 { "it" } else { "them" })]
+    ObjectsNotDeclared(Vec<SchemaObject>),
+    /// The wanted shape of the schema cannot be made.
+    #[error("cannot make the wanted shape of the schema")]
+    Shape(#[source] ShapeError),
+    /// The DDL of the migration cannot be written.
+    #[error("cannot write the statements of the migration")]
+    Ddl(#[source] DdlError),
+    /// A backfill value or an enum value has no SQL literal.
+    #[error("{flag}: the value cannot be written as SQL")]
+    Literal {
+        /// The flag, or the field of the enum.
+        flag: String,
+        /// Why.
+        #[source]
+        source: LiteralError,
+    },
+}
+
+fn needed_lines(needed: &[Needed]) -> String {
+    needed.iter().map(|needed| format!("\n  {needed}")).collect()
+}
+
+fn objects_text(objects: &[SchemaObject]) -> String {
+    objects.iter().map(ToString::to_string).collect::<Vec<_>>().join(" and ")
+}
+
+/// The prefix of the temporary table of a rebuild. No table of a schema can start with `_`.
+const TEMPORARY: &str = "_new_";
+
+/// Writes the migration that takes the package's tables from `current` to `schema`, or `None` when
+/// they agree. `current` is the shape of the database that every migration so far makes, for every
+/// package; `schema` is the merged schema of core and the packages.
+///
+/// # Errors
+///
+/// [`GenerateError::NeedsDecision`] with every change that needs a flag; an error that names a decision
+/// that matches nothing, does not fit, or conflicts with another; [`GenerateError::ObjectsNotDeclared`]
+/// for a view, trigger or virtual table of the package; and a schema whose DDL cannot be made.
+pub fn generate(
+    current: &Shape,
+    schema: &Schema,
+    package: &PackageName,
+    decisions: &Decisions,
+) -> Result<Option<Migration>, GenerateError> {
+    let wanted = wanted_shape(schema).map_err(GenerateError::Shape)?.for_package(schema, package);
+    let current = current.for_package(schema, package);
+    if !current.objects.is_empty() {
+        return Err(GenerateError::ObjectsNotDeclared(current.objects));
+    }
+    let names = Names(package);
+    let choices = resolve(decisions, &current, &wanted, schema, &names)?;
+    if compare(&current, &wanted).is_empty() {
+        // A decision for a change that does not exist matches nothing.
+        choices.check_used(&Used::default())?;
+        tracing::debug!(package = %package, tables = wanted.tables.len(), "no change");
+        return Ok(None);
+    }
+    let forward = Planner::plan(&current, &wanted, &choices, &names, &Source::Schema(schema))?;
+    choices.check_used(&forward.used)?;
+    if !forward.needed.is_empty() {
+        return Err(GenerateError::NeedsDecision(forward.needed));
+    }
+    let up = emit(&forward, &Source::Schema(schema)).map_err(GenerateError::Ddl)?;
+    let old = Source::Shape(&current);
+    let backward = Planner::plan(&wanted, &current, &choices.reversed(), &names, &old)?;
+    let (down, loses_on_down) = if backward.needed.is_empty() {
+        match emit(&backward, &old) {
+            Ok(statements) => (Down::Statements(statements), backward.loses),
+            Err(DdlError::NotWritable { table, reason }) => {
+                (Down::Omitted(format!("the down cannot write the table {table} as it was: {reason}")), Vec::new())
+            }
+            Err(error) => return Err(GenerateError::Ddl(error)),
+        }
+    } else {
+        (Down::Omitted(backward.needed.iter().map(|needed| needed.reason.clone()).collect::<Vec<_>>().join("; ")), Vec::new())
+    };
+    tracing::debug!(
+        package = %package,
+        created = forward.creates.len(),
+        changed = forward.ops.len(),
+        dropped = forward.drops.len(),
+        up = up.len(),
+        down = match &down { Down::Statements(statements) => statements.len(), Down::Omitted(_) => 0 },
+        "generated a migration"
+    );
+    Ok(Some(Migration { up, down, loses_on_up: forward.loses, loses_on_down }))
+}
+
+/// Maps the short names of decisions to the tables of the package.
+struct Names<'a>(&'a PackageName);
+
+impl Names<'_> {
+    fn table(&self, collection: &str) -> String {
+        if self.0.is_core() { collection.to_string() } else { format!("{}_{collection}", self.0) }
+    }
+
+    fn path(&self, table: &str, column: Option<&str>) -> Path {
+        let prefix = format!("{}_", self.0);
+        let collection = if self.0.is_core() { table } else { table.strip_prefix(&prefix).unwrap_or(table) };
+        Path { collection: collection.to_string(), field: column.map(str::to_string) }
+    }
+}
+
+/// A table and a column.
+type Key = (String, String);
+
+/// The decisions in table and column names, checked against the shapes.
+#[derive(Default)]
+struct Choices {
+    /// Old table to new table.
+    table_renames: BTreeMap<String, String>,
+    /// (New table, new column) to old column.
+    column_renames: BTreeMap<Key, String>,
+    /// The developer's decisions; `None` derives every decision (the down).
+    explicit: Option<Explicit>,
+}
+
+#[derive(Default)]
+struct Explicit {
+    drop_tables: BTreeSet<String>,
+    /// (Old table, old column).
+    drop_columns: BTreeSet<Key>,
+    /// (New table, column) to the SQL literal.
+    backfill: BTreeMap<Key, String>,
+    allow_cast: BTreeSet<Key>,
+    allow_lossy: BTreeSet<Key>,
+    /// The flag text and path of each backfill, cast and lossy decision, for the errors.
+    flags: BTreeMap<(&'static str, Key), (String, Path)>,
+}
+
+/// The backfill, cast and lossy decisions that the plan used.
+#[derive(Default)]
+struct Used {
+    backfill: BTreeSet<Key>,
+    cast: BTreeSet<Key>,
+    lossy: BTreeSet<Key>,
+}
+
+impl Choices {
+    fn check_used(&self, used: &Used) -> Result<(), GenerateError> {
+        let Some(explicit) = &self.explicit else { return Ok(()) };
+        for ((kind, key), (flag, path)) in &explicit.flags {
+            let (flag, path) = (flag.clone(), path);
+            match *kind {
+                "backfill" if !used.backfill.contains(key) => {
+                    return Err(GenerateError::NotNeeded { flag, reason: format!("no row of {path} needs a value") });
+                }
+                "cast" if !used.cast.contains(key) => {
+                    return Err(GenerateError::Unmatched { flag, reason: format!("the type of {path} does not change") });
+                }
+                "lossy" if !used.lossy.contains(key) => {
+                    return Err(GenerateError::Unmatched { flag, reason: format!("the change of {path} loses no value") });
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// The choices of the down: the renames reversed, every other decision derived.
+    fn reversed(&self) -> Choices {
+        let table_renames: BTreeMap<String, String> = self.table_renames.iter().map(|(old, new)| (new.clone(), old.clone())).collect();
+        let column_renames = self
+            .column_renames
+            .iter()
+            .map(|((new_table, new_column), old_column)| {
+                let old_table = table_renames.get(new_table).unwrap_or(new_table).clone();
+                ((old_table, old_column.clone()), new_column.clone())
+            })
+            .collect();
+        Choices { table_renames, column_renames, explicit: None }
+    }
+}
+
+/// Checks the developer's decisions against the shapes and the schema, and puts them in table and column names.
+fn resolve(decisions: &Decisions, current: &Shape, wanted: &Shape, schema: &Schema, names: &Names<'_>) -> Result<Choices, GenerateError> {
+    let mut claimed: BTreeMap<Path, String> = BTreeMap::new();
+    let mut claim = |path: &Path, flag: &str| match claimed.get(path) {
+        Some(first) => Err(GenerateError::TwoDecisions { path: path.clone(), first: first.clone(), second: flag.to_string() }),
+        None => {
+            claimed.insert(path.clone(), flag.to_string());
+            Ok(())
+        }
+    };
+    for (from, to) in &decisions.renames {
+        let flag = rename_flag(from, to);
+        claim(from, &flag)?;
+        claim(to, &flag)?;
+    }
+    for path in &decisions.allow_drop {
+        claim(path, &format!("--allow-drop {path}"))?;
+    }
+
+    let unmatched = |flag: &str, reason: String| GenerateError::Unmatched { flag: flag.to_string(), reason };
+    let mut choices = Choices::default();
+    let mut explicit = Explicit::default();
+    for (from, to) in decisions.renames.iter().filter(|(from, _)| from.field.is_none()) {
+        let flag = rename_flag(from, to);
+        let (old, new) = (names.table(&from.collection), names.table(&to.collection));
+        if !current.tables.contains_key(&old) {
+            return Err(unmatched(&flag, format!("the database has no table {old}")));
+        }
+        if wanted.tables.contains_key(&old) {
+            return Err(unmatched(&flag, format!("the schema still has the collection {from}")));
+        }
+        if current.tables.contains_key(&new) {
+            return Err(GenerateError::RenameTargetExists {
+                flag,
+                target: to.clone(),
+                reason: format!("the database has the table {new} already"),
+            });
+        }
+        if !wanted.tables.contains_key(&new) {
+            return Err(unmatched(&flag, format!("the schema has no collection {to}")));
+        }
+        choices.table_renames.insert(old, new);
+    }
+    for (from, to) in decisions.renames.iter() {
+        let (Some(old_column), Some(new_column)) = (&from.field, &to.field) else { continue };
+        let flag = rename_flag(from, to);
+        let (old, new) = (names.table(&from.collection), names.table(&to.collection));
+        let Some(current_table) = current.tables.get(&old) else {
+            return Err(unmatched(&flag, format!("the database has no table {old}")));
+        };
+        let paired = if old == new { wanted.tables.contains_key(&new) } else { choices.table_renames.get(&old) == Some(&new) };
+        let wanted_table = wanted.tables.get(&new).filter(|_| paired).ok_or_else(|| {
+            if old == new {
+                unmatched(
+                    &flag,
+                    format!("the schema has no collection {}; name the new field by the new name of its collection", to.collection),
+                )
+            } else {
+                unmatched(&flag, format!("the collection {} does not become {}; rename the collection too", from.collection, to.collection))
+            }
+        })?;
+        if current_table.column(old_column).is_none() {
+            return Err(unmatched(&flag, format!("the table {old} has no column {old_column}")));
+        }
+        if wanted_table.column(old_column).is_some() {
+            return Err(unmatched(&flag, format!("the schema still has the field {from}")));
+        }
+        if current_table.column(new_column).is_some() {
+            return Err(GenerateError::RenameTargetExists {
+                flag,
+                target: to.clone(),
+                reason: format!("the table {old} has that column already"),
+            });
+        }
+        if wanted_table.column(new_column).is_none() {
+            return Err(unmatched(&flag, format!("the schema has no field {to}")));
+        }
+        choices.column_renames.insert((new, new_column.clone()), old_column.clone());
+    }
+    for path in &decisions.allow_drop {
+        let flag = format!("--allow-drop {path}");
+        let table = names.table(&path.collection);
+        let Some(current_table) = current.tables.get(&table) else {
+            return Err(unmatched(&flag, format!("the database has no table {table}")));
+        };
+        match &path.field {
+            None if wanted.tables.contains_key(&table) => {
+                return Err(unmatched(&flag, format!("the schema still has the collection {path}")));
+            }
+            None => {
+                explicit.drop_tables.insert(table);
+            }
+            Some(column) => {
+                let new = choices.table_renames.get(&table).unwrap_or(&table);
+                let Some(wanted_table) = wanted.tables.get(new) else {
+                    return Err(unmatched(
+                        &flag,
+                        format!("the schema no longer has the collection {}: drop the collection", path.collection),
+                    ));
+                };
+                if current_table.column(column).is_none() {
+                    return Err(unmatched(&flag, format!("the table {table} has no column {column}")));
+                }
+                if wanted_table.column(column).is_some() {
+                    return Err(unmatched(&flag, format!("the schema still has the field {path}")));
+                }
+                explicit.drop_columns.insert((table, column.clone()));
+            }
+        }
+    }
+    for (path, value) in &decisions.backfill {
+        let flag = backfill_flag(path, &value_text(value));
+        let (table, column) = (names.table(&path.collection), path.field.clone().unwrap_or_default());
+        let field = schema_field(schema, &table, &column).ok_or_else(|| unmatched(&flag, format!("the schema has no field {path}")))?;
+        let value = backfill_value(field, value).map_err(|reason| GenerateError::BackfillType { flag: flag.clone(), reason })?;
+        let sql = literal(&value).map_err(|source| GenerateError::Literal { flag: flag.clone(), source })?;
+        let key = (table, column);
+        explicit.backfill.insert(key.clone(), sql);
+        explicit.flags.insert(("backfill", key), (flag, path.clone()));
+    }
+    for (kind, paths) in [("cast", &decisions.allow_cast), ("lossy", &decisions.allow_lossy)] {
+        for path in paths {
+            let key = (names.table(&path.collection), path.field.clone().unwrap_or_default());
+            let flag = format!("--allow-{} {path}", if kind == "cast" { "cast" } else { "lossy" });
+            if kind == "cast" { &mut explicit.allow_cast } else { &mut explicit.allow_lossy }.insert(key.clone());
+            explicit.flags.insert((kind, key), (flag, path.clone()));
+        }
+    }
+    choices.explicit = Some(explicit);
+    Ok(choices)
+}
+
+/// The largest date: the range of a JavaScript `Date`, as `ferrobase-data` checks it.
+const MAX_DATE: i64 = 8_640_000_000_000_000;
+
+/// The backfill value as the field stores it, or why the field cannot hold it.
+fn backfill_value(field: &Field, value: &Value) -> Result<Value, String> {
+    let shown = value_text(value);
+    let wrong = || format!("the value {shown} is not a value of type {}", field.field_type.name());
+    match (&field.field_type, value) {
+        (_, Value::Null | Value::Json(serde_json::Value::Null)) => Err("a backfill cannot be null".into()),
+        (FieldType::Text | FieldType::Relation { .. }, Value::Text(_))
+        | (FieldType::Int, Value::Int(_))
+        | (FieldType::Real, Value::Real(_))
+        | (FieldType::Bool, Value::Bool(_)) => Ok(value.clone()),
+        (FieldType::Enum(values), Value::Text(text)) if values.contains(text) => Ok(value.clone()),
+        (FieldType::Enum(_), Value::Text(_)) => Err(format!("the value {shown} is not one of the enum values")),
+        (FieldType::Date, Value::Int(ms)) if (-MAX_DATE..=MAX_DATE).contains(ms) => Ok(value.clone()),
+        (FieldType::Real, Value::Int(int)) => int.to_string().parse::<f64>().map(Value::Real).map_err(|_| wrong()),
+        (FieldType::Json, _) => serde_json::from_str(&shown).map(Value::Json).map_err(|_| wrong()),
+        _ => Err(wrong()),
+    }
+}
+
+/// Where the DDL of the wanted tables comes from: the schema (up) or the old shape (down).
+enum Source<'a> {
+    Schema(&'a Schema),
+    Shape(&'a Shape),
+}
+
+impl Source<'_> {
+    fn shape_table<'s>(shape: &'s Shape, table: &str) -> Result<&'s Table, DdlError> {
+        shape.tables.get(table).ok_or_else(|| DdlError::NoTable { table: table.to_string() })
+    }
+
+    fn create(&self, table: &str, physical: &str) -> Result<String, DdlError> {
+        match self {
+            Source::Schema(schema) => create_table_statement(schema, table, physical),
+            Source::Shape(shape) => shape_table_statement(table, physical, Source::shape_table(shape, table)?),
+        }
+    }
+
+    fn indexes(&self, table: &str) -> Result<Vec<String>, DdlError> {
+        match self {
+            Source::Schema(schema) => index_statements(schema, table),
+            Source::Shape(shape) => {
+                Ok(Source::shape_table(shape, table)?.indexes.iter().filter_map(|index| shape_index_statement(table, index)).collect())
+            }
+        }
+    }
+
+    fn column(&self, table: &str, column: &str) -> Result<String, DdlError> {
+        let missing = || DdlError::NotWritable { table: table.to_string(), reason: format!("the table has no column {column}") };
+        match self {
+            Source::Schema(schema) => {
+                column_definitions(schema, table)?.into_iter().find(|(name, _)| name == column).map(|(_, sql)| sql).ok_or_else(missing)
+            }
+            Source::Shape(shape) => {
+                shape_column_definition(table, Source::shape_table(shape, table)?.column(column).ok_or_else(missing)?, false)
+            }
+        }
+    }
+
+    fn index(&self, table: &str, index: &IndexShape) -> Result<String, DdlError> {
+        let missing = || DdlError::NotWritable { table: table.to_string(), reason: format!("the table has no {index}") };
+        match self {
+            Source::Schema(schema) => {
+                schema_index(schema, table, &index.columns, index.unique).map(|i| index_statement(table, i)).ok_or_else(missing)
+            }
+            Source::Shape(_) => shape_index_statement(table, index).ok_or_else(missing),
+        }
+    }
+
+    fn addable(&self, table: &str, column: &Column) -> bool {
+        match self {
+            Source::Schema(schema) => match column.name.as_str() {
+                "_version" => true,
+                "id" => false,
+                name => schema_field(schema, table, name).is_some_and(addable_in_place),
+            },
+            Source::Shape(_) => shape_column_addable(column),
+        }
+    }
+}
+
+/// One table's change.
+enum TableOp {
+    InPlace { table: String, drop_indexes: Vec<String>, add_columns: Vec<String>, create_indexes: Vec<IndexShape> },
+    Rebuild { old: String, new: String, copies: Vec<(String, String)> },
+}
+
+#[derive(Default)]
+struct Plan {
+    creates: Vec<String>,
+    ops: Vec<TableOp>,
+    drops: Vec<String>,
+    loses: Vec<String>,
+    needed: Vec<Needed>,
+    used: Used,
+}
+
+/// The kind of a column, as the cast matrix sees it (see the module documentation).
+#[derive(Debug, Clone, PartialEq)]
+enum Kind {
+    Text,
+    Int,
+    Real,
+    Bool,
+    Enum(Vec<String>),
+    Json,
+    Relation,
+    Other(String),
+}
+
+impl Kind {
+    fn of(column: &Column) -> Kind {
+        let name = ident(&column.name);
+        let check = column.check.as_ref().map(|check| check.text.as_str());
+        let is = |text: String| check.is_some() && lex::normalize(&text).ok().as_deref() == check;
+        match column.sql_type.as_str() {
+            "TEXT" if column.references.is_some() => Kind::Relation,
+            "TEXT" if is(format!("json_valid({name})")) => Kind::Json,
+            "TEXT" => check.and_then(|check| enum_values(check, &column.name)).map_or(Kind::Text, Kind::Enum),
+            "INTEGER" if is(format!("{name} IN (0, 1)")) => Kind::Bool,
+            "INTEGER" => Kind::Int,
+            "REAL" => Kind::Real,
+            other => Kind::Other(other.to_string()),
+        }
+    }
+
+    fn name(&self) -> &str {
+        match self {
+            Kind::Text => "text",
+            Kind::Int => "int",
+            Kind::Real => "real",
+            Kind::Bool => "bool",
+            Kind::Enum(_) => "enum",
+            Kind::Json => "json",
+            Kind::Relation => "relation",
+            Kind::Other(sql_type) => sql_type,
+        }
+    }
+
+    fn same(&self, other: &Kind) -> bool {
+        match (self, other) {
+            (Kind::Enum(_), Kind::Enum(_)) => true,
+            _ => self == other,
+        }
+    }
+}
+
+/// The values of a check `"c" IN ('a', 'b')` on the column `column`.
+fn enum_values(check: &str, column: &str) -> Option<Vec<String>> {
+    let tokens = lex::tokenize(check).ok()?;
+    let [first, keyword, open, values @ .., close] = tokens.as_slice() else { return None };
+    if first.name().as_deref() != Some(column)
+        || !keyword.is_word("IN")
+        || open.kind != TokenKind::LParen
+        || close.kind != TokenKind::RParen
+    {
+        return None;
+    }
+    let mut out = Vec::new();
+    for (index, token) in values.iter().enumerate() {
+        match (index % 2, token.kind) {
+            (0, TokenKind::Str) => out.push(token.text[1..token.text.len() - 1].replace("''", "'")),
+            (1, TokenKind::Comma) => {}
+            _ => return None,
+        }
+    }
+    (!out.is_empty() && values.len() % 2 == 1).then_some(out)
+}
+
+/// The expression that converts `column` (quoted) from one kind to another, and whether it can lose values.
+fn conversion(from: &Kind, to: &Kind, column: &str) -> (String, bool) {
+    use Kind::{Bool, Enum, Int, Json, Other, Real, Relation, Text};
+    let cast = |sql_type: &str| format!("CAST({column} AS {sql_type})");
+    let copy = column.to_string();
+    // json_quote(NULL) is the text 'null': null stays null.
+    let quote = format!("CASE WHEN {column} IS NULL THEN NULL ELSE json_quote({column}) END");
+    match (from, to) {
+        (_, Other(sql_type)) if sql_type.is_empty() => (copy, true),
+        (_, Other(sql_type)) => (cast(sql_type), true),
+        (Int | Real, Bool) => (format!("({column} != 0)"), true),
+        (_, Bool) => (format!("(CAST({column} AS REAL) != 0)"), true),
+        (Bool, Int) => (copy, false),
+        (_, Int) => (cast("INTEGER"), true),
+        (Bool, Real) => (cast("REAL"), false),
+        (_, Real) => (cast("REAL"), true),
+        (Int | Bool, Text | Enum(_) | Json | Relation) => (cast("TEXT"), false),
+        (Real, Text | Enum(_) | Json | Relation) => (cast("TEXT"), true),
+        (Text | Enum(_) | Relation, Json) => (quote, false),
+        (Other(_), Json) => (quote, true),
+        (Other(_), _) => (cast("TEXT"), true),
+        // Json to json is the same kind, which needs no conversion.
+        (Text | Enum(_) | Json | Relation, Text | Enum(_) | Json | Relation) => (copy, false),
+    }
+}
+
+/// Why a column needs a value that the developer gives (up) or that the old default gives (down).
+#[derive(Clone, Copy)]
+enum Why {
+    NewRequired,
+    BecomesRequired,
+    EnumLoses,
+    BecomesEnum,
+}
+
+impl Why {
+    fn asked(self) -> &'static str {
+        match self {
+            Why::NewRequired => "the new field is required and has no default, so the existing rows need a value",
+            Why::BecomesRequired => "the field becomes required and has no default, so the rows that hold null need a value",
+            Why::EnumLoses => "the enum loses values, so the rows that hold them need a value",
+            Why::BecomesEnum => "the field becomes an enum, so the rows that hold other values need a value",
+        }
+    }
+
+    fn derived(self, path: &Path) -> String {
+        match self {
+            Why::NewRequired => {
+                format!("the down would add the required field {path} again, and it has no default to put in the existing rows")
+            }
+            Why::BecomesRequired => {
+                format!("the down would make {path} required again, and it has no default to put in the rows that hold null")
+            }
+            Why::EnumLoses => {
+                format!("the down would remove values of the enum {path}, and the field has no default to put in the rows that hold them")
+            }
+            Why::BecomesEnum => {
+                format!("the down would make {path} an enum again, and it has no default to put in the rows that hold other values")
+            }
+        }
+    }
+}
+
+struct Planner<'a> {
+    names: &'a Names<'a>,
+    choices: &'a Choices,
+    source: &'a Source<'a>,
+    plan: Plan,
+}
+
+impl Planner<'_> {
+    fn plan(current: &Shape, wanted: &Shape, choices: &Choices, names: &Names<'_>, source: &Source<'_>) -> Result<Plan, GenerateError> {
+        let mut planner = Planner { names, choices, source, plan: Plan::default() };
+        let targets: BTreeMap<&str, &str> = choices.table_renames.iter().map(|(old, new)| (new.as_str(), old.as_str())).collect();
+        planner.plan.creates =
+            wanted.tables.keys().filter(|t| !current.tables.contains_key(*t) && !targets.contains_key(t.as_str())).cloned().collect();
+        for old in current.tables.keys().filter(|t| !wanted.tables.contains_key(*t) && !choices.table_renames.contains_key(*t)) {
+            match &choices.explicit {
+                Some(explicit) if !explicit.drop_tables.contains(old) => planner.gone_table(old),
+                _ => {
+                    planner.plan.drops.push(old.clone());
+                    planner.plan.loses.push(old.clone());
+                }
+            }
+        }
+        for (new, wanted_table) in &wanted.tables {
+            let old = if current.tables.contains_key(new) {
+                new.as_str()
+            } else if let Some(old) = targets.get(new.as_str()) {
+                old
+            } else {
+                continue;
+            };
+            planner.table(old, new, &current.tables[old], wanted_table)?;
+        }
+        planner.plan.loses.sort();
+        planner.plan.loses.dedup();
+        planner.plan.needed.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(planner.plan)
+    }
+
+    fn gone_table(&mut self, old: &str) {
+        let path = self.names.path(old, None);
+        let mut alternatives: Vec<Alternative> = self
+            .plan
+            .creates
+            .iter()
+            .map(|new| {
+                let to = self.names.path(new, None);
+                Alternative {
+                    flags: vec![rename_flag(&path, &to)],
+                    explanation: format!("the collection {path} is now called {to}, and its rows are kept"),
+                }
+            })
+            .collect();
+        alternatives.push(Alternative {
+            flags: vec![format!("--allow-drop {path}")],
+            explanation: format!("the collection {path} is removed with its rows"),
+        });
+        self.plan.needed.push(Needed { path, reason: "the schema no longer has this collection".into(), alternatives });
+    }
+
+    fn table(&mut self, old: &str, new: &str, current: &Table, wanted: &Table) -> Result<(), GenerateError> {
+        let renamed: BTreeMap<&str, &str> = self
+            .choices
+            .column_renames
+            .iter()
+            .filter(|((table, _), _)| table == new)
+            .map(|((_, column), old_column)| (column.as_str(), old_column.as_str()))
+            .collect();
+        let sources: Vec<(&Column, Option<&Column>)> = wanted
+            .columns
+            .iter()
+            .map(|column| {
+                let source =
+                    renamed.get(column.name.as_str()).map_or_else(|| current.column(&column.name), |old_column| current.column(old_column));
+                (column, source)
+            })
+            .collect();
+        let kept: BTreeSet<&str> = sources.iter().filter_map(|(_, source)| source.map(|s| s.name.as_str())).collect();
+        let fresh: Vec<&Column> = sources.iter().filter(|(_, source)| source.is_none()).map(|(column, _)| *column).collect();
+        let mut rebuild = old != new || !renamed.is_empty();
+        for gone in current.columns.iter().filter(|column| !kept.contains(column.name.as_str())) {
+            rebuild = true;
+            match &self.choices.explicit {
+                Some(explicit) if !explicit.drop_columns.contains(&(old.to_string(), gone.name.clone())) => {
+                    self.gone_column(old, new, gone, &fresh);
+                }
+                _ => self.plan.loses.push(format!("{old}.{}", gone.name)),
+            }
+        }
+        let mut copies = Vec::new();
+        for (column, source) in &sources {
+            let key = (new.to_string(), column.name.clone());
+            match source {
+                None if column.not_null && column.default.is_none() && !column.primary_key => {
+                    if let Some(value) = self.value_for(&key, column, Why::NewRequired, &mut Vec::new(), &mut Vec::new()) {
+                        copies.push((column.name.clone(), value));
+                    }
+                }
+                None => {}
+                Some(source) => copies.push((column.name.clone(), self.convert(&key, source, column)?)),
+            }
+        }
+        if !rebuild {
+            let single = |table: &Table| Shape { tables: BTreeMap::from([(new.to_string(), table.clone())]), objects: Vec::new() };
+            let differences = compare(&single(current), &single(wanted));
+            if differences.is_empty() {
+                return Ok(());
+            }
+            if let Some(op) = self.in_place(new, &differences, current, wanted) {
+                self.plan.ops.push(op);
+                return Ok(());
+            }
+        }
+        self.plan.ops.push(TableOp::Rebuild { old: old.to_string(), new: new.to_string(), copies });
+        Ok(())
+    }
+
+    fn gone_column(&mut self, old: &str, new: &str, gone: &Column, fresh: &[&Column]) {
+        let path = self.names.path(old, Some(&gone.name));
+        let kind = Kind::of(gone);
+        let mut alternatives: Vec<Alternative> = fresh
+            .iter()
+            .filter(|column| Kind::of(column).same(&kind))
+            .map(|column| {
+                let to = self.names.path(new, Some(&column.name));
+                Alternative {
+                    flags: vec![rename_flag(&path, &to)],
+                    explanation: format!("the field {path} is now called {to}, and its values are kept"),
+                }
+            })
+            .collect();
+        alternatives.push(Alternative {
+            flags: vec![format!("--allow-drop {path}")],
+            explanation: format!("the field {path} is removed with its values"),
+        });
+        self.plan.needed.push(Needed { path, reason: "the schema no longer has this field".into(), alternatives });
+    }
+
+    /// The in-place steps for these differences, or `None` when one of them needs a rebuild.
+    fn in_place(&self, table: &str, differences: &[Difference], current: &Table, wanted: &Table) -> Option<TableOp> {
+        let (mut drop_indexes, mut add_columns, mut create_indexes) = (Vec::new(), Vec::new(), Vec::new());
+        for difference in differences {
+            match difference {
+                Difference::ColumnMissing { column, .. } if self.source.addable(table, wanted.column(column)?) => {
+                    add_columns.push(column.clone());
+                }
+                Difference::IndexExtra { index, .. } if !automatic(index) => drop_indexes.push(index.name.clone()),
+                Difference::IndexMissing { index, .. } if !automatic(index) => create_indexes.push(index.clone()),
+                _ => return None,
+            }
+        }
+        let kept: BTreeSet<&str> =
+            current.indexes.iter().map(|index| index.name.as_str()).filter(|name| !drop_indexes.iter().any(|d| d == name)).collect();
+        if create_indexes.iter().any(|index| kept.contains(index.name.as_str())) {
+            return None;
+        }
+        Some(TableOp::InPlace { table: table.to_string(), drop_indexes, add_columns, create_indexes })
+    }
+
+    /// The value for the rows of a column that need one: the backfill (up) or the old default (down).
+    /// Records what is missing in `flags` and `reasons` (up) or as a `Needed` with no alternative (down).
+    fn value_for(&mut self, key: &Key, column: &Column, why: Why, flags: &mut Vec<String>, reasons: &mut Vec<String>) -> Option<String> {
+        let path = self.names.path(&key.0, Some(&key.1));
+        match &self.choices.explicit {
+            Some(explicit) => {
+                if let Some(value) = explicit.backfill.get(key) {
+                    self.plan.used.backfill.insert(key.clone());
+                    return Some(value.clone());
+                }
+                flags.push(backfill_flag(&path, "<value>"));
+                reasons.push(why.asked().to_string());
+                // A new required column alone: the caller has no Needed of its own.
+                if matches!(why, Why::NewRequired) {
+                    self.plan.needed.push(Needed {
+                        path: path.clone(),
+                        reason: why.asked().into(),
+                        alternatives: vec![Alternative {
+                            flags: std::mem::take(flags),
+                            explanation: format!("the up step writes the value into every existing row of {path}"),
+                        }],
+                    });
+                }
+                None
+            }
+            None => {
+                if let Some(default) = &column.default {
+                    return Some(default.clone());
+                }
+                self.plan.needed.push(Needed {
+                    path,
+                    reason: why.derived(&self.names.path(&key.0, Some(&key.1))),
+                    alternatives: Vec::new(),
+                });
+                None
+            }
+        }
+    }
+
+    /// The copy expression of a column that the old table has (see the module documentation).
+    fn convert(&mut self, key: &Key, source: &Column, column: &Column) -> Result<String, GenerateError> {
+        let path = self.names.path(&key.0, Some(&key.1));
+        let (from, to) = (Kind::of(source), Kind::of(column));
+        let mut expression = ident(&source.name);
+        let (mut flags, mut reasons, mut explanations) = (Vec::new(), Vec::new(), Vec::new());
+        let mut lost = false;
+        if !from.same(&to) {
+            let (converted, lossy) = conversion(&from, &to, &expression);
+            expression = converted;
+            lost = lossy;
+            reasons.push(format!("the type changes from {} to {}", from.name(), to.name()));
+            explanations.push(format!("the up step converts each value of {path}{}", if lossy { ", and can lose values" } else { "" }));
+            if let Some(explicit) = &self.choices.explicit {
+                if explicit.allow_cast.contains(key) {
+                    self.plan.used.cast.insert(key.clone());
+                } else {
+                    flags.push(format!("--allow-cast {path}"));
+                }
+                if lossy {
+                    if explicit.allow_lossy.contains(key) {
+                        self.plan.used.lossy.insert(key.clone());
+                    } else {
+                        flags.push(format!("--allow-lossy {path}"));
+                        reasons.push("the conversion can lose values".into());
+                    }
+                }
+            }
+        }
+        let mut nulls_filled = false;
+        if let Kind::Enum(values) = &to {
+            let fits = matches!(&from, Kind::Enum(old) if old.iter().all(|value| values.contains(value)));
+            if !fits {
+                let why = if matches!(from, Kind::Enum(_)) { Why::EnumLoses } else { Why::BecomesEnum };
+                if let Some(value) = self.value_for(key, column, why, &mut flags, &mut reasons) {
+                    let list = values
+                        .iter()
+                        .map(|value| literal(&Value::Text(value.clone())))
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|source| GenerateError::Literal { flag: path.to_string(), source })?
+                        .join(", ");
+                    let keep = if column.not_null {
+                        format!("{expression} IN ({list})")
+                    } else {
+                        format!("{expression} IS NULL OR {expression} IN ({list})")
+                    };
+                    expression = format!("CASE WHEN {keep} THEN {expression} ELSE {value} END");
+                    lost = true;
+                    nulls_filled = column.not_null;
+                } else {
+                    explanations.push(format!("the up step writes the value into the rows of {path} that hold another value"));
+                }
+            }
+        }
+        if column.not_null && !source.not_null && !nulls_filled {
+            let value = match &column.default {
+                Some(default) => Some(default.clone()),
+                None => {
+                    let value = self.value_for(key, column, Why::BecomesRequired, &mut flags, &mut reasons);
+                    if value.is_none() {
+                        explanations.push(format!("the up step writes the value into the rows of {path} that hold null"));
+                    }
+                    value
+                }
+            };
+            if let Some(value) = value {
+                expression = format!("COALESCE({expression}, {value})");
+            }
+        }
+        if !flags.is_empty() {
+            self.plan.needed.push(Needed {
+                path,
+                reason: reasons.join("; "),
+                alternatives: vec![Alternative { flags, explanation: explanations.join("; ") }],
+            });
+        }
+        if lost {
+            self.plan.loses.push(format!("{}.{}", key.0, key.1));
+        }
+        Ok(expression)
+    }
+}
+
+/// The statements of a plan, in the order of the module documentation.
+fn emit(plan: &Plan, source: &Source<'_>) -> Result<Vec<String>, DdlError> {
+    let mut out = Vec::new();
+    for table in &plan.creates {
+        out.push(source.create(table, table)?);
+        out.extend(source.indexes(table)?);
+    }
+    for op in &plan.ops {
+        match op {
+            TableOp::InPlace { table, drop_indexes, add_columns, create_indexes } => {
+                out.extend(drop_indexes.iter().map(|name| format!("DROP INDEX {};", ident(name))));
+                for column in add_columns {
+                    out.push(format!("ALTER TABLE {} ADD COLUMN {};", ident(table), source.column(table, column)?));
+                }
+                for index in create_indexes {
+                    out.push(source.index(table, index)?);
+                }
+            }
+            TableOp::Rebuild { old, new, copies } => {
+                let temporary = format!("{TEMPORARY}{new}");
+                out.push(source.create(new, &temporary)?);
+                if !copies.is_empty() {
+                    let columns: Vec<String> = copies.iter().map(|(column, _)| ident(column)).collect();
+                    let expressions: Vec<&str> = copies.iter().map(|(_, expression)| expression.as_str()).collect();
+                    out.push(format!(
+                        "INSERT INTO {} ({})\nSELECT {} FROM {};",
+                        ident(&temporary),
+                        columns.join(", "),
+                        expressions.join(", "),
+                        ident(old)
+                    ));
+                }
+                out.push(format!("DROP TABLE {};", ident(old)));
+                out.push(format!("ALTER TABLE {} RENAME TO {};", ident(&temporary), ident(new)));
+                out.extend(source.indexes(new)?);
+            }
+        }
+    }
+    out.extend(plan.drops.iter().map(|table| format!("DROP TABLE {};", ident(table))));
+    Ok(out)
+}

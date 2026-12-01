@@ -35,8 +35,9 @@ use ferrobase_data::{Collection, Field, FieldType, Index, OnDelete, Schema};
 use rusqlite::Connection;
 
 use crate::{
+    lex::{self, TokenKind},
     read::{ShapeError, read_shape},
-    shape::Shape,
+    shape::{Check, Column, IndexShape, Shape, Table},
     sql::{LiteralError, ident, literal},
 };
 
@@ -68,6 +69,14 @@ pub enum DdlError {
         /// Why.
         #[source]
         source: LiteralError,
+    },
+    /// A table of a shape has something that [`create_from_shape`] does not write.
+    #[error("the table {table} cannot be written from its shape: {reason}")]
+    NotWritable {
+        /// The table name.
+        table: String,
+        /// What cannot be written.
+        reason: String,
     },
 }
 
@@ -152,20 +161,29 @@ fn collection_of<'s>(schema: &'s Schema, table: &str) -> Option<&'s Collection> 
     schema.collections.iter().find(|(name, _)| name.table() == table).map(|(_, collection)| collection)
 }
 
-/// The canonical DDL of one table: `CREATE TABLE ... STRICT;`, then its indexes in schema order.
-///
-/// # Errors
-///
-/// No collection with that table, two indexes with one name, or a default or an enum value with no SQL literal.
-pub fn create_statements(schema: &Schema, table: &str) -> Result<Vec<String>, DdlError> {
+/// The column definitions of a table of the schema, in table order: `id`, the fields in name order, `_version`.
+pub(crate) fn column_definitions(schema: &Schema, table: &str) -> Result<Vec<(String, String)>, DdlError> {
     let collection = collection_of(schema, table).ok_or_else(|| DdlError::NoTable { table: table.to_string() })?;
-    let mut lines = vec![format!("{} TEXT PRIMARY KEY NOT NULL", ident("id"))];
+    let mut columns = vec![("id".to_string(), format!("{} TEXT PRIMARY KEY NOT NULL", ident("id")))];
     for (name, field) in collection.fields.iter().filter(|(name, _)| *name != "id") {
-        lines.push(column_definition(table, name, field)?);
+        columns.push((name.clone(), column_definition(table, name, field)?));
     }
-    lines.push(format!("{} INTEGER NOT NULL DEFAULT 1", ident("_version")));
-    let mut statements = vec![format!("CREATE TABLE {} (\n    {}\n) STRICT;", ident(table), lines.join(",\n    "))];
+    columns.push(("_version".to_string(), format!("{} INTEGER NOT NULL DEFAULT 1", ident("_version"))));
+    Ok(columns)
+}
+
+/// The `CREATE TABLE` statement of a table of the schema under the name `physical`. The constraint
+/// names stay those of `table`: a rebuild creates the table under a temporary name and renames it.
+pub(crate) fn create_table_statement(schema: &Schema, table: &str, physical: &str) -> Result<String, DdlError> {
+    let lines: Vec<String> = column_definitions(schema, table)?.into_iter().map(|(_, definition)| definition).collect();
+    Ok(format!("CREATE TABLE {} (\n    {}\n) STRICT;", ident(physical), lines.join(",\n    ")))
+}
+
+/// The `CREATE INDEX` statements of a table of the schema, in schema order.
+pub(crate) fn index_statements(schema: &Schema, table: &str) -> Result<Vec<String>, DdlError> {
+    let collection = collection_of(schema, table).ok_or_else(|| DdlError::NoTable { table: table.to_string() })?;
     let mut names = BTreeSet::new();
+    let mut statements = Vec::new();
     for index in &collection.indexes {
         let name = index_name(table, &index.fields);
         if !names.insert(name.clone()) {
@@ -173,6 +191,27 @@ pub fn create_statements(schema: &Schema, table: &str) -> Result<Vec<String>, Dd
         }
         statements.push(index_statement(table, index));
     }
+    Ok(statements)
+}
+
+/// The index of a table of the schema with these fields and this uniqueness.
+pub(crate) fn schema_index<'s>(schema: &'s Schema, table: &str, fields: &[String], unique: bool) -> Option<&'s Index> {
+    collection_of(schema, table)?.indexes.iter().find(|index| index.fields == fields && index.unique == unique)
+}
+
+/// The field of a table of the schema.
+pub(crate) fn schema_field<'s>(schema: &'s Schema, table: &str, field: &str) -> Option<&'s Field> {
+    collection_of(schema, table)?.fields.get(field)
+}
+
+/// The canonical DDL of one table: `CREATE TABLE ... STRICT;`, then its indexes in schema order.
+///
+/// # Errors
+///
+/// No collection with that table, two indexes with one name, or a default or an enum value with no SQL literal.
+pub fn create_statements(schema: &Schema, table: &str) -> Result<Vec<String>, DdlError> {
+    let mut statements = vec![create_table_statement(schema, table, table)?];
+    statements.extend(index_statements(schema, table)?);
     Ok(statements)
 }
 
@@ -191,4 +230,169 @@ pub fn wanted_shape(schema: &Schema) -> Result<Shape, ShapeError> {
         }
     }
     read_shape(&conn)
+}
+
+/// The DDL of a table of a shape: `CREATE TABLE`, then a `CREATE INDEX` for each index that is not
+/// the automatic index of a `UNIQUE` constraint (that one is a `UNIQUE` table constraint in the
+/// `CREATE TABLE`). [`crate::read_shape`] reads the result back as an equal shape. The down of a
+/// migration uses it: the old shape is all that it has, and it may come from a hand-written migration.
+///
+/// The text follows the canonical DDL, so that the shape of a canonical table is written back as the
+/// canonical text (with the indexes in name order): the columns in table order, then a composite
+/// primary key, the checks that carry a conflict clause, the `UNIQUE` constraints and the table checks.
+/// A default that is more than one literal is written in parentheses. `ON DELETE` and `ON UPDATE` are
+/// left out when they are `NO ACTION`.
+///
+/// # Errors
+///
+/// [`DdlError::NotWritable`] for a generated column (the shape does not keep its expression) and for
+/// a column with a [`crate::Clause`] (the shape does not keep where the clause was written).
+pub fn create_from_shape(name: &str, table: &Table) -> Result<Vec<String>, DdlError> {
+    let mut statements = vec![shape_table_statement(name, name, table)?];
+    statements.extend(table.indexes.iter().filter_map(|index| shape_index_statement(name, index)));
+    Ok(statements)
+}
+
+/// True for the automatic index of a `UNIQUE` constraint, which no `CREATE INDEX` can make.
+pub(crate) fn automatic(index: &IndexShape) -> bool {
+    index.name.starts_with("sqlite_")
+}
+
+fn index_keys(index: &IndexShape) -> String {
+    index.special.clone().unwrap_or_else(|| index.columns.iter().map(|column| ident(column)).collect::<Vec<_>>().join(", "))
+}
+
+/// The `CREATE INDEX` of an index of a shape, or `None` for an automatic index.
+pub(crate) fn shape_index_statement(table: &str, index: &IndexShape) -> Option<String> {
+    if automatic(index) {
+        return None;
+    }
+    let unique = if index.unique { "UNIQUE " } else { "" };
+    let condition = index.partial.as_ref().map(|partial| format!(" WHERE {partial}")).unwrap_or_default();
+    Some(format!("CREATE {unique}INDEX {} ON {} ({}){condition};", ident(&index.name), ident(table), index_keys(index)))
+}
+
+/// A check's text without a trailing conflict clause, and the clause. The reader makes the clause of a
+/// table `CHECK` part of its text; SQLite takes it only after the parenthesis of a table `CHECK`.
+fn split_conflict(text: &str) -> (&str, Option<&str>) {
+    const ACTIONS: [&str; 5] = ["ROLLBACK", "ABORT", "FAIL", "IGNORE", "REPLACE"];
+    match text.rfind(" ON CONFLICT ") {
+        Some(at) if ACTIONS.contains(&&text[at + " ON CONFLICT ".len()..]) => (&text[..at], Some(&text[at + 1..])),
+        _ => (text, None),
+    }
+}
+
+fn check_sql(check: &Check) -> String {
+    let (text, clause) = split_conflict(&check.text);
+    let name = check.name.as_ref().map(|name| format!("CONSTRAINT {} ", ident(name))).unwrap_or_default();
+    let clause = clause.map(|clause| format!(" {clause}")).unwrap_or_default();
+    format!("{name}CHECK ({text}){clause}")
+}
+
+/// A default as `DEFAULT` takes it: one literal, a signed number, a keyword or a double-quoted word
+/// bare, anything else in parentheses. A double-quoted word is a string only where it is bare
+/// (SQLite's double-quoted-string misfeature); in parentheses it is a column name, which a default
+/// cannot use.
+fn default_sql(text: &str) -> String {
+    if bare_default(text) { text.to_string() } else { format!("({text})") }
+}
+
+fn bare_default(text: &str) -> bool {
+    let Ok(tokens) = lex::tokenize(text) else { return false };
+    let literal = |kind: TokenKind| matches!(kind, TokenKind::Str | TokenKind::Num | TokenKind::Blob);
+    match tokens.as_slice() {
+        [one] => literal(one.kind) || one.kind == TokenKind::Ident || ["NULL", "TRUE", "FALSE"].iter().any(|word| one.is_word(word)),
+        [sign, number] => sign.kind == TokenKind::Op && matches!(sign.text, "-" | "+") && number.kind == TokenKind::Num,
+        _ => false,
+    }
+}
+
+fn not_writable(table: &str, reason: String) -> DdlError {
+    DdlError::NotWritable { table: table.to_string(), reason }
+}
+
+/// The definition of a column of a shape. `single_key` is true when the table's primary key is this
+/// one column.
+pub(crate) fn shape_column_definition(table: &str, column: &Column, single_key: bool) -> Result<String, DdlError> {
+    if column.generated {
+        return Err(not_writable(
+            table,
+            format!("the column {} is a generated column, and the shape does not keep its expression", column.name),
+        ));
+    }
+    if let Some(clause) = column.clauses.iter().next() {
+        return Err(not_writable(table, format!("the column {} has {clause}, which the generator does not write", column.name)));
+    }
+    let mut sql = ident(&column.name);
+    if !column.sql_type.is_empty() {
+        sql.push_str(&format!(" {}", column.sql_type));
+    }
+    if column.primary_key && single_key {
+        sql.push_str(" PRIMARY KEY");
+    }
+    if column.not_null {
+        sql.push_str(" NOT NULL");
+    }
+    if let Some(default) = &column.default {
+        sql.push_str(&format!(" DEFAULT {}", default_sql(default)));
+    }
+    if let Some(collation) = &column.collation {
+        sql.push_str(&format!(" COLLATE {collation}"));
+    }
+    if let Some(check) = column.check.as_ref().filter(|check| split_conflict(&check.text).1.is_none()) {
+        sql.push_str(&format!(" {}", check_sql(check)));
+    }
+    if let Some(reference) = &column.references {
+        sql.push_str(&format!(" REFERENCES {}({})", ident(&reference.table), ident(&reference.column)));
+        for (event, action) in [("DELETE", &reference.on_delete), ("UPDATE", &reference.on_update)] {
+            if action != "NO ACTION" {
+                sql.push_str(&format!(" ON {event} {action}"));
+            }
+        }
+    }
+    Ok(sql)
+}
+
+/// True when `ALTER TABLE ADD COLUMN` with [`shape_column_definition`] works on a table with rows: the
+/// rule of [`addable_in_place`] for a column of a shape. SQLite also refuses a primary key, a
+/// generated column, a default in parentheses or of the current time, a check that needs a table
+/// constraint, and a reference with a default that is not null (with foreign keys on).
+pub(crate) fn shape_column_addable(column: &Column) -> bool {
+    let default_ok = column.default.as_deref().is_none_or(bare_default);
+    let reference_ok = column.references.is_none() || column.default.as_deref().is_none_or(|default| default == "NULL");
+    let check_ok = column.check.as_ref().is_none_or(|check| split_conflict(&check.text).1.is_none());
+    !column.primary_key
+        && !column.generated
+        && column.clauses.is_empty()
+        && (!column.not_null || column.default.is_some())
+        && default_ok
+        && reference_ok
+        && check_ok
+}
+
+/// The `CREATE TABLE` of a table of a shape under the name `physical` (see [`create_from_shape`]).
+pub(crate) fn shape_table_statement(name: &str, physical: &str, table: &Table) -> Result<String, DdlError> {
+    let keys: Vec<&Column> = table.columns.iter().filter(|column| column.primary_key).collect();
+    let mut lines = Vec::new();
+    for column in &table.columns {
+        lines.push(shape_column_definition(name, column, keys.len() == 1)?);
+    }
+    if keys.len() > 1 {
+        lines.push(format!("PRIMARY KEY ({})", keys.iter().map(|column| ident(&column.name)).collect::<Vec<_>>().join(", ")));
+    }
+    for check in table.columns.iter().filter_map(|column| column.check.as_ref()) {
+        if split_conflict(&check.text).1.is_some() {
+            lines.push(check_sql(check));
+        }
+    }
+    for index in table.indexes.iter().filter(|index| automatic(index)) {
+        lines.push(format!("UNIQUE ({})", index_keys(index)));
+    }
+    lines.extend(table.checks.iter().map(check_sql));
+    let options: Vec<&str> = [(table.strict, "STRICT"), (table.without_rowid, "WITHOUT ROWID")]
+        .into_iter()
+        .filter_map(|(on, option)| on.then_some(option))
+        .collect();
+    let options = if options.is_empty() { String::new() } else { format!(" {}", options.join(", ")) };
+    Ok(format!("CREATE TABLE {} (\n    {}\n){options};", ident(physical), lines.join(",\n    ")))
 }

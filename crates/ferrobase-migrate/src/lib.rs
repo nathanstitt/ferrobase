@@ -5,14 +5,25 @@
 //! [`read_shape`] reads it from any database; [`wanted_shape`] builds the database that the canonical
 //! DDL of a schema makes ([`create_statements`]) and reads it back; [`compare`] lists the
 //! [`Difference`]s between two shapes. [`sql`] is the one place that writes a value or a name into SQL.
+//!
+//! [`generate`] writes the next migration of a package from the current shape, the schema and the
+//! developer's [`Decisions`]; [`render`] gives its file text and [`parse`] reads a file back.
 mod compare;
 mod ddl;
+mod decisions;
+mod file;
+mod generate;
 pub mod lex;
 mod read;
 mod shape;
 pub mod sql;
 
 pub use compare::{ColumnChange, Difference, compare};
-pub use ddl::{DdlError, addable_in_place, column_definition, create_statements, index_name, index_statement, wanted_shape};
+pub use ddl::{
+    DdlError, addable_in_place, column_definition, create_from_shape, create_statements, index_name, index_statement, wanted_shape,
+};
+pub use decisions::{Alternative, Decisions, FlagError, Needed, Path};
+pub use file::{FORMAT, FileError, ParsedMigration, parse, render};
+pub use generate::{Down, GenerateError, Migration, generate};
 pub use read::{ShapeError, read_shape};
 pub use shape::{Check, Clause, Column, ConstraintKind, IndexShape, ObjectKind, Reference, SchemaObject, Shape, Table};
