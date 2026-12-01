@@ -20,13 +20,20 @@
 //!   reports no column, and the reader puts in the name of `t`'s one primary key column.
 //! - A composite primary key, a `WITHOUT ROWID` table and a generated column are recorded (on the
 //!   columns and the table) and compare as differences.
+//! - The clauses that change what a write does are recorded as [`crate::Clause`]s on the columns:
+//!   `ON CONFLICT` on a `PRIMARY KEY`, `UNIQUE` or `NOT NULL` (column or table constraint),
+//!   `[NOT] DEFERRABLE [INITIALLY ...]` on a foreign key, `AUTOINCREMENT`, and a collation or `DESC`
+//!   of a key of the primary key's automatic index (from `pragma_index_xinfo`). SQLite refuses
+//!   `ON CONFLICT` on a column `CHECK` and takes (and ignores) it on a table `CHECK`; there it becomes
+//!   part of the check's text. A foreign key's `MATCH` is not recorded: SQLite parses it and ignores it.
+//! - The stored SQL is looked up by type and name: a trigger can have the name of a table.
 use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{Connection, OptionalExtension};
 
 use crate::{
     lex::{self, LexError, Token, TokenKind},
-    shape::{Check, Column, IndexShape, ObjectKind, Reference, SchemaObject, Shape, Table},
+    shape::{Check, Clause, Column, ConstraintKind, IndexShape, ObjectKind, Reference, SchemaObject, Shape, Table},
 };
 
 /// Why the shape of a database cannot be read or built.
@@ -130,8 +137,10 @@ pub fn read_shape(conn: &Connection) -> Result<Shape, ShapeError> {
     Ok(shape)
 }
 
-fn stored_sql(conn: &Connection, name: &str) -> Result<Option<String>, ShapeError> {
-    Ok(conn.query_row("SELECT sql FROM sqlite_schema WHERE name = ?1", [name], |r| r.get(0)).optional()?.flatten())
+/// The stored SQL of the table or index (`kind`) with this name. A trigger can have the name of a
+/// table, so the type is part of the lookup.
+fn stored_sql(conn: &Connection, kind: &str, name: &str) -> Result<Option<String>, ShapeError> {
+    Ok(conn.query_row("SELECT sql FROM sqlite_schema WHERE type = ?1 AND name = ?2", [kind, name], |r| r.get(0)).optional()?.flatten())
 }
 
 fn sql_error(object: &str, error: &LexError) -> ShapeError {
@@ -140,7 +149,7 @@ fn sql_error(object: &str, error: &LexError) -> ShapeError {
 
 fn read_table(conn: &Connection, name: &str, strict: bool, without_rowid: bool) -> Result<Table, ShapeError> {
     let object = format!("the table {name}");
-    let sql = stored_sql(conn, name)?.unwrap_or_default();
+    let sql = stored_sql(conn, "table", name)?.unwrap_or_default();
     let parsed = parse_create_table(&sql).map_err(|message| ShapeError::Sql { object: object.clone(), message })?;
 
     let mut columns: Vec<Column> = conn
@@ -173,11 +182,20 @@ fn read_table(conn: &Connection, name: &str, strict: bool, without_rowid: bool) 
                 check: None,
                 collation,
                 generated: matches!(hidden, 2 | 3),
+                clauses: BTreeSet::new(),
             })
         })
         .collect::<Result<_, ShapeError>>()?;
 
     read_foreign_keys(conn, name, &mut columns)?;
+    let (indexes, key_clauses) = read_indexes(conn, name)?;
+    for (target, clause) in parsed.clauses.into_iter().chain(key_clauses) {
+        let column = columns.iter_mut().find(|c| c.name.eq_ignore_ascii_case(&target)).ok_or_else(|| ShapeError::Sql {
+            object: object.clone(),
+            message: format!("a constraint names the column {target}, which the table does not have"),
+        })?;
+        column.clauses.insert(clause);
+    }
 
     let mut by_column: BTreeMap<usize, Vec<Check>> = BTreeMap::new();
     let mut checks = BTreeSet::new();
@@ -203,7 +221,6 @@ fn read_table(conn: &Connection, name: &str, strict: bool, without_rowid: bool) 
         });
     }
 
-    let indexes = read_indexes(conn, name)?;
     Ok(Table { columns, indexes, checks, strict, without_rowid })
 }
 
@@ -256,24 +273,37 @@ fn primary_key_column(conn: &Connection, table: &str) -> Result<Option<String>, 
     })
 }
 
-fn read_indexes(conn: &Connection, table: &str) -> Result<Vec<IndexShape>, ShapeError> {
+/// The indexes of the table, and the collation or `DESC` of each key of the primary key's automatic
+/// index as a clause on that column (that index is not an `IndexShape`: the key is a column property).
+fn read_indexes(conn: &Connection, table: &str) -> Result<(Vec<IndexShape>, Vec<ColumnClause>), ShapeError> {
     let listed: Vec<(String, bool, String, bool)> = conn
         .prepare("SELECT name, \"unique\", origin, partial FROM pragma_index_list(?1)")?
         .query_map([table], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
         .collect::<Result<_, _>>()?;
     let mut indexes = Vec::new();
+    let mut key_clauses = Vec::new();
     for (name, unique, origin, partial) in listed {
-        if origin == "pk" {
-            continue;
-        }
         let keys: Vec<(i64, Option<String>, bool, String)> = conn
             .prepare("SELECT cid, name, \"desc\", coll FROM pragma_index_xinfo(?1) WHERE key = 1 ORDER BY seqno")?
             .query_map([&name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect::<Result<_, _>>()?;
+        if origin == "pk" {
+            for (_, column, desc, coll) in &keys {
+                let Some(column) = column else { continue };
+                if !coll.eq_ignore_ascii_case("BINARY") {
+                    let text = format!("COLLATE {}", coll.to_ascii_uppercase());
+                    key_clauses.push((column.clone(), Clause { constraint: ConstraintKind::PrimaryKey, text }));
+                }
+                if *desc {
+                    key_clauses.push((column.clone(), Clause { constraint: ConstraintKind::PrimaryKey, text: "DESC".into() }));
+                }
+            }
+            continue;
+        }
         let plain = keys.iter().all(|(cid, _, desc, coll)| *cid >= 0 && !desc && coll.eq_ignore_ascii_case("BINARY"));
         let columns: Vec<String> =
             keys.iter().map(|(_, column, _, _)| column.clone().unwrap_or_else(|| "<expression>".to_string())).collect();
-        let sql = stored_sql(conn, &name)?;
+        let sql = stored_sql(conn, "index", &name)?;
         let object = format!("the index {name}");
         let parsed = sql.as_deref().map(parse_create_index).transpose().map_err(|message| ShapeError::Sql { object, message })?;
         // Each column key from the pragma (with a collation that is not BINARY, also one that the
@@ -302,7 +332,7 @@ fn read_indexes(conn: &Connection, table: &str) -> Result<Vec<IndexShape>, Shape
         indexes.push(IndexShape { name, columns, unique, partial, special });
     }
     indexes.sort_by(|a, b| a.cmp(b).then_with(|| a.name.cmp(&b.name)));
-    Ok(indexes)
+    Ok((indexes, key_clauses))
 }
 
 /// A `CHECK` found in the stored SQL: its normalized text, its name, and the names it mentions.
@@ -312,46 +342,115 @@ struct RawCheck {
     mentions: Vec<String>,
 }
 
+/// A clause and the name of the column that it is on.
+type ColumnClause = (String, Clause);
+
 /// What the pragmas do not report about a table.
 struct ParsedTable {
     checks: Vec<RawCheck>,
     /// Column name and collation (upper case), for each column with a `COLLATE` other than `BINARY`.
     collations: Vec<(String, String)>,
+    /// Column name and clause, for each clause of a constraint on that column (see `Column::clauses`).
+    clauses: Vec<ColumnClause>,
 }
 
 const TABLE_CONSTRAINTS: [&str; 5] = ["CONSTRAINT", "PRIMARY", "UNIQUE", "CHECK", "FOREIGN"];
+
+/// The upper-case text of the words `from..to` of `item`, joined by spaces.
+fn words(item: &[Token<'_>], from: usize, to: usize) -> String {
+    item[from..to].iter().map(|t| t.text.to_ascii_uppercase()).collect::<Vec<_>>().join(" ")
+}
+
+/// Reads one column definition or table constraint. A column constraint keyword (`PRIMARY`,
+/// `UNIQUE`, `NOT NULL`, `REFERENCES`/`FOREIGN`) sets the constraint that a following `ON CONFLICT`,
+/// `DEFERRABLE` or `AUTOINCREMENT` is on. A table constraint's clauses go to the columns of its
+/// first parenthesized list; a table `CHECK`'s `ON CONFLICT` becomes part of the check's text.
+fn parse_item(item: &[Token<'_>], parsed: &mut ParsedTable) -> Result<(), String> {
+    let Some(first) = item.first() else { return Ok(()) };
+    let is_constraint = TABLE_CONSTRAINTS.iter().any(|k| first.is_word(k));
+    let column = (!is_constraint).then(|| first.name()).flatten();
+    let mut targets: Vec<String> = column.iter().cloned().collect();
+    let mut kind: Option<ConstraintKind> = None;
+    let mut clauses: Vec<Clause> = Vec::new();
+    let mut i = usize::from(!is_constraint);
+    while i < item.len() {
+        let token = item[i];
+        let next_is = |offset: usize, word: &str| item.get(i + offset).is_some_and(|t| t.is_word(word));
+        if token.kind == TokenKind::LParen {
+            let end = lex::closing(item, i).ok_or("unbalanced parentheses")?;
+            if is_constraint && targets.is_empty() && kind.is_some() {
+                targets = split_items(&item[i + 1..end]).into_iter().filter_map(|key| key.first().and_then(Token::name)).collect();
+            }
+            i = end + 1;
+            continue;
+        }
+        if token.is_word("CHECK") && item.get(i + 1).is_some_and(|t| t.kind == TokenKind::LParen) {
+            let end = lex::closing(item, i + 1).ok_or("a CHECK has no end")?;
+            let inner = &item[i + 2..end];
+            let name = (i >= 2 && item[i - 2].is_word("CONSTRAINT")).then(|| item[i - 1].name()).flatten();
+            let mut text = lex::normalize_tokens(inner);
+            i = end + 1;
+            if item.get(i).is_some_and(|t| t.is_word("ON")) && item.get(i + 1).is_some_and(|t| t.is_word("CONFLICT")) && i + 2 < item.len()
+            {
+                text = format!("{text} {}", words(item, i, i + 3));
+                i += 3;
+            }
+            parsed.checks.push(RawCheck { text, name, mentions: lex::identifiers(inner) });
+            kind = None;
+            continue;
+        }
+        if token.is_word("PRIMARY") {
+            kind = Some(ConstraintKind::PrimaryKey);
+        } else if token.is_word("UNIQUE") {
+            kind = Some(ConstraintKind::Unique);
+        } else if token.is_word("REFERENCES") || token.is_word("FOREIGN") {
+            kind = Some(ConstraintKind::ForeignKey);
+        } else if token.is_word("NOT") && next_is(1, "NULL") {
+            kind = Some(ConstraintKind::NotNull);
+            i += 2;
+            continue;
+        } else if token.is_word("DEFERRABLE") || (token.is_word("NOT") && next_is(1, "DEFERRABLE")) {
+            let mut end = i + if token.is_word("NOT") { 2 } else { 1 };
+            if item.get(end).is_some_and(|t| t.is_word("INITIALLY")) && end + 1 < item.len() {
+                end += 2;
+            }
+            clauses.push(Clause { constraint: ConstraintKind::ForeignKey, text: words(item, i, end) });
+            i = end;
+            continue;
+        } else if token.is_word("AUTOINCREMENT") {
+            clauses.push(Clause { constraint: ConstraintKind::PrimaryKey, text: "AUTOINCREMENT".into() });
+        } else if token.is_word("ON") && next_is(1, "CONFLICT") && i + 2 < item.len() {
+            let constraint = kind.ok_or_else(|| format!("ON CONFLICT on no constraint in {}", words(item, 0, item.len())))?;
+            clauses.push(Clause { constraint, text: words(item, i, i + 3) });
+            i += 3;
+            continue;
+        } else if token.is_word("COLLATE") {
+            if let (Some(column), Some(collation)) = (&column, item.get(i + 1).and_then(Token::name))
+                && !collation.eq_ignore_ascii_case("BINARY")
+            {
+                parsed.collations.push((column.clone(), collation.to_ascii_uppercase()));
+            }
+        } else if ["DEFAULT", "GENERATED", "AS", "CONSTRAINT", "NULL"].iter().any(|k| token.is_word(k)) {
+            kind = None;
+        }
+        i += 1;
+    }
+    if !clauses.is_empty() && targets.is_empty() {
+        return Err(format!("a constraint with a clause names no column: {}", words(item, 0, item.len())));
+    }
+    for target in &targets {
+        parsed.clauses.extend(clauses.iter().map(|clause| (target.clone(), clause.clone())));
+    }
+    Ok(())
+}
 
 fn parse_create_table(sql: &str) -> Result<ParsedTable, String> {
     let tokens = lex::tokenize(sql).map_err(|e| e.to_string())?;
     let open = tokens.iter().position(|t| t.kind == TokenKind::LParen).ok_or("no column list")?;
     let close = lex::closing(&tokens, open).ok_or("the column list has no end")?;
-    let mut parsed = ParsedTable { checks: Vec::new(), collations: Vec::new() };
+    let mut parsed = ParsedTable { checks: Vec::new(), collations: Vec::new(), clauses: Vec::new() };
     for item in split_items(&tokens[open + 1..close]) {
-        let Some(first) = item.first() else { continue };
-        let column = (!TABLE_CONSTRAINTS.iter().any(|k| first.is_word(k))).then(|| first.name()).flatten();
-        let mut i = 0;
-        while i < item.len() {
-            let token = item[i];
-            if token.kind == TokenKind::LParen {
-                i = lex::closing(item, i).ok_or("unbalanced parentheses")? + 1;
-                continue;
-            }
-            if token.is_word("CHECK") && item.get(i + 1).is_some_and(|t| t.kind == TokenKind::LParen) {
-                let end = lex::closing(item, i + 1).ok_or("a CHECK has no end")?;
-                let inner = &item[i + 2..end];
-                let name = (i >= 2 && item[i - 2].is_word("CONSTRAINT")).then(|| item[i - 1].name()).flatten();
-                parsed.checks.push(RawCheck { text: lex::normalize_tokens(inner), name, mentions: lex::identifiers(inner) });
-                i = end + 1;
-                continue;
-            }
-            if token.is_word("COLLATE")
-                && let (Some(column), Some(collation)) = (&column, item.get(i + 1).and_then(Token::name))
-                && !collation.eq_ignore_ascii_case("BINARY")
-            {
-                parsed.collations.push((column.clone(), collation.to_ascii_uppercase()));
-            }
-            i += 1;
-        }
+        parse_item(item, &mut parsed)?;
     }
     Ok(parsed)
 }

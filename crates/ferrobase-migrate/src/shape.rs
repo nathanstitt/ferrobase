@@ -122,6 +122,46 @@ pub struct Column {
     pub collation: Option<String>,
     /// True for a generated column (`GENERATED ALWAYS AS`).
     pub generated: bool,
+    /// The clauses on the column's constraints that change what a write does: `ON CONFLICT`,
+    /// `DEFERRABLE`, `AUTOINCREMENT`, and a collation or `DESC` on the primary key. The canonical DDL
+    /// has none. A clause of a table constraint is on each column that the constraint names.
+    pub clauses: BTreeSet<Clause>,
+}
+
+/// The kind of constraint that a [`Clause`] is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ConstraintKind {
+    /// `PRIMARY KEY`.
+    PrimaryKey,
+    /// `UNIQUE`.
+    Unique,
+    /// `NOT NULL`.
+    NotNull,
+    /// A foreign key.
+    ForeignKey,
+}
+
+/// A clause on a constraint of a column, such as `ON CONFLICT REPLACE` on its primary key.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Clause {
+    /// The constraint.
+    pub constraint: ConstraintKind,
+    /// The clause in upper case: `ON CONFLICT REPLACE`, `DEFERRABLE INITIALLY DEFERRED`,
+    /// `AUTOINCREMENT`, `COLLATE NOCASE`, `DESC`.
+    pub text: String,
+}
+
+/// `ON CONFLICT REPLACE on its primary key`.
+impl fmt::Display for Clause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let constraint = match self.constraint {
+            ConstraintKind::PrimaryKey => "its primary key",
+            ConstraintKind::Unique => "a UNIQUE constraint",
+            ConstraintKind::NotNull => "its NOT NULL",
+            ConstraintKind::ForeignKey => "its foreign key",
+        };
+        write!(f, "{} on {constraint}", self.text)
+    }
 }
 
 /// The foreign key of one column.

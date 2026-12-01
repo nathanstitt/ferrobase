@@ -8,7 +8,7 @@
 //! indexes, other objects), then by name.
 use std::{collections::BTreeMap, fmt};
 
-use crate::shape::{Check, Column, IndexShape, Reference, SchemaObject, Shape, Table};
+use crate::shape::{Check, Clause, Column, IndexShape, Reference, SchemaObject, Shape, Table};
 
 /// One difference between the current shape and the wanted shape.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -168,6 +168,16 @@ pub enum ColumnChange {
         /// In the schema.
         wanted: Option<String>,
     },
+    /// A clause that the database has on a constraint of the column and the schema does not.
+    ClauseExtra {
+        /// The clause.
+        clause: Clause,
+    },
+    /// A clause that the schema has on a constraint of the column and the database does not.
+    ClauseMissing {
+        /// The clause.
+        clause: Clause,
+    },
     /// Whether the column is generated.
     Generated {
         /// In the database.
@@ -214,6 +224,8 @@ fn column_changes(current: &Column, wanted: &Column) -> Vec<ColumnChange> {
     if current.collation != wanted.collation {
         what.push(ColumnChange::Collation { current: current.collation.clone(), wanted: wanted.collation.clone() });
     }
+    what.extend(current.clauses.difference(&wanted.clauses).map(|clause| ColumnChange::ClauseExtra { clause: clause.clone() }));
+    what.extend(wanted.clauses.difference(&current.clauses).map(|clause| ColumnChange::ClauseMissing { clause: clause.clone() }));
     if current.generated != wanted.generated {
         what.push(ColumnChange::Generated { current: current.generated, wanted: wanted.generated });
     }
@@ -366,6 +378,8 @@ impl fmt::Display for ColumnChange {
                 f.write_str("has the collation ")?;
                 pair(f, &or_none(current.as_ref(), "BINARY"), &or_none(wanted.as_ref(), "BINARY"))
             }
+            ColumnChange::ClauseExtra { clause } => write!(f, "has {clause} in the database and not in the schema"),
+            ColumnChange::ClauseMissing { clause } => write!(f, "has no {clause} in the database and has it in the schema"),
             ColumnChange::Generated { current: true, .. } => {
                 f.write_str("is a generated column in the database and an ordinary column in the schema")
             }

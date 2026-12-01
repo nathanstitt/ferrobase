@@ -356,3 +356,123 @@ fn the_order_is_by_table_then_kind_then_name() {
     );
     assert_eq!(sentences(&sql), first, "the same shapes give the same list");
 }
+
+const ID_LINE: &str = "\"id\" TEXT PRIMARY KEY NOT NULL";
+const TITLE_LINE: &str = "\"title\" TEXT NOT NULL";
+const TITLE_INDEX: &str = "\nCREATE UNIQUE INDEX \"ix_app_things_title\" ON \"app_things\" (\"title\");";
+
+fn with_table_constraint(constraint: &str) -> (&'static str, String) {
+    (VERSION_LINE, format!("\"_version\" INTEGER NOT NULL DEFAULT 1,\n    {constraint}\n)"))
+}
+
+fn sentences_with(edits: &[(&str, &str)]) -> Vec<String> {
+    sentences(&edited(edits))
+}
+
+#[test]
+fn a_conflict_clause_on_the_primary_key() {
+    assert_eq!(
+        sentences_with(&[(ID_LINE, "\"id\" TEXT PRIMARY KEY ON CONFLICT REPLACE NOT NULL")]),
+        ["the column app_things.id has ON CONFLICT REPLACE on its primary key in the database and not in the schema"]
+    );
+    let (from, to) = with_table_constraint("PRIMARY KEY (\"id\") ON CONFLICT ROLLBACK");
+    assert_eq!(
+        sentences_with(&[(ID_LINE, "\"id\" TEXT NOT NULL"), (from, &to)]),
+        ["the column app_things.id has ON CONFLICT ROLLBACK on its primary key in the database and not in the schema"]
+    );
+}
+
+#[test]
+fn a_conflict_clause_on_a_unique_constraint() {
+    assert_eq!(
+        sentences_with(&[(TITLE_LINE, "\"title\" TEXT NOT NULL UNIQUE ON CONFLICT REPLACE"), (TITLE_INDEX, "")]),
+        ["the column app_things.title has ON CONFLICT REPLACE on a UNIQUE constraint in the database and not in the schema"]
+    );
+    let (from, to) = with_table_constraint("UNIQUE (\"title\") ON CONFLICT ABORT");
+    assert_eq!(
+        sentences_with(&[(TITLE_INDEX, ""), (from, &to)]),
+        ["the column app_things.title has ON CONFLICT ABORT on a UNIQUE constraint in the database and not in the schema"]
+    );
+}
+
+#[test]
+fn a_conflict_clause_on_not_null() {
+    assert_eq!(
+        sentences_with(&[(TITLE_LINE, "\"title\" TEXT NOT NULL ON CONFLICT IGNORE")]),
+        ["the column app_things.title has ON CONFLICT IGNORE on its NOT NULL in the database and not in the schema"]
+    );
+    assert_eq!(
+        sentences_with(&[(TITLE_LINE, "\"title\" TEXT CONSTRAINT nn NOT NULL ON CONFLICT FAIL")]),
+        ["the column app_things.title has ON CONFLICT FAIL on its NOT NULL in the database and not in the schema"]
+    );
+}
+
+#[test]
+fn a_conflict_clause_on_a_table_check_is_part_of_its_text() {
+    // SQLite refuses the clause on a column CHECK, and takes (and ignores) it on a table CHECK.
+    let conn = Connection::open_in_memory().expect("open");
+    assert!(conn.execute_batch("CREATE TABLE t (a INTEGER CHECK (a > 0) ON CONFLICT IGNORE)").is_err());
+    conn.execute_batch("CREATE TABLE t (a INTEGER, CHECK (a > 0) ON CONFLICT IGNORE)").expect("table check");
+    assert!(conn.execute_batch("INSERT INTO t VALUES (-1)").is_err(), "the clause does not make the insert a no-op");
+    let (from, to) = with_table_constraint("CHECK (\"flag\" IN (0, 1)) ON CONFLICT IGNORE");
+    assert_eq!(
+        sentences_with(&[(" CONSTRAINT \"ck_app_things_flag\" CHECK (\"flag\" IN (0, 1))", ""), (from, &to)]),
+        [
+            "the column app_things.flag has the check \"flag\" IN (0, 1) ON CONFLICT IGNORE in the database and the check \"flag\" IN (0, 1) in the schema"
+        ]
+    );
+}
+
+#[test]
+fn a_deferrable_foreign_key() {
+    assert_eq!(
+        sentences_with(&[("ON DELETE RESTRICT", "ON DELETE RESTRICT DEFERRABLE INITIALLY DEFERRED")]),
+        ["the column app_things.owner has DEFERRABLE INITIALLY DEFERRED on its foreign key in the database and not in the schema"]
+    );
+    assert_eq!(
+        sentences_with(&[("ON DELETE RESTRICT", "ON DELETE RESTRICT NOT DEFERRABLE")]),
+        ["the column app_things.owner has NOT DEFERRABLE on its foreign key in the database and not in the schema"]
+    );
+    let (from, to) =
+        with_table_constraint("FOREIGN KEY (\"owner\") REFERENCES \"users\"(\"id\") ON DELETE RESTRICT DEFERRABLE INITIALLY DEFERRED");
+    assert_eq!(
+        sentences_with(&[(" REFERENCES \"users\"(\"id\") ON DELETE RESTRICT", ""), (from, &to)]),
+        ["the column app_things.owner has DEFERRABLE INITIALLY DEFERRED on its foreign key in the database and not in the schema"]
+    );
+}
+
+#[test]
+fn autoincrement() {
+    assert_eq!(
+        sentences_with(&[(ID_LINE, "\"id\" INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL")]),
+        [
+            "the column app_things.id is INTEGER in the database and TEXT in the schema, and has AUTOINCREMENT on its primary key in the database and not in the schema"
+        ]
+    );
+}
+
+#[test]
+fn a_collation_or_desc_on_a_table_primary_key() {
+    let (from, to) = with_table_constraint("PRIMARY KEY (\"id\" COLLATE NOCASE)");
+    assert_eq!(
+        sentences_with(&[(ID_LINE, "\"id\" TEXT NOT NULL"), (from, &to)]),
+        ["the column app_things.id has COLLATE NOCASE on its primary key in the database and not in the schema"]
+    );
+    let (from, to) = with_table_constraint("PRIMARY KEY (\"id\" DESC)");
+    assert_eq!(
+        sentences_with(&[(ID_LINE, "\"id\" TEXT NOT NULL"), (from, &to)]),
+        ["the column app_things.id has DESC on its primary key in the database and not in the schema"]
+    );
+}
+
+#[test]
+fn a_collation_on_a_table_unique_constraint() {
+    let (from, to) = with_table_constraint("UNIQUE (\"title\" COLLATE NOCASE)");
+    assert_eq!(
+        sentences_with(&[(TITLE_INDEX, ""), (from, &to)]),
+        [
+            "the table app_things has no unique index on (title)",
+            "the table app_things has the index sqlite_autoindex_app_things_2, a unique index on (\"title\" COLLATE NOCASE), which the schema does not declare",
+        ]
+    );
+}

@@ -6,7 +6,8 @@ use std::collections::BTreeSet;
 use ferrobase_data::{FieldType, PackageName, Schema};
 use ferrobase_migrate::{
     Check, Column, DdlError, IndexShape, ObjectKind, Reference, SchemaObject, ShapeError, Table, compare, create_statements, read_shape,
-    sql::literal, wanted_shape,
+    sql::{ident, literal},
+    wanted_shape,
 };
 use proptest::prelude::*;
 use rusqlite::{Connection, types::Value as Sql};
@@ -104,6 +105,7 @@ fn column(name: &str, sql_type: &str, not_null: bool) -> Column {
         check: None,
         collation: None,
         generated: false,
+        clauses: BTreeSet::new(),
     }
 }
 
@@ -430,10 +432,7 @@ fn assert_columns_follow_the_schema(shape: &ferrobase_migrate::Shape, schema: &S
             };
             assert_eq!(column.sql_type, sql_type, "{name}.{field_name}");
             assert_eq!(column.not_null, !field.nullable(), "{name}.{field_name}");
-            let default = field.default.as_ref().map(|value| {
-                let text = literal(value).expect("literal");
-                text.strip_prefix('(').and_then(|t| t.strip_suffix(')')).map_or(text.clone(), str::to_string)
-            });
+            let default = field.default.as_ref().map(|value| literal(value).expect("literal"));
             assert_eq!(column.default, default, "{name}.{field_name}");
             let wants_check = matches!(field.field_type, FieldType::Bool | FieldType::Enum(_) | FieldType::Json);
             assert_eq!(column.check.is_some(), wants_check, "{name}.{field_name}");
@@ -446,6 +445,111 @@ fn assert_columns_follow_the_schema(shape: &ferrobase_migrate::Shape, schema: &S
     }
 }
 
+/// A value that is not null and fits the field: for a relation, an id that no row has.
+fn sample(field: &ferrobase_data::Field) -> String {
+    match &field.field_type {
+        FieldType::Text => "'v'".into(),
+        FieldType::Int | FieldType::Date => "7".into(),
+        FieldType::Real => "1.5".into(),
+        FieldType::Bool => "1".into(),
+        FieldType::Enum(values) => literal(&ferrobase_data::Value::Text(values[0].clone())).expect("literal"),
+        FieldType::Json => "'[1]'".into(),
+        FieldType::Relation { .. } => "'missing'".into(),
+    }
+}
+
+/// `INSERT` of a row with the id `id`: each field that cannot hold null and has no default gets its
+/// sample, then `overrides` (field name, SQL value) replace or add values.
+fn insert(table: &str, collection: &ferrobase_data::Collection, id: &str, overrides: &[(&str, String)]) -> String {
+    let mut values: Vec<(String, String)> = vec![("id".into(), format!("'{id}'"))];
+    for (name, field) in &collection.fields {
+        if name != "id" && field.required && field.default.is_none() {
+            values.push((name.clone(), sample(field)));
+        }
+    }
+    for (name, value) in overrides {
+        values.retain(|(existing, _)| existing != name);
+        values.push(((*name).to_string(), value.clone()));
+    }
+    let columns: Vec<String> = values.iter().map(|(name, _)| ident(name)).collect();
+    let values: Vec<&str> = values.iter().map(|(_, value)| value.as_str()).collect();
+    format!("INSERT INTO {} ({}) VALUES ({})", ident(table), columns.join(", "), values.join(", "))
+}
+
+/// Runs `body` in a transaction with deferred foreign keys, then rolls it back.
+fn in_rolled_back_transaction<T>(conn: &Connection, body: impl FnOnce() -> T) -> T {
+    conn.execute_batch("BEGIN; PRAGMA defer_foreign_keys = ON;").expect("begin");
+    let result = body();
+    conn.execute_batch("ROLLBACK").expect("rollback");
+    result
+}
+
+fn error_of(conn: &Connection, sql: &str) -> String {
+    conn.execute_batch(sql).err().map_or_else(|| format!("no error: {sql}"), |e| e.to_string())
+}
+
+/// Facts of the database that the canonical DDL builds, found by writes and not by `read_shape`:
+/// each default fills a row, each `NOT NULL` refuses null, each `CHECK` refuses a value outside the
+/// field type, each foreign key refuses a missing parent, and each unique index refuses a duplicate.
+fn assert_the_database_enforces_the_schema(conn: &Connection, schema: &Schema) {
+    let on: bool = conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0)).expect("pragma");
+    assert!(on, "foreign keys are on");
+    for (name, collection) in &schema.collections {
+        let table = name.table();
+        let required_relations =
+            collection.fields.values().filter(|f| matches!(f.field_type, FieldType::Relation { .. }) && !f.nullable()).count();
+        in_rolled_back_transaction(conn, || {
+            conn.execute_batch(&insert(&table, collection, "d", &[])).unwrap_or_else(|e| panic!("{table}: {e}"));
+            for (field_name, field) in &collection.fields {
+                let Some(default) = &field.default else { continue };
+                let sql = format!("SELECT {} IS {} FROM {}", ident(field_name), literal(default).expect("literal"), ident(&table));
+                let same: bool = conn.query_row(&sql, [], |r| r.get(0)).expect("select");
+                assert!(same, "{table}.{field_name}: the default");
+            }
+            let violations: i64 =
+                conn.query_row("SELECT count(*) FROM pragma_foreign_key_check(?1)", [&table], |r| r.get(0)).expect("check");
+            assert_eq!(violations, i64::try_from(required_relations).expect("count"), "{table}: each required relation to a missing row");
+        });
+        for (field_name, field) in collection.fields.iter().filter(|(n, _)| *n != "id") {
+            let error = |value: String| {
+                in_rolled_back_transaction(conn, || error_of(conn, &insert(&table, collection, "x", &[(field_name, value)])))
+            };
+            if !field.nullable() {
+                assert!(error("NULL".into()).contains("NOT NULL constraint failed"), "{table}.{field_name}");
+            }
+            let bad = match &field.field_type {
+                FieldType::Bool => Some("2"),
+                FieldType::Enum(_) => Some("'not a value'"),
+                FieldType::Json => Some("'{'"),
+                _ => None,
+            };
+            if let Some(bad) = bad {
+                let message = error(bad.into());
+                assert!(message.contains(&format!("CHECK constraint failed: ck_{table}_{field_name}")), "{table}.{field_name}: {message}");
+            }
+            if matches!(field.field_type, FieldType::Relation { .. }) {
+                // Each required relation points to a missing row, and now this one too.
+                let violations: i64 = in_rolled_back_transaction(conn, || {
+                    conn.execute_batch(&insert(&table, collection, "x", &[(field_name, sample(field))])).expect("insert");
+                    conn.query_row("SELECT count(*) FROM pragma_foreign_key_check(?1)", [&table], |r| r.get(0)).expect("check")
+                });
+                let expected = required_relations + usize::from(field.nullable());
+                assert_eq!(violations, i64::try_from(expected).expect("count"), "{table}.{field_name}");
+                let message = error_of(conn, &insert(&table, collection, "x", &[(field_name, sample(field))]));
+                assert!(message.contains("FOREIGN KEY constraint failed"), "{table}.{field_name}: {message}");
+            }
+        }
+        for index in collection.indexes.iter().filter(|index| index.unique) {
+            let values: Vec<(&str, String)> = index.fields.iter().map(|f| (f.as_str(), sample(&collection.fields[f]))).collect();
+            let message = in_rolled_back_transaction(conn, || {
+                conn.execute_batch(&insert(&table, collection, "a", &values)).expect("first");
+                error_of(conn, &insert(&table, collection, "b", &values))
+            });
+            assert!(message.contains("UNIQUE constraint failed"), "{table} {:?}: {message}", index.fields);
+        }
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
 
@@ -454,8 +558,40 @@ proptest! {
         let wanted = wanted_shape(&schema).expect("wanted shape");
         assert_columns_follow_the_schema(&wanted, &schema);
         // Another order of the tables gives the same shape.
-        let current = read_shape(&database(&reversed_statements(&schema))).expect("read");
+        let conn = database(&reversed_statements(&schema));
+        assert_the_database_enforces_the_schema(&conn, &schema);
+        let current = read_shape(&conn).expect("read");
         prop_assert_eq!(compare(&current, &wanted), []);
         prop_assert_eq!(current, wanted);
+    }
+}
+
+#[test]
+fn a_trigger_with_the_name_of_a_table_does_not_change_how_the_table_reads() {
+    // Triggers have their own namespace: a trigger can have the name of a table. Its SQL must not be
+    // read as the table's. The trigger is created first, so a lookup by name alone finds it first.
+    let schema = things();
+    let conn = database(&create_statements(&schema, "users").expect("ddl"));
+    conn.execute_batch(
+        "CREATE TABLE side (id TEXT PRIMARY KEY);
+         CREATE TRIGGER app_things AFTER INSERT ON side BEGIN SELECT 1; END;",
+    )
+    .expect("trigger");
+    for statement in create_statements(&schema, "app_things").expect("ddl") {
+        conn.execute_batch(&statement).expect("table");
+    }
+    let shape = read_shape(&conn).expect("read");
+    let wanted = wanted_shape(&schema).expect("shape");
+    assert_eq!(shape.tables["app_things"], wanted.tables["app_things"]);
+    assert!(shape.objects.iter().any(|o| o.name == "app_things" && o.table == "side"), "{:?}", shape.objects);
+}
+
+#[test]
+fn the_canonical_ddl_has_no_clauses() {
+    let wanted = wanted_shape(&every_type()).expect("shape");
+    for table in wanted.tables.values() {
+        for column in &table.columns {
+            assert!(column.clauses.is_empty(), "{}: {:?}", column.name, column.clauses);
+        }
     }
 }

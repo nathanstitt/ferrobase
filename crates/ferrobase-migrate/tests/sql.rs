@@ -76,9 +76,7 @@ fn assert_real_round_trips(real: f64) {
     assert_eq!(back.to_bits(), real.to_bits(), "{sql}");
     let Sql::Real(stored) = default("REAL", &sql) else { panic!("{sql}: the default is not a real") };
     assert_eq!(stored.to_bits(), stored_real(real).to_bits(), "{sql} as a default");
-    // The exact expression form is in parentheses, which the normal form drops.
-    let bare = sql.strip_prefix('(').and_then(|s| s.strip_suffix(')')).unwrap_or(&sql);
-    assert_eq!(normalize(&sql).expect("normalize"), bare);
+    assert_eq!(normalize(&sql).expect("normalize"), sql);
 }
 
 #[test]
@@ -93,14 +91,15 @@ fn reals_round_trip_exactly_and_read_as_reals() {
 }
 
 #[test]
-fn a_real_that_sqlite_misreads_in_short_form_is_written_exactly() {
+fn a_real_that_sqlite_misreads_in_short_form_is_written_as_another_decimal_text() {
     // SQLite 3.50.2 reads "-1.062975282999931e-308" one unit off (found by the property test below).
     let real = f64::from_bits(9_225_523_522_779_667_430);
     let short = format!("{real:?}");
     let (misread, _) = select(&short);
     assert_ne!(misread, Sql::Real(real), "SQLite now reads {short} exactly; the fallback may no longer be needed");
     let sql = lit(&Value::Real(real));
-    assert!(sql.starts_with("(-") && sql.contains(" / 4611686018427387904"), "{sql}");
+    assert_ne!(sql, short);
+    assert!(sql.starts_with('-') && !sql.contains(' '), "one literal, not an expression: {sql}");
     assert_real_round_trips(real);
     assert_real_round_trips(f64::from_bits(1)); // the smallest subnormal
     assert_real_round_trips(f64::MAX);
@@ -188,4 +187,53 @@ proptest! {
     fn any_text_without_nul_round_trips(text in "[^\u{0}]{0,20}") {
         assert_text_round_trips(&text);
     }
+}
+
+/// `ALTER TABLE ADD COLUMN v REAL NOT NULL DEFAULT <literal>` on a `STRICT` table with one row, and the
+/// value that the row gets.
+fn add_column_default(literal: &str) -> rusqlite::Result<f64> {
+    let conn = Connection::open_in_memory().expect("open");
+    conn.execute_batch("CREATE TABLE t (k INTEGER PRIMARY KEY) STRICT; INSERT INTO t (k) VALUES (1);").expect("create");
+    conn.execute_batch(&format!("ALTER TABLE t ADD COLUMN v REAL NOT NULL DEFAULT {literal}"))?;
+    conn.query_row("SELECT v FROM t", [], |r| r.get(0))
+}
+
+#[test]
+fn add_column_takes_a_plain_literal_and_refuses_an_arithmetic_default_on_a_table_with_rows() {
+    assert_eq!(add_column_default("-1.5").expect("plain literal"), -1.5);
+    let error = add_column_default("(5.0 / 4)").expect_err("an arithmetic expression");
+    assert!(error.to_string().contains("non-constant default"), "{error}");
+}
+
+#[test]
+fn every_real_literal_is_a_legal_add_column_default() {
+    for bits in [9_225_523_522_779_667_430u64, 1, f64::MAX.to_bits(), 0.1f64.to_bits(), (-2.5f64).to_bits()] {
+        let real = f64::from_bits(bits);
+        let sql = lit(&Value::Real(real));
+        let stored = add_column_default(&sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(stored.to_bits(), stored_real(real).to_bits(), "{sql}");
+    }
+}
+
+#[test]
+fn how_many_random_reals_need_more_than_the_shortest_form() {
+    // A fixed xorshift sequence of 500 finite doubles, as in the property test above.
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let (mut total, mut longer) = (0, 0);
+    while total < 500 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let real = f64::from_bits(state);
+        if !real.is_finite() {
+            continue;
+        }
+        total += 1;
+        let sql = literal(&Value::Real(real)).unwrap_or_else(|e| panic!("{real:e}: {e}"));
+        if sql != format!("{real:?}") {
+            longer += 1;
+        }
+        assert_real_round_trips(real);
+    }
+    println!("{longer} of {total} random doubles need a text other than the shortest form; none is not representable");
 }

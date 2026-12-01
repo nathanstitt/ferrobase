@@ -137,6 +137,17 @@ pub fn column_definition(table: &str, name: &str, field: &Field) -> Result<Strin
     Ok(sql)
 }
 
+/// True when SQLite can add the field's column to a table that has rows by `ALTER TABLE ADD COLUMN`
+/// with [`column_definition`]: a field that can hold null (the rows get null, also for a relation,
+/// with foreign keys on), or a field with a default (the rows get the default; its `CHECK` holds,
+/// as the schema checks the default). A field that cannot hold null and has no default needs a value
+/// for the existing rows, which `ADD COLUMN` cannot give; a relation never has a default. Each case is
+/// tested against SQLite on a table with a row.
+#[must_use]
+pub fn addable_in_place(field: &Field) -> bool {
+    field.nullable() || field.default.is_some()
+}
+
 fn collection_of<'s>(schema: &'s Schema, table: &str) -> Option<&'s Collection> {
     schema.collections.iter().find(|(name, _)| name.table() == table).map(|(_, collection)| collection)
 }

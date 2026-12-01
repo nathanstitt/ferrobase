@@ -13,7 +13,10 @@
 //!   (SQLite folds the case of identifiers). A double-quoted one keeps its case: with SQLite's
 //!   double-quoted-string misfeature it can be a string, whose case matters.
 //! - String and blob literals are kept exactly. A numeric literal is kept as written, except that a
-//!   unary `+` before it is dropped.
+//!   unary `+` before it is dropped. A `+` or `-` is unary only at the start, after `(`, `,`, an
+//!   operator, or a keyword after which an operand must come (`AND`, `IN`, `THEN`, ...); after an
+//!   operand, `)` or any other keyword (`NULL`, `END`, or a keyword used as a name such as `KEY`) it is
+//!   binary and kept. A `_` digit separator is part of a number only between two digits, as in SQLite.
 //! - `==` becomes `=` and `<>` becomes `!=`: SQLite gives each pair one meaning.
 //! - Parentheses that wrap the whole expression are removed, as many times as they occur. Inner
 //!   parentheses are kept: removing them would need a parser of precedence.
@@ -175,7 +178,11 @@ pub fn tokenize(sql: &str) -> Result<Vec<Token<'_>>, LexError> {
             '[' => (TokenKind::Ident, quoted(i, b']', false, "quoted identifier")?),
             'x' | 'X' if next == Some(b'\'') => (TokenKind::Blob, quoted(i + 1, b'\'', false, "blob")?),
             '0' if matches!(next, Some(b'x' | b'X')) && bytes.get(i + 2).is_some_and(u8::is_ascii_hexdigit) => {
-                (TokenKind::Num, run(i + 2, &|c| c.is_ascii_hexdigit() || c == '_'))
+                let mut j = i + 2;
+                while j < bytes.len() && (bytes[j].is_ascii_hexdigit() || separator(bytes, j, u8::is_ascii_hexdigit)) {
+                    j += 1;
+                }
+                (TokenKind::Num, j)
             }
             '0'..='9' => (TokenKind::Num, number_end(sql, i)),
             '.' if next.is_some_and(|b| b.is_ascii_digit()) => (TokenKind::Num, number_end(sql, i)),
@@ -197,12 +204,17 @@ pub fn tokenize(sql: &str) -> Result<Vec<Token<'_>>, LexError> {
     Ok(tokens)
 }
 
+/// True when `bytes[j]` is a `_` digit separator: SQLite (3.46 and later) takes one `_` between two digits.
+fn separator(bytes: &[u8], j: usize, digit: fn(&u8) -> bool) -> bool {
+    bytes[j] == b'_' && j > 0 && digit(&bytes[j - 1]) && bytes.get(j + 1).is_some_and(digit)
+}
+
 /// The end of a decimal number at `from`: digits (with `_` between them), an optional fraction and
 /// an optional exponent.
 fn number_end(sql: &str, from: usize) -> usize {
     let bytes = sql.as_bytes();
     let digits = |mut j: usize| {
-        while j < bytes.len() && (bytes[j].is_ascii_digit() || (bytes[j] == b'_' && j > from)) {
+        while j < bytes.len() && (bytes[j].is_ascii_digit() || separator(bytes, j, u8::is_ascii_digit)) {
             j += 1;
         }
         j
@@ -250,8 +262,41 @@ pub fn closing(tokens: &[Token<'_>], open: usize) -> Option<usize> {
     None
 }
 
-/// The keywords that end an operand: a `-` or `+` after one of them is binary.
-const VALUE_KEYWORDS: [&str; 7] = ["NULL", "TRUE", "FALSE", "CURRENT_DATE", "CURRENT_TIME", "CURRENT_TIMESTAMP", "END"];
+/// The keywords after which an operand must come: a `-` or `+` after one of them is unary. After any
+/// other keyword (`NULL`, `END`, `CURRENT_TIMESTAMP`, a postfix `ISNULL`, or a keyword that SQLite
+/// takes as a name, such as `KEY`) it is binary, so that a binary operator is never dropped.
+const OPERAND_FOLLOWS: [&str; 30] = [
+    "AND",
+    "OR",
+    "NOT",
+    "IN",
+    "IS",
+    "LIKE",
+    "GLOB",
+    "MATCH",
+    "REGEXP",
+    "BETWEEN",
+    "ESCAPE",
+    "CASE",
+    "WHEN",
+    "THEN",
+    "ELSE",
+    "SELECT",
+    "WHERE",
+    "ON",
+    "DEFAULT",
+    "CHECK",
+    "AS",
+    "BY",
+    "DISTINCT",
+    "ALL",
+    "EXISTS",
+    "RETURNING",
+    "SET",
+    "VALUES",
+    "LIMIT",
+    "OFFSET",
+];
 
 fn is_keyword(word: &str) -> bool {
     let upper = word.to_ascii_uppercase();
@@ -291,6 +336,7 @@ pub fn normalize_tokens(tokens: &[Token<'_>]) -> String {
     let mut out = String::new();
     let mut previous: Option<Printed> = None;
     let mut unary = false;
+    let mut previous_keyword = String::new();
     for (index, token) in tokens.iter().enumerate() {
         let next_is_open = tokens.get(index + 1).is_some_and(|t| t.kind == TokenKind::LParen);
         let (printed, text) = match token.kind {
@@ -306,7 +352,7 @@ pub fn normalize_tokens(tokens: &[Token<'_>]) -> String {
             TokenKind::Op => {
                 let operand_before = match previous {
                     Some(Printed::Operand | Printed::Close) => true,
-                    Some(Printed::Keyword) => index > 0 && VALUE_KEYWORDS.contains(&tokens[index - 1].text.to_ascii_uppercase().as_str()),
+                    Some(Printed::Keyword) => !OPERAND_FOLLOWS.contains(&previous_keyword.as_str()),
                     _ => false,
                 };
                 let is_unary = token.text == "~" || (matches!(token.text, "-" | "+") && !operand_before);
@@ -340,6 +386,9 @@ pub fn normalize_tokens(tokens: &[Token<'_>]) -> String {
             && !(printed == Printed::Open && previous == Some(Printed::Function));
         if space {
             out.push(' ');
+        }
+        if printed == Printed::Keyword {
+            previous_keyword.clone_from(&text);
         }
         out.push_str(&text);
         previous = Some(printed);

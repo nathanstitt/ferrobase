@@ -13,6 +13,6 @@ mod shape;
 pub mod sql;
 
 pub use compare::{ColumnChange, Difference, compare};
-pub use ddl::{DdlError, column_definition, create_statements, index_name, index_statement, wanted_shape};
+pub use ddl::{DdlError, addable_in_place, column_definition, create_statements, index_name, index_statement, wanted_shape};
 pub use read::{ShapeError, read_shape};
-pub use shape::{Check, Column, IndexShape, ObjectKind, Reference, SchemaObject, Shape, Table};
+pub use shape::{Check, Clause, Column, ConstraintKind, IndexShape, ObjectKind, Reference, SchemaObject, Shape, Table};

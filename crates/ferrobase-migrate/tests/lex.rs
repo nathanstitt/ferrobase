@@ -156,3 +156,50 @@ fn signs_and_operators() {
     assert_eq!(norm("~a"), r#"~"a""#);
     assert_eq!(norm("t.a"), r#""t"."a""#);
 }
+
+#[test]
+fn a_quoted_keyword_is_an_identifier_and_stays_apart_from_the_keyword() {
+    assert_eq!(norm(r#""order" > 0"#), r#""order" > 0"#);
+    assert_eq!(norm("ORDER"), "ORDER");
+    assert_ne!(norm(r#""order""#), norm("order"));
+}
+
+#[test]
+fn double_minus_is_a_comment_and_spaced_minus_is_not() {
+    assert_eq!(norm("a - -1"), r#""a" - -1"#);
+    assert_eq!(norm("a- -1"), r#""a" - -1"#);
+    assert_eq!(norm("a--1"), r#""a""#);
+}
+
+#[test]
+fn a_fallback_keyword_used_as_a_name_keeps_a_binary_operator() {
+    // KEY is a keyword that SQLite also takes as a name.
+    assert_eq!(norm("key + 1 > 0"), "KEY + 1 > 0");
+    assert_eq!(norm("x IN (1) - 1"), r#""x" IN (1) - 1"#);
+    assert_eq!(norm("CASE WHEN x THEN -1 ELSE +2 END - 1"), r#"CASE WHEN "x" THEN -1 ELSE 2 END - 1"#);
+    assert_eq!(norm("x AND -1"), r#""x" AND -1"#);
+}
+
+#[test]
+fn every_operator_is_one_token() {
+    for op in ["||", "<>", "!=", "==", "<=", ">=", "<<", ">>", "->", "->>", "+", "-", "*", "/", "%", "&", "|", "<", ">", "="] {
+        assert_eq!(kinds(&format!("a {op} b")), vec![(TokenKind::Word, "a"), (TokenKind::Op, op), (TokenKind::Word, "b")], "{op}");
+    }
+}
+
+/// True when SQLite reads `text` as one numeric literal.
+fn sqlite_reads_one_number(conn: &rusqlite::Connection, text: &str) -> bool {
+    conn.query_row(&format!("SELECT typeof({text})"), [], |r| r.get::<_, String>(0)).is_ok_and(|kind| kind == "integer" || kind == "real")
+}
+
+#[test]
+fn the_tokenizer_reads_a_number_where_sqlite_does() {
+    let conn = rusqlite::Connection::open_in_memory().expect("open");
+    for text in [
+        "5", ".5", "5.", "1e5", "1E+5", "1e-5", "0x1F", "0X1f", "1_000", "1_000.5", "1.5_5", "1e1_0", "0x1_F", "1__0", "1_", "0x_1", "1e",
+        "1e+", "5..", "0x", "1_e5", "1._5",
+    ] {
+        let one_number = matches!(tokenize(text).as_deref(), Ok([token]) if token.kind == TokenKind::Num);
+        assert_eq!(one_number, sqlite_reads_one_number(&conn, text), "{text}");
+    }
+}
