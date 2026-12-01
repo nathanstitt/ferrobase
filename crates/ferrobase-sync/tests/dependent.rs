@@ -491,11 +491,11 @@ async fn a_note_insert_that_brings_a_subscription_over_the_limit_ends_it_with_to
     assert_eq!(events(&frames, seq), [event("x", "insert", "n4")]);
 }
 
-/// A query of the change feed that fails ends the subscription with `storage`: it does not stay
-/// silently stale. The table that the rule reads is renamed away, and a commit is given to the hub by
-/// hand, as the writer thread does.
+/// A storage failure of a change-feed query closes the connection, with no frame of that commit: the
+/// client reconnects and takes new snapshots, so a passing failure heals. The table that the rule reads
+/// is renamed away, and a commit is given to the hub by hand, as the writer thread does.
 #[tokio::test]
-async fn a_storage_failure_of_a_feed_query_ends_the_subscription_with_storage() {
+async fn a_storage_failure_of_a_feed_query_closes_the_connection() {
     use ferrobase_data::{Change, CollectionName, Commit, OldRow, Value as Data};
     use std::{collections::BTreeMap, sync::Arc};
 
@@ -509,12 +509,35 @@ async fn a_storage_failure_of_a_feed_query_ends_the_subscription_with_storage() 
     let seq = server.database.seq().unwrap() + 1;
     let on_commit = server.hub.on_commit();
     let change = Change { collection: CollectionName::parse(MEMBERS).unwrap(), old: OldRow::Absent, new: Some(row) };
-    on_commit(Arc::new(Commit { seq, changes: vec![change.clone()] }));
-    let frames = client.apply_until_commit(&mut held, seq).await;
-    let error = frames.iter().find(|frame| frame["t"] == "error").unwrap_or_else(|| panic!("no error in {frames:?}"));
-    assert_eq!((error["code"].as_str(), error["id"].as_str()), (Some("storage"), Some("s")), "{error}");
-    assert_eq!(held.ended.get("s").map(String::as_str), Some("storage"));
-    on_commit(Arc::new(Commit { seq: seq + 1, changes: vec![change] }));
-    let frames = client.apply_until_commit(&mut held, seq + 1).await;
-    assert_eq!(frames, [json!({"t": "commit", "seq": seq + 1})], "the ended subscription gets nothing");
+    on_commit(Arc::new(Commit { seq, changes: vec![change] }));
+    assert_eq!(client.read_until_closed().await, 0, "no frame of the commit, no error frame");
+    assert_eq!(server.hub.connection_count(), 0);
+}
+
+/// A visible row whose stored value does not convert makes the feed's query fail with `storage`: the
+/// connection closes. The client's new connection then gets `storage` at `sub`, for as long as the row
+/// stays broken (the in-memory path of a pure collection sends a delete for such a row instead).
+#[tokio::test]
+async fn a_visible_row_that_does_not_convert_closes_the_connection_and_the_next_sub_gets_storage() {
+    let server = serve().await;
+    let mut client = Client::connect(server.port, "alice").await;
+    let mut held = Held::default();
+    subscribe(&mut client, &mut held, "s", NOTES, &Value::Null).await;
+    // Text that is not UTF-8, written outside capture.
+    server
+        .database
+        .with_writer(|conn| conn.execute_batch("UPDATE notes_notes SET title = CAST(x'ff' AS TEXT) WHERE id = 'n1'"))
+        .unwrap()
+        .unwrap();
+    // A change of membership makes a full query, which reads n1.
+    commit(&server, &carol(), json!([member("a2", "p2", "alice")]));
+    assert_eq!(client.read_until_closed().await, 0);
+
+    let mut again = Client::connect(server.port, "alice").await;
+    let refused = subscribe(&mut again, &mut Held::default(), "s", NOTES, &Value::Null).await;
+    assert_eq!(
+        (refused["t"].as_str(), refused["code"].as_str(), refused["id"].as_str()),
+        (Some("error"), Some("storage"), Some("s")),
+        "{refused}"
+    );
 }

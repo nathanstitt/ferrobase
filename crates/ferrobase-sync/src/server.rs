@@ -213,7 +213,8 @@ enum Requery {
     Ids(BTreeSet<RowId>),
 }
 
-/// A query of the change feed that failed: the subscription ends with an `error` frame of this code.
+/// A query of the change feed that failed. For `storage` the connection closes; for any other code the
+/// subscription ends with an `error` frame of this code.
 struct Ended {
     code: &'static str,
     message: String,
@@ -237,6 +238,9 @@ struct Connection {
     session: Option<Session>,
     /// Set by `hello`; the task loop takes it.
     new_commits: Option<FeedReceiver>,
+    /// Set when a change-feed query fails with a storage error: the task closes the socket and sends
+    /// nothing more, so that the client reconnects and takes new snapshots.
+    closing: bool,
 }
 
 fn error(code: &str, message: impl Into<String>, id: Option<String>) -> ServerMessage {
@@ -480,7 +484,9 @@ impl Connection {
     }
 
     /// The changes of the commit for each subscription, then the `commit` marker. A queried
-    /// subscription whose query fails ends: it gets an `error` frame with its id, before the marker.
+    /// subscription whose query has too many rows ends: it gets an `error` frame with its id, before the
+    /// marker. A query that fails with a storage error (or whose task fails) sets `closing` and gives
+    /// no frame: a transient failure heals when the client reconnects.
     async fn on_commit(&mut self, commit: &Commit) -> Vec<ServerMessage> {
         let database = self.hub.database.get().cloned();
         let (Some(session), Some(database)) = (self.session.as_mut(), database) else { return Vec::new() };
@@ -529,6 +535,10 @@ impl Connection {
                         Query { database: &database, user, collection: &subscription.collection, filter: subscription.filter.as_ref() };
                     match follow(query, id, commit.seq, sent, requery, &mut out).await {
                         Ok(seq) => subscription.synced_seq = seq,
+                        Err(Ended { code: "storage", .. }) => {
+                            self.closing = true;
+                            return Vec::new();
+                        }
                         Err(failure) => ended.push((id.clone(), failure)),
                     }
                 }
@@ -565,7 +575,7 @@ struct Query<'a> {
 /// # Errors
 ///
 /// `Ended` when the query fails, or when the subscription would hold more than `MAX_DEPENDENT_ROWS`
-/// rows (`too_many_rows`; no frame of this diff goes out then). A `storage` failure is also logged.
+/// rows (`too_many_rows`; no frame of this diff goes out then). A `storage` failure is also logged; the caller then closes the connection.
 async fn follow(
     query: Query<'_>,
     sub: &str,
@@ -620,7 +630,7 @@ async fn follow(
 /// Logs the end of a queried subscription (names and codes only) and gives its `error` frame's content.
 fn end_with(collection: &CollectionName, kind: &str, code: &'static str, message: String) -> Ended {
     if code == "storage" {
-        tracing::error!(collection = %collection, kind, code, "a subscription ends: its query failed");
+        tracing::error!(collection = %collection, kind, code, "a change-feed query failed; the connection closes");
     } else {
         tracing::debug!(collection = %collection, kind, code, "a subscription ends");
     }
@@ -660,7 +670,7 @@ async fn send_all(socket: &mut WebSocket, messages: Vec<ServerMessage>) -> bool 
 
 async fn serve(mut socket: WebSocket, hub: Arc<Hub>, id: u64) {
     tracing::debug!("connection opened");
-    let mut connection = Connection { id, hub, session: None, new_commits: None };
+    let mut connection = Connection { id, hub, session: None, new_commits: None, closing: false };
     let mut commits = None;
     let mut closed = None;
     let commit_buffer = connection.hub.commit_buffer;
@@ -678,6 +688,9 @@ async fn serve(mut socket: WebSocket, hub: Arc<Hub>, id: u64) {
             },
             Some(commit) = next_commit(&mut commits) => connection.on_commit(&commit).await,
         };
+        if connection.closing {
+            break;
+        }
         if let Some(feed) = connection.new_commits.take() {
             commits = Some(feed.commits);
             closed = Some(feed.closed);
