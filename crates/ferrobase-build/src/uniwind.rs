@@ -281,6 +281,8 @@ impl Plugin for Shims {
 #[derive(Debug)]
 struct ReadRule {
     app: PathBuf,
+    /// The canonical root of uniwind's package: the entry module is virtual, and what it imports must lie inside.
+    package: PathBuf,
 }
 
 impl Plugin for ReadRule {
@@ -290,13 +292,26 @@ impl Plugin for ReadRule {
 
     async fn resolve_id(&self, ctx: &PluginContext, args: &HookResolveIdArgs<'_>) -> HookResolveIdReturn {
         let Some(importer) = args.importer else { return Ok(None) };
-        if importer.starts_with('\0') || args.specifier.starts_with('\0') {
+        if args.specifier.starts_with('\0') {
             return Ok(None);
         }
         let options = PluginContextResolveOptions { import_kind: args.kind, skip_self: true, ..Default::default() };
         let Ok(resolved) = ctx.resolve(args.specifier, Some(importer), Some(options)).await? else { return Ok(None) };
         if resolved.id.starts_with('\0') {
             return Ok(None);
+        }
+        if importer.starts_with('\0') {
+            // The virtual entry has no file: what it imports must be a file inside uniwind's own package root.
+            let inside = Path::new(resolved.id.as_str()).canonicalize().is_ok_and(|canonical| canonical.starts_with(&self.package));
+            if !inside {
+                return Err(anyhow::anyhow!(BuildError::Uniwind {
+                    reason: format!(
+                        "uniwind's build code imports {}, which is outside uniwind's package; build code may read nothing else",
+                        crate::sources::display(&self.app, Path::new(resolved.id.as_str()))
+                    )
+                }));
+            }
+            return Ok(Some(HookResolveIdOutput::from_id(resolved.id.to_string())));
         }
         crate::sources::check_script(&self.app, Path::new(importer), args.specifier, false, Path::new(resolved.id.as_str())).map_err(
             |refusal| {
@@ -332,7 +347,7 @@ async fn bundle(app: &Path, package: &Path) -> Result<String, BuildError> {
     };
     let mut bundler = rolldown::Bundler::with_plugins(
         options,
-        vec![Arc::new(Pluginable::new(Shims)), Arc::new(Pluginable::new(ReadRule { app: app.to_path_buf() }))],
+        vec![Arc::new(Pluginable::new(Shims)), Arc::new(Pluginable::new(ReadRule { app: app.to_path_buf(), package: package.canonicalize().unwrap_or_else(|_| package.to_path_buf()) }))],
     )
     .map_err(|e| fail(format!("{e:?}")))?;
     let output = bundler.generate().await.map_err(|errors| {

@@ -573,3 +573,40 @@ async fn a_tampered_uniwind_cannot_import_a_file_outside_its_package() {
         assert!(!text.contains(&*dir.path().to_string_lossy()), "{style}: the error holds a path of this machine: {text}");
     }
 }
+
+/// The entry of uniwind's build code is a virtual module that imports `@/bundler/config` and `@/bundler/artifacts/css`.
+/// Those two are judged too: a `config.ts` that is a link to a file outside the package, or a `src` that is a link to
+/// a directory outside it, is refused, and the text of the outside file is in no error and no output.
+#[tokio::test]
+async fn a_linked_file_or_directory_in_uniwinds_source_is_refused() {
+    const SECRET: &str = "SECRET_OUTSIDE_UNIWIND_xyz";
+    for style in ["file", "directory"] {
+        let dir = one_app();
+        let app = app_of(&dir);
+        let package = app.join("node_modules/uniwind");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        if style == "file" {
+            // A self-contained stand-in, so that nothing else in it is imported and judged.
+            let stand_in = format!(
+                "export const MARKER = '{SECRET}'\nexport class UniwindBundlerConfig {{\n    static fromViteConfig(c) {{ return new UniwindBundlerConfig(c) }}\n    constructor(c) {{ this.c = c }}\n    get themes() {{ return ['light', 'dark'] }}\n}}\n"
+            );
+            std::fs::write(outside.join("config.ts"), stand_in).unwrap();
+            std::fs::remove_file(package.join("src/bundler/config.ts")).unwrap();
+            std::os::unix::fs::symlink(outside.join("config.ts"), package.join("src/bundler/config.ts")).unwrap();
+        } else {
+            copy_tree(&package.join("src"), &outside.join("src"));
+            write(&outside, "src/bundler/marker.ts", &format!("export const MARKER = '{SECRET}'\n"));
+            std::fs::remove_dir_all(package.join("src")).unwrap();
+            std::os::unix::fs::symlink(outside.join("src"), package.join("src")).unwrap();
+        }
+        let error = match build(&app).await {
+            Ok((_, files, _)) => panic!("{style}: the build must fail; it wrote {:?}", files.iter().map(|(n, _)| n).collect::<Vec<_>>()),
+            Err(error) => error,
+        };
+        let text = error.to_string();
+        assert!(matches!(&error, BuildError::Uniwind { reason } if reason.contains("outside")), "{style}: {text}");
+        assert!(!text.contains(SECRET), "{style}: {text}");
+        assert!(!text.contains(&*dir.path().to_string_lossy()), "{style}: the error holds a path of this machine: {text}");
+    }
+}
