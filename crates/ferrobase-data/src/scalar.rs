@@ -22,20 +22,45 @@ pub const MAX_INT: i64 = 9_007_199_254_740_991;
 /// that carries the value must also pass.
 pub const MAX_JSON_DEPTH: usize = 64;
 
-/// True when the value nests arrays and objects deeper than `MAX_JSON_DEPTH`. It walks the value with
-/// a stack on the heap, so a value built in Rust (by a hook) of any depth cannot overflow the call stack.
-pub(crate) fn too_deep(value: &serde_json::Value) -> bool {
+/// True when the value nests arrays and objects at most `MAX_JSON_DEPTH` deep and a JavaScript
+/// number holds each of its numbers exactly (see [`javascript_number`]). It walks the value with a
+/// stack on the heap, so a value built in Rust (by a hook) of any depth cannot overflow the call stack.
+pub(crate) fn json_fits(value: &serde_json::Value) -> bool {
     let mut pending: Vec<(&serde_json::Value, usize)> = vec![(value, 0)];
     while let Some((value, depth)) = pending.pop() {
         let inner = depth + 1;
         match value {
-            serde_json::Value::Array(_) | serde_json::Value::Object(_) if inner > MAX_JSON_DEPTH => return true,
+            serde_json::Value::Array(_) | serde_json::Value::Object(_) if inner > MAX_JSON_DEPTH => return false,
             serde_json::Value::Array(items) => pending.extend(items.iter().map(|item| (item, inner))),
             serde_json::Value::Object(fields) => pending.extend(fields.values().map(|field| (field, inner))),
+            serde_json::Value::Number(number) if !javascript_number(number) => return false,
             _ => {}
         }
     }
-    false
+    true
+}
+
+/// `MAX_INT` as an f64; 2^53 - 1 is exact in an f64.
+const MAX_INT_F64: f64 = 9_007_199_254_740_991.0;
+
+/// From this magnitude on, JavaScript writes a number with an exponent (`1e+21`), not as an integer.
+const JAVASCRIPT_EXPONENT_FROM: f64 = 1e21;
+
+/// True when a JavaScript number holds the number, so that a client and a hook (which get it through
+/// `JSON.parse`) see the value that was sent: it is finite, and it is not an integer outside the safe
+/// range, written as an integer (`9007199254740993`) or as one that JavaScript writes back as an
+/// integer (`1.5e16` comes back from a hook as `15000000000000000`). Other numbers keep their value,
+/// although a hook may give back other text for them (`1.50` becomes `1.5`).
+fn javascript_number(number: &serde_json::Number) -> bool {
+    let text = number.to_string();
+    let Ok(value) = text.parse::<f64>() else { return false };
+    if !value.is_finite() {
+        return false;
+    }
+    if !text.contains(['.', 'e', 'E']) {
+        return text.parse::<i64>().is_ok_and(|int| (-MAX_INT..=MAX_INT).contains(&int));
+    }
+    !(value.fract() == 0.0 && value.abs() > MAX_INT_F64 && value.abs() < JAVASCRIPT_EXPONENT_FROM)
 }
 
 fn type_name(field_type: &FieldType) -> String {
@@ -49,14 +74,14 @@ fn type_name(field_type: &FieldType) -> String {
             let list: Vec<String> = values.iter().map(|value| format!("\"{value}\"")).collect();
             format!("one of {}", list.join(", "))
         }
-        FieldType::Json => format!("a JSON value nested at most {MAX_JSON_DEPTH} deep"),
+        FieldType::Json => format!("a JSON value nested at most {MAX_JSON_DEPTH} deep whose numbers a JavaScript number holds exactly"),
     }
 }
 
 /// Why a value does not fit its field, as `must be ...`, or `None` when it fits. The value must be
 /// normalized for its field first (the write path's `normalize_value`). The one rule for a row value
 /// (of an insert, an update or a hook) and for a default: the int and date ranges, the enum values,
-/// the depth of a json value, and text without a NUL character (SQL text functions stop at a NUL, and
+/// the depth and the numbers of a json value, and text without a NUL character (SQL text functions stop at a NUL, and
 /// no SQL literal can hold one).
 pub(crate) fn value_problem(field: &Field, value: &Value) -> Option<String> {
     let fits = match (&field.field_type, value) {
@@ -64,7 +89,7 @@ pub(crate) fn value_problem(field: &Field, value: &Value) -> Option<String> {
         (FieldType::Int, Value::Int(int)) => (-MAX_INT..=MAX_INT).contains(int),
         (FieldType::Date, Value::Int(ms)) => (-MAX_DATE..=MAX_DATE).contains(ms),
         (FieldType::Enum(values), Value::Text(text)) => values.contains(text),
-        (FieldType::Json, Value::Json(json)) => !too_deep(json),
+        (FieldType::Json, Value::Json(json)) => json_fits(json),
         (FieldType::Text | FieldType::Relation { .. }, Value::Text(text)) => !text.contains('\0'),
         (FieldType::Real, Value::Real(_)) | (FieldType::Bool, Value::Bool(_)) => true,
         _ => false,

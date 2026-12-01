@@ -1188,15 +1188,52 @@ fn a_json_value_may_be_nested_64_deep_and_no_deeper() {
 fn a_json_object_keeps_its_key_order_and_its_number_text() {
     let dir = tempfile::tempdir().unwrap();
     let (db, commits) = open_types(dir.path(), plain());
-    let json: serde_json::Value = serde_json::from_str(r#"{"b":1,"a":2,"n":[1.50,1e3,100000000000000000000000]}"#).unwrap();
+    let json: serde_json::Value = serde_json::from_str(r#"{"b":1,"a":2,"10":0,"n":[1.50,1e3,9007199254740991,2.5E-5]}"#).unwrap();
     let mut row = item("i1");
     row.insert("data".into(), Value::Json(json));
     db.write(&alice(), vec![insert_item(row)]).unwrap();
     let text = |value: &Value| serde_json::to_string(value).unwrap();
-    // serde_json keeps a number's text, except that its parser writes an exponent with its sign.
-    let expected = r#"{"b":1,"a":2,"n":[1.50,1e+3,100000000000000000000000]}"#;
+    // serde_json keeps a number's text, except that its parser writes an exponent as `e` with its sign.
+    let expected = r#"{"b":1,"a":2,"10":0,"n":[1.50,1e+3,9007199254740991,2.5e-5]}"#;
     assert_eq!(text(&stored_item(&db, "i1")["data"]), expected);
     assert_eq!(text(&commits.lock().unwrap()[0].changes[0].new.as_ref().unwrap()["data"]), expected);
+}
+
+/// What a client sends is what a hook sees and what another client reads: a JavaScript number must
+/// hold each number of a json value exactly.
+#[test]
+fn a_json_number_that_a_javascript_number_cannot_hold_exactly_is_an_invalid_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = open_types(dir.path(), plain());
+    for (index, bad) in [
+        "9007199254740992",
+        "[-9007199254740992]",
+        r#"{"a":{"b":123456789012345678901234567890}}"#,
+        "1e400",
+        "[-1E+400]",
+        "1.5e16",
+        "-1e20",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut row = item(&format!("b{index}"));
+        row.insert("data".into(), Value::Json(serde_json::from_str(bad).unwrap()));
+        let result = db.write(&alice(), vec![insert_item(row)]);
+        let message = result.as_ref().err().map(ToString::to_string).unwrap_or_default();
+        assert!(message.contains("numbers"), "{bad}: {message}");
+        assert_invalid(result, "data");
+    }
+    let mut plain_int = item("b9");
+    plain_int.insert("data".into(), Value::Int(9_007_199_254_740_992));
+    assert_invalid(db.write(&alice(), vec![insert_item(plain_int)]), "data");
+    for (index, good) in
+        ["9007199254740991", "-9007199254740991", "[1.5,-0.25]", "1e21", "-1.5e300", "5e-324", "1e3"].into_iter().enumerate()
+    {
+        let mut row = item(&format!("g{index}"));
+        row.insert("data".into(), Value::Json(serde_json::from_str(good).unwrap()));
+        db.write(&alice(), vec![insert_item(row)]).unwrap_or_else(|e| panic!("{good}: {e}"));
+    }
 }
 
 #[test]

@@ -83,7 +83,7 @@ A rule is a function from a row proxy to an expression. The builder calls it one
 | `bool` | `INTEGER` with `CHECK (x IN (0, 1))` | boolean | `boolean` | `eq`, `ne` |
 | `date` | `INTEGER`, milliseconds since 1970 UTC, with `CHECK (x BETWEEN -8640000000000000 AND 8640000000000000)`: the range of a JavaScript `Date` | number | `number` | all |
 | `enumOf([...])` | `TEXT` with `CHECK (x IN (...))` | string | a union of the literals | `eq`, `ne` |
-| `json` | `TEXT` with `CHECK (json_valid(x))` | any JSON value | `unknown`, or the type argument of `json<T>()` | none |
+| `json` | `TEXT` with `CHECK (json_valid(x))` | any JSON value whose numbers a JavaScript number holds exactly: finite, and an integer that JavaScript writes as an integer is a safe integer (the server and the client refuse others). Without a hook the stored text keeps the sent number text and key order. A row passes through a hook as JavaScript values: number text is normalized (`1.50` becomes `1.5`), and object keys that look like integers move first, in number order | `unknown`, or the type argument of `json<T>()` | none |
 | `relation(target)` | `TEXT` with `REFERENCES target(id)` | string | `string` | `eq`, `ne` |
 
 Field options:
@@ -285,7 +285,7 @@ Each line states what differs from the text above, or a detail that the text lef
 - The compiled JSON keeps the declaration order of collections and fields, always has `required`, and compiles a field's `unique: true` to an index. `InferInsert` is added beside `InferRow`. The collection names `compiled` and `collections` are refused.
 - The server bundle keys hooks by address `<package>/<collection>`, so the hooks of one package never run for a collection of another package with the same short name.
 - A change whose old row cannot be read is `OldRow::Unreadable { id }`: the change feed keeps the `id` and sends a delete.
-- A `json` value is nested at most 64 deep, on the client and on the server.
+- A `json` value is nested at most 64 deep, on the client and on the server. A JavaScript number must hold each of its numbers exactly, so that a hook and another client see the value that was sent; a hook still normalizes the number text and moves integer-like keys first.
 - A `hello` from a user that is not in `users` gets `unknown_user`. The client then stops for good: a write that the server committed resolves, a sent write with no answer rejects with `unknown_outcome`, and a write never sent rejects with `unknown_user`.
 - The builder refuses, in its types and at run time, an ordering operator (`lt`, `lte`, `gt`, `gte`) on a `bool`, enum or relation field or with a `null` literal, and a `json` field in any comparison. A declared field named `then` or `toJSON` wins over the special case of the rule proxy.
 - `ferrobaseCollection` gives the row type `FerrobaseRow<C>` with a read-only `_version`, takes `InferInsert<C>` for inserts through a Standard Schema, and fills the defaults into the optimistic row (section 4, "Client types").

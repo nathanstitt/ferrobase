@@ -14,7 +14,7 @@ pub const PACKAGE: &str = "notes";
 const COLLECTIONS: [&str; 4] = ["notes", "tags", "items", "lists"];
 const FIELDS: [&str; 8] = ["title", "count", "score", "flag", "due", "state", "data", "owner"];
 const ENUM_VALUES: [&str; 4] = ["draft", "done", "it's", "a b"];
-const JSON_TEXTS: [&str; 6] = ["null", "0", "\"x\"", "[1,2.5,\"a\"]", "{\"a\":{\"b\":[true,false]}}", "1e400"];
+const JSON_TEXTS: [&str; 6] = ["null", "0", "\"x\"", "[1,2.5,\"a\"]", "{\"a\":{\"b\":[true,false]}}", "1e300"];
 
 /// The `users` core collection: no fields but `id`.
 pub fn users() -> (CollectionName, Collection) {

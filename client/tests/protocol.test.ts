@@ -72,3 +72,21 @@ describe('the depth of a json value', () => {
         expect(checkWriteOps(update({ data: object }), jsonData)?.code).toBe('invalid_row')
     })
 })
+
+describe('the numbers of a json value', () => {
+    it('refuses an integer that JavaScript cannot hold exactly, as the server does', () => {
+        // A JavaScript client gets such a number only from a parsed literal beyond 2^53, which JSON.parse rounds.
+        const parsed: unknown = JSON.parse('{"n": 9007199254740993}')
+        for (const value of [parsed, [Number.MAX_SAFE_INTEGER + 1], { a: { b: -(2 ** 60) } }, 1.5e16, -1e20]) {
+            const error = checkWriteOps(insert({ id: 'i1', data: value }), jsonData)
+            expect(error?.code).toBe('invalid_row')
+            expect(error?.message).toMatch(/field "data" must be a JSON value .*numbers/)
+        }
+    })
+
+    it('accepts a safe integer, a fraction and a number that JavaScript writes with an exponent', () => {
+        for (const value of [Number.MAX_SAFE_INTEGER, -Number.MAX_SAFE_INTEGER, { a: [1.5, -0.25] }, 1e21, -1.5e300, 5e-324]) {
+            expect(checkWriteOps(insert({ id: 'i1', data: value }), jsonData)).toBeNull()
+        }
+    })
+})

@@ -67,11 +67,27 @@ function isScalarValue(value: unknown): boolean {
  */
 export const MAX_JSON_DEPTH = 64
 
+/** From this magnitude on, JavaScript writes a number with an exponent (`1e+21`), not as an integer. */
+const EXPONENT_FROM = 1e21
+
+/**
+ * True for a number of a json value that the server takes: an integer that JavaScript writes as an
+ * integer must be a safe integer, as the server checks (a parsed literal beyond 2^53 has already lost
+ * its value, so the server would store another number than the one that was written).
+ */
+function isJsonNumber(value: number): boolean {
+    return Number.isFinite(value) && !(Number.isInteger(value) && Math.abs(value) > Number.MAX_SAFE_INTEGER && Math.abs(value) < EXPONENT_FROM)
+}
+
 /**
  * True for a value that JSON carries as it is: a scalar, or an array or a plain object of such values,
- * with no cycle and nested at most `MAX_JSON_DEPTH` deep. `depth` is the nesting of `value` itself.
+ * with no cycle and nested at most `MAX_JSON_DEPTH` deep, whose numbers the server takes
+ * (`isJsonNumber`). `depth` is the nesting of `value` itself.
  */
 function isJsonValue(value: unknown, depth: number, parents: Set<object>): boolean {
+    if (typeof value === 'number') {
+        return isJsonNumber(value)
+    }
     if (isScalarValue(value)) {
         return true
     }
@@ -109,7 +125,7 @@ export function invalidField(row: Record<string, unknown>, jsonFields: ReadonlyS
 /**
  * An `invalid_row` error for the first operation with a value that the server cannot store: a value
  * that is not a string, a finite number, a boolean or null, except that a field in `jsonFields` takes
- * any JSON value (an array or a plain object as well).
+ * any JSON value (an array or a plain object as well) whose numbers the server takes.
  */
 export function checkWriteOps(ops: readonly WriteOp[], jsonFields: ReadonlySet<string>): FerrobaseError | null {
     for (const op of ops) {
@@ -117,7 +133,7 @@ export function checkWriteOps(ops: readonly WriteOp[], jsonFields: ReadonlySet<s
         const field = values === null ? null : invalidField(values, jsonFields)
         if (field !== null) {
             const allowed = jsonFields.has(field)
-                ? `a JSON value nested at most ${MAX_JSON_DEPTH} deep`
+                ? `a JSON value nested at most ${MAX_JSON_DEPTH} deep whose numbers a JavaScript number holds exactly`
                 : 'a string, a finite number, a boolean or null'
             return new FerrobaseError('invalid_row', `collection "${op.collection}": field "${field}" must be ${allowed}`)
         }
