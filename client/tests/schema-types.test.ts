@@ -90,3 +90,58 @@ describe('a schema of 50 collections', () => {
         expectTypeOf(big.c0.name).toEqualTypeOf<string>()
     })
 })
+
+describe('InferRow and InferInsert of more fields', () => {
+    const more = defineSchema({
+        m: collection({
+            fields: {
+                pick: enumOf(['a', 'b']),
+                blob: json<{ a: number }>(),
+                both: text({ required: true, default: 'x' }),
+                must: relation('users', { required: true }),
+                may: relation('users'),
+            },
+        }),
+    })
+
+    it('infers an enum with no default as a nullable union', () => {
+        expectTypeOf<InferRow<typeof more.m>['pick']>().toEqualTypeOf<'a' | 'b' | null>()
+    })
+
+    it('infers the insert of json, required with default, and relations', () => {
+        expectTypeOf<InferInsert<typeof more.m>>().toEqualTypeOf<{
+            id: string
+            must: string
+            pick?: 'a' | 'b' | null
+            blob?: { a: number } | null
+            both?: string
+            may?: string | null
+        }>()
+    })
+})
+
+describe('what must not type-check', () => {
+    it('refuses a default of the wrong type, a bad onDelete, an unknown collection, field or user property', () => {
+        const unused = () => {
+            // @ts-expect-error a number is not a text default
+            text({ default: 1 })
+            // @ts-expect-error a string is not an int default
+            int({ default: 'x' })
+            // @ts-expect-error a number is not a bool default
+            bool({ default: 0 })
+            // @ts-expect-error 'c' is not one of the values
+            enumOf(['a', 'b'], { default: 'c' })
+            // @ts-expect-error 'drop' is not an onDelete action
+            relation('users', { onDelete: 'drop' })
+            // @ts-expect-error the schema has no collection nope
+            void schema.nope
+            // @ts-expect-error user has no role
+            void user.role
+            defineSchema({
+                // @ts-expect-error the collection has no field missing
+                n: collection({ fields: { title: text() }, rules: { read: (note) => eq(note.missing, 1) } }),
+            })
+        }
+        void unused
+    })
+})

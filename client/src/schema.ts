@@ -45,39 +45,78 @@ export type FieldRef = { readonly field: string }
 export type UserRef = { readonly user: string }
 export type Operand = Scalar | FieldRef | UserRef
 
-/** The signed-in user. `user.id` is the operand `{ user: 'id' }`. */
-export const user: { readonly id: UserRef } = { id: { user: 'id' } }
+// A field reference, the user marker and an expression are valid only when this module made them.
+// A WeakSet is the brand: it needs no property on the object, so the JSON stays the same, and a hand-written
+// `{ field: 'x' }` is refused. (A WeakSet is pure and exists in QuickJS.)
+const madeOperands = new WeakSet<object>()
+const madeExpressions = new WeakSet<object>()
 
-function operand(value: Operand): Expr {
-    return typeof value === 'object' && value !== null ? value : { value }
+function madeOperand<T extends object>(value: T): T {
+    madeOperands.add(Object.freeze(value))
+    return value
+}
+
+function fieldRef(field: string): FieldRef {
+    return madeOperand({ field })
+}
+
+/** The signed-in user. `user.id` is the operand `{ user: 'id' }`. */
+export const user: { readonly id: UserRef } = Object.freeze({ id: madeOperand({ user: 'id' }) })
+
+function describeValue(value: unknown): string {
+    return typeof value === 'object' && value !== null ? 'an object that this module did not make' : typeof value === 'number' ? String(value) : typeof value
+}
+
+function operand(helper: string, value: Operand): Expr {
+    if (value === null || typeof value === 'string' || typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))) {
+        return { value }
+    }
+    if (typeof value === 'object' && madeOperands.has(value)) {
+        return value
+    }
+    throw new Error(
+        `${helper}: an operand must be a string, a finite number, a boolean, null, a field of the row or user.id; got ${describeValue(value)}`
+    )
+}
+
+function expression(helper: string, value: Expr): Expr {
+    if (typeof value !== 'object' || value === null || !madeExpressions.has(value)) {
+        throw new Error(`${helper}: an argument must be an expression made by eq, ne, lt, lte, gt, gte, and, or or not`)
+    }
+    return value
+}
+
+function made(expr: Expr): Expr {
+    madeExpressions.add(expr)
+    return expr
 }
 
 export function eq(a: Operand, b: Operand): Expr {
-    return { eq: [operand(a), operand(b)] }
+    return made({ eq: [operand('eq', a), operand('eq', b)] })
 }
 export function ne(a: Operand, b: Operand): Expr {
-    return { ne: [operand(a), operand(b)] }
+    return made({ ne: [operand('ne', a), operand('ne', b)] })
 }
 export function lt(a: Operand, b: Operand): Expr {
-    return { lt: [operand(a), operand(b)] }
+    return made({ lt: [operand('lt', a), operand('lt', b)] })
 }
 export function lte(a: Operand, b: Operand): Expr {
-    return { lte: [operand(a), operand(b)] }
+    return made({ lte: [operand('lte', a), operand('lte', b)] })
 }
 export function gt(a: Operand, b: Operand): Expr {
-    return { gt: [operand(a), operand(b)] }
+    return made({ gt: [operand('gt', a), operand('gt', b)] })
 }
 export function gte(a: Operand, b: Operand): Expr {
-    return { gte: [operand(a), operand(b)] }
+    return made({ gte: [operand('gte', a), operand('gte', b)] })
 }
 export function and(...exprs: Expr[]): Expr {
-    return { and: exprs }
+    return made({ and: exprs.map((expr) => expression('and', expr)) })
 }
 export function or(...exprs: Expr[]): Expr {
-    return { or: exprs }
+    return made({ or: exprs.map((expr) => expression('or', expr)) })
 }
 export function not(expr: Expr): Expr {
-    return { not: expr }
+    return made({ not: expression('not', expr) })
 }
 
 // ---- Field builders ----
@@ -213,14 +252,23 @@ function compileRule(collectionName: string, rule: string, fn: Rule<FieldMap> | 
                 if (typeof property === 'symbol') {
                     return undefined
                 }
-                if (!fieldNames.has(property)) {
-                    throw new Error(`collection "${collectionName}": the ${rule} rule reads the field "${property}", which the collection does not have`)
+                if (property === 'then' || property === 'toJSON') {
+                    return undefined
                 }
-                return { field: property }
+                if (!fieldNames.has(property)) {
+                    throw new Error(
+                        `collection "${collectionName}": the ${rule} rule reads the field "${property}", which the collection does not have (fields: ${[...fieldNames].join(', ')})`
+                    )
+                }
+                return fieldRef(property)
             },
         }
     )
-    return fn(row as RowProxy<FieldMap>)
+    const result: unknown = fn(row as RowProxy<FieldMap>)
+    if (typeof result !== 'object' || result === null || !madeExpressions.has(result)) {
+        throw new Error(`collection "${collectionName}": the rule ${collectionName}.${rule} must return an expression made by eq, ne, lt, lte, gt, gte, and, or or not`)
+    }
+    return result as Expr
 }
 
 export function collection<F extends FieldMap>(options: CollectionOptions<F>): CollectionDefinition<F> {
@@ -228,6 +276,7 @@ export function collection<F extends FieldMap>(options: CollectionOptions<F>): C
         const fields: Record<string, CompiledField> = {}
         const indexes: CompiledIndex[] = (options.indexes ?? []).map((index) => ({ fields: [...index.fields], unique: index.unique === true }))
         for (const [fieldName, field] of Object.entries(options.fields)) {
+            refuseUncarriable(`collection "${name}": the field name`, fieldName)
             fields[fieldName] = field.compiled
             if (field.unique) {
                 indexes.push({ fields: [fieldName], unique: true })
@@ -284,12 +333,20 @@ export type Schema<S extends SchemaDefinition> = Handles<S> & {
     readonly collections: Handles<S>
 }
 
+/** A plain object cannot carry the key `__proto__`: the assignment would be lost, so the builder refuses it. */
+function refuseUncarriable(what: string, name: string): void {
+    if (name === '__proto__') {
+        throw new Error(`${what} "${name}" is not allowed: a JSON object built here cannot carry it`)
+    }
+}
+
 const RESERVED = ['compiled', 'collections']
 
 export function defineSchema<const S extends SchemaDefinition>(definitions: S): Schema<S> {
     const compiled: CompiledSchema = { formatVersion: 1, collections: {} }
     const handles: Record<string, CollectionHandle> = {}
     for (const [name, definition] of Object.entries(definitions)) {
+        refuseUncarriable('collection name', name)
         if (RESERVED.includes(name)) {
             throw new Error(`collection name "${name}" is reserved: it is a property of the result of defineSchema`)
         }

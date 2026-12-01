@@ -201,6 +201,92 @@ describe('rules', () => {
     })
 })
 
+describe('operands and expressions', () => {
+    const note = (): { title: FieldRef } => {
+        let row: { title: FieldRef } | undefined
+        defineSchema({
+            n: collection({
+                fields: { title: text() },
+                rules: {
+                    read: (r) => {
+                        row = r
+                        return eq(r.title, 1)
+                    },
+                },
+            }),
+        })
+        return row as { title: FieldRef }
+    }
+
+    it('freezes the user marker', () => {
+        expect(Object.isFrozen(user)).toBe(true)
+        expect(Object.isFrozen(user.id)).toBe(true)
+    })
+
+    it('refuses an operand that is not a scalar, a field reference or the user marker, and names the helper', () => {
+        const row = note()
+        expect(() => eq(row.title, undefined as never)).toThrow(/eq.*undefined/)
+        expect(() => ne(row.title, (() => 1) as never)).toThrow(/ne/)
+        expect(() => lt(row.title, Symbol('s') as never)).toThrow(/lt/)
+        expect(() => lte(row.title, 1n as never)).toThrow(/lte/)
+        expect(() => gt(row.title, Number.NaN)).toThrow(/gt/)
+        expect(() => gte(Number.POSITIVE_INFINITY, 1)).toThrow(/gte/)
+        expect(() => eq(row.title, { field: 'x' } as never)).toThrow(/eq/)
+        expect(() => eq(row.title, { user: 'id' } as never)).toThrow(/eq/)
+        expect(() => eq(row.title, {} as never)).toThrow(/eq/)
+    })
+
+    it('refuses an expression that the helpers did not make', () => {
+        const good = eq(1, 1)
+        expect(() => and(good, { eq: [{ value: 1 }, { value: 1 }] } as never)).toThrow(/and/)
+        expect(() => or(undefined as never)).toThrow(/or/)
+        expect(() => not({ not: good } as never)).toThrow(/not/)
+        expect(and(good, not(good))).toEqual({ and: [good, { not: good }] })
+    })
+})
+
+describe('names that a plain object cannot carry', () => {
+    it('throws for a collection named __proto__, with the name', () => {
+        expect(() => defineSchema({ ['__proto__']: collection({ fields: {} }) })).toThrow(/"__proto__"/)
+    })
+
+    it('throws for a field named __proto__, with the name', () => {
+        expect(() => defineSchema({ n: collection({ fields: { ['__proto__']: text() } }) })).toThrow(/"__proto__"/)
+    })
+})
+
+describe('rule proxy and rule results', () => {
+    it('gives undefined for then and toJSON, and lists the valid fields in the error for another unknown key', () => {
+        let seen: Record<string, unknown> = {}
+        defineSchema({
+            n: collection({
+                fields: { title: text() },
+                rules: {
+                    read: (row) => {
+                        seen = row as unknown as Record<string, unknown>
+                        return eq(row.id, 1)
+                    },
+                },
+            }),
+        })
+        expect(seen.then).toBeUndefined()
+        expect(seen.toJSON).toBeUndefined()
+        expect(() => seen.constructor).toThrow(/"constructor".*id, title/)
+    })
+
+    it('throws when a rule returns something that is not an expression', () => {
+        expect(() => defineSchema({ notes: collection({ fields: {}, rules: { read: () => true as never } }) })).toThrow(
+            /rule notes\.read must return an expression/
+        )
+        expect(() => defineSchema({ notes: collection({ fields: {}, rules: { update: (row) => row as never } }) })).toThrow(
+            /rule notes\.update must return an expression/
+        )
+        expect(() => defineSchema({ notes: collection({ fields: {}, rules: { delete: (() => undefined) as never } }) })).toThrow(
+            /rule notes\.delete must return an expression/
+        )
+    })
+})
+
 describe('defineSchema', () => {
     it('gives compiled and one handle for each collection, by name and under collections', () => {
         const schema = notes()
