@@ -1,0 +1,453 @@
+//! The static file handler of `ferrobase serve`, for a prebuilt directory and for a build at start:
+//! headers, conditional requests, the fallback, paths that try to leave the directory, and a directory
+//! that the server refuses.
+mod common;
+
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::OnceLock,
+};
+
+use common::{EXAMPLE, Server, copy_dir, example_copy, ferrobase, serve_command, start_app};
+use ferrobase_sync::test_support::Client;
+
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
+const WASM: &[u8] = b"\0asm\x01\0\0\0";
+
+/// The public files of the fixture and the content type that each must get.
+const PUBLIC: &[(&str, &[u8], &str)] = &[
+    ("logo.png", PNG, "image/png"),
+    ("mark.svg", b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>", "image/svg+xml; charset=utf-8"),
+    ("font.woff2", b"wOF2....", "font/woff2"),
+    ("mod.wasm", WASM, "application/wasm"),
+    ("favicon.ico", b"\0\0\x01\0", "image/x-icon"),
+    ("robots.txt", b"User-agent: *\n", "text/plain; charset=utf-8"),
+    ("data.json", b"{}", "application/json; charset=utf-8"),
+    ("clip.mp4", b"\0\0\0\x18ftypmp42", "video/mp4"),
+    ("blob.unknown", b"abc", "application/octet-stream"),
+];
+
+/// The prebuilt directory of the example with the public files, made once by `ferrobase build`.
+fn prebuilt() -> &'static Path {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let app = example_copy();
+        let public = app.path().join("public");
+        std::fs::create_dir(&public).unwrap();
+        for (name, bytes, _) in PUBLIC {
+            std::fs::write(public.join(name), bytes).unwrap();
+        }
+        let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join("static-files-prebuilt");
+        let _ = std::fs::remove_dir_all(&out);
+        let output = ferrobase(&["build", "--app", app.path().to_str().unwrap(), "--out", out.to_str().unwrap()]).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        out
+    })
+}
+
+/// A private copy of the prebuilt directory, for a test that changes it.
+fn prebuilt_copy() -> tempfile::TempDir {
+    let copy = tempfile::tempdir().unwrap();
+    copy_dir(prebuilt(), copy.path());
+    copy
+}
+
+struct Started {
+    server: Server,
+    ready: serde_json::Value,
+    _data: tempfile::TempDir,
+}
+
+fn serve_prebuilt_command(app: &Path, dir: &Path, data: &Path) -> std::process::Command {
+    let mut command = serve_command(app, data);
+    command.args(["--prebuilt", dir.to_str().unwrap()]);
+    command
+}
+
+fn start_prebuilt_with(app: &Path, dir: &Path) -> Started {
+    let data = tempfile::tempdir().unwrap();
+    let mut child = serve_prebuilt_command(app, dir, data.path()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let ready: serde_json::Value = serde_json::from_str(&line).unwrap_or_else(|_| {
+        let mut stderr = String::new();
+        child.stderr.take().unwrap().read_to_string(&mut stderr).unwrap();
+        panic!("no ready line: {line:?}; stderr: {stderr}")
+    });
+    let url = ready["url"].as_str().unwrap().to_string();
+    Started { server: Server { child, url }, ready, _data: data }
+}
+
+fn start_prebuilt(dir: &Path) -> Started {
+    start_prebuilt_with(Path::new(EXAMPLE), dir)
+}
+
+struct Reply {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl Reply {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
+    }
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+}
+
+/// A raw HTTP request, because a client library cleans up `..` before it sends the path.
+fn request(server: &Server, method: &str, path: &str, headers: &[(&str, &str)]) -> Reply {
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", server.port())).unwrap();
+    let mut text = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
+    for (name, value) in headers {
+        text.push_str(&format!("{name}: {value}\r\n"));
+    }
+    text.push_str("\r\n");
+    stream.write_all(text.as_bytes()).unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).unwrap();
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").expect("a response head");
+    let head = String::from_utf8_lossy(&raw[..split]).into_owned();
+    let mut lines = head.split("\r\n");
+    let status = lines.next().unwrap().split(' ').nth(1).unwrap().parse().unwrap();
+    let headers = lines.filter_map(|l| l.split_once(": ")).map(|(n, v)| (n.to_ascii_lowercase(), v.to_string())).collect();
+    Reply { status, headers, body: raw[split + 4..].to_vec() }
+}
+
+fn get(server: &Server, path: &str) -> Reply {
+    request(server, "GET", path, &[])
+}
+
+fn navigate(server: &Server, path: &str) -> Reply {
+    request(server, "GET", path, &[("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")])
+}
+
+fn manifest_of(dir: &Path) -> ferrobase_build::BuildManifest {
+    ferrobase_build::read_manifest(dir).unwrap()
+}
+
+fn hashed_script(dir: &Path) -> String {
+    let manifest = manifest_of(dir);
+    manifest.entry.clone()
+}
+
+#[test]
+fn prebuilt_serves_with_a_web_source_that_does_not_build() {
+    let app = example_copy();
+    std::fs::write(app.path().join("app/index.tsx"), "this is not { valid typescript").unwrap();
+    let started = start_prebuilt_with(app.path(), prebuilt());
+    assert_eq!(navigate(&started.server, "/").status, 200);
+}
+
+#[test]
+fn the_ready_line_has_the_build_id() {
+    let started = start_prebuilt(prebuilt());
+    assert_eq!(started.ready["buildId"], manifest_of(prebuilt()).build_id);
+}
+
+#[test]
+fn a_hashed_asset_is_immutable_and_has_a_strong_etag() {
+    let started = start_prebuilt(prebuilt());
+    let manifest = manifest_of(prebuilt());
+    let entry = hashed_script(prebuilt());
+    let reply = get(&started.server, &format!("/{entry}"));
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.header("cache-control"), Some("public, max-age=31536000, immutable"));
+    assert_eq!(reply.header("etag"), Some(format!("\"{}\"", manifest.files[&entry].sha256).as_str()));
+    assert_eq!(reply.header("content-type"), Some("text/javascript; charset=utf-8"));
+    assert_eq!(reply.header("x-content-type-options"), Some("nosniff"));
+    assert_eq!(reply.body.len() as u64, manifest.files[&entry].bytes);
+    assert_eq!(reply.header("accept-ranges"), None);
+}
+
+#[test]
+fn index_html_and_public_files_are_no_cache_with_an_etag() {
+    let started = start_prebuilt(prebuilt());
+    for path in ["/", "/index.html", "/logo.png", "/robots.txt"] {
+        let reply = get(&started.server, path);
+        assert_eq!(reply.status, 200, "{path}");
+        assert_eq!(reply.header("cache-control"), Some("no-cache"), "{path}");
+        assert!(reply.header("etag").is_some_and(|e| e.starts_with('"') && e.ends_with('"')), "{path}");
+        assert_eq!(reply.header("x-content-type-options"), Some("nosniff"), "{path}");
+    }
+    assert_eq!(get(&started.server, "/").header("content-type"), Some("text/html; charset=utf-8"));
+}
+
+#[test]
+fn content_types_follow_the_table() {
+    let started = start_prebuilt(prebuilt());
+    for (name, bytes, content_type) in PUBLIC {
+        let reply = get(&started.server, &format!("/{name}"));
+        assert_eq!(reply.status, 200, "{name}");
+        assert_eq!(reply.header("content-type"), Some(*content_type), "{name}");
+        assert_eq!(&reply.body, bytes, "{name}");
+    }
+    let manifest = manifest_of(prebuilt());
+    let style = &manifest.styles.first();
+    if let Some(style) = style {
+        assert_eq!(get(&started.server, &format!("/{style}")).header("content-type"), Some("text/css; charset=utf-8"));
+    }
+}
+
+#[test]
+fn if_none_match_gives_304_with_no_body() {
+    let started = start_prebuilt(prebuilt());
+    for path in ["/", "/logo.png", &format!("/{}", hashed_script(prebuilt()))] {
+        let etag = get(&started.server, path).header("etag").unwrap().to_string();
+        for condition in [etag.clone(), format!("W/{etag}"), format!("\"other\", {etag}"), "*".to_string()] {
+            let reply = request(&started.server, "GET", path, &[("If-None-Match", &condition)]);
+            assert_eq!(reply.status, 304, "{path} {condition}");
+            assert!(reply.body.is_empty());
+            assert_eq!(reply.header("etag"), Some(etag.as_str()));
+            assert_eq!(reply.header("x-content-type-options"), Some("nosniff"));
+            assert!(reply.header("cache-control").is_some());
+        }
+        let other = request(&started.server, "GET", path, &[("If-None-Match", "\"not-this\"")]);
+        assert_eq!(other.status, 200, "{path}");
+    }
+}
+
+#[test]
+fn head_has_the_headers_of_get_and_no_body() {
+    let started = start_prebuilt(prebuilt());
+    let full = get(&started.server, "/logo.png");
+    let head = request(&started.server, "HEAD", "/logo.png", &[]);
+    assert_eq!(head.status, 200);
+    assert!(head.body.is_empty());
+    assert_eq!(head.header("content-length"), Some(PNG.len().to_string().as_str()));
+    for name in ["content-type", "etag", "cache-control", "x-content-type-options"] {
+        assert_eq!(head.header(name), full.header(name), "{name}");
+    }
+    let missing = request(&started.server, "HEAD", "/assets/nope.js", &[]);
+    assert_eq!(missing.status, 404);
+}
+
+#[test]
+fn a_range_request_gets_the_whole_file_and_other_methods_are_refused() {
+    let started = start_prebuilt(prebuilt());
+    let ranged = request(&started.server, "GET", "/logo.png", &[("Range", "bytes=0-3")]);
+    assert_eq!(ranged.status, 200);
+    assert_eq!(ranged.body, PNG);
+    assert_eq!(ranged.header("accept-ranges"), None);
+    assert_eq!(ranged.header("content-range"), None);
+    let post = request(&started.server, "POST", "/logo.png", &[("Content-Length", "0")]);
+    assert_eq!(post.status, 405);
+    assert_eq!(post.header("allow"), Some("GET, HEAD"));
+}
+
+#[test]
+fn a_path_that_is_not_in_the_manifest_never_reads_the_directory() {
+    let started = start_prebuilt(prebuilt());
+    let index = navigate(&started.server, "/").body;
+    let entry = hashed_script(prebuilt());
+    let paths = [
+        "/build.json".to_string(),
+        "/build.json/".to_string(),
+        "/BUILD.JSON".to_string(),
+        "/..%2f..%2fetc/passwd".to_string(),
+        "/../../etc/passwd".to_string(),
+        "/assets/../build.json".to_string(),
+        "/assets/..%2fbuild.json".to_string(),
+        "/assets/%2e%2e/build.json".to_string(),
+        "/assets/%2E%2E%2Fbuild.json".to_string(),
+        "/%2fetc/passwd".to_string(),
+        "//etc/passwd".to_string(),
+        "//index.html".to_string(),
+        "/assets//x.js".to_string(),
+        format!("/{}", entry.replace('/', "%2f")),
+        format!("/{}", entry.replace('/', "%2F")),
+        format!("/{entry}%00"),
+        "/assets/a%00.js".to_string(),
+        "/assets/a%5cb.js".to_string(),
+        "/assets\\a.js".to_string(),
+        "/./index.html".to_string(),
+        "/index.html%2f..%2fbuild.json".to_string(),
+        "/maps/x.map".to_string(),
+        "/%ff".to_string(),
+    ];
+    for path in &paths {
+        let reply = request(&started.server, "GET", path, &[("Accept", "text/html")]);
+        assert!(reply.status == 404 || reply.status == 400, "{path}: {}", reply.status);
+        assert_ne!(reply.body, index, "{path} gave the index");
+        let text = reply.text();
+        assert!(!text.contains("formatVersion") && !text.contains("root:"), "{path} gave a file outside the manifest");
+    }
+}
+
+#[test]
+fn a_navigation_gets_the_index_and_a_missing_file_gets_404() {
+    let started = start_prebuilt(prebuilt());
+    let index = get(&started.server, "/").body;
+    for path in ["/some/route", "/notes/7", "/some/route/", "/a.b/c", "/users/john.doe", "/files/v1.2", "/u/a@b.com", "/.env"] {
+        let reply = navigate(&started.server, path);
+        assert_eq!(reply.status, 200, "{path}");
+        assert_eq!(reply.body, index, "{path}");
+        assert_eq!(reply.header("cache-control"), Some("no-cache"), "{path}");
+        assert_eq!(reply.header("content-type"), Some("text/html; charset=utf-8"), "{path}");
+        assert!(reply.header("etag").is_some(), "{path}");
+    }
+    // A request for something other than a page gets no page.
+    assert_eq!(request(&started.server, "GET", "/some/route", &[("Accept", "image/png")]).status, 404);
+    assert_eq!(request(&started.server, "GET", "/some/route", &[("Accept", "application/json")]).status, 404);
+    for path in ["/assets/x.js", "/assets/dir/", "/foo.png", "/x.JS", "/missing.css", "/assets/some/route"] {
+        let reply = navigate(&started.server, path);
+        assert_eq!(reply.status, 404, "{path}");
+        assert_ne!(reply.body, index, "{path}");
+    }
+    // The fallback is for GET and HEAD of a page.
+    assert_eq!(request(&started.server, "HEAD", "/some/route", &[("Accept", "text/html")]).status, 200);
+}
+
+#[test]
+fn ones_preload_requests_get_stubs_and_the_websocket_still_works() {
+    let started = start_prebuilt(prebuilt());
+    let css = get(&started.server, "/assets/notes_7_123_preload_css.js");
+    assert_eq!(css.status, 200);
+    assert_eq!(css.header("content-type"), Some("text/javascript; charset=utf-8"));
+    assert_eq!(css.header("x-content-type-options"), Some("nosniff"));
+    assert_eq!(css.text(), "export default Promise.resolve()");
+    assert_eq!(get(&started.server, "/assets/notes_7_vxrn_loader.js").status, 200);
+    // HEAD has the headers of GET, with the length of the stub and no body.
+    let head = request(&started.server, "HEAD", "/assets/notes_7_123_preload_css.js", &[]);
+    assert_eq!(head.status, 200);
+    assert!(head.body.is_empty());
+    assert_eq!(head.header("content-length"), Some(css.text().len().to_string().as_str()));
+    // `/ws` without an upgrade is no page.
+    let plain = navigate(&started.server, "/ws");
+    assert!(plain.status >= 400, "{}", plain.status);
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let _alice = Client::connect(started.server.port(), "alice").await;
+    });
+}
+
+/// `serve --prebuilt dir` must stop with exit code 1, print nothing on stdout, and say each needle.
+fn refused(dir: &Path, needles: &[&str]) {
+    let data = tempfile::tempdir().unwrap();
+    let output = serve_prebuilt_command(Path::new(EXAMPLE), dir, data.path()).output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(output.stdout.is_empty(), "no ready line: {}", String::from_utf8_lossy(&output.stdout));
+    assert!(stderr.lines().any(|l| l.starts_with("error: ")), "{stderr}");
+    for needle in needles {
+        assert!(stderr.contains(needle), "{needle:?} is not in: {stderr}");
+    }
+    assert!(!data.path().join("web").exists(), "nothing is built");
+}
+
+fn rewrite_manifest(dir: &Path, change: impl FnOnce(&mut serde_json::Value)) {
+    let path = dir.join("build.json");
+    let mut value: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    change(&mut value);
+    std::fs::write(path, serde_json::to_string(&value).unwrap()).unwrap();
+}
+
+#[test]
+fn a_directory_that_does_not_verify_stops_the_start_and_names_the_directory_and_the_reason() {
+    let name = |dir: &tempfile::TempDir| dir.path().to_str().unwrap().to_string();
+
+    let empty = tempfile::tempdir().unwrap();
+    refused(empty.path(), &[&name(&empty), "build.json"]);
+
+    let version = prebuilt_copy();
+    rewrite_manifest(version.path(), |m| m["formatVersion"] = serde_json::json!(2));
+    refused(version.path(), &[&name(&version), "formatVersion"]);
+
+    let changed = prebuilt_copy();
+    let entry = hashed_script(changed.path());
+    let mut bytes = std::fs::read(changed.path().join(&entry)).unwrap();
+    bytes[0] ^= 1;
+    std::fs::write(changed.path().join(&entry), bytes).unwrap();
+    refused(changed.path(), &[&name(&changed), &entry, "does not match"]);
+
+    let missing = prebuilt_copy();
+    std::fs::remove_file(missing.path().join("logo.png")).unwrap();
+    refused(missing.path(), &[&name(&missing), "logo.png", "does not exist"]);
+
+    let extra = prebuilt_copy();
+    std::fs::write(extra.path().join("extra.txt"), "x").unwrap();
+    refused(extra.path(), &[&name(&extra), "extra.txt", "does not list it"]);
+
+    let hostile = prebuilt_copy();
+    rewrite_manifest(hostile.path(), |m| {
+        m["files"]["../x"] = serde_json::json!({"bytes": 1, "sha256": "0".repeat(64)});
+    });
+    refused(hostile.path(), &[&name(&hostile), "../x"]);
+
+    refused(Path::new("/no/such/prebuilt"), &["/no/such/prebuilt"]);
+}
+
+#[test]
+fn a_file_changed_after_the_start_is_not_served_changed() {
+    let dir = prebuilt_copy();
+    let started = start_prebuilt(dir.path());
+    let entry = hashed_script(dir.path());
+    let before = get(&started.server, &format!("/{entry}")).body;
+    std::fs::write(dir.path().join(&entry), "console.log('changed')").unwrap();
+    std::fs::write(dir.path().join("logo.png"), "changed").unwrap();
+    std::fs::remove_file(dir.path().join("robots.txt")).unwrap();
+    assert_eq!(get(&started.server, &format!("/{entry}")).body, before);
+    assert_eq!(get(&started.server, "/logo.png").body, PNG);
+    assert_eq!(get(&started.server, "/robots.txt").status, 200);
+}
+
+#[test]
+fn the_server_writes_nothing_into_a_prebuilt_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = prebuilt_copy();
+    let lock = |mode| {
+        for entry in [dir.path().to_path_buf(), dir.path().join("assets")] {
+            std::fs::set_permissions(entry, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+    };
+    lock(0o555);
+    let started = start_prebuilt(dir.path());
+    assert_eq!(navigate(&started.server, "/").status, 200);
+    drop(started);
+    lock(0o755);
+}
+
+#[test]
+fn source_maps_with_prebuilt_is_a_usage_error() {
+    let data = tempfile::tempdir().unwrap();
+    let output = serve_prebuilt_command(Path::new(EXAMPLE), prebuilt(), data.path()).arg("--source-maps").output().unwrap();
+    assert_eq!(output.status.code(), Some(2), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn a_build_at_start_is_served_by_the_same_handler() {
+    let data = tempfile::tempdir().unwrap();
+    let mut child = serve_command(Path::new(EXAMPLE), data.path()).arg("--source-maps").stdout(Stdio::piped()).spawn().unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let ready: serde_json::Value = serde_json::from_str(&line).expect(&line);
+    let server = Server { child, url: ready["url"].as_str().unwrap().to_string() };
+    let manifest = manifest_of(&data.path().join("web"));
+    let map = manifest.files.keys().find(|p| p.ends_with(".map")).expect("a source map is served at start").clone();
+    let reply = get(&server, &format!("/{map}"));
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.header("content-type"), Some("application/json; charset=utf-8"));
+    assert_eq!(reply.header("cache-control"), Some("public, max-age=31536000, immutable"));
+    assert_eq!(get(&server, "/build.json").status, 404);
+    let index = get(&server, "/");
+    assert_eq!(index.header("cache-control"), Some("no-cache"));
+    assert!(index.header("etag").is_some());
+    assert_eq!(navigate(&server, "/some/route").body, index.body);
+    assert_eq!(get(&server, "/assets/nope.js").status, 404);
+}
+
+#[test]
+fn a_build_at_start_lists_no_source_map_and_serves_none_by_default() {
+    let data = tempfile::tempdir().unwrap();
+    let server = start_app(Path::new(EXAMPLE), data.path());
+    let manifest = manifest_of(&data.path().join("web"));
+    assert!(manifest.files.keys().all(|p| !p.ends_with(".map")));
+    let script = &manifest.entry;
+    assert_eq!(get(&server, &format!("/{script}.map")).status, 404);
+    assert_eq!(get(&server, "/build.json").status, 404);
+}

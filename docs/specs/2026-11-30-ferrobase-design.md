@@ -365,7 +365,7 @@ The build depends on both Oxc (inside Rolldown, and for React Compiler) and SWC 
 
 App code must not build with missing exports shimmed: a wrong import must be a build error, not a warning (spike Q2).
 
-A cache keyed on the content hash of each module transform makes a rebuild do only the changed modules.
+The production build has no module cache: a build of 300 modules takes about 15 ms, and a cache at the one seam of the `rolldown` crate saves about 23 % of that (part 5a spec, section 6). Web dev mode (part 5d) gets an in-process incremental rebuild instead.
 
 ### Styling
 
@@ -547,7 +547,15 @@ Each sub-project gets its own spec, plan, and build.
 | 7 | Admin API, CLI, MCP, and built-in docs | 1; grows with each sub-project |
 | 8 | Test server, Playwright fixture, dev TLS, native e2e | 4, 5 |
 
-Sub-project 5 can start after the thin slice and run in parallel with 1 to 4.
+Sub-project 5 can start after the thin slice and run in parallel with 1 to 4. It has five parts. Each part has its own spec, plan and build.
+
+| Part | Contents | Depends on | State |
+|---|---|---|---|
+| 5a | Production web build: `ferrobase build`, `serve --prebuilt`, route code splitting, assets, plain CSS, Tailwind with uniwind, env values, source maps | thin slice | built |
+| 5b | Native bundles: React Native transforms, Hermes bytecode, bundles for each (platform, fingerprint) | 5a, and a native spike | |
+| 5c | OTA updates: fingerprint, run-time update URL, "the connected server's bundle wins", channels, rollback | 5b | |
+| 5d | Web dev mode: `ferrobase dev`, file watch, incremental rebuild with the module cache, React Fast Refresh | 5a | |
+| 5e | Native dev mode: dev server for phones, dev TLS, Fast Refresh on native | 5b, 5d | |
 
 Sub-project 1 is built in five parts. Each part has its own spec, plan and build.
 

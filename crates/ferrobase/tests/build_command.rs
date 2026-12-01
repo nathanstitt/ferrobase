@@ -1,0 +1,598 @@
+//! The `build` command, run as the real binary: the output contract (stdout holds only the result, the
+//! diagnostics are on stderr, exit codes), the JSON shapes, the error codes with file, line and column,
+//! the limits, and the source map directory.
+use std::{
+    path::{Path, PathBuf},
+    process::{Command, Output},
+    sync::OnceLock,
+};
+
+use serde_json::Value;
+
+const EXAMPLE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../example");
+
+/// One empty directory for the `PATH` of every command: the build needs no program on the machine (no Node).
+fn empty_path_dir() -> &'static Path {
+    static DIR: OnceLock<tempfile::TempDir> = OnceLock::new();
+    DIR.get_or_init(|| tempfile::tempdir().unwrap()).path()
+}
+
+/// The binary with an empty environment (a test adds the variables that it needs) and an empty `PATH`.
+fn ferrobase(args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ferrobase"));
+    command.args(args).env_clear().env("PATH", empty_path_dir());
+    command
+}
+
+/// A copy of the example app but its `node_modules` (a link to the example's) and its build output.
+fn example_copy() -> tempfile::TempDir {
+    fn copy(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.path().is_dir() {
+                copy(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+    let app = tempfile::tempdir().unwrap();
+    for entry in std::fs::read_dir(EXAMPLE).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name();
+        if name == "node_modules" || name == "dist" {
+            continue;
+        }
+        if entry.path().is_dir() {
+            copy(&entry.path(), &app.path().join(&name));
+        } else {
+            std::fs::copy(entry.path(), app.path().join(&name)).unwrap();
+        }
+    }
+    std::os::unix::fs::symlink(Path::new(EXAMPLE).join("node_modules").canonicalize().unwrap(), app.path().join("node_modules")).unwrap();
+    app
+}
+
+/// `ferrobase build --app <app> --out <out>` with more arguments.
+fn build(app: &Path, out: &Path, more: &[&str]) -> Output {
+    ferrobase(&["build", "--app", app.to_str().unwrap(), "--out", out.to_str().unwrap()]).args(more).output().unwrap()
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+/// The one JSON object on stdout.
+fn json(output: &Output) -> Value {
+    let text = stdout(output);
+    assert_eq!(text.lines().count(), 1, "stdout must be one line: {text:?}\nstderr: {}", stderr(output));
+    serde_json::from_str(&text).unwrap_or_else(|e| panic!("stdout is not JSON ({e}): {text:?}"))
+}
+
+fn write(app: &Path, file: &str, text: &str) {
+    let path = app.join(file);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+/// A copy of the example app with `app/index.tsx` replaced.
+fn app_with_index(text: &str) -> tempfile::TempDir {
+    let app = example_copy();
+    write(app.path(), "app/index.tsx", text);
+    app
+}
+
+/// A build that must fail with `--json`: the exit code 1, the `error` object, nothing else on stdout.
+fn failure(app: &Path) -> (Value, Output) {
+    let out = tempfile::tempdir().unwrap();
+    let output = build(app, &out.path().join("web"), &["--json"]);
+    assert_eq!(output.status.code(), Some(1), "stdout: {}\nstderr: {}", stdout(&output), stderr(&output));
+    assert!(!out.path().join("web").exists(), "a failed build writes no output");
+    (json(&output), output)
+}
+
+#[test]
+fn a_build_prints_the_output_path_alone_on_stdout_and_exits_0() {
+    let out = tempfile::tempdir().unwrap();
+    let target = out.path().join("web");
+    let output = build(Path::new(EXAMPLE), &target, &[]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stdout(&output), format!("{}\n", target.display()));
+    assert!(target.join("index.html").is_file() && target.join("build.json").is_file());
+}
+
+#[test]
+fn json_success_has_the_manifest_the_out_path_the_times_and_the_warnings() {
+    let out = tempfile::tempdir().unwrap();
+    let target = out.path().join("web");
+    let output = build(Path::new(EXAMPLE), &target, &["--json"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let result = json(&output);
+    let manifest: Value = serde_json::from_slice(&std::fs::read(target.join("build.json")).unwrap()).unwrap();
+    for key in ["buildId", "entry", "styles", "routes", "files", "formatVersion"] {
+        assert_eq!(result[key], manifest[key], "{key}");
+    }
+    assert_eq!(result["out"], target.to_str().unwrap());
+    assert!(result["durationMs"].is_u64(), "{result}");
+    assert!(result["peakMemoryBytes"].as_u64().unwrap() > 1_000_000, "{result}");
+    assert!(result["warnings"].is_array());
+    assert!(stdout(&output).ends_with("}\n"));
+}
+
+#[test]
+fn warnings_go_to_stderr_and_also_into_the_json() {
+    let out = tempfile::tempdir().unwrap();
+    // The example has a vite.config.ts.
+    let plain = build(Path::new(EXAMPLE), &out.path().join("a"), &[]);
+    assert!(stderr(&plain).lines().any(|l| l.starts_with("warning: ") && l.contains("vite.config.ts")), "{}", stderr(&plain));
+    assert!(!stdout(&plain).contains("warning"), "{}", stdout(&plain));
+    let with_json = build(Path::new(EXAMPLE), &out.path().join("b"), &["--json"]);
+    assert!(stderr(&with_json).contains("warning: "), "{}", stderr(&with_json));
+    let warnings = json(&with_json)["warnings"].clone();
+    assert_eq!(warnings.as_array().unwrap().len(), 1, "{warnings}");
+    assert_eq!(warnings[0]["code"], "vite_config_ignored");
+    assert_eq!(warnings[0]["file"], "vite.config.ts");
+}
+
+#[test]
+fn a_vite_config_gives_exactly_one_warning_and_no_config_gives_none() {
+    let app = example_copy();
+    let out = tempfile::tempdir().unwrap();
+    std::fs::remove_file(app.path().join("vite.config.ts")).unwrap();
+    let none = build(app.path(), &out.path().join("a"), &["--json"]);
+    assert_eq!(json(&none)["warnings"], serde_json::json!([]), "{}", stderr(&none));
+    for name in ["vite.config.js", "vite.config.mjs"] {
+        write(app.path(), name, "export default {}\n");
+        let output = build(app.path(), &out.path().join(name), &["--json"]);
+        let warnings = json(&output)["warnings"].clone();
+        assert_eq!(warnings.as_array().unwrap().len(), 1, "{name}: {warnings}");
+        assert_eq!(warnings[0]["code"], "vite_config_ignored", "{name}");
+        assert_eq!(warnings[0]["file"], name);
+        std::fs::remove_file(app.path().join(name)).unwrap();
+    }
+}
+
+fn error_of(app: &Path) -> Value {
+    let (result, output) = failure(app);
+    let error = result["error"].clone();
+    // The human text on stderr starts with the place, when it is known.
+    let text = stderr(&output);
+    let first = text.lines().find(|l| l.starts_with("error: ")).unwrap_or_else(|| panic!("no error line: {text}"));
+    if let Some(file) = error["file"].as_str() {
+        assert!(first.starts_with(&format!("error: {file}")), "{first}");
+        // A known place is always on the line, whatever the message says.
+        if let (Some(line), Some(column)) = (error["line"].as_u64(), error["column"].as_u64()) {
+            assert!(first.starts_with(&format!("error: {file}:{line}:{column}: ")), "{first}");
+        }
+    }
+    error
+}
+
+#[test]
+fn a_syntax_error_names_file_line_and_column() {
+    let app = app_with_index("export default function Page() {\n  return <div>\n}\n");
+    let error = error_of(app.path());
+    assert_eq!(error["code"], "syntax_error", "{error}");
+    assert_eq!(error["file"], "app/index.tsx");
+    assert!(error["line"].as_u64().unwrap() >= 2 && error["column"].as_u64().unwrap() >= 1, "{error}");
+    assert!(!error["message"].as_str().unwrap().is_empty());
+}
+
+#[test]
+fn an_unresolved_import_names_file_line_and_column_of_the_specifier() {
+    let app = app_with_index("import React from 'react'\nimport thing from './nope'\nexport default function Page() { return thing }\n");
+    let error = error_of(app.path());
+    assert_eq!(error["code"], "unresolved_import", "{error}");
+    assert_eq!(error["file"], "app/index.tsx");
+    assert_eq!((error["line"].as_u64(), error["column"].as_u64()), (Some(2), Some(19)), "{error}");
+    assert!(error["message"].as_str().unwrap().contains("./nope"));
+}
+
+#[test]
+fn a_missing_export_in_app_code_names_file_line_and_column() {
+    let app = app_with_index("import { zzz } from '../lib/there'\nexport default function Page() { return zzz }\n");
+    write(app.path(), "lib/there.ts", "export const other = 1\n");
+    let error = error_of(app.path());
+    assert_eq!(error["code"], "missing_export", "{error}");
+    assert_eq!(error["file"], "app/index.tsx");
+    assert_eq!(error["line"], 1, "{error}");
+    assert!(error["column"].as_u64().unwrap() >= 1);
+    assert!(error["message"].as_str().unwrap().contains("zzz"));
+}
+
+/// `line` and `column` are 1-based and `column` counts characters (not bytes, not UTF-16 units): a place after
+/// non-ASCII text is the same for Rolldown's errors and for the unresolved-import error.
+#[test]
+fn columns_count_characters_after_non_ascii_text_for_each_kind_of_error() {
+    // Syntax error: the `=` after `const ` on line 2.
+    let app = app_with_index("export default function Page() {\n  const note = '\u{e9}\u{20ac}'; const = 1\n}\n");
+    let error = error_of(app.path());
+    assert_eq!(error["code"], "syntax_error", "{error}");
+    assert_eq!((error["line"].as_u64(), error["column"].as_u64()), (Some(2), Some(28)), "{error}");
+    // Missing export: `zzz`, after a comment with two non-ASCII characters (5 bytes).
+    let app = app_with_index("/* \u{e9}\u{20ac} */ import { zzz } from '../lib/there'\nexport default function Page() { return zzz }\n");
+    write(app.path(), "lib/there.ts", "export const other = 1\n");
+    let error = error_of(app.path());
+    assert_eq!(error["code"], "missing_export", "{error}");
+    assert_eq!((error["line"].as_u64(), error["column"].as_u64()), (Some(1), Some(19)), "{error}");
+    // Unresolved import: the opening quote of the specifier, after non-ASCII text (28 characters; 31 bytes).
+    let app = app_with_index("/* \u{e9}\u{20ac} */ import thing from './nope'\nexport default function Page() { return thing }\n");
+    let error = error_of(app.path());
+    assert_eq!(error["code"], "unresolved_import", "{error}");
+    assert_eq!((error["line"].as_u64(), error["column"].as_u64()), (Some(1), Some(28)), "{error}");
+}
+
+#[test]
+fn a_css_error_names_file_line_and_column() {
+    let app = example_copy();
+    write(app.path(), "app/_layout.tsx", "import '../style.css'\nexport { Slot as default } from 'one'\n");
+    write(app.path(), "style.css", ".a { color: red }\n.b {\n  color: ;;; }}}\n");
+    let error = error_of(app.path());
+    assert_eq!(error["code"], "css_error", "{error}");
+    assert_eq!(error["file"], "style.css");
+    assert!(error["line"].as_u64().unwrap() >= 2 && error["column"].as_u64().unwrap() >= 1, "{error}");
+}
+
+#[test]
+fn a_route_conflict_names_both_files() {
+    let app = example_copy();
+    write(app.path(), "app/about.tsx", "export default function A() { return null }\n");
+    write(app.path(), "app/about+ssg.tsx", "export default function B() { return null }\n");
+    let error = error_of(app.path());
+    assert_eq!(error["code"], "route_conflict", "{error}");
+    assert!(["app/about.tsx", "app/about+ssg.tsx"].contains(&error["file"].as_str().unwrap()), "{error}");
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains("app/about.tsx") && message.contains("app/about+ssg.tsx"), "{message}");
+}
+
+#[test]
+fn all_errors_are_reported_up_to_20_then_the_rest_is_counted() {
+    let app = example_copy();
+    for n in 0..25 {
+        write(app.path(), &format!("app/p{n:02}.tsx"), "import x from './missing'\nexport default function P() { return x }\n");
+    }
+    let (result, output) = failure(app.path());
+    let errors = result["errors"].as_array().expect("errors, more than one");
+    assert_eq!(errors.len(), 20, "{result}");
+    assert_eq!(result["error"], errors[0]);
+    assert_eq!(result["omittedErrors"], 5);
+    assert!(errors.iter().all(|e| e["code"] == "unresolved_import" && e["file"].as_str().unwrap().starts_with("app/p")), "{result}");
+    let text = stderr(&output);
+    assert_eq!(text.lines().filter(|l| l.starts_with("error: app/p")).count(), 20, "{text}");
+    assert!(text.lines().any(|l| l == "error: and 5 more"), "{text}");
+}
+
+#[test]
+fn two_errors_give_an_errors_array_and_one_error_gives_none() {
+    let app = example_copy();
+    write(app.path(), "app/a.tsx", "import x from './missing'\nexport default function P() { return x }\n");
+    write(app.path(), "app/b.tsx", "import y from './missing'\nexport default function P() { return y }\n");
+    let (result, _) = failure(app.path());
+    assert_eq!(result["errors"].as_array().unwrap().len(), 2, "{result}");
+    assert_eq!(result["error"], result["errors"][0]);
+    assert!(result.get("omittedErrors").is_none());
+    std::fs::remove_file(app.path().join("app/b.tsx")).unwrap();
+    let (result, _) = failure(app.path());
+    assert!(result.get("errors").is_none(), "{result}");
+}
+
+#[test]
+fn without_json_a_failure_prints_nothing_on_stdout_and_one_error_line() {
+    let app = app_with_index("import thing from './nope'\nexport default function Page() { return thing }\n");
+    let out = tempfile::tempdir().unwrap();
+    let output = build(app.path(), &out.path().join("web"), &[]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty(), "{}", stdout(&output));
+    let text = stderr(&output);
+    let errors: Vec<&str> = text.lines().filter(|l| l.starts_with("error: ")).collect();
+    assert_eq!(errors.len(), 1, "{text}");
+    assert!(errors[0].starts_with("error: app/index.tsx:1:19: "), "{}", errors[0]);
+}
+
+#[test]
+fn a_server_code_error_has_a_code_and_the_file() {
+    let app = example_copy();
+    write(app.path(), "packages/notes/server.ts", "import { x } from './nowhere'\nexport default {}\n");
+    let (result, _) = failure(app.path());
+    assert_eq!(result["error"]["code"], "server_bundle_failed", "{result}");
+    assert!(result["error"]["message"].as_str().unwrap().contains("nowhere"), "{result}");
+}
+
+#[test]
+fn a_directory_that_is_not_a_build_is_refused_and_the_stray_path_is_named() {
+    let out = tempfile::tempdir().unwrap();
+    std::fs::write(out.path().join("precious.txt"), "keep").unwrap();
+    let output = build(Path::new(EXAMPLE), out.path(), &["--json"]);
+    assert_eq!(output.status.code(), Some(1));
+    let error = json(&output)["error"].clone();
+    assert_eq!(error["code"], "output_not_a_build", "{error}");
+    assert!(error["message"].as_str().unwrap().contains("precious.txt"), "{error}");
+    assert_eq!(std::fs::read_to_string(out.path().join("precious.txt")).unwrap(), "keep");
+}
+
+#[test]
+fn a_usage_error_exits_2_and_the_cache_flag_does_not_exist() {
+    let out = tempfile::tempdir().unwrap();
+    let target = out.path().join("web");
+    let target = target.to_str().unwrap();
+    for args in [
+        vec!["build", "--app", EXAMPLE],
+        vec!["build", "--app", EXAMPLE, "--out", target, "--cache", "x"],
+        vec!["build", "--app", EXAMPLE, "--out", target, "--time-limit", "soon"],
+        vec!["build", "--app", EXAMPLE, "--out", target, "--time-limit", "-1"],
+        // Too large for a `Duration`: a usage error, not a panic (exit 101).
+        vec!["build", "--app", EXAMPLE, "--out", target, "--json", "--time-limit", "1e30"],
+        vec!["build", "--app", EXAMPLE, "--out", target, "--max-memory", "lots"],
+    ] {
+        let output = ferrobase(&args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {}", stderr(&output));
+        assert!(output.stdout.is_empty());
+    }
+}
+
+fn walk(dir: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files.extend(walk(&path));
+        } else {
+            files.push(path);
+        }
+    }
+    files
+}
+
+#[test]
+fn a_source_map_directory_gets_the_maps_and_the_output_has_none() {
+    let out = tempfile::tempdir().unwrap();
+    let maps = out.path().join("maps");
+    let target = out.path().join("web");
+    let output = build(Path::new(EXAMPLE), &target, &["--source-maps", maps.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let in_maps: Vec<_> = walk(&maps).into_iter().filter(|p| p.extension().is_some_and(|e| e == "map")).collect();
+    assert!(!in_maps.is_empty(), "no map in {}", maps.display());
+    for file in walk(&target) {
+        assert!(file.extension().is_none_or(|e| e != "map"), "{} is in the output", file.display());
+        if file.extension().is_some_and(|e| e == "js") {
+            assert!(!std::fs::read_to_string(&file).unwrap().contains("sourceMappingURL"), "{}", file.display());
+        }
+    }
+    // Without the flag, no map is written anywhere.
+    let plain = out.path().join("plain");
+    assert_eq!(build(Path::new(EXAMPLE), &plain, &[]).status.code(), Some(0));
+    assert!(walk(&plain).iter().all(|p| p.extension().is_none_or(|e| e != "map")));
+}
+
+#[test]
+fn no_minify_writes_larger_readable_code() {
+    let out = tempfile::tempdir().unwrap();
+    let size = |name: &str, more: &[&str]| -> u64 {
+        let target = out.path().join(name);
+        let output = build(Path::new(EXAMPLE), &target, &[more, &["--json"]].concat());
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        json(&output)["files"].as_object().unwrap().values().map(|f| f["bytes"].as_u64().unwrap()).sum()
+    };
+    let minified = size("min", &[]);
+    let readable = size("raw", &["--no-minify"]);
+    assert!(readable > minified, "{readable} !> {minified}");
+}
+
+/// The files of a directory with their content, for a comparison.
+fn snapshot(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut files: Vec<_> =
+        walk(dir).into_iter().map(|p| (p.strip_prefix(dir).unwrap().to_path_buf(), std::fs::read(&p).unwrap())).collect();
+    files.sort();
+    files
+}
+
+#[test]
+fn the_time_limit_stops_the_build_and_leaves_the_output_as_it_was() {
+    let app = example_copy();
+    let parent = tempfile::tempdir().unwrap();
+    let target = parent.path().join("web");
+    assert_eq!(build(app.path(), &target, &[]).status.code(), Some(0));
+    let before = snapshot(&target);
+    let entries = |dir: &Path| -> Vec<_> {
+        let mut names: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        names.sort();
+        names
+    };
+    let parent_before = entries(parent.path());
+    // A sweep of real limits on a real build, from short to long. The steps run in their own task, so a limit fires
+    // while a step is still computing; the sweep goes on until one limit stops the build in the web step.
+    let mut stopped_in_web = false;
+    for millis in (20..3000).step_by(20) {
+        let limit = format!("{}", f64::from(millis) / 1000.0);
+        let output = build(app.path(), &target, &["--json", "--time-limit", &limit]);
+        if output.status.code() == Some(0) {
+            break;
+        }
+        assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+        let error = json(&output)["error"].clone();
+        assert_eq!(error["code"], "time_limit", "{error}");
+        let message = error["message"].as_str().unwrap();
+        assert!(message.contains("time limit") && message.contains(&limit), "{message}");
+        assert_eq!(snapshot(&target), before, "the output changed at {limit} s");
+        assert_eq!(entries(parent.path()), parent_before, "a temporary directory is left at {limit} s");
+        if message.contains("building the web app") {
+            stopped_in_web = true;
+            break;
+        }
+    }
+    assert!(stopped_in_web, "no limit stopped the build inside the web step");
+    // 0 means no limit.
+    assert_eq!(build(app.path(), &target, &["--time-limit", "0"]).status.code(), Some(0));
+}
+
+/// After a limit the process exits at once: a blocking task that still runs does not hold the exit. The
+/// limit is one nanosecond and the app is a Tailwind app, whose compile step is a long blocking task.
+#[test]
+fn a_limit_ends_the_process_promptly() {
+    let app = tailwind_app("@import 'tailwindcss';\n");
+    let parent = tempfile::tempdir().unwrap();
+    let started = std::time::Instant::now();
+    let output = build(app.path(), &parent.path().join("web"), &["--json", "--time-limit", "0.000000001"]);
+    let elapsed = started.elapsed();
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(json(&output)["error"]["code"], "time_limit");
+    assert!(elapsed < std::time::Duration::from_secs(3), "the process took {elapsed:?} to exit");
+}
+
+#[test]
+fn the_memory_limit_is_checked_by_sampling_the_resident_size() {
+    let app = example_copy();
+    let parent = tempfile::tempdir().unwrap();
+    let target = parent.path().join("web");
+    // The process is above 1 MB before it starts.
+    let output = build(app.path(), &target, &["--json", "--max-memory", "1"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let error = json(&output)["error"].clone();
+    assert_eq!(error["code"], "memory_limit", "{error}");
+    assert!(error["message"].as_str().unwrap().contains("1 MB"), "{error}");
+    assert!(!target.exists());
+    assert_eq!(std::fs::read_dir(parent.path()).unwrap().count(), 0, "a temporary directory is left");
+    let ok = build(app.path(), &target, &["--json", "--max-memory", "100000"]);
+    assert_eq!(ok.status.code(), Some(0), "{}", stderr(&ok));
+    assert!(json(&ok)["peakMemoryBytes"].as_u64().unwrap() < 100_000 * 1024 * 1024);
+}
+
+#[test]
+fn json_output_has_no_absolute_path_of_the_machine() {
+    let app = example_copy();
+    write(app.path(), "app/bad.tsx", "import x from './nope'\nexport default function P() { return x }\n");
+    let cwd = app.path().parent().unwrap().to_path_buf();
+    let name = app.path().file_name().unwrap().to_str().unwrap().to_string();
+    let out_name = format!("{name}-out");
+    let run = || {
+        let mut command = ferrobase(&["build", "--app", &name, "--out", &out_name, "--json"]);
+        command.current_dir(&cwd);
+        command.output().unwrap()
+    };
+    let failed = run();
+    assert_eq!(failed.status.code(), Some(1));
+    std::fs::remove_file(app.path().join("app/bad.tsx")).unwrap();
+    let ok = run();
+    assert_eq!(ok.status.code(), Some(0), "{}", stderr(&ok));
+    let _ = std::fs::remove_dir_all(cwd.join(&out_name));
+    let canonical = cwd.canonicalize().unwrap();
+    for output in [&failed, &ok] {
+        let text = stdout(output);
+        for root in [cwd.to_str().unwrap(), canonical.to_str().unwrap(), "/Users/", "/home/", "/private/"] {
+            assert!(!text.contains(root), "{root} is in: {text}");
+        }
+    }
+}
+
+/// Builds `app` by its absolute path, from a cwd that is another directory, and checks that no byte on stdout, and no `error:` line on stderr, names the app, its real path, the temp directory or a home
+/// directory. Returns the JSON error.
+fn error_without_paths(app: &tempfile::TempDir) -> Value {
+    let cwd = tempfile::tempdir().unwrap();
+    let mut command = ferrobase(&["build", "--app", app.path().to_str().unwrap(), "--out", "web-out", "--json"]);
+    command.current_dir(cwd.path());
+    let output = command.output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "stdout: {}\nstderr: {}", stdout(&output), stderr(&output));
+    let canonical = app.path().canonicalize().unwrap();
+    let temp = std::env::temp_dir();
+    // The log lines of `tracing` on stderr name the app (a span field); the `error:` lines do not.
+    let error_lines: String = stderr(&output).lines().filter(|l| l.starts_with("error: ")).collect::<Vec<_>>().join("\n");
+    for text in [stdout(&output), error_lines] {
+        for root in [
+            app.path().to_str().unwrap(),
+            canonical.to_str().unwrap(),
+            cwd.path().to_str().unwrap(),
+            temp.to_str().unwrap().trim_end_matches('/'),
+            "/Users/",
+            "/home/",
+            "/private/",
+            "/var/folders",
+        ] {
+            assert!(!text.contains(root), "{root} is in: {text}");
+        }
+    }
+    json(&output)["error"].clone()
+}
+
+#[test]
+fn a_server_file_with_an_unresolved_import_has_no_absolute_path_and_a_place() {
+    let app = example_copy();
+    write(app.path(), "packages/notes/server.ts", "import { x } from './nowhere'\nexport default {}\n");
+    let error = error_without_paths(&app);
+    assert_eq!(error["code"], "server_bundle_failed", "{error}");
+    assert_eq!(error["file"], "packages/notes/server.ts", "{error}");
+    assert_eq!((error["line"].as_u64(), error["column"].as_u64()), (Some(1), Some(19)), "{error}");
+    assert!(error["message"].as_str().unwrap().contains("./nowhere"), "{error}");
+}
+
+#[test]
+fn a_broken_schema_has_no_absolute_path() {
+    let app = example_copy();
+    write(app.path(), "packages/notes/schema.ts", "export default {\n");
+    let error = error_without_paths(&app);
+    assert!(error["message"].as_str().unwrap().contains("schema.ts"), "{error}");
+}
+
+#[test]
+fn a_hook_file_that_throws_at_load_has_no_absolute_path() {
+    let app = example_copy();
+    write(app.path(), "packages/notes/server.ts", "throw new Error('boom at load')\nexport default {}\n");
+    let error = error_without_paths(&app);
+    assert_eq!(error["code"], "server_code_invalid", "{error}");
+    assert!(error["message"].as_str().unwrap().contains("boom at load"), "{error}");
+}
+
+/// An app that has Tailwind: the example, with a `node_modules` of its own that links each package of the
+/// example's and adds `tailwindcss` from the test fixture of the build crate.
+fn tailwind_app(css: &str) -> tempfile::TempDir {
+    let app = example_copy();
+    std::fs::remove_file(app.path().join("node_modules")).unwrap();
+    let modules = app.path().join("node_modules");
+    std::fs::create_dir(&modules).unwrap();
+    for entry in std::fs::read_dir(Path::new(EXAMPLE).join("node_modules")).unwrap() {
+        let entry = entry.unwrap();
+        if !entry.file_name().to_string_lossy().starts_with('.') {
+            std::os::unix::fs::symlink(entry.path().canonicalize().unwrap(), modules.join(entry.file_name())).unwrap();
+        }
+    }
+    let tailwind = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ferrobase-build/tests/fixture-uniwind/node_modules/tailwindcss");
+    std::os::unix::fs::symlink(tailwind.canonicalize().unwrap(), modules.join("tailwindcss")).unwrap();
+    write(app.path(), "global.css", css);
+    write(app.path(), "app/_layout.tsx", "import '../global.css'\nexport { Slot as default } from 'one'\n");
+    app
+}
+
+#[test]
+fn debug_star_in_the_environment_stops_a_tailwind_build_with_the_tailwind_code_and_writes_no_log() {
+    let good = tailwind_app("@import 'tailwindcss';\n");
+    let out = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let run = |app: &Path, dir: &str, debug: bool| {
+        let mut command = ferrobase(&["build", "--app", app.to_str().unwrap(), "--out", out.path().join(dir).to_str().unwrap(), "--json"]);
+        command.current_dir(cwd.path());
+        if debug {
+            command.env("DEBUG", "*");
+        }
+        command.output().unwrap()
+    };
+    // Without DEBUG the Tailwind app builds.
+    let ok = run(good.path(), "plain", false);
+    assert_eq!(ok.status.code(), Some(0), "{}", stderr(&ok));
+    // With DEBUG the scanner would write log files into the working directory: the build stops.
+    let failed = run(good.path(), "debug", true);
+    assert_eq!(failed.status.code(), Some(1), "{}", stderr(&failed));
+    let error = json(&failed)["error"].clone();
+    assert_eq!(error["code"], "tailwind_error", "{error}");
+    assert_eq!(error["file"], "global.css");
+    assert!(error["message"].as_str().unwrap().contains("DEBUG"), "{error}");
+    assert!(!out.path().join("debug").exists());
+    assert_eq!(std::fs::read_dir(cwd.path()).unwrap().count(), 0, "a log file was written");
+    // An app with no Tailwind does not care.
+    let example = run(Path::new(EXAMPLE), "example", true);
+    assert_eq!(example.status.code(), Some(0), "{}", stderr(&example));
+}

@@ -1,6 +1,7 @@
 import { eq, useLiveQuery } from '@tanstack/react-db'
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import { Pressable, StyleSheet, Switch, Text, TextInput, View } from 'react-native'
+import { createSettle } from '../lib/settle'
 import { type Note, notesCollection, userId, usersCollection } from '../lib/db'
 
 // The user's own `users` row holds the role. Until it has loaded, the user is not an admin, so no extra delete buttons show.
@@ -18,15 +19,9 @@ function useNotes() {
     const [error, setError] = useState('')
     const hasError = error !== ''
 
-    // Optimistic changes revert when the server rejects them; the rejection is the message to show.
-    const settle = async (transaction: { isPersisted: { promise: Promise<unknown> } }) => {
-        try {
-            await transaction.isPersisted.promise
-            setError('')
-        } catch (caught) {
-            setError(caught instanceof Error ? caught.message : String(caught))
-        }
-    }
+    // Optimistic changes revert when the server rejects them; the rejection is the message to show. A late success of an
+    // older write does not clear a newer rejection (see `createSettle`).
+    const settle = useMemo(() => createSettle(setError), [])
 
     const addNote = async () => {
         const transaction = notesCollection.insert({ id: crypto.randomUUID(), title, private: isPrivate, owner: userId })

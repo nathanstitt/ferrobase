@@ -26,7 +26,7 @@ fn serve_gives_the_spa_for_a_route_and_404_for_a_missing_file() {
     let index = ureq::get(&format!("{}/", server.url)).call().unwrap().into_string().unwrap();
     assert!(index.contains("<script type=\"module\""));
     let route = ureq::get(&format!("{}/some/route", server.url)).call().unwrap();
-    assert_eq!(route.header("Cache-Control"), Some("no-store"));
+    assert_eq!(route.header("Cache-Control"), Some("no-cache"));
     assert_eq!(route.into_string().unwrap(), index);
     let missing = ureq::get(&format!("{}/assets/nope.js", server.url)).call();
     assert!(matches!(missing, Err(ureq::Error::Status(404, _))));
@@ -500,12 +500,13 @@ fn a_path_never_leaves_the_web_directory() {
 }
 
 #[test]
-fn only_the_index_page_is_marked_no_store() {
+fn the_index_page_is_no_cache_and_a_hashed_asset_is_immutable() {
     let (server, _data) = start();
     let index = ureq::get(&format!("{}/", server.url)).call().unwrap().into_string().unwrap();
     let script = index.split("src=\"").nth(1).unwrap().split('"').next().unwrap().to_string();
     let asset = ureq::get(&format!("{}{script}", server.url)).call().unwrap();
-    assert_eq!(asset.header("Cache-Control"), None);
+    assert_eq!(asset.header("Cache-Control"), Some("public, max-age=31536000, immutable"));
+    assert_eq!(ureq::get(&format!("{}/", server.url)).call().unwrap().header("Cache-Control"), Some("no-cache"));
 }
 
 #[tokio::test]
@@ -665,4 +666,52 @@ fn build_stops_on_a_web_build_error_and_names_the_file() {
         eprintln!("case: {case}");
         build_fails(app.path(), &needles);
     }
+}
+
+/// Starts `serve` on the example with `extra` arguments and waits for its ready line.
+fn start_with(data: &Path, extra: &[&str]) -> Server {
+    let mut child = serve_command(Path::new(EXAMPLE), data).args(extra).stdout(Stdio::piped()).spawn().unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let ready: serde_json::Value = serde_json::from_str(&line).expect(&line);
+    assert_eq!(ready["event"], "ready");
+    Server { child, url: ready["url"].as_str().unwrap().to_string() }
+}
+
+fn map_files(web: &Path) -> Vec<String> {
+    let mut maps: Vec<String> = std::fs::read_dir(web.join("assets"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".map"))
+        .collect();
+    maps.sort();
+    maps
+}
+
+#[test]
+fn serve_publishes_no_source_maps_unless_asked() {
+    let data = tempfile::tempdir().unwrap();
+    let server = start_with(data.path(), &[]);
+    assert_eq!(map_files(&data.path().join("web")), Vec::<String>::new());
+    let index = ureq::get(&format!("{}/", server.url)).call().unwrap().into_string().unwrap();
+    assert!(!index.contains("sourceMappingURL"));
+    let script = index.split("src=\"").nth(1).unwrap().split('"').next().unwrap().to_string();
+    let code = ureq::get(&format!("{}{script}", server.url)).call().unwrap().into_string().unwrap();
+    assert!(!code.contains("sourceMappingURL"), "no map comment in the entry");
+    let missing = ureq::get(&format!("{}{script}.map", server.url)).call();
+    assert!(matches!(missing, Err(ureq::Error::Status(404, _))));
+}
+
+#[test]
+fn serve_with_source_maps_serves_the_maps_with_the_source_text_of_the_client_modules() {
+    let data = tempfile::tempdir().unwrap();
+    let server = start_with(data.path(), &["--source-maps"]);
+    let maps = map_files(&data.path().join("web"));
+    assert!(!maps.is_empty());
+    let map = ureq::get(&format!("{}/assets/{}", server.url, maps[0])).call().unwrap().into_string().unwrap();
+    let map: serde_json::Value = serde_json::from_str(&map).unwrap();
+    assert!(map["sourcesContent"].as_array().is_some_and(|c| !c.is_empty()), "a served map holds source text");
+    let help = ferrobase(&["serve", "--help"]).output().unwrap();
+    let help = String::from_utf8_lossy(&help.stdout);
+    assert!(help.contains("--source-maps") && help.contains("public"), "{help}");
 }

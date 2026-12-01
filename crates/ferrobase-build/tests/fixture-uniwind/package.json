@@ -1,0 +1,17 @@
+{
+    "name": "fixture-uniwind",
+    "private": true,
+    "version": "0.0.0",
+    "type": "module",
+    "uniwind": {
+        "extraThemes": ["ocean", "forest"]
+    },
+    "dependencies": {
+        "tailwindcss": "4.3.5",
+        "uniwind": "1.14.0"
+    },
+    "devDependencies": {
+        "@tailwindcss/vite": "4.3.5",
+        "vite": "^8"
+    }
+}

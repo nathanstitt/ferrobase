@@ -1,118 +1,297 @@
 //! The web SPA build of a One app (onestack.dev), ported from the Vite build that One runs.
 use std::{
     borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
 use rolldown::{
-    Bundler, BundlerOptions, BundlerTransformOptions, Either, InputItem, JsxOptions, OutputFormat, Platform, RawMinifyOptions,
-    ResolveOptions,
+    Bundler, BundlerOptions, BundlerTransformOptions, ChunkFilenamesOutputOption, Either, InputItem, JsxOptions, OutputFormat, Platform,
+    RawMinifyOptions, SourceMapPathTransform, SourceMapType,
     plugin::{
-        __inner::Pluginable, HookLoadArgs, HookLoadOutput, HookLoadReturn, HookResolveIdArgs, HookResolveIdOutput, HookResolveIdReturn,
-        HookTransformArgs, HookTransformOutput, HookTransformReturn, HookUsage, Plugin, PluginContext, SharedLoadPluginContext,
-        SharedTransformPluginContext,
+        __inner::Pluginable, HookBuildEndArgs, HookLoadArgs, HookLoadOutput, HookLoadReturn, HookNoopReturn, HookResolveIdArgs,
+        HookResolveIdOutput, HookResolveIdReturn, HookTransformArgs, HookTransformOutput, HookTransformReturn, HookUsage, Plugin,
+        PluginContext, PluginContextResolveOptions, SharedLoadPluginContext, SharedTransformPluginContext,
     },
 };
+use rolldown_common::{Output, RollupPreRenderedChunk, TsConfig};
 use rolldown_error::{BuildDiagnostic, DiagnosticOptions};
 
 use tracing::Instrument;
 
+use crate::assets::{AssetSink, CODE_EXTENSIONS, extension, is_asset_extension};
+use crate::css;
+use crate::diagnostic::{Diagnostic, locate_specifier};
+use crate::env::{DefinedNames, EnvReport, PublicEnv, client_defines, scan_env_uses};
 use crate::error::{BuildError, io};
+use crate::output::{BuildManifest, BuildOptions, Destination, ManifestParts, SourceMaps, write_manifest};
+use crate::public::copy_public;
+use crate::resolve::{Tsconfig, explain_unresolved, web_resolve_options};
+use crate::routes::{RouteScan, chunk_name, route_table_files, route_table_module, scan_routes};
+use crate::sources::{Refusal, check_read, check_script, display, is_hidden_without_extension, path_from};
+use crate::tailwind::{self, TAILWIND_VERSION, check_version};
+use crate::uniwind::Uniwind;
 
 const ENTRY: &str = "virtual:one-entry";
 const ENTRY_RESOLVED: &str = "\0virtual:one-entry";
-/// vxrn's web resolve order: `.web.*` files win over the plain ones.
-const WEB_EXTENSIONS: &[&str] = &[".web.tsx", ".web.ts", ".web.mjs", ".web.js", ".mjs", ".js", ".ts", ".tsx", ".json"];
-const ASSET_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "svg", "ttf", "otf", "woff", "woff2"];
 
 /// What a web build wrote, relative to the output directory, and what Rolldown warned about.
+///
+/// `files` lists every written file once; the other lists are subsets of it.
 #[derive(Debug, Default)]
 pub struct WebOutput {
     /// The files written, sorted, with `/` as separator.
     pub files: Vec<String>,
-    /// One line for each Rolldown warning that does not stop the build.
-    pub warnings: Vec<String>,
+    /// The stylesheets in link order, as paths relative to the output (`assets/app-<hash>.css`); all of them
+    /// are in `files`. Part 5a writes none (no CSS import) or one: all the app's CSS in import order.
+    pub stylesheets: Vec<String>,
+    /// The files copied from `public/`, as paths relative to the output, sorted; all of them are in `files`.
+    pub public_files: Vec<String>,
+    /// The warnings that do not stop the build: Rolldown's, the route scan's, the env check's, the
+    /// stylesheets' and `vite_config_ignored`. Each has a stable code and, when known, its place.
+    pub warnings: Vec<Diagnostic>,
+    /// The public env values that the bundle defines, `(name, value)`, sorted by name. The build id hashes them.
+    pub public_env: Vec<(String, String)>,
+    /// The manifest, as written to `build.json`.
+    pub manifest: BuildManifest,
 }
 
-/// Ports the Vite asset pipeline: `<name>-<content hash>.<ext>`. The same content gives the same name.
-fn asset_file_name(stem: &str, ext: &str, bytes: &[u8]) -> String {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    bytes.hash(&mut hasher);
-    format!("{stem}-{:016x}.{ext}", hasher.finish())
-}
-
-/// Copies an imported asset to `<out>/assets/<name>-<hash>.<ext>` and returns its file name.
-/// Rolldown's `Asset` module type gives a URL relative to the chunk, which a page at `/second` cannot use,
-/// so the module exports an absolute URL instead.
-fn emit_asset(file: &Path, out: &Path) -> Result<String, BuildError> {
-    let bytes = std::fs::read(file).map_err(io("read", file))?;
-    let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("asset");
-    let ext = file.extension().and_then(|s| s.to_str()).unwrap_or("bin");
-    let name = asset_file_name(stem, ext, &bytes);
-    std::fs::create_dir_all(out.join("assets")).map_err(io("create", out.join("assets")))?;
-    let target = out.join("assets").join(&name);
-    std::fs::write(&target, bytes).map_err(io("write", target))?;
-    Ok(name)
-}
-
-/// Ports One's file-system routing: every `.ts` and `.tsx` file under `<app>/app` is a route module,
-/// except the native-only files (`.native.`, `.ios.`, `.android.`) and the `+api` endpoints, which
-/// run on a server and have no place in a browser bundle.
-fn route_files(app: &Path) -> Vec<PathBuf> {
-    let mut files: Vec<PathBuf> = walkdir::WalkDir::new(app.join("app"))
-        .into_iter()
-        .filter_map(Result::ok)
-        .map(walkdir::DirEntry::into_path)
-        .filter(|p| {
-            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            let is_source = name.ends_with(".tsx") || name.ends_with(".ts");
-            let is_native = [".native.", ".ios.", ".android."].iter().any(|s| name.contains(s));
-            let is_api = name.contains("+api.");
-            p.is_file() && is_source && !is_native && !is_api
-        })
-        .collect();
-    files.sort();
-    files
+/// The module that One's own server sends for a route artifact that does not exist
+/// (`one/src/server/oneServe.ts`, the `app.get('*')` handler, from line 1003), or `None` for any
+/// other path.
+///
+/// On link intent One's client imports, for the target URL, `/assets/<url>_<key>_preload.js`,
+/// `<url>_<key>_preload_css.js` and `<url>_<key>_vxrn_loader.js` (`one/src/router/router.ts`,
+/// `doPreload`, line 895). `<url>` is the URL that the link opens (`/notes/7` → `notes_7`; `_` in it
+/// is `__`, `one/src/utils/cleanUrl.ts`) and `<key>` is One's `CACHE_KEY`, a random number that the
+/// client makes at start when `ONE_CACHE_KEY` is not set (`one/src/constants.ts`, line 37). Both are
+/// known only at run time, so a build cannot write these files and the server answers them by
+/// pattern, as One's server does: `_<digits>_preload.js` gets an empty module,
+/// `_<digits>_preload_css.js` gets `export default Promise.resolve()`, and any name that ends with
+/// `_vxrn_loader.js` gets a loader that returns `undefined` (an SPA has no loaders). One's patterns
+/// apply to the path anywhere; this one takes only paths under `/assets/`, where the client asks.
+#[must_use]
+pub fn one_artifact_stub(url_path: &str) -> Option<&'static str> {
+    let name = url_path.strip_prefix("/assets/")?;
+    let numbered = |suffix: &str| {
+        name.strip_suffix(suffix)
+            .and_then(|rest| rest.rsplit_once('_'))
+            .is_some_and(|(_, digits)| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+    };
+    if numbered("_preload.js") {
+        Some("")
+    } else if numbered("_preload_css.js") {
+        Some("export default Promise.resolve()")
+    } else if name.ends_with("_vxrn_loader.js") {
+        Some("export function loader() { return undefined }")
+    } else {
+        None
+    }
 }
 
 fn json_string(text: &str) -> String {
     serde_json::to_string(text).expect("a string always serializes")
 }
 
-/// Ports One's `virtual:one-entry`: the route table and the `createApp` call. Every path enters
-/// the code as a JSON string literal.
-fn entry_code(app: &Path) -> String {
-    let routes: String = route_files(app)
-        .iter()
-        .map(|file| {
-            let relative = file.strip_prefix(app).unwrap_or(file).to_string_lossy().replace('\\', "/");
-            format!("  {}: () => import({}),\n", json_string(&format!("/{relative}")), json_string(&file.display().to_string()))
-        })
-        .collect();
-    format!(
-        "import {{ createApp, registerPreloadedRoute as _registerPreloadedRoute }} from 'one'\n\
-         export function registerPreloadedRoute(key, module) {{ return _registerPreloadedRoute(key, module) }}\n\
-         if (typeof window !== 'undefined') {{ window.__oneRegisterPreloadedRoute = registerPreloadedRoute }}\n\
-         export default createApp({{ routes: {{\n{routes}}}, routerRoot: \"app\", flags: {{}} }})\n"
-    )
-}
-
-/// `ONE_APP_NAME` is the `name` of `<app>/package.json`; without it, the app directory's name.
+/// `ONE_APP_NAME` is the `name` of `<app>/package.json`; without it, the fixed name `app`. The name of the app
+/// directory is not used: it differs from machine to machine, and the output must not.
 fn app_name(app: &Path) -> String {
     let from_package = std::fs::read_to_string(app.join("package.json"))
         .ok()
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
         .and_then(|json| json.get("name").and_then(|n| n.as_str()).map(String::from));
-    from_package.or_else(|| app.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_default()
+    from_package.unwrap_or_else(|| "app".to_string())
 }
 
 #[derive(Debug)]
 struct OneEntryPlugin {
     app: PathBuf,
-    out: PathBuf,
-    assets: Arc<Mutex<Vec<String>>>,
+    /// The canonical directories of the app's packages: a file in one of them with the stem `server` is server code.
+    package_roots: BTreeSet<PathBuf>,
+    /// The app's uniwind setup, when it lists uniwind: its resolver rule and its `config.js` suffix apply.
+    uniwind: Option<Uniwind>,
+    /// The source of `virtual:one-entry`: One's route table and `createApp`.
+    entry_code: String,
+    /// The assets of this build, imported from code.
+    assets: Arc<AssetSink>,
+    /// The CSS files that code imports (ids, as Rolldown resolved them), each loaded as an empty module.
+    css_files: Arc<Mutex<BTreeSet<String>>>,
+    /// The ids that the import order starts from: the entry, then each route file in route order.
+    roots: Vec<String>,
+    /// The CSS files in import order, set when the module graph is complete.
+    css_order: Arc<Mutex<Vec<String>>>,
+    /// The imports that this version refuses (styles, queries, file types), with the key to sort them by.
+    unsupported: Arc<Mutex<Vec<(String, BuildError)>>>,
+    /// The imports of server code that were refused: `(importer relative to the app, import as written)`.
+    refused: Arc<Mutex<Vec<(String, String)>>>,
+    /// The app's tsconfig, for the message of an import that does not resolve.
+    tsconfig: Option<Tsconfig>,
+    /// One line for each import of app code that did not resolve.
+    unresolved: Arc<Mutex<Vec<Diagnostic>>>,
+    /// The names that the define list gives a value.
+    defined: DefinedNames,
+    /// What app code uses of `process.env` and `import.meta.env`.
+    env_report: Arc<Mutex<EnvReport>>,
+}
+
+/// The virtual module that the server build gives to the hook files.
+const SERVER_MODULE: &str = "ferrobase:server";
+
+impl OneEntryPlugin {
+    fn refuse(&self, importer: &str, specifier: &str) -> anyhow::Error {
+        let importer = display_name(&self.app, Path::new(importer));
+        let error = BuildError::ServerCodeImported { importer: importer.clone(), import: specifier.to_string() };
+        self.refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((importer, specifier.to_string()));
+        anyhow::anyhow!(error)
+    }
+
+    /// Records an import that this version does not support and makes the hook fail.
+    fn unsupported(&self, importer: &str, specifier: &str, reason: &str) -> anyhow::Error {
+        let importer = display_name(&self.app, Path::new(importer));
+        let error = BuildError::UnsupportedImport { importer: importer.clone(), import: specifier.to_string(), reason: reason.to_string() };
+        let message = error.to_string();
+        self.unsupported.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((format!("{importer}\0{specifier}"), error));
+        anyhow::anyhow!(message)
+    }
+
+    /// The imports of style and asset files that this version refuses, from the specifier alone.
+    fn check_specifier(&self, importer: &str, specifier: &str) -> Result<(), anyhow::Error> {
+        let (path, query) = split_query(specifier);
+        let ext = extension(path);
+        if matches!(ext.as_str(), "scss" | "sass" | "less" | "styl" | "stylus") {
+            return Err(self.unsupported(
+                importer,
+                specifier,
+                &format!("the .{ext} format is not supported in this version; use plain CSS"),
+            ));
+        }
+        if path.to_ascii_lowercase().ends_with(".module.css") {
+            return Err(self.unsupported(
+                importer,
+                specifier,
+                "CSS modules are not supported in this version; import plain CSS for its side effects",
+            ));
+        }
+        if (ext == "css" || is_asset_extension(&ext)) && matches!(query, "inline" | "raw") {
+            return Err(self.unsupported(
+                importer,
+                specifier,
+                &format!("the ?{query} form is not supported in this version; ?url gives the file's URL"),
+            ));
+        }
+        if ext == "css" && !query.is_empty() && query != "url" {
+            return Err(self.unsupported(
+                importer,
+                specifier,
+                &format!("a query (?{query}) on a CSS import is not supported in this version; import the file with no query, or with ?url for its URL"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// uniwind's resolver rule on the web (its Vite plugin, `resolveId` and the `react-native` alias):
+    /// `react-native` is uniwind's web components, except from uniwind's own `dist`, where it is
+    /// `react-native-web`; react-native-web's own `./createOrderedCSSStyleSheet` import is uniwind's
+    /// version of the file. `None` when the rule does not apply (no uniwind, or another import).
+    async fn uniwind_rule(
+        &self,
+        ctx: &PluginContext,
+        importer: &str,
+        args: &HookResolveIdArgs<'_>,
+    ) -> Result<Option<String>, anyhow::Error> {
+        let Some(uniwind) = &self.uniwind else { return Ok(None) };
+        let importer_path = importer.replace('\\', "/");
+        let stylesheet = args.specifier == "./createOrderedCSSStyleSheet"
+            || args.specifier.replace('\\', "/").ends_with("react-native-web/dist/exports/StyleSheet/dom/createOrderedCSSStyleSheet.js");
+        if stylesheet && importer_path.contains("react-native-web/dist/exports/StyleSheet") {
+            return Ok(Some(uniwind.ordered_stylesheet().display().to_string()));
+        }
+        if args.specifier != "react-native" {
+            return Ok(None);
+        }
+        if !uniwind.is_own_dist(importer) {
+            return Ok(Some(uniwind.components().display().to_string()));
+        }
+        let options = PluginContextResolveOptions { import_kind: args.kind, skip_self: true, ..Default::default() };
+        match ctx.resolve("react-native-web", Some(importer), Some(options)).await? {
+            Ok(resolved) => Ok(Some(resolved.id.to_string())),
+            Err(_) => Err(anyhow::anyhow!(
+                "{}: cannot resolve react-native-web, which uniwind's web components need",
+                display(&self.app, Path::new(importer))
+            )),
+        }
+    }
+
+    /// Records an import of a file that the read rule refuses (`crate::sources`) and makes the hook fail.
+    fn refused_file(&self, importer: &str, specifier: &str, refusal: Refusal) -> anyhow::Error {
+        let import = if Path::new(specifier).is_absolute() { path_from(&self.app, Path::new(specifier)) } else { specifier.to_string() };
+        let importer = display_name(&self.app, Path::new(importer));
+        let error = BuildError::FileRefused { importer: importer.clone(), import, path: refusal.path, reason: refusal.reason };
+        let message = error.to_string();
+        self.unsupported.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((format!("{importer}\0{specifier}"), error));
+        anyhow::anyhow!(message)
+    }
+
+    /// The read rule for a resolved import that is no script (an asset, `?url`, CSS, JSON, text): the
+    /// canonical target must be one that the importer may read, and its type (judged on the canonical
+    /// name, so a symlink cannot rename a file) must be one that the build copies or bundles. Returns the
+    /// module id: the canonical path, with the query of `resolved`.
+    fn checked_file(&self, importer: &str, specifier: &str, resolved: &str) -> Result<String, anyhow::Error> {
+        let (file, query) = split_query(resolved);
+        let (importer_file, _) = split_query(importer);
+        let specifier_path = split_query(specifier).0;
+        let canonical = check_read(&self.app, Path::new(importer_file), specifier_path, Path::new(file))
+            .map_err(|refusal| self.refused_file(importer, specifier, refusal))?;
+        let ext = extension(&canonical.to_string_lossy());
+        if ext != "css" && !is_asset_extension(&ext) && !CODE_EXTENSIONS.contains(&ext.as_str()) {
+            return Err(self.unsupported(
+                importer,
+                specifier,
+                &format!(
+                    "the file {} is of the type .{ext}, which is not supported; the build bundles code, plain CSS and these assets: {}",
+                    display(&self.app, &canonical),
+                    crate::assets::ASSET_EXTENSIONS.join(", ")
+                ),
+            ));
+        }
+        let id = canonical.to_string_lossy().into_owned();
+        Ok(if query.is_empty() { id } else { format!("{id}?{query}") })
+    }
+
+    /// A package's server file: `<app>/packages/<name>/server.<ext>`.
+    ///
+    /// The id is made canonical first: on a file system that ignores case, the resolver can return the
+    /// path as the import wrote it (`packages/notes/Server`), and the canonical path has the case on
+    /// disk. The fixed parts are also compared with no regard to ASCII case, as a second line.
+    fn is_server_file(&self, id: &str) -> bool {
+        let (file, _) = split_query(id);
+        let canonical = Path::new(file).canonicalize().unwrap_or_else(|_| PathBuf::from(file));
+        crate::server_bundle::is_server_code(&self.package_roots, &canonical)
+    }
+}
+
+/// Whether the file of `id` is a script that Rolldown bundles as code (or has no extension, as some
+/// package entry files): the read rule of `crate::sources` covers every other file.
+fn is_script(id: &str) -> bool {
+    let ext = extension(split_query(id).0);
+    ext.is_empty() || matches!(ext.as_str(), "js" | "mjs" | "cjs" | "jsx" | "ts" | "mts" | "cts" | "tsx")
+}
+
+/// An id or specifier split at its first `?`: the path, and the query (empty when there is none).
+fn split_query(id: &str) -> (&str, &str) {
+    id.split_once('?').unwrap_or((id, ""))
+}
+
+/// A path relative to the app, with `/`, as errors name files.
+fn relative(app: &Path, file: &Path) -> String {
+    file.strip_prefix(app).unwrap_or(file).to_string_lossy().replace('\\', "/")
+}
+
+/// The name of a file in an error: relative to the app inside it; the part from the last
+/// `node_modules` for a package; else a path from the app (`../linked/x.js`). Never absolute.
+fn display_name(app: &Path, file: &Path) -> String {
+    display(app, file)
 }
 
 impl Plugin for OneEntryPlugin {
@@ -120,31 +299,157 @@ impl Plugin for OneEntryPlugin {
         "ferrobase:one-entry".into()
     }
 
-    async fn resolve_id(&self, _ctx: &PluginContext, args: &HookResolveIdArgs<'_>) -> HookResolveIdReturn {
+    /// The entry; the route files that the entry imports, by their path relative to the app; and the
+    /// refusal of server code: `ferrobase:server`, or a package's `server.*`, imported by app code.
+    async fn resolve_id(&self, ctx: &PluginContext, args: &HookResolveIdArgs<'_>) -> HookResolveIdReturn {
         if args.specifier == ENTRY {
             return Ok(Some(HookResolveIdOutput::from_id(ENTRY_RESOLVED)));
         }
-        Ok(None)
+        let Some(importer) = args.importer else { return Ok(None) };
+        if importer == ENTRY_RESOLVED {
+            if let Some(file) = args.specifier.strip_prefix("./") {
+                // Defence in depth: the scan refuses links in `app/`, and the route table is still checked here: a
+                // route file must be a real file inside `<app>/app`, and not under a `node_modules` directory.
+                let target = self.app.join(file);
+                let root = self.app.join("app").canonicalize();
+                let inside = target.canonicalize().ok().zip(root.ok()).is_some_and(|(t, root)| {
+                    t.strip_prefix(&root).is_ok_and(|rest| !rest.components().any(|c| c.as_os_str() == "node_modules"))
+                });
+                if !inside {
+                    anyhow::bail!(
+                        "the route file {file} is not a file inside the route directory app/ (a route cannot be a link to another place)"
+                    );
+                }
+                return Ok(Some(HookResolveIdOutput::from_id(target.display().to_string())));
+            }
+            return Ok(None);
+        }
+        // The guard judges the imported file, whoever imports it: app code, an installed package or a linked one.
+        if args.specifier == SERVER_MODULE {
+            return Err(self.refuse(importer, args.specifier));
+        }
+        if let Some(id) = self.uniwind_rule(ctx, importer, args).await? {
+            return Ok(Some(HookResolveIdOutput::from_id(id)));
+        }
+        let app_code = is_app_code(&self.app, importer);
+        self.check_specifier(importer, args.specifier)?;
+        let options = PluginContextResolveOptions { import_kind: args.kind, skip_self: true, ..Default::default() };
+        // `file.css?url` and `image.png?url`: the file's URL. The id keeps the query so that `load` sees it.
+        let (path, query) = split_query(args.specifier);
+        let url_form = query == "url" && (extension(path) == "css" || is_asset_extension(&extension(path)));
+        let specifier = if url_form { path } else { args.specifier };
+        let resolution = ctx.resolve(specifier, Some(importer), Some(options)).await?;
+        // The read rule covers every real file, scripts included: a script is no exception (an extensionless
+        // file such as `.env` is valid JavaScript). The server-code guard below speaks first for a server file.
+        if let Ok(resolved) = &resolution
+            && !importer.starts_with('\0')
+            && !resolved.id.starts_with('\0')
+            && is_script(resolved.id.as_str())
+            && !self.is_server_file(resolved.id.as_str())
+        {
+            let (importer_file, _) = split_query(importer);
+            let (file, _) = split_query(resolved.id.as_str());
+            let by_alias = self.tsconfig.as_ref().is_some_and(|t| t.has_alias(args.specifier));
+            check_script(&self.app, Path::new(importer_file), split_query(args.specifier).0, by_alias, Path::new(file))
+                .map_err(|refusal| self.refused_file(importer, args.specifier, refusal))?;
+        }
+        match resolution {
+            Ok(resolved) if self.is_server_file(resolved.id.as_str()) => Err(self.refuse(importer, args.specifier)),
+            Ok(resolved) if !importer.starts_with('\0') && !resolved.id.starts_with('\0') && !is_script(resolved.id.as_str()) => {
+                let id = self.checked_file(importer, args.specifier, resolved.id.as_str())?;
+                Ok(Some(HookResolveIdOutput::from_id(if url_form { format!("{}?url", split_query(&id).0) } else { id })))
+            }
+            Ok(resolved) if url_form => Ok(Some(HookResolveIdOutput::from_id(format!("{}?url", resolved.id)))),
+            Ok(resolved) if app_code => {
+                let ext = extension(resolved.id.as_str());
+                if !ext.is_empty() && ext != "css" && !is_asset_extension(&ext) && !CODE_EXTENSIONS.contains(&ext.as_str()) {
+                    return Err(self.unsupported(
+                        importer,
+                        args.specifier,
+                        &format!(
+                            "the file type .{ext} is not supported; the build bundles code, plain CSS and these assets: {}",
+                            crate::assets::ASSET_EXTENSIONS.join(", ")
+                        ),
+                    ));
+                }
+                Ok(None)
+            }
+            Ok(_) => Ok(None),
+            // A library's own unresolved import stays Rolldown's to report.
+            Err(_) if !app_code => Ok(None),
+            Err(_) => {
+                let message = explain_unresolved(&self.app, self.tsconfig.as_ref(), Path::new(importer), args.specifier);
+                let file = crate::resolve::relative(&self.app, Path::new(importer));
+                let mut found = Diagnostic::new("unresolved_import", message.clone()).in_file(file.clone());
+                // Rolldown's own diagnostic has no place for an import that this plugin refused, so the place
+                // is the first quoted use of the specifier in the importer's text.
+                if let Some((line, column)) =
+                    std::fs::read_to_string(importer).ok().and_then(|source| locate_specifier(&source, args.specifier))
+                {
+                    found = found.at(line, column);
+                }
+                self.unresolved.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(found);
+                Err(anyhow::anyhow!("{file}: {message}"))
+            }
+        }
     }
 
     async fn load(&self, _ctx: SharedLoadPluginContext, args: &HookLoadArgs<'_>) -> HookLoadReturn {
-        let path = Path::new(args.id);
-        let is_asset = path.extension().and_then(|e| e.to_str()).is_some_and(|e| ASSET_EXTENSIONS.contains(&e));
-        if is_asset {
-            let name = emit_asset(path, &self.out)?;
-            // A poisoned list holds plain names, so its content is still usable.
-            self.assets.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(format!("assets/{name}"));
+        // The second line of the guard: a server file is never loaded, whatever path led to it.
+        if self.is_server_file(args.id) {
+            return Err(self.refuse("(no importer)", args.id));
+        }
+        let (file, query) = split_query(args.id);
+        let ext = extension(file);
+        // The second line of the read rule: no hidden file with no extension is ever loaded.
+        if !args.id.starts_with('\0') && is_hidden_without_extension(Path::new(file)) {
+            return Err(self.refused_file(
+                "(no importer)",
+                args.id,
+                Refusal {
+                    path: display(&self.app, Path::new(file)),
+                    reason: "is a hidden file with no extension; it is no script and no import may load it".into(),
+                },
+            ));
+        }
+        if !args.id.starts_with('\0') && (ext == "css" || is_asset_extension(&ext)) {
+            if ext == "css" && query.is_empty() {
+                // Out of the JS graph: the stylesheet is built from the list of files, after the bundle.
+                self.css_files.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(file.to_string());
+                return Ok(Some(HookLoadOutput {
+                    code: "export {}".into(),
+                    module_type: Some(rolldown_common::ModuleType::Js),
+                    ..Default::default()
+                }));
+            }
+            let name = self.assets.emit(Path::new(file))?;
             let url = json_string(&format!("/assets/{name}"));
-            return Ok(Some(HookLoadOutput { code: format!("export default {url}").into(), ..Default::default() }));
+            return Ok(Some(HookLoadOutput {
+                code: format!("export default {url}").into(),
+                module_type: Some(rolldown_common::ModuleType::Js),
+                ..Default::default()
+            }));
         }
         if args.id != ENTRY_RESOLVED {
             return Ok(None);
         }
-        Ok(Some(HookLoadOutput { code: entry_code(&self.app).into(), ..Default::default() }))
+        Ok(Some(HookLoadOutput { code: self.entry_code.clone().into(), ..Default::default() }))
     }
 
     /// Ports `one:remove-server-from-client`: the client has no AsyncLocalStorage.
+    ///
+    /// Also the env checks of app code (see `crate::env`): it reads the source, changes nothing.
     async fn transform(&self, _ctx: SharedTransformPluginContext, args: &HookTransformArgs<'_>) -> HookTransformReturn {
+        if args.code.contains("env") && is_app_code(&self.app, args.id) {
+            let uses = scan_env_uses(args.id, args.code);
+            if !uses.is_empty() {
+                let file = relative(&self.app, Path::new(args.id));
+                self.env_report.lock().unwrap_or_else(std::sync::PoisonError::into_inner).add(&file, &uses, &self.defined);
+            }
+        }
+        if let Some(suffix) = self.uniwind.as_ref().and_then(|u| u.config_suffix(args.id)) {
+            return Ok(Some(HookTransformOutput { code: Some(format!("{}{suffix}", args.code)), ..Default::default() }));
+        }
         const SERVER_IMPORT: &str = "import { AsyncLocalStorage } from \"node:async_hooks\"";
         if !args.id.contains("one-server-only") || !args.code.contains(SERVER_IMPORT) {
             return Ok(None);
@@ -153,44 +458,34 @@ impl Plugin for OneEntryPlugin {
         Ok(Some(HookTransformOutput { code: Some(code), ..Default::default() }))
     }
 
-    fn register_hook_usage(&self) -> HookUsage {
-        HookUsage::ResolveId | HookUsage::Load | HookUsage::Transform
+    /// The CSS files in import order: depth-first through the static imports, from the entry, then from
+    /// each route file in route order, each file once, at its first place. A file that no walk reached
+    /// (a dynamic import of a module that is no route) follows, sorted by path.
+    async fn build_end(&self, ctx: &PluginContext, _args: Option<&HookBuildEndArgs<'_>>) -> HookNoopReturn {
+        let css = self.css_files.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        let mut order: Vec<String> = Vec::new();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        for root in &self.roots {
+            let mut stack = vec![root.clone()];
+            while let Some(id) = stack.pop() {
+                if !seen.insert(id.clone()) {
+                    continue;
+                }
+                if css.contains(&id) {
+                    order.push(id);
+                } else if let Some(info) = ctx.get_module_info(&id) {
+                    stack.extend(info.imported_ids.iter().rev().map(ToString::to_string));
+                }
+            }
+        }
+        order.extend(css.into_iter().filter(|id| !seen.contains(id)));
+        *self.css_order.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = order;
+        Ok(())
     }
-}
 
-/// Ports vxrn's client defines and Vite's define plugin: the `process.env.X` and `import.meta.env.X`
-/// values One reads, plus the `process.env` fallbacks that make an env name with no value read as undefined.
-fn defines(app_name: &str) -> Vec<(String, String)> {
-    let env = [
-        ("NODE_ENV", "\"production\"".to_string()),
-        ("VITE_ENVIRONMENT", "\"client\"".to_string()),
-        ("VITE_NATIVE", "\"\"".to_string()),
-        ("ONE_PLATFORM", "\"web\"".to_string()),
-        ("TAMAGUI_TARGET", "\"web\"".to_string()),
-        ("TAMAGUI_ENVIRONMENT", "\"client\"".to_string()),
-        ("ONE_DEFAULT_RENDER_MODE", "\"spa\"".to_string()),
-        ("TAMAGUI_REACT_19", "\"1\"".to_string()),
-        ("ONE_APP_NAME", json_string(app_name)),
-        ("REACT_NATIVE_VERSION", "\"0.88.0\"".to_string()),
-    ];
-    let mut out: Vec<(String, String)> = [
-        ("__DEV__", "false"),
-        ("import.meta.env.SSR", "false"),
-        ("import.meta.env.DEV", "false"),
-        ("import.meta.env.PROD", "true"),
-        ("import.meta.env.MODE", "\"production\""),
-    ]
-    .map(|(k, v)| (k.to_string(), v.to_string()))
-    .to_vec();
-    for (key, value) in env {
-        out.push((format!("process.env.{key}"), value.clone()));
-        out.push((format!("import.meta.env.{key}"), value));
+    fn register_hook_usage(&self) -> HookUsage {
+        HookUsage::ResolveId | HookUsage::Load | HookUsage::Transform | HookUsage::BuildEnd
     }
-    out.extend(
-        [("process.env", "{}"), ("global.process.env", "{}"), ("globalThis.process.env", "{}"), ("import.meta.env", "{}")]
-            .map(|(k, v)| (k.to_string(), v.to_string())),
-    );
-    out
 }
 
 const HTML_HEAD: &str = r#"<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -203,35 +498,86 @@ const HTML_HEAD: &str = r#"<!DOCTYPE html><html><head><meta charset="utf-8"><met
 /// Ports One's SPA `index.html`: the globals One's client expects, then the entry chunk.
 /// `stylesheets` are URLs; with none there is no `<link>`.
 fn write_html(out: &Path, file_names: &[String], stylesheets: &[String]) -> Result<(), BuildError> {
-    let entry = file_names.iter().find(|name| name.starts_with("entry")).ok_or(BuildError::NoEntryChunk)?;
+    let entry = file_names.iter().find(|name| name.starts_with("entry") && name.ends_with(".js")).ok_or(BuildError::NoEntryChunk)?;
     let links: String = stylesheets.iter().map(|href| format!("<link rel=\"stylesheet\" href=\"{href}\">\n")).collect();
     let html = format!("{HTML_HEAD}{links}<script type=\"module\" src=\"/assets/{entry}\"></script>\n</head><body></body></html>\n");
     std::fs::write(out.join("index.html"), html).map_err(io("write", out.join("index.html")))?;
     Ok(())
 }
 
+/// The names of the chunks that are not the entry: `route-<name>-[hash].js` for the chunk of a route
+/// file (`route_chunks` maps its module id to `<name>`), `chunk-[hash].js` for any other chunk (shared
+/// code, and the dynamic imports of dependencies). The `rolldown` crate takes a function here, which
+/// sees the chunk's facade module.
+fn chunk_filenames(route_chunks: Arc<BTreeMap<String, String>>) -> ChunkFilenamesOutputOption {
+    ChunkFilenamesOutputOption::Fn(Arc::new(move |chunk: &RollupPreRenderedChunk| {
+        let route = chunk.facade_module_id.as_ref().and_then(|id| route_chunks.get(id.as_str()));
+        let name = route.map_or_else(|| "chunk-[hash].js".to_string(), |name| format!("route-{name}-[hash].js"));
+        Box::pin(async move { Ok(name) })
+    }))
+}
+
+/// The name of a source in a source map: Rolldown gives a path relative to the directory of the map, which
+/// holds the build's temporary directory, so the name is made from the absolute path of the source and
+/// the app as an error names it: relative to the app inside it, from the last `node_modules` for a
+/// package (also a package that is a link to a directory outside the app), else a path from the app. A
+/// virtual module (`\0virtual:one-entry`) keeps its name without the NUL byte. Never an absolute path.
+fn map_source_name(app: &Path, map_dir: &Path, source: &str) -> String {
+    if let Some(virtual_name) = source.rsplit('/').next().and_then(|last| last.strip_prefix('\0')) {
+        return virtual_name.to_string();
+    }
+    let file = crate::sources::normalize(&map_dir.join(source));
+    let name = display(app, &file);
+    if name == ".." || name.starts_with("../") {
+        // Outside the app, in no `node_modules`: a linked package. Its place on this machine is no name.
+        return crate::sources::linked_package_label(&file)
+            .unwrap_or_else(|| format!("external/{}", file.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned())));
+    }
+    name
+}
+
+/// Rolldown's hook that renames the sources of each map (see `map_source_name`).
+fn map_path_transform(app: &Path) -> SourceMapPathTransform {
+    let app = app.to_path_buf();
+    SourceMapPathTransform::new(Arc::new(move |sources: Vec<String>, map_path: &str| {
+        let app = app.clone();
+        let map_dir = Path::new(map_path).parent().map(Path::to_path_buf).unwrap_or_default();
+        Box::pin(async move { Ok(sources.iter().map(|source| map_source_name(&app, &map_dir, source)).collect()) })
+    }))
+}
+
 /// The Rolldown options of the web build: One's entry, web platform extensions, the
 /// `react-native-web` alias and the defines. `shim` turns a missing export into `undefined`
 /// instead of an error; see `build_web` for when it is on.
-fn options(app: &Path, out: &Path, minify: bool, shim: bool) -> BundlerOptions {
+fn options(
+    inputs: &BuildInputs<'_>,
+    shim: bool,
+    route_chunks: Arc<BTreeMap<String, String>>,
+    defines: Vec<(String, String)>,
+) -> BundlerOptions {
+    let BuildInputs { app, out, minify, source_maps, tsconfig, .. } = *inputs;
     BundlerOptions {
+        // A map in a directory is written beside its file by Rolldown, with no comment (`Hidden`), and moved
+        // when the build is done; a served map has the comment (`File`).
+        sourcemap: match source_maps {
+            SourceMaps::None => None,
+            SourceMaps::Directory(_) => Some(SourceMapType::Hidden),
+            SourceMaps::Served => Some(SourceMapType::File),
+        },
+        sourcemap_path_transform: (!matches!(source_maps, SourceMaps::None)).then(|| map_path_transform(app)),
         input: Some(vec![InputItem { name: Some("entry".into()), import: ENTRY.into() }]),
-        entry_filenames: Some("[name]-[hash].js".to_string().into()),
+        entry_filenames: Some("entry-[hash].js".to_string().into()),
+        chunk_filenames: Some(chunk_filenames(route_chunks)),
         cwd: Some(app.to_path_buf()),
         dir: Some(out.join("assets").display().to_string()),
         platform: Some(Platform::Browser),
         format: Some(OutputFormat::Esm),
         shim_missing_exports: Some(shim),
         minify: Some(RawMinifyOptions::Bool(minify)),
-        define: Some(defines(&app_name(app)).into_iter().collect()),
-        resolve: Some(ResolveOptions {
-            extensions: Some(WEB_EXTENSIONS.iter().map(ToString::to_string).collect()),
-            condition_names: Some(["vxrn-web", "browser", "import", "module", "default"].map(String::from).to_vec()),
-            main_fields: Some(["browser", "module", "main"].map(String::from).to_vec()),
-            alias_fields: Some(vec![vec!["browser".to_string()]]),
-            alias: Some(vec![("react-native".to_string(), vec![Some("react-native-web".to_string())])]),
-            ..Default::default()
-        }),
+        define: Some(defines.into_iter().collect()),
+        resolve: Some(web_resolve_options()),
+        // Only the app's own tsconfig; none above it, so that the build does not depend on the machine.
+        tsconfig: Some(tsconfig.map_or(TsConfig::Auto(false), |t| TsConfig::Manual(t.file().to_path_buf()))),
         transform: Some(BundlerTransformOptions {
             jsx: Some(Either::Right(JsxOptions { runtime: Some("automatic".into()), ..Default::default() })),
             ..Default::default()
@@ -269,38 +615,186 @@ pub(crate) fn describe(diagnostic: &BuildDiagnostic, app: &Path) -> String {
     }
 }
 
-fn is_dependency(id: &str) -> bool {
-    Path::new(id).components().any(|c| c.as_os_str() == "node_modules")
+/// The one definition of app code: a file whose canonical path is inside the app directory with no
+/// `node_modules` component below it. Everything else is library code: a file under any `node_modules`,
+/// and a file outside the app directory (a package that the app links, whose real path is outside).
+/// The unresolved-import error, the server-code guard, the missing-export rule and the env checks
+/// apply to app code only.
+pub(crate) fn is_app_code(app: &Path, id: &str) -> bool {
+    Path::new(id).strip_prefix(app).is_ok_and(|rest| !rest.components().any(|c| c.as_os_str() == "node_modules"))
 }
 
-/// A missing export whose importer is a dependency: third-party packages import names behind
+/// A missing export whose importer is library code: third-party packages import names behind
 /// platform checks that a web build does not take. One in app code is a mistake.
-fn is_dependency_missing_export(diagnostic: &BuildDiagnostic) -> bool {
-    diagnostic.kind().to_string() == "MISSING_EXPORT" && diagnostic.id().is_some_and(|id| is_dependency(&id))
+fn is_dependency_missing_export(diagnostic: &BuildDiagnostic, app: &Path) -> bool {
+    diagnostic.kind().to_string() == "MISSING_EXPORT" && diagnostic.id().is_some_and(|id| !is_app_code(app, &id))
 }
 
 fn failure(diagnostics: &[BuildDiagnostic], app: &Path) -> BuildError {
-    BuildError::Web(diagnostics.iter().map(|d| describe(d, app)).collect())
+    BuildError::Web(diagnostics.iter().map(|d| Diagnostic::from_rolldown(d, app)).collect())
 }
 
 struct Bundled {
     output: rolldown::BundleOutput,
-    assets: Vec<String>,
+    /// The assets that code imported.
+    assets: Arc<AssetSink>,
+    /// The CSS files that code imports, in import order.
+    css_files: Vec<String>,
+    /// One warning for each env name of app code that is not defined.
+    env_warnings: Vec<Diagnostic>,
 }
 
-async fn bundle(app: &Path, out: &Path, minify: bool, shim: bool) -> Result<Result<Bundled, Vec<BuildDiagnostic>>, BuildError> {
+/// The module id of each file of the route table (the absolute path that the entry's import resolves
+/// to), with the name part of its chunk.
+fn route_chunk_names(app: &Path, scan: &RouteScan) -> BTreeMap<String, String> {
+    let mut names = BTreeMap::new();
+    for route in &scan.routes {
+        for file in std::iter::once(&route.file).chain(&route.fallback) {
+            names.insert(app.join(file).display().to_string(), chunk_name(route));
+        }
+    }
+    names
+}
+
+/// What one web build reads, the same for both bundle runs (with and without shimmed exports).
+struct BuildInputs<'a> {
+    app: &'a Path,
+    out: &'a Path,
+    minify: bool,
+    source_maps: &'a SourceMaps,
+    scan: &'a RouteScan,
+    tsconfig: Option<&'a Tsconfig>,
+    public: &'a PublicEnv,
+    uniwind: Option<&'a Uniwind>,
+}
+
+async fn bundle(inputs: &BuildInputs<'_>, shim: bool) -> Result<Result<Bundled, Vec<BuildDiagnostic>>, BuildError> {
+    let BuildInputs { app, out, scan, tsconfig, public, uniwind, .. } = *inputs;
     clear_output(out)?;
-    let assets = Arc::new(Mutex::new(Vec::new()));
-    let plugin = Pluginable::new(OneEntryPlugin { app: app.to_path_buf(), out: out.to_path_buf(), assets: assets.clone() });
-    let mut bundler = Bundler::with_plugins(options(app, out, minify, shim), vec![Arc::new(plugin)]).map_err(BuildError::Bundler)?;
-    Ok(match bundler.write().await {
-        Ok(output) => Ok(Bundled { output, assets: assets.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone() }),
+    let assets = Arc::new(AssetSink::new(out));
+    let css_files = Arc::new(Mutex::new(BTreeSet::new()));
+    let css_order = Arc::new(Mutex::new(Vec::new()));
+    let unsupported = Arc::new(Mutex::new(Vec::new()));
+    let refused = Arc::new(Mutex::new(Vec::new()));
+    let unresolved = Arc::new(Mutex::new(Vec::new()));
+    let env_report = Arc::new(Mutex::new(EnvReport::default()));
+    let defines = client_defines(&app_name(app), public);
+    let plugin = Pluginable::new(OneEntryPlugin {
+        app: app.to_path_buf(),
+        package_roots: crate::server_bundle::package_roots(app)?,
+        uniwind: uniwind.cloned(),
+        entry_code: route_table_module(&scan.routes),
+        assets: assets.clone(),
+        css_files: css_files.clone(),
+        roots: std::iter::once(ENTRY_RESOLVED.to_string())
+            .chain(scan.routes.iter().flat_map(|r| std::iter::once(&r.file).chain(&r.fallback)).map(|f| app.join(f).display().to_string()))
+            .collect(),
+        css_order: css_order.clone(),
+        unsupported: unsupported.clone(),
+        refused: refused.clone(),
+        tsconfig: tsconfig.cloned(),
+        unresolved: unresolved.clone(),
+        defined: DefinedNames::of(&defines),
+        env_report: env_report.clone(),
+    });
+    let route_chunks = Arc::new(route_chunk_names(app, scan));
+    let mut bundler =
+        Bundler::with_plugins(options(inputs, shim, route_chunks, defines), vec![Arc::new(plugin)]).map_err(BuildError::Bundler)?;
+    let result = bundler.write().await;
+    let mut refused = refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    refused.sort();
+    if let Some((importer, import)) = refused.into_iter().next() {
+        return Err(BuildError::ServerCodeImported { importer, import });
+    }
+    let mut unsupported = std::mem::take(&mut *unsupported.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    unsupported.sort_by(|a, b| a.0.cmp(&b.0));
+    if let Some((_, error)) = unsupported.into_iter().next() {
+        return Err(error);
+    }
+    let env_report = env_report.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(error) = env_report.error() {
+        return Err(error);
+    }
+    let mut unresolved = unresolved.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    if !unresolved.is_empty() {
+        unresolved.sort_by(|a, b| (&a.file, a.line, a.column, &a.message).cmp(&(&b.file, b.line, b.column, &b.message)));
+        unresolved.dedup();
+        return Err(BuildError::Web(unresolved));
+    }
+    Ok(match result {
+        Ok(output) => Ok(Bundled {
+            output,
+            assets: assets.clone(),
+            css_files: css_order.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone(),
+            env_warnings: env_report.warnings(),
+        }),
         Err(errors) => Err(errors.into_vec()),
     })
 }
 
-/// Builds the app's web SPA into `out`: `index.html` and `assets/*`.
-/// The app needs its `node_modules` (One, React). Ports `one build` in SPA mode.
+/// One's rule for the component of a route module (`one/src/utils/getPageExport.ts`): the default
+/// export, else the first export whose name is unchanged by upper-casing its first character and is
+/// not `loader`.
+fn has_component(exports: &[impl AsRef<str>]) -> bool {
+    exports.iter().map(AsRef::as_ref).any(|name| {
+        name == "default" || (name != "loader" && name.chars().next().is_some_and(|first| first.to_uppercase().eq(std::iter::once(first))))
+    })
+}
+
+/// A warning for each route file that the web loads and that exports no component (its chunk's
+/// export list says so): One renders nothing for it. A `.web` file's plain sibling is not checked:
+/// the web never loads it.
+fn component_warnings(app: &Path, scan: &RouteScan, output: &[Output]) -> Vec<Diagnostic> {
+    let routes: BTreeMap<String, String> =
+        scan.routes.iter().map(|r| (app.join(&r.file).display().to_string(), r.file.to_string_lossy().replace('\\', "/"))).collect();
+    let mut missing: Vec<&String> = output
+        .iter()
+        .filter_map(|o| match o {
+            Output::Chunk(chunk) => Some(chunk),
+            Output::Asset(_) => None,
+        })
+        .filter(|chunk| chunk.is_dynamic_entry && !has_component(&chunk.exports))
+        .filter_map(|chunk| chunk.facade_module_id.as_ref().and_then(|id| routes.get(id.as_str())))
+        .collect();
+    missing.sort();
+    missing
+        .into_iter()
+        .map(|file| {
+            Diagnostic::new(
+                "route_without_component",
+                "the route file exports no component; One renders nothing for it. Move helpers out of app/",
+            )
+            .in_file(file.clone())
+        })
+        .collect()
+}
+
+/// The one warning that the app has a Vite config, which the build does not read: the first of
+/// `vite.config.ts`, `.js` and `.mjs` that exists.
+fn vite_config_warning(app: &Path) -> Option<Diagnostic> {
+    ["vite.config.ts", "vite.config.js", "vite.config.mjs"].into_iter().find(|name| app.join(name).is_file()).map(|name| {
+        Diagnostic::new(
+            "vite_config_ignored",
+            format!("{name} is not read: Ferrobase builds with its own settings and runs no Vite plugin; remove the file, or keep it for tools that need it"),
+        )
+        .in_file(name)
+    })
+}
+
+/// Builds the app's web SPA into `out`: `index.html`, `assets/*`, the files of `public/` and the manifest
+/// `build.json`. The app needs its `node_modules` (One, React). Ports `one build` in SPA mode.
+///
+/// The output is a product: the same app, options and environment give the same files with the same
+/// bytes, whatever the path of the app or of `out`. The build writes into a new directory beside `out`,
+/// `build.json` last, and then replaces `out` as a whole, so a failed build leaves the last good output
+/// as it was, and a file that is gone from `public/` is gone from `out`. `out` must be absent, empty, or a
+/// Ferrobase build; any other directory is refused. See `crate::output` for the safe write, the build id
+/// and the source maps (`BuildOptions::source_maps`).
+///
+/// The routes come from `app/` by One's rules (`scan_routes`); each route file is its own chunk,
+/// `assets/route-<name>-<hash>.js`, beside `assets/entry-<hash>.js` and the shared
+/// `assets/chunk-<hash>.js`. The files that the scan ignores, two dynamic names for one place, and a
+/// route file that exports no component are warnings.
 ///
 /// An import that does not resolve is an error. A missing export is an error when app code imports
 /// it; when only dependencies have missing exports, the build runs again with them shimmed (as
@@ -308,13 +802,15 @@ async fn bundle(app: &Path, out: &Path, minify: bool, shim: bool) -> Result<Resu
 ///
 /// # Errors
 ///
-/// A missing app directory, an output that cannot be written, or Rolldown errors
+/// A missing app directory, an output or source map directory that is refused or cannot be written
+/// (`OutputNotABuild`, `OutputDir`, `SourceMapsDir`), a route error of `scan_routes`, app
+/// code that imports server code (`BuildError::ServerCodeImported`), or Rolldown errors
 /// (`BuildError::Web`, one line for each, with the file and place).
-pub async fn build_web(app: &Path, out: &Path, minify: bool) -> Result<WebOutput, BuildError> {
+pub async fn build_web(app: &Path, out: &Path, options: &BuildOptions) -> Result<WebOutput, BuildError> {
     let span =
         tracing::info_span!("web_build", app = %app.display(), duration_ms = tracing::field::Empty, warnings = tracing::field::Empty);
     let started = std::time::Instant::now();
-    let result = build_web_in_span(app, out, minify).instrument(span.clone()).await;
+    let result = build_web_in_span(app, out, options).instrument(span.clone()).await;
     span.record("duration_ms", u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
     if let Ok(output) = &result {
         span.record("warnings", output.warnings.len());
@@ -322,18 +818,42 @@ pub async fn build_web(app: &Path, out: &Path, minify: bool) -> Result<WebOutput
     result
 }
 
-async fn build_web_in_span(app: &Path, out: &Path, minify: bool) -> Result<WebOutput, BuildError> {
+async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions) -> Result<WebOutput, BuildError> {
+    let BuildOptions { minify, env, source_maps, cancel: _ } = options;
+    let minify = *minify;
     // Rolldown resolves the imports of a dependency against paths that must not depend on the working directory.
     let app = app.canonicalize().map_err(|source| BuildError::AppDir { path: app.to_path_buf(), source })?;
     let app = app.as_path();
-    std::fs::create_dir_all(out).map_err(io("create", out))?;
-    let out = out.canonicalize().map_err(io("read", out))?;
-    let mut warnings = Vec::new();
-    let bundled = match bundle(app, &out, minify, false).await? {
+    // Everything that can refuse the destinations comes first, before any file is written.
+    let destination = Destination::output(out, app)?;
+    let maps_destination = match source_maps {
+        SourceMaps::Directory(dir) => Some(Destination::maps(dir, &destination)?),
+        SourceMaps::None | SourceMaps::Served => None,
+    };
+    let scan = scan_routes(app)?;
+    let tsconfig = Tsconfig::load(app)?;
+    let public = PublicEnv::load(app, env)?;
+    tracing::debug!(routes = scan.routes.len(), files = route_table_files(&scan.routes).len(), "routes");
+    let mut warnings: Vec<Diagnostic> = scan.warnings.iter().map(|w| Diagnostic::new("route_warning", w.clone())).collect();
+    warnings.extend(vite_config_warning(app));
+    let uniwind = Uniwind::detect(app)?;
+    // The build writes into these directories, beside the destinations; a failure deletes them.
+    let stage = destination.stage()?;
+    let maps_stage = maps_destination.as_ref().map(Destination::stage).transpose()?;
+    if let Some(maps) = &maps_stage {
+        // The marker that tells the next build that it may replace this directory.
+        let marker = maps.path().join(crate::output::MAPS_MARKER);
+        std::fs::write(&marker, "Source maps of a Ferrobase build; the next build replaces this directory.\n")
+            .map_err(io("write", marker))?;
+    }
+    let out = stage.path();
+    let inputs =
+        BuildInputs { app, out, minify, source_maps, scan: &scan, tsconfig: tsconfig.as_ref(), public: &public, uniwind: uniwind.as_ref() };
+    let bundled = match bundle(&inputs, false).await? {
         Ok(bundled) => bundled,
-        Err(errors) if errors.iter().all(is_dependency_missing_export) => {
-            warnings.extend(errors.iter().map(|d| describe(d, app)));
-            bundle(app, &out, minify, true).await?.map_err(|errors| failure(&errors, app))?
+        Err(errors) if errors.iter().all(|d| is_dependency_missing_export(d, app)) => {
+            warnings.extend(errors.iter().map(|d| Diagnostic::from_rolldown(d, app)));
+            bundle(&inputs, true).await?.map_err(|errors| failure(&errors, app))?
         }
         Err(errors) => return Err(failure(&errors, app)),
     };
@@ -342,21 +862,228 @@ async fn build_web_in_span(app: &Path, out: &Path, minify: bool) -> Result<WebOu
         match warning.kind().to_string().as_str() {
             // "use client" directives have no effect in an SPA bundle; each shim is a MISSING_EXPORT warning already.
             "MODULE_LEVEL_DIRECTIVE" | "SHIMMED_EXPORT" => {}
+            // The plugin edits the text of two modules (One's server-only import, uniwind's `config.js`) and
+            // gives no map for the edit; Rolldown warns for each such file. The maps of those two files are
+            // right everywhere except on the edited line, so the warning is no news for the user.
+            "SOURCEMAP_BROKEN" => {}
             "UNRESOLVED_IMPORT" => fatal.push(warning),
-            _ => warnings.push(describe(&warning, app)),
+            _ => warnings.push(Diagnostic::from_rolldown(&warning, app)),
         }
     }
     if !fatal.is_empty() {
         return Err(failure(&fatal, app));
     }
-    let chunk_names: Vec<String> = bundled.output.assets.iter().map(|a| a.filename().to_string()).collect();
-    write_html(&out, &chunk_names, &[])?;
-    let mut files = vec!["index.html".to_string()];
-    files.extend(chunk_names.iter().map(|name| format!("assets/{name}")));
-    files.extend(bundled.assets);
+    warnings.extend(bundled.env_warnings);
+    warnings.extend(component_warnings(app, &scan, &bundled.output.assets));
+    // The chunks that the page loads, the entry among them; a source map is no chunk.
+    let chunk_names: Vec<String> =
+        bundled.output.assets.iter().map(|a| a.filename().to_string()).filter(|name| !name.ends_with(".map")).collect();
+    let routes = route_chunks_of(app, &scan, &bundled.output.assets)?;
+    // One stylesheet for the whole app, in import order; none when no CSS is imported.
+    let css_files: Vec<PathBuf> = bundled.css_files.iter().map(|f| canonical(f)).collect();
+    // Tailwind entries become their compiled CSS, at their place in the stylesheet.
+    let marks = css::UrlMarks::new()?;
+    let (compiled, style_warnings) = tailwind_styles(app, &css_files, uniwind.as_ref(), minify, &marks).await?;
+    warnings.extend(style_warnings.into_iter().map(|w| Diagnostic::new("style_warning", w)));
+    let mut stylesheets = Vec::new();
+    let maps_wanted = !matches!(source_maps, SourceMaps::None);
+    if let Some(sheet) = css::bundle_css(app, &css_files, &compiled, &marks, minify, maps_wanted, &bundled.assets)? {
+        // The file is named by its text without the comment, which names the map, which is named by the file.
+        let name = crate::assets::asset_file_name("app", "css", sheet.code.as_bytes());
+        let map = sheet.map.as_deref().map(|map| (map, format!("{name}.map")));
+        let code = match (&map, source_maps) {
+            (Some((_, map_name)), SourceMaps::Served) => format!("{}\n/*# sourceMappingURL={map_name} */", sheet.code),
+            _ => sheet.code.clone(),
+        };
+        bundled.assets.emit_named(&name, code.as_bytes())?;
+        if let Some((map, map_name)) = map {
+            match (source_maps, &maps_stage) {
+                (SourceMaps::Served, _) => {
+                    bundled.assets.emit_named(&map_name, map.as_bytes())?;
+                }
+                (_, Some(maps)) => write_map(maps.path(), &format!("assets/{map_name}"), map.as_bytes())?,
+                _ => {}
+            }
+        }
+        stylesheets.push(format!("assets/{name}"));
+    }
+    let hrefs: Vec<String> = stylesheets.iter().map(|s| format!("/{s}")).collect();
+    write_html(out, &chunk_names, &hrefs)?;
+    let public_files = copy_public(app, out)?;
+    // The maps that Rolldown wrote beside the chunks leave for their directory, as the files that they belong to stay.
+    if let Some(maps) = &maps_stage {
+        move_maps(out, maps.path())?;
+    }
+    let entry = chunk_names.iter().find(|name| name.starts_with("entry-") && name.ends_with(".js")).ok_or(BuildError::NoEntryChunk)?;
+    let public_env = public.pairs();
+    let manifest = write_manifest(
+        out,
+        ManifestParts { options, public_env: &public_env, entry: format!("assets/{entry}"), styles: stylesheets.clone(), routes },
+    )?;
+    let mut files: Vec<String> = manifest.files.keys().cloned().collect();
+    files.push("build.json".into());
     files.sort();
-    files.dedup();
-    Ok(WebOutput { files, warnings })
+    // The last step: the maps, then the output. Until here the destinations are as they were. The token is asked
+    // here, in the same synchronous section as the swaps: a caller that has cancelled has won, and nothing changes.
+    if !options.cancel.commit() {
+        return Err(BuildError::Cancelled);
+    }
+    if let (Some(destination), Some(stage)) = (&maps_destination, maps_stage) {
+        destination.replace(stage)?;
+    }
+    destination.replace(stage)?;
+    Ok(WebOutput { files, stylesheets, public_files, warnings, public_env, manifest })
+}
+
+/// One's route key of each route, with the chunk that holds the route's file (`assets/route-...js`).
+fn route_chunks_of(app: &Path, scan: &RouteScan, output: &[Output]) -> Result<BTreeMap<String, String>, BuildError> {
+    let chunks: BTreeMap<String, String> = output
+        .iter()
+        .filter_map(|o| match o {
+            Output::Chunk(chunk) => chunk.facade_module_id.as_ref().map(|id| (id.to_string(), format!("assets/{}", chunk.filename))),
+            Output::Asset(_) => None,
+        })
+        .collect();
+    scan.routes
+        .iter()
+        .map(|route| {
+            let id = app.join(&route.file).display().to_string();
+            chunks
+                .get(&id)
+                .map(|chunk| (route.route.clone(), chunk.clone()))
+                .ok_or_else(|| BuildError::RouteChunk { route: route.route.clone() })
+        })
+        .collect()
+}
+
+/// Writes the source map `relative` (a path like `assets/entry-x.js.map`) below `dir`.
+fn write_map(dir: &Path, relative: &str, bytes: &[u8]) -> Result<(), BuildError> {
+    let target = dir.join(relative);
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).map_err(io("create", parent))?;
+    }
+    std::fs::write(&target, bytes).map_err(io("write", target))
+}
+
+/// Moves each `.map` file of `out/assets` to the same place below `maps`.
+fn move_maps(out: &Path, maps: &Path) -> Result<(), BuildError> {
+    let assets = out.join("assets");
+    let entries = match std::fs::read_dir(&assets) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(io("read", &assets)(e)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(io("read", &assets))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".map") {
+            let bytes = std::fs::read(entry.path()).map_err(io("read", entry.path()))?;
+            write_map(maps, &format!("assets/{name}"), &bytes)?;
+            std::fs::remove_file(entry.path()).map_err(io("write", entry.path()))?;
+        }
+    }
+    Ok(())
+}
+
+/// The CSS that the build makes for one Tailwind entry, before it joins the app's stylesheet.
+#[derive(Debug)]
+pub struct EntryCss {
+    /// The CSS.
+    pub css: String,
+    /// The console lines of uniwind's build code, as warnings.
+    pub warnings: Vec<String>,
+}
+
+/// The CSS of the Tailwind entry `entry` of `app`, as the web build makes it before the CSS step joins
+/// it to the app's stylesheet: with uniwind's adapter when the app lists uniwind and the file has
+/// `@import "uniwind"`, else Tailwind alone. `tests/tailwind.rs` compares it with uniwind's Vite build.
+///
+/// # Errors
+///
+/// As `build_web` for the styles: a version or setup error of uniwind, a Tailwind error, a refused read.
+pub async fn tailwind_entry_css(app: &Path, entry: &Path, minify: bool) -> Result<EntryCss, BuildError> {
+    let app = app.canonicalize().map_err(|source| BuildError::AppDir { path: app.to_path_buf(), source })?;
+    let entry = entry.canonicalize().map_err(io("read", entry))?;
+    let uniwind = Uniwind::detect(&app)?;
+    let (mut compiled, warnings) =
+        tailwind_styles(&app, std::slice::from_ref(&entry), uniwind.as_ref(), minify, &css::UrlMarks::new()?).await?;
+    let css = compiled.remove(&entry).ok_or_else(|| BuildError::Tailwind {
+        file: display(&app, &entry),
+        reason: "the file has no @import \"tailwindcss\" or \"uniwind\"".into(),
+    })?;
+    Ok(EntryCss { css, warnings })
+}
+
+/// The Tailwind entries among `css_files` (canonical, in import order) and their CSS: the file with
+/// `@import "uniwind"` through the uniwind adapter (when the app lists uniwind it must have exactly one),
+/// each other file with `@import "tailwindcss"` through Tailwind alone. An app with neither gets an empty
+/// map and no Tailwind work. Also uniwind's console lines, as warnings.
+async fn tailwind_styles(
+    app: &Path,
+    css_files: &[PathBuf],
+    uniwind: Option<&Uniwind>,
+    minify: bool,
+    marks: &css::UrlMarks,
+) -> Result<(BTreeMap<PathBuf, String>, Vec<String>), BuildError> {
+    let mut uniwind_entries = Vec::new();
+    let mut plain_entries = Vec::new();
+    for file in css_files {
+        // A file that cannot be read is the CSS step's error, with its message.
+        let Ok(text) = std::fs::read_to_string(file) else { continue };
+        if tailwind::imports_package(&text, "uniwind") {
+            uniwind_entries.push(file.clone());
+        } else if tailwind::imports_package(&text, "tailwindcss") {
+            plain_entries.push(file.clone());
+        }
+    }
+    let mut compiled = BTreeMap::new();
+    let mut warnings = Vec::new();
+    match (uniwind, uniwind_entries.as_slice()) {
+        (None, [first, ..]) => {
+            return Err(BuildError::Uniwind {
+                reason: format!(
+                    "{} has @import \"uniwind\", but the app's package.json does not list uniwind in its dependencies",
+                    display(app, first)
+                ),
+            });
+        }
+        (Some(_), []) => {
+            return Err(BuildError::Uniwind {
+                reason: "the app's package.json lists uniwind, but no CSS file that the app imports has @import \"uniwind\"; import the CSS entry (with @import \"tailwindcss\" and @import \"uniwind\") from app/_layout.tsx".into(),
+            });
+        }
+        (Some(adapter), [entry]) => {
+            let started = std::time::Instant::now();
+            let css = adapter.web_css(app, entry, minify, marks).await?;
+            let file = display(app, entry);
+            tracing::debug!(file, ms = started.elapsed().as_millis(), "uniwind and Tailwind");
+            warnings.extend(css.warnings);
+            compiled.insert(entry.clone(), css.css);
+        }
+        (Some(_), [first, second, ..]) => {
+            return Err(BuildError::Uniwind {
+                reason: format!(
+                    "two CSS files have @import \"uniwind\" ({} and {}); uniwind has one CSS entry",
+                    display(app, first),
+                    display(app, second)
+                ),
+            });
+        }
+        (None, []) => {}
+    }
+    if !plain_entries.is_empty() {
+        check_version(app, "tailwindcss", TAILWIND_VERSION)?;
+    }
+    for entry in plain_entries {
+        let css = tailwind::plain_css(app, &entry, minify, marks)?;
+        compiled.insert(entry, css);
+    }
+    Ok((compiled, warnings))
+}
+
+/// The canonical form of a path, or the path as it is when it cannot be made canonical.
+fn canonical(path: &str) -> PathBuf {
+    Path::new(path).canonicalize().unwrap_or_else(|_| PathBuf::from(path))
 }
 
 #[cfg(test)]
@@ -378,91 +1105,47 @@ mod tests {
         clear_output(dir.path()).unwrap();
     }
 
-    fn touch(root: &Path, relative: &str) {
-        let file = root.join(relative);
-        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        std::fs::write(file, "export default 1\n").unwrap();
-    }
-
-    fn relative_routes(app: &Path) -> Vec<String> {
-        route_files(app).iter().map(|f| f.strip_prefix(app).unwrap().to_string_lossy().into_owned()).collect()
+    #[test]
+    fn app_code_is_inside_the_app_with_no_node_modules_below_it() {
+        let app = Path::new("/work/app");
+        assert!(is_app_code(app, "/work/app/app/index.tsx"));
+        assert!(is_app_code(app, "/work/app/packages/node_modules_like/x.ts"));
+        assert!(!is_app_code(app, "/work/app/node_modules/one/index.js"));
+        assert!(!is_app_code(app, "/work/app/lib/node_modules/x/index.js"));
+        // A linked package has its real path outside the app; a sibling directory with the app's name as prefix is outside too.
+        assert!(!is_app_code(app, "/work/linked/index.js"));
+        assert!(!is_app_code(app, "/work/app2/index.js"));
+        assert!(!is_app_code(app, "\0virtual:one-entry"));
     }
 
     #[test]
-    fn route_files_skip_native_and_api_files() {
-        let dir = tempfile::tempdir().unwrap();
-        for name in [
-            "app/index.tsx",
-            "app/notes/[id].tsx",
-            "app/_layout.tsx",
-            "app/home.native.tsx",
-            "app/home.ios.tsx",
-            "app/home.android.ts",
-            "app/hello+api.ts",
-            "app/readme.md",
-        ] {
-            touch(dir.path(), name);
-        }
-        touch(dir.path(), "other/not-a-route.tsx");
-        assert_eq!(relative_routes(dir.path()), ["app/_layout.tsx", "app/index.tsx", "app/notes/[id].tsx"]);
+    fn a_component_is_a_default_export_or_a_capitalized_one_as_one_takes_it() {
+        assert!(has_component(&["default"]));
+        assert!(has_component(&["loader", "NotesPage"]));
+        assert!(!has_component(&["loader", "twice"]));
+        assert!(!has_component(&[] as &[&str]));
     }
 
     #[test]
-    fn the_entry_module_lists_each_route_with_escaped_paths() {
-        let dir = tempfile::tempdir().unwrap();
-        touch(dir.path(), "app/index.tsx");
-        touch(dir.path(), "app/it's here/page.tsx");
-        touch(dir.path(), "app/say \"hi\"/page.tsx");
-        let code = entry_code(dir.path());
-        let root = json_string(&dir.path().display().to_string());
-        let root = &root[1..root.len() - 1];
-        assert!(code.contains("\"/app/index.tsx\": () => import("), "{code}");
-        assert!(code.contains("\"/app/it's here/page.tsx\": () => import("), "{code}");
-        assert!(code.contains(&format!("import(\"{root}/app/it's here/page.tsx\")")), "{code}");
-        assert!(code.contains("\"/app/say \\\"hi\\\"/page.tsx\""), "{code}");
-        assert!(code.contains("routerRoot: \"app\""));
-        assert!(code.starts_with("import { createApp"));
+    fn the_route_artifact_stubs_are_ones() {
+        assert_eq!(one_artifact_stub("/assets/notes__x_7_42_preload.js"), Some(""));
+        assert_eq!(one_artifact_stub("/assets/notes_42_preload_css.js"), Some("export default Promise.resolve()"));
+        assert_eq!(one_artifact_stub("/assets/notes_7_42_vxrn_loader.js"), Some("export function loader() { return undefined }"));
+        assert_eq!(one_artifact_stub("/assets/_preload.js"), None);
+        assert_eq!(one_artifact_stub("/assets/route-index-abc.js"), None);
     }
 
     #[test]
-    fn the_defines_carry_the_app_name_and_the_env_fallbacks() {
-        let list: std::collections::HashMap<_, _> = defines("My \"app\"").into_iter().collect();
-        assert_eq!(list["process.env.ONE_APP_NAME"], "\"My \\\"app\\\"\"");
-        assert_eq!(list["import.meta.env.ONE_APP_NAME"], "\"My \\\"app\\\"\"");
-        assert_eq!(list["process.env.NODE_ENV"], "\"production\"");
-        assert_eq!(list["process.env"], "{}");
-        assert_eq!(list["__DEV__"], "false");
-    }
-
-    #[test]
-    fn the_app_name_comes_from_package_json_or_the_directory() {
+    fn the_app_name_comes_from_package_json_or_is_fixed() {
         let dir = tempfile::tempdir().unwrap();
         let app = dir.path().join("my-app");
         std::fs::create_dir_all(&app).unwrap();
-        assert_eq!(app_name(&app), "my-app");
+        // The directory's name is a property of the machine: it is never in the output.
+        assert_eq!(app_name(&app), "app");
         std::fs::write(app.join("package.json"), "{}").unwrap();
-        assert_eq!(app_name(&app), "my-app");
+        assert_eq!(app_name(&app), "app");
         std::fs::write(app.join("package.json"), "{\"name\": \"notes-app\"}").unwrap();
         assert_eq!(app_name(&app), "notes-app");
-    }
-
-    #[test]
-    fn asset_names_have_name_hash_and_extension_and_follow_the_content() {
-        let a = asset_file_name("logo", "png", b"one");
-        assert_eq!(a, asset_file_name("logo", "png", b"one"));
-        assert_ne!(a, asset_file_name("logo", "png", b"two"));
-        let hash = a.strip_prefix("logo-").unwrap().strip_suffix(".png").unwrap();
-        assert_eq!(hash.len(), 16);
-        assert!(hash.chars().all(|c| c.is_ascii_hexdigit()));
-    }
-
-    #[test]
-    fn emit_asset_writes_the_named_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let src = dir.path().join("logo.svg");
-        std::fs::write(&src, "<svg/>").unwrap();
-        let name = emit_asset(&src, dir.path()).unwrap();
-        assert_eq!(std::fs::read(dir.path().join("assets").join(&name)).unwrap(), b"<svg/>");
     }
 
     #[test]

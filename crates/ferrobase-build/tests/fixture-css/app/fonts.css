@@ -1,0 +1,8 @@
+@font-face {
+    font-family: 'Fixture';
+    src: url('./fonts/fixture.woff2') format('woff2');
+}
+
+.imported-rule {
+    margin-left: 7px;
+}

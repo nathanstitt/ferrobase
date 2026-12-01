@@ -1,47 +1,41 @@
-//! The logic of the `ferrobase` command: `build` builds an app, `serve` builds, migrates and serves it,
-//! and [`migrate`] holds the commands that write, check, list and reverse migrations and print schemas.
+//! The logic of the `ferrobase` command: [`build_command`] builds an app, `serve` builds, migrates and
+//! serves it, and [`migrate`] holds the commands that write, check, list and reverse migrations and print
+//! schemas.
 //! The binary parses the arguments, sets up the log and turns an error into the exit code.
 mod app;
+pub mod build_command;
 pub mod core_package;
 pub mod dev_users;
 mod hooks;
 mod http;
+pub mod memory;
 pub mod migrate;
 mod schema;
+mod static_files;
 
 use std::{io::Write, path::Path, sync::Arc, time::Duration};
 
 use anyhow::{Context, bail};
 use app::App;
 use dev_users::DevUser;
+use ferrobase_build::{BuildOptions, SourceMaps};
 use ferrobase_data::{CollectionName, Database, Options, User, UserId};
 use ferrobase_js::HookRuntime;
 use ferrobase_migrate::{PackageMigrations, ShapeCheckError, ShapeMismatch, check_shape, up};
 use ferrobase_sync::server::Hub;
 pub use schema::load_schema;
+use static_files::StaticSite;
 
 const HOOK_TIME_LIMIT: Duration = Duration::from_millis(100);
 
-/// Builds the web app of `app_dir` into `out`, and builds and loads the server code to check it.
-///
-/// # Errors
-///
-/// An app that cannot be loaded (a schema that fails to build, to evaluate or to validate), server
-/// code that fails to build or to load, or a web build that fails.
-pub async fn build(app_dir: &Path, out: &Path) -> anyhow::Result<()> {
-    let app = App::load(app_dir).await?;
-    // The bundle is built and loaded to check it; `serve` builds its own, so it is not written.
-    build_server(&app).await?;
-    build_web(&app, out, true).await
-}
-
 /// Web build warnings go to stderr, one line each, and do not stop anything.
-async fn build_web(app: &App, out: &Path, minify: bool) -> anyhow::Result<()> {
-    let output = ferrobase_build::build_web(&app.dir, out, minify)
+async fn build_web(app: &App, out: &Path, minify: bool, source_maps: SourceMaps) -> anyhow::Result<()> {
+    let options = BuildOptions { minify, source_maps, env: ferrobase_build::process_environment(), ..Default::default() };
+    let output = ferrobase_build::build_web(&app.dir, out, &options)
         .await
         .with_context(|| format!("the web build of {} failed", app.dir.display()))?;
     for warning in output.warnings {
-        tracing::warn!(diagnostic = %warning.replace('\n', " "), "web build warning");
+        tracing::warn!(diagnostic = %warning.to_string().replace('\n', " "), code = %warning.code, "web build warning");
     }
     Ok(())
 }
@@ -71,12 +65,10 @@ pub(crate) fn lock_data_dir(data: &Path) -> anyhow::Result<std::fs::File> {
 /// shape or hooks for a collection that the package's schema does not declare fail here. The writer
 /// thread could not report a bundle that fails to load.
 async fn build_server(app: &App) -> anyhow::Result<String> {
-    let bundle = ferrobase_build::build_server_bundle(&app.dir)
-        .await
-        .with_context(|| format!("the server code of {} failed to build", app.dir.display()))?;
-    let runtime =
-        HookRuntime::new(&bundle, HOOK_TIME_LIMIT).with_context(|| format!("the server code of {} failed to load", app.dir.display()))?;
-    let hooked = runtime.hooked_collections().with_context(|| format!("the server code of {} failed to load", app.dir.display()))?;
+    // The messages name no path of the machine: the files of the app are named relative to it.
+    let bundle = ferrobase_build::build_server_bundle(&app.dir).await.context("the server code failed to build")?;
+    let runtime = HookRuntime::new(&bundle, HOOK_TIME_LIMIT).context("the server code failed to load")?;
+    let hooked = runtime.hooked_collections().context("the server code failed to load")?;
     check_hooked_collections(app, &hooked)?;
     Ok(bundle)
 }
@@ -125,9 +117,29 @@ fn mismatch_message(mismatch: &ShapeMismatch, db_dir: &Path) -> String {
     text
 }
 
+/// Verifies the web output in `dir` against its `build.json` and loads its files for serving. Returns the
+/// files and the build id.
+async fn load_web(dir: &Path) -> anyhow::Result<(Arc<StaticSite>, String)> {
+    let dir = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let manifest =
+            ferrobase_build::read_manifest(&dir).with_context(|| format!("the web build in {} cannot be served", dir.display()))?;
+        let site = StaticSite::load(&dir, &manifest).with_context(|| format!("the web build in {} cannot be served", dir.display()))?;
+        Ok((Arc::new(site), manifest.build_id))
+    })
+    .await
+    .context("the web files were not loaded")?
+}
+
 /// Builds the app of `app_dir`, opens and migrates its database in `data`, and serves it on
 /// 127.0.0.1:`port` (0 for a free port) until the process ends. When it is ready it prints one JSON
-/// line to stdout: `{"event":"ready","url":...,"seq":...}`.
+/// line to stdout: `{"event":"ready","url":...,"seq":...,"buildId":...}`.
+///
+/// With `prebuilt` (a directory made by `ferrobase build`), the web app is not built: the directory is
+/// verified against its `build.json` (see `ferrobase_build::read_manifest`) and served as it is, and
+/// the server writes nothing there. That covers the web output only: the schema and the server code
+/// still come from `app_dir`, and are built at start. Without it, the web app is built into
+/// `<data>/web` with source maps served.
 ///
 /// The order at start: take the data-directory lock; evaluate the schemas (core and packages) and
 /// build the server code; build the web app; open the database; run the pending migrations of core
@@ -142,16 +154,40 @@ fn mismatch_message(mismatch: &ShapeMismatch, db_dir: &Path) -> String {
 /// fails (each before any migration runs), a migration that fails or is refused (the database is then
 /// unchanged), tables that do not match the schema, or a port that cannot be bound. Nothing is printed
 /// to stdout then.
-pub async fn serve(app_dir: &Path, data: &Path, port: u16, dev_users: &[DevUser]) -> anyhow::Result<()> {
+///
+/// The web build has no source maps. With `source_maps`, the maps are in the output and served at
+/// `/assets/*.map`: they hold the source text of every bundled client module, so that text becomes public.
+/// `source_maps` has no meaning with `prebuilt` (the directory has the maps that its manifest lists).
+pub async fn serve(
+    app_dir: &Path,
+    data: &Path,
+    port: u16,
+    dev_users: &[DevUser],
+    source_maps: bool,
+    prebuilt: Option<&Path>,
+) -> anyhow::Result<()> {
     // First, before anything reads or writes the data directory; held until the process ends.
     let _lock = lock_data_dir(data)?;
     tracing::info!(data = %data.display(), "data directory locked");
+    // A directory that does not verify stops the start before anything is built: no fallback to a build.
+    let prebuilt_web = match prebuilt {
+        Some(dir) => Some(load_web(dir).await?),
+        None => None,
+    };
     let app = App::load(app_dir).await?;
     let bundle = build_server(&app).await?;
     let migrations = migrations_of(&app)?;
-    // The web output is inside the data directory, which the lock holds.
-    let web = data.join("web");
-    build_web(&app, &web, false).await?;
+    let (site, build_id, source) = match (prebuilt_web, prebuilt) {
+        (Some((site, build_id)), Some(dir)) => (site, build_id, format!("prebuilt {}", dir.display())),
+        _ => {
+            // The web output is inside the data directory, which the lock holds.
+            let web = data.join("web");
+            build_web(&app, &web, false, if source_maps { SourceMaps::Served } else { SourceMaps::None }).await?;
+            let (site, build_id) = load_web(&web).await?;
+            (site, build_id, "built now".to_string())
+        }
+    };
+    tracing::info!(%build_id, files = site.len(), %source, "web files ready");
 
     let hub = Hub::new();
     let (hooks, load_failure) = hooks::factory(bundle, HOOK_TIME_LIMIT);
@@ -201,10 +237,10 @@ pub async fn serve(app_dir: &Path, data: &Path, port: u16, dev_users: &[DevUser]
         tokio::net::TcpListener::bind(("127.0.0.1", port)).await.with_context(|| format!("cannot listen on 127.0.0.1:{port}"))?;
     let url = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
     tracing::info!(%url, "listening");
-    let ready = serde_json::json!({"event": "ready", "url": url, "seq": seq});
+    let ready = serde_json::json!({"event": "ready", "url": url, "seq": seq, "buildId": build_id});
     println!("{ready}");
     std::io::stdout().flush()?;
-    axum::serve(listener, http::app_router(hub, web)).await?;
+    axum::serve(listener, http::app_router(hub, site)).await?;
     Ok(())
 }
 

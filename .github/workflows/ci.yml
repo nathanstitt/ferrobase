@@ -32,8 +32,25 @@ jobs:
               working-directory: example
             - run: pnpm install --frozen-lockfile
               working-directory: e2e
+            # uniwind and Tailwind for the uniwind adapter check in crates/ferrobase-build/tests/tailwind.rs (and its browser test).
+            - run: pnpm install --frozen-lockfile
+              working-directory: crates/ferrobase-build/tests/fixture-uniwind
             - run: cargo test --workspace
             - run: cargo build --release -p ferrobase
+            # The web build of a generated app of 300 routes (new process for each build): prints the times, the peak memory
+            # and the sizes; fails on an error (a failed build, or two builds with different bytes), never on a number.
+            # It needs the node_modules of example/ and of the uniwind fixture (installed above).
+            - name: web-build-numbers
+              run: |
+                  set -o pipefail
+                  cargo test --release -p ferrobase --test build_numbers -- --ignored --nocapture | tee numbers.txt
+                  grep '^buildId: ' numbers.txt | cut -d' ' -f2 > build-id.txt
+                  test -s build-id.txt
+            # The build id of the same generated app, from each target: the next job fails when they differ.
+            - uses: actions/upload-artifact@v4
+              with:
+                  name: build-id-${{ matrix.os }}
+                  path: build-id.txt
             # The migration files of each package of the example must give the tables that its schema.ts wants.
             - run: ./target/release/ferrobase migrate check --app example
             - run: pnpm exec tsc --noEmit
@@ -46,12 +63,29 @@ jobs:
               working-directory: e2e
             - run: pnpm exec playwright test
               working-directory: e2e
+            # The tests of the example app again, on the `--prebuilt` path (the build in a directory, then `serve --prebuilt`).
+            - run: pnpm exec playwright test -c playwright.prebuilt.config.ts
+              working-directory: e2e
             - uses: actions/upload-artifact@v4
               if: failure()
               with:
                   name: playwright-${{ matrix.os }}
                   path: e2e/test-results
                   if-no-files-found: ignore
+    build-id-agree:
+        # The output is deterministic: the same app gives the same build id on every target.
+        needs: rust
+        runs-on: ubuntu-24.04
+        steps:
+            - uses: actions/download-artifact@v4
+              with:
+                  pattern: build-id-*
+                  path: ids
+            - name: Compare the build ids
+              run: |
+                  for f in ids/*/build-id.txt; do echo "$f: $(cat "$f")"; done
+                  test "$(ls ids/*/build-id.txt | wc -l)" = 3
+                  test "$(cat ids/*/build-id.txt | sort -u | wc -l)" = 1
     hermes-linux:
         strategy:
             fail-fast: false

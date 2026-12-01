@@ -2,7 +2,8 @@
 //! writes, checks, lists and reverses migrations; `schema print` prints a compiled schema.
 //!
 //! Exit codes: 0 success, 1 failure, 2 a usage error (clap), 3 a change that needs a decision flag
-//! (`migrate generate`).
+//! (`migrate generate`). `build` prints its result, also a failure, by its own contract (see
+//! `ferrobase::build_command`).
 use std::{io::Write, path::PathBuf, process::ExitCode};
 
 use anyhow::bail;
@@ -19,12 +20,42 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Build the web app into a directory, and build and check the server code.
+    /// Build the web app into a directory, and build and check the schemas and the server code.
+    ///
+    /// Stdout holds only the result: the output path, or with --json one JSON object (the fields of
+    /// build.json, and `out`, `durationMs`, `peakMemoryBytes`, `warnings`). Progress, warnings and errors in
+    /// text go to stderr. Exit 0: built. Exit 1: failed; with --json stdout holds `{"error": {code, message,
+    /// file?, line?, column?}}` and, when there are more errors, `errors` (at most 20) and `omittedErrors`.
+    /// Exit 2: a usage error. The directory --out is replaced only when the build succeeds, and only when it
+    /// is empty, absent or an earlier build. The build never reads vite.config.ts.
     Build {
+        /// The app directory.
         #[arg(long)]
         app: PathBuf,
+        /// The output directory: absent, empty, or an earlier Ferrobase build.
         #[arg(long)]
         out: PathBuf,
+        /// Write the source maps to this directory (they are not in --out, and the files have no
+        /// sourceMappingURL comment). Without it, no source maps are written.
+        #[arg(long, value_name = "DIR")]
+        source_maps: Option<PathBuf>,
+        /// Do not minify the JavaScript and the CSS.
+        #[arg(long)]
+        no_minify: bool,
+        /// A soft memory limit in MB (1 MB is 1,048,576 bytes), checked by sampling the resident size of the
+        /// process every 50 ms: the build stops with the code memory_limit and the output is as it was. A
+        /// build can pass the limit between two samples. The platform must give a resident size (Unix).
+        #[arg(long, value_name = "MB", value_parser = clap::value_parser!(u64).range(1..))]
+        max_memory: Option<u64>,
+        /// Stop the whole build after this many seconds (a decimal is allowed; 0 is no limit) with the code
+        /// time_limit; the output is as it was. The build runs in its own task, so the limit also fires during a
+        /// long step (build code in QuickJS has its own limits, too). A step that is still running when the
+        /// limit is reported ends alone and never changes the output.
+        #[arg(long, value_name = "SECONDS", default_value_t = ferrobase::build_command::DEFAULT_TIME_LIMIT_SECONDS, value_parser = parse_seconds)]
+        time_limit: f64,
+        /// Print the result, or the error, as one JSON object on stdout.
+        #[arg(long)]
+        json: bool,
     },
     /// Build, migrate and serve the app.
     Serve {
@@ -43,6 +74,16 @@ enum Command {
         /// `:`. Any number of times; only with --insecure-dev-auth.
         #[arg(long = "dev-user", value_name = "ID[:ROLE]", value_parser = DevUser::parse)]
         dev_user: Vec<DevUser>,
+        /// Serve source maps at /assets/*.map. The maps hold the source text of every bundled client module:
+        /// that text becomes public to everyone who can reach the server. Off by default. Not with --prebuilt
+        /// (the maps of a prebuilt directory are those that its build.json lists).
+        #[arg(long, conflicts_with = "prebuilt")]
+        source_maps: bool,
+        /// Serve the web app from this directory (made by `ferrobase build`) and build none. It covers the web
+        /// output only: --app is still read for the schema and the server code. The directory must match
+        /// its build.json exactly, or the server does not start. The server writes nothing there.
+        #[arg(long, value_name = "DIR")]
+        prebuilt: Option<PathBuf>,
     },
     /// Write, check, list and reverse migrations.
     Migrate {
@@ -184,6 +225,14 @@ fn init_tracing(default: &str) {
         .init();
 }
 
+/// A number of seconds: a finite number, not negative, that a `Duration` can hold.
+fn parse_seconds(text: &str) -> Result<f64, String> {
+    match text.parse::<f64>() {
+        Ok(seconds) if seconds >= 0.0 && std::time::Duration::try_from_secs_f64(seconds).is_ok() => Ok(seconds),
+        _ => Err(format!("{text:?} is not a number of seconds (0 or more)")),
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     if let Command::Serve { insecure_dev_auth: false, dev_user, .. } = &cli.command
@@ -204,7 +253,13 @@ fn main() -> ExitCode {
     }
     init_tracing(cli.command.default_log_filter());
     let json = cli.command.json();
-    let result = tokio::runtime::Runtime::new().map_err(Into::into).and_then(|runtime| runtime.block_on(run(cli.command)));
+    let result = tokio::runtime::Runtime::new().map_err(Into::into).and_then(|runtime| {
+        let result = runtime.block_on(run(cli.command));
+        // After a limit, a blocking task (a build step) may still run. Dropping the runtime would wait for it;
+        // this gives it a short time and then ends the process.
+        runtime.shutdown_timeout(std::time::Duration::from_millis(200));
+        result
+    });
     match result {
         Ok(outcome) => {
             print!("{}", outcome.stdout);
@@ -225,14 +280,25 @@ fn main() -> ExitCode {
 async fn run(command: Command) -> anyhow::Result<Outcome> {
     let done = |()| Outcome { code: 0, stdout: String::new(), stderr: String::new() };
     match command {
-        Command::Build { app, out } => ferrobase::build(&app, &out).await.map(done),
-        Command::Serve { app, data, port, insecure_dev_auth, dev_user } => {
+        Command::Build { app, out, source_maps, no_minify, max_memory, time_limit, json } => {
+            let args = ferrobase::build_command::BuildArgs {
+                app,
+                out,
+                source_maps,
+                minify: !no_minify,
+                max_memory_mb: max_memory,
+                time_limit_seconds: Some(time_limit),
+                json,
+            };
+            Ok(ferrobase::build_command::run(&args).await)
+        }
+        Command::Serve { app, data, port, insecure_dev_auth, dev_user, source_maps, prebuilt } => {
             if !insecure_dev_auth {
                 bail!(
                     "the thin slice has no authentication. Start with --insecure-dev-auth to accept an unverified user id from each client. Do not use it outside development."
                 );
             }
-            ferrobase::serve(&app, &data, port, &dev_user).await.map(done)
+            ferrobase::serve(&app, &data, port, &dev_user, source_maps, prebuilt.as_deref()).await.map(done)
         }
         Command::Migrate { command } => match command {
             MigrateCommand::Generate { app, package, name, rename, allow_drop, backfill, allow_cast, allow_lossy, json, dry_run } => {
