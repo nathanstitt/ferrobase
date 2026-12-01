@@ -16,6 +16,11 @@ tempfile.workspace = true
 walkdir.workspace = true
 
 [dev-dependencies]
+# The in-process incremental build of the rolldown crate (`Bundler::incremental_write`) is behind this feature.
+rolldown = { workspace = true, features = ["experimental"] }
+rolldown_common.workspace = true
+oxc = { workspace = true, features = ["semantic", "transformer", "codegen"] }
+oxc_sourcemap.workspace = true
 tokio.workspace = true
 ferrobase-data = { path = "../ferrobase-data" }
 ferrobase-js = { path = "../ferrobase-js" }
