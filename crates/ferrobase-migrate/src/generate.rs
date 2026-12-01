@@ -103,7 +103,12 @@
 //! - a rename reverses;
 //! - what `up` added (a table, a column) the down drops, and lists in `loses_on_down`; what `up`
 //!   dropped the down makes again, empty, or with null or the default;
-//! - a cast reverses with the matrix; a lossy reverse cast is listed in `loses_on_down`;
+//! - a cast reverses with the matrix; a lossy reverse cast is listed in `loses_on_down`. Where the
+//!   up's conversion has an exact inverse that the matrix cell would not give, the down uses it: the
+//!   down of text, enum or relation to json (`json_quote`) gives the string's text back
+//!   (`CASE WHEN json_type(c) = 'text' THEN c ->> '$' ELSE c END`), and the down of json to text,
+//!   enum or relation (a copy) copies the JSON text back (text that is not JSON becomes a JSON
+//!   string). The test of every cast asserts the values after the down for every cell;
 //! - a backfill reverses to nothing: a field that `up` made `NOT NULL` becomes nullable and keeps its values;
 //! - where the down needs a value (a field becomes `NOT NULL` again, an enum loses the values that
 //!   `up` added, a required field that `up` dropped comes back, a field becomes an enum again), it uses
@@ -711,6 +716,24 @@ fn conversion(from: &Kind, to: &Kind, column: &str) -> (String, bool) {
     }
 }
 
+/// The conversion of a down that inverts the up's conversion exactly, for the cells where the matrix
+/// would not: the up of text, enum or relation to json quoted each value as a JSON string, so the down
+/// gives the string's text back (`->>`); the up of json to text, enum or relation copied the JSON
+/// text, so the down copies it back. A value written after the up that the inverse does not fit (a
+/// JSON value that is not a string; text that is not JSON) keeps its text, or becomes a JSON string.
+fn inverse(from: &Kind, to: &Kind, column: &str) -> Option<String> {
+    use Kind::{Enum, Json, Relation, Text};
+    match (from, to) {
+        (Json, Text | Enum(_) | Relation) => {
+            Some(format!("CASE WHEN json_type({column}) = 'text' THEN {column} ->> '$' ELSE {column} END"))
+        }
+        (Text | Enum(_) | Relation, Json) => {
+            Some(format!("CASE WHEN {column} IS NULL THEN NULL WHEN json_valid({column}) THEN {column} ELSE json_quote({column}) END"))
+        }
+        _ => None,
+    }
+}
+
 /// Why a column needs a value that the developer gives (up) or that the old default gives (down).
 #[derive(Clone, Copy)]
 enum Why {
@@ -953,7 +976,12 @@ impl Planner<'_> {
         let (mut flags, mut reasons, mut explanations) = (Vec::new(), Vec::new(), Vec::new());
         let mut lost = false;
         if !from.same(&to) {
-            let (converted, lossy) = conversion(&from, &to, &expression);
+            // The down (no explicit decisions) uses the inverse of the up's conversion where one exists.
+            let derived = self.choices.explicit.is_none();
+            let (converted, lossy) = derived
+                .then(|| inverse(&from, &to, &expression))
+                .flatten()
+                .map_or_else(|| conversion(&from, &to, &expression), |inverse| (inverse, false));
             expression = converted;
             lost = lossy;
             reasons.push(format!("the type changes from {} to {}", from.name(), to.name()));

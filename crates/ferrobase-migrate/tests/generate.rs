@@ -955,6 +955,8 @@ fn every_cast_between_field_kinds_gives_the_values_of_the_matrix() {
             let values: Vec<String> =
                 samples(from).iter().enumerate().map(|(i, v)| format!("INSERT INTO notes_notes (id, v) VALUES ('r{i}', {v});")).collect();
             let conn = database(&old, &format!("INSERT INTO users (id) VALUES ('u1'); {}", values.join("\n")));
+            let original: Vec<Sql> =
+                rows(&conn, "SELECT v FROM notes_notes ORDER BY id").into_iter().map(|mut row| row.remove(0)).collect();
             let mut flags = vec!["--allow-cast notes.v".to_string()];
             if lossy {
                 flags.push("--allow-lossy notes.v".into());
@@ -976,17 +978,74 @@ fn every_cast_between_field_kinds_gives_the_values_of_the_matrix() {
             assert_shape(&conn, &new);
             let got: Vec<Sql> = rows(&conn, "SELECT v FROM notes_notes ORDER BY id").into_iter().map(|mut row| row.remove(0)).collect();
             assert_eq!(got, expected, "{cell}");
-            // The down casts back. From an enum it has no down: the field has no default for the values
-            // that the enum does not have. From a relation the values that the down writes are not ids.
-            match (&m.down, from) {
-                (Down::Omitted(_), "enum") | (Down::Statements(_), "relation") => {}
-                (Down::Statements(statements), _) => {
+            // The down casts back: the values after up then down, by the cell's state.
+            match (&m.down, back(from, to)) {
+                (Down::Omitted(_), Back::NoDown) => {}
+                (Down::Statements(statements), Back::FailsForeignKey) => {
+                    let error = apply(&conn, statements).expect_err(&cell);
+                    assert!(error.contains("foreign_key_check"), "{cell}: {error}");
+                }
+                (Down::Statements(statements), back) => {
                     apply(&conn, statements).unwrap_or_else(|e| panic!("{cell} down: {e}"));
                     assert_shape(&conn, &old);
+                    let got: Vec<Sql> =
+                        rows(&conn, "SELECT v FROM notes_notes ORDER BY id").into_iter().map(|mut row| row.remove(0)).collect();
+                    match back {
+                        Back::Restores => assert_eq!(got, original, "{cell}: the down restores every value"),
+                        Back::Values(mut values) => {
+                            values.push(Sql::Null);
+                            assert_eq!(got, values, "{cell}: the down");
+                        }
+                        Back::NoDown | Back::FailsForeignKey => unreachable!(),
+                    }
+                    // A lossy reverse cell is listed.
+                    assert_eq!(m.loses_on_down.contains(&"notes_notes.v".to_string()), cast(to, from).0, "{cell}: {:?}", m.loses_on_down);
                 }
-                (down, _) => panic!("{cell}: {down:?}"),
+                (down, back) => panic!("{cell}: {down:?}, expected {back:?}"),
             }
         }
+    }
+}
+
+/// What the down of a cell gives back for the samples.
+#[derive(Debug)]
+enum Back {
+    /// Every original value.
+    Restores,
+    /// These values (and null for null).
+    Values(Vec<Sql>),
+    /// A value that the down writes into a relation is no id: `foreign_key_check` fails.
+    FailsForeignKey,
+    /// The migration has no down: from an enum with no default.
+    NoDown,
+}
+
+/// The down of each cell of the cast matrix, from the samples. "Restores" where the down inverts the
+/// up exactly for every value; else the values, which differ only where the up (lossy, listed in
+/// `loses_on_up`) or the down (lossy reverse cell, listed in `loses_on_down`) changed them.
+fn back(from: &str, to: &str) -> Back {
+    use Back::{FailsForeignKey, NoDown, Restores, Values};
+    use Sql::{Integer as I, Real as R};
+    let t = |values: &[&str]| Values(values.iter().map(|v| text(v)).collect());
+    match (from, to) {
+        ("enum", _) => NoDown,
+        ("text", "int") => t(&["0", "12", "0", "0"]),
+        ("text", "real") => t(&["0.0", "12.0", "0.0", "0.0"]),
+        ("text", "bool") => t(&["0", "1", "0", "0"]),
+        ("text", "enum") => t(&["a", "a", "a", "b"]),
+        ("int", "bool") => Values(vec![I(0), I(1), I(1), I(1)]),
+        ("int", "enum") => Values(vec![I(0), I(0), I(0), I(0)]),
+        ("real", "text" | "json" | "relation") => Values(vec![R(0.5), R(1.0), R(-2.0)]),
+        ("real", "int") => Values(vec![R(0.0), R(1.0), R(-2.0)]),
+        ("real", "bool") => Values(vec![R(1.0), R(1.0), R(1.0)]),
+        ("real", "enum") => Values(vec![R(0.0), R(0.0), R(0.0)]),
+        ("bool", "enum") => Values(vec![I(0), I(0)]),
+        ("json", "int") => t(&["0", "0", "3"]),
+        ("json", "real") => t(&["0.0", "0.0", "3.0"]),
+        ("json", "bool") => t(&["0", "0", "1"]),
+        ("json", "enum") => t(&["\"a\"", "\"a\"", "\"a\""]),
+        ("relation", "int" | "real" | "bool" | "enum") => FailsForeignKey,
+        _ => Restores,
     }
 }
 
@@ -1003,4 +1062,62 @@ fn a_nullable_text_that_becomes_a_required_enum_asks_for_one_backfill() {
     apply(&conn, &m.up).expect("up");
     assert_shape(&conn, &new);
     assert_eq!(rows(&conn, "SELECT state FROM notes_notes ORDER BY id"), [[text("a")], [text("b")], [text("b")]]);
+}
+
+#[test]
+fn the_down_of_text_to_json_gives_the_text_back() {
+    let old = notes(r#""v": {"type": "text", "required": false}"#, "");
+    let new = notes(r#""v": {"type": "json", "required": false}"#, "");
+    let conn = database(&old, "INSERT INTO notes_notes (id, v) VALUES ('n1', 'abc'), ('n2', 'it''s \"q\" é'), ('n3', '12'), ('n4', NULL);");
+    let m = migration(&conn, &new, &["--allow-cast notes.v"]);
+    apply(&conn, &m.up).expect("up");
+    assert_eq!(rows(&conn, "SELECT v FROM notes_notes ORDER BY id")[0], [text("\"abc\"")]);
+    // A JSON value that is not a string, written after up, keeps its text.
+    conn.execute_batch("INSERT INTO notes_notes (id, v) VALUES ('n5', '[1, 2]')").expect("insert");
+    apply(&conn, down_statements(&m)).expect("down");
+    assert_shape(&conn, &old);
+    assert_eq!(
+        rows(&conn, "SELECT v FROM notes_notes ORDER BY id"),
+        [[text("abc")], [text("it's \"q\" é")], [text("12")], [Sql::Null], [text("[1, 2]")]]
+    );
+    assert_eq!(m.loses_on_down, Vec::<String>::new());
+}
+
+#[test]
+fn the_down_of_relation_to_json_gives_the_ids_back() {
+    let old = notes(r#""owner": {"type": "relation", "target": "users", "onDelete": "restrict", "required": false}"#, "");
+    let new = notes(r#""owner": {"type": "json", "required": false}"#, "");
+    let conn = database(&old, &format!("{USERS_ROWS} INSERT INTO notes_notes (id, owner) VALUES ('n1', 'u1'), ('n2', NULL);"));
+    let m = migration(&conn, &new, &["--allow-cast notes.owner"]);
+    apply(&conn, &m.up).expect("up");
+    apply(&conn, down_statements(&m)).expect("down passes foreign_key_check");
+    assert_eq!(rows(&conn, "SELECT owner FROM notes_notes ORDER BY id"), [[text("u1")], [Sql::Null]]);
+}
+
+#[test]
+fn the_down_of_an_enum_with_a_default_to_json_keeps_the_values() {
+    let old = notes(r#""state": {"type": "enum", "values": ["a", "b"], "required": false, "default": "a"}"#, "");
+    let new = notes(r#""state": {"type": "json", "required": false}"#, "");
+    let conn = database(&old, "INSERT INTO notes_notes (id, state) VALUES ('n1', 'a'), ('n2', 'b');");
+    let m = migration(&conn, &new, &["--allow-cast notes.state"]);
+    apply(&conn, &m.up).expect("up");
+    apply(&conn, down_statements(&m)).expect("down");
+    assert_eq!(rows(&conn, "SELECT state FROM notes_notes ORDER BY id"), [[text("a")], [text("b")]]);
+}
+
+#[test]
+fn the_down_of_json_to_text_gives_the_json_text_back() {
+    let old = notes(r#""v": {"type": "json", "required": false}"#, "");
+    let new = notes(r#""v": {"type": "text", "required": false}"#, "");
+    let conn = database(&old, "INSERT INTO notes_notes (id, v) VALUES ('n1', '{\"a\": 1}'), ('n2', '\"s\"'), ('n3', NULL);");
+    let m = migration(&conn, &new, &["--allow-cast notes.v"]);
+    apply(&conn, &m.up).expect("up");
+    // Text that is not JSON, written after up, becomes a JSON string.
+    conn.execute_batch("INSERT INTO notes_notes (id, v) VALUES ('n4', 'abc')").expect("insert");
+    apply(&conn, down_statements(&m)).expect("down");
+    assert_eq!(
+        rows(&conn, "SELECT v FROM notes_notes ORDER BY id"),
+        [[text("{\"a\": 1}")], [text("\"s\"")], [Sql::Null], [text("\"abc\"")]]
+    );
+    assert_eq!(m.loses_on_down, Vec::<String>::new());
 }
