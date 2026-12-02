@@ -215,7 +215,7 @@ async fn a_frame_with_an_unknown_key_gets_invalid_message_with_its_id() {
     client.send(json!({"t": "hello", "protocol": 1, "userId": "alice"})).await;
     assert_eq!(client.next().await["t"], "ready");
 
-    client.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null, "limit": 5})).await;
+    client.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null, "offset": 5})).await;
     let error = client.next().await;
     assert_eq!(
         (error["t"].as_str(), error["code"].as_str(), error["id"].as_str()),

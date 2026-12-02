@@ -1,5 +1,5 @@
 //! JSON messages of the WebSocket protocol. The TypeScript client is written from the same table.
-use ferrobase_data::{CollectionName, NameError, Op, Row, RowId, UserId};
+use ferrobase_data::{CollectionName, NameError, Op, OrderTerm, Row, RowId, Scalar, UserId};
 use serde::{Deserialize, Serialize};
 
 /// The protocol version that this server speaks and that its `ready` names. A new message, a new field
@@ -35,7 +35,10 @@ pub enum ClientMessage {
         #[serde(default)]
         resume: Option<String>,
     },
-    /// Starts a subscription. The server answers with a `snapshot`, then sends its changes.
+    /// Starts a subscription. The server answers with a `snapshot`, then sends its changes. With
+    /// `orderBy` it is an ordered subscription: a window of the rows from the start of the order through
+    /// an end value of the first term, ties included (spec section 6).
+    #[serde(rename_all = "camelCase")]
     Sub {
         /// The client's id for the subscription.
         id: String,
@@ -47,6 +50,16 @@ pub enum ClientMessage {
         /// `other`) gets `invalid_expression`, as one that `Expr::check` refuses does.
         #[serde(default)]
         r#where: Option<serde_json::Value>,
+        /// The order: 1 to 3 terms. Without it the subscription is not ordered.
+        #[serde(default)]
+        order_by: Option<Vec<OrderTerm>>,
+        /// The window ends at the first-term value of the `limit`-th row (1 to 1000). It needs `orderBy`
+        /// and cannot come with `until`.
+        #[serde(default)]
+        limit: Option<usize>,
+        /// The window ends at this value of the first term. It needs `orderBy` and cannot come with `limit`.
+        #[serde(default)]
+        until: Option<UntilValue>,
     },
     /// Ends a subscription.
     Unsub {
@@ -64,6 +77,15 @@ pub enum ClientMessage {
         /// The operations, applied in order.
         ops: Vec<WriteOp>,
     },
+}
+
+/// The end value of a window on the wire: `{"value": v}`, where `v` is a value of the first order term's
+/// field (or null). A `snapshot` carries it; a `sub` can give it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UntilValue {
+    /// The value of the first order term at the end of the window.
+    pub value: Scalar,
 }
 
 /// One operation of a `write`, as `ferrobase_data::Op` on the wire.
@@ -384,10 +406,14 @@ pub enum ServerMessage {
     Snapshot {
         /// The subscription's id.
         sub: String,
-        /// The rows, ordered by `id`.
+        /// The rows: in the window's order for an ordered `sub`, else ordered by `id`.
         rows: Vec<Row>,
         /// The sequence number that the rows include.
         seq: u64,
+        /// The end value of the window, for an ordered `sub` whose window has an end; absent for an
+        /// open window and for a `sub` with no order.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        until: Option<UntilValue>,
     },
     /// One row change for one subscription.
     Change {
@@ -455,7 +481,21 @@ mod tests {
         let hello: ClientMessage = serde_json::from_str(r#"{"t":"hello","protocol":1,"userId":"alice"}"#).unwrap();
         assert!(matches!(hello, ClientMessage::Hello { protocol: 1, user_id, .. } if user_id == "alice"));
         let sub: ClientMessage = serde_json::from_str(r#"{"t":"sub","id":"s1","collection":"notes/notes","where":null}"#).unwrap();
-        assert!(matches!(sub, ClientMessage::Sub { r#where: None, .. }));
+        assert!(matches!(sub, ClientMessage::Sub { r#where: None, order_by: None, limit: None, until: None, .. }));
+        let ordered: ClientMessage = serde_json::from_str(
+            r#"{"t":"sub","id":"s3","collection":"notes/notes","where":null,"orderBy":[{"field":"title","direction":"asc","nulls":"first"}],"limit":5}"#,
+        )
+        .unwrap();
+        assert!(matches!(ordered, ClientMessage::Sub { order_by: Some(terms), limit: Some(5), until: None, .. } if terms.len() == 1));
+        let until: ClientMessage = serde_json::from_str(
+            r#"{"t":"sub","id":"s9","collection":"notes/notes","where":null,"orderBy":[{"field":"title","direction":"asc","nulls":"first"}],"until":{"value":"e"}}"#,
+        )
+        .unwrap();
+        assert!(matches!(until, ClientMessage::Sub { until: Some(UntilValue { value: Scalar::Text(v) }), .. } if v == "e"));
+        for bad in [r#"{"value":"e","x":1}"#, "{}", r#"{"value":[1]}"#] {
+            let text = format!(r#"{{"t":"sub","id":"s","collection":"notes/notes","orderBy":[],"until":{bad}}}"#);
+            assert!(serde_json::from_str::<ClientMessage>(&text).is_err(), "{bad}");
+        }
         let write: ClientMessage = serde_json::from_str(
             r#"{"t":"write","id":"w1","key":"0123456789abcdef","ops":[{"op":"insert","collection":"notes/notes","row":{"id":"n1"}},{"op":"update","collection":"notes/notes","id":"n1","set":{"title":"x"}},{"op":"delete","collection":"notes/notes","id":"n1"}]}"#,
         )
@@ -465,6 +505,18 @@ mod tests {
 
     #[test]
     fn server_messages_serialize_to_the_documented_json() {
+        let snapshot = ServerMessage::Snapshot {
+            sub: "s3".into(),
+            rows: Vec::new(),
+            seq: 57,
+            until: Some(UntilValue { value: Scalar::Text("e".into()) }),
+        };
+        assert_eq!(serde_json::to_string(&snapshot).unwrap(), r#"{"t":"snapshot","sub":"s3","rows":[],"seq":57,"until":{"value":"e"}}"#);
+        let open = ServerMessage::Snapshot { sub: "s1".into(), rows: Vec::new(), seq: 3, until: None };
+        assert_eq!(serde_json::to_string(&open).unwrap(), r#"{"t":"snapshot","sub":"s1","rows":[],"seq":3}"#);
+        let null_end =
+            ServerMessage::Snapshot { sub: "s1".into(), rows: Vec::new(), seq: 3, until: Some(UntilValue { value: Scalar::Null }) };
+        assert_eq!(serde_json::to_string(&null_end).unwrap(), r#"{"t":"snapshot","sub":"s1","rows":[],"seq":3,"until":{"value":null}}"#);
         let commit = serde_json::to_string(&ServerMessage::Commit { seq: 7 }).unwrap();
         assert_eq!(commit, r#"{"t":"commit","seq":7}"#);
         let failed = ServerMessage::WriteResult {

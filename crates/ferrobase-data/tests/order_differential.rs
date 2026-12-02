@@ -187,11 +187,16 @@ struct Case {
 }
 
 fn case() -> impl Strategy<Value = Case> {
-    (data(), filter(), proptest::collection::vec(term(), 1..=MAX_ORDER_TERMS), 1usize..=30).prop_map(|(data, filter, order, limit)| Case {
-        data,
-        filter,
-        order,
-        limit,
+    (data(), filter(), proptest::collection::vec(term(), 1..=MAX_ORDER_TERMS), 1usize..=30).prop_map(|(data, filter, terms, limit)| {
+        // An order names each field once (`OrderError::DuplicateField`); a later term on the same field
+        // would not change the order anyway, so the first one stays.
+        let mut order: Vec<OrderTerm> = Vec::new();
+        for term in terms {
+            if !order.iter().any(|kept| kept.field == term.field) {
+                order.push(term);
+            }
+        }
+        Case { data, filter, order, limit }
     })
 }
 

@@ -28,7 +28,8 @@ use axum::{
     routing::get,
 };
 use ferrobase_data::{
-    CollectionName, Commit, Database, Expr, MAX_SNAPSHOT_ROWS, Op, QueryError, RowId, Snapshot, User, UserId, Value, WriteKey,
+    CollectionName, Commit, Database, Expr, Extent, MAX_SNAPSHOT_ROWS, Op, OrderTerm, QueryError, RowId, Snapshot, User, UserId, Value,
+    Window, WindowEnd, WriteKey, effective_filter,
 };
 use sha2::{Digest, Sha256};
 use tokio::sync::{
@@ -41,8 +42,8 @@ use tracing::{Instrument, Span, field::Empty};
 use crate::{
     matching::{changed_ids, diff, event_for, fingerprint, id_of},
     protocol::{
-        ClientMessage, ErrorBody, Event, HelloProtocol, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, ServerMessage, Supported, collection_name,
-        hello_protocol, parse_failure,
+        ClientMessage, ErrorBody, Event, HelloProtocol, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, ServerMessage, Supported, UntilValue,
+        collection_name, hello_protocol, parse_failure,
     },
 };
 
@@ -85,6 +86,13 @@ pub const COMMIT_BUFFER: usize = 1024;
 /// dependent collection costs a query after each commit that can change it, so the limit bounds the
 /// work that one connection can ask of the server.
 pub const MAX_SUBSCRIPTIONS: usize = 100;
+
+/// The most snapshot rows that the live subscriptions of one connection hold in total. Each
+/// subscription counts the rows of its snapshot when the snapshot is sent, also rows that another
+/// subscription of the connection holds too; rows that enter a subscription later are not counted (the
+/// server keeps no state for them). A `sub` whose snapshot would take the connection past it gets
+/// `too_many_rows` and nothing is kept; an `unsub`, or a subscription that ends, frees its count.
+pub const MAX_CONNECTION_ROWS: usize = 100_000;
 
 /// The most change-feed queries (the queries of dependent subscriptions after a commit) that run at
 /// once, over all connections of a hub. They take a permit before their blocking task; writes, `hello`
@@ -305,8 +313,10 @@ fn origin_allowed(origin: &str) -> bool {
 /// How a subscription follows the commits.
 enum Tracking {
     /// A collection whose read rule has no `exists`: `event_for` decides each change in memory with the
-    /// collection's read rule (a pure one) and this filter: the client's filter MASKED for the
-    /// collection's field read rules (`Collection::masked_filter`), so that it never sees a hidden value.
+    /// collection's read rule (a pure one) and this filter: the client's filter AND the range of the
+    /// window's end value (`effective_filter`; the filter alone without a window or for an open window),
+    /// MASKED for the collection's field read rules (`Collection::masked_filter`), so that it never sees a
+    /// hidden value: a hidden first-term value is null in the range, as in the SQL of the snapshot.
     InMemory { masked_filter: Option<Expr> },
     /// A dependent collection: the rows are queried again after each commit that can change them.
     /// `sent` holds the id of each row that the client holds, with the `fingerprint` of the row as
@@ -318,6 +328,11 @@ struct Subscription {
     collection: CollectionName,
     /// The client's filter as it came. `Database::query` and `query_ids` mask it themselves.
     filter: Option<Expr>,
+    /// The window of an ordered subscription: its order and the end that its snapshot fixed. The queried
+    /// path passes it to `Database::query_window` and `query_window_ids`, apart from the client's filter.
+    window: Option<Window>,
+    /// The rows of the snapshot, counted against `MAX_CONNECTION_ROWS` while the subscription lives.
+    rows: usize,
     tracking: Tracking,
     /// The client's rows for this subscription include every commit up to this sequence number, so a
     /// commit at or below it is skipped. It starts at the snapshot's number. For a queried subscription
@@ -325,6 +340,33 @@ struct Subscription {
     /// handled); after an id query it moves to the commit being handled only, because that query read
     /// the later state for the changed ids alone (see `follow`).
     synced_seq: u64,
+}
+
+/// The order part of a `sub`, as it came.
+struct Order {
+    terms: Option<Vec<OrderTerm>>,
+    limit: Option<usize>,
+    until: Option<UntilValue>,
+}
+
+impl Order {
+    /// The terms and the extent of an ordered `sub`, or `None` for a `sub` with no order. The data layer
+    /// checks the terms, the limit's range and the end value's kind (`Collection::check_order`).
+    ///
+    /// # Errors
+    ///
+    /// The message of `invalid_order` for a `limit` or an `until` without `orderBy`, and for both together.
+    fn extent(self) -> Result<Option<(Vec<OrderTerm>, Extent)>, &'static str> {
+        match (self.terms, self.limit, self.until) {
+            (None, None, None) => Ok(None),
+            (None, Some(_), _) => Err("limit needs orderBy"),
+            (None, None, Some(_)) => Err("until needs orderBy"),
+            (Some(_), Some(_), Some(_)) => Err("a sub has limit or until, not both"),
+            (Some(terms), Some(limit), None) => Ok(Some((terms, Extent::Limit(limit)))),
+            (Some(terms), None, Some(until)) => Ok(Some((terms, Extent::Until(until.value)))),
+            (Some(terms), None, None) => Ok(Some((terms, Extent::All))),
+        }
+    }
 }
 
 /// What a commit asks of a queried subscription.
@@ -351,7 +393,18 @@ struct Session {
     /// The highest commit number that this connection has seen or that `ready` covered.
     last_commit: u64,
     subscriptions: BTreeMap<String, Subscription>,
+    /// The sum of `Subscription::rows` over `subscriptions`: at most `MAX_CONNECTION_ROWS`.
+    rows: usize,
     _registration: Registration,
+}
+
+impl Session {
+    /// Removes a subscription and frees its count of rows.
+    fn remove(&mut self, id: &str) {
+        if let Some(subscription) = self.subscriptions.remove(id) {
+            self.rows = self.rows.saturating_sub(subscription.rows);
+        }
+    }
 }
 
 struct Connection {
@@ -476,13 +529,26 @@ impl Connection {
                 }
                 self.hello(protocol, user_id, resume).await
             }
-            ClientMessage::Sub { id, collection, r#where } => {
-                let span = tracing::debug_span!("sub", id = %id, collection = %collection, rows = Empty, seq = Empty, code = Empty);
-                self.subscribe(id, collection, r#where).instrument(span).await
+            ClientMessage::Sub { id, collection, r#where, order_by, limit, until } => {
+                // The until value is never logged; only the number of terms and whether there is a limit.
+                let terms = order_by.as_ref().map_or(0, Vec::len);
+                let span = tracing::debug_span!(
+                    "sub",
+                    id = %id,
+                    collection = %collection,
+                    terms,
+                    limit = limit.is_some(),
+                    open = Empty,
+                    rows = Empty,
+                    seq = Empty,
+                    code = Empty
+                );
+                let order = Order { terms: order_by, limit, until };
+                self.subscribe(id, collection, r#where, order).instrument(span).await
             }
             ClientMessage::Unsub { id } => {
                 if let Some(session) = self.session.as_mut() {
-                    session.subscriptions.remove(&id);
+                    session.remove(&id);
                 }
                 Vec::new()
             }
@@ -542,7 +608,7 @@ impl Connection {
         let session = session_fingerprint(database_id, &schema_version, &user);
         let resumed = resume.as_deref() == Some(session.as_str());
         tracing::debug!(seq, resumed, "ready");
-        self.session = Some(Session { user, last_commit: seq, subscriptions: BTreeMap::new(), _registration: registration });
+        self.session = Some(Session { user, last_commit: seq, subscriptions: BTreeMap::new(), rows: 0, _registration: registration });
         self.new_commits = Some(commits);
         vec![ServerMessage::Ready { protocol: PROTOCOL_VERSION, seq, schema_version, session, resumed }]
     }
@@ -560,7 +626,7 @@ impl Connection {
         }]
     }
 
-    async fn subscribe(&mut self, id: String, address: String, filter: Option<serde_json::Value>) -> Vec<ServerMessage> {
+    async fn subscribe(&mut self, id: String, address: String, filter: Option<serde_json::Value>, order: Order) -> Vec<ServerMessage> {
         let database = match self.database() {
             Ok(database) => database,
             Err(message) => return vec![message],
@@ -595,12 +661,27 @@ impl Connection {
                 return vec![error("invalid_expression", message, Some(id))];
             }
         };
+        let ordered = match order.extent() {
+            Ok(ordered) => ordered,
+            Err(message) => {
+                record_failure("invalid_order", message);
+                return vec![error("invalid_order", message, Some(id))];
+            }
+        };
         let dependent = database.schema().is_dependent(&collection);
         let definition = definition.clone();
         let user = session.user.clone();
         let (query_collection, query_filter) = (collection.clone(), filter.clone());
-        let snapshot = blocking(move || database.query(&user, &query_collection, query_filter.as_ref())).await;
-        let snapshot = match snapshot {
+        // An ordered sub reads its window (the end value, then the rows, in one read transaction); the
+        // end value is checked there against the first term's field.
+        let snapshot = blocking(move || match ordered {
+            None => database.query(&user, &query_collection, query_filter.as_ref()).map(|snapshot| (snapshot.rows, snapshot.seq, None)),
+            Some((terms, extent)) => database
+                .query_ordered(&user, &query_collection, query_filter.as_ref(), &terms, &extent)
+                .map(|snapshot| (snapshot.rows, snapshot.seq, Some(Window { order: terms, end: snapshot.end }))),
+        })
+        .await;
+        let (rows, seq, window) = match snapshot {
             Ok(Ok(snapshot)) => snapshot,
             Ok(Err(failure)) => {
                 let (code, message) = (failure.code(), failure.to_string());
@@ -613,18 +694,38 @@ impl Connection {
             }
         };
         let span = Span::current();
-        span.record("rows", snapshot.rows.len());
-        span.record("seq", snapshot.seq);
-        // The query projected the rows for the user, and refused a filter on a field that the user can read in no row.
-        let rows = snapshot.rows;
+        span.record("rows", rows.len());
+        span.record("seq", seq);
+        if let Some(window) = &window {
+            span.record("open", window.end == WindowEnd::Open);
+        }
+        if session.rows.saturating_add(rows.len()) > MAX_CONNECTION_ROWS {
+            let message =
+                format!("the subscriptions of a connection hold at most {MAX_CONNECTION_ROWS} snapshot rows; send unsub for one first");
+            record_failure("too_many_rows", &message);
+            return vec![error("too_many_rows", message, Some(id))];
+        }
+        // The query projected the rows for the user, and refused a filter or an order on a field that the
+        // user can read in no row.
         let tracking = if dependent {
             // A rule with exists is never evaluated in memory: the feed queries the rows again.
             Tracking::Queried { sent: rows.iter().map(|row| (id_of(row), fingerprint(&definition, row))).collect() }
         } else {
-            Tracking::InMemory { masked_filter: filter.as_ref().map(|filter| definition.masked_filter(filter)) }
+            // The live window is the filter AND the range of the end value, masked: the same condition
+            // as the SQL of the snapshot.
+            let live = match &window {
+                Some(window) => effective_filter(filter.as_ref(), &window.order, &window.end),
+                None => filter.clone(),
+            };
+            Tracking::InMemory { masked_filter: live.as_ref().map(|live| definition.masked_filter(live)) }
         };
-        session.subscriptions.insert(id.clone(), Subscription { collection, filter, tracking, synced_seq: snapshot.seq });
-        vec![ServerMessage::Snapshot { sub: id, rows, seq: snapshot.seq }]
+        let until = match &window {
+            Some(Window { end: WindowEnd::Until(value), .. }) => Some(UntilValue { value: value.clone() }),
+            _ => None,
+        };
+        session.rows += rows.len();
+        session.subscriptions.insert(id.clone(), Subscription { collection, filter, window, rows: rows.len(), tracking, synced_seq: seq });
+        vec![ServerMessage::Snapshot { sub: id, rows, seq, until }]
     }
 
     /// Refuses a key that does not fit; else writes under the key, so that a write sent again (after a
@@ -695,7 +796,7 @@ impl Connection {
         } else {
             BTreeSet::new()
         };
-        let Session { user, subscriptions, .. } = session;
+        let Session { user, subscriptions, .. } = &mut *session;
         let mut out = Vec::new();
         let mut ended = Vec::new();
         for (id, subscription) in subscriptions.iter_mut() {
@@ -732,6 +833,7 @@ impl Connection {
                         user,
                         collection: &subscription.collection,
                         filter: subscription.filter.as_ref(),
+                        window: subscription.window.as_ref(),
                         counters: &hub.counters,
                         permits: &hub.feed_permits,
                     };
@@ -747,7 +849,7 @@ impl Connection {
             }
         }
         for (id, Ended { code, message }) in ended {
-            subscriptions.remove(&id);
+            session.remove(&id);
             out.push(error(code, message, Some(id)));
         }
         out.push(ServerMessage::Commit { seq: commit.seq });
@@ -762,6 +864,8 @@ struct Query<'a> {
     user: &'a User,
     collection: &'a CollectionName,
     filter: Option<&'a Expr>,
+    /// The window of an ordered subscription; its range is passed apart from the client's filter.
+    window: Option<&'a Window>,
     counters: &'a Counters,
     /// The hub's permits of the change-feed queries.
     permits: &'a Arc<Semaphore>,
@@ -789,8 +893,8 @@ async fn follow(
     requery: Requery,
     out: &mut Vec<ServerMessage>,
 ) -> Result<u64, Ended> {
-    let (database, user, collection, filter) =
-        (query.database.clone(), query.user.clone(), query.collection.clone(), query.filter.cloned());
+    let (database, user, collection, filter, window) =
+        (query.database.clone(), query.user.clone(), query.collection.clone(), query.filter.cloned(), query.window.cloned());
     let (kind, scope) = match requery {
         Requery::Full => ("full", None),
         Requery::Ids(ids) => ("ids", Some(ids)),
@@ -803,9 +907,11 @@ async fn follow(
     };
     let result: Result<Result<Snapshot, QueryError>, _> = blocking(move || {
         let _permit = permit;
-        match ids {
-            None => database.query(&user, &collection, filter.as_ref()),
-            Some(ids) => database.query_ids(&user, &collection, filter.as_ref(), &ids),
+        match (ids, window) {
+            (None, None) => database.query(&user, &collection, filter.as_ref()),
+            (Some(ids), None) => database.query_ids(&user, &collection, filter.as_ref(), &ids),
+            (None, Some(window)) => database.query_window(&user, &collection, filter.as_ref(), &window),
+            (Some(ids), Some(window)) => database.query_window_ids(&user, &collection, filter.as_ref(), &window, &ids),
         }
     })
     .await;
