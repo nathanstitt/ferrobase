@@ -131,6 +131,9 @@ async fn a_connection_that_waits_for_a_permit_takes_its_commits_and_its_other_su
     assert_eq!(held.subs["a"], now);
     assert_eq!(held.subs["b"], now);
     assert_eq!(server.hub.sub_queries().queued_commits, 0);
+    // The queued commits go out one commit at a time: no send carries more than the frames of one commit
+    // (a change and the commit marker here), so the frames of 5000 commits are never in memory at once.
+    assert!(server.hub.sub_queries().peak_frames_per_send <= 2, "{:?}", server.hub.sub_queries());
 }
 
 /// The own queue of a waiting connection has a bound (8 times the commit buffer): a connection that is
@@ -152,4 +155,69 @@ async fn a_waiting_connection_whose_queue_passes_its_bound_is_closed_with_fell_b
     let (code, reason) = client.read_close().await.expect("a close frame");
     assert_eq!((code, reason.as_str()), (CLOSE_TRY_AGAIN, "fell_behind"));
     until("the queue is empty again", || server.hub.sub_queries().queued_commits == 0).await;
+}
+
+/// While its `sub` waits for a permit, the connection still reads its socket: a `ping` gets its `pong` at
+/// once, and the other frames (an `unsub` of another subscription, a `write`) are kept in order and handled
+/// after the answer, behind the commits that came during the wait.
+#[tokio::test]
+async fn during_a_permit_wait_a_ping_gets_its_pong_and_other_frames_are_handled_in_order_after_the_answer() {
+    let config = HubConfig { limits: Limits { sub_queries: 1, ..Limits::default() }, ..HubConfig::default() };
+    let server = start_with_config(NOTES_SCHEMA, no_hooks(), config).await;
+    let mut client = Client::connect(server.port, "alice").await;
+    client.send(json!({"t": "sub", "id": "a", "collection": "notes/notes", "where": null})).await;
+    assert_eq!(client.next().await["t"], "snapshot");
+    let permits = server.hub.hold_sub_permits().await;
+    client.send(json!({"t": "sub", "id": "b", "collection": "notes/notes", "where": null})).await;
+    until("the sub waits", || server.hub.sub_queries().waiting == 1).await;
+    client.send(json!({"t": "ping"})).await;
+    assert_eq!(client.next_within(Duration::from_secs(2)).await, Some(json!({"t": "pong"})), "no pong during the wait");
+    let first = server.write_as(&alice(), insert(1)).unwrap();
+    client.send(json!({"t": "unsub", "id": "a"})).await;
+    client.send(json!({"t": "write", "id": "w1", "key": "0123456789abcdef0", "ops": insert(2)})).await;
+    // The client gets nothing else while the query waits.
+    assert_eq!(client.next_within(Duration::from_millis(100)).await, None);
+    drop(permits);
+    let mut seen = Vec::new();
+    while seen.last() != Some(&("commit".to_string(), first + 1)) {
+        let frame = client.next().await;
+        seen.push((frame["t"].as_str().unwrap().to_string(), if frame["t"] == "commit" { frame["seq"].as_u64().unwrap() } else { 0 }));
+        if frame["t"] == "change" {
+            assert_eq!(frame["sub"], if frame["seq"] == first { "a" } else { "b" }, "{frame}");
+        }
+    }
+    let kinds: Vec<&str> = seen.iter().map(|(kind, _)| kind.as_str()).collect();
+    // The answer, then the commit of the wait (a change of `a` only: `b`'s snapshot holds it), then the
+    // `unsub` of `a` (no frame) and the write, then the write's commit (a change of `b` only).
+    assert_eq!(kinds, ["snapshot", "change", "commit", "writeResult", "change", "commit"], "{seen:?}");
+}
+
+/// A client that follows the client's keepalive rule (a `ping` after a silence, and the socket counted dead
+/// when no frame comes within the pong time) keeps its socket through a permit wait that lasts many times
+/// that rule's time, and gets its answer.
+#[tokio::test]
+async fn a_client_with_the_keepalive_rule_of_the_client_stays_through_a_long_permit_wait() {
+    const PING_AFTER: Duration = Duration::from_millis(150);
+    const PONG_TIMEOUT: Duration = Duration::from_millis(100);
+    let config = HubConfig { limits: Limits { sub_queries: 1, ..Limits::default() }, ..HubConfig::default() };
+    let server = start_with_config(NOTES_SCHEMA, no_hooks(), config).await;
+    let mut client = Client::connect(server.port, "alice").await;
+    let permits = server.hub.hold_sub_permits().await;
+    client.send(json!({"t": "sub", "id": "b", "collection": "notes/notes", "where": null})).await;
+    let started = std::time::Instant::now();
+    let mut pings = 0;
+    while started.elapsed() < 8 * (PING_AFTER + PONG_TIMEOUT) {
+        if let Some(frame) = client.next_within(PING_AFTER).await {
+            panic!("no answer can come while the permits are held: {frame}");
+        }
+        client.send(json!({"t": "ping"})).await;
+        pings += 1;
+        assert_eq!(
+            client.next_within(PONG_TIMEOUT).await,
+            Some(json!({"t": "pong"})),
+            "the client would drop its socket after ping {pings}"
+        );
+    }
+    drop(permits);
+    assert_eq!(client.next().await["t"], "snapshot");
 }

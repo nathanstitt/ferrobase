@@ -721,6 +721,22 @@ impl Client {
         }
     }
 
+    /// The next message, or `None` when none comes within `wait`. Panics when the socket closes.
+    pub async fn next_within(&mut self, wait: Duration) -> Option<Value> {
+        if let Some(message) = self.backlog.pop_front() {
+            return Some(message);
+        }
+        let end = tokio::time::Instant::now() + wait;
+        loop {
+            let frame = tokio::time::timeout_at(end, self.socket.next()).await.ok()?.expect("the socket closed").unwrap();
+            match frame {
+                Message::Text(text) => return Some(serde_json::from_str(text.as_str()).unwrap()),
+                Message::Ping(_) | Message::Pong(_) => {}
+                other => panic!("unexpected frame {other:?}"),
+            }
+        }
+    }
+
     /// Reads the next frame, which must be a close frame, and returns its code (`None` for a close frame
     /// with no code). Panics when a message comes first, the socket ends with no close frame, or nothing
     /// comes in 2 seconds.

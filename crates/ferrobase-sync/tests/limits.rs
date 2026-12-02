@@ -347,23 +347,25 @@ async fn a_client_that_sends_pings_or_answers_pings_stays() {
 }
 
 #[tokio::test]
-async fn a_frame_that_waited_while_the_connection_was_busy_counts_before_the_idle_time() {
-    // The connection's task is busy with a `sub` that waits for a permit for longer than the idle time; the
-    // client sends a ping meanwhile. When the task is free, the frame and the passed idle time are both
-    // ready: the frame must win, every time.
+async fn the_idle_time_runs_during_a_permit_wait_and_a_client_that_pings_stays() {
+    // A `sub` waits for a permit for longer than the idle time. The task still reads the socket: a client
+    // that sends pings gets each pong at once and stays; a client that sends nothing is closed with 4000.
     let limits = Limits { idle_timeout: Duration::from_millis(300), sub_queries: 1, ..Limits::default() };
     let server = serve(limits).await;
-    for round in 0..20 {
-        let mut client = Client::connect(server.port, "alice").await;
-        let held = server.hub.hold_sub_permits().await;
-        client.send(json!({"t": "sub", "id": "s", "collection": "notes/notes", "where": null})).await;
-        until("the sub waits", || server.hub.sub_queries().waiting == 1).await;
-        client.send(json!({"t": "ping"})).await;
-        tokio::time::sleep(Duration::from_millis(450)).await;
-        drop(held);
-        assert_eq!(client.next().await["t"], "snapshot", "round {round}");
-        assert_eq!(client.next().await, json!({"t": "pong"}), "round {round}: the connection was closed as idle");
+    let held = server.hub.hold_sub_permits().await;
+    let mut pinging = Client::connect(server.port, "alice").await;
+    pinging.send(json!({"t": "sub", "id": "s", "collection": "notes/notes", "where": null})).await;
+    let mut silent = Client::connect(server.port, "bob").await;
+    silent.send(json!({"t": "sub", "id": "s", "collection": "notes/notes", "where": null})).await;
+    until("both subs wait", || server.hub.sub_queries().waiting == 2).await;
+    for round in 0..8 {
+        pinging.send(json!({"t": "ping"})).await;
+        assert_eq!(pinging.next().await, json!({"t": "pong"}), "round {round}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    assert_eq!(silent.read_close().await.map(|(code, _)| code), Some(CLOSE_IDLE));
+    drop(held);
+    assert_eq!(pinging.next().await["t"], "snapshot");
 }
 
 #[tokio::test]

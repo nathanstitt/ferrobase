@@ -1,9 +1,10 @@
 //! The WebSocket server: one task for each connection, a hub that fans each commit out to them.
 //!
 //! A connection task handles one thing at a time, in arrival order: a client message or a commit
-//! from its channel. A commit that arrives while a `sub` waits for its snapshot stays in the
-//! channel; after the snapshot it is handled, and the sequence number of the snapshot drops what
-//! the snapshot has already read.
+//! from its channel. While a `sub` waits for its permit and its query, the task keeps reading: it
+//! answers a `ping` at once, and queues the other client frames and the commits. After the answer it
+//! handles the queued commits one at a time (the sequence number of the answer drops what it has
+//! already read), then the queued frames.
 //!
 //! A subscription to a dependent collection (a read rule with `exists`) is not decided in memory: after
 //! a commit that can change it, the connection task queries its rows again and sends the difference from
@@ -244,6 +245,8 @@ pub struct SubQueries {
     pub peak: usize,
     /// The commits that connections hold in their own queues while their `sub` waits for a permit or for its query.
     pub queued_commits: usize,
+    /// The most frames that one send of a connection carried.
+    pub peak_frames_per_send: usize,
 }
 
 /// Counts one thing up for as long as it lives, on every way out (also a dropped future or a panic).
@@ -277,6 +280,7 @@ struct Counters {
     sub_running: AtomicUsize,
     sub_peak: AtomicUsize,
     queued_commits: AtomicUsize,
+    peak_frames_per_send: AtomicUsize,
 }
 
 /// What the change feed of dependent subscriptions did, summed over all connections of a hub, for
@@ -412,6 +416,7 @@ impl Hub {
             running: self.counters.sub_running.load(Ordering::Relaxed),
             peak: self.counters.sub_peak.load(Ordering::Relaxed),
             queued_commits: self.counters.queued_commits.load(Ordering::Relaxed),
+            peak_frames_per_send: self.counters.peak_frames_per_send.load(Ordering::Relaxed),
         }
     }
 
@@ -769,6 +774,29 @@ impl Session {
     }
 }
 
+/// The query of a `sub` that runs (or waits for its permit) while the connection keeps reading, with what
+/// `Connection::finish_sub` needs to answer it.
+struct PendingSub {
+    id: String,
+    collection: CollectionName,
+    filter: Option<Expr>,
+    definition: ferrobase_data::Collection,
+    dependent: bool,
+    span: Span,
+    work: std::pin::Pin<Box<dyn std::future::Future<Output = SubResult> + Send>>,
+}
+
+/// What the query of a `sub` gives: `None` when the permits are closed, else the blocking task's result.
+type SubResult = Option<Result<Result<Answer, QueryError>, tokio::task::JoinError>>;
+
+/// Ends when the pending `sub` has its result; pending for ever when there is none.
+async fn pending_result(pending: &mut Option<PendingSub>) -> SubResult {
+    match pending {
+        Some(pending) => pending.work.as_mut().await,
+        None => std::future::pending().await,
+    }
+}
+
 struct Connection {
     id: u64,
     hub: Arc<Hub>,
@@ -777,9 +805,15 @@ struct Connection {
     new_commits: Option<FeedReceiver>,
     /// The channel of the hub's commits for this connection, after `hello`.
     commits: Option<mpsc::Receiver<Arc<Commit>>>,
-    /// The commits that came while a `sub` waited for its permit or its query, in order. They are handled
-    /// after the answer, before the next frame of the client. At most `commit_buffer * QUEUE_FACTOR`.
+    /// The commits that came while a `sub` waited for its permit or its query, and those that came while
+    /// the queue was not empty, in order. They are handled one at a time after the answer, before the
+    /// queued frames of the client. At most `commit_buffer * QUEUE_FACTOR`.
     queued: VecDeque<Arc<Commit>>,
+    /// The `sub` whose permit or query the connection waits for.
+    pending: Option<PendingSub>,
+    /// The client frames (other than `ping`) that came while the connection was busy, in order. At most
+    /// `rate_burst` of them; then the task stops reading the socket until they are handled.
+    queued_frames: VecDeque<String>,
     /// Set when a change-feed query fails with a storage error: the task closes the socket and sends
     /// nothing more, so that the client reconnects and takes new snapshots.
     closing: bool,
@@ -954,11 +988,8 @@ impl Connection {
                     code = Empty
                 );
                 let order = Order { terms: order_by, limit, until };
-                let mut out = self.subscribe(id, collection, r#where, order, since).instrument(span).await;
-                // The commits that came during the wait, in order, after the answer: the new subscription skips
-                // those at or below its number, and the other subscriptions miss none.
-                out.extend(self.handle_queued().await);
-                out
+                // A refusal answers at once; a query becomes the pending `sub`, which the task loop waits for.
+                span.in_scope(|| self.subscribe(id, collection, r#where, order, since, span.clone()))
             }
             ClientMessage::Ping {} => vec![ServerMessage::Pong],
             ClientMessage::Unsub { id } => {
@@ -1064,13 +1095,14 @@ impl Connection {
     /// refuses the rest (`since` below the horizon or above the current number, too many entries). Each
     /// other case takes the snapshot path, as a `sub` with no `since`. So a dependent subscription always
     /// builds its `sent` map from a snapshot.
-    async fn subscribe(
+    fn subscribe(
         &mut self,
         id: String,
         address: String,
         filter: Option<serde_json::Value>,
         order: Order,
         since: Option<u64>,
+        span: Span,
     ) -> Vec<ServerMessage> {
         let database = match self.database() {
             Ok(database) => database,
@@ -1142,12 +1174,18 @@ impl Connection {
                 .await,
             )
         };
-        // While it waits, the connection keeps taking its commits, so that the hub does not drop it for a
-        // wait that the server makes. The client's frames stay unread meanwhile.
-        let answer = match self.while_taking_commits(work).await {
-            Some(Some(answer)) => answer,
-            Some(None) => return vec![error("storage", "the permits of the sub queries are closed", Some(id))],
-            None => return Vec::new(),
+        // The task loop waits for the query and keeps reading the socket and the commits meanwhile.
+        let work = Box::pin(work.instrument(span.clone()));
+        self.pending = Some(PendingSub { id, collection, filter, definition, dependent, span, work });
+        Vec::new()
+    }
+
+    /// Answers the pending `sub` with the result of its query: the `snapshot` or `delta` frame, or the error.
+    fn finish_sub(&mut self, pending: PendingSub, result: SubResult) -> Vec<ServerMessage> {
+        let PendingSub { id, collection, filter, definition, dependent, span, .. } = pending;
+        let _entered = span.enter();
+        let Some(answer) = result else {
+            return vec![error("storage", "the permits of the sub queries are closed", Some(id))];
         };
         let answer = match answer {
             Ok(Ok(answer)) => answer,
@@ -1215,44 +1253,59 @@ impl Connection {
         vec![frame]
     }
 
-    /// Runs `work` and, while it is not done, takes the commits of the hub's channel into `queued`, so that
-    /// the channel does not fill while the server makes the connection wait. `None` when `queued` passed its
-    /// bound (`commit_buffer * QUEUE_FACTOR`): the connection then closes with `fell_behind`.
-    async fn while_taking_commits<T>(&mut self, work: impl std::future::Future<Output = T>) -> Option<T> {
-        let bound = self.hub.limits.commit_buffer.saturating_mul(QUEUE_FACTOR);
-        let counters = self.hub.counters.clone();
-        tokio::pin!(work);
-        loop {
-            tokio::select! {
-                biased;
-                done = &mut work => return Some(done),
-                Some(commit) = next_commit(&mut self.commits) => {
-                    if self.queued.len() >= bound {
-                        log_dropped(bound);
-                        self.close_with = Some((CLOSE_TRY_AGAIN, "fell_behind"));
-                        return None;
-                    }
-                    self.queued.push_back(commit);
-                    counters.queued_commits.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-        }
+    /// True while the connection waits for a `sub` or has queued work: then a commit and a client frame
+    /// (other than `ping`) wait in the queues, so that they are handled in arrival order after the answer.
+    fn busy(&self) -> bool {
+        self.pending.is_some() || !self.queued.is_empty() || !self.queued_frames.is_empty()
     }
 
-    /// Handles the commits of `queued`, in order, and returns their frames. A connection that closes (a
-    /// storage failure, or `fell_behind`) drops the rest.
-    async fn handle_queued(&mut self) -> Vec<ServerMessage> {
-        let mut out = Vec::new();
-        while self.close_with.is_none()
-            && !self.closing
-            && let Some(commit) = self.queued.pop_front()
-        {
-            self.hub.counters.queued_commits.fetch_sub(1, Ordering::Relaxed);
-            out.extend(self.on_commit(&commit).await);
+    /// Puts a commit at the end of `queued`. Past its bound the connection closes with `fell_behind`.
+    fn queue_commit(&mut self, commit: Arc<Commit>) {
+        let bound = self.hub.limits.commit_buffer.saturating_mul(QUEUE_FACTOR);
+        if self.queued.len() >= bound {
+            log_dropped(bound);
+            self.close_with = Some((CLOSE_TRY_AGAIN, "fell_behind"));
+            return;
         }
+        self.queued.push_back(commit);
+        self.hub.counters.queued_commits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The first queued commit, when no `sub` is pending.
+    fn next_queued_commit(&mut self) -> Option<Arc<Commit>> {
+        if self.pending.is_some() {
+            return None;
+        }
+        let commit = self.queued.pop_front()?;
+        self.hub.counters.queued_commits.fetch_sub(1, Ordering::Relaxed);
+        Some(commit)
+    }
+
+    /// The first queued client frame, when no `sub` is pending and no commit is queued.
+    fn next_queued_frame(&mut self) -> Option<String> {
+        if self.pending.is_some() || !self.queued.is_empty() {
+            return None;
+        }
+        self.queued_frames.pop_front()
+    }
+
+    /// A text frame that came while the connection was busy: a `ping` after `hello` is answered at once
+    /// (it is never refused, and the client counts the socket dead without an answer); every other frame
+    /// waits in `queued_frames`, in order.
+    fn on_busy_text(&mut self, text: &str) -> Vec<ServerMessage> {
+        if self.session.is_some() && matches!(serde_json::from_str::<ClientMessage>(text), Ok(ClientMessage::Ping {})) {
+            return vec![ServerMessage::Pong];
+        }
+        self.queued_frames.push_back(text.to_string());
+        Vec::new()
+    }
+
+    /// Drops what the queues hold, when the connection ends.
+    fn clear_queues(&mut self) {
         let dropped = std::mem::take(&mut self.queued).len();
         self.hub.counters.queued_commits.fetch_sub(dropped, Ordering::Relaxed);
-        out
+        self.queued_frames.clear();
+        self.pending = None;
     }
 
     /// Refuses a key that does not fit; else writes under the key, so that a write sent again (after a
@@ -1573,6 +1626,8 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, _slot: SocketSlot) {
         new_commits: None,
         commits: None,
         queued: VecDeque::new(),
+        pending: None,
+        queued_frames: VecDeque::new(),
         closing: false,
         close_with: None,
         bucket,
@@ -1580,6 +1635,8 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, _slot: SocketSlot) {
     };
     let mut closed = None;
     let commit_buffer = limits.commit_buffer;
+    // The client frames that wait while the connection is busy; past it the task stops reading the socket.
+    let frame_queue_bound = usize::try_from(limits.rate_burst).unwrap_or(usize::MAX).max(1);
     // The server's own WebSocket ping: a browser answers it with no code of the page, and the pong is a frame.
     let mut pings = tokio::time::interval_at(opened + limits.ping_interval, limits.ping_interval);
     pings.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1598,16 +1655,36 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, _slot: SocketSlot) {
             close(&mut socket, CLOSE_IDLE, reason).await;
             break;
         }
+        // Queued work first, one item at a time, so that the frames of one commit go out before the next is
+        // handled: the queued commits, then the queued frames of the client.
+        let queued_work = if let Some(commit) = connection.next_queued_commit() {
+            Some(connection.on_commit(&commit).await)
+        } else if let Some(text) = connection.next_queued_frame() {
+            Some(connection.on_text(&text).await)
+        } else {
+            None
+        };
+        let busy = connection.busy();
+        let reading = connection.queued_frames.len() < frame_queue_bound;
         // Biased, in this order: after a long block (a query, a slow send) a frame of the client and the
         // passed idle time can both be ready, and the frame must win, or a healthy client is closed with 4000.
-        let outgoing = tokio::select! {
+        let outgoing = if let Some(outgoing) = queued_work {
+            outgoing
+        } else {
+            tokio::select! {
             biased;
             () = dropped_by_hub(&mut closed) => {
                 log_dropped(commit_buffer);
                 close(&mut socket, CLOSE_TRY_AGAIN, "fell_behind").await;
                 break;
             }
-            frame = socket.next() => {
+            result = pending_result(&mut connection.pending), if connection.pending.is_some() => {
+                match connection.pending.take() {
+                    Some(pending) => connection.finish_sub(pending, result),
+                    None => Vec::new(),
+                }
+            }
+            frame = socket.next(), if reading => {
                 last_frame = tokio::time::Instant::now();
                 match frame {
                     None | Some(Ok(Message::Close(_))) => break,
@@ -1619,12 +1696,20 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, _slot: SocketSlot) {
                         }
                         break;
                     }
+                    Some(Ok(Message::Text(text))) if busy => connection.on_busy_text(text.as_str()),
                     Some(Ok(Message::Text(text))) => connection.on_text(text.as_str()).await,
                     Some(Ok(Message::Binary(_))) => vec![error("invalid_message", "send text frames", None)],
                     Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => continue,
                 }
             }
-            Some(commit) = next_commit(&mut connection.commits) => connection.on_commit(&commit).await,
+            Some(commit) = next_commit(&mut connection.commits) => {
+                if busy {
+                    connection.queue_commit(commit);
+                    Vec::new()
+                } else {
+                    connection.on_commit(&commit).await
+                }
+            }
             _ = pings.tick() => {
                 let ping = Message::Ping(Default::default());
                 if !matches!(tokio::time::timeout(limits.idle_timeout, socket.send(ping)).await, Ok(Ok(()))) {
@@ -1637,6 +1722,7 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, _slot: SocketSlot) {
                 close(&mut socket, CLOSE_IDLE, reason).await;
                 break;
             }
+            }
         };
         if connection.closing {
             break;
@@ -1645,6 +1731,7 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, _slot: SocketSlot) {
             connection.commits = Some(feed.commits);
             closed = Some(feed.closed);
         }
+        connection.hub.counters.peak_frames_per_send.fetch_max(outgoing.len(), Ordering::Relaxed);
         // The send waits while the client does not read; the hub can drop the connection meanwhile.
         let sent = tokio::select! {
             () = dropped_by_hub(&mut closed) => {
@@ -1662,6 +1749,7 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, _slot: SocketSlot) {
             break;
         }
     }
+    connection.clear_queues();
     tracing::debug!("connection closed");
 }
 
