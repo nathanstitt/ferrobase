@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, type MockInstance, vi } from 'vitest'
-import { type Connection, connect, FerrobaseError, RECONNECT_DELAYS_MS, type Row } from '../src/index.ts'
-import { type FakeSocket, fakeSockets, ready } from './fake-socket.ts'
+import { type AggregateGroup, type Connection, connect, FerrobaseError, RATE_RETRY_MS, RECONNECT_DELAYS_MS, type Row } from '../src/index.ts'
+import { type FakeSocket, fakeSockets, LIMITS, ready } from './fake-socket.ts'
 import { note, waitFor } from './helpers.ts'
 import { Gate } from './sockets.ts'
 import { startServer, type TestServer } from './server.ts'
@@ -645,5 +645,391 @@ describe('reconnect by sequence number on a fake socket', () => {
         second.receive({ t: 'delta', sub: resub?.id, since: 3, seq: 4, rows: [row('n1')], deletes: [] })
         await pending
         expect(outcome).toBe('resolved')
+    })
+})
+
+describe('aggregate on a real connection', () => {
+    let server: TestServer
+    const connections: Connection[] = []
+
+    beforeEach(async () => {
+        // An interval of 0: a live aggregate runs at once, so a test waits for a frame and never for a time.
+        server = await startServer({ aggregateIntervalMs: 0 })
+    })
+
+    afterEach(async () => {
+        for (const connection of connections.splice(0)) {
+            connection.close()
+        }
+        await server.stop()
+    })
+
+    it('an aggregate gets its snapshot and then the changes of another connection, and unsub frees it', async () => {
+        const alice = connect({ url: server.wsUrl, userId: 'alice' })
+        const bob = connect({ url: server.wsUrl, userId: 'bob' })
+        connections.push(alice, bob)
+        const snapshots: AggregateGroup[][] = []
+        const changes: { upserts: AggregateGroup[]; deletes: unknown[][] }[] = []
+        const end = alice.aggregate(
+            'notes/notes',
+            { where: null, groupBy: ['owner'], measures: [{ fn: 'count', as: 'notes' }] },
+            { onSnapshot: (groups) => snapshots.push(groups), onChange: (upserts, deletes) => changes.push({ upserts, deletes }) }
+        )
+        await waitFor(() => snapshots.length === 1, 'the snapshot')
+        expect(snapshots[0]).toEqual([])
+        await bob.write([{ op: 'insert', collection: 'notes/notes', row: note('n1', 'bob') }])
+        await waitFor(() => changes.length === 1, 'the change')
+        expect(changes[0]).toEqual({ upserts: [{ key: ['bob'], values: { notes: 1 } }], deletes: [] })
+        await bob.write([{ op: 'delete', collection: 'notes/notes', id: 'n1' }])
+        await waitFor(() => changes.length === 2, 'the delete of the group')
+        expect(changes[1]).toEqual({ upserts: [], deletes: [['bob']] })
+        end()
+        await bob.write([{ op: 'insert', collection: 'notes/notes', row: note('n2', 'bob') }])
+        // The connection still answers, and the ended aggregate gets nothing more.
+        const probe: Row[][] = []
+        alice.subscribe('notes/notes', { where: null }, { onSnapshot: (rows) => probe.push(rows), onDelta() {}, onInsert() {}, onUpdate() {}, onDelete() {} })
+        await waitFor(() => probe.length === 1, 'a later snapshot')
+        expect(changes).toHaveLength(2)
+    })
+
+    it('a refused aggregate ends with the server\'s code and is not sent again', async () => {
+        const alice = connect({ url: server.wsUrl, userId: 'alice' })
+        connections.push(alice)
+        const errors: FerrobaseError[] = []
+        alice.aggregate(
+            'notes/notes',
+            { where: null, groupBy: [], measures: [{ fn: 'sum', field: 'title', as: 'bad' }] },
+            { onSnapshot() {}, onChange() {}, onError: (error) => errors.push(error) }
+        )
+        await waitFor(() => errors.length === 1, 'the refusal')
+        expect(errors[0]).toBeInstanceOf(FerrobaseError)
+        expect(errors[0]?.code).toBe('invalid_aggregate')
+    })
+})
+
+describe('aggregate on a fake socket', () => {
+    const connections: Connection[] = []
+    let reports: FerrobaseError[] = []
+    const SESSION = 'c'.repeat(32)
+
+    beforeEach(() => {
+        vi.useFakeTimers()
+        reports = []
+    })
+
+    afterEach(() => {
+        for (const connection of connections.splice(0)) {
+            connection.close()
+        }
+        vi.useRealTimers()
+    })
+
+    function openFake() {
+        const fakes = fakeSockets()
+        const connection = connect({
+            url: 'ws://fake/ws',
+            userId: 'alice',
+            webSocketFactory: fakes.factory,
+            random: () => 0.5,
+            now: () => Date.now(),
+            onProtocolError: (error) => reports.push(error),
+        })
+        connections.push(connection)
+        const socket = (index: number) => {
+            const found = fakes.sockets[index]
+            if (!found) throw new Error(`no socket ${index}`)
+            return found
+        }
+        return { connection, socket, sockets: fakes.sockets }
+    }
+
+    interface AggFrame {
+        t: string
+        id: string
+        collection: string
+        where: unknown
+        groupBy?: string[]
+        measures: unknown[]
+        since?: number
+    }
+    const aggs = (socket: FakeSocket) => socket.frames().filter((frame) => frame.t === 'agg') as unknown as AggFrame[]
+
+    const QUERY = { where: null, groupBy: ['owner'], measures: [{ fn: 'count' as const, as: 'notes' }] }
+
+    function record() {
+        const seen = { snapshots: [] as AggregateGroup[][], changes: [] as { upserts: AggregateGroup[]; deletes: unknown[][] }[], errors: [] as FerrobaseError[] }
+        return {
+            seen,
+            handlers: {
+                onSnapshot: (groups: AggregateGroup[]) => seen.snapshots.push(groups),
+                onChange: (upserts: AggregateGroup[], deletes: unknown[][]) => seen.changes.push({ upserts, deletes }),
+                onError: (error: FerrobaseError) => seen.errors.push(error),
+            },
+        }
+    }
+
+    const group = (owner: string, notes: number): AggregateGroup => ({ key: [owner], values: { notes } })
+
+    it('sends one agg when the socket is ready, and one frame has the exact fields (no groupBy when it is empty)', () => {
+        const { connection, socket } = openFake()
+        const { handlers } = record()
+        connection.aggregate('notes/notes', QUERY, handlers)
+        connection.aggregate('notes/notes', { where: { eq: [{ field: 'private' }, { value: false }] }, groupBy: [], measures: [{ fn: 'max', field: 'title', as: 'last' }] }, handlers)
+        socket(0).fireOpen()
+        expect(aggs(socket(0))).toEqual([])
+        socket(0).receive(ready(0, SESSION))
+        const [first, second] = aggs(socket(0))
+        expect(first).toEqual({ t: 'agg', id: first?.id, collection: 'notes/notes', where: null, groupBy: ['owner'], measures: [{ fn: 'count', as: 'notes' }] })
+        expect(second).toEqual({
+            t: 'agg',
+            id: second?.id,
+            collection: 'notes/notes',
+            where: { eq: [{ field: 'private' }, { value: false }] },
+            measures: [{ fn: 'max', field: 'title', as: 'last' }],
+        })
+        expect(second).not.toHaveProperty('groupBy')
+        expect(first?.id).not.toBe(second?.id)
+    })
+
+    it('an aggregate made while the socket is ready is sent at once, and it takes a token of the paced queue', () => {
+        const { connection, socket } = openFake()
+        // A burst of 1 (80% of 2, at least 1): hello has taken the only token, and 5 a second give 4 a second.
+        socket(0).fireOpen()
+        socket(0).receive(ready(0, SESSION, false, { ...LIMITS, rateBurst: 2, ratePerSecond: 5 }))
+        const { handlers } = record()
+        connection.aggregate('notes/notes', QUERY, handlers)
+        expect(aggs(socket(0))).toEqual([])
+        // 1 token at 4 a second is 250 ms on the fake clock.
+        vi.advanceTimersByTime(249)
+        expect(aggs(socket(0))).toEqual([])
+        vi.advanceTimersByTime(1)
+        expect(aggs(socket(0))).toHaveLength(1)
+    })
+
+    it('routes aggSnapshot, aggChange and an error to the handlers of the aggregate with that id only', () => {
+        const { connection, socket } = openFake()
+        const one = record()
+        const two = record()
+        connection.aggregate('notes/notes', QUERY, one.handlers)
+        connection.aggregate('notes/notes', QUERY, two.handlers)
+        socket(0).fireOpen()
+        socket(0).receive(ready(0, SESSION))
+        const [a, b] = aggs(socket(0))
+        socket(0).receive({ t: 'aggSnapshot', agg: a?.id, seq: 1, groups: [group('alice', 1)] })
+        socket(0).receive({ t: 'aggSnapshot', agg: b?.id, seq: 1, groups: [] })
+        socket(0).receive({ t: 'aggChange', agg: a?.id, seq: 2, upserts: [group('bob', 2)], deletes: [['alice']] })
+        expect(one.seen.snapshots).toEqual([[group('alice', 1)]])
+        expect(one.seen.changes).toEqual([{ upserts: [group('bob', 2)], deletes: [['alice']] }])
+        expect(two.seen.snapshots).toEqual([[]])
+        expect(two.seen.changes).toEqual([])
+        socket(0).receive({ t: 'error', code: 'too_many_groups', message: 'more than 1000 groups', id: b?.id })
+        expect(two.seen.errors.map((error) => error.code)).toEqual(['too_many_groups'])
+        expect(one.seen.errors).toEqual([])
+    })
+
+    it('drops a frame for an id that it no longer holds: after an unsubscribe, and from an old socket', () => {
+        const { connection, socket, sockets } = openFake()
+        const { handlers, seen } = record()
+        const end = connection.aggregate('notes/notes', QUERY, handlers)
+        socket(0).fireOpen()
+        socket(0).receive(ready(0, SESSION))
+        const old = aggs(socket(0))[0]
+        socket(0).receive({ t: 'aggSnapshot', agg: old?.id, seq: 1, groups: [group('alice', 1)] })
+        end()
+        socket(0).receive({ t: 'aggChange', agg: old?.id, seq: 2, upserts: [group('bob', 1)], deletes: [] })
+        socket(0).receive({ t: 'aggSnapshot', agg: old?.id, seq: 3, groups: [] })
+        socket(0).receive({ t: 'error', code: 'invalid_aggregate', message: 'x', id: old?.id })
+        expect(seen.snapshots).toHaveLength(1)
+        expect(seen.changes).toEqual([])
+        expect(seen.errors).toEqual([])
+        expect(reports).toEqual([])
+
+        // A second aggregate; its socket closes and the next one carries a new id: a late frame of the old id is dropped.
+        const second = record()
+        connection.aggregate('notes/notes', QUERY, second.handlers)
+        const first = aggs(socket(0))[1]
+        socket(0).fireClose()
+        vi.advanceTimersByTime(RECONNECT_DELAYS_MS[0] ?? 0)
+        socket(1).fireOpen()
+        socket(1).receive(ready(0, SESSION, true))
+        const renewed = aggs(socket(1))[0]
+        expect(renewed?.id).not.toBe(first?.id)
+        socket(1).receive({ t: 'aggSnapshot', agg: first?.id, seq: 4, groups: [group('zed', 9)] })
+        socket(1).receive({ t: 'aggChange', agg: first?.id, seq: 5, upserts: [group('zed', 9)], deletes: [] })
+        expect(second.seen.snapshots).toEqual([])
+        expect(second.seen.changes).toEqual([])
+        expect(sockets).toHaveLength(2)
+        expect(reports).toEqual([])
+    })
+
+    it('an aggChange before the aggSnapshot of the same id is dropped and reported (the server never sends it)', () => {
+        const { connection, socket } = openFake()
+        const { handlers, seen } = record()
+        connection.aggregate('notes/notes', QUERY, handlers)
+        socket(0).fireOpen()
+        socket(0).receive(ready(0, SESSION))
+        const frame = aggs(socket(0))[0]
+        socket(0).receive({ t: 'aggChange', agg: frame?.id, seq: 2, upserts: [group('bob', 1)], deletes: [] })
+        expect(seen.changes).toEqual([])
+        expect(reports.map((error) => error.code)).toEqual(['invalid_message'])
+        // The aggregate lives on: its snapshot is applied, and a change after it too.
+        socket(0).receive({ t: 'aggSnapshot', agg: frame?.id, seq: 3, groups: [group('bob', 2)] })
+        socket(0).receive({ t: 'aggChange', agg: frame?.id, seq: 4, upserts: [group('bob', 3)], deletes: [] })
+        expect(seen.snapshots).toHaveLength(1)
+        expect(seen.changes).toHaveLength(1)
+    })
+
+    it('after each ready, resumed or not, the aggregate is sent again with a new id and no since', () => {
+        const { connection, socket } = openFake()
+        const { handlers } = record()
+        connection.aggregate('notes/notes', QUERY, handlers)
+        socket(0).fireOpen()
+        socket(0).receive(ready(5, SESSION, false))
+        socket(0).receive({ t: 'aggSnapshot', agg: aggs(socket(0))[0]?.id, seq: 5, groups: [] })
+        socket(0).fireClose()
+        vi.advanceTimersByTime(RECONNECT_DELAYS_MS[0] ?? 0)
+        socket(1).fireOpen()
+        socket(1).receive(ready(9, SESSION, true))
+        socket(1).receive({ t: 'aggSnapshot', agg: aggs(socket(1))[0]?.id, seq: 9, groups: [] })
+        socket(1).fireClose()
+        vi.advanceTimersByTime(RECONNECT_DELAYS_MS[0] ?? 0)
+        socket(2).fireOpen()
+        socket(2).receive(ready(1, 'd'.repeat(32), false))
+        const ids = [0, 1, 2].map((index) => aggs(socket(index)).map((frame) => frame.id))
+        expect(ids.map((list) => list.length)).toEqual([1, 1, 1])
+        expect(new Set(ids.flat()).size).toBe(3)
+        for (const index of [0, 1, 2]) {
+            expect(aggs(socket(index))[0]).not.toHaveProperty('since')
+            expect(aggs(socket(index))[0]).toMatchObject({ collection: 'notes/notes', where: null, groupBy: ['owner'] })
+        }
+        expect(reports).toEqual([])
+    })
+
+    it('a rate_limited error for the agg sends it again after RATE_RETRY_MS, as a sub, and is no error for the app', () => {
+        const { connection, socket } = openFake()
+        const { handlers, seen } = record()
+        connection.aggregate('notes/notes', QUERY, handlers)
+        socket(0).fireOpen()
+        socket(0).receive(ready(0, SESSION))
+        const first = aggs(socket(0))[0]
+        socket(0).receive({ t: 'error', code: 'rate_limited', message: 'slow down', id: first?.id })
+        vi.advanceTimersByTime(RATE_RETRY_MS - 1)
+        expect(aggs(socket(0))).toHaveLength(1)
+        vi.advanceTimersByTime(1)
+        const sent = aggs(socket(0))
+        expect(sent).toHaveLength(2)
+        expect(sent[1]?.id).not.toBe(first?.id)
+        socket(0).receive({ t: 'aggSnapshot', agg: sent[1]?.id, seq: 1, groups: [group('alice', 1)] })
+        expect(seen.snapshots).toEqual([[group('alice', 1)]])
+        expect(seen.errors).toEqual([])
+        expect(reports).toEqual([])
+    })
+
+    it('an error that ends the aggregate goes to onError, and the aggregate is not sent again after a reconnect', () => {
+        const { connection, socket } = openFake()
+        const { handlers, seen } = record()
+        connection.aggregate('notes/notes', QUERY, handlers)
+        socket(0).fireOpen()
+        socket(0).receive(ready(0, SESSION))
+        const frame = aggs(socket(0))[0]
+        socket(0).receive({ t: 'error', code: 'too_many_aggregates', message: 'full', id: frame?.id })
+        expect(seen.errors.map((error) => error.code)).toEqual(['too_many_aggregates'])
+        // A refusal of the first agg has onError: it is not also a protocol error.
+        expect(reports).toEqual([])
+        vi.advanceTimersByTime(60_000)
+        expect(aggs(socket(0))).toHaveLength(1)
+        socket(0).fireClose()
+        vi.advanceTimersByTime(RECONNECT_DELAYS_MS[0] ?? 0)
+        socket(1).fireOpen()
+        socket(1).receive(ready(0, SESSION, true))
+        expect(aggs(socket(1))).toEqual([])
+    })
+
+    it('an error after the first snapshot goes to onError and is also a protocol error, as for a sub', () => {
+        const { connection, socket } = openFake()
+        const { handlers, seen } = record()
+        connection.aggregate('notes/notes', QUERY, handlers)
+        socket(0).fireOpen()
+        socket(0).receive(ready(0, SESSION))
+        const frame = aggs(socket(0))[0]
+        socket(0).receive({ t: 'aggSnapshot', agg: frame?.id, seq: 1, groups: [] })
+        socket(0).receive({ t: 'error', code: 'aggregate_overflow', message: 'sum of "n" is too large', id: frame?.id })
+        expect(seen.errors.map((error) => error.code)).toEqual(['aggregate_overflow'])
+        expect(reports.map((error) => error.code)).toEqual(['aggregate_overflow'])
+    })
+
+    it('unsubscribe sends unsub with the wire id once, and sends nothing for an agg that still waits for a token', () => {
+        const { connection, socket } = openFake()
+        const { handlers } = record()
+        const end = connection.aggregate('notes/notes', QUERY, handlers)
+        socket(0).fireOpen()
+        socket(0).receive(ready(0, SESSION))
+        const frame = aggs(socket(0))[0]
+        end()
+        end()
+        expect(socket(0).frames().filter((item) => item.t === 'unsub')).toEqual([{ t: 'unsub', id: frame?.id }])
+
+        // A waiting agg: its socket has no token left.
+        const waiting = openFake()
+        waiting.socket(0).fireOpen()
+        waiting.socket(0).receive(ready(0, SESSION, false, { ...LIMITS, rateBurst: 2, ratePerSecond: 5 }))
+        const stop = waiting.connection.aggregate('notes/notes', QUERY, handlers)
+        stop()
+        vi.advanceTimersByTime(10_000)
+        expect(waiting.socket(0).frames().map((item) => item.t)).toEqual(['hello'])
+    })
+
+    it('an aggregate that is too large for the server fails with frame_too_large and is not sent', () => {
+        const { connection, socket } = openFake()
+        const { handlers, seen } = record()
+        socket(0).fireOpen()
+        socket(0).receive(ready(0, SESSION, false, { ...LIMITS, maxFrameBytes: 100 }))
+        connection.aggregate('notes/notes', { where: null, groupBy: [], measures: [{ fn: 'count', as: 'x'.repeat(200) }] }, handlers)
+        expect(seen.errors.map((error) => error.code)).toEqual(['frame_too_large'])
+        expect(aggs(socket(0))).toEqual([])
+    })
+
+    it('a close 1009 ends the first agg that the server did not answer with frame_too_large', () => {
+        const { connection, socket } = openFake()
+        const { handlers, seen } = record()
+        connection.aggregate('notes/notes', QUERY, handlers)
+        socket(0).fireOpen()
+        socket(0).receive(ready(0, SESSION))
+        socket(0).fireClose(1009)
+        expect(seen.errors.map((error) => error.code)).toEqual(['frame_too_large'])
+        vi.advanceTimersByTime(RECONNECT_DELAYS_MS[0] ?? 0)
+        socket(1).fireOpen()
+        socket(1).receive(ready(0, SESSION, true))
+        expect(aggs(socket(1))).toEqual([])
+    })
+
+    it('an unsupported_protocol error ends every aggregate with that error, and a later aggregate gets it at once', () => {
+        const { connection, socket } = openFake()
+        const { handlers, seen } = record()
+        connection.aggregate('notes/notes', QUERY, handlers)
+        socket(0).fireOpen()
+        socket(0).receive({ t: 'error', code: 'unsupported_protocol', message: 'this server speaks 1 to 1', supported: { min: 1, max: 1 } })
+        expect(seen.errors.map((error) => error.code)).toEqual(['unsupported_protocol'])
+        const later = record()
+        connection.aggregate('notes/notes', QUERY, later.handlers)
+        expect(later.seen.errors.map((error) => error.code)).toEqual(['unsupported_protocol'])
+    })
+
+    it('a handler that throws is reported and does not stop the later frames', () => {
+        const { connection, socket } = openFake()
+        const changes: number[] = []
+        connection.aggregate('notes/notes', QUERY, {
+            onSnapshot: () => {
+                throw new Error('store refused')
+            },
+            onChange: (upserts) => changes.push(upserts.length),
+        })
+        socket(0).fireOpen()
+        socket(0).receive(ready(0, SESSION))
+        const frame = aggs(socket(0))[0]
+        socket(0).receive({ t: 'aggSnapshot', agg: frame?.id, seq: 1, groups: [] })
+        expect(reports.map((error) => error.code)).toEqual(['handler_failed'])
+        socket(0).receive({ t: 'aggChange', agg: frame?.id, seq: 2, upserts: [group('a', 1)], deletes: [] })
+        expect(changes).toEqual([1])
     })
 })

@@ -5,7 +5,7 @@
 // The server evaluates this file in QuickJS with no clock, no random source and no I/O.
 // So this module is pure ES2023: it imports no Node module and reads no clock or random number.
 
-import type { Expr, Scalar } from './protocol.ts'
+import { type Expr, FerrobaseError, type Scalar } from './protocol.ts'
 
 // ---- The compiled schema (the JSON) ----
 
@@ -254,7 +254,12 @@ function existsPairs(condition: unknown, owner: object): [RuleExpr, RuleExpr][] 
 }
 
 /** Proxy over the fields of a row: each name gives a reference, an unknown name throws. */
-function rowProxy(fieldNames: ReadonlySet<string>, missing: (property: string) => string, reference: (name: string) => object): object {
+function rowProxy(
+    fieldNames: ReadonlySet<string>,
+    missing: (property: string) => string,
+    reference: (name: string) => object,
+    refusal: (message: string) => Error = (message) => new Error(message)
+): object {
     return new Proxy(
         {},
         {
@@ -267,7 +272,7 @@ function rowProxy(fieldNames: ReadonlySet<string>, missing: (property: string) =
                     return undefined
                 }
                 if (!fieldNames.has(property)) {
-                    throw new Error(missing(property))
+                    throw refusal(missing(property))
                 }
                 return reference(property)
             },
@@ -402,10 +407,13 @@ export interface IndexDefinition {
     unique?: boolean
 }
 
-type KindOf<S> = S extends { readonly [specType]: { kind: infer K extends FieldKind } } ? K : FieldKind
-type ValueOf<S> = S extends { readonly [specType]: { value: infer V } } ? V : unknown
+/** What a rule can do with a field of this spec (`FieldKind`). */
+export type KindOf<S> = S extends { readonly [specType]: { kind: infer K extends FieldKind } } ? K : FieldKind
+/** The value type of a field spec, without `null`. */
+export type ValueOf<S> = S extends { readonly [specType]: { value: infer V } } ? V : unknown
 
-type RowProxy<F extends FieldMap> = { readonly id: FieldRef<'ordered', string> } & { readonly [K in keyof F]: FieldRef<KindOf<F[K]>, ValueOf<F[K]>> }
+/** The typed row of the rules of a collection: `id` and each field as a `FieldRef`. */
+export type RowProxy<F extends FieldMap> = { readonly id: FieldRef<'ordered', string> } & { readonly [K in keyof F]: FieldRef<KindOf<F[K]>, ValueOf<F[K]>> }
 type Rule<F extends FieldMap> = (row: RowProxy<F>) => RuleExpr
 
 /** The rules of one field: who can read it (a user who fails does not get the field) and who can change it. No `exists`. */
@@ -715,9 +723,10 @@ type RequiredOnInsert<F extends FieldMap> = {
 }[keyof F]
 
 /** The fields of a collection that have a read rule. */
-type ReadRulesOf<C> = C extends { readonly [readRulesType]: PropertyKey } ? C[typeof readRulesType] : never
+export type ReadRulesOf<C> = C extends { readonly [readRulesType]: PropertyKey } ? C[typeof readRulesType] : never
 
-type FieldsOf<C> = C extends { readonly [fieldsType]: infer F extends FieldMap } ? F : never
+/** The field map of a collection definition or handle. */
+export type FieldsOf<C> = C extends { readonly [fieldsType]: infer F extends FieldMap } ? F : never
 
 /**
  * The row of a collection: `id`, and each field. A field with `required: true` or with a `default` is not null.
@@ -735,6 +744,133 @@ export type InferInsert<C extends { readonly [fieldsType]: FieldMap }> = Simplif
         [K in Exclude<keyof FieldsOf<C>, RequiredOnInsert<FieldsOf<C>>>]?: FieldValue<FieldsOf<C>[K]>
     }
 >
+
+// ---- Filters of aggregates ----
+
+/**
+ * The typed row of a collection in a filter: `id` and each field of the collection, as `FieldRef`s. It is the
+ * argument of the functions of `compileFilter` and of the `where` of `ferrobaseAggregate`.
+ */
+export type RowRefs<C extends CollectionHandle> = RowProxy<FieldsOf<C>>
+
+/**
+ * The most nodes that the server takes in a client filter (`MAX_NODES` in ferrobase-data). A field, a value and a
+ * comparison are each one node, and each literal of an `inList` is one.
+ */
+const FILTER_NODE_LIMIT = 256
+
+function unsupportedInFilter(what: string): FerrobaseError {
+    return new FerrobaseError(
+        'unsupported_expression',
+        `A filter of an aggregate cannot use ${what}: a client filter reads only the fields of the row, with literals (use eq, ne, lt, lte, gt, gte, inList, isNull, and, or, not)`
+    )
+}
+
+function invalidFilter(problem: string): FerrobaseError {
+    return new FerrobaseError('invalid_expression', problem)
+}
+
+function filterNodes(expr: Expr): number {
+    if ('field' in expr || 'user' in expr || 'value' in expr) {
+        return 1
+    }
+    if ('and' in expr || 'or' in expr) {
+        return 1 + (('and' in expr ? expr.and : expr.or).reduce((sum, item) => sum + filterNodes(item), 0))
+    }
+    if ('not' in expr) {
+        return 1 + filterNodes(expr.not)
+    }
+    if ('in' in expr) {
+        return 1 + filterNodes(expr.in[0]) + expr.in[1].length
+    }
+    const [, operands] = Object.entries(expr)[0] as [string, [Expr, Expr]]
+    return 1 + filterNodes(operands[0]) + filterNodes(operands[1])
+}
+
+/** One operand of a comparison of a filter: a field of the collection (not json; no ordering of a bool, enum or relation) or a literal. */
+function filterOperand(handle: CollectionHandle, operator: string, item: RuleExpr): Expr {
+    if ('field' in item) {
+        const type = item.field === 'id' ? 'text' : handle.compiled.fields[item.field]?.type
+        if (type === undefined) {
+            throw invalidFilter(`collection "${handle.name}": the filter reads the field "${item.field}", which the collection does not have`)
+        }
+        if (type === 'json') {
+            throw invalidFilter(`collection "${handle.name}": the filter compares the json field "${item.field}" with "${operator}"; a json field cannot be compared`)
+        }
+        if (ORDERINGS.includes(operator) && (type === 'bool' || type === 'enum' || type === 'relation')) {
+            throw invalidFilter(
+                `collection "${handle.name}": the filter compares the ${type} field "${item.field}" with "${operator}"; a bool, enum or relation field has eq and ne only`
+            )
+        }
+        return { field: item.field }
+    }
+    if ('value' in item) {
+        if (ORDERINGS.includes(operator) && item.value === null) {
+            throw invalidFilter(`collection "${handle.name}": the filter compares null with "${operator}"; use eq or ne`)
+        }
+        return { value: item.value }
+    }
+    if ('user' in item) {
+        throw unsupportedInFilter(`user.${item.user}`)
+    }
+    throw unsupportedInFilter('a field of another collection')
+}
+
+function filterCondition(handle: CollectionHandle, expr: RuleExpr): Expr {
+    if ('exists' in expr) {
+        throw unsupportedInFilter('exists')
+    }
+    if ('and' in expr) {
+        return { and: expr.and.map((item) => filterCondition(handle, item)) }
+    }
+    if ('or' in expr) {
+        return { or: expr.or.map((item) => filterCondition(handle, item)) }
+    }
+    if ('not' in expr) {
+        return { not: filterCondition(handle, expr.not) }
+    }
+    if ('in' in expr) {
+        const [field, list] = expr.in
+        return { in: [filterOperand(handle, 'in', field), list.map((item) => filterOperand(handle, 'in', item))] }
+    }
+    if ('field' in expr || 'user' in expr || 'value' in expr || 'other' in expr) {
+        throw invalidFilter(`collection "${handle.name}": a filter must be a comparison, inList, and, or or not`)
+    }
+    const [operator, operands] = Object.entries(expr)[0] as [string, [RuleExpr, RuleExpr]]
+    return { [operator]: operands.map((item) => filterOperand(handle, operator, item)) } as Expr
+}
+
+/**
+ * Compiles the `where` of an aggregate into the tree that the server reads. `where` is written with the filter
+ * builder of this module (`eq`, `ne`, `lt`, `lte`, `gt`, `gte`, `inList`, `isNull`, `and`, `or`, `not`) over the
+ * typed row of the collection. A client filter reads only the fields of the row: `user` and `exists` throw a
+ * `FerrobaseError` with the code `unsupported_expression`. Else it refuses what the server refuses, with the code
+ * `invalid_expression`: an unknown field, a json field, an ordering of a bool, enum or relation field or of null, a
+ * tree of more than 256 nodes, an expression that this module did not make. A field with a read rule is allowed:
+ * the server reads a hidden value as null.
+ */
+export function compileFilter<C extends CollectionHandle>(handle: C, where: (row: RowRefs<C>) => RuleExpr): Expr {
+    if (typeof where !== 'function') {
+        throw invalidFilter(`collection "${handle.name}": where must be a function that returns an expression made by ${HELPERS}`)
+    }
+    const names = new Set(['id', ...Object.keys(handle.compiled.fields)])
+    const row = rowProxy(
+        names,
+        (property) => `collection "${handle.name}": the filter reads the field "${property}", which the collection does not have (fields: ${[...names].join(', ')})`,
+        fieldRef,
+        invalidFilter
+    )
+    const result: unknown = where(row as RowRefs<C>)
+    if (!isMadeExpression(result)) {
+        throw invalidFilter(`collection "${handle.name}": the filter must return an expression made by ${HELPERS}`)
+    }
+    const tree = filterCondition(handle, result)
+    const nodes = filterNodes(tree)
+    if (nodes > FILTER_NODE_LIMIT) {
+        throw invalidFilter(`collection "${handle.name}": the filter has ${nodes} nodes; at most ${FILTER_NODE_LIMIT} are allowed`)
+    }
+    return tree
+}
 
 // ---- defineSchema ----
 

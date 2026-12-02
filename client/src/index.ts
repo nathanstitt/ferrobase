@@ -1,3 +1,5 @@
+export { ferrobaseAggregate } from './aggregate.ts'
+export type { AggregateRow, FerrobaseAggregateOptions, GroupField, GroupFieldList, MeasureOf } from './aggregate.ts'
 export { ferrobaseCollection, tieOf, translateLoad, translateWhere } from './collection.ts'
 export type { FerrobaseCollectionOptions, FerrobaseRow, RowSchema } from './collection.ts'
 export {
@@ -12,6 +14,8 @@ export {
     RECONNECT_DELAYS_MS,
     RECONNECT_JITTER,
 } from './connection.ts'
-export type { Connection, ConnectionStatus, ConnectOptions, SubscriptionHandlers, SubscriptionQuery, WindowEnd, WriteOptions } from './connection.ts'
+export type { AggregateHandlers, AggregateQuery, Connection, ConnectionStatus, ConnectOptions, SubscriptionHandlers, SubscriptionQuery, WindowEnd, WriteOptions } from './connection.ts'
 export { FerrobaseError } from './protocol.ts'
-export type { Expr, JsonValue, OrderTerm, Row, Scalar, ServerErrorCode, UntilValue, WriteOp } from './protocol.ts'
+export { compileFilter } from './schema.ts'
+export type { CollectionHandle, RowRefs } from './schema.ts'
+export type { AggregateFn, AggregateGroup, Expr, JsonValue, Measure, OrderTerm, Row, Scalar, ServerErrorCode, UntilValue, WriteOp } from './protocol.ts'

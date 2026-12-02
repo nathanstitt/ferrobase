@@ -42,9 +42,19 @@ const START_DEADLINE_MS = 60_000
 // tests/rules.test.ts acts as dave (an admin), erin and frank.
 const DEV_USERS = ['alice', 'bob', 'dave:admin', 'erin', 'frank']
 
-function launch(dataDir: string, port: number): Promise<Started> {
+/** What a test can change in the server that it starts. */
+export interface ServerOptions {
+    /**
+     * The least time between two runs of a dirty aggregate, in ms (the hidden flag `--aggregate-interval-ms`). Left out: the
+     * server's own 250 ms. A test that waits for a live aggregate sets 0, so that it waits for a frame and not for a time.
+     */
+    aggregateIntervalMs?: number
+}
+
+function launch(dataDir: string, port: number, options: ServerOptions): Promise<Started> {
     const devUsers = DEV_USERS.flatMap((user) => ['--dev-user', user])
-    const child = spawn(binary, ['serve', '--app', exampleApp(), '--data', dataDir, '--port', String(port), '--insecure-dev-auth', ...devUsers], {
+    const interval = options.aggregateIntervalMs === undefined ? [] : ['--aggregate-interval-ms', String(options.aggregateIntervalMs)]
+    const child = spawn(binary, ['serve', '--app', exampleApp(), '--data', dataDir, '--port', String(port), '--insecure-dev-auth', ...interval, ...devUsers], {
         stdio: ['ignore', 'pipe', 'inherit'],
     })
     running.add(child)
@@ -80,9 +90,9 @@ function terminate(child: ChildProcess): Promise<void> {
     })
 }
 
-export async function startServer(): Promise<TestServer> {
+export async function startServer(options: ServerOptions = {}): Promise<TestServer> {
     const dataDir = mkdtempSync(join(tmpdir(), 'ferrobase-test-'))
-    let current = await launch(dataDir, 0)
+    let current = await launch(dataDir, 0, options)
     // The same port is needed after a restart, so that the client reconnects to the same url.
     const port = current.port
     return {
@@ -94,7 +104,7 @@ export async function startServer(): Promise<TestServer> {
         },
         async restart() {
             await terminate(current.child)
-            current = await launch(dataDir, port)
+            current = await launch(dataDir, port, options)
         },
     }
 }
