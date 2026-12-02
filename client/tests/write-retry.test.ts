@@ -272,6 +272,31 @@ describe('a write that waits for the reconnect, on a fake socket', () => {
         await rejection
     })
 
+    it('a resend that the server applies fresh (seq above ready.seq) resolves only after its commit frame', async () => {
+        const { connection, at } = openFake()
+        at(0).fireOpen()
+        at(0).receive(ready(3))
+        connection.subscribe('notes/notes', null, { onSnapshot: () => {}, onInsert: () => {}, onUpdate: () => {}, onDelete: () => {} })
+        const subId = at(0).frames().find((frame) => frame.t === 'sub')?.id
+        at(0).receive({ t: 'snapshot', sub: subId, rows: [], seq: 3 })
+        let outcome = 'pending'
+        const pending = connection.write(insert('n1')).then(() => (outcome = 'resolved'))
+        // The socket drops before the server reads the write.
+        at(0).fireClose()
+        vi.advanceTimersByTime(FIRST_BACKOFF_MS)
+        at(1).fireOpen()
+        at(1).receive(ready(9, 'a'.repeat(32), true))
+        const resub = at(1).frames().find((frame) => frame.t === 'sub')?.id
+        at(1).receive({ t: 'snapshot', sub: resub, rows: [], seq: 9 })
+        const [again] = writeFrames(at(1))
+        at(1).receive({ t: 'writeResult', id: again?.id, ok: true, seq: 10 })
+        await Promise.resolve()
+        expect(outcome).toBe('pending')
+        at(1).receive({ t: 'commit', seq: 10 })
+        await pending
+        expect(outcome).toBe('resolved')
+    })
+
     it('no timer is left after a write resolves, rejects, or the connection closes', async () => {
         const { connection, at } = openFake()
         at(0).fireOpen()

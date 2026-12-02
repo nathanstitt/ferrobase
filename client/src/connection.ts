@@ -390,9 +390,10 @@ export function connect(options: ConnectOptions): Connection {
                 }
                 if (message.ok) {
                     write.seq = message.seq
-                    if (write.resent) {
+                    if (write.resent && message.seq <= settledSeq) {
                         // A stored answer has the original number, which the new `ready` already covers: wait
                         // for the snapshots or deltas of the resumed subscriptions, as a carried write does.
+                        // A resend that the server applied fresh has a higher number: it settles by the stream.
                         write.carried = true
                         settleCarriedWrites()
                     } else {
