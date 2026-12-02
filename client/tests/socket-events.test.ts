@@ -254,28 +254,35 @@ describe('connection events on a fake socket', () => {
         return { sockets, socket, sub, notes, view, reports }
     }
 
-    it('a too_many_rows error for a live subscription puts the collection in the error state and keeps its rows', async () => {
+    // TanStack DB 1.0: after the first ready, a sync problem is in `health` (a `failureReason`), not in
+    // `status`, which stays `ready` (types.ts, `CollectionStatus` and `HealthNode`).
+    it('a too_many_rows error for a live subscription shows in the health of the collection and its live query, and keeps its rows', async () => {
         const { socket, sub, notes, view, reports } = await establishedNotes()
         const code: ServerErrorCode = 'too_many_rows'
         socket.receive({ t: 'error', code, message: 'the result has more than 10000 rows; a filter must narrow it', id: sub?.id })
-        await waitFor(() => notes.status === 'error', 'the collection to enter the error state')
-        await waitFor(() => view.status === 'error', 'the live query to enter the error state')
-        // Not an empty ready list: the rows that the client had stay, labelled by the error state.
+        await waitFor(() => notes.health.failureReason !== null, 'the collection to show the failure')
+        const cause = notes.health.failureReason?.cause
+        expect(cause instanceof FerrobaseError && cause.code === 'too_many_rows').toBe(true)
+        expect(notes.status).toBe('ready')
+        await expect(notes.preload()).resolves.toBeUndefined()
+        expect(view.health.hasErrors).toBe(true)
+        expect(view.health.sources.map((source) => source.failureReason?.cause)).toEqual([cause])
+        // Not an empty list: the rows that the client had stay, labelled by the failure.
         expect(notes.toArray.map((row) => row.id).sort()).toEqual(['n1', 'n2'])
         expect(view.toArray.map((row) => row.id).sort()).toEqual(['n1', 'n2'])
-        await expect(notes.preload()).rejects.toSatisfy((error: unknown) => error instanceof FerrobaseError && error.code === 'too_many_rows')
         expect(reports.map((error) => error.code)).toEqual(['too_many_rows'])
         // A late frame of the ended subscription changes nothing.
         socket.receive({ t: 'change', sub: sub?.id, seq: 1, event: 'insert', row: { ...note('n3', 'alice'), _version: 1 } })
         socket.receive({ t: 'commit', seq: 1 })
         expect(notes.toArray.map((row) => row.id).sort()).toEqual(['n1', 'n2'])
-        // When the live query ends, its rows go and the collection is usable again.
+        // When the live query ends, its rows go and the failure leaves the collection's health.
         await view.cleanup()
-        await waitFor(() => notes.status === 'ready', 'the collection to recover')
+        await waitFor(() => notes.health.failureReason === null, 'the collection to recover')
+        expect(notes.health.hasErrors).toBe(false)
         expect(notes.toArray).toHaveLength(0)
     })
 
-    it('a too_many_subscriptions error at the sub after a reconnect puts the collection in the error state', async () => {
+    it('a too_many_subscriptions error at the sub after a reconnect shows in the health of the collection', async () => {
         vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
         const { sockets, socket, notes, reports } = await establishedNotes()
         socket.fireClose()
@@ -286,7 +293,9 @@ describe('connection events on a fake socket', () => {
         fresh.receive({ t: 'ready', seq: 0 })
         const again = fresh.frames().find((frame) => frame.t === 'sub')
         fresh.receive({ t: 'error', code: 'too_many_subscriptions', message: 'a connection holds at most 100 subscriptions', id: again?.id })
-        expect(notes.status).toBe('error')
+        expect(notes.status).toBe('ready')
+        const cause = notes.health.failureReason?.cause
+        expect(cause instanceof FerrobaseError && cause.code === 'too_many_subscriptions').toBe(true)
         expect(notes.toArray.map((row) => row.id).sort()).toEqual(['n1', 'n2'])
         expect(reports.map((error) => error.code)).toEqual(['too_many_subscriptions'])
     })

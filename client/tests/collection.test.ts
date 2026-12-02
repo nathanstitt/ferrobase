@@ -77,16 +77,16 @@ describe('ferrobaseCollection', () => {
         await alicesView.preload()
         expect(bobsView.toArray).toEqual([])
 
-        await alice.insert(newNote('n1', 'alice')).isPersisted.promise
+        await alice.insert(newNote('n1', 'alice')).when('settled')
         await waitFor(() => bobsView.toArray.length === 1, 'bob to see the note')
         expect(bobsView.toArray[0]).toMatchObject({ id: 'n1', owner: 'alice' })
 
         await alice.update('n1', (draft) => {
             draft.title = 'Renamed'
-        }).isPersisted.promise
+        }).when('settled')
         await waitFor(() => bobsView.toArray[0]?.title === 'Renamed', 'bob to see the new title')
 
-        await alice.delete('n1').isPersisted.promise
+        await alice.delete('n1').when('settled')
         await waitFor(() => bobsView.toArray.length === 0, 'bob to see the delete')
     })
 
@@ -98,7 +98,7 @@ describe('ferrobaseCollection', () => {
         const transaction = alice.insert(newNote('n1', 'alice'))
         expect(view.toArray.map((row) => row.id)).toEqual(['n1'])
 
-        await transaction.isPersisted.promise
+        await transaction.when('settled')
         expect(view.toArray).toHaveLength(1)
         expect(view.toArray[0]).toMatchObject({ id: 'n1', title: 'Note n1' })
         // The row now comes from the server, so it carries the server's version.
@@ -112,7 +112,7 @@ describe('ferrobaseCollection', () => {
 
         const transaction = alice.insert(newNote('n1', 'alice', '   '))
         expect(view.toArray).toHaveLength(1)
-        await expect(transaction.isPersisted.promise).rejects.toSatisfy(
+        await expect(transaction.when('settled')).rejects.toSatisfy(
             (error: unknown) => error instanceof FerrobaseError && error.code === 'hook_rejected'
         )
         expect(view.toArray).toHaveLength(0)
@@ -125,7 +125,7 @@ describe('ferrobaseCollection', () => {
 
         const transaction = alice.insert({ ...newNote('n1', 'alice'), title: [] as unknown as string })
         expect(view.toArray).toHaveLength(1)
-        await expect(transaction.isPersisted.promise).rejects.toSatisfy(
+        await expect(transaction.when('settled')).rejects.toSatisfy(
             (error: unknown) => error instanceof FerrobaseError && error.code === 'invalid_row'
         )
         expect(view.toArray).toHaveLength(0)
@@ -177,8 +177,8 @@ describe('ferrobaseCollection', () => {
     it('inArray reaches the server as in, gives the rows in the list and stays live when a row enters the list', async () => {
         const alice = notesFor('alice')
         await everything(alice).preload()
-        await alice.insert(newNote('n1', 'alice', 'Keep')).isPersisted.promise
-        await alice.insert(newNote('n2', 'alice', 'Other')).isPersisted.promise
+        await alice.insert(newNote('n1', 'alice', 'Keep')).when('settled')
+        await alice.insert(newNote('n2', 'alice', 'Other')).when('settled')
         const bob = notesFor('bob')
         const listed = createLiveQueryCollection((q) => q.from({ note: bob }).where(({ note }) => inArray(note.title, ['Keep', 'Also'])))
         await listed.preload()
@@ -186,15 +186,15 @@ describe('ferrobaseCollection', () => {
         await waitFor(() => listed.toArray.length === 1, 'the note in the list')
         expect(listed.toArray.map((row) => row.id)).toEqual(['n1'])
 
-        await alice.insert(newNote('n3', 'alice', 'Also')).isPersisted.promise
+        await alice.insert(newNote('n3', 'alice', 'Also')).when('settled')
         await waitFor(() => listed.toArray.length === 2, 'a new note in the list')
         await alice.update('n2', (draft) => {
             draft.title = 'Keep'
-        }).isPersisted.promise
+        }).when('settled')
         await waitFor(() => listed.toArray.length === 3, 'a note that enters the list')
         await alice.update('n1', (draft) => {
             draft.title = 'Gone'
-        }).isPersisted.promise
+        }).when('settled')
         await waitFor(() => listed.toArray.length === 2, 'a note that leaves the list')
         expect(listed.toArray.map((row) => row.id).sort()).toEqual(['n2', 'n3'])
     })
@@ -228,14 +228,14 @@ describe('ferrobaseCollection', () => {
         await everyNote.preload()
         await kept.preload()
 
-        await alice.insert(newNote('n1', 'alice', 'Keep')).isPersisted.promise
-        await alice.insert(newNote('n2', 'alice', 'Other')).isPersisted.promise
+        await alice.insert(newNote('n1', 'alice', 'Keep')).when('settled')
+        await alice.insert(newNote('n2', 'alice', 'Other')).when('settled')
         await waitFor(() => everyNote.toArray.length === 2, 'both notes in the unfiltered view')
         expect(kept.toArray.map((row) => row.id)).toEqual(['n1'])
 
         await alice.update('n1', (draft) => {
             draft.title = 'Gone'
-        }).isPersisted.promise
+        }).when('settled')
         await waitFor(() => kept.toArray.length === 0, 'the note to leave the filtered view')
         expect(everyNote.toArray.map((row) => row.title).sort()).toEqual(['Gone', 'Other'])
     })
@@ -247,12 +247,12 @@ describe('ferrobaseCollection', () => {
         const bobsView = everything(bob)
         await alicesView.preload()
         await bobsView.preload()
-        await alice.insert(newNote('n1', 'alice')).isPersisted.promise
+        await alice.insert(newNote('n1', 'alice')).when('settled')
         await waitFor(() => bobsView.toArray.length === 1, 'bob to see n1')
 
         await server.restart()
         await waitFor(() => alice.status === 'ready' && connections.every((c) => c.status() === 'open'), 'both to be open again')
-        await alice.insert(newNote('n2', 'alice')).isPersisted.promise
+        await alice.insert(newNote('n2', 'alice')).when('settled')
         await waitFor(() => bobsView.toArray.length === 2, 'bob to see n2 after the restart')
         expect(bobsView.toArray.map((row) => row.id).sort()).toEqual(['n1', 'n2'])
     })
@@ -265,15 +265,15 @@ describe('ferrobaseCollection', () => {
         await alicesView.preload()
         const bobsView = everything(bob)
         await bobsView.preload()
-        await bob.insert(newNote('A', 'bob')).isPersisted.promise
-        await bob.insert(newNote('B', 'bob')).isPersisted.promise
+        await bob.insert(newNote('A', 'bob')).when('settled')
+        await bob.insert(newNote('B', 'bob')).when('settled')
         await waitFor(() => alicesView.toArray.length === 2, 'alice to see A and B')
 
         gate.offline = true
         gate.current?.close()
         await waitFor(() => connections[0]?.status() === 'closed', 'alice to be closed')
-        await bob.delete('B').isPersisted.promise
-        await bob.insert(newNote('C', 'bob')).isPersisted.promise
+        await bob.delete('B').when('settled')
+        await bob.insert(newNote('C', 'bob')).when('settled')
         expect(alicesView.toArray.map((row) => row.id).sort()).toEqual(['A', 'B'])
 
         gate.offline = false
@@ -312,8 +312,8 @@ describe('ferrobaseCollection', () => {
         const things = thingsFor('alice')
         const view = createLiveQueryCollection((q) => q.from({ thing: things }))
         await view.preload()
-        await things.insert({ id: 't1', title: 'Object', owner: 'alice', data: { tags: ['a', 'b'] } }).isPersisted.promise
-        await things.insert({ id: 't2', title: 'Array', owner: 'alice', data: [1, 2] }).isPersisted.promise
+        await things.insert({ id: 't1', title: 'Object', owner: 'alice', data: { tags: ['a', 'b'] } }).when('settled')
+        await things.insert({ id: 't2', title: 'Array', owner: 'alice', data: [1, 2] }).when('settled')
 
         const again = thingsFor('alice')
         const fresh = createLiveQueryCollection((q) => q.from({ thing: again }))
@@ -327,14 +327,14 @@ describe('ferrobaseCollection', () => {
         const things = thingsFor('alice')
         const view = createLiveQueryCollection((q) => q.from({ thing: things }))
         await view.preload()
-        await things.insert({ id: 't1', title: 'No date', owner: 'alice', due: null }).isPersisted.promise
-        await things.insert({ id: 't2', title: 'Date', owner: 'alice', due: 1_764_460_800_000 }).isPersisted.promise
+        await things.insert({ id: 't1', title: 'No date', owner: 'alice', due: null }).when('settled')
+        await things.insert({ id: 't2', title: 'Date', owner: 'alice', due: 1_764_460_800_000 }).when('settled')
         await things.update('t1', (draft) => {
             draft.due = 86_400_000
-        }).isPersisted.promise
+        }).when('settled')
         await things.update('t2', (draft) => {
             draft.due = null
-        }).isPersisted.promise
+        }).when('settled')
 
         const again = thingsFor('alice')
         const fresh = createLiveQueryCollection((q) => q.from({ thing: again }))
@@ -352,7 +352,7 @@ describe('ferrobaseCollection', () => {
 
         const transaction = things.insert({ id: 't1', title: 'Defaults', owner: 'alice' })
         expect(view.toArray[0]).toMatchObject({ ...expected, _version: 0 })
-        await transaction.isPersisted.promise
+        await transaction.when('settled')
         expect(view.toArray[0]).toMatchObject({ ...expected, _version: 1 })
     })
 
@@ -360,19 +360,19 @@ describe('ferrobaseCollection', () => {
         const alice = notesFor('alice')
         const view = everything(alice)
         await view.preload()
-        await alice.insert(newNote('n1', 'alice')).isPersisted.promise
+        await alice.insert(newNote('n1', 'alice')).when('settled')
         const read = view.toArray[0]
         if (!read) throw new Error('no row')
         await alice.update('n1', (draft) => {
             draft.title = 'Second'
-        }).isPersisted.promise
+        }).when('settled')
         expect(view.toArray[0]?._version).toBe(2)
 
         // The spread carries the stale `_version` 1.
         await alice.update('n1', (draft) => {
             Object.assign(draft, { ...read, title: 'Third' })
-        }).isPersisted.promise
-        await alice.insert({ ...read, id: 'n2' }).isPersisted.promise
+        }).when('settled')
+        await alice.insert({ ...read, id: 'n2' }).when('settled')
         expect(view.toArray.map((row) => [row.id, row.title]).sort()).toEqual([
             ['n1', 'Third'],
             ['n2', 'Note n1'],
@@ -400,7 +400,7 @@ describe('ferrobaseCollection', () => {
         ]
         for (const [row, message] of refusals) {
             const transaction = things.insert(row as InferInsert<typeof kinds.things>)
-            await expect(transaction.isPersisted.promise).rejects.toSatisfy(
+            await expect(transaction.when('settled')).rejects.toSatisfy(
                 (error: unknown) => error instanceof FerrobaseError && error.code === 'invalid_row' && message.test(error.message)
             )
             expect(view.toArray).toHaveLength(0)
@@ -408,11 +408,11 @@ describe('ferrobaseCollection', () => {
         // The last refusal is the connection's: the json fields reach it, and only they take an object.
         expect(written).toHaveLength(1)
 
-        await things.insert({ ...base, data: { tags: [] } }).isPersisted.promise
+        await things.insert({ ...base, data: { tags: [] } }).when('settled')
         const update = things.update('t1', (draft) => {
             draft.state = 'gone' as 'done'
         })
-        await expect(update.isPersisted.promise).rejects.toSatisfy(
+        await expect(update.when('settled')).rejects.toSatisfy(
             (error: unknown) => error instanceof FerrobaseError && error.code === 'invalid_row' && /field "state" must be one of/.test(error.message)
         )
         expect(view.toArray[0]?.state).toBe('draft')
@@ -425,21 +425,21 @@ describe('ferrobaseCollection', () => {
         const form: { due?: number } = {}
         const transaction = things.insert({ id: 't1', title: 'T', owner: 'alice', due: form.due, count: undefined })
         expect(view.toArray[0]).toMatchObject({ due: null, count: 0 })
-        await transaction.isPersisted.promise
+        await transaction.when('settled')
         expect(view.toArray[0]).toMatchObject({ due: null, count: 0, _version: 1 })
         expect(written.at(-1)?.[0]).toMatchObject({ op: 'insert', row: { due: null, count: 0 } })
 
         await things.update('t1', (draft) => {
             draft.due = 86_400_000
-        }).isPersisted.promise
+        }).when('settled')
         await things.update('t1', (draft) => {
             Object.assign(draft, { title: 'U', due: undefined })
-        }).isPersisted.promise
+        }).when('settled')
         expect(written.at(-1)).toEqual([{ op: 'update', collection: 'kinds/things', id: 't1', set: { title: 'U' } }])
         const before = written.length
         await things.update('t1', (draft) => {
             Object.assign(draft, { due: undefined })
-        }).isPersisted.promise
+        }).when('settled')
         expect(written).toHaveLength(before)
         expect(view.toArray[0]).toMatchObject({ title: 'U', due: 86_400_000, _version: 3 })
     })
@@ -466,14 +466,14 @@ describe('ferrobaseCollection', () => {
         await alicesView.preload()
         await bobsView.preload()
 
-        await alice.insert({ id: 'c1', title: 'Card', owner: 'alice', note: 'mine' }).isPersisted.promise
+        await alice.insert({ id: 'c1', title: 'Card', owner: 'alice', note: 'mine' }).when('settled')
         await waitFor(() => bobsView.toArray.length === 1, 'bob to see the card')
         expect(alicesView.toArray[0]).toMatchObject({ note: 'mine' })
         expect('note' in (bobsView.toArray[0] ?? {})).toBe(false)
 
         await alice.update('c1', (draft) => {
             draft.owner = 'bob'
-        }).isPersisted.promise
+        }).when('settled')
         await waitFor(() => bobsView.toArray[0]?.note === 'mine', 'bob to gain the note')
         await waitFor(() => alicesView.toArray[0]?.owner === 'bob', 'alice to see the new owner')
         // TanStack DB's virtual keys start with `$`.
@@ -485,7 +485,7 @@ describe('ferrobaseCollection', () => {
         const bob = cardsFor('bob')
         const bobsView = createLiveQueryCollection((q) => q.from({ card: bob }))
         await bobsView.preload()
-        await alice.insert({ id: 'c1', title: 'Card', owner: 'alice', note: 'mine' }).isPersisted.promise
+        await alice.insert({ id: 'c1', title: 'Card', owner: 'alice', note: 'mine' }).when('settled')
         await waitFor(() => bobsView.toArray.length === 1, 'bob to see the card')
 
         // Bob's row lacks `note`: his update must not put it back, also not as null.
@@ -493,9 +493,9 @@ describe('ferrobaseCollection', () => {
             draft.title = 'Renamed'
         })
         expect('note' in (bobsView.toArray[0] ?? {})).toBe(false)
-        await update.isPersisted.promise
+        await update.when('settled')
         expect(written.at(-1)).toEqual([{ op: 'update', collection: 'kinds/cards', id: 'c1', set: { title: 'Renamed' } }])
-        await bob.insert({ id: 'c2', title: 'Other', owner: 'bob' }).isPersisted.promise
+        await bob.insert({ id: 'c2', title: 'Other', owner: 'bob' }).when('settled')
         await waitFor(() => bobsView.toArray.length === 2 && bobsView.toArray.every((card) => card.title !== 'Card'), 'bob to see both cards')
     })
 

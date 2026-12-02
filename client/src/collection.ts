@@ -1,46 +1,57 @@
-// TanStack DB (@tanstack/db 0.15.2) answers, read before writing this file.
-// Sources: the guide https://tanstack.com/db/latest/docs/guides/collection-options-creator (the
-// package ships its text as node_modules/@tanstack/db/skills/db-core/custom-adapter/SKILL.md),
-// https://tanstack.com/db/latest/docs/reference/type-aliases/LoadSubsetOptions (its text is the
-// `LoadSubsetOptions` type in node_modules/@tanstack/db/dist/esm/types.d.ts, lines 196-300), and a
-// probe run that printed what `loadSubset` receives from a live query.
+// TanStack DB (@tanstack/db 1.0.0-rc.1.6) answers, read before writing this file.
+// Sources: the package's own source, node_modules/@tanstack/db/src (file and line below), its
+// guide node_modules/@tanstack/db/skills/db-core/custom-adapter/SKILL.md, and
+// tests/facts.test.ts, which records what `loadSubset` receives from live queries.
 //
 // 1. What does `sync` receive, and which calls put rows in the collection?
-//    `sync({ collection, begin, write, commit, markReady, markError, truncate, ... })`
-//    (types.d.ts `SyncConfig.sync`). Rows enter only through `begin()`, then `write({ type, key?,
-//    value })` for each row, then `commit()`. `commit()` returns `true` or a receipt promise that
-//    resolves when the rows are visible. `markReady()` must be called, or live queries never resolve.
-//    `sync` returns `{ cleanup, loadSubset, unloadSubset }`. An `insert` for a key that the synced
-//    data holds with a different value throws `DuplicateKeySyncError`, so the adapter writes an
-//    `update` for a key it already holds (custom-adapter SKILL.md, "Common Mistakes").
+//    `sync({ collection, begin, write, commit, markReady, reportError, fail, reportHealthy, truncate,
+//    invalidateLoadedSubsets, metadata })` (types.ts, `SyncConfig.sync`, lines 446-520). Rows enter
+//    only through `begin()`, then `write({ type, key?, value })` for each row, then `commit()`.
+//    `begin({ snapshot: true })` (line 459) makes a commit replace every synced row; this adapter
+//    does not use it. `commit()` returns `true` or a receipt promise that resolves when the rows are
+//    visible (line 471). `markReady()` must be called, or live queries never resolve (line 477).
+//    `sync` returns `{ cleanup, loadSubset, unloadSubset }` (`SyncConfigRes`, line 432). An `insert`
+//    for a key that the synced data holds with a different value throws `DuplicateKeySyncError`, so
+//    the adapter writes an `update` for a key it already holds (custom-adapter SKILL.md, "Inserting a
+//    different value for an existing synced key"). `rowUpdateMode: 'full'` (line 551) is kept.
 //
-// 2. What does `loadSubset` receive, and when must its promise resolve?
-//    One `LoadSubsetOptions`: `where`, `orderBy`, `limit`, `offset`, `cursor`, `signal`,
-//    `subscription` (types.d.ts). It returns `true` or a `Promise<void>` that resolves when the rows
-//    of that subset are written and committed (LoadSubsetFn doc). Core calls `unloadSubset(options)`
-//    with the same options when the demand ends, and calls `loadSubset` again with the same options
-//    for a refetch; the old acquisition is released after the new one returns.
+// 2. How does the adapter report a subscription that the server ends?
+//    0.15's `markError` is gone. After the first `markReady()`, `reportError(error)` (line 486) adds
+//    a failure to the collection's `health` (`HealthNode.failureReason`, line 856): the status
+//    stays `ready` and the rows stay. `reportHealthy(error)` (line 503) removes the failure of that
+//    error value; the `failureReason` clears when none is left. `fail(error)` (line 494) means that
+//    the adapter stopped; before the first ready it puts the collection in status `error`. The
+//    adapter calls `markReady()` at once in `sync`, so a refusal before it is not possible, and it
+//    does not call `fail`: a refused first `sub` rejects only its own `loadSubset` promise.
 //
-// 3. How does a mutation handler report failure so that the optimistic change is reverted?
+// 3. What does `loadSubset` receive, and when must its promise resolve?
+//    One `LoadSubsetOptions` (types.ts, line 338): `where`, `orderBy`, `limit`, `offset`, `cursor`,
+//    `refetch`, `signal`, `subscription`. It returns `true` or a `Promise<void>` that resolves after
+//    the commits that make the subset visible (`LoadSubsetFn`, line 400). Core calls
+//    `unloadSubset(options)` with the same options when the demand ends (line 418). A load with
+//    `refetch: true` asks again for a demand that the adapter already serves.
+//
+// 4. How does a mutation handler report failure so that the optimistic change is reverted?
 //    `onInsert` / `onUpdate` / `onDelete` receive `{ transaction, collection }`. A throw (a rejected
 //    promise) reverts the optimistic state ("This will cause the transaction to rollback",
-//    types.d.ts, `onInsert` doc). The handler must not resolve before the server's change is in the
-//    sync stream (custom-adapter SKILL.md, "Managing optimistic state duration"); this is why
-//    `connection.write` settles on a `commit` sequence number.
+//    types.ts, `onInsert` doc, line 1017). The handler must not resolve before the server's change is
+//    in the sync stream (custom-adapter SKILL.md, "Managing optimistic state duration"); this is why
+//    `connection.write` settles on a `commit` sequence number. The app waits for a transaction with
+//    `transaction.when('settled')` (transactions.ts, line 407); 0.15's `isPersisted.promise` is gone.
 //
-// 4. How is a `where` expression shaped, and which operators does the slice translate?
+// 5. How is a `where` expression shaped, and which operators does the slice translate?
 //    A tree of `IR.BasicExpression`: `PropRef { type: 'ref', path }`, `Value { type: 'val', value }`,
-//    `Func { type: 'func', name, args }` (node_modules/@tanstack/db/dist/esm/query/ir.d.ts). The
-//    probe shows `path` is `['private']` for `note.private`, with no alias. The operators of the
-//    builder are `eq gt gte lt lte in like ilike and or not isNull isUndefined upper lower length
-//    concat add subtract multiply divide coalesce caseWhen` (query/builder/functions.js,
-//    `operators`); there is no `ne` (it is `not(eq(..))`). The slice translates `eq gt gte lt lte
-//    and or not`, and `inArray(field, [...])`, which is `Func { name: 'in', args: [PropRef, Value] }`
-//    with the array as the Value's `value` (functions.js, `inArray`). Every other function, a
-//    comparison operand that is not a field or a literal, a nested path, a literal that is not a
-//    string, number, boolean or null, and an `inArray` with more than 100 values or with a list that
-//    is not a literal array fail with a FerrobaseError (code `unsupported_expression`) that names it.
-//    A dropped part would show wrong rows, because the filter narrows what the server sends.
+//    `Func { type: 'func', name, args }` (query/ir.ts, lines 205, 241, 250). `path` is `['private']`
+//    for `note.private`, with no alias (tests/facts.test.ts). The operators of the builder are
+//    `eq gt gte lt lte in like ilike and or not isNull isUndefined upper lower length concat add
+//    subtract multiply divide coalesce caseWhen` and the aggregates (query/builder/functions.ts,
+//    `operators`, line 635); there is no `ne` (it is `not(eq(..))`). The slice translates `eq gt gte
+//    lt lte and or not`, and `inArray(field, [...])`, which is `Func { name: 'in', args: [PropRef,
+//    Value] }` with the array as the Value's `value` (functions.ts, `inArray`, line 325). Every other
+//    function, a comparison operand that is not a field or a literal, a nested path, a literal that
+//    is not a string, number, boolean or null, and an `inArray` with more than 100 values or with a
+//    list that is not a literal array fail with a FerrobaseError (code `unsupported_expression`) that
+//    names it. A dropped part would show wrong rows, because the filter narrows what the server sends.
 
 import type { CollectionConfig, IR, LoadSubsetOptions } from '@tanstack/db'
 import type { Connection } from './connection.ts'
@@ -309,8 +320,9 @@ interface Subset {
     ready: Promise<void>
     // The first snapshot has come: an error now ends rows that the app holds.
     established: boolean
-    // The server ended the subscription after its first snapshot; its rows stay until the demand ends.
-    failed: boolean
+    // The server ended the subscription after its first snapshot with this error; its rows stay until
+    // the demand ends.
+    failure: FerrobaseError | null
 }
 
 export interface FerrobaseCollectionOptions<C extends CollectionHandle> {
@@ -360,7 +372,7 @@ export function ferrobaseCollection<C extends CollectionHandle>(
             // An `update` frame carries the whole visible row: `full` makes TanStack DB replace the stored row
             // (its default, `partial`, merges), so a field that becomes hidden leaves the row.
             rowUpdateMode: 'full',
-            sync: ({ begin, write, commit, markReady, markError }) => {
+            sync: ({ begin, write, commit, markReady, reportError, reportHealthy }) => {
                 const subsets = new Map<string, Subset>()
                 const held = new SubsetRows()
 
@@ -393,7 +405,7 @@ export function ferrobaseCollection<C extends CollectionHandle>(
                         resolveReady = resolve
                         rejectReady = reject
                     })
-                    const subset: Subset = { key, refs: 1, unsubscribe: () => {}, ready, established: false, failed: false }
+                    const subset: Subset = { key, refs: 1, unsubscribe: () => {}, ready, established: false, failure: null }
                     subsets.set(key, subset)
                     subset.unsubscribe = connection.subscribe(address, where, {
                         // Also runs after a reconnect: a diff, so the list does not flash.
@@ -414,10 +426,10 @@ export function ferrobaseCollection<C extends CollectionHandle>(
                             }
                             // The server ended a subscription whose rows the app shows: nothing updates them
                             // any more. They stay (stale rows that are labelled are better than a false
-                            // empty list), and the collection enters TanStack DB's error state, which its
-                            // live queries share; `preload()` then rejects with this error.
-                            subset.failed = true
-                            markError(error)
+                            // empty list), and the collection's health shows the error as a
+                            // `failureReason`, which its live queries share. The status stays `ready`.
+                            subset.failure = error
+                            reportError(error)
                         },
                     })
                     return ready
@@ -436,9 +448,10 @@ export function ferrobaseCollection<C extends CollectionHandle>(
                     subsets.delete(key)
                     subset.unsubscribe()
                     void apply(held.release(key))
-                    // The demand for the last ended subscription is gone: the collection is usable again.
-                    if (subset.failed && ![...subsets.values()].some((other) => other.failed)) {
-                        markReady()
+                    // The demand for an ended subscription is gone: its failure leaves the collection's
+                    // health. When no failure is left, the `failureReason` clears.
+                    if (subset.failure) {
+                        reportHealthy(subset.failure)
                     }
                 }
 

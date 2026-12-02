@@ -12,10 +12,10 @@
         "typecheck": "tsc --noEmit"
     },
     "peerDependencies": {
-        "@tanstack/db": "^0.15.2"
+        "@tanstack/db": "1.0.0-rc.1.6"
     },
     "devDependencies": {
-        "@tanstack/db": "^0.15.2",
+        "@tanstack/db": "1.0.0-rc.1.6",
         "@types/node": "^26.6.11",
         "typescript": "^7.0.2",
         "vitest": "^5.1.2"
