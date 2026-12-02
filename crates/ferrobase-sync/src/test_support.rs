@@ -21,7 +21,7 @@ use tokio::net::TcpStream;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
 
 use crate::{
-    limits::HubConfig,
+    limits::{HubConfig, Limits},
     protocol::PROTOCOL_VERSION,
     server::{Hub, router},
 };
@@ -476,6 +476,13 @@ pub async fn start_with_sub_queries(schema_json: &str, hooks: HooksFactory, sub_
 pub async fn start_with_config(schema_json: &str, hooks: HooksFactory, config: HubConfig) -> TestServer {
     let retention = config.write_key_retention;
     start_with_options(schema_json, hooks, Hub::with_config(config), TEST_SCHEMA_VERSION, retention, Arc::new(SystemClock), None).await
+}
+
+/// Like `start`, with a hub whose dirty aggregates run again `interval` after their last query
+/// (`Limits::aggregate_interval`). `Duration::ZERO` runs them at the first free turn of the connection's loop.
+pub async fn start_with_aggregate_interval(schema_json: &str, hooks: HooksFactory, interval: Duration) -> TestServer {
+    let limits = Limits { aggregate_interval: interval, ..Limits::default() };
+    start_with_config(schema_json, hooks, HubConfig { limits, ..HubConfig::default() }).await
 }
 
 /// Like `start`, with the writer's clock `clock` and the tombstone retention `tombstone_retention`, for a

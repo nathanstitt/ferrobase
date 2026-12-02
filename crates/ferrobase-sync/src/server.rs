@@ -10,6 +10,12 @@
 //! a commit that can change it, the connection task queries its rows again and sends the difference from
 //! what it sent before. The query can read a state after the commit that it handles; the subscription's
 //! `synced_seq` then skips the commits that the query has read already (see `Subscription::synced_seq`).
+//!
+//! A live aggregate is not queried in a commit's step either: a commit that can change it only marks it
+//! dirty. The task loop waits on a timer for the earliest dirty aggregate whose interval has passed since
+//! its last query (`Limits::aggregate_interval`); when the timer fires and the connection is not busy, the
+//! task queries the due aggregates one by one, inline, and sends an `aggChange` for each one whose groups
+//! changed. These frames go out apart from the frames of a commit (see `Connection::run_aggregates`).
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     sync::{
@@ -27,15 +33,15 @@ use axum::{
     routing::get,
 };
 use ferrobase_data::{
-    AggregateQuery, AggregateSnapshot, CollectionName, Commit, Database, Delta, Expr, Extent, MAX_SNAPSHOT_ROWS, Op, OrderTerm, QueryError,
-    Resume, Row, RowId, Scalar, Snapshot, User, UserId, Value, Window, WindowEnd, WriteKey, effective_filter,
+    AggregateQuery, AggregateSnapshot, CollectionName, Commit, Database, Delta, Expr, Extent, Group, MAX_SNAPSHOT_ROWS, Op, OrderTerm,
+    QueryError, Resume, Row, RowId, Scalar, Snapshot, User, UserId, Value, Window, WindowEnd, WriteKey, effective_filter,
 };
 use futures_util::{SinkExt, StreamExt};
 use hyper_util::rt::TokioIo;
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
 use tokio::sync::{
-    Semaphore,
+    Notify, Semaphore,
     mpsc::{self, error::TrySendError},
     oneshot,
 };
@@ -111,8 +117,8 @@ pub const COMMIT_BUFFER: usize = 1024;
 /// The most live subscriptions that one connection holds, aggregates included: an aggregate counts as one.
 /// A `sub` or an `agg` beyond it gets an `error` frame with its id and the code `too_many_subscriptions`;
 /// an `unsub` frees a slot. Each subscription to a dependent collection costs a query after each commit
-/// that can change it, and so does each aggregate, so the limit bounds the work that one connection can
-/// ask of the server.
+/// that can change it, and each aggregate at most one query in each `Limits::aggregate_interval`, so the
+/// limit bounds the work that one connection can ask of the server.
 pub const MAX_SUBSCRIPTIONS: usize = 100;
 
 /// The most live aggregates that one connection holds. An `agg` beyond it gets an `error` frame with its id
@@ -130,9 +136,10 @@ pub const MAX_AGGREGATES: usize = 16;
 /// before any query runs. An `unsub`, or a subscription that ends, frees its count.
 pub const MAX_CONNECTION_ROWS: usize = 100_000;
 
-/// The most change-feed queries (the queries of dependent subscriptions after a commit) that run at
-/// once, over all connections of a hub. They take a permit before their blocking task; writes, `hello`
-/// and the snapshot of a `sub` do not, so a flood of feed queries cannot make them wait for a thread.
+/// The most change-feed queries (the queries of dependent subscriptions after a commit, and the queries of
+/// live aggregates after their interval) that run at once, over all connections of a hub. They take a
+/// permit before their blocking task; writes, `hello` and the snapshot of a `sub` or an `agg` do not, so a
+/// flood of feed queries cannot make them wait for a thread.
 /// Four is the number of readers that the database opens at start: SQLite runs that many WAL reads side
 /// by side, and the threads that are left serve the writes and the other connections. A connection that
 /// waits for a permit is slower; its commits wait in its channel, which `COMMIT_BUFFER` bounds.
@@ -290,6 +297,26 @@ struct Counters {
     sub_peak: AtomicUsize,
     queued_commits: AtomicUsize,
     peak_frames_per_send: AtomicUsize,
+    /// The live aggregate queries that ran (`Hub::aggregate_queries`).
+    aggregate_queries: AtomicU64,
+    /// The live aggregates of all connections that are dirty now (a query of one runs while it is dirty).
+    unsettled_aggregates: AtomicUsize,
+    /// Wakes `Hub::aggregates_settled` when `unsettled_aggregates` goes to 0.
+    settled: Notify,
+}
+
+impl Counters {
+    /// Counts one more dirty aggregate.
+    fn aggregate_dirty(&self) {
+        self.unsettled_aggregates.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Counts one dirty aggregate less (it ran, or it ended), and wakes the waiters at 0.
+    fn aggregate_settled(&self) {
+        if self.unsettled_aggregates.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.settled.notify_waiters();
+        }
+    }
 }
 
 /// What the change feed of dependent subscriptions did, summed over all connections of a hub, for
@@ -472,6 +499,30 @@ impl Hub {
             skipped_commits: self.counters.skipped_commits.load(Ordering::Relaxed),
             ahead_reads: self.counters.ahead_reads.load(Ordering::Relaxed),
             partly_ahead_reads: self.counters.partly_ahead_reads.load(Ordering::Relaxed),
+        }
+    }
+
+    /// The live aggregate queries that ran since the hub started (not the snapshots). A test seam.
+    #[must_use]
+    pub fn aggregate_queries(&self) -> u64 {
+        self.counters.aggregate_queries.load(Ordering::Relaxed)
+    }
+
+    /// Resolves when no aggregate of any connection is dirty or running. A test seam.
+    ///
+    /// An aggregate is dirty from the commit that changes it to the end of its next query; a query runs
+    /// only while its aggregate is dirty. A commit that a connection has not read from its channel yet has
+    /// made nothing dirty: wait for the commit's `commit` frame first.
+    pub async fn aggregates_settled(&self) {
+        loop {
+            let notified = self.counters.settled.notified();
+            let mut notified = std::pin::pin!(notified);
+            // Registered before the count is read, so a wake between the read and the wait is not lost.
+            notified.as_mut().enable();
+            if self.counters.unsettled_aggregates.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            notified.await;
         }
     }
 
@@ -885,6 +936,43 @@ struct LiveAggregate {
     groups: BTreeMap<GroupKey, BTreeMap<String, Scalar>>,
     /// The `seq` of the read transaction that gave `groups`. A commit at or below it needs no new query.
     synced_seq: u64,
+    /// A commit above `synced_seq` changed the collection or a dependency of its read rule: the next turn of
+    /// the loop after `last_run + Limits::aggregate_interval` queries the aggregate again. Set and cleared
+    /// only through `mark_dirty` and `clear_dirty`, which keep the hub's count of dirty aggregates.
+    dirty: bool,
+    /// When the last query of the aggregate (the snapshot, or a later run) ended.
+    last_run: tokio::time::Instant,
+    /// The hub's counters: the count of dirty aggregates.
+    counters: Arc<Counters>,
+}
+
+impl LiveAggregate {
+    fn mark_dirty(&mut self) {
+        if !self.dirty {
+            self.dirty = true;
+            self.counters.aggregate_dirty();
+        }
+    }
+
+    fn clear_dirty(&mut self) {
+        if self.dirty {
+            self.dirty = false;
+            self.counters.aggregate_settled();
+        }
+    }
+
+    /// When the aggregate is due to run again: `None` when it is not dirty, or when the time is past the
+    /// clock's range (it never runs then).
+    fn due(&self, interval: std::time::Duration) -> Option<tokio::time::Instant> {
+        if self.dirty { self.last_run.checked_add(interval) } else { None }
+    }
+}
+
+impl Drop for LiveAggregate {
+    /// An aggregate that ends dirty (`unsub`, an error, the end of the connection) leaves the count.
+    fn drop(&mut self) {
+        self.clear_dirty();
+    }
 }
 
 /// A client frame that came while the connection was busy, kept in arrival order.
@@ -1471,7 +1559,16 @@ impl Connection {
         let Some(session) = self.session.as_mut() else { return Vec::new() };
         let AggregateSnapshot { groups, seq } = snapshot;
         let held = groups.iter().map(|group| (GroupKey(group.key.clone()), group.values.clone())).collect();
-        let live = LiveAggregate { collection, filter, query, groups: held, synced_seq: seq };
+        let live = LiveAggregate {
+            collection,
+            filter,
+            query,
+            groups: held,
+            synced_seq: seq,
+            dirty: false,
+            last_run: tokio::time::Instant::now(),
+            counters: self.hub.counters.clone(),
+        };
         // Sizes and names only: the filter, the group keys and the values are the client's and the rows' data.
         tracing::debug!(
             collection = %live.collection,
@@ -1676,13 +1773,21 @@ impl Connection {
         let touched: BTreeSet<&CollectionName> = commit.changes.iter().map(|change| &change.collection).collect();
         // The collections whose read rule reads a touched collection: their subscriptions need a full
         // query. Only a connection with a queried subscription needs them.
+        // The same set marks the aggregates of those collections dirty.
         let queried = session.subscriptions.values().any(|subscription| matches!(subscription.tracking, Tracking::Queried { .. }));
-        let affected: BTreeSet<CollectionName> = if queried {
+        let affected: BTreeSet<CollectionName> = if queried || !session.aggregates.is_empty() {
             touched.iter().flat_map(|collection| database.schema().dependents_of(collection)).collect()
         } else {
             BTreeSet::new()
         };
-        let Session { user, subscriptions, .. } = &mut *session;
+        let Session { user, subscriptions, aggregates, .. } = &mut *session;
+        // No query here: an aggregate that the commit can change becomes dirty, and the task loop runs it
+        // when its interval has passed. A commit that its last query read already changes nothing.
+        for aggregate in aggregates.values_mut() {
+            if commit.seq > aggregate.synced_seq && (touched.contains(&aggregate.collection) || affected.contains(&aggregate.collection)) {
+                aggregate.mark_dirty();
+            }
+        }
         let mut out = Vec::new();
         let mut ended = Vec::new();
         for (id, subscription) in subscriptions.iter_mut() {
@@ -1742,6 +1847,108 @@ impl Connection {
         session.last_commit = commit.seq;
         out
     }
+
+    /// The time at which the first dirty aggregate is due to run again, or `None` when no aggregate is dirty.
+    fn next_aggregate_run(&self) -> Option<tokio::time::Instant> {
+        let interval = self.hub.limits.aggregate_interval;
+        self.session.as_ref()?.aggregates.values().filter_map(|aggregate| aggregate.due(interval)).min()
+    }
+
+    /// Queries each dirty aggregate whose interval has passed, one by one, inline (spec section 8.5), and
+    /// gives an `aggChange` for each one whose groups changed. The task loop calls it only when the
+    /// connection is not busy, and never between the frames of a commit: its frames are a batch of their
+    /// own, so a subscription's `change` frames and their `commit` frame stay together.
+    ///
+    /// A query that fails with a storage error (or whose task fails) sets `closing` and gives no frame, as
+    /// a change-feed query does. Any other failure (`too_many_groups`, `aggregate_overflow`) ends the
+    /// aggregate: it is removed, and an `error` frame with its id tells the client that its groups are stale.
+    async fn run_aggregates(&mut self) -> Vec<ServerMessage> {
+        let now = tokio::time::Instant::now();
+        let interval = self.hub.limits.aggregate_interval;
+        let database = self.hub.database.get().cloned();
+        let hub = self.hub.clone();
+        let (Some(session), Some(database)) = (self.session.as_mut(), database) else { return Vec::new() };
+        let due: Vec<String> = session
+            .aggregates
+            .iter()
+            .filter(|(_, aggregate)| aggregate.due(interval).is_some_and(|due| due <= now))
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut out = Vec::new();
+        for id in due {
+            let (user, last_commit) = (&session.user, session.last_commit);
+            let Some(aggregate) = session.aggregates.get_mut(&id) else { continue };
+            match rerun(&hub, &database, user, &id, aggregate, last_commit).await {
+                Ok(Some(frame)) => out.push(frame),
+                Ok(None) => {}
+                Err(Ended { code: "storage", .. }) => {
+                    self.closing = true;
+                    return Vec::new();
+                }
+                Err(Ended { code, message }) => {
+                    session.remove(&id);
+                    out.push(error(code, message, Some(id)));
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Queries a live aggregate again (a permit of the change feed's, `FEED_QUERY_PERMITS`), keeps the new
+/// groups, and gives the `aggChange` of the difference from the groups that the client holds, or `None`
+/// when no group changed. The frame's `seq` is the number of the query's read transaction, which becomes
+/// the aggregate's `synced_seq`.
+///
+/// The dirty mark is cleared only when the query read every commit that the connection has handled
+/// (`last_commit`). A commit that the connection reads after the query has a number above the query's, so
+/// it makes the aggregate dirty again: no commit is lost between a query and the next.
+///
+/// # Errors
+///
+/// `Ended` when the query fails: `storage` (also for closed permits or a failed task), or the code of the
+/// `QueryError` (`too_many_groups`, `aggregate_overflow`).
+async fn rerun(
+    hub: &Hub,
+    database: &Arc<Database>,
+    user: &User,
+    id: &str,
+    aggregate: &mut LiveAggregate,
+    last_commit: u64,
+) -> Result<Option<ServerMessage>, Ended> {
+    let collection = &aggregate.collection;
+    // The permit moves into the blocking task, so it is held exactly while the query runs, also when the
+    // connection's task ends meanwhile.
+    let Ok(permit) = hub.feed_permits.clone().acquire_owned().await else {
+        return Err(end_with(collection, "aggregate", "storage", "the change feed's permits are closed".to_string()));
+    };
+    hub.counters.aggregate_queries.fetch_add(1, Ordering::Relaxed);
+    let (database, user, run_collection, filter, query) =
+        (database.clone(), user.clone(), collection.clone(), aggregate.filter.clone(), aggregate.query.clone());
+    let result = blocking(move || {
+        let _permit = permit;
+        database.query_aggregate(&user, &run_collection, filter.as_ref(), &query)
+    })
+    .await;
+    let AggregateSnapshot { groups, seq } = match result {
+        Ok(Ok(snapshot)) => snapshot,
+        Ok(Err(failure)) => return Err(end_with(collection, "aggregate", failure.code(), failure.to_string())),
+        Err(failure) => return Err(end_with(collection, "aggregate", "storage", failure.to_string())),
+    };
+    let fresh: BTreeMap<GroupKey, BTreeMap<String, Scalar>> =
+        groups.iter().map(|group| (GroupKey(group.key.clone()), group.values.clone())).collect();
+    let deletes: Vec<Vec<Scalar>> = aggregate.groups.keys().filter(|key| !fresh.contains_key(*key)).map(|key| key.0.clone()).collect();
+    let upserts: Vec<Group> =
+        groups.into_iter().filter(|group| aggregate.groups.get(&GroupKey(group.key.clone())) != Some(&group.values)).collect();
+    // Sizes, names and numbers only: the keys and the values are the rows' data.
+    tracing::debug!(agg = %id, collection = %aggregate.collection, groups = fresh.len(), upserts = upserts.len(), deletes = deletes.len(), seq, "an aggregate ran");
+    aggregate.groups = fresh;
+    aggregate.synced_seq = aggregate.synced_seq.max(seq);
+    aggregate.last_run = tokio::time::Instant::now();
+    if seq >= last_commit {
+        aggregate.clear_dirty();
+    }
+    Ok((!upserts.is_empty() || !deletes.is_empty()).then(|| ServerMessage::AggChange { agg: id.to_string(), seq, upserts, deletes }))
 }
 
 /// The subscription that a change-feed query reads.
@@ -1974,6 +2181,8 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, _slot: SocketSlot) {
             None
         };
         let busy = connection.busy();
+        // The time of the first dirty aggregate's next query; it waits while the connection is busy.
+        let aggregate_due = connection.next_aggregate_run();
         let reading = connection.queued_frames.len() < frame_queue_bound;
         // While the frame queue is full the server chose not to read the socket: the idle time does not run
         // against the client then, and starts again from the moment the server reads again.
@@ -1999,6 +2208,11 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, _slot: SocketSlot) {
                     // The result is of the kind of the slot that made it: no other pair occurs.
                     _ => Vec::new(),
                 }
+            }
+            // Before the socket and the commits: a stream of commits that is always ready must not keep a
+            // due aggregate from its query.
+            () = tokio::time::sleep_until(aggregate_due.unwrap_or_else(tokio::time::Instant::now)), if aggregate_due.is_some() && !busy => {
+                connection.run_aggregates().await
             }
             frame = socket.next(), if reading => {
                 last_frame = tokio::time::Instant::now();

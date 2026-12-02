@@ -467,6 +467,52 @@ fn a_retention_of_0_days_is_a_usage_error_and_1_day_starts() {
 }
 
 #[test]
+fn a_negative_or_text_aggregate_interval_is_a_usage_error() {
+    let data = tempfile::tempdir().unwrap();
+    let flag = "--aggregate-interval-ms";
+    for bad in ["-1", "x", "0.5"] {
+        let output = serve_command(Path::new(EXAMPLE), data.path()).arg(format!("{flag}={bad}")).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{bad}: {stderr}");
+        assert!(stderr.contains(flag) && !stderr.contains("unexpected argument"), "{bad}: {stderr}");
+    }
+}
+
+/// Starts the example with `--aggregate-interval-ms <interval>`, makes alice's aggregate of the notes live,
+/// writes a note, and returns the client after the write's `commit` frame.
+async fn live_count_after_a_write(data: &Path, interval: &str) -> (Server, Client) {
+    let server = start_app_with(Path::new(EXAMPLE), data, &["--aggregate-interval-ms", interval]);
+    let mut alice = Client::connect(server.port(), "alice").await;
+    alice.send(json!({"t": "agg", "id": "a1", "collection": "notes/notes", "where": null, "measures": [{"fn": "count", "as": "n"}]})).await;
+    let snapshot = alice.next().await;
+    assert_eq!(snapshot["groups"], json!([{"key": [], "values": {"n": 0}}]), "{snapshot}");
+    let written = alice.write("w1", note("n1", "alice")).await;
+    assert_eq!(written["ok"], true, "{written}");
+    assert_eq!(alice.next().await, json!({"t": "commit", "seq": written["seq"]}));
+    (server, alice)
+}
+
+/// The hidden flag reaches the hub: with 0 the aggregate's change comes after the write; with an hour no
+/// change comes in a second (the default of 250 ms would send it).
+#[tokio::test]
+async fn the_aggregate_interval_flag_sets_the_time_between_the_queries_of_an_aggregate() {
+    let data = tempfile::tempdir().unwrap();
+    let (server, mut alice) = live_count_after_a_write(data.path(), "0").await;
+    let change = alice.next().await;
+    assert_eq!(
+        (change["t"].as_str(), change["upserts"].clone()),
+        (Some("aggChange"), json!([{"key": [], "values": {"n": 1}}])),
+        "{change}"
+    );
+    drop((alice, server));
+
+    let data = tempfile::tempdir().unwrap();
+    let (server, mut alice) = live_count_after_a_write(data.path(), "3600000").await;
+    alice.expect_none(std::time::Duration::from_secs(1)).await;
+    drop((alice, server));
+}
+
+#[test]
 fn serve_reports_a_server_ts_that_throws_at_load() {
     let app = example_copy();
     std::fs::write(app.path().join("packages/notes/server.ts"), "throw new Error('boom at load')\nexport default {}\n").unwrap();

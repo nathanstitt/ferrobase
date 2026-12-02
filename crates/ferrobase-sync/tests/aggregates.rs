@@ -1,14 +1,21 @@
-//! Aggregates on the wire, part 1 (protocol 2): the `agg` message and its first answer, `aggSnapshot`; the
+//! Aggregates on the wire (protocol 2). Part 1: the `agg` message and its first answer, `aggSnapshot`; the
 //! gating by the protocol version of the session; the limits; the id space that a `sub` shares; `unsub`.
-use std::time::Duration;
+//! Part 2: live aggregates: `aggChange` after commits, the bound of one query per interval, the end of an
+//! aggregate that passes a limit, and the order of the frames.
+//!
+//! The tests run on tokio's current-thread runtime: `TestServer::write_as` blocks that thread until the
+//! commit. No test waits for a time: a live test waits for an `aggChange` of a known number, or for the
+//! `commit` frame of the last write, then `Hub::aggregates_settled`, then a `ping` and its `pong`.
+use std::{collections::BTreeMap, time::Duration};
 
 use ferrobase_data::{Group, Hooks, HooksFactory, NoHooks, Scalar, User};
 use ferrobase_sync::{
     limits::{HubConfig, Limits},
     protocol::{AGGREGATE_PROTOCOL, ClientMessage, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, ServerMessage},
     server::{CLOSE_UNSUPPORTED_PROTOCOL, MAX_AGGREGATES, MAX_SUBSCRIPTIONS},
-    test_support::{Client, TestServer, start, start_with_config},
+    test_support::{Client, PROJECTS_SCHEMA, TestServer, start_with_aggregate_interval, start_with_config},
 };
+use futures_util::FutureExt;
 use serde_json::{Value, json};
 
 /// `items`: every user reads and writes every row; `secret` is readable by the row's owner only.
@@ -45,8 +52,14 @@ fn alice() -> User {
     User { id: "alice".into(), role: "member".into() }
 }
 
+/// A server whose aggregates run again only after an hour: the tests of part 1 see no `aggChange`.
 async fn serve() -> TestServer {
-    start(SCHEMA, no_hooks()).await
+    start_with_aggregate_interval(SCHEMA, no_hooks(), Duration::from_secs(3600)).await
+}
+
+/// A server whose dirty aggregates run again at the first free turn of their connection's loop.
+async fn serve_live() -> TestServer {
+    start_with_aggregate_interval(SCHEMA, no_hooks(), Duration::ZERO).await
 }
 
 fn item(id: &str, owner: &str, amount: i64) -> Value {
@@ -584,4 +597,412 @@ async fn an_agg_that_waits_when_its_connection_ends_leaves_no_wait_behind() {
     let (mut other, _) = connect_v(&server, 2, "alice").await;
     other.send(count_all("a1")).await;
     assert_eq!(other.next().await["t"], "aggSnapshot");
+}
+
+// ------------------------------------------------------------------------ part 2: live aggregates
+
+/// The groups that a client holds for one aggregate: an `aggSnapshot` replaces them, an `aggChange` upserts
+/// its groups and removes its deletes. The `seq` of the frames of one aggregate rises.
+#[derive(Debug, Default)]
+struct Held {
+    seq: u64,
+    groups: BTreeMap<String, Value>,
+}
+
+impl Held {
+    fn apply(&mut self, frame: &Value) {
+        let seq = frame["seq"].as_u64().expect("a seq");
+        match frame["t"].as_str() {
+            Some("aggSnapshot") => {
+                self.groups =
+                    frame["groups"].as_array().unwrap().iter().map(|group| (group["key"].to_string(), group["values"].clone())).collect();
+            }
+            Some("aggChange") => {
+                assert!(seq > self.seq, "the seq of an aggChange rises: {} then {frame}", self.seq);
+                for group in frame["upserts"].as_array().unwrap() {
+                    self.groups.insert(group["key"].to_string(), group["values"].clone());
+                }
+                for key in frame["deletes"].as_array().unwrap() {
+                    assert!(self.groups.remove(&key.to_string()).is_some(), "a delete of a group that the client holds: {frame}");
+                }
+            }
+            _ => panic!("not a frame of an aggregate: {frame}"),
+        }
+        self.seq = seq;
+    }
+
+    /// The groups as the JSON of a snapshot's `groups`, in the client's key order.
+    fn json(&self) -> BTreeMap<String, Value> {
+        self.groups.clone()
+    }
+}
+
+/// The groups of an `aggSnapshot` frame, keyed as `Held` keys them.
+fn groups_of(snapshot: &Value) -> BTreeMap<String, Value> {
+    assert_eq!(snapshot["t"], "aggSnapshot", "{snapshot}");
+    snapshot["groups"].as_array().unwrap().iter().map(|group| (group["key"].to_string(), group["values"].clone())).collect()
+}
+
+/// Sends `agg` and returns the groups of its snapshot as held groups.
+async fn start_agg(client: &mut Client, message: Value) -> Held {
+    client.send(message).await;
+    let snapshot = client.next().await;
+    let mut held = Held::default();
+    held.apply(&snapshot);
+    held
+}
+
+/// Waits, with a guard of 20 seconds, until no aggregate of the hub is dirty or running.
+async fn settled(server: &TestServer) {
+    tokio::time::timeout(Duration::from_secs(20), server.hub.aggregates_settled()).await.expect("the aggregates did not settle");
+}
+
+/// Reads frames until the `commit` frame of `seq`, then waits for the aggregates to settle, then sends a
+/// `ping` and reads until its `pong`. Returns every frame read before the `pong`, the commits included.
+async fn read_until_quiet(server: &TestServer, client: &mut Client, seq: u64) -> Vec<Value> {
+    let mut frames = Vec::new();
+    loop {
+        let frame = client.next().await;
+        let done = frame["t"] == "commit" && frame["seq"].as_u64() == Some(seq);
+        frames.push(frame);
+        if done {
+            break;
+        }
+    }
+    settled(server).await;
+    client.send(json!({"t": "ping"})).await;
+    loop {
+        let frame = client.next().await;
+        if frame == json!({"t": "pong"}) {
+            return frames;
+        }
+        frames.push(frame);
+    }
+}
+
+/// The `aggChange` frames of `frames`.
+fn changes(frames: &[Value]) -> Vec<&Value> {
+    frames.iter().filter(|frame| frame["t"] == "aggChange").collect()
+}
+
+fn update_item(id: &str, set: Value) -> Value {
+    json!({"op": "update", "collection": "notes/items", "id": id, "set": set})
+}
+
+fn delete_item(id: &str) -> Value {
+    json!({"op": "delete", "collection": "notes/items", "id": id})
+}
+
+fn by_owner(id: &str) -> Value {
+    agg(id, json!(["owner"]), json!([{"fn": "count", "as": "n"}, {"fn": "sum", "field": "amount", "as": "total"}]))
+}
+
+/// The client's groups equal a fresh query: the snapshot of a new `agg` with the same request.
+async fn assert_fresh(client: &mut Client, held: &Held, request: Value) {
+    client.send(request).await;
+    assert_eq!(held.json(), groups_of(&client.next().await), "the client's groups and a fresh query");
+}
+
+/// An insert, an update and a delete each give one `aggChange` with the groups that changed: a new group,
+/// a group whose values changed, the key of a group that emptied. The frame comes after the commit's
+/// `commit` frame, with the number of the query, which reads that commit.
+#[tokio::test]
+async fn insert_update_and_delete_give_the_groups_that_changed() {
+    let server = serve_live().await;
+    server.write_as(&alice(), json!([item("i1", "alice", 5), item("i2", "alice", 7), item("i3", "bob", 1)])).unwrap();
+    let (mut client, _) = connect_v(&server, 2, "alice").await;
+    let mut held = start_agg(&mut client, by_owner("a1")).await;
+
+    let cases = [
+        (json!([item("i4", "carol", 3)]), json!([{"key": ["carol"], "values": {"n": 1, "total": 3}}]), json!([])),
+        (json!([update_item("i1", json!({"amount": 10}))]), json!([{"key": ["alice"], "values": {"n": 2, "total": 17}}]), json!([])),
+        (json!([delete_item("i3")]), json!([]), json!([["bob"]])),
+        (
+            json!([update_item("i4", json!({"owner": "dave"})), item("i5", "alice", 1)]),
+            json!([{"key": ["alice"], "values": {"n": 3, "total": 18}}, {"key": ["dave"], "values": {"n": 1, "total": 3}}]),
+            json!([["carol"]]),
+        ),
+    ];
+    for (ops, upserts, deletes) in cases {
+        let seq = server.write_as(&alice(), ops.clone()).unwrap();
+        assert_eq!(client.next().await, json!({"t": "commit", "seq": seq}), "{ops}");
+        let change = client.next().await;
+        assert_eq!(change, json!({"t": "aggChange", "agg": "a1", "seq": seq, "upserts": upserts, "deletes": deletes}), "{ops}");
+        held.apply(&change);
+    }
+    assert_fresh(&mut client, &held, by_owner("fresh")).await;
+}
+
+/// A commit that changes rows but no group's values runs the query and sends nothing; so does a commit of a
+/// field that the aggregate does not read. A commit of another collection runs no query.
+#[tokio::test]
+async fn a_change_that_changes_no_group_gives_no_frame() {
+    let server = serve_live().await;
+    server.write_as(&alice(), json!([item("i1", "alice", 5), item("i2", "bob", 5)])).unwrap();
+    let (mut client, _) = connect_v(&server, 2, "alice").await;
+    let held = start_agg(&mut client, by_owner("a1")).await;
+    // The title is not grouped or measured; the swap of the owners of two rows of the same amount keeps
+    // each group's values.
+    for ops in [
+        json!([update_item("i1", json!({"title": "other"}))]),
+        json!([update_item("i1", json!({"owner": "bob"})), update_item("i2", json!({"owner": "alice"}))]),
+    ] {
+        let runs = server.hub.aggregate_queries();
+        let seq = server.write_as(&alice(), ops.clone()).unwrap();
+        assert_eq!(read_until_quiet(&server, &mut client, seq).await, [json!({"t": "commit", "seq": seq})], "{ops}");
+        assert_eq!(server.hub.aggregate_queries(), runs + 1, "the commit made the aggregate run once: {ops}");
+    }
+    let runs = server.hub.aggregate_queries();
+    let seq =
+        server.write_as(&alice(), json!([{"op": "insert", "collection": "notes/drafts", "row": {"id": "d1", "owner": "alice"}}])).unwrap();
+    assert_eq!(read_until_quiet(&server, &mut client, seq).await, [json!({"t": "commit", "seq": seq})]);
+    assert_eq!(server.hub.aggregate_queries(), runs, "no query for a commit of another collection");
+    assert_fresh(&mut client, &held, by_owner("fresh")).await;
+}
+
+/// The bound: with an interval of an hour, 1000 commits after the snapshot run no live query. With an
+/// interval of 0 the change comes (the test above).
+#[tokio::test]
+async fn with_an_interval_of_an_hour_1000_commits_run_no_query() {
+    let server = serve().await;
+    let (mut client, _) = connect_v(&server, 2, "alice").await;
+    start_agg(&mut client, count_all("a1")).await;
+    let mut last = 0;
+    for index in 0..1000 {
+        last = server.write_as(&alice(), json!([item(&format!("i{index}"), "alice", 1)])).unwrap();
+    }
+    loop {
+        let frame = client.next().await;
+        assert_eq!(frame["t"], "commit", "{frame}");
+        if frame["seq"].as_u64() == Some(last) {
+            break;
+        }
+    }
+    client.send(json!({"t": "ping"})).await;
+    assert_eq!(client.next().await, json!({"t": "pong"}));
+    assert_eq!(server.hub.aggregate_queries(), 0);
+    assert!(server.hub.aggregates_settled().now_or_never().is_none(), "the aggregate is dirty");
+}
+
+/// A sum that passes the largest exact int after a commit ends the live aggregate with `aggregate_overflow`
+/// and its id; the id and the place are free after it.
+#[tokio::test]
+async fn a_live_sum_past_the_largest_exact_int_ends_the_aggregate() {
+    let server = serve_live().await;
+    server.write_as(&alice(), json!([item("i1", "alice", MAX_INT)])).unwrap();
+    let (mut client, _) = connect_v(&server, 2, "alice").await;
+    start_agg(&mut client, agg("a1", Value::Null, json!([{"fn": "sum", "field": "amount", "as": "total"}]))).await;
+    let seq = server.write_as(&alice(), json!([item("i2", "alice", 1)])).unwrap();
+    assert_eq!(client.next().await, json!({"t": "commit", "seq": seq}));
+    let ended = client.next().await;
+    assert_eq!(
+        (ended["t"].as_str(), ended["code"].as_str(), ended["id"].as_str()),
+        (Some("error"), Some("aggregate_overflow"), Some("a1")),
+        "{ended}"
+    );
+    settled(&server).await;
+    // The aggregate is gone: a later commit sends nothing for it, and its id is free.
+    let seq = server.write_as(&alice(), json!([item("i3", "alice", 1)])).unwrap();
+    assert_eq!(read_until_quiet(&server, &mut client, seq).await, [json!({"t": "commit", "seq": seq})]);
+    client.send(count_all("a1")).await;
+    assert_eq!(client.next().await["groups"], json!([{"key": [], "values": {"n": 3}}]));
+}
+
+/// A live aggregate that grows past 1000 groups ends with `too_many_groups` and its id.
+#[tokio::test]
+async fn a_live_aggregate_past_1000_groups_ends_with_too_many_groups() {
+    let server = serve_live().await;
+    for chunk in 0..5 {
+        let ops: Vec<Value> =
+            (0..200).map(|index| item(&format!("i{chunk}-{index}"), &format!("o{:04}", chunk * 200 + index), 1)).collect();
+        server.write_as(&alice(), Value::Array(ops)).unwrap();
+    }
+    let (mut client, _) = connect_v(&server, 2, "alice").await;
+    let held = start_agg(&mut client, agg("a1", json!(["owner"]), json!([{"fn": "count", "as": "n"}]))).await;
+    assert_eq!(held.groups.len(), 1000);
+    let seq = server.write_as(&alice(), json!([item("x", "o9999", 1)])).unwrap();
+    assert_eq!(client.next().await, json!({"t": "commit", "seq": seq}));
+    let ended = client.next().await;
+    assert_eq!((ended["code"].as_str(), ended["id"].as_str()), (Some("too_many_groups"), Some("a1")), "{ended}");
+    settled(&server).await;
+}
+
+/// A dependency of an `exists` rule: a change of `members` changes which notes the user may read, so it
+/// changes the aggregate of `notes`. A cascade and a `setNull` of one commit change it too.
+#[tokio::test]
+async fn a_change_of_a_dependency_of_an_exists_rule_changes_the_aggregate() {
+    let server = start_with_aggregate_interval(PROJECTS_SCHEMA, no_hooks(), Duration::ZERO).await;
+    server.add_user_with_role("carol", "admin");
+    let carol = User { id: "carol".into(), role: "admin".into() };
+    let insert = |collection: &str, row: Value| json!({"op": "insert", "collection": collection, "row": row});
+    let note = |id: &str, project: &str, origin: Value| {
+        insert("notes/notes", json!({"id": id, "project": project, "title": id, "owner": "carol", "origin": origin}))
+    };
+    let member = |id: &str, project: &str, user: &str| insert("notes/members", json!({"id": id, "project": project, "user": user}));
+    server
+        .write_as(
+            &carol,
+            json!([
+                insert("notes/projects", json!({"id": "p1", "name": null})),
+                insert("notes/projects", json!({"id": "p2", "name": null}))
+            ]),
+        )
+        .unwrap();
+    server.write_as(&carol, json!([member("c1", "p1", "carol"), member("c2", "p2", "carol"), member("a1", "p1", "alice")])).unwrap();
+    server.write_as(&carol, json!([note("n1", "p1", Value::Null), note("n2", "p1", json!("p2")), note("n3", "p2", Value::Null)])).unwrap();
+
+    let (mut client, _) = connect_v(&server, 2, "alice").await;
+    let request = |id: &str, field: &str| json!({"t": "agg", "id": id, "collection": "notes/notes", "where": null, "groupBy": [field], "measures": [{"fn": "count", "as": "n"}]});
+    let mut by_project = start_agg(&mut client, request("project", "project")).await;
+    let mut by_origin = start_agg(&mut client, request("origin", "origin")).await;
+    assert_eq!(by_project.json(), groups_of(&json!({"t": "aggSnapshot", "groups": [{"key": ["p1"], "values": {"n": 2}}]})));
+
+    // A membership: alice may read the notes of p2 now. No note changed.
+    let seq = server.write_as(&carol, json!([member("a2", "p2", "alice")])).unwrap();
+    for frame in read_until_quiet(&server, &mut client, seq).await.iter().filter(|frame| frame["t"] == "aggChange") {
+        match frame["agg"].as_str() {
+            Some("project") => by_project.apply(frame),
+            _ => by_origin.apply(frame),
+        }
+    }
+    assert_eq!(
+        by_project.json(),
+        groups_of(&json!({"t": "aggSnapshot", "groups": [{"key": ["p1"], "values": {"n": 2}}, {"key": ["p2"], "values": {"n": 1}}]}))
+    );
+    // The delete of p2 cascades to its notes and members, and sets `origin` of n2 to null.
+    let seq = server.write_as(&carol, json!([{"op": "delete", "collection": "notes/projects", "id": "p2"}])).unwrap();
+    for frame in read_until_quiet(&server, &mut client, seq).await.iter().filter(|frame| frame["t"] == "aggChange") {
+        match frame["agg"].as_str() {
+            Some("project") => by_project.apply(frame),
+            _ => by_origin.apply(frame),
+        }
+    }
+    assert_eq!(by_project.json(), groups_of(&json!({"t": "aggSnapshot", "groups": [{"key": ["p1"], "values": {"n": 2}}]})));
+    assert_eq!(by_origin.json(), groups_of(&json!({"t": "aggSnapshot", "groups": [{"key": [null], "values": {"n": 2}}]})));
+    // Alice leaves p1: she may read no note.
+    let seq = server.write_as(&carol, json!([{"op": "delete", "collection": "notes/members", "id": "a1"}])).unwrap();
+    for frame in read_until_quiet(&server, &mut client, seq).await.iter().filter(|frame| frame["t"] == "aggChange") {
+        match frame["agg"].as_str() {
+            Some("project") => by_project.apply(frame),
+            _ => by_origin.apply(frame),
+        }
+    }
+    assert!(by_project.groups.is_empty() && by_origin.groups.is_empty(), "{by_project:?} {by_origin:?}");
+    assert_fresh(&mut client, &by_project, request("fresh1", "project")).await;
+    assert_fresh(&mut client, &by_origin, request("fresh2", "origin")).await;
+}
+
+/// The connection runs an aggregate only when it is not busy: a commit that comes while a `sub` waits is
+/// handled after the answer, and a `sub` that waits behind it in the queue is answered before the aggregate
+/// (dirty by then) runs. So no `aggChange` comes between an answer and the frames it waits for.
+#[tokio::test]
+async fn a_dirty_aggregate_runs_after_the_pending_sub_is_answered() {
+    let server = serve_live().await;
+    server.write_as(&alice(), json!([item("i1", "alice", 5)])).unwrap();
+    let (mut client, _) = connect_v(&server, 2, "alice").await;
+    let mut held = start_agg(&mut client, count_all("a1")).await;
+    let permits = server.hub.hold_sub_permits().await;
+    client.send(sub("s1")).await;
+    until("the sub waits for its permit", || server.hub.sub_queries().waiting == 1).await;
+    let seq = server.write_as(&alice(), json!([item("i2", "alice", 6)])).unwrap();
+    until("the commit is queued", || server.hub.sub_queries().queued_commits == 1).await;
+    client.send(sub("s2")).await;
+    client.send(json!({"t": "ping"})).await;
+    assert_eq!(client.next().await, json!({"t": "pong"}));
+    assert_eq!(server.hub.aggregate_queries(), 0, "nothing ran while the sub waits");
+    drop(permits);
+    let kinds =
+        |frame: &Value| (frame["t"].as_str().unwrap().to_string(), frame["sub"].as_str().or(frame["agg"].as_str()).map(str::to_string));
+    let mut frames = Vec::new();
+    for _ in 0..4 {
+        frames.push(client.next().await);
+    }
+    assert_eq!(
+        frames.iter().map(kinds).collect::<Vec<_>>(),
+        [
+            ("snapshot".to_string(), Some("s1".to_string())),
+            ("commit".to_string(), None),
+            ("snapshot".to_string(), Some("s2".to_string())),
+            ("aggChange".to_string(), Some("a1".to_string())),
+        ],
+        "{frames:?}"
+    );
+    assert_eq!(frames[1], json!({"t": "commit", "seq": seq}));
+    held.apply(&frames[3]);
+    assert_eq!(held.groups.values().next(), Some(&json!({"n": 2})));
+}
+
+/// The frames of one commit for a subscription (its `change` frames, then its `commit` frame) are never cut
+/// by an `aggChange`: the aggregate's frame comes after the `commit` frame.
+#[tokio::test]
+async fn an_agg_change_comes_after_the_commit_frame_of_the_commit() {
+    let server = serve_live().await;
+    let (mut client, _) = connect_v(&server, 2, "alice").await;
+    client.send(sub("s1")).await;
+    assert_eq!(client.next().await["t"], "snapshot");
+    start_agg(&mut client, count_all("a1")).await;
+    let seq = server.write_as(&alice(), json!([item("i1", "alice", 1), item("i2", "bob", 2)])).unwrap();
+    let frames = read_until_quiet(&server, &mut client, seq).await;
+    let kinds: Vec<&str> = frames.iter().map(|frame| frame["t"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["change", "change", "commit", "aggChange"], "{frames:?}");
+    assert_eq!(frames[3]["seq"].as_u64(), Some(seq));
+}
+
+/// `unsub` of a dirty aggregate removes it and its dirty mark; a closed connection does the same.
+#[tokio::test]
+async fn unsub_and_a_closed_connection_end_a_dirty_aggregate() {
+    let server = serve().await;
+    let (mut client, _) = connect_v(&server, 2, "alice").await;
+    start_agg(&mut client, count_all("a1")).await;
+    let seq = server.write_as(&alice(), json!([item("i1", "alice", 1)])).unwrap();
+    assert_eq!(client.next().await, json!({"t": "commit", "seq": seq}));
+    assert!(server.hub.aggregates_settled().now_or_never().is_none(), "the aggregate is dirty");
+    client.send(json!({"t": "unsub", "id": "a1"})).await;
+    client.send(json!({"t": "ping"})).await;
+    assert_eq!(client.next().await, json!({"t": "pong"}));
+    assert!(server.hub.aggregates_settled().now_or_never().is_some(), "unsub removed the dirty aggregate");
+
+    start_agg(&mut client, count_all("a2")).await;
+    let seq = server.write_as(&alice(), json!([item("i2", "alice", 1)])).unwrap();
+    assert_eq!(client.next().await, json!({"t": "commit", "seq": seq}));
+    assert!(server.hub.aggregates_settled().now_or_never().is_none(), "the aggregate is dirty");
+    drop(client);
+    until("the connection ends", || server.hub.connection_count() == 0).await;
+    settled(&server).await;
+}
+
+/// The result after a burst of commits that come while queries run: when the stream is quiet, the
+/// client's groups equal a fresh query, and the numbers of the `aggChange` frames rise.
+#[tokio::test]
+async fn after_a_burst_of_commits_the_groups_equal_a_fresh_query() {
+    let server = serve_live().await;
+    let (mut client, _) = connect_v(&server, 2, "alice").await;
+    let mut held = start_agg(&mut client, by_owner("a1")).await;
+    let owners = ["alice", "bob", "carol", "dave"];
+    let mut last = 0;
+    for index in 0..80_usize {
+        let id = format!("i{}", index % 20);
+        let owner = owners[index % owners.len()];
+        let amount = i64::try_from(index).unwrap() - 30;
+        let ops = match index % 3 {
+            0 => json!([delete_item(&id), item(&id, owner, amount)]),
+            1 => json!([update_item(&id, json!({"amount": amount, "owner": owners[(index + 1) % owners.len()]}))]),
+            _ => json!([delete_item(&id)]),
+        };
+        // Some writes fail (an update or a delete of a row that is gone); the others commit.
+        if let Ok(seq) = server.write_as(&alice(), ops) {
+            last = seq;
+        } else {
+            let seq = server.write_as(&alice(), json!([item(&id, owner, amount)])).unwrap();
+            last = seq;
+        }
+        if index % 7 == 0 {
+            // Let the connection read some of the commits now, so that later ones come while it queries.
+            tokio::task::yield_now().await;
+        }
+    }
+    for frame in changes(&read_until_quiet(&server, &mut client, last).await) {
+        held.apply(frame);
+    }
+    assert_fresh(&mut client, &held, by_owner("fresh")).await;
 }
