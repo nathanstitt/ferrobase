@@ -544,13 +544,18 @@ export function connect(options: ConnectOptions): Connection {
         })
     }
 
-    // The server's close codes (spec section 13): 4001, the protocol is not served, stops the connection for
-    // good (an `unsupported_protocol` error frame comes before it, and has stopped it already). 1009 and the
+    // The server's close codes (spec section 13): 4001, the protocol is not served, and 4002, the user is not
+    // known, stop the connection for good (an `unsupported_protocol` or `unknown_user` error frame comes
+    // before it, and has stopped it already). 1009 and the
     // frame that caused it: see `failRefusedFrame`. Every other code, 1013 and 4000 too, is a reconnect.
     function handleClose(code?: number) {
         stopKeepalive()
         if (code === 4001) {
             failPermanently(new FerrobaseError('unsupported_protocol', 'The server closed the connection: it does not serve this protocol version'))
+            return
+        }
+        if (code === 4002) {
+            failPermanently(new FerrobaseError('unknown_user', 'The server closed the connection: it does not know this user'))
             return
         }
         if (code === 1009) {

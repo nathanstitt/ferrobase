@@ -4,8 +4,9 @@ use std::time::{Duration, Instant};
 
 use ferrobase_data::{Hooks, HooksFactory, NoHooks, UserId};
 use ferrobase_sync::{
-    limits::{AllowedOrigin, HubConfig, Limits, OriginError},
-    server::{CLOSE_FRAME_TOO_LARGE, CLOSE_IDLE, CLOSE_TRY_AGAIN},
+    limits::{AllowedOrigin, HubConfig, Limits, OriginError, PRE_HELLO_TIMEOUT},
+    protocol::MAX_ID_BYTES,
+    server::{CLOSE_FRAME_TOO_LARGE, CLOSE_IDLE, CLOSE_TRY_AGAIN, CLOSE_UNKNOWN_USER},
     test_support::{Client, TestServer, start_with_config},
 };
 use serde_json::{Value, json};
@@ -344,28 +345,104 @@ async fn a_frame_that_waited_while_the_connection_was_busy_counts_before_the_idl
 }
 
 #[tokio::test]
-async fn a_socket_with_no_valid_hello_is_closed_by_the_idle_time_also_when_it_sends_frames() {
-    let limits = Limits { idle_timeout: Duration::from_millis(300), ..Limits::default() };
+async fn a_socket_with_no_valid_hello_is_closed_after_the_pre_hello_time_also_when_it_sends_frames() {
+    assert_eq!(PRE_HELLO_TIMEOUT, Duration::from_secs(10));
+    // The idle time is long: the close comes from the pre-hello time.
+    let limits = Limits { pre_hello_timeout: Duration::from_millis(300), idle_timeout: Duration::from_secs(60), ..Limits::default() };
     let server = serve(limits).await;
     // Never sends anything.
     let mut silent = Client::connect_raw(server.port).await;
-    assert_eq!(silent.read_close().await.map(|(code, _)| code), Some(CLOSE_IDLE));
-    // A hello that is refused (an unknown user) leaves the socket without a session.
+    assert_eq!(silent.read_close().await, Some((CLOSE_IDLE, "no_hello".to_string())));
+    // Frames that are no hello do not move the time. The bucket is empty soon, so most get rate_limited.
+    let mut noisy = Client::connect_raw(server.port).await;
+    let mut closed = None;
+    for _ in 0..400 {
+        noisy.send_text("noise".into()).await;
+        if let Ok(close) = tokio::time::timeout(Duration::from_millis(25), noisy.read_close()).await {
+            closed = Some(close);
+            break;
+        }
+    }
+    assert_eq!(closed.flatten().map(|(code, _)| code), Some(CLOSE_IDLE), "the noise kept the socket open");
+    // A connection with a session is not bound by the pre-hello time.
+    let mut ready = Client::connect(server.port, "alice").await;
+    ready.listen(Duration::from_millis(600)).await;
+    assert_eq!(ready.next_ping().await, json!({"t": "pong"}));
+}
+
+#[tokio::test]
+async fn an_unknown_user_gets_the_error_and_then_close_4002_at_once() {
+    // The pre-hello time and the idle time are long: the close comes from the refusal.
+    let server = serve(Limits::default()).await;
     let mut refused = Client::connect_raw(server.port).await;
     refused.send(json!({"t": "hello", "protocol": 1, "userId": "nobody"})).await;
     assert_eq!(refused.next().await["code"], "unknown_user");
-    assert_eq!(refused.read_close().await.map(|(code, _)| code), Some(CLOSE_IDLE));
-    // Frames that are no hello do not move the time: the socket closes 300 ms after it opened.
-    let mut noisy = Client::connect_raw(server.port).await;
-    let started = Instant::now();
-    let closed = loop {
-        noisy.send_text("noise".into()).await;
-        if let Ok(closed) = tokio::time::timeout(Duration::from_millis(50), noisy.read_close()).await {
-            break closed;
-        }
-        assert!(started.elapsed() < Duration::from_millis(1_500), "the noise kept the socket open");
-    };
-    assert_eq!(closed.map(|(code, _)| code), Some(CLOSE_IDLE));
+    assert_eq!(refused.read_close().await, Some((CLOSE_UNKNOWN_USER, "unknown_user".to_string())));
+    until("the socket is gone", || server.hub.open_sockets() == 0).await;
+}
+
+#[tokio::test]
+async fn before_hello_every_message_takes_a_token_also_ping_and_unsub() {
+    let server = serve(Limits { rate_per_second: 0, rate_burst: 4, ..Limits::default() }).await;
+    let mut client = Client::connect_raw(server.port).await;
+    client.send(json!({"t": "ping"})).await;
+    client.send(json!({"t": "unsub", "id": "s1"})).await;
+    client.send(json!({"t": "ping"})).await;
+    client.send(json!({"t": "unsub", "id": "s2"})).await;
+    for _ in 0..4 {
+        assert_eq!(client.next().await["code"], "not_ready");
+    }
+    client.send(json!({"t": "ping"})).await;
+    client.send(json!({"t": "unsub", "id": "s3"})).await;
+    client.send(json!({"t": "hello", "protocol": 1, "userId": "alice"})).await;
+    for _ in 0..3 {
+        assert_eq!(client.next().await["code"], "rate_limited");
+    }
+}
+
+#[tokio::test]
+async fn an_id_longer_than_128_bytes_is_invalid_message_and_is_not_echoed() {
+    assert_eq!(MAX_ID_BYTES, 128);
+    let server = serve(Limits::default()).await;
+    let (long, fits) = ("x".repeat(MAX_ID_BYTES + 1), "y".repeat(MAX_ID_BYTES));
+    // Before hello.
+    let mut raw = Client::connect_raw(server.port).await;
+    raw.send(json!({"t": "unsub", "id": long})).await;
+    let answer = raw.next().await;
+    assert_eq!((answer["code"].as_str(), answer.get("id")), (Some("invalid_message"), None), "{answer}");
+    raw.send(json!({"t": "sub", "id": fits, "collection": "notes/notes", "where": null})).await;
+    assert_eq!(raw.next().await, json!({"t": "error", "code": "not_ready", "message": "send hello first", "id": fits}));
+    // After hello: sub, unsub, write, and a frame that does not parse.
+    let mut client = Client::connect(server.port, "alice").await;
+    let frames = [
+        json!({"t": "sub", "id": long, "collection": "notes/notes", "where": null}),
+        json!({"t": "unsub", "id": long}),
+        json!({"t": "write", "id": long, "key": "0123456789abcdef", "ops": []}),
+        json!({"t": "sub", "id": long, "collection": "notes/notes", "where": null, "nope": 1}),
+    ];
+    for frame in frames {
+        client.send(frame.clone()).await;
+        let answer = client.next().await;
+        assert_eq!(
+            (answer["t"].as_str(), answer["code"].as_str(), answer.get("id")),
+            (Some("error"), Some("invalid_message"), None),
+            "{frame}: {answer}"
+        );
+        assert!(!answer.to_string().contains(&long), "{answer}");
+    }
+    // An id of 128 bytes is echoed.
+    client.send(json!({"t": "sub", "id": fits, "collection": "notes/nothing", "where": null})).await;
+    assert_eq!(client.next().await["id"], json!(fits));
+}
+
+#[tokio::test]
+async fn a_rate_limited_frame_with_a_long_id_is_not_echoed() {
+    let server = serve(Limits { rate_per_second: 0, rate_burst: 1, ..Limits::default() }).await;
+    let mut client = Client::connect(server.port, "alice").await;
+    let long = "x".repeat(MAX_ID_BYTES + 1);
+    client.send(json!({"t": "write", "id": long, "key": "0123456789abcdef", "ops": []})).await;
+    let answer = client.next().await;
+    assert_eq!((answer["t"].as_str(), answer["code"].as_str(), answer.get("id")), (Some("error"), Some("rate_limited"), None), "{answer}");
 }
 
 // ---- a slow client ----

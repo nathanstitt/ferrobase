@@ -25,9 +25,14 @@ pub const RATE_BURST: u32 = 200;
 pub const PING_INTERVAL: Duration = Duration::from_secs(30);
 
 /// A connection that sent no frame for this long is closed with 4000. A WebSocket pong counts as a
-/// frame. A connection that has sent no valid `hello` this long after it opened is closed too, whatever it
-/// sent meanwhile.
+/// frame. Before a valid `hello`, [`PRE_HELLO_TIMEOUT`] applies instead.
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(75);
+
+/// A socket that has sent no valid `hello` this long after it opened is closed with 4000 (reason
+/// `no_hello`), whatever it sent meanwhile. A client sends `hello` at once, so this is far longer than a
+/// real client needs, and far shorter than the idle time: a socket with no user costs a place of the
+/// total limit.
+pub const PRE_HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// What a hub bounds. `Limits::default()` has the values of the spec; the binary changes the two
 /// connection limits, and only tests change the others.
@@ -47,6 +52,8 @@ pub struct Limits {
     pub ping_interval: Duration,
     /// The silence after which a connection closes ([`IDLE_TIMEOUT`]).
     pub idle_timeout: Duration,
+    /// The time from its open in which a socket must send a valid `hello` ([`PRE_HELLO_TIMEOUT`]).
+    pub pre_hello_timeout: Duration,
     /// The commits that one connection's channel holds ([`crate::server::COMMIT_BUFFER`]).
     pub commit_buffer: usize,
     /// The change-feed queries that run at once ([`crate::server::FEED_QUERY_PERMITS`]).
@@ -65,6 +72,7 @@ impl Default for Limits {
             rate_burst: RATE_BURST,
             ping_interval: PING_INTERVAL,
             idle_timeout: IDLE_TIMEOUT,
+            pre_hello_timeout: PRE_HELLO_TIMEOUT,
             commit_buffer: crate::server::COMMIT_BUFFER,
             feed_queries: crate::server::FEED_QUERY_PERMITS,
             sub_queries: crate::server::SUB_QUERY_PERMITS,

@@ -775,12 +775,15 @@ async fn hello_error(client: &mut Client, user: &str) -> Value {
 }
 
 #[tokio::test]
-async fn a_hello_from_an_unknown_user_gets_unknown_user_and_the_connection_stays_not_ready() {
+async fn a_hello_from_an_unknown_user_gets_unknown_user_and_the_socket_closes() {
     let server = serve().await;
     let mut client = Client::connect_raw(server.port).await;
     let error = hello_error(&mut client, "mallory").await;
     assert_eq!((error["t"].as_str(), error["code"].as_str()), (Some("error"), Some("unknown_user")), "{error}");
     assert_eq!(server.hub.connection_count(), 0);
+    assert_eq!(client.read_close().await.map(|(code, _)| code), Some(ferrobase_sync::server::CLOSE_UNKNOWN_USER));
+    // Before a hello, the other messages are not_ready.
+    let mut client = Client::connect_raw(server.port).await;
     client.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes"})).await;
     let error = client.next().await;
     assert_eq!((error["code"].as_str(), error["id"].as_str()), (Some("not_ready"), Some("s1")), "{error}");

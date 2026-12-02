@@ -43,8 +43,8 @@ use crate::{
     limits::{AllowedOrigin, HubConfig, Limits, TokenBucket},
     matching::{changed_ids, diff, event_for, fingerprint, id_of},
     protocol::{
-        ClientMessage, ErrorBody, Event, HelloProtocol, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, ServerMessage, Supported, UntilValue,
-        WireLimits, collection_name, hello_protocol, parse_failure, rate_limited,
+        ClientMessage, ErrorBody, Event, HelloProtocol, MAX_ID_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, ServerMessage, Supported,
+        UntilValue, WireLimits, collection_name, hello_protocol, parse_failure, rate_limited,
     },
 };
 
@@ -60,8 +60,13 @@ pub const CLOSE_FRAME_TOO_LARGE: u16 = 1009;
 /// connection, because it did not take its commits). A client reconnects with its back-off.
 pub const CLOSE_TRY_AGAIN: u16 = 1013;
 
-/// The close code of a connection that sent no frame for the idle time. A client reconnects.
+/// The close code of a connection that sent no frame for the idle time, or no valid `hello` in the
+/// pre-hello time. A client reconnects.
 pub const CLOSE_IDLE: u16 = 4000;
+
+/// The close code after an `unknown_user` error: the server does not know the user of the `hello`. A client
+/// stops: it does not reconnect.
+pub const CLOSE_UNKNOWN_USER: u16 = 4002;
 
 /// The text that starts the input of the session fingerprint; a change of the fingerprint's input is a new tag.
 const SESSION_TAG: &[u8] = b"ferrobase-session-1";
@@ -767,9 +772,17 @@ impl Connection {
                 return vec![parse_failure(text, &parse_error)];
             }
         };
-        // `unsub` and `ping` are never refused: a client can always lower its load and show that it is alive.
-        if !matches!(message, ClientMessage::Unsub { .. } | ClientMessage::Ping {}) && !self.take_token() {
+        // After `hello`, `unsub` and `ping` are never refused: a client can always lower its load and show
+        // that it is alive. Before `hello` every message takes a token, so a refused frame is never free work.
+        let free = self.session.is_some() && matches!(message, ClientMessage::Unsub { .. } | ClientMessage::Ping {});
+        if !free && !self.take_token() {
             return vec![self.refuse_rate(text)];
+        }
+        if let ClientMessage::Sub { id, .. } | ClientMessage::Unsub { id } | ClientMessage::Write { id, .. } = &message
+            && id.len() > MAX_ID_BYTES
+        {
+            record_failure("invalid_message", "an id that is too long");
+            return vec![error("invalid_message", format!("an id has at most {MAX_ID_BYTES} bytes"), None)];
         }
         if self.session.is_none() && !matches!(message, ClientMessage::Hello { .. }) {
             let id = match &message {
@@ -851,6 +864,8 @@ impl Connection {
             Ok(Some(user)) => user,
             Ok(None) => {
                 tracing::debug!(user.id = %user_id, code = "unknown_user", "refused");
+                // The client stops at this error; the socket has nothing more to do.
+                self.close_with = Some((CLOSE_UNKNOWN_USER, "unknown_user"));
                 return vec![error("unknown_user", format!("unknown user \"{}\"", shown(user_id.as_str())), None)];
             }
             Err(message) => {
@@ -1395,14 +1410,17 @@ async fn serve(mut socket: WebSocket, hub: Arc<Hub>, id: u64, _slot: SocketSlot)
     pings.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_frame = opened;
     loop {
-        // A connection with no session must send its `hello` within the idle time of its opening, whatever
-        // else it sends; after that, the idle time runs from the last frame.
-        let deadline = if connection.session.is_none() { opened } else { last_frame } + limits.idle_timeout;
-        // The select below takes a ready frame before the idle time, so a socket that sends frames all the
-        // time and no valid `hello` is closed here.
+        // A socket with no session must send a valid `hello` within the pre-hello time of its opening,
+        // whatever else it sends; after that, the idle time runs from the last frame.
+        let (deadline, reason) = match connection.session {
+            None => (opened + limits.pre_hello_timeout, "no_hello"),
+            Some(_) => (last_frame + limits.idle_timeout, "idle"),
+        };
+        // The select below takes a ready frame before the time, so a socket that sends frames all the time
+        // and no valid `hello` is closed here.
         if connection.session.is_none() && tokio::time::Instant::now() >= deadline {
             tracing::debug!("closing a socket that sent no valid hello in time");
-            close(&mut socket, CLOSE_IDLE, "idle").await;
+            close(&mut socket, CLOSE_IDLE, reason).await;
             break;
         }
         // Biased, in this order: after a long block (a query, a slow send) a frame of the client and the
@@ -1439,8 +1457,8 @@ async fn serve(mut socket: WebSocket, hub: Arc<Hub>, id: u64, _slot: SocketSlot)
                 continue;
             }
             () = tokio::time::sleep_until(deadline) => {
-                tracing::debug!(idle_ms = u64::try_from(limits.idle_timeout.as_millis()).unwrap_or(u64::MAX), "closing an idle connection");
-                close(&mut socket, CLOSE_IDLE, "idle").await;
+                tracing::debug!(reason, "closing an idle connection");
+                close(&mut socket, CLOSE_IDLE, reason).await;
                 break;
             }
         };

@@ -135,6 +135,11 @@ pub enum WriteOp {
     },
 }
 
+/// The longest `id` of a `sub`, `unsub` or `write`, in bytes. A frame with a longer id is `invalid_message`,
+/// and no answer of the server echoes such an id: a refused frame must not make the server send back
+/// what the client sent.
+pub const MAX_ID_BYTES: usize = 128;
+
 /// The answer to a frame that does not parse as a `ClientMessage`. A `write` with a string `id` gets
 /// a `writeResult` with `invalid_message`, so that the client can settle that write; any other frame
 /// gets an `error`, which carries the frame's `id` when it has a string one. The `t` and the `id` are
@@ -242,7 +247,7 @@ impl<'de> serde::de::Visitor<'de> for HeadSeed<'_> {
         while let Some(key) = map.next_key::<String>()? {
             match key.as_str() {
                 "t" => self.0.t = map.next_value::<TextOrSkipped>()?.0,
-                "id" => self.0.id = map.next_value::<TextOrSkipped>()?.0,
+                "id" => self.0.id = map.next_value::<TextOrSkipped>()?.0.filter(|id| id.len() <= MAX_ID_BYTES),
                 "protocol" => self.0.protocol = map.next_value::<ProtocolOrSkipped>()?.0,
                 _ => {
                     map.next_value::<serde::de::IgnoredAny>()?;

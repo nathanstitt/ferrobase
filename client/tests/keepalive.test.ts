@@ -182,6 +182,25 @@ describe('keepalive and close codes', () => {
         return expect(connection.write(insertOps({ id: 'n1' }))).rejects.toMatchObject({ code: 'unsupported_protocol' })
     })
 
+    it('the close code 4002 (unknown user) stops the connection for good, also with no error frame before it', () => {
+        const { connection, socket, count } = openFake({ ready: false })
+        socket(0).fireClose(4002)
+        vi.advanceTimersByTime(10 * (PING_AFTER_MS + PONG_TIMEOUT_MS))
+        expect(count()).toBe(1)
+        expect(connection.status()).toBe('closed')
+        expect(reports.map((error) => error.code)).toEqual(['unknown_user'])
+        return expect(connection.write(insertOps({ id: 'n1' }))).rejects.toMatchObject({ code: 'unknown_user' })
+    })
+
+    it('an unknown_user error and then close 4002 report once and never reconnect', () => {
+        const { socket, count } = openFake({ ready: false })
+        socket(0).receive({ t: 'error', code: 'unknown_user', message: 'unknown user "alice"' })
+        socket(0).fireClose(4002)
+        vi.advanceTimersByTime(10 * (PING_AFTER_MS + PONG_TIMEOUT_MS))
+        expect(count()).toBe(1)
+        expect(reports.map((error) => error.code)).toEqual(['unknown_user'])
+    })
+
     it('the close codes 1013 and 4000 reconnect with the back-off', () => {
         const { socket, count } = openFake()
         socket(0).fireClose(1013)

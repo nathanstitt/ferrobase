@@ -306,11 +306,16 @@ This holds while sequence numbers only grow. An operator who restores a data dir
 | Connections for one user | `MAX_CONNECTIONS_PER_USER` 32 (`--max-connections-per-user`) | `hello` gets `error` `too_many_connections`; then close 1013 |
 | Message rate | `RATE_PER_SECOND` 50, `RATE_BURST` 200 (a token bucket per connection) | The message is refused with `rate_limited` (`writeResult` for a write, `error` with the id for a `sub`, `error` for others); `unsub` and `ping` are never refused after `hello`. `hello` takes a token, so in a burst the first refusal is the 201st message in total (the 200th after `hello`) |
 | Keepalive | the server sends a WebSocket ping every `PING_INTERVAL` 30 s | — |
-| Idle | no frame from the client for `IDLE_TIMEOUT` 75 s | Close 4000 |
+| Idle | no frame from the client for `IDLE_TIMEOUT` 75 s | Close 4000 (reason `idle`) |
+| No `hello` | no valid `hello` within `PRE_HELLO_TIMEOUT` 10 s of the socket's open, whatever else the socket sends | Close 4000 (reason `no_hello`) |
+| Unknown user | the `hello` names a user that `users` does not have | `error` `unknown_user`, then close 4002 at once |
+| Id length | an `id` of `sub`, `unsub` or `write` longer than `MAX_ID_BYTES` 128 bytes | `error` `invalid_message` with no `id`; no answer of the server echoes such an id |
 | Slow client | `COMMIT_BUFFER` 1024 commits (kept) | The hub drops the connection: close 1013 with the reason `fell_behind` |
 | Subscriptions | `MAX_SUBSCRIPTIONS` 100 (as before) | `too_many_subscriptions` |
 | `Origin` | `localhost`, `127.0.0.1`, `[::1]` with any port, plus each `--allow-origin <origin>` (exact scheme, host and port) | HTTP 403 (as before) |
 
+- Before `hello`, every message takes a token, also `unsub` and `ping`: a refused frame is never free work for the server.
+- The server has no limit for each client address. A deployment puts that limit in the reverse proxy in front of the server.
 - A browser answers a ping with a pong by itself, so an open tab never reaches the idle timeout. A browser does not show pings to JavaScript, so the client sends its own `ping` when it got no frame for `PING_AFTER_MS` (25 s), and closes and reconnects when no frame comes in `PONG_TIMEOUT_MS` (10 s) after that. This finds a dead socket on a phone that changed networks.
 - The slow-client bound stays a count of commits: a commit in the channel is a shared `Arc`, so 1024 of them cost one pointer each for each connection. The large cost of one connection is one snapshot or delta frame, which `MAX_SNAPSHOT_ROWS` and `MAX_DELTA_ENTRIES` bound.
 - The client backs off on reconnect: 250, 500, 1000, 2000, 5000, then 10 000 ms, each with ±20 % random jitter, so that a restarted server is not hit by all clients at once.
@@ -366,6 +371,8 @@ loadSubset ─► loading (sub sent) ─snapshot─► live ─socket closed─�
 | `MAX_CONNECTIONS`, `MAX_CONNECTIONS_PER_USER` | 10 000, 32; settings `--max-connections`, `--max-connections-per-user` | `ferrobase-sync` `Limits` |
 | `RATE_PER_SECOND`, `RATE_BURST` | 50, 200 | `ferrobase-sync` `Limits` |
 | `PING_INTERVAL`, `IDLE_TIMEOUT` | 30 s, 75 s | `ferrobase-sync` `Limits` |
+| `PRE_HELLO_TIMEOUT` | 10 s | `ferrobase-sync` `Limits` |
+| `MAX_ID_BYTES` | 128 | `ferrobase-sync` `protocol.rs` |
 | `COMMIT_BUFFER`, `MAX_SUBSCRIPTIONS`, `FEED_QUERY_PERMITS` | 1024, 100, 4 (as before) | `ferrobase-sync` |
 | `--allow-origin` | none (localhost only) | binary |
 | `MAX_WRITE_WAIT_MS` | 60 000 | `client/src/connection.ts` |
@@ -386,7 +393,7 @@ New server codes:
 
 `too_many_rows` gains two causes: a snapshot of any collection above `MAX_SNAPSHOT_ROWS`, and a connection above `MAX_CONNECTION_ROWS`. New client code: `unsupported_order` (the adapter cannot send the order of a load). `unknown_outcome` remains only for a write that waited past `MAX_WRITE_WAIT_MS` and for a write that the server had not answered when `unknown_user` or `unsupported_protocol` stopped the connection.
 
-Close codes: 1009 frame too large; 1013 try again later (reason `too_many_connections` or `fell_behind`); 4000 idle timeout; 4001 unsupported protocol. The client reconnects after every close except 4001.
+Close codes: 1009 frame too large; 1013 try again later (reason `too_many_connections` or `fell_behind`); 4000 idle timeout (reason `idle`) or no `hello` in time (reason `no_hello`); 4001 unsupported protocol; 4002 unknown user. The client reconnects after every close except 4001 and 4002.
 
 ## 14. Items carried from earlier parts
 
