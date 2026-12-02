@@ -5,7 +5,7 @@ use std::{cmp::Ordering, path::Path};
 
 use ferrobase_data::{
     CollectionName, Database, Direction, Expr, ExprError, Extent, MAX_LIMIT, MAX_ORDER_TERMS, MAX_SNAPSHOT_ROWS, Nulls, Op, Options,
-    OrderError, OrderTerm, OrderedSnapshot, PackageName, QueryError, Row, Scalar, Schema, User, Value, WindowEnd, compare_rows,
+    OrderError, OrderTerm, OrderedSnapshot, PackageName, QueryError, Row, Scalar, Schema, User, Value, Window, WindowEnd, compare_rows,
     effective_filter, window_range,
 };
 use serde_json::json;
@@ -620,4 +620,148 @@ fn a_window_on_an_indexed_field_reads_the_index_and_not_the_whole_table() {
     let (end, rows) = plans("rank", Scalar::Int(5));
     assert_eq!(end, ["SCAN r", "USE TEMP B-TREE FOR ORDER BY"]);
     assert_eq!(rows, ["SCAN r", "USE TEMP B-TREE FOR ORDER BY"]);
+}
+
+// ---- Duplicate terms ----
+
+#[test]
+fn check_order_refuses_a_term_that_names_a_field_twice() {
+    let schema = schema();
+    let items = &schema.collections[&items()];
+    let twice = [asc_last("title"), term("title", Direction::Desc, Nulls::First)];
+    assert_eq!(items.check_order(&twice, &Extent::All, &alice()), Err(OrderError::DuplicateField { field: "title".into() }));
+    let id_twice = [asc_last("rank"), asc_last("id"), asc_last("id")];
+    assert_eq!(items.check_order(&id_twice, &Extent::All, &alice()), Err(OrderError::DuplicateField { field: "id".into() }));
+}
+
+// ---- The window of the change feed: the range apart from the client filter ----
+
+/// Items with a bool, an enum and a relation value, to put the range on fields whose client filters
+/// allow `eq` and `ne` only.
+fn kinds(db: &Database) {
+    let parent = |id: &str| Op::Insert { collection: name("parents"), row: row(&[("id", text(id))]) };
+    db.write(&alice(), vec![parent("p1"), parent("p2")]).unwrap();
+    let kind = |id: &str, done: Value, state: Value, parent: Value, owner: &str, secret: i64| Op::Insert {
+        collection: items(),
+        row: row(&[
+            ("id", text(id)),
+            ("done", done),
+            ("state", state),
+            ("parent", parent),
+            ("owner", text(owner)),
+            ("secret", Value::Int(secret)),
+        ]),
+    };
+    db.write(
+        &alice(),
+        vec![
+            kind("k1", Value::Bool(false), text("a"), text("p1"), "alice", 5),
+            kind("k2", Value::Bool(true), text("b"), text("p2"), "bob", 1),
+            kind("k3", Value::Null, text("c"), Value::Null, "alice", 9),
+            kind("k4", Value::Bool(false), Value::Null, text("p2"), "bob", 7),
+        ],
+    )
+    .unwrap();
+}
+
+fn sorted_ids(rows: &[Row]) -> Vec<String> {
+    let mut found = ids(rows);
+    found.sort();
+    found
+}
+
+#[test]
+fn a_window_query_puts_a_range_on_a_bool_an_enum_and_a_relation_where_a_client_filter_cannot() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    kinds(&db);
+    let filter = expr(json!({ "ne": [{ "field": "owner" }, { "value": "nobody" }] }));
+    let cases = [
+        (term("done", Direction::Asc, Nulls::Last), Scalar::Bool(false)),
+        (term("done", Direction::Desc, Nulls::First), Scalar::Bool(true)),
+        (term("state", Direction::Asc, Nulls::First), Scalar::Text("b".into())),
+        (term("parent", Direction::Desc, Nulls::Last), Scalar::Text("p2".into())),
+        (term("parent", Direction::Asc, Nulls::First), Scalar::Null),
+    ];
+    for (first, end) in cases {
+        let order = vec![first.clone(), asc_last("rank")];
+        let window = Window { order: order.clone(), end: WindowEnd::Until(end.clone()) };
+        let expected = db.query_ordered(&alice(), &items(), Some(&filter), &order, &Extent::Until(end.clone())).unwrap();
+        assert!(!expected.rows.is_empty() && expected.rows.len() < 4, "the case selects some rows: {first:?} {end:?}");
+        let got = db.query_window(&alice(), &items(), Some(&filter), &window).unwrap();
+        assert_eq!(sorted_ids(&got.rows), sorted_ids(&expected.rows), "{first:?} {end:?}");
+        assert_eq!(got.seq, expected.seq);
+        let all: Vec<ferrobase_data::RowId> = ["k1", "k2", "k3", "k4", "k9"].map(Into::into).to_vec();
+        let by_ids = db.query_window_ids(&alice(), &items(), Some(&filter), &window, &all).unwrap();
+        assert_eq!(sorted_ids(&by_ids.rows), sorted_ids(&expected.rows), "ids {first:?} {end:?}");
+        let some: Vec<ferrobase_data::RowId> = vec!["k1".into(), "k2".into()];
+        let by_some = db.query_window_ids(&alice(), &items(), Some(&filter), &window, &some).unwrap();
+        let wanted: Vec<String> = sorted_ids(&expected.rows).into_iter().filter(|id| id == "k1" || id == "k2").collect();
+        assert_eq!(sorted_ids(&by_some.rows), wanted, "some ids {first:?} {end:?}");
+        // The same range as a client filter is refused: the operator check holds for the client.
+        let as_client = effective_filter(Some(&filter), &order, &WindowEnd::Until(end.clone())).unwrap();
+        if !matches!(end, Scalar::Null) {
+            assert_eq!(db.query(&alice(), &items(), Some(&as_client)).unwrap_err().code(), "invalid_expression", "{first:?}");
+        }
+    }
+}
+
+#[test]
+fn a_window_query_checks_the_client_filter_the_order_and_the_end_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    kinds(&db);
+    let window = |field: &str, end: WindowEnd| Window { order: vec![asc_last(field)], end };
+    let bool_order = expr(json!({ "lte": [{ "field": "done" }, { "value": true }] }));
+    let open = window("done", WindowEnd::Open);
+    let error = db.query_window(&alice(), &items(), Some(&bool_order), &open).unwrap_err();
+    assert_eq!(error.code(), "invalid_expression", "a client filter keeps its operator check");
+    let one: Vec<ferrobase_data::RowId> = vec!["k1".into()];
+    assert_eq!(db.query_window_ids(&alice(), &items(), Some(&bool_order), &open, &one).unwrap_err().code(), "invalid_expression");
+    for (field, end) in [("done", Scalar::Int(1)), ("rank", Scalar::Text("1".into())), ("owner", Scalar::Null)] {
+        let error = db.query_window(&alice(), &items(), None, &window(field, WindowEnd::Until(end.clone()))).unwrap_err();
+        assert_eq!(error, QueryError::InvalidOrder(OrderError::UntilKind { field: field.into() }), "{field} {end:?}");
+        let error = db.query_window_ids(&alice(), &items(), None, &window(field, WindowEnd::Until(end)), &one).unwrap_err();
+        assert_eq!(error.code(), "invalid_order");
+    }
+    let hidden = db.query_window(&alice(), &items(), None, &window("grade", WindowEnd::Open)).unwrap_err();
+    assert_eq!(hidden, QueryError::InvalidOrder(OrderError::HiddenField { field: "grade".into() }));
+    let none = Window { order: Vec::new(), end: WindowEnd::Open };
+    assert_eq!(db.query_window(&alice(), &items(), None, &none).unwrap_err(), QueryError::InvalidOrder(OrderError::NoTerms));
+}
+
+#[test]
+fn a_window_query_on_a_hidden_first_term_reads_the_masked_value_for_each_user() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    sample(&db);
+    for who in [alice(), bob()] {
+        for (first, end) in [
+            (asc_last("secret"), Scalar::Int(45)),
+            (asc_last("secret"), Scalar::Null),
+            (term("secret", Direction::Asc, Nulls::First), Scalar::Null),
+            (term("secret", Direction::Desc, Nulls::First), Scalar::Int(20)),
+        ] {
+            let order = vec![first];
+            let window = Window { order: order.clone(), end: WindowEnd::Until(end.clone()) };
+            let expected = db.query_ordered(&who, &items(), None, &order, &Extent::Until(end.clone())).unwrap();
+            let got = db.query_window(&who, &items(), None, &window).unwrap();
+            assert_eq!(sorted_ids(&got.rows), sorted_ids(&expected.rows), "{} {order:?} {end:?}", who.id);
+        }
+    }
+}
+
+#[test]
+fn a_window_query_on_a_dependent_collection_follows_its_rule() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let member = Op::Insert { collection: name("members"), row: row(&[("id", text("m1")), ("project", text("p1")), ("user", text("alice"))]) };
+    let note = |id: &str, project: &str, title: &str| Op::Insert {
+        collection: name("notes"),
+        row: row(&[("id", text(id)), ("project", text(project)), ("title", text(title))]),
+    };
+    db.write(&alice(), vec![member, note("n1", "p1", "a"), note("n2", "p2", "a"), note("n3", "p1", "c"), note("n4", "p1", "b")]).unwrap();
+    let window = Window { order: vec![asc_last("title")], end: WindowEnd::Until(Scalar::Text("b".into())) };
+    assert_eq!(sorted_ids(&db.query_window(&alice(), &name("notes"), None, &window).unwrap().rows), ["n1", "n4"]);
+    assert!(db.query_window(&bob(), &name("notes"), None, &window).unwrap().rows.is_empty());
 }

@@ -25,7 +25,7 @@ pub use database::{
 pub use expr::{Expr, ExprError};
 pub use names::{CollectionName, NameError, PackageName, RowId, UserId};
 pub use order::{
-    Direction, Extent, MAX_LIMIT, MAX_ORDER_TERMS, Nulls, OrderError, OrderTerm, OrderedSnapshot, WindowEnd, compare_rows,
+    Direction, Extent, MAX_LIMIT, MAX_ORDER_TERMS, Nulls, OrderError, OrderTerm, OrderedSnapshot, Window, WindowEnd, compare_rows,
     effective_filter, window_range,
 };
 pub use rule::{Exists, Operand, ROW_ALIAS, RowRule, RuleTree, UserValue};

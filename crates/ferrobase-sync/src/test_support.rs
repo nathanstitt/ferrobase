@@ -6,7 +6,9 @@ use std::{
     time::Duration,
 };
 
-use ferrobase_data::{CollectionName, Database, Expr, HooksFactory, Op, Options, PackageName, QueryError, Schema, User, WriteError};
+use ferrobase_data::{
+    CollectionName, Database, Expr, Extent, HooksFactory, Op, Options, OrderTerm, PackageName, QueryError, Scalar, Schema, User, WriteError,
+};
 use ferrobase_migrate::{create_statements, run_statements};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -82,6 +84,30 @@ impl TestServer {
         let filter: Option<Expr> = serde_json::from_value(filter.clone()).unwrap();
         let snapshot = self.database.query(user, &collection, filter.as_ref())?;
         Ok(snapshot.rows.into_iter().map(|row| (id_of(&row_json(&row)), row_json(&row))).collect())
+    }
+
+    /// The rows of a new ordered window of `address` for `user`, in the window's order, as JSON: the
+    /// JSON `filter`, the `orderBy` JSON `order`, and the end value `until` (the `value` of a snapshot's
+    /// `until`; `None` for an open window). What a client must hold for an ordered subscription whose
+    /// snapshot had this `until`.
+    ///
+    /// # Panics
+    ///
+    /// When the address, the filter, the order or the end value does not parse.
+    ///
+    /// # Errors
+    ///
+    /// The query's error, such as `too_many_rows`.
+    pub fn window_rows_of(&self, user: &User, address: &str, filter: &Value, order: &Value, until: Option<&Value>) -> Result<Vec<Value>, QueryError> {
+        let collection = CollectionName::parse(address).unwrap();
+        let filter: Option<Expr> = serde_json::from_value(filter.clone()).unwrap();
+        let order: Vec<OrderTerm> = serde_json::from_value(order.clone()).unwrap();
+        let extent = match until {
+            Some(value) => Extent::Until(serde_json::from_value::<Scalar>(value.clone()).unwrap()),
+            None => Extent::All,
+        };
+        let snapshot = self.database.query_ordered(user, &collection, filter.as_ref(), &order, &extent)?;
+        Ok(snapshot.rows.iter().map(row_json).collect())
     }
 }
 

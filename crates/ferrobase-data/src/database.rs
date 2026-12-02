@@ -17,7 +17,7 @@ use crate::{
     capture::{Capture, load_columns, raw_id, table_names, to_changes},
     expr::{Expr, ExprError, MAX_NODES},
     names::{CollectionName, RowId},
-    order::{Extent, OrderError, OrderTerm, OrderedSnapshot, WindowEnd, effective_filter},
+    order::{Extent, OrderError, OrderTerm, OrderedSnapshot, Window, WindowEnd, effective_filter},
     rule::{ROW_ALIAS, RowRule},
     scalar::{Row, Scalar, User, Value, value_problem},
     schema::{Collection, FieldType, Schema, SchemaError},
@@ -1650,13 +1650,31 @@ impl Database {
         })
     }
 
-    /// `condition` for a client filter, in id order, after `Collection::check_filter`.
-    fn checked_condition(&self, user: &User, collection: &CollectionName, filter: Option<&Expr>) -> Result<Condition<'_>, QueryError> {
+    /// `condition` for a client filter, in id order, after `Collection::check_filter`. With a window,
+    /// the condition is the filter AND the window's range (`effective_filter`): the range is built here
+    /// from the window's order and end, which `Collection::check_order` checks, and it does not go
+    /// through `check_filter`, whose operator rules are for client filters.
+    fn checked_condition(
+        &self,
+        user: &User,
+        collection: &CollectionName,
+        filter: Option<&Expr>,
+        window: Option<&Window>,
+    ) -> Result<Condition<'_>, QueryError> {
         let definition = self.definition(collection)?;
         if let Some(filter) = filter {
             definition.check_filter(filter, user).map_err(QueryError::InvalidExpression)?;
         }
-        self.condition(definition, user, collection, filter, &[])
+        let Some(window) = window else {
+            return self.condition(definition, user, collection, filter, &[]);
+        };
+        definition.check_order(&window.order, &window.extent(), user).map_err(QueryError::InvalidOrder)?;
+        let combined = effective_filter(filter, &window.order, &window.end);
+        // The in-memory feed evaluates the same tree, and `Expr::eval` is false above the node limit.
+        if combined.as_ref().is_some_and(|tree| tree.node_count() > MAX_NODES) {
+            return Err(QueryError::InvalidExpression(ExprError::TooLarge));
+        }
+        self.condition(definition, user, collection, combined.as_ref(), &[])
     }
 
     /// The rows of `collection` that the read rule lets `user` see and that match `filter`, with the
@@ -1670,7 +1688,30 @@ impl Database {
     /// An unknown collection, a filter that `Collection::check_filter` refuses, more than
     /// [`MAX_SNAPSHOT_ROWS`] rows (`QueryError::TooManyRows`), or a SQLite failure.
     pub fn query(&self, user: &User, collection: &CollectionName, filter: Option<&Expr>) -> Result<Snapshot, QueryError> {
-        let condition = self.checked_condition(user, collection, filter)?;
+        self.query_with(user, collection, filter, None)
+    }
+
+    /// The rows of a live window (`Window`): `query` with the client's `filter` AND the range of the
+    /// window's end value (`window_range` of its first term), in id order. For the change feed of an
+    /// ordered subscription to a dependent collection, after its snapshot (`query_ordered`).
+    ///
+    /// The client's filter goes through `Collection::check_filter`, as in `query`. The range does not:
+    /// the server builds it from the window, so its ordering operators are allowed on every orderable
+    /// kind (also `bool`, `enum` and `relation`, where a client filter has `eq` and `ne` only). The
+    /// window's order and end value go through `Collection::check_order` (an end value of a kind that
+    /// the first term's field cannot hold is `invalid_order`). A field with a read rule is masked in the
+    /// range as in the filter: a hidden value is null.
+    ///
+    /// # Errors
+    ///
+    /// As `query`; also an order or an end value that `check_order` refuses (`QueryError::InvalidOrder`),
+    /// and a filter that with the range passes the node limit of a tree (`QueryError::InvalidExpression`).
+    pub fn query_window(&self, user: &User, collection: &CollectionName, filter: Option<&Expr>, window: &Window) -> Result<Snapshot, QueryError> {
+        self.query_with(user, collection, filter, Some(window))
+    }
+
+    fn query_with(&self, user: &User, collection: &CollectionName, filter: Option<&Expr>, window: Option<&Window>) -> Result<Snapshot, QueryError> {
+        let condition = self.checked_condition(user, collection, filter, window)?;
         let dependent = self.schema.is_dependent(collection);
         let snapshot = self.with_reader(|conn| {
             // The first read of the transaction fixes its snapshot; the rows come from the same one.
@@ -1765,7 +1806,35 @@ impl Database {
         filter: Option<&Expr>,
         ids: &[RowId],
     ) -> Result<Snapshot, QueryError> {
-        let condition = self.checked_condition(user, collection, filter)?;
+        self.query_ids_with(user, collection, filter, None, ids)
+    }
+
+    /// `query_ids` for a live window: the rows among `ids` that `query_window` with the same arguments
+    /// gives. The client's filter and the window are checked as in `query_window`.
+    ///
+    /// # Errors
+    ///
+    /// As `query_window`, except that there is no row limit.
+    pub fn query_window_ids(
+        &self,
+        user: &User,
+        collection: &CollectionName,
+        filter: Option<&Expr>,
+        window: &Window,
+        ids: &[RowId],
+    ) -> Result<Snapshot, QueryError> {
+        self.query_ids_with(user, collection, filter, Some(window), ids)
+    }
+
+    fn query_ids_with(
+        &self,
+        user: &User,
+        collection: &CollectionName,
+        filter: Option<&Expr>,
+        window: Option<&Window>,
+        ids: &[RowId],
+    ) -> Result<Snapshot, QueryError> {
+        let condition = self.checked_condition(user, collection, filter, window)?;
         // Sorted by bytes, as the rows are: the chunks' rows then follow each other in id order.
         let unique: Vec<&RowId> = ids.iter().collect::<BTreeSet<_>>().into_iter().collect();
         let snapshot = self.with_reader(|conn| {

@@ -77,6 +77,31 @@ pub enum WindowEnd {
     Until(Scalar),
 }
 
+/// The window of a live ordered subscription, as the server keeps it after the snapshot: the order and
+/// the end that the snapshot fixed. `Database::query_window` and `Database::query_window_ids` build the
+/// range (`window_range`) from it themselves, apart from the client's filter: the client's filter goes
+/// through `Collection::check_filter`, the range does not, because its operators come from the server.
+/// They check the order and the end value (`Collection::check_order`) at each call.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Window {
+    /// The order terms: 1 to [`MAX_ORDER_TERMS`].
+    pub order: Vec<OrderTerm>,
+    /// The end of the window. It never changes after the snapshot.
+    pub end: WindowEnd,
+}
+
+impl Window {
+    /// The extent that reads the same rows as this window: [`Extent::All`] for an open window, else
+    /// [`Extent::Until`] of the end value.
+    #[must_use]
+    pub fn extent(&self) -> Extent {
+        match &self.end {
+            WindowEnd::Open => Extent::All,
+            WindowEnd::Until(value) => Extent::Until(value.clone()),
+        }
+    }
+}
+
 /// The result of an ordered query.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OrderedSnapshot {
@@ -117,6 +142,12 @@ pub enum OrderError {
     /// A term names a field that the user can read in no row (`Collection::statically_hidden`).
     #[error("field \"{field}\" is not readable for this user; an order cannot name it")]
     HiddenField {
+        /// The field.
+        field: String,
+    },
+    /// Two terms name the same field.
+    #[error("field \"{field}\" is in the order twice")]
+    DuplicateField {
         /// The field.
         field: String,
     },
@@ -251,7 +282,8 @@ fn until_fits(field: &Field, value: &Scalar) -> bool {
 
 impl Collection {
     /// Checks an order and its extent for `user`: 1 to [`MAX_ORDER_TERMS`] terms; each term names `id` or
-    /// a field of the collection that is not `json` and not hidden from `user` in every row; a `limit`
+    /// a field of the collection that is not `json` and not hidden from `user` in every row, and no field
+    /// is in two terms; a `limit`
     /// from 1 to [`MAX_LIMIT`]; an `until` value of a kind that the first term's field can hold (null
     /// only where the field can read as null).
     ///
@@ -265,8 +297,11 @@ impl Collection {
         if order.len() > MAX_ORDER_TERMS {
             return Err(OrderError::TooManyTerms { limit: MAX_ORDER_TERMS });
         }
-        for term in order {
+        for (index, term) in order.iter().enumerate() {
             let field = term.field.clone();
+            if order[..index].iter().any(|earlier| earlier.field == term.field) {
+                return Err(OrderError::DuplicateField { field });
+            }
             match self.fields.get(&term.field) {
                 None => return Err(OrderError::UnknownField { field }),
                 Some(Field { field_type: FieldType::Json, .. }) => return Err(OrderError::NotOrderable { field }),
