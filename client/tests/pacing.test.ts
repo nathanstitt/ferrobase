@@ -219,3 +219,147 @@ describe('pacing and rate_limited', () => {
         expect(socket(0).frames().filter((frame) => frame.t === 'write')).toHaveLength(2)
     })
 })
+
+// The write-order invariant: the client never has a write on the wire, or sends one, while an earlier write
+// (by creation order) is unanswered or waits to be sent again; a refused write that a later write overtook
+// rejects with rate_limited and is never applied.
+describe('write order under rate_limited refusals', () => {
+    const connections: Connection[] = []
+
+    beforeEach(() => {
+        vi.useFakeTimers()
+    })
+
+    afterEach(() => {
+        for (const connection of connections.splice(0)) {
+            connection.close()
+        }
+        vi.useRealTimers()
+    })
+
+    function openReady(limits: object = LIMITS) {
+        const fakes = fakeSockets()
+        const connection = connect({ url: 'ws://fake/ws', userId: 'alice', webSocketFactory: fakes.factory, random: () => 0.5, now: () => Date.now(), onProtocolError: () => {} })
+        connections.push(connection)
+        const socket = fakes.sockets[0] as FakeSocket
+        socket.fireOpen()
+        socket.receive(ready(0, 'a'.repeat(32), false, limits))
+        return { connection, socket }
+    }
+
+    const setTitle = (title: string) => [{ op: 'update' as const, collection: 'notes/notes', id: 'n1', set: { title } }]
+    const writeFrames = (socket: FakeSocket) => socket.frames().filter((frame) => frame.t === 'write') as unknown as { id: string; key: string }[]
+    const outcome = (promise: Promise<void>) => promise.then(() => 'ok', (error: FerrobaseError) => error.code)
+
+    it('(a) W1 refused while a sub waits on the server and W2 is queued there: W1 is not sent again before W2 is answered, and rejects when W2 is applied', async () => {
+        const { connection, socket } = openReady()
+        const w1 = outcome(connection.write(setTitle('x')))
+        connection.subscribe('notes/notes', { where: { eq: [{ field: 'title' }, { value: 'X' }] } }, { onSnapshot: () => {}, onDelta: () => {}, onInsert: () => {}, onUpdate: () => {}, onDelete: () => {} })
+        const w2 = outcome(connection.write(setTitle('y')))
+        expect(socket.frames().map((frame) => frame.t).slice(1)).toEqual(['write', 'sub', 'write'])
+        const [one, two] = writeFrames(socket)
+        socket.receive({ t: 'writeResult', id: one?.id, ok: false, error: { code: 'rate_limited', message: 'slow down' } })
+        // The sub waits for a permit for more than 1 s on the server; W2 waits behind it there.
+        vi.advanceTimersByTime(3 * RATE_RETRY_MS)
+        expect(writeFrames(socket)).toHaveLength(2)
+        socket.receive({ t: 'writeResult', id: two?.id, ok: true, seq: 1 })
+        socket.receive({ t: 'commit', seq: 1 })
+        expect(await w2).toBe('ok')
+        expect(await w1).toBe('rate_limited')
+        vi.advanceTimersByTime(3 * RATE_RETRY_MS)
+        expect(writeFrames(socket).map((frame) => frame.key)).toEqual([one?.key, two?.key])
+    })
+
+    it('(b) W1 and W2 both refused, W1 waits for a token when its retry fires: W1 goes out again before W2', async () => {
+        // A burst of 4 gives the client 3 tokens, one for hello: W1 and W2 take the other two, and the next
+        // token comes 1.25 s later, after both retries have fired.
+        const { connection, socket } = openReady({ ...LIMITS, ratePerSecond: 1, rateBurst: 4 })
+        const w1 = outcome(connection.write(setTitle('x')))
+        const w2 = outcome(connection.write(setTitle('y')))
+        const [one, two] = writeFrames(socket)
+        socket.receive({ t: 'writeResult', id: one?.id, ok: false, error: { code: 'rate_limited', message: 'slow down' } })
+        socket.receive({ t: 'writeResult', id: two?.id, ok: false, error: { code: 'rate_limited', message: 'slow down' } })
+        vi.advanceTimersByTime(5_000)
+        const sent = writeFrames(socket)
+        expect(sent.map((frame) => frame.key)).toEqual([one?.key, two?.key, one?.key, two?.key])
+        socket.receive({ t: 'writeResult', id: sent[2]?.id, ok: true, seq: 1 })
+        socket.receive({ t: 'writeResult', id: sent[3]?.id, ok: true, seq: 2 })
+        socket.receive({ t: 'commit', seq: 2 })
+        expect([await w1, await w2]).toEqual(['ok', 'ok'])
+    })
+
+    // A small seeded generator (mulberry32), so that each sequence is the same on every run.
+    function generator(seed: number): () => number {
+        let state = seed >>> 0
+        return () => {
+            state = (state + 0x6d2b79f5) >>> 0
+            let t = state
+            t = Math.imul(t ^ (t >>> 15), t | 1)
+            t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
+            return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+        }
+    }
+
+    it('random writes to one row with random rate_limited and ok answers and timer firings: every write that resolves was applied in creation order, and a rejected one never', async () => {
+        for (let seed = 1; seed <= 250; seed += 1) {
+            const random = generator(seed)
+            const { connection, socket } = openReady({ ...LIMITS, ratePerSecond: 1 + Math.floor(random() * 20), rateBurst: 3 + Math.floor(random() * 6) })
+            const made: Promise<string>[] = []
+            // The fake server: it answers the frames in arrival order, applies a key once, and keeps the order.
+            const applied: string[] = []
+            const stored = new Map<string, number>()
+            let answered = 0
+            let seq = 0
+            const serve = (refuse: boolean) => {
+                const frames = socket.frames()
+                const writes = frames.filter((frame) => frame.t === 'write') as unknown as { id: string; key: string }[]
+                const frame = writes[answered]
+                if (!frame) return
+                answered += 1
+                const known = stored.get(frame.key)
+                if (known !== undefined) {
+                    socket.receive({ t: 'writeResult', id: frame.id, ok: true, seq: known })
+                } else if (refuse) {
+                    socket.receive({ t: 'writeResult', id: frame.id, ok: false, error: { code: 'rate_limited', message: 'slow down' } })
+                } else {
+                    seq += 1
+                    stored.set(frame.key, seq)
+                    applied.push(frame.key)
+                    socket.receive({ t: 'writeResult', id: frame.id, ok: true, seq })
+                    socket.receive({ t: 'commit', seq })
+                }
+            }
+            for (let step = 0; step < 40; step += 1) {
+                const choice = random()
+                if (choice < 0.3 && made.length < 12) {
+                    made.push(outcome(connection.write(setTitle(`t${made.length}`))))
+                } else if (choice < 0.55) {
+                    serve(true)
+                } else if (choice < 0.8) {
+                    serve(false)
+                } else {
+                    vi.advanceTimersByTime(Math.floor(random() * 1500))
+                }
+            }
+            // The end: the server accepts everything, and time passes until every write settled.
+            for (let round = 0; round < 200 && answered < writeFrames(socket).length + 1; round += 1) {
+                serve(false)
+                vi.advanceTimersByTime(1500)
+            }
+            vi.advanceTimersByTime(120_000)
+            const results = await Promise.all(made)
+            // Each write sets the title `t<its creation number>`: a frame's title names its write.
+            const writeOf = new Map<string, number>()
+            for (const frame of socket.frames().filter((frame) => frame.t === 'write') as unknown as { key: string; ops: { set: { title: string } }[] }[]) {
+                writeOf.set(frame.key, Number(frame.ops[0]?.set.title.slice(1)))
+            }
+            const order = applied.map((key) => writeOf.get(key) ?? -1)
+            expect(order, `seed ${seed}: the order of the applied writes`).toEqual([...order].sort((a, b) => a - b))
+            const appliedWrites = new Set(order)
+            results.forEach((result, index) => {
+                expect(appliedWrites.has(index), `seed ${seed} write ${index} (${result})`).toBe(result === 'ok')
+            })
+            connection.close()
+        }
+    })
+})

@@ -166,6 +166,8 @@ interface PendingWrite {
     order: number
     // The server refused it with `rate_limited`: it waits to be sent again, and the later writes wait behind it.
     refusedForRate: boolean
+    // Its wait of RATE_RETRY_MS after the refusal has passed: it goes out again as soon as no later write is on the wire.
+    retryDue: boolean
     ops: WriteOp[]
     // When the write was first sent (null while it never was), in ms.
     firstSentAt: number | null
@@ -276,13 +278,38 @@ export function connect(options: ConnectOptions): Connection {
     }
 
     // Puts a `sub` or `write` frame in the send queue and sends what the bucket allows.
-    function sendPaced(frame: QueuedFrame, first = false) {
-        if (first) {
-            outbox.unshift(frame)
-        } else {
+    // INVARIANT (write order): the client never has a write on the wire, or sends one, while an earlier write
+    // (by creation order) is refused for rate and not yet sent again; and it never sends a refused write again
+    // while a later write is on the wire. So the server applies writes in creation order. A refused write
+    // that a later write overtook (the later one was already on the wire, and the server applied it) is not
+    // sent again: it rejects with `rate_limited` (`rejectOvertakenWrites`). To keep this, a `write` frame goes
+    // into the send queue at its creation-order place, and a `sub` frame at the end.
+    function sendPaced(frame: QueuedFrame) {
+        const write = frame.write
+        const place = write === undefined ? -1 : outbox.findIndex((queued) => queued.write !== undefined && queued.write.order > write.order)
+        if (place < 0) {
             outbox.push(frame)
+        } else {
+            outbox.splice(place, 0, frame)
         }
         flushOutbox()
+    }
+
+    // Sends again, in creation order, each refused write whose wait has passed, while no later write is on the
+    // wire (see the write-order invariant). The first refused write that cannot go stops the later ones.
+    function resendRefusedWrites() {
+        for (const [wireId, write] of writes) {
+            if (!write.refusedForRate) {
+                continue
+            }
+            const laterOnWire = [...unanswered.values()].some((pending) => 'write' in pending && pending.write.order > write.order)
+            if (!write.retryDue || laterOnWire) {
+                return
+            }
+            write.refusedForRate = false
+            write.retryDue = false
+            sendWrite(wireId, write)
+        }
     }
 
     // The order of the earliest write that waits to be sent again; the writes after it wait too.
@@ -424,9 +451,7 @@ export function connect(options: ConnectOptions): Connection {
         return message
     }
 
-    // `first`: the write goes to the front of the send queue (a write sent again, which is earlier than every
-    // write that waits behind it).
-    function sendWrite(wireId: string, write: PendingWrite, first = false) {
+    function sendWrite(wireId: string, write: PendingWrite) {
         const text = JSON.stringify({ t: 'write', id: wireId, key: write.key, ops: write.ops })
         // The server closes the socket at a frame over its limit and would never answer this write: it
         // fails here, and is not sent again. Its `ready` can have a lower limit than an earlier one had.
@@ -444,7 +469,7 @@ export function connect(options: ConnectOptions): Connection {
             unanswered.set(wireId, { write })
             return true
         }
-        sendPaced({ text, prepare, write }, first)
+        sendPaced({ text, prepare, write })
     }
 
     function endWait(write: PendingWrite) {
@@ -482,6 +507,7 @@ export function connect(options: ConnectOptions): Connection {
         for (const write of writes.values()) {
             // The next `ready` sends every unanswered write again, in order.
             write.refusedForRate = false
+            write.retryDue = false
             if (write.seq !== null) {
                 write.carried = true
             }
@@ -889,18 +915,20 @@ export function connect(options: ConnectOptions): Connection {
                     // Not an error for the app: the server did not run the write. It goes out again with its
                     // key, inside its wait limit; a socket that closes meanwhile sends it after its ready.
                     // The later writes wait behind it, so that the server gets the writes in the order of the app.
-                    const wireId = message.id
                     write.refusedForRate = true
+                    write.retryDue = false
                     afterRateRetry(() => {
-                        if (writes.get(wireId) === write && write.seq === null && write.refusedForRate) {
-                            write.refusedForRate = false
-                            sendWrite(wireId, write, true)
+                        if (write.refusedForRate) {
+                            write.retryDue = true
+                            resendRefusedWrites()
                         }
                     })
                 } else {
                     writes.delete(message.id)
                     write.reject(new FerrobaseError(message.error.code, message.error.message))
                 }
+                // An answer can free a refused earlier write to go out again (no later write on the wire).
+                resendRefusedWrites()
                 break
             }
             case 'pong':
@@ -1057,6 +1085,7 @@ export function connect(options: ConnectOptions): Connection {
                     key: newWriteKey(),
                     order: nextId,
                     refusedForRate: false,
+                    retryDue: false,
                     ops,
                     firstSentAt: null,
                     resent: false,
