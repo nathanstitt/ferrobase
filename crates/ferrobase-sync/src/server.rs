@@ -495,7 +495,8 @@ pub fn router(hub: Arc<Hub>) -> Router {
 /// when it is a local one (`origin_allowed`) or one of the hub's allowed origins; else the answer is 403.
 ///
 /// A socket over the total limit gets 503 before it is upgraded. The frame size is set here, on the
-/// WebSocket layer: it checks a frame's length from its header and refuses a larger one before it reads it.
+/// WebSocket layer: a message over the limit is refused, and a frame over twice the limit is refused from
+/// its header, before it is read.
 async fn upgrade(headers: HeaderMap, socket: WebSocketUpgrade, State(hub): State<Arc<Hub>>) -> Response {
     if let Some(origin) = headers.get(header::ORIGIN)
         && !origin.to_str().is_ok_and(|origin| origin_allowed(origin) || hub.allowed_origins.iter().any(|allowed| allowed.matches(origin)))
@@ -510,7 +511,11 @@ async fn upgrade(headers: HeaderMap, socket: WebSocketUpgrade, State(hub): State
     let id = hub.next_connection_id();
     let span = tracing::debug_span!("connection", id, user.id = Empty, protocol = Empty, bundle.id = Empty, client.schema_version = Empty);
     let max = hub.limits.max_frame_bytes;
-    socket.max_message_size(max).max_frame_size(max).on_upgrade(move |socket| serve(socket, hub, id, slot).instrument(span))
+    // A frame up to twice the limit is read in full and then refused by the message size: no byte of it
+    // stays unread when the socket closes, so the client gets the 1009 close frame and not a reset. A
+    // larger frame is refused from its header, before it is read: it costs no memory.
+    let frame_cap = max.saturating_mul(2);
+    socket.max_message_size(max).max_frame_size(frame_cap).on_upgrade(move |socket| serve(socket, hub, id, slot).instrument(span))
 }
 
 /// True for an `http(s)` origin whose host is exactly `localhost`, `127.0.0.1` or `[::1]`, with an optional port.

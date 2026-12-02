@@ -300,7 +300,7 @@ This holds while sequence numbers only grow. An operator who restores a data dir
 
 | Limit | Value | When it is passed |
 |---|---|---|
-| Frame size (client to server) | `MAX_FRAME_BYTES` 1 MiB | The server closes the socket with 1009 (message too big) |
+| Frame size (client to server) | `MAX_FRAME_BYTES` 1 MiB | The server closes the socket with 1009 (message too big). A frame up to twice the limit is read in full first, so that no unread byte turns the close into a reset; a larger frame is refused from its header |
 | Binary frame | refused | `error` `invalid_message` (as before) |
 | Connections, total | `MAX_CONNECTIONS` 10 000 (`--max-connections`) | The upgrade gets HTTP 503 |
 | Connections for one user | `MAX_CONNECTIONS_PER_USER` 32 (`--max-connections-per-user`) | `hello` gets `error` `too_many_connections`; then close 1013 |
