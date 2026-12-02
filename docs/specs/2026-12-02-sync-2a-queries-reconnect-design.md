@@ -270,6 +270,7 @@ SELECT id FROM _tombstones WHERE collection = ?1 AND seq > ?2 ORDER BY seq LIMIT
 - The read uses the `_seq` index and the `(collection, seq)` index of `_tombstones`. The unary `+` in the order keeps SQLite from walking the primary key index to avoid a sort, which would read the whole table: it searches the `_seq` index and sorts only the changed rows. The condition is in the select list, so its bound values come before those of a derived source.
 - The entry count is the changed rows plus the tombstones; a tombstone of an id that is also a changed row counts too. The tombstone query reads at most `MAX_DELTA_ENTRIES + 1 - <changed rows>` ids.
 - The fields of a changed row that does not match are not read into the frame: only its id.
+- After a reconnect, `MAX_CONNECTION_ROWS` counts only the rows of the deltas and snapshots that the server sent on the new connection: the rows that the client already held do not count.
 
 ### The accepted cost (decision of the owner)
 
