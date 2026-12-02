@@ -43,9 +43,10 @@ export interface Connection {
 }
 
 /**
- * How long a write that has no answer waits for the reconnect, counted from its first send (or, for a
- * write that was never sent, from the call). Then it rejects: `unknown_outcome` if it was sent, `offline`
- * if not. It must stay below the server's write key retention (7 days by default, at least 1 day).
+ * How long a write waits, counted from its creation, in every state of the connection (open with no
+ * answer, connecting, closed and waiting to retry). Then it rejects: `unknown_outcome` if it was sent at
+ * least once, `offline` if never. A write that the server answered with `ok` resolves then. It must stay
+ * below the server's write key retention (7 days by default, at least 1 day).
  */
 export const MAX_WRITE_WAIT_MS = 60_000
 
@@ -84,12 +85,11 @@ interface PendingWrite {
     // The write key: the same one on every send of this write.
     key: string
     ops: WriteOp[]
-    // When the write was made, and when it was first sent (null while it never was), in ms.
-    createdAt: number
+    // When the write was first sent (null while it never was), in ms.
     firstSentAt: number | null
     // The current send is a repeat: an earlier socket carried this write, so its answer can be a stored one.
     resent: boolean
-    // Runs while the connection is down: it ends the write when it waited too long.
+    // Starts at creation: it ends the write when it waited too long ({@link MAX_WRITE_WAIT_MS}).
     timer: ReturnType<typeof setTimeout> | null
     seq: number | null
     // The server committed it but the connection closed before its commit message: it settles
@@ -150,14 +150,16 @@ export function connect(options: ConnectOptions): Connection {
         }
     }
 
-    // The write waited too long for the reconnect.
+    // The write waited too long. A write that the server committed resolves: its row is stored.
     function lapse(wireId: string, write: PendingWrite) {
         writes.delete(wireId)
-        if (write.firstSentAt !== null) {
+        if (write.seq !== null) {
+            write.resolve()
+        } else if (write.firstSentAt !== null) {
             write.reject(
                 new FerrobaseError(
                     'unknown_outcome',
-                    'The connection did not come back before the write timed out; the write may or may not be stored'
+                    'The server did not answer before the write timed out; the write may or may not be stored'
                 )
             )
         } else {
@@ -166,18 +168,12 @@ export function connect(options: ConnectOptions): Connection {
     }
 
     // The socket closed and the caller did not close the connection: a write without an answer waits
-    // for the reconnect, up to the limit. A write that the server answered with `ok` waits for the stream.
+    // for the reconnect, up to the limit of its own timer. A write that the server answered with `ok`
+    // waits for the stream.
     function holdWritesOnClose() {
-        for (const [wireId, write] of writes) {
+        for (const write of writes.values()) {
             if (write.seq !== null) {
                 write.carried = true
-                continue
-            }
-            const remaining = (write.firstSentAt ?? write.createdAt) + maxWriteWaitMs - Date.now()
-            if (remaining <= 0) {
-                lapse(wireId, write)
-            } else {
-                write.timer = setTimeout(() => lapse(wireId, write), remaining)
             }
         }
     }
@@ -353,7 +349,6 @@ export function connect(options: ConnectOptions): Connection {
                 // Every write without an answer goes out again, with its key, in the order that the
                 // caller made them: a repeat before a write that was made while the socket was down.
                 for (const [wireId, write] of writes) {
-                    endWait(write)
                     if (write.seq === null) {
                         sendWrite(wireId, write)
                     }
@@ -536,7 +531,8 @@ export function connect(options: ConnectOptions): Connection {
             if (permanentFailure) {
                 return Promise.reject(permanentFailure)
             }
-            if (state === 'closed') {
+            // Closed by the app. A connection that waits to retry takes the write: it waits for the reconnect.
+            if (stopped) {
                 return Promise.reject(new FerrobaseError('offline', 'The connection is closed'))
             }
             return new Promise<void>((resolve, reject) => {
@@ -544,7 +540,6 @@ export function connect(options: ConnectOptions): Connection {
                 const write: PendingWrite = {
                     key: newWriteKey(),
                     ops,
-                    createdAt: Date.now(),
                     firstSentAt: null,
                     resent: false,
                     timer: null,
@@ -560,6 +555,7 @@ export function connect(options: ConnectOptions): Connection {
                     },
                 }
                 writes.set(wireId, write)
+                write.timer = setTimeout(() => lapse(wireId, write), maxWriteWaitMs)
                 if (isReady) {
                     sendWrite(wireId, write)
                 }

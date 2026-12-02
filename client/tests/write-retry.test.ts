@@ -193,7 +193,7 @@ describe('a write that waits for the reconnect, on a fake socket', () => {
         // Each new socket fails before it opens.
         at(1).fireError()
         vi.advanceTimersByTime(WAIT_MS)
-        // The sent write counts from its first send, the unsent one from its own start (250 ms later).
+        // Each write counts from its own creation: the unsent one was made 250 ms later.
         await sentRejection
         await unsentRejection
         expect(writeFrames(at(0))).toHaveLength(1)
@@ -217,13 +217,83 @@ describe('a write that waits for the reconnect, on a fake socket', () => {
         await expect(pending).rejects.toSatisfy(failure('unknown_outcome'))
     })
 
-    it('write() on a closed connection rejects at once with offline', async () => {
+    it('a write in the back-off gap waits, and is sent after the reconnect', async () => {
         const { connection, at } = openFake()
         at(0).fireOpen()
         at(0).receive(ready())
         at(0).fireClose()
         expect(connection.status()).toBe('closed')
+        let outcome = 'pending'
+        const pending = connection.write(insert('n1')).then(
+            () => (outcome = 'resolved'),
+            (error: FerrobaseError) => (outcome = error.code)
+        )
+        await Promise.resolve()
+        expect(outcome).toBe('pending')
+        vi.advanceTimersByTime(FIRST_BACKOFF_MS)
+        at(1).fireOpen()
+        at(1).receive(ready(2))
+        const [sent] = writeFrames(at(1))
+        expect(sent?.ops[0]?.row.id).toBe('n1')
+        at(1).receive({ t: 'writeResult', id: sent?.id, ok: true, seq: 3 })
+        at(1).receive({ t: 'commit', seq: 3 })
+        await pending
+        expect(outcome).toBe('resolved')
+    })
+
+    it('write() after close() rejects at once with offline', async () => {
+        const { connection, at } = openFake()
+        at(0).fireOpen()
+        at(0).receive(ready())
+        connection.close()
+        at(0).fireClose()
         await expect(connection.write(insert('n1'))).rejects.toSatisfy(failure('offline'))
+    })
+
+    it('a write on an open socket that never answers fails with unknown_outcome at the limit', async () => {
+        const { connection, at } = openFake()
+        at(0).fireOpen()
+        at(0).receive(ready())
+        let outcome = 'pending'
+        const pending = connection.write(insert('n1'))
+        pending.catch((error: FerrobaseError) => (outcome = error.code))
+        vi.advanceTimersByTime(WAIT_MS - 1)
+        await Promise.resolve()
+        expect(outcome).toBe('pending')
+        vi.advanceTimersByTime(1)
+        await expect(pending).rejects.toSatisfy(failure('unknown_outcome'))
+    })
+
+    it('a write while the connect hangs fails with offline at the limit', async () => {
+        const { connection } = openFake()
+        const pending = connection.write(insert('n1'))
+        const rejection = expect(pending).rejects.toSatisfy(failure('offline'))
+        vi.advanceTimersByTime(WAIT_MS)
+        await rejection
+    })
+
+    it('no timer is left after a write resolves, rejects, or the connection closes', async () => {
+        const { connection, at } = openFake()
+        at(0).fireOpen()
+        at(0).receive(ready())
+        const resolved = connection.write(insert('n1'))
+        const [first] = writeFrames(at(0))
+        at(0).receive({ t: 'writeResult', id: first?.id, ok: true, seq: 1 })
+        at(0).receive({ t: 'commit', seq: 1 })
+        await resolved
+        expect(vi.getTimerCount()).toBe(0)
+        const rejected = connection.write(insert('n2'))
+        const rejection = expect(rejected).rejects.toSatisfy(failure('rule_denied'))
+        const second = writeFrames(at(0))[1]
+        at(0).receive({ t: 'writeResult', id: second?.id, ok: false, error: { code: 'rule_denied', message: 'no' } })
+        await rejection
+        expect(vi.getTimerCount()).toBe(0)
+        const open = connection.write(insert('n3'))
+        const closed = expect(open).rejects.toSatisfy(failure('unknown_outcome'))
+        connection.close()
+        at(0).fireClose()
+        await closed
+        expect(vi.getTimerCount()).toBe(0)
     })
 
     it('resent writes go before new writes, in their first order, with their first keys', () => {

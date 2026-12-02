@@ -101,8 +101,9 @@ describe('connection', () => {
         expect(alice.status()).toBe('open')
     })
 
-    it('a write while the connection is closed rejects with offline', async () => {
-        const alice = open('alice')
+    it('a write while the connection waits to retry is never sent and rejects with offline at the limit', async () => {
+        const alice = connect({ url: server.wsUrl, userId: 'alice', maxWriteWaitMs: 300 })
+        connections.push(alice)
         await waitFor(() => alice.status() === 'open', 'alice to be open')
         await server.stop()
         await waitFor(() => alice.status() === 'closed', 'alice to notice the close')
