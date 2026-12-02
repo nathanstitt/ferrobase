@@ -280,6 +280,8 @@ The server cannot know whether the client held a row, so it sends a delete for e
 
 At sequence number N the client held, for the subscription, exactly the rows of a snapshot at N (the guarantee of part 1b, for a connection that handled every commit up to N). A row that did not change after N has the same values, and the rule and the filter read only the row and the user (no `exists`, the same role, the same schema), so it matches now exactly when it matched at N. Every other row changed after N (its `_seq > N`) or was deleted after N (a tombstone with `seq > N`, which exists because `N >= H`). The delta sends each of these with its state at S. So after the delta the client holds exactly the snapshot at S.
 
+This holds while sequence numbers only grow. An operator who restores a data directory by hand from an older backup makes them go back, and a client could then get a delta that misses changes. Before the next start, the operator runs `ferrobase data new-id --data <dir>` (refused while a server holds the directory): it writes a new random database id, so that every session fingerprint changes and every reconnect gets snapshots.
+
 ## 9. Idempotent writes
 
 - Each `write` carries `key`: 16 to 64 characters of `[A-Za-z0-9_-]`. The client makes 16 random bytes (`crypto.getRandomValues`, which also works outside a secure context) as 32 hex characters. 2c's offline queue sends its own `idempotencyKey` (a UUID), which fits the same rule. A key that does not fit is `invalid_message`.

@@ -5,6 +5,7 @@
 mod app;
 pub mod build_command;
 pub mod core_package;
+pub mod data_command;
 pub mod dev_users;
 mod hooks;
 mod http;

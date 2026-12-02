@@ -1310,9 +1310,8 @@ fn open_writer_connection(dir: &Path) -> Result<Connection, OpenError> {
         .optional()
         .map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     if stored.is_none() {
-        let mut random = [0_u8; 8];
-        getrandom::fill(&mut random).map_err(OpenError::Random)?;
-        conn.execute("INSERT INTO _meta (key, value) VALUES ('database_id', ?1)", [i64::from_le_bytes(random)])
+        let random = random_database_id().map_err(OpenError::Random)?;
+        conn.execute("INSERT INTO _meta (key, value) VALUES ('database_id', ?1)", [random])
             .map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     }
     // A `with_writer` closure did not end: it may have changed rows with no `_seq` and no tombstone,
@@ -1654,6 +1653,51 @@ fn projected(collection: &Collection, user: &User, rows: Vec<Row>) -> Vec<Row> {
 fn read_seq(conn: &Connection) -> Result<u64, QueryError> {
     let seq: i64 = conn.query_row("SELECT value FROM _meta WHERE key = 'seq'", [], |r| r.get(0)).map_err(storage)?;
     u64::try_from(seq).map_err(|e| storage(format!("the sequence number {seq} is out of range: {e}")))
+}
+
+/// 8 random bytes from the OS, as the bits of an `i64`, as `_meta.value` is an INTEGER. The one place that
+/// makes a database id: the first open and [`replace_database_id`] both call it.
+fn random_database_id() -> Result<i64, getrandom::Error> {
+    let mut random = [0_u8; 8];
+    getrandom::fill(&mut random)?;
+    Ok(i64::from_le_bytes(random))
+}
+
+/// Why [`replace_database_id`] failed.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum DatabaseIdError {
+    /// `_meta` or its `database_id` row cannot be read or written: this is not a Ferrobase database
+    /// that a server has opened.
+    #[error("cannot read or write the database id")]
+    Storage(#[source] rusqlite::Error),
+    /// The OS gave no random bytes.
+    #[error("cannot make a database id")]
+    Random(#[source] getrandom::Error),
+}
+
+/// Gives the database a new random id and returns the old id and the new one. The id is part of every
+/// session fingerprint (`ready.session`), so after this no client resumes: each gets snapshots.
+///
+/// It is for a data directory that was restored by hand from an older backup: its sequence numbers go
+/// back, and a client could then get a delta that misses changes. The caller must hold the database
+/// exclusively (no server on the data directory). The new id differs from the old one.
+///
+/// # Errors
+///
+/// A database with no `_meta` table or no `database_id` row, a failed write, or no random bytes.
+pub fn replace_database_id(conn: &mut Connection) -> Result<(u64, u64), DatabaseIdError> {
+    let tx = conn.transaction().map_err(DatabaseIdError::Storage)?;
+    let old: i64 = tx.query_row("SELECT value FROM _meta WHERE key = 'database_id'", [], |r| r.get(0)).map_err(DatabaseIdError::Storage)?;
+    let new = loop {
+        let candidate = random_database_id().map_err(DatabaseIdError::Random)?;
+        if candidate != old {
+            break candidate;
+        }
+    };
+    tx.execute("UPDATE _meta SET value = ?1 WHERE key = 'database_id'", [new]).map_err(DatabaseIdError::Storage)?;
+    tx.commit().map_err(DatabaseIdError::Storage)?;
+    Ok((u64::from_le_bytes(old.to_le_bytes()), u64::from_le_bytes(new.to_le_bytes())))
 }
 
 fn read_database_id(conn: &Connection) -> Result<u64, QueryError> {

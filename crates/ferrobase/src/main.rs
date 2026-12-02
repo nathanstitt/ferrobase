@@ -103,6 +103,26 @@ enum Command {
         #[command(subcommand)]
         command: SchemaCommand,
     },
+    /// Work on a data directory that no server holds.
+    Data {
+        #[command(subcommand)]
+        command: DataCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum DataCommand {
+    /// Write a new random database id. Every client then takes a full snapshot when it reconnects, as
+    /// no session of the old id resumes. Use it after you restored the data directory from an older
+    /// backup by hand: its sequence numbers go back, and a client could get a delta that misses
+    /// changes. Refused while a server holds the data directory. Prints the old and the new id in hex.
+    NewId {
+        #[arg(long)]
+        data: PathBuf,
+        /// Print one JSON document.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -204,6 +224,7 @@ impl Command {
                 | MigrateCommand::Status { json, .. }
                 | MigrateCommand::Down { json, .. } => *json,
             },
+            Command::Data { command: DataCommand::NewId { json, .. } } => *json,
             _ => false,
         }
     }
@@ -213,7 +234,7 @@ impl Command {
     fn default_log_filter(&self) -> &'static str {
         match self {
             Command::Build { .. } | Command::Serve { .. } => "info,rolldown=warn",
-            Command::Migrate { .. } | Command::Schema { .. } => "warn",
+            Command::Migrate { .. } | Command::Schema { .. } | Command::Data { .. } => "warn",
         }
     }
 }
@@ -329,6 +350,7 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
             MigrateCommand::Status { app, data, json } => migrate::status(&app, &data, json),
             MigrateCommand::Down { app, data, package, to, json } => migrate::down(&app, &data, &package, &to, json),
         },
+        Command::Data { command: DataCommand::NewId { data, json } } => ferrobase::data_command::new_id(&data, json),
         Command::Schema { command: SchemaCommand::Print { app, package, core, pretty } } => match (app, package) {
             (Some(app), Some(package)) if !core => migrate::print_schema(&app, &package, pretty).await,
             _ => Ok(migrate::print_core_schema()),
