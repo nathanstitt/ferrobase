@@ -98,7 +98,14 @@ impl TestServer {
     /// # Errors
     ///
     /// The query's error, such as `too_many_rows`.
-    pub fn window_rows_of(&self, user: &User, address: &str, filter: &Value, order: &Value, until: Option<&Value>) -> Result<Vec<Value>, QueryError> {
+    pub fn window_rows_of(
+        &self,
+        user: &User,
+        address: &str,
+        filter: &Value,
+        order: &Value,
+        until: Option<&Value>,
+    ) -> Result<Vec<Value>, QueryError> {
         let collection = CollectionName::parse(address).unwrap();
         let filter: Option<Expr> = serde_json::from_value(filter.clone()).unwrap();
         let order: Vec<OrderTerm> = serde_json::from_value(order.clone()).unwrap();

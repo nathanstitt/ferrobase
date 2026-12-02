@@ -755,7 +755,8 @@ fn a_window_query_on_a_hidden_first_term_reads_the_masked_value_for_each_user() 
 fn a_window_query_on_a_dependent_collection_follows_its_rule() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
-    let member = Op::Insert { collection: name("members"), row: row(&[("id", text("m1")), ("project", text("p1")), ("user", text("alice"))]) };
+    let member =
+        Op::Insert { collection: name("members"), row: row(&[("id", text("m1")), ("project", text("p1")), ("user", text("alice"))]) };
     let note = |id: &str, project: &str, title: &str| Op::Insert {
         collection: name("notes"),
         row: row(&[("id", text(id)), ("project", text(project)), ("title", text(title))]),

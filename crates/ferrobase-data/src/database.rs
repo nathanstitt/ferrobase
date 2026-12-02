@@ -1706,11 +1706,23 @@ impl Database {
     ///
     /// As `query`; also an order or an end value that `check_order` refuses (`QueryError::InvalidOrder`),
     /// and a filter that with the range passes the node limit of a tree (`QueryError::InvalidExpression`).
-    pub fn query_window(&self, user: &User, collection: &CollectionName, filter: Option<&Expr>, window: &Window) -> Result<Snapshot, QueryError> {
+    pub fn query_window(
+        &self,
+        user: &User,
+        collection: &CollectionName,
+        filter: Option<&Expr>,
+        window: &Window,
+    ) -> Result<Snapshot, QueryError> {
         self.query_with(user, collection, filter, Some(window))
     }
 
-    fn query_with(&self, user: &User, collection: &CollectionName, filter: Option<&Expr>, window: Option<&Window>) -> Result<Snapshot, QueryError> {
+    fn query_with(
+        &self,
+        user: &User,
+        collection: &CollectionName,
+        filter: Option<&Expr>,
+        window: Option<&Window>,
+    ) -> Result<Snapshot, QueryError> {
         let condition = self.checked_condition(user, collection, filter, window)?;
         let dependent = self.schema.is_dependent(collection);
         let snapshot = self.with_reader(|conn| {
