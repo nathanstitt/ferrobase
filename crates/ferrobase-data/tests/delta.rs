@@ -590,3 +590,89 @@ fn the_rows_at_n_with_the_delta_applied_equal_a_snapshot_at_the_delta_seq() {
     };
     TestRunner::new(config).run(&case(), |case| run(&case)).unwrap();
 }
+
+// ---- The order of the bound values of the delta statement ----
+
+/// `shelf`: readable in the zone `north` (a row rule on a constant); `note` is readable by the role `editor`
+/// (a field read rule on `user.role`, which makes a derived source with its own bound values).
+fn shelf_schema() -> Schema {
+    let schema = format!(
+        r#"{{
+        "formatVersion": 2,
+        "collections": {{
+            "shelf": {{
+                "fields": {{
+                    "zone": {{ "type": "text", "required": true }},
+                    "kind": {{ "type": "text", "required": true }},
+                    "rank": {{ "type": "int", "required": true }},
+                    "note": {{ "type": "text", "required": false, "read": {{ "eq": [{{ "user": "role" }}, {{ "value": "editor" }}] }} }}
+                }},
+                "indexes": [],
+                "rules": {{ "read": {{ "eq": [{{ "field": "zone" }}, {{ "value": "north" }}] }}, {ALL} }}
+            }}
+        }}
+    }}"#
+    );
+    Schema::from_compiled(&PackageName::parse("app").unwrap(), &schema).unwrap()
+}
+
+fn shelf_row(id: &str, zone: &str, kind: &str, rank: i64, note: &str) -> Op {
+    let row: Row = [("id", text(id)), ("zone", text(zone)), ("kind", text(kind)), ("rank", Value::Int(rank)), ("note", text(note))]
+        .into_iter()
+        .map(|(field, value)| (field.to_string(), value))
+        .collect();
+    Op::Insert { collection: name("shelf"), row }
+}
+
+/// Every value that the statement binds is different from the others, so a swap of two bound positions
+/// (the row rule, the field rule's role, the filter, the window range, `since`, the limit) changes the answer.
+#[test]
+fn every_bound_value_of_the_delta_statement_is_in_its_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&dir.path().join("data"), shelf_schema(), Options::default()).unwrap();
+    let ddl = support::ddl(&shelf_schema());
+    db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
+    let editor = User { id: "eve".into(), role: "editor".into() };
+    // Three commits before `since` (seq 1 to 3): they must not be in the delta.
+    for id in ["old1", "old2", "old3"] {
+        db.write(&editor, vec![shelf_row(id, "north", "book", 10, "vellum")]).unwrap();
+    }
+    let since = db.seq().unwrap();
+    assert_eq!(since, 3);
+    let rows = [
+        shelf_row("a", "north", "book", 10, "vellum"), // matches everything
+        shelf_row("b", "south", "book", 10, "vellum"), // the row rule fails
+        shelf_row("c", "north", "map", 10, "vellum"),  // the filter's first part fails
+        shelf_row("d", "north", "book", 50, "vellum"), // the window's range fails
+        shelf_row("e", "north", "book", 10, "paper"),  // the filter's second part (on the field with a read rule) fails
+        shelf_row("f", "north", "book", 20, "vellum"), // matches everything
+    ];
+    for row in rows {
+        db.write(&editor, vec![row]).unwrap();
+    }
+    let filter: Expr = serde_json::from_value(serde_json::json!({"and": [
+        {"eq": [{"field": "kind"}, {"value": "book"}]},
+        {"eq": [{"field": "note"}, {"value": "vellum"}]}
+    ]}))
+    .unwrap();
+    let window = Window { order: vec![asc_last("rank")], end: WindowEnd::Until(Scalar::Int(30)) };
+    let collection = name("shelf");
+    let windowed = delta(db.query_window_delta(&editor, &collection, Some(&filter), &window, since).unwrap());
+    assert_eq!(ids(&windowed.rows), ["a", "f"]);
+    assert_eq!(deleted(&windowed), ["b", "c", "d", "e"]);
+    assert_eq!(windowed.rows[0]["note"], text("vellum"), "the editor reads the note");
+    // Without the window: the range no longer cuts `d`. Without the filter: `c` and `e` come back.
+    let unwindowed = delta(db.query_delta(&editor, &collection, Some(&filter), since).unwrap());
+    assert_eq!(
+        (ids(&unwindowed.rows), deleted(&unwindowed)),
+        (vec!["a".into(), "d".into(), "f".into()], vec!["b".into(), "c".into(), "e".into()])
+    );
+    let unfiltered = delta(db.query_window_delta(&editor, &collection, None, &window, since).unwrap());
+    assert_eq!(
+        (ids(&unfiltered.rows), deleted(&unfiltered)),
+        (vec!["a".into(), "c".into(), "e".into(), "f".into()], vec!["b".into(), "d".into()])
+    );
+    // Another role cannot read the note: a filter that names it is refused, not answered.
+    let reader = User { id: "ray".into(), role: "reader".into() };
+    assert!(matches!(db.query_window_delta(&reader, &collection, Some(&filter), &window, since), Err(QueryError::InvalidExpression(_))));
+}
