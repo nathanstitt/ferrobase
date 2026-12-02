@@ -300,8 +300,9 @@ async fn the_message_over_the_rate_is_refused_with_its_id_and_the_connection_sta
 async fn the_bucket_refills() {
     // One token a second. `hello` takes one of the 2 tokens of the burst.
     let server = serve(Limits { rate_per_second: 1, rate_burst: 2, ..Limits::default() }).await;
-    let mut client = Client::connect(server.port, "alice").await;
+    // The server's bucket starts when the socket opens, so the time runs from before the connect.
     let started = Instant::now();
+    let mut client = Client::connect(server.port, "alice").await;
     client.send(bad_sub("a0")).await;
     client.send(bad_sub("a1")).await;
     let first = client.next().await;

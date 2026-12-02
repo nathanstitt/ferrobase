@@ -130,11 +130,12 @@ async function cut(alice: Opened): Promise<void> {
 /** Lets Alice in again and waits until every resumed subscription of the new socket has its answer. */
 async function reconnect(alice: Opened, before: number): Promise<Socket> {
     proxy?.release()
-    await expect.poll(() => alice.sockets.length).toBe(before + 1)
-    const socket = alice.sockets.at(-1)
-    if (!socket) throw new Error('no new socket')
-    // The live subscriptions (the full list, the "First five" window and the user's row, at least) go out again with their numbers.
-    await expect.poll(() => resumedAnswers(socket).length >= 3 && resumedAnswers(socket).every((answer) => answer !== undefined)).toBe(true)
+    // The reconnected socket is a socket after the first `before` whose `sub` frames carry numbers: the live
+    // subscriptions (the full list, the "First five" window and the user's row, at least) go out again with them.
+    const resumed = () => alice.sockets.slice(before).find((socket) => resumedAnswers(socket).length >= 3 && resumedAnswers(socket).every((answer) => answer !== undefined))
+    await expect.poll(() => resumed() !== undefined).toBe(true)
+    const socket = resumed()
+    if (!socket) throw new Error('no resumed socket')
     return socket
 }
 
@@ -317,12 +318,14 @@ test.describe('a sync problem after the first load', () => {
         // the snapshot limit, so the server refuses its resumed sub with too_many_rows.
         await bobWrites(10_001)
         proxy.release()
-        await expect.poll(() => alice.sockets.length).toBe(2)
+        // The reconnected socket is the one whose `sub` frames carry `since`.
+        const resumedSocket = () => alice.sockets.find((socket) => socket.sent.some((frame) => frame.t === 'sub' && frame.since !== undefined))
+        await expect.poll(() => resumedSocket() !== undefined).toBe(true)
         await expect(alice.page.getByTestId('sync-problem')).toContainText('more than 10000 rows')
         // The rows stay: the page still shows the notes it held.
         await expect(alice.page.getByTestId('notes-count')).toHaveText(count ?? '')
         await expect(rowWithTitle(alice.page, 'R5 kept')).toBeVisible()
-        const second = alice.sockets[1]
+        const second = resumedSocket()
         await expect.poll(() => allAnswered(second)).toBe(true)
         // The full list is refused; so is a window that was open (it takes every later row).
         const refused = second ? resumedAnswers(second).filter((answer) => answer === 'error').length : 0

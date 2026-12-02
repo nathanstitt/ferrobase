@@ -30,7 +30,7 @@ use ferrobase_data::{Hooks, HooksFactory, NoHooks, User, replace_database_id};
 use ferrobase_sync::test_support::{Client, Deletes, Held, TEST_SCHEMA_VERSION, TestClock, TestServer, start_with_clock};
 use proptest::{
     prelude::*,
-    test_runner::{Config, FileFailurePersistence, TestRunner},
+    test_runner::{Config, FileFailurePersistence, TestCaseError, TestError, TestRunner},
 };
 use serde_json::{Value, json};
 
@@ -1089,13 +1089,23 @@ fn the_property_detects_a_since_one_commit_too_high() {
             fallback(info);
         }
     }));
-    let outcome = runner.run(&case(), |case| {
-        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_case(case, &counts, 1))).is_err();
-        prop_assert!(!failed, "the case fails");
-        Ok(())
+    let outcome = runner.run(&case(), |case| match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_case(case, &counts, 1))) {
+        Ok(()) => Ok(()),
+        Err(payload) => {
+            let message = payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| payload.downcast_ref::<&str>().map(|text| (*text).to_string()))
+                .unwrap_or_default();
+            Err(TestCaseError::fail(message))
+        }
     });
     // Gives the earlier hook back for the tests that run after this one.
     drop(std::panic::take_hook());
     std::panic::set_hook(Box::new(move |info| previous(info)));
-    assert!(outcome.is_err(), "a since one commit too high went unnoticed");
+    // The failure must be the property's own: a held subscription that differs from a new snapshot. Any
+    // other panic (a frame that breaks an order rule, a socket that closed) is not this defect.
+    let Err(TestError::Fail(reason, _)) = outcome else { panic!("a since one commit too high went unnoticed: {outcome:?}") };
+    let reason = reason.to_string();
+    assert!(reason.contains("assertion `left == right` failed") && reason.contains(", latest seq "), "another failure: {reason}");
 }
