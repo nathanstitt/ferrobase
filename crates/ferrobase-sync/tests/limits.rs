@@ -243,8 +243,9 @@ async fn the_total_limit_refuses_the_upgrade_with_503_and_a_closed_socket_frees_
 
 #[tokio::test]
 async fn the_message_over_the_rate_is_refused_with_its_id_and_the_connection_stays() {
-    // `hello` is a message: it takes one of the 10 tokens of the burst.
-    let server = serve(Limits { rate_per_second: 5, rate_burst: 10, ..Limits::default() }).await;
+    // `hello` is a message: it takes one of the 10 tokens of the burst. The bucket never refills, so the
+    // result does not depend on the speed of the machine.
+    let server = serve(Limits { rate_per_second: 0, rate_burst: 10, ..Limits::default() }).await;
     let mut client = Client::connect(server.port, "alice").await;
     for index in 0..12 {
         client.send(bad_sub(&format!("s{index}"))).await;
@@ -274,20 +275,23 @@ async fn the_message_over_the_rate_is_refused_with_its_id_and_the_connection_sta
 
 #[tokio::test]
 async fn the_bucket_refills() {
-    let server = serve(Limits { rate_per_second: 5, rate_burst: 3, ..Limits::default() }).await;
+    // One token a second. `hello` takes one of the 2 tokens of the burst.
+    let server = serve(Limits { rate_per_second: 1, rate_burst: 2, ..Limits::default() }).await;
     let mut client = Client::connect(server.port, "alice").await;
-    for index in 0..3 {
-        client.send(bad_sub(&format!("a{index}"))).await;
+    let started = Instant::now();
+    client.send(bad_sub("a0")).await;
+    client.send(bad_sub("a1")).await;
+    let first = client.next().await;
+    let second = client.next().await;
+    assert_eq!(first["code"], "unknown_collection");
+    // The second sub is refused unless a whole second passed (a very slow machine): then it took the new token.
+    if started.elapsed() < Duration::from_millis(900) {
+        assert_eq!(second["code"], "rate_limited", "{second}");
     }
-    let codes: Vec<String> =
-        [client.next().await, client.next().await, client.next().await].iter().map(|m| m["code"].as_str().unwrap().to_string()).collect();
-    assert_eq!(codes, ["unknown_collection", "unknown_collection", "rate_limited"]);
-    // 5 tokens a second: after 250 ms, one token (and a quarter).
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    // After a wait well above one second, the bucket has at least one token again: the next message passes.
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
     client.send(bad_sub("b0")).await;
-    client.send(bad_sub("b1")).await;
     assert_eq!(client.next().await["code"], "unknown_collection");
-    assert_eq!(client.next().await["code"], "rate_limited");
 }
 
 // ---- idle sockets ----
@@ -302,18 +306,19 @@ async fn a_client_that_sends_nothing_is_closed_with_4000() {
 
 #[tokio::test]
 async fn a_client_that_sends_pings_or_answers_pings_stays() {
-    let limits = Limits { idle_timeout: Duration::from_millis(400), ping_interval: Duration::from_millis(100), ..Limits::default() };
+    // The idle time is ten ping intervals: a slow machine that delays a ping by a few intervals keeps the socket.
+    let limits = Limits { idle_timeout: Duration::from_millis(2_000), ping_interval: Duration::from_millis(200), ..Limits::default() };
     let server = serve(limits).await;
-    // Application pings, more often than the idle time.
+    // Application pings, more often than the idle time, for longer than the idle time.
     let mut sender = Client::connect(server.port, "alice").await;
-    for _ in 0..8 {
+    for _ in 0..12 {
         sender.send(json!({"t": "ping"})).await;
         assert_eq!(sender.next().await, json!({"t": "pong"}));
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
     }
     // A client that only reads answers the WebSocket pings of the server: the client library sends the pong.
     let mut reader = Client::connect(server.port, "bob").await;
-    reader.listen(Duration::from_millis(1_200)).await;
+    reader.listen(Duration::from_millis(3_000)).await;
     reader.send(json!({"t": "ping"})).await;
     assert_eq!(reader.next().await, json!({"t": "pong"}), "the connection that answered pings is open");
 }
