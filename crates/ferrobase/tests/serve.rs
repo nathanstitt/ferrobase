@@ -843,3 +843,86 @@ async fn the_schema_version_and_the_session_of_ready_are_stable_across_a_restart
     assert_eq!(elsewhere["schemaVersion"], first["schemaVersion"]);
     assert_ne!(elsewhere["session"], first["session"]);
 }
+
+// ---- The limits of the sync server (spec section 10) ----
+
+#[tokio::test]
+async fn allow_origin_lets_that_origin_in_and_refuses_a_look_alike_and_the_local_origins_stay() {
+    let data = tempfile::tempdir().unwrap();
+    let server = start_app_with(
+        Path::new(EXAMPLE),
+        data.path(),
+        &["--allow-origin", "https://app.example.com", "--allow-origin", "http://other.example:8080"],
+    );
+    let port = server.port();
+    let status = |origin: Option<&str>| {
+        let origin = origin.map(str::to_string);
+        async move { Client::try_connect_raw(port, origin.as_deref()).await.map(|_| ()) }
+    };
+    assert_eq!(status(Some("https://app.example.com")).await, Ok(()));
+    assert_eq!(status(Some("http://other.example:8080")).await, Ok(()), "the flag can be repeated");
+    assert_eq!(status(Some("https://app.example.com.evil.com")).await, Err(403));
+    assert_eq!(status(Some("https://app.example.com:8443")).await, Err(403));
+    assert_eq!(status(Some("http://app.example.com")).await, Err(403));
+    assert_eq!(status(Some("https://evil.example")).await, Err(403));
+    assert_eq!(status(Some("http://localhost:4200")).await, Ok(()));
+    assert_eq!(status(None).await, Ok(()), "a client that is not a browser sends no Origin");
+}
+
+#[tokio::test]
+async fn without_the_flag_only_the_local_origins_are_let_in() {
+    let (server, _data) = start();
+    assert_eq!(Client::try_connect_raw(server.port(), Some("https://app.example.com")).await.map(|_| ()), Err(403));
+}
+
+#[test]
+fn a_bad_limit_or_origin_is_a_usage_error() {
+    let data = tempfile::tempdir().unwrap();
+    let missing = data.path().join("no-app");
+    // The text of each is the reason that the value is refused, not only the name of the flag.
+    let cases: [(&[&str], &str); 7] = [
+        (&["--max-connections", "0"], "0 is not in 1.."),
+        (&["--max-connections-per-user", "0"], "0 is not in 1.."),
+        (&["--max-connections", "many"], "invalid digit"),
+        (&["--allow-origin", "https://app.example.com/path"], "nothing else"),
+        (&["--allow-origin", "*"], "starts with http"),
+        (&["--allow-origin", "https://*.example.com"], "nothing else"),
+        (&["--allow-origin", "app.example.com"], "starts with http"),
+    ];
+    for (more, needle) in cases {
+        let mut args = vec![
+            "serve",
+            "--app",
+            missing.to_str().unwrap(),
+            "--data",
+            data.path().to_str().unwrap(),
+            "--port",
+            "0",
+            "--insecure-dev-auth",
+        ];
+        args.extend_from_slice(more);
+        let output = ferrobase(&args).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{more:?}: {stderr}");
+        assert!(stderr.contains(needle), "{more:?}: {stderr}");
+    }
+}
+
+#[tokio::test]
+async fn the_connection_limits_of_the_flags_are_in_force_and_ready_tells_the_frame_limit() {
+    let data = tempfile::tempdir().unwrap();
+    let server = start_app_with(Path::new(EXAMPLE), data.path(), &["--max-connections", "3", "--max-connections-per-user", "2"]);
+    let port = server.port();
+    let (_a1, ready) = Client::connect_resuming(port, "alice", None).await;
+    assert_eq!(ready["limits"]["maxFrameBytes"], 1_048_576);
+    assert_eq!(ready["limits"]["writeKeyRetentionSeconds"], 7 * 24 * 3600);
+    let _a2 = Client::connect(port, "alice").await;
+    let mut a3 = Client::connect_raw(port).await;
+    a3.send(json!({"t": "hello", "protocol": 1, "userId": "alice"})).await;
+    assert_eq!(a3.next().await["code"], "too_many_connections");
+    assert_eq!(a3.read_close().await.map(|(code, _)| code), Some(1013));
+    drop(a3);
+    // alice holds 2 sockets; with bob's, the total limit of 3 is reached: the next upgrade gets 503.
+    let _b1 = Client::connect(port, "bob").await;
+    assert_eq!(Client::try_connect_raw(port, None).await.map(|_| ()), Err(503));
+}

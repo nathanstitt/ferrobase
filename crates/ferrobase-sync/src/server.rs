@@ -40,16 +40,28 @@ use tokio::sync::{
 use tracing::{Instrument, Span, field::Empty};
 
 use crate::{
+    limits::{AllowedOrigin, HubConfig, Limits, TokenBucket},
     matching::{changed_ids, diff, event_for, fingerprint, id_of},
     protocol::{
         ClientMessage, ErrorBody, Event, HelloProtocol, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, ServerMessage, Supported, UntilValue,
-        collection_name, hello_protocol, parse_failure,
+        WireLimits, collection_name, hello_protocol, parse_failure, rate_limited,
     },
 };
 
 /// The close code that follows the `unsupported_protocol` error: the `hello`'s protocol version is
 /// outside the range that the server serves. A client does not reconnect after it.
 pub const CLOSE_UNSUPPORTED_PROTOCOL: u16 = 4001;
+
+/// The close code of a frame that is larger than the limit: "message too big".
+pub const CLOSE_FRAME_TOO_LARGE: u16 = 1009;
+
+/// The close code of a connection that the server cannot take now: "try again later". Its reason is
+/// `too_many_connections` (the user holds the most connections) or `fell_behind` (the hub dropped the
+/// connection, because it did not take its commits). A client reconnects with its back-off.
+pub const CLOSE_TRY_AGAIN: u16 = 1013;
+
+/// The close code of a connection that sent no frame for the idle time. A client reconnects.
+pub const CLOSE_IDLE: u16 = 4000;
 
 /// The text that starts the input of the session fingerprint; a change of the fingerprint's input is a new tag.
 const SESSION_TAG: &[u8] = b"ferrobase-session-1";
@@ -113,6 +125,54 @@ pub const FEED_QUERY_PERMITS: usize = 4;
 /// waits; its commits wait in its channel, which `COMMIT_BUFFER` bounds.
 pub const SUB_QUERY_PERMITS: usize = 8;
 
+/// The open sockets of a hub, in all and for each user.
+#[derive(Default)]
+struct Slots {
+    sockets: AtomicUsize,
+    /// The connections that each user holds (only users with at least one).
+    users: Mutex<HashMap<UserId, usize>>,
+}
+
+impl Slots {
+    fn users(&self) -> MutexGuard<'_, HashMap<UserId, usize>> {
+        // The map has no invariant that a panic can break half way.
+        self.users.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// One place of the total limit. It is taken at the upgrade and held by the connection's task: it is
+/// given back when the task ends, on every way out (a return, an error, a panic or a dropped future).
+#[must_use = "dropping the slot gives the place back"]
+struct SocketSlot {
+    slots: Arc<Slots>,
+}
+
+impl Drop for SocketSlot {
+    fn drop(&mut self) {
+        self.slots.sockets.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// One place of a user's limit. It is taken at a successful `hello`, kept in the connection's session,
+/// and given back on every way out of the connection's task, as a [`SocketSlot`] is.
+#[must_use = "dropping the slot gives the place back"]
+struct UserSlot {
+    slots: Arc<Slots>,
+    user: UserId,
+}
+
+impl Drop for UserSlot {
+    fn drop(&mut self) {
+        let mut users = self.slots.users();
+        if let Some(count) = users.get_mut(&self.user) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                users.remove(&self.user);
+            }
+        }
+    }
+}
+
 /// What the hub keeps for one connection.
 struct Feed {
     commits: mpsc::Sender<Arc<Commit>>,
@@ -138,12 +198,15 @@ fn locked(connections: &Connections) -> MutexGuard<'_, HashMap<u64, Feed>> {
 /// that has sent `hello`.
 pub struct Hub {
     connections: Connections,
-    commit_buffer: usize,
+    limits: Limits,
+    allowed_origins: Vec<AllowedOrigin>,
+    write_key_retention: std::time::Duration,
     next_id: AtomicU64,
     database: OnceLock<Arc<Database>>,
     /// The schema version of the attached database; set with `database`.
     schema_version: OnceLock<String>,
     counters: Arc<Counters>,
+    slots: Arc<Slots>,
     /// The permits of the change-feed queries: `FEED_QUERY_PERMITS`, or the count given to `with_limits`.
     feed_permits: Arc<Semaphore>,
     /// The permits of the queries of `sub`: `SUB_QUERY_PERMITS`, or the count given to `with_sub_queries`.
@@ -209,9 +272,10 @@ pub struct FeedCounts {
 }
 
 impl Hub {
-    /// A hub with no database yet: `attach` gives it one.
+    /// A hub with no database yet: `attach` gives it one. It has the limits of the spec
+    /// (`HubConfig::default()`).
     pub fn new() -> Arc<Hub> {
-        Hub::with_commit_buffer(COMMIT_BUFFER)
+        Hub::with_config(HubConfig::default())
     }
 
     /// A hub whose connections buffer at most `commits` commits each. `new` uses `COMMIT_BUFFER`.
@@ -220,7 +284,7 @@ impl Hub {
     ///
     /// When `commits` is 0, at the first `hello`.
     pub fn with_commit_buffer(commits: usize) -> Arc<Hub> {
-        Hub::with_limits(commits, FEED_QUERY_PERMITS)
+        Hub::with_config(HubConfig { limits: Limits { commit_buffer: commits, ..Limits::default() }, ..HubConfig::default() })
     }
 
     /// A hub whose connections buffer at most `commits` commits each, and whose change-feed queries run
@@ -231,7 +295,7 @@ impl Hub {
     /// When `commits` is 0, at the first `hello`. When `feed_queries` is 0, no change-feed query ever
     /// runs: give at least 1.
     pub fn with_limits(commits: usize, feed_queries: usize) -> Arc<Hub> {
-        Hub::build(commits, feed_queries, SUB_QUERY_PERMITS)
+        Hub::with_config(HubConfig { limits: Limits { commit_buffer: commits, feed_queries, ..Limits::default() }, ..HubConfig::default() })
     }
 
     /// A hub whose queries of `sub` run at most `sub_queries` at a time. `new` uses `SUB_QUERY_PERMITS`.
@@ -240,20 +304,72 @@ impl Hub {
     ///
     /// When `sub_queries` is 0, no `sub` is ever answered: give at least 1.
     pub fn with_sub_queries(sub_queries: usize) -> Arc<Hub> {
-        Hub::build(COMMIT_BUFFER, FEED_QUERY_PERMITS, sub_queries)
+        Hub::with_config(HubConfig { limits: Limits { sub_queries, ..Limits::default() }, ..HubConfig::default() })
     }
 
-    fn build(commits: usize, feed_queries: usize, sub_queries: usize) -> Arc<Hub> {
+    /// A hub with this configuration: its limits and its allowed origins.
+    ///
+    /// # Panics
+    ///
+    /// When `commit_buffer` is 0, at the first `hello`. When `feed_queries` or `sub_queries` is 0, no
+    /// query of that kind ever runs: give at least 1.
+    pub fn with_config(config: HubConfig) -> Arc<Hub> {
+        let HubConfig { limits, allowed_origins, write_key_retention } = config;
         Arc::new(Hub {
             connections: Connections::default(),
-            commit_buffer: commits,
+            feed_permits: Arc::new(Semaphore::new(limits.feed_queries)),
+            sub_permits: Arc::new(Semaphore::new(limits.sub_queries)),
+            limits,
+            allowed_origins,
+            write_key_retention,
             next_id: AtomicU64::new(1),
             database: OnceLock::new(),
             schema_version: OnceLock::new(),
             counters: Arc::default(),
-            feed_permits: Arc::new(Semaphore::new(feed_queries)),
-            sub_permits: Arc::new(Semaphore::new(sub_queries)),
+            slots: Arc::default(),
         })
+    }
+
+    /// Takes a place of the total limit, or `None` when the hub holds `max_connections` sockets.
+    fn admit_socket(&self) -> Option<SocketSlot> {
+        let max = self.limits.max_connections;
+        self.slots.sockets.try_update(Ordering::SeqCst, Ordering::SeqCst, |open| (open < max).then_some(open + 1)).ok()?;
+        Some(SocketSlot { slots: self.slots.clone() })
+    }
+
+    /// Takes a place of `user`'s limit, or `None` when the user holds `max_connections_per_user` connections.
+    fn admit_user(&self, user: &UserId) -> Option<UserSlot> {
+        let mut users = self.slots.users();
+        let count = users.get(user).copied().unwrap_or(0);
+        if count >= self.limits.max_connections_per_user {
+            return None;
+        }
+        users.insert(user.clone(), count + 1);
+        Some(UserSlot { slots: self.slots.clone(), user: user.clone() })
+    }
+
+    /// The limits that `ready` tells a client.
+    fn wire_limits(&self) -> WireLimits {
+        WireLimits {
+            max_frame_bytes: self.limits.max_frame_bytes,
+            max_limit: ferrobase_data::MAX_LIMIT,
+            max_snapshot_rows: MAX_SNAPSHOT_ROWS,
+            max_subscriptions: MAX_SUBSCRIPTIONS,
+            write_key_retention_seconds: self.write_key_retention.as_secs(),
+        }
+    }
+
+    /// The sockets that are open now: from the upgrade, before `hello`, to the end of the connection's task.
+    /// A test and diagnostic reading.
+    #[must_use]
+    pub fn open_sockets(&self) -> usize {
+        self.slots.sockets.load(Ordering::SeqCst)
+    }
+
+    /// The connections that `user` holds now: those with a successful `hello`, until the end of their task.
+    #[must_use]
+    pub fn user_connections(&self, user: &UserId) -> usize {
+        self.slots.users().get(user).copied().unwrap_or(0)
     }
 
     /// Takes every free permit of the queries of `sub` and holds them until the guard is dropped. A test
@@ -331,7 +447,7 @@ impl Hub {
     }
 
     fn register(self: &Arc<Self>, id: u64) -> (Registration, FeedReceiver) {
-        let (commits, commits_receiver) = mpsc::channel(self.commit_buffer);
+        let (commits, commits_receiver) = mpsc::channel(self.limits.commit_buffer);
         let (closer, closed) = oneshot::channel();
         locked(&self.connections).insert(id, Feed { commits, _closer: closer });
         (Registration { connections: self.connections.clone(), id }, FeedReceiver { commits: commits_receiver, closed })
@@ -358,16 +474,27 @@ pub fn router(hub: Arc<Hub>) -> Router {
 
 /// Browsers do not apply the same-origin policy to WebSockets, so without this check any web page
 /// that a developer opens could connect to the local server (which has no authentication yet) and
-/// read and write its data. A request with no `Origin` header comes from a client that is not a browser.
+/// read and write its data. A request with no `Origin` header comes from a client that is not a browser
+/// (a native app, a script): it is let in, as the same-origin policy is a browser's. An `Origin` is let in
+/// when it is a local one (`origin_allowed`) or one of the hub's allowed origins; else the answer is 403.
+///
+/// A socket over the total limit gets 503 before it is upgraded. The frame size is set here, on the
+/// WebSocket layer: it checks a frame's length from its header and refuses a larger one before it reads it.
 async fn upgrade(headers: HeaderMap, socket: WebSocketUpgrade, State(hub): State<Arc<Hub>>) -> Response {
     if let Some(origin) = headers.get(header::ORIGIN)
-        && !origin.to_str().is_ok_and(origin_allowed)
+        && !origin.to_str().is_ok_and(|origin| origin_allowed(origin) || hub.allowed_origins.iter().any(|allowed| allowed.matches(origin)))
     {
+        tracing::debug!(code = "origin_refused", "an upgrade is refused");
         return StatusCode::FORBIDDEN.into_response();
     }
+    let Some(slot) = hub.admit_socket() else {
+        tracing::debug!(max = hub.limits.max_connections, code = "too_many_connections", "an upgrade is refused");
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
     let id = hub.next_connection_id();
     let span = tracing::debug_span!("connection", id, user.id = Empty, protocol = Empty, bundle.id = Empty, client.schema_version = Empty);
-    socket.on_upgrade(move |socket| serve(socket, hub, id).instrument(span))
+    let max = hub.limits.max_frame_bytes;
+    socket.max_message_size(max).max_frame_size(max).on_upgrade(move |socket| serve(socket, hub, id, slot).instrument(span))
 }
 
 /// True for an `http(s)` origin whose host is exactly `localhost`, `127.0.0.1` or `[::1]`, with an optional port.
@@ -498,6 +625,8 @@ struct Session {
     /// The sum of `Subscription::rows` over `subscriptions`: at most `MAX_CONNECTION_ROWS`.
     rows: usize,
     _registration: Registration,
+    /// The place of this connection in its user's limit.
+    _user_slot: UserSlot,
 }
 
 impl Session {
@@ -520,6 +649,10 @@ struct Connection {
     closing: bool,
     /// Set when the task must send a close frame with this code and reason after its frames, and then end.
     close_with: Option<(u16, &'static str)>,
+    /// The message bucket of this connection.
+    bucket: TokenBucket,
+    /// The zero of the bucket's clock: the bucket gets the time since the connection began.
+    began: std::time::Instant,
 }
 
 fn error(code: &str, message: impl Into<String>, id: Option<String>) -> ServerMessage {
@@ -598,6 +731,18 @@ impl Connection {
         self.hub.database.get().cloned().ok_or_else(|| error("storage", "the server has no database", None))
     }
 
+    /// Takes one token of the connection's message bucket; false when it has none.
+    fn take_token(&mut self) -> bool {
+        self.bucket.try_take(self.began.elapsed())
+    }
+
+    /// The refusal of a message over the rate: a `writeResult` for a write, else an `error`, with the id
+    /// of the message when it has one. The connection stays open.
+    fn refuse_rate(&self, text: &str) -> ServerMessage {
+        tracing::debug!(code = "rate_limited", "refused");
+        rate_limited(text)
+    }
+
     async fn on_text(&mut self, text: &str) -> Vec<ServerMessage> {
         // The version of a first `hello` decides before the strict parse: a newer client's `hello` may
         // have fields that this version does not know. A second `hello` goes to the strict parse.
@@ -615,13 +760,21 @@ impl Connection {
             Err(parse_error) => {
                 // The position only: the error text can quote the frame, which may hold user data.
                 tracing::debug!(line = parse_error.line(), column = parse_error.column(), "a frame does not parse");
+                // A frame that does not parse is a message: it takes a token, as it costs the server a reply.
+                if !self.take_token() {
+                    return vec![self.refuse_rate(text)];
+                }
                 return vec![parse_failure(text, &parse_error)];
             }
         };
+        // `unsub` and `ping` are never refused: a client can always lower its load and show that it is alive.
+        if !matches!(message, ClientMessage::Unsub { .. } | ClientMessage::Ping {}) && !self.take_token() {
+            return vec![self.refuse_rate(text)];
+        }
         if self.session.is_none() && !matches!(message, ClientMessage::Hello { .. }) {
             let id = match &message {
                 ClientMessage::Sub { id, .. } | ClientMessage::Unsub { id } | ClientMessage::Write { id, .. } => Some(id.clone()),
-                ClientMessage::Hello { .. } => None,
+                ClientMessage::Hello { .. } | ClientMessage::Ping {} => None,
             };
             return vec![error("not_ready", "send hello first", id)];
         }
@@ -659,6 +812,7 @@ impl Connection {
                 let order = Order { terms: order_by, limit, until };
                 self.subscribe(id, collection, r#where, order, since).instrument(span).await
             }
+            ClientMessage::Ping {} => vec![ServerMessage::Pong],
             ClientMessage::Unsub { id } => {
                 if let Some(session) = self.session.as_mut() {
                     session.remove(&id);
@@ -704,6 +858,12 @@ impl Connection {
                 return vec![error("storage", message, None)];
             }
         };
+        let Some(user_slot) = self.hub.admit_user(&user.id) else {
+            let max = self.hub.limits.max_connections_per_user;
+            tracing::debug!(user.id = %user_id, max, code = "too_many_connections", "refused");
+            self.close_with = Some((CLOSE_TRY_AGAIN, "too_many_connections"));
+            return vec![error("too_many_connections", format!("a user holds at most {max} connections"), None)];
+        };
         let (registration, commits) = self.hub.register(self.id);
         let read = blocking(move || Ok::<_, QueryError>((database.seq()?, database.database_id()?))).await;
         let (seq, database_id) = match read {
@@ -721,10 +881,17 @@ impl Connection {
         let session = session_fingerprint(database_id, &schema_version, &user);
         let resumed = resume.as_deref() == Some(session.as_str());
         tracing::debug!(seq, resumed, "ready");
-        self.session =
-            Some(Session { user, last_commit: seq, resumed, subscriptions: BTreeMap::new(), rows: 0, _registration: registration });
+        self.session = Some(Session {
+            user,
+            last_commit: seq,
+            resumed,
+            subscriptions: BTreeMap::new(),
+            rows: 0,
+            _registration: registration,
+            _user_slot: user_slot,
+        });
         self.new_commits = Some(commits);
-        vec![ServerMessage::Ready { protocol: PROTOCOL_VERSION, seq, schema_version, session, resumed }]
+        vec![ServerMessage::Ready { protocol: PROTOCOL_VERSION, seq, schema_version, session, resumed, limits: self.hub.wire_limits() }]
     }
 
     /// The refusal of a `hello` whose protocol this server does not serve; the socket closes after it
@@ -1180,34 +1347,91 @@ fn log_dropped(commit_buffer: usize) {
     tracing::warn!(commit_buffer, "closing a connection that fell behind by a full commit buffer; the client reconnects");
 }
 
-async fn send_all(socket: &mut WebSocket, messages: Vec<ServerMessage>) -> bool {
-    for message in messages {
-        let Ok(text) = serde_json::to_string(&message) else { return false };
-        if socket.send(Message::text(text)).await.is_err() {
-            return false;
-        }
-    }
-    true
+/// How long the server waits to send a close frame to a client that does not read. A client that does
+/// not read gets no close frame, and the socket ends as it is.
+const CLOSE_SEND_TIME: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Sends the close frame of `code` and `reason`; a client that has gone, or does not read, gets none.
+async fn close(socket: &mut WebSocket, code: u16, reason: &'static str) {
+    let frame = Message::Close(Some(CloseFrame { code, reason: reason.into() }));
+    // A failed send means the client has gone: nothing is left to do.
+    let _ = tokio::time::timeout(CLOSE_SEND_TIME, socket.send(frame)).await;
 }
 
-async fn serve(mut socket: WebSocket, hub: Arc<Hub>, id: u64) {
+/// Sends the messages, one frame each. False when the client has gone or did not take a frame for `patience`.
+async fn send_all(socket: &mut WebSocket, messages: Vec<ServerMessage>, patience: std::time::Duration) -> bool {
+    let send = async {
+        for message in messages {
+            let Ok(text) = serde_json::to_string(&message) else { return false };
+            if socket.send(Message::text(text)).await.is_err() {
+                return false;
+            }
+        }
+        true
+    };
+    tokio::time::timeout(patience, send).await.unwrap_or(false)
+}
+
+/// True when a receive failed because a frame was larger than the limit.
+fn frame_too_large(failure: &axum::Error) -> bool {
+    use tokio_tungstenite::tungstenite::Error;
+    std::error::Error::source(failure)
+        .and_then(|source| source.downcast_ref::<Error>())
+        .is_some_and(|source| matches!(source, Error::Capacity(_)))
+}
+
+async fn serve(mut socket: WebSocket, hub: Arc<Hub>, id: u64, _slot: SocketSlot) {
     tracing::debug!("connection opened");
-    let mut connection = Connection { id, hub, session: None, new_commits: None, closing: false, close_with: None };
+    let limits = hub.limits.clone();
+    let opened = tokio::time::Instant::now();
+    let began = std::time::Instant::now();
+    let bucket = TokenBucket::new(limits.rate_per_second, limits.rate_burst, began.elapsed());
+    let mut connection = Connection { id, hub, session: None, new_commits: None, closing: false, close_with: None, bucket, began };
     let mut commits = None;
     let mut closed = None;
-    let commit_buffer = connection.hub.commit_buffer;
+    let commit_buffer = limits.commit_buffer;
+    // The server's own WebSocket ping: a browser answers it with no code of the page, and the pong is a frame.
+    let mut pings = tokio::time::interval_at(opened + limits.ping_interval, limits.ping_interval);
+    pings.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_frame = opened;
     loop {
+        // A connection with no session must send its `hello` within the idle time of its opening, whatever
+        // else it sends; after that, the idle time runs from the last frame.
+        let deadline = if connection.session.is_none() { opened } else { last_frame } + limits.idle_timeout;
         let outgoing = tokio::select! {
             () = dropped_by_hub(&mut closed) => {
                 log_dropped(commit_buffer);
+                close(&mut socket, CLOSE_TRY_AGAIN, "fell_behind").await;
                 break;
             }
-            frame = socket.recv() => match frame {
-                None | Some(Err(_) | Ok(Message::Close(_))) => break,
-                Some(Ok(Message::Text(text))) => connection.on_text(text.as_str()).await,
-                Some(Ok(Message::Binary(_))) => vec![error("invalid_message", "send text frames", None)],
-                Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
-            },
+            () = tokio::time::sleep_until(deadline) => {
+                tracing::debug!(idle_ms = u64::try_from(limits.idle_timeout.as_millis()).unwrap_or(u64::MAX), "closing an idle connection");
+                close(&mut socket, CLOSE_IDLE, "idle").await;
+                break;
+            }
+            _ = pings.tick() => {
+                let ping = Message::Ping(axum::body::Bytes::new());
+                if !matches!(tokio::time::timeout(limits.idle_timeout, socket.send(ping)).await, Ok(Ok(()))) {
+                    break;
+                }
+                continue;
+            }
+            frame = socket.recv() => {
+                last_frame = tokio::time::Instant::now();
+                match frame {
+                    None | Some(Ok(Message::Close(_))) => break,
+                    Some(Err(failure)) => {
+                        if frame_too_large(&failure) {
+                            tracing::debug!(max = limits.max_frame_bytes, "closing a connection that sent a frame over the limit");
+                            close(&mut socket, CLOSE_FRAME_TOO_LARGE, "frame_too_large").await;
+                        }
+                        break;
+                    }
+                    Some(Ok(Message::Text(text))) => connection.on_text(text.as_str()).await,
+                    Some(Ok(Message::Binary(_))) => vec![error("invalid_message", "send text frames", None)],
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                }
+            }
             Some(commit) = next_commit(&mut commits) => connection.on_commit(&commit).await,
         };
         if connection.closing {
@@ -1221,16 +1445,16 @@ async fn serve(mut socket: WebSocket, hub: Arc<Hub>, id: u64) {
         let sent = tokio::select! {
             () = dropped_by_hub(&mut closed) => {
                 log_dropped(commit_buffer);
+                close(&mut socket, CLOSE_TRY_AGAIN, "fell_behind").await;
                 break;
             }
-            sent = send_all(&mut socket, outgoing) => sent,
+            sent = send_all(&mut socket, outgoing, limits.idle_timeout) => sent,
         };
         if !sent {
             break;
         }
         if let Some((code, reason)) = connection.close_with.take() {
-            // A failed send of the close frame means the client has gone: nothing is left to do.
-            let _ = socket.send(Message::Close(Some(CloseFrame { code, reason: reason.into() }))).await;
+            close(&mut socket, code, reason).await;
             break;
         }
     }
@@ -1239,7 +1463,48 @@ async fn serve(mut socket: WebSocket, hub: Arc<Hub>, id: u64) {
 
 #[cfg(test)]
 mod tests {
-    use super::origin_allowed;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use ferrobase_data::UserId;
+
+    use super::{Hub, origin_allowed};
+    use crate::limits::{HubConfig, Limits};
+
+    /// A place of the total limit and one of the user's limit come back on every way out of the task that
+    /// holds them: a return, and a panic.
+    #[test]
+    fn the_counts_return_to_zero_on_a_return_and_on_a_panic() {
+        let hub = Hub::with_config(HubConfig {
+            limits: Limits { max_connections: 2, max_connections_per_user: 2, ..Limits::default() },
+            ..HubConfig::default()
+        });
+        let alice = UserId::from("alice");
+        let (socket, user) = (hub.admit_socket().unwrap(), hub.admit_user(&alice).unwrap());
+        assert_eq!((hub.open_sockets(), hub.user_connections(&alice)), (1, 1));
+        drop((socket, user));
+        assert_eq!((hub.open_sockets(), hub.user_connections(&alice)), (0, 0));
+
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            let _socket = hub.admit_socket().unwrap();
+            let _user = hub.admit_user(&alice).unwrap();
+            assert_eq!((hub.open_sockets(), hub.user_connections(&alice)), (1, 1));
+            panic!("the task of a connection panics");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!((hub.open_sockets(), hub.user_connections(&alice)), (0, 0), "a panic gave the places back");
+    }
+
+    #[test]
+    fn a_place_over_the_limit_is_refused_and_not_counted() {
+        let hub = Hub::with_config(HubConfig {
+            limits: Limits { max_connections: 1, max_connections_per_user: 1, ..Limits::default() },
+            ..HubConfig::default()
+        });
+        let alice = UserId::from("alice");
+        let (_socket, _user) = (hub.admit_socket().unwrap(), hub.admit_user(&alice).unwrap());
+        assert!(hub.admit_socket().is_none() && hub.admit_user(&alice).is_none());
+        assert_eq!((hub.open_sockets(), hub.user_connections(&alice)), (1, 1));
+    }
 
     #[test]
     fn only_local_origins_are_allowed() {

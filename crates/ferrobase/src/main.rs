@@ -10,6 +10,7 @@ use anyhow::bail;
 use clap::{CommandFactory, Parser, Subcommand, error::ErrorKind};
 use ferrobase::dev_users::{DevUser, conflicting_roles};
 use ferrobase::migrate::{self, DecisionFlags, GenerateArgs, Outcome};
+use ferrobase_sync::limits::AllowedOrigin;
 
 #[derive(Parser)]
 #[command(version, about = "The Ferrobase server framework")]
@@ -92,6 +93,25 @@ enum Command {
         /// this time runs again; it must be longer than any time in which a client sends a write again.
         #[arg(long, value_name = "DAYS", default_value_t = 7, value_parser = clap::value_parser!(u32).range(1..))]
         write_key_retention_days: u32,
+        /// Let web pages of this origin open the sync socket, in addition to localhost, 127.0.0.1 and [::1]
+        /// on any port. An origin is a scheme (http or https), a host and an optional port, such as
+        /// https://app.example.com: no path, no wildcard. A request with no Origin header (not a browser) is always let in.
+        /// Any number of times.
+        #[arg(long, value_name = "ORIGIN", value_parser = parse_origin)]
+        allow_origin: Vec<AllowedOrigin>,
+        /// The most sync connections in all. A new connection beyond it gets HTTP 503.
+        #[arg(long, value_name = "N", default_value_t = ferrobase_sync::limits::MAX_CONNECTIONS as u32, value_parser = clap::value_parser!(u32).range(1..))]
+        max_connections: u32,
+        /// The most sync connections of one user. A hello beyond it gets the error too_many_connections and the
+        /// socket closes with code 1013.
+        #[arg(long, value_name = "N", default_value_t = ferrobase_sync::limits::MAX_CONNECTIONS_PER_USER as u32, value_parser = clap::value_parser!(u32).range(1..))]
+        max_connections_per_user: u32,
+        /// A test setting: the time between the WebSocket pings of the server, in ms.
+        #[arg(long, value_name = "MS", hide = true, value_parser = clap::value_parser!(u64).range(1..))]
+        ping_interval_ms: Option<u64>,
+        /// A test setting: a connection that sent no frame for this long closes with code 4000, in ms.
+        #[arg(long, value_name = "MS", hide = true, value_parser = clap::value_parser!(u64).range(1..))]
+        idle_timeout_ms: Option<u64>,
     },
     /// Write, check, list and reverse migrations.
     Migrate {
@@ -254,6 +274,11 @@ fn init_tracing(default: &str) {
         .init();
 }
 
+/// The value of `--allow-origin`: an origin, as `AllowedOrigin::parse` reads it.
+fn parse_origin(text: &str) -> Result<AllowedOrigin, String> {
+    AllowedOrigin::parse(text).map_err(|failure| failure.to_string())
+}
+
 /// A number of seconds: a finite number, not negative, that a `Duration` can hold.
 fn parse_seconds(text: &str) -> Result<f64, String> {
     match text.parse::<f64>() {
@@ -331,6 +356,11 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
             prebuilt,
             tombstone_retention_days,
             write_key_retention_days,
+            allow_origin,
+            max_connections,
+            max_connections_per_user,
+            ping_interval_ms,
+            idle_timeout_ms,
         } => {
             if !insecure_dev_auth {
                 bail!(
@@ -339,7 +369,16 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
             }
             let days = |count: u32| std::time::Duration::from_secs(u64::from(count) * 24 * 3600);
             let retention = ferrobase::Retention { tombstones: days(tombstone_retention_days), write_keys: days(write_key_retention_days) };
-            ferrobase::serve(&app, &data, port, &dev_user, source_maps, prebuilt.as_deref(), retention).await.map(done)
+            let defaults = ferrobase::SyncSettings::default();
+            let sync = ferrobase::SyncSettings {
+                max_connections: usize::try_from(max_connections)?,
+                max_connections_per_user: usize::try_from(max_connections_per_user)?,
+                allowed_origins: allow_origin,
+                ping_interval: ping_interval_ms.map_or(defaults.ping_interval, std::time::Duration::from_millis),
+                idle_timeout: idle_timeout_ms.map_or(defaults.idle_timeout, std::time::Duration::from_millis),
+            };
+            let settings = ferrobase::Settings { retention, sync };
+            ferrobase::serve(&app, &data, port, &dev_user, source_maps, prebuilt.as_deref(), settings).await.map(done)
         }
         Command::Migrate { command } => match command {
             MigrateCommand::Generate { app, package, name, rename, allow_drop, backfill, allow_cast, allow_lossy, json, dry_run } => {

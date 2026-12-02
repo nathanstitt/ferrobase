@@ -81,6 +81,22 @@ export interface Connection {
  */
 export const MAX_WRITE_WAIT_MS = 60_000
 
+/**
+ * The client sends `ping` when it got no frame for this long (spec section 10). A browser does not show
+ * the WebSocket pings of the server to JavaScript, so this message is how a page finds a dead socket (a phone
+ * that changed networks). The server closes a connection that sent nothing for 75 s.
+ */
+export const PING_AFTER_MS = 25_000
+
+/**
+ * The time after the `ping` in which some frame (a `pong` is the usual one) must come. Else the client
+ * treats the socket as dead: it closes it and connects again, with the back-off of {@link RECONNECT_DELAYS_MS}.
+ */
+export const PONG_TIMEOUT_MS = 10_000
+
+/** The largest frame in bytes that the server takes, as the client assumes before the first `ready` tells the real limit. */
+export const DEFAULT_MAX_FRAME_BYTES = 1_048_576
+
 /** A new write key: 16 random bytes as 32 lowercase hex characters. `crypto.getRandomValues` also works outside a secure context. */
 export function newWriteKey(): string {
     const bytes = new Uint8Array(16)
@@ -100,6 +116,10 @@ export interface ConnectOptions {
     onProtocolError?(error: FerrobaseError): void
     /** Makes the socket. A test seam, to control the order of frames and of closes. */
     webSocketFactory?: (url: string) => WebSocket
+    /** The silence before the client sends `ping` ({@link PING_AFTER_MS}). A test seam. */
+    pingAfterMs?: number
+    /** The time to wait for a frame after the `ping` ({@link PONG_TIMEOUT_MS}). A test seam. */
+    pongTimeoutMs?: number
     /** A number from 0 (included) to 1 (not included) for the jitter of each back-off. `Math.random` when left out. A test seam. */
     random?: () => number
 }
@@ -166,6 +186,16 @@ export function connect(options: ConnectOptions): Connection {
     let attempt = 0
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null
     const maxWriteWaitMs = options.maxWriteWaitMs ?? MAX_WRITE_WAIT_MS
+    const pingAfterMs = options.pingAfterMs ?? PING_AFTER_MS
+    const pongTimeoutMs = options.pongTimeoutMs ?? PONG_TIMEOUT_MS
+    // The largest frame that the server takes: its `ready` tells it; until then, the default.
+    let maxFrameBytes = DEFAULT_MAX_FRAME_BYTES
+    let pingTimer: ReturnType<typeof setTimeout> | null = null
+    let pongTimer: ReturnType<typeof setTimeout> | null = null
+    // The `sub` and `write` frames that the current socket carries and the server has not answered, in the
+    // order of sending, by wire id. After a close 1009 the first of them is the frame that the server
+    // refused to read (spec section 10): it is the one that must not be sent again.
+    const unanswered = new Map<string, { sub: Subscription } | { write: PendingWrite }>()
     const random = options.random ?? Math.random
     // Set when the server refused the user or the protocol version for good: retrying cannot help, so the connection never reopens.
     let permanentFailure: FerrobaseError | null = null
@@ -187,12 +217,34 @@ export function connect(options: ConnectOptions): Connection {
         socket?.send(JSON.stringify(message))
     }
 
+    // True when the frame is larger than the server takes. The limit is in bytes of UTF-8, and a UTF-16
+    // unit is at most 3 bytes, so only a frame between a third of the limit and the limit is counted.
+    function tooLarge(text: string): boolean {
+        if (text.length > maxFrameBytes) {
+            return true
+        }
+        return text.length * 3 > maxFrameBytes && new TextEncoder().encode(text).length > maxFrameBytes
+    }
+
+    function frameTooLarge(what: string): FerrobaseError {
+        return new FerrobaseError(
+            'frame_too_large',
+            `The ${what} is larger than the ${maxFrameBytes} bytes that the server takes in one frame; it was not sent. Send less in one call.`
+        )
+    }
+
     function sendSub(sub: Subscription) {
         const wireId = newId('s')
+        const text = JSON.stringify(subMessage(wireId, sub))
+        if (tooLarge(text)) {
+            endSubscription(sub, frameTooLarge('subscription'))
+            return
+        }
         sub.wireId = wireId
         subByWireId.set(wireId, sub)
         awaitedSnapshots.add(wireId)
-        send(subMessage(wireId, sub))
+        unanswered.set(wireId, { sub })
+        socket?.send(text)
     }
 
     // The `sub` of a subscription: the order and the limit, or after the first snapshot its window end.
@@ -220,9 +272,18 @@ export function connect(options: ConnectOptions): Connection {
     }
 
     function sendWrite(wireId: string, write: PendingWrite) {
+        const text = JSON.stringify({ t: 'write', id: wireId, key: write.key, ops: write.ops })
+        // The server closes the socket at a frame over its limit and would never answer this write: it
+        // fails here, and is not sent again. Its `ready` can have a lower limit than an earlier one had.
+        if (tooLarge(text)) {
+            writes.delete(wireId)
+            write.reject(frameTooLarge('write'))
+            return
+        }
         write.resent = write.firstSentAt !== null
         write.firstSentAt ??= Date.now()
-        send({ t: 'write', id: wireId, key: write.key, ops: write.ops })
+        unanswered.set(wireId, { write })
+        socket?.send(text)
     }
 
     function endWait(write: PendingWrite) {
@@ -325,6 +386,91 @@ export function connect(options: ConnectOptions): Connection {
         }
     }
 
+    // The subscription ends for good: it is not sent again after a reconnect. Its `onError` gets the error, and
+    // an error that ends an established subscription (or one with no `onError`) is reported too.
+    function endSubscription(sub: Subscription, error: FerrobaseError) {
+        const wireId = sub.wireId
+        if (wireId !== null) {
+            snapshotNoLongerAwaited(wireId)
+            subByWireId.delete(wireId)
+            unanswered.delete(wireId)
+            sub.wireId = null
+        }
+        for (const [key, candidate] of subs) {
+            if (candidate === sub) {
+                subs.delete(key)
+            }
+        }
+        const onError = sub.handlers.onError
+        if (onError) {
+            callHandler(() => onError(error))
+        }
+        // An app can hold the rows of an established subscription with no other sign that it ended.
+        if (sub.established || !onError) {
+            report(error)
+        }
+    }
+
+    function stopKeepalive() {
+        if (pingTimer !== null) {
+            clearTimeout(pingTimer)
+            pingTimer = null
+        }
+        if (pongTimer !== null) {
+            clearTimeout(pongTimer)
+            pongTimer = null
+        }
+    }
+
+    // Starts the silence time again: called at `open` and for each frame of the socket. After the time the
+    // client sends `ping` (once it has its `ready`); a frame within the pong time keeps the socket, and none
+    // makes the client leave it at once: a dead socket can take minutes to report its close.
+    function armKeepalive(ws: WebSocket) {
+        stopKeepalive()
+        pingTimer = setTimeout(() => {
+            pingTimer = null
+            if (socket !== ws) {
+                return
+            }
+            if (isReady) {
+                send({ t: 'ping' })
+            }
+            pongTimer = setTimeout(() => {
+                pongTimer = null
+                if (socket === ws) {
+                    handleClose()
+                    ws.close()
+                }
+            }, pongTimeoutMs)
+        }, pingAfterMs)
+    }
+
+    // The server closed the socket with 1009: it refused to read a frame of ours. The first frame without an
+    // answer is that frame (the server answers in order and reads no frame after the one it refused), so it
+    // fails for good; the frames after it were not read, and are sent again on the next socket.
+    function failRefusedFrame() {
+        for (const [wireId, pending] of unanswered) {
+            if ('write' in pending) {
+                if (writes.get(wireId) !== pending.write) {
+                    continue
+                }
+                writes.delete(wireId)
+                pending.write.reject(
+                    new FerrobaseError('frame_too_large', 'The server closed the connection because this write was larger than it takes in one frame; the write was not stored')
+                )
+            } else {
+                if (subByWireId.get(wireId) !== pending.sub) {
+                    continue
+                }
+                endSubscription(
+                    pending.sub,
+                    new FerrobaseError('frame_too_large', 'The server closed the connection because this subscription was larger than it takes in one frame')
+                )
+            }
+            return
+        }
+    }
+
     // A handler is the caller's code: its failure must not stop the message loop or the bookkeeping.
     // Returns false when it threw.
     function callHandler(call: () => void): boolean {
@@ -365,6 +511,7 @@ export function connect(options: ConnectOptions): Connection {
         socket = ws
         ws.addEventListener('open', () => {
             if (socket === ws) {
+                armKeepalive(ws)
                 send(
                     lastSession === null
                         ? { t: 'hello', protocol: PROTOCOL_VERSION, userId: options.userId }
@@ -374,12 +521,13 @@ export function connect(options: ConnectOptions): Connection {
         })
         ws.addEventListener('message', (event) => {
             if (socket === ws && typeof event.data === 'string') {
+                armKeepalive(ws)
                 handleFrame(event.data)
             }
         })
-        ws.addEventListener('close', () => {
+        ws.addEventListener('close', (event) => {
             if (socket === ws) {
-                handleClose()
+                handleClose('code' in event && typeof event.code === 'number' ? event.code : undefined)
             }
         })
         // Node 22 reports a failed connect with `error` only and never fires `close`. An `error` before
@@ -393,7 +541,19 @@ export function connect(options: ConnectOptions): Connection {
         })
     }
 
-    function handleClose() {
+    // The server's close codes (spec section 13): 4001, the protocol is not served, stops the connection for
+    // good (an `unsupported_protocol` error frame comes before it, and has stopped it already). 1009 and the
+    // frame that caused it: see `failRefusedFrame`. Every other code, 1013 and 4000 too, is a reconnect.
+    function handleClose(code?: number) {
+        stopKeepalive()
+        if (code === 4001) {
+            failPermanently(new FerrobaseError('unsupported_protocol', 'The server closed the connection: it does not serve this protocol version'))
+            return
+        }
+        if (code === 1009) {
+            failRefusedFrame()
+        }
+        unanswered.clear()
         socket = null
         isReady = false
         subByWireId.clear()
@@ -435,6 +595,7 @@ export function connect(options: ConnectOptions): Connection {
             case 'ready':
                 // A restarted server can have a lower number; this is the new base.
                 settledSeq = message.seq
+                maxFrameBytes = message.limits.maxFrameBytes
                 lastSession = message.session
                 resumed = message.resumed
                 isReady = true
@@ -466,6 +627,7 @@ export function connect(options: ConnectOptions): Connection {
                     }
                     sub.established = true
                     sub.answered = true
+                    unanswered.delete(message.sub)
                     // The rows replace the subscription's rows: the number is the snapshot's.
                     sub.appliedSeq = callHandler(() => sub.handlers.onSnapshot(message.rows, message.until)) ? message.seq : null
                     snapshotNoLongerAwaited(message.sub)
@@ -476,6 +638,7 @@ export function connect(options: ConnectOptions): Connection {
                 const sub = subByWireId.get(message.sub)
                 if (sub) {
                     sub.answered = true
+                    unanswered.delete(message.sub)
                     sub.appliedSeq = callHandler(() => sub.handlers.onDelta(message.rows, message.deletes)) ? message.seq : null
                     snapshotNoLongerAwaited(message.sub)
                 }
@@ -507,6 +670,7 @@ export function connect(options: ConnectOptions): Connection {
                 break
             case 'writeResult': {
                 const write = writes.get(message.id)
+                unanswered.delete(message.id)
                 if (!write) {
                     break
                 }
@@ -527,6 +691,9 @@ export function connect(options: ConnectOptions): Connection {
                 }
                 break
             }
+            case 'pong':
+                // Any frame starts the keepalive time again; a pong has nothing else to say.
+                break
             case 'error':
                 handleError(message)
                 break
@@ -540,6 +707,8 @@ export function connect(options: ConnectOptions): Connection {
     // with the error, it is reported once, and the connection stays closed.
     function failPermanently(error: FerrobaseError) {
         permanentFailure = error
+        stopKeepalive()
+        unanswered.clear()
         stopped = true
         state = 'closed'
         isReady = false
@@ -583,28 +752,13 @@ export function connect(options: ConnectOptions): Connection {
         }
         const sub = message.id === undefined ? undefined : subByWireId.get(message.id)
         if (sub) {
-            snapshotNoLongerAwaited(message.id as string)
-            subByWireId.delete(message.id as string)
-            sub.wireId = null
-            // The sub failed for good: do not send it again after a reconnect.
-            for (const [key, candidate] of subs) {
-                if (candidate === sub) {
-                    subs.delete(key)
-                }
-            }
-            const onError = sub.handlers.onError
-            if (onError) {
-                callHandler(() => onError(error))
-            }
-            // An app can hold the rows of an established subscription with no other sign that it ended.
-            if (sub.established || !onError) {
-                report(error)
-            }
+            endSubscription(sub, error)
             return
         }
         const write = message.id === undefined ? undefined : writes.get(message.id)
         if (write && message.id !== undefined) {
             writes.delete(message.id)
+            unanswered.delete(message.id)
             write.reject(error)
             return
         }
@@ -677,6 +831,11 @@ export function connect(options: ConnectOptions): Connection {
                         reject(error)
                     },
                 }
+                // A write that is too large for the server fails at once: it would close the socket.
+                if (tooLarge(JSON.stringify({ t: 'write', id: wireId, key: write.key, ops }))) {
+                    write.reject(frameTooLarge('write'))
+                    return
+                }
                 writes.set(wireId, write)
                 write.timer = setTimeout(() => lapse(wireId, write), maxWriteWaitMs)
                 if (isReady) {
@@ -691,6 +850,7 @@ export function connect(options: ConnectOptions): Connection {
 
         close() {
             stopped = true
+            stopKeepalive()
             state = 'closed'
             if (reconnectTimer !== null) {
                 clearTimeout(reconnectTimer)

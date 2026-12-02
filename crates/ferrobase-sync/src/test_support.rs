@@ -16,6 +16,7 @@ use tokio::net::TcpStream;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
 
 use crate::{
+    limits::HubConfig,
     protocol::PROTOCOL_VERSION,
     server::{Hub, router},
 };
@@ -387,9 +388,25 @@ pub async fn start_with_sub_queries(schema_json: &str, hooks: HooksFactory, sub_
     start_with_hub(schema_json, hooks, Hub::with_sub_queries(sub_queries), TEST_SCHEMA_VERSION).await
 }
 
+/// Like `start`, with a hub of this configuration. The database keeps write keys for `config.write_key_retention`.
+pub async fn start_with_config(schema_json: &str, hooks: HooksFactory, config: HubConfig) -> TestServer {
+    let retention = config.write_key_retention;
+    start_with_options(schema_json, hooks, Hub::with_config(config), TEST_SCHEMA_VERSION, retention).await
+}
+
 async fn start_with_hub(schema_json: &str, hooks: HooksFactory, hub: Arc<Hub>, schema_version: &str) -> TestServer {
+    start_with_options(schema_json, hooks, hub, schema_version, ferrobase_data::DEFAULT_WRITE_KEY_RETENTION).await
+}
+
+async fn start_with_options(
+    schema_json: &str,
+    hooks: HooksFactory,
+    hub: Arc<Hub>,
+    schema_version: &str,
+    write_key_retention: Duration,
+) -> TestServer {
     let dir = tempfile::tempdir().unwrap();
-    let options = Options { hooks, on_commit: hub.on_commit(), ..Options::default() };
+    let options = Options { hooks, on_commit: hub.on_commit(), write_key_retention, ..Options::default() };
     let mut schema = Schema::from_compiled(&PackageName::core(), CORE_SCHEMA).unwrap();
     schema.merge(Schema::from_compiled(&PackageName::parse(PACKAGE).unwrap(), schema_json).unwrap()).unwrap();
     let mut statements = Vec::new();
@@ -444,6 +461,29 @@ impl Client {
     pub async fn connect_raw(port: u16) -> Client {
         let (socket, _) = connect_async(format!("ws://127.0.0.1:{port}/ws")).await.unwrap();
         Client { socket, backlog: VecDeque::new() }
+    }
+
+    /// Opens the socket with an `Origin` header (none for `None`) and sends nothing. The error is the HTTP
+    /// status of a refused upgrade (403 for an origin, 503 for the connection limit).
+    ///
+    /// # Errors
+    ///
+    /// The HTTP status when the server refuses the upgrade.
+    ///
+    /// # Panics
+    ///
+    /// When the connection fails for a reason other than an HTTP status.
+    pub async fn try_connect_raw(port: u16, origin: Option<&str>) -> Result<Client, u16> {
+        use tokio_tungstenite::tungstenite::{Error, client::IntoClientRequest};
+        let mut request = format!("ws://127.0.0.1:{port}/ws").into_client_request().unwrap();
+        if let Some(origin) = origin {
+            request.headers_mut().insert("Origin", origin.parse().unwrap());
+        }
+        match connect_async(request).await {
+            Ok((socket, _)) => Ok(Client { socket, backlog: VecDeque::new() }),
+            Err(Error::Http(response)) => Err(response.status().as_u16()),
+            Err(other) => panic!("unexpected error {other:?}"),
+        }
     }
 
     /// Opens the socket, sends `hello` and waits for `ready`.
@@ -504,6 +544,38 @@ impl Client {
                 Some(Ok(Message::Close(frame))) => return frame.map(|frame| u16::from(frame.code)),
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
                 other => panic!("expected a close frame, got {other:?}"),
+            }
+        }
+    }
+
+    /// The next message, which must be the answer to a `ping`; the name says why a test calls it.
+    pub async fn next_ping(&mut self) -> Value {
+        self.send(json!({"t": "ping"})).await;
+        self.next().await
+    }
+
+    /// Reads WebSocket frames for `wait` and drops them: the client library answers a ping of the server
+    /// with a pong while it reads. Panics when a text frame comes, or the socket closes.
+    pub async fn listen(&mut self, wait: Duration) {
+        let end = tokio::time::Instant::now() + wait;
+        loop {
+            match tokio::time::timeout_at(end, self.socket.next()).await {
+                Err(_) => return,
+                Ok(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => {}
+                Ok(other) => panic!("unexpected frame while listening: {other:?}"),
+            }
+        }
+    }
+
+    /// Reads, and drops what is not a close frame, until the close frame, and returns its code and
+    /// reason (`None` when the socket ends with no close frame). Panics when nothing comes for 2 seconds.
+    pub async fn read_close(&mut self) -> Option<(u16, String)> {
+        self.backlog.clear();
+        loop {
+            match tokio::time::timeout(TIME_LIMIT, self.socket.next()).await.expect("no close frame in 2 seconds") {
+                None | Some(Err(_)) => return None,
+                Some(Ok(Message::Close(frame))) => return frame.map(|frame| (u16::from(frame.code), frame.reason.to_string())),
+                Some(Ok(_)) => {}
             }
         }
     }

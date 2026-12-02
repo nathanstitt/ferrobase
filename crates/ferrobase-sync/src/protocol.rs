@@ -68,6 +68,10 @@ pub enum ClientMessage {
         #[serde(default, deserialize_with = "present")]
         since: Option<u64>,
     },
+    /// A keepalive: the server answers with `pong`. A browser cannot see the WebSocket ping of the server,
+    /// so the client sends this when it has heard nothing for a while. It counts as a frame for the idle
+    /// timeout and never against the message rate.
+    Ping {},
     /// Ends a subscription.
     Unsub {
         /// The subscription's id.
@@ -143,6 +147,20 @@ pub fn parse_failure(text: &str, parse_error: &serde_json::Error) -> ServerMessa
             ServerMessage::WriteResult { id, ok: false, seq: None, error: Some(ErrorBody { code: "invalid_message".into(), message }) }
         }
         (_, id) => ServerMessage::Error { code: "invalid_message".into(), message, id, supported: None },
+    }
+}
+
+/// The refusal of a frame that the connection's message rate does not allow: a `writeResult` with the code
+/// `rate_limited` for a `write` with a string `id`, else an `error` with the frame's `id` when it has a
+/// string one. The `t` and the `id` come from `frame_head`, so it also answers a frame that does not parse.
+pub fn rate_limited(text: &str) -> ServerMessage {
+    let FrameHead { t, id, .. } = frame_head(text);
+    let message = "the connection sent more messages than its rate allows; send fewer".to_string();
+    match (t.as_deref(), id) {
+        (Some("write"), Some(id)) => {
+            ServerMessage::WriteResult { id, ok: false, seq: None, error: Some(ErrorBody { code: "rate_limited".into(), message }) }
+        }
+        (_, id) => ServerMessage::Error { code: "rate_limited".into(), message, id, supported: None },
     }
 }
 
@@ -414,7 +432,11 @@ pub enum ServerMessage {
         session: String,
         /// True when the `hello`'s `resume` equals `session`.
         resumed: bool,
+        /// The limits of this server that a client can use.
+        limits: WireLimits,
     },
+    /// The answer to `ping`.
+    Pong,
     /// The answer to `sub`: the rows at one sequence number.
     Snapshot {
         /// The subscription's id.
@@ -493,6 +515,22 @@ pub enum ServerMessage {
     },
 }
 
+/// The limits that `ready` tells the client, so that it can keep within them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WireLimits {
+    /// The largest text frame that the server takes, in bytes. A larger one closes the socket with 1009.
+    pub max_frame_bytes: usize,
+    /// The largest `limit` of an ordered `sub`.
+    pub max_limit: usize,
+    /// The most rows of one snapshot.
+    pub max_snapshot_rows: usize,
+    /// The most live subscriptions of one connection.
+    pub max_subscriptions: usize,
+    /// How long the server keeps a write key, in seconds. A write must not be sent again after this time.
+    pub write_key_retention_seconds: u64,
+}
+
 /// The range of protocol versions that a server serves, in an `unsupported_protocol` error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Supported {
@@ -526,6 +564,8 @@ mod tests {
             let text = format!(r#"{{"t":"sub","id":"s","collection":"notes/notes","orderBy":[],"until":{bad}}}"#);
             assert!(serde_json::from_str::<ClientMessage>(&text).is_err(), "{bad}");
         }
+        assert!(matches!(serde_json::from_str::<ClientMessage>(r#"{"t":"ping"}"#).unwrap(), ClientMessage::Ping {}));
+        assert!(serde_json::from_str::<ClientMessage>(r#"{"t":"ping","id":"x"}"#).is_err(), "a ping has no key");
         let write: ClientMessage = serde_json::from_str(
             r#"{"t":"write","id":"w1","key":"0123456789abcdef","ops":[{"op":"insert","collection":"notes/notes","row":{"id":"n1"}},{"op":"update","collection":"notes/notes","id":"n1","set":{"title":"x"}},{"op":"delete","collection":"notes/notes","id":"n1"}]}"#,
         )
@@ -561,6 +601,20 @@ mod tests {
         );
         let delete = ServerMessage::Change { sub: "s1".into(), seq: 3, event: Event::Delete, row: None, id: Some("n1".into()) };
         assert_eq!(serde_json::to_string(&delete).unwrap(), r#"{"t":"change","sub":"s1","seq":3,"event":"delete","id":"n1"}"#);
+    }
+
+    #[test]
+    fn a_refusal_for_the_rate_is_a_write_result_for_a_write_and_an_error_with_the_id_for_the_rest() {
+        let answer = |text: &str| serde_json::to_value(rate_limited(text)).unwrap();
+        let write = answer(r#"{"t":"write","id":"w1","key":"k","ops":[]}"#);
+        assert_eq!(
+            (write["t"].clone(), write["id"].clone(), write["ok"].clone(), write["error"]["code"].clone()),
+            ("writeResult".into(), "w1".into(), false.into(), "rate_limited".into())
+        );
+        let sub = answer(r#"{"t":"sub","id":"s1","collection":"a/b"}"#);
+        assert_eq!((sub["t"].clone(), sub["id"].clone(), sub["code"].clone()), ("error".into(), "s1".into(), "rate_limited".into()));
+        let other = answer("not json");
+        assert_eq!((other["t"].clone(), other["code"].clone(), other.get("id").cloned()), ("error".into(), "rate_limited".into(), None));
     }
 
     fn head(text: &str) -> (Option<String>, Option<String>) {

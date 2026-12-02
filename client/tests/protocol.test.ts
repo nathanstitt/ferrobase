@@ -92,19 +92,33 @@ describe('the numbers of a json value', () => {
 })
 
 describe('parseServerMessage', () => {
-    const fullReady = { t: 'ready', protocol: 1, seq: 57, schemaVersion: 'a'.repeat(32), session: 'b'.repeat(32), resumed: true }
+    const limits = { maxFrameBytes: 1_048_576, maxLimit: 1000, maxSnapshotRows: 10_000, maxSubscriptions: 100, writeKeyRetentionSeconds: 604_800 }
+    const fullReady = { t: 'ready', protocol: 1, seq: 57, schemaVersion: 'a'.repeat(32), session: 'b'.repeat(32), resumed: true, limits }
 
     it('reads a ready with every field', () => {
         expect(parseServerMessage(JSON.stringify(fullReady))).toEqual(fullReady)
     })
 
     it('refuses a ready that lacks a field or has a field of the wrong type', () => {
-        for (const key of ['protocol', 'seq', 'schemaVersion', 'session', 'resumed']) {
+        for (const key of ['protocol', 'seq', 'schemaVersion', 'session', 'resumed', 'limits']) {
             const { [key]: _removed, ...without } = fullReady as Record<string, unknown>
             expect(parseServerMessage(JSON.stringify(without)), key).toBeNull()
         }
         expect(parseServerMessage(JSON.stringify({ ...fullReady, resumed: 'yes' }))).toBeNull()
         expect(parseServerMessage(JSON.stringify({ ...fullReady, session: 1 }))).toBeNull()
+    })
+
+    it('refuses a ready whose limits lack a number or have a wrong one', () => {
+        for (const key of Object.keys(limits)) {
+            const { [key]: _removed, ...without } = limits as Record<string, unknown>
+            expect(parseServerMessage(JSON.stringify({ ...fullReady, limits: without })), key).toBeNull()
+            expect(parseServerMessage(JSON.stringify({ ...fullReady, limits: { ...limits, [key]: '1' } })), key).toBeNull()
+        }
+        expect(parseServerMessage(JSON.stringify({ ...fullReady, limits: null }))).toBeNull()
+    })
+
+    it('reads a pong', () => {
+        expect(parseServerMessage('{"t":"pong"}')).toEqual({ t: 'pong' })
     })
 
     it('reads the supported range of an error, and refuses one that is not a range', () => {

@@ -305,18 +305,22 @@ describe('a write that waits for the reconnect, on a fake socket', () => {
         const { connection, at } = openFake()
         at(0).fireOpen()
         at(0).receive(ready())
+        // An open socket has one timer of its own: the keepalive (one at a time). A write adds one more while it waits.
+        const keepalive = vi.getTimerCount()
+        expect(keepalive).toBe(1)
         const resolved = connection.write(insert('n1'))
+        expect(vi.getTimerCount()).toBe(keepalive + 1)
         const [first] = writeFrames(at(0))
         at(0).receive({ t: 'writeResult', id: first?.id, ok: true, seq: 1 })
         at(0).receive({ t: 'commit', seq: 1 })
         await resolved
-        expect(vi.getTimerCount()).toBe(0)
+        expect(vi.getTimerCount()).toBe(keepalive)
         const rejected = connection.write(insert('n2'))
         const rejection = expect(rejected).rejects.toSatisfy(failure('rule_denied'))
         const second = writeFrames(at(0))[1]
         at(0).receive({ t: 'writeResult', id: second?.id, ok: false, error: { code: 'rule_denied', message: 'no' } })
         await rejection
-        expect(vi.getTimerCount()).toBe(0)
+        expect(vi.getTimerCount()).toBe(keepalive)
         const open = connection.write(insert('n3'))
         const closed = expect(open).rejects.toSatisfy(failure('unknown_outcome'))
         connection.close()

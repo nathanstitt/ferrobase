@@ -71,6 +71,8 @@ export type ClientMessage =
      */
     | { t: 'sub'; id: string; collection: string; where: Expr | null; orderBy?: OrderTerm[]; limit?: number; until?: UntilValue; since?: number }
     | { t: 'unsub'; id: string }
+    /** A keepalive: the server answers with `pong`. Sent when no frame came for a while (spec section 10). */
+    | { t: 'ping' }
     /** `key`: the write key (16 to 64 of `[A-Za-z0-9_-]`); a write that is sent again with its key applies once. */
     | { t: 'write'; id: string; key: string; ops: WriteOp[] }
 
@@ -79,8 +81,21 @@ export interface ErrorBody {
     message: string
 }
 
+/** The limits of the server that `ready` tells (spec section 5). */
+export interface WireLimits {
+    /** The largest text frame that the server takes, in bytes. A larger one closes the socket with 1009. */
+    maxFrameBytes: number
+    maxLimit: number
+    maxSnapshotRows: number
+    maxSubscriptions: number
+    /** How long the server keeps a write key, in seconds. */
+    writeKeyRetentionSeconds: number
+}
+
 export type ServerMessage =
-    | { t: 'ready'; protocol: number; seq: number; schemaVersion: string; session: string; resumed: boolean }
+    | { t: 'ready'; protocol: number; seq: number; schemaVersion: string; session: string; resumed: boolean; limits: WireLimits }
+    /** The answer to `ping`. */
+    | { t: 'pong' }
     /** `until`: the end of the window of an ordered sub, when it has one; absent for an open window and for a sub with no order. */
     | { t: 'snapshot'; sub: string; rows: Row[]; seq: number; until?: UntilValue }
     /**
@@ -107,6 +122,10 @@ export type ServerMessage =
  * field in two terms, more than 3 terms, or a `limit` outside 1 to 1000.
  * `too_many_subscriptions`: a connection holds at most 100 live subscriptions; the server refuses a
  * `sub` beyond them. An `unsub` frees a slot.
+ * `rate_limited`: the connection sent more messages than its rate allows (50 a second, a burst of 200);
+ * the server refuses that message and keeps the connection. `unsub` and `ping` are never refused.
+ * `too_many_connections`: the user holds the most connections that the server allows (32 by default);
+ * the server then closes the socket with 1013 and the client tries again with its back-off.
  * `unsupported_protocol`: the server does not serve the protocol version of this client. The connection
  * stops and does not reconnect: the app must be reloaded or updated.
  */
@@ -126,11 +145,15 @@ export type ServerErrorCode =
     | 'storage'
     | 'too_many_rows'
     | 'too_many_subscriptions'
+    | 'too_many_connections'
+    | 'rate_limited'
     | 'unsupported_protocol'
 
 export class FerrobaseError extends Error {
     /**
-     * A `ServerErrorCode`, or a code of the client: `offline`, `unknown_outcome`, `unsupported_expression`
+     * A `ServerErrorCode`, or a code of the client: `offline`, `unknown_outcome`, `frame_too_large` (a write
+     * or a `where` whose frame is larger than the server takes, which `ready.limits.maxFrameBytes` tells),
+     * `unsupported_expression`
      * (a `where` that the adapter cannot send), `unsupported_order` (an order that the adapter cannot
      * send: a term that is not one field, a `locale` or `custom` text order, or more than 1000 rows).
      */
@@ -264,12 +287,14 @@ export function parseServerMessage(text: string): ServerMessage | null {
         return null
     }
     switch (json.t) {
-        case 'ready':
+        case 'ready': {
+            const limits = parseLimits(json.limits)
             return typeof json.protocol === 'number' &&
                 typeof json.seq === 'number' &&
                 typeof json.schemaVersion === 'string' &&
                 typeof json.session === 'string' &&
-                typeof json.resumed === 'boolean'
+                typeof json.resumed === 'boolean' &&
+                limits
                 ? {
                       t: 'ready',
                       protocol: json.protocol,
@@ -277,8 +302,12 @@ export function parseServerMessage(text: string): ServerMessage | null {
                       schemaVersion: json.schemaVersion,
                       session: json.session,
                       resumed: json.resumed,
+                      limits,
                   }
                 : null
+        }
+        case 'pong':
+            return { t: 'pong' }
         case 'commit':
             return typeof json.seq === 'number' ? { t: 'commit', seq: json.seq } : null
         case 'snapshot':
@@ -303,6 +332,20 @@ export function parseServerMessage(text: string): ServerMessage | null {
         default:
             return null
     }
+}
+
+function parseLimits(value: unknown): WireLimits | null {
+    if (!isObj(value)) {
+        return null
+    }
+    const { maxFrameBytes, maxLimit, maxSnapshotRows, maxSubscriptions, writeKeyRetentionSeconds } = value
+    return typeof maxFrameBytes === 'number' &&
+        typeof maxLimit === 'number' &&
+        typeof maxSnapshotRows === 'number' &&
+        typeof maxSubscriptions === 'number' &&
+        typeof writeKeyRetentionSeconds === 'number'
+        ? { maxFrameBytes, maxLimit, maxSnapshotRows, maxSubscriptions, writeKeyRetentionSeconds }
+        : null
 }
 
 function parseSnapshot(json: Obj): ServerMessage | null {

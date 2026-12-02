@@ -24,7 +24,10 @@ use ferrobase_build::{BuildOptions, SourceMaps};
 use ferrobase_data::{CollectionName, Database, Options, User, UserId};
 use ferrobase_js::HookRuntime;
 use ferrobase_migrate::{PackageMigrations, ShapeCheckError, ShapeMismatch, check_shape, up};
-use ferrobase_sync::server::Hub;
+use ferrobase_sync::{
+    limits::{AllowedOrigin, HubConfig, Limits},
+    server::Hub,
+};
 pub use schema::load_schema;
 use static_files::StaticSite;
 
@@ -44,6 +47,46 @@ impl Default for Retention {
     fn default() -> Self {
         Retention { tombstones: ferrobase_data::DEFAULT_TOMBSTONE_RETENTION, write_keys: ferrobase_data::DEFAULT_WRITE_KEY_RETENTION }
     }
+}
+
+/// What `serve` takes for the sync server: the connection limits and the allowed origins
+/// (`--max-connections`, `--max-connections-per-user`, `--allow-origin`), and the two times that only a test
+/// changes.
+#[derive(Debug, Clone)]
+pub struct SyncSettings {
+    /// The most connections in all; an upgrade beyond it gets HTTP 503.
+    pub max_connections: usize,
+    /// The most connections of one user; a `hello` beyond it gets `too_many_connections` and close 1013.
+    pub max_connections_per_user: usize,
+    /// The origins that may open a socket, in addition to the local ones.
+    pub allowed_origins: Vec<AllowedOrigin>,
+    /// The time between the WebSocket pings of the server. A test setting (`--ping-interval-ms`).
+    pub ping_interval: Duration,
+    /// The silence after which a connection closes. A test setting (`--idle-timeout-ms`).
+    pub idle_timeout: Duration,
+}
+
+impl Default for SyncSettings {
+    fn default() -> Self {
+        let limits = Limits::default();
+        SyncSettings {
+            max_connections: limits.max_connections,
+            max_connections_per_user: limits.max_connections_per_user,
+            allowed_origins: Vec::new(),
+            ping_interval: limits.ping_interval,
+            idle_timeout: limits.idle_timeout,
+        }
+    }
+}
+
+/// The settings of `serve` that have a default: how long the database keeps its records, and what the
+/// sync server limits.
+#[derive(Debug, Clone, Default)]
+pub struct Settings {
+    /// Tombstones and write keys.
+    pub retention: Retention,
+    /// Connections, origins and times.
+    pub sync: SyncSettings,
 }
 
 /// Web build warnings go to stderr, one line each, and do not stop anything.
@@ -185,7 +228,8 @@ fn read_ledger(conn: &mut rusqlite::Connection) -> rusqlite::Result<Vec<(String,
 /// `/assets/*.map`: they hold the source text of every bundled client module, so that text becomes public.
 /// `source_maps` has no meaning with `prebuilt` (the directory has the maps that its manifest lists).
 ///
-/// `retention` sets how long the database keeps tombstones and write keys.
+/// `settings.retention` sets how long the database keeps tombstones and write keys; `settings.sync` sets the
+/// connection limits and the allowed origins of the sync server.
 pub async fn serve(
     app_dir: &Path,
     data: &Path,
@@ -193,8 +237,9 @@ pub async fn serve(
     dev_users: &[DevUser],
     source_maps: bool,
     prebuilt: Option<&Path>,
-    retention: Retention,
+    settings: Settings,
 ) -> anyhow::Result<()> {
+    let Settings { retention, sync } = settings;
     // First, before anything reads or writes the data directory; held until the process ends.
     let _lock = lock_data_dir(data)?;
     tracing::info!(data = %data.display(), "data directory locked");
@@ -218,7 +263,14 @@ pub async fn serve(
     };
     tracing::info!(%build_id, files = site.len(), %source, "web files ready");
 
-    let hub = Hub::new();
+    let limits = Limits {
+        max_connections: sync.max_connections,
+        max_connections_per_user: sync.max_connections_per_user,
+        ping_interval: sync.ping_interval,
+        idle_timeout: sync.idle_timeout,
+        ..Limits::default()
+    };
+    let hub = Hub::with_config(HubConfig { limits, allowed_origins: sync.allowed_origins, write_key_retention: retention.write_keys });
     let (hooks, load_failure) = hooks::factory(bundle, HOOK_TIME_LIMIT);
     let options = Options {
         hooks,
