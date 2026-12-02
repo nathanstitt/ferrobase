@@ -398,7 +398,14 @@ impl CheckedAggregate<'_> {
                     }
                 }
                 (AggregateFn::Sum | AggregateFn::Avg, _, ValueRef::Real(real)) => Scalar::Real(real),
-                (AggregateFn::Min | AggregateFn::Max, Some(field_type), stored) => stored_scalar(field_type, stored).map_err(storage)?,
+                // SQLite keeps the first of two equal values, so a zero is made `0.0`: its sign does not
+                // depend on the scan order. (A REAL column stores no `-0.0` today: `sqlite_facts.rs`.)
+                (AggregateFn::Min | AggregateFn::Max, Some(field_type), stored) => {
+                    match stored_scalar(field_type, stored).map_err(storage)? {
+                        Scalar::Real(0.0) => Scalar::Real(0.0),
+                        value => value,
+                    }
+                }
                 (function, _, stored) => {
                     return Err(storage(format!(
                         "the {} measure \"{}\" gave a {} value",

@@ -456,6 +456,25 @@ fn min_and_max_of_a_bool_are_bools_and_bool_groups_order_false_first() {
     );
 }
 
+/// SQLite's `MIN` and `MAX` keep the first of two equal values, so the sign of a zero would depend on the
+/// scan order: the aggregate gives `0.0` for a zero `min` or `max` of a real, never `-0.0`.
+#[test]
+fn a_zero_min_or_max_of_a_real_is_positive_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    insert(&db, vec![("x1", vec![("r", Scalar::Real(-0.0)), ("t", text("a"))]), ("x2", vec![("r", Scalar::Real(0.0)), ("t", text("b"))])]);
+    let measures = vec![measure(AggregateFn::Min, Some("r"), "min"), measure(AggregateFn::Max, Some("r"), "max")];
+    for grouping in [&[][..], &["t"][..]] {
+        let result = aggregate(&db, &alice(), None, &query(grouping, measures.clone())).unwrap();
+        for group in &result.groups {
+            for name in ["min", "max"] {
+                let Scalar::Real(value) = group.values[name] else { panic!("{name} is not a real: {group:?}") };
+                assert!(value == 0.0 && value.is_sign_positive(), "{name} of {:?} is {value:?}", group.key);
+            }
+        }
+    }
+}
+
 #[test]
 fn numbers_follow_section_8_4() {
     let dir = tempfile::tempdir().unwrap();

@@ -108,12 +108,22 @@ async function idle(loads: unknown[]): Promise<void> {
     }
 }
 
+/** The `console.warn` calls of the running test, as text. Each test asserts the ones it expects (none by default), so a new TanStack DB warning fails a test. */
+let warnings: string[] = []
+/** The warnings that the running test expects; set by the test before it ends. */
+let expectedWarnings: string[] = []
+
 beforeEach(() => {
-    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    warnings = []
+    expectedWarnings = []
+    vi.spyOn(console, 'warn').mockImplementation((...args: unknown[]) => {
+        warnings.push(args.map(String).join(' '))
+    })
 })
 
 afterEach(() => {
     vi.restoreAllMocks()
+    expect(warnings).toEqual(expectedWarnings)
 })
 
 describe('fact A-a: a live query with groupBy and count over an on-demand collection', () => {
@@ -201,6 +211,10 @@ describe('fact A-b: a collection with no onInsert, onUpdate and onDelete', () =>
         const source = sourceOf('a-b', (_options, table) => table)
         const collection = source.collection
         await collection.preload()
+        // The preload of an on-demand collection loads nothing, and TanStack DB says so.
+        expectedWarnings = [
+            '[a-b] Calling .preload() on a collection with syncMode "on-demand" is a no-op. In on-demand mode, data is only loaded when queries request it. Instead, create a live query and call .preload() on that to load the specific data you need. See https://tanstack.com/blog/tanstack-db-0.5-query-driven-sync for more details.',
+        ]
         const failure = (action: () => unknown) => {
             try {
                 action()

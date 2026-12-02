@@ -2032,10 +2032,14 @@ impl Database {
     /// read transaction, and the read rule (also with `exists`) is in the same statement.
     ///
     /// One statement (`CheckedAggregate::statement`) with `LIMIT MAX_GROUPS + 1`: one group more than
-    /// the limit tells a full result from one that is too large, and no more is read. Values follow
+    /// the limit tells a full result from one that is too large. The limit bounds the groups that come
+    /// back, not the rows that are read: `GROUP BY ... ORDER BY` reads every row that the user may read
+    /// and the filter keeps, on each call, with no row limit. Values follow
     /// spec section 8.4: an int `sum` outside ±`MAX_INT`, or SQLite's "integer overflow", is
     /// `QueryError::AggregateOverflow`, naming the first such measure in group order, then measure order
-    /// (for SQLite's error, the first `sum` or `avg` of an int field); a bool `min` or `max` is a bool.
+    /// (for SQLite's error, the first `sum` or `avg` of an int field, which can be another measure than
+    /// the one whose running total left i64); a bool `min` or `max` is a bool; a zero `min` or `max` of
+    /// a real is `0.0`.
     ///
     /// # Errors
     ///

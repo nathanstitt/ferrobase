@@ -571,3 +571,25 @@ fn aggregates_a_c_an_aggregate_with_no_group_by_on_no_rows_gives_one_row() {
     let rows: i64 = conn.query_row("SELECT COUNT(*) FROM (SELECT g, COUNT(*) FROM t WHERE 0 GROUP BY g)", [], |r| r.get(0)).expect("count");
     assert_eq!(rows, 0);
 }
+
+/// The facts of spec section 13, A-c, were proved on this version (Task 1 of plan 2b-1).
+#[test]
+fn aggregates_a_c_run_on_sqlite_3_50_2() {
+    let (_dir, conn) = conn_aggregates();
+    let version: String = conn.query_row("SELECT sqlite_version()", [], |r| r.get(0)).expect("version");
+    assert_eq!(version, "3.50.2");
+}
+
+/// `MIN` and `MAX` keep the first of two equal values, so over `-0.0` and `0.0` the sign of the result
+/// depends on the scan order. A REAL column does not keep `-0.0`: SQLite stores a real with an integer value
+/// as an integer, and reads it back as `0.0`.
+#[test]
+fn aggregates_a_c_min_of_zeros_keeps_the_first_and_a_real_column_stores_no_negative_zero() {
+    let (_dir, conn) = conn_aggregates();
+    let first = |sql: &str| -> f64 { conn.query_row(sql, [], |r| r.get(0)).expect("query") };
+    assert!(first("SELECT MIN(x) FROM (SELECT -0.0 AS x UNION ALL SELECT 0.0)").is_sign_negative());
+    assert!(first("SELECT MIN(x) FROM (SELECT 0.0 AS x UNION ALL SELECT -0.0)").is_sign_positive());
+    conn.execute("INSERT INTO t(id, r) VALUES (1, ?1)", [-0.0_f64]).expect("insert");
+    assert!(first("SELECT r FROM t WHERE id = 1").is_sign_positive());
+    assert!(first("SELECT MIN(r) FROM t").is_sign_positive());
+}
