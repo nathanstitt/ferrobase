@@ -13,10 +13,12 @@ pub mod rule;
 mod rule_sql;
 pub mod scalar;
 pub mod schema;
+mod stamp;
 
 pub use database::{
-    Change, Commit, Database, HookError, Hooks, HooksFactory, MAX_DEPENDENT_ROWS, NoHooks, OldRow, Op, OpenError, Options, QueryError,
-    Snapshot, WriteError, WriterError,
+    Change, Clock, Commit, DEFAULT_TOMBSTONE_RETENTION, DEFAULT_WRITE_KEY_RETENTION, Database, HookError, Hooks, HooksFactory,
+    MAX_DEPENDENT_ROWS, NoHooks, OldRow, Op, OpenError, Options, QueryError, Snapshot, SystemClock, TRIM_INTERVAL, TrimReport, WriteError,
+    WriterError,
 };
 pub use expr::{Expr, ExprError};
 pub use names::{CollectionName, NameError, PackageName, RowId, UserId};

@@ -40,7 +40,8 @@ fn sentences(sql: &str) -> Vec<String> {
 const N_LINE: &str =
     "    \"n\" INTEGER NOT NULL DEFAULT 0 CONSTRAINT \"ck_app_things_n\" CHECK (\"n\" BETWEEN -9007199254740991 AND 9007199254740991),\n";
 
-const VERSION_LINE: &str = "\"_version\" INTEGER NOT NULL DEFAULT 1\n)";
+/// The last column line of the canonical DDL, with the closing parenthesis.
+const LAST_LINE: &str = "\"_seq\" INTEGER NOT NULL DEFAULT 0\n)";
 
 #[test]
 fn equal_shapes_have_no_difference() {
@@ -80,7 +81,7 @@ fn a_missing_column() {
 
 #[test]
 fn an_extra_column() {
-    let sql = edited(&[(VERSION_LINE, "\"_version\" INTEGER NOT NULL DEFAULT 1,\n    \"extra\" TEXT\n)")]);
+    let sql = edited(&[(LAST_LINE, "\"_seq\" INTEGER NOT NULL DEFAULT 0,\n    \"extra\" TEXT\n)")]);
     assert_eq!(sentences(&sql), ["the table app_things has the column extra, which the schema does not declare"]);
 }
 
@@ -192,7 +193,7 @@ fn a_missing_reference() {
 fn a_composite_primary_key() {
     let sql = edited(&[
         ("\"id\" TEXT PRIMARY KEY NOT NULL", "\"id\" TEXT NOT NULL"),
-        (VERSION_LINE, "\"_version\" INTEGER NOT NULL DEFAULT 1,\n    PRIMARY KEY (\"id\", \"title\")\n)"),
+        (LAST_LINE, "\"_seq\" INTEGER NOT NULL DEFAULT 0,\n    PRIMARY KEY (\"id\", \"title\")\n)"),
     ]);
     assert_eq!(sentences(&sql), ["the column app_things.title is in the primary key in the database and not in the schema"]);
 }
@@ -224,10 +225,7 @@ fn a_collation() {
 
 #[test]
 fn an_extra_table_check() {
-    let sql = edited(&[(
-        VERSION_LINE,
-        "\"_version\" INTEGER NOT NULL DEFAULT 1,\n    CONSTRAINT \"short\" CHECK (\"n\" < length(\"title\"))\n)",
-    )]);
+    let sql = edited(&[(LAST_LINE, "\"_seq\" INTEGER NOT NULL DEFAULT 0,\n    CONSTRAINT \"short\" CHECK (\"n\" < length(\"title\"))\n)")]);
     assert_eq!(sentences(&sql), ["the table app_things has the check short \"n\" < length(\"title\"), which the schema does not declare"]);
 }
 
@@ -302,10 +300,7 @@ fn the_reverse_direction_names_what_the_schema_side_has() {
     // compare(wanted, current) with a database that has more: each kind reads from the other side.
     let sql = format!(
         "{}\nCREATE VIEW v AS SELECT 1;",
-        edited(&[
-            (") STRICT;", ");"),
-            (VERSION_LINE, "\"_version\" INTEGER NOT NULL DEFAULT 1,\n    CHECK (\"n\" < length(\"title\"))\n)")
-        ])
+        edited(&[(") STRICT;", ");"), (LAST_LINE, "\"_seq\" INTEGER NOT NULL DEFAULT 0,\n    CHECK (\"n\" < length(\"title\"))\n)")])
     );
     let current = shape_of(&sql);
     let wanted = wanted_shape(&things()).expect("shape");
@@ -340,7 +335,7 @@ fn the_order_is_by_table_then_kind_then_name() {
             ("\"title\" TEXT NOT NULL", "\"title\" TEXT"),
             ("\"label\" TEXT NOT NULL DEFAULT 'x'", "\"label\" TEXT NOT NULL DEFAULT 'y'"),
             (") STRICT;", ");"),
-            (VERSION_LINE, "\"_version\" INTEGER NOT NULL DEFAULT 1,\n    \"b_extra\" TEXT,\n    \"a_extra\" TEXT\n)"),
+            (LAST_LINE, "\"_seq\" INTEGER NOT NULL DEFAULT 0,\n    \"b_extra\" TEXT,\n    \"a_extra\" TEXT\n)"),
         ])
     );
     let first = sentences(&sql);
@@ -366,7 +361,7 @@ const TITLE_LINE: &str = "\"title\" TEXT NOT NULL";
 const TITLE_INDEX: &str = "\nCREATE UNIQUE INDEX \"ix_app_things:title\" ON \"app_things\" (\"title\");";
 
 fn with_table_constraint(constraint: &str) -> (&'static str, String) {
-    (VERSION_LINE, format!("\"_version\" INTEGER NOT NULL DEFAULT 1,\n    {constraint}\n)"))
+    (LAST_LINE, format!("\"_seq\" INTEGER NOT NULL DEFAULT 0,\n    {constraint}\n)"))
 }
 
 fn sentences_with(edits: &[(&str, &str)]) -> Vec<String> {

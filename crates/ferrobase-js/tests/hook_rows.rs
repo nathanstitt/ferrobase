@@ -35,7 +35,7 @@ fn schema() -> Schema {
 
 fn open(dir: &std::path::Path) -> Database {
     let hooks = Box::new(|| Box::new(HookRuntime::new(BUNDLE, Duration::from_millis(500)).unwrap()) as Box<dyn ferrobase_data::Hooks>);
-    let db = Database::open(&dir.join("data"), schema(), Options { hooks, on_commit: Box::new(|_| {}) }).unwrap();
+    let db = Database::open(&dir.join("data"), schema(), Options { hooks, on_commit: Box::new(|_| {}), ..Options::default() }).unwrap();
     let sql = data_support::ddl(&schema());
     db.with_writer(move |conn| conn.execute_batch(&sql)).unwrap().unwrap();
     db

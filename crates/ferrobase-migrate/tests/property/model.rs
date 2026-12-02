@@ -406,6 +406,7 @@ pub fn migrate(from: &Schema, rows: &Rows, to: &Schema, mapping: &Mapping, fill:
             let mut cells = BTreeMap::new();
             cells.insert("id".to_string(), Cell::Exact(row["id"].clone()));
             cells.insert("_version".to_string(), Cell::Exact(row["_version"].clone()));
+            cells.insert("_seq".to_string(), Cell::Exact(row["_seq"].clone()));
             for (field_name, field) in collection.fields.iter().filter(|(n, _)| *n != "id") {
                 let key = format!("{table}.{field_name}");
                 let mut needs = false;

@@ -7,9 +7,15 @@
 //! CREATE TABLE "<table>" (
 //!     "id" TEXT PRIMARY KEY NOT NULL,
 //!     <one line per field, in name order>,
-//!     "_version" INTEGER NOT NULL DEFAULT 1
+//!     "_version" INTEGER NOT NULL DEFAULT 1,
+//!     "_seq" INTEGER NOT NULL DEFAULT 0
 //! ) STRICT;
+//! CREATE INDEX "ix_<table>:_seq" ON "<table>" ("_seq");
 //! ```
+//!
+//! `_seq` ([`SEQ_COLUMN`]) holds the sequence number of the commit that last changed the row; the
+//! writer of `ferrobase-data` sets it, and a reconnect reads the rows changed after a number through
+//! its index. Like `_version` it is not a field. Its index comes after the schema's indexes.
 //!
 //! Decisions:
 //! - The fields come in name order: the schema model is a `BTreeMap` and keeps no declaration order,
@@ -94,6 +100,17 @@ fn check_name(table: &str, field: &str) -> String {
     format!("ck_{table}_{field}")
 }
 
+/// The system column of every table that holds the sequence number of the commit that last changed
+/// the row. Like `_version`, it is not a field: no field name can start with `_`.
+pub const SEQ_COLUMN: &str = "_seq";
+
+/// The name of the index on [`SEQ_COLUMN`]: `ix_<table>:_seq`. A field name cannot start with `_`, so
+/// no index of the schema has this name.
+#[must_use]
+pub fn seq_index_name(table: &str) -> String {
+    format!("ix_{table}:{SEQ_COLUMN}")
+}
+
 /// The name of the index on these fields: `ix_<table>:<field1>,<field2>`.
 #[must_use]
 pub fn index_name(table: &str, fields: &[String]) -> String {
@@ -172,7 +189,8 @@ fn collection_of<'s>(schema: &'s Schema, table: &str) -> Option<&'s Collection> 
     schema.collections.iter().find(|(name, _)| name.table() == table).map(|(_, collection)| collection)
 }
 
-/// The column definitions of a table of the schema, in table order: `id`, the fields in name order, `_version`.
+/// The column definitions of a table of the schema, in table order: `id`, the fields in name order,
+/// `_version`, `_seq`.
 pub(crate) fn column_definitions(schema: &Schema, table: &str) -> Result<Vec<(String, String)>, DdlError> {
     let collection = collection_of(schema, table).ok_or_else(|| DdlError::NoTable { table: table.to_string() })?;
     let mut columns = vec![("id".to_string(), format!("{} TEXT PRIMARY KEY NOT NULL", ident("id")))];
@@ -180,6 +198,7 @@ pub(crate) fn column_definitions(schema: &Schema, table: &str) -> Result<Vec<(St
         columns.push((name.clone(), column_definition(table, name, field)?));
     }
     columns.push(("_version".to_string(), format!("{} INTEGER NOT NULL DEFAULT 1", ident("_version"))));
+    columns.push((SEQ_COLUMN.to_string(), format!("{} INTEGER NOT NULL DEFAULT 0", ident(SEQ_COLUMN))));
     Ok(columns)
 }
 
@@ -190,7 +209,12 @@ pub(crate) fn create_table_statement(schema: &Schema, table: &str, physical: &st
     Ok(format!("CREATE TABLE {} (\n    {}\n) STRICT;", ident(physical), lines.join(",\n    ")))
 }
 
-/// The `CREATE INDEX` statements of a table of the schema, in schema order.
+/// The `CREATE INDEX` statement of the index on [`SEQ_COLUMN`].
+pub(crate) fn seq_index_statement(table: &str) -> String {
+    format!("CREATE INDEX {} ON {} ({});", ident(&seq_index_name(table)), ident(table), ident(SEQ_COLUMN))
+}
+
+/// The `CREATE INDEX` statements of a table of the schema, in schema order, then the index on [`SEQ_COLUMN`].
 pub(crate) fn index_statements(schema: &Schema, table: &str) -> Result<Vec<String>, DdlError> {
     let collection = collection_of(schema, table).ok_or_else(|| DdlError::NoTable { table: table.to_string() })?;
     let mut names = BTreeSet::new();
@@ -202,6 +226,7 @@ pub(crate) fn index_statements(schema: &Schema, table: &str) -> Result<Vec<Strin
         }
         statements.push(index_statement(table, index));
     }
+    statements.push(seq_index_statement(table));
     Ok(statements)
 }
 
@@ -215,7 +240,8 @@ pub(crate) fn schema_field<'s>(schema: &'s Schema, table: &str, field: &str) -> 
     collection_of(schema, table)?.fields.get(field)
 }
 
-/// The canonical DDL of one table: `CREATE TABLE ... STRICT;`, then its indexes in schema order.
+/// The canonical DDL of one table: `CREATE TABLE ... STRICT;`, then its indexes in schema order, then
+/// the index on [`SEQ_COLUMN`].
 ///
 /// # Errors
 ///

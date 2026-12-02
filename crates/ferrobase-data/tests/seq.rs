@@ -1,0 +1,593 @@
+//! The `_seq` column, the tombstones, the horizon and the trim (spec section 7).
+mod support;
+
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicI64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use ferrobase_data::{
+    Clock, CollectionName, Commit, DEFAULT_TOMBSTONE_RETENTION, DEFAULT_WRITE_KEY_RETENTION, Database, Expr, HookError, Hooks, Op, Options,
+    PackageName, Row, Schema, SchemaError, TRIM_INTERVAL, User, Value, WriteError,
+};
+
+const ALL: &str = r#"{ "read": { "and": [] }, "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] } }"#;
+
+fn schema_json() -> String {
+    format!(
+        r#"{{
+        "formatVersion": 2,
+        "collections": {{
+            "parents": {{ "fields": {{ "title": {{ "type": "text", "required": true }} }}, "indexes": [], "rules": {ALL} }},
+            "children": {{
+                "fields": {{
+                    "title": {{ "type": "text", "required": true }},
+                    "parent": {{ "type": "relation", "target": "parents", "onDelete": "cascade", "required": true }}
+                }},
+                "indexes": [], "rules": {ALL}
+            }},
+            "tags": {{
+                "fields": {{
+                    "title": {{ "type": "text", "required": true }},
+                    "parent": {{ "type": "relation", "target": "parents", "onDelete": "setNull", "required": false }}
+                }},
+                "indexes": [], "rules": {ALL}
+            }}
+        }}
+    }}"#
+    )
+}
+
+fn schema() -> Schema {
+    Schema::from_compiled(&PackageName::parse("app").unwrap(), &schema_json()).unwrap()
+}
+
+fn name(collection: &str) -> CollectionName {
+    CollectionName::parse(&format!("app/{collection}")).unwrap()
+}
+
+fn alice() -> User {
+    User { id: "alice".into(), role: "member".into() }
+}
+
+fn text(value: &str) -> Value {
+    Value::Text(value.into())
+}
+
+fn row(fields: &[(&str, Value)]) -> Row {
+    fields.iter().map(|(field, value)| (field.to_string(), value.clone())).collect()
+}
+
+fn insert(collection: &str, fields: &[(&str, Value)]) -> Op {
+    Op::Insert { collection: name(collection), row: row(fields) }
+}
+
+fn open_with(dir: &Path, options: Options) -> Database {
+    let db = Database::open(&dir.join("data"), schema(), options).unwrap();
+    let ddl = support::ddl(&schema());
+    db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
+    db
+}
+
+/// The median of five runs of `run`, in milliseconds. Each run gets a new database.
+fn median_ms(mut run: impl FnMut(&Database) -> f64) -> f64 {
+    let mut times: Vec<f64> = (0..5)
+        .map(|_| {
+            let dir = tempfile::tempdir().unwrap();
+            run(&open_with(dir.path(), Options::default()))
+        })
+        .collect();
+    times.sort_by(f64::total_cmp);
+    times[2]
+}
+
+fn timed(work: impl FnOnce()) -> f64 {
+    let start = Instant::now();
+    work();
+    start.elapsed().as_secs_f64() * 1000.0
+}
+
+/// The write cost that spec section 16 (risk 6) asks to measure before and after `_seq` and the
+/// tombstones. Run it with `cargo test --release -p ferrobase-data --test seq -- --ignored --nocapture`.
+#[test]
+#[ignore = "a measurement, not a check; run it by hand in a release build"]
+fn write_benchmark() {
+    let user = alice();
+    let parent = |id: &str| insert("parents", &[("id", text(id)), ("title", text("p"))]);
+    let batch_1000_inserts = median_ms(|db| {
+        let ops: Vec<Op> = (0..1000).map(|i| parent(&format!("p{i:05}"))).collect();
+        timed(|| {
+            db.write(&user, ops).unwrap();
+        })
+    });
+    let inserts_and_updates = median_ms(|db| {
+        timed(|| {
+            for batch in 0..10 {
+                let ops: Vec<Op> = (0..1000).map(|i| parent(&format!("p{batch}-{i:04}"))).collect();
+                db.write(&user, ops).unwrap();
+            }
+            for batch in 0..10 {
+                let ops: Vec<Op> = (0..1000)
+                    .map(|i| Op::Update {
+                        collection: name("parents"),
+                        id: format!("p{batch}-{i:04}").as_str().into(),
+                        set: row(&[("title", text("q"))]),
+                    })
+                    .collect();
+                db.write(&user, ops).unwrap();
+            }
+        })
+    });
+    let cascade_1000 = median_ms(|db| {
+        let mut ops = vec![parent("root")];
+        ops.extend(
+            (0..1000).map(|i| insert("children", &[("id", text(&format!("c{i:04}"))), ("title", text("c")), ("parent", text("root"))])),
+        );
+        db.write(&user, ops).unwrap();
+        timed(|| {
+            db.write(&user, vec![Op::Delete { collection: name("parents"), id: "root".into() }]).unwrap();
+        })
+    });
+    println!("one batch of 1000 inserts: {batch_1000_inserts:.1} ms (median of 5)");
+    println!("10 000 inserts then 10 000 updates, in batches of 1000: {inserts_and_updates:.1} ms (median of 5)");
+    println!("one delete that cascades to 1000 rows: {cascade_1000:.1} ms (median of 5)");
+}
+
+/// A clock that a test sets.
+#[derive(Clone, Default)]
+struct TestClock(Arc<AtomicI64>);
+
+impl TestClock {
+    fn set(&self, ms: i64) {
+        self.0.store(ms, Ordering::SeqCst);
+    }
+}
+
+impl Clock for TestClock {
+    fn now_ms(&self) -> i64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// A database with a test clock at `start` ms, and the commits that `on_commit` got.
+fn open_clocked(dir: &Path, start: i64) -> (Database, TestClock, Arc<Mutex<Vec<Arc<Commit>>>>) {
+    let clock = TestClock::default();
+    clock.set(start);
+    let commits = Arc::new(Mutex::new(Vec::new()));
+    let sink = commits.clone();
+    let options = Options {
+        on_commit: Box::new(move |commit| sink.lock().unwrap().push(commit)),
+        clock: Arc::new(clock.clone()),
+        ..Options::default()
+    };
+    (open_with(dir, options), clock, commits)
+}
+
+/// The `_seq` of each row of `collection`, by id.
+fn seqs(db: &Database, collection: &str) -> BTreeMap<String, i64> {
+    let sql = format!("SELECT id, _seq FROM \"{}\"", name(collection).table());
+    db.with_writer(move |conn| {
+        conn.prepare(&sql).unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<Result<BTreeMap<_, _>, _>>().unwrap()
+    })
+    .unwrap()
+}
+
+/// The tombstones: (collection, id) to (seq, at).
+fn tombstones(db: &Database) -> BTreeMap<(String, String), (i64, i64)> {
+    db.with_writer(|conn| {
+        conn.prepare("SELECT collection, id, seq, at FROM _tombstones")
+            .unwrap()
+            .query_map([], |r| Ok(((r.get(0)?, r.get(1)?), (r.get(2)?, r.get(3)?))))
+            .unwrap()
+            .collect::<Result<BTreeMap<_, _>, _>>()
+            .unwrap()
+    })
+    .unwrap()
+}
+
+fn meta(db: &Database, key: &'static str) -> Option<i64> {
+    db.with_writer(move |conn| conn.query_row("SELECT value FROM _meta WHERE key = ?1", [key], |r| r.get(0)).ok()).unwrap()
+}
+
+fn key(collection: &str, id: &str) -> (String, String) {
+    (format!("app/{collection}"), id.to_string())
+}
+
+fn parent(id: &str) -> Op {
+    insert("parents", &[("id", text(id)), ("title", text("p"))])
+}
+
+fn child(id: &str, parent: &str) -> Op {
+    insert("children", &[("id", text(id)), ("title", text("c")), ("parent", text(parent))])
+}
+
+fn tag(id: &str, parent: &str) -> Op {
+    insert("tags", &[("id", text(id)), ("title", text("t")), ("parent", text(parent))])
+}
+
+fn update(collection: &str, id: &str, title: &str) -> Op {
+    Op::Update { collection: name(collection), id: id.into(), set: row(&[("title", text(title))]) }
+}
+
+fn delete(collection: &str, id: &str) -> Op {
+    Op::Delete { collection: name(collection), id: id.into() }
+}
+
+#[test]
+fn each_insert_update_cascade_and_set_null_row_gets_the_commit_number_and_each_delete_a_tombstone() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, clock, commits) = open_clocked(dir.path(), 1_000);
+    let user = alice();
+    let first =
+        db.write(&user, vec![parent("p1"), parent("p2"), child("c1", "p1"), child("c2", "p2"), tag("t1", "p1"), tag("t2", "p2")]).unwrap();
+    for collection in ["parents", "children", "tags"] {
+        assert!(
+            seqs(&db, collection).values().all(|seq| *seq == i64::try_from(first).unwrap()),
+            "{collection}: {:?}",
+            seqs(&db, collection)
+        );
+    }
+    clock.set(2_000);
+    let second = db.write(&user, vec![update("parents", "p2", "new")]).unwrap();
+    assert_eq!(second, first + 1);
+    assert_eq!(seqs(&db, "parents"), BTreeMap::from([("p1".into(), 1), ("p2".into(), 2)]));
+    clock.set(3_000);
+    // p1's delete cascades to c1 and nulls t1.
+    let third = db.write(&user, vec![delete("parents", "p1")]).unwrap();
+    assert_eq!(third, 3);
+    assert_eq!(seqs(&db, "parents"), BTreeMap::from([("p2".into(), 2)]));
+    assert_eq!(seqs(&db, "children"), BTreeMap::from([("c2".into(), 1)]));
+    assert_eq!(seqs(&db, "tags"), BTreeMap::from([("t1".into(), 3), ("t2".into(), 1)]), "the set-null row gets the commit's number");
+    assert_eq!(tombstones(&db), BTreeMap::from([(key("parents", "p1"), (3, 3_000)), (key("children", "c1"), (3, 3_000))]));
+    // The number that rows and tombstones get is the number that the commit publishes and stores.
+    let published: Vec<u64> = commits.lock().unwrap().iter().map(|commit| commit.seq).collect();
+    assert_eq!(published, vec![1, 2, 3]);
+    assert_eq!(meta(&db, "seq"), Some(3));
+    assert_eq!(db.seq().unwrap(), 3);
+}
+
+#[test]
+fn a_failed_batch_leaves_no_seq_change_and_no_tombstone() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _clock, commits) = open_clocked(dir.path(), 1_000);
+    let user = alice();
+    db.write(&user, vec![parent("p1"), child("c1", "p1"), tag("t1", "p1"), parent("p2")]).unwrap();
+    // The delete cascades and nulls, the update stamps, and then the insert of an id that exists fails.
+    let failed = db.write(&user, vec![update("parents", "p2", "x"), delete("parents", "p1"), parent("p2")]).unwrap_err();
+    assert_eq!(failed.code(), "conflict");
+    assert_eq!(seqs(&db, "parents"), BTreeMap::from([("p1".into(), 1), ("p2".into(), 1)]));
+    assert_eq!(seqs(&db, "children"), BTreeMap::from([("c1".into(), 1)]));
+    assert_eq!(seqs(&db, "tags"), BTreeMap::from([("t1".into(), 1)]));
+    assert!(tombstones(&db).is_empty());
+    assert_eq!(meta(&db, "seq"), Some(1));
+    // The next commit gets the next number: the failed batch used none.
+    assert_eq!(db.write(&user, vec![parent("p3")]).unwrap(), 2);
+    assert_eq!(seqs(&db, "parents")["p3"], 2);
+    assert_eq!(commits.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn a_delete_then_an_insert_of_one_id_in_one_batch_leaves_the_row_and_a_tombstone() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _clock, _commits) = open_clocked(dir.path(), 1_000);
+    let user = alice();
+    db.write(&user, vec![parent("p1")]).unwrap();
+    let seq = db.write(&user, vec![delete("parents", "p1"), parent("p1")]).unwrap();
+    assert_eq!(seqs(&db, "parents"), BTreeMap::from([("p1".into(), 2)]));
+    assert_eq!(tombstones(&db), BTreeMap::from([(key("parents", "p1"), (2, 1_000))]));
+    assert_eq!(seq, 2);
+}
+
+#[test]
+fn an_insert_then_a_delete_of_one_id_in_one_batch_leaves_a_tombstone_and_no_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _clock, commits) = open_clocked(dir.path(), 1_000);
+    db.write(&alice(), vec![parent("p1"), delete("parents", "p1")]).unwrap();
+    assert!(seqs(&db, "parents").is_empty());
+    // No client can hold the row; the tombstone costs one delete of an unknown id in a delta.
+    assert_eq!(tombstones(&db), BTreeMap::from([(key("parents", "p1"), (1, 1_000))]));
+    assert!(commits.lock().unwrap()[0].changes.is_empty());
+}
+
+/// The delta of spec section 8 reads rows with `_seq > N` and tombstones with `seq > N`; when both
+/// name one id, the row decides. So a later insert keeps the older tombstone, and a later delete
+/// raises it.
+#[test]
+fn a_delete_and_a_later_insert_of_one_id_keep_the_tombstone_and_a_later_delete_raises_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, clock, _commits) = open_clocked(dir.path(), 1_000);
+    let user = alice();
+    db.write(&user, vec![parent("p1")]).unwrap();
+    db.write(&user, vec![delete("parents", "p1")]).unwrap();
+    clock.set(5_000);
+    db.write(&user, vec![parent("p1")]).unwrap();
+    assert_eq!(seqs(&db, "parents"), BTreeMap::from([("p1".into(), 3)]));
+    assert_eq!(tombstones(&db), BTreeMap::from([(key("parents", "p1"), (2, 1_000))]));
+    clock.set(9_000);
+    db.write(&user, vec![delete("parents", "p1")]).unwrap();
+    assert_eq!(tombstones(&db), BTreeMap::from([(key("parents", "p1"), (4, 9_000))]));
+}
+
+/// Records the rows that the hooks get.
+struct RecordingHooks(Arc<Mutex<Vec<Row>>>);
+
+impl Hooks for RecordingHooks {
+    fn before_create(&mut self, _collection: &CollectionName, row: Row) -> Result<Row, HookError> {
+        self.0.lock().unwrap().push(row.clone());
+        Ok(row)
+    }
+
+    fn before_update(&mut self, _collection: &CollectionName, new: Row, old: &Row) -> Result<Row, HookError> {
+        self.0.lock().unwrap().extend([new.clone(), old.clone()]);
+        Ok(new)
+    }
+}
+
+#[test]
+fn seq_is_never_in_a_snapshot_row_a_change_row_or_a_hook_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let hooked = seen.clone();
+    let commits = Arc::new(Mutex::new(Vec::new()));
+    let sink = commits.clone();
+    let options = Options {
+        hooks: Box::new(move || Box::new(RecordingHooks(hooked))),
+        on_commit: Box::new(move |commit: Arc<Commit>| sink.lock().unwrap().push(commit)),
+        ..Options::default()
+    };
+    let db = open_with(dir.path(), options);
+    let user = alice();
+    db.write(&user, vec![parent("p1"), tag("t1", "p1")]).unwrap();
+    db.write(&user, vec![update("parents", "p1", "x"), update("tags", "t1", "y")]).unwrap();
+    db.write(&user, vec![delete("parents", "p1")]).unwrap();
+    let snapshot = db.query(&user, &name("tags"), None).unwrap();
+    let mut rows: Vec<Row> = snapshot.rows;
+    rows.extend(seen.lock().unwrap().iter().cloned());
+    for commit in commits.lock().unwrap().iter() {
+        for change in &commit.changes {
+            rows.extend(change.old.row().cloned());
+            rows.extend(change.new.clone());
+        }
+    }
+    assert!(rows.len() > 8, "{rows:?}");
+    assert!(rows.iter().all(|row| !row.contains_key("_seq")), "{rows:?}");
+}
+
+#[test]
+fn a_client_cannot_write_or_filter_by_seq() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _clock, _commits) = open_clocked(dir.path(), 1_000);
+    let user = alice();
+    db.write(&user, vec![parent("p1")]).unwrap();
+    let with_seq = insert("parents", &[("id", text("p2")), ("title", text("p")), ("_seq", Value::Int(99))]);
+    let refused = db.write(&user, vec![with_seq]).unwrap_err();
+    assert!(matches!(refused, WriteError::InvalidRow { .. }), "{refused}");
+    let set_seq = Op::Update { collection: name("parents"), id: "p1".into(), set: row(&[("_seq", Value::Int(99))]) };
+    let refused = db.write(&user, vec![set_seq]).unwrap_err();
+    assert!(matches!(refused, WriteError::InvalidRow { .. }), "{refused}");
+    assert_eq!(seqs(&db, "parents"), BTreeMap::from([("p1".into(), 1)]));
+    let filter: Expr = serde_json::from_str(r#"{ "gt": [{ "field": "_seq" }, { "value": 0 }] }"#).unwrap();
+    let refused = db.query(&user, &name("parents"), Some(&filter)).unwrap_err();
+    assert_eq!(refused.code(), "invalid_expression", "{refused}");
+}
+
+#[test]
+fn a_schema_field_named_seq_is_refused() {
+    let json = schema_json().replace(
+        r#""title": { "type": "text", "required": true } }, "indexes": [], "rules""#,
+        r#""_seq": { "type": "int", "required": false } }, "indexes": [], "rules""#,
+    );
+    assert!(json.contains("_seq"));
+    let refused = Schema::from_compiled(&PackageName::parse("app").unwrap(), &json).unwrap_err();
+    assert!(matches!(&refused, SchemaError::Invalid { field: Some(field), .. } if field == "_seq"), "{refused}");
+}
+
+/// Raw SQL inside a batch (here, triggers that the test makes with `with_writer`) changes rows that
+/// the write path does not name: the capture sees them, and the stamping pass gives them the commit's
+/// number and their tombstones.
+#[test]
+fn the_stamping_pass_covers_rows_that_raw_sql_writes_inside_a_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _clock, commits) = open_clocked(dir.path(), 1_000);
+    let user = alice();
+    db.write(&user, vec![parent("p1"), parent("old"), tag("t1", "p1")]).unwrap();
+    db.with_writer(|conn| {
+        conn.execute_batch(
+            "CREATE TRIGGER make_tag AFTER INSERT ON app_parents WHEN NEW.id = 'p2' BEGIN
+                 INSERT INTO app_tags (id, title, parent) VALUES ('raw', 'r', NEW.id);
+                 UPDATE app_tags SET title = 'touched' WHERE id = 't1';
+                 DELETE FROM app_parents WHERE id = 'old';
+             END;",
+        )
+    })
+    .unwrap()
+    .unwrap();
+    let seq = db.write(&user, vec![parent("p2")]).unwrap();
+    assert_eq!(seq, 2);
+    assert_eq!(seqs(&db, "tags"), BTreeMap::from([("raw".into(), 2), ("t1".into(), 2)]));
+    assert_eq!(seqs(&db, "parents"), BTreeMap::from([("p1".into(), 1), ("p2".into(), 2)]));
+    assert_eq!(tombstones(&db), BTreeMap::from([(key("parents", "old"), (2, 1_000))]));
+    // The stamping updates merge into the rows' changes: one change for each row, with no `_seq`.
+    let commit = commits.lock().unwrap()[1].clone();
+    assert_eq!(commit.changes.len(), 4, "{commit:?}");
+}
+
+#[test]
+fn the_horizon_of_a_new_database_is_0_and_raise_horizon_sets_it_to_the_current_number() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _clock, _commits) = open_clocked(dir.path(), 1_000);
+    assert_eq!(db.horizon().unwrap(), 0);
+    db.write(&alice(), vec![parent("p1")]).unwrap();
+    db.write(&alice(), vec![parent("p2")]).unwrap();
+    assert_eq!(db.horizon().unwrap(), 0);
+    assert_eq!(db.raise_horizon().unwrap(), 2);
+    assert_eq!(db.horizon().unwrap(), 2);
+}
+
+#[test]
+fn a_database_of_a_binary_before_2a_gets_its_sequence_number_as_its_horizon_at_open() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let (db, _clock, _commits) = open_clocked(dir.path(), 1_000);
+        db.write(&alice(), vec![parent("p1")]).unwrap();
+    }
+    // As a binary before 2a left it: `seq` 40, no `horizon`, no bookkeeping tables of 2a.
+    let conn = rusqlite::Connection::open(dir.path().join("data").join("data.sqlite")).unwrap();
+    conn.execute_batch("UPDATE _meta SET value = 40 WHERE key = 'seq'; DELETE FROM _meta WHERE key = 'horizon'; DROP TABLE _tombstones; DROP TABLE _writes;").unwrap();
+    drop(conn);
+    let db = Database::open(&dir.path().join("data"), schema(), Options::default()).unwrap();
+    assert_eq!(db.horizon().unwrap(), 40);
+    assert_eq!(db.write(&alice(), vec![parent("p2")]).unwrap(), 41);
+    assert_eq!(db.horizon().unwrap(), 40, "a later open or write does not move it");
+}
+
+#[test]
+fn the_defaults_are_7_days_and_1_hour() {
+    assert_eq!(DEFAULT_TOMBSTONE_RETENTION, Duration::from_secs(7 * 24 * 3600));
+    assert_eq!(DEFAULT_WRITE_KEY_RETENTION, Duration::from_secs(7 * 24 * 3600));
+    assert_eq!(TRIM_INTERVAL, Duration::from_secs(3600));
+    let options = Options::default();
+    assert_eq!((options.tombstone_retention, options.write_key_retention), (DEFAULT_TOMBSTONE_RETENTION, DEFAULT_WRITE_KEY_RETENTION));
+}
+
+const DAY_MS: i64 = 24 * 3600 * 1000;
+
+/// Adds a write key row at `at`, as Task 4's writer will.
+fn add_write_key(db: &Database, key: &str, at: i64) {
+    let key = key.to_string();
+    db.with_writer(move |conn| {
+        conn.execute("INSERT INTO _writes (user, key, hash, seq, at) VALUES ('alice', ?1, x'00', 1, ?2)", rusqlite::params![key, at])
+            .unwrap()
+    })
+    .unwrap();
+}
+
+fn write_keys(db: &Database) -> Vec<String> {
+    db.with_writer(|conn| {
+        conn.prepare("SELECT key FROM _writes ORDER BY key")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    })
+    .unwrap()
+}
+
+#[test]
+fn the_trim_removes_tombstones_and_write_keys_past_their_retention_and_raises_the_horizon_to_the_largest_deleted_number() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, clock, _commits) = open_clocked(dir.path(), 10 * DAY_MS);
+    let user = alice();
+    db.write(&user, vec![parent("a"), parent("b"), parent("c")]).unwrap();
+    db.write(&user, vec![delete("parents", "a")]).unwrap(); // seq 2, at day 10
+    clock.set(11 * DAY_MS);
+    db.write(&user, vec![delete("parents", "b")]).unwrap(); // seq 3, at day 11
+    clock.set(15 * DAY_MS);
+    db.write(&user, vec![delete("parents", "c")]).unwrap(); // seq 4, at day 15
+    add_write_key(&db, "old-key-000000000", 10 * DAY_MS);
+    add_write_key(&db, "new-key-000000000", 15 * DAY_MS);
+    // Day 17.5: retention 7 days removes what is older than day 10.5.
+    clock.set(17 * DAY_MS + DAY_MS / 2);
+    let report = db.trim_now().unwrap();
+    assert_eq!((report.tombstones, report.write_keys, report.horizon), (1, 1, 2));
+    assert_eq!(db.horizon().unwrap(), 2);
+    assert_eq!(tombstones(&db).keys().cloned().collect::<Vec<_>>(), vec![key("parents", "b"), key("parents", "c")]);
+    assert_eq!(write_keys(&db), vec!["new-key-000000000".to_string()]);
+    // Nothing more is old: the horizon stays.
+    let report = db.trim_now().unwrap();
+    assert_eq!((report.tombstones, report.write_keys, report.horizon), (0, 0, 2));
+    clock.set(23 * DAY_MS);
+    assert_eq!(db.trim_now().unwrap().horizon, 4);
+    assert!(tombstones(&db).is_empty());
+}
+
+#[test]
+fn a_clock_that_goes_back_never_lowers_the_horizon() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, clock, _commits) = open_clocked(dir.path(), 10 * DAY_MS);
+    let user = alice();
+    db.write(&user, vec![parent("a"), parent("b")]).unwrap();
+    db.write(&user, vec![delete("parents", "a")]).unwrap(); // seq 2
+    clock.set(20 * DAY_MS);
+    assert_eq!(db.trim_now().unwrap().horizon, 2);
+    // The clock goes back: a delete now gets an `at` far in the past, and the next trim removes it at
+    // once. The horizon then rises to its number, so a delta from below it takes a snapshot.
+    clock.set(DAY_MS);
+    db.write(&user, vec![delete("parents", "b")]).unwrap(); // seq 3, at day 1
+    clock.set(20 * DAY_MS);
+    assert_eq!(db.trim_now().unwrap().horizon, 3);
+    clock.set(0);
+    let report = db.trim_now().unwrap();
+    assert_eq!((report.tombstones, report.horizon), (0, 3));
+    assert_eq!(db.horizon().unwrap(), 3);
+}
+
+#[test]
+fn a_raised_horizon_is_never_lowered_by_a_trim() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, clock, _commits) = open_clocked(dir.path(), 10 * DAY_MS);
+    let user = alice();
+    db.write(&user, vec![parent("a"), parent("b")]).unwrap();
+    db.write(&user, vec![delete("parents", "a")]).unwrap(); // seq 2
+    db.write(&user, vec![parent("c")]).unwrap(); // seq 3
+    assert_eq!(db.raise_horizon().unwrap(), 3);
+    clock.set(30 * DAY_MS);
+    assert_eq!(db.trim_now().unwrap().horizon, 3);
+}
+
+#[test]
+fn the_writer_trims_before_a_write_batch_at_most_once_in_the_trim_interval() {
+    const HOUR_MS: i64 = 3600 * 1000;
+    let dir = tempfile::tempdir().unwrap();
+    let clock = TestClock::default();
+    clock.set(10 * DAY_MS);
+    let options = Options { clock: Arc::new(clock.clone()), tombstone_retention: Duration::from_secs(24 * 3600), ..Options::default() };
+    let db = open_with(dir.path(), options);
+    let user = alice();
+    assert_eq!(TRIM_INTERVAL.as_millis(), 3_600_000);
+    // The first batch trims (there is nothing to trim yet).
+    db.write(&user, vec![parent("a"), parent("b"), parent("c")]).unwrap();
+    db.write(&user, vec![delete("parents", "a")]).unwrap(); // seq 2, at day 10
+    // A trim half an hour before a's tombstone is past its retention of 1 day.
+    clock.set(11 * DAY_MS - HOUR_MS / 2);
+    assert_eq!(db.trim_now().unwrap().tombstones, 0);
+    // Past the retention, but inside the interval since that trim: the batch does not trim.
+    clock.set(11 * DAY_MS + 1);
+    db.write(&user, vec![parent("d")]).unwrap();
+    assert_eq!(tombstones(&db).len(), 1, "no trim inside the interval");
+    assert_eq!(db.horizon().unwrap(), 0);
+    // One interval after that trim: the batch trims first, in its own transaction.
+    clock.set(11 * DAY_MS + HOUR_MS / 2);
+    db.write(&user, vec![delete("parents", "b")]).unwrap(); // seq 4
+    assert_eq!(tombstones(&db).keys().cloned().collect::<Vec<_>>(), vec![key("parents", "b")]);
+    assert_eq!(db.horizon().unwrap(), 2);
+    // A failed batch trims too: the trim does not depend on the batch.
+    clock.set(13 * DAY_MS);
+    assert!(db.write(&user, vec![parent("d")]).is_err());
+    assert!(tombstones(&db).is_empty());
+    assert_eq!(db.horizon().unwrap(), 4);
+    // An empty batch is not a write: it does not trim.
+    db.write(&user, vec![delete("parents", "c")]).unwrap(); // seq 5, at day 13
+    clock.set(30 * DAY_MS);
+    db.write(&user, Vec::new()).unwrap();
+    assert_eq!(tombstones(&db).len(), 1);
+    db.write(&user, vec![parent("e")]).unwrap();
+    assert!(tombstones(&db).is_empty());
+    assert_eq!(db.horizon().unwrap(), 5);
+}
+
+#[test]
+fn with_writer_writes_get_no_seq_and_raise_horizon_covers_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _clock, _commits) = open_clocked(dir.path(), 1_000);
+    db.write(&alice(), vec![parent("p1")]).unwrap();
+    db.with_writer(|conn| conn.execute("INSERT INTO app_parents (id, title) VALUES ('dev', 'd')", []).unwrap()).unwrap();
+    assert_eq!(seqs(&db, "parents"), BTreeMap::from([("dev".into(), 0), ("p1".into(), 1)]));
+    assert_eq!(db.raise_horizon().unwrap(), 1);
+}

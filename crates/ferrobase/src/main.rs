@@ -84,6 +84,14 @@ enum Command {
         /// its build.json exactly, or the server does not start. The server writes nothing there.
         #[arg(long, value_name = "DIR")]
         prebuilt: Option<PathBuf>,
+        /// Keep the record of a deleted row this many days (at least 1). A client that was offline longer
+        /// gets full snapshots when it reconnects, not only the changes.
+        #[arg(long, value_name = "DAYS", default_value_t = 7, value_parser = clap::value_parser!(u32).range(1..))]
+        tombstone_retention_days: u32,
+        /// Keep the key of a write this many days (at least 1). A write that a client sends again after
+        /// this time runs again; it must be longer than any time in which a client sends a write again.
+        #[arg(long, value_name = "DAYS", default_value_t = 7, value_parser = clap::value_parser!(u32).range(1..))]
+        write_key_retention_days: u32,
     },
     /// Write, check, list and reverse migrations.
     Migrate {
@@ -292,13 +300,25 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
             };
             Ok(ferrobase::build_command::run(&args).await)
         }
-        Command::Serve { app, data, port, insecure_dev_auth, dev_user, source_maps, prebuilt } => {
+        Command::Serve {
+            app,
+            data,
+            port,
+            insecure_dev_auth,
+            dev_user,
+            source_maps,
+            prebuilt,
+            tombstone_retention_days,
+            write_key_retention_days,
+        } => {
             if !insecure_dev_auth {
                 bail!(
                     "the thin slice has no authentication. Start with --insecure-dev-auth to accept an unverified user id from each client. Do not use it outside development."
                 );
             }
-            ferrobase::serve(&app, &data, port, &dev_user, source_maps, prebuilt.as_deref()).await.map(done)
+            let days = |count: u32| std::time::Duration::from_secs(u64::from(count) * 24 * 3600);
+            let retention = ferrobase::Retention { tombstones: days(tombstone_retention_days), write_keys: days(write_key_retention_days) };
+            ferrobase::serve(&app, &data, port, &dev_user, source_maps, prebuilt.as_deref(), retention).await.map(done)
         }
         Command::Migrate { command } => match command {
             MigrateCommand::Generate { app, package, name, rename, allow_drop, backfill, allow_cast, allow_lossy, json, dry_run } => {

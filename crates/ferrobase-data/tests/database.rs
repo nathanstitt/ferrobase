@@ -56,7 +56,7 @@ fn scores() -> CollectionName {
     CollectionName::parse("notes/scores").unwrap()
 }
 
-const MIGRATION: &str = "CREATE TABLE notes_notes (id TEXT PRIMARY KEY, title TEXT NOT NULL, private INTEGER NOT NULL, owner TEXT NOT NULL, _version INTEGER NOT NULL DEFAULT 1); CREATE TABLE notes_scores (id TEXT PRIMARY KEY, points INTEGER NOT NULL, ratio REAL NOT NULL, owner TEXT NOT NULL, _version INTEGER NOT NULL DEFAULT 1);";
+const MIGRATION: &str = "CREATE TABLE notes_notes (id TEXT PRIMARY KEY, title TEXT NOT NULL, private INTEGER NOT NULL, owner TEXT NOT NULL, _version INTEGER NOT NULL DEFAULT 1, _seq INTEGER NOT NULL DEFAULT 0); CREATE TABLE notes_scores (id TEXT PRIMARY KEY, points INTEGER NOT NULL, ratio REAL NOT NULL, owner TEXT NOT NULL, _version INTEGER NOT NULL DEFAULT 1, _seq INTEGER NOT NULL DEFAULT 0);";
 
 /// Runs `sql` on the writer connection, as the migration runner does (the runner is in
 /// `ferrobase-migrate`, which depends on this crate).
@@ -174,7 +174,10 @@ fn a_collection_with_no_read_rule_gives_no_rows() {
     let schema = Schema::from_compiled(&PackageName::parse("secrets").unwrap(), compiled).unwrap();
     let secrets = CollectionName::parse("secrets/secrets").unwrap();
     let db = Database::open(&dir.path().join("data"), schema, Options::default()).unwrap();
-    create_tables(&db, "CREATE TABLE secrets_secrets (id TEXT PRIMARY KEY, body TEXT NOT NULL, _version INTEGER NOT NULL DEFAULT 1);");
+    create_tables(
+        &db,
+        "CREATE TABLE secrets_secrets (id TEXT PRIMARY KEY, body TEXT NOT NULL, _version INTEGER NOT NULL DEFAULT 1, _seq INTEGER NOT NULL DEFAULT 0);",
+    );
     let conn = rusqlite::Connection::open(dir.path().join("data").join("data.sqlite")).unwrap();
     conn.execute_batch("INSERT INTO secrets_secrets (id, body) VALUES ('1','x');").unwrap();
     assert!(db.query(&alice(), &secrets, None).unwrap().rows.is_empty());
@@ -206,7 +209,7 @@ fn bob() -> User {
 fn open_recording(dir: &Path, hooks: ferrobase_data::HooksFactory) -> (Database, Arc<Mutex<Vec<Arc<Commit>>>>) {
     let commits = Arc::new(Mutex::new(Vec::new()));
     let sink = commits.clone();
-    let options = Options { hooks, on_commit: Box::new(move |commit| sink.lock().unwrap().push(commit)) };
+    let options = Options { hooks, on_commit: Box::new(move |commit| sink.lock().unwrap().push(commit)), ..Options::default() };
     let db = Database::open(&dir.join("data"), schema(), options).unwrap();
     create_tables(&db, MIGRATION);
     (db, commits)
@@ -372,8 +375,8 @@ fn with_writer_makes_no_change_event_and_does_not_move_the_sequence_number() {
     let copied = db
         .with_writer(|conn| {
             conn.execute_batch(
-                "CREATE TABLE _new_notes (id TEXT PRIMARY KEY, title TEXT NOT NULL, private INTEGER NOT NULL, owner TEXT NOT NULL, _version INTEGER NOT NULL DEFAULT 1);
-                 INSERT INTO _new_notes SELECT id, title, private, owner, _version FROM notes_notes;
+                "CREATE TABLE _new_notes (id TEXT PRIMARY KEY, title TEXT NOT NULL, private INTEGER NOT NULL, owner TEXT NOT NULL, _version INTEGER NOT NULL DEFAULT 1, _seq INTEGER NOT NULL DEFAULT 0);
+                 INSERT INTO _new_notes SELECT id, title, private, owner, _version, _seq FROM notes_notes;
                  DROP TABLE notes_notes;
                  ALTER TABLE _new_notes RENAME TO notes_notes;",
             )
@@ -464,6 +467,7 @@ fn a_panicking_on_commit_does_not_change_the_reply_or_stop_the_writer() {
                 panic!("listener failed");
             }
         }),
+        ..Options::default()
     };
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
     create_tables(&db, MIGRATION);
@@ -644,14 +648,14 @@ fn a_hook_sees_an_integer_for_a_real_field_as_real() {
 fn open_notes_table(dir: &Path, migration: &str) -> (Database, Arc<Mutex<Vec<Arc<Commit>>>>) {
     let commits = Arc::new(Mutex::new(Vec::new()));
     let sink = commits.clone();
-    let options = Options { hooks: plain(), on_commit: Box::new(move |commit| sink.lock().unwrap().push(commit)) };
+    let options = Options { hooks: plain(), on_commit: Box::new(move |commit| sink.lock().unwrap().push(commit)), ..Options::default() };
     let schema = schema();
     let db = Database::open(&dir.join("data"), schema, options).unwrap();
     create_tables(&db, migration);
     (db, commits)
 }
 
-const NOCASE_MIGRATION: &str = "CREATE TABLE notes_notes (id TEXT PRIMARY KEY, title TEXT COLLATE NOCASE NOT NULL, private INTEGER NOT NULL, owner TEXT COLLATE NOCASE NOT NULL, _version INTEGER NOT NULL DEFAULT 1); CREATE TABLE notes_scores (id TEXT PRIMARY KEY, points INTEGER NOT NULL, ratio REAL NOT NULL, owner TEXT NOT NULL, _version INTEGER NOT NULL DEFAULT 1);";
+const NOCASE_MIGRATION: &str = "CREATE TABLE notes_notes (id TEXT PRIMARY KEY, title TEXT COLLATE NOCASE NOT NULL, private INTEGER NOT NULL, owner TEXT COLLATE NOCASE NOT NULL, _version INTEGER NOT NULL DEFAULT 1, _seq INTEGER NOT NULL DEFAULT 0); CREATE TABLE notes_scores (id TEXT PRIMARY KEY, points INTEGER NOT NULL, ratio REAL NOT NULL, owner TEXT NOT NULL, _version INTEGER NOT NULL DEFAULT 1, _seq INTEGER NOT NULL DEFAULT 0);";
 
 #[test]
 fn a_nocase_column_still_compares_by_bytes_in_a_query() {
@@ -753,7 +757,7 @@ fn people() -> CollectionName {
 fn open_types(dir: &Path, hooks: ferrobase_data::HooksFactory) -> (Database, Arc<Mutex<Vec<Arc<Commit>>>>) {
     let commits = Arc::new(Mutex::new(Vec::new()));
     let sink = commits.clone();
-    let options = Options { hooks, on_commit: Box::new(move |commit| sink.lock().unwrap().push(commit)) };
+    let options = Options { hooks, on_commit: Box::new(move |commit| sink.lock().unwrap().push(commit)), ..Options::default() };
     let db = Database::open(&dir.join("data"), types_schema(), options).unwrap();
     create_tables(&db, &support::ddl(&types_schema()));
     (db, commits)
@@ -1057,7 +1061,7 @@ fn an_update_follows_the_same_type_rules() {
     let (db, _) = open_types(dir.path(), plain());
     db.write(&alice(), vec![insert_item(item("i1"))]).unwrap();
     let update = |field: &str, value: Value| db.write(&alice(), vec![update_item("i1", values(&[(field, value)]))]);
-    for field in ["nope", "id", "_version"] {
+    for field in ["nope", "id", "_version", "_seq"] {
         assert_invalid(update(field, Value::Text("x".into())), field);
     }
     assert_invalid(update("state", Value::Text("gone".into())), "state");
@@ -1134,10 +1138,10 @@ fn a_hook_can_change_a_json_field_and_its_plain_values_are_normalized() {
 }
 
 /// A table without the CHECK constraints, and triggers that store values that the fields cannot hold.
-const LOOSE: &str = "CREATE TABLE app_people (id TEXT PRIMARY KEY, name TEXT NOT NULL, _version INTEGER NOT NULL DEFAULT 1);
+const LOOSE: &str = "CREATE TABLE app_people (id TEXT PRIMARY KEY, name TEXT NOT NULL, _version INTEGER NOT NULL DEFAULT 1, _seq INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE app_items (id TEXT PRIMARY KEY, title TEXT NOT NULL, note TEXT, count INTEGER NOT NULL DEFAULT 3, ratio REAL,
     done INTEGER NOT NULL DEFAULT 0, due INTEGER, state TEXT NOT NULL DEFAULT 'draft', data TEXT, meta TEXT NOT NULL,
-    person TEXT REFERENCES app_people(id), _version INTEGER NOT NULL DEFAULT 1);
+    person TEXT REFERENCES app_people(id), _version INTEGER NOT NULL DEFAULT 1, _seq INTEGER NOT NULL DEFAULT 0);
 CREATE TRIGGER bad_done AFTER INSERT ON app_items WHEN NEW.title = 'bad done' BEGIN UPDATE app_items SET done = 2 WHERE id = NEW.id; END;
 CREATE TRIGGER bad_data AFTER INSERT ON app_items WHEN NEW.title = 'bad data' BEGIN UPDATE app_items SET data = 'not json' WHERE id = NEW.id; END;";
 
@@ -1147,7 +1151,8 @@ fn a_stored_value_that_does_not_convert_is_a_storage_error_in_a_snapshot_and_is_
         let dir = tempfile::tempdir().unwrap();
         let commits = Arc::new(Mutex::new(Vec::new()));
         let sink = commits.clone();
-        let options = Options { hooks: plain(), on_commit: Box::new(move |commit| sink.lock().unwrap().push(commit)) };
+        let options =
+            Options { hooks: plain(), on_commit: Box::new(move |commit| sink.lock().unwrap().push(commit)), ..Options::default() };
         let db = Database::open(&dir.path().join("data"), types_schema(), options).unwrap();
         create_tables(&db, LOOSE);
         let mut row = item("i1");
@@ -1308,7 +1313,7 @@ fn rel(collection: &str) -> CollectionName {
 fn open_relations(dir: &Path, hooks: ferrobase_data::HooksFactory) -> (Database, Arc<Mutex<Vec<Arc<Commit>>>>) {
     let commits = Arc::new(Mutex::new(Vec::new()));
     let sink = commits.clone();
-    let options = Options { hooks, on_commit: Box::new(move |commit| sink.lock().unwrap().push(commit)) };
+    let options = Options { hooks, on_commit: Box::new(move |commit| sink.lock().unwrap().push(commit)), ..Options::default() };
     let db = Database::open(&dir.join("data"), relations_schema(), options).unwrap();
     create_tables(&db, &support::ddl(&relations_schema()));
     (db, commits)
@@ -1671,7 +1676,7 @@ fn a_cascaded_row_with_text_that_is_not_utf8_is_a_delete_with_its_id() {
     let dir = tempfile::tempdir().unwrap();
     let commits = Arc::new(Mutex::new(Vec::new()));
     let sink = commits.clone();
-    let options = Options { hooks: plain(), on_commit: Box::new(move |commit| sink.lock().unwrap().push(commit)) };
+    let options = Options { hooks: plain(), on_commit: Box::new(move |commit| sink.lock().unwrap().push(commit)), ..Options::default() };
     let db = Database::open(&dir.path().join("data"), schema.clone(), options).unwrap();
     create_tables(&db, &support::ddl(&schema));
     let (owners, notes) = (CollectionName::parse("app/owners").unwrap(), CollectionName::parse("app/notes").unwrap());
@@ -1750,7 +1755,8 @@ fn a_column_that_a_closure_adds_is_a_key_of_the_next_change() {
         let dir = tempfile::tempdir().unwrap();
         let commits = Arc::new(Mutex::new(Vec::new()));
         let sink = commits.clone();
-        let options = Options { hooks: plain(), on_commit: Box::new(move |commit| sink.lock().unwrap().push(commit)) };
+        let options =
+            Options { hooks: plain(), on_commit: Box::new(move |commit| sink.lock().unwrap().push(commit)), ..Options::default() };
         let db = Database::open(&dir.path().join("data"), with_extra(), options).unwrap();
         create_tables(&db, &support::ddl(&relations_schema()));
         let _ = db.with_writer(move |conn| {
@@ -1782,8 +1788,8 @@ fn open_with_exists(dir: &Path, exists_in: [bool; 4]) -> Database {
     let db = Database::open(&dir.join("data"), with_exists(exists_in), Options::default()).unwrap();
     create_tables(
         &db,
-        "CREATE TABLE notes_members (id TEXT PRIMARY KEY, user TEXT NOT NULL, _version INTEGER NOT NULL DEFAULT 1);
-         CREATE TABLE notes_notes (id TEXT PRIMARY KEY, title TEXT NOT NULL, _version INTEGER NOT NULL DEFAULT 1);",
+        "CREATE TABLE notes_members (id TEXT PRIMARY KEY, user TEXT NOT NULL, _version INTEGER NOT NULL DEFAULT 1, _seq INTEGER NOT NULL DEFAULT 0);
+         CREATE TABLE notes_notes (id TEXT PRIMARY KEY, title TEXT NOT NULL, _version INTEGER NOT NULL DEFAULT 1, _seq INTEGER NOT NULL DEFAULT 0);",
     );
     db
 }
@@ -1851,7 +1857,7 @@ fn root() -> User {
 fn open_team(dir: &Path, hooks: ferrobase_data::HooksFactory) -> (Database, Arc<Mutex<Vec<Arc<Commit>>>>) {
     let commits = Arc::new(Mutex::new(Vec::new()));
     let sink = commits.clone();
-    let options = Options { hooks, on_commit: Box::new(move |commit| sink.lock().unwrap().push(commit)) };
+    let options = Options { hooks, on_commit: Box::new(move |commit| sink.lock().unwrap().push(commit)), ..Options::default() };
     let db = Database::open(&dir.join("data"), team_schema(), options).unwrap();
     create_tables(&db, &support::ddl(&team_schema()));
     let seed = vec![team_add("projects", "p1", &[]), team_add("projects", "p2", &[]), member_add("m_alice", "p1", "alice")];

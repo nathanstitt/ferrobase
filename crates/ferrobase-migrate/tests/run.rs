@@ -670,6 +670,24 @@ fn a_table_of_a_package_that_is_not_installed_is_a_difference_that_says_so() {
     assert!(!stray.contains("installed"), "{stray}");
 }
 
+/// A data directory of part 1b has tables without `_seq` and its index: the check refuses it until a
+/// migration adds them.
+#[test]
+fn check_shape_refuses_a_table_without_seq_or_its_index() {
+    let schema = sample_schema();
+    let mut conn = open();
+    let files = [core(vec![generated(&schema, &PackageName::core())]), notes(vec![generated(&schema, &notes_package())])];
+    up(&mut conn, &files).expect("up");
+    conn.execute_batch(r#"DROP INDEX "ix_notes_notes:_seq";"#).expect("drop index");
+    let text = check_shape(&conn, &schema).expect_err("no index").to_string();
+    assert!(text.contains("ix_notes_notes:_seq") || text.contains("_seq"), "{text}");
+    conn.execute_batch(r#"ALTER TABLE notes_notes DROP COLUMN "_seq";"#).expect("drop column");
+    let error = check_shape(&conn, &schema).expect_err("no column");
+    let ShapeCheckError::Mismatch(mismatch) = &error else { panic!("{error:?}") };
+    assert_eq!(mismatch.packages(), [&notes_package()]);
+    assert!(error.to_string().lines().any(|line| line.contains("notes_notes") && line.contains("_seq")), "{error}");
+}
+
 #[test]
 fn check_shape_reports_a_missing_table() {
     let schema = sample_schema();

@@ -29,6 +29,22 @@ use static_files::StaticSite;
 
 const HOOK_TIME_LIMIT: Duration = Duration::from_millis(100);
 
+/// How long the database keeps tombstones and write keys (`--tombstone-retention-days`,
+/// `--write-key-retention-days`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Retention {
+    /// How long a tombstone is kept: a client that was away longer takes snapshots.
+    pub tombstones: Duration,
+    /// How long a write key is kept: a write sent again after it runs again.
+    pub write_keys: Duration,
+}
+
+impl Default for Retention {
+    fn default() -> Self {
+        Retention { tombstones: ferrobase_data::DEFAULT_TOMBSTONE_RETENTION, write_keys: ferrobase_data::DEFAULT_WRITE_KEY_RETENTION }
+    }
+}
+
 /// Web build warnings go to stderr, one line each, and do not stop anything.
 async fn build_web(app: &App, out: &Path, minify: bool, source_maps: SourceMaps) -> anyhow::Result<()> {
     let options = BuildOptions { minify, source_maps, env: ferrobase_build::process_environment(), ..Default::default() };
@@ -152,7 +168,8 @@ fn read_ledger(conn: &mut rusqlite::Connection) -> rusqlite::Result<Vec<(String,
 /// The order at start: take the data-directory lock; evaluate the schemas (core and packages) and
 /// build the server code; build the web app; open the database; run the pending migrations of core
 /// and the packages (one transaction); compare the tables with the schema; add the `dev_users` that
-/// `users` lacks and set the roles they give ([`dev_users`]); listen. Everything that can fail
+/// `users` lacks and set the roles they give ([`dev_users`]), and raise the horizon when that added or
+/// changed a row (those writes get no `_seq`); listen. Everything that can fail
 /// without the database runs before the migrations, so that such a failure leaves the database as it
 /// was.
 ///
@@ -166,6 +183,8 @@ fn read_ledger(conn: &mut rusqlite::Connection) -> rusqlite::Result<Vec<(String,
 /// The web build has no source maps. With `source_maps`, the maps are in the output and served at
 /// `/assets/*.map`: they hold the source text of every bundled client module, so that text becomes public.
 /// `source_maps` has no meaning with `prebuilt` (the directory has the maps that its manifest lists).
+///
+/// `retention` sets how long the database keeps tombstones and write keys.
 pub async fn serve(
     app_dir: &Path,
     data: &Path,
@@ -173,6 +192,7 @@ pub async fn serve(
     dev_users: &[DevUser],
     source_maps: bool,
     prebuilt: Option<&Path>,
+    retention: Retention,
 ) -> anyhow::Result<()> {
     // First, before anything reads or writes the data directory; held until the process ends.
     let _lock = lock_data_dir(data)?;
@@ -199,7 +219,13 @@ pub async fn serve(
 
     let hub = Hub::new();
     let (hooks, load_failure) = hooks::factory(bundle, HOOK_TIME_LIMIT);
-    let options = Options { hooks, on_commit: hub.on_commit() };
+    let options = Options {
+        hooks,
+        on_commit: hub.on_commit(),
+        tombstone_retention: retention.tombstones,
+        write_key_retention: retention.write_keys,
+        ..Options::default()
+    };
     let db_dir = data.join("db");
     std::fs::create_dir_all(&db_dir).with_context(|| format!("cannot create {}", db_dir.display()))?;
     let database = Database::open(&db_dir, app.schema.clone(), options)
@@ -236,6 +262,10 @@ pub async fn serve(
             .context("cannot add the dev users")?;
         // Counts only: an id or a role is a value of a row.
         tracing::info!(given = dev_users.len(), added = applied.added, roles_changed = applied.changed, "dev users");
+        // These rows have no `_seq` (the writes bypass the write batch): no delta may start before them.
+        if applied.added > 0 || applied.changed > 0 {
+            database.raise_horizon().context("the horizon was not raised after the dev users")?;
+        }
     }
 
     // After the migrations and the dev users: the version covers the ledger as it is when clients connect.

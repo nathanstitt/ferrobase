@@ -8,6 +8,7 @@ use std::{
         mpsc::{self, Sender},
     },
     thread::JoinHandle,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
@@ -19,6 +20,7 @@ use crate::{
     rule::{ROW_ALIAS, RowRule},
     scalar::{Row, Scalar, User, Value, value_problem},
     schema::{Collection, FieldType, Schema, SchemaError},
+    stamp::{SEQ, Stamped, stamp},
 };
 
 const READERS: usize = 4;
@@ -144,6 +146,33 @@ impl Hooks for NoHooks {
 /// Runs on the writer thread, because a QuickJS runtime cannot move between threads.
 pub type HooksFactory = Box<dyn FnOnce() -> Box<dyn Hooks> + Send>;
 
+/// How long a tombstone is kept by default: 7 days. A client that was away longer takes snapshots.
+pub const DEFAULT_TOMBSTONE_RETENTION: Duration = Duration::from_secs(7 * 24 * 3600);
+
+/// How long a write key is kept by default: 7 days. A write sent again after it runs again.
+pub const DEFAULT_WRITE_KEY_RETENTION: Duration = Duration::from_secs(7 * 24 * 3600);
+
+/// The writer trims tombstones and write keys before a write batch at most once in this time: 1 hour.
+pub const TRIM_INTERVAL: Duration = Duration::from_secs(3600);
+
+/// The time of the writer: for the `at` of tombstones and write keys, and for the trim.
+pub trait Clock: Send + Sync {
+    /// The current time in milliseconds since the Unix epoch. It can go back; the trim stays correct.
+    fn now_ms(&self) -> i64;
+}
+
+/// The clock of the system.
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now_ms(&self) -> i64 {
+        match SystemTime::now().duration_since(UNIX_EPOCH) {
+            Ok(after) => i64::try_from(after.as_millis()).unwrap_or(i64::MAX),
+            Err(before) => i64::try_from(before.duration().as_millis()).map_or(i64::MIN, |ms| -ms),
+        }
+    }
+}
+
 /// What `Database::open` runs on the writer thread.
 pub struct Options {
     /// Makes the hooks, on the writer thread.
@@ -151,12 +180,35 @@ pub struct Options {
     /// Gets each commit on the writer thread, before `Database::write` returns. It must not block:
     /// every write waits for it. A panic in it is logged and does not fail the write.
     pub on_commit: Box<dyn Fn(Arc<Commit>) + Send>,
+    /// How long the trim keeps a tombstone ([`DEFAULT_TOMBSTONE_RETENTION`]).
+    pub tombstone_retention: Duration,
+    /// How long the trim keeps a write key ([`DEFAULT_WRITE_KEY_RETENTION`]).
+    pub write_key_retention: Duration,
+    /// The time of the writer ([`SystemClock`]); a test gives its own.
+    pub clock: Arc<dyn Clock>,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { hooks: Box::new(|| Box::new(NoHooks)), on_commit: Box::new(|_| {}) }
+        Options {
+            hooks: Box::new(|| Box::new(NoHooks)),
+            on_commit: Box::new(|_| {}),
+            tombstone_retention: DEFAULT_TOMBSTONE_RETENTION,
+            write_key_retention: DEFAULT_WRITE_KEY_RETENTION,
+            clock: Arc::new(SystemClock),
+        }
     }
+}
+
+/// What a trim removed, and the horizon after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrimReport {
+    /// The number of tombstones removed.
+    pub tombstones: usize,
+    /// The number of write keys removed.
+    pub write_keys: usize,
+    /// The horizon after the trim: a reconnect from a lower sequence number takes a snapshot.
+    pub horizon: u64,
 }
 
 /// The result of a query.
@@ -396,6 +448,9 @@ pub enum WriterError {
     /// The columns cannot be read after the closure, so change events could not be mapped.
     #[error("cannot read the table columns after the closure")]
     Columns(#[source] rusqlite::Error),
+    /// A statement of the writer (the horizon, the trim) failed.
+    #[error("a statement on the writer connection failed")]
+    Storage(#[source] rusqlite::Error),
 }
 
 /// The error and each of its sources, joined with ": ", for an error that keeps its cause as text.
@@ -747,14 +802,17 @@ fn sqlite_error(name: &CollectionName, id: &RowId, statement: Statement, error: 
     }
 }
 
-fn insert_row(conn: &Connection, name: &CollectionName, spec: &Collection, row: &Row) -> Result<(), WriteError> {
+/// Inserts the row with `_seq` set to the commit's number `seq`.
+fn insert_row(conn: &Connection, name: &CollectionName, spec: &Collection, row: &Row, seq: i64) -> Result<(), WriteError> {
     let fields: Vec<&String> = spec.fields.keys().collect();
-    let columns: Vec<String> = fields.iter().map(|f| format!("\"{f}\"")).collect();
-    let marks = vec!["?"; fields.len()].join(", ");
+    let mut columns: Vec<String> = fields.iter().map(|f| format!("\"{f}\"")).collect();
+    columns.push(format!("\"{SEQ}\""));
+    let marks = vec!["?"; columns.len()].join(", ");
     let text = format!("INSERT INTO \"{}\" ({}) VALUES ({marks})", name.table(), columns.join(", "));
     let id = id_text(row);
-    conn.execute(&text, rusqlite::params_from_iter(fields.iter().map(|f| &row[*f])))
-        .map_err(|e| sqlite_error(name, &id, Statement::Insert, e))?;
+    let seq_value = Value::Int(seq);
+    let params = fields.iter().map(|f| &row[*f]).chain(std::iter::once(&seq_value));
+    conn.execute(&text, rusqlite::params_from_iter(params)).map_err(|e| sqlite_error(name, &id, Statement::Insert, e))?;
     Ok(())
 }
 
@@ -766,13 +824,15 @@ fn id_text(row: &Row) -> RowId {
     }
 }
 
-fn update_row(conn: &Connection, name: &CollectionName, spec: &Collection, id: &RowId, new: &Row) -> Result<(), WriteError> {
+/// Updates the row, raises its `_version` and sets its `_seq` to the commit's number `seq`.
+fn update_row(conn: &Connection, name: &CollectionName, spec: &Collection, id: &RowId, new: &Row, seq: i64) -> Result<(), WriteError> {
     let fields: Vec<&String> = spec.fields.keys().filter(|f| *f != "id").collect();
     let mut assignments: Vec<String> = fields.iter().map(|f| format!("\"{f}\" = ?")).collect();
     assignments.push("\"_version\" = \"_version\" + 1".into());
+    assignments.push(format!("\"{SEQ}\" = ?"));
     let text = format!("UPDATE \"{}\" SET {} WHERE \"id\" = ?", name.table(), assignments.join(", "));
-    let id_value = Value::Text(id.to_string());
-    let params = fields.iter().map(|f| &new[*f]).chain(std::iter::once(&id_value));
+    let (seq_value, id_value) = (Value::Int(seq), Value::Text(id.to_string()));
+    let params = fields.iter().map(|f| &new[*f]).chain([&seq_value, &id_value]);
     let changed = conn.execute(&text, rusqlite::params_from_iter(params)).map_err(|e| sqlite_error(name, id, Statement::Update, e))?;
     expect_one(changed, name, id)
 }
@@ -788,14 +848,15 @@ fn expect_one(changed: usize, name: &CollectionName, id: &RowId) -> Result<(), W
 }
 
 /// What the write path reads from the writer thread's change capture.
-struct Feed<'a> {
-    capture: &'a Capture,
-    tables: &'a BTreeMap<String, CollectionName>,
-    columns: &'a BTreeMap<CollectionName, Vec<String>>,
+pub(crate) struct Feed<'a> {
+    pub(crate) capture: &'a Capture,
+    pub(crate) tables: &'a BTreeMap<String, CollectionName>,
+    pub(crate) columns: &'a BTreeMap<CollectionName, Vec<String>>,
 }
 
-/// Raises by one the `_version` of each row that a `setNull` action of the delete statement changed;
-/// SQLite's action does not. `start` is the number of changes the capture had before the statement.
+/// Raises by one the `_version` of each row that a `setNull` action of the delete statement changed,
+/// and sets its `_seq` to the commit's number `seq`; SQLite's action does neither. `start` is the
+/// number of changes the capture had before the statement.
 ///
 /// The writer runs no update during a delete op, so each update recorded since `start` is a
 /// foreign-key action: the schema's relations have only `ON DELETE` actions, and only `SET NULL`
@@ -806,7 +867,7 @@ struct Feed<'a> {
 ///
 /// Cost: one pass over the changes of this statement in memory, and one `UPDATE` by primary key per
 /// nulled row. A delete that nulls no row runs no extra statement.
-fn version_set_null_rows(conn: &Connection, feed: &Feed<'_>, start: usize) -> Result<(), WriteError> {
+fn version_set_null_rows(conn: &Connection, feed: &Feed<'_>, start: usize, seq: i64) -> Result<(), WriteError> {
     let mut deleted = 0_usize;
     let mut nulled: BTreeSet<(CollectionName, String)> = BTreeSet::new();
     feed.capture.visit_since(start, |change| match (&change.old, &change.new) {
@@ -825,9 +886,9 @@ fn version_set_null_rows(conn: &Connection, feed: &Feed<'_>, start: usize) -> Re
     });
     for (name, id) in &nulled {
         // The table name comes from a validated schema name, so it is safe as a quoted identifier.
-        let sql = format!("UPDATE \"{}\" SET \"_version\" = \"_version\" + 1 WHERE \"id\" = ?", name.table());
+        let sql = format!("UPDATE \"{}\" SET \"_version\" = \"_version\" + 1, \"{SEQ}\" = ?1 WHERE \"id\" = ?2", name.table());
         conn.prepare_cached(&sql)
-            .and_then(|mut statement| statement.execute([id]))
+            .and_then(|mut statement| statement.execute(rusqlite::params![seq, id]))
             .map_err(|e| sqlite_error(name, &RowId::from(id.as_str()), Statement::Update, e))?;
     }
     // The named row is one of the deletes.
@@ -835,7 +896,16 @@ fn version_set_null_rows(conn: &Connection, feed: &Feed<'_>, start: usize) -> Re
     Ok(())
 }
 
-fn apply(conn: &Connection, schema: &Schema, hooks: &mut dyn Hooks, user: &User, feed: &Feed<'_>, op: Op) -> Result<(), WriteError> {
+/// Applies one op of the commit `seq`.
+fn apply(
+    conn: &Connection,
+    schema: &Schema,
+    hooks: &mut dyn Hooks,
+    user: &User,
+    feed: &Feed<'_>,
+    seq: i64,
+    op: Op,
+) -> Result<(), WriteError> {
     match op {
         Op::Insert { collection, mut row } => {
             let spec = unknown(schema, &collection)?;
@@ -858,7 +928,7 @@ fn apply(conn: &Connection, schema: &Schema, hooks: &mut dyn Hooks, user: &User,
                 return Err(WriteError::InvalidRow { collection, message: "field \"id\": a hook cannot change id".into() });
             }
             check_relations(conn, &collection, spec, &row, None)?;
-            insert_row(conn, &collection, spec, &row)
+            insert_row(conn, &collection, spec, &row, seq)
         }
         Op::Update { collection, id, mut set } => {
             let spec = unknown(schema, &collection)?;
@@ -888,7 +958,7 @@ fn apply(conn: &Connection, schema: &Schema, hooks: &mut dyn Hooks, user: &User,
                 return Err(WriteError::InvalidRow { collection, message: "field \"id\": a hook cannot change id".into() });
             }
             check_relations(conn, &collection, spec, &new, Some(&old))?;
-            update_row(conn, &collection, spec, &id, &new)
+            update_row(conn, &collection, spec, &id, &new, seq)
         }
         Op::Delete { collection, id } => {
             let spec = unknown(schema, &collection)?;
@@ -899,12 +969,17 @@ fn apply(conn: &Connection, schema: &Schema, hooks: &mut dyn Hooks, user: &User,
             let start = feed.capture.recorded();
             // A `restrict` failure ends the batch here; its rollback undoes the statement's actions.
             delete_row(conn, &collection, &id)?;
-            version_set_null_rows(conn, feed, start)
+            version_set_null_rows(conn, feed, start, seq)
         }
     }
 }
 
-/// Runs the whole batch in one transaction. The transaction rolls back when it is dropped without a commit.
+/// Runs the whole batch in one transaction, as the commit with the next sequence number, at the time
+/// `at` (milliseconds). The transaction rolls back when it is dropped without a commit.
+///
+/// The writer is the only writer and the transaction is `IMMEDIATE`, so the number that it reads
+/// before the first op is the number that it stores at the end: each row that the batch changes gets
+/// it in `_seq`, and each row that it deletes a tombstone with it (`stamp`).
 fn write_batch(
     conn: &mut Connection,
     schema: &Schema,
@@ -912,21 +987,66 @@ fn write_batch(
     user: &User,
     feed: &Feed<'_>,
     ops: Vec<Op>,
+    at: i64,
 ) -> Result<u64, WriteError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(write_storage)?;
+    let seq: i64 = tx.query_row("SELECT value + 1 FROM _meta WHERE key = 'seq'", [], |r| r.get(0)).map_err(write_storage)?;
     for op in ops {
-        apply(&tx, schema, hooks, user, feed, op)?;
+        apply(&tx, schema, hooks, user, feed, seq, op)?;
     }
-    let seq: i64 =
+    let Stamped { stamped, tombstones } = stamp(&tx, feed, seq, at)?;
+    let stored: i64 =
         tx.query_row("UPDATE _meta SET value = value + 1 WHERE key = 'seq' RETURNING value", [], |r| r.get(0)).map_err(write_storage)?;
+    if stored != seq {
+        return Err(WriteError::Storage(format!("the sequence number moved during the batch: it used {seq}, and stored {stored}")));
+    }
     tx.commit().map_err(write_storage)?;
+    tracing::debug!(seq, stamped, tombstones, "commit");
     u64::try_from(seq).map_err(|e| write_storage(format!("the sequence number {seq} is out of range: {e}")))
+}
+
+/// A duration in milliseconds, at most `i64::MAX`.
+fn millis(duration: Duration) -> i64 {
+    i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
+}
+
+/// The trim of spec section 7, in its own transaction: the tombstones and write keys older than their
+/// retention go, and the horizon becomes at least the largest sequence number of a removed tombstone.
+/// The horizon is a sequence number, not a time, so a clock that goes back can only make a reconnect
+/// take a snapshot, never make a delta incomplete.
+fn trim(conn: &mut Connection, now: i64, tombstone_retention: Duration, write_key_retention: Duration) -> rusqlite::Result<TrimReport> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let deleted: Vec<i64> = tx
+        .prepare_cached("DELETE FROM _tombstones WHERE at < ?1 RETURNING seq")?
+        .query_map([now.saturating_sub(millis(tombstone_retention))], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    if let Some(largest) = deleted.iter().max() {
+        tx.execute("UPDATE _meta SET value = max(value, ?1) WHERE key = 'horizon'", [largest])?;
+    }
+    let write_keys = tx.execute("DELETE FROM _writes WHERE at < ?1", [now.saturating_sub(millis(write_key_retention))])?;
+    let horizon = read_meta(&tx, "horizon")?;
+    tx.commit()?;
+    tracing::debug!(tombstones = deleted.len(), write_keys, horizon, "trim");
+    Ok(TrimReport { tombstones: deleted.len(), write_keys, horizon })
+}
+
+/// A value of `_meta` as a sequence number.
+fn read_meta(conn: &Connection, key: &str) -> rusqlite::Result<u64> {
+    let value: i64 = conn.query_row("SELECT value FROM _meta WHERE key = ?1", [key], |r| r.get(0))?;
+    u64::try_from(value).map_err(|e| rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Integer, Box::new(e)))
+}
+
+/// Sets the horizon to the current sequence number; it never goes down.
+fn raise_horizon(conn: &Connection) -> rusqlite::Result<u64> {
+    conn.execute("UPDATE _meta SET value = max(value, (SELECT value FROM _meta WHERE key = 'seq')) WHERE key = 'horizon'", [])?;
+    read_meta(conn, "horizon")
 }
 
 /// Each command carries the caller's span, so that the writer thread's events keep the caller's context.
 enum WriterCommand {
     Write { user: User, ops: Vec<Op>, span: tracing::Span, reply: Sender<Result<u64, WriteError>> },
     Run { job: Box<dyn FnOnce(&mut Connection) + Send>, span: tracing::Span, done: Sender<Result<(), WriterError>> },
+    Trim { span: tracing::Span, reply: Sender<Result<TrimReport, WriterError>> },
     Shutdown,
 }
 
@@ -953,7 +1073,22 @@ fn open_writer_connection(dir: &Path) -> Result<Connection, OpenError> {
     conn.execute_batch(
         "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;
          CREATE TABLE IF NOT EXISTS _meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
-         INSERT OR IGNORE INTO _meta (key, value) VALUES ('seq', 0);",
+         INSERT OR IGNORE INTO _meta (key, value) VALUES ('seq', 0);
+         CREATE TABLE IF NOT EXISTS _tombstones (
+             collection TEXT NOT NULL, id TEXT NOT NULL, seq INTEGER NOT NULL, at INTEGER NOT NULL,
+             PRIMARY KEY (collection, id)
+         ) STRICT, WITHOUT ROWID;
+         CREATE INDEX IF NOT EXISTS _tombstones_seq ON _tombstones (collection, seq);
+         CREATE INDEX IF NOT EXISTS _tombstones_at ON _tombstones (at);
+         CREATE TABLE IF NOT EXISTS _writes (
+             user TEXT NOT NULL, key TEXT NOT NULL, hash BLOB NOT NULL,
+             seq INTEGER, code TEXT, message TEXT, at INTEGER NOT NULL,
+             PRIMARY KEY (user, key)
+         ) STRICT, WITHOUT ROWID;
+         CREATE INDEX IF NOT EXISTS _writes_at ON _writes (at);
+         -- A new database starts at 0. A database of a binary before 2a has deletes without tombstones
+         -- up to its current number: no delta may start below it.
+         INSERT OR IGNORE INTO _meta (key, value) VALUES ('horizon', (SELECT value FROM _meta WHERE key = 'seq'));",
     )
     .map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     // The id is made once, at creation: the OS gives random bytes only when the row is missing. The 8
@@ -1007,9 +1142,11 @@ fn writer_loop(
     commands: mpsc::Receiver<WriterCommand>,
     options: Options,
 ) {
-    let Options { hooks, on_commit } = options;
+    let Options { hooks, on_commit, tombstone_retention, write_key_retention, clock } = options;
     // The factory must run here, on this thread.
     let mut hooks = hooks();
+    // The time of the last trim; `None` until the first, so the first write batch trims.
+    let mut last_trim: Option<i64> = None;
     let capture = Capture::default();
     capture.install(&conn);
     let tables = table_names(&schema);
@@ -1020,10 +1157,20 @@ fn writer_loop(
             }
             WriterCommand::Write { user, ops, span, reply } => {
                 let _entered = span.enter();
+                let now = clock.now_ms();
+                // At most once in the interval; a clock that went back trims at once (harmless: the
+                // horizon only rises).
+                if last_trim.is_none_or(|last| now < last || now - last >= millis(TRIM_INTERVAL)) {
+                    last_trim = Some(now);
+                    if let Err(error) = trim(&mut conn, now, tombstone_retention, write_key_retention) {
+                        // The batch still runs: a late trim keeps old tombstones longer, which is safe.
+                        tracing::error!(error = %error, "the trim failed");
+                    }
+                }
                 // A change from before this batch must never reach this batch's commit.
                 capture.clear();
                 let feed = Feed { capture: &capture, tables: &tables, columns: &columns };
-                let result = write_batch(&mut conn, &schema, hooks.as_mut(), &user, &feed, ops);
+                let result = write_batch(&mut conn, &schema, hooks.as_mut(), &user, &feed, ops, now);
                 let answer = match result {
                     Ok(seq) => {
                         let raw = capture.take();
@@ -1075,6 +1222,12 @@ fn writer_loop(
                     (Ok(()), Err(error)) => Err(WriterError::Columns(error)),
                 };
                 let _ = done.send(status);
+            }
+            WriterCommand::Trim { span, reply } => {
+                let _entered = span.enter();
+                let now = clock.now_ms();
+                last_trim = Some(now);
+                let _ = reply.send(trim(&mut conn, now, tombstone_retention, write_key_retention).map_err(WriterError::Storage));
             }
             WriterCommand::Shutdown => break,
         }
@@ -1381,6 +1534,47 @@ impl Database {
     /// A SQLite failure.
     pub fn database_id(&self) -> Result<u64, QueryError> {
         self.with_reader(read_database_id)
+    }
+}
+
+impl Database {
+    /// The horizon H of `_meta('horizon')`: every tombstone with a sequence number above H still
+    /// exists, so a delta from N is complete only when N >= H. It is 0 on a new database, the
+    /// sequence number at the first open on a database that a binary before part 2a made, and it
+    /// rises with the trim and with [`Database::raise_horizon`]; it never goes down.
+    ///
+    /// # Errors
+    ///
+    /// A SQLite failure.
+    pub fn horizon(&self) -> Result<u64, QueryError> {
+        self.with_reader(|conn| read_meta(conn, "horizon").map_err(storage))
+    }
+
+    /// Sets the horizon to the current sequence number and returns it. A write through
+    /// [`Database::with_writer`] gets no `_seq` and no tombstone; after one that changed a row of a
+    /// collection, the caller calls this, so that every client takes snapshots.
+    ///
+    /// # Errors
+    ///
+    /// A stopped writer, or a SQLite failure ([`WriterError::Storage`]).
+    pub fn raise_horizon(&self) -> Result<u64, WriterError> {
+        let horizon = self.with_writer(|conn| raise_horizon(conn))?.map_err(WriterError::Storage)?;
+        tracing::info!(horizon, "the horizon is raised");
+        Ok(horizon)
+    }
+
+    /// Runs the trim at once, on the writer thread: the tombstones older than
+    /// [`Options::tombstone_retention`] and the write keys older than [`Options::write_key_retention`]
+    /// go, and the horizon becomes at least the largest sequence number of a removed tombstone. The
+    /// writer also runs it before a write batch when [`TRIM_INTERVAL`] has passed since the last trim.
+    ///
+    /// # Errors
+    ///
+    /// A stopped writer, or a SQLite failure ([`WriterError::Storage`]).
+    pub fn trim_now(&self) -> Result<TrimReport, WriterError> {
+        let (reply, answer) = mpsc::channel();
+        self.writer.send(WriterCommand::Trim { span: tracing::Span::current(), reply }).map_err(|_| WriterError::Stopped)?;
+        answer.recv().map_err(|_| WriterError::Stopped)?
     }
 }
 

@@ -322,7 +322,7 @@ pub async fn start_with_feed_permits(schema_json: &str, hooks: HooksFactory, fee
 
 async fn start_with_hub(schema_json: &str, hooks: HooksFactory, hub: Arc<Hub>, schema_version: &str) -> TestServer {
     let dir = tempfile::tempdir().unwrap();
-    let options = Options { hooks, on_commit: hub.on_commit() };
+    let options = Options { hooks, on_commit: hub.on_commit(), ..Options::default() };
     let mut schema = Schema::from_compiled(&PackageName::core(), CORE_SCHEMA).unwrap();
     schema.merge(Schema::from_compiled(&PackageName::parse(PACKAGE).unwrap(), schema_json).unwrap()).unwrap();
     let mut statements = Vec::new();

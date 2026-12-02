@@ -63,7 +63,12 @@
 //! - a new column: its `--backfill` literal when it is `NOT NULL` with no default; else it is left out
 //!   of the column list, and SQLite writes its default or null.
 //!
-//! `id` and `_version` copy as they are. Every value goes through [`crate::sql::literal`].
+//! `id`, `_version` and `_seq` copy as they are. Every value goes through [`crate::sql::literal`].
+//!
+//! # `_seq`
+//!
+//! A table without `_seq` (made before part 2a) gets `ALTER TABLE ADD COLUMN "_seq" INTEGER NOT NULL
+//! DEFAULT 0` and its index in place: its rows get 0. The down drops them by a rebuild.
 //!
 //! # The cast matrix
 //!
@@ -145,9 +150,9 @@ use ferrobase_data::{Field, FieldType, MAX_DATE, MAX_INT, PackageName, Schema, V
 use crate::{
     compare::{Difference, compare},
     ddl::{
-        DdlError, addable_in_place, automatic, column_definitions, create_table_statement, index_statement, index_statements, range_check,
-        schema_field, schema_index, shape_column_addable, shape_column_definition, shape_index_statement, shape_table_statement,
-        wanted_shape,
+        DdlError, SEQ_COLUMN, addable_in_place, automatic, column_definitions, create_table_statement, index_statement, index_statements,
+        range_check, schema_field, schema_index, seq_index_name, seq_index_statement, shape_column_addable, shape_column_definition,
+        shape_index_statement, shape_table_statement, wanted_shape,
     },
     decisions::{Alternative, Decisions, Needed, Path, backfill_flag, rename_flag, value_text},
     lex::{self, TokenKind},
@@ -622,6 +627,7 @@ impl Source<'_> {
     fn index(&self, table: &str, index: &IndexShape) -> Result<String, DdlError> {
         let missing = || DdlError::NotWritable { table: table.to_string(), reason: format!("the table has no {index}") };
         match self {
+            Source::Schema(_) if index.name == seq_index_name(table) => Ok(seq_index_statement(table)),
             Source::Schema(schema) => {
                 schema_index(schema, table, &index.columns, index.unique).map(|i| index_statement(table, i)).ok_or_else(missing)
             }
@@ -632,7 +638,8 @@ impl Source<'_> {
     fn addable(&self, table: &str, column: &Column) -> bool {
         match self {
             Source::Schema(schema) => match column.name.as_str() {
-                "_version" => true,
+                // System columns with a default.
+                "_version" | SEQ_COLUMN => true,
                 "id" => false,
                 name => schema_field(schema, table, name).is_some_and(addable_in_place),
             },

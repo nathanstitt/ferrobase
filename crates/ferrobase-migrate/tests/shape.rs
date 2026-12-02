@@ -5,7 +5,8 @@ use std::collections::BTreeSet;
 
 use ferrobase_data::{FieldType, PackageName, Schema};
 use ferrobase_migrate::{
-    Check, Column, DdlError, IndexShape, ObjectKind, Reference, SchemaObject, ShapeError, Table, compare, create_statements, read_shape,
+    Check, Column, DdlError, IndexShape, ObjectKind, Reference, SEQ_COLUMN, SchemaObject, ShapeError, Table, compare, create_statements,
+    read_shape, seq_index_name,
     sql::{ident, literal},
     wanted_shape,
 };
@@ -57,7 +58,8 @@ const NOTES_DDL: &str = r#"CREATE TABLE "notes_notes" (
     "score" REAL,
     "state" TEXT NOT NULL DEFAULT 'draft' CONSTRAINT "ck_notes_notes_state" CHECK ("state" IN ('draft', 'done')),
     "title" TEXT NOT NULL,
-    "_version" INTEGER NOT NULL DEFAULT 1
+    "_version" INTEGER NOT NULL DEFAULT 1,
+    "_seq" INTEGER NOT NULL DEFAULT 0
 ) STRICT;"#;
 
 fn database(statements: &[String]) -> Connection {
@@ -85,12 +87,17 @@ fn the_canonical_ddl_of_a_table_with_every_field_type() {
             NOTES_DDL.to_string(),
             r#"CREATE INDEX "ix_notes_notes:owner" ON "notes_notes" ("owner");"#.to_string(),
             r#"CREATE UNIQUE INDEX "ix_notes_notes:owner,title" ON "notes_notes" ("owner", "title");"#.to_string(),
+            r#"CREATE INDEX "ix_notes_notes:_seq" ON "notes_notes" ("_seq");"#.to_string(),
         ]
     );
     assert_eq!(
         create_statements(&every_type(), "users").expect("ddl"),
-        ["CREATE TABLE \"users\" (\n    \"id\" TEXT PRIMARY KEY NOT NULL,\n    \"_version\" INTEGER NOT NULL DEFAULT 1\n) STRICT;"]
+        [
+            "CREATE TABLE \"users\" (\n    \"id\" TEXT PRIMARY KEY NOT NULL,\n    \"_version\" INTEGER NOT NULL DEFAULT 1,\n    \"_seq\" INTEGER NOT NULL DEFAULT 0\n) STRICT;",
+            "CREATE INDEX \"ix_users:_seq\" ON \"users\" (\"_seq\");",
+        ]
     );
+    assert_eq!((SEQ_COLUMN, seq_index_name("notes_notes")), ("_seq", "ix_notes_notes:_seq".to_string()));
 }
 
 /// A column with no constraints; the tests set the rest.
@@ -131,6 +138,7 @@ fn id_and_version(fields: Vec<Column>) -> Vec<Column> {
     let mut columns = vec![id];
     columns.extend(fields);
     columns.push(with_default(column("_version", "INTEGER", true), "1"));
+    columns.push(with_default(column("_seq", "INTEGER", true), "0"));
     columns
 }
 
@@ -157,12 +165,22 @@ fn the_wanted_shape_of_every_field_type_is_written_out() {
             with_check(with_default(column("state", "TEXT", true), "'draft'"), t, r#""state" IN ('draft', 'done')"#),
             column("title", "TEXT", true),
         ]),
-        indexes: vec![index("ix_notes_notes:owner", &["owner"], false), index("ix_notes_notes:owner,title", &["owner", "title"], true)],
+        indexes: vec![
+            index("ix_notes_notes:_seq", &["_seq"], false),
+            index("ix_notes_notes:owner", &["owner"], false),
+            index("ix_notes_notes:owner,title", &["owner", "title"], true),
+        ],
         checks: BTreeSet::new(),
         strict: true,
         without_rowid: false,
     };
-    let users = Table { columns: id_and_version(vec![]), indexes: vec![], checks: BTreeSet::new(), strict: true, without_rowid: false };
+    let users = Table {
+        columns: id_and_version(vec![]),
+        indexes: vec![index("ix_users:_seq", &["_seq"], false)],
+        checks: BTreeSet::new(),
+        strict: true,
+        without_rowid: false,
+    };
     let wanted = wanted_shape(&every_type()).expect("shape");
     assert_eq!(wanted.tables.keys().collect::<Vec<_>>(), ["notes_notes", "users"]);
     assert_eq!(wanted.tables["notes_notes"], notes);
@@ -171,7 +189,10 @@ fn the_wanted_shape_of_every_field_type_is_written_out() {
     // The names of the checks and the indexes are as the DDL writes them (equality leaves them out).
     let read = &wanted.tables["notes_notes"];
     assert_eq!(read.column("pinned").and_then(|c| c.check.clone()).and_then(|c| c.name).as_deref(), Some("ck_notes_notes_pinned"));
-    assert_eq!(read.indexes.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["ix_notes_notes:owner", "ix_notes_notes:owner,title"]);
+    assert_eq!(
+        read.indexes.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(),
+        ["ix_notes_notes:_seq", "ix_notes_notes:owner", "ix_notes_notes:owner,title"]
+    );
 }
 
 #[test]
@@ -360,9 +381,11 @@ fn a_hand_written_table_in_another_form_reads_as_the_canonical_shape() {
             label TEXT NOT NULL DEFAULT 'x',
             n INT NOT NULL DEFAULT +0 check (n between -9007199254740991 and +9007199254740991),
             data TEXT CHECK(JSON_VALID(data)),
-            _version integer not null default 1
+            _version integer not null default 1,
+            _seq integer not null default 0
         ) strict;
-        create index things_by_owner on app_things(owner, state);",
+        create index things_by_owner on app_things(owner, state);
+        create index by_seq on app_things(_seq);",
     );
 }
 
@@ -371,9 +394,9 @@ fn a_hand_written_table_with_table_constraints_reads_as_the_canonical_shape() {
     assert_equal_to_canonical(
         r#"CREATE TABLE "app_things" ("id" TEXT NOT NULL, "data" TEXT, "flag" INTEGER NOT NULL DEFAULT 0, "label" TEXT NOT NULL DEFAULT 'x',
             "n" INTEGER NOT NULL DEFAULT 0, "owner" TEXT, "state" TEXT, "title" TEXT NOT NULL, "_version" INTEGER NOT NULL DEFAULT 1,
-            PRIMARY KEY ("id"), CHECK (flag IN (0,1)), CHECK ((n BETWEEN -9007199254740991 AND 9007199254740991)), CONSTRAINT other_name CHECK (json_valid(data)), CHECK ("state" IN ('a', 'b')),
+            "_seq" INTEGER NOT NULL DEFAULT 0, PRIMARY KEY ("id"), CHECK (flag IN (0,1)), CHECK ((n BETWEEN -9007199254740991 AND 9007199254740991)), CONSTRAINT other_name CHECK (json_valid(data)), CHECK ("state" IN ('a', 'b')),
             FOREIGN KEY (owner) REFERENCES users(id) ON DELETE RESTRICT, UNIQUE (title)) STRICT;
-           CREATE INDEX "x" ON app_things ("owner", "state");"#,
+           CREATE INDEX "x" ON app_things ("owner", "state"); CREATE INDEX "y" ON app_things ("_seq");"#,
     );
 }
 
@@ -389,8 +412,8 @@ fn columns_added_later_read_as_the_canonical_shape() {
 #[test]
 fn a_composite_foreign_key_is_a_read_error() {
     let sql = edited(&[(
-        "\"_version\" INTEGER NOT NULL DEFAULT 1\n)",
-        "\"_version\" INTEGER NOT NULL DEFAULT 1,\n    FOREIGN KEY (\"owner\", \"state\") REFERENCES \"pairs\"(\"a\", \"b\")\n)",
+        "\"_seq\" INTEGER NOT NULL DEFAULT 0\n)",
+        "\"_seq\" INTEGER NOT NULL DEFAULT 0,\n    FOREIGN KEY (\"owner\", \"state\") REFERENCES \"pairs\"(\"a\", \"b\")\n)",
     )]);
     let error = shape_of(&sql).expect_err("composite");
     assert!(matches!(&error, ShapeError::CompositeForeignKey { table } if table == "app_things"), "{error:?}");
@@ -400,8 +423,8 @@ fn a_composite_foreign_key_is_a_read_error() {
 #[test]
 fn a_column_with_two_foreign_keys_is_a_read_error() {
     let sql = edited(&[(
-        "\"_version\" INTEGER NOT NULL DEFAULT 1\n)",
-        "\"_version\" INTEGER NOT NULL DEFAULT 1,\n    FOREIGN KEY (\"owner\") REFERENCES \"other\"(\"id\")\n)",
+        "\"_seq\" INTEGER NOT NULL DEFAULT 0\n)",
+        "\"_seq\" INTEGER NOT NULL DEFAULT 0,\n    FOREIGN KEY (\"owner\") REFERENCES \"other\"(\"id\")\n)",
     )]);
     let error = shape_of(&sql).expect_err("two keys");
     assert_eq!(error.to_string(), "the column app_things.owner has more than one foreign key, which Ferrobase does not support");
@@ -421,8 +444,8 @@ fn a_reference_with_no_column_to_a_table_with_no_single_key_is_a_read_error() {
 fn assert_columns_follow_the_schema(shape: &ferrobase_migrate::Shape, schema: &Schema) {
     for (name, collection) in &schema.collections {
         let table = &shape.tables[&name.table()];
-        assert_eq!(table.columns.len(), collection.fields.len() + 1, "{name}: the fields and _version");
-        assert_eq!(table.indexes.len(), collection.indexes.len(), "{name}");
+        assert_eq!(table.columns.len(), collection.fields.len() + 2, "{name}: the fields, _version and _seq");
+        assert_eq!(table.indexes.len(), collection.indexes.len() + 1, "{name}: the schema's indexes and the one on _seq");
         for (field_name, field) in &collection.fields {
             let column = table.column(field_name).unwrap_or_else(|| panic!("{name}.{field_name}"));
             let sql_type = match field.field_type {

@@ -292,6 +292,66 @@ fn a_field_that_becomes_required_is_backfilled() {
     assert_eq!(rows(&conn, "SELECT title FROM notes_notes ORDER BY id"), [[text("a")], [text("untitled")]]);
 }
 
+/// A database of part 1b: the canonical DDL of `schema` and `rows`, with `notes_notes` as it was
+/// before `_seq` (no column, no index).
+fn database_before_seq(schema: &Schema, rows: &str) -> Connection {
+    let conn = database(schema, rows);
+    conn.execute_batch(r#"DROP INDEX "ix_notes_notes:_seq"; ALTER TABLE "notes_notes" DROP COLUMN "_seq";"#).expect("1b table");
+    conn
+}
+
+#[test]
+fn a_table_without_seq_gets_the_column_and_its_index_in_place_and_a_down_that_removes_them() {
+    let schema = notes(TITLE, "");
+    let conn = database_before_seq(
+        &schema,
+        &format!("{USERS_ROWS} INSERT INTO notes_notes (id, title, _version) VALUES ('n1', 'a', 3), ('n2', 'b', 1);"),
+    );
+    let before = read_shape(&conn).expect("read");
+    let m = migration(&conn, &schema, &[]);
+    assert_eq!(
+        m.up,
+        [
+            r#"ALTER TABLE "notes_notes" ADD COLUMN "_seq" INTEGER NOT NULL DEFAULT 0;"#,
+            r#"CREATE INDEX "ix_notes_notes:_seq" ON "notes_notes" ("_seq");"#,
+        ]
+    );
+    assert_eq!(m.loses_on_up, Vec::<String>::new());
+    assert_eq!(m.loses_on_down, ["notes_notes._seq"]);
+    assert_expected("seq_column", &render(&m));
+    apply(&conn, &m.up).expect("up");
+    assert_shape(&conn, &schema);
+    assert_eq!(
+        rows(&conn, "SELECT id, title, _version, _seq FROM notes_notes ORDER BY id"),
+        [vec![text("n1"), text("a"), Sql::Integer(3), Sql::Integer(0)], vec![text("n2"), text("b"), Sql::Integer(1), Sql::Integer(0)],]
+    );
+    assert!(generated(&conn, &schema, &[]).expect("again").is_none());
+    apply(&conn, down_statements(&m)).expect("down");
+    assert_eq!(compare(&read_shape(&conn).expect("read"), &before), []);
+    assert_eq!(
+        rows(&conn, "SELECT id, title, _version FROM notes_notes ORDER BY id"),
+        [vec![text("n1"), text("a"), Sql::Integer(3)], vec![text("n2"), text("b"), Sql::Integer(1)],]
+    );
+}
+
+#[test]
+fn a_rebuild_copies_seq_and_makes_its_index_again() {
+    let old = notes(TITLE, "");
+    let new = notes(r#""title": {"type": "text", "required": true, "default": "x"}"#, "");
+    let conn = database(&old, &format!("{USERS_ROWS} INSERT INTO notes_notes (id, title, _seq) VALUES ('n1', 'a', 7), ('n2', 'b', 9);"));
+    let m = migration(&conn, &new, &[]);
+    assert!(m.up.iter().any(|statement| statement.starts_with(r#"CREATE TABLE "_new_notes_notes""#)), "{:?}", m.up);
+    apply(&conn, &m.up).expect("up");
+    assert_shape(&conn, &new);
+    let seqs = || rows(&conn, "SELECT id, _seq FROM notes_notes ORDER BY id");
+    assert_eq!(seqs(), [vec![text("n1"), Sql::Integer(7)], vec![text("n2"), Sql::Integer(9)]]);
+    let plan: String = conn.query_row("EXPLAIN QUERY PLAN SELECT id FROM notes_notes WHERE _seq > 7", [], |r| r.get(3)).expect("plan");
+    assert!(plan.contains("ix_notes_notes:_seq"), "{plan}");
+    apply(&conn, down_statements(&m)).expect("down");
+    assert_shape(&conn, &old);
+    assert_eq!(seqs(), [vec![text("n1"), Sql::Integer(7)], vec![text("n2"), Sql::Integer(9)]]);
+}
+
 #[test]
 fn a_new_default_rebuilds_the_table() {
     let old = notes(r#""count": {"type": "int", "required": false, "default": 0}"#, "");
@@ -1265,8 +1325,10 @@ fn hand_written(column: &str, strict: bool) -> Connection {
     let conn = Connection::open_in_memory().expect("open");
     let strict = if strict { " STRICT" } else { "" };
     conn.execute_batch(&format!(
-        "CREATE TABLE users (id TEXT PRIMARY KEY NOT NULL, _version INTEGER NOT NULL DEFAULT 1) STRICT;
-         CREATE TABLE notes_notes (id TEXT PRIMARY KEY NOT NULL, {column}, _version INTEGER NOT NULL DEFAULT 1){strict};
+        "CREATE TABLE users (id TEXT PRIMARY KEY NOT NULL, _version INTEGER NOT NULL DEFAULT 1, _seq INTEGER NOT NULL DEFAULT 0) STRICT;
+         CREATE INDEX users_seq ON users (_seq);
+         CREATE TABLE notes_notes (id TEXT PRIMARY KEY NOT NULL, {column}, _version INTEGER NOT NULL DEFAULT 1, _seq INTEGER NOT NULL DEFAULT 0){strict};
+         CREATE INDEX notes_seq ON notes_notes (_seq);
          INSERT INTO notes_notes (id) VALUES ('n1');"
     ))
     .expect("hand-written tables");

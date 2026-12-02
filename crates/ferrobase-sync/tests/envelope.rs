@@ -280,7 +280,7 @@ async fn the_session_differs_between_two_databases() {
 
 fn open_database(dir: &std::path::Path) -> Database {
     let schema = Schema::from_compiled(&PackageName::core(), CORE_SCHEMA).unwrap();
-    Database::open(dir, schema, Options { hooks: no_hooks(), on_commit: Box::new(|_| {}) }).unwrap()
+    Database::open(dir, schema, Options { hooks: no_hooks(), on_commit: Box::new(|_| {}), ..Options::default() }).unwrap()
 }
 
 #[test]

@@ -37,10 +37,11 @@ fn written_back(shape: &Shape) -> Shape {
     read_shape(&conn).expect("read")
 }
 
-const VERSION_LINE: &str = "\"_version\" INTEGER NOT NULL DEFAULT 1\n)";
+/// The last column line of the canonical DDL, with the closing parenthesis.
+const LAST_LINE: &str = "\"_seq\" INTEGER NOT NULL DEFAULT 0\n)";
 
 fn with_table_constraint(constraint: &str) -> (&'static str, String) {
-    (VERSION_LINE, format!("\"_version\" INTEGER NOT NULL DEFAULT 1,\n    {constraint}\n)"))
+    (LAST_LINE, format!("\"_seq\" INTEGER NOT NULL DEFAULT 0,\n    {constraint}\n)"))
 }
 
 /// The databases of the shape and comparison tests that the generator can write back.
@@ -65,7 +66,7 @@ fn writable() -> Vec<String> {
             "    \"n\" INTEGER NOT NULL DEFAULT 0 CONSTRAINT \"ck_app_things_n\" CHECK (\"n\" BETWEEN -9007199254740991 AND 9007199254740991),\n",
             "",
         )]),
-        edited(&[(VERSION_LINE, "\"_version\" INTEGER NOT NULL DEFAULT 1,\n    \"extra\" TEXT\n)")]),
+        edited(&[(LAST_LINE, "\"_seq\" INTEGER NOT NULL DEFAULT 0,\n    \"extra\" TEXT\n)")]),
         edited(&[("\"n\" INTEGER", "\"n\" TEXT")]),
         edited(&[("\"n\" INTEGER", "\"n\" VARCHAR(10)"), (") STRICT;", ");")]),
         edited(&[("\"title\" TEXT NOT NULL", "\"title\" TEXT")]),
