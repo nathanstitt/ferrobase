@@ -13,6 +13,12 @@ export interface Proxy {
     hold(): void
     /** The waiting connections, and the later ones, go through to the server. */
     release(): void
+    /**
+     * The bytes that the server sends on the open connections stay in the proxy: the browser gets nothing
+     * more, and its frames still reach the server. A `cut` then drops them, so a test can cut after the
+     * server sent an answer and before the browser got it. New connections are not frozen.
+     */
+    freezeReplies(): void
     /** Destroys every socket and stops listening. */
     close(): Promise<void>
 }
@@ -21,6 +27,8 @@ export interface Proxy {
 export function startProxy(targetPort: number): Promise<Proxy> {
     const open = new Set<Socket>()
     const waiting: Socket[] = []
+    // The server side of each open pair, with its browser side.
+    const pairs = new Map<Socket, Socket>()
     let holding = false
 
     function track(socket: Socket) {
@@ -36,9 +44,13 @@ export function startProxy(targetPort: number): Promise<Proxy> {
         }
         const upstream = createConnection({ host: '127.0.0.1', port: targetPort })
         track(upstream)
+        pairs.set(upstream, client)
         // When one side ends, the other side ends too.
         client.on('close', () => upstream.destroy())
-        upstream.on('close', () => client.destroy())
+        upstream.on('close', () => {
+            pairs.delete(upstream)
+            client.destroy()
+        })
         client.pipe(upstream)
         upstream.pipe(client)
     }
@@ -76,6 +88,13 @@ export function startProxy(targetPort: number): Promise<Proxy> {
                     holding = false
                     for (const client of waiting.splice(0)) {
                         connect(client)
+                    }
+                },
+                freezeReplies() {
+                    for (const [upstream, client] of pairs) {
+                        // The proxy stops reading the server: its bytes wait in the socket, unread.
+                        upstream.unpipe(client)
+                        upstream.pause()
                     }
                 },
                 close() {

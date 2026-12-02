@@ -1,13 +1,18 @@
 //! A test server and a WebSocket test client. Compiled only with the `test-support` feature.
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     future::IntoFuture,
-    sync::{Arc, Mutex},
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicI64, Ordering},
+    },
     time::Duration,
 };
 
 use ferrobase_data::{
-    CollectionName, Database, Expr, Extent, HooksFactory, Op, Options, OrderTerm, PackageName, QueryError, Scalar, Schema, User, WriteError,
+    Clock, CollectionName, Database, Expr, Extent, HooksFactory, Op, Options, OrderTerm, PackageName, QueryError, Scalar, Schema,
+    SystemClock, User, WriteError,
 };
 use ferrobase_migrate::{create_statements, run_statements};
 use futures_util::{SinkExt, StreamExt};
@@ -31,7 +36,41 @@ pub struct TestServer {
     pub hub: Arc<Hub>,
     /// The database, to change it outside the protocol (with `Database::with_writer`).
     pub database: Arc<Database>,
+    /// The task that accepts connections.
+    serve: tokio::task::JoinHandle<std::io::Result<()>>,
+    /// What `restart` needs to open the database again; none for `serve_again`.
+    reopen: Option<Reopen>,
     _dir: tempfile::TempDir,
+}
+
+/// The settings of a test server's database, kept for `TestServer::restart`.
+struct Reopen {
+    schema_json: String,
+    clock: Arc<dyn Clock>,
+    tombstone_retention: Duration,
+}
+
+/// A clock for the writer that moves only when the test moves it, in milliseconds since the Unix epoch.
+#[derive(Debug, Clone, Default)]
+pub struct TestClock(Arc<AtomicI64>);
+
+impl TestClock {
+    /// A clock at `ms`.
+    #[must_use]
+    pub fn at(ms: i64) -> TestClock {
+        TestClock(Arc::new(AtomicI64::new(ms)))
+    }
+
+    /// Moves the clock forward by `by`.
+    pub fn advance(&self, by: Duration) {
+        self.0.fetch_add(i64::try_from(by.as_millis()).expect("a test duration fits i64"), Ordering::SeqCst);
+    }
+}
+
+impl Clock for TestClock {
+    fn now_ms(&self) -> i64 {
+        self.0.load(Ordering::SeqCst)
+    }
 }
 
 impl TestServer {
@@ -226,6 +265,13 @@ pub struct Held {
     last_commit: u64,
     /// The seq of the changes since the last `commit` frame.
     change_seq: Option<u64>,
+    /// The client's one number for each subscription (spec section 8): the seq of its snapshot or delta,
+    /// raised by each later `commit` frame on the connection that answered it.
+    applied: BTreeMap<String, u64>,
+    /// The end of each ordered subscription as its last snapshot gave it (`None` for an open window).
+    ends: BTreeMap<String, Option<Value>>,
+    /// The subscriptions whose answer came on the current connection.
+    answered: BTreeSet<String>,
 }
 
 impl Held {
@@ -235,10 +281,34 @@ impl Held {
         Held { deletes, ..Held::default() }
     }
 
-    /// Starts a new connection: the rows stay (a `delta` applies to them, a `snapshot` replaces them),
-    /// and the changes of a commit whose `commit` frame did not come are forgotten.
+    /// Starts a new connection: the rows and the numbers stay (a `delta` applies to them, a `snapshot`
+    /// replaces them). The order rules start again, as they are rules of one connection: the changes of a
+    /// commit whose `commit` frame did not come are forgotten, and no subscription has its answer yet.
     pub fn reconnect(&mut self) {
         self.change_seq = None;
+        self.last_seq = 0;
+        self.last_commit = 0;
+        self.snapshot_seqs.clear();
+        self.answered.clear();
+    }
+
+    /// The number that the client sends as `since` for `sub` after a reconnect: the last commit that it
+    /// applied for it, or none before its first answer.
+    #[must_use]
+    pub fn applied(&self, sub: &str) -> Option<u64> {
+        self.applied.get(sub).copied()
+    }
+
+    /// The end of the window of the ordered subscription `sub` from its last snapshot: `Some(None)` for an
+    /// open window, `None` before its first snapshot.
+    #[must_use]
+    pub fn window_end(&self, sub: &str) -> Option<Option<&Value>> {
+        self.ends.get(sub).map(Option::as_ref)
+    }
+
+    /// Forgets the numbers of every subscription, as the client does on a `ready` with `resumed: false`.
+    pub fn forget_numbers(&mut self) {
+        self.applied.clear();
     }
 
     /// Applies one frame from the server.
@@ -255,6 +325,9 @@ impl Held {
                     message["rows"].as_array().expect("a snapshot has rows").iter().map(|row| (id_of(row), row.clone())).collect();
                 let seq = message["seq"].as_u64().expect("a snapshot has a seq");
                 self.snapshot_seqs.insert(sub.clone(), seq);
+                self.applied.insert(sub.clone(), seq);
+                self.answered.insert(sub.clone());
+                self.ends.insert(sub.clone(), message.get("until").map(|until| until["value"].clone()));
                 self.held_since.retain(|(held_sub, _), _| *held_sub != sub);
                 self.held_since.extend(rows.keys().map(|id| ((sub.clone(), id.clone()), seq)));
                 self.subs.insert(sub, rows);
@@ -271,6 +344,8 @@ impl Held {
                 let deleted: Vec<&str> = deletes.iter().map(|id| id.as_str().expect("a delete is an id")).collect();
                 assert!(deleted.iter().all(|id| !ids.iter().any(|row| row == id)), "an id is a row and a delete: {message}");
                 self.snapshot_seqs.insert(sub.clone(), seq);
+                self.applied.insert(sub.clone(), seq);
+                self.answered.insert(sub.clone());
                 let held = self.subs.entry(sub.clone()).or_default();
                 for row in rows {
                     held.insert(id_of(row), row.clone());
@@ -335,11 +410,20 @@ impl Held {
                 }
                 self.last_commit = seq;
                 self.last_seq = seq;
+                // Every change of this commit came before this frame.
+                for sub in &self.answered {
+                    if let Some(applied) = self.applied.get_mut(sub) {
+                        *applied = (*applied).max(seq);
+                    }
+                }
             }
             Some("error") => {
                 if let Some(id) = message["id"].as_str()
                     && self.subs.remove(id).is_some()
                 {
+                    self.applied.remove(id);
+                    self.ends.remove(id);
+                    self.answered.remove(id);
                     self.ended.insert(id.to_string(), message["code"].as_str().unwrap_or_default().to_string());
                 }
             }
@@ -391,11 +475,33 @@ pub async fn start_with_sub_queries(schema_json: &str, hooks: HooksFactory, sub_
 /// Like `start`, with a hub of this configuration. The database keeps write keys for `config.write_key_retention`.
 pub async fn start_with_config(schema_json: &str, hooks: HooksFactory, config: HubConfig) -> TestServer {
     let retention = config.write_key_retention;
-    start_with_options(schema_json, hooks, Hub::with_config(config), TEST_SCHEMA_VERSION, retention).await
+    start_with_options(schema_json, hooks, Hub::with_config(config), TEST_SCHEMA_VERSION, retention, Arc::new(SystemClock), None).await
+}
+
+/// Like `start`, with the writer's clock `clock` and the tombstone retention `tombstone_retention`, for a
+/// test of the trim. [`TestServer::restart`] opens the database again with the same settings.
+pub async fn start_with_clock(schema_json: &str, hooks: HooksFactory, clock: TestClock, tombstone_retention: Duration) -> TestServer {
+    let retention = ferrobase_data::DEFAULT_WRITE_KEY_RETENTION;
+    start_with_options(schema_json, hooks, Hub::new(), TEST_SCHEMA_VERSION, retention, Arc::new(clock), Some(tombstone_retention)).await
 }
 
 async fn start_with_hub(schema_json: &str, hooks: HooksFactory, hub: Arc<Hub>, schema_version: &str) -> TestServer {
-    start_with_options(schema_json, hooks, hub, schema_version, ferrobase_data::DEFAULT_WRITE_KEY_RETENTION).await
+    let retention = ferrobase_data::DEFAULT_WRITE_KEY_RETENTION;
+    start_with_options(schema_json, hooks, hub, schema_version, retention, Arc::new(SystemClock), None).await
+}
+
+/// The server's schema: `schema_json` as the package `notes`, merged with the core schema.
+fn test_schema(schema_json: &str) -> Schema {
+    let mut schema = Schema::from_compiled(&PackageName::core(), CORE_SCHEMA).unwrap();
+    schema.merge(Schema::from_compiled(&PackageName::parse(PACKAGE).unwrap(), schema_json).unwrap()).unwrap();
+    schema
+}
+
+/// Accepts connections for `hub` on a free port.
+async fn listen(hub: &Arc<Hub>) -> (u16, tokio::task::JoinHandle<std::io::Result<()>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    (port, tokio::spawn(axum::serve(listener, router(hub.clone())).into_future()))
 }
 
 async fn start_with_options(
@@ -404,11 +510,13 @@ async fn start_with_options(
     hub: Arc<Hub>,
     schema_version: &str,
     write_key_retention: Duration,
+    clock: Arc<dyn Clock>,
+    tombstone_retention: Option<Duration>,
 ) -> TestServer {
     let dir = tempfile::tempdir().unwrap();
-    let options = Options { hooks, on_commit: hub.on_commit(), write_key_retention, ..Options::default() };
-    let mut schema = Schema::from_compiled(&PackageName::core(), CORE_SCHEMA).unwrap();
-    schema.merge(Schema::from_compiled(&PackageName::parse(PACKAGE).unwrap(), schema_json).unwrap()).unwrap();
+    let tombstone_retention = tombstone_retention.unwrap_or(ferrobase_data::DEFAULT_TOMBSTONE_RETENTION);
+    let options = Options { hooks, on_commit: hub.on_commit(), write_key_retention, tombstone_retention, clock: clock.clone() };
+    let schema = test_schema(schema_json);
     let mut statements = Vec::new();
     for name in schema.collections.keys() {
         statements.extend(create_statements(&schema, &name.table()).unwrap());
@@ -424,10 +532,9 @@ async fn start_with_options(
         .unwrap();
     let database = Arc::new(database);
     hub.attach(database.clone(), schema_version.to_string());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    tokio::spawn(axum::serve(listener, router(hub.clone())).into_future());
-    TestServer { port, hub, database, _dir: dir }
+    let (port, serve) = listen(&hub).await;
+    let reopen = Some(Reopen { schema_json: schema_json.to_string(), clock, tombstone_retention });
+    TestServer { port, hub, database, serve, reopen, _dir: dir }
 }
 
 impl TestServer {
@@ -437,10 +544,84 @@ impl TestServer {
     pub async fn serve_again(&self, schema_version: &str) -> TestServer {
         let hub = Hub::new();
         hub.attach(self.database.clone(), schema_version.to_string());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(axum::serve(listener, router(hub.clone())).into_future());
-        TestServer { port, hub, database: self.database.clone(), _dir: tempfile::tempdir().unwrap() }
+        let (port, serve) = listen(&hub).await;
+        TestServer { port, hub, database: self.database.clone(), serve, reopen: None, _dir: tempfile::tempdir().unwrap() }
+    }
+
+    /// Copies the database to a new file in the server's temporary directory, as a backup that a restore
+    /// by hand copies back (`restart` with `restore`). The copy is consistent: one `VACUUM INTO`.
+    ///
+    /// # Panics
+    ///
+    /// When the copy fails.
+    pub fn backup(&self) -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let path = self._dir.path().join(format!("backup-{}.sqlite", NEXT.fetch_add(1, Ordering::SeqCst)));
+        let target = path.to_str().expect("a temporary path is UTF-8").to_string();
+        self.database
+            .with_writer(move |conn| {
+                conn.execute("VACUUM INTO ?1", [&target]).unwrap();
+                // `with_writer` sets its crash marker before the closure, so the copy holds it: a restore
+                // would raise the horizon at the next open. A backup taken between two writes has none.
+                conn.execute("ATTACH DATABASE ?1 AS backup", [&target]).unwrap();
+                conn.execute("DELETE FROM backup._meta WHERE key = 'dirty'", []).unwrap();
+                conn.execute("DETACH DATABASE backup", []).unwrap();
+            })
+            .unwrap();
+        path
+    }
+
+    /// Stops the server and opens the same data directory again with a new hub of the schema version
+    /// `schema_version`, on a new port, as a restart of the process does. With `restore`, the database file
+    /// is replaced by that backup first, as an operator who restores a data directory by hand does. Every
+    /// client must have dropped its socket before the call: the database closes only when no connection
+    /// holds it.
+    ///
+    /// # Panics
+    ///
+    /// For a server of `serve_again`, when a connection does not end in 5 seconds, or when the database
+    /// does not open again.
+    pub async fn restart(self, schema_version: &str, restore: Option<PathBuf>) -> TestServer {
+        let TestServer { hub, database, serve, reopen, _dir: dir, .. } = self;
+        let reopen = reopen.expect("restart a server of start, not of serve_again");
+        serve.abort();
+        // A cancelled task gives a JoinError; nothing else is left to read from it.
+        let _ = serve.await;
+        drop(hub);
+        // The tasks of the connections end when their clients have gone; the last one drops the database.
+        let mut database = Some(database);
+        let database = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match Arc::try_unwrap(database.take().expect("the loop keeps the database")) {
+                    Ok(database) => break database,
+                    Err(shared) => {
+                        database = Some(shared);
+                        tokio::task::yield_now().await;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("every connection ends after its client has gone");
+        drop(database);
+        let data = dir.path().join("data");
+        if let Some(backup) = restore {
+            for name in ["data.sqlite-wal", "data.sqlite-shm"] {
+                let _ = std::fs::remove_file(data.join(name));
+            }
+            std::fs::copy(backup, data.join("data.sqlite")).unwrap();
+        }
+        let hub = Hub::new();
+        let options = Options {
+            on_commit: hub.on_commit(),
+            tombstone_retention: reopen.tombstone_retention,
+            clock: reopen.clock.clone(),
+            ..Options::default()
+        };
+        let database = Arc::new(Database::open(&data, test_schema(&reopen.schema_json), options).unwrap());
+        hub.attach(database.clone(), schema_version.to_string());
+        let (port, serve) = listen(&hub).await;
+        TestServer { port, hub, database, serve, reopen: Some(reopen), _dir: dir }
     }
 }
 
