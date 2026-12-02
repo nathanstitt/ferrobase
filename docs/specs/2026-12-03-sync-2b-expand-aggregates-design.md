@@ -1,0 +1,572 @@
+# Sync, part 2b: expand and aggregates: design
+
+Date: 2026-12-03
+Status: design
+Parent: `docs/specs/2026-11-30-ferrobase-design.md`, section 5 ("Queries"). Builds on part 2a (`docs/specs/2026-12-02-sync-2a-queries-reconnect-design.md`: the wire protocol, windows, reconnect, limits) and on part 1b (`docs/specs/2026-12-01-data-core-1b-rules-design.md`: rules, field read rules, the queried feed of dependent collections).
+
+## 1. Goal
+
+A subscription can ask for the rows that its rows point to (forward relations) and for the rows that point to its rows (back-relations), to a depth of 3. The server sends these related rows with the subscription, under the read rule and the field read rules of their own collections, and keeps them live. The client files each related row into its own TanStack DB collection, as pbtsdb does, and a later join or include on those rows is served from the store with no new server subscription.
+
+A client can also ask for a live aggregate (`count`, `sum`, `avg`, `min`, `max`) of one collection, with a filter and at most 2 group fields. The server computes it in SQL under the read rule and sends a small live collection of groups.
+
+## 2. The parts of 2b, and their order
+
+2b has two plans in this one spec. They share no code path. Build them in this order:
+
+| Plan | File | Contents | Protocol |
+|---|---|---|---|
+| 2b-1 | `docs/plans/2026-12-03-sync-2b-1-aggregates.md` | Aggregates (section 8) and the example's live count | 2 |
+| 2b-2 | `docs/plans/2026-12-03-sync-2b-2-expand.md` | Expand (sections 6 and 7) and the example's author name | 3 |
+
+Why aggregates first: they are smaller, they touch only one collection and one new message pair, and they put the gating of a feature by protocol version into the server (section 4) before the larger expand work uses it.
+
+## 3. Not in part 2b
+
+| Item | Where it goes |
+|---|---|
+| Aggregates across relations (a sum of the comments of each note) | A later part of sub-project 2. The app counts on the client over expanded rows, or adds a field. |
+| `having` | A later part. The app filters the groups on the client (an aggregate has at most 1000 groups). |
+| Aggregates over expanded rows | A later part. |
+| Expand deeper than 3 | Not planned. A deeper path is `invalid_expand`. |
+| Expand across packages, and back-relations from a core collection into a package | Sub-project 4 (relations across packages). |
+| Expand inside a rule (`exists` that follows a relation) | Part 1b's `exists` covers rules; nested `exists` waits for a later part of sub-project 1. |
+| Many-to-many helpers (expand through a join collection in one segment) | Not planned. A two-segment path does it: `tags_via_note.tag`. |
+| An offline queue | Part 2c. |
+| A delta on reconnect for a subscription with `expand` | A later part (section 6.6). 2b sends a snapshot. |
+| Incremental maintenance of an aggregate | A later part. 2b runs the aggregate query again (section 8.5). |
+| A server `where` on the TanStack DB side of an aggregate (a live query that filters an aggregate collection is local) | Not planned. |
+| A join over more than 100 keys that no expansion covers (2a refuses an `inArray` of more than 100 values, section 13, risk 6) | A later part of sub-project 2. |
+
+## 4. Protocol versions and compatibility
+
+- 2a's compatibility rule stays: a new message, a new field or a new meaning of a field is a new protocol version. The server serves `MIN_PROTOCOL_VERSION` (1) to `PROTOCOL_VERSION`, and answers each connection in the version of its `hello`.
+- Plan 2b-1 raises `PROTOCOL_VERSION` to 2: the messages `agg`, `aggSnapshot` and `aggChange`. Plan 2b-2 raises it to 3: the field `expand` of `sub`, the fields `expanded` of `snapshot` and `path` of `change`, and the message `cap`. Each plan raises the version, so that a client of plan 2b-2 that meets a server of plan 2b-1 gets `unsupported_protocol`, not `invalid_message`.
+- `MIN_PROTOCOL_VERSION` stays 1. A client of 2a (version 1) keeps working with a 2b server.
+- The session keeps the version of its `hello` (`Session.protocol`), and `ready.protocol` is that version (2a always wrote `PROTOCOL_VERSION`; with one version the two were equal).
+- **Gating.** The server parses every frame with the newest types. After the parse:
+  - `agg` on a connection of version 1 is `invalid_message` ("agg needs protocol 2"), with the `agg`'s id.
+  - `sub` with `expand` on a connection below version 3 is `invalid_message` ("expand needs protocol 3"), with the `sub`'s id.
+  - The server never sends a field or a message of a version above the connection's: a connection below 3 has no `expand`, so it never gets `expanded`, `path` or `cap`.
+- `ready.limits` does not change. The new limits are constants of this spec (section 10). A client that passes one gets the error of section 11.
+- The client sends exactly one version: 2 after plan 2b-1, 3 after plan 2b-2.
+
+## 5. Wire protocol
+
+Client to server (new and changed only; the rest is 2a section 5):
+
+| Message | Fields | Version |
+|---|---|---|
+| `sub` | as 2a, and `expand` (optional: 1 to `MAX_EXPAND_PATHS` (16) path strings, section 6.2) | 3 |
+| `agg` | `id`, `collection`, `where` (a tree, or null), `groupBy` (optional: 0 to 2 field names), `measures` (1 to `MAX_MEASURES` (8) of `{fn, field?, as}`) | 2 |
+| `unsub` | `id`: ends a subscription or an aggregate | 1 |
+
+Server to client (new and changed only):
+
+| Message | Fields | Version |
+|---|---|---|
+| `snapshot` | as 2a, and `expanded` (only for a `sub` with `expand`: a list of `{path, collection, rows, capped?}` in breadth-first order, section 6.4) | 3 |
+| `change` | as 2a, and `path` (only for a row of an expanded node; absent for a row of the subscription itself) | 3 |
+| `cap` | `sub`, `seq`, `path`, `parent`, `capped` (a back-relation node's parent became capped or complete, section 6.5) | 3 |
+| `aggSnapshot` | `agg`, `seq`, `groups` (a list of `{key, values}`) | 2 |
+| `aggChange` | `agg`, `seq`, `upserts` (groups), `deletes` (a list of keys) | 2 |
+| `error` | as 2a; for a refused or ended `agg`, `id` is the `agg`'s id | 1 |
+
+Examples:
+
+```json
+{"t":"sub","id":"s4","collection":"notes/notes","where":{"eq":[{"field":"private"},{"value":false}]},"expand":["author","comments_via_note","comments_via_note.author"]}
+{"t":"snapshot","sub":"s4","rows":[{"id":"n1","title":"a","private":false,"owner":"alice","author":"alice","_version":1}],"seq":57,"expanded":[{"path":"author","collection":"notes/authors","rows":[{"id":"alice","name":"Alice","user":"alice","_version":3}]},{"path":"comments_via_note","collection":"notes/comments","rows":[{"id":"c1","note":"n1","author":"bob","body":"hi","_version":1}],"capped":[]},{"path":"comments_via_note.author","collection":"notes/authors","rows":[{"id":"bob","name":"Bob","user":"bob","_version":1}]}]}
+{"t":"change","sub":"s4","seq":58,"path":"author","event":"update","row":{"id":"alice","name":"Alice B.","user":"alice","_version":4}}
+{"t":"change","sub":"s4","seq":59,"path":"comments_via_note","event":"delete","id":"c1"}
+{"t":"cap","sub":"s4","seq":60,"path":"comments_via_note","parent":"n1","capped":true}
+{"t":"commit","seq":60}
+{"t":"agg","id":"a1","collection":"notes/notes","where":{"eq":[{"field":"private"},{"value":false}]},"groupBy":["owner"],"measures":[{"fn":"count","as":"notes"},{"fn":"max","field":"title","as":"last"}]}
+{"t":"aggSnapshot","agg":"a1","seq":57,"groups":[{"key":["alice"],"values":{"notes":3,"last":"c"}},{"key":["bob"],"values":{"notes":1,"last":"x"}}]}
+{"t":"aggChange","agg":"a1","seq":63,"upserts":[{"key":["carol"],"values":{"notes":1,"last":"m"}}],"deletes":[["bob"]]}
+{"t":"agg","id":"a2","collection":"notes/notes","where":null,"measures":[{"fn":"count","as":"all"}]}
+{"t":"aggSnapshot","agg":"a2","seq":63,"groups":[{"key":[],"values":{"all":5}}]}
+{"t":"error","code":"invalid_aggregate","message":"the field \"salary\" has a read rule: it cannot be aggregated","id":"a3"}
+```
+
+- `expand`, `groupBy` and `measures` follow 2a's rule for optional keys: an explicit `null` is `invalid_message`; leave the key out. `where` of `agg` is required and may be null, as `where` of `sub` (the TypeScript client always sends it).
+- An `agg` and a `sub` share one id space on a connection: an `agg` whose id names a live `sub` (or the reverse) is `invalid_message` ("exists already"). `unsub` ends either.
+- An `agg` takes a token of the message bucket, as `sub` does. The client paces it in its send queue as a `sub`.
+- An `agg` waits for one of the `SUB_QUERY_PERMITS` and runs its query while the connection keeps reading the socket, exactly as a `sub` (2a section 10): the connection has one pending query slot, which a `sub` or an `agg` takes.
+
+## 6. Expand on the server
+
+### 6.1 What pbtsdb and TanStack DB do (read from the source)
+
+pbtsdb 2.1.5 (`/Users/nas/code/tinycld/node_modules/pbtsdb`, `README.md` "Related data", and `dist/chunk-ZOAENC6U.js`):
+
+- `relations: { author: authors }` names the collection that receives the expanded rows of a key; `alwaysFetchRelations` paths go with every request; `collection.fetchRelations(...paths)` returns a view (`Object.create(collection)` with its own `id` and a `subscribeChanges` that tags the subscription; the adapter finds the paths from `LoadSubsetOptions.subscription`). Rows never carry `expand`: the expanded rows are filed into their own collections and removed from the parent row (`stripFetchedRelations`).
+- Nested paths go through the target's own relations (`book.author`); a path `a.b` also files `a`.
+- Back-relations are `<collection>_via_<field>`. After a back-relation expand, pbtsdb marks the child subset of that parent as loaded (`markFiledSubset`, `createLoadedSubsets.mark(field, parentId)`), so a later child load `eq(field, parentId)` or `inArray(field, ids)` is served from the store (`servedFromStore`, `fieldSubsetFromStore`). An expand of 1000 rows or more (`BACK_RELATION_EXPAND_CAP`) is never marked. A mark is forgotten when a child row with that value leaves the store.
+- An id-only load (`eq(id, x)`, `inArray(id, [...])`) is served from the store when every id is present.
+- The membership ledger (`createLedger`): each row has a set of holders; a row leaves the store when its last holder lets go. Rows that a parent filed are held by the holder `{ parent: <collection> }`, with a count for each (parent row, path) (`createHeldTargets.setFiled`). When a parent row leaves the store, its filings are released (`forgetParentRow`).
+- A relation target that holds filed rows is kept live (`holdLive`: `startSyncImmediate`, and a `subscribeChanges` with no initial state). In realtime `query` mode the target subscribes to `id` in the filed ids for a forward relation, and to `field = parentId` for a back-relation, so new children arrive.
+- In the owner's app (shapes only): one detail view asks for 9 back-relations of one parent at once, and reads each through an include correlated on the parent's `id` (`materialize(q.from(...).where(eq(child.card, card.id)))`); lists use `fetchRelations('<forward field>')` and joins.
+
+TanStack DB 1.0.0-rc.1.6 (`client/node_modules/@tanstack/db/src`):
+
+- A join's lazy side gets its rows through `CollectionSubscription.requestSnapshot` with `where: inArray(<join field>, keys)` (`query/live/subset-demand-controller.ts`, `createSegment`, `startSegment`). A demand that grows asks only for the new keys; a demand that shrinks and grows again asks for the whole key set once and releases the old loads after it applies.
+- `requestSnapshot` ALWAYS calls the adapter's `loadSubset` (`collection/subscription.ts`, lines 1339 to 1470, `startSubsetDemand`), also when the rows are in the store; then it reads the store at once (`currentStateAsChanges`) and publishes the rows that it finds. So an adapter that holds the rows answers `true` and sends nothing to the server; core then shows the rows from the store.
+- A lazy join load does not hold the query's readiness (`trackLoadSubsetPromise: false`).
+- `LoadSubsetOptions` (`types.ts`, lines 338 to 379) has `where`, `orderBy`, `limit`, `cursor`, `offset`, `refetch`, `signal` and `subscription`. It has no expand, no group and no aggregate: an aggregate of a live query runs on the client over the rows that the collection holds (section 8.1).
+- `query/builder/index.ts`, line 202: a source of `.from()` is accepted when it is `instanceof CollectionImpl`, which a prototype view is.
+
+Task 1 of plan 2b-2 proves each of these with a test (section 13).
+
+### 6.2 Paths and names
+
+- A path is 1 to `MAX_EXPAND_DEPTH` (3) segments joined with `.`. A `sub` has 1 to `MAX_EXPAND_PATHS` (16) paths. The server expands every prefix of every path once: `["comments_via_note.author"]` expands `comments_via_note` and `comments_via_note.author`. A path given twice, or given as a prefix of another, is not an error. The **nodes** of a `sub` are its distinct prefixes, in breadth-first order (by depth, then in the order of first appearance); the root is the subscription itself.
+- A segment, read against the collection of the node before it (the root's collection for the first segment):
+  - **Forward**: the name of a field of type `relation`. The node's collection is the field's target.
+  - **Back-relation**: `<child>_via_<field>`, where `<child>` is the short name of a collection (`comments`, not `notes/comments`) and `<field>` is a field of type `relation` of `<child>` whose target is the current collection. The node's collection is `<child>`. The split is at the LAST `_via_` (a collection name can hold `_via_`; a field name that holds `_via_` cannot be the target of a back-relation segment and the schema check does not refuse it: such a segment is `invalid_expand` with a message that names it).
+- **Package scope.** A forward segment follows any relation (a relation already targets the same package or core, part 1a). A back-relation's `<child>` is a collection of the same package as the current collection; from a core collection, only a core collection. So `users` has no back-relation into a package: two packages could each have a `notes`. (When pbtsdb code is ported, `boards_comments_via_card` becomes `comments_via_card`.)
+- **Field read rules.** The field of a segment (the forward field, or the child's field of a back-relation) must have no field read rule: an expand through a hidden value would tell the value (which row is related). Such a path is `invalid_expand` ("the field \"owner\" has a read rule"). The rows of a node still lose their own hidden fields (section 6.3).
+- Every other segment (an unknown field, a field that is not a relation, an unknown child, a child field that does not target the current collection, more than 3 segments, more than 16 paths, an empty path or an empty segment) is `invalid_expand`. The message names the path and the segment.
+
+### 6.3 Rules (E4)
+
+- Each row of a node passes the read rule of its OWN collection for the session's user, and is projected with its own field read rules (`Collection::project`). A row that the user may not read is not in the node, and no frame tells that it exists.
+- A dependent node collection (a read rule with `exists`) is read by SQL; the in-memory check is never used for it (part 1b).
+- The parent filter of a `sub` does not apply to a node: a node's rows are all the readable related rows of the parent rows that the client holds.
+- A node's rows count only for this subscription. Another subscription of the connection that holds the same row holds it under its own holder on the client.
+
+### 6.4 The snapshot
+
+All in ONE read transaction, so every node is at the same sequence number as the root:
+
+1. `seq`, then the root rows: the `sub`'s snapshot as 2a reads it (`query`, or `query_ordered` for a window).
+2. For each node in breadth-first order, from the rows of its parent node (the root rows for depth 1):
+   - **Forward** node on field `f`: the keys are the distinct non-null values of `f` in the parent rows. The rows are those of the target with `id` in the keys that the user may read: `query_ids` (part 1b) without a filter, the keys bound in chunks of 500.
+   - **Back** node on child `C` and field `f`: the parents are the ids of the parent rows. For each parent, the children with `f` = that id that the user may read, in `id` order; when a parent has more than the cap (`MAX_BACK_RELATION_ROWS`, 1000), the node holds its first 1000 children and the parent is **capped**. The SQL, the parents bound in chunks of 500:
+
+```sql
+SELECT <columns>, "_version" FROM (
+    SELECT r."id", <fields>, r."_version",
+           ROW_NUMBER() OVER (PARTITION BY r."<f>" ORDER BY r."id" COLLATE BINARY) AS "__n"
+    FROM <source of C> AS r
+    WHERE (<read rule of C>) AND r."<f>" IN (?, ?, ...)            -- the parents of this chunk
+)
+WHERE "__n" <= ?                                                  -- cap + 1
+ORDER BY "<f>" COLLATE BINARY, "id" COLLATE BINARY
+```
+
+   A row with `__n = cap + 1` is not sent: it marks its parent capped. The read rule's `exists` is the SQL of part 1b. The source is the table: `<f>` has no read rule (section 6.2), and the query has no client filter.
+3. The `snapshot` carries the root rows in `rows` and one `expanded` entry for each node, in breadth-first order: `path`, `collection` (the node collection's address), `rows` (projected, in `id` order) and, for a back node only, `capped` (the capped parents, in `id` order; an empty list when none).
+
+- Each node holds at most `MAX_SNAPSHOT_ROWS` (10 000) rows; more is `too_many_rows` for the `sub`. The root rows and all node rows count together against `MAX_CONNECTION_ROWS`.
+- The cap is `Limits::back_relation_rows` (default `MAX_BACK_RELATION_ROWS`), so that tests use a small cap.
+
+### 6.5 Live changes (E5)
+
+The server keeps, for each subscription with `expand`, an **expansion**: the plan, and for the root and for each node a map from row id to a **member** (the fingerprint of the row as sent, the values of the forward link fields that the node's child nodes read, and, in a back node, the parent id that the member belongs to). The root's members are the rows that the client holds for the subscription (for a subscription that is not queried, 2a keeps no row set; the expansion keeps one, at most `MAX_SNAPSHOT_ROWS` ids). From the members:
+
+- the **keys** of a forward node: the multiset of the link values of its parent's members (a count for each key);
+- the **parents** of a back node: the ids of its parent's members; and its **capped** parents.
+
+A fresh evaluation of a node, for given parent members, is the result of section 6.4, step 2. The goal: after each commit, the node's members equal a fresh evaluation of the commit's state (or a later state, as part 1b allows).
+
+After a commit c that the subscription does not skip (`c > synced_seq`), the server first computes the subscription's own frames as 2a does. Then:
+
+1. **The root.** Each own frame changes the root members: `insert` and `update` set the member (the frame's row carries the link fields: they have no read rule); `delete` removes it.
+2. **Each node, in breadth-first order.** The changes of its parent's members (added, removed, or a changed link value) are known from the step before.
+   - **Forward node** (target `T`, field `f`):
+     - A key whose count goes to 0: a `delete` frame for its member, when there is one.
+     - A key whose count goes from 0 up: `query_ids(T, added keys)`; an `insert` frame for each row.
+     - A row of `T` that c changed and whose id is a key (not one of the added keys): when `T` is not dependent, the in-memory check of `T`'s read rule on the new row (`event_for` with no filter) gives `insert`, `update` or `delete` against the members; an `update` only when the fingerprint differs (part 1b). When `T` is dependent, `query_ids(T, those ids)` and the difference.
+     - When `T` is dependent and c changed a dependency of `T`: `query_ids(T, all keys)` and the full difference.
+   - **Back node** (child `C`, field `f`):
+     - A removed parent: a `delete` frame for each member of that parent; it leaves the capped set.
+     - An added parent: the children query of section 6.4 for the added parents; an `insert` for each row, and a `cap` frame with `capped: true` for each added parent that is capped.
+     - A row of `C` that c changed, whose old or new `f` is a parent: when one of those parents holds the cap's number of members or is capped, the children query again for those parents and the difference, with a `cap` frame when a parent's state changes (`capped: true`, or `capped: false` when it becomes complete). Else, when `C` is not dependent, the in-memory check: the new row is a member when it is readable and its `f` is a parent; `insert`, `update` (fingerprint differs) or `delete` against the members. When `C` is dependent, `query_ids(C, those ids)` and the same rule.
+     - When `C` is dependent and c changed a dependency of `C`: the children query for all parents and the full difference.
+   - The member changes of this node are the parent changes of its child nodes.
+3. **A full read of the root.** When the subscription's `synced_seq` moves past c (a full query of a dependent root, part 1b), every node is read in full in the same step (forward: `query_ids` of all keys; back: the children query of all parents), because the skipped commits are not handled one by one for the nodes.
+
+- All queries of this step take a permit of `FEED_QUERY_PERMITS` each, as the queries of part 1b do. A query reads the state at c or later; the next commits are still handled one by one, and an `update` of a row that a query read already is no frame (same fingerprint). So when the connection has handled every commit and is idle, each node equals a fresh evaluation (the argument of part 1b, section 6).
+- A node that passes `MAX_SNAPSHOT_ROWS` members ends the subscription with `too_many_rows`, as a dependent subscription does. A storage failure closes the connection, as in part 1b.
+- **Order of the frames.** For one commit and one subscription the server sends: the frames of the nodes from the deepest node to the shallowest (reverse breadth-first order; in one node, its `cap` frames after its `change` frames), then the subscription's own frames; then, after all subscriptions, the `commit` frame. So a new parent row reaches the client after the rows that it points to, and a join on it finds them (section 7.4).
+- A `change` of a node row has `path`; its `event` is `insert`, `update` or `delete` for the node's holder on the client, not for the subscription's own rows.
+
+### 6.6 Reconnect
+
+- A `sub` with `expand` always gets a `snapshot` (with `expanded`): the server ignores its `since`, and the client sends none (2a's condition list gains: "6. The `sub` has no `expand`"). Why: a node's rows depend on other rows (the parent rows and their links), as a dependent collection's rows do; 2a gives those a snapshot.
+- An ordered `sub` with `expand` still sends its stored `until` after a reconnect, so that the window is the same range.
+- The client applies the snapshot as a diff to the root's holder and to each node's holder (2a's `applySnapshot`), so the screen does not flash.
+
+### 6.7 Options weighed (D1)
+
+| Option | For | Against | Decision |
+|---|---|---|---|
+| (a) The server computes the expansion: related rows in the same `snapshot`, kept live per (path, parent) | One round trip for any depth; the per-parent cap of E3 is exact; one server subscription for the whole tree; rules and changes on the server, where they are already | New state per subscription and a new step after each commit; a snapshot on reconnect | **Chosen**, built from 1b's parts: `query_ids`, the in-memory check, fingerprints, the feed permits |
+| (b) The client opens subscriptions `in(id, [...])` and `in(field, [...])` after the parents arrive | No server change; reconnect by delta for free | One more round trip for each depth; churn of subscriptions when a window or a link changes; at most 100 values in an `in` and 100 subscriptions on a connection (the owner's detail view alone needs 9); the cap of E3 cannot be said (a subscription caps at 10 000 rows in all, not 1000 for each parent); it repeats what TanStack DB's lazy join loading already does | Rejected |
+| (c) A server "derived subscription" `id in (relation values of S)` | No id lists on the wire | To know the derived set the server needs the same per-parent link state as (a), plus a second subscription id on the client for each node; no gain over (a) | Rejected |
+| A full query of each node after each relevant commit (no in-memory step) | Simplest server code | A notes list of 1000 rows with `author` would query again on every insert of a note; the cost of part 1b's dependent feed for the most common expand | Rejected; 2b uses it only where 1b does (dependent node collections, a dependency change, a parent at the cap) |
+
+What a later part can improve: a delta on reconnect for the root plus a snapshot of the nodes; incremental maintenance of dependent nodes; sharing one node's rows between subscriptions of one connection.
+
+### 6.8 Limits of expand
+
+| Limit | Value | When it is passed |
+|---|---|---|
+| Depth of a path | `MAX_EXPAND_DEPTH` 3 | `invalid_expand` |
+| Paths of a `sub` | `MAX_EXPAND_PATHS` 16 | `invalid_expand` |
+| Children of one parent in a back node | `MAX_BACK_RELATION_ROWS` 1000 | The parent is capped (not an error) |
+| Rows of one node | `MAX_SNAPSHOT_ROWS` 10 000 | `too_many_rows` (refused at the snapshot; the subscription ends when the live node passes it) |
+| Rows of a connection | `MAX_CONNECTION_ROWS` 100 000, counted over the root and the node rows of each snapshot | `too_many_rows` |
+| Subscriptions | `MAX_SUBSCRIPTIONS` 100; a `sub` with `expand` is one subscription | `too_many_subscriptions` |
+
+## 7. Expand on the client
+
+### 7.1 A registry of collections for each connection
+
+- One collection can write into another only through the other's own `sync` callbacks (`begin`, `write`, `commit`), and only while that sync runs. So the adapter keeps a **registry** for each `Connection` (a `WeakMap<Connection, Registry>` in `client/src/registry.ts`), keyed by collection address (`notes/authors`, `users`).
+- `createFerrobaseCollection(options)` makes the TanStack DB collection (`createCollection(ferrobaseCollection(options))`), registers it under its address, and adds `fetchRelations` (section 7.5). Two registrations of one address on one connection throw at creation.
+- `ferrobaseCollection(options)` (2a) stays: it gives options only. Such a collection cannot be an expand target and has no `fetchRelations`.
+- A `loadSubset` whose expand names a node collection that is not registered rejects with the client code `unregistered_collection`, whose message names the address and the path. It sends no `sub`.
+
+### 7.2 Filing and holders (E6)
+
+- Each registered collection has one holder table (2a's `SubsetRows`) for its own subsets AND for the nodes that file rows into it. A node's holder name is `x:<parent address>:<owner>:<path>`, where `<owner>` is the owner name of the parent subset (unique for the life of the adapter).
+- When a node's first rows arrive, the adapter **holds** the target: it calls `collection.startSyncImmediate()` when the target's sync has not started, and opens `collection.subscribeChanges(() => {}, { includeInitialState: false })`, so that core does not clean the target up while it holds filed rows. When the last node holder of the target is released, the hold ends.
+- **Snapshot.** For a `snapshot` with `expanded`, the adapter applies the nodes first, from the LAST entry to the first (deepest first), each as `applySnapshot(holder, rows)` in its target's store, then the root rows in the subscription's own collection. The load's promise waits for every store receipt of these writes.
+- **Changes.** A `change` with `path` is `applyInsert`, `applyUpdate` or `applyDelete` for that node's holder in the target. A `cap` frame changes the node's capped set (section 7.3).
+- **End.** When the parent subset ends (2a's `end`), the adapter releases each of its node holders in the targets (`release(holder)`): a row leaves a target when no holder of that target holds it.
+- Each handler writes synchronously, as 2a requires, also for a write into another collection.
+
+### 7.3 What the client knows of each node
+
+For each live subset with `expand`, the adapter keeps a mirror of the server's expansion, from the frames alone:
+
+- the root's link values and each node's link values: for each member, the values of the forward link fields that the node's child nodes read (the rows carry them);
+- for a forward node: its **keys** (the link values of its parent's members, with a count);
+- for a back node: its **parents** (the ids of its parent's members) and its **capped** parents (from `capped` and from `cap` frames).
+
+### 7.4 Loads that the store already answers ("covered")
+
+A load of a target collection is **covered** when the store holds every row that the load can select, by the server's own evaluation:
+
+- The load has no `limit`, no `offset` and no `cursor` (an `orderBy` alone is allowed: the full set in any order is the full set), and its `where` is, or has as a conjunct of a top `and`, either `inArray(<field>, values)` or `eq(<field>, value)` (`coverOf(options)`).
+- **Forward cover:** `<field>` is `id`, and every value is a key of a live forward node that targets this collection. The node's rows are exactly the readable target rows of its keys, kept live, so a value with no row is a row that the user cannot read or that does not exist.
+- **Back cover:** `<field>` is the field of a live back node that targets this collection, and every value is a parent of that node that is not capped. The node holds every readable child of such a parent.
+- A node is live when its subset is established (its first snapshot applied) and has no failure.
+
+A covered load sends no `sub`. It takes one reference on the covering subset (as 2a's tie load takes one on its window), so that the subset does not end while the load needs it, and `loadSubset` returns `true`. The other conjuncts of a covered `where` select a part of the rows in the store; core applies them itself.
+
+A covered load is checked before `translateLoad`, so a covered `inArray` of more than 100 values does not fail.
+
+**Loss of cover.** After each frame of a subset with `expand`, the adapter checks the covered loads that it covers. When a value of such a load is no longer a key (forward) or a complete parent (back), because a parent row left or changed its link or a parent became capped, the load is **promoted**: the adapter opens the server subscription that the load would have had without cover (`translateLoad`, as 2a), moves the load's reference to it, and gives back its reference on the covering subset. Until the new snapshot applies, a row can be absent from the store for a moment (the known limit of 2a, section 20).
+
+### 7.5 Windows, deltas and `resumed: false`
+
+- A window (an ordered `sub`) can have `expand`: its nodes follow the rows of the window. A tie load (2a section 6) is covered by a window only when the window's expand list equals the load's expand list.
+- A subset with `expand` never sends `since`. After a reconnect (resumed or not) it sends `sub` with `expand` (and `until` for a window), gets a snapshot, and applies it as a diff (section 6.6).
+- The demand key of a subset includes its expand list: `JSON.stringify({ ...translateLoad(options), expand })`. Two loads with the same query and different expands are two subscriptions.
+
+### 7.6 The client API and types
+
+#### Collections
+
+The examples of this section and of section 5 use the example's `notes` and `authors` (section 9), and a `comments` collection (`note: relation('notes', { onDelete: 'cascade' })`, `author: relation('authors')`, `body: text()`) that only the tests have.
+
+```ts
+import { createFerrobaseCollection, connect } from '@ferrobase/client'
+import schema from '../packages/notes/schema'
+
+export const connection = connect({ url, userId })
+export const authors = createFerrobaseCollection({ connection, package: 'notes', collection: schema.authors })
+export const comments = createFerrobaseCollection({ connection, package: 'notes', collection: schema.comments })
+export const notes = createFerrobaseCollection({
+    connection,
+    package: 'notes',
+    collection: schema.notes,
+    alwaysFetchRelations: ['author'],          // every load of notes expands `author`
+})
+```
+
+- `alwaysFetchRelations?: readonly ExpandPath<C>[]`: paths that every load of the collection sends.
+- `collection.fetchRelations(...paths: ExpandPath<C>[]): FerrobaseCollection<C>`: a **view** that shares the collection's store, its subsets and its writes; only the loads of a live query that reads from the view send these paths (with the `alwaysFetchRelations` paths). A view is `Object.create(collection)` with its own `id` (`<address>?expand=<paths>`) and a `subscribeChanges` that tags the subscription; `loadSubset` finds the paths through `options.subscription` (pbtsdb's method). Views are cached by their sorted path list. `fetchRelations` on a view adds paths.
+- A path that the types allow but the server refuses (for example a target with a field read rule on the link field, which the types cannot see in every case) rejects the load with `invalid_expand`.
+
+#### Types
+
+- `relation(target, options)` captures the target as a literal type: `relation<const T extends string, O ...>(target: T, options?: O): FieldSpec<string, ...> & RelationSpec<T>`. The compiled output does not change.
+- A `CollectionHandle` of `defineSchema` carries, as phantom types, its name and the definitions of its schema, so that the back-relations of a collection can be read from every collection of the same schema that has a relation to it.
+- `ExpandPath<C>` is the union of the valid paths of handle `C` to depth 3:
+  - forward: each field `K` of `C` that is a relation with target `T` and has no read rule (it is not in the handle's read-rule keys); the next collection is `T` of the same schema, or the core `users` when `T` is `'users'` and the schema has no `users`;
+  - back: `` `${M}_via_${K}` `` for each collection `M` of the same schema and each relation field `K` of `M` whose target is `C`'s name and that has no read rule; the next collection is `M`;
+  - a path of depth 2 or 3 is a valid segment followed by `.` and a valid path of the next collection.
+- A core handle (`coreSchema.users`) has no expand paths (core has no relations).
+- The row types do not change: expanded rows are rows of their own collections (`FerrobaseRow<typeof schema.authors>`).
+- `client/tests/fixtures/schema-50.ts` measures the cost of `ExpandPath` for `tsc` (section 13, fact X6).
+
+#### Reading expanded rows
+
+A forward relation, through a join:
+
+```ts
+import { eq, useLiveQuery } from '@tanstack/react-db'
+import { authors, notes } from '../lib/db'
+
+const { data } = useLiveQuery((q) =>
+    q
+        .from({ note: notes })                                            // notes always fetch `author`
+        .join({ author: authors }, ({ note, author }) => eq(note.author, author.id), 'left')
+        .orderBy(({ note }) => note.title)
+        .select(({ note, author }) => ({ id: note.id, title: note.title, authorName: author?.name ?? null }))
+)
+// The join loads authors with `inArray(id, [...])`; the expansion covers it: no `sub` for notes/authors.
+```
+
+A back-relation, through an include:
+
+```ts
+import { eq, toArray, useLiveQuery } from '@tanstack/react-db'
+import { comments, notes } from '../lib/db'
+
+const { data } = useLiveQuery((q) =>
+    q
+        .from({ note: notes.fetchRelations('comments_via_note', 'comments_via_note.author') })
+        .where(({ note }) => eq(note.id, noteId))
+        .select(({ note }) => ({
+            id: note.id,
+            title: note.title,
+            // Correlate on the parent's id: the load `inArray(note, [noteId])` is covered by the back node.
+            comments: toArray(q.from({ comment: comments }).where(({ comment }) => eq(comment.note, note.id))),
+        }))
+)
+```
+
+## 8. Aggregates
+
+### 8.1 What TanStack DB does
+
+A live query with `groupBy` and aggregates (`count`, `sum`, `avg`, `min`, `max` in `query/builder/functions.ts`) runs on the client over the rows that the source collection holds (`query/compiler/group-by.ts`). `LoadSubsetOptions` carries no group and no aggregate (section 6.1). So a client-side count of an on-demand collection counts only the loaded rows. A Ferrobase aggregate is a separate collection whose rows the server computes.
+
+### 8.2 The request
+
+- `collection`: one collection address. `where`: a client filter, checked as a `sub`'s (`Collection::check_filter`): a field that has a read rule reads as null for a row where it is hidden (part 1b).
+- `groupBy`: 0 to `MAX_GROUP_FIELDS` (2) distinct fields. A group field is `id` or a field of kind text, enum, bool, int, date or relation. Not real (no exact equality worth a group), not json.
+- `measures`: 1 to `MAX_MEASURES` (8) of `{fn, field?, as}`:
+
+| `fn` | `field` | Kinds | Result |
+|---|---|---|---|
+| `count` | absent | — | The number of rows (int) |
+| `count` | present | any kind | The number of rows where the field is not null (int) |
+| `sum` | required | int, real | int for an int field, real for a real field; null when no value is not null |
+| `avg` | required | int, real | real; null when no value is not null |
+| `min`, `max` | required | id, text, enum, relation, int, real, date, bool | the kind of the field; null when no value is not null |
+
+- `as`: matches `^[a-z][A-Za-z0-9_]*$`, at most 64 bytes, unique among the measures, not a group field's name and not `key`.
+- **A2.** A field that has a read rule cannot be a measure's field or a group field: `invalid_aggregate` ("the field \"salary\" has a read rule: it cannot be aggregated"). This holds also when the rule is true for this user: the refusal does not depend on the user, so it tells nothing.
+- Every other problem (an unknown field, a kind that the table refuses, a measure without the `field` that its `fn` needs, a `"field": null`, no measures, too many, a bad or repeated `as`, a repeated group field) is `invalid_aggregate`, and the message names the field or the name.
+
+### 8.3 SQL
+
+```sql
+SELECT <g1>, <g2>, COUNT(*), COUNT(r."f"), SUM(r."f"), CAST(SUM(r."f") AS REAL) / COUNT(r."f"), AVG(r."f"),
+       MIN(r."f" COLLATE BINARY), MAX(r."f")
+FROM <source> AS r
+WHERE (<read rule>) AND (<filter>)
+GROUP BY <g1>, <g2>
+ORDER BY <g1> COLLATE BINARY ASC NULLS FIRST, <g2> ... ASC NULLS FIRST        -- text kinds collate BINARY
+LIMIT ?                                                                       -- MAX_GROUPS + 1
+```
+
+- The select list holds only the measures that the request names, in its order. `<gN>` is `r."<field>"`; `<source>` is the table or the masked derived table of `Collection::filter_sql` (a filter on a hidden field), as for a `sub`. The read rule's `exists` is the SQL of part 1b. All values are bound.
+- `avg` of an int field is `CAST(SUM(r."f") AS REAL) / COUNT(r."f")` (null when the count is 0), so its value is the exact integer sum divided once. `avg` of a real field is `AVG(r."f")`.
+- With no `groupBy` the statement has no `GROUP BY` and gives exactly one group, with the key `[]`: on no rows, `count` is 0 and every other measure is null. With `groupBy`, a group with no row does not exist: when its last row leaves, the group is deleted.
+- More than `MAX_GROUPS` (1000) groups is `too_many_groups`.
+- The rows, the groups and `seq` come from one read transaction.
+
+### 8.4 Numbers
+
+The goal: the server's value equals what a client computes over the same readable rows, and the in-memory model of the tests (section 12) computes it the same way.
+
+- `count`: exact.
+- `sum` of an int field: the exact integer sum. SQLite's `SUM` of integers is exact and raises "integer overflow" past 64 bits. A sum whose absolute value is above `MAX_INT` (2^53 − 1, the largest exact JavaScript integer, part 1a) or that overflows is `aggregate_overflow`, which names the measure: a refusal of the `agg`, or the end of a live aggregate (with `error`). The server never sends an integer that JavaScript cannot hold.
+- `sum` and `avg` of a real field: SQLite's result (its `SUM` of reals uses Kahan-Babuska-Neumaier summation, and the order of the rows is not defined). A client that adds the same numbers in another order can differ in the last bits. The tests compare these two with a relative tolerance of 1e-9; every other measure is compared exactly.
+- `avg` of an int field: `(exact sum as f64) / count`. The model computes the sum in i128 and divides once: equal.
+- `min` and `max`: text kinds by bytes (`COLLATE BINARY`), the order of every text comparison of 2a; numbers as numbers; a bool as 0 and 1 (`min` is false when any value is false), sent as a bool. Nulls are ignored.
+- A null group value is one group (SQL `GROUP BY` puts all nulls together); its key holds `null`.
+- A value goes on the wire as the scalar of its kind (`Scalar`): int as a JSON integer, real as a JSON number, text as a string, bool as a bool.
+
+### 8.5 Live aggregates (A4)
+
+- The connection keeps, for each live aggregate: the request, the groups that the client holds (key to values), `synced_seq` (the `seq` of the last query) and a flag **dirty**.
+- After a commit c with `c > synced_seq` that changes the aggregate's collection, or a dependency of it (`Schema::dependents_of`, for a read rule with `exists`), the aggregate becomes dirty. The connection does not query in the commit's step.
+- **Bound and rule.** A dirty aggregate runs again when `AGGREGATE_INTERVAL` (250 ms) has passed since its last query, never earlier. Commits that come meanwhile only keep it dirty. So one aggregate runs at most 4 queries a second, however many commits come, and a burst of commits costs one query at its end. Each query takes a permit of `FEED_QUERY_PERMITS`.
+- The connection's task loop waits on a timer for the earliest due dirty aggregate (beside the socket, the commits and the pending query). When it fires and the connection is not busy (2a: no pending query and no queued work), the task runs the due aggregates one by one, inline as part 1b's feed queries run, and sends one `aggChange` for each aggregate whose groups changed: `upserts` (new groups, and groups whose values changed), `deletes` (keys of groups that are gone), and `seq`, the number that the query read. An aggregate whose groups did not change sends nothing. `synced_seq` becomes that number; dirty clears.
+- `aggChange` frames are not tied to `commit` frames: a client does not wait for them to settle a write.
+- A live aggregate that passes `MAX_GROUPS` or overflows ends with an `error` (its id, `too_many_groups` or `aggregate_overflow`); a storage failure closes the connection, as in part 1b.
+- The interval is `Limits::aggregate_interval`; the binary has the hidden test flag `--aggregate-interval-ms <MS>` (0 or more; 0 runs a dirty aggregate at the first free turn of the loop).
+- Tests wait for an `aggChange` whose `seq` is at or above the number of the last write, never for a time.
+
+### 8.6 Limits of aggregates
+
+| Limit | Value | When it is passed |
+|---|---|---|
+| Group fields | `MAX_GROUP_FIELDS` 2 | `invalid_aggregate` |
+| Measures | `MAX_MEASURES` 8 | `invalid_aggregate` |
+| Groups | `MAX_GROUPS` 1000 | `too_many_groups` |
+| Aggregates on one connection | `MAX_AGGREGATES` 16; each also counts against `MAX_SUBSCRIPTIONS` (100) | `too_many_aggregates` (or `too_many_subscriptions`) |
+| Queries of one aggregate | one per `AGGREGATE_INTERVAL` (250 ms) | (a bound, not an error) |
+
+### 8.7 Reconnect
+
+An aggregate has no rows with `_seq`. After every reconnect the client sends `agg` again (no `since`), and the server answers with `aggSnapshot`. The client applies it as a diff (upsert the groups, delete the keys that are gone), so the screen does not flash. The cost is one query, at most 1000 groups.
+
+### 8.8 The client
+
+```ts
+import { createCollection, useLiveQuery } from '@tanstack/react-db'
+import { ferrobaseAggregate } from '@ferrobase/client'
+import { eq } from '@ferrobase/client/schema'
+
+const publicCount = createCollection(
+    ferrobaseAggregate({
+        connection,
+        package: 'notes',
+        collection: schema.notes,
+        where: (note) => eq(note.private, false),
+        measures: [{ fn: 'count', as: 'notes' }],
+    })
+)
+const { data } = useLiveQuery((q) => q.from({ c: publicCount }))
+// data[0] is { key: '[]', notes: 5 }
+
+const byOwner = createCollection(
+    ferrobaseAggregate({ connection, package: 'notes', collection: schema.notes, groupBy: ['owner'], measures: [{ fn: 'count', as: 'notes' }, { fn: 'max', field: 'title', as: 'last' }] })
+)
+// a row: { key: '["alice"]', owner: 'alice', notes: 3, last: 'c' }   (typed: owner: string, notes: number, last: string | null)
+```
+
+- `ferrobaseAggregate(options)` gives the options of a TanStack DB collection with `syncMode: 'eager'`: its sync sends `agg` at start, calls `markReady()` after the first `aggSnapshot`, and sends `unsub` at cleanup.
+- `where` is written with the Ferrobase filter builder of `@ferrobase/client/schema` (`eq`, `ne`, `lt`, `lte`, `gt`, `gte`, `and`, `or`, `not`, `inList`, `isNull`), over a typed row of the collection, and compiled by `compileFilter(handle, where)`. `user` and `exists` are refused at once with `unsupported_expression` (a client filter reads only the rows' fields, part 1b).
+- A row is `{ key, <group fields>, <measures> }`. `key` is `JSON.stringify(<key array>)` and is the collection's key. `AggregateRow<C, G, M>` infers the types: a group field has its row type (`InferRow<C>[K]`, which already includes `null` for a nullable field); `count` is `number`; `sum` and `avg` are `number | null`; `min` and `max` are the field's type or `null`.
+- The collection has no `onInsert`, `onUpdate` or `onDelete`: TanStack DB refuses every write to it (fact A-b, section 13).
+- An `error` for the `agg` after the first snapshot goes to the collection's `health.failureReason` (2a fact A); the groups stay. A refusal of the first `agg` puts the collection in status `error` through `fail(error)` (the collection is eager: its readiness waits for the first snapshot).
+
+## 9. The example app
+
+- **Aggregates (plan 2b-1).** The page shows "Public notes: N", an aggregate `count` of `notes/notes` where `private` is false. Browser test: Alice's page shows the count after her list shows the server's notes; Bob adds a public note; Alice's count rises by 1 without a reload; Bob makes it private; the count goes back.
+- **Expand (plan 2b-2).** The core `users` row is readable only by its own user and holds no name, so an expand of `notes.owner` gives other users nothing (E4). The example gets a collection `authors` in the `notes` package: `name: text({ required: true })`, `user: relation('users', { required: true, unique: true, onDelete: 'cascade' })`; read: everyone (`and()`); create, update and delete: `eq(author.user, user.id)`. `notes` gets `author: relation('authors', { onDelete: 'setNull' })`. The migration `0003_authors.sql` is written by `ferrobase migrate generate`. The page has a "Your name" field: it inserts or updates the user's author row (its id is the user id). A new note sets `author` to the user id when the user has an author row, else null. The notes collection has `alwaysFetchRelations: ['author']`, and the list shows "by <name>" through a join with `authors`.
+- Browser test (expand): Bob saves the name "Bob B." and adds a public note "hello"; Alice's list shows "hello" with "by Bob B."; Bob changes his name to "Robert"; Alice's row shows "by Robert" without a reload; the WebSocket log of Alice's page has no `sub` frame for `notes/authors` (the expansion covers the join).
+- Each browser test reads its baseline from the page only after the server's rows reached the page, and asserts no console error.
+
+## 10. Constants
+
+| Name | Value | Where |
+|---|---|---|
+| `PROTOCOL_VERSION` | 2 after plan 2b-1, 3 after plan 2b-2 (`MIN_PROTOCOL_VERSION` stays 1) | `ferrobase-sync` `protocol.rs`; `client/src/protocol.ts` |
+| `AGGREGATE_PROTOCOL`, `EXPAND_PROTOCOL` | 2, 3: the first version of each feature | `ferrobase-sync` `protocol.rs` |
+| `MAX_EXPAND_DEPTH` | 3 | `ferrobase-data` `expand.rs` |
+| `MAX_EXPAND_PATHS` | 16 | `ferrobase-data` `expand.rs` |
+| `MAX_BACK_RELATION_ROWS` | 1000 (`Limits::back_relation_rows`) | `ferrobase-data` `expand.rs`; `ferrobase-sync` `Limits` |
+| `MAX_GROUP_FIELDS` | 2 | `ferrobase-data` `aggregate.rs` |
+| `MAX_MEASURES` | 8 | `ferrobase-data` `aggregate.rs` |
+| `MAX_GROUPS` | 1000 | `ferrobase-data` `aggregate.rs` |
+| `MAX_MEASURE_NAME_BYTES` | 64 | `ferrobase-data` `aggregate.rs` |
+| `MAX_AGGREGATES` | 16 for each connection | `ferrobase-sync` `server.rs` |
+| `AGGREGATE_INTERVAL` | 250 ms (`Limits::aggregate_interval`; hidden flag `--aggregate-interval-ms`) | `ferrobase-sync` `limits.rs` |
+
+## 11. Error codes
+
+New server codes:
+
+| Code | Sent as | Meaning |
+|---|---|---|
+| `invalid_expand` | `error` with the sub's id | A path that section 6.2 refuses |
+| `invalid_aggregate` | `error` with the agg's id | A request that section 8.2 refuses |
+| `too_many_groups` | `error` with the agg's id | More than 1000 groups, at the snapshot or later (the aggregate ends) |
+| `aggregate_overflow` | `error` with the agg's id | An int `sum` outside ±(2^53 − 1), at the snapshot or later (the aggregate ends) |
+| `too_many_aggregates` | `error` with the agg's id | The connection holds 16 aggregates |
+
+`invalid_message` gains: `agg` below protocol 2; `expand` below protocol 3; an explicit `"expand": null`, `"groupBy": null` or `"measures": null`; an `agg` id that names a live `sub` or `agg`. `too_many_rows` gains: a node of more than 10 000 rows. New client code: `unregistered_collection` (an expand names a collection that is not registered with `createFerrobaseCollection` on this connection).
+
+## 12. Proof
+
+Each bullet becomes a test.
+
+**Aggregates (plan 2b-1):**
+
+- **Validation (Rust, `ferrobase-data`):** each cause of `invalid_aggregate` of section 8.2, one test each; A2 refuses a field with a read rule also for a user for whom the rule is true.
+- **Aggregate differential (Rust, proptest, 2000 cases):** random rows of a collection with every kind, nulls, a field read rule and a read rule; random users; random filters (also on the hidden field); random `groupBy` (0 to 2 fields) and measures. `Database::query_aggregate` equals a model in the test that reads `Database::query` for the user (the rows that the user may read, with the filter masked as part 1b says) and computes the groups in memory by section 8.4 (exact for all but real `sum` and `avg`, which use the tolerance). Int values near `MAX_INT` make `aggregate_overflow` in both. Keep the regression file.
+- **Fixed cases:** an empty collection with no `groupBy` gives one group `[]` with count 0 and nulls; with `groupBy`, no group; null group values make one group; `min` and `max` of text by bytes (`"B" < "a"`, `"é"` after `"z"`); `min` of a bool; `avg` of ints is the sum divided once; 1001 groups is `too_many_groups`; a dependent collection (`exists`) aggregates only the rows its rule allows.
+- **Protocol (Rust, `crates/ferrobase-sync/tests/aggregates.rs`):** the JSON of section 5 parses and serializes exactly; `agg` on a version-1 connection is `invalid_message`; a version-1 `hello` still gets `ready` with `protocol: 1`; `ready.protocol` is the `hello`'s version; an id shared with a `sub` is refused; the 17th aggregate is `too_many_aggregates`; `unsub` ends an aggregate and frees its place; insert, update and delete of rows give the right `aggChange` (upserts, deletes, a group that empties is deleted, no frame for a change that does not change a group); a change of a dependency of an `exists` rule changes the aggregate; the bound holds: with an interval of 1 hour, 1000 commits after the snapshot run no live query (`Hub::aggregate_queries()` stays 0 after the `commit` frame of the last one, then a `ping` and its `pong`), and with an interval of 0 the change comes (the test asserts counts, never a time); a sum that passes `MAX_INT` live ends the aggregate with `aggregate_overflow`.
+- **Aggregate property test (Rust, 300 cases, `aggregates_property.rs`):** random aggregates of several users, random batches of writes (also of an `exists` dependency), random disconnects and reconnects, with `aggregate_interval` 0. The wait is on events only: the `commit` frame of the last write; then `Hub::aggregates_settled()` (a test seam: it resolves when no aggregate of any connection is dirty or running); then a `ping`, whose `pong` comes after every frame that the server sent before it. Then each client's groups equal `Database::query_aggregate` for its user and the in-memory model.
+- **Client (vitest, real server):** `ferrobaseAggregate` shows the groups and their types; a write on another connection updates the count; a reconnect gives an `aggSnapshot` and the rows do not flash (no moment with no rows, recorded through the collection's change events); an insert into the aggregate collection throws; `compileFilter` refuses `user` and `exists`; `health.failureReason` shows an `aggregate_overflow` that ends a live aggregate.
+- **Browser:** section 9, aggregates.
+
+**Expand (plan 2b-2):**
+
+- **Paths (Rust, `ferrobase-data`):** `Schema::expand_plan` gives the nodes in breadth-first order with prefixes added and repeats removed; each cause of `invalid_expand` of section 6.2, one test each; a collection name with `_via_` splits at the last `_via_`; a back-relation from core into a package is refused.
+- **Snapshot differential (Rust, proptest, 1000 cases):** random rows of parents, targets and children, with field read rules on non-link fields, a dependent target, and a cap of 3; random users and paths of depth 1 to 3. `Database::query_expanded` equals a model in the test that walks the rows of `Database::query` for the user level by level (section 6.4: readable rows, projected, first `cap` children by id for each parent, capped parents marked).
+- **Live expand (Rust, protocol, `crates/ferrobase-sync/tests/expand.rs`):** with the frames asserted exactly: a parent's relation field moves from one target to another (a node `insert` and `delete`, the parent's `update` last); two parents share a target and one leaves (no `delete` until the second leaves); a target row changes (a node `update`); a target becomes hidden by a field rule change of the user's view (an `update` without the field) and by its read rule (`delete`); a child is added to and removed from a parent; a child moves between parents; a parent reaches the cap (`cap` with `capped: true`) and goes below it (`capped: false` and the missing child's `insert`); a dependent target changes visibility through its dependency; depth 3 (`comments_via_note.author`); frames of one commit come deepest first and the root last; a node that passes `MAX_SNAPSHOT_ROWS` ends the subscription with `too_many_rows`; `expand` below protocol 3 is `invalid_message`; a `sub` with `expand` and `since` gets a `snapshot`.
+- **Expand property test (Rust, the core proof, 500 cases, `crates/ferrobase-sync/tests/expand_property.rs`):** a test schema with parents (with a forward relation to a target that has a field read rule), children (a back-relation with `cascade`), a dependent target (`exists`), and a cap of 3. Model clients apply `snapshot` (with `expanded`), `change` (with and without `path`), `cap` and `commit` frames to one map for each holder (root and each node). Strategy: subscriptions with random filters, windows and paths of depth 1 to 3; batches of random writes by random users (parent link changes, child inserts and deletes, cascades, visibility changes through rules and through the `exists` dependency, hidden fields); disconnects at random points and reconnects. After the stream is idle (the `commit` of the last write), each holder of each model client equals a fresh evaluation: `Database::query_expanded` for that user, with the root's rows (or window). Each failure is a defect of the server: fix it, keep the regression file.
+- **Client unit (vitest):** `coverOf` finds `inArray(f, values)` and `eq(f, v)` alone and as a conjunct, and nothing with a limit, an offset or a cursor; a covered forward load and a covered back load send no `sub` and return `true`; a load with one value that is not a key, or a capped parent, sends a `sub`; loss of cover promotes the load to a `sub`; holders: a row held by two nodes leaves the target only after both release it; `unregistered_collection`; the demand key includes the expand list.
+- **Client (vitest, real server):** the two queries of section 7.6, "Reading expanded rows" against the real server: the authors and the comments show; the socket log has one `sub` (for `notes/notes`) and none for `notes/authors` or `notes/comments`; a parent's link change, a target's change and a child insert on another connection show in the live query; a reconnect gives a snapshot with `expanded` and no flash of the root or of a target; a promotion after the parent leaves keeps a second query's join correct.
+- **Types (vitest type tests):** `ExpandPath` of the example and of the test fixtures: forward, back, nested, a field with a read rule left out, an unknown path a type error; `tsc` time on `schema-50.ts` recorded.
+- **Browser:** section 9, expand.
+
+## 13. Risks, and what each plan's Task 1 must find out first
+
+1. **TanStack DB is a release candidate** (pin `1.0.0-rc.1.6`, as 2a). The facts below are tests, so an upgrade shows what changed.
+2. **Facts of plan 2b-1, Task 1** (each "Proved", "Refuted" or "Changed", with the file and line):
+   - A-a. `LoadSubsetOptions` has no group or aggregate, and a live query with `groupBy` and `count` over an on-demand Ferrobase collection loads rows with a plain `where` (recorded JSON).
+   - A-b. A collection with no `onInsert`, `onUpdate` and `onDelete` throws on `insert`, `update` and `delete`; the error class and message are recorded.
+   - A-c. With the bundled SQLite (`libsqlite3-sys` 0.35; its version is recorded): the message of an int `SUM` overflow; `SUM` of reals against a sum in id order on a fixed set (whether they differ); `MIN` and `MAX` of text with `COLLATE BINARY`; `MIN` of a bool column (an int); `GROUP BY` of nulls; an aggregate with no `GROUP BY` on no rows (one row).
+   - A-d. An eager collection whose sync calls `markReady()` after a first frame, and `fail(error)` before it: the status and `health` of each case.
+3. **Facts of plan 2b-2, Task 1:**
+   - X1. What `loadSubset` receives on the joined side for: a forward join (`notes` to `authors` on `note.author = author.id`); a back join (`notes` to `comments` on `comment.note = note.id`); an include `toArray(...)` correlated on `eq(comment.note, note.id)`, with and without an `orderBy` in the include; an include `materialize(... .findOne())`. Recorded JSON.
+   - X2. That core calls `loadSubset` also when every row is in the store, and that an answer `true` shows the rows from the store with no other load (`collection/subscription.ts` 1339-1470).
+   - X3. That a view `Object.create(collection)` with its own `id` and `subscribeChanges` works in `.from()`, and that the view's loads carry the subscription that its `subscribeChanges` returned (`options.subscription`); and what a load from inside `subscribeChanges` (before it returns) carries.
+   - X4. That a collection that no live query uses can be written from another collection's sync handler: `startSyncImmediate()` starts its sync synchronously (or when not, what it does), its `begin`/`write`/`commit` make rows that a later live query sees, and a `subscribeChanges` hold keeps it from cleanup after `gcTime` (fake timers).
+   - X5. The order of events when a frame writes the target first and the parent second (two store transactions): whether the join's demand for the new parent's key comes after the target's rows are in the store (so that the load is covered).
+   - X6. The `tsc` time of the example and of `client/tests/fixtures/schema-50.ts` with `ExpandPath` (before and after); a limit of TypeScript's instantiation depth would change section 7.6, "Types".
+   - X7. That the bundled SQLite runs the children query of section 6.4 (`ROW_NUMBER() OVER (PARTITION BY ...)`) on a STRICT table, and that `EXPLAIN QUERY PLAN` uses the index on the child field when it exists.
+   - X8. What core sends for a join over 150 distinct keys (one `inArray` of 150 values, or several), and so whether 2a's limit of 100 values meets an uncovered join (risk 6).
+4. **Cost of expand on the server.** The expansion keeps up to 10 000 ids for each node. A connection of 100 subscriptions, each with 16 paths, could keep many. `MAX_CONNECTION_ROWS` bounds the snapshot rows; Task 5 of plan 2b-2 measures the memory of one subscription with 3 nodes of 10 000 rows and records it.
+5. **Reconnect of expand subscriptions** is a snapshot. A large list with `alwaysFetchRelations` is sent in full after each reconnect (open decision 2).
+6. **The 100-value limit of `inArray`** (2a's `translateIn`). A join over more than 100 keys that no expansion covers fails with `unsupported_expression`, as in 2a today. Fact X8 says how often core sends such a load. A later part splits such a load into several subscriptions.
+7. **Real sums** can differ from a client's sum in the last bits (section 8.4, open decision 3).
+
+## 14. Decisions made in this spec
+
+| Decision | Reason |
+|---|---|
+| The server computes the expansion (option a), with in-memory steps and id queries after each commit | One round trip, the exact per-parent cap, rules on the server; the full re-query of 1b only where 1b needs it |
+| Each prefix of a path is a node; nodes are sent in breadth-first order and applied deepest first | pbtsdb files `a` for `a.b`; a parent reaches the client after what it points to |
+| A back-relation segment names a collection of the same package (core only from core) | A core collection cannot name a package's collection without the package; cross-package waits for sub-project 4 |
+| An expand through a field with a read rule is refused | The relation would tell the hidden value |
+| The cap of a back-relation is exact (first 1000 children by id) and live: a parent at the cap is read again | The client can then trust "complete" for every parent that is not capped |
+| A `sub` with `expand` takes a snapshot on reconnect | Its nodes depend on other rows, as a dependent collection's rows do |
+| `createFerrobaseCollection` registers a collection with its connection | A collection writes into another only through the other's sync; the adapter must find it by address |
+| A covered load returns `true` and holds a reference on the covering subset; it is promoted to a `sub` when it loses cover | The pbtsdb model of "served from the store", kept correct when the parent rows change |
+| Aggregates are server queries run again at most every 250 ms when dirty | A bound on the cost per aggregate under any commit rate; the result is exact at each run |
+| An int `sum` outside the safe range is an error | JavaScript cannot hold the exact value |
+| Aggregates count against `MAX_SUBSCRIPTIONS` and have their own limit of 16 | Each one can cost a query after any commit |
+| An aggregate's `where` uses the Ferrobase filter builder | A TanStack DB expression exists only inside a query; the filter builder is typed by the schema |
+| Each plan raises the protocol version (2, then 3) | 2a's rule: a client of the second plan meets a server of the first with `unsupported_protocol` |
+| The example gets an `authors` collection | The core `users` row is readable only by its user and has no name (section 9) |
+
+## 15. Open decisions for the owner
+
+1. **Protocol versions.** Two versions (2 for aggregates, 3 for expand), or one version 2 when both plans merge before any client ships. Recommendation: two versions; the cost is one constant, and no release order is assumed.
+2. **Reconnect of a `sub` with `expand`.** A snapshot (this spec), or a delta for the root and a snapshot of the nodes (one more statement on the server, and the root's link values read in the delta's transaction). Recommendation: the snapshot in 2b; measure on the owner's app, then decide.
+3. **Real `sum` and `avg`.** Allow them with SQLite's float result (this spec), or refuse a real field for `sum` and `avg`. Recommendation: allow; document the last-bit difference.
+4. **The example's schema.** Add the `authors` collection and the `notes.author` field (this spec), or test expand only in Rust and vitest fixtures. Recommendation: add them; the browser test of a live author name is the owner's acceptance case.
+5. **`createFerrobaseCollection`.** A new function that makes and registers the collection (this spec), or a `connection.register(collection)` call that the app makes after `createCollection`. Recommendation: the new function; it cannot be forgotten.
+
+## 16. Known limits
+
+- A row of a target collection can be absent for a moment when a covered load loses its cover (section 7.4), as 2a's known limit.
+- A `sub` with `expand` sends a full snapshot after each reconnect.
+- An aggregate lags its commits by at most `AGGREGATE_INTERVAL` plus the time of its query; its frames are not paired with `commit` frames.
+- Real sums can differ in the last bits from a client's sum.
+- A back-relation from a core collection into a package collection, and any expand across packages, is not possible.
+- A join over more than 100 keys that no expansion covers fails (2a).
