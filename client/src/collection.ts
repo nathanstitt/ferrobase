@@ -507,6 +507,8 @@ interface Subset {
     refs: number
     unsubscribe: () => void
     ready: Promise<void>
+    // Resolves `ready` with no rows: for a demand that ended before its first snapshot.
+    abandon: () => void
     // The first snapshot has come: an error now ends rows that the app holds.
     established: boolean
     // The server ended the subscription after its first snapshot with this error; its rows stay until
@@ -626,8 +628,9 @@ export function ferrobaseCollection<C extends CollectionHandle>(
                     const owner = String(nextOwner++)
                     // A refetch asks again: a new server subscription that no other load shares (fact E).
                     const key = loadOptions.refetch ? `${JSON.stringify(query)}#${owner}` : JSON.stringify(query)
+                    // A failed subset gets no more updates from the server: a new load does not join it.
                     const existing = subsets.get(key)
-                    if (existing) {
+                    if (existing && !existing.failure) {
                         existing.refs += 1
                         acquisitions.set(loadOptions, existing)
                         return existing.ready
@@ -649,6 +652,7 @@ export function ferrobaseCollection<C extends CollectionHandle>(
                         refs: 1,
                         unsubscribe: () => {},
                         ready,
+                        abandon: () => resolveReady(Promise.resolve()),
                         established: false,
                         failure: null,
                     }
@@ -669,8 +673,9 @@ export function ferrobaseCollection<C extends CollectionHandle>(
                         onError: (error) => {
                             if (!subset.established) {
                                 // A refusal of the first `sub`: the load rejects, and there are no rows.
-                                end(subset)
+                                // The rejection comes first, so that `end` cannot resolve the load.
                                 rejectReady(error)
+                                end(subset)
                                 return
                             }
                             // The server ended a subscription whose rows the app shows: nothing updates them
@@ -695,6 +700,12 @@ export function ferrobaseCollection<C extends CollectionHandle>(
                         subsets.delete(subset.key)
                     }
                     subset.unsubscribe()
+                    // A demand that ends before its first snapshot: core has stopped this acquisition and
+                    // ignores its result, but its promise must settle, or `isLoadingSubset` stays true.
+                    // The connection drops a late snapshot of the ended subscription, so no row is written.
+                    if (!subset.established) {
+                        subset.abandon()
+                    }
                     void apply(held.release(subset.owner))
                     // The demand for an ended subscription is gone: its failure leaves the collection's
                     // health. When no failure is left, the `failureReason` clears.

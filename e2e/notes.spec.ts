@@ -26,9 +26,10 @@ const openPage = async (browser: Browser, user: string): Promise<Opened> => {
     page.on('pageerror', (error) => errors.push(error.message))
     page.on('console', (message) => {
         if (message.type() === 'error') errors.push(message.text())
-        // TanStack DB warns in development when an ordered and limited query has no order index; the
-        // adapter turns on `autoIndex`, so this warning must never show.
-        if (message.type() === 'warning' && message.text().includes('requires an index')) errors.push(message.text())
+        // TanStack DB starts each of its own console messages with `[TanStack DB]` (for example "orderBy
+        // with limit requires an index", "Join requires an index", "Index suggestion"). The adapter must
+        // give core no reason for any of them, so each one fails the test, whatever its type.
+        else if (message.text().startsWith('[TanStack DB]')) errors.push(message.text())
     })
     await page.goto(`/?user=${user}`)
     await expect(page.getByTestId('notes-count')).toBeVisible()

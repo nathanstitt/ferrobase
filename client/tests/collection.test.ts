@@ -866,6 +866,87 @@ describe('ordered loads on a fake socket', () => {
         expect(() => a.unload(load)).not.toThrow()
     })
 
+    it('a new load whose equal demand has a failed subset does not join it: it sends its own sub', async () => {
+        const a = adapter()
+        const first = window5()
+        const sub = await liveWindow(a, first, 'e')
+        // The server ends the window after its first snapshot: the subset keeps its rows, and it has failed.
+        a.socket.receive({ t: 'error', code: 'too_many_rows', message: 'too many rows', id: sub.id })
+        const second = a.load(window5())
+        expect(a.subs()).toHaveLength(2)
+        const fresh = a.subs()[1]
+        a.socket.receive({ t: 'snapshot', sub: fresh?.id, rows: [titleRow('n1', 'a')], seq: 0, until: { value: 'e' } })
+        await second
+        // The end of the failed subset does not end the new one.
+        a.unload(first)
+        expect(a.unsubs()).toEqual([])
+    })
+
+    it('a load that is unloaded before its first snapshot settles: isLoadingSubset turns false, and a late snapshot writes no row', async () => {
+        const fakes = fakeSockets()
+        const connection = connect({ url: 'ws://fake/ws', userId: 'alice', webSocketFactory: fakes.factory })
+        connections.push(connection)
+        const socket = fakes.sockets[0]
+        if (!socket) throw new Error('no socket')
+        socket.fireOpen()
+        socket.receive(ready())
+        const notes = createCollection(ferrobaseCollection({ connection, package: 'notes', collection: schema.notes }))
+        const view = createLiveQueryCollection((q) => q.from({ note: notes }))
+        void view.preload()
+        await waitFor(() => socket.frames().some((frame) => frame.t === 'sub'), 'the sub frame')
+        const sub = socket.frames().find((frame) => frame.t === 'sub')
+        expect(notes.isLoadingSubset).toBe(true)
+        await view.cleanup()
+        await waitFor(() => socket.frames().some((frame) => frame.t === 'unsub'), 'the unsub frame')
+        socket.receive({ t: 'snapshot', sub: sub?.id, rows: [{ id: 'n1', title: 'a', private: false, owner: 'alice', _version: 1 }], seq: 0 })
+        await waitFor(() => !notes.isLoadingSubset, 'the abandoned load to settle')
+        expect(notes.size).toBe(0)
+    })
+
+    it('a query that joins a shared window after a delete inside it reaches the full limit: core asks for the missing row by a cursor load', async () => {
+        const fakes = fakeSockets()
+        const connection = connect({ url: 'ws://fake/ws', userId: 'alice', webSocketFactory: fakes.factory })
+        connections.push(connection)
+        const socket = fakes.sockets[0]
+        if (!socket) throw new Error('no socket')
+        socket.fireOpen()
+        socket.receive(ready())
+        const notes = createCollection(ferrobaseCollection({ connection, package: 'notes', collection: schema.notes }))
+        const window5 = () =>
+            createLiveQueryCollection((q) =>
+                q
+                    .from({ note: notes })
+                    .orderBy(({ note }) => note.title)
+                    .limit(5)
+            )
+        const titlesOf = (live: ReturnType<typeof window5>) => live.toArray.map((row) => row.title).join(' ')
+        const subs = () => socket.frames().filter((frame) => frame.t === 'sub') as unknown as { id: string; where: Expr | null; limit?: number }[]
+        const first = window5()
+        const second = window5()
+        const loading = Promise.all([first.preload(), second.preload()])
+        await waitFor(() => subs().length === 1, 'the window sub')
+        const shared = subs()[0]
+        socket.receive({ t: 'snapshot', sub: shared?.id, rows: ['a', 'b', 'c', 'd', 'e'].map((title) => titleRow(`n-${title}`, title)), seq: 1, until: { value: 'e' } })
+        await loading
+        expect([titlesOf(first), titlesOf(second)]).toEqual(['a b c d e', 'a b c d e'])
+        expect(subs()).toHaveLength(1)
+
+        // A delete inside the window: both queries start a repair (fact E). The repairs get no answer yet,
+        // so the old window stays live, with 4 rows.
+        socket.receive({ t: 'change', sub: shared?.id, seq: 2, event: 'delete', id: 'n-c' })
+        socket.receive({ t: 'commit', seq: 2 })
+        await waitFor(() => subs().length === 3, 'the two repair subs')
+        const third = window5()
+        void third.preload()
+        // The third query joins the old window (its 4 rows), and core asks for the missing row after its end.
+        await waitFor(() => subs().length === 4, 'the cursor sub of the third query')
+        const cursor = subs()[3]
+        expect(cursor?.where).toEqual({ gt: [{ field: 'title' }, { value: 'e' }] })
+        expect(cursor?.limit).toBe(1)
+        socket.receive({ t: 'snapshot', sub: cursor?.id, rows: [titleRow('n-f', 'f')], seq: 2, until: { value: 'f' } })
+        await waitFor(() => titlesOf(third) === 'a b d e f', `the third query to show "a b d e f" (it shows "${titlesOf(third)}")`)
+    })
+
     it('the collection options ask core for lexical text order and an eager BasicIndex', () => {
         const fakes = fakeSockets()
         const connection = connect({ url: 'ws://fake/ws', userId: 'alice', webSocketFactory: fakes.factory })

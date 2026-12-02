@@ -170,6 +170,44 @@ describe('ordered and limited live queries on the real server', () => {
         expect(measured).toEqual({ subs: 11, live: 1 })
     })
 
+    it('a shared window: two live queries hold one window; after deletes inside it each repairs, and a later query gets the full limit', async () => {
+        const bob = await writer(twentyNotes())
+        const { notes, view, shows, idle } = firstNotes(5)
+        const window5 = () =>
+            createLiveQueryCollection((q) =>
+                q
+                    .from({ note: notes })
+                    .orderBy(({ note }) => note.title)
+                    .limit(5)
+            )
+        const titlesOf = (live: ReturnType<typeof window5>) => live.toArray.map((row) => row.title).join(' ')
+        await view.preload()
+        await shows('a b c d e')
+        const second = window5()
+        await second.preload()
+        await idle()
+        // The second query joins the live window: no new sub.
+        expect(subFrames()).toHaveLength(1)
+        expect(titlesOf(second)).toBe('a b c d e')
+
+        for (const [id, expected] of [['n17', 'a b d e f'], ['n16', 'a b e f g']] as const) {
+            await bob.write([{ op: 'delete', collection: 'notes/notes', id }])
+            await shows(expected)
+            await waitFor(() => titlesOf(second) === expected, `the second query to show "${expected}" (it shows "${titlesOf(second)}")`)
+            await idle()
+        }
+        // Each query repairs its own window after each delete (fact E): 2 repairs each, all with limit 5.
+        // The shared window ends when both have released it; each query keeps its last repair.
+        expect({ subs: subFrames().length, live: liveSubs(), limits: subFrames().map((frame) => frame.limit) }).toEqual({ subs: 5, live: 2, limits: [5, 5, 5, 5, 5] })
+
+        const third = window5()
+        await third.preload()
+        await waitFor(() => titlesOf(third) === 'a b e f g', `the third query to show "a b e f g" (it shows "${titlesOf(third)}")`)
+        await idle()
+        expect(subFrames()).toHaveLength(6)
+        expect(subFrames().at(-1)?.limit).toBe(5)
+    })
+
     it('ties at the end: the window holds every row of the end value', async () => {
         const rows: Row[] = ['a', 'b', 'c', 'd', 'e', 'e', 'e', 'f'].map((title, index) => ({ id: `t${index}`, title, private: false, owner: 'bob' }))
         const bob = await writer(rows)
