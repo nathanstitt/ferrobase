@@ -15,8 +15,9 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 use crate::{
     capture::{Capture, load_columns, raw_id, table_names, to_changes},
-    expr::{Expr, ExprError},
+    expr::{Expr, ExprError, MAX_NODES},
     names::{CollectionName, RowId},
+    order::{Extent, OrderError, OrderTerm, OrderedSnapshot, WindowEnd, effective_filter},
     rule::{ROW_ALIAS, RowRule},
     scalar::{Row, Scalar, User, Value, value_problem},
     schema::{Collection, FieldType, Schema, SchemaError},
@@ -30,10 +31,11 @@ const READERS: usize = 4;
 /// it ends and the pool holds this many already, the reader is closed.
 const MAX_IDLE_READERS: usize = 8;
 
-/// The most rows that `Database::query` returns for a dependent collection (a read rule with
-/// `exists`); a larger result is `QueryError::TooManyRows`. The change feed of such a subscription
-/// keeps state for each row, so the limit protects the server. Other collections have no limit.
-pub const MAX_DEPENDENT_ROWS: usize = 10_000;
+/// The most rows of a snapshot: `Database::query` and `Database::query_ordered` refuse a larger result,
+/// of any collection, with `QueryError::TooManyRows`. Each takes at most one row more from SQLite, so
+/// a large result is never loaded whole. The change feed of a dependent subscription keeps state for each row, which
+/// this also bounds. An app that needs more rows pages with an order and a limit.
+pub const MAX_SNAPSHOT_ROWS: usize = 10_000;
 
 /// The most ids that `Database::query_ids` binds in one statement.
 const ID_CHUNK: usize = 500;
@@ -43,7 +45,8 @@ const ID_CHUNK: usize = 500;
 /// below SQLite's limit of 32 766 bound values.
 const MAX_QUERY_PARAMS: usize = 20_000;
 
-/// What a query reads and which rows it keeps: `Database::condition`.
+/// What a query reads, which rows it keeps and their order: `Database::condition`.
+#[derive(Clone)]
 struct Condition<'a> {
     definition: &'a Collection,
     /// What follows `FROM`, aliased [`ROW_ALIAS`].
@@ -52,6 +55,8 @@ struct Condition<'a> {
     sql: String,
     /// The values of the source, then of the condition.
     params: Vec<Scalar>,
+    /// The `ORDER BY` list: the order terms, then the id.
+    order_by: String,
 }
 
 /// The row before a change.
@@ -234,13 +239,16 @@ pub enum QueryError {
     /// The filter does not pass `Collection::check_filter` for the collection and the user.
     #[error("invalid filter: {0}")]
     InvalidExpression(ExprError),
-    /// The query of a dependent collection has more than `limit` rows (`MAX_DEPENDENT_ROWS`); the
-    /// client must narrow its filter.
-    #[error("the result has more than {limit} rows; a filter must narrow it")]
+    /// The query has more than `limit` rows (`MAX_SNAPSHOT_ROWS`); the client must narrow its filter
+    /// or page with an order and a limit.
+    #[error("the result has more than {limit} rows; a filter or a limit must narrow it")]
     TooManyRows {
         /// The most rows that a query can return.
         limit: usize,
     },
+    /// The order, the `limit` or the `until` value does not pass `Collection::check_order`.
+    #[error("invalid order: {0}")]
+    InvalidOrder(OrderError),
     /// SQLite failed; the text holds the cause.
     #[error("storage error: {0}")]
     Storage(String),
@@ -254,6 +262,7 @@ impl QueryError {
             QueryError::UnknownCollection(_) => "unknown_collection",
             QueryError::InvalidExpression(_) => "invalid_expression",
             QueryError::TooManyRows { .. } => "too_many_rows",
+            QueryError::InvalidOrder(_) => "invalid_order",
             QueryError::Storage(_) => "storage",
         }
     }
@@ -794,9 +803,14 @@ fn check_relations(conn: &Connection, name: &CollectionName, spec: &Collection, 
 }
 
 fn read_row(conn: &Connection, name: &CollectionName, spec: &Collection, id: &RowId) -> Result<Option<Row>, WriteError> {
-    let condition = format!("{ROW_ALIAS}.\"id\" = ?");
-    let rows =
-        select_rows(conn, name, spec, &plain_source(name), &condition, &[Scalar::Text(id.to_string())], None).map_err(write_storage)?;
+    let condition = Condition {
+        definition: spec,
+        source: plain_source(name),
+        sql: format!("{ROW_ALIAS}.\"id\" = ?"),
+        params: vec![Scalar::Text(id.to_string())],
+        order_by: format!("{ROW_ALIAS}.\"id\" COLLATE BINARY ASC"),
+    };
+    let rows = select_rows(conn, name, &condition, None).map_err(write_storage)?;
     Ok(rows.into_iter().next())
 }
 
@@ -1413,24 +1427,20 @@ fn plain_source(name: &CollectionName) -> String {
     format!("\"{}\" AS {ROW_ALIAS}", name.table())
 }
 
-/// The rows of `source` (the table of `name` or a derived table of it, aliased [`ROW_ALIAS`]) for
-/// which `condition` holds, ordered by `id` byte by byte, at most `limit` of them. `params` binds the
-/// source's values, then the condition's.
-fn select_rows(
-    conn: &Connection,
-    name: &CollectionName,
-    collection: &Collection,
-    source: &str,
-    condition: &str,
-    params: &[Scalar],
-    limit: Option<usize>,
-) -> Result<Vec<Row>, QueryError> {
+/// The rows of the condition's source (the table of `name` or a derived table of it, aliased
+/// [`ROW_ALIAS`]) for which its SQL holds, in its order, at most `limit` of them (a bound value).
+fn select_rows(conn: &Connection, name: &CollectionName, condition: &Condition<'_>, limit: Option<usize>) -> Result<Vec<Row>, QueryError> {
+    let Condition { definition: collection, source, sql, params, order_by } = condition;
     let columns: Vec<String> = collection.fields.keys().map(|f| format!("{ROW_ALIAS}.\"{f}\"")).collect();
-    let limit = limit.map(|limit| format!(" LIMIT {limit}")).unwrap_or_default();
-    let text = format!(
-        "SELECT {}, {ROW_ALIAS}.\"_version\" FROM {source} WHERE {condition} ORDER BY {ROW_ALIAS}.\"id\" COLLATE BINARY{limit}",
-        columns.join(", ")
-    );
+    let mut params = params.clone();
+    let limit = match limit {
+        Some(limit) => {
+            params.push(Scalar::Int(i64::try_from(limit).map_err(storage)?));
+            " LIMIT ?"
+        }
+        None => "",
+    };
+    let text = format!("SELECT {}, {ROW_ALIAS}.\"_version\" FROM {source} WHERE {sql} ORDER BY {order_by}{limit}", columns.join(", "));
     let mut statement = conn.prepare(&text).map_err(storage)?;
     let mut rows = statement.query(rusqlite::params_from_iter(params.iter())).map_err(storage)?;
     let mut out = Vec::new();
@@ -1446,6 +1456,38 @@ fn select_rows(
         out.push(row);
     }
     Ok(out)
+}
+
+/// The end value of a window of `limit` rows: the first-term value of the `limit`-th row in the total
+/// order of `condition` (its masked value for a field with a read rule), or an open window when fewer
+/// rows match. One row is read, at `OFFSET limit - 1`.
+///
+/// The statement orders by the first term alone. The other terms and the id only order the rows of
+/// one first-term value, so the `limit`-th first-term value is the same as in the total order. With an
+/// index on the field, SQLite then walks the index and stops after `limit` rows; the total order
+/// would sort the whole table.
+fn end_value(conn: &Connection, condition: &Condition<'_>, order: &[OrderTerm], limit: usize) -> Result<WindowEnd, QueryError> {
+    let Condition { definition, source, sql, params, .. } = condition;
+    let first = order.first().ok_or(QueryError::InvalidOrder(OrderError::NoTerms))?;
+    let field = definition
+        .fields
+        .get(&first.field)
+        .ok_or_else(|| QueryError::InvalidOrder(OrderError::UnknownField { field: first.field.clone() }))?;
+    let column = definition.order_column(&first.field);
+    let order_by = definition.order_terms(std::slice::from_ref(first)).join(", ");
+    let offset = i64::try_from(limit.saturating_sub(1)).map_err(storage)?;
+    let mut params = params.clone();
+    params.push(Scalar::Int(offset));
+    let text = format!("SELECT {column} FROM {source} WHERE {sql} ORDER BY {order_by} LIMIT 1 OFFSET ?");
+    let mut statement = conn.prepare(&text).map_err(storage)?;
+    let mut rows = statement.query(rusqlite::params_from_iter(params.iter())).map_err(storage)?;
+    let Some(raw) = rows.next().map_err(storage)? else {
+        return Ok(WindowEnd::Open);
+    };
+    let value = Value::from_stored(&field.field_type, raw.get_ref(0).map_err(storage)?)
+        .map_err(|e| QueryError::Storage(format!("field \"{}\": {}", first.field, chain_text(&e))))?;
+    let value = Scalar::try_from(&value).map_err(|e| QueryError::Storage(format!("field \"{}\": {e}", first.field)))?;
+    Ok(WindowEnd::Until(value))
 }
 
 /// The rows as `user` may see them (`Collection::project`). A collection with no field read rule gives
@@ -1563,43 +1605,58 @@ impl Database {
         result
     }
 
-    /// The source (what follows `FROM`, aliased [`ROW_ALIAS`]), and the read rule and the filter as one
-    /// condition over it, with the values of both in order; one code path for a pure rule and for a rule
-    /// with `exists`. The filter is masked here (`Collection::filter_sql`), so that no caller can let a
-    /// filter see a hidden value: each field with a read rule that it names is read from a derived table
-    /// that holds the masked value, so the field's rule is in the SQL once.
+    /// The collection's definition, or `UnknownCollection`.
+    fn definition(&self, collection: &CollectionName) -> Result<&Collection, QueryError> {
+        self.schema.collections.get(collection).ok_or_else(|| QueryError::UnknownCollection(collection.clone()))
+    }
+
+    /// The source (what follows `FROM`, aliased [`ROW_ALIAS`]), the read rule and the filter as one
+    /// condition over it, with the values of both in order, and the `ORDER BY` of `order` (the id order
+    /// when it is empty); one code path for a pure rule and for a rule with `exists`. The filter is
+    /// masked here (`Collection::query_sql`), so that no caller can let a filter see a hidden value: each
+    /// field with a read rule that the filter or the order names is read from a derived table that holds
+    /// the masked value, so the field's rule is in the SQL once. The caller checks the filter first.
     ///
     /// A query whose SQL would bind more than [`MAX_QUERY_PARAMS`] values is refused with
     /// `ExprError::FilterTooLarge`: `query_ids` binds at most [`ID_CHUNK`] ids more, and the total
     /// stays below SQLite's limit (32 766), so no legal filter gets a storage error.
-    fn condition(&self, user: &User, collection: &CollectionName, filter: Option<&Expr>) -> Result<Condition<'_>, QueryError> {
-        let definition = self.schema.collections.get(collection).ok_or_else(|| QueryError::UnknownCollection(collection.clone()))?;
-        if let Some(filter) = filter {
-            definition.check_filter(filter, user).map_err(QueryError::InvalidExpression)?;
-        }
-        let (mut sql, rule_params) = match &definition.rules.read {
+    fn condition<'a>(
+        &self,
+        definition: &'a Collection,
+        user: &User,
+        collection: &CollectionName,
+        filter: Option<&Expr>,
+        order: &[OrderTerm],
+    ) -> Result<Condition<'a>, QueryError> {
+        let (rule_sql, rule_params) = match &definition.rules.read {
             Some(rule) => rule.to_sql(&self.schema, collection, user),
             None => ("(0)".to_string(), Vec::new()),
         };
-        let mut source = plain_source(collection);
-        let mut params = Vec::new();
-        let mut filter_params = Vec::new();
-        if let Some(filter) = filter {
-            // `check_filter` passed, so the tree has the shape that `condition_sql` needs. The filter sees
-            // a field that is hidden from the user as null; the read rule above sees the real values.
-            let filter_sql = definition.filter_sql(&collection.table(), filter, user);
-            source = filter_sql.source;
-            params = filter_sql.source_params;
-            sql = format!("({sql}) AND ({})", filter_sql.condition);
-            filter_params = filter_sql.condition_params;
-        }
+        // The filter sees a field that is hidden from the user as null; the read rule sees the real values.
+        let query_sql = definition.query_sql(&collection.table(), filter, order, user);
+        let mut params = query_sql.source_params;
         params.extend(rule_params);
-        params.extend(filter_params);
+        params.extend(query_sql.condition_params);
         if params.len() > MAX_QUERY_PARAMS {
             tracing::debug!(collection = %collection, params = params.len(), limit = MAX_QUERY_PARAMS, "a filter is too large");
             return Err(QueryError::InvalidExpression(ExprError::FilterTooLarge { limit: MAX_QUERY_PARAMS }));
         }
-        Ok(Condition { definition, source, sql, params })
+        Ok(Condition {
+            definition,
+            source: query_sql.source,
+            sql: format!("({rule_sql}) AND ({})", query_sql.condition),
+            params,
+            order_by: query_sql.order_by,
+        })
+    }
+
+    /// `condition` for a client filter, in id order, after `Collection::check_filter`.
+    fn checked_condition(&self, user: &User, collection: &CollectionName, filter: Option<&Expr>) -> Result<Condition<'_>, QueryError> {
+        let definition = self.definition(collection)?;
+        if let Some(filter) = filter {
+            definition.check_filter(filter, user).map_err(QueryError::InvalidExpression)?;
+        }
+        self.condition(definition, user, collection, filter, &[])
     }
 
     /// The rows of `collection` that the read rule lets `user` see and that match `filter`, with the
@@ -1610,24 +1667,85 @@ impl Database {
     ///
     /// # Errors
     ///
-    /// An unknown collection, a filter that `Collection::check_filter` refuses, more than [`MAX_DEPENDENT_ROWS`] rows
-    /// of a dependent collection (`QueryError::TooManyRows`), or a SQLite failure.
+    /// An unknown collection, a filter that `Collection::check_filter` refuses, more than
+    /// [`MAX_SNAPSHOT_ROWS`] rows (`QueryError::TooManyRows`), or a SQLite failure.
     pub fn query(&self, user: &User, collection: &CollectionName, filter: Option<&Expr>) -> Result<Snapshot, QueryError> {
-        let Condition { definition, source, sql: condition, params } = self.condition(user, collection, filter)?;
+        let condition = self.checked_condition(user, collection, filter)?;
         let dependent = self.schema.is_dependent(collection);
-        // One row more than the limit tells a full result from a result that is too large.
-        let limit = dependent.then_some(MAX_DEPENDENT_ROWS + 1);
         let snapshot = self.with_reader(|conn| {
             // The first read of the transaction fixes its snapshot; the rows come from the same one.
             let seq = read_seq(conn)?;
-            let rows = select_rows(conn, collection, definition, &source, &condition, &params, limit)?;
-            Ok(Snapshot { rows: projected(definition, user, rows), seq })
+            // One row more than the limit tells a full result from a result that is too large.
+            let rows = select_rows(conn, collection, &condition, Some(MAX_SNAPSHOT_ROWS + 1))?;
+            Ok(Snapshot { rows: projected(condition.definition, user, rows), seq })
         })?;
-        if dependent && snapshot.rows.len() > MAX_DEPENDENT_ROWS {
-            tracing::debug!(collection = %collection, dependent, limit = MAX_DEPENDENT_ROWS, "a query has too many rows");
-            return Err(QueryError::TooManyRows { limit: MAX_DEPENDENT_ROWS });
+        if snapshot.rows.len() > MAX_SNAPSHOT_ROWS {
+            tracing::debug!(collection = %collection, dependent, limit = MAX_SNAPSHOT_ROWS, "a query has too many rows");
+            return Err(QueryError::TooManyRows { limit: MAX_SNAPSHOT_ROWS });
         }
         tracing::debug!(collection = %collection, dependent, rows = snapshot.rows.len(), seq = snapshot.seq, "query");
+        Ok(snapshot)
+    }
+
+    /// The window of an ordered query (spec section 6): the rows of `query`, in the order of `order`
+    /// (then `id`), from the start of the order through the window's end value of the first term, ties
+    /// included. The end value is the first-term value of the `limit`-th row for [`Extent::Limit`] (an
+    /// open window when fewer rows match), the given value for [`Extent::Until`], and none for
+    /// [`Extent::All`]. A field with a read rule orders, and bounds the window, by its masked value: a
+    /// hidden value is null. The end value, the rows and `seq` come from one read transaction.
+    ///
+    /// Two statements: the end value (`LIMIT 1 OFFSET limit - 1`, ordered by the first term), then the
+    /// rows of the filter AND [`crate::window_range`] of the end value, in the order, at most
+    /// [`MAX_SNAPSHOT_ROWS`] + 1 of them. The second reads the tie with the window: no second pass.
+    ///
+    /// # Errors
+    ///
+    /// An unknown collection; a filter that `Collection::check_filter` refuses, or that with the range
+    /// of a window would pass the node limit of a tree or the bound-value budget
+    /// (`QueryError::InvalidExpression`); an order that `Collection::check_order` refuses
+    /// (`QueryError::InvalidOrder`); more than [`MAX_SNAPSHOT_ROWS`] rows (`QueryError::TooManyRows`); or a
+    /// SQLite failure.
+    pub fn query_ordered(
+        &self,
+        user: &User,
+        collection: &CollectionName,
+        filter: Option<&Expr>,
+        order: &[OrderTerm],
+        extent: &Extent,
+    ) -> Result<OrderedSnapshot, QueryError> {
+        let definition = self.definition(collection)?;
+        if let Some(filter) = filter {
+            definition.check_filter(filter, user).map_err(QueryError::InvalidExpression)?;
+        }
+        definition.check_order(order, extent, user).map_err(QueryError::InvalidOrder)?;
+        // The largest window filter: a range with a value. Its tree must stay within the node limit (an
+        // in-memory evaluation of a larger tree is false), and its SQL within the bound-value budget.
+        let widest = effective_filter(filter, order, &WindowEnd::Until(Scalar::Int(0)));
+        if widest.as_ref().is_some_and(|tree| tree.node_count() > MAX_NODES) {
+            return Err(QueryError::InvalidExpression(ExprError::TooLarge));
+        }
+        self.condition(definition, user, collection, widest.as_ref(), order)?;
+        let base = self.condition(definition, user, collection, filter, order)?;
+        let snapshot = self.with_reader(|conn| {
+            // The first read of the transaction fixes its snapshot; both statements read the same one.
+            let seq = read_seq(conn)?;
+            let end = match extent {
+                Extent::All => WindowEnd::Open,
+                Extent::Until(value) => WindowEnd::Until(value.clone()),
+                Extent::Limit(limit) => end_value(conn, &base, order, *limit)?,
+            };
+            let window = effective_filter(filter, order, &end);
+            let condition = self.condition(definition, user, collection, window.as_ref(), order)?;
+            let rows = select_rows(conn, collection, &condition, Some(MAX_SNAPSHOT_ROWS + 1))?;
+            Ok(OrderedSnapshot { rows: projected(definition, user, rows), seq, end })
+        })?;
+        let dependent = self.schema.is_dependent(collection);
+        let open = snapshot.end == WindowEnd::Open;
+        if snapshot.rows.len() > MAX_SNAPSHOT_ROWS {
+            tracing::debug!(collection = %collection, dependent, open, limit = MAX_SNAPSHOT_ROWS, "an ordered query has too many rows");
+            return Err(QueryError::TooManyRows { limit: MAX_SNAPSHOT_ROWS });
+        }
+        tracing::debug!(collection = %collection, dependent, terms = order.len(), open, rows = snapshot.rows.len(), seq = snapshot.seq, "ordered query");
         Ok(snapshot)
     }
 
@@ -1647,7 +1765,7 @@ impl Database {
         filter: Option<&Expr>,
         ids: &[RowId],
     ) -> Result<Snapshot, QueryError> {
-        let Condition { definition, source, sql: condition, params } = self.condition(user, collection, filter)?;
+        let condition = self.checked_condition(user, collection, filter)?;
         // Sorted by bytes, as the rows are: the chunks' rows then follow each other in id order.
         let unique: Vec<&RowId> = ids.iter().collect::<BTreeSet<_>>().into_iter().collect();
         let snapshot = self.with_reader(|conn| {
@@ -1656,12 +1774,12 @@ impl Database {
             let mut rows = Vec::new();
             for chunk in unique.chunks(ID_CHUNK) {
                 let marks = vec!["?"; chunk.len()].join(", ");
-                let chunk_condition = format!("({condition}) AND {ROW_ALIAS}.\"id\" IN ({marks})");
-                let mut chunk_params = params.clone();
-                chunk_params.extend(chunk.iter().map(|id| Scalar::Text(id.to_string())));
-                rows.extend(select_rows(conn, collection, definition, &source, &chunk_condition, &chunk_params, None)?);
+                let mut chunk_condition =
+                    Condition { sql: format!("({}) AND {ROW_ALIAS}.\"id\" IN ({marks})", condition.sql), ..condition.clone() };
+                chunk_condition.params.extend(chunk.iter().map(|id| Scalar::Text(id.to_string())));
+                rows.extend(select_rows(conn, collection, &chunk_condition, None)?);
             }
-            Ok(Snapshot { rows: projected(definition, user, rows), seq })
+            Ok(Snapshot { rows: projected(condition.definition, user, rows), seq })
         })?;
         let dependent = self.schema.is_dependent(collection);
         tracing::debug!(collection = %collection, dependent, ids = unique.len(), rows = snapshot.rows.len(), seq = snapshot.seq, "id query");

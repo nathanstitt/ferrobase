@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc c433ffc081604f1722f20074023a6d1fe19f3ad69aafebea0d4c5f8afebac8e9 # shrinks to Case { data: Data { rows: [("e\u{301}", [Text(""), Int(0), Real(-1.5), Null, Int(-8640000000000000), Text("a"), Text("p1"), Text("alice"), Int(0)]), ("r17", [Text(""), Int(0), Real(-1.5), Bool(false), Int(-8640000000000000), Text("a"), Text("p1"), Text("alice"), Int(0)])] }, filter: None, order: [OrderTerm { field: "b", direction: Desc, nulls: First }], limit: 1 }
+cc e89a50604722b5fcd2691296ac59fd91be683959333d61df291f557da3dcf0af # shrinks to Case { data: Data { rows: [("z1", [Text(""), Int(9007199254740991), Real(-1.5), Bool(false), Int(-8640000000000000), Text("a"), Text("p1"), Text("alice"), Int(0)]), ("r12", [Text(""), Int(0), Real(-1.5), Bool(false), Int(-8640000000000000), Text("a"), Text("p1"), Text("alice"), Int(1)])] }, filter: None, order: [OrderTerm { field: "h", direction: Asc, nulls: Last }], limit: 1 }

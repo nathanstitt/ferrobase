@@ -28,7 +28,7 @@ use axum::{
     routing::get,
 };
 use ferrobase_data::{
-    CollectionName, Commit, Database, Expr, MAX_DEPENDENT_ROWS, Op, QueryError, RowId, Snapshot, User, UserId, Value, WriteKey,
+    CollectionName, Commit, Database, Expr, MAX_SNAPSHOT_ROWS, Op, QueryError, RowId, Snapshot, User, UserId, Value, WriteKey,
 };
 use sha2::{Digest, Sha256};
 use tokio::sync::{
@@ -310,7 +310,7 @@ enum Tracking {
     InMemory { masked_filter: Option<Expr> },
     /// A dependent collection: the rows are queried again after each commit that can change them.
     /// `sent` holds the id of each row that the client holds, with the `fingerprint` of the row as
-    /// sent; `MAX_DEPENDENT_ROWS` bounds it.
+    /// sent; `MAX_SNAPSHOT_ROWS` bounds it.
     Queried { sent: BTreeMap<RowId, u64> },
 }
 
@@ -779,7 +779,7 @@ struct Query<'a> {
 ///
 /// # Errors
 ///
-/// `Ended` when the query fails, or when the subscription would hold more than `MAX_DEPENDENT_ROWS`
+/// `Ended` when the query fails, or when the subscription would hold more than `MAX_SNAPSHOT_ROWS`
 /// rows (`too_many_rows`; no frame of this diff goes out then). A `storage` failure is also logged; the caller then closes the connection.
 async fn follow(
     query: Query<'_>,
@@ -827,8 +827,8 @@ async fn follow(
     };
     let counts = diff(definition, sub, seq, sent, snapshot.rows, scope.as_ref(), &mut frames);
     // An id query has no row limit: rows that enter one by one can take the subscription past it.
-    if sent.len() > MAX_DEPENDENT_ROWS {
-        let failure = QueryError::TooManyRows { limit: MAX_DEPENDENT_ROWS };
+    if sent.len() > MAX_SNAPSHOT_ROWS {
+        let failure = QueryError::TooManyRows { limit: MAX_SNAPSHOT_ROWS };
         return Err(end_with(query.collection, kind, failure.code(), failure.to_string()));
     }
     out.extend(frames);

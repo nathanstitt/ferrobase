@@ -8,7 +8,7 @@ use std::{
 };
 
 use ferrobase_data::{
-    CollectionName, Database, Expr, MAX_DEPENDENT_ROWS, Op, Options, PackageName, QueryError, Row, RowId, Schema, Snapshot, User, Value,
+    CollectionName, Database, Expr, MAX_SNAPSHOT_ROWS, Op, Options, PackageName, QueryError, Row, RowId, Schema, Snapshot, User, Value,
 };
 use proptest::{
     prelude::*,
@@ -360,7 +360,7 @@ fn many_notes(count: usize) -> Data {
 
 #[test]
 fn a_dependent_query_gives_at_most_ten_thousand_rows_and_refuses_more_with_too_many_rows() {
-    assert_eq!(MAX_DEPENDENT_ROWS, 10_000);
+    assert_eq!(MAX_SNAPSHOT_ROWS, 10_000);
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
     let u0 = user("u0");
@@ -379,8 +379,9 @@ fn a_dependent_query_gives_at_most_ten_thousand_rows_and_refuses_more_with_too_m
     assert_eq!(db.query_ids(&u0, &notes(), None, &ids).unwrap().rows.len(), 10_001);
 }
 
+/// The limit holds for every collection (spec 2a, section 6): also one whose read rule has no `exists`.
 #[test]
-fn a_collection_whose_read_rule_has_no_exists_has_no_row_limit() {
+fn a_collection_whose_read_rule_has_no_exists_has_the_same_row_limit() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
     let data = Data {
@@ -389,7 +390,7 @@ fn a_collection_whose_read_rule_has_no_exists_has_no_row_limit() {
         notes: vec![],
     };
     load(&db, &data);
-    assert_eq!(db.query(&user("u0"), &members(), None).unwrap().rows.len(), 10_001);
+    assert_eq!(db.query(&user("u0"), &members(), None).unwrap_err(), QueryError::TooManyRows { limit: 10_000 });
 }
 
 // ---- Consistency: rows and seq come from one read transaction ----

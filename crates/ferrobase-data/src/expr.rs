@@ -221,8 +221,9 @@ fn compare_numbers(a: &Scalar, b: &Scalar) -> Option<Ordering> {
     }
 }
 
-/// `None` when the two values are of different kinds or one is null.
-fn compare(a: &Scalar, b: &Scalar) -> Option<Ordering> {
+/// `None` when the two values are of different kinds or one is null. Text compares by UTF-8 bytes
+/// (SQLite's `BINARY`); numbers by value. The one comparison of the filters and of the order.
+pub(crate) fn compare(a: &Scalar, b: &Scalar) -> Option<Ordering> {
     match (kind(a), kind(b)) {
         (Kind::Number, Kind::Number) => compare_numbers(a, b),
         (Kind::Text, Kind::Text) => match (a, b) {
