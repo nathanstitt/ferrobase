@@ -5,7 +5,7 @@
 //! term, ties included. The other terms and `id` only order the rows. The live window is the
 //! subscription's filter AND [`window_range`] of the end value, so the change feed needs nothing else.
 //!
-//! One order everywhere: the SQL `ORDER BY` of `Collection::query_sql` and [`compare_rows`] give the
+//! One order everywhere: the SQL `ORDER BY` of a query and [`compare_rows`] give the
 //! same order (the order differential test proves it), and it is the order of TanStack DB with
 //! `stringSort: 'lexical'`, except for one accepted difference in text (see [`compare_rows`]).
 use std::cmp::Ordering;
@@ -99,6 +99,35 @@ impl Window {
             WindowEnd::Open => Extent::All,
             WindowEnd::Until(value) => Extent::Until(value.clone()),
         }
+    }
+}
+
+/// An order that `Collection::check_order` accepted: the only form in which order terms reach the SQL
+/// text of a query (`Collection::query_sql`). Each term names `id` or a field of the collection's
+/// validated schema, so its quoted name is safe in SQL text. Only `Collection::checked_order` makes one
+/// with terms; [`CheckedOrder::ID`] has none (the id order).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CheckedOrder<'a> {
+    terms: &'a [OrderTerm],
+}
+
+impl<'a> CheckedOrder<'a> {
+    /// No order term: the rows come in id order.
+    pub(crate) const ID: CheckedOrder<'static> = CheckedOrder { terms: &[] };
+
+    /// The terms.
+    pub(crate) fn terms(self) -> &'a [OrderTerm] {
+        self.terms
+    }
+
+    /// The first term, if there is one.
+    pub(crate) fn first(self) -> Option<&'a OrderTerm> {
+        self.terms.first()
+    }
+
+    /// The first term alone, as a checked order (none for the id order).
+    pub(crate) fn first_term(self) -> CheckedOrder<'a> {
+        CheckedOrder { terms: self.terms.get(..1).unwrap_or_default() }
     }
 }
 
@@ -318,5 +347,11 @@ impl Collection {
                 _ => Err(OrderError::UntilKind { field: first.field.clone() }),
             },
         }
+    }
+
+    /// `check_order`, and the order in the form that the SQL of a query takes (`CheckedOrder`).
+    pub(crate) fn checked_order<'a>(&self, order: &'a [OrderTerm], extent: &Extent, user: &User) -> Result<CheckedOrder<'a>, OrderError> {
+        self.check_order(order, extent, user)?;
+        Ok(CheckedOrder { terms: order })
     }
 }

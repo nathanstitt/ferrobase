@@ -141,10 +141,10 @@ A `sub` with `orderBy` is an ordered subscription. Its rows are a **window**: th
 ### SQL
 
 ```sql
--- 1. The end value of a window with limit L: one row, the L-th in the total order.
+-- 1. The end value of a window with limit L: the first-term value of the L-th row.
 SELECT <first term column> FROM <source> AS r
 WHERE (<read rule>) AND (<filter>)
-ORDER BY <term 1>, <term 2>, r."id" COLLATE BINARY ASC
+ORDER BY <term 1>
 LIMIT 1 OFFSET ?                                          -- L - 1
 
 -- 2. The rows of the window: the filter with the range of the end value (none for an open window).
@@ -155,6 +155,7 @@ LIMIT ?                                                   -- MAX_SNAPSHOT_ROWS +
 ```
 
 - `<source>` is the table, or the derived table of `Collection::filter_sql` when a filter or an order term names a field with a read rule; the order terms then read the masked columns.
+- Query 1 orders by the first term only. This is correct because the other terms and `id` only change the order of rows that have the same first-term value, so the first-term value of the L-th row is the same as in the total order; with an index on the field, SQLite then walks the index and stops at row L, where the total order would sort the whole table.
 - Both queries and `seq` run in one read transaction, as every snapshot does.
 - More than `MAX_SNAPSHOT_ROWS` rows (a large tie at the end, or a large open window) is `too_many_rows`.
 

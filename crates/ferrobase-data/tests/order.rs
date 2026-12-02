@@ -517,27 +517,74 @@ fn a_filter_that_the_range_would_take_past_the_node_limit_is_refused() {
     assert_eq!(error, QueryError::InvalidExpression(ExprError::TooLarge));
     let window = db.query_ordered(&alice(), &items(), Some(&filter(82)), &[asc_last("title")], &Extent::Limit(2)).unwrap();
     assert_eq!(ids(&window.rows), ["i1", "i2"]);
+    // An open extent adds no range: a filter at the node limit passes, as in `query`.
+    let all = db.query_ordered(&alice(), &items(), Some(&filter(85)), &[asc_last("title")], &Extent::All).unwrap();
+    assert_eq!(all.rows.len(), 6);
+    let error = db.query_ordered(&alice(), &items(), Some(&filter(85)), &[asc_last("title")], &Extent::Until(Scalar::Text("b".into())));
+    assert_eq!(error.unwrap_err(), QueryError::InvalidExpression(ExprError::TooLarge));
+    // A live window: the range of an end value counts, an open window has none.
+    let until = Window { order: vec![asc_last("title")], end: WindowEnd::Until(Scalar::Text("b".into())) };
+    assert_eq!(
+        db.query_window(&alice(), &items(), Some(&filter(85)), &until).unwrap_err(),
+        QueryError::InvalidExpression(ExprError::TooLarge)
+    );
+    let open = Window { order: vec![asc_last("title")], end: WindowEnd::Open };
+    assert_eq!(db.query_window(&alice(), &items(), Some(&filter(85)), &open).unwrap().rows.len(), 6);
 }
 
-// ---- The SQL ----
+// ---- The comparator against literal orders ----
 
+/// `compare_rows` and the SQL of `query_ordered` against orders written out by hand, not against each
+/// other: text by UTF-8 bytes (`"" < "B" < "a" < "b" < "e\u{301}" < "z" < "é"`), enum and relation
+/// values as text, numbers, booleans and dates, each with null first and last.
 #[test]
-fn the_order_by_has_binary_text_explicit_nulls_and_the_id_last() {
-    let schema = schema();
-    let items = &schema.collections[&items()];
-    let order = [term("title", Direction::Desc, Nulls::First), asc_last("rank"), term("secret", Direction::Asc, Nulls::First)];
-    let sql = items.query_sql("app_items", None, &order, &alice());
-    assert_eq!(
-        sql.order_by,
-        r#"r."title" COLLATE BINARY DESC NULLS FIRST, r."rank" ASC NULLS LAST, r."__m_secret" ASC NULLS FIRST, r."id" COLLATE BINARY ASC"#
-    );
-    assert!(sql.source.contains(r#"AS "__m_secret""#), "{}", sql.source);
-    assert_eq!(sql.condition, "(1)");
-    let plain = items.query_sql("app_items", None, &[asc_last("state")], &alice());
-    assert_eq!(plain.order_by, r#"r."state" COLLATE BINARY ASC NULLS LAST, r."id" COLLATE BINARY ASC"#);
-    assert_eq!(plain.source, r#""app_items" AS r"#);
-    let id_only = items.query_sql("app_items", None, &[term("id", Direction::Desc, Nulls::Last)], &alice());
-    assert_eq!(id_only.order_by, r#"r."id" COLLATE BINARY DESC NULLS LAST, r."id" COLLATE BINARY ASC"#);
+fn the_comparator_and_the_sql_give_the_literal_orders() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let parent = |id: &str| Op::Insert { collection: name("parents"), row: row(&[("id", text(id))]) };
+    db.write(&alice(), vec![parent("P"), parent("p"), parent("p1"), parent("q")]).unwrap();
+    let texts = ["", "B", "a", "b", "e\u{301}", "z", "\u{e9}"];
+    // Each case: the field, and its values in their literal ascending order (null comes in by the term).
+    let cases: Vec<(&str, Vec<Value>)> = vec![
+        ("title", texts.iter().map(|t| text(t)).collect()),
+        ("state", ["a", "b", "c"].map(text).to_vec()),
+        ("parent", ["P", "p", "p1", "q"].map(text).to_vec()),
+        ("rank", [-5, 0, 3, 40].map(Value::Int).to_vec()),
+        ("score", [-1e300, -0.5, 0.25, 1e300].map(Value::Real).to_vec()),
+        ("done", vec![Value::Bool(false), Value::Bool(true)]),
+        ("due", [-86_400_000, 0, 1_700_000_000_000].map(Value::Int).to_vec()),
+    ];
+    for (field, values) in cases {
+        // Ids in reverse of the value order, so that the id tie-break cannot give the right answer.
+        let id = |index: usize| format!("{field}{:02}", 50 - index);
+        let null = format!("{field}99");
+        let item_row =
+            |id: &str, value: Value| row(&[("id", text(id)), (field, value), ("owner", text("alice")), ("secret", Value::Int(0))]);
+        let mut rows: Vec<Row> = values.iter().enumerate().map(|(index, value)| item_row(&id(index), value.clone())).collect();
+        rows.push(item_row(&null, Value::Null));
+        let ascending: Vec<String> = (0..values.len()).map(id).collect();
+        db.write(&alice(), rows.iter().map(|row| Op::Insert { collection: items(), row: row.clone() }).collect()).unwrap();
+        let only = expr(json!({ "in": [{ "field": "id" }, rows.iter().map(|row| json!({ "value": row["id"] })).collect::<Vec<_>>()] }));
+        for (direction, nulls) in
+            [(Direction::Asc, Nulls::First), (Direction::Asc, Nulls::Last), (Direction::Desc, Nulls::First), (Direction::Desc, Nulls::Last)]
+        {
+            let mut expected = ascending.clone();
+            if direction == Direction::Desc {
+                expected.reverse();
+            }
+            match nulls {
+                Nulls::First => expected.insert(0, null.clone()),
+                Nulls::Last => expected.push(null.clone()),
+            }
+            let order = [term(field, direction, nulls)];
+            let mut sorted = rows.clone();
+            sorted.reverse();
+            sorted.sort_by(|a, b| compare_rows(&order, a, b));
+            assert_eq!(ids(&sorted), expected, "compare_rows {field} {direction:?} {nulls:?}");
+            let window = db.query_ordered(&alice(), &items(), Some(&only), &order, &Extent::All).unwrap();
+            assert_eq!(ids(&window.rows), expected, "SQL {field} {direction:?} {nulls:?}");
+        }
+    }
 }
 
 // ---- The in-memory order, and the one known difference from JavaScript ----
@@ -580,46 +627,6 @@ fn text_orders_by_code_point_which_differs_from_utf16_above_u_ffff() {
     let db = open(dir.path());
     db.write(&alice(), vec![item("e", Some(emoji), 0, "alice", 0), item("p", Some(private_use), 0, "alice", 0)]).unwrap();
     assert_eq!(ids(&ordered(&db, &alice(), &[asc_last("title")], &Extent::All).rows), ["p", "e"]);
-}
-
-/// The plans of the two statements of a window (the shapes of `end_value` and `select_rows`). With an
-/// index on the first term's field, the end value walks the index and stops at the `limit`-th row,
-/// and the window searches the index for its range: neither reads the whole table. A field with no
-/// index scans the table once in each statement.
-#[test]
-fn a_window_on_an_indexed_field_reads_the_index_and_not_the_whole_table() {
-    let conn = rusqlite::Connection::open_in_memory().unwrap();
-    conn.execute_batch(&support::ddl(&schema())).unwrap();
-    conn.execute_batch(r#"CREATE INDEX "ix_app_items:title" ON "app_items" ("title");"#).unwrap();
-    let schema = schema();
-    let items = &schema.collections[&items()];
-    let plan = |text: String, params: Vec<Scalar>| -> Vec<String> {
-        let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {text}")).unwrap();
-        statement.query_map(rusqlite::params_from_iter(params.iter()), |r| r.get::<_, String>(3)).unwrap().map(Result::unwrap).collect()
-    };
-    let plans = |field: &str, value: Scalar| {
-        let order = [asc_last(field)];
-        let base = items.query_sql("app_items", None, &order, &alice());
-        let first = base.order_by.split(", ").next().unwrap().to_string();
-        let end = plan(
-            format!("SELECT r.\"{field}\" FROM {} WHERE (1) AND ({}) ORDER BY {first} LIMIT 1 OFFSET ?", base.source, base.condition),
-            vec![Scalar::Int(4)],
-        );
-        let range = effective_filter(None, &order, &WindowEnd::Until(value)).unwrap();
-        let window = items.query_sql("app_items", Some(&range), &order, &alice());
-        let params = [window.condition_params, vec![Scalar::Int(10_001)]].concat();
-        let rows = plan(
-            format!("SELECT r.\"id\" FROM {} WHERE (1) AND ({}) ORDER BY {} LIMIT ?", window.source, window.condition, window.order_by),
-            params,
-        );
-        (end, rows)
-    };
-    let (end, rows) = plans("title", Scalar::Text("m".into()));
-    assert_eq!(end, [r#"SCAN r USING COVERING INDEX ix_app_items:title"#], "{end:?}");
-    assert!(rows[0].starts_with(r#"SEARCH r USING INDEX ix_app_items:title (title<?)"#), "{rows:?}");
-    let (end, rows) = plans("rank", Scalar::Int(5));
-    assert_eq!(end, ["SCAN r", "USE TEMP B-TREE FOR ORDER BY"]);
-    assert_eq!(rows, ["SCAN r", "USE TEMP B-TREE FOR ORDER BY"]);
 }
 
 // ---- Duplicate terms ----

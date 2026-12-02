@@ -17,7 +17,7 @@ use crate::{
     capture::{Capture, load_columns, raw_id, table_names, to_changes},
     expr::{Expr, ExprError, MAX_NODES},
     names::{CollectionName, RowId},
-    order::{Extent, OrderError, OrderTerm, OrderedSnapshot, Window, WindowEnd, effective_filter},
+    order::{CheckedOrder, Extent, OrderError, OrderTerm, OrderedSnapshot, Window, WindowEnd, effective_filter},
     rule::{ROW_ALIAS, RowRule},
     scalar::{Row, Scalar, User, Value, value_problem},
     schema::{Collection, FieldType, Schema, SchemaError},
@@ -1429,7 +1429,9 @@ fn plain_source(name: &CollectionName) -> String {
 
 /// The rows of the condition's source (the table of `name` or a derived table of it, aliased
 /// [`ROW_ALIAS`]) for which its SQL holds, in its order, at most `limit` of them (a bound value).
-fn select_rows(conn: &Connection, name: &CollectionName, condition: &Condition<'_>, limit: Option<usize>) -> Result<Vec<Row>, QueryError> {
+/// The statement of `select_rows` and its bound values: the columns of the collection and `_version`,
+/// the condition, its order, and `LIMIT ?` (a bound value) when there is a limit.
+fn select_statement(condition: &Condition<'_>, limit: Option<usize>) -> Result<(String, Vec<Scalar>), QueryError> {
     let Condition { definition: collection, source, sql, params, order_by } = condition;
     let columns: Vec<String> = collection.fields.keys().map(|f| format!("{ROW_ALIAS}.\"{f}\"")).collect();
     let mut params = params.clone();
@@ -1440,7 +1442,12 @@ fn select_rows(conn: &Connection, name: &CollectionName, condition: &Condition<'
         }
         None => "",
     };
-    let text = format!("SELECT {}, {ROW_ALIAS}.\"_version\" FROM {source} WHERE {sql} ORDER BY {order_by}{limit}", columns.join(", "));
+    Ok((format!("SELECT {}, {ROW_ALIAS}.\"_version\" FROM {source} WHERE {sql} ORDER BY {order_by}{limit}", columns.join(", ")), params))
+}
+
+fn select_rows(conn: &Connection, name: &CollectionName, condition: &Condition<'_>, limit: Option<usize>) -> Result<Vec<Row>, QueryError> {
+    let collection = condition.definition;
+    let (text, params) = select_statement(condition, limit)?;
     let mut statement = conn.prepare(&text).map_err(storage)?;
     let mut rows = statement.query(rusqlite::params_from_iter(params.iter())).map_err(storage)?;
     let mut out = Vec::new();
@@ -1466,19 +1473,14 @@ fn select_rows(conn: &Connection, name: &CollectionName, condition: &Condition<'
 /// one first-term value, so the `limit`-th first-term value is the same as in the total order. With an
 /// index on the field, SQLite then walks the index and stops after `limit` rows; the total order
 /// would sort the whole table.
-fn end_value(conn: &Connection, condition: &Condition<'_>, order: &[OrderTerm], limit: usize) -> Result<WindowEnd, QueryError> {
-    let Condition { definition, source, sql, params, .. } = condition;
+fn end_value(conn: &Connection, condition: &Condition<'_>, order: CheckedOrder<'_>, limit: usize) -> Result<WindowEnd, QueryError> {
     let first = order.first().ok_or(QueryError::InvalidOrder(OrderError::NoTerms))?;
-    let field = definition
+    let field = condition
+        .definition
         .fields
         .get(&first.field)
         .ok_or_else(|| QueryError::InvalidOrder(OrderError::UnknownField { field: first.field.clone() }))?;
-    let column = definition.order_column(&first.field);
-    let order_by = definition.order_terms(std::slice::from_ref(first)).join(", ");
-    let offset = i64::try_from(limit.saturating_sub(1)).map_err(storage)?;
-    let mut params = params.clone();
-    params.push(Scalar::Int(offset));
-    let text = format!("SELECT {column} FROM {source} WHERE {sql} ORDER BY {order_by} LIMIT 1 OFFSET ?");
+    let (text, params) = end_value_statement(condition, order, limit)?;
     let mut statement = conn.prepare(&text).map_err(storage)?;
     let mut rows = statement.query(rusqlite::params_from_iter(params.iter())).map_err(storage)?;
     let Some(raw) = rows.next().map_err(storage)? else {
@@ -1488,6 +1490,20 @@ fn end_value(conn: &Connection, condition: &Condition<'_>, order: &[OrderTerm], 
         .map_err(|e| QueryError::Storage(format!("field \"{}\": {}", first.field, chain_text(&e))))?;
     let value = Scalar::try_from(&value).map_err(|e| QueryError::Storage(format!("field \"{}\": {e}", first.field)))?;
     Ok(WindowEnd::Until(value))
+}
+
+/// The statement of `end_value` and its bound values: the first term's column (masked for a field with a
+/// read rule) of the row at `OFFSET limit - 1` (a bound value), ordered by the first term alone. An order
+/// with no term gives an empty column list, which `end_value` never runs.
+fn end_value_statement(condition: &Condition<'_>, order: CheckedOrder<'_>, limit: usize) -> Result<(String, Vec<Scalar>), QueryError> {
+    let Condition { definition, source, sql, params, .. } = condition;
+    let first = order.first_term();
+    let column = first.first().map_or_else(String::new, |term| definition.order_column(&term.field));
+    let order_by = definition.order_terms(first).join(", ");
+    let offset = i64::try_from(limit.saturating_sub(1)).map_err(storage)?;
+    let mut params = params.clone();
+    params.push(Scalar::Int(offset));
+    Ok((format!("SELECT {column} FROM {source} WHERE {sql} ORDER BY {order_by} LIMIT 1 OFFSET ?"), params))
 }
 
 /// The rows as `user` may see them (`Collection::project`). A collection with no field read rule gives
@@ -1626,7 +1642,7 @@ impl Database {
         user: &User,
         collection: &CollectionName,
         filter: Option<&Expr>,
-        order: &[OrderTerm],
+        order: CheckedOrder<'_>,
     ) -> Result<Condition<'a>, QueryError> {
         let (rule_sql, rule_params) = match &definition.rules.read {
             Some(rule) => rule.to_sql(&self.schema, collection, user),
@@ -1666,7 +1682,7 @@ impl Database {
             definition.check_filter(filter, user).map_err(QueryError::InvalidExpression)?;
         }
         let Some(window) = window else {
-            return self.condition(definition, user, collection, filter, &[]);
+            return self.condition(definition, user, collection, filter, CheckedOrder::ID);
         };
         definition.check_order(&window.order, &window.extent(), user).map_err(QueryError::InvalidOrder)?;
         let combined = effective_filter(filter, &window.order, &window.end);
@@ -1674,7 +1690,7 @@ impl Database {
         if combined.as_ref().is_some_and(|tree| tree.node_count() > MAX_NODES) {
             return Err(QueryError::InvalidExpression(ExprError::TooLarge));
         }
-        self.condition(definition, user, collection, combined.as_ref(), &[])
+        self.condition(definition, user, collection, combined.as_ref(), CheckedOrder::ID)
     }
 
     /// The rows of `collection` that the read rule lets `user` see and that match `filter`, with the
@@ -1753,9 +1769,9 @@ impl Database {
     ///
     /// # Errors
     ///
-    /// An unknown collection; a filter that `Collection::check_filter` refuses, or that with the range
-    /// of a window would pass the node limit of a tree or the bound-value budget
-    /// (`QueryError::InvalidExpression`); an order that `Collection::check_order` refuses
+    /// An unknown collection; a filter that `Collection::check_filter` refuses, or, for a `Limit` or an
+    /// `Until` (which can add a range; `All` never does), that with the range of a window would pass the
+    /// node limit of a tree or the bound-value budget (`QueryError::InvalidExpression`); an order that `Collection::check_order` refuses
     /// (`QueryError::InvalidOrder`); more than [`MAX_SNAPSHOT_ROWS`] rows (`QueryError::TooManyRows`); or a
     /// SQLite failure.
     pub fn query_ordered(
@@ -1770,14 +1786,17 @@ impl Database {
         if let Some(filter) = filter {
             definition.check_filter(filter, user).map_err(QueryError::InvalidExpression)?;
         }
-        definition.check_order(order, extent, user).map_err(QueryError::InvalidOrder)?;
-        // The largest window filter: a range with a value. Its tree must stay within the node limit (an
-        // in-memory evaluation of a larger tree is false), and its SQL within the bound-value budget.
-        let widest = effective_filter(filter, order, &WindowEnd::Until(Scalar::Int(0)));
-        if widest.as_ref().is_some_and(|tree| tree.node_count() > MAX_NODES) {
-            return Err(QueryError::InvalidExpression(ExprError::TooLarge));
+        let order = definition.checked_order(order, extent, user).map_err(QueryError::InvalidOrder)?;
+        // A `Limit` or an `Until` can add a range to the filter; `All` never does. With a range, the
+        // largest window filter (a range with a value) must stay within the node limit (an in-memory
+        // evaluation of a larger tree is false), and its SQL within the bound-value budget.
+        if !matches!(extent, Extent::All) {
+            let widest = effective_filter(filter, order.terms(), &WindowEnd::Until(Scalar::Int(0)));
+            if widest.as_ref().is_some_and(|tree| tree.node_count() > MAX_NODES) {
+                return Err(QueryError::InvalidExpression(ExprError::TooLarge));
+            }
+            self.condition(definition, user, collection, widest.as_ref(), order)?;
         }
-        self.condition(definition, user, collection, widest.as_ref(), order)?;
         let base = self.condition(definition, user, collection, filter, order)?;
         let snapshot = self.with_reader(|conn| {
             // The first read of the transaction fixes its snapshot; both statements read the same one.
@@ -1787,7 +1806,7 @@ impl Database {
                 Extent::Until(value) => WindowEnd::Until(value.clone()),
                 Extent::Limit(limit) => end_value(conn, &base, order, *limit)?,
             };
-            let window = effective_filter(filter, order, &end);
+            let window = effective_filter(filter, order.terms(), &end);
             let condition = self.condition(definition, user, collection, window.as_ref(), order)?;
             let rows = select_rows(conn, collection, &condition, Some(MAX_SNAPSHOT_ROWS + 1))?;
             Ok(OrderedSnapshot { rows: projected(definition, user, rows), seq, end })
@@ -1798,7 +1817,7 @@ impl Database {
             tracing::debug!(collection = %collection, dependent, open, limit = MAX_SNAPSHOT_ROWS, "an ordered query has too many rows");
             return Err(QueryError::TooManyRows { limit: MAX_SNAPSHOT_ROWS });
         }
-        tracing::debug!(collection = %collection, dependent, terms = order.len(), open, rows = snapshot.rows.len(), seq = snapshot.seq, "ordered query");
+        tracing::debug!(collection = %collection, dependent, terms = order.terms().len(), open, rows = snapshot.rows.len(), seq = snapshot.seq, "ordered query");
         Ok(snapshot)
     }
 
@@ -2065,5 +2084,99 @@ mod tests {
             assert_eq!(error.code(), code, "{sql}: {error}");
             assert!(error.to_string().contains(text), "{sql}: {error}");
         }
+    }
+
+    /// `items`: an indexed `title`, an unindexed `rank`, an enum `state`, and `secret`, readable by the
+    /// row's owner. Its table in the canonical form of the migration generator, with the index on `title`.
+    const WINDOW_SCHEMA: &str = r#"{"formatVersion":2,"collections":{"items":{
+        "fields":{
+            "title":{"type":"text","required":false},
+            "rank":{"type":"int","required":false},
+            "state":{"type":"enum","values":["a","b"],"required":false},
+            "owner":{"type":"text","required":true},
+            "secret":{"type":"int","required":false,"read":{"eq":[{"field":"owner"},{"user":"id"}]}}},
+        "indexes":[{"fields":["title"],"unique":false}],
+        "rules":{"read":{"and":[]},"create":{"and":[]},"update":{"and":[]},"delete":{"and":[]}}}}}"#;
+
+    const WINDOW_DDL: &str = r#"CREATE TABLE "app_items" ("id" TEXT PRIMARY KEY, "owner" TEXT NOT NULL,
+        "rank" INTEGER CHECK ("rank" BETWEEN -9007199254740991 AND 9007199254740991), "secret" INTEGER CHECK ("secret" BETWEEN -9007199254740991 AND 9007199254740991),
+        "state" TEXT CHECK ("state" IN ('a', 'b')), "title" TEXT, "_version" INTEGER NOT NULL DEFAULT 1, "_seq" INTEGER NOT NULL DEFAULT 0) STRICT;
+        CREATE INDEX "ix_app_items:_seq" ON "app_items" ("_seq");
+        CREATE INDEX "ix_app_items:title" ON "app_items" ("title");"#;
+
+    fn window_schema() -> Schema {
+        Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), WINDOW_SCHEMA).unwrap()
+    }
+
+    fn asc_last(field: &str) -> OrderTerm {
+        OrderTerm { field: field.into(), direction: crate::Direction::Asc, nulls: crate::Nulls::Last }
+    }
+
+    fn member() -> User {
+        User { id: "alice".into(), role: "member".into() }
+    }
+
+    #[test]
+    fn the_order_by_has_binary_text_explicit_nulls_and_the_id_last() {
+        let schema = window_schema();
+        let items = &schema.collections[&CollectionName::parse("app/items").unwrap()];
+        let checked = |order: &[OrderTerm]| -> crate::FilterSql {
+            let order = items.checked_order(order, &Extent::All, &member()).unwrap();
+            items.query_sql("app_items", None, order, &member())
+        };
+        let desc_first = |field: &str| OrderTerm { field: field.into(), direction: crate::Direction::Desc, nulls: crate::Nulls::First };
+        let asc_first = |field: &str| OrderTerm { field: field.into(), direction: crate::Direction::Asc, nulls: crate::Nulls::First };
+        let sql = checked(&[desc_first("title"), asc_last("rank"), asc_first("secret")]);
+        assert_eq!(
+            sql.order_by,
+            r#"r."title" COLLATE BINARY DESC NULLS FIRST, r."rank" ASC NULLS LAST, r."__m_secret" ASC NULLS FIRST, r."id" COLLATE BINARY ASC"#
+        );
+        assert!(sql.source.contains(r#"AS "__m_secret""#), "{}", sql.source);
+        assert_eq!(sql.condition, "(1)");
+        let plain = checked(&[asc_last("state")]);
+        assert_eq!(plain.order_by, r#"r."state" COLLATE BINARY ASC NULLS LAST, r."id" COLLATE BINARY ASC"#);
+        assert_eq!(plain.source, r#""app_items" AS r"#);
+        let id_only = checked(&[OrderTerm { field: "id".into(), direction: crate::Direction::Desc, nulls: crate::Nulls::Last }]);
+        assert_eq!(id_only.order_by, r#"r."id" COLLATE BINARY DESC NULLS LAST, r."id" COLLATE BINARY ASC"#);
+        assert_eq!(items.query_sql("app_items", None, CheckedOrder::ID, &member()).order_by, r#"r."id" COLLATE BINARY ASC"#);
+    }
+
+    /// The plans of the two statements of a window, from the statement texts that `end_value` and
+    /// `select_rows` run (`end_value_statement`, `select_statement`) over the conditions that
+    /// `query_ordered` builds. With an index on the first term's field, the end value walks the index and
+    /// stops at the `limit`-th row, and the window searches the index for its range: neither reads the
+    /// whole table. A field with no index scans the table once in each statement.
+    #[test]
+    fn a_window_on_an_indexed_field_reads_the_index_and_not_the_whole_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path(), window_schema(), Options::default()).unwrap();
+        db.with_writer(|conn| conn.execute_batch(WINDOW_DDL)).unwrap().unwrap();
+        let name = CollectionName::parse("app/items").unwrap();
+        let definition = db.definition(&name).unwrap();
+        let explain = |text: &str, params: &[Scalar]| -> Vec<String> {
+            db.with_reader(|conn| {
+                let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {text}")).map_err(storage)?;
+                let rows = statement.query_map(rusqlite::params_from_iter(params.iter()), |r| r.get::<_, String>(3)).map_err(storage)?;
+                rows.collect::<Result<Vec<_>, _>>().map_err(storage)
+            })
+            .unwrap()
+        };
+        let plans = |field: &str, value: Scalar| {
+            let terms = [asc_last(field)];
+            let order = definition.checked_order(&terms, &Extent::Limit(5), &member()).unwrap();
+            let base = db.condition(definition, &member(), &name, None, order).unwrap();
+            let (text, params) = end_value_statement(&base, order, 5).unwrap();
+            let end = explain(&text, &params);
+            let range = effective_filter(None, order.terms(), &WindowEnd::Until(value));
+            let window = db.condition(definition, &member(), &name, range.as_ref(), order).unwrap();
+            let (text, params) = select_statement(&window, Some(MAX_SNAPSHOT_ROWS + 1)).unwrap();
+            (end, explain(&text, &params))
+        };
+        let (end, rows) = plans("title", Scalar::Text("m".into()));
+        assert_eq!(end, [r#"SCAN r USING COVERING INDEX ix_app_items:title"#], "{end:?}");
+        assert!(rows[0].starts_with(r#"SEARCH r USING INDEX ix_app_items:title (title<?)"#), "{rows:?}");
+        let (end, rows) = plans("rank", Scalar::Int(5));
+        assert_eq!(end, ["SCAN r", "USE TEMP B-TREE FOR ORDER BY"]);
+        assert_eq!(rows, ["SCAN r", "USE TEMP B-TREE FOR ORDER BY"]);
     }
 }

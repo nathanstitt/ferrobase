@@ -8,7 +8,7 @@ use crate::{
     database::normalize_value,
     expr::{Columns, Expr, ExprError, Sql},
     names::{CollectionName, NameError, PackageName, short_name_ok},
-    order::{Direction, Nulls, OrderTerm},
+    order::{CheckedOrder, Direction, Nulls},
     rule::{ROW_ALIAS, RowRule, parse_field_rule, parse_row_rule},
     scalar::{Row, Scalar, User, Value, value_problem},
 };
@@ -368,7 +368,7 @@ impl Collection {
     /// with `source_params` bound before the condition's.
     #[must_use]
     pub fn filter_sql(&self, table: &str, filter: &Expr, user: &User) -> FilterSql {
-        self.query_sql(table, Some(filter), &[], user)
+        self.query_sql(table, Some(filter), CheckedOrder::ID, user)
     }
 
     /// The SQL that an ordered query runs: [`Collection::filter_sql`] for the filter (its condition is
@@ -376,12 +376,12 @@ impl Collection {
     /// read rule, and `order_by`: each term as `<column> [COLLATE BINARY] ASC|DESC NULLS FIRST|LAST`,
     /// then `r."id" COLLATE BINARY ASC`. A text kind (`text`, `enum`, `relation`, `id`) gets
     /// `COLLATE BINARY`; a field with a read rule orders by its masked column, so a hidden value sorts as
-    /// null. Give it a filter that `check_filter` accepted (or a window's filter built from one) and an
-    /// order that `check_order` accepted.
-    #[must_use]
-    pub fn query_sql(&self, table: &str, filter: Option<&Expr>, order: &[OrderTerm], user: &User) -> FilterSql {
+    /// null. Give it a filter that `check_filter` accepted (or a window's filter built from one); the
+    /// order is checked by its type (`CheckedOrder`, made by `check_order`), so no unchecked term reaches
+    /// the SQL text.
+    pub(crate) fn query_sql(&self, table: &str, filter: Option<&Expr>, order: CheckedOrder<'_>, user: &User) -> FilterSql {
         let mut names: BTreeSet<&str> = filter.map(Expr::row_fields).unwrap_or_default();
-        names.extend(order.iter().map(|term| term.field.as_str()));
+        names.extend(order.terms().iter().map(|term| term.field.as_str()));
         let masked: Vec<(&str, &Expr)> = names.into_iter().filter_map(|name| Some((name, self.fields.get(name)?.read.as_ref()?))).collect();
         let order_by = self.order_by(order);
         let condition_of = |filter: Option<&Expr>| match filter {
@@ -430,7 +430,7 @@ impl Collection {
     }
 
     /// The `ORDER BY` list of `query_sql`: the terms, then the id.
-    fn order_by(&self, order: &[OrderTerm]) -> String {
+    fn order_by(&self, order: CheckedOrder<'_>) -> String {
         let mut terms = self.order_terms(order);
         terms.push(format!("{ROW_ALIAS}.\"id\" COLLATE BINARY ASC"));
         terms.join(", ")
@@ -438,8 +438,9 @@ impl Collection {
 
     /// The SQL of each order term, over the source of `query_sql`. SQLite puts nulls first in an
     /// ascending order and last in a descending one; each term states its nulls, so the default never decides.
-    pub(crate) fn order_terms(&self, order: &[OrderTerm]) -> Vec<String> {
+    pub(crate) fn order_terms(&self, order: CheckedOrder<'_>) -> Vec<String> {
         order
+            .terms()
             .iter()
             .map(|term| {
                 let text = self
