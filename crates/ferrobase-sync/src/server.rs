@@ -13,7 +13,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     sync::{
         Arc, Mutex, MutexGuard, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -104,6 +104,15 @@ pub const MAX_CONNECTION_ROWS: usize = 100_000;
 /// waits for a permit is slower; its commits wait in its channel, which `COMMIT_BUFFER` bounds.
 pub const FEED_QUERY_PERMITS: usize = 4;
 
+/// The most queries of `sub` (a snapshot, an ordered window or a delta) that run at once, over all
+/// connections of a hub. A `sub` takes a permit before its query and gives it back after; a `sub` that
+/// finds none waits, in the order of arrival (a tokio semaphore is fair). Without this bound, the clients
+/// of a restarted server that reconnect in the same instant would each open a read transaction, and these
+/// also hold back the checkpoints of the WAL. The permits are not those of `FEED_QUERY_PERMITS`: a feed query
+/// and a `sub` do not wait for each other. A connection whose `sub` waits handles nothing else while it
+/// waits; its commits wait in its channel, which `COMMIT_BUFFER` bounds.
+pub const SUB_QUERY_PERMITS: usize = 8;
+
 /// What the hub keeps for one connection.
 struct Feed {
     commits: mpsc::Sender<Arc<Commit>>,
@@ -137,6 +146,39 @@ pub struct Hub {
     counters: Arc<Counters>,
     /// The permits of the change-feed queries: `FEED_QUERY_PERMITS`, or the count given to `with_limits`.
     feed_permits: Arc<Semaphore>,
+    /// The permits of the queries of `sub`: `SUB_QUERY_PERMITS`, or the count given to `with_sub_queries`.
+    sub_permits: Arc<Semaphore>,
+}
+
+/// How many queries of `sub` wait for a permit, run now, and ran at once at most, for tests and diagnostics.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SubQueries {
+    /// The `sub` frames that wait for a permit.
+    pub waiting: usize,
+    /// The queries that run now.
+    pub running: usize,
+    /// The most queries that ever ran at once.
+    pub peak: usize,
+}
+
+/// Counts one thing up for as long as it lives, on every way out (also a dropped future or a panic).
+struct Tally {
+    counters: Arc<Counters>,
+    count: fn(&Counters) -> &AtomicUsize,
+}
+
+impl Tally {
+    fn new(counters: &Arc<Counters>, count: fn(&Counters) -> &AtomicUsize) -> Tally {
+        count(counters).fetch_add(1, Ordering::Relaxed);
+        Tally { counters: counters.clone(), count }
+    }
+}
+
+impl Drop for Tally {
+    fn drop(&mut self) {
+        (self.count)(&self.counters).fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// The counters behind `FeedCounts`.
@@ -147,6 +189,9 @@ struct Counters {
     partly_ahead_reads: AtomicU64,
     /// The highest commit number that `on_commit` has seen.
     latest_commit: AtomicU64,
+    sub_waiting: AtomicUsize,
+    sub_running: AtomicUsize,
+    sub_peak: AtomicUsize,
 }
 
 /// What the change feed of dependent subscriptions did, summed over all connections of a hub, for
@@ -186,6 +231,19 @@ impl Hub {
     /// When `commits` is 0, at the first `hello`. When `feed_queries` is 0, no change-feed query ever
     /// runs: give at least 1.
     pub fn with_limits(commits: usize, feed_queries: usize) -> Arc<Hub> {
+        Hub::build(commits, feed_queries, SUB_QUERY_PERMITS)
+    }
+
+    /// A hub whose queries of `sub` run at most `sub_queries` at a time. `new` uses `SUB_QUERY_PERMITS`.
+    ///
+    /// # Panics
+    ///
+    /// When `sub_queries` is 0, no `sub` is ever answered: give at least 1.
+    pub fn with_sub_queries(sub_queries: usize) -> Arc<Hub> {
+        Hub::build(COMMIT_BUFFER, FEED_QUERY_PERMITS, sub_queries)
+    }
+
+    fn build(commits: usize, feed_queries: usize, sub_queries: usize) -> Arc<Hub> {
         Arc::new(Hub {
             connections: Connections::default(),
             commit_buffer: commits,
@@ -194,7 +252,26 @@ impl Hub {
             schema_version: OnceLock::new(),
             counters: Arc::default(),
             feed_permits: Arc::new(Semaphore::new(feed_queries)),
+            sub_permits: Arc::new(Semaphore::new(sub_queries)),
         })
+    }
+
+    /// Takes every free permit of the queries of `sub` and holds them until the guard is dropped. A test
+    /// hook, to make the `sub` frames wait deterministically.
+    #[cfg(feature = "test-support")]
+    pub async fn hold_sub_permits(&self) -> tokio::sync::OwnedSemaphorePermit {
+        let all = u32::try_from(self.sub_permits.available_permits()).expect("the permit count fits u32");
+        self.sub_permits.clone().acquire_many_owned(all).await.expect("the hub never closes its semaphore")
+    }
+
+    /// What the queries of `sub` do now.
+    #[must_use]
+    pub fn sub_queries(&self) -> SubQueries {
+        SubQueries {
+            waiting: self.counters.sub_waiting.load(Ordering::Relaxed),
+            running: self.counters.sub_running.load(Ordering::Relaxed),
+            peak: self.counters.sub_peak.load(Ordering::Relaxed),
+        }
     }
 
     /// Takes every free permit of the change-feed queries and holds them until the guard is dropped: when
@@ -730,7 +807,18 @@ impl Connection {
         // computed for this session's user and the rules of now.
         let resume_from = since.filter(|_| session.resumed && !dependent);
         let (query_collection, query_filter) = (collection.clone(), filter.clone());
+        // The query takes a permit first (`SUB_QUERY_PERMITS`); the permit moves into the blocking task, so it
+        // is held exactly while the query runs, also when this task ends meanwhile.
+        let counters = self.hub.counters.clone();
+        let waiting = Tally::new(&counters, |counters| &counters.sub_waiting);
+        let Ok(permit) = self.hub.sub_permits.clone().acquire_owned().await else {
+            return vec![error("storage", "the permits of the sub queries are closed", Some(id))];
+        };
+        drop(waiting);
         let answer = blocking(move || -> Result<Answer, QueryError> {
+            let _permit = permit;
+            let _running = Tally::new(&counters, |counters| &counters.sub_running);
+            counters.sub_peak.fetch_max(counters.sub_running.load(Ordering::Relaxed), Ordering::Relaxed);
             if let Some(since) = resume_from {
                 match known_window(ordered.as_ref()) {
                     Some(window) => {

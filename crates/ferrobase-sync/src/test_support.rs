@@ -382,6 +382,11 @@ pub async fn start_with_feed_permits(schema_json: &str, hooks: HooksFactory, fee
     start_with_hub(schema_json, hooks, Hub::with_limits(crate::server::COMMIT_BUFFER, feed_queries), TEST_SCHEMA_VERSION).await
 }
 
+/// Like `start`, with a hub whose queries of `sub` run at most `sub_queries` at a time.
+pub async fn start_with_sub_queries(schema_json: &str, hooks: HooksFactory, sub_queries: usize) -> TestServer {
+    start_with_hub(schema_json, hooks, Hub::with_sub_queries(sub_queries), TEST_SCHEMA_VERSION).await
+}
+
 async fn start_with_hub(schema_json: &str, hooks: HooksFactory, hub: Arc<Hub>, schema_version: &str) -> TestServer {
     let dir = tempfile::tempdir().unwrap();
     let options = Options { hooks, on_commit: hub.on_commit(), ..Options::default() };
