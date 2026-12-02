@@ -310,13 +310,14 @@ This holds while sequence numbers only grow. An operator who restores a data dir
 | No `hello` | no valid `hello` within `PRE_HELLO_TIMEOUT` 10 s of the socket's open, whatever else the socket sends | Close 4000 (reason `no_hello`) |
 | Unknown user | the `hello` names a user that `users` does not have | `error` `unknown_user`, then close 4002 at once |
 | Id length | an `id` of `sub`, `unsub` or `write` longer than `MAX_ID_BYTES` 128 bytes | `error` `invalid_message` with no `id`; no answer of the server echoes such an id |
-| Slow client | `COMMIT_BUFFER` 1024 commits (kept) | The hub drops the connection: close 1013 with the reason `fell_behind` |
+| Slow client | `COMMIT_BUFFER` 1024 commits in the hub's channel (kept). While a `sub` waits for its query permit or its query, the connection takes its commits into its own queue, at most 8 × `COMMIT_BUFFER`, and handles them in order after the answer | The hub drops the connection: close 1013 with the reason `fell_behind`; the same when the own queue passes its bound |
 | Subscriptions | `MAX_SUBSCRIPTIONS` 100 (as before) | `too_many_subscriptions` |
 | `Origin` | `localhost`, `127.0.0.1`, `[::1]` with any port, plus each `--allow-origin <origin>` (exact scheme, host and port) | HTTP 403 (as before) |
 
 - Before `hello`, every message takes a token, also `unsub` and `ping`: a refused frame is never free work for the server.
 - The server has no limit for each client address. A deployment puts that limit in the reverse proxy in front of the server.
 - A browser answers a ping with a pong by itself, so an open tab never reaches the idle timeout. A browser does not show pings to JavaScript, so the client sends its own `ping` when it got no frame for `PING_AFTER_MS` (25 s), and closes and reconnects when no frame comes in `PONG_TIMEOUT_MS` (10 s) after that. This finds a dead socket on a phone that changed networks.
+- A wait that the server makes (a `sub` that waits for one of the `SUB_QUERY_PERMITS`) does not count as a slow client: the connection keeps taking commits while it waits, and leaves the client's frames unread (back-pressure). After the answer it handles the queued commits in order: the new subscription skips those at or below its number, and the other subscriptions of the connection miss none.
 - The slow-client bound stays a count of commits: a commit in the channel is a shared `Arc`, so 1024 of them cost one pointer each for each connection. The large cost of one connection is one snapshot or delta frame, which `MAX_SNAPSHOT_ROWS` and `MAX_DELTA_ENTRIES` bound.
 - The client backs off on reconnect: 250, 500, 1000, 2000, 5000, then 10 000 ms, each with ±20 % random jitter, so that a restarted server is not hit by all clients at once.
 

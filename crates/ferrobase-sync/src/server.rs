@@ -10,7 +10,7 @@
 //! what it sent before. The query can read a state after the commit that it handles; the subscription's
 //! `synced_seq` then skips the commits that the query has read already (see `Subscription::synced_seq`).
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     sync::{
         Arc, Mutex, MutexGuard, OnceLock,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -121,6 +121,10 @@ pub const MAX_CONNECTION_ROWS: usize = 100_000;
 /// waits for a permit is slower; its commits wait in its channel, which `COMMIT_BUFFER` bounds.
 pub const FEED_QUERY_PERMITS: usize = 4;
 
+/// The own queue of a connection whose `sub` waits holds at most this many times `COMMIT_BUFFER` commits
+/// (see `Connection::queued`); one more closes it with `fell_behind`.
+const QUEUE_FACTOR: usize = 8;
+
 /// The most queries of `sub` (a snapshot, an ordered window or a delta) that run at once, over all
 /// connections of a hub. A `sub` takes a permit before its query and gives it back after; a `sub` that
 /// finds none waits, in the order of arrival (a tokio semaphore is fair). Without this bound, the clients
@@ -228,6 +232,8 @@ pub struct SubQueries {
     pub running: usize,
     /// The most queries that ever ran at once.
     pub peak: usize,
+    /// The commits that connections hold in their own queues while their `sub` waits for a permit or for its query.
+    pub queued_commits: usize,
 }
 
 /// Counts one thing up for as long as it lives, on every way out (also a dropped future or a panic).
@@ -260,6 +266,7 @@ struct Counters {
     sub_waiting: AtomicUsize,
     sub_running: AtomicUsize,
     sub_peak: AtomicUsize,
+    queued_commits: AtomicUsize,
 }
 
 /// What the change feed of dependent subscriptions did, summed over all connections of a hub, for
@@ -392,6 +399,7 @@ impl Hub {
             waiting: self.counters.sub_waiting.load(Ordering::Relaxed),
             running: self.counters.sub_running.load(Ordering::Relaxed),
             peak: self.counters.sub_peak.load(Ordering::Relaxed),
+            queued_commits: self.counters.queued_commits.load(Ordering::Relaxed),
         }
     }
 
@@ -600,6 +608,60 @@ fn known_window(ordered: Option<&(Vec<OrderTerm>, Extent)>) -> Option<Option<Win
     }
 }
 
+/// What the query of a `sub` reads.
+struct SubQuery {
+    collection: CollectionName,
+    filter: Option<Expr>,
+    ordered: Option<(Vec<OrderTerm>, Extent)>,
+    /// The client's number, for the log.
+    since: Option<u64>,
+    /// The number to give a delta from: the client's, on a resumed connection, for a collection that is not dependent.
+    resume_from: Option<u64>,
+    dependent: bool,
+}
+
+/// The query of a `sub`, on a blocking thread: a delta from `resume_from` when the server can give one,
+/// else a snapshot (an ordered window for an ordered `sub`).
+fn answer_sub(database: &Database, user: &User, query: SubQuery) -> Result<Answer, QueryError> {
+    let SubQuery { collection, filter, ordered, since, resume_from, dependent } = query;
+    let (collection, filter) = (&collection, filter.as_ref());
+    if let Some(since) = resume_from {
+        match known_window(ordered.as_ref()) {
+            Some(window) => {
+                let resume = match &window {
+                    None => database.query_delta(user, collection, filter, since)?,
+                    Some(window) => database.query_window_delta(user, collection, filter, window, since)?,
+                };
+                match resume {
+                    Resume::Delta(delta) => return Ok(Answer::Delta { since, delta, window }),
+                    Resume::Refused(refusal) => {
+                        Span::current().record("no_delta", refusal.reason());
+                    }
+                }
+            }
+            None => {
+                Span::current().record("no_delta", "limit");
+            }
+        }
+    } else if since.is_some() {
+        Span::current().record("no_delta", if dependent { "dependent" } else { "not_resumed" });
+    }
+    // An ordered sub reads its window (the end value, then the rows, in one read transaction); the
+    // end value is checked there against the first term's field.
+    match ordered {
+        None => database.query(user, collection, filter).map(|snapshot| Answer::Snapshot {
+            rows: snapshot.rows,
+            seq: snapshot.seq,
+            window: None,
+        }),
+        Some((terms, extent)) => database.query_ordered(user, collection, filter, &terms, &extent).map(|snapshot| Answer::Snapshot {
+            rows: snapshot.rows,
+            seq: snapshot.seq,
+            window: Some(Window { order: terms, end: snapshot.end }),
+        }),
+    }
+}
+
 /// What a commit asks of a queried subscription.
 enum Requery {
     /// A dependency changed: query the whole subscription.
@@ -649,6 +711,11 @@ struct Connection {
     session: Option<Session>,
     /// Set by `hello`; the task loop takes it.
     new_commits: Option<FeedReceiver>,
+    /// The channel of the hub's commits for this connection, after `hello`.
+    commits: Option<mpsc::Receiver<Arc<Commit>>>,
+    /// The commits that came while a `sub` waited for its permit or its query, in order. They are handled
+    /// after the answer, before the next frame of the client. At most `commit_buffer * QUEUE_FACTOR`.
+    queued: VecDeque<Arc<Commit>>,
     /// Set when a change-feed query fails with a storage error: the task closes the socket and sends
     /// nothing more, so that the client reconnects and takes new snapshots.
     closing: bool,
@@ -823,7 +890,11 @@ impl Connection {
                     code = Empty
                 );
                 let order = Order { terms: order_by, limit, until };
-                self.subscribe(id, collection, r#where, order, since).instrument(span).await
+                let mut out = self.subscribe(id, collection, r#where, order, since).instrument(span).await;
+                // The commits that came during the wait, in order, after the answer: the new subscription skips
+                // those at or below its number, and the other subscriptions miss none.
+                out.extend(self.handle_queued().await);
+                out
             }
             ClientMessage::Ping {} => vec![ServerMessage::Pong],
             ClientMessage::Unsub { id } => {
@@ -988,60 +1059,32 @@ impl Connection {
         // `since` is a claim of the client: it is used only on a resumed connection, and the delta is
         // computed for this session's user and the rules of now.
         let resume_from = since.filter(|_| session.resumed && !dependent);
-        let (query_collection, query_filter) = (collection.clone(), filter.clone());
+        let query = SubQuery { collection: collection.clone(), filter: filter.clone(), ordered, since, resume_from, dependent };
         // The query takes a permit first (`SUB_QUERY_PERMITS`); the permit moves into the blocking task, so it
         // is held exactly while the query runs, also when this task ends meanwhile.
         let counters = self.hub.counters.clone();
-        let waiting = Tally::new(&counters, |counters| &counters.sub_waiting);
-        let Ok(permit) = self.hub.sub_permits.clone().acquire_owned().await else {
-            return vec![error("storage", "the permits of the sub queries are closed", Some(id))];
+        let permits = self.hub.sub_permits.clone();
+        let work = async move {
+            let waiting = Tally::new(&counters, |counters| &counters.sub_waiting);
+            let permit = permits.acquire_owned().await.ok()?;
+            drop(waiting);
+            Some(
+                blocking(move || -> Result<Answer, QueryError> {
+                    let _permit = permit;
+                    let _running = Tally::new(&counters, |counters| &counters.sub_running);
+                    counters.sub_peak.fetch_max(counters.sub_running.load(Ordering::Relaxed), Ordering::Relaxed);
+                    answer_sub(&database, &user, query)
+                })
+                .await,
+            )
         };
-        drop(waiting);
-        let answer = blocking(move || -> Result<Answer, QueryError> {
-            let _permit = permit;
-            let _running = Tally::new(&counters, |counters| &counters.sub_running);
-            counters.sub_peak.fetch_max(counters.sub_running.load(Ordering::Relaxed), Ordering::Relaxed);
-            if let Some(since) = resume_from {
-                match known_window(ordered.as_ref()) {
-                    Some(window) => {
-                        let resume = match &window {
-                            None => database.query_delta(&user, &query_collection, query_filter.as_ref(), since)?,
-                            Some(window) => database.query_window_delta(&user, &query_collection, query_filter.as_ref(), window, since)?,
-                        };
-                        match resume {
-                            Resume::Delta(delta) => return Ok(Answer::Delta { since, delta, window }),
-                            Resume::Refused(refusal) => {
-                                Span::current().record("no_delta", refusal.reason());
-                            }
-                        }
-                    }
-                    None => {
-                        Span::current().record("no_delta", "limit");
-                    }
-                }
-            } else if since.is_some() {
-                Span::current().record("no_delta", if dependent { "dependent" } else { "not_resumed" });
-            }
-            // An ordered sub reads its window (the end value, then the rows, in one read transaction); the
-            // end value is checked there against the first term's field.
-            match ordered {
-                None => database.query(&user, &query_collection, query_filter.as_ref()).map(|snapshot| Answer::Snapshot {
-                    rows: snapshot.rows,
-                    seq: snapshot.seq,
-                    window: None,
-                }),
-                Some((terms, extent)) => {
-                    database.query_ordered(&user, &query_collection, query_filter.as_ref(), &terms, &extent).map(|snapshot| {
-                        Answer::Snapshot {
-                            rows: snapshot.rows,
-                            seq: snapshot.seq,
-                            window: Some(Window { order: terms, end: snapshot.end }),
-                        }
-                    })
-                }
-            }
-        })
-        .await;
+        // While it waits, the connection keeps taking its commits, so that the hub does not drop it for a
+        // wait that the server makes. The client's frames stay unread meanwhile.
+        let answer = match self.while_taking_commits(work).await {
+            Some(Some(answer)) => answer,
+            Some(None) => return vec![error("storage", "the permits of the sub queries are closed", Some(id))],
+            None => return Vec::new(),
+        };
         let answer = match answer {
             Ok(Ok(answer)) => answer,
             Ok(Err(failure)) => {
@@ -1068,6 +1111,7 @@ impl Connection {
         if let Some(window) = window {
             span.record("open", window.end == WindowEnd::Open);
         }
+        let Some(session) = self.session.as_mut() else { return Vec::new() };
         // The server does not know which rows the client holds: a delta counts its rows, as a snapshot does.
         if session.rows.saturating_add(rows.len()) > MAX_CONNECTION_ROWS {
             return too_many_connection_rows(id);
@@ -1105,6 +1149,46 @@ impl Connection {
         // After a delta as after a snapshot, the feed continues from its number: commits at or below it are skipped.
         session.subscriptions.insert(id, Subscription { collection, filter, window, rows: count, tracking, synced_seq: seq });
         vec![frame]
+    }
+
+    /// Runs `work` and, while it is not done, takes the commits of the hub's channel into `queued`, so that
+    /// the channel does not fill while the server makes the connection wait. `None` when `queued` passed its
+    /// bound (`commit_buffer * QUEUE_FACTOR`): the connection then closes with `fell_behind`.
+    async fn while_taking_commits<T>(&mut self, work: impl std::future::Future<Output = T>) -> Option<T> {
+        let bound = self.hub.limits.commit_buffer.saturating_mul(QUEUE_FACTOR);
+        let counters = self.hub.counters.clone();
+        tokio::pin!(work);
+        loop {
+            tokio::select! {
+                biased;
+                done = &mut work => return Some(done),
+                Some(commit) = next_commit(&mut self.commits) => {
+                    if self.queued.len() >= bound {
+                        log_dropped(bound);
+                        self.close_with = Some((CLOSE_TRY_AGAIN, "fell_behind"));
+                        return None;
+                    }
+                    self.queued.push_back(commit);
+                    counters.queued_commits.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    /// Handles the commits of `queued`, in order, and returns their frames. A connection that closes (a
+    /// storage failure, or `fell_behind`) drops the rest.
+    async fn handle_queued(&mut self) -> Vec<ServerMessage> {
+        let mut out = Vec::new();
+        while self.close_with.is_none()
+            && !self.closing
+            && let Some(commit) = self.queued.pop_front()
+        {
+            self.hub.counters.queued_commits.fetch_sub(1, Ordering::Relaxed);
+            out.extend(self.on_commit(&commit).await);
+        }
+        let dropped = std::mem::take(&mut self.queued).len();
+        self.hub.counters.queued_commits.fetch_sub(dropped, Ordering::Relaxed);
+        out
     }
 
     /// Refuses a key that does not fit; else writes under the key, so that a write sent again (after a
@@ -1401,8 +1485,18 @@ async fn serve(mut socket: WebSocket, hub: Arc<Hub>, id: u64, _slot: SocketSlot)
     let opened = tokio::time::Instant::now();
     let began = std::time::Instant::now();
     let bucket = TokenBucket::new(limits.rate_per_second, limits.rate_burst, began.elapsed());
-    let mut connection = Connection { id, hub, session: None, new_commits: None, closing: false, close_with: None, bucket, began };
-    let mut commits = None;
+    let mut connection = Connection {
+        id,
+        hub,
+        session: None,
+        new_commits: None,
+        commits: None,
+        queued: VecDeque::new(),
+        closing: false,
+        close_with: None,
+        bucket,
+        began,
+    };
     let mut closed = None;
     let commit_buffer = limits.commit_buffer;
     // The server's own WebSocket ping: a browser answers it with no code of the page, and the pong is a frame.
@@ -1448,7 +1542,7 @@ async fn serve(mut socket: WebSocket, hub: Arc<Hub>, id: u64, _slot: SocketSlot)
                     Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
                 }
             }
-            Some(commit) = next_commit(&mut commits) => connection.on_commit(&commit).await,
+            Some(commit) = next_commit(&mut connection.commits) => connection.on_commit(&commit).await,
             _ = pings.tick() => {
                 let ping = Message::Ping(axum::body::Bytes::new());
                 if !matches!(tokio::time::timeout(limits.idle_timeout, socket.send(ping)).await, Ok(Ok(()))) {
@@ -1466,7 +1560,7 @@ async fn serve(mut socket: WebSocket, hub: Arc<Hub>, id: u64, _slot: SocketSlot)
             break;
         }
         if let Some(feed) = connection.new_commits.take() {
-            commits = Some(feed.commits);
+            connection.commits = Some(feed.commits);
             closed = Some(feed.closed);
         }
         // The send waits while the client does not read; the hub can drop the connection meanwhile.
