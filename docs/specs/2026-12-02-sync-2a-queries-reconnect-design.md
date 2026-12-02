@@ -1,7 +1,7 @@
 # Sync, part 2a: protocol version, ordered queries, reconnect, idempotent writes and limits: design
 
 Date: 2026-12-02
-Status: draft for review
+Status: built
 Parent: `docs/specs/2026-11-30-ferrobase-design.md`, section 5 ("Sync protocol"). Builds on the thin slice (`docs/specs/2026-11-30-thin-slice-design.md`, section 6: the protocol) and on part 1b (`docs/specs/2026-12-01-data-core-1b-rules-design.md`, section 6: the feed of dependent collections).
 
 ## 1. Goal
@@ -377,6 +377,8 @@ loadSubset ─► loading (sub sent) ─snapshot─► live ─socket closed─�
 | `PRE_HELLO_TIMEOUT` | 10 s | `ferrobase-sync` `Limits` |
 | `MAX_ID_BYTES` | 128 | `ferrobase-sync` `protocol.rs` |
 | `COMMIT_BUFFER`, `MAX_SUBSCRIPTIONS`, `FEED_QUERY_PERMITS` | 1024, 100, 4 (as before) | `ferrobase-sync` |
+| `SUB_QUERY_PERMITS` | 8: the queries of `sub` that run at once, over all connections | `ferrobase-sync` `Limits` |
+| `QUEUE_FACTOR` | 8: the own queue of a connection whose `sub` waits holds at most 8 × `COMMIT_BUFFER` commits | `ferrobase-sync` |
 | `--allow-origin` | none (localhost only) | binary |
 | `MAX_WRITE_WAIT_MS` | 60 000 | `client/src/connection.ts` |
 | `PING_AFTER_MS`, `PONG_TIMEOUT_MS` | 25 000, 10 000 | `client/src/connection.ts` |
@@ -394,6 +396,8 @@ New server codes:
 | `key_reused` | `writeResult` | The write key was used before by this user with another payload |
 | `rate_limited` | `writeResult`, or `error` | The connection sent more messages than its rate allows |
 | `too_many_connections` | `error`, then close 1013 | The user holds `MAX_CONNECTIONS_PER_USER` connections |
+
+`invalid_message` gains these causes: an explicit `"limit": null`, `"until": null` or `"since": null`; a `since` that is not an unsigned integer; a write key that does not fit (section 9); an `id` longer than `MAX_ID_BYTES` (no id in the answer). `handler_failed` (a client code) also rejects a first load when the store refuses the rows of its snapshot.
 
 `too_many_rows` gains two causes: a snapshot of any collection above `MAX_SNAPSHOT_ROWS`, and a connection above `MAX_CONNECTION_ROWS`. New client code: `unsupported_order` (the adapter cannot send the order of a load). `unknown_outcome` remains only for a write that waited past `MAX_WRITE_WAIT_MS` and for a write that the server had not answered when `unknown_user` or `unsupported_protocol` stopped the connection.
 
@@ -504,3 +508,43 @@ Each bullet becomes a test.
 1. **Text order.** Keep `BINARY` (code point order) for all text comparisons and accept the rare difference from JavaScript's `<` (characters from U+E000 to U+FFFF against characters above U+FFFF), or register a UTF-16 collation in SQLite and use it for every text comparison and order (the rule SQL, filters and windows), with the in-memory check changed to match. Recommendation: keep `BINARY` in 2a and document the difference; the change is local to the collation if a real app meets it.
 2. **The 10 000-row cap on plain snapshots.** Recommendation: keep it; an app pages with `orderBy` and `limit`, and one frame stays bounded.
 3. **The TanStack DB version.** Pin `1.0.0-rc.1.6` (the newest; the `rc` dist-tag still names `1.0.0-rc.1`). Recommendation: rc.1.6, because the contract of section 6 is read from it.
+
+## 19. Changes made during the build
+
+Each line is a ruling of the build that changed or refined this design. The body above states the result.
+
+- The window is a fixed range of the first order term's value, not a count of rows (Task 1, fact E). A `refetch` load is a new server subscription: a model of TanStack DB with the adapter showed that a rule that answered it from the live window gave wrong windows after many deletes.
+- A cursor load is sent as `where AND whereFrom` with the load's own `limit`. The form `or(whereFrom, whereCurrent)` with a limit made the window stop at 9 rows of 10 (fact C).
+- The adapter sets `autoIndex: 'eager'` with `BasicIndex`, beside `stringSort: 'lexical'`. Without an index, core re-reads longer prefixes from the start and prints a warning for each limited query (fact D).
+- After the first ready, a sync problem is in `collection.health.failureReason`; the status stays `ready` and the rows stay (fact A). A test of a sync problem reads `failureReason`, never `status`.
+- The server reads `t` and `protocol` of a first `hello` leniently, before the strict parse. A newer client's `hello` with unknown fields gets `unsupported_protocol`, not `invalid_message`.
+- The session fingerprint puts the length of each text field before its bytes, so that no split of the same bytes between two fields gives the same input.
+- `Database::with_writer` raises the horizon itself when its closure changed a row of a collection. A marker `_meta('dirty')` covers a crash between the closure's commit and the raise: `Database::open` raises the horizon when it finds the marker.
+- An update that changes a row's `id` (raw SQL) is the delete of the old id and the insert of the new one: a tombstone and a new `_seq`. Every stamping `UPDATE` must change exactly one row.
+- A hook that panics gets the code `hook_rejected`, but its answer is not stored for the write key: a panic is not a decision about the payload.
+- Every write has one wait limit, `MAX_WRITE_WAIT_MS` from its creation, in every state of the connection. A write that already has `ok` resolves at the limit, also when the stream has not reached its number: it is committed.
+- The server passes the window's range to the queries apart from the client's filter. The range is not subject to the operator check of a client filter, because the server builds it from validated order terms.
+- A `sub` with `since` and `limit` (not `until`) gets a snapshot: its end value would come from the rows of now. The client sends `until` (or nothing, for an open window) after the first snapshot.
+- After a reconnect, `MAX_CONNECTION_ROWS` counts only the rows of the deltas and snapshots of the new connection.
+- `SUB_QUERY_PERMITS` (8) bounds the queries of `sub` that run at once over all connections, so that the clients of a restarted server do not open a read transaction each at the same time.
+- While a `sub` waits for its permit or its query, the connection takes its commits into its own queue (at most 8 × `COMMIT_BUFFER`) and handles them in order after the answer. Before, the wait blocked the connection's loop, and its channel could overflow while the server made it wait: a reconnect storm after a restart.
+- A restore of a data directory by hand from an older backup makes sequence numbers go back. `ferrobase data new-id --data <dir>` writes a new database id, so every session fingerprint changes and every client takes snapshots. Part 1e's restore calls the same code.
+- `hello` takes a token of the message bucket. Before `hello`, every message takes a token, also `unsub` and `ping`. In a burst, the first refusal is the 201st message in total.
+- `ready.limits` carries `ratePerSecond` and `rateBurst`. The client paces its `sub` and `write` frames by them, with a margin (`RATE_MARGIN`, 0.8), and `rate_limited` is transient for the client: it sends the frame again after `RATE_RETRY_MS`, and the app gets no error.
+- A socket with no valid `hello` closes after `PRE_HELLO_TIMEOUT` (10 s) from its open, with 4000 and the reason `no_hello`. After `unknown_user` the server closes the socket at once with 4002, and the client does not reconnect.
+- An `id` of `sub`, `unsub` or `write` has at most `MAX_ID_BYTES` (128) bytes. A longer id is `invalid_message`, and no answer echoes it.
+- The connection's loop takes a waiting frame of the client before the idle time (a biased `select`), so a healthy client is never closed with 4000 after a long block of the server.
+- The hidden test flags `--ping-interval-ms` and `--idle-timeout-ms` must each be at least 100 ms, and the ping interval must be below the idle time.
+- The client reports `too_many_connections` once for each episode (until the next `ready`), not at each back-off attempt.
+- The client's back-off list `RECONNECT_DELAYS_MS` is frozen. A subscription handler writes to the store before it returns; a store write that throws drops the open transaction and puts the holder state (`SubsetRows`) back, and a first snapshot that the store refuses rejects its load with `handler_failed`.
+- A covered tie load with `refetch: true` gets no new subscription: the tie rule runs first.
+
+## 20. Known limits
+
+- A row can be absent from the store for a moment after a reconnect. Example: while the client was away, the row moved from the range of one subset to the range of another, disjoint subset. The delta of the first subset removes the row, and the delta of the second subset puts it back.
+- A delta's `deletes` can name the id of a row that the user cannot read (section 8, the accepted cost). No field of such a row is sent.
+- Text orders by code point (UTF-8 bytes). JavaScript's `<` compares UTF-16 code units, which differs only between a character from U+E000 to U+FFFF and a character above U+FFFF (most emoji). A window whose end falls between two such texts can miss a row at its end (open decision 1, kept by the owner).
+- A window grows with inserts into its range, and an open window takes every later row. After a long offline time, the snapshot of such a window can pass `MAX_SNAPSHOT_ROWS`; the subscription then ends with `too_many_rows` and shows in `health.failureReason`.
+- An unlimited subscription holds at most 10 000 rows. A larger list needs `orderBy` and `limit`.
+- A write made while offline waits at most 60 seconds (`MAX_WRITE_WAIT_MS`). The offline write queue of part 2c removes this limit.
+- The server has no limit for each client address. That limit belongs to the reverse proxy in front of the server.

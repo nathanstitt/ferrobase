@@ -130,8 +130,9 @@ const QUEUE_FACTOR: usize = 8;
 /// finds none waits, in the order of arrival (a tokio semaphore is fair). Without this bound, the clients
 /// of a restarted server that reconnect in the same instant would each open a read transaction, and these
 /// also hold back the checkpoints of the WAL. The permits are not those of `FEED_QUERY_PERMITS`: a feed query
-/// and a `sub` do not wait for each other. A connection whose `sub` waits handles nothing else while it
-/// waits; its commits wait in its channel, which `COMMIT_BUFFER` bounds.
+/// and a `sub` do not wait for each other. A connection whose `sub` waits reads no frame of its client while
+/// it waits, but takes its commits into its own queue (at most `QUEUE_FACTOR` times `COMMIT_BUFFER`), so
+/// that a wait that the server makes does not close it as a slow client.
 pub const SUB_QUERY_PERMITS: usize = 8;
 
 /// The open sockets of a hub, in all and for each user.
