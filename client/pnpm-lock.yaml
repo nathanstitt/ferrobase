@@ -9,8 +9,8 @@ importers:
   .:
     devDependencies:
       '@tanstack/db':
-        specifier: ^0.15.2
-        version: 0.15.2(typescript@7.0.2)
+        specifier: 1.0.0-rc.1.6
+        version: 1.0.0-rc.1.6(typescript@7.0.2)
       '@types/node':
         specifier: ^26.6.11
         version: 26.6.11
@@ -143,19 +143,25 @@ packages:
   '@standard-schema/spec@1.1.0':
     resolution: {integrity: sha512-l2aFy5jALhniG5HgqrD6jXLi/rUWrKvqN/qJx6yoJsgKhblVd+iqqU4RCXavm/jPityDo5TCvKMnpjKnOriy0w==}
 
-  '@tanstack/db-ivm@0.2.0':
-    resolution: {integrity: sha512-AuMuGzVdWR5qzJPRYajmrUp95vMo0duvMZ0zBjMOvaI9rkh2GHZWCsJ/p7s81UN4Lep6HHJjahnYUF+XVL0+AQ==}
+  '@tanstack/db-ivm@1.0.0-rc.1.4':
+    resolution: {integrity: sha512-PXBT6DEf2/kzjK98EDvazqpNHdd6/j8Li9IJ44iEB8gSMfldKX+IjhqvrwHiU2Inc+Q8o9ZJVxu4FTT23cbY0g==}
     peerDependencies:
       typescript: '>=4.7'
+    peerDependenciesMeta:
+      typescript:
+        optional: true
 
-  '@tanstack/db@0.15.2':
-    resolution: {integrity: sha512-s7CR8kOgkF1oPEGyKWItWHsg7U3hhQQu+k9CPjjAWwS6wzWVvjCbHbu/xnJvO1aPe7v3SBwo1tf6CMyKjNPNxg==}
+  '@tanstack/db@1.0.0-rc.1.6':
+    resolution: {integrity: sha512-2cA5+/+AKBJmyt3nsVipp+BBPBtxJD5fh3sAwBUlgo0c4k7ZvHf8IP/DPLnx4/mHGNjFS39gKrrfVARnFIF+cw==}
     peerDependencies:
       typescript: '>=4.7'
+    peerDependenciesMeta:
+      typescript:
+        optional: true
 
-  '@tanstack/pacer-lite@0.2.2':
-    resolution: {integrity: sha512-eQ1MyLKCHyXiH7NbdmB80W77OhiMgGBUb+qDx/8WMGbwg5Lf/NlfD0TfNYAqY77i8V3AxoDoYdICrQE5ADw4Yw==}
-    engines: {node: '>=18'}
+  '@tanstack/pacer-lite@0.3.0':
+    resolution: {integrity: sha512-+YeHKWX5Zd1Irga2smwAolGtzOcf8VVYhM2QI5XEA5TN58iKKufTjhvrbTCEgLLglR1ynHMGVT/l4m5PkwOdaw==}
+    engines: {node: '>=20'}
 
   '@types/chai@5.2.3':
     resolution: {integrity: sha512-Mw558oeA9fFbv65/y4mHtXDs9bPnFMZAL/jxdPFUpOHHIXX91mcgEHbS5Lahr+pwZFR8A7GQleRWeI6cGFC2UA==}
@@ -634,19 +640,21 @@ snapshots:
 
   '@standard-schema/spec@1.1.0': {}
 
-  '@tanstack/db-ivm@0.2.0(typescript@7.0.2)':
+  '@tanstack/db-ivm@1.0.0-rc.1.4(typescript@7.0.2)':
     dependencies:
       fractional-indexing: 3.4.0
+    optionalDependencies:
       typescript: 7.0.2
 
-  '@tanstack/db@0.15.2(typescript@7.0.2)':
+  '@tanstack/db@1.0.0-rc.1.6(typescript@7.0.2)':
     dependencies:
       '@standard-schema/spec': 1.1.0
-      '@tanstack/db-ivm': 0.2.0(typescript@7.0.2)
-      '@tanstack/pacer-lite': 0.2.2
+      '@tanstack/db-ivm': 1.0.0-rc.1.4(typescript@7.0.2)
+      '@tanstack/pacer-lite': 0.3.0
+    optionalDependencies:
       typescript: 7.0.2
 
-  '@tanstack/pacer-lite@0.2.2': {}
+  '@tanstack/pacer-lite@0.3.0': {}
 
   '@types/chai@5.2.3':
     dependencies:

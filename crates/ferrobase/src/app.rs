@@ -13,6 +13,9 @@ pub struct App {
     pub dir: PathBuf,
     pub schema: Schema,
     pub packages: Vec<Package>,
+    /// The compiled schema JSON of core and of each package that has a `schema.ts`, as (package, JSON), core first.
+    /// The schema version hashes them.
+    pub compiled: Vec<(String, String)>,
 }
 
 /// The directories `packages/*` of the app in `dir`, in name order. The directory name is the package name.
@@ -41,7 +44,9 @@ impl App {
     /// Lists `packages/*` in name order and loads the merged schema of their `schema.ts` files.
     pub async fn load(dir: &Path) -> anyhow::Result<App> {
         let packages = packages(dir)?;
-        let schema = crate::schema::schema_of(dir, &packages).await?;
-        Ok(App { dir: dir.to_path_buf(), schema, packages })
+        let (schema, texts) = crate::schema::compiled_schemas(dir, &packages).await?;
+        let mut compiled = vec![(PackageName::core().to_string(), crate::core_package::COMPILED_SCHEMA.to_string())];
+        compiled.extend(texts.into_iter().map(|(name, json)| (name.to_string(), json)));
+        Ok(App { dir: dir.to_path_buf(), schema, packages, compiled })
     }
 }

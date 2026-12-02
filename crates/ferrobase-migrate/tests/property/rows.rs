@@ -12,7 +12,7 @@ use super::{
     schemas::{DATES, INTS, JSONS, REALS, TEXTS},
 };
 
-/// One row: column name to stored value, with `id` and `_version`.
+/// One row: column name to stored value, with `id`, `_version` and `_seq`.
 pub type Row = BTreeMap<String, Sql>;
 /// The rows of each table, in id order.
 pub type Rows = BTreeMap<String, Vec<Row>>;
@@ -107,6 +107,7 @@ pub fn rows_for(schema: &Schema, seed: u64) -> Rows {
             let mut row = Row::new();
             row.insert("id".into(), Sql::Text(row_id.clone()));
             row.insert("_version".into(), Sql::Integer(1 + small(p.below(3))));
+            row.insert("_seq".into(), Sql::Integer(small(p.below(50))));
             for (field_name, field) in collection.fields.iter().filter(|(n, _)| *n != "id") {
                 let mut v = value(&field.field_type, field.nullable(), r, &mut p);
                 if let FieldType::Relation { target, .. } = &field.field_type {

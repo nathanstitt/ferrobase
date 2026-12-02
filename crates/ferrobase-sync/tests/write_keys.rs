@@ -1,0 +1,172 @@
+//! Idempotent writes over the protocol (spec section 9): the key of a `write` makes a repeat apply once.
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use ferrobase_data::{CollectionName, HookError, Hooks, HooksFactory, Row, User, Value};
+use ferrobase_sync::test_support::{Client, TestServer, start};
+use serde_json::{Value as Json, json};
+
+const SCHEMA: &str = r#"{
+    "formatVersion": 2,
+    "collections": {
+        "notes": {
+            "fields": {
+                "title": { "type": "text", "required": true },
+                "owner": { "type": "text", "required": true }
+            },
+            "indexes": [],
+            "rules": {
+                "read": { "and": [] },
+                "create": { "eq": [{ "field": "owner" }, { "user": "id" }] },
+                "update": { "eq": [{ "field": "owner" }, { "user": "id" }] },
+                "delete": { "eq": [{ "field": "owner" }, { "user": "id" }] }
+            }
+        }
+    }
+}"#;
+
+const KEY: &str = "0123456789abcdef0123456789abcdef";
+
+/// Counts its calls; refuses the title "reject".
+struct Counting(Arc<AtomicUsize>);
+
+impl Hooks for Counting {
+    fn before_create(&mut self, _collection: &CollectionName, row: Row) -> Result<Row, HookError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        match row.get("title") {
+            Some(Value::Text(title)) if title == "reject" => Err(HookError::Rejected("not this one".into())),
+            _ => Ok(row),
+        }
+    }
+
+    fn before_update(&mut self, _collection: &CollectionName, new: Row, _old: &Row) -> Result<Row, HookError> {
+        Ok(new)
+    }
+}
+
+async fn serve() -> (TestServer, Arc<AtomicUsize>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let hooks: HooksFactory = Box::new(move || Box::new(Counting(counter)));
+    (start(SCHEMA, hooks).await, calls)
+}
+
+fn insert(id: &str, title: &str, owner: &str) -> Json {
+    json!([{"op": "insert", "collection": "notes/notes", "row": {"id": id, "title": title, "owner": owner}}])
+}
+
+fn rows(server: &TestServer) -> usize {
+    let user = User { id: "alice".into(), role: "member".into() };
+    server.rows_of(&user, "notes/notes", &Json::Null).unwrap().len()
+}
+
+/// Reads until the `writeResult` of `id`.
+async fn result_of(client: &mut Client, id: &str) -> Json {
+    loop {
+        let message = client.next().await;
+        if message["t"] == "writeResult" && message["id"] == id {
+            return message;
+        }
+    }
+}
+
+#[tokio::test]
+async fn two_connections_of_one_user_that_send_one_key_at_once_apply_it_once() {
+    let (server, calls) = serve().await;
+    let mut first = Client::connect(server.port, "alice").await;
+    let mut second = Client::connect(server.port, "alice").await;
+    let frame = |id: &str| json!({"t": "write", "id": id, "key": KEY, "ops": insert("n1", "a", "alice")});
+    first.send(frame("a1")).await;
+    second.send(frame("b1")).await;
+    let (one, two) = (result_of(&mut first, "a1").await, result_of(&mut second, "b1").await);
+    assert_eq!((one["ok"].as_bool(), two["ok"].as_bool()), (Some(true), Some(true)), "{one} {two}");
+    assert_eq!(one["seq"], two["seq"]);
+    assert_eq!(one["seq"], 1);
+    assert_eq!(rows(&server), 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "the batch ran once");
+    assert_eq!(server.database.seq().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn a_repeat_on_a_new_connection_gets_the_original_seq_and_makes_no_commit() {
+    let (server, calls) = serve().await;
+    let mut alice = Client::connect(server.port, "alice").await;
+    let first = alice.write_keyed("w1", KEY, insert("n1", "a", "alice")).await;
+    assert_eq!(first["seq"], 1);
+    let mut bob = Client::connect(server.port, "bob").await;
+    assert_eq!(bob.write("w2", insert("n2", "b", "bob")).await["seq"], 2);
+    // Alice's socket is gone; she sends the write again on a new one, and the ready has seq 2.
+    drop(alice);
+    let mut again = Client::connect(server.port, "alice").await;
+    let repeat = again.write_keyed("w1", KEY, insert("n1", "a", "alice")).await;
+    assert_eq!((repeat["ok"].as_bool(), repeat["seq"].as_u64()), (Some(true), Some(1)), "{repeat}");
+    assert_eq!(server.database.seq().unwrap(), 2);
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "no hook ran for the repeat");
+    again.expect_none(Duration::from_millis(50)).await;
+}
+
+#[tokio::test]
+async fn the_key_of_another_user_is_a_separate_key() {
+    let (server, _calls) = serve().await;
+    let mut alice = Client::connect(server.port, "alice").await;
+    let mut bob = Client::connect(server.port, "bob").await;
+    assert_eq!(alice.write_keyed("w1", KEY, insert("n1", "a", "alice")).await["seq"], 1);
+    // Bob's write with the same key and the same ops runs as his own: the create rule denies it for him.
+    let same = bob.write_keyed("w1", KEY, insert("n1", "a", "alice")).await;
+    assert_eq!((same["ok"].as_bool(), same["error"]["code"].as_str()), (Some(false), Some("rule_denied")), "{same}");
+}
+
+#[tokio::test]
+async fn another_user_with_the_same_key_and_other_ops_is_no_key_reused() {
+    let (server, _calls) = serve().await;
+    let mut alice = Client::connect(server.port, "alice").await;
+    let mut bob = Client::connect(server.port, "bob").await;
+    assert_eq!(alice.write_keyed("w1", KEY, insert("n1", "a", "alice")).await["seq"], 1);
+    let other = bob.write_keyed("w2", KEY, insert("n2", "b", "bob")).await;
+    assert_eq!((other["ok"].as_bool(), other["seq"].as_u64()), (Some(true), Some(2)), "{other}");
+}
+
+#[tokio::test]
+async fn the_same_key_with_other_ops_is_key_reused() {
+    let (server, _calls) = serve().await;
+    let mut alice = Client::connect(server.port, "alice").await;
+    assert_eq!(alice.write_keyed("w1", KEY, insert("n1", "a", "alice")).await["ok"], true);
+    let reused = alice.write_keyed("w2", KEY, insert("n1", "SECRET-OTHER", "alice")).await;
+    assert_eq!((reused["ok"].as_bool(), reused["error"]["code"].as_str()), (Some(false), Some("key_reused")), "{reused}");
+    assert!(!reused.to_string().contains("SECRET-OTHER"));
+    assert_eq!(rows(&server), 1);
+}
+
+#[tokio::test]
+async fn a_refused_write_sent_again_gets_the_same_refusal_and_no_hook_runs() {
+    let (server, calls) = serve().await;
+    let mut alice = Client::connect(server.port, "alice").await;
+    let first = alice.write_keyed("w1", KEY, insert("n1", "reject", "alice")).await;
+    assert_eq!(first["error"]["code"], "hook_rejected", "{first}");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let again = alice.write_keyed("w1", KEY, insert("n1", "reject", "alice")).await;
+    assert_eq!(again["error"], first["error"]);
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "the hook did not run for the repeat");
+    assert_eq!(server.database.seq().unwrap(), 0);
+}
+
+#[tokio::test]
+async fn a_key_that_does_not_fit_or_is_missing_is_invalid_message() {
+    let (server, calls) = serve().await;
+    let mut alice = Client::connect(server.port, "alice").await;
+    for (n, key) in ["short", "0123456789abcdef 0123", &"a".repeat(65), ""].into_iter().enumerate() {
+        let id = format!("w{n}");
+        let result = alice.write_keyed(&id, key, insert("n1", "a", "alice")).await;
+        assert_eq!((result["ok"].as_bool(), result["error"]["code"].as_str()), (Some(false), Some("invalid_message")), "{key:?}: {result}");
+        assert!(!result["error"]["message"].as_str().unwrap().contains("0123456789abcdef 0123"));
+    }
+    alice.send(json!({"t": "write", "id": "nokey", "ops": insert("n1", "a", "alice")})).await;
+    let missing = result_of(&mut alice, "nokey").await;
+    assert_eq!(missing["error"]["code"], "invalid_message", "{missing}");
+    assert_eq!((rows(&server), calls.load(Ordering::SeqCst)), (0, 0));
+}

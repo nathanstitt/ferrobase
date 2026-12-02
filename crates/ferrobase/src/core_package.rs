@@ -13,9 +13,10 @@ use ferrobase_migrate::{MigrationFile, PackageMigrations};
 pub const COMPILED_SCHEMA: &str = include_str!("../core/schema.compiled.json");
 
 /// The core migration files, by file name.
-pub const MIGRATIONS: [(&str, &str); 2] = [
+pub const MIGRATIONS: [(&str, &str); 3] = [
     ("0001_users.sql", include_str!("../core/migrations/0001_users.sql")),
     ("0002_role.sql", include_str!("../core/migrations/0002_role.sql")),
+    ("0003_seq.sql", include_str!("../core/migrations/0003_seq.sql")),
 ];
 
 /// The core schema.

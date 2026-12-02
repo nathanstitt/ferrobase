@@ -432,8 +432,8 @@ fn a_nocase_column_still_compares_by_bytes_in_a_plain_pair() {
     // as in tests/database.rs: a table whose columns a migration declared NOCASE
     let conn = Connection::open_in_memory().unwrap();
     conn.execute_batch(
-        "CREATE TABLE t_members (id TEXT PRIMARY KEY, user TEXT COLLATE NOCASE, project TEXT, level INTEGER, score REAL, admin INTEGER, _version INTEGER NOT NULL DEFAULT 1) STRICT;
-         CREATE TABLE t_notes (id TEXT PRIMARY KEY, owner TEXT COLLATE NOCASE, project TEXT, rank INTEGER, weight REAL, flag INTEGER, parent TEXT, _version INTEGER NOT NULL DEFAULT 1) STRICT;
+        "CREATE TABLE t_members (id TEXT PRIMARY KEY, user TEXT COLLATE NOCASE, project TEXT, level INTEGER, score REAL, admin INTEGER, _version INTEGER NOT NULL DEFAULT 1, _seq INTEGER NOT NULL DEFAULT 0) STRICT;
+         CREATE TABLE t_notes (id TEXT PRIMARY KEY, owner TEXT COLLATE NOCASE, project TEXT, rank INTEGER, weight REAL, flag INTEGER, parent TEXT, _version INTEGER NOT NULL DEFAULT 1, _seq INTEGER NOT NULL DEFAULT 0) STRICT;
          INSERT INTO t_members (id, user) VALUES ('m1', 'ALICE'); INSERT INTO t_notes (id, owner) VALUES ('n1', 'alice');",
     )
     .unwrap();

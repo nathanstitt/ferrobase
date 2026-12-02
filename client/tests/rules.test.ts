@@ -17,9 +17,9 @@ describe('rules', () => {
         connections.push(real)
         return {
             ...real,
-            subscribe(collection, where, handlers) {
-                subscribed.push({ collection, where })
-                return real.subscribe(collection, where, handlers)
+            subscribe(collection, query, handlers) {
+                subscribed.push({ collection, where: query.where })
+                return real.subscribe(collection, query, handlers)
             },
         }
     }
@@ -59,15 +59,15 @@ describe('rules', () => {
         await createLiveQueryCollection((q) => q.from({ report: erin })).preload()
         await franksView.preload()
         await davesView.preload()
-        await erin.insert({ id: 'r1', title: 'Report', owner: 'erin' }).isPersisted.promise
+        await erin.insert({ id: 'r1', title: 'Report', owner: 'erin' }).when('settled')
         await waitFor(() => franksView.toArray.length === 1 && davesView.toArray.length === 1, 'frank and dave to see the report')
 
         const denied = frank.delete('r1')
         expect(franksView.toArray).toHaveLength(0)
-        await expect(denied.isPersisted.promise).rejects.toSatisfy(isDenied())
+        await expect(denied.when('settled')).rejects.toSatisfy(isDenied())
         expect(franksView.toArray.map((row) => row.id)).toEqual(['r1'])
 
-        await dave.delete('r1').isPersisted.promise
+        await dave.delete('r1').when('settled')
         await waitFor(() => franksView.toArray.length === 0, 'frank to see the admin\'s delete')
     })
 
@@ -77,11 +77,11 @@ describe('rules', () => {
         await createLiveQueryCollection((q) => q.from({ project: dave.projects })).preload()
         await createLiveQueryCollection((q) => q.from({ member: dave.members })).preload()
         await createLiveQueryCollection((q) => q.from({ task: dave.tasks })).preload()
-        await dave.projects.insert({ id: 'p1', name: 'One' }).isPersisted.promise
-        await dave.projects.insert({ id: 'p2', name: 'Two' }).isPersisted.promise
-        await dave.tasks.insert({ id: 't1', project: 'p1', title: 'First' }).isPersisted.promise
-        await dave.tasks.insert({ id: 't2', project: 'p1', title: 'Second' }).isPersisted.promise
-        await dave.tasks.insert({ id: 't3', project: 'p2', title: 'Elsewhere' }).isPersisted.promise
+        await dave.projects.insert({ id: 'p1', name: 'One' }).when('settled')
+        await dave.projects.insert({ id: 'p2', name: 'Two' }).when('settled')
+        await dave.tasks.insert({ id: 't1', project: 'p1', title: 'First' }).when('settled')
+        await dave.tasks.insert({ id: 't2', project: 'p1', title: 'Second' }).when('settled')
+        await dave.tasks.insert({ id: 't3', project: 'p2', title: 'Elsewhere' }).when('settled')
 
         const franksTasks = tasksFor('frank')
         const view = createLiveQueryCollection((q) => q.from({ task: franksTasks }))
@@ -89,15 +89,15 @@ describe('rules', () => {
         expect(view.toArray).toEqual([])
         const subscriptions = subscribed.filter((s) => s.collection === 'rules/tasks').length
 
-        await dave.members.insert({ id: 'm1', project: 'p1', user: 'frank' }).isPersisted.promise
+        await dave.members.insert({ id: 'm1', project: 'p1', user: 'frank' }).when('settled')
         await waitFor(() => view.toArray.length === 2, 'frank to see the tasks of p1')
         expect(view.toArray.map((row) => row.id).sort()).toEqual(['t1', 't2'])
 
         // A new task of the project reaches the member too.
-        await dave.tasks.insert({ id: 't4', project: 'p1', title: 'Third' }).isPersisted.promise
+        await dave.tasks.insert({ id: 't4', project: 'p1', title: 'Third' }).when('settled')
         await waitFor(() => view.toArray.length === 3, 'frank to see the new task')
 
-        await dave.members.delete('m1').isPersisted.promise
+        await dave.members.delete('m1').when('settled')
         await waitFor(() => view.toArray.length === 0, 'the tasks to leave frank\'s collection')
         // The rows came and went on the one subscription: the client did not subscribe again.
         expect(subscribed.filter((s) => s.collection === 'rules/tasks')).toHaveLength(subscriptions)
@@ -134,7 +134,7 @@ describe('rules', () => {
         }
         await Promise.all(Object.values(views).map((view) => view.preload()))
 
-        await dave.insert({ id: 's1', title: 'Engineer', owner: 'erin', salary: 5000 }).isPersisted.promise
+        await dave.insert({ id: 's1', title: 'Engineer', owner: 'erin', salary: 5000 }).when('settled')
         await waitFor(() => views.erin.toArray.length === 1 && views.frank.toArray.length === 1, 'erin and frank to see the row')
         expect(views.dave.toArray[0]?.salary).toBe(5000)
         expect(views.erin.toArray[0]?.salary).toBe(5000)
@@ -151,13 +151,13 @@ describe('rules', () => {
         const taken = frank.update('s1', (draft) => {
             draft.owner = 'frank'
         })
-        await expect(taken.isPersisted.promise).rejects.toSatisfy(isDenied('owner'))
+        await expect(taken.when('settled')).rejects.toSatisfy(isDenied('owner'))
         await waitFor(() => views.frank.toArray[0]?.owner === 'erin', 'the take to roll back')
         expect('salary' in (views.frank.toArray[0] ?? {})).toBe(false)
 
         await dave.update('s1', (draft) => {
             draft.owner = 'frank'
-        }).isPersisted.promise
+        }).when('settled')
         await waitFor(() => views.frank.toArray[0]?.salary === 5000, 'frank to gain the salary')
         await waitFor(() => views.erin.toArray[0]?.owner === 'frank' && !('salary' in (views.erin.toArray[0] ?? {})), 'the salary to leave erin\'s row')
         await waitFor(() => views.dave.toArray[0]?.owner === 'frank', 'the admin\'s own view to show the new owner')
@@ -173,7 +173,7 @@ describe('rules', () => {
         await createLiveQueryCollection((q) => q.from({ row: dave })).preload()
         await erinsView.preload()
         await franksView.preload()
-        await dave.insert({ id: 's1', title: 'Engineer', owner: 'erin', salary: 5000 }).isPersisted.promise
+        await dave.insert({ id: 's1', title: 'Engineer', owner: 'erin', salary: 5000 }).when('settled')
         await waitFor(() => erinsView.toArray[0]?.salary === 5000 && franksView.toArray.length === 1, 'erin and frank to see the row')
 
         // The row that erin read, sent back whole with a new title: the salary is unchanged, so it passes.
@@ -181,7 +181,7 @@ describe('rules', () => {
         if (!read) throw new Error('no row')
         await erin.rows.update('s1', (draft) => {
             Object.assign(draft, { ...read, title: 'Senior engineer' })
-        }).isPersisted.promise
+        }).when('settled')
         const sendBack: WriteOp = { op: 'update', collection: 'rules/staff', id: 's1', set: { title: 'Lead engineer', salary: 5000 } }
         await erin.connection.write([sendBack])
         await waitFor(() => franksView.toArray[0]?.title === 'Lead engineer', 'frank to see the new title')
@@ -189,7 +189,7 @@ describe('rules', () => {
         const raise = erin.rows.update('s1', (draft) => {
             draft.salary = 9000
         })
-        await expect(raise.isPersisted.promise).rejects.toSatisfy(isDenied('salary'))
+        await expect(raise.when('settled')).rejects.toSatisfy(isDenied('salary'))
         expect(erinsView.toArray[0]?.salary).toBe(5000)
 
         // Frank cannot read the salary: even its true value is refused, so the write rule tells him nothing.
@@ -198,7 +198,7 @@ describe('rules', () => {
 
         await dave.update('s1', (draft) => {
             draft.salary = 6000
-        }).isPersisted.promise
+        }).when('settled')
         await waitFor(() => erinsView.toArray[0]?.salary === 6000, 'erin to see the admin\'s change')
     })
 
@@ -206,9 +206,9 @@ describe('rules', () => {
         const erin = ticketsFor('erin')
         const frank = ticketsFor('frank')
         await createLiveQueryCollection((q) => q.from({ ticket: erin })).preload()
-        await erin.insert({ id: 'k1', title: 'Draft', owner: 'erin' }).isPersisted.promise
-        await erin.insert({ id: 'k2', title: 'Open', owner: 'erin', state: 'open' }).isPersisted.promise
-        await erin.insert({ id: 'k3', title: 'Closed', owner: 'erin', state: 'closed' }).isPersisted.promise
+        await erin.insert({ id: 'k1', title: 'Draft', owner: 'erin' }).when('settled')
+        await erin.insert({ id: 'k2', title: 'Open', owner: 'erin', state: 'open' }).when('settled')
+        await erin.insert({ id: 'k3', title: 'Closed', owner: 'erin', state: 'closed' }).when('settled')
 
         const all = createLiveQueryCollection((q) => q.from({ ticket: frank }))
         const open = createLiveQueryCollection((q) => q.from({ ticket: frank }).where(({ ticket }) => inArray(ticket.state, ['open'])))
@@ -221,11 +221,11 @@ describe('rules', () => {
 
         await erin.update('k1', (draft) => {
             draft.state = 'open'
-        }).isPersisted.promise
+        }).when('settled')
         await waitFor(() => open.toArray.length === 2 && all.toArray.length === 3, 'the ticket that leaves draft to reach frank')
         await erin.update('k2', (draft) => {
             draft.state = 'draft'
-        }).isPersisted.promise
+        }).when('settled')
         await waitFor(() => open.toArray.length === 1 && all.toArray.length === 2, 'the ticket that goes back to draft to leave frank')
         expect(all.toArray.map((row) => row.id).sort()).toEqual(['k1', 'k3'])
     })

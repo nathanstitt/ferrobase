@@ -11,10 +11,12 @@ CREATE TABLE "notes_notes" (
     "score" REAL,
     "state" TEXT NOT NULL DEFAULT 'draft' CONSTRAINT "ck_notes_notes_state" CHECK ("state" IN ('draft', 'done')),
     "title" TEXT NOT NULL,
-    "_version" INTEGER NOT NULL DEFAULT 1
+    "_version" INTEGER NOT NULL DEFAULT 1,
+    "_seq" INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 CREATE INDEX "ix_notes_notes:owner" ON "notes_notes" ("owner");
 CREATE UNIQUE INDEX "ix_notes_notes:owner,title" ON "notes_notes" ("owner", "title");
+CREATE INDEX "ix_notes_notes:_seq" ON "notes_notes" ("_seq");
 -- down
 -- This step loses the data of: notes_notes
 DROP TABLE "notes_notes";

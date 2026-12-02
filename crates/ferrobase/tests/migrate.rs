@@ -122,7 +122,7 @@ fn generate_writes_the_next_migration_and_prints_its_path() {
         written.json(),
         json!({
             "status": "written",
-            "path": "packages/notes/migrations/0002_add_pinned.sql",
+            "path": "packages/notes/migrations/0003_add_pinned.sql",
             "statements": 1,
             "losesOnUp": [],
             "losesOnDown": ["notes_notes.pinned"],
@@ -131,16 +131,16 @@ fn generate_writes_the_next_migration_and_prints_its_path() {
         })
     );
     assert_eq!(written.stderr, "");
-    let file = std::fs::read_to_string(app.path().join(MIGRATIONS).join("0002_add_pinned.sql")).unwrap();
+    let file = std::fs::read_to_string(app.path().join(MIGRATIONS).join("0003_add_pinned.sql")).unwrap();
     assert!(file.starts_with("-- ferrobase migration, format 1\n-- up\nALTER TABLE \"notes_notes\" ADD COLUMN \"pinned\""), "{file}");
 
-    // The next one gets 0003; the path is printed relative to the app.
+    // The next one gets 0004; the path is printed relative to the app.
     edit_schema(app.path(), "pinned: bool({ default: false }),", "pinned: bool({ default: false }),\n            stars: int(),");
     edit_schema(app.path(), "import { bool,", "import { bool, int,");
     let plain = generate(app.path(), &["--name", "add_stars"]);
     plain.assert_code(0);
-    assert_eq!(plain.stdout, "packages/notes/migrations/0003_add_stars.sql\n");
-    assert_eq!(migration_files(app.path()), ["0001_init.sql", "0002_add_pinned.sql", "0003_add_stars.sql"]);
+    assert_eq!(plain.stdout, "packages/notes/migrations/0004_add_stars.sql\n");
+    assert_eq!(migration_files(app.path()), ["0001_init.sql", "0002_seq.sql", "0003_add_pinned.sql", "0004_add_stars.sql"]);
 }
 
 #[test]
@@ -152,9 +152,9 @@ fn generate_dry_run_prints_the_file_and_writes_nothing() {
     assert!(dry.stdout.starts_with("-- ferrobase migration, format 1\n-- up\nALTER TABLE"), "{}", dry.stdout);
     let json = generate(app.path(), &["--name", "add_pinned", "--dry-run", "--json"]).json();
     assert_eq!(json["status"], "dry_run");
-    assert_eq!(json["path"], "packages/notes/migrations/0002_add_pinned.sql");
+    assert_eq!(json["path"], "packages/notes/migrations/0003_add_pinned.sql");
     assert_eq!(json["text"], dry.stdout.as_str());
-    assert_eq!(migration_files(app.path()), ["0001_init.sql"]);
+    assert_eq!(migration_files(app.path()), ["0001_init.sql", "0002_seq.sql"]);
 }
 
 #[test]
@@ -171,7 +171,7 @@ fn generate_refuses_a_name_that_is_not_lower_case_letters_digits_and_underscores
         assert_eq!(json.json()["status"], "error");
         assert!(json.json()["message"].as_str().unwrap().contains("--name"));
     }
-    assert_eq!(migration_files(app.path()), ["0001_init.sql"]);
+    assert_eq!(migration_files(app.path()), ["0001_init.sql", "0002_seq.sql"]);
 }
 
 #[test]
@@ -209,7 +209,7 @@ fn generate_refuses_a_decision_flag_of_the_wrong_form_or_one_that_matches_nothin
     let twice = generate(app.path(), &["--name", "x", "--allow-drop", "notes.title", "--allow-drop", "notes.title"]);
     twice.assert_code(1);
     assert!(twice.stderr.contains("given twice"), "{}", twice.stderr);
-    assert_eq!(migration_files(app.path()), ["0001_init.sql"]);
+    assert_eq!(migration_files(app.path()), ["0001_init.sql", "0002_seq.sql"]);
 }
 
 #[test]
@@ -229,7 +229,7 @@ fn a_new_required_field_needs_a_backfill_that_fills_the_rows() {
     assert_eq!(needs.stdout, "");
     let written = generate(app.path(), &["--name", "add_priority", "--backfill", "notes.priority=0"]);
     written.assert_code(0);
-    let file = std::fs::read_to_string(app.path().join(MIGRATIONS).join("0002_add_priority.sql")).unwrap();
+    let file = std::fs::read_to_string(app.path().join(MIGRATIONS).join("0003_add_priority.sql")).unwrap();
     assert!(file.contains("0"), "{file}");
     migrate("check", app.path(), &[]).assert_code(0);
 }
@@ -266,7 +266,7 @@ fn the_last_collection_of_a_package_can_be_dropped() {
     let written = generate(app.path(), &["--name", "drop_notes", "--allow-drop", "notes", "--json"]);
     written.assert_code(0);
     assert_eq!(written.json()["losesOnUp"], json!(["notes_notes"]));
-    let file = std::fs::read_to_string(app.path().join(MIGRATIONS).join("0002_drop_notes.sql")).unwrap();
+    let file = std::fs::read_to_string(app.path().join(MIGRATIONS).join("0003_drop_notes.sql")).unwrap();
     assert!(file.contains("DROP TABLE \"notes_notes\";"), "{file}");
     migrate("check", app.path(), &[]).assert_code(0);
 }
@@ -287,19 +287,19 @@ fn a_package_with_no_schema_ts_has_no_collections() {
     migrate("check", app.path(), &[]).assert_code(0);
 }
 
-/// The checked-in example migration is what the command writes from an empty migrations directory.
+/// The checked-in last example migration is what the command writes after the files before it.
 #[test]
-fn the_example_migration_is_what_generate_writes() {
+fn the_last_example_migration_is_what_generate_writes() {
     let app = example_copy();
-    std::fs::remove_file(app.path().join(MIGRATIONS).join("0001_init.sql")).unwrap();
-    let written = generate(app.path(), &["--name", "init"]);
+    std::fs::remove_file(app.path().join(MIGRATIONS).join("0002_seq.sql")).unwrap();
+    let written = generate(app.path(), &["--name", "seq"]);
     written.assert_code(0);
-    assert_eq!(written.stdout, "packages/notes/migrations/0001_init.sql\n");
-    let now = std::fs::read(app.path().join(MIGRATIONS).join("0001_init.sql")).unwrap();
-    let checked_in = std::fs::read(Path::new(EXAMPLE).join(MIGRATIONS).join("0001_init.sql")).unwrap();
+    assert_eq!(written.stdout, "packages/notes/migrations/0002_seq.sql\n");
+    let now = std::fs::read(app.path().join(MIGRATIONS).join("0002_seq.sql")).unwrap();
+    let checked_in = std::fs::read(Path::new(EXAMPLE).join(MIGRATIONS).join("0002_seq.sql")).unwrap();
     assert!(
         now == checked_in,
-        "example/packages/notes/migrations/0001_init.sql differs from what generate writes:\n{}",
+        "example/packages/notes/migrations/0002_seq.sql differs from what generate writes:\n{}",
         String::from_utf8_lossy(&now)
     );
 }
@@ -308,10 +308,10 @@ fn the_example_migration_is_what_generate_writes() {
 fn generate_refuses_migration_files_with_a_gap() {
     let app = example_copy();
     add_pinned(app.path());
-    std::fs::write(app.path().join(MIGRATIONS).join("0003_later.sql"), "-- ferrobase migration, format 1\n-- up\n").unwrap();
+    std::fs::write(app.path().join(MIGRATIONS).join("0004_later.sql"), "-- ferrobase migration, format 1\n-- up\n").unwrap();
     let refused = generate(app.path(), &["--name", "add_pinned"]);
     refused.assert_code(1);
-    assert!(refused.stderr.contains("gap") && refused.stderr.contains("0003_later.sql"), "{}", refused.stderr);
+    assert!(refused.stderr.contains("gap") && refused.stderr.contains("0004_later.sql"), "{}", refused.stderr);
 }
 
 // ---- check ----
@@ -348,7 +348,7 @@ fn check_prints_the_differences_and_the_generate_command_and_writes_nothing() {
     let after: Vec<String> =
         std::fs::read_dir(app.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
     assert_eq!(before, after);
-    assert_eq!(migration_files(app.path()), ["0001_init.sql"]);
+    assert_eq!(migration_files(app.path()), ["0001_init.sql", "0002_seq.sql"]);
 }
 
 /// A package cannot change a core table: `check` and `generate` stop and name the file and the table,
@@ -357,11 +357,11 @@ fn check_prints_the_differences_and_the_generate_command_and_writes_nothing() {
 fn check_and_generate_refuse_a_package_migration_that_changes_a_core_table() {
     let app = example_copy();
     std::fs::write(
-        app.path().join(MIGRATIONS).join("0002_x.sql"),
+        app.path().join(MIGRATIONS).join("0003_x.sql"),
         "-- ferrobase migration, format 1\n-- up\nALTER TABLE users ADD COLUMN x TEXT;\n",
     )
     .unwrap();
-    let message = "the migration packages/notes/migrations/0002_x.sql changes the core table users; a package cannot change core tables";
+    let message = "the migration packages/notes/migrations/0003_x.sql changes the core table users; a package cannot change core tables";
     let check = migrate("check", app.path(), &[]);
     check.assert_code(1);
     assert!(check.stderr.contains(message), "{}", check.stderr);
@@ -372,17 +372,17 @@ fn check_and_generate_refuse_a_package_migration_that_changes_a_core_table() {
     let with_flag = generate(app.path(), &["--name", "y", "--allow-drop", "users"]);
     with_flag.assert_code(1);
     assert!(with_flag.stderr.contains(message), "{}", with_flag.stderr);
-    assert_eq!(migration_files(app.path()), ["0001_init.sql", "0002_x.sql"]);
+    assert_eq!(migration_files(app.path()), ["0001_init.sql", "0002_seq.sql", "0003_x.sql"]);
 }
 
 #[test]
 fn check_refuses_a_migration_file_that_does_not_parse() {
     let app = example_copy();
-    std::fs::write(app.path().join(MIGRATIONS).join("0002_bad.sql"), "THIS IS NOT SQL;").unwrap();
+    std::fs::write(app.path().join(MIGRATIONS).join("0003_bad.sql"), "THIS IS NOT SQL;").unwrap();
     let refused = migrate("check", app.path(), &["--json"]);
     refused.assert_code(1);
     assert_eq!(refused.json()["status"], "error");
-    assert!(refused.stderr.contains("0002_bad.sql"), "{}", refused.stderr);
+    assert!(refused.stderr.contains("0003_bad.sql"), "{}", refused.stderr);
 }
 
 #[test]
@@ -418,7 +418,7 @@ async fn status_reads_beside_a_running_server_and_down_is_refused_while_it_runs(
     assert_eq!(json["status"], "ok");
     assert_eq!(json["packages"][0]["package"], "core");
     let core_applied: Vec<&str> = json["packages"][0]["applied"].as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap()).collect();
-    assert_eq!(core_applied, ["0001_users.sql", "0002_role.sql"]);
+    assert_eq!(core_applied, ["0001_users.sql", "0002_role.sql", "0003_seq.sql"]);
     assert_eq!(json["packages"][1]["package"], "notes");
     assert_eq!(json["packages"][1]["applied"][0]["checksum"], "ok");
     assert_eq!(json["packages"][1]["pending"], json!([]));
@@ -447,7 +447,7 @@ fn down_refuses_the_core_package_and_an_unknown_target() {
     // `--to none` reverses every migration of the package.
     let all = migrate("down", app.path(), &["--data", text(data.path()), "--package", "notes", "--to", "none", "--json"]);
     all.assert_code(0);
-    assert_eq!(all.json(), json!({"status": "reversed", "package": "notes", "reversed": ["0001_init.sql"]}));
+    assert_eq!(all.json(), json!({"status": "reversed", "package": "notes", "reversed": ["0002_seq.sql", "0001_init.sql"]}));
     let nothing = migrate("down", app.path(), &["--data", text(data.path()), "--package", "notes", "--to", "none"]);
     nothing.assert_code(0);
     assert_eq!(nothing.stdout, "nothing to reverse\n");
@@ -458,14 +458,14 @@ fn down_takes_the_target_with_or_without_the_sql_suffix() {
     let app = example_copy();
     add_pinned(app.path());
     generate(app.path(), &["--name", "add_pinned"]).assert_code(0);
-    for target in ["0001_init.sql", "0001_init"] {
+    for target in ["0002_seq.sql", "0002_seq"] {
         let data = tempfile::tempdir().unwrap();
         drop(start_app(app.path(), data.path()));
         let reversed = migrate("down", app.path(), &["--data", text(data.path()), "--package", "notes", "--to", target, "--json"]);
         reversed.assert_code(0);
         assert_eq!(
             reversed.json(),
-            json!({"status": "reversed", "package": "notes", "reversed": ["0002_add_pinned.sql"]}),
+            json!({"status": "reversed", "package": "notes", "reversed": ["0003_add_pinned.sql"]}),
             "--to {target}"
         );
     }
@@ -488,7 +488,7 @@ async fn a_new_field_from_the_schema_to_a_running_server_and_back() {
     assert!(check.stderr.contains("the table notes_notes has no column pinned"), "{}", check.stderr);
     let written = generate(app.path(), &["--name", "add_pinned"]);
     written.assert_code(0);
-    assert_eq!(written.stdout, "packages/notes/migrations/0002_add_pinned.sql\n");
+    assert_eq!(written.stdout, "packages/notes/migrations/0003_add_pinned.sql\n");
     migrate("check", app.path(), &[]).assert_code(0);
 
     let fresh = tempfile::tempdir().unwrap();
@@ -502,7 +502,7 @@ async fn a_new_field_from_the_schema_to_a_running_server_and_back() {
 
     let status = migrate("status", app.path(), &["--data", text(data.path())]);
     status.assert_code(0);
-    for applied in ["0001_users.sql", "0001_init.sql", "0002_add_pinned.sql"] {
+    for applied in ["0001_users.sql", "0003_seq.sql", "0001_init.sql", "0002_seq.sql", "0003_add_pinned.sql"] {
         assert!(
             status.stdout.lines().any(|l| l.contains(applied) && l.contains("applied") && l.contains("checksum: ok")),
             "{}",
@@ -510,15 +510,15 @@ async fn a_new_field_from_the_schema_to_a_running_server_and_back() {
         );
     }
 
-    let down = migrate("down", app.path(), &["--data", text(data.path()), "--package", "notes", "--to", "0001_init"]);
+    let down = migrate("down", app.path(), &["--data", text(data.path()), "--package", "notes", "--to", "0002_seq"]);
     down.assert_code(0);
-    assert_eq!(down.stdout, "reversed notes/0002_add_pinned.sql\n");
+    assert_eq!(down.stdout, "reversed notes/0003_add_pinned.sql\n");
     assert!(down.stderr.contains("serve"), "the note about the next start: {}", down.stderr);
     let status = migrate("status", app.path(), &["--data", text(data.path()), "--json"]).json();
-    assert_eq!(status["packages"][1]["pending"], json!(["0002_add_pinned.sql"]));
+    assert_eq!(status["packages"][1]["pending"], json!(["0003_add_pinned.sql"]));
 
     // Without its migration file, the schema and the tables differ: serve refuses and says so.
-    std::fs::remove_file(app.path().join(MIGRATIONS).join("0002_add_pinned.sql")).unwrap();
+    std::fs::remove_file(app.path().join(MIGRATIONS).join("0003_add_pinned.sql")).unwrap();
     let refused = common::serve_command(app.path(), data.path()).output().unwrap();
     assert_eq!(refused.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&refused.stderr);
@@ -542,7 +542,7 @@ fn a_web_build_error_stops_serve_before_a_pending_migration_runs() {
     assert_eq!(refused.status.code(), Some(1), "{stderr}");
     assert!(stderr.lines().any(|l| l.starts_with("error: ") && l.contains("index.tsx")), "{stderr}");
     let status = migrate("status", app.path(), &["--data", text(data.path()), "--json"]).json();
-    assert_eq!(status["packages"][1]["pending"], json!(["0002_add_pinned.sql"]));
+    assert_eq!(status["packages"][1]["pending"], json!(["0003_add_pinned.sql"]));
     let conn = rusqlite::Connection::open(data.path().join("db/data.sqlite")).unwrap();
     let pinned: i64 =
         conn.query_row("SELECT count(*) FROM pragma_table_info('notes_notes') WHERE name = 'pinned'", [], |r| r.get(0)).unwrap();
@@ -564,7 +564,7 @@ async fn a_renamed_field_keeps_its_values_with_the_printed_rename_flag() {
     eprintln!("{}", needs.stderr);
     assert!(needs.stderr.lines().any(|l| l.trim() == "--rename notes.title:notes.name"), "{}", needs.stderr);
     assert!(needs.stderr.lines().any(|l| l.trim().starts_with("--allow-drop notes.title")), "{}", needs.stderr);
-    assert_eq!(migration_files(app.path()), ["0001_init.sql"]);
+    assert_eq!(migration_files(app.path()), ["0001_init.sql", "0002_seq.sql"]);
     let json = generate(app.path(), &["--name", "rename_title", "--json"]);
     json.assert_code(3);
     assert_eq!(json.json()["status"], "needs_decision");
@@ -606,11 +606,11 @@ async fn an_int_that_becomes_a_date_is_a_cast_and_a_value_outside_the_date_range
     let stderr = String::from_utf8_lossy(&refused.stderr);
     assert_eq!(refused.status.code(), Some(1), "{stderr}");
     assert!(
-        stderr.contains("0003_n_date.sql") && stderr.contains("CHECK constraint failed") && stderr.contains("ck_notes_notes_n"),
+        stderr.contains("0004_n_date.sql") && stderr.contains("CHECK constraint failed") && stderr.contains("ck_notes_notes_n"),
         "{stderr}"
     );
     let status = migrate("status", app.path(), &["--data", text(data.path()), "--json"]).json();
-    assert_eq!(status["packages"][1]["pending"], json!(["0003_n_date.sql"]));
+    assert_eq!(status["packages"][1]["pending"], json!(["0004_n_date.sql"]));
 
     let conn = rusqlite::Connection::open(data.path().join("db/data.sqlite")).unwrap();
     conn.execute("UPDATE notes_notes SET n = 0 WHERE id = 'n2'", []).unwrap();

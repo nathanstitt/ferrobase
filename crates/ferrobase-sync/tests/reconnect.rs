@@ -1,0 +1,420 @@
+//! Reconnect by sequence number on the wire (spec section 8, and section 15, "Fallbacks"). A resumed
+//! connection that sends `sub` with `since: N` gets a `delta` (the rows changed after N that match, and
+//! deletes), when the server can give one, else a `snapshot`. After either, the live feed continues from
+//! its `seq` with no gap and no repeat.
+use std::time::Duration;
+
+use ferrobase_data::{Hooks, HooksFactory, MAX_DELTA_ENTRIES, NoHooks, User};
+use ferrobase_sync::{
+    protocol::{ClientMessage, ServerMessage},
+    server::MAX_CONNECTION_ROWS,
+    test_support::{Client, Held, TestServer, start},
+};
+use serde_json::{Value, json};
+
+/// `notes`: readable when not private or owned by the user; `secret` is readable by the row's owner.
+/// `tasks` is dependent: a member of its project reads it.
+const SCHEMA: &str = r#"{
+    "formatVersion": 2,
+    "collections": {
+        "notes": {
+            "fields": {
+                "title": { "type": "text", "required": false },
+                "rank": { "type": "int", "required": false },
+                "owner": { "type": "text", "required": true },
+                "private": { "type": "bool", "required": true },
+                "secret": { "type": "int", "required": false, "read": { "eq": [{ "field": "owner" }, { "user": "id" }] } }
+            },
+            "indexes": [],
+            "rules": {
+                "read": { "or": [{ "eq": [{ "field": "private" }, { "value": false }] }, { "eq": [{ "field": "owner" }, { "user": "id" }] }] },
+                "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] }
+            }
+        },
+        "members": {
+            "fields": { "project": { "type": "text", "required": true }, "user": { "type": "text", "required": true } },
+            "indexes": [],
+            "rules": { "read": { "eq": [{ "field": "user" }, { "user": "id" }] }, "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] } }
+        },
+        "tasks": {
+            "fields": { "project": { "type": "text", "required": true }, "title": { "type": "text", "required": false } },
+            "indexes": [],
+            "rules": {
+                "read": { "exists": { "collection": "members", "where": [[{ "other": "project" }, { "field": "project" }], [{ "other": "user" }, { "user": "id" }]] } },
+                "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] }
+            }
+        }
+    }
+}"#;
+
+const NOTES: &str = "notes/notes";
+const TASKS: &str = "notes/tasks";
+
+fn no_hooks() -> HooksFactory {
+    Box::new(|| Box::new(NoHooks) as Box<dyn Hooks>)
+}
+
+async fn serve() -> TestServer {
+    start(SCHEMA, no_hooks()).await
+}
+
+fn user(id: &str) -> User {
+    User { id: id.into(), role: "member".into() }
+}
+
+fn alice() -> User {
+    user("alice")
+}
+
+fn note(id: &str, title: &str, owner: &str, private: bool) -> Value {
+    json!({"op": "insert", "collection": NOTES, "row": {"id": id, "title": title, "owner": owner, "private": private, "secret": 7}})
+}
+
+fn update(id: &str, set: Value) -> Value {
+    json!({"op": "update", "collection": NOTES, "id": id, "set": set})
+}
+
+fn delete(id: &str) -> Value {
+    json!({"op": "delete", "collection": NOTES, "id": id})
+}
+
+fn write(server: &TestServer, ops: Value) -> u64 {
+    server.write_as(&alice(), ops).unwrap()
+}
+
+/// Sends a `sub` of `collection` with `where: null` and the keys of `extra`, and returns the answer: the
+/// first frame for this id. The `change` and `commit` frames of the other subscriptions before it are dropped.
+async fn sub(client: &mut Client, id: &str, collection: &str, extra: Value) -> Value {
+    let mut frame = json!({"t": "sub", "id": id, "collection": collection, "where": null});
+    for (key, value) in extra.as_object().expect("extra is an object") {
+        frame[key] = value.clone();
+    }
+    client.send(frame).await;
+    loop {
+        let answer = client.next().await;
+        if answer["sub"] == id || answer["id"] == id {
+            return answer;
+        }
+        assert!(answer["t"] == "change" || answer["t"] == "commit", "{answer}");
+    }
+}
+
+/// The session of a first connection of `who`.
+async fn session_of(server: &TestServer, who: &str) -> String {
+    let (_client, ready) = Client::connect_resuming(server.port, who, None).await;
+    ready["session"].as_str().unwrap().to_string()
+}
+
+/// A resumed connection of `who`: `ready.resumed` is true.
+async fn resumed(server: &TestServer, who: &str, session: &str) -> Client {
+    let (client, ready) = Client::connect_resuming(server.port, who, Some(session)).await;
+    assert_eq!(ready["resumed"], true, "{ready}");
+    client
+}
+
+/// The rows of `address` for `who`, as a new snapshot gives them, by id.
+fn rows_now(server: &TestServer, who: &User, address: &str) -> std::collections::BTreeMap<String, Value> {
+    server.rows_of(who, address, &Value::Null).unwrap()
+}
+
+fn row(server: &TestServer, who: &User, id: &str) -> Value {
+    rows_now(server, who, NOTES).remove(id).unwrap_or_else(|| panic!("{who:?} cannot read {id}"))
+}
+
+// ---- The wire ----
+
+#[test]
+fn sub_with_since_and_delta_have_the_json_of_the_spec() {
+    let text = r#"{"t":"sub","id":"s9","collection":"notes/notes","where":null,"orderBy":[{"field":"title","direction":"asc","nulls":"first"}],"until":{"value":"e"},"since":57}"#;
+    let ClientMessage::Sub { since, until, .. } = serde_json::from_str(text).unwrap() else { panic!("not a sub") };
+    assert_eq!(since, Some(57));
+    assert!(until.is_some());
+    let plain: ClientMessage = serde_json::from_str(r#"{"t":"sub","id":"s","collection":"notes/notes","where":null}"#).unwrap();
+    assert!(matches!(plain, ClientMessage::Sub { since: None, .. }));
+    let row: ferrobase_data::Row =
+        serde_json::from_value(json!({"id": "n4", "title": "c", "private": false, "owner": "bob", "_version": 2})).unwrap();
+    let delta = ServerMessage::Delta { sub: "s9".into(), since: 57, seq: 63, rows: vec![row], deletes: vec!["n2".into(), "n8".into()] };
+    assert_eq!(
+        serde_json::to_string(&delta).unwrap(),
+        r#"{"t":"delta","sub":"s9","since":57,"seq":63,"rows":[{"_version":2,"id":"n4","owner":"bob","private":false,"title":"c"}],"deletes":["n2","n8"]}"#
+    );
+}
+
+#[tokio::test]
+async fn a_since_that_is_not_an_unsigned_integer_is_invalid_message() {
+    let server = serve().await;
+    let session = session_of(&server, "alice").await;
+    let mut client = resumed(&server, "alice", &session).await;
+    for since in [json!(-1), json!(1.5), json!("3"), Value::Null, json!(18_446_744_073_709_551_616.0_f64), json!({"seq": 1})] {
+        let answer = sub(&mut client, "s", NOTES, json!({"since": since})).await;
+        assert_eq!(
+            (answer["t"].as_str(), answer["code"].as_str(), answer["id"].as_str()),
+            (Some("error"), Some("invalid_message"), Some("s")),
+            "{since}: {answer}"
+        );
+    }
+}
+
+// ---- The delta, then the live feed ----
+
+#[tokio::test]
+async fn a_resumed_sub_with_since_gets_a_delta_and_then_the_feed_continues_with_no_gap_and_no_repeat() {
+    let server = serve().await;
+    let (a, b) = (alice(), user("bob"));
+    write(&server, json!([note("n1", "a", "alice", false), note("n2", "b", "bob", false), note("n3", "c", "bob", false)]));
+    let session = session_of(&server, "alice").await;
+    // The client held a snapshot at N.
+    let mut first = Client::connect(server.port, "alice").await;
+    let mut held = Held::default();
+    let snapshot = sub(&mut first, "s", NOTES, json!({})).await;
+    held.apply(&snapshot);
+    let n = snapshot["seq"].as_u64().unwrap();
+    drop(first);
+    // While it is away: n1 changes, n2 becomes private to bob, n3 goes, n4 comes; and a write of bob's hidden field.
+    write(&server, json!([update("n1", json!({"title": "a2"})), update("n2", json!({"private": true})), delete("n3")]));
+    write(&server, json!([note("n4", "d", "alice", false), update("n2", json!({"secret": 8}))]));
+    let mut client = resumed(&server, "alice", &session).await;
+    held.reconnect();
+    // Commits after the reconnect and before the sub is handled: at or below the delta's seq they give no change.
+    let racing = server.write_as(&b, json!([note("n5", "e", "bob", false)])).unwrap();
+    client.send(json!({"t": "sub", "id": "s", "collection": NOTES, "where": null, "since": n})).await;
+    // The connection handles the racing commit before or after the sub: its marker can come first.
+    let delta = loop {
+        let frame = client.next().await;
+        if frame["t"] != "commit" {
+            break frame;
+        }
+        assert_eq!(frame, json!({"t": "commit", "seq": racing}));
+        held.apply(&frame);
+    };
+    assert_eq!(delta["t"], "delta", "{delta}");
+    let seq = delta["seq"].as_u64().unwrap();
+    assert!(seq >= racing - 1, "{delta}");
+    let mut expected_rows = vec![row(&server, &a, "n1"), row(&server, &a, "n4")];
+    let mut expected_deletes = vec![json!("n2"), json!("n3")];
+    if seq >= racing {
+        expected_rows.push(row(&server, &a, "n5"));
+    }
+    expected_deletes.sort_by_key(|id| id.as_str().map(str::to_string));
+    assert_eq!(delta, json!({"t": "delta", "sub": "s", "since": n, "seq": seq, "rows": expected_rows, "deletes": expected_deletes}));
+    held.apply(&delta);
+    let last = write(&server, json!([update("n4", json!({"title": "d2"})), note("n6", "f", "alice", false)]));
+    let frames = client.apply_until_commit(&mut held, last).await;
+    for frame in &frames {
+        if frame["t"] == "change" {
+            assert!(frame["seq"].as_u64().unwrap() > seq, "a change at or below the delta's seq: {frame}");
+        }
+    }
+    let changes: Vec<&Value> = frames.iter().filter(|frame| frame["t"] == "change").collect();
+    let wanted = if seq >= racing { 2 } else { 3 };
+    assert_eq!(changes.len(), wanted, "n5 once (from the delta or from the feed), then n4 and n6: {frames:?}");
+    assert_eq!(held.subs["s"], rows_now(&server, &a, NOTES));
+    assert_eq!((held.unknown_updates, held.unknown_deletes), (0, 0));
+    client.expect_none(Duration::from_millis(50)).await;
+}
+
+#[tokio::test]
+async fn a_delta_row_is_projected_and_a_row_the_user_cannot_read_is_an_id_in_deletes() {
+    let server = serve().await;
+    let (a, b) = (alice(), user("bob"));
+    write(&server, json!([note("n1", "a", "alice", false)]));
+    let n = server.database.seq().unwrap();
+    let session = session_of(&server, "bob").await;
+    write(&server, json!([update("n1", json!({"secret": 9})), note("p1", "private", "alice", true)]));
+    let mut client = resumed(&server, "bob", &session).await;
+    let delta = sub(&mut client, "s", NOTES, json!({"since": n})).await;
+    assert_eq!(delta, json!({"t": "delta", "sub": "s", "since": n, "seq": n + 1, "rows": [row(&server, &b, "n1")], "deletes": ["p1"]}));
+    assert!(delta["rows"][0].get("secret").is_none(), "{delta}");
+    assert_eq!(row(&server, &a, "n1")["secret"], 9, "the owner reads it");
+}
+
+#[tokio::test]
+async fn a_window_with_until_and_since_gets_a_delta_of_its_range() {
+    let server = serve().await;
+    write(&server, json!([note("a", "a", "alice", false), note("b", "b", "alice", false), note("d", "d", "alice", false)]));
+    let order = json!([{"field": "title", "direction": "asc", "nulls": "last"}]);
+    let mut first = Client::connect(server.port, "alice").await;
+    let snapshot = sub(&mut first, "w", NOTES, json!({"orderBy": order, "limit": 2})).await;
+    assert_eq!(snapshot["until"], json!({"value": "b"}));
+    let n = snapshot["seq"].as_u64().unwrap();
+    let session = session_of(&server, "alice").await;
+    // a leaves the range, d enters it, c is new inside it, e is new after it.
+    write(
+        &server,
+        json!([
+            update("a", json!({"title": "z"})),
+            update("d", json!({"title": "a0"})),
+            note("c", "b", "alice", false),
+            note("e", "x", "alice", false)
+        ]),
+    );
+    let mut client = resumed(&server, "alice", &session).await;
+    let delta = sub(&mut client, "w", NOTES, json!({"orderBy": order, "until": {"value": "b"}, "since": n})).await;
+    let a = alice();
+    assert_eq!(
+        delta,
+        json!({"t": "delta", "sub": "w", "since": n, "seq": n + 1, "rows": [row(&server, &a, "c"), row(&server, &a, "d")], "deletes": ["a", "e"]})
+    );
+    // The live window keeps the range: an insert after the end gives nothing, one inside is an insert.
+    let seq = write(&server, json!([note("f", "y", "alice", false)]));
+    assert_eq!(client.next().await, json!({"t": "commit", "seq": seq}));
+    let seq = write(&server, json!([note("g", "a", "alice", false)]));
+    assert_eq!(client.next().await, json!({"t": "change", "sub": "w", "seq": seq, "event": "insert", "row": row(&server, &a, "g")}));
+    // An open window (no until) takes a delta of the filter alone.
+    let open = sub(&mut client, "o", NOTES, json!({"orderBy": order, "since": n})).await;
+    assert_eq!(open["t"], "delta", "{open}");
+    assert_eq!(open["deletes"], json!([]));
+}
+
+// ---- The fallbacks: each gives a snapshot ----
+
+/// Writes 3 notes, takes the session, and returns it with N, the seq after one more commit.
+async fn history(server: &TestServer) -> (String, u64) {
+    write(server, json!([note("n1", "a", "alice", false), note("n2", "b", "alice", false)]));
+    let n = write(server, json!([note("n3", "c", "alice", false)]));
+    write(server, json!([delete("n1")]));
+    (session_of(server, "alice").await, n)
+}
+
+fn is_snapshot_of_now(server: &TestServer, answer: &Value, address: &str) {
+    assert_eq!(answer["t"], "snapshot", "{answer}");
+    let rows: Vec<Value> = rows_now(server, &alice(), address).into_values().collect();
+    assert_eq!(answer["rows"], Value::Array(rows), "{answer}");
+    assert_eq!(answer["seq"], server.database.seq().unwrap());
+}
+
+#[tokio::test]
+async fn a_connection_that_is_not_resumed_ignores_every_since() {
+    let server = serve().await;
+    let (session, n) = history(&server).await;
+    for resume in [None, Some("00000000000000000000000000000000"), Some(&session[..31])] {
+        let (mut client, ready) = Client::connect_resuming(server.port, "alice", resume).await;
+        assert_eq!(ready["resumed"], false);
+        for id in ["s1", "s2"] {
+            let answer = sub(&mut client, id, NOTES, json!({"since": n})).await;
+            is_snapshot_of_now(&server, &answer, NOTES);
+        }
+    }
+    // Another user with the session of alice is not resumed either.
+    let (mut client, ready) = Client::connect_resuming(server.port, "bob", Some(&session)).await;
+    assert_eq!(ready["resumed"], false);
+    assert_eq!(sub(&mut client, "s", NOTES, json!({"since": n})).await["t"], "snapshot");
+}
+
+#[tokio::test]
+async fn a_since_below_the_horizon_gets_a_snapshot() {
+    let server = serve().await;
+    let (session, n) = history(&server).await;
+    server.database.raise_horizon().unwrap();
+    let mut client = resumed(&server, "alice", &session).await;
+    let answer = sub(&mut client, "s", NOTES, json!({"since": n})).await;
+    is_snapshot_of_now(&server, &answer, NOTES);
+    let at = sub(&mut client, "t", NOTES, json!({"since": server.database.horizon().unwrap()})).await;
+    assert_eq!(at["t"], "delta", "{at}");
+}
+
+#[tokio::test]
+async fn a_since_above_the_current_number_gets_a_snapshot() {
+    let server = serve().await;
+    let (session, _) = history(&server).await;
+    let mut client = resumed(&server, "alice", &session).await;
+    let seq = server.database.seq().unwrap();
+    for since in [seq + 1, u64::MAX] {
+        let answer = sub(&mut client, &format!("s{since}"), NOTES, json!({"since": since})).await;
+        is_snapshot_of_now(&server, &answer, NOTES);
+    }
+}
+
+#[tokio::test]
+async fn a_dependent_collection_gets_a_snapshot_and_its_feed_works() {
+    let server = serve().await;
+    let member = json!({"op": "insert", "collection": "notes/members", "row": {"id": "m1", "project": "p1", "user": "alice"}});
+    let task = |id: &str| json!({"op": "insert", "collection": TASKS, "row": {"id": id, "project": "p1", "title": id}});
+    write(&server, json!([member, task("t1")]));
+    let n = write(&server, json!([task("t2")]));
+    let session = session_of(&server, "alice").await;
+    let mut client = resumed(&server, "alice", &session).await;
+    let answer = sub(&mut client, "s", TASKS, json!({"since": n})).await;
+    is_snapshot_of_now(&server, &answer, TASKS);
+    let seq = write(&server, json!([task("t3")]));
+    let change = client.next().await;
+    assert_eq!((change["t"].as_str(), change["event"].as_str(), change["seq"].as_u64()), (Some("change"), Some("insert"), Some(seq)));
+}
+
+#[tokio::test]
+async fn a_delta_of_more_than_10000_entries_gets_a_snapshot() {
+    let server = serve().await;
+    let session = session_of(&server, "alice").await;
+    let many: Vec<Value> = (0..=MAX_DELTA_ENTRIES).map(|i| note(&format!("m{i:05}"), "t", "bob", true)).collect();
+    write(&server, Value::Array(many));
+    // Bob's private rows: alice reads none of them, but each is a delete of the delta.
+    let mut client = resumed(&server, "alice", &session).await;
+    let answer = sub(&mut client, "s", NOTES, json!({"since": 0})).await;
+    assert_eq!(answer, json!({"t": "snapshot", "sub": "s", "rows": [], "seq": 1}));
+    write(&server, json!([delete("m00000")]));
+    // 10 000 entries are a delta.
+    let delta = sub(&mut client, "d", NOTES, json!({"since": 1})).await;
+    assert_eq!(delta, json!({"t": "delta", "sub": "d", "since": 1, "seq": 2, "rows": [], "deletes": ["m00000"]}));
+}
+
+#[tokio::test]
+async fn a_window_sent_with_limit_and_since_gets_a_snapshot() {
+    let server = serve().await;
+    let (session, n) = history(&server).await;
+    let mut client = resumed(&server, "alice", &session).await;
+    let order = json!([{"field": "title", "direction": "asc", "nulls": "last"}]);
+    let answer = sub(&mut client, "w", NOTES, json!({"orderBy": order, "limit": 1, "since": n})).await;
+    assert_eq!(answer["t"], "snapshot", "{answer}");
+    assert_eq!(answer["until"], json!({"value": "b"}));
+}
+
+#[tokio::test]
+async fn a_refused_sub_with_since_keeps_nothing_and_its_errors_are_those_of_a_snapshot() {
+    let server = serve().await;
+    let (session, n) = history(&server).await;
+    let mut client = resumed(&server, "alice", &session).await;
+    let order = json!([{"field": "title", "direction": "asc", "nulls": "last"}]);
+    let answer = sub(&mut client, "w", NOTES, json!({"orderBy": order, "until": {"value": 3}, "since": n})).await;
+    assert_eq!(
+        answer,
+        json!({"t": "error", "code": "invalid_order", "message": "invalid order: the until value does not fit the field \"title\"", "id": "w"})
+    );
+    let bad = sub(&mut client, "f", NOTES, json!({"where": {"eq": [{"field": "nope"}, {"value": 1}]}, "since": n})).await;
+    assert_eq!((bad["code"].as_str(), bad["id"].as_str()), (Some("invalid_expression"), Some("f")));
+    let seq = write(&server, json!([note("n9", "z", "alice", false)]));
+    assert_eq!(client.next().await, json!({"t": "commit", "seq": seq}), "nothing was kept");
+}
+
+// ---- The rows of a delta count against the connection's limit ----
+
+#[tokio::test]
+async fn the_rows_of_a_delta_count_against_the_connection_rows_and_unsub_frees_them() {
+    assert_eq!(MAX_CONNECTION_ROWS, 100_000);
+    let server = serve().await;
+    let many: Vec<Value> = (0..10_000).map(|i| note(&format!("m{i:05}"), "t", "alice", false)).collect();
+    write(&server, Value::Array(many));
+    let n = server.database.seq().unwrap();
+    let session = session_of(&server, "alice").await;
+    let mut client = resumed(&server, "alice", &session).await;
+    for i in 0..9 {
+        let snapshot = sub(&mut client, &format!("s{i}"), NOTES, json!({})).await;
+        assert_eq!(snapshot["rows"].as_array().map(Vec::len), Some(10_000));
+    }
+    let most = sub(&mut client, "most", NOTES, json!({"where": {"ne": [{"field": "id"}, {"value": "m00000"}]}})).await;
+    assert_eq!(most["rows"].as_array().map(Vec::len), Some(9_999));
+    // 99 999 rows are held. A delta of 2 rows does not fit; a delta of 1 row does.
+    write(&server, json!([note("x1", "x", "alice", false)]));
+    write(&server, json!([note("x2", "x", "alice", false)]));
+    let message = "the subscriptions of a connection hold at most 100000 snapshot rows; send unsub for one first";
+    assert_eq!(
+        sub(&mut client, "two", NOTES, json!({"since": n})).await,
+        json!({"t": "error", "code": "too_many_rows", "message": message, "id": "two"})
+    );
+    let one = sub(&mut client, "one", NOTES, json!({"since": n + 1})).await;
+    assert_eq!((one["t"].as_str(), one["rows"].as_array().map(Vec::len)), (Some("delta"), Some(1)));
+    // The connection holds 100 000 rows: a sub is refused before its query.
+    assert_eq!(sub(&mut client, "none", NOTES, json!({"since": n + 2})).await["code"], "too_many_rows");
+    client.send(json!({"t": "unsub", "id": "one"})).await;
+    let again = sub(&mut client, "again", NOTES, json!({"since": n + 1})).await;
+    assert_eq!(again["t"], "delta", "{again}");
+}

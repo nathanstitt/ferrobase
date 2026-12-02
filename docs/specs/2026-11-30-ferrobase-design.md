@@ -178,13 +178,15 @@ Part 1b built this section; its spec is `docs/specs/2026-12-01-data-core-1b-rule
 - One WebSocket for each client. It carries queries, changes, writes, RPC, channels, and Yjs updates, multiplexed by channel.
 - File upload and download use plain HTTP.
 - Auth: the client sends its access token in the first message, with its bundle id and schema version.
+- The first message also carries the protocol version. A server serves a range of versions and refuses another version with a stable error code (part 2a).
 
 ### Queries
 
 - The client sends a structured query: one collection, a `where` expression tree, `orderBy`, `limit`, `offset`, and a cursor. This matches TanStack DB on-demand sync (`loadSubset`).
-- Joins and related rows stay on the client.
-- Counts and aggregates are not in the sync protocol in v1. RPC supplies them.
-- The server converts the tree to SQL with bound values and adds the access rule.
+- Ordered and limited queries are built (part 2a): `orderBy` on up to 3 fields and `limit` up to 1000. The server serves an ordered query as a window: every matching row from the start of the order up to a fixed end value of the first order field. The adapter folds a cursor and an `offset` into this form.
+- Related rows can be requested as in the `expand` of PocketBase and pbtsdb (part 2b, decided): the pbtsdb names `fetchRelations` and `alwaysFetchRelations`; the relations come from the schema; forward relations and back-relations (`x_via_y`); a depth of 3 at most; at most 1000 rows for each back-relation. The adapter copies each expanded row into its own TanStack DB collection, as pbtsdb does. Each expanded row is under its own read rule and field rules. A change of an expanded row reaches the client.
+- Counts and aggregates are a separate live aggregate query (part 2b, decided): count, sum, avg, min and max; one collection; a `where`; at most 2 `groupBy` fields. The read rule applies, and a field that has a read rule cannot be aggregated. The result is a small live collection.
+- The server converts the tree to SQL with bound values and adds the access rules, also for expanded rows.
 
 ### Subscriptions
 
@@ -199,7 +201,7 @@ Part 1b built this section; its spec is `docs/specs/2026-12-01-data-core-1b-rule
 | yes | no | delete |
 
 - Field read rules apply to each event.
-- For a query with `limit`: when a row leaves, the server sends the next row to fill the gap.
+- The server sends no fill row when a row leaves a window. TanStack DB holds each served page as a range up to an end value, and it loads the next page and repairs a window by itself. A window that dropped or added rows by count would leave a hole in such a range (part 2a).
 
 ### Rules that read other tables
 
@@ -211,6 +213,7 @@ A rule can read other tables (for example, "the user is a member of this project
 ### Writes
 
 - The client sends a batch of operations, with ids that the client makes, in one transaction.
+- Each batch carries a write key that the client makes. The server stores the key with the commit, in the same transaction, for 7 days by default. A batch that the client sends again with the same key is not applied again: the answer is the stored one (part 2a).
 - The TanStack DB adapter shows the change at once (optimistic).
 - The server reply carries the commit sequence number. The adapter drops the optimistic state when the stream reaches that number. A rejected write reverts.
 
@@ -221,8 +224,10 @@ A rule can read other tables (for example, "the user is a member of this project
 
 ### Reconnect
 
-- There is no change log. The client sends, for each subscription, the row ids and versions that it holds.
-- The server runs each subscription again and sends the difference. This is correct when a rule dependency changed during the gap.
+- There is no change log. The client keeps one number for each subscription: the last commit sequence number that it applied. After a reconnect it sends that number (part 2a).
+- Each row has a system column `_seq`: the number of the commit that last changed it. A delete leaves a tombstone (the collection, the id and the number; no field). The trim removes old tombstones and raises the horizon: the number below which a reconnect is not complete.
+- The server answers with a delta (the rows changed after the number, and deletes) when the session is the same (database, schema, user and role), the number is at or above the horizon and not above the current number, the read rule of the collection has no `exists`, and the delta has at most 10 000 entries. Else it sends a full snapshot.
+- The accepted cost: the server cannot know which rows the client held, so the delta has a delete for each row that changed and does not match now, and for each row that was deleted. A client can learn that a row with such an id exists or existed; no field is sent.
 
 ### Yjs
 
@@ -232,9 +237,9 @@ A rule can read other tables (for example, "the user is a member of this project
 - The server extracts text from a document for FTS.
 - Awareness (cursors, presence) goes over the same WebSocket.
 
-### Later
+### Perhaps Later
 
-- An offline write queue in the client adapter.
+- An offline write queue in the client adapter is planned as part 2c, through `@tanstack/offline-transactions`, with local persistence. Part 2a already makes writes idempotent (the write key), and the queue sends its own idempotency key as that key.
 
 ## 6. JS runtime
 
@@ -249,7 +254,7 @@ A rule can read other tables (for example, "the user is a member of this project
 
 ### Package server code
 
-- The build pipeline bundles each package's server code into one ES module. The runtime does no npm resolution.
+- The build pipeline bundles each package's server code into one ES module. If possible, a package can use npm modules. If that is too difficult, a package cannot have dependencies. Sub-project 3 confirms which.
 - Globals: the WinterTC minimum common API (`fetch`, `URL`, `TextEncoder`/`TextDecoder`, `crypto.getRandomValues`, `crypto.subtle`, timers, `Request`/`Response`, `AbortController`). No Node APIs.
 - A server dependency that needs Node built-ins, install scripts, or native addons does not work. The build gives a clear error. There are no Node polyfills.
 
@@ -539,7 +544,7 @@ Each sub-project gets its own spec, plan, and build.
 | 0 | Spike (code that is discarded) | done, 2026-11-30 |
 | 0.5 | Thin slice through 1, 2, 3, and 5: one collection, one subscription, one hook, one built bundle. It includes a Linux build in CI | 0 |
 | 1 | Data core, with FTS5, in five parts (below) | 0.5 |
-| 2 | Sync protocol, client adapter, Yjs | 1 |
+| 2 | Sync protocol, client adapter, Yjs, in four parts (below) | 1 |
 | 3 | JS runtime and primitives | 1 |
 | 4 | Package system and seed data | 1, 3 |
 | 5 | Build pipeline, dev mode, and OTA | 0.5; 4 for the rebuild trigger only |
@@ -556,6 +561,15 @@ Sub-project 5 can start after the thin slice and run in parallel with 1 to 4. It
 | 5c | OTA updates: fingerprint, run-time update URL, "the connected server's bundle wins", channels, rollback | 5b | |
 | 5d | Web dev mode: `ferrobase dev`, file watch, incremental rebuild with the module cache, React Fast Refresh | 5a | |
 | 5e | Native dev mode: dev server for phones, dev TLS, Fast Refresh on native | 5b, 5d | |
+
+Sub-project 2 is built in four parts. Each part has its own spec, plan and build.
+
+| Part | Contents | Depends on | State |
+|---|---|---|---|
+| 2a | Protocol version, ordered and limited queries, reconnect by sequence number, idempotent writes, connection and frame limits, TanStack DB 1.0 | 1b | built |
+| 2b | Expand and aggregates | 2a | |
+| 2c | Offline write queue and local persistence | 2a | |
+| 2d | RPC, channels, Yjs | 2a, sub-project 3 | |
 
 Sub-project 1 is built in five parts. Each part has its own spec, plan and build.
 

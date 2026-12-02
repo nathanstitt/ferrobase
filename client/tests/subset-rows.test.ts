@@ -62,6 +62,41 @@ describe('SubsetRows', () => {
         ])
     })
 
+    it('a delta upserts its rows: a held row is an update, a new row an insert', () => {
+        const rows = new SubsetRows()
+        rows.applySnapshot('a', [row('1')])
+        expect(rows.applyDelta('a', [row('1', 'new'), row('2')], [])).toEqual([
+            { type: 'update', row: row('1', 'new') },
+            { type: 'insert', row: row('2') },
+        ])
+        // The new row belongs to the subset: its release removes it.
+        expect(rows.release('a')).toEqual([
+            { type: 'delete', id: '1' },
+            { type: 'delete', id: '2' },
+        ])
+    })
+
+    it('a delta upsert of a row that only another subset holds is an update, and both hold it then', () => {
+        const rows = new SubsetRows()
+        rows.applySnapshot('b', [row('1')])
+        expect(rows.applyDelta('a', [row('1', 'new')], [])).toEqual([{ type: 'update', row: row('1', 'new') }])
+        expect(rows.release('b')).toEqual([])
+        expect(rows.release('a')).toEqual([{ type: 'delete', id: '1' }])
+    })
+
+    it('a delta delete removes a held id that no other subset holds; an id held elsewhere or unknown gives nothing', () => {
+        const rows = new SubsetRows()
+        rows.applySnapshot('a', [row('only-a'), row('shared')])
+        rows.applySnapshot('b', [row('shared'), row('only-b')])
+        expect(rows.applyDelta('a', [], ['only-a', 'shared', 'only-b', 'unknown'])).toEqual([{ type: 'delete', id: 'only-a' }])
+        // `b` still holds both of its rows: its own delta decides for them.
+        expect(rows.release('b')).toEqual([
+            { type: 'delete', id: 'shared' },
+            { type: 'delete', id: 'only-b' },
+        ])
+        expect(rows.release('a')).toEqual([])
+    })
+
     it('a delete in one subset keeps a row that another subset holds', () => {
         const rows = new SubsetRows()
         rows.applySnapshot('a', [row('1')])

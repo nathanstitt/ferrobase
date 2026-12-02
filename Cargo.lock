@@ -928,10 +928,12 @@ dependencies = [
 name = "ferrobase-data"
 version = "0.0.1"
 dependencies = [
+ "getrandom 0.3.4",
  "proptest",
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror",
  "tracing",
@@ -973,9 +975,12 @@ dependencies = [
  "ferrobase-migrate",
  "ferrobase-sync",
  "futures-util",
+ "hyper",
+ "hyper-util",
  "proptest",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror",
  "tokio",

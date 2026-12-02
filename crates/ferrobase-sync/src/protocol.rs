@@ -1,6 +1,14 @@
 //! JSON messages of the WebSocket protocol. The TypeScript client is written from the same table.
-use ferrobase_data::{CollectionName, NameError, Op, Row, RowId, UserId};
+use ferrobase_data::{CollectionName, NameError, Op, OrderTerm, Row, RowId, Scalar, UserId};
 use serde::{Deserialize, Serialize};
+
+/// The protocol version that this server speaks and that its `ready` names. A new message, a new field
+/// or a new meaning of a field is a new version.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// The lowest protocol version that this server still serves. A `hello` below it, or above
+/// `PROTOCOL_VERSION`, gets `unsupported_protocol`.
+pub const MIN_PROTOCOL_VERSION: u32 = 1;
 
 /// A frame from a client. A key that a message does not have makes the frame fail to parse (`invalid_message`):
 /// a misspelt key must not pass as a missing one.
@@ -10,10 +18,27 @@ pub enum ClientMessage {
     /// The first message: who the user is. The server answers with `ready`.
     #[serde(rename_all = "camelCase")]
     Hello {
+        /// The protocol version of the client. A `hello` without it counts as version 0, which no server
+        /// serves: the client of the thin slice gets `unsupported_protocol`.
+        #[serde(default)]
+        protocol: u32,
         /// The user id. The thin slice trusts it.
         user_id: UserId,
+        /// The id of the client's bundle. The server only logs it.
+        #[serde(default)]
+        bundle_id: Option<String>,
+        /// The schema version that the client was built for. The server only logs it.
+        #[serde(default)]
+        schema_version: Option<String>,
+        /// The `session` of the client's last `ready`. When it equals the new `session`, `ready` has
+        /// `resumed: true`.
+        #[serde(default)]
+        resume: Option<String>,
     },
-    /// Starts a subscription. The server answers with a `snapshot`, then sends its changes.
+    /// Starts a subscription. The server answers with a `snapshot`, then sends its changes. With
+    /// `orderBy` it is an ordered subscription: a window of the rows from the start of the order through
+    /// an end value of the first term, ties included (spec section 6).
+    #[serde(rename_all = "camelCase")]
     Sub {
         /// The client's id for the subscription.
         id: String,
@@ -25,7 +50,28 @@ pub enum ClientMessage {
         /// `other`) gets `invalid_expression`, as one that `Expr::check` refuses does.
         #[serde(default)]
         r#where: Option<serde_json::Value>,
+        /// The order: 1 to 3 terms. Without it the subscription is not ordered.
+        #[serde(default)]
+        order_by: Option<Vec<OrderTerm>>,
+        /// The window ends at the first-term value of the `limit`-th row (1 to 1000). It needs `orderBy`
+        /// and cannot come with `until`. An explicit null is refused: leave the key out.
+        #[serde(default, deserialize_with = "present")]
+        limit: Option<usize>,
+        /// The window ends at this value of the first term. It needs `orderBy` and cannot come with `limit`.
+        /// An explicit null is refused: a null end is `{"value": null}`.
+        #[serde(default, deserialize_with = "present")]
+        until: Option<UntilValue>,
+        /// The last sequence number that the client applied for this subscription, sent after a
+        /// reconnect whose `ready` had `resumed: true`. The server answers with a `delta` from it when it
+        /// can, else with a `snapshot` (spec section 8); a connection that is not resumed ignores it. An
+        /// explicit null is refused: leave the key out.
+        #[serde(default, deserialize_with = "present")]
+        since: Option<u64>,
     },
+    /// A keepalive: the server answers with `pong`. A browser cannot see the WebSocket ping of the server,
+    /// so the client sends this when it has heard nothing for a while. It counts as a frame for the idle
+    /// timeout and never against the message rate.
+    Ping {},
     /// Ends a subscription.
     Unsub {
         /// The subscription's id.
@@ -35,9 +81,28 @@ pub enum ClientMessage {
     Write {
         /// The client's id for the write.
         id: String,
+        /// The write key: 16 to 64 characters of `[A-Za-z0-9_-]`, scoped to the user. A write sent
+        /// again with the same key and ops applies once. The server parses it (`WriteKey::parse`), so
+        /// that a key that does not fit gets a `writeResult` with `invalid_message`.
+        key: String,
         /// The operations, applied in order.
         ops: Vec<WriteOp>,
     },
+}
+
+/// An optional key whose value, when the key is there, must be a `T`: `null` is refused as a `T` would
+/// refuse it. With `#[serde(default)]`, a missing key is `None`.
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
+/// The end value of a window on the wire: `{"value": v}`, where `v` is a value of the first order term's
+/// field (or null). A `snapshot` carries it; a `sub` can give it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UntilValue {
+    /// The value of the first order term at the end of the window.
+    pub value: Scalar,
 }
 
 /// One operation of a `write`, as `ferrobase_data::Op` on the wire.
@@ -70,26 +135,84 @@ pub enum WriteOp {
     },
 }
 
+/// The longest `id` of a `sub`, `unsub` or `write`, in bytes. A frame with a longer id is `invalid_message`,
+/// and no answer of the server echoes such an id: a refused frame must not make the server send back
+/// what the client sent.
+pub const MAX_ID_BYTES: usize = 128;
+
 /// The answer to a frame that does not parse as a `ClientMessage`. A `write` with a string `id` gets
 /// a `writeResult` with `invalid_message`, so that the client can settle that write; any other frame
 /// gets an `error`, which carries the frame's `id` when it has a string one. The `t` and the `id` are
 /// read by `frame_head`, which finds them in any frame, also one that is too deep or cut short.
 pub fn parse_failure(text: &str, parse_error: &serde_json::Error) -> ServerMessage {
-    let FrameHead { t, id } = frame_head(text);
+    let FrameHead { t, id, .. } = frame_head(text);
     let message = parse_error.to_string();
     match (t.as_deref(), id) {
         (Some("write"), Some(id)) => {
             ServerMessage::WriteResult { id, ok: false, seq: None, error: Some(ErrorBody { code: "invalid_message".into(), message }) }
         }
-        (_, id) => ServerMessage::Error { code: "invalid_message".into(), message, id },
+        (_, id) => ServerMessage::Error { code: "invalid_message".into(), message, id, supported: None },
     }
 }
 
-/// The string values of the top-level keys `t` and `id` of a frame.
+/// The refusal of a frame that the connection's message rate does not allow: a `writeResult` with the code
+/// `rate_limited` for a `write` with a string `id`, else an `error` with the frame's `id` when it has a
+/// string one. The `t` and the `id` come from `frame_head`, so it also answers a frame that does not parse.
+pub fn rate_limited(text: &str) -> ServerMessage {
+    let FrameHead { t, id, .. } = frame_head(text);
+    let message = "the connection sent more messages than its rate allows; send fewer".to_string();
+    match (t.as_deref(), id) {
+        (Some("write"), Some(id)) => {
+            ServerMessage::WriteResult { id, ok: false, seq: None, error: Some(ErrorBody { code: "rate_limited".into(), message }) }
+        }
+        (_, id) => ServerMessage::Error { code: "rate_limited".into(), message, id, supported: None },
+    }
+}
+
+/// The protocol version of a `hello`, read leniently, before the strict parse: a newer client's
+/// `hello` can have fields that this version does not know, and must still get `unsupported_protocol`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HelloProtocol {
+    /// The version: the value of `protocol`, or 0 when the key is missing.
+    Version(u32),
+    /// `protocol` is not an unsigned integer in the range of a `u32` (a string, a negative or a
+    /// fractional number, null, a larger number, an array or an object).
+    Invalid,
+}
+
+/// The protocol version of the frame when its top-level `t` is `"hello"`, else `None`. It reads the
+/// frame as `parse_failure` reads it: in order, with no recursion, keeping what it found before an error.
+#[must_use]
+pub fn hello_protocol(text: &str) -> Option<HelloProtocol> {
+    let head = frame_head(text);
+    if head.t.as_deref() != Some("hello") {
+        return None;
+    }
+    Some(match head.protocol {
+        ProtocolValue::Absent => HelloProtocol::Version(0),
+        ProtocolValue::Number(number) => u32::try_from(number).map_or(HelloProtocol::Invalid, HelloProtocol::Version),
+        ProtocolValue::Other => HelloProtocol::Invalid,
+    })
+}
+
+/// The value of a frame's top-level `protocol` key.
+#[derive(Debug, Default)]
+enum ProtocolValue {
+    /// The frame has no such key (or it came after the point where the frame stopped parsing).
+    #[default]
+    Absent,
+    /// An unsigned integer.
+    Number(u64),
+    /// Any other value.
+    Other,
+}
+
+/// The string values of the top-level keys `t` and `id` of a frame, and its `protocol`.
 #[derive(Debug, Default)]
 struct FrameHead {
     t: Option<String>,
     id: Option<String>,
+    protocol: ProtocolValue,
 }
 
 /// Reads the top-level keys of a JSON object in order and keeps what it found before an error, so a
@@ -124,7 +247,8 @@ impl<'de> serde::de::Visitor<'de> for HeadSeed<'_> {
         while let Some(key) = map.next_key::<String>()? {
             match key.as_str() {
                 "t" => self.0.t = map.next_value::<TextOrSkipped>()?.0,
-                "id" => self.0.id = map.next_value::<TextOrSkipped>()?.0,
+                "id" => self.0.id = map.next_value::<TextOrSkipped>()?.0.filter(|id| id.len() <= MAX_ID_BYTES),
+                "protocol" => self.0.protocol = map.next_value::<ProtocolOrSkipped>()?.0,
                 _ => {
                     map.next_value::<serde::de::IgnoredAny>()?;
                 }
@@ -188,6 +312,60 @@ impl<'de> serde::de::Visitor<'de> for TextOrSkippedVisitor {
     }
 }
 
+/// An unsigned integer, or `ProtocolValue::Other` for any other value, which is skipped without recursion.
+struct ProtocolOrSkipped(ProtocolValue);
+
+impl<'de> Deserialize<'de> for ProtocolOrSkipped {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<ProtocolOrSkipped, D::Error> {
+        // The text visitor skips every value in the same way; only an unsigned integer is kept here.
+        deserializer.deserialize_any(ProtocolVisitor)
+    }
+}
+
+struct ProtocolVisitor;
+
+impl<'de> serde::de::Visitor<'de> for ProtocolVisitor {
+    type Value = ProtocolOrSkipped;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("any JSON value")
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<ProtocolOrSkipped, E> {
+        Ok(ProtocolOrSkipped(ProtocolValue::Number(value)))
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<ProtocolOrSkipped, E> {
+        Ok(ProtocolOrSkipped(u64::try_from(value).map_or(ProtocolValue::Other, ProtocolValue::Number)))
+    }
+
+    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<ProtocolOrSkipped, E> {
+        Ok(ProtocolOrSkipped(ProtocolValue::Other))
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<ProtocolOrSkipped, E> {
+        Ok(ProtocolOrSkipped(ProtocolValue::Other))
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<ProtocolOrSkipped, E> {
+        Ok(ProtocolOrSkipped(ProtocolValue::Other))
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<ProtocolOrSkipped, E> {
+        Ok(ProtocolOrSkipped(ProtocolValue::Other))
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<ProtocolOrSkipped, A::Error> {
+        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+        Ok(ProtocolOrSkipped(ProtocolValue::Other))
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<ProtocolOrSkipped, A::Error> {
+        while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+        Ok(ProtocolOrSkipped(ProtocolValue::Other))
+    }
+}
+
 /// An address that does not parse names no collection: the server answers `unknown_collection`.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("unknown collection \"{address}\"")]
@@ -246,18 +424,53 @@ pub struct ErrorBody {
 #[serde(tag = "t", rename_all = "camelCase")]
 pub enum ServerMessage {
     /// The answer to `hello`.
+    #[serde(rename_all = "camelCase")]
     Ready {
+        /// The protocol version of this connection.
+        protocol: u32,
         /// The current sequence number. Every later `commit` has a higher one.
         seq: u64,
+        /// The server's schema version: 32 hex characters, a hash of its compiled schemas and its migration ledger.
+        schema_version: String,
+        /// The session fingerprint: 32 hex characters, a hash of the database id, the schema version,
+        /// the user id and the user's role. The client sends it back as `resume`.
+        session: String,
+        /// True when the `hello`'s `resume` equals `session`.
+        resumed: bool,
+        /// The limits of this server that a client can use.
+        limits: WireLimits,
     },
+    /// The answer to `ping`.
+    Pong,
     /// The answer to `sub`: the rows at one sequence number.
     Snapshot {
         /// The subscription's id.
         sub: String,
-        /// The rows, ordered by `id`.
+        /// The rows: in the window's order for an ordered `sub`, else ordered by `id`.
         rows: Vec<Row>,
         /// The sequence number that the rows include.
         seq: u64,
+        /// The end value of the window, for an ordered `sub` whose window has an end; absent for an
+        /// open window and for a `sub` with no order.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        until: Option<UntilValue>,
+    },
+    /// The answer to a `sub` with `since`, when the server can give what changed after it: the client
+    /// applies it to the rows that it holds for the subscription (upsert `rows`, remove `deletes`; a
+    /// delete of a row that it does not hold does nothing). A `snapshot` in its place replaces the rows.
+    Delta {
+        /// The subscription's id.
+        sub: String,
+        /// The `since` of the `sub`.
+        since: u64,
+        /// The sequence number that the delta includes; the live feed continues after it.
+        seq: u64,
+        /// The rows that changed after `since` and match the subscription now, projected for the user,
+        /// in id order.
+        rows: Vec<Row>,
+        /// The ids of the rows that changed after `since` and do not match now, and of the rows deleted
+        /// after `since`. No id is also in `rows`.
+        deletes: Vec<RowId>,
     },
     /// One row change for one subscription.
     Change {
@@ -301,7 +514,40 @@ pub enum ServerMessage {
         /// The id of the message that failed, when it had one.
         #[serde(skip_serializing_if = "Option::is_none")]
         id: Option<String>,
+        /// The versions that the server serves, for `unsupported_protocol` only.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        supported: Option<Supported>,
     },
+}
+
+/// The limits that `ready` tells the client, so that it can keep within them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WireLimits {
+    /// The largest text frame that the server takes, in bytes. A larger one closes the socket with 1009.
+    pub max_frame_bytes: usize,
+    /// The largest `limit` of an ordered `sub`.
+    pub max_limit: usize,
+    /// The most rows of one snapshot.
+    pub max_snapshot_rows: usize,
+    /// The most live subscriptions of one connection.
+    pub max_subscriptions: usize,
+    /// How long the server keeps a write key, in seconds. A write must not be sent again after this time.
+    pub write_key_retention_seconds: u64,
+    /// The messages per second that the connection may send in the long run. A client paces its `sub` and
+    /// `write` frames by it and by `rate_burst`, so that the server refuses none with `rate_limited`.
+    pub rate_per_second: u32,
+    /// The messages that the connection may send in a burst; `hello` takes one.
+    pub rate_burst: u32,
+}
+
+/// The range of protocol versions that a server serves, in an `unsupported_protocol` error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Supported {
+    /// The lowest version.
+    pub min: u32,
+    /// The highest version.
+    pub max: u32,
 }
 
 #[cfg(test)]
@@ -310,12 +556,28 @@ mod tests {
 
     #[test]
     fn client_messages_parse_from_the_documented_json() {
-        let hello: ClientMessage = serde_json::from_str(r#"{"t":"hello","userId":"alice"}"#).unwrap();
-        assert!(matches!(hello, ClientMessage::Hello { user_id } if user_id == "alice"));
+        let hello: ClientMessage = serde_json::from_str(r#"{"t":"hello","protocol":1,"userId":"alice"}"#).unwrap();
+        assert!(matches!(hello, ClientMessage::Hello { protocol: 1, user_id, .. } if user_id == "alice"));
         let sub: ClientMessage = serde_json::from_str(r#"{"t":"sub","id":"s1","collection":"notes/notes","where":null}"#).unwrap();
-        assert!(matches!(sub, ClientMessage::Sub { r#where: None, .. }));
+        assert!(matches!(sub, ClientMessage::Sub { r#where: None, order_by: None, limit: None, until: None, .. }));
+        let ordered: ClientMessage = serde_json::from_str(
+            r#"{"t":"sub","id":"s3","collection":"notes/notes","where":null,"orderBy":[{"field":"title","direction":"asc","nulls":"first"}],"limit":5}"#,
+        )
+        .unwrap();
+        assert!(matches!(ordered, ClientMessage::Sub { order_by: Some(terms), limit: Some(5), until: None, .. } if terms.len() == 1));
+        let until: ClientMessage = serde_json::from_str(
+            r#"{"t":"sub","id":"s9","collection":"notes/notes","where":null,"orderBy":[{"field":"title","direction":"asc","nulls":"first"}],"until":{"value":"e"}}"#,
+        )
+        .unwrap();
+        assert!(matches!(until, ClientMessage::Sub { until: Some(UntilValue { value: Scalar::Text(v) }), .. } if v == "e"));
+        for bad in [r#"{"value":"e","x":1}"#, "{}", r#"{"value":[1]}"#] {
+            let text = format!(r#"{{"t":"sub","id":"s","collection":"notes/notes","orderBy":[],"until":{bad}}}"#);
+            assert!(serde_json::from_str::<ClientMessage>(&text).is_err(), "{bad}");
+        }
+        assert!(matches!(serde_json::from_str::<ClientMessage>(r#"{"t":"ping"}"#).unwrap(), ClientMessage::Ping {}));
+        assert!(serde_json::from_str::<ClientMessage>(r#"{"t":"ping","id":"x"}"#).is_err(), "a ping has no key");
         let write: ClientMessage = serde_json::from_str(
-            r#"{"t":"write","id":"w1","ops":[{"op":"insert","collection":"notes/notes","row":{"id":"n1"}},{"op":"update","collection":"notes/notes","id":"n1","set":{"title":"x"}},{"op":"delete","collection":"notes/notes","id":"n1"}]}"#,
+            r#"{"t":"write","id":"w1","key":"0123456789abcdef","ops":[{"op":"insert","collection":"notes/notes","row":{"id":"n1"}},{"op":"update","collection":"notes/notes","id":"n1","set":{"title":"x"}},{"op":"delete","collection":"notes/notes","id":"n1"}]}"#,
         )
         .unwrap();
         assert!(matches!(write, ClientMessage::Write { ops, .. } if ops.len() == 3));
@@ -323,6 +585,18 @@ mod tests {
 
     #[test]
     fn server_messages_serialize_to_the_documented_json() {
+        let snapshot = ServerMessage::Snapshot {
+            sub: "s3".into(),
+            rows: Vec::new(),
+            seq: 57,
+            until: Some(UntilValue { value: Scalar::Text("e".into()) }),
+        };
+        assert_eq!(serde_json::to_string(&snapshot).unwrap(), r#"{"t":"snapshot","sub":"s3","rows":[],"seq":57,"until":{"value":"e"}}"#);
+        let open = ServerMessage::Snapshot { sub: "s1".into(), rows: Vec::new(), seq: 3, until: None };
+        assert_eq!(serde_json::to_string(&open).unwrap(), r#"{"t":"snapshot","sub":"s1","rows":[],"seq":3}"#);
+        let null_end =
+            ServerMessage::Snapshot { sub: "s1".into(), rows: Vec::new(), seq: 3, until: Some(UntilValue { value: Scalar::Null }) };
+        assert_eq!(serde_json::to_string(&null_end).unwrap(), r#"{"t":"snapshot","sub":"s1","rows":[],"seq":3,"until":{"value":null}}"#);
         let commit = serde_json::to_string(&ServerMessage::Commit { seq: 7 }).unwrap();
         assert_eq!(commit, r#"{"t":"commit","seq":7}"#);
         let failed = ServerMessage::WriteResult {
@@ -337,6 +611,20 @@ mod tests {
         );
         let delete = ServerMessage::Change { sub: "s1".into(), seq: 3, event: Event::Delete, row: None, id: Some("n1".into()) };
         assert_eq!(serde_json::to_string(&delete).unwrap(), r#"{"t":"change","sub":"s1","seq":3,"event":"delete","id":"n1"}"#);
+    }
+
+    #[test]
+    fn a_refusal_for_the_rate_is_a_write_result_for_a_write_and_an_error_with_the_id_for_the_rest() {
+        let answer = |text: &str| serde_json::to_value(rate_limited(text)).unwrap();
+        let write = answer(r#"{"t":"write","id":"w1","key":"k","ops":[]}"#);
+        assert_eq!(
+            (write["t"].clone(), write["id"].clone(), write["ok"].clone(), write["error"]["code"].clone()),
+            ("writeResult".into(), "w1".into(), false.into(), "rate_limited".into())
+        );
+        let sub = answer(r#"{"t":"sub","id":"s1","collection":"a/b"}"#);
+        assert_eq!((sub["t"].clone(), sub["id"].clone(), sub["code"].clone()), ("error".into(), "s1".into(), "rate_limited".into()));
+        let other = answer("not json");
+        assert_eq!((other["t"].clone(), other["code"].clone(), other.get("id").cloned()), ("error".into(), "rate_limited".into(), None));
     }
 
     fn head(text: &str) -> (Option<String>, Option<String>) {

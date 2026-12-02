@@ -3,14 +3,54 @@ import {
     type ClientMessage,
     type Expr,
     FerrobaseError,
+    type OrderTerm,
+    PROTOCOL_VERSION,
     parseServerMessage,
     type Row,
     type ServerMessage,
+    type UntilValue,
     type WriteOp,
 } from './protocol.ts'
 
+/**
+ * What a subscription asks the server for. `orderBy` makes it an ordered subscription, a window
+ * (spec section 6). `limit` (1 to 1000) is sent only with `orderBy`; the server sets the window's end
+ * from it at the first snapshot.
+ */
+export interface SubscriptionQuery {
+    where: Expr | null
+    orderBy?: OrderTerm[]
+    limit?: number
+}
+
+/**
+ * The end of a window as the first snapshot gave it: its `until`, or `'open'` when it had none (fewer
+ * rows matched than the limit, or no limit). The connection sends it in place of the `limit` on every
+ * later `sub` of the subscription, so that the window stays the same range.
+ */
+export type WindowEnd = UntilValue | 'open'
+
+/**
+ * What a subscription calls for each frame of the server.
+ *
+ * Every handler must write its rows to the store synchronously, before it returns: when it returns, the
+ * connection counts the frame as applied, and a later reconnect asks the server only for what changed after
+ * it. A handler that writes later (after an `await`, in a timer) can lose rows for ever. A handler that
+ * throws counts as not applied: the subscription asks for a full snapshot at the next reconnect. A handler
+ * that throws must leave the store as it was before the call.
+ */
 export interface SubscriptionHandlers {
-    onSnapshot(rows: Row[]): void
+    /**
+     * The rows of the subscription, in full. `until` is the end of the window of an ordered
+     * subscription (spec section 6), when it has one.
+     */
+    onSnapshot(rows: Row[], until?: UntilValue): void
+    /**
+     * After a reconnect, what changed since the last sequence number that the subscription applied
+     * (spec section 8): upsert each row of `rows`, and remove each id of `deletes` that the subscription
+     * holds. An id that it does not hold is nothing. The store must take both in one commit.
+     */
+    onDelta(rows: Row[], deletes: string[]): void
     onInsert(row: Row): void
     onUpdate(row: Row): void
     onDelete(id: string): void
@@ -34,16 +74,50 @@ export interface WriteOptions {
 const NO_JSON_FIELDS: ReadonlySet<string> = new Set()
 
 export interface Connection {
-    subscribe(collection: string, where: Expr | null, handlers: SubscriptionHandlers): () => void
+    /** Subscribes to the rows of a collection that `query` selects; the result ends the subscription. */
+    subscribe(collection: string, query: SubscriptionQuery, handlers: SubscriptionHandlers): () => void
     /** Resolves when the write is settled, rejects with a FerrobaseError. */
     write(ops: WriteOp[], options?: WriteOptions): Promise<void>
     status(): ConnectionStatus
     close(): void
 }
 
+/**
+ * How long a write waits, counted from its creation, in every state of the connection (open with no
+ * answer, connecting, closed and waiting to retry). Then it rejects: `unknown_outcome` if it was sent at
+ * least once, `offline` if never. A write that the server answered with `ok` resolves then. It must stay
+ * below the server's write key retention (7 days by default, at least 1 day).
+ */
+export const MAX_WRITE_WAIT_MS = 60_000
+
+/**
+ * The client sends `ping` when it got no frame for this long (spec section 10). A browser does not show
+ * the WebSocket pings of the server to JavaScript, so this message is how a page finds a dead socket (a phone
+ * that changed networks). The server closes a connection that sent nothing for 75 s.
+ */
+export const PING_AFTER_MS = 25_000
+
+/**
+ * The time after the `ping` in which some frame (a `pong` is the usual one) must come. Else the client
+ * treats the socket as dead: it closes it and connects again, with the back-off of {@link RECONNECT_DELAYS_MS}.
+ */
+export const PONG_TIMEOUT_MS = 10_000
+
+/** The largest frame in bytes that the server takes, as the client assumes before the first `ready` tells the real limit. */
+export const DEFAULT_MAX_FRAME_BYTES = 1_048_576
+
+/** A new write key: 16 random bytes as 32 lowercase hex characters. `crypto.getRandomValues` also works outside a secure context. */
+export function newWriteKey(): string {
+    const bytes = new Uint8Array(16)
+    crypto.getRandomValues(bytes)
+    return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('')
+}
+
 export interface ConnectOptions {
     url: string
     userId: string
+    /** How long a write waits for the reconnect ({@link MAX_WRITE_WAIT_MS}). A test seam. */
+    maxWriteWaitMs?: number
     /**
      * Frames that are not valid, errors that answer no message, and each error that ends a subscription
      * after its first snapshot (in addition to that subscription's `onError`).
@@ -51,21 +125,56 @@ export interface ConnectOptions {
     onProtocolError?(error: FerrobaseError): void
     /** Makes the socket. A test seam, to control the order of frames and of closes. */
     webSocketFactory?: (url: string) => WebSocket
+    /** The silence before the client sends `ping` ({@link PING_AFTER_MS}). A test seam. */
+    pingAfterMs?: number
+    /** The time to wait for a frame after the `ping` ({@link PONG_TIMEOUT_MS}). A test seam. */
+    pongTimeoutMs?: number
+    /** A number from 0 (included) to 1 (not included) for the jitter of each back-off. `Math.random` when left out. A test seam. */
+    random?: () => number
+    /** The time in ms for the pacing of frames. `Date.now` when left out. A test seam. */
+    now?: () => number
 }
 
 interface Subscription {
     collection: string
-    where: Expr | null
+    query: SubscriptionQuery
+    // The end of the window from its first snapshot; null before it, and for a sub with no order.
+    end: WindowEnd | null
     handlers: SubscriptionHandlers
     // The id of the current `sub` on the wire. A new one is made after each reconnect.
     wireId: string | null
     // Its first snapshot has come (on any socket): an error that ends it then is always reported.
     established: boolean
+    // INVARIANT: the store holds every row of this subscription as of `appliedSeq`, with every change
+    // of every commit at or below it applied (null: no such number is known, so the next `sub` asks
+    // for a snapshot). It is set from the `seq` of a `snapshot` or `delta` after its handler returned,
+    // and the handler writes its rows to the store before it returns. Then each `commit` frame raises
+    // it, but only while `answered` is true: the server sends the `change` frames of a commit before
+    // its `commit` frame, so at that frame every change of the commit has gone through the handlers.
+    // A socket that closes between the `change` frames of a commit and its `commit` frame leaves it at
+    // the last complete commit. A handler that throws sets it to null. A number that is too high would
+    // make the next delta skip changes for ever; one that is too low only repeats some rows.
+    appliedSeq: number | null
+    // The answer to the `sub` on the current socket (a `snapshot` or a `delta`) has come.
+    answered: boolean
 }
 
 interface PendingWrite {
+    // The write key: the same one on every send of this write.
+    key: string
+    // The place of the write among the app's writes: writes go to the server in this order.
+    order: number
+    // The server refused it with `rate_limited`: it waits to be sent again, and the later writes wait behind it.
+    refusedForRate: boolean
+    // Its wait of RATE_RETRY_MS after the refusal has passed: it goes out again as soon as no later write is on the wire.
+    retryDue: boolean
     ops: WriteOp[]
-    sent: boolean
+    // When the write was first sent (null while it never was), in ms.
+    firstSentAt: number | null
+    // The current send is a repeat: an earlier socket carried this write, so its answer can be a stored one.
+    resent: boolean
+    // Starts at creation: it ends the write when it waited too long ({@link MAX_WRITE_WAIT_MS}).
+    timer: ReturnType<typeof setTimeout> | null
     seq: number | null
     // The server committed it but the connection closed before its commit message: it settles
     // after the next ready and the new snapshots, so the collection holds the committed row.
@@ -74,21 +183,88 @@ interface PendingWrite {
     reject(error: FerrobaseError): void
 }
 
-const RECONNECT_DELAYS_MS = [250, 500, 1000]
+/**
+ * The waits before each new attempt to connect, in ms, after a close or a failed attempt (spec section
+ * 10). The last one repeats. A `ready` starts the list again. Each wait gets a random jitter of
+ * ±{@link RECONNECT_JITTER}, so that the clients of a restarted server do not all connect at once.
+ */
+export const RECONNECT_DELAYS_MS: readonly number[] = Object.freeze([250, 500, 1000, 2000, 5000, 10_000])
+
+/** The jitter of each back-off: a wait is its value in {@link RECONNECT_DELAYS_MS}, times 0.8 to 1.2. */
+export const RECONNECT_JITTER = 0.2
+
+/**
+ * The share of the server's message rate and burst (`ready.limits.ratePerSecond`, `rateBurst`) that the
+ * client uses to pace its `sub` and `write` frames. The rest is a margin for the time that frames take on
+ * the network, so that the server refuses none with `rate_limited`.
+ */
+export const RATE_MARGIN = 0.8
+
+/**
+ * The wait before the client sends a frame again that the server refused with `rate_limited`. The refusal is
+ * not an error for the app: a write keeps its key and its wait limit ({@link MAX_WRITE_WAIT_MS}), and a
+ * subscription keeps its load.
+ */
+export const RATE_RETRY_MS = 1000
+
+// The client's copy of the server's message bucket, from `ready.limits`, with the margin of RATE_MARGIN.
+interface SendBucket {
+    tokens: number
+    capacity: number
+    perMs: number
+    last: number
+}
+
+// A frame that waits for a token. `prepare` runs just before the send: false when the frame is no longer
+// wanted (its subscription ended, its write settled); then it is dropped and takes no token.
+interface QueuedFrame {
+    text: string
+    prepare(): boolean
+    // The write of a `write` frame: it waits while an earlier write waits to be sent again.
+    write?: PendingWrite
+}
 
 export function connect(options: ConnectOptions): Connection {
     let socket: WebSocket | null = null
     let state: ConnectionStatus = 'connecting'
     let isReady = false
+    // The `ready` of the current socket had `resumed: true`: its `sub` frames can carry `since`.
+    let resumed = false
     let stopped = false
     let attempt = 0
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null
-    // Set when the server refused the user for good: retrying cannot help, so the connection never reopens.
+    const maxWriteWaitMs = options.maxWriteWaitMs ?? MAX_WRITE_WAIT_MS
+    const pingAfterMs = options.pingAfterMs ?? PING_AFTER_MS
+    const pongTimeoutMs = options.pongTimeoutMs ?? PONG_TIMEOUT_MS
+    const now = options.now ?? Date.now
+    // The pacing of `sub` and `write` frames on the current socket: set at `ready`.
+    let bucket: SendBucket | null = null
+    // The `sub` and `write` frames that wait for a token, in order. Each socket starts with none: after a
+    // reconnect, `ready` sends every subscription and every unanswered write again.
+    const outbox: QueuedFrame[] = []
+    let outboxTimer: ReturnType<typeof setTimeout> | null = null
+    // The waits before a frame that the server refused with `rate_limited` goes out again.
+    const retryTimers = new Set<ReturnType<typeof setTimeout>>()
+    // The largest frame that the server takes: its `ready` tells it; until then, the default.
+    let maxFrameBytes = DEFAULT_MAX_FRAME_BYTES
+    let pingTimer: ReturnType<typeof setTimeout> | null = null
+    let pongTimer: ReturnType<typeof setTimeout> | null = null
+    // The `sub` and `write` frames that the current socket carries and the server has not answered, in the
+    // order of sending, by wire id. After a close 1009 the first of them is the frame that the server
+    // refused to read (spec section 10): it is the one that must not be sent again.
+    const unanswered = new Map<string, { sub: Subscription } | { write: PendingWrite }>()
+    const random = options.random ?? Math.random
+    // Set when the server refused the user or the protocol version for good: retrying cannot help, so the connection never reopens.
     let permanentFailure: FerrobaseError | null = null
     // Never reused for the lifetime of the connection, also across sockets.
     let nextId = 1
     // Highest sequence number the server has told us it committed (ready or commit).
     let settledSeq = 0
+    // The `session` of the last `ready`: the next `hello` sends it as `resume`.
+    let lastSession: string | null = null
+    // `too_many_connections` was reported since the last `ready`: each back-off attempt gets it again,
+    // and the app learns of it once for each episode.
+    let reportedTooManyConnections = false
     const subs = new Map<number, Subscription>()
     const subByWireId = new Map<string, Subscription>()
     const writes = new Map<string, PendingWrite>()
@@ -101,17 +277,241 @@ export function connect(options: ConnectOptions): Connection {
         socket?.send(JSON.stringify(message))
     }
 
+    // Puts a `sub` or `write` frame in the send queue and sends what the bucket allows.
+    // INVARIANT (write order): the client never has a write on the wire, or sends one, while an earlier write
+    // (by creation order) is refused for rate and not yet sent again; and it never sends a refused write again
+    // while a later write is on the wire. So the server applies writes in creation order. A refused write
+    // that a later write overtook (the later one was already on the wire, and the server applied it) is not
+    // sent again: it rejects with `rate_limited` (`rejectOvertakenWrites`). To keep this, a `write` frame goes
+    // into the send queue at its creation-order place, and a `sub` frame at the end.
+    function sendPaced(frame: QueuedFrame) {
+        const write = frame.write
+        const place = write === undefined ? -1 : outbox.findIndex((queued) => queued.write !== undefined && queued.write.order > write.order)
+        if (place < 0) {
+            outbox.push(frame)
+        } else {
+            outbox.splice(place, 0, frame)
+        }
+        flushOutbox()
+    }
+
+    // Sends again, in creation order, each refused write whose wait has passed, while no later write is on the
+    // wire (see the write-order invariant). The first refused write that cannot go stops the later ones.
+    function resendRefusedWrites() {
+        for (const [wireId, write] of writes) {
+            if (!write.refusedForRate) {
+                continue
+            }
+            const laterOnWire = [...unanswered.values()].some((pending) => 'write' in pending && pending.write.order > write.order)
+            if (!write.retryDue || laterOnWire) {
+                return
+            }
+            write.refusedForRate = false
+            write.retryDue = false
+            sendWrite(wireId, write)
+        }
+    }
+
+    // The order of the earliest write that waits to be sent again; the writes after it wait too.
+    function firstRefusedWrite(): number {
+        let first = Number.POSITIVE_INFINITY
+        for (const write of writes.values()) {
+            if (write.refusedForRate) {
+                first = Math.min(first, write.order)
+            }
+        }
+        return first
+    }
+
+    // Sends the frames that the bucket allows, in order. A `write` frame behind a write that waits to be
+    // sent again stays in the queue (writes reach the server in the order of the app); a `sub` frame does not wait for it.
+    function flushOutbox() {
+        const ws = socket
+        if (ws === null || !isReady) {
+            return
+        }
+        const blockedAfter = firstRefusedWrite()
+        let index = 0
+        while (index < outbox.length) {
+            const frame = outbox[index] as QueuedFrame
+            if (frame.write !== undefined && frame.write.order > blockedAfter) {
+                index += 1
+                continue
+            }
+            if (bucket !== null) {
+                const time = now()
+                bucket.tokens = Math.min(bucket.capacity, bucket.tokens + Math.max(0, time - bucket.last) * bucket.perMs)
+                bucket.last = time
+                if (bucket.tokens < 1) {
+                    scheduleOutbox(bucket)
+                    return
+                }
+            }
+            outbox.splice(index, 1)
+            if (!frame.prepare()) {
+                continue
+            }
+            if (bucket !== null) {
+                bucket.tokens -= 1
+            }
+            ws.send(frame.text)
+        }
+    }
+
+    // Wakes the queue when the next token is there. With a rate of 0 the queue waits for the next socket.
+    function scheduleOutbox(paced: SendBucket) {
+        if (outboxTimer !== null || paced.perMs <= 0) {
+            return
+        }
+        outboxTimer = setTimeout(() => {
+            outboxTimer = null
+            flushOutbox()
+        }, Math.max(1, Math.ceil((1 - paced.tokens) / paced.perMs)))
+    }
+
+    // The socket is gone: frames that wait for a token and the waits of refused frames end with it.
+    function clearOutbox() {
+        outbox.length = 0
+        if (outboxTimer !== null) {
+            clearTimeout(outboxTimer)
+            outboxTimer = null
+        }
+        for (const timer of retryTimers) {
+            clearTimeout(timer)
+        }
+        retryTimers.clear()
+        bucket = null
+    }
+
+    // Runs `then` after RATE_RETRY_MS, unless the socket closes first.
+    function afterRateRetry(then: () => void) {
+        const timer = setTimeout(() => {
+            retryTimers.delete(timer)
+            then()
+        }, RATE_RETRY_MS)
+        retryTimers.add(timer)
+    }
+
+    // True when the frame is larger than the server takes. The limit is in bytes of UTF-8, and a UTF-16
+    // unit is at most 3 bytes, so only a frame between a third of the limit and the limit is counted.
+    function tooLarge(text: string): boolean {
+        if (text.length > maxFrameBytes) {
+            return true
+        }
+        return text.length * 3 > maxFrameBytes && new TextEncoder().encode(text).length > maxFrameBytes
+    }
+
+    function frameTooLarge(what: string): FerrobaseError {
+        return new FerrobaseError(
+            'frame_too_large',
+            `The ${what} is larger than the ${maxFrameBytes} bytes that the server takes in one frame; it was not sent. Send less in one call.`
+        )
+    }
+
     function sendSub(sub: Subscription) {
         const wireId = newId('s')
+        const text = JSON.stringify(subMessage(wireId, sub))
+        if (tooLarge(text)) {
+            endSubscription(sub, frameTooLarge('subscription'))
+            return
+        }
         sub.wireId = wireId
         subByWireId.set(wireId, sub)
         awaitedSnapshots.add(wireId)
-        send({ t: 'sub', id: wireId, collection: sub.collection, where: sub.where })
+        sendPaced({ text, prepare: () => {
+            if (subByWireId.get(wireId) !== sub) {
+                return false
+            }
+            unanswered.set(wireId, { sub })
+            return true
+        } })
+    }
+
+    // The `sub` of a subscription: the order and the limit, or after the first snapshot its window end.
+    // On a resumed socket, a subscription with a known number adds `since` (spec section 8). An absent
+    // field is left out: the server refuses an explicit null.
+    function subMessage(wireId: string, sub: Subscription): ClientMessage {
+        const { where, orderBy, limit } = sub.query
+        const message: ClientMessage & { t: 'sub' } = { t: 'sub', id: wireId, collection: sub.collection, where }
+        if (orderBy !== undefined) {
+            message.orderBy = orderBy
+            if (sub.end === null) {
+                if (limit !== undefined) {
+                    message.limit = limit
+                }
+            } else if (sub.end !== 'open') {
+                message.until = sub.end
+            }
+        }
+        // A window whose end is not known yet sends its `limit`; the server answers a `limit` with
+        // `since` by a snapshot, so it gets no `since`. Such a window has no number either.
+        if (resumed && sub.appliedSeq !== null && message.limit === undefined) {
+            message.since = sub.appliedSeq
+        }
+        return message
     }
 
     function sendWrite(wireId: string, write: PendingWrite) {
-        write.sent = true
-        send({ t: 'write', id: wireId, ops: write.ops })
+        const text = JSON.stringify({ t: 'write', id: wireId, key: write.key, ops: write.ops })
+        // The server closes the socket at a frame over its limit and would never answer this write: it
+        // fails here, and is not sent again. Its `ready` can have a lower limit than an earlier one had.
+        if (tooLarge(text)) {
+            writes.delete(wireId)
+            write.reject(frameTooLarge('write'))
+            return
+        }
+        const prepare = () => {
+            if (writes.get(wireId) !== write || write.seq !== null) {
+                return false
+            }
+            write.resent = write.firstSentAt !== null
+            write.firstSentAt ??= now()
+            unanswered.set(wireId, { write })
+            return true
+        }
+        sendPaced({ text, prepare, write })
+    }
+
+    function endWait(write: PendingWrite) {
+        if (write.timer !== null) {
+            clearTimeout(write.timer)
+            write.timer = null
+        }
+    }
+
+    // The write waited too long. A write that the server committed resolves: its row is stored.
+    function lapse(wireId: string, write: PendingWrite) {
+        writes.delete(wireId)
+        if (write.seq !== null) {
+            write.resolve()
+        } else if (write.refusedForRate || (write.firstSentAt === null && isReady)) {
+            // The socket was open: the write waited for the server's message rate, and it is not stored.
+            write.reject(new FerrobaseError('rate_limited', `The server's message rate was exceeded for ${maxWriteWaitMs / 1000} s; the write was not stored`))
+            flushOutbox()
+        } else if (write.firstSentAt !== null) {
+            write.reject(
+                new FerrobaseError(
+                    'unknown_outcome',
+                    'The server did not answer before the write timed out; the write may or may not be stored'
+                )
+            )
+        } else {
+            write.reject(new FerrobaseError('offline', 'The connection did not come back before the write could be sent'))
+        }
+    }
+
+    // The socket closed and the caller did not close the connection: a write without an answer waits
+    // for the reconnect, up to the limit of its own timer. A write that the server answered with `ok`
+    // waits for the stream.
+    function holdWritesOnClose() {
+        for (const write of writes.values()) {
+            // The next `ready` sends every unanswered write again, in order.
+            write.refusedForRate = false
+            write.retryDue = false
+            if (write.seq !== null) {
+                write.carried = true
+            }
+        }
     }
 
     function settleWrites() {
@@ -133,7 +533,7 @@ export function connect(options: ConnectOptions): Connection {
                 } else {
                     write.carried = true
                 }
-            } else if (write.sent) {
+            } else if (write.firstSentAt !== null) {
                 writes.delete(wireId)
                 write.reject(
                     new FerrobaseError(
@@ -155,6 +555,26 @@ export function connect(options: ConnectOptions): Connection {
     function snapshotNoLongerAwaited(wireId: string) {
         awaitedSnapshots.delete(wireId)
         settleCarriedWrites()
+    }
+
+    // A write that the server applied after an earlier write that it refused with `rate_limited` (the two
+    // were on the way together): sending the earlier one again would apply it after the later one, so it
+    // rejects with `rate_limited` and is not stored.
+    function rejectOvertakenWrites(applied: PendingWrite) {
+        let rejected = false
+        for (const [wireId, write] of writes) {
+            if (write.refusedForRate && write.order < applied.order) {
+                writes.delete(wireId)
+                rejected = true
+                write.reject(
+                    new FerrobaseError('rate_limited', 'The server refused this write for its message rate, and a later write was applied first; this write was not stored')
+                )
+            }
+        }
+        // The writes that waited behind it can go now.
+        if (rejected) {
+            flushOutbox()
+        }
     }
 
     // Reports a problem that has no caller to throw to. It never throws: a failing reporter falls
@@ -179,13 +599,109 @@ export function connect(options: ConnectOptions): Connection {
         }
     }
 
+    // The subscription ends for good: it is not sent again after a reconnect. Its `onError` gets the error, and
+    // an error that ends an established subscription (or one with no `onError`) is reported too.
+    function endSubscription(sub: Subscription, error: FerrobaseError) {
+        const wireId = sub.wireId
+        if (wireId !== null) {
+            snapshotNoLongerAwaited(wireId)
+            subByWireId.delete(wireId)
+            unanswered.delete(wireId)
+            sub.wireId = null
+        }
+        for (const [key, candidate] of subs) {
+            if (candidate === sub) {
+                subs.delete(key)
+            }
+        }
+        const onError = sub.handlers.onError
+        if (onError) {
+            callHandler(() => onError(error))
+        }
+        // An app can hold the rows of an established subscription with no other sign that it ended.
+        if (sub.established || !onError) {
+            report(error)
+        }
+    }
+
+    function stopKeepalive() {
+        if (pingTimer !== null) {
+            clearTimeout(pingTimer)
+            pingTimer = null
+        }
+        if (pongTimer !== null) {
+            clearTimeout(pongTimer)
+            pongTimer = null
+        }
+    }
+
+    // Starts the silence time again: called at `open` and for each frame of the socket. After the time the
+    // client sends `ping` (once it has its `ready`); a frame within the pong time keeps the socket, and none
+    // makes the client leave it at once: a dead socket can take minutes to report its close.
+    function armKeepalive(ws: WebSocket) {
+        stopKeepalive()
+        pingTimer = setTimeout(() => {
+            pingTimer = null
+            if (socket !== ws) {
+                return
+            }
+            if (isReady) {
+                send({ t: 'ping' })
+            }
+            pongTimer = setTimeout(() => {
+                pongTimer = null
+                if (socket === ws) {
+                    handleClose()
+                    ws.close()
+                }
+            }, pongTimeoutMs)
+        }, pingAfterMs)
+    }
+
+    // The server closed the socket with 1009: it refused to read a frame of ours. The first frame without an
+    // answer is that frame (the server answers in order and reads no frame after the one it refused), so it
+    // fails for good; the frames after it were not read, and are sent again on the next socket.
+    function failRefusedFrame() {
+        for (const [wireId, pending] of unanswered) {
+            if ('write' in pending) {
+                if (writes.get(wireId) !== pending.write) {
+                    continue
+                }
+                writes.delete(wireId)
+                pending.write.reject(
+                    new FerrobaseError('frame_too_large', 'The server closed the connection because this write was larger than it takes in one frame; the write was not stored')
+                )
+            } else {
+                if (subByWireId.get(wireId) !== pending.sub) {
+                    continue
+                }
+                endSubscription(
+                    pending.sub,
+                    new FerrobaseError('frame_too_large', 'The server closed the connection because this subscription was larger than it takes in one frame')
+                )
+            }
+            return
+        }
+    }
+
     // A handler is the caller's code: its failure must not stop the message loop or the bookkeeping.
-    function callHandler(call: () => void) {
+    // Returns false when it threw.
+    function callHandler(call: () => void): boolean {
         try {
             call()
+            return true
         } catch (cause) {
             const detail = cause instanceof Error ? cause.message : String(cause)
             report(new FerrobaseError('handler_failed', `A subscription handler threw: ${detail}`))
+            return false
+        }
+    }
+
+    // A row handler of a subscription. When it throws, the store may not hold the subscription's rows:
+    // it has no number any more, and its next `sub` asks for a snapshot.
+    function callRowHandler(sub: Subscription, call: () => void) {
+        if (!callHandler(call)) {
+            sub.appliedSeq = null
         }
     }
 
@@ -208,17 +724,23 @@ export function connect(options: ConnectOptions): Connection {
         socket = ws
         ws.addEventListener('open', () => {
             if (socket === ws) {
-                send({ t: 'hello', userId: options.userId })
+                armKeepalive(ws)
+                send(
+                    lastSession === null
+                        ? { t: 'hello', protocol: PROTOCOL_VERSION, userId: options.userId }
+                        : { t: 'hello', protocol: PROTOCOL_VERSION, userId: options.userId, resume: lastSession }
+                )
             }
         })
         ws.addEventListener('message', (event) => {
             if (socket === ws && typeof event.data === 'string') {
+                armKeepalive(ws)
                 handleFrame(event.data)
             }
         })
-        ws.addEventListener('close', () => {
+        ws.addEventListener('close', (event) => {
             if (socket === ws) {
-                handleClose()
+                handleClose('code' in event && typeof event.code === 'number' ? event.code : undefined)
             }
         })
         // Node 22 reports a failed connect with `error` only and never fires `close`. An `error` before
@@ -232,21 +754,43 @@ export function connect(options: ConnectOptions): Connection {
         })
     }
 
-    function handleClose() {
+    // The server's close codes (spec section 13): 4001, the protocol is not served, and 4002, the user is not
+    // known, stop the connection for good (an `unsupported_protocol` or `unknown_user` error frame comes
+    // before it, and has stopped it already). 1009 and the
+    // frame that caused it: see `failRefusedFrame`. Every other code, 1013 and 4000 too, is a reconnect.
+    function handleClose(code?: number) {
+        stopKeepalive()
+        clearOutbox()
+        if (code === 4001) {
+            failPermanently(new FerrobaseError('unsupported_protocol', 'The server closed the connection: it does not serve this protocol version'))
+            return
+        }
+        if (code === 4002) {
+            failPermanently(new FerrobaseError('unknown_user', 'The server closed the connection: it does not know this user'))
+            return
+        }
+        if (code === 1009) {
+            failRefusedFrame()
+        }
+        unanswered.clear()
         socket = null
         isReady = false
         subByWireId.clear()
+        // Each subscription keeps its rows and its `appliedSeq` for the next socket.
         for (const sub of subs.values()) {
             sub.wireId = null
+            sub.answered = false
         }
         awaitedSnapshots.clear()
-        resolveWritesOnClose()
         if (stopped) {
+            resolveWritesOnClose()
             state = 'closed'
             return
         }
+        holdWritesOnClose()
         state = 'closed'
-        const delay = RECONNECT_DELAYS_MS[Math.min(attempt, RECONNECT_DELAYS_MS.length - 1)]
+        const base = RECONNECT_DELAYS_MS[Math.min(attempt, RECONNECT_DELAYS_MS.length - 1)] ?? 0
+        const delay = Math.round(base * (1 - RECONNECT_JITTER + 2 * RECONNECT_JITTER * random()))
         attempt += 1
         reconnectTimer = setTimeout(() => {
             reconnectTimer = null
@@ -270,14 +814,30 @@ export function connect(options: ConnectOptions): Connection {
             case 'ready':
                 // A restarted server can have a lower number; this is the new base.
                 settledSeq = message.seq
+                maxFrameBytes = message.limits.maxFrameBytes
+                {
+                    // `hello` took one token of the server's bucket.
+                    const capacity = Math.max(1, Math.floor(message.limits.rateBurst * RATE_MARGIN))
+                    bucket = { capacity, tokens: capacity - 1, perMs: (message.limits.ratePerSecond * RATE_MARGIN) / 1000, last: now() }
+                }
+                lastSession = message.session
+                resumed = message.resumed
                 isReady = true
                 state = 'open'
                 attempt = 0
+                reportedTooManyConnections = false
                 for (const sub of subs.values()) {
+                    // Another session (database, schema, user or role): the old numbers mean nothing
+                    // here, also on a later socket that resumes this new session.
+                    if (!resumed) {
+                        sub.appliedSeq = null
+                    }
                     sendSub(sub)
                 }
+                // Every write without an answer goes out again, with its key, in the order that the
+                // caller made them: a repeat before a write that was made while the socket was down.
                 for (const [wireId, write] of writes) {
-                    if (!write.sent) {
+                    if (write.seq === null) {
                         sendWrite(wireId, write)
                     }
                 }
@@ -287,8 +847,24 @@ export function connect(options: ConnectOptions): Connection {
             {
                 const sub = subByWireId.get(message.sub)
                 if (sub) {
+                    if (!sub.established && sub.query.orderBy !== undefined) {
+                        sub.end = message.until ?? 'open'
+                    }
                     sub.established = true
-                    callHandler(() => sub.handlers.onSnapshot(message.rows))
+                    sub.answered = true
+                    unanswered.delete(message.sub)
+                    // The rows replace the subscription's rows: the number is the snapshot's.
+                    sub.appliedSeq = callHandler(() => sub.handlers.onSnapshot(message.rows, message.until)) ? message.seq : null
+                    snapshotNoLongerAwaited(message.sub)
+                }
+                break
+            }
+            case 'delta': {
+                const sub = subByWireId.get(message.sub)
+                if (sub) {
+                    sub.answered = true
+                    unanswered.delete(message.sub)
+                    sub.appliedSeq = callHandler(() => sub.handlers.onDelta(message.rows, message.deletes)) ? message.seq : null
                     snapshotNoLongerAwaited(message.sub)
                 }
                 break
@@ -299,45 +875,81 @@ export function connect(options: ConnectOptions): Connection {
                     break
                 }
                 if (message.event === 'insert') {
-                    callHandler(() => sub.handlers.onInsert(message.row))
+                    callRowHandler(sub, () => sub.handlers.onInsert(message.row))
                 } else if (message.event === 'update') {
-                    callHandler(() => sub.handlers.onUpdate(message.row))
+                    callRowHandler(sub, () => sub.handlers.onUpdate(message.row))
                 } else {
-                    callHandler(() => sub.handlers.onDelete(message.id))
+                    callRowHandler(sub, () => sub.handlers.onDelete(message.id))
                 }
                 break
             }
             case 'commit':
                 settledSeq = Math.max(settledSeq, message.seq)
+                // Every change of this commit came before this frame (see `Subscription.appliedSeq`).
+                for (const sub of subs.values()) {
+                    if (sub.answered && sub.appliedSeq !== null) {
+                        sub.appliedSeq = Math.max(sub.appliedSeq, message.seq)
+                    }
+                }
                 settleWrites()
                 break
             case 'writeResult': {
                 const write = writes.get(message.id)
+                unanswered.delete(message.id)
                 if (!write) {
                     break
                 }
                 if (message.ok) {
                     write.seq = message.seq
-                    settleWrites()
+                    rejectOvertakenWrites(write)
+                    if (write.resent && message.seq <= settledSeq) {
+                        // A stored answer has the original number, which the new `ready` already covers: wait
+                        // for the snapshots or deltas of the resumed subscriptions, as a carried write does.
+                        // A resend that the server applied fresh has a higher number: it settles by the stream.
+                        write.carried = true
+                        settleCarriedWrites()
+                    } else {
+                        settleWrites()
+                    }
+                } else if (message.error.code === 'rate_limited') {
+                    // Not an error for the app: the server did not run the write. It goes out again with its
+                    // key, inside its wait limit; a socket that closes meanwhile sends it after its ready.
+                    // The later writes wait behind it, so that the server gets the writes in the order of the app.
+                    write.refusedForRate = true
+                    write.retryDue = false
+                    afterRateRetry(() => {
+                        if (write.refusedForRate) {
+                            write.retryDue = true
+                            resendRefusedWrites()
+                        }
+                    })
                 } else {
                     writes.delete(message.id)
                     write.reject(new FerrobaseError(message.error.code, message.error.message))
                 }
+                // An answer can free a refused earlier write to go out again (no later write on the wire).
+                resendRefusedWrites()
                 break
             }
+            case 'pong':
+                // Any frame starts the keepalive time again; a pong has nothing else to say.
+                break
             case 'error':
                 handleError(message)
                 break
         }
     }
 
-    // The server does not know the user: no later attempt can work. Each pending write settles by what
-    // the server is known to have done: a write that it committed (carried) resolves, as on a close by
-    // the caller; a sent write with no answer rejects with unknown_outcome; a write never sent rejects
-    // with the error. Every subscription load fails with the error, it is reported once, and the
-    // connection stays closed.
+    // The server does not know the user, or does not serve this protocol version: no later attempt can
+    // work. Each pending write settles by what the server is known to have done: a write that it
+    // committed (carried) resolves, as on a close by the caller; a sent write with no answer rejects
+    // with unknown_outcome; a write never sent rejects with the error. Every subscription load fails
+    // with the error, it is reported once, and the connection stays closed.
     function failPermanently(error: FerrobaseError) {
         permanentFailure = error
+        stopKeepalive()
+        clearOutbox()
+        unanswered.clear()
         stopped = true
         state = 'closed'
         isReady = false
@@ -354,8 +966,8 @@ export function connect(options: ConnectOptions): Connection {
         for (const write of pending) {
             if (write.carried || write.seq !== null) {
                 write.resolve()
-            } else if (write.sent) {
-                write.reject(new FerrobaseError('unknown_outcome', 'The server refused the user before it answered the write; the write may or may not be stored'))
+            } else if (write.firstSentAt !== null) {
+                write.reject(new FerrobaseError('unknown_outcome', `The server refused the connection (${error.code}) before it answered the write; the write may or may not be stored`))
             } else {
                 write.reject(error)
             }
@@ -375,36 +987,42 @@ export function connect(options: ConnectOptions): Connection {
 
     function handleError(message: { code: string; message: string; id?: string }) {
         const error = new FerrobaseError(message.code, message.message)
-        if (message.code === 'unknown_user') {
+        if (message.code === 'unknown_user' || message.code === 'unsupported_protocol') {
             failPermanently(error)
             return
         }
         const sub = message.id === undefined ? undefined : subByWireId.get(message.id)
-        if (sub) {
-            snapshotNoLongerAwaited(message.id as string)
-            subByWireId.delete(message.id as string)
-            sub.wireId = null
-            // The sub failed for good: do not send it again after a reconnect.
-            for (const [key, candidate] of subs) {
-                if (candidate === sub) {
-                    subs.delete(key)
+        if (sub && message.code === 'rate_limited' && message.id !== undefined) {
+            // Not an error for the app: the server did not take the `sub`. It goes out again as the same
+            // subscription; its load stays pending, and so do the writes that wait for the resumed answers.
+            const wireId = message.id
+            unanswered.delete(wireId)
+            afterRateRetry(() => {
+                if (sub.wireId === wireId && subByWireId.get(wireId) === sub) {
+                    subByWireId.delete(wireId)
+                    awaitedSnapshots.delete(wireId)
+                    sendSub(sub)
                 }
-            }
-            const onError = sub.handlers.onError
-            if (onError) {
-                callHandler(() => onError(error))
-            }
-            // An app can hold the rows of an established subscription with no other sign that it ended.
-            if (sub.established || !onError) {
-                report(error)
-            }
+            })
+            return
+        }
+        if (sub) {
+            endSubscription(sub, error)
             return
         }
         const write = message.id === undefined ? undefined : writes.get(message.id)
         if (write && message.id !== undefined) {
             writes.delete(message.id)
+            unanswered.delete(message.id)
             write.reject(error)
             return
+        }
+        // The server closes with 1013 after it, and the client tries again with its back-off.
+        if (message.code === 'too_many_connections') {
+            if (reportedTooManyConnections) {
+                return
+            }
+            reportedTooManyConnections = true
         }
         report(error)
     }
@@ -412,7 +1030,7 @@ export function connect(options: ConnectOptions): Connection {
     open()
 
     return {
-        subscribe(collection, where, handlers) {
+        subscribe(collection, query, handlers) {
             const failure = permanentFailure
             if (failure) {
                 const onError = handlers.onError
@@ -422,7 +1040,7 @@ export function connect(options: ConnectOptions): Connection {
                 return () => {}
             }
             const key = nextId++
-            const sub: Subscription = { collection, where, handlers, wireId: null, established: false }
+            const sub: Subscription = { collection, query, end: null, handlers, wireId: null, established: false, appliedSeq: null, answered: false }
             subs.set(key, sub)
             if (isReady) {
                 sendSub(sub)
@@ -432,9 +1050,14 @@ export function connect(options: ConnectOptions): Connection {
                     return
                 }
                 if (sub.wireId !== null) {
-                    subByWireId.delete(sub.wireId)
-                    snapshotNoLongerAwaited(sub.wireId)
-                    send({ t: 'unsub', id: sub.wireId })
+                    const wireId = sub.wireId
+                    // A `sub` that still waits in the send queue is never sent, and needs no `unsub`.
+                    const sent = unanswered.has(wireId) || sub.answered
+                    subByWireId.delete(wireId)
+                    snapshotNoLongerAwaited(wireId)
+                    if (sent) {
+                        send({ t: 'unsub', id: wireId })
+                    }
                     sub.wireId = null
                 }
             }
@@ -452,13 +1075,39 @@ export function connect(options: ConnectOptions): Connection {
             if (permanentFailure) {
                 return Promise.reject(permanentFailure)
             }
-            if (state === 'closed') {
+            // Closed by the app. A connection that waits to retry takes the write: it waits for the reconnect.
+            if (stopped) {
                 return Promise.reject(new FerrobaseError('offline', 'The connection is closed'))
             }
             return new Promise<void>((resolve, reject) => {
                 const wireId = newId('w')
-                const write: PendingWrite = { ops, sent: false, seq: null, carried: false, resolve, reject }
+                const write: PendingWrite = {
+                    key: newWriteKey(),
+                    order: nextId,
+                    refusedForRate: false,
+                    retryDue: false,
+                    ops,
+                    firstSentAt: null,
+                    resent: false,
+                    timer: null,
+                    seq: null,
+                    carried: false,
+                    resolve: () => {
+                        endWait(write)
+                        resolve()
+                    },
+                    reject: (error) => {
+                        endWait(write)
+                        reject(error)
+                    },
+                }
+                // A write that is too large for the server fails at once: it would close the socket.
+                if (tooLarge(JSON.stringify({ t: 'write', id: wireId, key: write.key, ops }))) {
+                    write.reject(frameTooLarge('write'))
+                    return
+                }
                 writes.set(wireId, write)
+                write.timer = setTimeout(() => lapse(wireId, write), maxWriteWaitMs)
                 if (isReady) {
                     sendWrite(wireId, write)
                 }
@@ -471,6 +1120,7 @@ export function connect(options: ConnectOptions): Connection {
 
         close() {
             stopped = true
+            stopKeepalive()
             state = 'closed'
             if (reconnectTimer !== null) {
                 clearTimeout(reconnectTimer)

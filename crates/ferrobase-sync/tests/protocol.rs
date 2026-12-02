@@ -59,7 +59,7 @@ async fn a_message_before_hello_gets_not_ready() {
     client.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes"})).await;
     let error = client.next().await;
     assert_eq!((error["t"].as_str(), error["code"].as_str()), (Some("error"), Some("not_ready")), "{error}");
-    client.send(json!({"t": "hello", "userId": "alice"})).await;
+    client.send(json!({"t": "hello", "protocol": 1, "userId": "alice"})).await;
     assert_eq!(client.next().await["t"], "ready");
 }
 
@@ -169,7 +169,7 @@ async fn bad_messages_get_an_error_and_the_connection_stays_open() {
     assert_eq!((with_user["code"].clone(), with_user["id"].clone()), (json!("invalid_expression"), json!("s2")), "{with_user}");
     client.send(json!({"t": "sub", "id": "s3", "collection": "notes/notes", "where": {"eq": [{"field": "nope"}, {"value": 1}]}})).await;
     assert_eq!(client.next().await["code"], "invalid_expression");
-    client.send(json!({"t": "hello", "userId": "alice"})).await;
+    client.send(json!({"t": "hello", "protocol": 1, "userId": "alice"})).await;
     assert_eq!(client.next().await["code"], "invalid_message");
     assert_eq!(subscribe(&mut client, "s4", Value::Null).await["t"], "snapshot");
 }
@@ -180,7 +180,7 @@ async fn a_write_with_a_bad_row_value_or_a_bad_shape_gets_a_write_result_with_it
     let mut client = Client::connect(server.port, "alice").await;
     // An array parses as a row value; the write path refuses it for a text field.
     client
-        .send(json!({"t": "write", "id": "w1", "ops": [{"op": "insert", "collection": "notes/notes", "row": {"id": "n1", "title": ["x"], "private": false, "owner": "alice"}}]}))
+        .send(json!({"t": "write", "id": "w1", "key": "0123456789abcdef", "ops": [{"op": "insert", "collection": "notes/notes", "row": {"id": "n1", "title": ["x"], "private": false, "owner": "alice"}}]}))
         .await;
     let result = client.next().await;
     assert_eq!(
@@ -188,7 +188,7 @@ async fn a_write_with_a_bad_row_value_or_a_bad_shape_gets_a_write_result_with_it
         (json!("writeResult"), json!("w1"), json!(false), json!("invalid_row")),
         "{result}"
     );
-    client.send(json!({"t": "write", "id": "w2", "ops": "garbage"})).await;
+    client.send(json!({"t": "write", "id": "w2", "key": "0123456789abcdef", "ops": "garbage"})).await;
     let result = client.next().await;
     assert_eq!(
         (result["t"].clone(), result["id"].clone(), result["ok"].clone(), result["error"]["code"].clone()),
@@ -209,13 +209,13 @@ async fn a_write_with_a_bad_row_value_or_a_bad_shape_gets_a_write_result_with_it
 async fn a_frame_with_an_unknown_key_gets_invalid_message_with_its_id() {
     let server = serve().await;
     let mut client = Client::connect_raw(server.port).await;
-    client.send(json!({"t": "hello", "userId": "alice", "token": "x"})).await;
+    client.send(json!({"t": "hello", "protocol": 1, "userId": "alice", "token": "x"})).await;
     let error = client.next().await;
     assert_eq!((error["t"].as_str(), error["code"].as_str(), error.get("id")), (Some("error"), Some("invalid_message"), None), "{error}");
-    client.send(json!({"t": "hello", "userId": "alice"})).await;
+    client.send(json!({"t": "hello", "protocol": 1, "userId": "alice"})).await;
     assert_eq!(client.next().await["t"], "ready");
 
-    client.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null, "limit": 5})).await;
+    client.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null, "offset": 5})).await;
     let error = client.next().await;
     assert_eq!(
         (error["t"].as_str(), error["code"].as_str(), error["id"].as_str()),
@@ -227,9 +227,9 @@ async fn a_frame_with_an_unknown_key_gets_invalid_message_with_its_id() {
     assert_eq!((error["code"].as_str(), error["id"].as_str()), (Some("invalid_message"), Some("s1")), "{error}");
 
     let results = [
-        json!({"t": "write", "id": "w1", "ops": [], "atomic": true}),
-        json!({"t": "write", "id": "w2", "ops": [{"op": "insert", "collection": "notes/notes", "row": {"id": "n1", "title": "a", "private": false, "owner": "alice"}, "upsert": true}]}),
-        json!({"t": "write", "id": "w3", "ops": [{"op": "delete", "collection": "notes/notes", "id": "n1", "soft": true}]}),
+        json!({"t": "write", "id": "w1", "key": "0123456789abcdef", "ops": [], "atomic": true}),
+        json!({"t": "write", "id": "w2", "key": "0123456789abcdef", "ops": [{"op": "insert", "collection": "notes/notes", "row": {"id": "n1", "title": "a", "private": false, "owner": "alice"}, "upsert": true}]}),
+        json!({"t": "write", "id": "w3", "key": "0123456789abcdef", "ops": [{"op": "delete", "collection": "notes/notes", "id": "n1", "soft": true}]}),
     ];
     for (index, frame) in results.into_iter().enumerate() {
         client.send(frame).await;
@@ -593,7 +593,7 @@ async fn a_json_value_keeps_its_key_order_and_the_number_text_inside_it() {
     // Sent as text, so that the frame has exactly these numbers and this key order.
     client
         .send_text(
-            r#"{"t":"write","id":"w1","ops":[{"op":"insert","collection":"notes/docs","row":{"id":"d1","data":{"b":1,"a":1.50}}},{"op":"insert","collection":"notes/docs","row":{"id":"d2","data":1.50}}]}"#.into(),
+            r#"{"t":"write","id":"w1","key":"0123456789abcdef","ops":[{"op":"insert","collection":"notes/docs","row":{"id":"d1","data":{"b":1,"a":1.50}}},{"op":"insert","collection":"notes/docs","row":{"id":"d2","data":1.50}}]}"#.into(),
         )
         .await;
     let result = client.next().await;
@@ -770,21 +770,24 @@ async fn a_cascaded_row_that_does_not_convert_is_deleted_for_every_subscriber_of
 }
 
 async fn hello_error(client: &mut Client, user: &str) -> Value {
-    client.send(json!({"t": "hello", "userId": user})).await;
+    client.send(json!({"t": "hello", "protocol": 1, "userId": user})).await;
     client.next().await
 }
 
 #[tokio::test]
-async fn a_hello_from_an_unknown_user_gets_unknown_user_and_the_connection_stays_not_ready() {
+async fn a_hello_from_an_unknown_user_gets_unknown_user_and_the_socket_closes() {
     let server = serve().await;
     let mut client = Client::connect_raw(server.port).await;
     let error = hello_error(&mut client, "mallory").await;
     assert_eq!((error["t"].as_str(), error["code"].as_str()), (Some("error"), Some("unknown_user")), "{error}");
     assert_eq!(server.hub.connection_count(), 0);
+    assert_eq!(client.read_close().await.map(|(code, _)| code), Some(ferrobase_sync::server::CLOSE_UNKNOWN_USER));
+    // Before a hello, the other messages are not_ready.
+    let mut client = Client::connect_raw(server.port).await;
     client.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes"})).await;
     let error = client.next().await;
     assert_eq!((error["code"].as_str(), error["id"].as_str()), (Some("not_ready"), Some("s1")), "{error}");
-    client.send(json!({"t": "write", "id": "w1", "ops": insert("n1", "a", "mallory", false)})).await;
+    client.send(json!({"t": "write", "id": "w1", "key": "0123456789abcdef", "ops": insert("n1", "a", "mallory", false)})).await;
     assert_eq!(client.next().await["code"], "not_ready");
     let ready = hello_error(&mut client, "alice").await;
     assert_eq!(ready["t"], "ready", "{ready}");

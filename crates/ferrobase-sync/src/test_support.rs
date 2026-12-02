@@ -1,19 +1,30 @@
 //! A test server and a WebSocket test client. Compiled only with the `test-support` feature.
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     future::IntoFuture,
-    sync::{Arc, Mutex},
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicI64, Ordering},
+    },
     time::Duration,
 };
 
-use ferrobase_data::{CollectionName, Database, Expr, HooksFactory, Op, Options, PackageName, QueryError, Schema, User, WriteError};
+use ferrobase_data::{
+    Clock, CollectionName, Database, Expr, Extent, HooksFactory, Op, Options, OrderTerm, PackageName, QueryError, Scalar, Schema,
+    SystemClock, User, WriteError,
+};
 use ferrobase_migrate::{create_statements, run_statements};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
 
-use crate::server::{Hub, router};
+use crate::{
+    limits::HubConfig,
+    protocol::PROTOCOL_VERSION,
+    server::{Hub, router},
+};
 
 const TIME_LIMIT: Duration = Duration::from_secs(2);
 
@@ -25,7 +36,41 @@ pub struct TestServer {
     pub hub: Arc<Hub>,
     /// The database, to change it outside the protocol (with `Database::with_writer`).
     pub database: Arc<Database>,
+    /// The task that accepts connections.
+    serve: tokio::task::JoinHandle<std::io::Result<()>>,
+    /// What `restart` needs to open the database again; none for `serve_again`.
+    reopen: Option<Reopen>,
     _dir: tempfile::TempDir,
+}
+
+/// The settings of a test server's database, kept for `TestServer::restart`.
+struct Reopen {
+    schema_json: String,
+    clock: Arc<dyn Clock>,
+    tombstone_retention: Duration,
+}
+
+/// A clock for the writer that moves only when the test moves it, in milliseconds since the Unix epoch.
+#[derive(Debug, Clone, Default)]
+pub struct TestClock(Arc<AtomicI64>);
+
+impl TestClock {
+    /// A clock at `ms`.
+    #[must_use]
+    pub fn at(ms: i64) -> TestClock {
+        TestClock(Arc::new(AtomicI64::new(ms)))
+    }
+
+    /// Moves the clock forward by `by`.
+    pub fn advance(&self, by: Duration) {
+        self.0.fetch_add(i64::try_from(by.as_millis()).expect("a test duration fits i64"), Ordering::SeqCst);
+    }
+}
+
+impl Clock for TestClock {
+    fn now_ms(&self) -> i64 {
+        self.0.load(Ordering::SeqCst)
+    }
 }
 
 impl TestServer {
@@ -79,6 +124,37 @@ impl TestServer {
         let filter: Option<Expr> = serde_json::from_value(filter.clone()).unwrap();
         let snapshot = self.database.query(user, &collection, filter.as_ref())?;
         Ok(snapshot.rows.into_iter().map(|row| (id_of(&row_json(&row)), row_json(&row))).collect())
+    }
+
+    /// The rows of a new ordered window of `address` for `user`, in the window's order, as JSON: the
+    /// JSON `filter`, the `orderBy` JSON `order`, and the end value `until` (the `value` of a snapshot's
+    /// `until`; `None` for an open window). What a client must hold for an ordered subscription whose
+    /// snapshot had this `until`.
+    ///
+    /// # Panics
+    ///
+    /// When the address, the filter, the order or the end value does not parse.
+    ///
+    /// # Errors
+    ///
+    /// The query's error, such as `too_many_rows`.
+    pub fn window_rows_of(
+        &self,
+        user: &User,
+        address: &str,
+        filter: &Value,
+        order: &Value,
+        until: Option<&Value>,
+    ) -> Result<Vec<Value>, QueryError> {
+        let collection = CollectionName::parse(address).unwrap();
+        let filter: Option<Expr> = serde_json::from_value(filter.clone()).unwrap();
+        let order: Vec<OrderTerm> = serde_json::from_value(order.clone()).unwrap();
+        let extent = match until {
+            Some(value) => Extent::Until(serde_json::from_value::<Scalar>(value.clone()).unwrap()),
+            None => Extent::All,
+        };
+        let snapshot = self.database.query_ordered(user, &collection, filter.as_ref(), &order, &extent)?;
+        Ok(snapshot.rows.iter().map(row_json).collect())
     }
 }
 
@@ -158,11 +234,12 @@ pub const PROJECTS_SCHEMA: &str = r#"{
 pub type Deletes = Arc<Mutex<BTreeMap<String, u64>>>;
 
 /// The rows that one connection holds for each of its subscriptions, built from the server's frames as
-/// the client's `subset-rows` builds them: a snapshot replaces the rows, an insert adds, an update
+/// the client's `subset-rows` builds them: a snapshot replaces the rows, a delta upserts its rows and
+/// removes its deletes (a delete of a row that is not held does nothing), an insert adds, an update
 /// replaces (or adds), a delete removes, and an `error` with a subscription's id releases its rows.
 ///
 /// It also checks the order of the frames: the sequence number of `change` and `commit` frames never
-/// goes down; a subscription gets no change at or below its snapshot's number; an insert never comes for a
+/// goes down; a subscription gets no change at or below the number of its snapshot or delta; an insert never comes for a
 /// row that is held; an update never carries a `_version` lower than the held copy's (a row never goes
 /// back in time, also inside a burst of commits), unless a row of that id was deleted after the copy came
 /// (`deletes`): a row made again with the same id starts at `_version` 1, and one query can read it in
@@ -188,6 +265,13 @@ pub struct Held {
     last_commit: u64,
     /// The seq of the changes since the last `commit` frame.
     change_seq: Option<u64>,
+    /// The client's one number for each subscription (spec section 8): the seq of its snapshot or delta,
+    /// raised by each later `commit` frame on the connection that answered it.
+    applied: BTreeMap<String, u64>,
+    /// The end of each ordered subscription as its last snapshot gave it (`None` for an open window).
+    ends: BTreeMap<String, Option<Value>>,
+    /// The subscriptions whose answer came on the current connection.
+    answered: BTreeSet<String>,
 }
 
 impl Held {
@@ -195,6 +279,36 @@ impl Held {
     #[must_use]
     pub fn with_deletes(deletes: Deletes) -> Held {
         Held { deletes, ..Held::default() }
+    }
+
+    /// Starts a new connection: the rows and the numbers stay (a `delta` applies to them, a `snapshot`
+    /// replaces them). The order rules start again, as they are rules of one connection: the changes of a
+    /// commit whose `commit` frame did not come are forgotten, and no subscription has its answer yet.
+    pub fn reconnect(&mut self) {
+        self.change_seq = None;
+        self.last_seq = 0;
+        self.last_commit = 0;
+        self.snapshot_seqs.clear();
+        self.answered.clear();
+    }
+
+    /// The number that the client sends as `since` for `sub` after a reconnect: the last commit that it
+    /// applied for it, or none before its first answer.
+    #[must_use]
+    pub fn applied(&self, sub: &str) -> Option<u64> {
+        self.applied.get(sub).copied()
+    }
+
+    /// The end of the window of the ordered subscription `sub` from its last snapshot: `Some(None)` for an
+    /// open window, `None` before its first snapshot.
+    #[must_use]
+    pub fn window_end(&self, sub: &str) -> Option<Option<&Value>> {
+        self.ends.get(sub).map(Option::as_ref)
+    }
+
+    /// Forgets the numbers of every subscription, as the client does on a `ready` with `resumed: false`.
+    pub fn forget_numbers(&mut self) {
+        self.applied.clear();
     }
 
     /// Applies one frame from the server.
@@ -211,9 +325,36 @@ impl Held {
                     message["rows"].as_array().expect("a snapshot has rows").iter().map(|row| (id_of(row), row.clone())).collect();
                 let seq = message["seq"].as_u64().expect("a snapshot has a seq");
                 self.snapshot_seqs.insert(sub.clone(), seq);
+                self.applied.insert(sub.clone(), seq);
+                self.answered.insert(sub.clone());
+                self.ends.insert(sub.clone(), message.get("until").map(|until| until["value"].clone()));
                 self.held_since.retain(|(held_sub, _), _| *held_sub != sub);
                 self.held_since.extend(rows.keys().map(|id| ((sub.clone(), id.clone()), seq)));
                 self.subs.insert(sub, rows);
+            }
+            Some("delta") => {
+                let sub = sub.expect("a delta has a sub");
+                let seq = message["seq"].as_u64().expect("a delta has a seq");
+                let since = message["since"].as_u64().expect("a delta has a since");
+                assert!(since <= seq, "a delta from {since} to {seq}: {message}");
+                let rows = message["rows"].as_array().expect("a delta has rows");
+                let deletes = message["deletes"].as_array().expect("a delta has deletes");
+                let ids: Vec<String> = rows.iter().map(id_of).collect();
+                assert!(ids.windows(2).all(|pair| pair[0] < pair[1]), "the rows of a delta come in id order: {message}");
+                let deleted: Vec<&str> = deletes.iter().map(|id| id.as_str().expect("a delete is an id")).collect();
+                assert!(deleted.iter().all(|id| !ids.iter().any(|row| row == id)), "an id is a row and a delete: {message}");
+                self.snapshot_seqs.insert(sub.clone(), seq);
+                self.applied.insert(sub.clone(), seq);
+                self.answered.insert(sub.clone());
+                let held = self.subs.entry(sub.clone()).or_default();
+                for row in rows {
+                    held.insert(id_of(row), row.clone());
+                    self.held_since.insert((sub.clone(), id_of(row)), seq);
+                }
+                for id in deleted {
+                    held.remove(id);
+                    self.held_since.remove(&(sub.clone(), id.to_string()));
+                }
             }
             Some("change") => {
                 let sub = sub.expect("a change has a sub");
@@ -269,11 +410,20 @@ impl Held {
                 }
                 self.last_commit = seq;
                 self.last_seq = seq;
+                // Every change of this commit came before this frame.
+                for sub in &self.answered {
+                    if let Some(applied) = self.applied.get_mut(sub) {
+                        *applied = (*applied).max(seq);
+                    }
+                }
             }
             Some("error") => {
                 if let Some(id) = message["id"].as_str()
                     && self.subs.remove(id).is_some()
                 {
+                    self.applied.remove(id);
+                    self.ends.remove(id);
+                    self.answered.remove(id);
                     self.ended.insert(id.to_string(), message["code"].as_str().unwrap_or_default().to_string());
                 }
             }
@@ -296,24 +446,77 @@ pub const USERS: [&str; 2] = ["alice", "bob"];
 /// the server's schema is it merged with the core schema. The tables are made by the canonical DDL
 /// of `ferrobase-migrate`, and `users` holds [`USERS`].
 pub async fn start(schema_json: &str, hooks: HooksFactory) -> TestServer {
-    start_with_hub(schema_json, hooks, Hub::new()).await
+    start_with_hub(schema_json, hooks, Hub::new(), TEST_SCHEMA_VERSION).await
+}
+
+/// The schema version that `start` gives the hub. The real server computes it (a hash); a test server needs a fixed one.
+pub const TEST_SCHEMA_VERSION: &str = "00112233445566778899aabbccddeeff";
+
+/// Like `start`, with the schema version `schema_version` for the hub.
+pub async fn start_with_schema_version(schema_json: &str, hooks: HooksFactory, schema_version: &str) -> TestServer {
+    start_with_hub(schema_json, hooks, Hub::new(), schema_version).await
 }
 
 /// Like `start`, with a hub whose connections buffer at most `commits` commits each.
 pub async fn start_with_commit_buffer(schema_json: &str, hooks: HooksFactory, commits: usize) -> TestServer {
-    start_with_hub(schema_json, hooks, Hub::with_commit_buffer(commits)).await
+    start_with_hub(schema_json, hooks, Hub::with_commit_buffer(commits), TEST_SCHEMA_VERSION).await
 }
 
 /// Like `start`, with a hub whose change-feed queries run at most `feed_queries` at a time.
 pub async fn start_with_feed_permits(schema_json: &str, hooks: HooksFactory, feed_queries: usize) -> TestServer {
-    start_with_hub(schema_json, hooks, Hub::with_limits(crate::server::COMMIT_BUFFER, feed_queries)).await
+    start_with_hub(schema_json, hooks, Hub::with_limits(crate::server::COMMIT_BUFFER, feed_queries), TEST_SCHEMA_VERSION).await
 }
 
-async fn start_with_hub(schema_json: &str, hooks: HooksFactory, hub: Arc<Hub>) -> TestServer {
-    let dir = tempfile::tempdir().unwrap();
-    let options = Options { hooks, on_commit: hub.on_commit() };
+/// Like `start`, with a hub whose queries of `sub` run at most `sub_queries` at a time.
+pub async fn start_with_sub_queries(schema_json: &str, hooks: HooksFactory, sub_queries: usize) -> TestServer {
+    start_with_hub(schema_json, hooks, Hub::with_sub_queries(sub_queries), TEST_SCHEMA_VERSION).await
+}
+
+/// Like `start`, with a hub of this configuration. The database keeps write keys for `config.write_key_retention`.
+pub async fn start_with_config(schema_json: &str, hooks: HooksFactory, config: HubConfig) -> TestServer {
+    let retention = config.write_key_retention;
+    start_with_options(schema_json, hooks, Hub::with_config(config), TEST_SCHEMA_VERSION, retention, Arc::new(SystemClock), None).await
+}
+
+/// Like `start`, with the writer's clock `clock` and the tombstone retention `tombstone_retention`, for a
+/// test of the trim. [`TestServer::restart`] opens the database again with the same settings.
+pub async fn start_with_clock(schema_json: &str, hooks: HooksFactory, clock: TestClock, tombstone_retention: Duration) -> TestServer {
+    let retention = ferrobase_data::DEFAULT_WRITE_KEY_RETENTION;
+    start_with_options(schema_json, hooks, Hub::new(), TEST_SCHEMA_VERSION, retention, Arc::new(clock), Some(tombstone_retention)).await
+}
+
+async fn start_with_hub(schema_json: &str, hooks: HooksFactory, hub: Arc<Hub>, schema_version: &str) -> TestServer {
+    let retention = ferrobase_data::DEFAULT_WRITE_KEY_RETENTION;
+    start_with_options(schema_json, hooks, hub, schema_version, retention, Arc::new(SystemClock), None).await
+}
+
+/// The server's schema: `schema_json` as the package `notes`, merged with the core schema.
+fn test_schema(schema_json: &str) -> Schema {
     let mut schema = Schema::from_compiled(&PackageName::core(), CORE_SCHEMA).unwrap();
     schema.merge(Schema::from_compiled(&PackageName::parse(PACKAGE).unwrap(), schema_json).unwrap()).unwrap();
+    schema
+}
+
+/// Accepts connections for `hub` on a free port.
+async fn listen(hub: &Arc<Hub>) -> (u16, tokio::task::JoinHandle<std::io::Result<()>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    (port, tokio::spawn(axum::serve(listener, router(hub.clone())).into_future()))
+}
+
+async fn start_with_options(
+    schema_json: &str,
+    hooks: HooksFactory,
+    hub: Arc<Hub>,
+    schema_version: &str,
+    write_key_retention: Duration,
+    clock: Arc<dyn Clock>,
+    tombstone_retention: Option<Duration>,
+) -> TestServer {
+    let dir = tempfile::tempdir().unwrap();
+    let tombstone_retention = tombstone_retention.unwrap_or(ferrobase_data::DEFAULT_TOMBSTONE_RETENTION);
+    let options = Options { hooks, on_commit: hub.on_commit(), write_key_retention, tombstone_retention, clock: clock.clone() };
+    let schema = test_schema(schema_json);
     let mut statements = Vec::new();
     for name in schema.collections.keys() {
         statements.extend(create_statements(&schema, &name.table()).unwrap());
@@ -328,11 +531,104 @@ async fn start_with_hub(schema_json: &str, hooks: HooksFactory, hub: Arc<Hub>) -
         })
         .unwrap();
     let database = Arc::new(database);
-    hub.attach(database.clone());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    tokio::spawn(axum::serve(listener, router(hub.clone())).into_future());
-    TestServer { port, hub, database, _dir: dir }
+    hub.attach(database.clone(), schema_version.to_string());
+    let (port, serve) = listen(&hub).await;
+    let reopen = Some(Reopen { schema_json: schema_json.to_string(), clock, tombstone_retention });
+    TestServer { port, hub, database, serve, reopen, _dir: dir }
+}
+
+impl TestServer {
+    /// Serves the same database on another free port, through a new hub with the schema version
+    /// `schema_version`. The new hub gets no commits (its `on_commit` is not the database's), so use it
+    /// for `hello` and `ready` only.
+    pub async fn serve_again(&self, schema_version: &str) -> TestServer {
+        let hub = Hub::new();
+        hub.attach(self.database.clone(), schema_version.to_string());
+        let (port, serve) = listen(&hub).await;
+        TestServer { port, hub, database: self.database.clone(), serve, reopen: None, _dir: tempfile::tempdir().unwrap() }
+    }
+
+    /// Copies the database to a new file in the server's temporary directory, as a backup that a restore
+    /// by hand copies back (`restart` with `restore`). The copy is consistent: one `VACUUM INTO`.
+    ///
+    /// # Panics
+    ///
+    /// When the copy fails.
+    pub fn backup(&self) -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let path = self._dir.path().join(format!("backup-{}.sqlite", NEXT.fetch_add(1, Ordering::SeqCst)));
+        let target = path.to_str().expect("a temporary path is UTF-8").to_string();
+        self.database
+            .with_writer(move |conn| {
+                conn.execute("VACUUM INTO ?1", [&target]).unwrap();
+                // `with_writer` sets its crash marker before the closure, so the copy holds it: a restore
+                // would raise the horizon at the next open. A backup taken between two writes has none.
+                conn.execute("ATTACH DATABASE ?1 AS backup", [&target]).unwrap();
+                conn.execute("DELETE FROM backup._meta WHERE key = 'dirty'", []).unwrap();
+                conn.execute("DETACH DATABASE backup", []).unwrap();
+            })
+            .unwrap();
+        path
+    }
+
+    /// Stops the server and opens the same data directory again with a new hub of the schema version
+    /// `schema_version`, on a new port, as a restart of the process does. With `restore`, the database file
+    /// is replaced by that backup first, as an operator who restores a data directory by hand does. Every
+    /// client must have dropped its socket before the call: the database closes only when no connection
+    /// holds it.
+    ///
+    /// # Panics
+    ///
+    /// For a server of `serve_again`, when a connection does not end in 5 seconds, or when the database
+    /// does not open again.
+    pub async fn restart(self, schema_version: &str, restore: Option<PathBuf>) -> TestServer {
+        let TestServer { hub, database, serve, reopen, _dir: dir, .. } = self;
+        let reopen = reopen.expect("restart a server of start, not of serve_again");
+        serve.abort();
+        // A cancelled task gives a JoinError; nothing else is left to read from it.
+        let _ = serve.await;
+        drop(hub);
+        // The tasks of the connections end when their clients have gone; the last one drops the database.
+        let mut database = Some(database);
+        let database = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match Arc::try_unwrap(database.take().expect("the loop keeps the database")) {
+                    Ok(database) => break database,
+                    Err(shared) => {
+                        database = Some(shared);
+                        tokio::task::yield_now().await;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("every connection ends after its client has gone");
+        drop(database);
+        let data = dir.path().join("data");
+        if let Some(backup) = restore {
+            for name in ["data.sqlite-wal", "data.sqlite-shm"] {
+                let _ = std::fs::remove_file(data.join(name));
+            }
+            std::fs::copy(backup, data.join("data.sqlite")).unwrap();
+        }
+        let hub = Hub::new();
+        let options = Options {
+            on_commit: hub.on_commit(),
+            tombstone_retention: reopen.tombstone_retention,
+            clock: reopen.clock.clone(),
+            ..Options::default()
+        };
+        let database = Arc::new(Database::open(&data, test_schema(&reopen.schema_json), options).unwrap());
+        hub.attach(database.clone(), schema_version.to_string());
+        let (port, serve) = listen(&hub).await;
+        TestServer { port, hub, database, serve, reopen: Some(reopen), _dir: dir }
+    }
+}
+
+/// A write key that no other call of this function in the process gets: 32 hex characters.
+pub fn fresh_key() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    format!("{:032x}", NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst))
 }
 
 /// A WebSocket client of the protocol, for tests. Each method panics when the socket fails.
@@ -348,13 +644,46 @@ impl Client {
         Client { socket, backlog: VecDeque::new() }
     }
 
+    /// Opens the socket with an `Origin` header (none for `None`) and sends nothing. The error is the HTTP
+    /// status of a refused upgrade (403 for an origin, 503 for the connection limit).
+    ///
+    /// # Errors
+    ///
+    /// The HTTP status when the server refuses the upgrade.
+    ///
+    /// # Panics
+    ///
+    /// When the connection fails for a reason other than an HTTP status.
+    pub async fn try_connect_raw(port: u16, origin: Option<&str>) -> Result<Client, u16> {
+        use tokio_tungstenite::tungstenite::{Error, client::IntoClientRequest};
+        let mut request = format!("ws://127.0.0.1:{port}/ws").into_client_request().unwrap();
+        if let Some(origin) = origin {
+            request.headers_mut().insert("Origin", origin.parse().unwrap());
+        }
+        match connect_async(request).await {
+            Ok((socket, _)) => Ok(Client { socket, backlog: VecDeque::new() }),
+            Err(Error::Http(response)) => Err(response.status().as_u16()),
+            Err(other) => panic!("unexpected error {other:?}"),
+        }
+    }
+
     /// Opens the socket, sends `hello` and waits for `ready`.
     pub async fn connect(port: u16, user: &str) -> Client {
+        Client::connect_resuming(port, user, None).await.0
+    }
+
+    /// Opens the socket, sends `hello` with `resume` (the `session` of an earlier `ready`, or none), and
+    /// returns the client and its `ready`.
+    pub async fn connect_resuming(port: u16, user: &str, resume: Option<&str>) -> (Client, Value) {
         let mut client = Client::connect_raw(port).await;
-        client.send(json!({"t": "hello", "userId": user})).await;
+        let mut hello = json!({"t": "hello", "protocol": PROTOCOL_VERSION, "userId": user});
+        if let Some(resume) = resume {
+            hello["resume"] = json!(resume);
+        }
+        client.send(hello).await;
         let ready = client.next().await;
         assert_eq!(ready["t"], "ready", "{ready}");
-        client
+        (client, ready)
     }
 
     /// Sends a message as one text frame.
@@ -365,6 +694,17 @@ impl Client {
     /// Sends a text frame as it is, also one that is not JSON.
     pub async fn send_text(&mut self, text: String) {
         self.socket.send(Message::text(text)).await.unwrap();
+    }
+
+    /// Sends a binary frame.
+    pub async fn send_binary(&mut self, bytes: Vec<u8>) {
+        self.socket.send(Message::binary(bytes)).await.unwrap();
+    }
+
+    /// Sends a text frame as it is; false when the socket failed during the send (the server may close
+    /// it while a large frame is still on its way).
+    pub async fn try_send_text(&mut self, text: String) -> bool {
+        self.socket.send(Message::text(text)).await.is_ok()
     }
 
     /// The next message. Panics when none comes in 2 seconds or the socket is closed.
@@ -382,6 +722,68 @@ impl Client {
                 Message::Text(text) => return serde_json::from_str(text.as_str()).unwrap(),
                 Message::Ping(_) | Message::Pong(_) => {}
                 other => panic!("unexpected frame {other:?}"),
+            }
+        }
+    }
+
+    /// The next message, or `None` when none comes within `wait`. Panics when the socket closes.
+    pub async fn next_within(&mut self, wait: Duration) -> Option<Value> {
+        if let Some(message) = self.backlog.pop_front() {
+            return Some(message);
+        }
+        let end = tokio::time::Instant::now() + wait;
+        loop {
+            let frame = tokio::time::timeout_at(end, self.socket.next()).await.ok()?.expect("the socket closed").unwrap();
+            match frame {
+                Message::Text(text) => return Some(serde_json::from_str(text.as_str()).unwrap()),
+                Message::Ping(_) | Message::Pong(_) => {}
+                other => panic!("unexpected frame {other:?}"),
+            }
+        }
+    }
+
+    /// Reads the next frame, which must be a close frame, and returns its code (`None` for a close frame
+    /// with no code). Panics when a message comes first, the socket ends with no close frame, or nothing
+    /// comes in 2 seconds.
+    pub async fn close_code(&mut self) -> Option<u16> {
+        assert!(self.backlog.is_empty(), "unexpected messages {:?}", self.backlog);
+        loop {
+            match tokio::time::timeout(TIME_LIMIT, self.socket.next()).await.expect("no frame in 2 seconds") {
+                Some(Ok(Message::Close(frame))) => return frame.map(|frame| u16::from(frame.code)),
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                other => panic!("expected a close frame, got {other:?}"),
+            }
+        }
+    }
+
+    /// The next message, which must be the answer to a `ping`; the name says why a test calls it.
+    pub async fn next_ping(&mut self) -> Value {
+        self.send(json!({"t": "ping"})).await;
+        self.next().await
+    }
+
+    /// Reads WebSocket frames for `wait` and drops them: the client library answers a ping of the server
+    /// with a pong while it reads. Panics when a text frame comes, or the socket closes.
+    pub async fn listen(&mut self, wait: Duration) {
+        let end = tokio::time::Instant::now() + wait;
+        loop {
+            match tokio::time::timeout_at(end, self.socket.next()).await {
+                Err(_) => return,
+                Ok(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => {}
+                Ok(other) => panic!("unexpected frame while listening: {other:?}"),
+            }
+        }
+    }
+
+    /// Reads, and drops what is not a close frame, until the close frame, and returns its code and
+    /// reason (`None` when the socket ends with no close frame). Panics when nothing comes for 2 seconds.
+    pub async fn read_close(&mut self) -> Option<(u16, String)> {
+        self.backlog.clear();
+        loop {
+            match tokio::time::timeout(TIME_LIMIT, self.socket.next()).await.expect("no close frame in 2 seconds") {
+                None | Some(Err(_)) => return None,
+                Some(Ok(Message::Close(frame))) => return frame.map(|frame| (u16::from(frame.code), frame.reason.to_string())),
+                Some(Ok(_)) => {}
             }
         }
     }
@@ -425,10 +827,15 @@ impl Client {
         }
     }
 
-    /// Sends a `write` and returns its `writeResult`. A message that comes before the result
-    /// (the `commit` of the write may) is kept, in order, for the next call of `next`.
+    /// Sends a `write` under a new write key and returns its `writeResult`. A message that comes before
+    /// the result (the `commit` of the write may) is kept, in order, for the next call of `next`.
     pub async fn write(&mut self, id: &str, ops: Value) -> Value {
-        self.send(json!({"t": "write", "id": id, "ops": ops})).await;
+        self.write_keyed(id, &fresh_key(), ops).await
+    }
+
+    /// Sends a `write` under `key` and returns its `writeResult`; see [`Client::write`].
+    pub async fn write_keyed(&mut self, id: &str, key: &str, ops: Value) -> Value {
+        self.send(json!({"t": "write", "id": id, "key": key, "ops": ops})).await;
         let mut earlier = Vec::new();
         loop {
             let message = self.next().await;

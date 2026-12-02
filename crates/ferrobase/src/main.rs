@@ -10,6 +10,7 @@ use anyhow::bail;
 use clap::{CommandFactory, Parser, Subcommand, error::ErrorKind};
 use ferrobase::dev_users::{DevUser, conflicting_roles};
 use ferrobase::migrate::{self, DecisionFlags, GenerateArgs, Outcome};
+use ferrobase_sync::limits::AllowedOrigin;
 
 #[derive(Parser)]
 #[command(version, about = "The Ferrobase server framework")]
@@ -84,6 +85,33 @@ enum Command {
         /// its build.json exactly, or the server does not start. The server writes nothing there.
         #[arg(long, value_name = "DIR")]
         prebuilt: Option<PathBuf>,
+        /// Keep the record of a deleted row this many days (at least 1). A client that was offline longer
+        /// gets full snapshots when it reconnects, not only the changes.
+        #[arg(long, value_name = "DAYS", default_value_t = 7, value_parser = clap::value_parser!(u32).range(1..))]
+        tombstone_retention_days: u32,
+        /// Keep the key of a write this many days (at least 1). A write that a client sends again after
+        /// this time runs again; it must be longer than any time in which a client sends a write again.
+        #[arg(long, value_name = "DAYS", default_value_t = 7, value_parser = clap::value_parser!(u32).range(1..))]
+        write_key_retention_days: u32,
+        /// Let web pages of this origin open the sync socket, in addition to localhost, 127.0.0.1 and [::1]
+        /// on any port. An origin is a scheme (http or https), a host and an optional port, such as
+        /// https://app.example.com: no path, no wildcard. A request with no Origin header (not a browser) is always let in.
+        /// Any number of times.
+        #[arg(long, value_name = "ORIGIN", value_parser = parse_origin)]
+        allow_origin: Vec<AllowedOrigin>,
+        /// The most sync connections in all. A new connection beyond it gets HTTP 503.
+        #[arg(long, value_name = "N", default_value_t = ferrobase_sync::limits::MAX_CONNECTIONS as u32, value_parser = clap::value_parser!(u32).range(1..))]
+        max_connections: u32,
+        /// The most sync connections of one user. A hello beyond it gets the error too_many_connections and the
+        /// socket closes with code 1013.
+        #[arg(long, value_name = "N", default_value_t = ferrobase_sync::limits::MAX_CONNECTIONS_PER_USER as u32, value_parser = clap::value_parser!(u32).range(1..))]
+        max_connections_per_user: u32,
+        /// A test setting: the time between the WebSocket pings of the server, in ms.
+        #[arg(long, value_name = "MS", hide = true, value_parser = clap::value_parser!(u64).range(1..))]
+        ping_interval_ms: Option<u64>,
+        /// A test setting: a connection that sent no frame for this long closes with code 4000, in ms.
+        #[arg(long, value_name = "MS", hide = true, value_parser = clap::value_parser!(u64).range(1..))]
+        idle_timeout_ms: Option<u64>,
     },
     /// Write, check, list and reverse migrations.
     Migrate {
@@ -94,6 +122,26 @@ enum Command {
     Schema {
         #[command(subcommand)]
         command: SchemaCommand,
+    },
+    /// Work on a data directory that no server holds.
+    Data {
+        #[command(subcommand)]
+        command: DataCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum DataCommand {
+    /// Write a new random database id. Every client then takes a full snapshot when it reconnects, as
+    /// no session of the old id resumes. Use it after you restored the data directory from an older
+    /// backup by hand: its sequence numbers go back, and a client could get a delta that misses
+    /// changes. Refused while a server holds the data directory. Prints the old and the new id in hex.
+    NewId {
+        #[arg(long)]
+        data: PathBuf,
+        /// Print one JSON document.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -196,6 +244,7 @@ impl Command {
                 | MigrateCommand::Status { json, .. }
                 | MigrateCommand::Down { json, .. } => *json,
             },
+            Command::Data { command: DataCommand::NewId { json, .. } } => *json,
             _ => false,
         }
     }
@@ -205,7 +254,7 @@ impl Command {
     fn default_log_filter(&self) -> &'static str {
         match self {
             Command::Build { .. } | Command::Serve { .. } => "info,rolldown=warn",
-            Command::Migrate { .. } | Command::Schema { .. } => "warn",
+            Command::Migrate { .. } | Command::Schema { .. } | Command::Data { .. } => "warn",
         }
     }
 }
@@ -223,6 +272,33 @@ fn init_tracing(default: &str) {
         .with_env_filter(filter)
         .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
         .init();
+}
+
+/// The shortest keepalive time that `serve` takes: a smaller one closes healthy connections.
+const MIN_KEEPALIVE: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Refuses keepalive times that close healthy connections: either time below [`MIN_KEEPALIVE`], or a
+/// ping interval that is not below the idle time (a client that only answers pings would be closed).
+fn check_keepalive(ping_interval: std::time::Duration, idle_timeout: std::time::Duration) -> anyhow::Result<()> {
+    if ping_interval < MIN_KEEPALIVE {
+        bail!("--ping-interval-ms must be at least {} ms", MIN_KEEPALIVE.as_millis());
+    }
+    if idle_timeout < MIN_KEEPALIVE {
+        bail!("--idle-timeout-ms must be at least {} ms", MIN_KEEPALIVE.as_millis());
+    }
+    if ping_interval >= idle_timeout {
+        bail!(
+            "the ping interval ({} ms, --ping-interval-ms) must be below the idle time ({} ms, --idle-timeout-ms)",
+            ping_interval.as_millis(),
+            idle_timeout.as_millis()
+        );
+    }
+    Ok(())
+}
+
+/// The value of `--allow-origin`: an origin, as `AllowedOrigin::parse` reads it.
+fn parse_origin(text: &str) -> Result<AllowedOrigin, String> {
+    AllowedOrigin::parse(text).map_err(|failure| failure.to_string())
 }
 
 /// A number of seconds: a finite number, not negative, that a `Duration` can hold.
@@ -292,13 +368,42 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
             };
             Ok(ferrobase::build_command::run(&args).await)
         }
-        Command::Serve { app, data, port, insecure_dev_auth, dev_user, source_maps, prebuilt } => {
+        Command::Serve {
+            app,
+            data,
+            port,
+            insecure_dev_auth,
+            dev_user,
+            source_maps,
+            prebuilt,
+            tombstone_retention_days,
+            write_key_retention_days,
+            allow_origin,
+            max_connections,
+            max_connections_per_user,
+            ping_interval_ms,
+            idle_timeout_ms,
+        } => {
             if !insecure_dev_auth {
                 bail!(
                     "the thin slice has no authentication. Start with --insecure-dev-auth to accept an unverified user id from each client. Do not use it outside development."
                 );
             }
-            ferrobase::serve(&app, &data, port, &dev_user, source_maps, prebuilt.as_deref()).await.map(done)
+            let days = |count: u32| std::time::Duration::from_secs(u64::from(count) * 24 * 3600);
+            let retention = ferrobase::Retention { tombstones: days(tombstone_retention_days), write_keys: days(write_key_retention_days) };
+            let defaults = ferrobase::SyncSettings::default();
+            let ping_interval = ping_interval_ms.map_or(defaults.ping_interval, std::time::Duration::from_millis);
+            let idle_timeout = idle_timeout_ms.map_or(defaults.idle_timeout, std::time::Duration::from_millis);
+            check_keepalive(ping_interval, idle_timeout)?;
+            let sync = ferrobase::SyncSettings {
+                max_connections: usize::try_from(max_connections)?,
+                max_connections_per_user: usize::try_from(max_connections_per_user)?,
+                allowed_origins: allow_origin,
+                ping_interval,
+                idle_timeout,
+            };
+            let settings = ferrobase::Settings { retention, sync };
+            ferrobase::serve(&app, &data, port, &dev_user, source_maps, prebuilt.as_deref(), settings).await.map(done)
         }
         Command::Migrate { command } => match command {
             MigrateCommand::Generate { app, package, name, rename, allow_drop, backfill, allow_cast, allow_lossy, json, dry_run } => {
@@ -309,6 +414,7 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
             MigrateCommand::Status { app, data, json } => migrate::status(&app, &data, json),
             MigrateCommand::Down { app, data, package, to, json } => migrate::down(&app, &data, &package, &to, json),
         },
+        Command::Data { command: DataCommand::NewId { data, json } } => ferrobase::data_command::new_id(&data, json),
         Command::Schema { command: SchemaCommand::Print { app, package, core, pretty } } => match (app, package) {
             (Some(app), Some(package)) if !core => migrate::print_schema(&app, &package, pretty).await,
             _ => Ok(migrate::print_core_schema()),

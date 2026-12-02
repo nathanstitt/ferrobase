@@ -121,6 +121,8 @@ Crate boundaries: `ferrobase-data` knows nothing about the network or JS. `ferro
 
 ## 6. Sync protocol
 
+> Note: part 2a changes this protocol: a protocol version in `hello`, `resume` and `ready.session`, ordered subscriptions (`orderBy`, `limit`, `until`), `since` and the `delta` message, write keys, `ping` and `pong`, and connection limits. See [spec 2a, section 5](2026-12-02-sync-2a-queries-reconnect-design.md#5-wire-protocol). This section describes the protocol of the thin slice.
+
 JSON text frames on one WebSocket at `/ws`.
 
 Client to server:
@@ -143,7 +145,7 @@ Server to client:
 | `writeResult` | `id`, `ok`, `seq` (when ok), `error` `{ code, message }` (when not ok) |
 | `error` | `code`, `message`, `id` (the message that failed, if any) |
 
-Error codes: `invalid_message`, `not_ready`, `unknown_user`, `unknown_collection`, `invalid_expression`, `rule_denied`, `invalid_row`, `hook_rejected`, `hook_timeout`, `not_found`, `conflict`, `storage`, `too_many_rows`, `too_many_subscriptions`. `too_many_rows` is an `error` with a subscription's id: a subscription to a collection whose read rule has `exists` has more than 10 000 rows, so the server refuses it or ends it (data core 1b). `too_many_subscriptions` is an `error` with a `sub`'s id: the connection holds 100 live subscriptions already, so the server refuses that `sub` and changes nothing else; an `unsub` frees a slot. The client adds codes of its own:
+Error codes: `invalid_message`, `not_ready`, `unknown_user`, `unknown_collection`, `invalid_expression`, `rule_denied`, `invalid_row`, `hook_rejected`, `hook_timeout`, `not_found`, `conflict`, `storage`, `too_many_rows`, `too_many_subscriptions`. `too_many_rows` is an `error` with a subscription's id: a subscription to a collection whose read rule has `exists` has more than 10 000 rows, so the server refuses it or ends it (data core 1b). `too_many_subscriptions` is an `error` with a `sub`'s id: the connection holds 100 live subscriptions already, so the server refuses that `sub` and changes nothing else; an `unsub` frees a slot. Part 2a adds the server codes `unsupported_protocol`, `invalid_order`, `key_reused`, `rate_limited` and `too_many_connections`, and the client code `unsupported_order` ([spec 2a, section 13](2026-12-02-sync-2a-queries-reconnect-design.md#13-error-codes-and-close-codes)). The client adds codes of its own:
 
 | Code | Meaning |
 |---|---|
@@ -242,7 +244,7 @@ These were not in the overall design. Each one is for the slice and can change i
 |---|---|---|
 | HTTP and WebSocket | `axum` on `tokio` | The common choice; Rolldown already needs `tokio` |
 | SQLite binding | `rusqlite` with the bundled SQLite and the preupdate-hook feature | The preupdate hook needs a compile flag that a system SQLite may not have |
-| Wire format | JSON text frames | Easy to read in tests and for an agent; a binary format can come with sub-project 2 |
+| Wire format | JSON text frames | Easy to read in tests and for an agent; a binary format can come with sub-project 2. Part 2a keeps JSON: the tests, the logs and an agent read the frames, and no measurement shows that the encoding costs more than the queries. A later part measures frame sizes and CPU first (spec 2a, section 14) |
 | Schema in the slice | `schema.json` written by hand | The TypeScript schema and the migration generator are sub-project 1 |
 | Hooks | Synchronous | Async hooks need the runtime's promise loop inside the writer; it is sub-project 3's first design question |
 | JS style | 4-space indent, single quotes, no semicolons | The same as tinycld |

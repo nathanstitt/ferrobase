@@ -1,5 +1,5 @@
 import { eq, useLiveQuery } from '@tanstack/react-db'
-import { useMemo, useState } from 'react'
+import { useMemo, useState, useSyncExternalStore } from 'react'
 import { Pressable, StyleSheet, Switch, Text, TextInput, View } from 'react-native'
 import { createSettle } from '../lib/settle'
 import { type Note, notesCollection, userId, usersCollection } from '../lib/db'
@@ -38,6 +38,35 @@ function useNotes() {
         )
 
     return { notes, isReady, isAdmin, title, setTitle, isPrivate, setIsPrivate, error, hasError, addNote, deleteNote, togglePrivate }
+}
+
+// The first five notes by title: an ordered and limited live query, which the server serves as a window.
+function useFirstFive() {
+    const { data } = useLiveQuery((query) =>
+        query
+            .from({ note: notesCollection })
+            .orderBy(({ note }) => note.title)
+            .limit(5)
+    )
+    return data
+}
+
+interface FirstFiveProps {
+    notes: Note[]
+}
+
+function FirstFive({ notes }: FirstFiveProps) {
+    const rows = notes.map((note) => (
+        <Text key={note.id} testID={`first-five-row-${note.id}`}>
+            {note.title}
+        </Text>
+    ))
+    return (
+        <View style={styles.firstFive} testID="first-five">
+            <Text style={styles.subheading}>First five</Text>
+            {rows}
+        </View>
+    )
 }
 
 interface NoteRowProps {
@@ -110,6 +139,33 @@ function ErrorLine({ isVisible, message }: ErrorLineProps) {
     )
 }
 
+// A sync problem after the first load: the server ended a subscription (for example `too_many_rows`). The
+// rows stay and the collection's status stays `ready`; the problem is in `health.failureReason`, and it
+// clears when the problem ends.
+function useSyncProblem(): string {
+    return useSyncExternalStore(
+        (changed) => notesCollection.on('health:change', changed),
+        () => {
+            const cause = notesCollection.health.failureReason?.cause
+            if (cause === undefined) return ''
+            return cause instanceof Error ? cause.message : String(cause)
+        }
+    )
+}
+
+interface SyncProblemProps {
+    message: string
+}
+
+function SyncProblem({ message }: SyncProblemProps) {
+    if (message === '') return null
+    return (
+        <Text style={styles.error} testID="sync-problem">
+            {message}
+        </Text>
+    )
+}
+
 interface NotesCountProps {
     isVisible: boolean
     count: number
@@ -123,6 +179,8 @@ function NotesCount({ isVisible, count }: NotesCountProps) {
 
 export default function NotesScreen() {
     const { notes, isReady, isAdmin, title, setTitle, isPrivate, setIsPrivate, error, hasError, addNote, deleteNote, togglePrivate } = useNotes()
+    const firstFive = useFirstFive()
+    const syncProblem = useSyncProblem()
     const rows = notes.map((note) => <NoteRow key={note.id} note={note} isAdmin={isAdmin} onDelete={deleteNote} onTogglePrivate={togglePrivate} />)
 
     return (
@@ -137,6 +195,8 @@ export default function NotesScreen() {
                 </Pressable>
             </View>
             <ErrorLine isVisible={hasError} message={error} />
+            <SyncProblem message={syncProblem} />
+            <FirstFive notes={firstFive} />
             <NotesCount isVisible={isReady} count={notes.length} />
             {rows}
         </View>
@@ -146,6 +206,8 @@ export default function NotesScreen() {
 const styles = StyleSheet.create({
     screen: { padding: 16, gap: 8, maxWidth: 640 },
     heading: { fontSize: 24, fontWeight: '600' },
+    subheading: { fontSize: 18, fontWeight: '600' },
+    firstFive: { gap: 4, paddingVertical: 8 },
     form: { flexDirection: 'row', alignItems: 'center', gap: 8 },
     input: { flex: 1, borderWidth: 1, borderColor: '#999', padding: 8 },
     button: { borderWidth: 1, borderColor: '#999', paddingVertical: 6, paddingHorizontal: 10 },

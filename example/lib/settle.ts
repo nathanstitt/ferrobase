@@ -1,6 +1,6 @@
 /** What `settle` needs from a TanStack DB transaction. */
 export interface Settleable {
-    isPersisted: { promise: Promise<unknown> }
+    when(state: 'settled'): Promise<unknown>
 }
 
 /**
@@ -15,7 +15,7 @@ export function createSettle(setError: (message: string) => void) {
     return async (transaction: Settleable): Promise<void> => {
         const mine = ++latest
         try {
-            await transaction.isPersisted.promise
+            await transaction.when('settled')
             if (mine === latest) setError('')
         } catch (caught) {
             setError(caught instanceof Error ? caught.message : String(caught))

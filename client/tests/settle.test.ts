@@ -9,7 +9,7 @@ function pending() {
         resolve = res
         reject = rej
     })
-    return { transaction: { isPersisted: { promise } }, resolve, reject }
+    return { transaction: { when: (_state: 'settled') => promise }, resolve, reject }
 }
 
 describe('the example app settles transactions', () => {

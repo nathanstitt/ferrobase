@@ -77,6 +77,26 @@ fn serve_names_a_missing_app_directory() {
     );
 }
 
+#[test]
+fn serve_refuses_keepalive_times_below_100_ms_or_a_ping_interval_not_below_the_idle_time() {
+    let data = tempfile::tempdir().unwrap();
+    let data = data.path().to_str().unwrap();
+    let base = ["serve", "--app", EXAMPLE, "--data", data, "--port", "0", "--insecure-dev-auth"];
+    let with = |more: &[&'static str]| -> Vec<&str> { base.iter().copied().chain(more.iter().copied()).collect() };
+    fails_with(&with(&["--ping-interval-ms", "99"]), "--ping-interval-ms");
+    fails_with(&with(&["--idle-timeout-ms", "99"]), "--idle-timeout-ms");
+    fails_with(&with(&["--ping-interval-ms", "500", "--idle-timeout-ms", "500"]), "below the idle time");
+    fails_with(&with(&["--ping-interval-ms", "80000"]), "below the idle time");
+}
+
+/// Writes each migration of the package in `package` again with the table name `from` replaced by `to`.
+fn rename_tables(package: &Path, from: &str, to: &str) {
+    for entry in std::fs::read_dir(package.join("migrations")).unwrap() {
+        let path = entry.unwrap().path();
+        std::fs::write(&path, std::fs::read_to_string(&path).unwrap().replace(from, to)).unwrap();
+    }
+}
+
 fn serve_fails(app: &Path, port: u16, needles: &[&str]) {
     let data = tempfile::tempdir().unwrap();
     let port = port.to_string();
@@ -105,17 +125,17 @@ fn serve_fails(app: &Path, port: u16, needles: &[&str]) {
 fn serve_names_the_package_and_file_of_a_migration_with_a_sql_error_and_applies_nothing() {
     let app = example_copy();
     let bad = "-- ferrobase migration, format 1\n-- up\nINSERT INTO no_such_table VALUES (1);\n";
-    std::fs::write(app.path().join("packages/notes/migrations/0002_bad.sql"), bad).unwrap();
+    std::fs::write(app.path().join("packages/notes/migrations/0003_bad.sql"), bad).unwrap();
     let data = tempfile::tempdir().unwrap();
     let output = serve_command(app.path(), data.path()).output().unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(output.stdout.is_empty(), "no ready line");
     let error = stderr.lines().find(|l| l.starts_with("error: ")).unwrap_or_else(|| panic!("no error line: {stderr}"));
-    for needle in ["notes", "0002_bad.sql", "no_such_table"] {
+    for needle in ["notes", "0003_bad.sql", "no_such_table"] {
         assert!(error.contains(needle), "missing {needle:?} in: {stderr}");
     }
-    // One transaction: neither core's nor notes' 0001 is applied.
+    // One transaction: no migration of core or notes is applied; only the bookkeeping tables of the database exist.
     let conn = rusqlite::Connection::open(data.path().join("db/data.sqlite")).unwrap();
     let tables: Vec<String> = conn
         .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
@@ -124,14 +144,14 @@ fn serve_names_the_package_and_file_of_a_migration_with_a_sql_error_and_applies_
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
-    assert_eq!(tables, ["_meta"], "{stderr}");
+    assert_eq!(tables, ["_meta", "_tombstones", "_writes"], "{stderr}");
 }
 
 #[test]
 fn serve_names_the_file_of_a_migration_that_does_not_parse() {
     let app = example_copy();
-    std::fs::write(app.path().join("packages/notes/migrations/0002_bad.sql"), "THIS IS NOT SQL;").unwrap();
-    serve_fails(app.path(), 0, &["notes", "0002_bad.sql", "ferrobase migration"]);
+    std::fs::write(app.path().join("packages/notes/migrations/0003_bad.sql"), "THIS IS NOT SQL;").unwrap();
+    serve_fails(app.path(), 0, &["notes", "0003_bad.sql", "ferrobase migration"]);
 }
 
 #[test]
@@ -188,8 +208,7 @@ fn a_table_of_a_package_that_is_gone_is_named_with_its_package() {
     let journal = app.path().join("packages/journal");
     copy_dir(&app.path().join("packages/notes"), &journal);
     std::fs::remove_file(journal.join("server.ts")).unwrap();
-    let migration = journal.join("migrations/0001_init.sql");
-    std::fs::write(&migration, std::fs::read_to_string(&migration).unwrap().replace("notes_notes", "journal_notes")).unwrap();
+    rename_tables(&journal, "notes_notes", "journal_notes");
     let data = tempfile::tempdir().unwrap();
     drop(start_app(app.path(), data.path()));
     std::fs::remove_dir_all(&journal).unwrap();
@@ -230,7 +249,7 @@ async fn dev_users_are_added_once_and_a_hello_by_a_user_that_is_not_in_users_is_
     // The create rule needs the owner to be the caller, so a note of a user that is not in `users` cannot
     // be written any more: the hello of that user is refused.
     let mut carol = Client::connect_raw(server.port()).await;
-    carol.send(json!({"t": "hello", "userId": "carol"})).await;
+    carol.send(json!({"t": "hello", "protocol": 1, "userId": "carol"})).await;
     assert_eq!(carol.next().await["code"], "unknown_user");
     drop((alice, carol, server));
     // A second start with the same users adds none and keeps the note.
@@ -343,10 +362,108 @@ fn a_data_directory_with_the_first_core_migration_only_gets_the_role_at_start() 
     let json: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
     assert_eq!(json["packages"][0]["package"], "core");
     let applied: Vec<&str> = json["packages"][0]["applied"].as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap()).collect();
-    assert_eq!(applied, ["0001_users.sql", "0002_role.sql"]);
+    assert_eq!(applied, ["0001_users.sql", "0002_role.sql", "0003_seq.sql"]);
 
     start_and_stop(data.path(), &["--dev-user", "dave:admin"]);
     assert_eq!(roles(data.path()), pairs(&[("alice", "member"), ("bob", "member"), ("dave", "admin"), ("erin", "member")]));
+}
+
+fn meta(data: &Path, key: &str) -> Option<i64> {
+    let conn = rusqlite::Connection::open(data.join("db/data.sqlite")).unwrap();
+    conn.query_row("SELECT value FROM _meta WHERE key = ?1", [key], |r| r.get(0)).ok()
+}
+
+fn note_seqs(data: &Path) -> Vec<(String, i64)> {
+    let conn = rusqlite::Connection::open(data.join("db/data.sqlite")).unwrap();
+    conn.prepare("SELECT id, _seq FROM notes_notes ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+fn note(id: &str, owner: &str) -> serde_json::Value {
+    json!([{"op": "insert", "collection": "notes/notes", "row": {"id": id, "title": "x", "private": false, "owner": owner}}])
+}
+
+/// A data directory of a binary of part 1b: the core and example migrations of that time, rows, and a
+/// `_meta` with `seq` 5 and no horizon. At start the `_seq` migrations run: the old rows get 0, and the
+/// horizon is the sequence number at that start, so no delta crosses the migration.
+#[tokio::test]
+async fn a_data_directory_of_part_1b_starts_after_the_seq_migration_with_old_rows_at_0_and_the_horizon_at_its_number() {
+    let data = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(data.path().join("db")).unwrap();
+    let mut conn = rusqlite::Connection::open(data.path().join("db/data.sqlite")).unwrap();
+    let core = ferrobase::core_package::migrations();
+    let core_1b = ferrobase_migrate::PackageMigrations { package: core.package, files: core.files[..2].to_vec() };
+    let notes = ferrobase_migrate::PackageMigrations::from_dir(
+        ferrobase_data::PackageName::parse("notes").unwrap(),
+        &Path::new(EXAMPLE).join("packages/notes/migrations"),
+    )
+    .unwrap();
+    let notes_1b = ferrobase_migrate::PackageMigrations { package: notes.package, files: notes.files[..1].to_vec() };
+    ferrobase_migrate::up(&mut conn, &[core_1b, notes_1b]).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE _meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
+         INSERT INTO _meta (key, value) VALUES ('seq', 5), ('database_id', 7);
+         INSERT INTO users (id) VALUES ('alice'), ('bob');
+         INSERT INTO notes_notes (id, title, private, owner) VALUES ('old1', 'a', 0, 'alice'), ('old2', 'b', 1, 'bob');",
+    )
+    .unwrap();
+    drop(conn);
+
+    let server = start_on(data.path());
+    let mut alice = Client::connect(server.port(), "alice").await;
+    let written = alice.write("w1", note("new1", "alice")).await;
+    assert_eq!((written["ok"].clone(), written["seq"].clone()), (json!(true), json!(6)), "{written}");
+    drop((alice, server));
+    assert_eq!(note_seqs(data.path()), [("new1".to_string(), 6), ("old1".to_string(), 0), ("old2".to_string(), 0)]);
+    assert_eq!(meta(data.path(), "horizon"), Some(5));
+    assert_eq!(meta(data.path(), "database_id"), Some(7));
+    let status = ferrobase(&["migrate", "status", "--app", EXAMPLE, "--data", data.path().to_str().unwrap(), "--json"]).output().unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    let applied = |package: usize| -> Vec<String> {
+        json["packages"][package]["applied"].as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap().to_string()).collect()
+    };
+    assert_eq!(applied(0), ["0001_users.sql", "0002_role.sql", "0003_seq.sql"]);
+    assert_eq!(applied(1), ["0001_init.sql", "0002_seq.sql"]);
+}
+
+/// The dev users are written with `with_writer`, which gives no `_seq` and no tombstone: when they add
+/// or change a row, the horizon rises to the current number, and every client takes snapshots.
+#[tokio::test]
+async fn dev_users_that_add_or_change_a_row_raise_the_horizon_and_others_do_not() {
+    let data = tempfile::tempdir().unwrap();
+    let server = start_on(data.path());
+    let mut alice = Client::connect(server.port(), "alice").await;
+    assert_eq!(alice.write("w1", note("n1", "alice")).await["seq"], 1);
+    drop((alice, server));
+    assert_eq!(meta(data.path(), "horizon"), Some(0));
+    start_and_stop(data.path(), &[]);
+    assert_eq!(meta(data.path(), "horizon"), Some(0), "the same users change no row");
+    start_and_stop(data.path(), &["--dev-user", "carol"]);
+    assert_eq!(meta(data.path(), "horizon"), Some(1), "a new user");
+    let server = start_on(data.path());
+    let mut alice = Client::connect(server.port(), "alice").await;
+    assert_eq!(alice.write("w2", note("n2", "alice")).await["seq"], 2);
+    drop((alice, server));
+    start_and_stop(data.path(), &["--dev-user", "alice:admin"]);
+    assert_eq!(meta(data.path(), "horizon"), Some(2), "a changed role");
+}
+
+#[test]
+fn a_retention_of_0_days_is_a_usage_error_and_1_day_starts() {
+    let data = tempfile::tempdir().unwrap();
+    for flag in ["--tombstone-retention-days", "--write-key-retention-days"] {
+        for bad in ["0", "-1", "x"] {
+            let output = serve_command(Path::new(EXAMPLE), data.path()).arg(format!("{flag}={bad}")).output().unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(2), "{flag} {bad}: {stderr}");
+            assert!(stderr.contains(flag) && !stderr.contains("unexpected argument"), "{flag} {bad}: {stderr}");
+        }
+    }
+    start_and_stop(data.path(), &["--tombstone-retention-days", "1", "--write-key-retention-days", "30"]);
 }
 
 #[test]
@@ -541,9 +658,7 @@ async fn a_hook_runs_only_for_the_collection_of_its_own_package() {
     let journal = app.path().join("packages/journal");
     copy_dir(&app.path().join("packages/notes"), &journal);
     std::fs::remove_file(journal.join("server.ts")).unwrap();
-    let migration = journal.join("migrations/0001_init.sql");
-    let sql = std::fs::read_to_string(&migration).unwrap().replace("notes_notes", "journal_notes");
-    std::fs::write(&migration, sql).unwrap();
+    rename_tables(&journal, "notes_notes", "journal_notes");
     let data = tempfile::tempdir().unwrap();
     let server = start_app(app.path(), data.path());
     let mut alice = Client::connect(server.port(), "alice").await;
@@ -714,4 +829,112 @@ fn serve_with_source_maps_serves_the_maps_with_the_source_text_of_the_client_mod
     let help = ferrobase(&["serve", "--help"]).output().unwrap();
     let help = String::from_utf8_lossy(&help.stdout);
     assert!(help.contains("--source-maps") && help.contains("public"), "{help}");
+}
+
+/// The `ready` of a `hello` from alice.
+async fn ready_of_alice(server: &Server) -> serde_json::Value {
+    let mut client = Client::connect_raw(server.port()).await;
+    client.send(json!({"t": "hello", "protocol": 1, "userId": "alice"})).await;
+    let ready = client.next().await;
+    assert_eq!(ready["t"], "ready", "{ready}");
+    ready
+}
+
+/// The schema version hashes the compiled schemas and the ledger, which do not change at a restart or between
+/// two data directories; the session also holds the database id, which differs between data directories.
+#[tokio::test]
+async fn the_schema_version_and_the_session_of_ready_are_stable_across_a_restart() {
+    let data = tempfile::tempdir().unwrap();
+    let first = ready_of_alice(&start_on(data.path())).await;
+    let version = first["schemaVersion"].as_str().unwrap();
+    assert!(version.len() == 32 && version.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)), "{first}");
+    let again = ready_of_alice(&start_on(data.path())).await;
+    assert_eq!((again["schemaVersion"].clone(), again["session"].clone()), (first["schemaVersion"].clone(), first["session"].clone()));
+    let other = tempfile::tempdir().unwrap();
+    let elsewhere = ready_of_alice(&start_on(other.path())).await;
+    assert_eq!(elsewhere["schemaVersion"], first["schemaVersion"]);
+    assert_ne!(elsewhere["session"], first["session"]);
+}
+
+// ---- The limits of the sync server (spec section 10) ----
+
+#[tokio::test]
+async fn allow_origin_lets_that_origin_in_and_refuses_a_look_alike_and_the_local_origins_stay() {
+    let data = tempfile::tempdir().unwrap();
+    let server = start_app_with(
+        Path::new(EXAMPLE),
+        data.path(),
+        &["--allow-origin", "https://app.example.com", "--allow-origin", "http://other.example:8080"],
+    );
+    let port = server.port();
+    let status = |origin: Option<&str>| {
+        let origin = origin.map(str::to_string);
+        async move { Client::try_connect_raw(port, origin.as_deref()).await.map(|_| ()) }
+    };
+    assert_eq!(status(Some("https://app.example.com")).await, Ok(()));
+    assert_eq!(status(Some("http://other.example:8080")).await, Ok(()), "the flag can be repeated");
+    assert_eq!(status(Some("https://app.example.com.evil.com")).await, Err(403));
+    assert_eq!(status(Some("https://app.example.com:8443")).await, Err(403));
+    assert_eq!(status(Some("http://app.example.com")).await, Err(403));
+    assert_eq!(status(Some("https://evil.example")).await, Err(403));
+    assert_eq!(status(Some("http://localhost:4200")).await, Ok(()));
+    assert_eq!(status(None).await, Ok(()), "a client that is not a browser sends no Origin");
+}
+
+#[tokio::test]
+async fn without_the_flag_only_the_local_origins_are_let_in() {
+    let (server, _data) = start();
+    assert_eq!(Client::try_connect_raw(server.port(), Some("https://app.example.com")).await.map(|_| ()), Err(403));
+}
+
+#[test]
+fn a_bad_limit_or_origin_is_a_usage_error() {
+    let data = tempfile::tempdir().unwrap();
+    let missing = data.path().join("no-app");
+    // The text of each is the reason that the value is refused, not only the name of the flag.
+    let cases: [(&[&str], &str); 7] = [
+        (&["--max-connections", "0"], "0 is not in 1.."),
+        (&["--max-connections-per-user", "0"], "0 is not in 1.."),
+        (&["--max-connections", "many"], "invalid digit"),
+        (&["--allow-origin", "https://app.example.com/path"], "nothing else"),
+        (&["--allow-origin", "*"], "starts with http"),
+        (&["--allow-origin", "https://*.example.com"], "nothing else"),
+        (&["--allow-origin", "app.example.com"], "starts with http"),
+    ];
+    for (more, needle) in cases {
+        let mut args = vec![
+            "serve",
+            "--app",
+            missing.to_str().unwrap(),
+            "--data",
+            data.path().to_str().unwrap(),
+            "--port",
+            "0",
+            "--insecure-dev-auth",
+        ];
+        args.extend_from_slice(more);
+        let output = ferrobase(&args).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{more:?}: {stderr}");
+        assert!(stderr.contains(needle), "{more:?}: {stderr}");
+    }
+}
+
+#[tokio::test]
+async fn the_connection_limits_of_the_flags_are_in_force_and_ready_tells_the_frame_limit() {
+    let data = tempfile::tempdir().unwrap();
+    let server = start_app_with(Path::new(EXAMPLE), data.path(), &["--max-connections", "3", "--max-connections-per-user", "2"]);
+    let port = server.port();
+    let (_a1, ready) = Client::connect_resuming(port, "alice", None).await;
+    assert_eq!(ready["limits"]["maxFrameBytes"], 1_048_576);
+    assert_eq!(ready["limits"]["writeKeyRetentionSeconds"], 7 * 24 * 3600);
+    let _a2 = Client::connect(port, "alice").await;
+    let mut a3 = Client::connect_raw(port).await;
+    a3.send(json!({"t": "hello", "protocol": 1, "userId": "alice"})).await;
+    assert_eq!(a3.next().await["code"], "too_many_connections");
+    assert_eq!(a3.read_close().await.map(|(code, _)| code), Some(1013));
+    drop(a3);
+    // alice holds 2 sockets; with bob's, the total limit of 3 is reached: the next upgrade gets 503.
+    let _b1 = Client::connect(port, "bob").await;
+    assert_eq!(Client::try_connect_raw(port, None).await.map(|_| ()), Err(503));
 }

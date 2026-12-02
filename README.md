@@ -197,6 +197,7 @@ In these commands, `ferrobase` is `./target/release/ferrobase` or the binary on 
 - `ferrobase migrate status --app example --data <dir>` lists the applied and the pending migrations of each package. It reads the database and does not lock it, so it runs beside a server.
 - `ferrobase migrate down --app example --data <dir> --package <package> --to <name>` reverses the migrations after `<name>`. `--to none` reverses all migrations of the package. It locks the data directory, so it cannot run beside a server. The next start applies the reversed migrations again. To keep them out, delete their files and undo the change of `schema.ts`.
 - `ferrobase schema print --app example --package <package>` prints the compiled schema of a package as JSON. `--pretty` indents it. `ferrobase schema print --core` prints the core schema that the binary contains.
+- `ferrobase data new-id --data <dir>` writes a new database id (see "Restore a data directory").
 
 ## Use a collection in the app
 
@@ -300,7 +301,7 @@ Limits:
 - The condition of an `exists` is equalities joined by `and`, at most 8 of them. A rule has at most 4 `exists`.
 - `exists` is not allowed in a field rule or in a client filter.
 - `inList` takes at most 100 values. `inArray` in a live query filter has the same limit.
-- A subscription to a collection whose read rule has `exists` holds at most 10 000 rows. A larger result is refused with `too_many_rows`; narrow the filter. Any user who can add rows that another user can see can push that user's unfiltered subscription over 10 000 rows, so an app with a large collection must subscribe with a filter.
+- A subscription holds at most 10 000 rows, for every collection. A larger result is refused with `too_many_rows`; narrow the filter, or use `orderBy` and `limit` (see "Ordered and limited queries"). Any user who can add rows that another user can see can push that user's unfiltered subscription over 10 000 rows, so an app with a large collection must subscribe with a filter or a limit.
 - A connection holds at most 100 subscriptions. A subscription beyond them is refused with `too_many_subscriptions`.
 - A field rule cannot name a field that has a read rule, itself included.
 - A unique index cannot hold a field that has a read rule.
@@ -308,9 +309,110 @@ Limits:
 - The server reads the role at `hello` and keeps it for the connection. A user gets a new role at the next connect.
 - In the two checks of an update, an `exists` on the rule's own collection leaves out the row that is updated. The create check, the delete check and reads count every row. This applies to every `exists` on the rule's own collection, also a positive one: for "I have a post in this thread" on update, write `or(eq(post.user, user.id), exists(posts, (o) => and(eq(o.thread, post.thread), eq(o.user, user.id))))`, so that the row itself counts through the first part.
 
-When the server ends a live subscription (`too_many_rows` when other users' writes take it past 10 000 rows; also `too_many_subscriptions` or `storage` at its `sub` after a reconnect), the TanStack DB collection enters the status `error`, and its live queries too. The rows that the app had stay, but nothing updates them, and a write through the collection throws; `collection.preload()` rejects with the `FerrobaseError`, and the connection's `onProtocolError` gets it. The collection is `ready` again when the live query that read that subscription ends. A refusal of the first `sub` rejects the load of the live query instead.
+When the server ends a live subscription after its first rows (`too_many_rows` when other users' writes take it past 10 000 rows; also `too_many_subscriptions` or `storage` at its `sub` after a reconnect), see "Sync errors" below. A refusal of the first `sub` rejects the load of the live query instead.
 
 The adapter syncs on demand: a collection that no live query reads holds no rows, so an update or a delete through it finds no row. Write through a collection that a live query is reading, or call `preload()` on a live query of it first.
+
+## Ordered and limited queries
+
+A live query can have `orderBy` and `limit`. The server serves it as a window and keeps it live:
+
+```ts
+const firstFive = useLiveQuery((q) => q.from({ note: notes }).orderBy(({ note }) => note.title).limit(5))
+```
+
+- `orderBy` takes up to 3 fields, each ascending or descending, with nulls first or last. A field of the kind `json` cannot be an order field.
+- `limit` is 1 to 1000.
+- A window holds every matching row from the start of the order up to the order value of its last row, ties included. TanStack DB loads the next page and repairs a window after a delete by itself. A window can hold more rows than its limit: a row that enters its range stays in it.
+- Text orders by code point (the bytes of UTF-8), not by language. So `"B"` comes before `"a"` (every capital letter comes before every small letter), and `"é"` comes after `"z"`. The adapter sets the same order for TanStack DB (`stringSort: 'lexical'`). A query with a `locale` or a custom text order fails with `unsupported_order`.
+- JavaScript's `<` compares UTF-16 units. That order is the same, except between a character from U+E000 to U+FFFF and a character above U+FFFF (most emoji). For example, the server puts `"｡"` (U+FF61) before `"😀"` (U+1F600), and JavaScript puts `"😀"` first. A window whose end falls between two such texts can miss a row at its end.
+- A field that a field read rule hides from the user sorts as null for that user.
+- A subscription with no `limit` holds at most 10 000 rows. For a larger list, use `orderBy` and `limit`.
+
+## Reconnect
+
+When the socket closes, the client connects again with a back-off: 250 ms, 500 ms, 1 s, 2 s, 5 s, then every 10 s, each with ±20 % random jitter. The rows stay on the screen while the client is away.
+
+- The server gives each connection a session (`ready.session`). The client sends it back in its next `hello`. `ready.resumed` is true when the session is the same: the same data directory, the same schema, the same user and the same role.
+- When `resumed` is true, the client sends for each subscription the number of the last commit that it applied. The server answers with a `delta`: the rows that changed after that number, and the ids of the rows that left. The client applies it with no flash of an empty list.
+- The server sends a full snapshot in place of a delta when `resumed` is false, when the client was away longer than the tombstone retention (7 days by default), for a collection whose read rule has `exists`, and when the delta has more than 10 000 entries.
+- A write that the app makes while the client is away, or a write whose answer the socket lost, waits up to 60 s for the reconnect. The client then sends it again with the same write key, and the server applies it once. After 60 s the write rejects: `unknown_outcome` when the client sent it at least once, `offline` when it never sent it.
+
+## Sync protocol
+
+The client and the server speak JSON frames on one WebSocket at `/ws`. The full protocol is in [spec 2a, section 5](docs/specs/2026-12-02-sync-2a-queries-reconnect-design.md#5-wire-protocol).
+
+| Client to server | What it does |
+|---|---|
+| `hello` | Starts the connection: `protocol` (1), `userId`, and `resume` (the session of an earlier `ready`) |
+| `sub` | Subscribes: `id`, `collection`, `where`; for a window `orderBy` and `limit` or `until`; after a reconnect `since` |
+| `unsub` | Ends a subscription |
+| `write` | A batch of operations: `id`, `key` (the write key), `ops` |
+| `ping` | Asks for a `pong` |
+
+| Server to client | What it says |
+|---|---|
+| `ready` | `protocol`, `seq`, `schemaVersion`, `session`, `resumed`, `limits` |
+| `snapshot` | The rows of a subscription at `seq`; `until` for a window with an end |
+| `delta` | What changed after `since`: `rows` and `deletes` |
+| `change`, `commit` | A live change of a subscription, and the end of each commit |
+| `writeResult` | `ok` with `seq`, or `error` |
+| `error`, `pong` | An error with a code; the answer to `ping` |
+
+- **Write keys.** Each `write` carries a key of 16 to 64 characters (`[A-Za-z0-9_-]`); the client makes 32 random hex characters. The server stores the key with the commit, for each user, for 7 days by default. A write with a key that the server knows is not applied again: the answer is the stored one. The same key with another payload is `key_reused`.
+- **Pacing.** The client sends its `sub` and `write` frames no faster than the rate that `ready.limits` tells (`ratePerSecond`, `rateBurst`), with a margin. A frame that the server still refuses with `rate_limited` is sent again after 1 s; the app gets no error.
+- **Write rate.** Writes reach the server in the order that the app made them: a write that waits to be sent again holds back the later writes. An app that writes faster than 40 writes a second for 60 s gets `rate_limited` for the writes that could not be sent; a refused write whose later write the server already applied also rejects with `rate_limited`, and is not stored.
+
+## Limits and flags
+
+| Limit | Value | When it is passed |
+|---|---|---|
+| Frame from a client | 1 MiB | The server sends close 1009, then reads and drops the rest of the frame until the client closes |
+| Connections in all | 10 000 (`--max-connections`) | The upgrade gets HTTP 503 |
+| Connections of one user | 32 (`--max-connections-per-user`) | `error` `too_many_connections`, then close 1013 |
+| Message rate of one connection | 50 a second, bursts of 200; `hello` counts | `rate_limited`; `unsub` and `ping` after `hello` are never refused |
+| Subscriptions of one connection | 100 | `too_many_subscriptions` |
+| Rows of one snapshot | 10 000 | `too_many_rows` |
+| Rows of all subscriptions of one connection | 100 000 | `too_many_rows` |
+| `limit` of a window | 1000 | `invalid_order` |
+| Order fields | 3 | `invalid_order` |
+| An `id` of `sub`, `unsub` or `write` | 128 bytes | `invalid_message`, with no id in the answer |
+| Silence | 75 s with no frame | Close 4000 (`idle`). The server pings every 30 s; a browser answers by itself, and the client sends its own `ping` after 25 s of silence |
+| No `hello` | 10 s after the socket opens | Close 4000 (`no_hello`) |
+| Slow client | 1024 commits that it did not read; while one of its `sub` frames waits for the server, 8192 | Close 1013 (`fell_behind`) |
+| Frames while a `sub` waits | 200 frames wait in order; a `ping` gets its `pong` at once | Past 200, the server stops reading the socket until the `sub` is answered |
+
+Close codes: 1009 frame too large; 1013 try again later (`too_many_connections` or `fell_behind`); 4000 idle or no `hello`; 4001 unsupported protocol; 4002 unknown user. The client connects again after every close except 4001 and 4002.
+
+Flags of `serve`:
+
+- `--max-connections <n>` and `--max-connections-per-user <n>`: the connection limits above.
+- `--allow-origin <origin>`: lets web pages of this origin open the socket, in addition to `localhost`, `127.0.0.1` and `[::1]` on any port. An origin is a scheme, a host and an optional port, such as `https://app.example.com`. Give it once for each origin. A request with no `Origin` header (a native app, a script) is always let in.
+- `--tombstone-retention-days <n>` (7 by default, at least 1): how long the server keeps the record of a deleted row. A client that was away longer gets snapshots.
+- `--write-key-retention-days <n>` (7 by default, at least 1): how long the server keeps a write key. A write sent again after this time runs again.
+
+The server has no limit for each client address. Put that limit in the reverse proxy in front of the server.
+
+## Restore a data directory: `ferrobase data new-id`
+
+```bash
+ferrobase data new-id --data <dir>
+```
+
+Run it after you restore a data directory from a backup by hand (a copy of the files), before the server starts again. It writes a new random database id. Every session then changes, and every client takes full snapshots at its next connect.
+
+Without it, the commit numbers of the restored database go back, and a client that reconnects can get a delta that misses changes: it keeps stale rows, and it does not learn that they are stale. The command refuses a data directory that a server holds. `--json` prints the old and the new id as one JSON document.
+
+## Sync errors
+
+A sync problem after the first load (for example `too_many_rows` when other users' writes take a live subscription past its limit) does not change the collection's status: it stays `ready`, and the rows stay, but nothing updates them. Read the problem from `collection.health.failureReason`; its `cause` is the `FerrobaseError`. The health of a live query shows the problems of its sources. The connection's `onProtocolError` also gets the error. The problem clears when the live query that read that subscription ends.
+
+```ts
+const message = notes.health.failureReason?.cause instanceof Error ? notes.health.failureReason.cause.message : ''
+notes.on('health:change', () => {/* read health again */})
+```
+
+Do not read `collection.status` for a sync problem: it stays `ready` after the first load. The example app shows the problem in the element `sync-problem` (`example/app/index.tsx`).
 
 ## Checks
 
@@ -353,4 +455,6 @@ spike/                        # the earlier spike and its answers
 - [Thin slice design](docs/specs/2026-11-30-thin-slice-design.md)
 - [Data core part 1a: schema file and migrations](docs/specs/2026-11-30-data-core-1a-schema-migrations-design.md)
 - [Data core part 1b: rules](docs/specs/2026-12-01-data-core-1b-rules-design.md)
+- [Build part 5a: production web build](docs/specs/2026-12-01-build-5a-web-build-design.md)
+- [Sync part 2a: protocol version, ordered queries, reconnect, idempotent writes and limits](docs/specs/2026-12-02-sync-2a-queries-reconnect-design.md)
 - [Spike summary](spike/answers/SUMMARY.md)

@@ -11,6 +11,9 @@ thiserror.workspace = true
 serde.workspace = true
 rusqlite.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+# 8 random bytes for the database id (version of Cargo.lock).
+getrandom = { version = "=0.3.4", features = ["std"] }
 
 [dev-dependencies]
 # `trace`: a test counts the statements that a write runs.

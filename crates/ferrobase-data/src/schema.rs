@@ -6,8 +6,9 @@ use serde::{Deserialize, Deserializer};
 
 use crate::{
     database::normalize_value,
-    expr::{Columns, Expr, ExprError},
+    expr::{Columns, Expr, ExprError, Sql},
     names::{CollectionName, NameError, PackageName, short_name_ok},
+    order::{CheckedOrder, Direction, Nulls},
     rule::{ROW_ALIAS, RowRule, parse_field_rule, parse_row_rule},
     scalar::{Row, Scalar, User, Value, value_problem},
 };
@@ -367,15 +368,34 @@ impl Collection {
     /// with `source_params` bound before the condition's.
     #[must_use]
     pub fn filter_sql(&self, table: &str, filter: &Expr, user: &User) -> FilterSql {
-        let masked: Vec<(&str, &Expr)> =
-            filter.row_fields().into_iter().filter_map(|name| Some((name, self.fields.get(name)?.read.as_ref()?))).collect();
+        self.query_sql(table, Some(filter), CheckedOrder::ID, user)
+    }
+
+    /// The SQL that an ordered query runs: [`Collection::filter_sql`] for the filter (its condition is
+    /// `(1)` when there is none), where the masked columns also hold each order term's field that has a
+    /// read rule, and `order_by`: each term as `<column> [COLLATE BINARY] ASC|DESC NULLS FIRST|LAST`,
+    /// then `r."id" COLLATE BINARY ASC`. A text kind (`text`, `enum`, `relation`, `id`) gets
+    /// `COLLATE BINARY`; a field with a read rule orders by its masked column, so a hidden value sorts as
+    /// null. Give it a filter that `check_filter` accepted (or a window's filter built from one); the
+    /// order is checked by its type (`CheckedOrder`, made by `check_order`), so no unchecked term reaches
+    /// the SQL text.
+    pub(crate) fn query_sql(&self, table: &str, filter: Option<&Expr>, order: CheckedOrder<'_>, user: &User) -> FilterSql {
+        let mut names: BTreeSet<&str> = filter.map(Expr::row_fields).unwrap_or_default();
+        names.extend(order.terms().iter().map(|term| term.field.as_str()));
+        let masked: Vec<(&str, &Expr)> = names.into_iter().filter_map(|name| Some((name, self.fields.get(name)?.read.as_ref()?))).collect();
+        let order_by = self.order_by(order);
+        let condition_of = |filter: Option<&Expr>| match filter {
+            Some(filter) => filter.condition_sql(user, &Columns::Alias(ROW_ALIAS)),
+            None => Sql::new("(1)", Vec::new()),
+        };
         if masked.is_empty() {
-            let condition = filter.condition_sql(user, &Columns::Alias(ROW_ALIAS));
+            let condition = condition_of(filter);
             return FilterSql {
                 source: format!("\"{table}\" AS {ROW_ALIAS}"),
                 source_params: Vec::new(),
                 condition: condition.text,
                 condition_params: condition.params,
+                order_by,
             };
         }
         let inner = Columns::Alias(MASK_ALIAS);
@@ -389,13 +409,56 @@ impl Collection {
             source_params.extend(column.params);
         }
         let renamed = |name: &str| masked.iter().any(|(masked, _)| *masked == name).then(|| Expr::Field(format!("{MASKED_PREFIX}{name}")));
-        let condition = replace_fields(filter, &renamed).condition_sql(user, &Columns::Alias(ROW_ALIAS));
+        let condition = condition_of(filter.map(|filter| replace_fields(filter, &renamed)).as_ref());
         FilterSql {
             source: format!("(SELECT {MASK_ALIAS}.*, {} FROM \"{table}\" AS {MASK_ALIAS}) AS {ROW_ALIAS}", columns.join(", ")),
             source_params,
             condition: condition.text,
             condition_params: condition.params,
+            order_by,
         }
+    }
+
+    /// The column of `query_sql`'s source that an order term on `field` reads: the masked column for a
+    /// field with a read rule, else the field's column. The name must be a field of the collection.
+    pub(crate) fn order_column(&self, field: &str) -> String {
+        if self.fields.get(field).is_some_and(|spec| spec.read.is_some()) {
+            format!("{ROW_ALIAS}.\"{MASKED_PREFIX}{field}\"")
+        } else {
+            format!("{ROW_ALIAS}.\"{field}\"")
+        }
+    }
+
+    /// The `ORDER BY` list of `query_sql`: the terms, then the id.
+    fn order_by(&self, order: CheckedOrder<'_>) -> String {
+        let mut terms = self.order_terms(order);
+        terms.push(format!("{ROW_ALIAS}.\"id\" COLLATE BINARY ASC"));
+        terms.join(", ")
+    }
+
+    /// The SQL of each order term, over the source of `query_sql`. SQLite puts nulls first in an
+    /// ascending order and last in a descending one; each term states its nulls, so the default never decides.
+    pub(crate) fn order_terms(&self, order: CheckedOrder<'_>) -> Vec<String> {
+        order
+            .terms()
+            .iter()
+            .map(|term| {
+                let text = self
+                    .fields
+                    .get(&term.field)
+                    .is_some_and(|spec| matches!(spec.field_type, FieldType::Text | FieldType::Enum(_) | FieldType::Relation { .. }));
+                let collate = if text { " COLLATE BINARY" } else { "" };
+                let direction = match term.direction {
+                    Direction::Asc => "ASC",
+                    Direction::Desc => "DESC",
+                };
+                let nulls = match term.nulls {
+                    Nulls::First => "NULLS FIRST",
+                    Nulls::Last => "NULLS LAST",
+                };
+                format!("{}{collate} {direction} {nulls}", self.order_column(&term.field))
+            })
+            .collect()
     }
 
     /// Checks a client filter for `user`: `Expr::check` against the fields with no user values, and no
@@ -461,6 +524,9 @@ pub struct FilterSql {
     pub condition: String,
     /// The values that `condition` binds, in the order of its `?` marks.
     pub condition_params: Vec<Scalar>,
+    /// The `ORDER BY` list (no values): the order terms, then `r."id" COLLATE BINARY ASC`. It names the
+    /// masked column of a field with a read rule.
+    pub order_by: String,
 }
 
 /// The collections of an app: the merged compiled schemas of core and of its packages.

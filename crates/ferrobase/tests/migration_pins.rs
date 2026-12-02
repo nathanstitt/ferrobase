@@ -1,0 +1,45 @@
+//! The released migration files never change. An installed database holds the checksum of each file
+//! that it applied, and the start-up guard refuses a changed file, so one edit would stop every
+//! installed database from starting. A new migration is a new file, and a new pin here.
+use std::{collections::BTreeMap, fs, path::Path};
+
+use sha2::{Digest, Sha256};
+
+const CORE: [(&str, &str); 3] = [
+    ("0001_users.sql", "7278373422e0b100ece70c13a1c8a6c2da50f2f9d249f9699b5f5b38b160b1d3"),
+    ("0002_role.sql", "85a0b6612393a73413088a60c6ad216cd6a155d655933d97a1f64bb3279d9727"),
+    ("0003_seq.sql", "902da430241e81e650cb5fa294eb1d3e174a9be67d5b69435dd52dc3c4e86a2f"),
+];
+
+const EXAMPLE: [(&str, &str); 2] = [
+    ("0001_init.sql", "1187cd10ee56bb3d86558effd4a613543ba901293b3bd6fb5e01a5a5accc890b"),
+    ("0002_seq.sql", "549bada1a6ea93ffba3c33fb4825e1cef7eea3e14e4c6beff6a9f728607fba81"),
+];
+
+fn hashes(dir: &Path) -> BTreeMap<String, String> {
+    fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display()))
+        .map(|entry| {
+            let path = entry.unwrap().path();
+            let digest = Sha256::digest(fs::read(&path).unwrap());
+            let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+            (path.file_name().unwrap().to_string_lossy().into_owned(), hex)
+        })
+        .collect()
+}
+
+fn pinned(files: &[(&str, &str)]) -> BTreeMap<String, String> {
+    files.iter().map(|(name, hash)| ((*name).to_string(), (*hash).to_string())).collect()
+}
+
+#[test]
+fn the_released_migration_files_of_core_have_their_pinned_checksums() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("core/migrations");
+    assert_eq!(hashes(&dir), pinned(&CORE));
+}
+
+#[test]
+fn the_released_migration_files_of_the_example_have_their_pinned_checksums() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../example/packages/notes/migrations");
+    assert_eq!(hashes(&dir), pinned(&EXAMPLE));
+}

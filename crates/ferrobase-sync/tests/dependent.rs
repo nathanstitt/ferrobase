@@ -157,7 +157,7 @@ async fn a_note_insert_update_and_delete_by_a_member_reach_the_members_and_no_on
     for (n, (ops, kind)) in writes.into_iter().enumerate() {
         // Alice writes through her own connection: the writeResult comes first, then the frames.
         let (alice_client, _) = &mut clients[0];
-        alice_client.send(json!({"t": "write", "id": format!("w{n}"), "ops": ops})).await;
+        alice_client.send(json!({"t": "write", "id": format!("w{n}"), "key": ferrobase_sync::test_support::fresh_key(), "ops": ops})).await;
         let result = alice_client.next().await;
         assert_eq!((result["t"].as_str(), result["ok"].as_bool()), (Some("writeResult"), Some(true)), "{result}");
         let seq = result["seq"].as_u64().unwrap();
@@ -428,7 +428,7 @@ fn add_many_notes(server: &TestServer, project: &str, count: usize) {
         .unwrap();
 }
 
-const TOO_MANY: usize = ferrobase_data::MAX_DEPENDENT_ROWS + 1;
+const TOO_MANY: usize = ferrobase_data::MAX_SNAPSHOT_ROWS + 1;
 
 #[tokio::test]
 async fn a_sub_with_more_rows_than_the_limit_gets_too_many_rows_and_is_not_created() {
@@ -481,11 +481,11 @@ async fn a_member_change_that_brings_a_subscription_over_the_limit_ends_it_with_
 #[tokio::test]
 async fn a_note_insert_that_brings_a_subscription_over_the_limit_ends_it_with_too_many_rows() {
     let server = serve().await;
-    add_many_notes(&server, "p2", ferrobase_data::MAX_DEPENDENT_ROWS - 3);
+    add_many_notes(&server, "p2", ferrobase_data::MAX_SNAPSHOT_ROWS - 3);
     let mut client = Client::connect(server.port, "carol").await;
     let mut held = Held::default();
     let snapshot = subscribe(&mut client, &mut held, "all", NOTES, &Value::Null).await;
-    assert_eq!(snapshot["rows"].as_array().unwrap().len(), ferrobase_data::MAX_DEPENDENT_ROWS);
+    assert_eq!(snapshot["rows"].as_array().unwrap().len(), ferrobase_data::MAX_SNAPSHOT_ROWS);
     subscribe(&mut client, &mut held, "x", NOTES, &json!({"eq": [{"field": "title"}, {"value": "x"}]})).await;
 
     let seq = commit(&server, &carol(), json!([note("n4", "p1", "x")]));
