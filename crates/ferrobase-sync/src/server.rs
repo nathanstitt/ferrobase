@@ -524,7 +524,11 @@ async fn upgrade(State(hub): State<Arc<Hub>>, mut request: Request) -> Response 
     if !is_websocket_request(headers) {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let Some(key) = headers.get(header::SEC_WEBSOCKET_KEY).cloned() else {
+    // RFC 6455, section 4.4: a version that the server does not serve gets 426 and the version it serves.
+    if headers.get(header::SEC_WEBSOCKET_VERSION).is_none_or(|version| version.as_bytes() != b"13") {
+        return (StatusCode::UPGRADE_REQUIRED, [(header::SEC_WEBSOCKET_VERSION, "13")]).into_response();
+    }
+    let Some(key) = headers.get(header::SEC_WEBSOCKET_KEY).filter(|key| is_websocket_key(key.as_bytes())).cloned() else {
         return StatusCode::BAD_REQUEST.into_response();
     };
     if let Some(origin) = headers.get(header::ORIGIN)
@@ -566,8 +570,20 @@ async fn upgrade(State(hub): State<Arc<Hub>>, mut request: Request) -> Response 
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-/// True for the headers of a WebSocket upgrade: `Connection` has the token `upgrade`, `Upgrade` has the
-/// token `websocket` (case does not count), and `Sec-WebSocket-Version` is 13.
+/// True for a `Sec-WebSocket-Key`: 16 bytes in base64, so 22 characters of the base64 alphabet and `==`,
+/// with the unused low bits of the last character zero (RFC 6455, section 4.1).
+fn is_websocket_key(key: &[u8]) -> bool {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let Some((body, padding)) = key.split_at_checked(22) else { return false };
+    let value = |byte: &u8| ALPHABET.iter().position(|letter| letter == byte);
+    key.len() == 24
+        && padding == b"=="
+        && body.iter().all(|byte| value(byte).is_some())
+        && body.last().and_then(value).is_some_and(|last| last % 16 == 0)
+}
+
+/// True for the headers of a WebSocket upgrade: `Connection` has the token `upgrade` and `Upgrade` has the
+/// token `websocket` (case does not count). The version and the key are checked apart.
 fn is_websocket_request(headers: &HeaderMap) -> bool {
     let has_token = |name: header::HeaderName, token: &str| {
         headers
@@ -575,9 +591,7 @@ fn is_websocket_request(headers: &HeaderMap) -> bool {
             .iter()
             .any(|value| value.to_str().is_ok_and(|value| value.split(',').any(|part| part.trim().eq_ignore_ascii_case(token))))
     };
-    has_token(header::CONNECTION, "upgrade")
-        && has_token(header::UPGRADE, "websocket")
-        && headers.get(header::SEC_WEBSOCKET_VERSION).is_some_and(|version| version.as_bytes() == b"13")
+    has_token(header::CONNECTION, "upgrade") && has_token(header::UPGRADE, "websocket")
 }
 
 /// True for an `http(s)` origin whose host is exactly `localhost`, `127.0.0.1` or `[::1]`, with an optional port.
@@ -775,6 +789,13 @@ impl Session {
     }
 }
 
+/// A client frame that came while the connection was busy, kept in arrival order.
+enum QueuedFrame {
+    Text(String),
+    /// A binary frame: it is refused (`invalid_message`) in its turn.
+    Binary,
+}
+
 /// The query of a `sub` that runs (or waits for its permit) while the connection keeps reading, with what
 /// `Connection::finish_sub` needs to answer it.
 struct PendingSub {
@@ -814,7 +835,7 @@ struct Connection {
     pending: Option<PendingSub>,
     /// The client frames (other than `ping`) that came while the connection was busy, in order. At most
     /// `rate_burst` of them; then the task stops reading the socket until they are handled.
-    queued_frames: VecDeque<String>,
+    queued_frames: VecDeque<QueuedFrame>,
     /// Set when a change-feed query fails with a storage error: the task closes the socket and sends
     /// nothing more, so that the client reconnects and takes new snapshots.
     closing: bool,
@@ -1283,7 +1304,7 @@ impl Connection {
     }
 
     /// The first queued client frame, when no `sub` is pending and no commit is queued.
-    fn next_queued_frame(&mut self) -> Option<String> {
+    fn next_queued_frame(&mut self) -> Option<QueuedFrame> {
         if self.pending.is_some() || !self.queued.is_empty() {
             return None;
         }
@@ -1297,7 +1318,7 @@ impl Connection {
         if self.session.is_some() && matches!(serde_json::from_str::<ClientMessage>(text), Ok(ClientMessage::Ping {})) {
             return vec![ServerMessage::Pong];
         }
-        self.queued_frames.push_back(text.to_string());
+        self.queued_frames.push_back(QueuedFrame::Text(text.to_string()));
         Vec::new()
     }
 
@@ -1660,13 +1681,21 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, _slot: SocketSlot) {
         // handled: the queued commits, then the queued frames of the client.
         let queued_work = if let Some(commit) = connection.next_queued_commit() {
             Some(connection.on_commit(&commit).await)
-        } else if let Some(text) = connection.next_queued_frame() {
-            Some(connection.on_text(&text).await)
+        } else if let Some(frame) = connection.next_queued_frame() {
+            Some(match frame {
+                QueuedFrame::Text(text) => connection.on_text(&text).await,
+                QueuedFrame::Binary => vec![error("invalid_message", "send text frames", None)],
+            })
         } else {
             None
         };
         let busy = connection.busy();
         let reading = connection.queued_frames.len() < frame_queue_bound;
+        // While the frame queue is full the server chose not to read the socket: the idle time does not run
+        // against the client then, and starts again from the moment the server reads again.
+        if !reading {
+            last_frame = tokio::time::Instant::now();
+        }
         // Biased, in this order: after a long block (a query, a slow send) a frame of the client and the
         // passed idle time can both be ready, and the frame must win, or a healthy client is closed with 4000.
         let outgoing = if let Some(outgoing) = queued_work {
@@ -1699,6 +1728,10 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, _slot: SocketSlot) {
                     }
                     Some(Ok(Message::Text(text))) if busy => connection.on_busy_text(text.as_str()),
                     Some(Ok(Message::Text(text))) => connection.on_text(text.as_str()).await,
+                    Some(Ok(Message::Binary(_))) if busy => {
+                        connection.queued_frames.push_back(QueuedFrame::Binary);
+                        Vec::new()
+                    }
                     Some(Ok(Message::Binary(_))) => vec![error("invalid_message", "send text frames", None)],
                     Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => continue,
                 }
@@ -1718,7 +1751,7 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, _slot: SocketSlot) {
                 }
                 continue;
             }
-            () = tokio::time::sleep_until(deadline) => {
+            () = tokio::time::sleep_until(deadline), if reading => {
                 tracing::debug!(reason, "closing an idle connection");
                 close(&mut socket, CLOSE_IDLE, reason).await;
                 break;

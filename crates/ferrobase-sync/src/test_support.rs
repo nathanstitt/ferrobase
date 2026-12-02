@@ -696,6 +696,11 @@ impl Client {
         self.socket.send(Message::text(text)).await.unwrap();
     }
 
+    /// Sends a binary frame.
+    pub async fn send_binary(&mut self, bytes: Vec<u8>) {
+        self.socket.send(Message::binary(bytes)).await.unwrap();
+    }
+
     /// Sends a text frame as it is; false when the socket failed during the send (the server may close
     /// it while a large frame is still on its way).
     pub async fn try_send_text(&mut self, text: String) -> bool {

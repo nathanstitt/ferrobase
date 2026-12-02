@@ -221,3 +221,31 @@ async fn a_client_with_the_keepalive_rule_of_the_client_stays_through_a_long_per
     drop(permits);
     assert_eq!(client.next().await["t"], "snapshot");
 }
+
+/// A binary frame during a permit wait is refused in its arrival order: after the frames that came
+/// before it, not ahead of them.
+#[tokio::test]
+async fn a_binary_frame_during_a_permit_wait_is_refused_in_its_order() {
+    let config = HubConfig { limits: Limits { sub_queries: 1, ..Limits::default() }, ..HubConfig::default() };
+    let server = start_with_config(NOTES_SCHEMA, no_hooks(), config).await;
+    let mut client = Client::connect(server.port, "alice").await;
+    let permits = server.hub.hold_sub_permits().await;
+    client.send(json!({"t": "sub", "id": "b", "collection": "notes/notes", "where": null})).await;
+    until("the sub waits", || server.hub.sub_queries().waiting == 1).await;
+    client.send(json!({"t": "write", "id": "w1", "key": "0123456789abcdef0", "ops": insert(1)})).await;
+    client.send_binary(vec![1, 2, 3]).await;
+    assert_eq!(client.next_within(Duration::from_millis(100)).await, None, "nothing comes while the sub waits");
+    drop(permits);
+    let mut kinds = Vec::new();
+    for _ in 0..5 {
+        let frame = client.next().await;
+        kinds.push(format!(
+            "{}{}",
+            frame["t"].as_str().unwrap(),
+            frame["code"].as_str().map(|code| format!(" {code}")).unwrap_or_default()
+        ));
+    }
+    // The answer, the write that came before the binary frame, then the refusal of the binary frame (it came
+    // before the write's commit was made), then the write's commit.
+    assert_eq!(kinds, ["snapshot", "writeResult", "error invalid_message", "change", "commit"]);
+}

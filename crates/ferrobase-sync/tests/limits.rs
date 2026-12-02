@@ -494,3 +494,57 @@ async fn a_client_that_falls_behind_is_closed_with_1013_and_its_queue_is_bounded
     assert_eq!((code, reason.as_str()), (CLOSE_TRY_AGAIN, "fell_behind"));
     until("the socket is gone", || server.hub.open_sockets() == 0).await;
 }
+
+/// While a `sub` waits and the queue of client frames is full, the server does not read the socket: the
+/// idle time does not run against the client then (the server chose not to read), so a live client is not
+/// closed with 4000.
+#[tokio::test]
+async fn a_full_frame_queue_during_a_permit_wait_does_not_count_as_idle() {
+    // A burst of 3: the frame queue holds 3 frames.
+    let limits = Limits { idle_timeout: Duration::from_millis(300), sub_queries: 1, rate_burst: 3, ..Limits::default() };
+    let server = serve(limits).await;
+    let held = server.hub.hold_sub_permits().await;
+    let mut client = Client::connect(server.port, "alice").await;
+    client.send(json!({"t": "sub", "id": "s", "collection": "notes/notes", "where": null})).await;
+    until("the sub waits", || server.hub.sub_queries().waiting == 1).await;
+    for index in 0..4 {
+        client.send(json!({"t": "unsub", "id": format!("x{index}")})).await;
+    }
+    // Longer than the idle time; the queue is full, so the server reads nothing meanwhile.
+    client.expect_none(Duration::from_millis(700)).await;
+    drop(held);
+    assert_eq!(client.next().await["t"], "snapshot");
+    assert_eq!(client.next_ping().await, json!({"t": "pong"}));
+}
+
+/// Sends a raw HTTP upgrade request with these extra header lines and returns the response head.
+async fn upgrade_response(port: u16, headers: &str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let request = format!("GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n{headers}\r\n");
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut buffer = vec![0_u8; 4096];
+    let read = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buffer)).await.unwrap().unwrap();
+    String::from_utf8_lossy(&buffer[..read]).to_string()
+}
+
+#[tokio::test]
+async fn the_handshake_refuses_a_bad_key_with_400_and_a_wrong_version_with_426_and_the_version_header() {
+    let server = serve(Limits::default()).await;
+    let good = "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+    assert!(upgrade_response(server.port, &format!("{good}Sec-WebSocket-Version: 13\r\n")).await.starts_with("HTTP/1.1 101"));
+    for key in [
+        "",
+        "Sec-WebSocket-Key: short\r\n",
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ\r\n",
+        "Sec-WebSocket-Key: !!!!!!!!!!!!!!!!!!!!!!==\r\n",
+    ] {
+        let head = upgrade_response(server.port, &format!("{key}Sec-WebSocket-Version: 13\r\n")).await;
+        assert!(head.starts_with("HTTP/1.1 400"), "{key:?}: {head}");
+    }
+    for version in ["", "Sec-WebSocket-Version: 8\r\n"] {
+        let head = upgrade_response(server.port, &format!("{good}{version}")).await;
+        assert!(head.starts_with("HTTP/1.1 426"), "{version:?}: {head}");
+        assert!(head.to_ascii_lowercase().contains("sec-websocket-version: 13"), "{head}");
+    }
+}
