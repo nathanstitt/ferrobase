@@ -676,3 +676,73 @@ fn every_bound_value_of_the_delta_statement_is_in_its_place() {
     let reader = User { id: "ray".into(), role: "reader".into() };
     assert!(matches!(db.query_window_delta(&reader, &collection, Some(&filter), &window, since), Err(QueryError::InvalidExpression(_))));
 }
+
+// ---- Cascades and set-null from a known N ----
+
+/// `parents`; `kids` cascade on the delete of their parent; `links` set their parent to null.
+fn family_schema() -> Schema {
+    let schema = format!(
+        r#"{{
+        "formatVersion": 2,
+        "collections": {{
+            "parents": {{ "fields": {{ "label": {{ "type": "text", "required": false }} }}, "indexes": [], "rules": {{ "read": {{ "and": [] }}, {ALL} }} }},
+            "kids": {{
+                "fields": {{ "parent": {{ "type": "relation", "target": "parents", "onDelete": "cascade", "required": true }} }},
+                "indexes": [],
+                "rules": {{ "read": {{ "and": [] }}, {ALL} }}
+            }},
+            "links": {{
+                "fields": {{ "parent": {{ "type": "relation", "target": "parents", "onDelete": "setNull", "required": false }} }},
+                "indexes": [],
+                "rules": {{ "read": {{ "and": [] }}, {ALL} }}
+            }}
+        }}
+    }}"#
+    );
+    Schema::from_compiled(&PackageName::parse("app").unwrap(), &schema).unwrap()
+}
+
+fn family_op(collection: &str, id: &str, fields: &[(&str, Value)]) -> Op {
+    let mut row: Row = fields.iter().map(|(field, value)| (field.to_string(), value.clone())).collect();
+    row.insert("id".into(), text(id));
+    Op::Insert { collection: name(collection), row }
+}
+
+#[test]
+fn a_delete_that_cascades_gives_tombstones_and_a_set_null_gives_changed_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&dir.path().join("data"), family_schema(), Options::default()).unwrap();
+    let ddl = support::ddl(&family_schema());
+    db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
+    let alice = user("alice");
+    db.write(
+        &alice,
+        vec![
+            family_op("parents", "p", &[]),
+            family_op("parents", "q", &[]),
+            family_op("kids", "k1", &[("parent", text("p"))]),
+            family_op("kids", "k2", &[("parent", text("p"))]),
+            family_op("kids", "k3", &[("parent", text("q"))]),
+            family_op("links", "l1", &[("parent", text("p"))]),
+            family_op("links", "l2", &[("parent", text("q"))]),
+        ],
+    )
+    .unwrap();
+    let n = db.seq().unwrap();
+    db.write(&alice, vec![Op::Delete { collection: name("parents"), id: "p".into() }]).unwrap();
+    let of = |collection: &str| delta(db.query_delta(&alice, &name(collection), None, n).unwrap());
+    let kids = of("kids");
+    assert_eq!(
+        (ids(&kids.rows), deleted(&kids)),
+        (Vec::<String>::new(), vec!["k1".to_string(), "k2".to_string()]),
+        "the cascade gives tombstones"
+    );
+    let links = of("links");
+    assert_eq!(ids(&links.rows), ["l1"], "the set-null row is a changed row");
+    assert_eq!(links.rows[0]["parent"], Value::Null);
+    assert!(links.deletes.is_empty(), "{:?}", links.deletes);
+    let parents = of("parents");
+    assert_eq!((ids(&parents.rows), deleted(&parents)), (Vec::<String>::new(), vec!["p".to_string()]));
+    // The rows of the other parent did not change.
+    assert!(!ids(&of("kids").rows).contains(&"k3".to_string()));
+}
