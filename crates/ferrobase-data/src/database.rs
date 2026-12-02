@@ -10,7 +10,7 @@ use std::{
     thread::JoinHandle,
 };
 
-use rusqlite::{Connection, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 use crate::{
     capture::{Capture, load_columns, raw_id, table_names, to_changes},
@@ -956,12 +956,18 @@ fn open_writer_connection(dir: &Path) -> Result<Connection, OpenError> {
          INSERT OR IGNORE INTO _meta (key, value) VALUES ('seq', 0);",
     )
     .map_err(|source| OpenError::Setup { path: path.clone(), source })?;
-    // The id is made once, at creation: the insert does nothing when the row is there. The 8 random
-    // bytes are stored as the bits of an i64, as `_meta.value` is an INTEGER.
-    let mut random = [0_u8; 8];
-    getrandom::fill(&mut random).map_err(OpenError::Random)?;
-    conn.execute("INSERT OR IGNORE INTO _meta (key, value) VALUES ('database_id', ?1)", [i64::from_le_bytes(random)])
-        .map_err(|source| OpenError::Setup { path, source })?;
+    // The id is made once, at creation: the OS gives random bytes only when the row is missing. The 8
+    // random bytes are stored as the bits of an i64, as `_meta.value` is an INTEGER.
+    let stored: Option<i64> = conn
+        .query_row("SELECT value FROM _meta WHERE key = 'database_id'", [], |r| r.get(0))
+        .optional()
+        .map_err(|source| OpenError::Setup { path: path.clone(), source })?;
+    if stored.is_none() {
+        let mut random = [0_u8; 8];
+        getrandom::fill(&mut random).map_err(OpenError::Random)?;
+        conn.execute("INSERT INTO _meta (key, value) VALUES ('database_id', ?1)", [i64::from_le_bytes(random)])
+            .map_err(|source| OpenError::Setup { path, source })?;
+    }
     Ok(conn)
 }
 

@@ -39,7 +39,8 @@ use tracing::{Instrument, Span, field::Empty};
 use crate::{
     matching::{changed_ids, diff, event_for, fingerprint, id_of},
     protocol::{
-        ClientMessage, ErrorBody, Event, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, ServerMessage, Supported, collection_name, parse_failure,
+        ClientMessage, ErrorBody, Event, HelloProtocol, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, ServerMessage, Supported, collection_name,
+        hello_protocol, parse_failure,
     },
 };
 
@@ -51,8 +52,9 @@ pub const CLOSE_UNSUPPORTED_PROTOCOL: u16 = 4001;
 const SESSION_TAG: &[u8] = b"ferrobase-session-1";
 
 /// The session fingerprint of `ready`: the first 16 bytes, as 32 lower-case hex characters, of SHA-256 over
-/// the bytes of `"ferrobase-session-1"`, the database id (8 bytes, big endian), the schema version (UTF-8;
-/// 32 characters when `schema_version` made it), the user id (UTF-8), a zero byte and the user's role (UTF-8).
+/// the bytes of `"ferrobase-session-1"`, the database id (8 bytes, big endian), then the schema version, the
+/// user id and the user's role, each as its length in bytes (8 bytes, big endian) and then its UTF-8 bytes.
+/// The lengths keep the fields apart: no split of the same bytes between two fields gives the same input.
 ///
 /// Two connections get the same fingerprint when the database, the schema version, the user id and the
 /// role are the same. It is a hash: it holds no input in clear.
@@ -61,10 +63,11 @@ pub fn session_fingerprint(database_id: u64, schema_version: &str, user: &User) 
     let mut hash = Sha256::new();
     hash.update(SESSION_TAG);
     hash.update(database_id.to_be_bytes());
-    hash.update(schema_version.as_bytes());
-    hash.update(user.id.as_str().as_bytes());
-    hash.update([0_u8]);
-    hash.update(user.role.as_bytes());
+    for field in [schema_version, user.id.as_str(), user.role.as_str()] {
+        // A usize fits in a u64 on every target that Rust supports.
+        hash.update(u64::try_from(field.len()).unwrap_or(u64::MAX).to_be_bytes());
+        hash.update(field.as_bytes());
+    }
     hash.finalize().iter().take(16).fold(String::with_capacity(32), |mut text, byte| {
         text.push_str(&format!("{byte:02x}"));
         text
@@ -432,6 +435,17 @@ impl Connection {
     }
 
     async fn on_text(&mut self, text: &str) -> Vec<ServerMessage> {
+        // The version of a first `hello` decides before the strict parse: a newer client's `hello` may
+        // have fields that this version does not know. A second `hello` goes to the strict parse.
+        if self.session.is_none() {
+            match hello_protocol(text) {
+                Some(HelloProtocol::Invalid) => return self.refuse_protocol("a protocol that is not a version number".into()),
+                Some(HelloProtocol::Version(protocol)) if !(MIN_PROTOCOL_VERSION..=PROTOCOL_VERSION).contains(&protocol) => {
+                    return self.refuse_protocol(format!("protocol {protocol}"));
+                }
+                Some(HelloProtocol::Version(_)) | None => {}
+            }
+        }
         let message = match serde_json::from_str::<ClientMessage>(text) {
             Ok(message) => message,
             Err(parse_error) => {
@@ -488,14 +502,7 @@ impl Connection {
             return vec![error("invalid_message", "hello was sent already", None)];
         }
         if !(MIN_PROTOCOL_VERSION..=PROTOCOL_VERSION).contains(&protocol) {
-            tracing::debug!(protocol, code = "unsupported_protocol", "refused");
-            self.close_with = Some((CLOSE_UNSUPPORTED_PROTOCOL, "unsupported_protocol"));
-            return vec![ServerMessage::Error {
-                code: "unsupported_protocol".into(),
-                message: format!("this server speaks protocol {MIN_PROTOCOL_VERSION} to {PROTOCOL_VERSION}; the client sent {protocol}"),
-                id: None,
-                supported: Some(Supported { min: MIN_PROTOCOL_VERSION, max: PROTOCOL_VERSION }),
-            }];
+            return self.refuse_protocol(format!("protocol {protocol}"));
         }
         let database = match self.database() {
             Ok(database) => database,
@@ -535,6 +542,19 @@ impl Connection {
         self.session = Some(Session { user, last_commit: seq, subscriptions: BTreeMap::new(), _registration: registration });
         self.new_commits = Some(commits);
         vec![ServerMessage::Ready { protocol: PROTOCOL_VERSION, seq, schema_version, session, resumed }]
+    }
+
+    /// The refusal of a `hello` whose protocol this server does not serve; the socket closes after it
+    /// with [`CLOSE_UNSUPPORTED_PROTOCOL`]. `sent` says what the client sent, and holds no text of the client.
+    fn refuse_protocol(&mut self, sent: String) -> Vec<ServerMessage> {
+        tracing::debug!(sent = %sent, code = "unsupported_protocol", "refused");
+        self.close_with = Some((CLOSE_UNSUPPORTED_PROTOCOL, "unsupported_protocol"));
+        vec![ServerMessage::Error {
+            code: "unsupported_protocol".into(),
+            message: format!("this server speaks protocol {MIN_PROTOCOL_VERSION} to {PROTOCOL_VERSION}; the client sent {sent}"),
+            id: None,
+            supported: Some(Supported { min: MIN_PROTOCOL_VERSION, max: PROTOCOL_VERSION }),
+        }]
     }
 
     async fn subscribe(&mut self, id: String, address: String, filter: Option<serde_json::Value>) -> Vec<ServerMessage> {

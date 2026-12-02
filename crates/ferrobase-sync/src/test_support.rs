@@ -346,6 +346,20 @@ async fn start_with_hub(schema_json: &str, hooks: HooksFactory, hub: Arc<Hub>, s
     TestServer { port, hub, database, _dir: dir }
 }
 
+impl TestServer {
+    /// Serves the same database on another free port, through a new hub with the schema version
+    /// `schema_version`. The new hub gets no commits (its `on_commit` is not the database's), so use it
+    /// for `hello` and `ready` only.
+    pub async fn serve_again(&self, schema_version: &str) -> TestServer {
+        let hub = Hub::new();
+        hub.attach(self.database.clone(), schema_version.to_string());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(axum::serve(listener, router(hub.clone())).into_future());
+        TestServer { port, hub, database: self.database.clone(), _dir: tempfile::tempdir().unwrap() }
+    }
+}
+
 /// A WebSocket client of the protocol, for tests. Each method panics when the socket fails.
 pub struct Client {
     socket: WebSocketStream<MaybeTlsStream<TcpStream>>,

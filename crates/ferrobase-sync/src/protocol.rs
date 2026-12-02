@@ -97,7 +97,7 @@ pub enum WriteOp {
 /// gets an `error`, which carries the frame's `id` when it has a string one. The `t` and the `id` are
 /// read by `frame_head`, which finds them in any frame, also one that is too deep or cut short.
 pub fn parse_failure(text: &str, parse_error: &serde_json::Error) -> ServerMessage {
-    let FrameHead { t, id } = frame_head(text);
+    let FrameHead { t, id, .. } = frame_head(text);
     let message = parse_error.to_string();
     match (t.as_deref(), id) {
         (Some("write"), Some(id)) => {
@@ -107,11 +107,50 @@ pub fn parse_failure(text: &str, parse_error: &serde_json::Error) -> ServerMessa
     }
 }
 
-/// The string values of the top-level keys `t` and `id` of a frame.
+/// The protocol version of a `hello`, read leniently, before the strict parse: a newer client's
+/// `hello` can have fields that this version does not know, and must still get `unsupported_protocol`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HelloProtocol {
+    /// The version: the value of `protocol`, or 0 when the key is missing.
+    Version(u32),
+    /// `protocol` is not an unsigned integer in the range of a `u32` (a string, a negative or a
+    /// fractional number, null, a larger number, an array or an object).
+    Invalid,
+}
+
+/// The protocol version of the frame when its top-level `t` is `"hello"`, else `None`. It reads the
+/// frame as `parse_failure` reads it: in order, with no recursion, keeping what it found before an error.
+#[must_use]
+pub fn hello_protocol(text: &str) -> Option<HelloProtocol> {
+    let head = frame_head(text);
+    if head.t.as_deref() != Some("hello") {
+        return None;
+    }
+    Some(match head.protocol {
+        ProtocolValue::Absent => HelloProtocol::Version(0),
+        ProtocolValue::Number(number) => u32::try_from(number).map_or(HelloProtocol::Invalid, HelloProtocol::Version),
+        ProtocolValue::Other => HelloProtocol::Invalid,
+    })
+}
+
+/// The value of a frame's top-level `protocol` key.
+#[derive(Debug, Default)]
+enum ProtocolValue {
+    /// The frame has no such key (or it came after the point where the frame stopped parsing).
+    #[default]
+    Absent,
+    /// An unsigned integer.
+    Number(u64),
+    /// Any other value.
+    Other,
+}
+
+/// The string values of the top-level keys `t` and `id` of a frame, and its `protocol`.
 #[derive(Debug, Default)]
 struct FrameHead {
     t: Option<String>,
     id: Option<String>,
+    protocol: ProtocolValue,
 }
 
 /// Reads the top-level keys of a JSON object in order and keeps what it found before an error, so a
@@ -147,6 +186,7 @@ impl<'de> serde::de::Visitor<'de> for HeadSeed<'_> {
             match key.as_str() {
                 "t" => self.0.t = map.next_value::<TextOrSkipped>()?.0,
                 "id" => self.0.id = map.next_value::<TextOrSkipped>()?.0,
+                "protocol" => self.0.protocol = map.next_value::<ProtocolOrSkipped>()?.0,
                 _ => {
                     map.next_value::<serde::de::IgnoredAny>()?;
                 }
@@ -207,6 +247,60 @@ impl<'de> serde::de::Visitor<'de> for TextOrSkippedVisitor {
     fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<TextOrSkipped, A::Error> {
         while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
         Ok(TextOrSkipped(None))
+    }
+}
+
+/// An unsigned integer, or `ProtocolValue::Other` for any other value, which is skipped without recursion.
+struct ProtocolOrSkipped(ProtocolValue);
+
+impl<'de> Deserialize<'de> for ProtocolOrSkipped {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<ProtocolOrSkipped, D::Error> {
+        // The text visitor skips every value in the same way; only an unsigned integer is kept here.
+        deserializer.deserialize_any(ProtocolVisitor)
+    }
+}
+
+struct ProtocolVisitor;
+
+impl<'de> serde::de::Visitor<'de> for ProtocolVisitor {
+    type Value = ProtocolOrSkipped;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("any JSON value")
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<ProtocolOrSkipped, E> {
+        Ok(ProtocolOrSkipped(ProtocolValue::Number(value)))
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<ProtocolOrSkipped, E> {
+        Ok(ProtocolOrSkipped(u64::try_from(value).map_or(ProtocolValue::Other, ProtocolValue::Number)))
+    }
+
+    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<ProtocolOrSkipped, E> {
+        Ok(ProtocolOrSkipped(ProtocolValue::Other))
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<ProtocolOrSkipped, E> {
+        Ok(ProtocolOrSkipped(ProtocolValue::Other))
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<ProtocolOrSkipped, E> {
+        Ok(ProtocolOrSkipped(ProtocolValue::Other))
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<ProtocolOrSkipped, E> {
+        Ok(ProtocolOrSkipped(ProtocolValue::Other))
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<ProtocolOrSkipped, A::Error> {
+        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+        Ok(ProtocolOrSkipped(ProtocolValue::Other))
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<ProtocolOrSkipped, A::Error> {
+        while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+        Ok(ProtocolOrSkipped(ProtocolValue::Other))
     }
 }
 

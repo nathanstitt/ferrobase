@@ -138,6 +138,14 @@ async fn a_hello_with_an_unsupported_protocol_gets_the_refusal_then_close_4001_a
         json!({"t": "hello", "userId": "alice"}),
         json!({"t": "hello", "protocol": 2, "userId": "alice"}),
         json!({"t": "hello", "protocol": 0, "userId": "alice"}),
+        // A newer client may send a field that this version does not know: the version decides first.
+        json!({"t": "hello", "protocol": 2, "userId": "alice", "token": "x"}),
+        json!({"t": "hello", "protocol": "2", "userId": "alice"}),
+        json!({"t": "hello", "protocol": "1", "userId": "alice"}),
+        json!({"t": "hello", "protocol": -1, "userId": "alice"}),
+        json!({"t": "hello", "protocol": 1.5, "userId": "alice"}),
+        json!({"t": "hello", "protocol": 4_294_967_296_u64, "userId": "alice"}),
+        json!({"t": "hello", "protocol": null, "userId": "alice"}),
     ] {
         let mut client = Client::connect_raw(server.port).await;
         client.send(hello.clone()).await;
@@ -162,20 +170,7 @@ async fn the_protocol_is_checked_before_the_user() {
 }
 
 #[tokio::test]
-async fn a_string_protocol_is_a_parse_failure_and_gets_invalid_message_with_no_close() {
-    let server = serve().await;
-    let mut client = Client::connect_raw(server.port).await;
-    client.send(json!({"t": "hello", "protocol": "1", "userId": "alice"})).await;
-    let error = client.next().await;
-    assert_eq!((error["t"].as_str(), error["code"].as_str()), (Some("error"), Some("invalid_message")), "{error}");
-    assert!(error.get("supported").is_none(), "{error}");
-    // The connection stays open and not ready: a right hello still works.
-    client.send(json!({"t": "hello", "protocol": 1, "userId": "alice"})).await;
-    assert_eq!(client.next().await["t"], "ready");
-}
-
-#[tokio::test]
-async fn a_hello_with_an_unknown_key_gets_invalid_message() {
+async fn a_hello_of_a_supported_protocol_with_an_unknown_key_gets_invalid_message() {
     let server = serve().await;
     let mut client = Client::connect_raw(server.port).await;
     client.send(json!({"t": "hello", "protocol": 1, "userId": "alice", "token": "x"})).await;
@@ -244,6 +239,32 @@ fn the_fingerprint_differs_with_each_input() {
     assert_ne!(base, session_fingerprint(7, "schema-b", &alice));
     assert_ne!(base, session_fingerprint(7, "schema-a", &User { role: "admin".into(), ..alice.clone() }));
     assert_ne!(base, session_fingerprint(7, "schema-a", &User { id: UserId::from("bob"), role: "member".into() }));
+}
+
+/// Each field is length-prefixed, so no split of the same bytes between two fields gives the same input.
+#[test]
+fn a_zero_byte_in_a_field_cannot_move_bytes_between_the_user_id_and_the_role() {
+    let one = User { id: UserId::from("a\0b"), role: "c".into() };
+    let two = User { id: UserId::from("a"), role: "b\0c".into() };
+    assert_ne!(session_fingerprint(7, "schema-a", &one), session_fingerprint(7, "schema-a", &two));
+    let three = User { id: UserId::from("bc"), role: "d".into() };
+    let four = User { id: UserId::from("c"), role: "d".into() };
+    assert_ne!(session_fingerprint(7, "schema-a", &three), session_fingerprint(7, "schema-ab", &four));
+}
+
+#[tokio::test]
+async fn two_hubs_on_one_database_with_other_schema_versions_give_other_sessions_and_do_not_resume() {
+    let server = start_with_schema_version(SCHEMA, no_hooks(), "schema-one").await;
+    let other = server.serve_again("schema-two").await;
+    let hello = json!({"t": "hello", "protocol": 1, "userId": "alice"});
+    let one = ready_of(&server, hello.clone()).await;
+    let two = ready_of(&other, hello).await;
+    assert_eq!((one["schemaVersion"].as_str(), two["schemaVersion"].as_str()), (Some("schema-one"), Some("schema-two")));
+    assert_ne!(one["session"], two["session"]);
+    let resumed = ready_of(&other, json!({"t": "hello", "protocol": 1, "userId": "alice", "resume": one["session"]})).await;
+    assert_eq!(resumed["resumed"], false, "{resumed}");
+    let back = ready_of(&server, json!({"t": "hello", "protocol": 1, "userId": "alice", "resume": one["session"]})).await;
+    assert_eq!(back["resumed"], true, "{back}");
 }
 
 #[tokio::test]
