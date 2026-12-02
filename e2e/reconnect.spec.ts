@@ -19,9 +19,15 @@ interface Frame {
     id?: string
     sub?: string
     key?: string
+    collection?: string
+    where?: unknown
+    limit?: number
     since?: number
     until?: unknown
     ok?: boolean
+    event?: string
+    row?: { title?: string }
+    rows?: { title?: string }[]
     ops?: { row?: { title?: string } }[]
 }
 
@@ -107,6 +113,27 @@ function allAnswered(socket: Socket | undefined): boolean {
     const subs = socket?.sent.filter((frame) => frame.t === 'sub') ?? []
     const answered = (sub: Frame) => socket?.received.some((frame) => ['snapshot', 'delta', 'error'].includes(frame.t) && (frame.sub ?? frame.id) === sub.id)
     return subs.length >= 3 && subs.every(answered)
+}
+
+/** The titles of the snapshot of the "First five" window (the notes `sub` with a limit) on a socket; undefined until it comes. */
+function windowSnapshotTitles(socket: Socket | undefined): string[] | undefined {
+    const window = socket?.sent.find((frame) => frame.t === 'sub' && frame.collection === 'notes/notes' && frame.limit !== undefined)
+    const snapshot = socket?.received.find((frame) => frame.t === 'snapshot' && frame.sub === window?.id)
+    return snapshot?.rows?.map((row) => row.title ?? '')
+}
+
+/**
+ * True when the write of the note `title` is stored and the server's row reached every notes
+ * subscription of the socket (the full list and the window: each `sub` with no `where`). Until then
+ * the row on the page is only optimistic: it is not a row of a subscription.
+ */
+function writeReachedSubscriptions(socket: Socket | undefined, title: string): boolean {
+    const write = socket?.sent.find((frame) => frame.t === 'write' && frame.ops?.[0]?.row?.title === title)
+    const stored = socket?.received.some((frame) => frame.t === 'writeResult' && frame.id === write?.id && frame.ok === true) ?? false
+    const subs = socket?.sent.filter((frame) => frame.t === 'sub' && frame.collection === 'notes/notes' && frame.where === null) ?? []
+    const inserted = (sub: Frame) =>
+        socket?.received.some((frame) => frame.t === 'change' && frame.sub === sub.id && frame.event === 'insert' && frame.row?.title === title)
+    return stored && subs.length >= 2 && subs.every(inserted)
 }
 
 /** Alice through the proxy, with all three subscriptions answered, and a marker on `window` that a reload would lose. */
@@ -225,7 +252,11 @@ test('a note that Alice adds while she is away is sent once after the reconnect,
 test('the First five list is right after a cut while Bob adds a note that sorts first', async ({ browser }) => {
     const bob = await open(browser, direct, 'bob')
     const alice = await aliceThroughProxy(browser)
-    const before = await firstFive(alice.page)
+    // The baseline is the window as the server gave it, and the page shows all of it before the cut: a
+    // read of the page alone can come before the page renders the window's snapshot.
+    // `aliceThroughProxy` waited for the answer of every `sub`, so the window's snapshot is there.
+    const before = windowSnapshotTitles(alice.sockets[0]) ?? []
+    await expect.poll(() => firstFive(alice.page)).toEqual(before)
     await cut(alice)
     await add(bob.page, '! a cut first')
     await expect(rowWithTitle(bob.page, '! a cut first')).toBeVisible()
@@ -312,7 +343,14 @@ test.describe('a sync problem after the first load', () => {
         await expect.poll(() => allAnswered(alice.sockets[0])).toBe(true)
         await add(alice.page, 'R5 kept')
         await expect(rowWithTitle(alice.page, 'R5 kept')).toBeVisible()
+        // The baseline is the rows that the subscriptions hold, so the cut comes only after the server's
+        // row of the write reached each of them. The visible row alone is optimistic: when the cut came
+        // first, the write was answered only after the reconnect, its optimistic row left (the resumed
+        // subscriptions are refused, so the server's row never comes), and a new load of the "First five"
+        // window put other rows in the store.
+        await expect.poll(() => writeReachedSubscriptions(alice.sockets[0], 'R5 kept')).toBe(true)
         const count = await alice.page.getByTestId('notes-count').textContent()
+        expect(count).toBe('1')
         await cut(alice)
         // More than 10 000 changed rows: the delta of the full list falls back to a snapshot, which is above
         // the snapshot limit, so the server refuses its resumed sub with too_many_rows.
