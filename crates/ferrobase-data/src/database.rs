@@ -1155,6 +1155,22 @@ fn read_meta(conn: &Connection, key: &str) -> rusqlite::Result<u64> {
     u64::try_from(value).map_err(|e| rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Integer, Box::new(e)))
 }
 
+/// The `_meta` key of the marker of a `with_writer` closure that has not ended. The writer sets it
+/// before the closure, and clears it after the closure in the transaction that raises the horizon. An
+/// open that finds it (a crash between the two) raises the horizon itself.
+const DIRTY: &str = "dirty";
+
+/// Clears the marker of a `with_writer` closure, and raises the horizon first when `raise` is set, in
+/// one transaction: the marker never goes while the horizon is low.
+fn end_closure(conn: &mut Connection, raise: bool) -> rusqlite::Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if raise {
+        raise_horizon(&tx)?;
+    }
+    tx.execute("DELETE FROM _meta WHERE key = ?1", [DIRTY])?;
+    tx.commit()
+}
+
 /// Sets the horizon to the current sequence number; it never goes down.
 fn raise_horizon(conn: &Connection) -> rusqlite::Result<u64> {
     conn.execute("UPDATE _meta SET value = max(value, (SELECT value FROM _meta WHERE key = 'seq')) WHERE key = 'horizon'", [])?;
@@ -1188,7 +1204,7 @@ fn db_path(dir: &Path) -> PathBuf {
 fn open_writer_connection(dir: &Path) -> Result<Connection, OpenError> {
     std::fs::create_dir_all(dir).map_err(|source| OpenError::CreateDir { path: dir.to_path_buf(), source })?;
     let path = db_path(dir);
-    let conn = Connection::open(&path).map_err(|source| OpenError::Open { path: path.clone(), source })?;
+    let mut conn = Connection::open(&path).map_err(|source| OpenError::Open { path: path.clone(), source })?;
     conn.execute_batch(
         "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;
          CREATE TABLE IF NOT EXISTS _meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
@@ -1220,7 +1236,17 @@ fn open_writer_connection(dir: &Path) -> Result<Connection, OpenError> {
         let mut random = [0_u8; 8];
         getrandom::fill(&mut random).map_err(OpenError::Random)?;
         conn.execute("INSERT INTO _meta (key, value) VALUES ('database_id', ?1)", [i64::from_le_bytes(random)])
-            .map_err(|source| OpenError::Setup { path, source })?;
+            .map_err(|source| OpenError::Setup { path: path.clone(), source })?;
+    }
+    // A `with_writer` closure did not end: it may have changed rows with no `_seq` and no tombstone,
+    // so no delta may start below the current number.
+    let dirty: Option<i64> = conn
+        .query_row("SELECT value FROM _meta WHERE key = ?1", [DIRTY], |r| r.get(0))
+        .optional()
+        .map_err(|source| OpenError::Setup { path: path.clone(), source })?;
+    if dirty.is_some() {
+        end_closure(&mut conn, true).map_err(|source| OpenError::Setup { path, source })?;
+        tracing::warn!("a with_writer closure did not end before the last stop; the horizon is raised");
     }
     Ok(conn)
 }
@@ -1322,6 +1348,14 @@ fn writer_loop(
                 capture.clear();
                 capture.set_enabled(false);
                 capture.take_unrecorded();
+                // The marker, in its own transaction before the closure: a crash before `end_closure`
+                // leaves it, and the next open raises the horizon.
+                if let Err(error) = conn.execute("INSERT OR REPLACE INTO _meta (key, value) VALUES (?1, 1)", [DIRTY]) {
+                    tracing::error!(error = %error, "the marker of a closure cannot be set; the closure does not run");
+                    capture.set_enabled(true);
+                    let _ = done.send(Err(WriterError::Storage(error)));
+                    continue;
+                }
                 let ran = std::panic::catch_unwind(AssertUnwindSafe(|| job(&mut conn)));
                 if let Err(problem) = restore_writer(&conn) {
                     // Serving clients on this connection would lose cascades or keep a transaction
@@ -1335,17 +1369,14 @@ fn writer_loop(
                 // The closure's row changes have no `_seq` and no tombstone: no delta may start below
                 // them, so the horizon rises here, also when the closure panicked after a change.
                 // This runs on the writer thread right after the closure and before any other
-                // command, so no batch commits in between. The closure's own transactions are over, so
-                // it cannot share one with this statement; a crash between the two leaves the horizon
-                // low, which a restart does not repair (a rare gap, noted in the spec).
-                let raised = if capture.take_unrecorded() > 0 {
-                    raise_horizon(&conn).map(drop).map_err(|error| {
-                        tracing::error!(error = %error, "the horizon was not raised after a closure that changed rows");
-                        WriterError::Storage(error)
-                    })
-                } else {
-                    Ok(())
-                };
+                // command, so no batch commits in between. The raise and the clear of the marker are
+                // one transaction; a crash before it leaves the marker, and the next open raises the
+                // horizon (`open_writer_connection`).
+                let changed = capture.take_unrecorded() > 0;
+                let raised = end_closure(&mut conn, changed).map_err(|error| {
+                    tracing::error!(error = %error, changed, "the closure's marker was not cleared");
+                    WriterError::Storage(error)
+                });
                 // The closure may have made or changed tables, also when it panicked after that.
                 let columns_read = load_columns(&conn, &schema);
                 let status = match (ran, columns_read) {

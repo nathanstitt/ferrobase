@@ -16,6 +16,8 @@ use ferrobase_data::{
     PackageName, Row, Schema, SchemaError, TRIM_INTERVAL, User, Value, WriteError,
 };
 
+use rusqlite::OptionalExtension;
+
 const ALL: &str = r#"{ "read": { "and": [] }, "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] } }"#;
 
 fn schema_json() -> String {
@@ -638,6 +640,59 @@ fn a_failed_with_writer_closure_that_changed_rows_still_raises_the_horizon() {
     });
     assert!(panicked.is_err());
     assert_eq!(db.horizon().unwrap(), 1);
+}
+
+/// `_meta('dirty')` as a separate connection sees it: the marker of a `with_writer` closure that has not ended.
+fn dirty_marker(dir: &Path) -> Option<i64> {
+    let conn = rusqlite::Connection::open(dir.join("data").join("data.sqlite")).unwrap();
+    conn.query_row("SELECT value FROM _meta WHERE key = 'dirty'", [], |r| r.get(0)).optional().unwrap()
+}
+
+/// A crash after a closure changed rows and before the horizon rose leaves the marker: the next open
+/// raises the horizon to the current number and clears the marker.
+#[test]
+fn an_open_that_finds_the_marker_of_an_unfinished_closure_raises_the_horizon_to_the_current_number() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let (db, _clock, _commits) = open_clocked(dir.path(), 1_000);
+        db.write(&alice(), vec![parent("p1")]).unwrap();
+        db.write(&alice(), vec![parent("p2")]).unwrap();
+        assert_eq!(db.horizon().unwrap(), 0);
+    }
+    // The crash, by hand: the marker is set, a row changes, and the horizon is not raised.
+    let conn = rusqlite::Connection::open(dir.path().join("data").join("data.sqlite")).unwrap();
+    conn.execute_batch(
+        "INSERT OR REPLACE INTO _meta (key, value) VALUES ('dirty', 1); UPDATE app_parents SET title = 'x' WHERE id = 'p1';",
+    )
+    .unwrap();
+    drop(conn);
+    let reopen = || Database::open(&dir.path().join("data"), schema(), Options::default()).unwrap();
+    let db = reopen();
+    assert_eq!(db.horizon().unwrap(), 2);
+    assert_eq!(dirty_marker(dir.path()), None);
+    // An open without the marker leaves the horizon as it is.
+    db.write(&alice(), vec![parent("p3")]).unwrap();
+    drop(db);
+    assert_eq!(reopen().horizon().unwrap(), 2);
+}
+
+/// The marker is set while a closure runs and cleared when it ends, whether it changed rows, only read,
+/// or panicked; a closure that only reads does not raise the horizon.
+#[test]
+fn a_with_writer_closure_sets_the_marker_while_it_runs_and_leaves_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _clock, _commits) = open_clocked(dir.path(), 1_000);
+    db.write(&alice(), vec![parent("p1")]).unwrap();
+    let inside = db
+        .with_writer(|conn| conn.query_row("SELECT value FROM _meta WHERE key = 'dirty'", [], |r| r.get::<_, i64>(0)).optional().unwrap())
+        .unwrap();
+    assert_eq!(inside, Some(1), "the marker is set before the closure runs");
+    assert_eq!(dirty_marker(dir.path()), None, "a read-only closure leaves no marker");
+    assert_eq!(db.horizon().unwrap(), 0, "a read-only closure does not raise the horizon");
+    db.with_writer(|conn| conn.execute("UPDATE app_parents SET title = 'x' WHERE id = 'p1'", []).unwrap()).unwrap();
+    assert_eq!((dirty_marker(dir.path()), db.horizon().unwrap()), (None, 1));
+    assert!(db.with_writer(|_| panic!("the closure broke")).is_err());
+    assert_eq!(dirty_marker(dir.path()), None, "a panicked closure leaves no marker");
 }
 
 /// Raw SQL that changes an `id` leaves no row under the old id: the old id is a delete (a tombstone,
