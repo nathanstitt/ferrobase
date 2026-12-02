@@ -1,8 +1,9 @@
-import { and, createCollection, createLiveQueryCollection, eq, gt, gte, IR, inArray, lt, lte, not, or, upper } from '@tanstack/db'
+import { and, BasicIndex, createCollection, createLiveQueryCollection, eq, gt, gte, IR, inArray, type LoadSubsetOptions, lt, lte, not, or, upper } from '@tanstack/db'
 import { afterEach, beforeEach, describe, expect, expectTypeOf, it } from 'vitest'
 import schema from '../../example/packages/notes/schema.ts'
-import { type Connection, connect, type Expr, ferrobaseCollection, FerrobaseError, type FerrobaseRow, translateWhere, type WriteOp } from '../src/index.ts'
+import { type Connection, connect, type Expr, ferrobaseCollection, FerrobaseError, type FerrobaseRow, tieOf, translateLoad, translateWhere, type WriteOp } from '../src/index.ts'
 import { collection, coreSchema, defineSchema, type InferInsert, json } from '../src/schema.ts'
+import { fakeSockets, ready } from './fake-socket.ts'
 import kinds from './fixtures/kinds/schema.ts'
 import { waitFor } from './helpers.ts'
 import { Gate } from './sockets.ts'
@@ -22,9 +23,9 @@ describe('ferrobaseCollection', () => {
         connections.push(real)
         return {
             ...real,
-            subscribe(collection, where, handlers) {
-                subscribed.push({ collection, where })
-                return real.subscribe(collection, where, handlers)
+            subscribe(collection, query, handlers) {
+                subscribed.push({ collection, where: query.where })
+                return real.subscribe(collection, query, handlers)
             },
             write: (ops, options) => {
                 written.push(ops)
@@ -540,5 +541,338 @@ describe('translateWhere', () => {
         }
         const hundred = Array.from({ length: 100 }, (_, i) => i)
         expect(translateWhere(new IR.Func('in', [field('title'), new IR.Value(hundred)]))).toEqual({ in: [{ field: 'title' }, hundred.map((value) => ({ value }))] })
+    })
+})
+
+// Builders of the IR that core gives `loadSubset` (tests/facts.test.ts records the real loads).
+const ref = (name: string) => new IR.PropRef([name])
+const val = (value: unknown) => new IR.Value(value)
+const fn = (name: string, ...args: IR.BasicExpression[]) => new IR.Func(name, args)
+const term = (field: string, direction: 'asc' | 'desc' = 'asc', nulls: 'first' | 'last' = 'first', stringSort?: 'lexical' | 'locale'): IR.OrderByClause => ({
+    expression: ref(field),
+    compareOptions: stringSort === undefined ? { direction, nulls } : { direction, nulls, stringSort },
+})
+
+function refusal(call: () => unknown): FerrobaseError | undefined {
+    try {
+        call()
+    } catch (error) {
+        return error instanceof FerrobaseError ? error : undefined
+    }
+    return undefined
+}
+
+describe('translateLoad', () => {
+    it('translates an order of one or two plain fields, in both directions and with both nulls', () => {
+        expect(translateLoad({ orderBy: [term('title', 'asc', 'first', 'lexical')], limit: 5 })).toEqual({
+            where: null,
+            orderBy: [{ field: 'title', direction: 'asc', nulls: 'first' }],
+            limit: 5,
+        })
+        expect(translateLoad({ where: fn('eq', ref('private'), val(false)), orderBy: [term('title', 'desc', 'last', 'lexical'), term('owner', 'asc', 'last')], limit: 3 })).toEqual({
+            where: { eq: [{ field: 'private' }, { value: false }] },
+            orderBy: [
+                { field: 'title', direction: 'desc', nulls: 'last' },
+                { field: 'owner', direction: 'asc', nulls: 'last' },
+            ],
+            limit: 3,
+        })
+        expect(translateLoad({ orderBy: [term('title', 'desc', 'first')] })).toEqual({ where: null, orderBy: [{ field: 'title', direction: 'desc', nulls: 'first' }] })
+    })
+
+    it('accepts a term with no stringSort as lexical: core sends one for an order with no limit', () => {
+        expect(translateLoad({ orderBy: [term('title')] })).toEqual({ where: null, orderBy: [{ field: 'title', direction: 'asc', nulls: 'first' }] })
+    })
+
+    it('refuses a locale or a custom text order with unsupported_order, and names the field', () => {
+        const locale = refusal(() => translateLoad({ orderBy: [term('owner'), term('title', 'asc', 'first', 'locale')], limit: 5 }))
+        expect(locale?.code).toBe('unsupported_order')
+        expect(locale?.message).toContain('"title"')
+        const custom: IR.OrderByClause = { expression: ref('title'), compareOptions: { direction: 'asc', nulls: 'first', stringSort: 'custom', compare: (a, b) => a.localeCompare(b) } }
+        const refused = refusal(() => translateLoad({ orderBy: [custom], limit: 5 }))
+        expect(refused?.code).toBe('unsupported_order')
+        expect(refused?.message).toContain('"title"')
+    })
+
+    it('refuses a term that is not one field with unsupported_order', () => {
+        const upper: IR.OrderByClause = { expression: fn('upper', ref('title')), compareOptions: { direction: 'asc', nulls: 'first', stringSort: 'lexical' } }
+        expect(refusal(() => translateLoad({ orderBy: [upper], limit: 5 }))?.code).toBe('unsupported_order')
+        const nested: IR.OrderByClause = { expression: new IR.PropRef(['note', 'title']), compareOptions: { direction: 'asc', nulls: 'first' } }
+        expect(refusal(() => translateLoad({ orderBy: [nested] }))?.code).toBe('unsupported_order')
+    })
+
+    it('an offset with no cursor gives a limit of offset + limit; a sum above 1000 is unsupported_order', () => {
+        expect(translateLoad({ orderBy: [term('title')], offset: 10, limit: 5 })).toMatchObject({ limit: 15 })
+        expect(translateLoad({ orderBy: [term('title')], offset: 0, limit: 1000 })).toMatchObject({ limit: 1000 })
+        expect(refusal(() => translateLoad({ orderBy: [term('title')], offset: 996, limit: 5 }))?.code).toBe('unsupported_order')
+        expect(refusal(() => translateLoad({ orderBy: [term('title')], limit: 1001 }))?.code).toBe('unsupported_order')
+    })
+
+    it('a cursor load adds whereFrom (never whereCurrent) to where and keeps its own limit; its offset is ignored', () => {
+        const cursor = { whereFrom: fn('gt', ref('title'), val('g')), whereCurrent: fn('eq', ref('title'), val('g')) }
+        expect(translateLoad({ orderBy: [term('title', 'asc', 'first', 'lexical')], limit: 5, offset: 5, cursor })).toEqual({
+            where: { gt: [{ field: 'title' }, { value: 'g' }] },
+            orderBy: [{ field: 'title', direction: 'asc', nulls: 'first' }],
+            limit: 5,
+        })
+        expect(translateLoad({ where: fn('eq', ref('private'), val(false)), orderBy: [term('title')], limit: 7, offset: 900, cursor })).toEqual({
+            where: { and: [{ eq: [{ field: 'private' }, { value: false }] }, { gt: [{ field: 'title' }, { value: 'g' }] }] },
+            orderBy: [{ field: 'title', direction: 'asc', nulls: 'first' }],
+            limit: 7,
+        })
+    })
+
+    it('a cursor load with no limit gives no limit', () => {
+        const cursor = { whereFrom: fn('gt', ref('title'), val('g')), whereCurrent: fn('eq', ref('title'), val('g')) }
+        expect(translateLoad({ orderBy: [term('title')], cursor })).toEqual({ where: { gt: [{ field: 'title' }, { value: 'g' }] }, orderBy: [{ field: 'title', direction: 'asc', nulls: 'first' }] })
+    })
+
+    it('isNull and isUndefined become eq(field, null), also in the cursor of a nulls-last order', () => {
+        expect(translateLoad({ where: fn('isNull', ref('title')) })).toEqual({ where: { eq: [{ field: 'title' }, { value: null }] } })
+        expect(translateWhere(fn('isUndefined', ref('title')))).toEqual({ eq: [{ field: 'title' }, { value: null }] })
+        const whereFrom = fn('or', fn('gt', ref('title'), val('g')), fn('or', fn('isNull', ref('title')), fn('isUndefined', ref('title'))))
+        expect(translateLoad({ orderBy: [term('title', 'asc', 'last')], limit: 2, cursor: { whereFrom, whereCurrent: fn('eq', ref('title'), val('g')) } }).where).toEqual({
+            or: [{ gt: [{ field: 'title' }, { value: 'g' }] }, { or: [{ eq: [{ field: 'title' }, { value: null }] }, { eq: [{ field: 'title' }, { value: null }] }] }],
+        })
+    })
+
+    it('a limit or an offset without orderBy never reaches the wire', () => {
+        expect(translateLoad({ where: fn('eq', ref('private'), val(false)), limit: 5, offset: 3 })).toEqual({ where: { eq: [{ field: 'private' }, { value: false }] } })
+    })
+})
+
+describe('tieOf', () => {
+    it('finds eq(f, v) and and(w, eq(f, v)) in a load with no order', () => {
+        expect(tieOf({ where: fn('eq', ref('title'), val('e')) })).toEqual({ where: null, field: 'title', value: 'e' })
+        expect(tieOf({ where: fn('and', fn('eq', ref('private'), val(false)), fn('eq', ref('title'), val('m'))), refetch: true })).toEqual({
+            where: { eq: [{ field: 'private' }, { value: false }] },
+            field: 'title',
+            value: 'm',
+        })
+    })
+
+    it('finds nothing else', () => {
+        const eqTitle = fn('eq', ref('title'), val('e'))
+        for (const options of [
+            {},
+            { where: fn('gt', ref('title'), val('e')) },
+            { where: fn('eq', val('e'), ref('title')) },
+            { where: fn('eq', fn('upper', ref('title')), val('E')) },
+            { where: fn('eq', ref('title'), ref('owner')) },
+            { where: fn('or', eqTitle, eqTitle) },
+            { where: fn('and', eqTitle, fn('gt', ref('title'), val('a'))) },
+            { where: fn('and', fn('eq', ref('private'), val(false)), fn('eq', ref('owner'), val('alice')), eqTitle) },
+            { where: eqTitle, orderBy: [term('title')] },
+            { where: eqTitle, orderBy: [term('title')], limit: 5, cursor: { whereFrom: fn('gt', ref('title'), val('a')), whereCurrent: fn('eq', ref('title'), val('a')) } },
+        ]) {
+            expect(tieOf(options)).toBeNull()
+        }
+    })
+})
+
+describe('ordered loads on a fake socket', () => {
+    const connections: Connection[] = []
+
+    afterEach(() => {
+        for (const connection of connections.splice(0)) {
+            connection.close()
+        }
+    })
+
+    type SyncParams = Parameters<ReturnType<typeof ferrobaseCollection<typeof schema.notes>>['sync']['sync']>[0]
+
+    interface Deferred {
+        promise: Promise<void>
+        resolve(): void
+    }
+
+    function deferred(): Deferred {
+        let resolve = () => {}
+        const promise = new Promise<void>((done) => {
+            resolve = done
+        })
+        return { promise, resolve }
+    }
+
+    // The adapter's `sync` called by the test, with a commit whose receipt the test can hold back.
+    function adapter(options: { holdCommits?: boolean } = {}) {
+        const fakes = fakeSockets()
+        const connection = connect({ url: 'ws://fake/ws', userId: 'alice', webSocketFactory: fakes.factory })
+        connections.push(connection)
+        const socket = fakes.sockets[0]
+        if (!socket) throw new Error('no socket')
+        socket.fireOpen()
+        socket.receive(ready())
+        const receipts: Deferred[] = []
+        const written: unknown[] = []
+        const params = {
+            begin: () => {},
+            write: (message: unknown) => written.push(message),
+            commit: () => {
+                if (!options.holdCommits) return true
+                const receipt = deferred()
+                receipts.push(receipt)
+                return receipt.promise
+            },
+            markReady: () => {},
+            reportError: () => {},
+            reportHealthy: () => {},
+        } as unknown as SyncParams
+        const result = ferrobaseCollection({ connection, package: 'notes', collection: schema.notes }).sync.sync(params)
+        if (typeof result !== 'object' || result === null || !result.loadSubset || !result.unloadSubset) throw new Error('the adapter returns no loadSubset')
+        const { loadSubset, unloadSubset } = result
+        const subs = () => socket.frames().filter((frame) => frame.t === 'sub') as unknown as { id: string; where: Expr | null; orderBy?: unknown; limit?: number; until?: unknown }[]
+        const unsubs = () => socket.frames().filter((frame) => frame.t === 'unsub').map((frame) => frame.id)
+        const load = (load: LoadSubsetOptions) => {
+            const outcome = loadSubset(load)
+            if (outcome === true) throw new Error('loadSubset returned true')
+            return outcome
+        }
+        return { socket, load, unload: unloadSubset, subs, unsubs, receipts, written }
+    }
+
+    const titleRow = (id: string, title: string) => ({ id, title, private: false, owner: 'alice', _version: 1 })
+    const window5 = (): LoadSubsetOptions => ({ orderBy: [term('title', 'asc', 'first', 'lexical')], limit: 5, offset: 0 })
+    const tie = (value: string, where?: IR.BasicExpression): LoadSubsetOptions => ({ where: where ? fn('and', where, fn('eq', ref('title'), val(value))) : fn('eq', ref('title'), val(value)) })
+
+    async function liveWindow(a: ReturnType<typeof adapter>, load: LoadSubsetOptions, until: string | null, rows = [titleRow('n1', 'a')]) {
+        const loaded = a.load(load)
+        const sub = a.subs().at(-1)
+        if (!sub) throw new Error('no sub')
+        a.socket.receive(until === null ? { t: 'snapshot', sub: sub.id, rows, seq: 0 } : { t: 'snapshot', sub: sub.id, rows, seq: 0, until: { value: until } })
+        await loaded
+        return sub
+    }
+
+    it('sends the order and the limit of a window, and no sub for a tie load inside its range', async () => {
+        const a = adapter()
+        const sub = await liveWindow(a, window5(), 'e')
+        expect(sub).toEqual({ t: 'sub', id: sub.id, collection: 'notes/notes', where: null, orderBy: [{ field: 'title', direction: 'asc', nulls: 'first' }], limit: 5 })
+        await a.load(tie('e'))
+        await a.load(tie('c'))
+        await a.load(tie('e'))
+        expect(a.subs()).toHaveLength(1)
+    })
+
+    it('a tie load past the end of the window, or with another where or another first field, sends its own sub', async () => {
+        const a = adapter()
+        await liveWindow(a, window5(), 'e')
+        void a.load(tie('f'))
+        expect(a.subs().at(-1)?.where).toEqual({ eq: [{ field: 'title' }, { value: 'f' }] })
+        void a.load(tie('c', fn('eq', ref('private'), val(false))))
+        expect(a.subs().at(-1)?.where).toEqual({ and: [{ eq: [{ field: 'private' }, { value: false }] }, { eq: [{ field: 'title' }, { value: 'c' }] }] })
+        void a.load({ where: fn('eq', ref('owner'), val('alice')) })
+        expect(a.subs()).toHaveLength(4)
+    })
+
+    it('a tie load at or before the cursor value of a cursor window sends its own sub; one after it and at or before the end does not', async () => {
+        const a = adapter()
+        const cursor = { whereFrom: fn('gt', ref('title'), val('g')), whereCurrent: fn('eq', ref('title'), val('g')) }
+        const sub = await liveWindow(a, { orderBy: [term('title', 'asc', 'first', 'lexical')], limit: 5, offset: 5, cursor }, 'l')
+        expect(sub.where).toEqual({ gt: [{ field: 'title' }, { value: 'g' }] })
+        expect(sub.limit).toBe(5)
+        await a.load(tie('l'))
+        await a.load(tie('h'))
+        expect(a.subs()).toHaveLength(1)
+        void a.load(tie('g'))
+        void a.load(tie('b'))
+        void a.load(tie('m'))
+        expect(a.subs()).toHaveLength(4)
+    })
+
+    it('an open window covers a tie load of any value; a descending window covers the values above its end', async () => {
+        const a = adapter()
+        await liveWindow(a, { orderBy: [term('title', 'asc', 'first', 'lexical')], limit: 5, offset: 0 }, null)
+        await a.load(tie('zzz'))
+        expect(a.subs()).toHaveLength(1)
+        const b = adapter()
+        await liveWindow(b, { orderBy: [term('title', 'desc', 'first', 'lexical')], limit: 5, offset: 0 }, 'p')
+        await b.load(tie('t'))
+        await b.load(tie('p'))
+        expect(b.subs()).toHaveLength(1)
+        void b.load(tie('o'))
+        expect(b.subs()).toHaveLength(2)
+    })
+
+    it('a tie load resolves when the window\'s first snapshot has applied, not before', async () => {
+        const a = adapter({ holdCommits: true })
+        const windowLoad = a.load(window5())
+        const sub = a.subs()[0]
+        a.socket.receive({ t: 'snapshot', sub: sub?.id, rows: [titleRow('n1', 'a')], seq: 0, until: { value: 'e' } })
+        let tieDone = false
+        const tieLoad = a.load(tie('e')).then(() => {
+            tieDone = true
+        })
+        await Promise.resolve()
+        await Promise.resolve()
+        expect(tieDone).toBe(false)
+        expect(a.subs()).toHaveLength(1)
+        a.receipts[0]?.resolve()
+        await windowLoad
+        await tieLoad
+        expect(tieDone).toBe(true)
+    })
+
+    it('the tie load holds a reference on the window: the window ends at the last unload; unload is idempotent', async () => {
+        const a = adapter()
+        const windowLoad = window5()
+        const sub = await liveWindow(a, windowLoad, 'e')
+        const tieLoad = tie('e')
+        await a.load(tieLoad)
+        a.unload(windowLoad)
+        expect(a.unsubs()).toEqual([])
+        a.unload(tieLoad)
+        expect(a.unsubs()).toEqual([sub.id])
+        a.unload(tieLoad)
+        a.unload(windowLoad)
+        expect(a.unsubs()).toEqual([sub.id])
+    })
+
+    it('equal loads share one sub; a refetch load makes its own sub, and its unload ends only that one', async () => {
+        const a = adapter()
+        const first = window5()
+        const second = window5()
+        const sub = await liveWindow(a, first, 'e')
+        await a.load(second)
+        expect(a.subs()).toHaveLength(1)
+        const repair: LoadSubsetOptions = { ...window5(), refetch: true }
+        const repairSub = await liveWindow(a, repair, 'f')
+        expect(repairSub.id).not.toBe(sub.id)
+        expect(repairSub.limit).toBe(5)
+        // A later equal load shares the first sub, not the refetch's.
+        await a.load(window5())
+        expect(a.subs()).toHaveLength(2)
+        a.unload(repair)
+        expect(a.unsubs()).toEqual([repairSub.id])
+        a.unload(first)
+        a.unload(second)
+        expect(a.unsubs()).toEqual([repairSub.id])
+    })
+
+    it('a load whose order cannot be sent rejects with unsupported_order and sends nothing; its unload does nothing', async () => {
+        const a = adapter()
+        const load: LoadSubsetOptions = { orderBy: [term('title', 'asc', 'first', 'locale')], limit: 5 }
+        await expect(a.load(load)).rejects.toSatisfy((error: unknown) => error instanceof FerrobaseError && error.code === 'unsupported_order')
+        expect(() => a.unload(load)).not.toThrow()
+        expect(a.subs()).toEqual([])
+    })
+
+    it('a window that the server refuses rejects its load with the server\'s code', async () => {
+        const a = adapter()
+        const load: LoadSubsetOptions = { orderBy: [term('title'), term('owner'), term('private'), term('id')], limit: 5 }
+        const loaded = a.load(load)
+        a.socket.receive({ t: 'error', code: 'invalid_order', message: 'invalid order: more than 3 terms', id: a.subs()[0]?.id })
+        await expect(loaded).rejects.toSatisfy((error: unknown) => error instanceof FerrobaseError && error.code === 'invalid_order')
+        expect(() => a.unload(load)).not.toThrow()
+    })
+
+    it('the collection options ask core for lexical text order and an eager BasicIndex', () => {
+        const fakes = fakeSockets()
+        const connection = connect({ url: 'ws://fake/ws', userId: 'alice', webSocketFactory: fakes.factory })
+        connections.push(connection)
+        const options = ferrobaseCollection({ connection, package: 'notes', collection: schema.notes })
+        expect(options.defaultStringCollation).toEqual({ stringSort: 'lexical' })
+        expect(options.autoIndex).toBe('eager')
+        expect(options.defaultIndexType).toBe(BasicIndex)
     })
 })

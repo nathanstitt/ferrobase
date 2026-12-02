@@ -27,6 +27,25 @@ export type Expr =
     | { or: Expr[] }
     | { not: Expr }
 
+/**
+ * One term of the order of an ordered `sub`: a field (`id` or a field of the collection), its
+ * direction, and where nulls go. The server orders text by the bytes of its UTF-8 form.
+ */
+export interface OrderTerm {
+    field: string
+    direction: 'asc' | 'desc'
+    nulls: 'first' | 'last'
+}
+
+/**
+ * The end of a window: the value of the first order term of its last row (spec section 6, "The
+ * window"). Every matching row from the start of the order through this value, ties included, is in
+ * the window. `value` is null when the end row has null there.
+ */
+export interface UntilValue {
+    value: Scalar
+}
+
 export type WriteOp =
     | { op: 'insert'; collection: string; row: Row }
     | { op: 'update'; collection: string; id: string; set: Row }
@@ -42,7 +61,13 @@ export type ClientMessage =
           /** The `session` of the last `ready`: the server then says whether it is the same session. */
           resume?: string
       }
-    | { t: 'sub'; id: string; collection: string; where: Expr | null }
+    /**
+     * `orderBy` (1 to 3 terms) makes the sub ordered: its rows are a window. `limit` (1 to 1000) sets the
+     * window's end to the first-term value of the limit-th row; `until` gives that end, after the
+     * first snapshot. Both need `orderBy`, and a sub has at most one of them. With neither, an ordered
+     * sub is an open window: every matching row.
+     */
+    | { t: 'sub'; id: string; collection: string; where: Expr | null; orderBy?: OrderTerm[]; limit?: number; until?: UntilValue }
     | { t: 'unsub'; id: string }
     /** `key`: the write key (16 to 64 of `[A-Za-z0-9_-]`); a write that is sent again with its key applies once. */
     | { t: 'write'; id: string; key: string; ops: WriteOp[] }
@@ -54,7 +79,8 @@ export interface ErrorBody {
 
 export type ServerMessage =
     | { t: 'ready'; protocol: number; seq: number; schemaVersion: string; session: string; resumed: boolean }
-    | { t: 'snapshot'; sub: string; rows: Row[]; seq: number }
+    /** `until`: the end of the window of an ordered sub, when it has one; absent for an open window and for a sub with no order. */
+    | { t: 'snapshot'; sub: string; rows: Row[]; seq: number; until?: UntilValue }
     | { t: 'change'; sub: string; seq: number; event: 'insert'; row: Row }
     | { t: 'change'; sub: string; seq: number; event: 'update'; row: Row }
     | { t: 'change'; sub: string; seq: number; event: 'delete'; id: string }
@@ -65,8 +91,12 @@ export type ServerMessage =
 
 /**
  * The error codes that the server sends, in an `error` frame or in a failed `writeResult`.
- * `too_many_rows`: a subscription to a collection whose read rule has `exists` holds at most 10 000 rows;
- * the server refuses a larger one, or ends it when it grows past the limit. Narrow its filter.
+ * `too_many_rows`: the snapshot of any subscription holds at most 10 000 rows, and the live subscriptions
+ * of one connection hold at most 100 000 snapshot rows in total; the server refuses a `sub` beyond
+ * either. A subscription to a collection whose read rule has `exists` also ends when it grows past
+ * 10 000 rows. Narrow the filter, or page with `orderBy` and `limit`.
+ * `invalid_order`: the server cannot serve the order of a `sub`: an unknown, `json` or hidden field, a
+ * field in two terms, more than 3 terms, or a `limit` outside 1 to 1000.
  * `too_many_subscriptions`: a connection holds at most 100 live subscriptions; the server refuses a
  * `sub` beyond them. An `unsub` frees a slot.
  * `unsupported_protocol`: the server does not serve the protocol version of this client. The connection
@@ -78,6 +108,7 @@ export type ServerErrorCode =
     | 'unknown_user'
     | 'unknown_collection'
     | 'invalid_expression'
+    | 'invalid_order'
     | 'rule_denied'
     | 'invalid_row'
     | 'hook_rejected'
@@ -90,7 +121,11 @@ export type ServerErrorCode =
     | 'unsupported_protocol'
 
 export class FerrobaseError extends Error {
-    /** A `ServerErrorCode`, or a code of the client (such as `offline` or `unknown_outcome`). */
+    /**
+     * A `ServerErrorCode`, or a code of the client: `offline`, `unknown_outcome`, `unsupported_expression`
+     * (a `where` that the adapter cannot send), `unsupported_order` (an order that the adapter cannot
+     * send: a term that is not one field, a `locale` or `custom` text order, or more than 1000 rows).
+     */
     readonly code: string
 
     constructor(code: string, message: string) {
@@ -100,7 +135,7 @@ export class FerrobaseError extends Error {
     }
 }
 
-function isScalarValue(value: unknown): boolean {
+function isScalarValue(value: unknown): value is Scalar {
     return value === null || typeof value === 'string' || typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))
 }
 
@@ -235,9 +270,7 @@ export function parseServerMessage(text: string): ServerMessage | null {
         case 'commit':
             return typeof json.seq === 'number' ? { t: 'commit', seq: json.seq } : null
         case 'snapshot':
-            return typeof json.sub === 'string' && typeof json.seq === 'number' && isRows(json.rows)
-                ? { t: 'snapshot', sub: json.sub, rows: json.rows, seq: json.seq }
-                : null
+            return parseSnapshot(json)
         case 'change':
             return parseChange(json)
         case 'writeResult':
@@ -250,6 +283,20 @@ export function parseServerMessage(text: string): ServerMessage | null {
         default:
             return null
     }
+}
+
+function parseSnapshot(json: Obj): ServerMessage | null {
+    if (typeof json.sub !== 'string' || typeof json.seq !== 'number' || !isRows(json.rows)) {
+        return null
+    }
+    if (json.until === undefined) {
+        return { t: 'snapshot', sub: json.sub, rows: json.rows, seq: json.seq }
+    }
+    const until = json.until
+    if (!isObj(until) || !('value' in until) || !isScalarValue(until.value)) {
+        return null
+    }
+    return { t: 'snapshot', sub: json.sub, rows: json.rows, seq: json.seq, until: { value: until.value } }
 }
 
 function parseError(json: Obj, code: string, message: string): ServerMessage | null {

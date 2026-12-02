@@ -114,4 +114,15 @@ describe('parseServerMessage', () => {
         expect(parseServerMessage(JSON.stringify({ ...error, supported: 'x' }))).toBeNull()
         expect(parseServerMessage(JSON.stringify({ t: 'error', code: 'c', message: 'm', id: 's1' }))).toEqual({ t: 'error', code: 'c', message: 'm', id: 's1' })
     })
+
+    it('reads the until of a snapshot (a null end too), and refuses one that is not {value: scalar}', () => {
+        const snapshot = { t: 'snapshot', sub: 's1', rows: [{ id: 'n1' }], seq: 3 }
+        expect(parseServerMessage(JSON.stringify(snapshot))).toEqual(snapshot)
+        for (const value of ['e', 4, false, null]) {
+            expect(parseServerMessage(JSON.stringify({ ...snapshot, until: { value } }))).toEqual({ ...snapshot, until: { value } })
+        }
+        for (const until of [{}, 'e', null, { value: [1] }, { value: { a: 1 } }]) {
+            expect(parseServerMessage(JSON.stringify({ ...snapshot, until })), JSON.stringify(until)).toBeNull()
+        }
+    })
 })

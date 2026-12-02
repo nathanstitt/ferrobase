@@ -17,9 +17,9 @@ describe('rules', () => {
         connections.push(real)
         return {
             ...real,
-            subscribe(collection, where, handlers) {
-                subscribed.push({ collection, where })
-                return real.subscribe(collection, where, handlers)
+            subscribe(collection, query, handlers) {
+                subscribed.push({ collection, where: query.where })
+                return real.subscribe(collection, query, handlers)
             },
         }
     }

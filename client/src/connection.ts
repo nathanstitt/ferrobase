@@ -3,15 +3,39 @@ import {
     type ClientMessage,
     type Expr,
     FerrobaseError,
+    type OrderTerm,
     PROTOCOL_VERSION,
     parseServerMessage,
     type Row,
     type ServerMessage,
+    type UntilValue,
     type WriteOp,
 } from './protocol.ts'
 
+/**
+ * What a subscription asks the server for. `orderBy` makes it an ordered subscription, a window
+ * (spec section 6). `limit` (1 to 1000) is sent only with `orderBy`; the server sets the window's end
+ * from it at the first snapshot.
+ */
+export interface SubscriptionQuery {
+    where: Expr | null
+    orderBy?: OrderTerm[]
+    limit?: number
+}
+
+/**
+ * The end of a window as the first snapshot gave it: its `until`, or `'open'` when it had none (fewer
+ * rows matched than the limit, or no limit). The connection sends it in place of the `limit` on every
+ * later `sub` of the subscription, so that the window stays the same range.
+ */
+export type WindowEnd = UntilValue | 'open'
+
 export interface SubscriptionHandlers {
-    onSnapshot(rows: Row[]): void
+    /**
+     * The rows of the subscription, in full. `until` is the end of the window of an ordered
+     * subscription (spec section 6), when it has one.
+     */
+    onSnapshot(rows: Row[], until?: UntilValue): void
     onInsert(row: Row): void
     onUpdate(row: Row): void
     onDelete(id: string): void
@@ -35,7 +59,8 @@ export interface WriteOptions {
 const NO_JSON_FIELDS: ReadonlySet<string> = new Set()
 
 export interface Connection {
-    subscribe(collection: string, where: Expr | null, handlers: SubscriptionHandlers): () => void
+    /** Subscribes to the rows of a collection that `query` selects; the result ends the subscription. */
+    subscribe(collection: string, query: SubscriptionQuery, handlers: SubscriptionHandlers): () => void
     /** Resolves when the write is settled, rejects with a FerrobaseError. */
     write(ops: WriteOp[], options?: WriteOptions): Promise<void>
     status(): ConnectionStatus
@@ -73,7 +98,9 @@ export interface ConnectOptions {
 
 interface Subscription {
     collection: string
-    where: Expr | null
+    query: SubscriptionQuery
+    // The end of the window from its first snapshot; null before it, and for a sub with no order.
+    end: WindowEnd | null
     handlers: SubscriptionHandlers
     // The id of the current `sub` on the wire. A new one is made after each reconnect.
     wireId: string | null
@@ -134,7 +161,23 @@ export function connect(options: ConnectOptions): Connection {
         sub.wireId = wireId
         subByWireId.set(wireId, sub)
         awaitedSnapshots.add(wireId)
-        send({ t: 'sub', id: wireId, collection: sub.collection, where: sub.where })
+        send(subMessage(wireId, sub))
+    }
+
+    // The `sub` of a subscription: the order and the limit, or after the first snapshot its window end.
+    function subMessage(wireId: string, sub: Subscription): ClientMessage {
+        const { where, orderBy, limit } = sub.query
+        if (orderBy === undefined) {
+            return { t: 'sub', id: wireId, collection: sub.collection, where }
+        }
+        if (sub.end === null) {
+            return limit === undefined
+                ? { t: 'sub', id: wireId, collection: sub.collection, where, orderBy }
+                : { t: 'sub', id: wireId, collection: sub.collection, where, orderBy, limit }
+        }
+        return sub.end === 'open'
+            ? { t: 'sub', id: wireId, collection: sub.collection, where, orderBy }
+            : { t: 'sub', id: wireId, collection: sub.collection, where, orderBy, until: sub.end }
     }
 
     function sendWrite(wireId: string, write: PendingWrite) {
@@ -359,8 +402,11 @@ export function connect(options: ConnectOptions): Connection {
             {
                 const sub = subByWireId.get(message.sub)
                 if (sub) {
+                    if (!sub.established && sub.query.orderBy !== undefined) {
+                        sub.end = message.until ?? 'open'
+                    }
                     sub.established = true
-                    callHandler(() => sub.handlers.onSnapshot(message.rows))
+                    callHandler(() => sub.handlers.onSnapshot(message.rows, message.until))
                     snapshotNoLongerAwaited(message.sub)
                 }
                 break
@@ -492,7 +538,7 @@ export function connect(options: ConnectOptions): Connection {
     open()
 
     return {
-        subscribe(collection, where, handlers) {
+        subscribe(collection, query, handlers) {
             const failure = permanentFailure
             if (failure) {
                 const onError = handlers.onError
@@ -502,7 +548,7 @@ export function connect(options: ConnectOptions): Connection {
                 return () => {}
             }
             const key = nextId++
-            const sub: Subscription = { collection, where, handlers, wireId: null, established: false }
+            const sub: Subscription = { collection, query, end: null, handlers, wireId: null, established: false }
             subs.set(key, sub)
             if (isReady) {
                 sendSub(sub)

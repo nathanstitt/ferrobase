@@ -105,7 +105,7 @@ describe('connection events on a fake socket', () => {
         connections.push(connection)
         const { sockets } = fakes
         const subscriptionErrors: unknown[] = []
-        connection.subscribe('notes/notes', null, {
+        connection.subscribe('notes/notes', { where: null }, {
             onSnapshot: () => {},
             onInsert: () => {},
             onUpdate: () => {},
@@ -208,7 +208,7 @@ describe('connection events on a fake socket', () => {
         connections.push(connection)
         const { sockets } = fakes
         const subscriptionErrors: unknown[] = []
-        connection.subscribe('notes/notes', null, {
+        connection.subscribe('notes/notes', { where: null }, {
             onSnapshot: () => {},
             onInsert: () => {},
             onUpdate: () => {},
@@ -268,7 +268,7 @@ describe('connection events on a fake socket', () => {
         socket.fireOpen()
         socket.receive(ready())
         const errors: FerrobaseError[] = []
-        connection.subscribe('notes/notes', null, {
+        connection.subscribe('notes/notes', { where: null }, {
             onSnapshot: () => {},
             onInsert: () => {},
             onUpdate: () => {},
@@ -292,7 +292,7 @@ describe('connection events on a fake socket', () => {
         socket.fireOpen()
         socket.receive(ready())
         const errors: FerrobaseError[] = []
-        connection.subscribe('notes/notes', null, {
+        connection.subscribe('notes/notes', { where: null }, {
             onSnapshot: () => {},
             onInsert: () => {},
             onUpdate: () => {},
@@ -319,7 +319,7 @@ describe('connection events on a fake socket', () => {
         socket.fireOpen()
         socket.receive(ready())
         const errors: FerrobaseError[] = []
-        connection.subscribe('notes/nothing', null, {
+        connection.subscribe('notes/nothing', { where: null }, {
             onSnapshot: () => {},
             onInsert: () => {},
             onUpdate: () => {},

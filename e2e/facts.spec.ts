@@ -37,7 +37,9 @@ test('a cut of the proxy closes the page\'s WebSocket, and after the release a n
 
     await page.goto(`http://127.0.0.1:${proxy.port}/?user=alice`)
     await expect(page.getByTestId('notes-count')).toBeVisible()
-    await expect.poll(() => sockets[0]?.frames.filter((frame) => frame.startsWith('< snapshot')).length).toBe(2)
+    // Three subscriptions: the full notes list, the "First five" window (whose tie load a live window
+    // covers, so it sends no sub) and the user's own `users` row.
+    await expect.poll(() => sockets[0]?.frames.filter((frame) => frame.startsWith('< snapshot')).length).toBe(3)
     const first = sockets[0]
     if (!first) throw new Error('no first socket')
     expect(new URL(first.socket.url()).port).toBe(String(proxy.port))
@@ -50,11 +52,11 @@ test('a cut of the proxy closes the page\'s WebSocket, and after the release a n
 
     proxy.release()
     await second
-    await expect.poll(() => sockets[1]?.frames.filter((frame) => frame.startsWith('< snapshot')).length).toBe(2)
+    await expect.poll(() => sockets[1]?.frames.filter((frame) => frame.startsWith('< snapshot')).length).toBe(3)
     expect(sockets).toHaveLength(2)
-    // The new socket says hello, gets ready, subscribes again (notes and users) and gets a snapshot for each.
+    // The new socket says hello, gets ready, subscribes again (the two notes queries and users) and gets a snapshot for each.
     expect(sockets[1]?.frames.slice(0, 2)).toEqual(['> hello', '< ready'])
-    expect(sockets[1]?.frames.filter((frame) => frame === '> sub')).toHaveLength(2)
+    expect(sockets[1]?.frames.filter((frame) => frame === '> sub')).toHaveLength(3)
     await expect(page.getByTestId('notes-count')).toBeVisible()
     expect(errors).toEqual([])
 })

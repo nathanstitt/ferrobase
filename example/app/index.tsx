@@ -40,6 +40,35 @@ function useNotes() {
     return { notes, isReady, isAdmin, title, setTitle, isPrivate, setIsPrivate, error, hasError, addNote, deleteNote, togglePrivate }
 }
 
+// The first five notes by title: an ordered and limited live query, which the server serves as a window.
+function useFirstFive() {
+    const { data } = useLiveQuery((query) =>
+        query
+            .from({ note: notesCollection })
+            .orderBy(({ note }) => note.title)
+            .limit(5)
+    )
+    return data
+}
+
+interface FirstFiveProps {
+    notes: Note[]
+}
+
+function FirstFive({ notes }: FirstFiveProps) {
+    const rows = notes.map((note) => (
+        <Text key={note.id} testID={`first-five-row-${note.id}`}>
+            {note.title}
+        </Text>
+    ))
+    return (
+        <View style={styles.firstFive} testID="first-five">
+            <Text style={styles.subheading}>First five</Text>
+            {rows}
+        </View>
+    )
+}
+
 interface NoteRowProps {
     note: Note
     isAdmin: boolean
@@ -123,6 +152,7 @@ function NotesCount({ isVisible, count }: NotesCountProps) {
 
 export default function NotesScreen() {
     const { notes, isReady, isAdmin, title, setTitle, isPrivate, setIsPrivate, error, hasError, addNote, deleteNote, togglePrivate } = useNotes()
+    const firstFive = useFirstFive()
     const rows = notes.map((note) => <NoteRow key={note.id} note={note} isAdmin={isAdmin} onDelete={deleteNote} onTogglePrivate={togglePrivate} />)
 
     return (
@@ -137,6 +167,7 @@ export default function NotesScreen() {
                 </Pressable>
             </View>
             <ErrorLine isVisible={hasError} message={error} />
+            <FirstFive notes={firstFive} />
             <NotesCount isVisible={isReady} count={notes.length} />
             {rows}
         </View>
@@ -146,6 +177,8 @@ export default function NotesScreen() {
 const styles = StyleSheet.create({
     screen: { padding: 16, gap: 8, maxWidth: 640 },
     heading: { fontSize: 24, fontWeight: '600' },
+    subheading: { fontSize: 18, fontWeight: '600' },
+    firstFive: { gap: 4, paddingVertical: 8 },
     form: { flexDirection: 'row', alignItems: 'center', gap: 8 },
     input: { flex: 1, borderWidth: 1, borderColor: '#999', padding: 8 },
     button: { borderWidth: 1, borderColor: '#999', paddingVertical: 6, paddingHorizontal: 10 },

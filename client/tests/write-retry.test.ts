@@ -22,7 +22,7 @@ describe('a write that waits for the reconnect, on a real server', () => {
     async function rowsNow(): Promise<Row[]> {
         const bob = open('bob')
         let rows: Row[] | null = null
-        const stop = bob.subscribe('notes/notes', null, {
+        const stop = bob.subscribe('notes/notes', { where: null }, {
             onSnapshot: (snapshot) => (rows = snapshot),
             onInsert: () => {},
             onUpdate: () => {},
@@ -58,7 +58,7 @@ describe('a write that waits for the reconnect, on a real server', () => {
         // The server committed: another user sees the row. Alice got no answer.
         const bob = open('bob')
         const seen: string[] = []
-        bob.subscribe('notes/notes', null, {
+        bob.subscribe('notes/notes', { where: null }, {
             onSnapshot: (rows) => seen.push(...rows.map((row) => String(row.id))),
             onInsert: (row) => seen.push(String(row.id)),
             onUpdate: () => {},
@@ -153,7 +153,7 @@ describe('a write that waits for the reconnect, on a fake socket', () => {
         at(0).fireOpen()
         at(0).receive(ready(3))
         let snapshots = 0
-        connection.subscribe('notes/notes', null, {
+        connection.subscribe('notes/notes', { where: null }, {
             onSnapshot: () => (snapshots += 1),
             onInsert: () => {},
             onUpdate: () => {},
@@ -276,7 +276,7 @@ describe('a write that waits for the reconnect, on a fake socket', () => {
         const { connection, at } = openFake()
         at(0).fireOpen()
         at(0).receive(ready(3))
-        connection.subscribe('notes/notes', null, { onSnapshot: () => {}, onInsert: () => {}, onUpdate: () => {}, onDelete: () => {} })
+        connection.subscribe('notes/notes', { where: null }, { onSnapshot: () => {}, onInsert: () => {}, onUpdate: () => {}, onDelete: () => {} })
         const subId = at(0).frames().find((frame) => frame.t === 'sub')?.id
         at(0).receive({ t: 'snapshot', sub: subId, rows: [], seq: 3 })
         let outcome = 'pending'

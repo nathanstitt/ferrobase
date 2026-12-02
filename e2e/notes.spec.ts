@@ -26,6 +26,9 @@ const openPage = async (browser: Browser, user: string): Promise<Opened> => {
     page.on('pageerror', (error) => errors.push(error.message))
     page.on('console', (message) => {
         if (message.type() === 'error') errors.push(message.text())
+        // TanStack DB warns in development when an ordered and limited query has no order index; the
+        // adapter turns on `autoIndex`, so this warning must never show.
+        if (message.type() === 'warning' && message.text().includes('requires an index')) errors.push(message.text())
     })
     await page.goto(`/?user=${user}`)
     await expect(page.getByTestId('notes-count')).toBeVisible()
@@ -138,4 +141,33 @@ test('a reload shows the stored notes',async ({ open }) => {
     await expect(rowWithTitle(alice, 'Note six stays')).toBeVisible()
     await alice.reload()
     await expect(rowWithTitle(alice, 'Note six stays')).toBeVisible()
+})
+
+// The titles of the "First five" list, in the order on the page.
+const firstFive = (page: Page) => page.locator('[data-testid^="first-five-row-"]').evaluateAll((elements) => elements.map((element) => element.textContent ?? ''))
+
+// The titles start with `!` and `#`, which sort before the letters and digits of the other tests' titles (by bytes).
+test('the First five list shows the first five titles in order and follows inserts, deletes and updates of another user', async ({ open }) => {
+    const alice = await open('alice')
+    const bob = await open('bob')
+    for (const title of ['#1 five', '#2 five', '#3 five', '#4 five', '#5 five', '#6 five']) {
+        await add(bob, title)
+        await expect(rowWithTitle(bob, title)).toBeVisible()
+    }
+    await expect.poll(() => firstFive(alice)).toEqual(['#1 five', '#2 five', '#3 five', '#4 five', '#5 five'])
+
+    // Bob adds a note that sorts first: it is at the top of Alice's list, and the fifth note leaves the list but stays in the full list.
+    await add(bob, '! first of all')
+    await expect.poll(() => firstFive(alice)).toEqual(['! first of all', '#1 five', '#2 five', '#3 five', '#4 five'])
+    await expect(rowWithTitle(alice, '#5 five')).toBeVisible()
+    await expect.poll(() => firstFive(bob)).toEqual(await firstFive(alice))
+
+    // A delete inside the list brings the next note in.
+    await rowWithTitle(bob, '#2 five').locator('[data-testid^="note-delete-"]').click()
+    await expect.poll(() => firstFive(alice)).toEqual(['! first of all', '#1 five', '#3 five', '#4 five', '#5 five'])
+
+    // An update that moves a note out of Alice's list: Bob makes it private, so Alice cannot read it.
+    await rowWithTitle(bob, '#3 five').locator('[data-testid^="note-toggle-private-"]').click()
+    await expect.poll(() => firstFive(alice)).toEqual(['! first of all', '#1 five', '#4 five', '#5 five', '#6 five'])
+    await expect.poll(() => firstFive(bob)).toEqual(['! first of all', '#1 five', '#3 five', '#4 five', '#5 five'])
 })

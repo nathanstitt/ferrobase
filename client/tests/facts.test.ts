@@ -690,3 +690,84 @@ describe('fact C: the cursor page of a window move to 10 rows (lexical order, au
         })
     }
 })
+
+describe('the full loads that the adapter receives (lexical order, autoIndex eager)', () => {
+    // The whole JSON of one repair load and one cursor load, not the short form: a later release
+    // candidate that changes any key shows here. The cursor load's `limit` is the rows still needed
+    // plus the pending optimistic rows (none here), so it is not an exact page size.
+    it('a repair after a delete in the window, and the cursor page of a move to 10 rows', async () => {
+        const source = recordingCollection('full-loads', notes(), { lexical: true, autoIndex: true })
+        const view = createLiveQueryCollection((q) =>
+            q
+                .from({ note: source.collection })
+                .orderBy(({ note }) => note.title)
+                .limit(5)
+        )
+        await view.preload()
+        await source.idle()
+        source.remove('n17')
+        await source.idle()
+        await view.utils.setWindow({ offset: 0, limit: 10 })
+        await source.idle()
+        const loads = source.loads as { refetch?: boolean; orderBy?: unknown; cursor?: unknown }[]
+        expect(loads.find((load) => load.refetch && load.orderBy)).toMatchInlineSnapshot(`
+          {
+            "limit": 5,
+            "orderBy": [
+              {
+                "direction": "asc",
+                "expression": {
+                  "ref": "title",
+                },
+                "nulls": "first",
+                "stringSort": "lexical",
+              },
+            ],
+            "refetch": true,
+            "signal": true,
+            "subscription": true,
+          }
+        `)
+        expect(loads.find((load) => load.cursor)).toMatchInlineSnapshot(`
+          {
+            "cursor": {
+              "whereCurrent": {
+                "eq": [
+                  {
+                    "ref": "title",
+                  },
+                  {
+                    "val": "f",
+                  },
+                ],
+              },
+              "whereFrom": {
+                "gt": [
+                  {
+                    "ref": "title",
+                  },
+                  {
+                    "val": "f",
+                  },
+                ],
+              },
+            },
+            "limit": 5,
+            "offset": 5,
+            "orderBy": [
+              {
+                "direction": "asc",
+                "expression": {
+                  "ref": "title",
+                },
+                "nulls": "first",
+                "stringSort": "lexical",
+              },
+            ],
+            "signal": true,
+            "subscription": true,
+          }
+        `)
+        await view.cleanup()
+    })
+})

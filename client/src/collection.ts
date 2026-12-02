@@ -46,16 +46,34 @@
 //    `eq gt gte lt lte in like ilike and or not isNull isUndefined upper lower length concat add
 //    subtract multiply divide coalesce caseWhen` and the aggregates (query/builder/functions.ts,
 //    `operators`, line 635); there is no `ne` (it is `not(eq(..))`). The slice translates `eq gt gte
-//    lt lte and or not`, and `inArray(field, [...])`, which is `Func { name: 'in', args: [PropRef,
+//    lt lte and or not`, `isNull(field)` and `isUndefined(field)` as `eq(field, null)` (core's cursor
+//    uses both, utils/cursor.ts; a hidden field is absent from the client's row and null to the
+//    server), and `inArray(field, [...])`, which is `Func { name: 'in', args: [PropRef,
 //    Value] }` with the array as the Value's `value` (functions.ts, `inArray`, line 325). Every other
 //    function, a comparison operand that is not a field or a literal, a nested path, a literal that
 //    is not a string, number, boolean or null, and an `inArray` with more than 100 values or with a
 //    list that is not a literal array fail with a FerrobaseError (code `unsupported_expression`) that
 //    names it. A dropped part would show wrong rows, because the filter narrows what the server sends.
+//
+// 6. How does an ordered and limited load become a window? (spec section 6, "The adapter"; the real
+//    loads are recorded in tests/facts.test.ts, facts B to E.)
+//    `translateLoad` gives the `sub`: the order terms as they are (only bare fields; text in
+//    `lexical` order, the collection default that these options set), and the limit. A load with no
+//    cursor sends `offset + limit`. A cursor load (`query/live/ordered-source-loader.ts`, `loadPage`)
+//    sends `where AND cursor.whereFrom` with the load's own `limit`, never `whereCurrent`: core loads
+//    the tie of the cursor value itself. Its `limit` is the rows still needed, plus the pending
+//    optimistic rows (`subscription.ts`, `requestLimitedSnapshot`), so it is not an exact page size,
+//    and its `offset` counts rows that the cursor already skips. A repair after a delete
+//    (`loadOrderedPrefixRepair`) has `refetch: true` and makes a new server subscription; core then
+//    unloads the old one. After each page core loads the tie of the page's end value (`loadBoundary`):
+//    `eq(field, value)`, joined to the query's `where` with `and`. A live window whose range holds
+//    that value already holds the tie, so such a load takes a reference on the window and sends no
+//    `sub` (`tieOf`). Core calls `unloadSubset` with the exact options object of the load
+//    (`subscription.ts`, `releaseAcquisition`), also after a load that failed.
 
-import type { CollectionConfig, IR, LoadSubsetOptions } from '@tanstack/db'
-import type { Connection } from './connection.ts'
-import { type Expr, FerrobaseError, type Row, type Scalar, type WriteOp } from './protocol.ts'
+import { BasicIndex, type CollectionConfig, type IR, type LoadSubsetOptions } from '@tanstack/db'
+import type { Connection, SubscriptionQuery, WindowEnd } from './connection.ts'
+import { type Expr, FerrobaseError, type OrderTerm, type Row, type Scalar, type WriteOp } from './protocol.ts'
 import type { CollectionHandle, CompiledCollection, InferInsert, InferRow } from './schema.ts'
 import { type CollectionWrite, SubsetRows } from './subset-rows.ts'
 
@@ -147,6 +165,12 @@ function translateNode(node: Expression): Expr {
             return { not: translateNode(first) }
         case 'in':
             return translateIn(node.args)
+        case 'isNull':
+        case 'isUndefined':
+            if (node.args.length !== 1 || !first || first.type !== 'ref') {
+                throw unsupported(`${node.name} of anything but one field`)
+            }
+            return { eq: [translateOperand(first, node.name), { value: null }] }
         default:
             throw unsupported(`the operator "${node.name}"`)
     }
@@ -155,6 +179,161 @@ function translateNode(node: Expression): Expr {
 /** Translates the `where` of a TanStack DB load into a Ferrobase tree; no `where` is null. */
 export function translateWhere(where: Expression | undefined): Expr | null {
     return where ? translateNode(where) : null
+}
+
+/** The most rows that one window can ask for: the server's `MAX_LIMIT`. */
+const MAX_LIMIT = 1000
+
+function unsupportedOrder(what: string): FerrobaseError {
+    return new FerrobaseError(
+        'unsupported_order',
+        `An orderBy cannot use ${what}; Ferrobase orders by fields, text in lexical order, with a limit of at most ${MAX_LIMIT} rows`
+    )
+}
+
+function describeTerm(expression: Expression): string {
+    if (expression.type === 'ref') {
+        return `the nested path "${expression.path.join('.')}"`
+    }
+    return expression.type === 'func' ? `the function "${expression.name}"` : 'a literal'
+}
+
+function translateTerm(clause: IR.OrderByClause): OrderTerm {
+    const { expression, compareOptions } = clause
+    const field = expression.type === 'ref' && expression.path.length === 1 ? expression.path[0] : undefined
+    if (field === undefined) {
+        throw unsupportedOrder(`${describeTerm(expression)} as an order term`)
+    }
+    if (compareOptions.stringSort === 'locale' || compareOptions.stringSort === 'custom') {
+        throw unsupportedOrder(`the ${compareOptions.stringSort} text order of field "${field}"`)
+    }
+    return { field, direction: compareOptions.direction, nulls: compareOptions.nulls }
+}
+
+/**
+ * Translates a TanStack DB load into the query of one server subscription (spec section 6, "The
+ * adapter"). The `where`, and with a cursor `where AND cursor.whereFrom`. The order terms, which must
+ * be bare fields and not use a `locale` or `custom` text order. The limit: the load's own with a
+ * cursor (its `offset` is ignored), `offset + limit` without one, and none without `orderBy`.
+ * Throws a FerrobaseError: `unsupported_expression` for a filter, `unsupported_order` for an order or
+ * a limit above 1000 that the server cannot serve.
+ */
+export function translateLoad(options: LoadSubsetOptions): SubscriptionQuery {
+    const base = translateWhere(options.where)
+    const from = options.cursor ? translateWhere(options.cursor.whereFrom) : null
+    const where = from === null ? base : base === null ? from : { and: [base, from] }
+    if (!options.orderBy || options.orderBy.length === 0) {
+        return { where }
+    }
+    const orderBy = options.orderBy.map(translateTerm)
+    if (options.limit === undefined) {
+        return { where, orderBy }
+    }
+    const limit = options.cursor ? options.limit : (options.offset ?? 0) + options.limit
+    if (limit > MAX_LIMIT) {
+        throw unsupportedOrder(`a window of ${limit} rows`)
+    }
+    return { where, orderBy, limit }
+}
+
+/** `eq(field, literal)` as its field and value, else null. */
+function equality(node: Expression | undefined): { field: string; value: Scalar } | null {
+    if (node?.type !== 'func' || node.name !== 'eq' || node.args.length !== 2) {
+        return null
+    }
+    const [left, right] = node.args
+    const field = left?.type === 'ref' && left.path.length === 1 ? left.path[0] : undefined
+    if (field === undefined || right?.type !== 'val' || !isScalar(right.value)) {
+        return null
+    }
+    return { field, value: right.value }
+}
+
+/**
+ * The tie that a load asks for (spec section 6, "Tie loads"): a load with no order whose `where` is
+ * `eq(f, v)`, or `and(w, eq(f, v))`. Core makes such a load for the rows of a page's end value. Gives
+ * the translated `w` (null for none), `f` and `v`; null for any other load, or a `w` that cannot be
+ * translated.
+ */
+export function tieOf(options: LoadSubsetOptions): { where: Expr | null; field: string; value: Scalar } | null {
+    const where = options.where
+    if ((options.orderBy && options.orderBy.length > 0) || options.cursor || where?.type !== 'func') {
+        return null
+    }
+    const whole = equality(where)
+    if (whole) {
+        return { where: null, ...whole }
+    }
+    const [rest, last] = where.args
+    const tie = where.name === 'and' && where.args.length === 2 ? equality(last) : null
+    if (!tie || !rest) {
+        return null
+    }
+    try {
+        return { where: translateWhere(rest), ...tie }
+    } catch {
+        return null
+    }
+}
+
+// The value of an operand for a row that holds only some fields: a missing field is null.
+function operandValue(node: Expr, row: Readonly<Record<string, Scalar>>): Scalar | undefined {
+    if ('field' in node) {
+        return row[node.field] ?? null
+    }
+    if ('value' in node) {
+        return node.value
+    }
+    return undefined
+}
+
+// The order of two values of one kind; null when either is null or the kinds differ.
+function compareScalars(a: Scalar | undefined, b: Scalar | undefined): number | null {
+    if (a === null || a === undefined || b === null || b === undefined || typeof a !== typeof b) {
+        return null
+    }
+    return a === b ? 0 : a < b ? -1 : 1
+}
+
+const ORDER_TESTS = {
+    lt: (order: number) => order < 0,
+    lte: (order: number) => order <= 0,
+    gt: (order: number) => order > 0,
+    gte: (order: number) => order >= 0,
+} as const
+
+/**
+ * Evaluates a translated filter for a row of a few fields, as the server does: a comparison with null
+ * is false, and `eq` with null is "is null". It is only for the window ranges and the cursors that the
+ * adapter makes (comparisons of one field with literals); any other node is false.
+ */
+function holds(node: Expr, row: Readonly<Record<string, Scalar>>): boolean {
+    if ('and' in node) return node.and.every((part) => holds(part, row))
+    if ('or' in node) return node.or.some((part) => holds(part, row))
+    if ('not' in node) return !holds(node.not, row)
+    if ('eq' in node) {
+        const [a, b] = node.eq.map((operand) => operandValue(operand, row))
+        return a === null || b === null ? a === b : compareScalars(a, b) === 0
+    }
+    for (const name of ['lt', 'lte', 'gt', 'gte'] as const) {
+        if (name in node) {
+            const operands = (node as Record<typeof name, [Expr, Expr]>)[name]
+            const order = compareScalars(operandValue(operands[0], row), operandValue(operands[1], row))
+            return order !== null && ORDER_TESTS[name](order)
+        }
+    }
+    return false
+}
+
+/** The rows from the start of a term's order through the end value (spec section 6, `window_range`). */
+function windowRange(term: OrderTerm, end: Scalar): Expr {
+    const field: Expr = { field: term.field }
+    const isNull: Expr = { eq: [field, { value: null }] }
+    if (end === null) {
+        return term.nulls === 'first' ? isNull : { and: [] }
+    }
+    const bound: Expr = term.direction === 'asc' ? { lte: [field, { value: end }] } : { gte: [field, { value: end }] }
+    return term.nulls === 'first' ? { or: [isNull, bound] } : bound
 }
 
 // The parts of a TanStack DB PendingMutation that become a write.
@@ -315,6 +494,16 @@ function rowSchema<C extends CollectionHandle>(definition: CompiledCollection): 
 
 interface Subset {
     key: string
+    // The name of the subset's rows in `SubsetRows`: unique, also when a later subset has the same key.
+    owner: string
+    // The translated load; for a cursor load, `base` is its `where` without the cursor and `from` the cursor.
+    query: SubscriptionQuery
+    base: Expr | null
+    from: Expr | null
+    // The window's end from the first snapshot (ordered subsets only).
+    end: WindowEnd | null
+    // The demand has ended (the last unload, or a refusal of its first `sub`).
+    ended: boolean
     refs: number
     unsubscribe: () => void
     ready: Promise<void>
@@ -365,6 +554,12 @@ export function ferrobaseCollection<C extends CollectionHandle>(
         schema: rowSchema<C>(definition),
         getKey: (row) => row.id,
         syncMode: 'on-demand',
+        // Text orders as JavaScript's `<` does, the order that core can page with a cursor and that is
+        // the server's byte order but for open decision 1 (spec section 6, "The adapter"; fact D).
+        defaultStringCollation: { stringSort: 'lexical' },
+        // An order index, so that core moves a window with a cursor page and prints no warning (fact D).
+        autoIndex: 'eager',
+        defaultIndexType: BasicIndex,
         onInsert: persist,
         onUpdate: persist,
         onDelete: persist,
@@ -391,12 +586,50 @@ export function ferrobaseCollection<C extends CollectionHandle>(
                     return Promise.resolve(commit()).then(() => undefined)
                 }
 
+                // Each load that holds a subset, by the exact options object that core gives back to `unloadSubset`.
+                const acquisitions = new Map<LoadSubsetOptions, Subset>()
+                let nextOwner = 1
+
+                // A live window of this collection that holds the whole tie: the same `where`, the first
+                // order term on the tie's field, and the value in its range (after its cursor, at or
+                // before its end). Its end is known only from its first snapshot. The newest one wins.
+                function coveringWindow(tie: { where: Expr | null; field: string; value: Scalar }): Subset | undefined {
+                    const where = JSON.stringify(tie.where)
+                    const row = { [tie.field]: tie.value }
+                    for (const subset of [...subsets.values()].reverse()) {
+                        const first = subset.query.orderBy?.[0]
+                        if (!first || first.field !== tie.field || subset.end === null || subset.failure || JSON.stringify(subset.base) !== where) {
+                            continue
+                        }
+                        const inRange = subset.end === 'open' || holds(windowRange(first, subset.end.value), row)
+                        if (inRange && (subset.from === null || holds(subset.from, row))) {
+                            return subset
+                        }
+                    }
+                    return undefined
+                }
+
                 function loadSubset(loadOptions: LoadSubsetOptions): Promise<void> {
-                    const where = translateWhere(loadOptions.where)
-                    const key = JSON.stringify(where)
+                    let query: SubscriptionQuery
+                    try {
+                        query = translateLoad(loadOptions)
+                    } catch (error) {
+                        return Promise.reject(error)
+                    }
+                    const tie = tieOf(loadOptions)
+                    const covering = tie ? coveringWindow(tie) : undefined
+                    if (covering) {
+                        covering.refs += 1
+                        acquisitions.set(loadOptions, covering)
+                        return covering.ready
+                    }
+                    const owner = String(nextOwner++)
+                    // A refetch asks again: a new server subscription that no other load shares (fact E).
+                    const key = loadOptions.refetch ? `${JSON.stringify(query)}#${owner}` : JSON.stringify(query)
                     const existing = subsets.get(key)
                     if (existing) {
                         existing.refs += 1
+                        acquisitions.set(loadOptions, existing)
                         return existing.ready
                     }
                     let resolveReady: (receipt: Promise<void>) => void = () => {}
@@ -405,22 +638,38 @@ export function ferrobaseCollection<C extends CollectionHandle>(
                         resolveReady = resolve
                         rejectReady = reject
                     })
-                    const subset: Subset = { key, refs: 1, unsubscribe: () => {}, ready, established: false, failure: null }
+                    const subset: Subset = {
+                        key,
+                        owner,
+                        query,
+                        base: translateWhere(loadOptions.where),
+                        from: loadOptions.cursor ? translateWhere(loadOptions.cursor.whereFrom) : null,
+                        end: null,
+                        ended: false,
+                        refs: 1,
+                        unsubscribe: () => {},
+                        ready,
+                        established: false,
+                        failure: null,
+                    }
                     subsets.set(key, subset)
-                    subset.unsubscribe = connection.subscribe(address, where, {
+                    acquisitions.set(loadOptions, subset)
+                    subset.unsubscribe = connection.subscribe(address, query, {
                         // Also runs after a reconnect: a diff, so the list does not flash.
-                        onSnapshot: (rows) => {
+                        onSnapshot: (rows, until) => {
+                            if (!subset.established && query.orderBy) {
+                                subset.end = until ?? 'open'
+                            }
                             subset.established = true
-                            resolveReady(apply(held.applySnapshot(key, rows)))
+                            resolveReady(apply(held.applySnapshot(owner, rows)))
                         },
-                        onInsert: (row) => void apply(held.applyInsert(key, row)),
-                        onUpdate: (row) => void apply(held.applyUpdate(key, row)),
-                        onDelete: (id) => void apply(held.applyDelete(key, id)),
+                        onInsert: (row) => void apply(held.applyInsert(owner, row)),
+                        onUpdate: (row) => void apply(held.applyUpdate(owner, row)),
+                        onDelete: (id) => void apply(held.applyDelete(owner, id)),
                         onError: (error) => {
                             if (!subset.established) {
                                 // A refusal of the first `sub`: the load rejects, and there are no rows.
-                                subsets.delete(key)
-                                void apply(held.release(key))
+                                end(subset)
                                 rejectReady(error)
                                 return
                             }
@@ -435,23 +684,36 @@ export function ferrobaseCollection<C extends CollectionHandle>(
                     return ready
                 }
 
-                function unloadSubset(unloadOptions: LoadSubsetOptions) {
-                    const key = JSON.stringify(translateWhere(unloadOptions.where))
-                    const subset = subsets.get(key)
-                    if (!subset) {
+                // The subset's demand is over: its server subscription ends and its rows leave unless
+                // another subset holds them. Runs once for each subset.
+                function end(subset: Subset) {
+                    if (subset.ended) {
                         return
                     }
-                    subset.refs -= 1
-                    if (subset.refs > 0) {
-                        return
+                    subset.ended = true
+                    if (subsets.get(subset.key) === subset) {
+                        subsets.delete(subset.key)
                     }
-                    subsets.delete(key)
                     subset.unsubscribe()
-                    void apply(held.release(key))
+                    void apply(held.release(subset.owner))
                     // The demand for an ended subscription is gone: its failure leaves the collection's
                     // health. When no failure is left, the `failureReason` clears.
                     if (subset.failure) {
                         reportHealthy(subset.failure)
+                    }
+                }
+
+                // Gives back exactly the reference that the load of these options took. A second call,
+                // and the options of a load that failed before it held a subset, do nothing.
+                function unloadSubset(unloadOptions: LoadSubsetOptions) {
+                    const subset = acquisitions.get(unloadOptions)
+                    if (!subset) {
+                        return
+                    }
+                    acquisitions.delete(unloadOptions)
+                    subset.refs -= 1
+                    if (subset.refs <= 0) {
+                        end(subset)
                     }
                 }
 
@@ -464,6 +726,7 @@ export function ferrobaseCollection<C extends CollectionHandle>(
                             subset.unsubscribe()
                         }
                         subsets.clear()
+                        acquisitions.clear()
                         held.clear()
                     },
                 }

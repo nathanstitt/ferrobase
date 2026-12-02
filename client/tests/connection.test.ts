@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, type MockInstance, vi } from 'vitest'
 import { type Connection, connect, FerrobaseError, type Row } from '../src/index.ts'
+import { type FakeSocket, fakeSockets, ready } from './fake-socket.ts'
 import { note, waitFor } from './helpers.ts'
 import { Gate } from './sockets.ts'
 import { startServer, type TestServer } from './server.ts'
@@ -49,7 +50,7 @@ describe('connection', () => {
         const alice = open('alice')
         const bob = open('bob')
         const { handlers, seen } = collector()
-        alice.subscribe('notes/notes', null, handlers)
+        alice.subscribe('notes/notes', { where: null }, handlers)
         await waitFor(() => seen.snapshots.length === 1, 'the snapshot')
         expect(seen.snapshots[0]).toEqual([])
 
@@ -61,7 +62,7 @@ describe('connection', () => {
     it('write resolves only after the change is in the stream', async () => {
         const alice = open('alice')
         const { handlers, seen } = collector()
-        alice.subscribe('notes/notes', null, handlers)
+        alice.subscribe('notes/notes', { where: null }, handlers)
         await waitFor(() => seen.snapshots.length === 1, 'the snapshot')
 
         await alice.write([{ op: 'insert', collection: 'notes/notes', row: note('n1', 'alice') }])
@@ -88,7 +89,7 @@ describe('connection', () => {
         const alice = open('alice')
         const bob = open('bob')
         const { handlers, seen } = collector()
-        alice.subscribe('notes/notes', null, handlers)
+        alice.subscribe('notes/notes', { where: null }, handlers)
         await waitFor(() => seen.snapshots.length === 1, 'the first snapshot')
         await waitFor(() => bob.status() === 'open', 'bob to be open')
 
@@ -115,7 +116,7 @@ describe('connection', () => {
     it('a subscription to an unknown collection reports the server error', async () => {
         const alice = open('alice')
         let reported: FerrobaseError | null = null
-        alice.subscribe('nope', null, { ...collector().handlers, onError: (error) => (reported = error) })
+        alice.subscribe('nope', { where: null }, { ...collector().handlers, onError: (error) => (reported = error) })
         await waitFor(() => reported !== null, 'the error of the sub')
         expect((reported as FerrobaseError | null)?.code).toBe('unknown_collection')
     })
@@ -125,7 +126,7 @@ describe('connection', () => {
         gate.dropped.add('commit')
         const alice = open('alice', gate)
         const { handlers, seen } = collector()
-        alice.subscribe('notes/notes', null, handlers)
+        alice.subscribe('notes/notes', { where: null }, handlers)
         await waitFor(() => seen.snapshots.length === 1, 'the first snapshot')
 
         let outcome: 'pending' | 'resolved' | 'rejected' = 'pending'
@@ -183,7 +184,7 @@ describe('connection', () => {
         gate.dropped.add('commit')
         const alice = open('alice', gate)
         const { handlers, seen } = collector()
-        const unsubscribe = alice.subscribe('notes/notes', null, handlers)
+        const unsubscribe = alice.subscribe('notes/notes', { where: null }, handlers)
         await waitFor(() => seen.snapshots.length === 1, 'the first snapshot')
 
         let outcome: 'pending' | 'resolved' | 'rejected' = 'pending'
@@ -209,7 +210,7 @@ describe('connection', () => {
         const reported: FerrobaseError[] = []
         const alice = connect({ url: server.wsUrl, userId: 'alice', onProtocolError: (error) => reported.push(error) })
         connections.push(alice)
-        alice.subscribe('notes/notes', null, {
+        alice.subscribe('notes/notes', { where: null }, {
             ...collector().handlers,
             onSnapshot: () => {
                 throw new Error('handler failed')
@@ -233,7 +234,7 @@ describe('connection', () => {
         })
         connections.push(alice)
         let snapshots = 0
-        alice.subscribe('notes/notes', null, {
+        alice.subscribe('notes/notes', { where: null }, {
             ...collector().handlers,
             onSnapshot: () => {
                 snapshots += 1
@@ -290,7 +291,7 @@ describe('connection', () => {
             })
             connections.push(alice)
             let snapshots = 0
-            alice.subscribe('notes/notes', null, {
+            alice.subscribe('notes/notes', { where: null }, {
                 ...collector().handlers,
                 onSnapshot: () => {
                     snapshots += 1
@@ -324,7 +325,7 @@ describe('connection', () => {
             const alice = open('alice')
             const bob = open('bob')
             const { handlers, seen } = collector()
-            alice.subscribe('notes/notes', null, {
+            alice.subscribe('notes/notes', { where: null }, {
                 ...handlers,
                 onInsert: () => {
                     throw new Error('handler failed')
@@ -352,5 +353,83 @@ describe('connection', () => {
         await waitFor(() => mallory.status() === 'closed', 'mallory to be closed')
         await expect(mallory.write([{ op: 'insert', collection: 'notes/notes', row: note('n2', 'mallory') }])).rejects.toSatisfy(isUnknownUser)
         expect(reports.map((error) => error.code)).toEqual(['unknown_user'])
+    })
+})
+
+describe('the window end of an ordered subscription', () => {
+    const connections: Connection[] = []
+
+    afterEach(() => {
+        for (const connection of connections.splice(0)) {
+            connection.close()
+        }
+        vi.useRealTimers()
+    })
+
+    const ORDER = [{ field: 'title', direction: 'asc', nulls: 'first' }] as const
+    const FIRST_BACKOFF_MS = 250
+
+    function openFake() {
+        vi.useFakeTimers()
+        const fakes = fakeSockets()
+        const connection = connect({ url: 'ws://fake/ws', userId: 'alice', webSocketFactory: fakes.factory })
+        connections.push(connection)
+        const socket = (index: number) => {
+            const found = fakes.sockets[index]
+            if (!found) throw new Error(`no socket ${index}`)
+            return found
+        }
+        socket(0).fireOpen()
+        socket(0).receive(ready())
+        return { connection, socket }
+    }
+
+    // Closes the socket and opens the next one after the back-off.
+    function reconnect(socket: (index: number) => FakeSocket, from: number) {
+        socket(from).fireClose()
+        vi.advanceTimersByTime(FIRST_BACKOFF_MS)
+        socket(from + 1).fireOpen()
+        socket(from + 1).receive(ready())
+        return socket(from + 1)
+    }
+
+    const subs = (socket: FakeSocket) => socket.frames().filter((frame) => frame.t === 'sub')
+
+    it('sends orderBy and limit; after the first snapshot it sends the until of that snapshot in place of the limit', () => {
+        const { connection, socket } = openFake()
+        const ends: unknown[] = []
+        connection.subscribe('notes/notes', { where: null, orderBy: [...ORDER], limit: 5 }, { ...collector().handlers, onSnapshot: (_rows, until) => ends.push(until) })
+        const first = subs(socket(0))[0]
+        expect(first).toEqual({ t: 'sub', id: first?.id, collection: 'notes/notes', where: null, orderBy: ORDER, limit: 5 })
+        socket(0).receive({ t: 'snapshot', sub: first?.id, rows: [], seq: 0, until: { value: 'e' } })
+        const second = reconnect(socket, 0)
+        const resent = subs(second)[0]
+        expect(resent).toEqual({ t: 'sub', id: resent?.id, collection: 'notes/notes', where: null, orderBy: ORDER, until: { value: 'e' } })
+        // A later snapshot does not move the stored end.
+        second.receive({ t: 'snapshot', sub: resent?.id, rows: [], seq: 0, until: { value: 'e' } })
+        const third = reconnect(socket, 1)
+        expect(subs(third)[0]).toMatchObject({ until: { value: 'e' } })
+        expect(ends).toEqual([{ value: 'e' }, { value: 'e' }])
+    })
+
+    it('an open window (no until) is sent again with neither limit nor until; a null end is sent as until null', () => {
+        const { connection, socket } = openFake()
+        connection.subscribe('notes/notes', { where: null, orderBy: [...ORDER], limit: 5 }, collector().handlers)
+        connection.subscribe('notes/notes', { where: null, orderBy: [...ORDER], limit: 2 }, collector().handlers)
+        const [open, nullEnd] = subs(socket(0))
+        socket(0).receive({ t: 'snapshot', sub: open?.id, rows: [], seq: 0 })
+        socket(0).receive({ t: 'snapshot', sub: nullEnd?.id, rows: [], seq: 0, until: { value: null } })
+        const [resentOpen, resentNull] = subs(reconnect(socket, 0))
+        expect(resentOpen).toEqual({ t: 'sub', id: resentOpen?.id, collection: 'notes/notes', where: null, orderBy: ORDER })
+        expect(resentNull).toEqual({ t: 'sub', id: resentNull?.id, collection: 'notes/notes', where: null, orderBy: ORDER, until: { value: null } })
+    })
+
+    it('a window with no snapshot yet is sent again with its limit; a sub with no order never sends a limit', () => {
+        const { connection, socket } = openFake()
+        connection.subscribe('notes/notes', { where: null, orderBy: [...ORDER], limit: 5 }, collector().handlers)
+        connection.subscribe('notes/notes', { where: null, limit: 5 }, collector().handlers)
+        const [ordered, plain] = subs(reconnect(socket, 0))
+        expect(ordered).toMatchObject({ orderBy: ORDER, limit: 5 })
+        expect(plain).toEqual({ t: 'sub', id: plain?.id, collection: 'notes/notes', where: null })
     })
 })
