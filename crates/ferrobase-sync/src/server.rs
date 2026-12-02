@@ -1398,23 +1398,21 @@ async fn serve(mut socket: WebSocket, hub: Arc<Hub>, id: u64, _slot: SocketSlot)
         // A connection with no session must send its `hello` within the idle time of its opening, whatever
         // else it sends; after that, the idle time runs from the last frame.
         let deadline = if connection.session.is_none() { opened } else { last_frame } + limits.idle_timeout;
+        // The select below takes a ready frame before the idle time, so a socket that sends frames all the
+        // time and no valid `hello` is closed here.
+        if connection.session.is_none() && tokio::time::Instant::now() >= deadline {
+            tracing::debug!("closing a socket that sent no valid hello in time");
+            close(&mut socket, CLOSE_IDLE, "idle").await;
+            break;
+        }
+        // Biased, in this order: after a long block (a query, a slow send) a frame of the client and the
+        // passed idle time can both be ready, and the frame must win, or a healthy client is closed with 4000.
         let outgoing = tokio::select! {
+            biased;
             () = dropped_by_hub(&mut closed) => {
                 log_dropped(commit_buffer);
                 close(&mut socket, CLOSE_TRY_AGAIN, "fell_behind").await;
                 break;
-            }
-            () = tokio::time::sleep_until(deadline) => {
-                tracing::debug!(idle_ms = u64::try_from(limits.idle_timeout.as_millis()).unwrap_or(u64::MAX), "closing an idle connection");
-                close(&mut socket, CLOSE_IDLE, "idle").await;
-                break;
-            }
-            _ = pings.tick() => {
-                let ping = Message::Ping(axum::body::Bytes::new());
-                if !matches!(tokio::time::timeout(limits.idle_timeout, socket.send(ping)).await, Ok(Ok(()))) {
-                    break;
-                }
-                continue;
             }
             frame = socket.recv() => {
                 last_frame = tokio::time::Instant::now();
@@ -1433,6 +1431,18 @@ async fn serve(mut socket: WebSocket, hub: Arc<Hub>, id: u64, _slot: SocketSlot)
                 }
             }
             Some(commit) = next_commit(&mut commits) => connection.on_commit(&commit).await,
+            _ = pings.tick() => {
+                let ping = Message::Ping(axum::body::Bytes::new());
+                if !matches!(tokio::time::timeout(limits.idle_timeout, socket.send(ping)).await, Ok(Ok(()))) {
+                    break;
+                }
+                continue;
+            }
+            () = tokio::time::sleep_until(deadline) => {
+                tracing::debug!(idle_ms = u64::try_from(limits.idle_timeout.as_millis()).unwrap_or(u64::MAX), "closing an idle connection");
+                close(&mut socket, CLOSE_IDLE, "idle").await;
+                break;
+            }
         };
         if connection.closing {
             break;

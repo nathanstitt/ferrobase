@@ -324,6 +324,26 @@ async fn a_client_that_sends_pings_or_answers_pings_stays() {
 }
 
 #[tokio::test]
+async fn a_frame_that_waited_while_the_connection_was_busy_counts_before_the_idle_time() {
+    // The connection's task is busy with a `sub` that waits for a permit for longer than the idle time; the
+    // client sends a ping meanwhile. When the task is free, the frame and the passed idle time are both
+    // ready: the frame must win, every time.
+    let limits = Limits { idle_timeout: Duration::from_millis(300), sub_queries: 1, ..Limits::default() };
+    let server = serve(limits).await;
+    for round in 0..20 {
+        let mut client = Client::connect(server.port, "alice").await;
+        let held = server.hub.hold_sub_permits().await;
+        client.send(json!({"t": "sub", "id": "s", "collection": "notes/notes", "where": null})).await;
+        until("the sub waits", || server.hub.sub_queries().waiting == 1).await;
+        client.send(json!({"t": "ping"})).await;
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        drop(held);
+        assert_eq!(client.next().await["t"], "snapshot", "round {round}");
+        assert_eq!(client.next().await, json!({"t": "pong"}), "round {round}: the connection was closed as idle");
+    }
+}
+
+#[tokio::test]
 async fn a_socket_with_no_valid_hello_is_closed_by_the_idle_time_also_when_it_sends_frames() {
     let limits = Limits { idle_timeout: Duration::from_millis(300), ..Limits::default() };
     let server = serve(limits).await;

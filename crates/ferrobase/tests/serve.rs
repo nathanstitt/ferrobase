@@ -77,6 +77,18 @@ fn serve_names_a_missing_app_directory() {
     );
 }
 
+#[test]
+fn serve_refuses_keepalive_times_below_100_ms_or_a_ping_interval_not_below_the_idle_time() {
+    let data = tempfile::tempdir().unwrap();
+    let data = data.path().to_str().unwrap();
+    let base = ["serve", "--app", EXAMPLE, "--data", data, "--port", "0", "--insecure-dev-auth"];
+    let with = |more: &[&'static str]| -> Vec<&str> { base.iter().copied().chain(more.iter().copied()).collect() };
+    fails_with(&with(&["--ping-interval-ms", "99"]), "--ping-interval-ms");
+    fails_with(&with(&["--idle-timeout-ms", "99"]), "--idle-timeout-ms");
+    fails_with(&with(&["--ping-interval-ms", "500", "--idle-timeout-ms", "500"]), "below the idle time");
+    fails_with(&with(&["--ping-interval-ms", "80000"]), "below the idle time");
+}
+
 /// Writes each migration of the package in `package` again with the table name `from` replaced by `to`.
 fn rename_tables(package: &Path, from: &str, to: &str) {
     for entry in std::fs::read_dir(package.join("migrations")).unwrap() {

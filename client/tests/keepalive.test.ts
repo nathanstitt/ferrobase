@@ -199,6 +199,24 @@ describe('keepalive and close codes', () => {
         expect(reports).toEqual([])
     })
 
+    it('too_many_connections with close 1013 is reported once over many back-off attempts, and again after a ready', () => {
+        const { socket } = openFake({ ready: false })
+        for (let index = 0; index < 4; index += 1) {
+            socket(index).receive({ t: 'error', code: 'too_many_connections', message: 'a user holds at most 32 connections' })
+            socket(index).fireClose(1013)
+            vi.advanceTimersByTime(20_000)
+            socket(index + 1).fireOpen()
+        }
+        expect(reports.map((error) => error.code)).toEqual(['too_many_connections'])
+        // A ready ends the episode: a later refusal is a new one, and is reported.
+        socket(4).receive(ready())
+        socket(4).fireClose(1006)
+        vi.advanceTimersByTime(20_000)
+        socket(5).fireOpen()
+        socket(5).receive({ t: 'error', code: 'too_many_connections', message: 'a user holds at most 32 connections' })
+        expect(reports.map((error) => error.code)).toEqual(['too_many_connections', 'too_many_connections'])
+    })
+
     describe('a frame that is too large', () => {
         const bigRow = (bytes: number): Row => ({ id: 'n1', title: 'x'.repeat(bytes) })
 

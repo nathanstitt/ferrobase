@@ -205,6 +205,9 @@ export function connect(options: ConnectOptions): Connection {
     let settledSeq = 0
     // The `session` of the last `ready`: the next `hello` sends it as `resume`.
     let lastSession: string | null = null
+    // `too_many_connections` was reported since the last `ready`: each back-off attempt gets it again,
+    // and the app learns of it once for each episode.
+    let reportedTooManyConnections = false
     const subs = new Map<number, Subscription>()
     const subByWireId = new Map<string, Subscription>()
     const writes = new Map<string, PendingWrite>()
@@ -601,6 +604,7 @@ export function connect(options: ConnectOptions): Connection {
                 isReady = true
                 state = 'open'
                 attempt = 0
+                reportedTooManyConnections = false
                 for (const sub of subs.values()) {
                     // Another session (database, schema, user or role): the old numbers mean nothing
                     // here, also on a later socket that resumes this new session.
@@ -761,6 +765,13 @@ export function connect(options: ConnectOptions): Connection {
             unanswered.delete(message.id)
             write.reject(error)
             return
+        }
+        // The server closes with 1013 after it, and the client tries again with its back-off.
+        if (message.code === 'too_many_connections') {
+            if (reportedTooManyConnections) {
+                return
+            }
+            reportedTooManyConnections = true
         }
         report(error)
     }

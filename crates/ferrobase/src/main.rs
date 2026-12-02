@@ -274,6 +274,28 @@ fn init_tracing(default: &str) {
         .init();
 }
 
+/// The shortest keepalive time that `serve` takes: a smaller one closes healthy connections.
+const MIN_KEEPALIVE: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Refuses keepalive times that close healthy connections: either time below [`MIN_KEEPALIVE`], or a
+/// ping interval that is not below the idle time (a client that only answers pings would be closed).
+fn check_keepalive(ping_interval: std::time::Duration, idle_timeout: std::time::Duration) -> anyhow::Result<()> {
+    if ping_interval < MIN_KEEPALIVE {
+        bail!("--ping-interval-ms must be at least {} ms", MIN_KEEPALIVE.as_millis());
+    }
+    if idle_timeout < MIN_KEEPALIVE {
+        bail!("--idle-timeout-ms must be at least {} ms", MIN_KEEPALIVE.as_millis());
+    }
+    if ping_interval >= idle_timeout {
+        bail!(
+            "the ping interval ({} ms, --ping-interval-ms) must be below the idle time ({} ms, --idle-timeout-ms)",
+            ping_interval.as_millis(),
+            idle_timeout.as_millis()
+        );
+    }
+    Ok(())
+}
+
 /// The value of `--allow-origin`: an origin, as `AllowedOrigin::parse` reads it.
 fn parse_origin(text: &str) -> Result<AllowedOrigin, String> {
     AllowedOrigin::parse(text).map_err(|failure| failure.to_string())
@@ -370,12 +392,15 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
             let days = |count: u32| std::time::Duration::from_secs(u64::from(count) * 24 * 3600);
             let retention = ferrobase::Retention { tombstones: days(tombstone_retention_days), write_keys: days(write_key_retention_days) };
             let defaults = ferrobase::SyncSettings::default();
+            let ping_interval = ping_interval_ms.map_or(defaults.ping_interval, std::time::Duration::from_millis);
+            let idle_timeout = idle_timeout_ms.map_or(defaults.idle_timeout, std::time::Duration::from_millis);
+            check_keepalive(ping_interval, idle_timeout)?;
             let sync = ferrobase::SyncSettings {
                 max_connections: usize::try_from(max_connections)?,
                 max_connections_per_user: usize::try_from(max_connections_per_user)?,
                 allowed_origins: allow_origin,
-                ping_interval: ping_interval_ms.map_or(defaults.ping_interval, std::time::Duration::from_millis),
-                idle_timeout: idle_timeout_ms.map_or(defaults.idle_timeout, std::time::Duration::from_millis),
+                ping_interval,
+                idle_timeout,
             };
             let settings = ferrobase::Settings { retention, sync };
             ferrobase::serve(&app, &data, port, &dev_user, source_maps, prebuilt.as_deref(), settings).await.map(done)
