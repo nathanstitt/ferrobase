@@ -69,10 +69,12 @@ struct Behaviour {
     calls: AtomicUsize,
     /// While set, a row with the title "slow" times out.
     slow_times_out: AtomicBool,
+    /// While set, a row with the title "flaky" makes the hook panic.
+    flaky_panics: AtomicBool,
 }
 
-/// A hook that counts its calls. A title "reject" is refused, "panic" panics, and "slow" times out
-/// while `slow_times_out` is set.
+/// A hook that counts its calls. A title "reject" is refused, "panic" panics, "slow" times out
+/// while `slow_times_out` is set, and "flaky" panics while `flaky_panics` is set.
 struct CountingHooks(Arc<Behaviour>);
 
 impl Hooks for CountingHooks {
@@ -82,6 +84,7 @@ impl Hooks for CountingHooks {
             Some(Value::Text(title)) if title == "reject" => Err(HookError::Rejected("no".into())),
             Some(Value::Text(title)) if title == "panic" => panic!("the hook broke"),
             Some(Value::Text(title)) if title == "slow" && self.0.slow_times_out.load(Ordering::SeqCst) => Err(HookError::Timeout),
+            Some(Value::Text(title)) if title == "flaky" && self.0.flaky_panics.load(Ordering::SeqCst) => panic!("the hook broke once"),
             _ => Ok(row),
         }
     }
@@ -190,7 +193,6 @@ fn a_decided_refusal_is_stored_and_returned_again_with_no_run() {
         ("rule_denied", vec![insert("locked", &[("id", text("l1")), ("title", text("x"))])]),
         ("invalid_row", vec![insert("parents", &[("id", text("p9"))])]),
         ("hook_rejected", vec![parent("p8", "reject")]),
-        ("hook_rejected", vec![parent("p7", "panic")]),
         ("not_found", vec![missing]),
         ("conflict", vec![parent("taken", "again")]),
         ("unknown_collection", vec![unknown]),
@@ -267,13 +269,32 @@ fn a_batch_that_fails_on_its_last_op_stores_no_key_and_no_row_and_a_later_write_
     assert_eq!((parents(&f.db), stored_keys(&f.db)), (3, 1));
 }
 
+/// A hook panic is not a decision about the payload: the code is `hook_rejected`, but the batch
+/// stores no key and no row, and a later write with that key runs.
+#[test]
+fn a_batch_whose_hook_panics_stores_no_key_and_no_row_and_a_later_write_with_the_key_runs() {
+    let f = fixture();
+    let alice = user("alice");
+    let k = key("0123456789abcdef");
+    f.behaviour.flaky_panics.store(true, Ordering::SeqCst);
+    let ops = vec![parent("p1", "a"), parent("p2", "flaky")];
+    let error = f.db.write_keyed(&alice, &k, ops.clone()).unwrap_err();
+    assert_eq!(error.code(), "hook_rejected", "{error}");
+    assert!(!matches!(error, WriteError::Stored { .. }), "{error:?}");
+    assert_eq!((parents(&f.db), stored_keys(&f.db), f.db.seq().unwrap()), (0, 0, 0));
+    f.behaviour.flaky_panics.store(false, Ordering::SeqCst);
+    assert_eq!(f.db.write_keyed(&alice, &k, ops.clone()).unwrap(), 1);
+    assert_eq!((parents(&f.db), stored_keys(&f.db)), (2, 1));
+    assert_eq!(f.db.write_keyed(&alice, &k, ops).unwrap(), 1, "the stored answer");
+}
+
 #[test]
 fn a_decided_refusal_leaves_no_row_of_its_batch() {
     let f = fixture();
     let alice = user("alice");
     let k = key("0123456789abcdef");
-    // The panic comes on the last op: the earlier rows roll back, and only the refusal is stored.
-    let error = f.db.write_keyed(&alice, &k, vec![parent("p1", "a"), parent("p2", "panic")]).unwrap_err();
+    // The refusal comes on the last op: the earlier rows roll back, and only the refusal is stored.
+    let error = f.db.write_keyed(&alice, &k, vec![parent("p1", "a"), parent("p2", "reject")]).unwrap_err();
     assert_eq!(error.code(), "hook_rejected");
     assert_eq!((parents(&f.db), stored_keys(&f.db), f.db.seq().unwrap()), (0, 1, 0));
 }

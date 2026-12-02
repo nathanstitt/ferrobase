@@ -331,9 +331,13 @@ pub enum WriteError {
         /// What is wrong with the row.
         message: String,
     },
-    /// A hook refused the row, or panicked.
+    /// A hook refused the row.
     #[error("{0}")]
     HookRejected(String),
+    /// A hook panicked. Its code is `hook_rejected`, but it is not a decision about the payload: the
+    /// writer does not store it with a write key, so a retry runs the batch again.
+    #[error("{0}")]
+    HookPanicked(String),
     /// A hook ran past its time limit.
     #[error("a hook took too long")]
     HookTimeout,
@@ -385,7 +389,7 @@ impl WriteError {
             WriteError::UnknownCollection(_) => "unknown_collection",
             WriteError::RuleDenied { .. } | WriteError::FieldDenied { .. } => "rule_denied",
             WriteError::InvalidRow { .. } => "invalid_row",
-            WriteError::HookRejected(_) => "hook_rejected",
+            WriteError::HookRejected(_) | WriteError::HookPanicked(_) => "hook_rejected",
             WriteError::HookTimeout => "hook_timeout",
             WriteError::NotFound { .. } => "not_found",
             WriteError::Conflict { .. } | WriteError::Referenced { .. } => "conflict",
@@ -396,10 +400,17 @@ impl WriteError {
     }
 
     /// Whether the refusal is a decision about this payload, which a retry would get again: the
-    /// writer stores it with the write key. `storage` and `hook_timeout` can pass on a retry, and
-    /// `key_reused` and a stored answer are not new refusals, so none of them is stored.
+    /// writer stores it with the write key. `storage`, `hook_timeout` and a hook panic can pass on a
+    /// retry, and `key_reused` and a stored answer are not new refusals, so none of them is stored.
     fn is_decided(&self) -> bool {
-        !matches!(self, WriteError::Storage(_) | WriteError::HookTimeout | WriteError::KeyReused | WriteError::Stored { .. })
+        !matches!(
+            self,
+            WriteError::Storage(_)
+                | WriteError::HookTimeout
+                | WriteError::HookPanicked(_)
+                | WriteError::KeyReused
+                | WriteError::Stored { .. }
+        )
     }
 }
 
@@ -520,7 +531,7 @@ fn run_hook(call: impl FnOnce() -> Result<Row, HookError>) -> Result<Row, WriteE
         Err(payload) => {
             let message = panic_message(payload);
             tracing::error!(panic = %message, "a hook panicked; its batch fails");
-            Err(WriteError::HookRejected(format!("the hook panicked: {message}")))
+            Err(WriteError::HookPanicked(format!("the hook panicked: {message}")))
         }
     }
 }
