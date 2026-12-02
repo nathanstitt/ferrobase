@@ -36,6 +36,12 @@ export interface SubscriptionHandlers {
      * subscription (spec section 6), when it has one.
      */
     onSnapshot(rows: Row[], until?: UntilValue): void
+    /**
+     * After a reconnect, what changed since the last sequence number that the subscription applied
+     * (spec section 8): upsert each row of `rows`, and remove each id of `deletes` that the subscription
+     * holds. An id that it does not hold is nothing. The store must take both in one commit.
+     */
+    onDelta(rows: Row[], deletes: string[]): void
     onInsert(row: Row): void
     onUpdate(row: Row): void
     onDelete(id: string): void
@@ -94,6 +100,8 @@ export interface ConnectOptions {
     onProtocolError?(error: FerrobaseError): void
     /** Makes the socket. A test seam, to control the order of frames and of closes. */
     webSocketFactory?: (url: string) => WebSocket
+    /** A number from 0 (included) to 1 (not included) for the jitter of each back-off. `Math.random` when left out. A test seam. */
+    random?: () => number
 }
 
 interface Subscription {
@@ -106,6 +114,18 @@ interface Subscription {
     wireId: string | null
     // Its first snapshot has come (on any socket): an error that ends it then is always reported.
     established: boolean
+    // INVARIANT: the store holds every row of this subscription as of `appliedSeq`, with every change
+    // of every commit at or below it applied (null: no such number is known, so the next `sub` asks
+    // for a snapshot). It is set from the `seq` of a `snapshot` or `delta` after its handler returned,
+    // and the handler writes its rows to the store before it returns. Then each `commit` frame raises
+    // it, but only while `answered` is true: the server sends the `change` frames of a commit before
+    // its `commit` frame, so at that frame every change of the commit has gone through the handlers.
+    // A socket that closes between the `change` frames of a commit and its `commit` frame leaves it at
+    // the last complete commit. A handler that throws sets it to null. A number that is too high would
+    // make the next delta skip changes for ever; one that is too low only repeats some rows.
+    appliedSeq: number | null
+    // The answer to the `sub` on the current socket (a `snapshot` or a `delta`) has come.
+    answered: boolean
 }
 
 interface PendingWrite {
@@ -126,16 +146,27 @@ interface PendingWrite {
     reject(error: FerrobaseError): void
 }
 
-const RECONNECT_DELAYS_MS = [250, 500, 1000]
+/**
+ * The waits before each new attempt to connect, in ms, after a close or a failed attempt (spec section
+ * 10). The last one repeats. A `ready` starts the list again. Each wait gets a random jitter of
+ * ±{@link RECONNECT_JITTER}, so that the clients of a restarted server do not all connect at once.
+ */
+export const RECONNECT_DELAYS_MS: readonly number[] = [250, 500, 1000, 2000, 5000, 10_000]
+
+/** The jitter of each back-off: a wait is its value in {@link RECONNECT_DELAYS_MS}, times 0.8 to 1.2. */
+export const RECONNECT_JITTER = 0.2
 
 export function connect(options: ConnectOptions): Connection {
     let socket: WebSocket | null = null
     let state: ConnectionStatus = 'connecting'
     let isReady = false
+    // The `ready` of the current socket had `resumed: true`: its `sub` frames can carry `since`.
+    let resumed = false
     let stopped = false
     let attempt = 0
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null
     const maxWriteWaitMs = options.maxWriteWaitMs ?? MAX_WRITE_WAIT_MS
+    const random = options.random ?? Math.random
     // Set when the server refused the user or the protocol version for good: retrying cannot help, so the connection never reopens.
     let permanentFailure: FerrobaseError | null = null
     // Never reused for the lifetime of the connection, also across sockets.
@@ -165,19 +196,27 @@ export function connect(options: ConnectOptions): Connection {
     }
 
     // The `sub` of a subscription: the order and the limit, or after the first snapshot its window end.
+    // On a resumed socket, a subscription with a known number adds `since` (spec section 8). An absent
+    // field is left out: the server refuses an explicit null.
     function subMessage(wireId: string, sub: Subscription): ClientMessage {
         const { where, orderBy, limit } = sub.query
-        if (orderBy === undefined) {
-            return { t: 'sub', id: wireId, collection: sub.collection, where }
+        const message: ClientMessage & { t: 'sub' } = { t: 'sub', id: wireId, collection: sub.collection, where }
+        if (orderBy !== undefined) {
+            message.orderBy = orderBy
+            if (sub.end === null) {
+                if (limit !== undefined) {
+                    message.limit = limit
+                }
+            } else if (sub.end !== 'open') {
+                message.until = sub.end
+            }
         }
-        if (sub.end === null) {
-            return limit === undefined
-                ? { t: 'sub', id: wireId, collection: sub.collection, where, orderBy }
-                : { t: 'sub', id: wireId, collection: sub.collection, where, orderBy, limit }
+        // A window whose end is not known yet sends its `limit`; the server answers a `limit` with
+        // `since` by a snapshot, so it gets no `since`. Such a window has no number either.
+        if (resumed && sub.appliedSeq !== null && message.limit === undefined) {
+            message.since = sub.appliedSeq
         }
-        return sub.end === 'open'
-            ? { t: 'sub', id: wireId, collection: sub.collection, where, orderBy }
-            : { t: 'sub', id: wireId, collection: sub.collection, where, orderBy, until: sub.end }
+        return message
     }
 
     function sendWrite(wireId: string, write: PendingWrite) {
@@ -287,12 +326,23 @@ export function connect(options: ConnectOptions): Connection {
     }
 
     // A handler is the caller's code: its failure must not stop the message loop or the bookkeeping.
-    function callHandler(call: () => void) {
+    // Returns false when it threw.
+    function callHandler(call: () => void): boolean {
         try {
             call()
+            return true
         } catch (cause) {
             const detail = cause instanceof Error ? cause.message : String(cause)
             report(new FerrobaseError('handler_failed', `A subscription handler threw: ${detail}`))
+            return false
+        }
+    }
+
+    // A row handler of a subscription. When it throws, the store may not hold the subscription's rows:
+    // it has no number any more, and its next `sub` asks for a snapshot.
+    function callRowHandler(sub: Subscription, call: () => void) {
+        if (!callHandler(call)) {
+            sub.appliedSeq = null
         }
     }
 
@@ -347,8 +397,10 @@ export function connect(options: ConnectOptions): Connection {
         socket = null
         isReady = false
         subByWireId.clear()
+        // Each subscription keeps its rows and its `appliedSeq` for the next socket.
         for (const sub of subs.values()) {
             sub.wireId = null
+            sub.answered = false
         }
         awaitedSnapshots.clear()
         if (stopped) {
@@ -358,7 +410,8 @@ export function connect(options: ConnectOptions): Connection {
         }
         holdWritesOnClose()
         state = 'closed'
-        const delay = RECONNECT_DELAYS_MS[Math.min(attempt, RECONNECT_DELAYS_MS.length - 1)]
+        const base = RECONNECT_DELAYS_MS[Math.min(attempt, RECONNECT_DELAYS_MS.length - 1)] ?? 0
+        const delay = Math.round(base * (1 - RECONNECT_JITTER + 2 * RECONNECT_JITTER * random()))
         attempt += 1
         reconnectTimer = setTimeout(() => {
             reconnectTimer = null
@@ -383,10 +436,16 @@ export function connect(options: ConnectOptions): Connection {
                 // A restarted server can have a lower number; this is the new base.
                 settledSeq = message.seq
                 lastSession = message.session
+                resumed = message.resumed
                 isReady = true
                 state = 'open'
                 attempt = 0
                 for (const sub of subs.values()) {
+                    // Another session (database, schema, user or role): the old numbers mean nothing
+                    // here, also on a later socket that resumes this new session.
+                    if (!resumed) {
+                        sub.appliedSeq = null
+                    }
                     sendSub(sub)
                 }
                 // Every write without an answer goes out again, with its key, in the order that the
@@ -406,7 +465,18 @@ export function connect(options: ConnectOptions): Connection {
                         sub.end = message.until ?? 'open'
                     }
                     sub.established = true
-                    callHandler(() => sub.handlers.onSnapshot(message.rows, message.until))
+                    sub.answered = true
+                    // The rows replace the subscription's rows: the number is the snapshot's.
+                    sub.appliedSeq = callHandler(() => sub.handlers.onSnapshot(message.rows, message.until)) ? message.seq : null
+                    snapshotNoLongerAwaited(message.sub)
+                }
+                break
+            }
+            case 'delta': {
+                const sub = subByWireId.get(message.sub)
+                if (sub) {
+                    sub.answered = true
+                    sub.appliedSeq = callHandler(() => sub.handlers.onDelta(message.rows, message.deletes)) ? message.seq : null
                     snapshotNoLongerAwaited(message.sub)
                 }
                 break
@@ -417,16 +487,22 @@ export function connect(options: ConnectOptions): Connection {
                     break
                 }
                 if (message.event === 'insert') {
-                    callHandler(() => sub.handlers.onInsert(message.row))
+                    callRowHandler(sub, () => sub.handlers.onInsert(message.row))
                 } else if (message.event === 'update') {
-                    callHandler(() => sub.handlers.onUpdate(message.row))
+                    callRowHandler(sub, () => sub.handlers.onUpdate(message.row))
                 } else {
-                    callHandler(() => sub.handlers.onDelete(message.id))
+                    callRowHandler(sub, () => sub.handlers.onDelete(message.id))
                 }
                 break
             }
             case 'commit':
                 settledSeq = Math.max(settledSeq, message.seq)
+                // Every change of this commit came before this frame (see `Subscription.appliedSeq`).
+                for (const sub of subs.values()) {
+                    if (sub.answered && sub.appliedSeq !== null) {
+                        sub.appliedSeq = Math.max(sub.appliedSeq, message.seq)
+                    }
+                }
                 settleWrites()
                 break
             case 'writeResult': {
@@ -548,7 +624,7 @@ export function connect(options: ConnectOptions): Connection {
                 return () => {}
             }
             const key = nextId++
-            const sub: Subscription = { collection, query, end: null, handlers, wireId: null, established: false }
+            const sub: Subscription = { collection, query, end: null, handlers, wireId: null, established: false, appliedSeq: null, answered: false }
             subs.set(key, sub)
             if (isReady) {
                 sendSub(sub)

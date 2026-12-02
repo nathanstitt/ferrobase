@@ -1,5 +1,5 @@
 import { and, BasicIndex, createCollection, createLiveQueryCollection, eq, gt, gte, IR, inArray, type LoadSubsetOptions, lt, lte, not, or, upper } from '@tanstack/db'
-import { afterEach, beforeEach, describe, expect, expectTypeOf, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest'
 import schema from '../../example/packages/notes/schema.ts'
 import { type Connection, connect, type Expr, ferrobaseCollection, FerrobaseError, type FerrobaseRow, tieOf, translateLoad, translateWhere, type WriteOp } from '../src/index.ts'
 import { collection, coreSchema, defineSchema, type InferInsert, json } from '../src/schema.ts'
@@ -945,6 +945,160 @@ describe('ordered loads on a fake socket', () => {
         expect(cursor?.limit).toBe(1)
         socket.receive({ t: 'snapshot', sub: cursor?.id, rows: [titleRow('n-f', 'f')], seq: 2, until: { value: 'f' } })
         await waitFor(() => titlesOf(third) === 'a b d e f', `the third query to show "a b d e f" (it shows "${titlesOf(third)}")`)
+    })
+
+    describe('after a reconnect', () => {
+        const SESSION = 'a'.repeat(32)
+
+        afterEach(() => {
+            vi.useRealTimers()
+        })
+
+        // The adapter's `sync` with every call to the store in one log, on a connection whose sockets the
+        // test opens. Back-off jitter is 0.5: each back-off is its list value.
+        function reconnectable() {
+            vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+            const fakes = fakeSockets()
+            const connection = connect({ url: 'ws://fake/ws', userId: 'alice', webSocketFactory: fakes.factory, random: () => 0.5 })
+            connections.push(connection)
+            const socket = (index: number) => {
+                const found = fakes.sockets[index]
+                if (!found) throw new Error(`no socket ${index}`)
+                return found
+            }
+            socket(0).fireOpen()
+            socket(0).receive(ready(0, SESSION))
+            const log: unknown[] = []
+            const errors: { reported: unknown[]; healthy: unknown[] } = { reported: [], healthy: [] }
+            const params = {
+                begin: () => log.push('begin'),
+                write: (message: { type: string; key?: string; value?: { id: string } }) => log.push(`${message.type} ${message.key ?? message.value?.id}`),
+                commit: () => {
+                    log.push('commit')
+                    return true
+                },
+                markReady: () => {},
+                reportError: (error: unknown) => errors.reported.push(error),
+                reportHealthy: (error: unknown) => errors.healthy.push(error),
+            } as unknown as SyncParams
+            const result = ferrobaseCollection({ connection, package: 'notes', collection: schema.notes }).sync.sync(params)
+            if (typeof result !== 'object' || result === null || !result.loadSubset || !result.unloadSubset) throw new Error('the adapter returns no loadSubset')
+            const { loadSubset, unloadSubset } = result
+            const subsOn = (index: number) => socket(index).frames().filter((frame) => frame.t === 'sub') as unknown as { id: string; where: Expr | null; limit?: number; until?: unknown; since?: number }[]
+            const load = (options: LoadSubsetOptions) => {
+                const outcome = loadSubset(options)
+                if (outcome === true) throw new Error('loadSubset returned true')
+                return outcome
+            }
+            // Closes socket `from` and answers the hello of the next one.
+            const reconnect = (from: number, resumed = true, seq = 10) => {
+                socket(from).fireClose()
+                vi.advanceTimersByTime(250)
+                socket(from + 1).fireOpen()
+                socket(from + 1).receive(ready(seq, SESSION, resumed))
+                return socket(from + 1)
+            }
+            return { socket, load, unload: unloadSubset, subsOn, reconnect, log, errors }
+        }
+
+        const owned = (id: string, owner: string, isPrivate = false) => ({ id, title: id, private: isPrivate, owner, _version: 1 })
+
+        it('a delta is one begin and commit: its rows upsert, a deleted id leaves only when no other subset holds it', async () => {
+            const a = reconnectable()
+            const publicLoad: LoadSubsetOptions = { where: fn('eq', ref('private'), val(false)) }
+            const aliceLoad: LoadSubsetOptions = { where: fn('eq', ref('owner'), val('alice')) }
+            const loadedPublic = a.load(publicLoad)
+            const loadedAlice = a.load(aliceLoad)
+            const [publicSub, aliceSub] = a.subsOn(0)
+            // n1 is in both subsets; n2 only in the public one; n3 only in alice's.
+            a.socket(0).receive({ t: 'snapshot', sub: publicSub?.id, rows: [owned('n1', 'alice'), owned('n2', 'bob')], seq: 2 })
+            a.socket(0).receive({ t: 'snapshot', sub: aliceSub?.id, rows: [owned('n1', 'alice'), owned('n3', 'alice', true)], seq: 2 })
+            await Promise.all([loadedPublic, loadedAlice])
+            a.log.length = 0
+
+            const second = a.reconnect(0)
+            const [publicAgain, aliceAgain] = a.subsOn(1)
+            expect([publicAgain?.since, aliceAgain?.since]).toEqual([2, 2])
+            // n1 became private while the client was away: it leaves the public subset, and stays for alice.
+            second.receive({ t: 'delta', sub: publicAgain?.id, since: 2, seq: 5, rows: [owned('n2', 'bob'), owned('n4', 'bob')], deletes: ['n1', 'n3', 'n9'] })
+            expect(a.log).toEqual(['begin', 'update n2', 'insert n4', 'commit'])
+            a.log.length = 0
+            second.receive({ t: 'delta', sub: aliceAgain?.id, since: 2, seq: 5, rows: [owned('n1', 'alice', true)], deletes: ['n3'] })
+            expect(a.log).toEqual(['begin', 'update n1', 'delete n3', 'commit'])
+            a.log.length = 0
+            // n1 now belongs to alice's subset only: its release removes it.
+            a.unload(aliceLoad)
+            expect(a.log).toEqual(['begin', 'delete n1', 'commit'])
+        })
+
+        it('a load whose first snapshot was pending when the socket closed resolves after the answer on the new socket', async () => {
+            const a = reconnectable()
+            let done = false
+            const loaded = a.load({}).then(() => (done = true))
+            const second = a.reconnect(0)
+            const again = a.subsOn(1)[0]
+            // It never had an answer: no since.
+            expect(again).not.toHaveProperty('since')
+            await Promise.resolve()
+            expect(done).toBe(false)
+            second.receive({ t: 'snapshot', sub: again?.id, rows: [owned('n1', 'alice')], seq: 10 })
+            await loaded
+            expect(a.log).toEqual(['begin', 'insert n1', 'commit'])
+        })
+
+        it('a permanent failure rejects every load whose first snapshot is pending, also one made while the socket was down', async () => {
+            const a = reconnectable()
+            const pendingLoad = a.load({})
+            const pendingRejection = expect(pendingLoad).rejects.toSatisfy((error: unknown) => error instanceof FerrobaseError && error.code === 'unsupported_protocol')
+            a.socket(0).fireClose()
+            const downLoad = a.load({ where: fn('eq', ref('owner'), val('alice')) })
+            const downRejection = expect(downLoad).rejects.toSatisfy((error: unknown) => error instanceof FerrobaseError && error.code === 'unsupported_protocol')
+            vi.advanceTimersByTime(250)
+            a.socket(1).fireOpen()
+            a.socket(1).receive({ t: 'error', code: 'unsupported_protocol', message: 'this server speaks protocol 2 to 2', supported: { min: 2, max: 2 } })
+            await pendingRejection
+            await downRejection
+        })
+
+        it('a window keeps its until across a reconnect, and its tie loads stay covered: no sub for them, and the tie keeps its reference', async () => {
+            const a = reconnectable()
+            const windowLoad: LoadSubsetOptions = { orderBy: [term('title', 'asc', 'first', 'lexical')], limit: 5, offset: 0 }
+            const loaded = a.load(windowLoad)
+            const sub = a.subsOn(0)[0]
+            a.socket(0).receive({ t: 'snapshot', sub: sub?.id, rows: [owned('a', 'alice'), owned('e', 'alice')], seq: 3, until: { value: 'e' } })
+            await loaded
+            const tieLoad: LoadSubsetOptions = { where: fn('eq', ref('title'), val('e')) }
+            await a.load(tieLoad)
+            const second = a.reconnect(0)
+            const again = a.subsOn(1)
+            expect(again).toHaveLength(1)
+            expect(again[0]).toEqual({ t: 'sub', id: again[0]?.id, collection: 'notes/notes', where: null, orderBy: [{ field: 'title', direction: 'asc', nulls: 'first' }], until: { value: 'e' }, since: 3 })
+            second.receive({ t: 'delta', sub: again[0]?.id, since: 3, seq: 10, rows: [], deletes: [] })
+            // A new tie load inside the range is still covered by the window.
+            await a.load({ where: fn('eq', ref('title'), val('c')) })
+            expect(a.subsOn(1)).toHaveLength(1)
+            // The window ends only when the tie gives its reference back too.
+            a.unload(windowLoad)
+            expect(second.frames().filter((frame) => frame.t === 'unsub')).toEqual([])
+        })
+
+        it('a resumed sub that the server refuses shows in the health as an error, the rows stay, and the end of the demand clears it', async () => {
+            const a = reconnectable()
+            const plain: LoadSubsetOptions = {}
+            const loaded = a.load(plain)
+            a.socket(0).receive({ t: 'snapshot', sub: a.subsOn(0)[0]?.id, rows: [owned('n1', 'alice')], seq: 3 })
+            await loaded
+            a.log.length = 0
+            const second = a.reconnect(0)
+            const again = a.subsOn(1)[0]
+            expect(again?.since).toBe(3)
+            second.receive({ t: 'error', code: 'too_many_subscriptions', message: 'a connection holds at most 100 subscriptions', id: again?.id })
+            expect(a.errors.reported.map((error) => (error instanceof FerrobaseError ? error.code : error))).toEqual(['too_many_subscriptions'])
+            expect(a.log).toEqual([])
+            a.unload(plain)
+            expect(a.errors.healthy).toEqual(a.errors.reported)
+            expect(a.log).toEqual(['begin', 'delete n1', 'commit'])
+        })
     })
 
     it('the collection options ask core for lexical text order and an eager BasicIndex', () => {

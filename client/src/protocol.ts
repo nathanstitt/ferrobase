@@ -65,9 +65,11 @@ export type ClientMessage =
      * `orderBy` (1 to 3 terms) makes the sub ordered: its rows are a window. `limit` (1 to 1000) sets the
      * window's end to the first-term value of the limit-th row; `until` gives that end, after the
      * first snapshot. Both need `orderBy`, and a sub has at most one of them. With neither, an ordered
-     * sub is an open window: every matching row.
+     * sub is an open window: every matching row. `since` (only after a `ready` with `resumed: true`) is
+     * the last sequence number that the client applied for the subscription: the server answers with a
+     * `delta` from it, or with a `snapshot`. A sub with `since` sends `until` (or neither), never `limit`.
      */
-    | { t: 'sub'; id: string; collection: string; where: Expr | null; orderBy?: OrderTerm[]; limit?: number; until?: UntilValue }
+    | { t: 'sub'; id: string; collection: string; where: Expr | null; orderBy?: OrderTerm[]; limit?: number; until?: UntilValue; since?: number }
     | { t: 'unsub'; id: string }
     /** `key`: the write key (16 to 64 of `[A-Za-z0-9_-]`); a write that is sent again with its key applies once. */
     | { t: 'write'; id: string; key: string; ops: WriteOp[] }
@@ -81,6 +83,12 @@ export type ServerMessage =
     | { t: 'ready'; protocol: number; seq: number; schemaVersion: string; session: string; resumed: boolean }
     /** `until`: the end of the window of an ordered sub, when it has one; absent for an open window and for a sub with no order. */
     | { t: 'snapshot'; sub: string; rows: Row[]; seq: number; until?: UntilValue }
+    /**
+     * The answer to a `sub` with `since`: what changed for the subscription after `since`, up to `seq`.
+     * The client upserts `rows` and removes each id of `deletes` that the subscription holds (an id that
+     * it does not hold is nothing). Both are in `id` order, and no id is in both.
+     */
+    | { t: 'delta'; sub: string; since: number; seq: number; rows: Row[]; deletes: string[] }
     | { t: 'change'; sub: string; seq: number; event: 'insert'; row: Row }
     | { t: 'change'; sub: string; seq: number; event: 'update'; row: Row }
     | { t: 'change'; sub: string; seq: number; event: 'delete'; id: string }
@@ -233,6 +241,10 @@ function isRows(value: unknown): value is Row[] {
     return Array.isArray(value) && value.every(isRow)
 }
 
+function isStrings(value: unknown): value is string[] {
+    return Array.isArray(value) && value.every((item: unknown) => typeof item === 'string')
+}
+
 function parseErrorBody(value: unknown): ErrorBody | null {
     if (!isObj(value) || typeof value.code !== 'string' || typeof value.message !== 'string') {
         return null
@@ -271,6 +283,14 @@ export function parseServerMessage(text: string): ServerMessage | null {
             return typeof json.seq === 'number' ? { t: 'commit', seq: json.seq } : null
         case 'snapshot':
             return parseSnapshot(json)
+        case 'delta':
+            return typeof json.sub === 'string' &&
+                typeof json.since === 'number' &&
+                typeof json.seq === 'number' &&
+                isRows(json.rows) &&
+                isStrings(json.deletes)
+                ? { t: 'delta', sub: json.sub, since: json.since, seq: json.seq, rows: json.rows, deletes: json.deletes }
+                : null
         case 'change':
             return parseChange(json)
         case 'writeResult':

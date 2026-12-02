@@ -125,4 +125,18 @@ describe('parseServerMessage', () => {
             expect(parseServerMessage(JSON.stringify({ ...snapshot, until })), JSON.stringify(until)).toBeNull()
         }
     })
+
+    it('reads a delta (the JSON of spec section 5), and refuses one that lacks a field or has a field of the wrong type', () => {
+        const text = '{"t":"delta","sub":"s9","since":57,"seq":63,"rows":[{"id":"n4","title":"c","private":false,"owner":"bob","_version":2}],"deletes":["n2","n8"]}'
+        expect(parseServerMessage(text)).toEqual({ t: 'delta', sub: 's9', since: 57, seq: 63, rows: [{ id: 'n4', title: 'c', private: false, owner: 'bob', _version: 2 }], deletes: ['n2', 'n8'] })
+        const delta = { t: 'delta', sub: 's9', since: 57, seq: 63, rows: [], deletes: [] }
+        expect(parseServerMessage(JSON.stringify(delta))).toEqual(delta)
+        for (const key of ['sub', 'since', 'seq', 'rows', 'deletes'] as const) {
+            const { [key]: _left, ...without } = delta
+            expect(parseServerMessage(JSON.stringify(without)), key).toBeNull()
+        }
+        for (const wrong of [{ since: '57' }, { seq: null }, { rows: [1] }, { deletes: [3] }, { deletes: 'n2' }, { sub: 9 }]) {
+            expect(parseServerMessage(JSON.stringify({ ...delta, ...wrong })), JSON.stringify(wrong)).toBeNull()
+        }
+    })
 })

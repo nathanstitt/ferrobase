@@ -22,6 +22,22 @@ export class SubsetRows {
         return writes
     }
 
+    /**
+     * The changes of a subset since its last number (a `delta`): each row of `rows` is upserted and held
+     * by the subset; each id of `deletes` that the subset holds leaves it, and leaves the collection when
+     * no other subset holds it. An id that the subset does not hold gives nothing: the server sends a
+     * delete for each row that does not match now, also one that the client never held.
+     */
+    applyDelta(subset: string, rows: Row[], deletes: string[]): CollectionWrite[] {
+        const writes = rows.map((row) => this.upsert(subset, row))
+        for (const id of deletes) {
+            if (this.idsOf(subset).has(id)) {
+                writes.push(...this.applyDelete(subset, id))
+            }
+        }
+        return writes
+    }
+
     applyInsert(subset: string, row: Row): CollectionWrite[] {
         return [this.upsert(subset, row)]
     }

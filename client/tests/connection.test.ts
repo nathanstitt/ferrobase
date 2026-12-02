@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, type MockInstance, vi } from 'vitest'
-import { type Connection, connect, FerrobaseError, type Row } from '../src/index.ts'
+import { type Connection, connect, FerrobaseError, RECONNECT_DELAYS_MS, type Row } from '../src/index.ts'
 import { type FakeSocket, fakeSockets, ready } from './fake-socket.ts'
 import { note, waitFor } from './helpers.ts'
 import { Gate } from './sockets.ts'
@@ -7,17 +7,19 @@ import { startServer, type TestServer } from './server.ts'
 
 interface Collected {
     snapshots: Row[][]
+    deltas: { rows: Row[]; deletes: string[] }[]
     inserts: Row[]
     updates: Row[]
     deletes: string[]
 }
 
 function collector(): { handlers: Parameters<Connection['subscribe']>[2]; seen: Collected } {
-    const seen: Collected = { snapshots: [], inserts: [], updates: [], deletes: [] }
+    const seen: Collected = { snapshots: [], deltas: [], inserts: [], updates: [], deletes: [] }
     return {
         seen,
         handlers: {
             onSnapshot: (rows) => seen.snapshots.push(rows),
+            onDelta: (rows, deletes) => seen.deltas.push({ rows, deletes }),
             onInsert: (row) => seen.inserts.push(row),
             onUpdate: (row) => seen.updates.push(row),
             onDelete: (id) => seen.deletes.push(id),
@@ -95,7 +97,9 @@ describe('connection', () => {
 
         await server.restart()
         await waitFor(() => bob.status() === 'open', 'bob to be open again')
-        await waitFor(() => seen.snapshots.length === 2, 'the snapshot after the restart')
+        // The same data directory: the session resumes, and the subscription gets a delta.
+        await waitFor(() => seen.deltas.length === 1, 'the delta after the restart')
+        expect(seen.snapshots).toHaveLength(1)
         await bob.write([{ op: 'insert', collection: 'notes/notes', row: note('n2', 'bob') }])
 
         await waitFor(() => seen.inserts.some((row) => row.id === 'n2'), 'the insert after the restart')
@@ -121,7 +125,7 @@ describe('connection', () => {
         expect((reported as FerrobaseError | null)?.code).toBe('unknown_collection')
     })
 
-    it('a write that the server committed survives a close before its commit and settles after the new snapshot', async () => {
+    it('a write that the server committed survives a close before its commit and settles after the delta that holds it', async () => {
         const gate = new Gate()
         gate.dropped.add('commit')
         const alice = open('alice', gate)
@@ -146,8 +150,9 @@ describe('connection', () => {
         gate.dropped.clear()
         await result
         expect(outcome).toBe('resolved')
-        expect(seen.snapshots).toHaveLength(2)
-        expect(seen.snapshots[1]?.map((row) => row.id)).toEqual(['n1'])
+        // The session resumed: the subscription got a delta from its last number, with the row of the write.
+        expect(seen.snapshots).toHaveLength(1)
+        expect(seen.deltas.map((delta) => delta.rows.map((row) => row.id))).toEqual([['n1']])
     })
 
     it('a write that the caller closes after the server committed it resolves at once', async () => {
@@ -179,7 +184,7 @@ describe('connection', () => {
         await rejection
     })
 
-    it('a carried write settles when the last awaited subscription is unsubscribed before its snapshot', async () => {
+    it('a carried write settles when the last awaited subscription is unsubscribed before its answer', async () => {
         const gate = new Gate()
         gate.dropped.add('commit')
         const alice = open('alice', gate)
@@ -199,6 +204,7 @@ describe('connection', () => {
 
         gate.offline = false
         gate.dropped.add('snapshot')
+        gate.dropped.add('delta')
         await waitFor(() => alice.status() === 'open', 'ready after the reconnect', 5_000)
         expect(outcome).toBe('pending')
         unsubscribe()
@@ -222,7 +228,7 @@ describe('connection', () => {
         await alice.write([{ op: 'insert', collection: 'notes/notes', row: note('n1', 'alice') }])
     })
 
-    it('a carried write settles although the onSnapshot handler throws', async () => {
+    it('a carried write settles although the handler of the answer after the reconnect throws', async () => {
         const gate = new Gate()
         gate.dropped.add('commit')
         const reported: FerrobaseError[] = []
@@ -238,9 +244,10 @@ describe('connection', () => {
             ...collector().handlers,
             onSnapshot: () => {
                 snapshots += 1
-                if (snapshots > 1) {
-                    throw new Error('handler failed')
-                }
+            },
+            // The resumed subscription gets a delta.
+            onDelta: () => {
+                throw new Error('handler failed')
             },
         })
         await waitFor(() => snapshots === 1, 'the first snapshot')
@@ -367,7 +374,8 @@ describe('the window end of an ordered subscription', () => {
     })
 
     const ORDER = [{ field: 'title', direction: 'asc', nulls: 'first' }] as const
-    const FIRST_BACKOFF_MS = 250
+    // The first back-off is 250 ms ±20 %: 300 ms always passes it.
+    const FIRST_BACKOFF_MS = 300
 
     function openFake() {
         vi.useFakeTimers()
@@ -431,5 +439,211 @@ describe('the window end of an ordered subscription', () => {
         const [ordered, plain] = subs(reconnect(socket, 0))
         expect(ordered).toMatchObject({ orderBy: ORDER, limit: 5 })
         expect(plain).toEqual({ t: 'sub', id: plain?.id, collection: 'notes/notes', where: null })
+    })
+})
+
+describe('reconnect by sequence number on a fake socket', () => {
+    const connections: Connection[] = []
+    const SESSION = 'a'.repeat(32)
+    const ORDER = [{ field: 'title', direction: 'asc', nulls: 'first' }] as const
+
+    afterEach(() => {
+        for (const connection of connections.splice(0)) {
+            connection.close()
+        }
+        vi.useRealTimers()
+    })
+
+    interface SubFrame {
+        t: 'sub'
+        id: string
+        collection: string
+        where: unknown
+        orderBy?: unknown
+        limit?: number
+        until?: unknown
+        since?: number
+    }
+
+    // `random` is the jitter source; 0.5 gives each back-off its exact list value.
+    function openFake(random: () => number = () => 0.5, onProtocolError?: (error: FerrobaseError) => void) {
+        vi.useFakeTimers()
+        const fakes = fakeSockets()
+        const connection = connect({ url: 'ws://fake/ws', userId: 'alice', webSocketFactory: fakes.factory, random, onProtocolError })
+        connections.push(connection)
+        const socket = (index: number) => {
+            const found = fakes.sockets[index]
+            if (!found) throw new Error(`no socket ${index}`)
+            return found
+        }
+        socket(0).fireOpen()
+        socket(0).receive(ready(0, SESSION))
+        return { connection, sockets: fakes.sockets, socket }
+    }
+
+    const subs = (socket: FakeSocket) => socket.frames().filter((frame) => frame.t === 'sub') as unknown as SubFrame[]
+
+    // Closes socket `from`, waits the first back-off, opens the next socket and answers its hello.
+    function reconnect(socket: (index: number) => FakeSocket, from: number, resumed = true, seq = 100) {
+        socket(from).fireClose()
+        vi.advanceTimersByTime(250)
+        const next = socket(from + 1)
+        next.fireOpen()
+        next.receive(ready(seq, SESSION, resumed))
+        return next
+    }
+
+    function plainSub(connection: Connection, socket: FakeSocket) {
+        const { handlers, seen } = collector()
+        connection.subscribe('notes/notes', { where: null }, handlers)
+        const sub = subs(socket).at(-1)
+        if (!sub) throw new Error('no sub')
+        return { sub, seen }
+    }
+
+    const row = (id: string) => ({ id, title: id, private: false, owner: 'alice', _version: 1 })
+
+    it('appliedSeq follows the snapshot, then a delta, then each commit: the sub after a resumed ready sends it as since', () => {
+        const { connection, socket } = openFake()
+        const { sub } = plainSub(connection, socket(0))
+        expect(sub).not.toHaveProperty('since')
+        socket(0).receive({ t: 'snapshot', sub: sub.id, rows: [row('n1')], seq: 3 })
+        const second = reconnect(socket, 0)
+        const resent = subs(second)[0]
+        expect(resent).toEqual({ t: 'sub', id: resent?.id, collection: 'notes/notes', where: null, since: 3 })
+        second.receive({ t: 'delta', sub: resent?.id, since: 3, seq: 7, rows: [row('n2')], deletes: ['n1'] })
+        const third = reconnect(socket, 1)
+        const again = subs(third)[0]
+        expect(again?.since).toBe(7)
+        third.receive({ t: 'delta', sub: again?.id, since: 7, seq: 8, rows: [], deletes: [] })
+        third.receive({ t: 'change', sub: again?.id, seq: 9, event: 'insert', row: row('n3') })
+        third.receive({ t: 'commit', seq: 9 })
+        // A commit that touched no row of the subscription raises it too.
+        third.receive({ t: 'commit', seq: 11 })
+        expect(subs(reconnect(socket, 2))[0]?.since).toBe(11)
+    })
+
+    it('a socket cut in the middle of the change frames of a commit keeps appliedSeq at the last complete commit', () => {
+        const { connection, socket } = openFake()
+        const { sub, seen } = plainSub(connection, socket(0))
+        socket(0).receive({ t: 'snapshot', sub: sub.id, rows: [], seq: 3 })
+        socket(0).receive({ t: 'change', sub: sub.id, seq: 4, event: 'insert', row: row('n1') })
+        socket(0).receive({ t: 'commit', seq: 4 })
+        // Commit 5 changes two rows; the socket dies after the first change frame.
+        socket(0).receive({ t: 'change', sub: sub.id, seq: 5, event: 'insert', row: row('n2') })
+        const second = reconnect(socket, 0)
+        expect(seen.inserts.map((inserted) => inserted.id)).toEqual(['n1', 'n2'])
+        expect(subs(second)[0]?.since).toBe(4)
+        // A commit frame on the new socket before the answer of the sub does not raise it.
+        second.receive({ t: 'commit', seq: 6 })
+        expect(subs(reconnect(socket, 1))[0]?.since).toBe(4)
+    })
+
+    it('a handler that throws makes the next resume a snapshot: the store may not hold the rows', () => {
+        const reported: FerrobaseError[] = []
+        const { connection, socket } = openFake(() => 0.5, (error) => reported.push(error))
+        connection.subscribe('notes/notes', { where: null }, {
+            ...collector().handlers,
+            onInsert: () => {
+                throw new Error('handler failed')
+            },
+        })
+        const sub = subs(socket(0))[0]
+        socket(0).receive({ t: 'snapshot', sub: sub?.id, rows: [], seq: 3 })
+        socket(0).receive({ t: 'change', sub: sub?.id, seq: 4, event: 'insert', row: row('n1') })
+        socket(0).receive({ t: 'commit', seq: 4 })
+        expect(reported.map((error) => error.code)).toEqual(['handler_failed'])
+        expect(subs(reconnect(socket, 0))[0]).not.toHaveProperty('since')
+    })
+
+    it('after a ready that is not resumed no sub has since, and a later resumed ready sends none until a new answer', () => {
+        const { connection, socket } = openFake()
+        const { sub } = plainSub(connection, socket(0))
+        socket(0).receive({ t: 'snapshot', sub: sub.id, rows: [], seq: 3 })
+        const second = reconnect(socket, 0, false)
+        expect(subs(second)[0]).toEqual({ t: 'sub', id: subs(second)[0]?.id, collection: 'notes/notes', where: null })
+        // The socket dies before the snapshot: the old number belongs to another session.
+        const third = reconnect(socket, 1, true)
+        expect(subs(third)[0]).not.toHaveProperty('since')
+        third.receive({ t: 'snapshot', sub: subs(third)[0]?.id, rows: [], seq: 20 })
+        expect(subs(reconnect(socket, 2))[0]?.since).toBe(20)
+    })
+
+    it('a window sends its stored until with since, an open window since with its order only, a window with no snapshot yet its limit and no since', () => {
+        const { connection, socket } = openFake()
+        for (let index = 0; index < 3; index += 1) {
+            connection.subscribe('notes/notes', { where: null, orderBy: [...ORDER], limit: 5 }, collector().handlers)
+        }
+        const [ended, open] = subs(socket(0))
+        socket(0).receive({ t: 'snapshot', sub: ended?.id, rows: [], seq: 4, until: { value: 'e' } })
+        socket(0).receive({ t: 'snapshot', sub: open?.id, rows: [], seq: 4 })
+        const [resentEnded, resentOpen, resentPending] = subs(reconnect(socket, 0))
+        expect(resentEnded).toEqual({ t: 'sub', id: resentEnded?.id, collection: 'notes/notes', where: null, orderBy: ORDER, until: { value: 'e' }, since: 4 })
+        expect(resentOpen).toEqual({ t: 'sub', id: resentOpen?.id, collection: 'notes/notes', where: null, orderBy: ORDER, since: 4 })
+        expect(resentPending).toEqual({ t: 'sub', id: resentPending?.id, collection: 'notes/notes', where: null, orderBy: ORDER, limit: 5 })
+    })
+
+    it('a delta goes to onDelta with its rows and deletes, and a delta for an unknown sub is ignored', () => {
+        const { connection, socket } = openFake()
+        const deltas: [Row[], string[]][] = []
+        connection.subscribe('notes/notes', { where: null }, { ...collector().handlers, onDelta: (rows, deletes) => deltas.push([rows, deletes]) })
+        socket(0).receive({ t: 'snapshot', sub: subs(socket(0))[0]?.id, rows: [], seq: 1 })
+        const second = reconnect(socket, 0)
+        second.receive({ t: 'delta', sub: 'nope', since: 1, seq: 5, rows: [row('x')], deletes: [] })
+        second.receive({ t: 'delta', sub: subs(second)[0]?.id, since: 1, seq: 5, rows: [row('n2')], deletes: ['n1'] })
+        expect(deltas).toEqual([[[row('n2')], ['n1']]])
+    })
+
+    it('the back-off is 250, 500, 1000, 2000, 5000, then 10 000 ms, each within ±20 %, and the last repeats', () => {
+        expect(RECONNECT_DELAYS_MS).toEqual([250, 500, 1000, 2000, 5000, 10_000])
+        for (const [random, factor] of [[0, 0.8], [0.5, 1], [0.999_999, 1.2]] as const) {
+            const { sockets, socket } = openFake(() => random)
+            socket(0).fireClose()
+            for (const [attempt, base] of [...RECONNECT_DELAYS_MS, 10_000, 10_000].entries()) {
+                const delay = Math.floor(base * factor)
+                const before = sockets.length
+                vi.advanceTimersByTime(delay - 1)
+                expect(sockets.length, `attempt ${attempt} with random ${random}: no socket before ${delay} ms`).toBe(before)
+                vi.advanceTimersByTime(1)
+                expect(sockets.length, `attempt ${attempt} with random ${random}: a socket at ${delay} ms`).toBe(before + 1)
+                // Each new socket fails before it opens: the back-off grows.
+                socket(before).fireError()
+            }
+        }
+    })
+
+    it('a ready resets the back-off to its first step', () => {
+        const { sockets, socket } = openFake(() => 0)
+        socket(0).fireClose()
+        vi.advanceTimersByTime(200)
+        socket(1).fireError()
+        vi.advanceTimersByTime(400)
+        socket(2).fireOpen()
+        socket(2).receive(ready(0, SESSION))
+        socket(2).fireClose()
+        vi.advanceTimersByTime(199)
+        expect(sockets).toHaveLength(3)
+        vi.advanceTimersByTime(1)
+        expect(sockets).toHaveLength(4)
+    })
+
+    it('a write committed while the socket was down is settled by the delta that holds its row', async () => {
+        const { connection, socket } = openFake()
+        const { sub } = plainSub(connection, socket(0))
+        socket(0).receive({ t: 'snapshot', sub: sub.id, rows: [], seq: 3 })
+        let outcome = 'pending'
+        const pending = connection.write([{ op: 'insert', collection: 'notes/notes', row: note('n1', 'alice') }]).then(() => (outcome = 'resolved'))
+        // The server commits the write as 4, and the socket dies before its answer.
+        const second = reconnect(socket, 0, true, 4)
+        const resub = subs(second)[0]
+        expect(resub?.since).toBe(3)
+        const write = second.frames().find((frame) => frame.t === 'write')
+        // The stored answer: the original number, which the new ready covers.
+        second.receive({ t: 'writeResult', id: write?.id, ok: true, seq: 4 })
+        await Promise.resolve()
+        expect(outcome).toBe('pending')
+        second.receive({ t: 'delta', sub: resub?.id, since: 3, seq: 4, rows: [row('n1')], deletes: [] })
+        await pending
+        expect(outcome).toBe('resolved')
     })
 })

@@ -667,6 +667,10 @@ export function ferrobaseCollection<C extends CollectionHandle>(
                             subset.established = true
                             resolveReady(apply(held.applySnapshot(owner, rows)))
                         },
+                        // After a reconnect from the last number of the subscription: one commit with the
+                        // upserts and the deletes of the ids that this subset holds. A served prefix stays
+                        // whole (its window keeps its end), so core needs no `invalidateLoadedSubsets()`.
+                        onDelta: (rows, deletes) => void apply(held.applyDelta(owner, rows, deletes)),
                         onInsert: (row) => void apply(held.applyInsert(owner, row)),
                         onUpdate: (row) => void apply(held.applyUpdate(owner, row)),
                         onDelete: (id) => void apply(held.applyDelete(owner, id)),

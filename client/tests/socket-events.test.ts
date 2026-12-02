@@ -21,8 +21,9 @@ describe('connection events on a fake socket', () => {
         return item
     }
 
-    // The first back-off is 250 ms; a long wait after it shows that no second attempt was scheduled.
-    const FIRST_BACKOFF_MS = 250
+    // The first back-off is 250 ms ±20 %, so 300 ms always passes it; a long wait after it shows that
+    // no second attempt was scheduled.
+    const FIRST_BACKOFF_MS = 300
     const LONG_WAIT_MS = 10_000
 
     function openFake() {
@@ -109,6 +110,7 @@ describe('connection events on a fake socket', () => {
             onSnapshot: () => {},
             onInsert: () => {},
             onUpdate: () => {},
+            onDelta: () => {},
             onDelete: () => {},
             onError: (error) => subscriptionErrors.push(error),
         })
@@ -212,6 +214,7 @@ describe('connection events on a fake socket', () => {
             onSnapshot: () => {},
             onInsert: () => {},
             onUpdate: () => {},
+            onDelta: () => {},
             onDelete: () => {},
             onError: (error) => subscriptionErrors.push(error),
         })
@@ -272,6 +275,7 @@ describe('connection events on a fake socket', () => {
             onSnapshot: () => {},
             onInsert: () => {},
             onUpdate: () => {},
+            onDelta: () => {},
             onDelete: () => {},
             onError: (error) => errors.push(error),
         })
@@ -296,6 +300,7 @@ describe('connection events on a fake socket', () => {
             onSnapshot: () => {},
             onInsert: () => {},
             onUpdate: () => {},
+            onDelta: () => {},
             onDelete: () => {},
             onError: (error) => errors.push(error),
         })
@@ -323,6 +328,7 @@ describe('connection events on a fake socket', () => {
             onSnapshot: () => {},
             onInsert: () => {},
             onUpdate: () => {},
+            onDelta: () => {},
             onDelete: () => {},
             onError: (error) => errors.push(error),
         })
@@ -377,7 +383,7 @@ describe('connection events on a fake socket', () => {
         expect(notes.toArray).toHaveLength(0)
     })
 
-    it('a too_many_subscriptions error at the sub after a reconnect shows in the health of the collection', async () => {
+    it('a too_many_subscriptions error at the resumed sub after a reconnect shows in the health of the collection, and the status stays ready', async () => {
         vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
         const { sockets, socket, notes, reports } = await establishedNotes()
         socket.fireClose()
@@ -385,8 +391,10 @@ describe('connection events on a fake socket', () => {
         const fresh = sockets[1]
         if (!fresh) throw new Error('no second socket')
         fresh.fireOpen()
-        fresh.receive(ready())
+        fresh.receive(ready(0, 'a'.repeat(32), true))
         const again = fresh.frames().find((frame) => frame.t === 'sub')
+        // The resumed sub carries the number of its last snapshot.
+        expect(again).toMatchObject({ since: 0 })
         fresh.receive({ t: 'error', code: 'too_many_subscriptions', message: 'a connection holds at most 100 subscriptions', id: again?.id })
         expect(notes.status).toBe('ready')
         const cause = notes.health.failureReason?.cause

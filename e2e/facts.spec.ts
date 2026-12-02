@@ -52,11 +52,13 @@ test('a cut of the proxy closes the page\'s WebSocket, and after the release a n
 
     proxy.release()
     await second
-    await expect.poll(() => sockets[1]?.frames.filter((frame) => frame.startsWith('< snapshot')).length).toBe(3)
+    await expect.poll(() => sockets[1]?.frames.filter((frame) => frame.startsWith('< delta')).length).toBe(3)
     expect(sockets).toHaveLength(2)
-    // The new socket says hello, gets ready, subscribes again (the two notes queries and users) and gets a snapshot for each.
+    // The new socket says hello, gets ready, subscribes again (the two notes queries and users) and,
+    // as the session resumes (spec section 8), gets a delta for each and no snapshot.
     expect(sockets[1]?.frames.slice(0, 2)).toEqual(['> hello', '< ready'])
     expect(sockets[1]?.frames.filter((frame) => frame === '> sub')).toHaveLength(3)
+    expect(sockets[1]?.frames.filter((frame) => frame === '< snapshot')).toEqual([])
     await expect(page.getByTestId('notes-count')).toBeVisible()
     expect(errors).toEqual([])
 })

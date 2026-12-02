@@ -26,6 +26,7 @@ describe('a write that waits for the reconnect, on a real server', () => {
             onSnapshot: (snapshot) => (rows = snapshot),
             onInsert: () => {},
             onUpdate: () => {},
+            onDelta: () => {},
             onDelete: () => {},
         })
         await waitFor(() => rows !== null, 'the snapshot of bob')
@@ -62,6 +63,7 @@ describe('a write that waits for the reconnect, on a real server', () => {
             onSnapshot: (rows) => seen.push(...rows.map((row) => String(row.id))),
             onInsert: (row) => seen.push(String(row.id)),
             onUpdate: () => {},
+            onDelta: () => {},
             onDelete: () => {},
         })
         await waitFor(() => seen.includes('n1'), 'the committed row')
@@ -94,7 +96,8 @@ describe('a write that waits for the reconnect, on a real server', () => {
 describe('a write that waits for the reconnect, on a fake socket', () => {
     const connections: Connection[] = []
     const WAIT_MS = 5_000
-    const FIRST_BACKOFF_MS = 250
+    // The first back-off is 250 ms ±20 %: 300 ms always passes it.
+    const FIRST_BACKOFF_MS = 300
 
     afterEach(() => {
         for (const connection of connections.splice(0)) {
@@ -157,6 +160,7 @@ describe('a write that waits for the reconnect, on a fake socket', () => {
             onSnapshot: () => (snapshots += 1),
             onInsert: () => {},
             onUpdate: () => {},
+            onDelta: () => {},
             onDelete: () => {},
         })
         const subId = at(0).frames().find((frame) => frame.t === 'sub')?.id
@@ -276,7 +280,7 @@ describe('a write that waits for the reconnect, on a fake socket', () => {
         const { connection, at } = openFake()
         at(0).fireOpen()
         at(0).receive(ready(3))
-        connection.subscribe('notes/notes', { where: null }, { onSnapshot: () => {}, onInsert: () => {}, onUpdate: () => {}, onDelete: () => {} })
+        connection.subscribe('notes/notes', { where: null }, { onSnapshot: () => {}, onDelta: () => {}, onInsert: () => {}, onUpdate: () => {}, onDelete: () => {} })
         const subId = at(0).frames().find((frame) => frame.t === 'sub')?.id
         at(0).receive({ t: 'snapshot', sub: subId, rows: [], seq: 3 })
         let outcome = 'pending'
