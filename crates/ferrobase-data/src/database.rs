@@ -1194,6 +1194,7 @@ fn writer_loop(
                 // anything recorded before it is dropped.
                 capture.clear();
                 capture.set_enabled(false);
+                capture.take_unrecorded();
                 let ran = std::panic::catch_unwind(AssertUnwindSafe(|| job(&mut conn)));
                 if let Err(problem) = restore_writer(&conn) {
                     // Serving clients on this connection would lose cascades or keep a transaction
@@ -1204,6 +1205,20 @@ fn writer_loop(
                 }
                 capture.set_enabled(true);
                 capture.clear();
+                // The closure's row changes have no `_seq` and no tombstone: no delta may start below
+                // them, so the horizon rises here, also when the closure panicked after a change.
+                // This runs on the writer thread right after the closure and before any other
+                // command, so no batch commits in between. The closure's own transactions are over, so
+                // it cannot share one with this statement; a crash between the two leaves the horizon
+                // low, which a restart does not repair (a rare gap, noted in the spec).
+                let raised = if capture.take_unrecorded() > 0 {
+                    raise_horizon(&conn).map(drop).map_err(|error| {
+                        tracing::error!(error = %error, "the horizon was not raised after a closure that changed rows");
+                        WriterError::Storage(error)
+                    })
+                } else {
+                    Ok(())
+                };
                 // The closure may have made or changed tables, also when it panicked after that.
                 let columns_read = load_columns(&conn, &schema);
                 let status = match (ran, columns_read) {
@@ -1217,7 +1232,7 @@ fn writer_loop(
                     }
                     (Ok(()), Ok(fresh)) => {
                         columns = fresh;
-                        Ok(())
+                        raised
                     }
                     (Ok(()), Err(error)) => Err(WriterError::Columns(error)),
                 };
@@ -1550,9 +1565,10 @@ impl Database {
         self.with_reader(|conn| read_meta(conn, "horizon").map_err(storage))
     }
 
-    /// Sets the horizon to the current sequence number and returns it. A write through
-    /// [`Database::with_writer`] gets no `_seq` and no tombstone; after one that changed a row of a
-    /// collection, the caller calls this, so that every client takes snapshots.
+    /// Sets the horizon to the current sequence number and returns it. [`Database::with_writer`]
+    /// calls the same code itself after a closure that changed a row of a collection, so a caller of
+    /// `with_writer` does not need this; it is for a change that the database cannot see, such as
+    /// a restore of a backup by another tool.
     ///
     /// # Errors
     ///

@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rusqlite::Connection;
 
 use crate::{
-    capture::{Stored, raw_id},
+    capture::{Stored, id_in},
     database::{Feed, WriteError},
     names::CollectionName,
 };
@@ -32,29 +32,51 @@ struct Touched {
 }
 
 /// Reads the capture. The capture's lock is held only here, while no SQL runs.
+///
+/// An update that changed the `id` is the delete of the old id and a present row with the new id: the
+/// row has no `_seq` under the old id to stamp, and a client that holds the old id must lose it.
 fn collect(feed: &Feed<'_>) -> Result<Touched, WriteError> {
     let mut touched = Touched::default();
     let mut problem = None;
     feed.capture.visit_since(0, |change| {
         let Some(name) = feed.tables.get(&change.table) else { return };
-        let Some(columns) = feed.columns.get(name) else { return };
-        let Some(id) = raw_id(change, columns) else {
-            problem = Some(format!("collection \"{name}\": a changed row has no text id, so it cannot get its sequence number"));
+        let Some(columns) = feed.columns.get(name) else {
+            problem =
+                Some(format!("collection \"{name}\": a row of this table changed, but its columns are not known; run its migrations"));
             return;
         };
-        let key = (name.clone(), id.to_string());
-        match &change.new {
-            None => {
-                touched.present.remove(&key);
-                touched.deleted.insert(key);
-            }
-            Some(values) => {
-                let seq = columns.iter().position(|column| column == SEQ).and_then(|index| match values.get(index) {
-                    Some(Stored::Integer(seq)) => Some(*seq),
-                    _ => None,
-                });
-                touched.present.insert(key, seq);
-            }
+        let no_id = || format!("collection \"{name}\": a changed row has no text id, so it cannot get its sequence number");
+        let old_id = match change.old.as_deref() {
+            Some(values) => match id_in(values, columns) {
+                Some(id) => Some(id),
+                None => {
+                    problem = Some(no_id());
+                    return;
+                }
+            },
+            None => None,
+        };
+        let new_id = match change.new.as_deref() {
+            Some(values) => match id_in(values, columns) {
+                Some(id) => Some(id),
+                None => {
+                    problem = Some(no_id());
+                    return;
+                }
+            },
+            None => None,
+        };
+        if let Some(old_id) = old_id.filter(|old_id| Some(*old_id) != new_id) {
+            let key = (name.clone(), old_id.to_string());
+            touched.present.remove(&key);
+            touched.deleted.insert(key);
+        }
+        if let (Some(id), Some(values)) = (new_id, change.new.as_deref()) {
+            let seq = columns.iter().position(|column| column == SEQ).and_then(|index| match values.get(index) {
+                Some(Stored::Integer(seq)) => Some(*seq),
+                _ => None,
+            });
+            touched.present.insert((name.clone(), id.to_string()), seq);
         }
     });
     match problem {
@@ -86,9 +108,16 @@ pub(crate) fn stamp(conn: &Connection, feed: &Feed<'_>, seq: i64, at: i64) -> Re
         }
         // The table name comes from a validated schema name, so it is safe as a quoted identifier.
         let sql = format!("UPDATE \"{}\" SET \"{SEQ}\" = ?1 WHERE \"id\" = ?2", name.table());
-        conn.prepare_cached(&sql)
+        let changed = conn
+            .prepare_cached(&sql)
             .and_then(|mut statement| statement.execute(rusqlite::params![seq, id]))
             .map_err(|e| WriteError::Storage(format!("collection \"{name}\": the sequence number of a changed row cannot be set: {e}")))?;
+        // A row that the capture saw but the table no longer holds would be a silent gap for a client.
+        if changed != 1 {
+            return Err(WriteError::Storage(format!(
+                "collection \"{name}\": the sequence number of a changed row was set on {changed} rows, not 1"
+            )));
+        }
         stamped += 1;
     }
     let mut tombstone = conn
@@ -103,4 +132,34 @@ pub(crate) fn stamp(conn: &Connection, feed: &Feed<'_>, seq: i64, at: i64) -> Re
             .map_err(|e| WriteError::Storage(format!("collection \"{name}\": a tombstone cannot be written: {e}")))?;
     }
     Ok(Stamped { stamped, tombstones: touched.deleted.len() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::capture::{Capture, table_names};
+    use crate::{names::PackageName, schema::Schema};
+
+    fn schema() -> Schema {
+        let json = r#"{"formatVersion":2,"collections":{"items":{"fields":{"name":{"type":"text","required":false}},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
+        Schema::from_compiled(&PackageName::parse("app").unwrap(), json).unwrap()
+    }
+
+    /// A change of a table that the schema names but whose columns the writer does not know is an
+    /// error, not a row that silently gets no number.
+    #[test]
+    fn a_captured_change_of_a_table_without_known_columns_is_an_error() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE app_items (id TEXT PRIMARY KEY, name TEXT, _seq INTEGER NOT NULL DEFAULT 0)").unwrap();
+        let capture = Capture::default();
+        capture.install(&conn);
+        conn.execute("INSERT INTO app_items (id, name) VALUES ('i1', 'a')", []).unwrap();
+        let schema = schema();
+        let tables = table_names(&schema);
+        let no_columns = BTreeMap::new();
+        let feed = Feed { capture: &capture, tables: &tables, columns: &no_columns };
+        let error = stamp(&conn, &feed, 1, 0).err().expect("the pass refuses a change it cannot map");
+        assert_eq!(error.code(), "storage");
+        assert!(error.to_string().contains("app/items"), "{error}");
+    }
 }

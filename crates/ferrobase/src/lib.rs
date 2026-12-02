@@ -262,10 +262,7 @@ pub async fn serve(
             .context("cannot add the dev users")?;
         // Counts only: an id or a role is a value of a row.
         tracing::info!(given = dev_users.len(), added = applied.added, roles_changed = applied.changed, "dev users");
-        // These rows have no `_seq` (the writes bypass the write batch): no delta may start before them.
-        if applied.added > 0 || applied.changed > 0 {
-            database.raise_horizon().context("the horizon was not raised after the dev users")?;
-        }
+        // These rows have no `_seq` (the writes bypass the write batch): `with_writer` raised the horizon itself.
     }
 
     // After the migrations and the dev users: the version covers the ledger as it is when clients connect.

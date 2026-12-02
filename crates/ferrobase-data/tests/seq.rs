@@ -583,11 +583,95 @@ fn the_writer_trims_before_a_write_batch_at_most_once_in_the_trim_interval() {
 }
 
 #[test]
-fn with_writer_writes_get_no_seq_and_raise_horizon_covers_them() {
+fn with_writer_row_writes_get_no_seq_and_raise_the_horizon_themselves() {
     let dir = tempfile::tempdir().unwrap();
     let (db, _clock, _commits) = open_clocked(dir.path(), 1_000);
     db.write(&alice(), vec![parent("p1")]).unwrap();
+    assert_eq!(db.horizon().unwrap(), 0);
     db.with_writer(|conn| conn.execute("INSERT INTO app_parents (id, title) VALUES ('dev', 'd')", []).unwrap()).unwrap();
     assert_eq!(seqs(&db, "parents"), BTreeMap::from([("dev".into(), 0), ("p1".into(), 1)]));
-    assert_eq!(db.raise_horizon().unwrap(), 1);
+    assert_eq!(db.horizon().unwrap(), 1, "the closure changed a collection row: no delta may start below it");
+}
+
+#[test]
+fn a_with_writer_closure_that_updates_or_deletes_a_collection_row_raises_the_horizon() {
+    for sql in ["UPDATE app_parents SET title = 'x' WHERE id = 'p1'", "DELETE FROM app_parents WHERE id = 'p1'"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, _clock, _commits) = open_clocked(dir.path(), 1_000);
+        db.write(&alice(), vec![parent("p1")]).unwrap();
+        db.with_writer(move |conn| conn.execute(sql, []).unwrap()).unwrap();
+        assert_eq!(db.horizon().unwrap(), 1, "{sql}");
+    }
+}
+
+#[test]
+fn a_core_table_such_as_users_counts_as_a_collection() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _clock, _commits) = open_clocked(dir.path(), 1_000);
+    db.write(&alice(), vec![parent("p1")]).unwrap();
+    // The test database has only the tables of the test schema: this one stands for core's `users`.
+    db.with_writer(|conn| conn.execute("CREATE TABLE users (id TEXT PRIMARY KEY)", []).unwrap()).unwrap();
+    assert_eq!(db.horizon().unwrap(), 0, "a new table is no row change");
+    db.with_writer(|conn| conn.execute("INSERT INTO users (id) VALUES ('u1')", []).unwrap()).unwrap();
+    assert_eq!(db.horizon().unwrap(), 1);
+}
+
+#[test]
+fn a_with_writer_closure_that_reads_or_changes_only_bookkeeping_does_not_raise_the_horizon() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _clock, _commits) = open_clocked(dir.path(), 1_000);
+    db.write(&alice(), vec![parent("p1")]).unwrap();
+    db.with_writer(|conn| conn.query_row("SELECT count(*) FROM app_parents", [], |r| r.get::<_, i64>(0)).unwrap()).unwrap();
+    db.with_writer(|conn| conn.execute("INSERT OR REPLACE INTO _meta (key, value) VALUES ('other', 1)", []).unwrap()).unwrap();
+    db.with_writer(|conn| conn.execute("CREATE TABLE app_extra (id TEXT PRIMARY KEY)", []).unwrap()).unwrap();
+    assert_eq!(db.horizon().unwrap(), 0);
+}
+
+#[test]
+fn a_failed_with_writer_closure_that_changed_rows_still_raises_the_horizon() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _clock, _commits) = open_clocked(dir.path(), 1_000);
+    db.write(&alice(), vec![parent("p1")]).unwrap();
+    let panicked = db.with_writer(|conn| {
+        conn.execute("INSERT INTO app_parents (id, title) VALUES ('dev', 'd')", []).unwrap();
+        panic!("the closure broke");
+    });
+    assert!(panicked.is_err());
+    assert_eq!(db.horizon().unwrap(), 1);
+}
+
+/// Raw SQL that changes an `id` leaves no row under the old id: the old id is a delete (a tombstone,
+/// and a delete event) and the new id is an insert (with the commit's number, and an insert event).
+#[test]
+fn raw_sql_that_changes_an_id_in_a_batch_gives_a_tombstone_to_the_old_id_and_the_number_to_the_new() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _clock, commits) = open_clocked(dir.path(), 1_000);
+    let user = alice();
+    db.write(&user, vec![parent("p1"), tag("t1", "p1")]).unwrap();
+    db.with_writer(|conn| {
+        conn.execute_batch(
+            "CREATE TRIGGER move_tag AFTER INSERT ON app_parents WHEN NEW.id = 'p2' BEGIN
+                 UPDATE app_tags SET id = 'moved' WHERE id = 't1';
+             END;",
+        )
+    })
+    .unwrap()
+    .unwrap();
+    let seq = db.write(&user, vec![parent("p2")]).unwrap();
+    assert_eq!(seq, 2);
+    assert_eq!(seqs(&db, "tags"), BTreeMap::from([("moved".into(), 2)]));
+    assert_eq!(tombstones(&db), BTreeMap::from([(key("tags", "t1"), (2, 1_000))]));
+    let commit = commits.lock().unwrap()[1].clone();
+    let tags: Vec<_> = commit.changes.iter().filter(|change| change.collection == name("tags")).collect();
+    assert_eq!(tags.len(), 2, "{tags:?}");
+    let ids = |row: &Row| row.get("id").cloned();
+    assert!(
+        tags.iter()
+            .any(|change| change.new.is_none() && matches!(&change.old, ferrobase_data::OldRow::Row(old) if ids(old) == Some(text("t1")))),
+        "a delete of the old id: {tags:?}"
+    );
+    assert!(
+        tags.iter().any(|change| change.old == ferrobase_data::OldRow::Absent && change.new.as_ref().and_then(ids) == Some(text("moved"))),
+        "an insert of the new id: {tags:?}"
+    );
 }
