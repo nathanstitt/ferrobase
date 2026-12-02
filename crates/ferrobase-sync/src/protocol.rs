@@ -61,6 +61,12 @@ pub enum ClientMessage {
         /// An explicit null is refused: a null end is `{"value": null}`.
         #[serde(default, deserialize_with = "present")]
         until: Option<UntilValue>,
+        /// The last sequence number that the client applied for this subscription, sent after a
+        /// reconnect whose `ready` had `resumed: true`. The server answers with a `delta` from it when it
+        /// can, else with a `snapshot` (spec section 8); a connection that is not resumed ignores it. An
+        /// explicit null is refused: leave the key out.
+        #[serde(default, deserialize_with = "present")]
+        since: Option<u64>,
     },
     /// Ends a subscription.
     Unsub {
@@ -421,6 +427,23 @@ pub enum ServerMessage {
         /// open window and for a `sub` with no order.
         #[serde(skip_serializing_if = "Option::is_none")]
         until: Option<UntilValue>,
+    },
+    /// The answer to a `sub` with `since`, when the server can give what changed after it: the client
+    /// applies it to the rows that it holds for the subscription (upsert `rows`, remove `deletes`; a
+    /// delete of a row that it does not hold does nothing). A `snapshot` in its place replaces the rows.
+    Delta {
+        /// The subscription's id.
+        sub: String,
+        /// The `since` of the `sub`.
+        since: u64,
+        /// The sequence number that the delta includes; the live feed continues after it.
+        seq: u64,
+        /// The rows that changed after `since` and match the subscription now, projected for the user,
+        /// in id order.
+        rows: Vec<Row>,
+        /// The ids of the rows that changed after `since` and do not match now, and of the rows deleted
+        /// after `since`. No id is also in `rows`.
+        deletes: Vec<RowId>,
     },
     /// One row change for one subscription.
     Change {

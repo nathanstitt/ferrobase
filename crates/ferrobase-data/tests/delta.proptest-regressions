@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc ec97fedd5a3527bcad91f03f4f093d3200bcf6b500f8d6c4b6a2e20db24f53fa # shrinks to Case { before: [[Insert { id: 0, title: None, owner: 0, private: false, secret: None }, Insert { id: 1, title: None, owner: 0, private: false, secret: None }]], subscriptions: [Subscription { filter: None, window: None }], after: [[Delete { id: 0 }]] }

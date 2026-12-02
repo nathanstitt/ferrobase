@@ -3,7 +3,7 @@
 //!
 //! A server reads each package's compiled schema with [`Schema::from_compiled`], merges them, opens a
 //! [`Database`] with the merged [`Schema`], runs the migrations and checks the tables through
-//! [`Database::with_writer`] (the runner is in `ferrobase-migrate`), then queries with [`Database::query`] (or [`Database::query_ordered`] for an ordered window) and writes with [`Database::write`]. Each write
+//! [`Database::with_writer`] (the runner is in `ferrobase-migrate`), then queries with [`Database::query`] (or [`Database::query_ordered`] for an ordered window, and [`Database::query_delta`] for what changed after a sequence number) and writes with [`Database::write`]. Each write
 //! batch that commits goes to [`Options::on_commit`] as a [`Commit`].
 mod capture;
 pub mod database;
@@ -18,9 +18,9 @@ mod stamp;
 mod write_key;
 
 pub use database::{
-    Change, Clock, Commit, DEFAULT_TOMBSTONE_RETENTION, DEFAULT_WRITE_KEY_RETENTION, Database, HookError, Hooks, HooksFactory,
-    MAX_SNAPSHOT_ROWS, NoHooks, OldRow, Op, OpenError, Options, QueryError, Snapshot, SystemClock, TRIM_INTERVAL, TrimReport, WriteError,
-    WriterError,
+    Change, Clock, Commit, DEFAULT_TOMBSTONE_RETENTION, DEFAULT_WRITE_KEY_RETENTION, Database, Delta, HookError, Hooks, HooksFactory,
+    MAX_DELTA_ENTRIES, MAX_SNAPSHOT_ROWS, NoHooks, OldRow, Op, OpenError, Options, QueryError, Resume, ResumeRefusal, Snapshot,
+    SystemClock, TRIM_INTERVAL, TrimReport, WriteError, WriterError,
 };
 pub use expr::{Expr, ExprError};
 pub use names::{CollectionName, NameError, PackageName, RowId, UserId};

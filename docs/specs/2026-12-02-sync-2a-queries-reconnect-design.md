@@ -244,7 +244,7 @@ On a `sub` with `since: N`, the server sends a `delta` when all of these hold, a
 4. The collection's read rule has no `exists`. A row of such a collection can become visible or hidden with no change of its own.
 5. The delta has at most `MAX_DELTA_ENTRIES` (10 000) entries (changed rows plus tombstones).
 
-A windowed subscription takes a delta like any other: its window is a filter with a fixed end value (section 6), and the client sends that end value back. So the delta keeps the prefix correct.
+A windowed subscription takes a delta like any other: its window is a filter with a fixed end value (section 6), and the client sends that end value back. So the delta keeps the prefix correct. A `sub` with `since` and `limit` (not `until`) takes a snapshot: its end value would come from the rows of now, not from the window that the client held. A `since` that is not an unsigned integer, or an explicit `"since": null`, is `invalid_message`; an invalid filter or `until` gets the error that a snapshot would get.
 
 The delta, in one read transaction with `S`, the current sequence number:
 
@@ -256,7 +256,7 @@ SELECT r."id", <fields>, r."_version",
        ((<read rule>) AND (<filter> [AND <window_range>])) AS "__visible"
 FROM <source> AS r
 WHERE r."_seq" > ?1                                           -- N
-ORDER BY r."id" COLLATE BINARY
+ORDER BY +r."id" COLLATE BINARY
 LIMIT ?2;                                                     -- MAX_DELTA_ENTRIES + 1
 -- The rows deleted after N.
 SELECT id FROM _tombstones WHERE collection = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3;
@@ -267,7 +267,9 @@ SELECT id FROM _tombstones WHERE collection = ?1 AND seq > ?2 ORDER BY seq LIMIT
 - A tombstone is in `deletes`, unless a changed row has the same id (a row that was deleted and made again: the row decides).
 - The client applies a `delete` of an id that the subscription does not hold as nothing.
 - After the `delta`, the live feed continues from `S`, as after a snapshot: `synced_seq` is `S`, and commits at or below `S` give the subscription nothing.
-- The read uses the `_seq` index and the `(collection, seq)` index of `_tombstones`.
+- The read uses the `_seq` index and the `(collection, seq)` index of `_tombstones`. The unary `+` in the order keeps SQLite from walking the primary key index to avoid a sort, which would read the whole table: it searches the `_seq` index and sorts only the changed rows. The condition is in the select list, so its bound values come before those of a derived source.
+- The entry count is the changed rows plus the tombstones; a tombstone of an id that is also a changed row counts too. The tombstone query reads at most `MAX_DELTA_ENTRIES + 1 - <changed rows>` ids.
+- The fields of a changed row that does not match are not read into the frame: only its id.
 
 ### The accepted cost (decision of the owner)
 

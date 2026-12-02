@@ -194,11 +194,12 @@ pub const PROJECTS_SCHEMA: &str = r#"{
 pub type Deletes = Arc<Mutex<BTreeMap<String, u64>>>;
 
 /// The rows that one connection holds for each of its subscriptions, built from the server's frames as
-/// the client's `subset-rows` builds them: a snapshot replaces the rows, an insert adds, an update
+/// the client's `subset-rows` builds them: a snapshot replaces the rows, a delta upserts its rows and
+/// removes its deletes (a delete of a row that is not held does nothing), an insert adds, an update
 /// replaces (or adds), a delete removes, and an `error` with a subscription's id releases its rows.
 ///
 /// It also checks the order of the frames: the sequence number of `change` and `commit` frames never
-/// goes down; a subscription gets no change at or below its snapshot's number; an insert never comes for a
+/// goes down; a subscription gets no change at or below the number of its snapshot or delta; an insert never comes for a
 /// row that is held; an update never carries a `_version` lower than the held copy's (a row never goes
 /// back in time, also inside a burst of commits), unless a row of that id was deleted after the copy came
 /// (`deletes`): a row made again with the same id starts at `_version` 1, and one query can read it in
@@ -233,6 +234,12 @@ impl Held {
         Held { deletes, ..Held::default() }
     }
 
+    /// Starts a new connection: the rows stay (a `delta` applies to them, a `snapshot` replaces them),
+    /// and the changes of a commit whose `commit` frame did not come are forgotten.
+    pub fn reconnect(&mut self) {
+        self.change_seq = None;
+    }
+
     /// Applies one frame from the server.
     ///
     /// # Panics
@@ -250,6 +257,28 @@ impl Held {
                 self.held_since.retain(|(held_sub, _), _| *held_sub != sub);
                 self.held_since.extend(rows.keys().map(|id| ((sub.clone(), id.clone()), seq)));
                 self.subs.insert(sub, rows);
+            }
+            Some("delta") => {
+                let sub = sub.expect("a delta has a sub");
+                let seq = message["seq"].as_u64().expect("a delta has a seq");
+                let since = message["since"].as_u64().expect("a delta has a since");
+                assert!(since <= seq, "a delta from {since} to {seq}: {message}");
+                let rows = message["rows"].as_array().expect("a delta has rows");
+                let deletes = message["deletes"].as_array().expect("a delta has deletes");
+                let ids: Vec<String> = rows.iter().map(id_of).collect();
+                assert!(ids.windows(2).all(|pair| pair[0] < pair[1]), "the rows of a delta come in id order: {message}");
+                let deleted: Vec<&str> = deletes.iter().map(|id| id.as_str().expect("a delete is an id")).collect();
+                assert!(deleted.iter().all(|id| !ids.iter().any(|row| row == id)), "an id is a row and a delete: {message}");
+                self.snapshot_seqs.insert(sub.clone(), seq);
+                let held = self.subs.entry(sub.clone()).or_default();
+                for row in rows {
+                    held.insert(id_of(row), row.clone());
+                    self.held_since.insert((sub.clone(), id_of(row)), seq);
+                }
+                for id in deleted {
+                    held.remove(id);
+                    self.held_since.remove(&(sub.clone(), id.to_string()));
+                }
             }
             Some("change") => {
                 let sub = sub.expect("a change has a sub");
@@ -414,11 +443,21 @@ impl Client {
 
     /// Opens the socket, sends `hello` and waits for `ready`.
     pub async fn connect(port: u16, user: &str) -> Client {
+        Client::connect_resuming(port, user, None).await.0
+    }
+
+    /// Opens the socket, sends `hello` with `resume` (the `session` of an earlier `ready`, or none), and
+    /// returns the client and its `ready`.
+    pub async fn connect_resuming(port: u16, user: &str, resume: Option<&str>) -> (Client, Value) {
         let mut client = Client::connect_raw(port).await;
-        client.send(json!({"t": "hello", "protocol": PROTOCOL_VERSION, "userId": user})).await;
+        let mut hello = json!({"t": "hello", "protocol": PROTOCOL_VERSION, "userId": user});
+        if let Some(resume) = resume {
+            hello["resume"] = json!(resume);
+        }
+        client.send(hello).await;
         let ready = client.next().await;
         assert_eq!(ready["t"], "ready", "{ready}");
-        client
+        (client, ready)
     }
 
     /// Sends a message as one text frame.

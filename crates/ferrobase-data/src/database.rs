@@ -55,6 +55,8 @@ struct Condition<'a> {
     sql: String,
     /// The values of the source, then of the condition.
     params: Vec<Scalar>,
+    /// How many of `params` are the source's (the first ones).
+    source_params: usize,
     /// The `ORDER BY` list: the order terms, then the id.
     order_by: String,
 }
@@ -225,6 +227,66 @@ pub struct Snapshot {
     /// The sequence number of the last commit that the rows include.
     pub seq: u64,
 }
+
+/// The most entries (changed rows plus tombstones) that a delta can have (spec section 8). A larger
+/// delta is refused ([`ResumeRefusal::TooLarge`]): the client then takes a snapshot. The query reads at
+/// most one entry more than this, so a large delta is never loaded whole.
+pub const MAX_DELTA_ENTRIES: usize = 10_000;
+
+/// What changed for a subscription after a sequence number N (spec section 8): applied to the rows that
+/// the client held at N (upsert `rows`, remove `deletes`), it gives the rows of a snapshot at `seq`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Delta {
+    /// The rows that changed after N and match now (the read rule, the filter and the window's range),
+    /// projected for the user as in a snapshot, in id order.
+    pub rows: Vec<Row>,
+    /// The ids of the rows that changed after N and do not match now, and of the rows that were deleted
+    /// after N, in id order. No id is also in `rows`: a row that was deleted and made again is a row.
+    /// An id here can name a row that the user cannot read (spec section 8, "The accepted cost").
+    pub deletes: Vec<RowId>,
+    /// The sequence number of the last commit that the delta includes.
+    pub seq: u64,
+}
+
+/// Why the database gives no delta for a `since`: the client must take a snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ResumeRefusal {
+    /// `since` is below the horizon: a tombstone after it can be gone.
+    BelowHorizon,
+    /// `since` is above the current sequence number: it comes from another or a restored database.
+    AboveSeq,
+    /// The collection's read rule has `exists`: a row can become visible or hidden with no change of its own.
+    Dependent,
+    /// The delta has more than [`MAX_DELTA_ENTRIES`] entries.
+    TooLarge,
+}
+
+impl ResumeRefusal {
+    /// A short name of the cause, for logs.
+    #[must_use]
+    pub fn reason(self) -> &'static str {
+        match self {
+            ResumeRefusal::BelowHorizon => "below_horizon",
+            ResumeRefusal::AboveSeq => "above_seq",
+            ResumeRefusal::Dependent => "dependent",
+            ResumeRefusal::TooLarge => "too_large",
+        }
+    }
+}
+
+/// The answer of `Database::query_delta`: a delta, or the reason why there is none.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Resume {
+    /// The rows that changed after `since`.
+    Delta(Delta),
+    /// No delta: the client must take a snapshot.
+    Refused(ResumeRefusal),
+}
+
+/// The tombstones of one collection (its address) after a sequence number, at most a number of them; the
+/// `(collection, seq)` index serves it.
+const TOMBSTONE_STATEMENT: &str = "SELECT id FROM _tombstones WHERE collection = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3";
 
 /// Why a query failed.
 ///
@@ -808,6 +870,7 @@ fn read_row(conn: &Connection, name: &CollectionName, spec: &Collection, id: &Ro
         source: plain_source(name),
         sql: format!("{ROW_ALIAS}.\"id\" = ?"),
         params: vec![Scalar::Text(id.to_string())],
+        source_params: 0,
         order_by: format!("{ROW_ALIAS}.\"id\" COLLATE BINARY ASC"),
     };
     let rows = select_rows(conn, name, &condition, None).map_err(write_storage)?;
@@ -1432,7 +1495,7 @@ fn plain_source(name: &CollectionName) -> String {
 /// The statement of `select_rows` and its bound values: the columns of the collection and `_version`,
 /// the condition, its order, and `LIMIT ?` (a bound value) when there is a limit.
 fn select_statement(condition: &Condition<'_>, limit: Option<usize>) -> Result<(String, Vec<Scalar>), QueryError> {
-    let Condition { definition: collection, source, sql, params, order_by } = condition;
+    let Condition { definition: collection, source, sql, params, order_by, .. } = condition;
     let columns: Vec<String> = collection.fields.keys().map(|f| format!("{ROW_ALIAS}.\"{f}\"")).collect();
     let mut params = params.clone();
     let limit = match limit {
@@ -1463,6 +1526,79 @@ fn select_rows(conn: &Connection, name: &CollectionName, condition: &Condition<'
         out.push(row);
     }
     Ok(out)
+}
+
+/// The statement of the changed rows of a delta and its bound values: the columns of the collection,
+/// `_version`, and whether the row matches now (the condition, as the column `__visible`), of each row
+/// whose `_seq` is above `since`, in id order, at most `limit` rows. The condition is in the select list,
+/// before the source, so its values come first: the condition's, the source's, `since`, `limit`.
+///
+/// The order term is `+r."id"`: the unary plus keeps SQLite from reading the primary key index for the
+/// order, which would scan the whole table to avoid a sort. So it searches the `_seq` index for the
+/// changed rows and sorts only them.
+fn delta_statement(condition: &Condition<'_>, since: u64, limit: usize) -> Result<(String, Vec<Scalar>), QueryError> {
+    let Condition { definition: collection, source, sql, params, source_params, .. } = condition;
+    let columns: Vec<String> = collection.fields.keys().map(|f| format!("{ROW_ALIAS}.\"{f}\"")).collect();
+    let (source_values, condition_values) = params.split_at((*source_params).min(params.len()));
+    let mut values = condition_values.to_vec();
+    values.extend_from_slice(source_values);
+    values.push(Scalar::Int(i64::try_from(since).map_err(storage)?));
+    values.push(Scalar::Int(i64::try_from(limit).map_err(storage)?));
+    let text = format!(
+        "SELECT {}, {ROW_ALIAS}.\"_version\", ({sql}) AS \"__visible\" FROM {source} WHERE {ROW_ALIAS}.\"_seq\" > ? ORDER BY +{ROW_ALIAS}.\"id\" COLLATE BINARY LIMIT ?",
+        columns.join(", ")
+    );
+    Ok((text, values))
+}
+
+/// The changed rows of a delta (`delta_statement`): the rows that match, read whole, and the ids of the
+/// rows that do not; no field of a row that does not match is read.
+fn changed_rows(
+    conn: &Connection,
+    name: &CollectionName,
+    condition: &Condition<'_>,
+    since: u64,
+    limit: usize,
+) -> Result<(Vec<Row>, Vec<RowId>), QueryError> {
+    let collection = condition.definition;
+    let (text, params) = delta_statement(condition, since, limit)?;
+    let mut statement = conn.prepare(&text).map_err(storage)?;
+    let mut rows = statement.query(rusqlite::params_from_iter(params.iter())).map_err(storage)?;
+    let id_index = collection.fields.keys().position(|field| field == "id");
+    let visible_index = collection.fields.len() + 1;
+    let (mut matching, mut other) = (Vec::new(), Vec::new());
+    while let Some(raw) = rows.next().map_err(storage)? {
+        let visible: Option<i64> = raw.get(visible_index).map_err(storage)?;
+        if visible.unwrap_or(0) == 0 {
+            let index = id_index.ok_or_else(|| storage(format!("collection \"{name}\" has no id column")))?;
+            let id: String = raw.get(index).map_err(storage)?;
+            other.push(RowId::from(id.as_str()));
+            continue;
+        }
+        let mut row = Row::new();
+        for (index, (field, spec)) in collection.fields.iter().enumerate() {
+            let value = Value::from_stored(&spec.field_type, raw.get_ref(index).map_err(storage)?)
+                .map_err(|e| QueryError::Storage(format!("collection \"{name}\", field \"{field}\": {}", chain_text(&e))))?;
+            row.insert(field.clone(), value);
+        }
+        let version: i64 = raw.get(collection.fields.len()).map_err(storage)?;
+        row.insert("_version".into(), Value::Int(version));
+        matching.push(row);
+    }
+    Ok((matching, other))
+}
+
+/// The ids of the tombstones of `collection` (its address) after `since`, at most `limit` of them.
+fn tombstones_after(conn: &Connection, collection: &CollectionName, since: u64, limit: usize) -> Result<Vec<RowId>, QueryError> {
+    let mut statement = conn.prepare(TOMBSTONE_STATEMENT).map_err(storage)?;
+    let since = i64::try_from(since).map_err(storage)?;
+    let limit = i64::try_from(limit).map_err(storage)?;
+    let ids = statement
+        .query_map(rusqlite::params![collection.to_string(), since, limit], |raw| raw.get::<_, String>(0))
+        .map_err(storage)?
+        .map(|id| id.map(|id| RowId::from(id.as_str())).map_err(storage))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(ids)
 }
 
 /// The end value of a window of `limit` rows: the first-term value of the `limit`-th row in the total
@@ -1650,6 +1786,7 @@ impl Database {
         };
         // The filter sees a field that is hidden from the user as null; the read rule sees the real values.
         let query_sql = definition.query_sql(&collection.table(), filter, order, user);
+        let source_params = query_sql.source_params.len();
         let mut params = query_sql.source_params;
         params.extend(rule_params);
         params.extend(query_sql.condition_params);
@@ -1662,6 +1799,7 @@ impl Database {
             source: query_sql.source,
             sql: format!("({rule_sql}) AND ({})", query_sql.condition),
             params,
+            source_params,
             order_by: query_sql.order_by,
         })
     }
@@ -1884,6 +2022,96 @@ impl Database {
         let dependent = self.schema.is_dependent(collection);
         tracing::debug!(collection = %collection, dependent, ids = unique.len(), rows = snapshot.rows.len(), seq = snapshot.seq, "id query");
         Ok(snapshot)
+    }
+
+    /// What changed for a subscription (the client's `filter`, no window) after `since` (spec section 8):
+    /// a [`Delta`], or the reason why there is none ([`Resume::Refused`]). It is always computed for
+    /// `user` and the rules of now; `since` is a claim of the client and only bounds what is read.
+    ///
+    /// In one read transaction: the current sequence number S, the horizon H, the rows whose `_seq` is
+    /// above `since` (each with whether it matches now), and the tombstones of the collection above
+    /// `since`. The refusals: `since < H` ([`ResumeRefusal::BelowHorizon`]), `since > S`
+    /// ([`ResumeRefusal::AboveSeq`]), a read rule with `exists` ([`ResumeRefusal::Dependent`]), and more
+    /// than [`MAX_DELTA_ENTRIES`] changed rows and tombstones together ([`ResumeRefusal::TooLarge`]; a
+    /// tombstone of an id that is also a changed row counts too).
+    ///
+    /// # Errors
+    ///
+    /// As `query`: an unknown collection, a filter that `Collection::check_filter` refuses, or a SQLite failure.
+    pub fn query_delta(&self, user: &User, collection: &CollectionName, filter: Option<&Expr>, since: u64) -> Result<Resume, QueryError> {
+        self.query_delta_with(user, collection, filter, None, since)
+    }
+
+    /// `query_delta` for a live window: the client's `filter` AND the range of the window's end value, as
+    /// `query_window` reads them. A row that left the range after `since` is a delete; a row that entered
+    /// it is a row.
+    ///
+    /// # Errors
+    ///
+    /// As `query_window`, except that there is no row limit (the entry limit is a refusal).
+    pub fn query_window_delta(
+        &self,
+        user: &User,
+        collection: &CollectionName,
+        filter: Option<&Expr>,
+        window: &Window,
+        since: u64,
+    ) -> Result<Resume, QueryError> {
+        self.query_delta_with(user, collection, filter, Some(window), since)
+    }
+
+    fn query_delta_with(
+        &self,
+        user: &User,
+        collection: &CollectionName,
+        filter: Option<&Expr>,
+        window: Option<&Window>,
+        since: u64,
+    ) -> Result<Resume, QueryError> {
+        let condition = self.checked_condition(user, collection, filter, window)?;
+        if self.schema.is_dependent(collection) {
+            tracing::debug!(collection = %collection, since, reason = ResumeRefusal::Dependent.reason(), "no delta");
+            return Ok(Resume::Refused(ResumeRefusal::Dependent));
+        }
+        let resume = self.with_reader(|conn| {
+            // The first read of the transaction fixes its snapshot: S, H, the rows and the tombstones come from it.
+            let seq = read_seq(conn)?;
+            let horizon = read_meta(conn, "horizon").map_err(storage)?;
+            if since < horizon {
+                return Ok(Resume::Refused(ResumeRefusal::BelowHorizon));
+            }
+            if since > seq {
+                return Ok(Resume::Refused(ResumeRefusal::AboveSeq));
+            }
+            // One entry more than the limit tells a full delta from one that is too large.
+            let (rows, other) = changed_rows(conn, collection, &condition, since, MAX_DELTA_ENTRIES + 1)?;
+            let changed = rows.len() + other.len();
+            if changed > MAX_DELTA_ENTRIES {
+                return Ok(Resume::Refused(ResumeRefusal::TooLarge));
+            }
+            let tombstones = tombstones_after(conn, collection, since, MAX_DELTA_ENTRIES + 1 - changed)?;
+            if changed + tombstones.len() > MAX_DELTA_ENTRIES {
+                return Ok(Resume::Refused(ResumeRefusal::TooLarge));
+            }
+            let rows = projected(condition.definition, user, rows);
+            // The row decides: an id that is sent as a row is not a delete (a row deleted and made again).
+            let kept: BTreeSet<&str> = rows
+                .iter()
+                .filter_map(|row| match row.get("id") {
+                    Some(Value::Text(id)) => Some(id.as_str()),
+                    _ => None,
+                })
+                .collect();
+            let deletes: BTreeSet<RowId> = other.into_iter().chain(tombstones).filter(|id| !kept.contains(id.as_str())).collect();
+            Ok(Resume::Delta(Delta { rows, deletes: deletes.into_iter().collect(), seq }))
+        })?;
+        match &resume {
+            Resume::Delta(delta) => {
+                tracing::debug!(collection = %collection, since, seq = delta.seq, rows = delta.rows.len(), deletes = delta.deletes.len(), "delta");
+            }
+            Resume::Refused(refusal) => tracing::debug!(collection = %collection, since, reason = refusal.reason(), "no delta"),
+        }
+        Ok(resume)
     }
 
     /// Applies the operations in one transaction and returns the commit's sequence number.
@@ -2178,5 +2406,38 @@ mod tests {
         let (end, rows) = plans("rank", Scalar::Int(5));
         assert_eq!(end, ["SCAN r", "USE TEMP B-TREE FOR ORDER BY"]);
         assert_eq!(rows, ["SCAN r", "USE TEMP B-TREE FOR ORDER BY"]);
+    }
+
+    /// The plans of the statements of a delta (`delta_statement` over the conditions that
+    /// `query_delta_with` builds, and `TOMBSTONE_STATEMENT`): the changed rows come from the `_seq` index,
+    /// also through the derived table of a masked field and with a window's range; the tombstones come
+    /// from the `(collection, seq)` index. Neither reads the whole table.
+    #[test]
+    fn a_delta_reads_the_seq_index_and_the_tombstone_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path(), window_schema(), Options::default()).unwrap();
+        db.with_writer(|conn| conn.execute_batch(WINDOW_DDL)).unwrap().unwrap();
+        let name = CollectionName::parse("app/items").unwrap();
+        let explain = |text: &str, params: &[Scalar]| -> Vec<String> {
+            db.with_reader(|conn| {
+                let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {text}")).map_err(storage)?;
+                let rows = statement.query_map(rusqlite::params_from_iter(params.iter()), |r| r.get::<_, String>(3)).map_err(storage)?;
+                rows.collect::<Result<Vec<_>, _>>().map_err(storage)
+            })
+            .unwrap()
+        };
+        let masked: Expr = serde_json::from_value(serde_json::json!({"ne": [{"field": "secret"}, {"value": 1}]})).unwrap();
+        let window = Window { order: vec![asc_last("title")], end: WindowEnd::Until(Scalar::Text("m".into())) };
+        for (filter, window) in [(None, None), (Some(&masked), None), (None, Some(&window)), (Some(&masked), Some(&window))] {
+            let condition = db.checked_condition(&member(), &name, filter, window).unwrap();
+            let (text, params) = delta_statement(&condition, 3, MAX_DELTA_ENTRIES + 1).unwrap();
+            let plan = explain(&text, &params);
+            // The derived table of a masked field is flattened: SQLite reads its inner alias.
+            let alias = if filter.is_some() { "m" } else { "r" };
+            let search = format!("SEARCH {alias} USING INDEX ix_app_items:_seq (_seq>?)");
+            assert_eq!(plan, [search.as_str(), "USE TEMP B-TREE FOR ORDER BY"], "{filter:?} {window:?}");
+        }
+        let tombstones = explain(TOMBSTONE_STATEMENT, &[Scalar::Text("app/items".into()), Scalar::Int(3), Scalar::Int(10)]);
+        assert_eq!(tombstones, ["SEARCH _tombstones USING COVERING INDEX _tombstones_seq (collection=? AND seq>?)"]);
     }
 }

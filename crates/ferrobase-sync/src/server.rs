@@ -28,8 +28,8 @@ use axum::{
     routing::get,
 };
 use ferrobase_data::{
-    CollectionName, Commit, Database, Expr, Extent, MAX_SNAPSHOT_ROWS, Op, OrderTerm, QueryError, RowId, Snapshot, User, UserId, Value,
-    Window, WindowEnd, WriteKey, effective_filter,
+    CollectionName, Commit, Database, Delta, Expr, Extent, MAX_SNAPSHOT_ROWS, Op, OrderTerm, QueryError, Resume, Row, RowId, Snapshot,
+    User, UserId, Value, Window, WindowEnd, WriteKey, effective_filter,
 };
 use sha2::{Digest, Sha256};
 use tokio::sync::{
@@ -88,9 +88,10 @@ pub const COMMIT_BUFFER: usize = 1024;
 pub const MAX_SUBSCRIPTIONS: usize = 100;
 
 /// The most snapshot rows that the live subscriptions of one connection hold in total. Each
-/// subscription counts the rows of its snapshot when the snapshot is sent, also rows that another
+/// subscription counts the rows of its snapshot when the snapshot is sent, or the rows of its delta when
+/// the delta is sent (the server does not know which rows the client held before), also rows that another
 /// subscription of the connection holds too; rows that enter a subscription later are not counted (the
-/// server keeps no state for them). A `sub` whose snapshot would take the connection past it gets
+/// server keeps no state for them). A `sub` whose snapshot or delta would take the connection past it gets
 /// `too_many_rows` and nothing is kept; a `sub` on a connection that holds the limit already gets it
 /// before any query runs. An `unsub`, or a subscription that ends, frees its count.
 pub const MAX_CONNECTION_ROWS: usize = 100_000;
@@ -332,11 +333,11 @@ struct Subscription {
     /// The window of an ordered subscription: its order and the end that its snapshot fixed. The queried
     /// path passes it to `Database::query_window` and `query_window_ids`, apart from the client's filter.
     window: Option<Window>,
-    /// The rows of the snapshot, counted against `MAX_CONNECTION_ROWS` while the subscription lives.
+    /// The rows of the snapshot (or of the delta), counted against `MAX_CONNECTION_ROWS` while the subscription lives.
     rows: usize,
     tracking: Tracking,
     /// The client's rows for this subscription include every commit up to this sequence number, so a
-    /// commit at or below it is skipped. It starts at the snapshot's number. For a queried subscription
+    /// commit at or below it is skipped. It starts at the number of the snapshot or the delta. For a queried subscription
     /// it moves to the number of the state that a full query read (which can be past the commit being
     /// handled); after an id query it moves to the commit being handled only, because that query read
     /// the later state for the changed ids alone (see `follow`).
@@ -370,6 +371,26 @@ impl Order {
     }
 }
 
+/// The answer to a `sub`, before its frame.
+enum Answer {
+    /// The rows at `seq`; the window that the snapshot fixed, for an ordered `sub`.
+    Snapshot { rows: Vec<Row>, seq: u64, window: Option<Window> },
+    /// What changed after `since`; the window that the `sub` gave, for an ordered `sub`.
+    Delta { since: u64, delta: Delta, window: Option<Window> },
+}
+
+/// The window of an ordered `sub` whose end the `sub` gives, for a delta: `Some(None)` for a `sub` with no
+/// order, `Some(Some(window))` for an `until` or an open window, and `None` for a `limit`: its end comes
+/// from the rows of now, which can differ from the window that the client held, so it takes a snapshot.
+fn known_window(ordered: Option<&(Vec<OrderTerm>, Extent)>) -> Option<Option<Window>> {
+    match ordered {
+        None => Some(None),
+        Some((terms, Extent::All)) => Some(Some(Window { order: terms.clone(), end: WindowEnd::Open })),
+        Some((terms, Extent::Until(value))) => Some(Some(Window { order: terms.clone(), end: WindowEnd::Until(value.clone()) })),
+        Some((_, Extent::Limit(_))) => None,
+    }
+}
+
 /// What a commit asks of a queried subscription.
 enum Requery {
     /// A dependency changed: query the whole subscription.
@@ -393,6 +414,9 @@ struct Session {
     user: User,
     /// The highest commit number that this connection has seen or that `ready` covered.
     last_commit: u64,
+    /// The `resumed` of `ready`: the `hello`'s `resume` was this session's fingerprint (the same
+    /// database, schema version, user and role). When it is false, the server ignores every `since`.
+    resumed: bool,
     subscriptions: BTreeMap<String, Subscription>,
     /// The sum of `Subscription::rows` over `subscriptions`: at most `MAX_CONNECTION_ROWS`.
     rows: usize,
@@ -537,7 +561,7 @@ impl Connection {
                 }
                 self.hello(protocol, user_id, resume).await
             }
-            ClientMessage::Sub { id, collection, r#where, order_by, limit, until } => {
+            ClientMessage::Sub { id, collection, r#where, order_by, limit, until, since } => {
                 // The until value is never logged; only the number of terms and whether there is a limit.
                 let terms = order_by.as_ref().map_or(0, Vec::len);
                 let span = tracing::debug_span!(
@@ -546,13 +570,17 @@ impl Connection {
                     collection = %collection,
                     terms,
                     limit = limit.is_some(),
+                    since = since,
+                    answer = Empty,
+                    no_delta = Empty,
                     open = Empty,
                     rows = Empty,
+                    deletes = Empty,
                     seq = Empty,
                     code = Empty
                 );
                 let order = Order { terms: order_by, limit, until };
-                self.subscribe(id, collection, r#where, order).instrument(span).await
+                self.subscribe(id, collection, r#where, order, since).instrument(span).await
             }
             ClientMessage::Unsub { id } => {
                 if let Some(session) = self.session.as_mut() {
@@ -616,7 +644,8 @@ impl Connection {
         let session = session_fingerprint(database_id, &schema_version, &user);
         let resumed = resume.as_deref() == Some(session.as_str());
         tracing::debug!(seq, resumed, "ready");
-        self.session = Some(Session { user, last_commit: seq, subscriptions: BTreeMap::new(), rows: 0, _registration: registration });
+        self.session =
+            Some(Session { user, last_commit: seq, resumed, subscriptions: BTreeMap::new(), rows: 0, _registration: registration });
         self.new_commits = Some(commits);
         vec![ServerMessage::Ready { protocol: PROTOCOL_VERSION, seq, schema_version, session, resumed }]
     }
@@ -634,7 +663,21 @@ impl Connection {
         }]
     }
 
-    async fn subscribe(&mut self, id: String, address: String, filter: Option<serde_json::Value>, order: Order) -> Vec<ServerMessage> {
+    /// Validates a `sub` and answers it with a `snapshot`, or with a `delta` from `since` (spec section 8).
+    ///
+    /// A delta is tried only when the connection is resumed, the collection is not dependent, and the
+    /// window's end is known from the `sub` (an `until`, or an open window); `Database::query_delta`
+    /// refuses the rest (`since` below the horizon or above the current number, too many entries). Each
+    /// other case takes the snapshot path, as a `sub` with no `since`. So a dependent subscription always
+    /// builds its `sent` map from a snapshot.
+    async fn subscribe(
+        &mut self,
+        id: String,
+        address: String,
+        filter: Option<serde_json::Value>,
+        order: Order,
+        since: Option<u64>,
+    ) -> Vec<ServerMessage> {
         let database = match self.database() {
             Ok(database) => database,
             Err(message) => return vec![message],
@@ -683,18 +726,54 @@ impl Connection {
         let dependent = database.schema().is_dependent(&collection);
         let definition = definition.clone();
         let user = session.user.clone();
+        // `since` is a claim of the client: it is used only on a resumed connection, and the delta is
+        // computed for this session's user and the rules of now.
+        let resume_from = since.filter(|_| session.resumed && !dependent);
         let (query_collection, query_filter) = (collection.clone(), filter.clone());
-        // An ordered sub reads its window (the end value, then the rows, in one read transaction); the
-        // end value is checked there against the first term's field.
-        let snapshot = blocking(move || match ordered {
-            None => database.query(&user, &query_collection, query_filter.as_ref()).map(|snapshot| (snapshot.rows, snapshot.seq, None)),
-            Some((terms, extent)) => database
-                .query_ordered(&user, &query_collection, query_filter.as_ref(), &terms, &extent)
-                .map(|snapshot| (snapshot.rows, snapshot.seq, Some(Window { order: terms, end: snapshot.end }))),
+        let answer = blocking(move || -> Result<Answer, QueryError> {
+            if let Some(since) = resume_from {
+                match known_window(ordered.as_ref()) {
+                    Some(window) => {
+                        let resume = match &window {
+                            None => database.query_delta(&user, &query_collection, query_filter.as_ref(), since)?,
+                            Some(window) => database.query_window_delta(&user, &query_collection, query_filter.as_ref(), window, since)?,
+                        };
+                        match resume {
+                            Resume::Delta(delta) => return Ok(Answer::Delta { since, delta, window }),
+                            Resume::Refused(refusal) => {
+                                Span::current().record("no_delta", refusal.reason());
+                            }
+                        }
+                    }
+                    None => {
+                        Span::current().record("no_delta", "limit");
+                    }
+                }
+            } else if since.is_some() {
+                Span::current().record("no_delta", if dependent { "dependent" } else { "not_resumed" });
+            }
+            // An ordered sub reads its window (the end value, then the rows, in one read transaction); the
+            // end value is checked there against the first term's field.
+            match ordered {
+                None => database.query(&user, &query_collection, query_filter.as_ref()).map(|snapshot| Answer::Snapshot {
+                    rows: snapshot.rows,
+                    seq: snapshot.seq,
+                    window: None,
+                }),
+                Some((terms, extent)) => {
+                    database.query_ordered(&user, &query_collection, query_filter.as_ref(), &terms, &extent).map(|snapshot| {
+                        Answer::Snapshot {
+                            rows: snapshot.rows,
+                            seq: snapshot.seq,
+                            window: Some(Window { order: terms, end: snapshot.end }),
+                        }
+                    })
+                }
+            }
         })
         .await;
-        let (rows, seq, window) = match snapshot {
-            Ok(Ok(snapshot)) => snapshot,
+        let answer = match answer {
+            Ok(Ok(answer)) => answer,
             Ok(Err(failure)) => {
                 let (code, message) = (failure.code(), failure.to_string());
                 record_failure(code, &message);
@@ -705,19 +784,31 @@ impl Connection {
                 return vec![error("storage", failure.to_string(), Some(id))];
             }
         };
+        let (rows, seq, window) = match &answer {
+            Answer::Snapshot { rows, seq, window } => (rows, *seq, window),
+            Answer::Delta { delta, window, .. } => (&delta.rows, delta.seq, window),
+        };
         let span = Span::current();
+        span.record("answer", if matches!(answer, Answer::Delta { .. }) { "delta" } else { "snapshot" });
         span.record("rows", rows.len());
         span.record("seq", seq);
-        if let Some(window) = &window {
+        if let Answer::Delta { delta, .. } = &answer {
+            span.record("deletes", delta.deletes.len());
+        }
+        if let Some(window) = window {
             span.record("open", window.end == WindowEnd::Open);
         }
+        // The server does not know which rows the client holds: a delta counts its rows, as a snapshot does.
         if session.rows.saturating_add(rows.len()) > MAX_CONNECTION_ROWS {
             return too_many_connection_rows(id);
         }
+        let count = rows.len();
         // The query projected the rows for the user, and refused a filter or an order on a field that the
         // user can read in no row.
         let tracking = if dependent {
-            // A rule with exists is never evaluated in memory: the feed queries the rows again.
+            // A rule with exists is never evaluated in memory: the feed queries the rows again. A
+            // dependent collection never takes a delta (`resume_from` is none for it, and `query_delta`
+            // refuses it), so `sent` always holds exactly the rows of a snapshot.
             Tracking::Queried { sent: rows.iter().map(|row| (id_of(row), fingerprint(&definition, row))).collect() }
         } else {
             // The live window is the filter AND the range of the end value, masked: the same condition
@@ -728,13 +819,22 @@ impl Connection {
             };
             Tracking::InMemory { masked_filter: live.as_ref().map(|live| definition.masked_filter(live)) }
         };
-        let until = match &window {
-            Some(Window { end: WindowEnd::Until(value), .. }) => Some(UntilValue { value: value.clone() }),
-            _ => None,
+        session.rows += count;
+        let (frame, window) = match answer {
+            Answer::Snapshot { rows, seq, window } => {
+                let until = match &window {
+                    Some(Window { end: WindowEnd::Until(value), .. }) => Some(UntilValue { value: value.clone() }),
+                    _ => None,
+                };
+                (ServerMessage::Snapshot { sub: id.clone(), rows, seq, until }, window)
+            }
+            Answer::Delta { since, delta, window } => {
+                (ServerMessage::Delta { sub: id.clone(), since, seq: delta.seq, rows: delta.rows, deletes: delta.deletes }, window)
+            }
         };
-        session.rows += rows.len();
-        session.subscriptions.insert(id.clone(), Subscription { collection, filter, window, rows: rows.len(), tracking, synced_seq: seq });
-        vec![ServerMessage::Snapshot { sub: id, rows, seq, until }]
+        // After a delta as after a snapshot, the feed continues from its number: commits at or below it are skipped.
+        session.subscriptions.insert(id, Subscription { collection, filter, window, rows: count, tracking, synced_seq: seq });
+        vec![frame]
     }
 
     /// Refuses a key that does not fit; else writes under the key, so that a write sent again (after a
