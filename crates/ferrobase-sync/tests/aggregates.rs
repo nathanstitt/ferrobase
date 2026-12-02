@@ -13,7 +13,7 @@ use ferrobase_sync::{
     limits::{HubConfig, Limits},
     protocol::{AGGREGATE_PROTOCOL, ClientMessage, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, ServerMessage},
     server::{CLOSE_UNSUPPORTED_PROTOCOL, MAX_AGGREGATES, MAX_SUBSCRIPTIONS},
-    test_support::{Client, PROJECTS_SCHEMA, TestServer, start_with_aggregate_interval, start_with_config},
+    test_support::{Client, Held, PROJECTS_SCHEMA, TestServer, start_with_aggregate_interval, start_with_config},
 };
 use futures_util::FutureExt;
 use serde_json::{Value, json};
@@ -604,12 +604,12 @@ async fn an_agg_that_waits_when_its_connection_ends_leaves_no_wait_behind() {
 /// The groups that a client holds for one aggregate: an `aggSnapshot` replaces them, an `aggChange` upserts
 /// its groups and removes its deletes. The `seq` of the frames of one aggregate rises.
 #[derive(Debug, Default)]
-struct Held {
+struct HeldGroups {
     seq: u64,
     groups: BTreeMap<String, Value>,
 }
 
-impl Held {
+impl HeldGroups {
     fn apply(&mut self, frame: &Value) {
         let seq = frame["seq"].as_u64().expect("a seq");
         match frame["t"].as_str() {
@@ -637,17 +637,17 @@ impl Held {
     }
 }
 
-/// The groups of an `aggSnapshot` frame, keyed as `Held` keys them.
+/// The groups of an `aggSnapshot` frame, keyed as `HeldGroups` keys them.
 fn groups_of(snapshot: &Value) -> BTreeMap<String, Value> {
     assert_eq!(snapshot["t"], "aggSnapshot", "{snapshot}");
     snapshot["groups"].as_array().unwrap().iter().map(|group| (group["key"].to_string(), group["values"].clone())).collect()
 }
 
 /// Sends `agg` and returns the groups of its snapshot as held groups.
-async fn start_agg(client: &mut Client, message: Value) -> Held {
+async fn start_agg(client: &mut Client, message: Value) -> HeldGroups {
     client.send(message).await;
     let snapshot = client.next().await;
-    let mut held = Held::default();
+    let mut held = HeldGroups::default();
     held.apply(&snapshot);
     held
 }
@@ -698,7 +698,7 @@ fn by_owner(id: &str) -> Value {
 }
 
 /// The client's groups equal a fresh query: the snapshot of a new `agg` with the same request.
-async fn assert_fresh(client: &mut Client, held: &Held, request: Value) {
+async fn assert_fresh(client: &mut Client, held: &HeldGroups, request: Value) {
     client.send(request).await;
     assert_eq!(held.json(), groups_of(&client.next().await), "the client's groups and a fresh query");
 }
@@ -1005,4 +1005,137 @@ async fn after_a_burst_of_commits_the_groups_equal_a_fresh_query() {
         held.apply(frame);
     }
     assert_fresh(&mut client, &held, by_owner("fresh")).await;
+}
+
+// ------------------------------------------------------------------ the re-run is a pending query
+
+/// Commits `count` updates of the row `i1` as alice, and waits after each 500 until the connection has
+/// taken them all from its channel into its own queue (it is busy), so the channel never fills.
+async fn queue_commits(server: &TestServer, count: usize, queued_before: usize) -> u64 {
+    let mut last = 0;
+    for index in 0..count {
+        last = server.write_as(&alice(), json!([update_item("i1", json!({"amount": i64::try_from(index).unwrap()}))])).unwrap();
+        if (index + 1) % 500 == 0 || index + 1 == count {
+            until("the connection queues the commits", || server.hub.sub_queries().queued_commits == queued_before + index + 1).await;
+        }
+    }
+    last
+}
+
+/// While a re-run waits for its permit (the feed permits are held), the connection keeps answering: a
+/// `ping` gets its `pong`, 5000 commits wait in its queue and do not close it, and a `write` and an `unsub`
+/// of another subscription wait in order. After the permit: the `aggChange` first (the answer), then the
+/// queued commits' frames, then the `write` and the `unsub`. When all is quiet, the aggregate and the
+/// other subscription equal fresh queries.
+#[tokio::test]
+async fn a_rerun_that_waits_for_its_permit_lets_the_connection_answer_and_queue() {
+    let server = serve_live().await;
+    server.write_as(&alice(), json!([item("i1", "alice", 1)])).unwrap();
+    let (mut client, _) = connect_v(&server, 2, "alice").await;
+    let mut held = Held::default();
+    for id in ["s1", "s2"] {
+        client.send(sub(id)).await;
+        held.apply(&client.next().await);
+    }
+    let mut groups = start_agg(&mut client, by_owner("a1")).await;
+    let permits = server.hub.hold_feed_permits().await;
+    let first = server.write_as(&alice(), json!([item("i2", "bob", 2)])).unwrap();
+    for frame in client.apply_until_commit(&mut held, first).await {
+        assert_ne!(frame["t"], "aggChange", "{frame}");
+    }
+    until("the re-run waits for its permit", || server.hub.aggregate_reruns().waiting == 1).await;
+    client.send(json!({"t": "ping"})).await;
+    assert_eq!(client.next().await, json!({"t": "pong"}), "a ping is answered while the re-run waits");
+    let last = queue_commits(&server, 5000, 0).await;
+    client.send(json!({"t": "write", "id": "w1", "key": ferrobase_sync::test_support::fresh_key(), "ops": [item("i3", "carol", 3)]})).await;
+    client.send(json!({"t": "unsub", "id": "s2"})).await;
+    client.send(json!({"t": "ping"})).await;
+    assert_eq!(client.next().await, json!({"t": "pong"}));
+    assert_eq!(server.hub.connection_count(), 1, "the connection is open");
+    assert_eq!(server.hub.aggregate_queries(), 0);
+    drop(permits);
+
+    // The answer first: the re-run read every commit that was made before the permit came.
+    let change = client.next().await;
+    assert_eq!(
+        (change["t"].as_str(), change["agg"].as_str(), change["seq"].as_u64()),
+        (Some("aggChange"), Some("a1"), Some(last)),
+        "{change}"
+    );
+    groups.apply(&change);
+    // Then the queued commits, each with its frames.
+    for frame in client.apply_until_commit(&mut held, last).await {
+        assert!(frame["t"] == "change" || frame["t"] == "commit", "{frame}");
+    }
+    // Then the write, then the unsub: the write's commit reaches s1 only.
+    let mut frames = Vec::new();
+    let written = loop {
+        let frame = client.next().await;
+        if frame["t"] == "writeResult" {
+            break frame;
+        }
+        frames.push(frame);
+    };
+    assert!(frames.is_empty(), "nothing between the queued commits and the write's answer: {frames:?}");
+    assert_eq!(written["ok"], true, "{written}");
+    let write_seq = written["seq"].as_u64().unwrap();
+    for frame in read_until_quiet(&server, &mut client, write_seq).await {
+        assert!(frame["sub"] != "s2", "the unsub was handled before the write's commit: {frame}");
+        match frame["t"].as_str() {
+            Some("aggChange") => groups.apply(&frame),
+            _ => held.apply(&frame),
+        }
+    }
+    assert_fresh(&mut client, &groups, by_owner("fresh")).await;
+    client.send(sub("fresh-sub")).await;
+    let fresh = client.next().await;
+    let rows: BTreeMap<String, Value> =
+        fresh["rows"].as_array().unwrap().iter().map(|row| (row["id"].as_str().unwrap().to_string(), row.clone())).collect();
+    assert_eq!(held.subs.get("s1"), Some(&rows), "s1 and a fresh snapshot");
+}
+
+/// The order rule: after a re-run's answer the connection handles its queued commits, then its queued
+/// client frames, and only then starts the next due re-run. So a `sub` that came during the first re-run
+/// is answered before the second aggregate's re-run.
+#[tokio::test]
+async fn queued_frames_are_handled_before_the_next_due_rerun() {
+    let server = serve_live().await;
+    let (mut client, _) = connect_v(&server, 2, "alice").await;
+    start_agg(&mut client, count_all("a1")).await;
+    start_agg(&mut client, count_all("a2")).await;
+    let permits = server.hub.hold_feed_permits().await;
+    let seq = server.write_as(&alice(), json!([item("i1", "alice", 1)])).unwrap();
+    assert_eq!(client.next().await, json!({"t": "commit", "seq": seq}));
+    until("the first re-run waits", || server.hub.aggregate_reruns().waiting == 1).await;
+    client.send(sub("s1")).await;
+    client.send(json!({"t": "ping"})).await;
+    assert_eq!(client.next().await, json!({"t": "pong"}));
+    drop(permits);
+    let mut kinds = Vec::new();
+    for _ in 0..3 {
+        let frame = client.next().await;
+        kinds.push(format!("{} {}", frame["t"].as_str().unwrap(), frame["agg"].as_str().or(frame["sub"].as_str()).unwrap()));
+    }
+    assert_eq!(kinds, ["aggChange a1", "snapshot s1", "aggChange a2"]);
+    settled(&server).await;
+}
+
+/// An `unsub` of an aggregate whose re-run is pending waits behind the re-run: its `aggChange` can still
+/// come, and nothing for it comes after the `unsub`.
+#[tokio::test]
+async fn unsub_of_an_aggregate_whose_rerun_waits_is_handled_after_it() {
+    let server = serve_live().await;
+    let (mut client, _) = connect_v(&server, 2, "alice").await;
+    start_agg(&mut client, count_all("a1")).await;
+    let permits = server.hub.hold_feed_permits().await;
+    let seq = server.write_as(&alice(), json!([item("i1", "alice", 1)])).unwrap();
+    assert_eq!(client.next().await, json!({"t": "commit", "seq": seq}));
+    until("the re-run waits", || server.hub.aggregate_reruns().waiting == 1).await;
+    client.send(json!({"t": "unsub", "id": "a1"})).await;
+    drop(permits);
+    assert_eq!(client.next().await["t"], "aggChange");
+    let seq = server.write_as(&alice(), json!([item("i2", "alice", 1)])).unwrap();
+    assert_eq!(read_until_quiet(&server, &mut client, seq).await, [json!({"t": "commit", "seq": seq})]);
+    client.send(count_all("a1")).await;
+    assert_eq!(client.next().await["t"], "aggSnapshot", "the id is free");
 }
