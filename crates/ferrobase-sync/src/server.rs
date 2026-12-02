@@ -1,7 +1,7 @@
 //! The WebSocket server: one task for each connection, a hub that fans each commit out to them.
 //!
 //! A connection task handles one thing at a time, in arrival order: a client message or a commit
-//! from its channel. While a `sub` waits for its permit and its query, the task keeps reading: it
+//! from its channel. While a `sub` or an `agg` waits for its permit and its query (one pending slot), the task keeps reading: it
 //! answers a `ping` at once, and queues the other client frames and the commits. After the answer it
 //! handles the queued commits one at a time (the sequence number of the answer drops what it has
 //! already read), then the queued frames.
@@ -27,8 +27,8 @@ use axum::{
     routing::get,
 };
 use ferrobase_data::{
-    CollectionName, Commit, Database, Delta, Expr, Extent, MAX_SNAPSHOT_ROWS, Op, OrderTerm, QueryError, Resume, Row, RowId, Snapshot,
-    User, UserId, Value, Window, WindowEnd, WriteKey, effective_filter,
+    AggregateQuery, AggregateSnapshot, CollectionName, Commit, Database, Delta, Expr, Extent, MAX_SNAPSHOT_ROWS, Op, OrderTerm, QueryError,
+    Resume, Row, RowId, Scalar, Snapshot, User, UserId, Value, Window, WindowEnd, WriteKey, effective_filter,
 };
 use futures_util::{SinkExt, StreamExt};
 use hyper_util::rt::TokioIo;
@@ -53,8 +53,8 @@ use crate::{
     limits::{AllowedOrigin, HubConfig, Limits, TokenBucket},
     matching::{changed_ids, diff, event_for, fingerprint, id_of},
     protocol::{
-        ClientMessage, ErrorBody, Event, HelloProtocol, MAX_ID_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, ServerMessage, Supported,
-        UntilValue, WireLimits, collection_name, hello_protocol, parse_failure, rate_limited,
+        AGGREGATE_PROTOCOL, ClientMessage, ErrorBody, Event, HelloProtocol, MAX_ID_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION,
+        ServerMessage, Supported, UntilValue, WireLimits, collection_name, hello_protocol, parse_failure, rate_limited,
     },
 };
 
@@ -108,11 +108,18 @@ pub fn session_fingerprint(database_id: u64, schema_version: &str, user: &User) 
 /// behind is dropped, because the writer thread must never wait for a client.
 pub const COMMIT_BUFFER: usize = 1024;
 
-/// The most live subscriptions that one connection holds. A `sub` beyond it gets an `error` frame with
-/// its id and the code `too_many_subscriptions`; an `unsub` frees a slot. Each subscription to a
-/// dependent collection costs a query after each commit that can change it, so the limit bounds the
-/// work that one connection can ask of the server.
+/// The most live subscriptions that one connection holds, aggregates included: an aggregate counts as one.
+/// A `sub` or an `agg` beyond it gets an `error` frame with its id and the code `too_many_subscriptions`;
+/// an `unsub` frees a slot. Each subscription to a dependent collection costs a query after each commit
+/// that can change it, and so does each aggregate, so the limit bounds the work that one connection can
+/// ask of the server.
 pub const MAX_SUBSCRIPTIONS: usize = 100;
+
+/// The most live aggregates that one connection holds. An `agg` beyond it gets an `error` frame with its id
+/// and the code `too_many_aggregates`; an `unsub` frees a place. Each aggregate also counts against
+/// `MAX_SUBSCRIPTIONS`. An aggregate holds at most `ferrobase_data::MAX_GROUPS` groups, so a connection
+/// holds at most `MAX_AGGREGATES` times that many.
+pub const MAX_AGGREGATES: usize = 16;
 
 /// The most snapshot rows that the live subscriptions of one connection hold in total. Each
 /// subscription counts the rows of its snapshot when the snapshot is sent, or the rows of its delta when
@@ -135,8 +142,9 @@ pub const FEED_QUERY_PERMITS: usize = 4;
 /// (see `Connection::queued`); one more closes it with `fell_behind`.
 const QUEUE_FACTOR: usize = 8;
 
-/// The most queries of `sub` (a snapshot, an ordered window or a delta) that run at once, over all
-/// connections of a hub. A `sub` takes a permit before its query and gives it back after; a `sub` that
+/// The most queries of `sub` (a snapshot, an ordered window or a delta) and of `agg` (an aggregate) that run
+/// at once, over all connections of a hub. A `sub` or an `agg` takes a permit before its query and gives it
+/// back after; a query that
 /// finds none waits, in the order of arrival (a tokio semaphore is fair). Without this bound, the clients
 /// of a restarted server that reconnect in the same instant would each open a read transaction, and these
 /// also hold back the checkpoints of the WAL. The permits are not those of `FEED_QUERY_PERMITS`: a feed query
@@ -772,7 +780,12 @@ struct Session {
     /// The `resumed` of `ready`: the `hello`'s `resume` was this session's fingerprint (the same
     /// database, schema version, user and role). When it is false, the server ignores every `since`.
     resumed: bool,
+    /// The protocol version of the `hello`: what the server may send, and what it accepts, on this connection.
+    protocol: u32,
     subscriptions: BTreeMap<String, Subscription>,
+    /// The live aggregates. An id is in `subscriptions` or here, never in both. Each counts against
+    /// `MAX_SUBSCRIPTIONS` with the subscriptions, and against `MAX_AGGREGATES`.
+    aggregates: BTreeMap<String, LiveAggregate>,
     /// The sum of `Subscription::rows` over `subscriptions`: at most `MAX_CONNECTION_ROWS`.
     rows: usize,
     _registration: Registration,
@@ -781,12 +794,97 @@ struct Session {
 }
 
 impl Session {
-    /// Removes a subscription and frees its count of rows.
+    /// Removes a subscription or an aggregate, and frees its count of rows and its places.
     fn remove(&mut self, id: &str) {
         if let Some(subscription) = self.subscriptions.remove(id) {
             self.rows = self.rows.saturating_sub(subscription.rows);
         }
+        self.aggregates.remove(id);
     }
+
+    /// What holds `id` (a subscription or an aggregate), or `None` when the id is free.
+    fn holder(&self, id: &str) -> Option<&'static str> {
+        if self.subscriptions.contains_key(id) {
+            Some("subscription")
+        } else if self.aggregates.contains_key(id) {
+            Some("aggregate")
+        } else {
+            None
+        }
+    }
+
+    /// The places that `MAX_SUBSCRIPTIONS` counts: the subscriptions and the aggregates.
+    fn live(&self) -> usize {
+        self.subscriptions.len() + self.aggregates.len()
+    }
+}
+
+/// The key of a group: the values of the group fields. A group field is never a real or json, so the key
+/// holds null, bool, int and text; `Ord` puts them in that order, and a real by `total_cmp` (it never
+/// occurs), so that a key is a key of a map.
+#[derive(Debug, Clone)]
+struct GroupKey(Vec<Scalar>);
+
+impl GroupKey {
+    fn rank(value: &Scalar) -> u8 {
+        match value {
+            Scalar::Null => 0,
+            Scalar::Bool(_) => 1,
+            Scalar::Int(_) => 2,
+            Scalar::Real(_) => 3,
+            Scalar::Text(_) => 4,
+        }
+    }
+
+    fn compare(left: &Scalar, right: &Scalar) -> std::cmp::Ordering {
+        match (left, right) {
+            (Scalar::Bool(left), Scalar::Bool(right)) => left.cmp(right),
+            (Scalar::Int(left), Scalar::Int(right)) => left.cmp(right),
+            (Scalar::Real(left), Scalar::Real(right)) => left.total_cmp(right),
+            (Scalar::Text(left), Scalar::Text(right)) => left.as_bytes().cmp(right.as_bytes()),
+            _ => Self::rank(left).cmp(&Self::rank(right)),
+        }
+    }
+}
+
+impl PartialEq for GroupKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for GroupKey {}
+
+impl PartialOrd for GroupKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for GroupKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0
+            .iter()
+            .zip(&other.0)
+            .map(|(left, right)| Self::compare(left, right))
+            .find(|order| order.is_ne())
+            .unwrap_or_else(|| self.0.len().cmp(&other.0.len()))
+    }
+}
+
+/// A live aggregate of a connection: what it asked for and what the client holds, so that the next query
+/// can send the difference (the groups are the client's collection: key to values).
+struct LiveAggregate {
+    collection: CollectionName,
+    /// The client's filter as it came; `Database::query_aggregate` masks it itself.
+    filter: Option<Expr>,
+    /// The request that the data layer accepted.
+    query: AggregateQuery,
+    /// The groups that the client holds: the key of each, with its values by measure name. At most
+    /// `ferrobase_data::MAX_GROUPS`, which the query enforces.
+    groups: BTreeMap<GroupKey, BTreeMap<String, Scalar>>,
+    /// The `seq` of the read transaction that gave `groups`. A commit at or below it needs no new query.
+    synced_seq: u64,
 }
 
 /// A client frame that came while the connection was busy, kept in arrival order.
@@ -796,8 +894,15 @@ enum QueuedFrame {
     Binary,
 }
 
-/// The query of a `sub` that runs (or waits for its permit) while the connection keeps reading, with what
-/// `Connection::finish_sub` needs to answer it.
+/// The query that runs (or waits for its permit) while the connection keeps reading: one slot, taken by a
+/// `sub` or by an `agg`.
+enum PendingQuery {
+    // Boxed: one slot of the connection, so the enum stays small.
+    Sub(Box<PendingSub>),
+    Agg(Box<PendingAgg>),
+}
+
+/// The query of a `sub`, with what `Connection::finish_sub` needs to answer it.
 struct PendingSub {
     id: String,
     collection: CollectionName,
@@ -808,15 +913,67 @@ struct PendingSub {
     work: std::pin::Pin<Box<dyn std::future::Future<Output = SubResult> + Send>>,
 }
 
-/// What the query of a `sub` gives: `None` when the permits are closed, else the blocking task's result.
-type SubResult = Option<Result<Result<Answer, QueryError>, tokio::task::JoinError>>;
+/// The query of an `agg`, with what `Connection::finish_agg` needs to answer it.
+struct PendingAgg {
+    id: String,
+    collection: CollectionName,
+    filter: Option<Expr>,
+    query: AggregateQuery,
+    span: Span,
+    work: std::pin::Pin<Box<dyn std::future::Future<Output = AggResult> + Send>>,
+}
 
-/// Ends when the pending `sub` has its result; pending for ever when there is none.
-async fn pending_result(pending: &mut Option<PendingSub>) -> SubResult {
+/// What a query that waits for a permit gives: `None` when the permits are closed, else the blocking
+/// task's result.
+type QueryOutcome<T> = Option<Result<T, tokio::task::JoinError>>;
+
+/// What the query of a `sub` gives.
+type SubResult = QueryOutcome<Result<Answer, QueryError>>;
+
+/// What the query of an `agg` gives.
+type AggResult = QueryOutcome<Result<AggregateSnapshot, QueryError>>;
+
+/// The result of the pending query, of the kind of the pending slot.
+enum QueryResult {
+    Sub(SubResult),
+    Agg(AggResult),
+}
+
+/// Ends when the pending query has its result; pending for ever when there is none.
+async fn pending_result(pending: &mut Option<PendingQuery>) -> QueryResult {
     match pending {
-        Some(pending) => pending.work.as_mut().await,
+        Some(PendingQuery::Sub(pending)) => QueryResult::Sub(pending.work.as_mut().await),
+        Some(PendingQuery::Agg(pending)) => QueryResult::Agg(pending.work.as_mut().await),
         None => std::future::pending().await,
     }
+}
+
+/// The work of a query of `sub` or `agg`: it takes a permit of the hub's `SUB_QUERY_PERMITS` (a tokio
+/// semaphore, which is fair, so a query that finds none waits in the order of arrival), then runs `run` on
+/// a blocking thread. The permit moves into the blocking task, so it is held exactly while the query runs,
+/// also when the connection's task ends meanwhile. The counts of `Hub::sub_queries` are of both kinds.
+fn permitted_query<T: Send + 'static>(
+    hub: &Hub,
+    span: Span,
+    run: impl FnOnce() -> T + Send + 'static,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = QueryOutcome<T>> + Send>> {
+    let counters = hub.counters.clone();
+    let permits = hub.sub_permits.clone();
+    let work = async move {
+        let waiting = Tally::new(&counters, |counters| &counters.sub_waiting);
+        let permit = permits.acquire_owned().await.ok()?;
+        drop(waiting);
+        Some(
+            blocking(move || {
+                let _permit = permit;
+                let _running = Tally::new(&counters, |counters| &counters.sub_running);
+                counters.sub_peak.fetch_max(counters.sub_running.load(Ordering::Relaxed), Ordering::Relaxed);
+                run()
+            })
+            .await,
+        )
+    };
+    Box::pin(work.instrument(span))
 }
 
 struct Connection {
@@ -827,12 +984,12 @@ struct Connection {
     new_commits: Option<FeedReceiver>,
     /// The channel of the hub's commits for this connection, after `hello`.
     commits: Option<mpsc::Receiver<Arc<Commit>>>,
-    /// The commits that came while a `sub` waited for its permit or its query, and those that came while
+    /// The commits that came while a `sub` or `agg` waited for its permit or its query, and those that came while
     /// the queue was not empty, in order. They are handled one at a time after the answer, before the
     /// queued frames of the client. At most `commit_buffer * QUEUE_FACTOR`.
     queued: VecDeque<Arc<Commit>>,
-    /// The `sub` whose permit or query the connection waits for.
-    pending: Option<PendingSub>,
+    /// The `sub` or `agg` whose permit or query the connection waits for.
+    pending: Option<PendingQuery>,
     /// The client frames (other than `ping`) that came while the connection was busy, in order. At most
     /// `rate_burst` of them; then the task stops reading the socket until they are handled.
     queued_frames: VecDeque<QueuedFrame>,
@@ -965,7 +1122,8 @@ impl Connection {
         if !free && !self.take_token() {
             return vec![self.refuse_rate(text)];
         }
-        if let ClientMessage::Sub { id, .. } | ClientMessage::Unsub { id } | ClientMessage::Write { id, .. } = &message
+        if let ClientMessage::Sub { id, .. } | ClientMessage::Agg { id, .. } | ClientMessage::Unsub { id } | ClientMessage::Write { id, .. } =
+            &message
             && id.len() > MAX_ID_BYTES
         {
             record_failure("invalid_message", "an id that is too long");
@@ -973,7 +1131,10 @@ impl Connection {
         }
         if self.session.is_none() && !matches!(message, ClientMessage::Hello { .. }) {
             let id = match &message {
-                ClientMessage::Sub { id, .. } | ClientMessage::Unsub { id } | ClientMessage::Write { id, .. } => Some(id.clone()),
+                ClientMessage::Sub { id, .. }
+                | ClientMessage::Agg { id, .. }
+                | ClientMessage::Unsub { id }
+                | ClientMessage::Write { id, .. } => Some(id.clone()),
                 ClientMessage::Hello { .. } | ClientMessage::Ping {} => None,
             };
             return vec![error("not_ready", "send hello first", id)];
@@ -1012,6 +1173,28 @@ impl Connection {
                 let order = Order { terms: order_by, limit, until };
                 // A refusal answers at once; a query becomes the pending `sub`, which the task loop waits for.
                 span.in_scope(|| self.subscribe(id, collection, r#where, order, since, span.clone()))
+            }
+            ClientMessage::Agg { id, collection, r#where, group_by, measures } => {
+                // Only the sizes are logged: the filter and the names are the client's text.
+                let span = tracing::debug_span!(
+                    "agg",
+                    id = %id,
+                    collection = %collection,
+                    group_fields = group_by.as_ref().map_or(0, Vec::len),
+                    measures = measures.len(),
+                    groups = Empty,
+                    seq = Empty,
+                    code = Empty
+                );
+                span.in_scope(|| {
+                    self.aggregate(
+                        id,
+                        collection,
+                        r#where,
+                        AggregateQuery { group_by: group_by.unwrap_or_default(), measures },
+                        span.clone(),
+                    )
+                })
             }
             ClientMessage::Ping {} => vec![ServerMessage::Pong],
             ClientMessage::Unsub { id } => {
@@ -1088,13 +1271,16 @@ impl Connection {
             user,
             last_commit: seq,
             resumed,
+            protocol,
             subscriptions: BTreeMap::new(),
+            aggregates: BTreeMap::new(),
             rows: 0,
             _registration: registration,
             _user_slot: user_slot,
         });
         self.new_commits = Some(commits);
-        vec![ServerMessage::Ready { protocol: PROTOCOL_VERSION, seq, schema_version, session, resumed, limits: self.hub.wire_limits() }]
+        // `ready` names the version of the `hello`: the connection is answered in it.
+        vec![ServerMessage::Ready { protocol, seq, schema_version, session, resumed, limits: self.hub.wire_limits() }]
     }
 
     /// The refusal of a `hello` whose protocol this server does not serve; the socket closes after it
@@ -1131,12 +1317,12 @@ impl Connection {
             Err(message) => return vec![message],
         };
         let Some(session) = self.session.as_mut() else { return Vec::new() };
-        if session.subscriptions.contains_key(&id) {
-            let message = format!("subscription \"{id}\" exists already");
+        if let Some(holder) = session.holder(&id) {
+            let message = format!("{holder} \"{id}\" exists already");
             record_failure("invalid_message", &message);
             return vec![error("invalid_message", message, Some(id))];
         }
-        if session.subscriptions.len() >= MAX_SUBSCRIPTIONS {
+        if session.live() >= MAX_SUBSCRIPTIONS {
             let message = format!("a connection holds at most {MAX_SUBSCRIPTIONS} subscriptions; send unsub for one first");
             record_failure("too_many_subscriptions", &message);
             return vec![error("too_many_subscriptions", message, Some(id))];
@@ -1178,28 +1364,126 @@ impl Connection {
         // computed for this session's user and the rules of now.
         let resume_from = since.filter(|_| session.resumed && !dependent);
         let query = SubQuery { collection: collection.clone(), filter: filter.clone(), ordered, since, resume_from, dependent };
-        // The query takes a permit first (`SUB_QUERY_PERMITS`); the permit moves into the blocking task, so it
-        // is held exactly while the query runs, also when this task ends meanwhile.
-        let counters = self.hub.counters.clone();
-        let permits = self.hub.sub_permits.clone();
-        let work = async move {
-            let waiting = Tally::new(&counters, |counters| &counters.sub_waiting);
-            let permit = permits.acquire_owned().await.ok()?;
-            drop(waiting);
-            Some(
-                blocking(move || -> Result<Answer, QueryError> {
-                    let _permit = permit;
-                    let _running = Tally::new(&counters, |counters| &counters.sub_running);
-                    counters.sub_peak.fetch_max(counters.sub_running.load(Ordering::Relaxed), Ordering::Relaxed);
-                    answer_sub(&database, &user, query)
-                })
-                .await,
-            )
-        };
-        // The task loop waits for the query and keeps reading the socket and the commits meanwhile.
-        let work = Box::pin(work.instrument(span.clone()));
-        self.pending = Some(PendingSub { id, collection, filter, definition, dependent, span, work });
+        // The query takes a permit first (`SUB_QUERY_PERMITS`); the task loop waits for the permit and the
+        // query and keeps reading the socket and the commits meanwhile.
+        let work = permitted_query(&self.hub, span.clone(), move || answer_sub(&database, &user, query));
+        self.pending = Some(PendingQuery::Sub(Box::new(PendingSub { id, collection, filter, definition, dependent, span, work })));
         Vec::new()
+    }
+
+    /// Validates an `agg` and starts its query: the `aggSnapshot` comes from `finish_agg`. The query is a
+    /// read like that of a `sub`: it takes a message token (the caller did), waits for a permit of
+    /// `SUB_QUERY_PERMITS` and runs on a blocking thread, as the one pending query of the connection
+    /// (`PendingQuery`). It runs for the session's user, whatever the message says.
+    ///
+    /// A refusal answers at once and keeps nothing. The request is checked in the data layer: the checks
+    /// that need no read (the fields, the kinds, the names) run here; the filter is checked with the query.
+    fn aggregate(
+        &mut self,
+        id: String,
+        address: String,
+        filter: Option<serde_json::Value>,
+        query: AggregateQuery,
+        span: Span,
+    ) -> Vec<ServerMessage> {
+        let database = match self.database() {
+            Ok(database) => database,
+            Err(message) => return vec![message],
+        };
+        let Some(session) = self.session.as_mut() else { return Vec::new() };
+        if session.protocol < AGGREGATE_PROTOCOL {
+            let message = format!("agg needs protocol {AGGREGATE_PROTOCOL}");
+            record_failure("invalid_message", &message);
+            return vec![error("invalid_message", message, Some(id))];
+        }
+        if let Some(holder) = session.holder(&id) {
+            let message = format!("{holder} \"{id}\" exists already");
+            record_failure("invalid_message", &message);
+            return vec![error("invalid_message", message, Some(id))];
+        }
+        if session.live() >= MAX_SUBSCRIPTIONS {
+            let message = format!("a connection holds at most {MAX_SUBSCRIPTIONS} subscriptions; send unsub for one first");
+            record_failure("too_many_subscriptions", &message);
+            return vec![error("too_many_subscriptions", message, Some(id))];
+        }
+        if session.aggregates.len() >= MAX_AGGREGATES {
+            let message = format!("a connection holds at most {MAX_AGGREGATES} aggregates; send unsub for one first");
+            record_failure("too_many_aggregates", &message);
+            return vec![error("too_many_aggregates", message, Some(id))];
+        }
+        let unknown = |message: String| {
+            record_failure("unknown_collection", &message);
+            vec![error("unknown_collection", message, Some(id.clone()))]
+        };
+        let collection = match collection_name(&address) {
+            Ok(collection) => collection,
+            Err(failure) => return unknown(failure.to_string()),
+        };
+        let Some(definition) = database.schema().collections.get(&collection) else {
+            return unknown(format!("unknown collection \"{collection}\""));
+        };
+        let filter = match filter.map(serde_json::from_value::<Expr>).transpose() {
+            Ok(filter) => filter,
+            Err(failure) => {
+                let message = format!("invalid filter: {failure}");
+                record_failure("invalid_expression", &message);
+                return vec![error("invalid_expression", message, Some(id))];
+            }
+        };
+        if let Err(failure) = definition.check_aggregate(&query) {
+            let failure = QueryError::InvalidAggregate(failure);
+            let message = failure.to_string();
+            record_failure(failure.code(), &message);
+            return vec![error(failure.code(), message, Some(id))];
+        }
+        let user = session.user.clone();
+        let (run_collection, run_filter, run_query) = (collection.clone(), filter.clone(), query.clone());
+        let work = permitted_query(&self.hub, span.clone(), move || {
+            database.query_aggregate(&user, &run_collection, run_filter.as_ref(), &run_query)
+        });
+        self.pending = Some(PendingQuery::Agg(Box::new(PendingAgg { id, collection, filter, query, span, work })));
+        Vec::new()
+    }
+
+    /// Answers the pending `agg` with the result of its query: the `aggSnapshot` frame, or the error. A
+    /// snapshot makes the aggregate live: the connection keeps the request, the groups and the `seq`.
+    fn finish_agg(&mut self, pending: PendingAgg, result: AggResult) -> Vec<ServerMessage> {
+        let PendingAgg { id, collection, filter, query, span, .. } = pending;
+        let _entered = span.enter();
+        let Some(answer) = result else {
+            return vec![error("storage", "the permits of the sub queries are closed", Some(id))];
+        };
+        let snapshot = match answer {
+            Ok(Ok(snapshot)) => snapshot,
+            Ok(Err(failure)) => {
+                let (code, message) = (failure.code(), failure.to_string());
+                record_failure(code, &message);
+                return vec![error(code, message, Some(id))];
+            }
+            Err(failure) => {
+                record_failure("storage", &failure.to_string());
+                return vec![error("storage", failure.to_string(), Some(id))];
+            }
+        };
+        let span = Span::current();
+        span.record("groups", snapshot.groups.len());
+        span.record("seq", snapshot.seq);
+        let Some(session) = self.session.as_mut() else { return Vec::new() };
+        let AggregateSnapshot { groups, seq } = snapshot;
+        let held = groups.iter().map(|group| (GroupKey(group.key.clone()), group.values.clone())).collect();
+        let live = LiveAggregate { collection, filter, query, groups: held, synced_seq: seq };
+        // Sizes and names only: the filter, the group keys and the values are the client's and the rows' data.
+        tracing::debug!(
+            collection = %live.collection,
+            group_fields = live.query.group_by.len(),
+            measures = live.query.measures.len(),
+            filtered = live.filter.is_some(),
+            groups = live.groups.len(),
+            synced_seq = live.synced_seq,
+            "an aggregate is live"
+        );
+        session.aggregates.insert(id.clone(), live);
+        vec![ServerMessage::AggSnapshot { agg: id, seq, groups }]
     }
 
     /// Answers the pending `sub` with the result of its query: the `snapshot` or `delta` frame, or the error.
@@ -1709,9 +1993,11 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, _slot: SocketSlot) {
                 break;
             }
             result = pending_result(&mut connection.pending), if connection.pending.is_some() => {
-                match connection.pending.take() {
-                    Some(pending) => connection.finish_sub(pending, result),
-                    None => Vec::new(),
+                match (connection.pending.take(), result) {
+                    (Some(PendingQuery::Sub(pending)), QueryResult::Sub(result)) => connection.finish_sub(*pending, result),
+                    (Some(PendingQuery::Agg(pending)), QueryResult::Agg(result)) => connection.finish_agg(*pending, result),
+                    // The result is of the kind of the slot that made it: no other pair occurs.
+                    _ => Vec::new(),
                 }
             }
             frame = socket.next(), if reading => {

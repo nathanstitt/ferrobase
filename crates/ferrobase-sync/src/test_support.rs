@@ -672,11 +672,21 @@ impl Client {
         Client::connect_resuming(port, user, None).await.0
     }
 
+    /// Opens the socket, sends `hello` with `protocol` (a client of that version) and returns the client and
+    /// its `ready`. `connect` speaks the newest version of the server.
+    pub async fn connect_with_protocol(port: u16, user: &str, protocol: u32) -> (Client, Value) {
+        Client::connect_hello(port, user, None, protocol).await
+    }
+
     /// Opens the socket, sends `hello` with `resume` (the `session` of an earlier `ready`, or none), and
     /// returns the client and its `ready`.
     pub async fn connect_resuming(port: u16, user: &str, resume: Option<&str>) -> (Client, Value) {
+        Client::connect_hello(port, user, resume, PROTOCOL_VERSION).await
+    }
+
+    async fn connect_hello(port: u16, user: &str, resume: Option<&str>, protocol: u32) -> (Client, Value) {
         let mut client = Client::connect_raw(port).await;
-        let mut hello = json!({"t": "hello", "protocol": PROTOCOL_VERSION, "userId": user});
+        let mut hello = json!({"t": "hello", "protocol": protocol, "userId": user});
         if let Some(resume) = resume {
             hello["resume"] = json!(resume);
         }
