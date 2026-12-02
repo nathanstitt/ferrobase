@@ -696,6 +696,12 @@ impl Client {
         self.socket.send(Message::text(text)).await.unwrap();
     }
 
+    /// Sends a text frame as it is; false when the socket failed during the send (the server may close
+    /// it while a large frame is still on its way).
+    pub async fn try_send_text(&mut self, text: String) -> bool {
+        self.socket.send(Message::text(text)).await.is_ok()
+    }
+
     /// The next message. Panics when none comes in 2 seconds or the socket is closed.
     pub async fn next(&mut self) -> Value {
         if let Some(message) = self.backlog.pop_front() {

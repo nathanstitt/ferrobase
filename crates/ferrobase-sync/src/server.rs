@@ -19,11 +19,9 @@ use std::{
 
 use axum::{
     Router,
-    extract::{
-        State,
-        ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade},
-    },
-    http::{HeaderMap, StatusCode, header},
+    body::Body,
+    extract::{Request, State},
+    http::{HeaderMap, Method, StatusCode, header},
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -31,11 +29,22 @@ use ferrobase_data::{
     CollectionName, Commit, Database, Delta, Expr, Extent, MAX_SNAPSHOT_ROWS, Op, OrderTerm, QueryError, Resume, Row, RowId, Snapshot,
     User, UserId, Value, Window, WindowEnd, WriteKey, effective_filter,
 };
+use futures_util::{SinkExt, StreamExt};
+use hyper_util::rt::TokioIo;
 use sha2::{Digest, Sha256};
+use tokio::io::AsyncReadExt;
 use tokio::sync::{
     Semaphore,
     mpsc::{self, error::TrySendError},
     oneshot,
+};
+use tokio_tungstenite::{
+    WebSocketStream,
+    tungstenite::{
+        Message,
+        handshake::derive_accept_key,
+        protocol::{CloseFrame, Role, WebSocketConfig, frame::coding::CloseCode},
+    },
 };
 use tracing::{Instrument, Span, field::Empty};
 
@@ -495,15 +504,32 @@ pub fn router(hub: Arc<Hub>) -> Router {
 /// when it is a local one (`origin_allowed`) or one of the hub's allowed origins; else the answer is 403.
 ///
 /// A socket over the total limit gets 503 before it is upgraded. The frame size is set here, on the
-/// WebSocket layer: a message over the limit is refused, and a frame over twice the limit is refused from
-/// its header, before it is read.
-async fn upgrade(headers: HeaderMap, socket: WebSocketUpgrade, State(hub): State<Arc<Hub>>) -> Response {
+/// WebSocket layer: it checks a frame's length from its header and refuses a larger one before it reads it.
+///
+/// The server makes the WebSocket itself (the handshake of RFC 6455, section 4.2) and keeps the raw
+/// socket under it, so that after a frame over the limit it can send the close frame and then read and
+/// drop the rest of that frame (`drain`): a socket closed with unread bytes is reset, and a reset can lose
+/// the close frame on the client.
+async fn upgrade(State(hub): State<Arc<Hub>>, mut request: Request) -> Response {
+    if request.method() != Method::GET {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+    let headers = request.headers();
+    if !is_websocket_request(headers) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let Some(key) = headers.get(header::SEC_WEBSOCKET_KEY).cloned() else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
     if let Some(origin) = headers.get(header::ORIGIN)
         && !origin.to_str().is_ok_and(|origin| origin_allowed(origin) || hub.allowed_origins.iter().any(|allowed| allowed.matches(origin)))
     {
         tracing::debug!(code = "origin_refused", "an upgrade is refused");
         return StatusCode::FORBIDDEN.into_response();
     }
+    let Some(on_upgrade) = request.extensions_mut().remove::<hyper::upgrade::OnUpgrade>() else {
+        return StatusCode::UPGRADE_REQUIRED.into_response();
+    };
     let Some(slot) = hub.admit_socket() else {
         tracing::debug!(max = hub.limits.max_connections, code = "too_many_connections", "an upgrade is refused");
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -511,11 +537,41 @@ async fn upgrade(headers: HeaderMap, socket: WebSocketUpgrade, State(hub): State
     let id = hub.next_connection_id();
     let span = tracing::debug_span!("connection", id, user.id = Empty, protocol = Empty, bundle.id = Empty, client.schema_version = Empty);
     let max = hub.limits.max_frame_bytes;
-    // A frame up to twice the limit is read in full and then refused by the message size: no byte of it
-    // stays unread when the socket closes, so the client gets the 1009 close frame and not a reset. A
-    // larger frame is refused from its header, before it is read: it costs no memory.
-    let frame_cap = max.saturating_mul(2);
-    socket.max_message_size(max).max_frame_size(frame_cap).on_upgrade(move |socket| serve(socket, hub, id, slot).instrument(span))
+    let config = WebSocketConfig::default().max_message_size(Some(max)).max_frame_size(Some(max));
+    tokio::spawn(
+        async move {
+            match on_upgrade.await {
+                Ok(upgraded) => {
+                    let socket = WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(config)).await;
+                    serve(socket, hub, id, slot).await;
+                }
+                Err(failure) => tracing::debug!(error = %failure, "the upgrade failed"),
+            }
+        }
+        .instrument(span),
+    );
+    let accept = derive_accept_key(key.as_bytes());
+    Response::builder()
+        .status(StatusCode::SWITCHING_PROTOCOLS)
+        .header(header::CONNECTION, "upgrade")
+        .header(header::UPGRADE, "websocket")
+        .header(header::SEC_WEBSOCKET_ACCEPT, accept)
+        .body(Body::empty())
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+/// True for the headers of a WebSocket upgrade: `Connection` has the token `upgrade`, `Upgrade` has the
+/// token `websocket` (case does not count), and `Sec-WebSocket-Version` is 13.
+fn is_websocket_request(headers: &HeaderMap) -> bool {
+    let has_token = |name: header::HeaderName, token: &str| {
+        headers
+            .get_all(name)
+            .iter()
+            .any(|value| value.to_str().is_ok_and(|value| value.split(',').any(|part| part.trim().eq_ignore_ascii_case(token))))
+    };
+    has_token(header::CONNECTION, "upgrade")
+        && has_token(header::UPGRADE, "websocket")
+        && headers.get(header::SEC_WEBSOCKET_VERSION).is_some_and(|version| version.as_bytes() == b"13")
 }
 
 /// True for an `http(s)` origin whose host is exactly `localhost`, `127.0.0.1` or `[::1]`, with an optional port.
@@ -1458,15 +1514,35 @@ fn log_dropped(commit_buffer: usize) {
 /// not read gets no close frame, and the socket ends as it is.
 const CLOSE_SEND_TIME: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// The WebSocket of one connection, over the raw upgraded socket.
+type Socket = WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>;
+
+/// How long the server reads and drops the rest of a frame over the limit after its close frame.
+const DRAIN_TIME: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Reads and drops what the client still sends, until it closes the socket or `DRAIN_TIME` passes. After a
+/// frame over the limit the WebSocket layer has read only its header; the rest of the frame is read here,
+/// a small buffer at a time, and never held. So the socket closes with no unread byte, and the client's
+/// send ends normally and it reads the close frame, where an unread byte would reset the socket.
+async fn drain(socket: &mut Socket) {
+    let deadline = tokio::time::Instant::now() + DRAIN_TIME;
+    let mut buffer = [0_u8; 4096];
+    while let Ok(Ok(read)) = tokio::time::timeout_at(deadline, socket.get_mut().read(&mut buffer)).await {
+        if read == 0 {
+            return;
+        }
+    }
+}
+
 /// Sends the close frame of `code` and `reason`; a client that has gone, or does not read, gets none.
-async fn close(socket: &mut WebSocket, code: u16, reason: &'static str) {
-    let frame = Message::Close(Some(CloseFrame { code, reason: reason.into() }));
+async fn close(socket: &mut Socket, code: u16, reason: &'static str) {
+    let frame = Message::Close(Some(CloseFrame { code: CloseCode::from(code), reason: reason.into() }));
     // A failed send means the client has gone: nothing is left to do.
     let _ = tokio::time::timeout(CLOSE_SEND_TIME, socket.send(frame)).await;
 }
 
 /// Sends the messages, one frame each. False when the client has gone or did not take a frame for `patience`.
-async fn send_all(socket: &mut WebSocket, messages: Vec<ServerMessage>, patience: std::time::Duration) -> bool {
+async fn send_all(socket: &mut Socket, messages: Vec<ServerMessage>, patience: std::time::Duration) -> bool {
     let send = async {
         for message in messages {
             let Ok(text) = serde_json::to_string(&message) else { return false };
@@ -1480,14 +1556,11 @@ async fn send_all(socket: &mut WebSocket, messages: Vec<ServerMessage>, patience
 }
 
 /// True when a receive failed because a frame was larger than the limit.
-fn frame_too_large(failure: &axum::Error) -> bool {
-    use tokio_tungstenite::tungstenite::Error;
-    std::error::Error::source(failure)
-        .and_then(|source| source.downcast_ref::<Error>())
-        .is_some_and(|source| matches!(source, Error::Capacity(_)))
+fn frame_too_large(failure: &tokio_tungstenite::tungstenite::Error) -> bool {
+    matches!(failure, tokio_tungstenite::tungstenite::Error::Capacity(_))
 }
 
-async fn serve(mut socket: WebSocket, hub: Arc<Hub>, id: u64, _slot: SocketSlot) {
+async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, _slot: SocketSlot) {
     tracing::debug!("connection opened");
     let limits = hub.limits.clone();
     let opened = tokio::time::Instant::now();
@@ -1534,7 +1607,7 @@ async fn serve(mut socket: WebSocket, hub: Arc<Hub>, id: u64, _slot: SocketSlot)
                 close(&mut socket, CLOSE_TRY_AGAIN, "fell_behind").await;
                 break;
             }
-            frame = socket.recv() => {
+            frame = socket.next() => {
                 last_frame = tokio::time::Instant::now();
                 match frame {
                     None | Some(Ok(Message::Close(_))) => break,
@@ -1542,17 +1615,18 @@ async fn serve(mut socket: WebSocket, hub: Arc<Hub>, id: u64, _slot: SocketSlot)
                         if frame_too_large(&failure) {
                             tracing::debug!(max = limits.max_frame_bytes, "closing a connection that sent a frame over the limit");
                             close(&mut socket, CLOSE_FRAME_TOO_LARGE, "frame_too_large").await;
+                            drain(&mut socket).await;
                         }
                         break;
                     }
                     Some(Ok(Message::Text(text))) => connection.on_text(text.as_str()).await,
                     Some(Ok(Message::Binary(_))) => vec![error("invalid_message", "send text frames", None)],
-                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                    Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => continue,
                 }
             }
             Some(commit) = next_commit(&mut connection.commits) => connection.on_commit(&commit).await,
             _ = pings.tick() => {
-                let ping = Message::Ping(axum::body::Bytes::new());
+                let ping = Message::Ping(Default::default());
                 if !matches!(tokio::time::timeout(limits.idle_timeout, socket.send(ping)).await, Ok(Ok(()))) {
                     break;
                 }

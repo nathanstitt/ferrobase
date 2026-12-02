@@ -184,6 +184,25 @@ async fn the_default_limit_is_1_mib() {
     assert_eq!(client.read_close().await.map(|(code, _)| code), Some(1009));
 }
 
+/// A frame over the limit is refused from its header (its payload is never held in memory), and the
+/// client still gets the close frame 1009, not a reset: the server sends the close frame and then reads
+/// and drops the rest of the frame until the client closes. Many rounds, as the race showed in about one
+/// of six runs before the closing handshake.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_frame_just_over_the_limit_and_one_of_5_mib_both_get_close_1009_every_time() {
+    const ROUNDS: usize = 40;
+    let server = serve(Limits::default()).await;
+    for round in 0..ROUNDS {
+        for size in [1_048_577, 5 * 1_048_576] {
+            let mut client = Client::connect(server.port, "alice").await;
+            // The server reads the rest of the frame after its close frame: the client's send ends normally,
+            // with no reset, and the close frame comes.
+            assert!(client.try_send_text("x".repeat(size)).await, "round {round}, {size} bytes: the send was reset");
+            assert_eq!(client.read_close().await.map(|(code, _)| code), Some(CLOSE_FRAME_TOO_LARGE), "round {round}, {size} bytes");
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_frame_that_is_too_large_before_hello_closes_the_socket_too() {
     let server = serve(Limits { max_frame_bytes: 4096, ..Limits::default() }).await;

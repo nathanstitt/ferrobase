@@ -42,6 +42,8 @@ axum = { version = "0.8", features = ["ws"] }
 tempfile = "3"
 tokio-tungstenite = "0.29"
 futures-util = "0.3"
+hyper = "1"
+hyper-util = { version = "0.1", features = ["tokio"] }
 walkdir = "2"
 clap = { version = "4", features = ["derive"] }
 tracing = "0.1"

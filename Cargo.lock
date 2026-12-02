@@ -975,6 +975,8 @@ dependencies = [
  "ferrobase-migrate",
  "ferrobase-sync",
  "futures-util",
+ "hyper",
+ "hyper-util",
  "proptest",
  "serde",
  "serde_json",
