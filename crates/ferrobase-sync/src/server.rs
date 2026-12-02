@@ -91,7 +91,8 @@ pub const MAX_SUBSCRIPTIONS: usize = 100;
 /// subscription counts the rows of its snapshot when the snapshot is sent, also rows that another
 /// subscription of the connection holds too; rows that enter a subscription later are not counted (the
 /// server keeps no state for them). A `sub` whose snapshot would take the connection past it gets
-/// `too_many_rows` and nothing is kept; an `unsub`, or a subscription that ends, frees its count.
+/// `too_many_rows` and nothing is kept; a `sub` on a connection that holds the limit already gets it
+/// before any query runs. An `unsub`, or a subscription that ends, frees its count.
 pub const MAX_CONNECTION_ROWS: usize = 100_000;
 
 /// The most change-feed queries (the queries of dependent subscriptions after a commit) that run at
@@ -473,6 +474,13 @@ async fn find_user(database: &Arc<Database>, user_id: &UserId) -> Result<Option<
     }
 }
 
+/// The refusal of a `sub` that would take its connection past `MAX_CONNECTION_ROWS`; nothing is kept.
+fn too_many_connection_rows(id: String) -> Vec<ServerMessage> {
+    let message = format!("the subscriptions of a connection hold at most {MAX_CONNECTION_ROWS} snapshot rows; send unsub for one first");
+    record_failure("too_many_rows", &message);
+    vec![error("too_many_rows", message, Some(id))]
+}
+
 /// Records a failure's code on the current span and logs it once: a storage error or a failed task
 /// is an error; any other code is the client's mistake or a rule, which is normal.
 fn record_failure(code: &str, message: &str) {
@@ -642,6 +650,10 @@ impl Connection {
             record_failure("too_many_subscriptions", &message);
             return vec![error("too_many_subscriptions", message, Some(id))];
         }
+        // A connection at its row limit is refused before any query runs.
+        if session.rows >= MAX_CONNECTION_ROWS {
+            return too_many_connection_rows(id);
+        }
         let unknown = |message: String| {
             record_failure("unknown_collection", &message);
             vec![error("unknown_collection", message, Some(id.clone()))]
@@ -700,10 +712,7 @@ impl Connection {
             span.record("open", window.end == WindowEnd::Open);
         }
         if session.rows.saturating_add(rows.len()) > MAX_CONNECTION_ROWS {
-            let message =
-                format!("the subscriptions of a connection hold at most {MAX_CONNECTION_ROWS} snapshot rows; send unsub for one first");
-            record_failure("too_many_rows", &message);
-            return vec![error("too_many_rows", message, Some(id))];
+            return too_many_connection_rows(id);
         }
         // The query projected the rows for the user, and refused a filter or an order on a field that the
         // user can read in no row.

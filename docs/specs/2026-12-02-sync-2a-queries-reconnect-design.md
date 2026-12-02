@@ -161,9 +161,10 @@ LIMIT ?                                                   -- MAX_SNAPSHOT_ROWS +
 
 ### Limits
 
-- `limit` is 1 to `MAX_LIMIT` (1000). `limit` without `orderBy`, `until` without `orderBy`, `limit` and `until` together, and an `until` value whose kind the first term's field cannot hold are `invalid_order`.
+- `limit` is 1 to `MAX_LIMIT` (1000). `limit` without `orderBy`, `until` without `orderBy`, `limit` and `until` together, a field in two terms of one `orderBy`, and an `until` value whose kind the first term's field cannot hold are `invalid_order`. An explicit `"limit": null` or `"until": null` is `invalid_message`: a null end value is `"until": {"value": null}`.
+- A filter whose tree, with the range of a window, passes the node limit of an expression (256 nodes) is `invalid_expression`, because the in-memory check is false above that limit. A `sub` with `limit` is checked against this limit before its query runs, with the largest range, also when its window then turns out to be open: its range is not known before the query.
 - Every snapshot (ordered or not, dependent or not) holds at most `MAX_SNAPSHOT_ROWS` (10 000) rows; more is `too_many_rows`. This is new for a collection whose read rule has no `exists`: today such a snapshot has no limit. An app that needs more rows pages with `orderBy` and `limit`. `MAX_SNAPSHOT_ROWS` replaces `MAX_DEPENDENT_ROWS` (same value), which also stays the bound of the `sent` set of a dependent subscription.
-- The live subscriptions of one connection hold at most `MAX_CONNECTION_ROWS` (100 000) snapshot rows in total, counted when each snapshot or delta is sent (rows that enter later are not counted: the server keeps no state for them). A `sub` beyond it is `too_many_rows`. An `unsub` frees its count.
+- The live subscriptions of one connection hold at most `MAX_CONNECTION_ROWS` (100 000) snapshot rows in total, counted when each snapshot or delta is sent (rows that enter later are not counted: the server keeps no state for them). A `sub` beyond it is `too_many_rows`. A `sub` on a connection that holds `MAX_CONNECTION_ROWS` rows already is `too_many_rows` before its query runs. An `unsub` frees its count.
 
 ### The adapter
 
@@ -373,7 +374,7 @@ New server codes:
 | Code | Sent as | Meaning |
 |---|---|---|
 | `unsupported_protocol` | `error` with `supported`, then close 4001 | The `hello`'s protocol version is outside the server's range |
-| `invalid_order` | `error` with the sub's id | An order term names an unknown, `json` or statically hidden field; more than 3 terms; `limit` out of range or without `orderBy`; `until` without `orderBy`, with `limit`, or of the wrong kind |
+| `invalid_order` | `error` with the sub's id | An order term names an unknown, `json` or statically hidden field; a field is in two terms; more than 3 terms; `limit` out of range or without `orderBy`; `until` without `orderBy`, with `limit`, or of the wrong kind |
 | `key_reused` | `writeResult` | The write key was used before by this user with another payload |
 | `rate_limited` | `writeResult`, or `error` | The connection sent more messages than its rate allows |
 | `too_many_connections` | `error`, then close 1013 | The user holds `MAX_CONNECTIONS_PER_USER` connections |

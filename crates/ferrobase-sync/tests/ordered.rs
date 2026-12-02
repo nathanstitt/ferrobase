@@ -17,7 +17,9 @@ use serde_json::{Value, json};
 
 /// `notes`: readable when not private or owned by the user. `secret` is readable by the row's owner;
 /// `grade` by an admin only (hidden from a member in every row); `data` is a json field. `tasks` is
-/// dependent: a member of its project reads it.
+/// dependent: a member of its project reads it. `twins` has the fields of `notes` that the property test
+/// writes, and the read rule of `notes` OR an `exists`: a `members` row whose `project` is the row's owner
+/// and whose `user` is the reader (the owner shares the private rows), so it is dependent.
 const SCHEMA: &str = r#"{
     "formatVersion": 2,
     "collections": {
@@ -42,6 +44,24 @@ const SCHEMA: &str = r#"{
             "fields": { "project": { "type": "text", "required": true }, "user": { "type": "text", "required": true } },
             "indexes": [],
             "rules": { "read": { "eq": [{ "field": "user" }, { "user": "id" }] }, "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] } }
+        },
+        "twins": {
+            "fields": {
+                "title": { "type": "text", "required": false },
+                "rank": { "type": "int", "required": false },
+                "owner": { "type": "text", "required": true },
+                "private": { "type": "bool", "required": true },
+                "secret": { "type": "int", "required": false, "read": { "eq": [{ "field": "owner" }, { "user": "id" }] } }
+            },
+            "indexes": [],
+            "rules": {
+                "read": { "or": [
+                    { "eq": [{ "field": "private" }, { "value": false }] },
+                    { "eq": [{ "field": "owner" }, { "user": "id" }] },
+                    { "exists": { "collection": "members", "where": [[{ "other": "project" }, { "field": "owner" }], [{ "other": "user" }, { "user": "id" }]] } }
+                ] },
+                "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] }
+            }
         },
         "tasks": {
             "fields": {
@@ -445,6 +465,9 @@ async fn a_sub_that_does_not_fit_the_message_shape_is_invalid_message() {
         json!({"orderBy": asc_last("title"), "until": "a"}),
         json!({"orderBy": [{"field": "title", "direction": "up", "nulls": "last"}]}),
         json!({"order_by": asc_last("title")}),
+        // A null end is `{"value": null}`; an explicit null in place of the key is not an absent key.
+        json!({"orderBy": asc_last("title"), "until": null}),
+        json!({"orderBy": asc_last("title"), "limit": null}),
     ] {
         let answer = sub(&mut client, "s", NOTES, extra.clone()).await;
         assert_eq!(
@@ -499,6 +522,9 @@ async fn the_subscriptions_of_a_connection_hold_at_most_the_connection_rows_and_
     let message = "the subscriptions of a connection hold at most 100000 snapshot rows; send unsub for one first";
     let small = json!({"orderBy": asc_last("title"), "limit": 1, "where": {"eq": [{"field": "id"}, {"value": "m00000"}]}});
     assert_eq!(sub(&mut client, "x", NOTES, small.clone()).await, refused("x", "too_many_rows", message));
+    // At the limit, a sub is refused before its query runs: also one whose snapshot has no row.
+    let none = json!({"where": {"eq": [{"field": "id"}, {"value": "nothing"}]}});
+    assert_eq!(sub(&mut client, "empty", NOTES, none).await, refused("empty", "too_many_rows", message));
     // A dependent subscription that grows past the snapshot limit ends, and frees its count.
     let seq = write(&server, json!([task("t99999", "p1", "t")]));
     let mut ended = None;
@@ -525,6 +551,9 @@ async fn the_subscriptions_of_a_connection_hold_at_most_the_connection_rows_and_
 
 // ---- The property: the client's window equals a fresh window query with the same end ----
 
+/// A change of the rows of the subscribed collection, or `Share`: the owner `owner` shares (or stops
+/// sharing) the private rows of `twins` with `reader`, by a `members` row. `Share` changes no row of the
+/// subscribed collection, so a dependent window takes a full re-query.
 #[derive(Debug, Clone)]
 enum Change {
     Insert { id: usize, title: Option<usize>, owner: usize, private: bool, secret: Option<i64> },
@@ -533,11 +562,13 @@ enum Change {
     Owner { id: usize, owner: usize },
     Secret { id: usize, secret: Option<i64> },
     Delete { id: usize },
+    Share { owner: usize, reader: usize, on: bool },
 }
 
 const TITLES: [&str; 4] = ["a", "b", "c", "d"];
 const OWNERS: [&str; 2] = ["alice", "bob"];
 const IDS: usize = 8;
+const TWINS: &str = "notes/twins";
 
 fn change() -> impl Strategy<Value = Change> {
     let title = proptest::option::of(0..TITLES.len());
@@ -550,77 +581,130 @@ fn change() -> impl Strategy<Value = Change> {
         (0..IDS, 0..OWNERS.len()).prop_map(|(id, owner)| Change::Owner { id, owner }),
         (0..IDS, secret).prop_map(|(id, secret)| Change::Secret { id, secret }),
         (0..IDS).prop_map(|id| Change::Delete { id }),
+        (0..OWNERS.len(), 0..OWNERS.len(), any::<bool>()).prop_map(|(owner, reader, on)| Change::Share { owner, reader, on }),
     ]
 }
 
-fn op(change: &Change) -> Value {
+/// The op of a change of the rows of `collection` (`notes` or `twins`).
+fn op(collection: &str, change: &Change) -> Value {
     let id = |id: &usize| format!("p{id}");
     let title = |title: &Option<usize>| title.map_or(Value::Null, |t| json!(TITLES[t]));
     match change {
-        Change::Insert { id: i, title: t, owner, private, secret } => json!({"op": "insert", "collection": NOTES,
+        Change::Insert { id: i, title: t, owner, private, secret } => json!({"op": "insert", "collection": collection,
             "row": {"id": id(i), "title": title(t), "owner": OWNERS[*owner], "private": private, "secret": secret}}),
-        Change::Title { id: i, title: t } => json!({"op": "update", "collection": NOTES, "id": id(i), "set": {"title": title(t)}}),
-        Change::Private { id: i, private } => json!({"op": "update", "collection": NOTES, "id": id(i), "set": {"private": private}}),
-        Change::Owner { id: i, owner } => json!({"op": "update", "collection": NOTES, "id": id(i), "set": {"owner": OWNERS[*owner]}}),
-        Change::Secret { id: i, secret } => json!({"op": "update", "collection": NOTES, "id": id(i), "set": {"secret": secret}}),
-        Change::Delete { id: i } => json!({"op": "delete", "collection": NOTES, "id": id(i)}),
+        Change::Title { id: i, title: t } => json!({"op": "update", "collection": collection, "id": id(i), "set": {"title": title(t)}}),
+        Change::Private { id: i, private } => json!({"op": "update", "collection": collection, "id": id(i), "set": {"private": private}}),
+        Change::Owner { id: i, owner } => json!({"op": "update", "collection": collection, "id": id(i), "set": {"owner": OWNERS[*owner]}}),
+        Change::Secret { id: i, secret } => json!({"op": "update", "collection": collection, "id": id(i), "set": {"secret": secret}}),
+        Change::Delete { id: i } => json!({"op": "delete", "collection": collection, "id": id(i)}),
+        Change::Share { owner, reader, on: true } => json!({"op": "insert", "collection": "notes/members",
+            "row": {"id": format!("m{owner}{reader}"), "project": OWNERS[*owner], "user": OWNERS[*reader]}}),
+        Change::Share { owner, reader, on: false } => {
+            json!({"op": "delete", "collection": "notes/members", "id": format!("m{owner}{reader}")})
+        }
     }
+}
+
+/// The end of the window: a `limit`, or an `until` that the client gives (an index into the values of the
+/// first term's field; `None` is a null end).
+#[derive(Debug, Clone)]
+enum End {
+    Limit(usize),
+    Until(Option<usize>),
 }
 
 #[derive(Debug, Clone)]
 struct Case {
+    /// `notes` (followed in memory) or `twins` (dependent: followed by id and full re-queries).
+    collection: &'static str,
+    /// A fixed client filter, or none.
+    filter: Value,
     initial: Vec<Change>,
     /// The first term: (field, direction, nulls); a second term on `rank` orders the frame only.
     field: &'static str,
     descending: bool,
     nulls_first: bool,
-    limit: usize,
+    end: End,
     changes: Vec<Change>,
 }
 
+/// The value of index `index` of the first term's field, for an `until`; `None` is null. `private` cannot
+/// be null (the field is required), so its null end is `false`.
+fn until_value(field: &str, index: Option<usize>) -> Value {
+    match (field, index) {
+        ("title", Some(i)) => json!(TITLES[i % TITLES.len()]),
+        ("secret", Some(i)) => json!(i % 4),
+        ("private", Some(i)) => json!(i % 2 == 1),
+        ("private", None) => json!(false),
+        _ => Value::Null,
+    }
+}
+
 fn case() -> impl Strategy<Value = Case> {
+    let end = prop_oneof![(1usize..5).prop_map(End::Limit), proptest::option::of(0usize..4).prop_map(End::Until)];
+    let filter = prop_oneof![
+        Just(Value::Null),
+        Just(json!({"eq": [{"field": "private"}, {"value": false}]})),
+        Just(json!({"ne": [{"field": "owner"}, {"value": "bob"}]})),
+        Just(json!({"ne": [{"field": "title"}, {"value": "b"}]})),
+    ];
     (
+        prop_oneof![Just(NOTES), Just(TWINS)],
+        filter,
         proptest::collection::vec(change(), 0..10),
         prop_oneof![Just("title"), Just("secret"), Just("private")],
         any::<bool>(),
         any::<bool>(),
-        1usize..5,
+        end,
         proptest::collection::vec(change(), 1..12),
     )
-        .prop_map(|(initial, field, descending, nulls_first, limit, changes)| Case {
+        .prop_map(|(collection, filter, initial, field, descending, nulls_first, end, changes)| Case {
+            collection,
+            filter,
             initial,
             field,
             descending,
             nulls_first,
-            limit,
+            end,
             changes,
         })
 }
 
+fn by_id(rows: &[Value]) -> std::collections::BTreeMap<String, Value> {
+    rows.iter().map(|row| (row["id"].as_str().unwrap().to_string(), row.clone())).collect()
+}
+
 async fn run(case: Case) {
     let server = serve().await;
+    let collection = case.collection;
     for change in &case.initial {
         // A write that fails (an update of a missing row, an insert of a held id) changes nothing.
-        let _ = server.write_as(&alice(), json!([op(change)]));
+        let _ = server.write_as(&alice(), json!([op(collection, change)]));
     }
     let order = json!([
         {"field": case.field, "direction": if case.descending { "desc" } else { "asc" }, "nulls": if case.nulls_first { "first" } else { "last" }},
         {"field": "rank", "direction": "asc", "nulls": "last"}
     ]);
+    let extent = match &case.end {
+        End::Limit(limit) => json!({"orderBy": order, "where": case.filter, "limit": limit}),
+        End::Until(index) => json!({"orderBy": order, "where": case.filter, "until": {"value": until_value(case.field, *index)}}),
+    };
     let mut clients = Vec::new();
     for name in OWNERS {
         let mut client = Client::connect(server.port, name).await;
-        let snapshot = sub(&mut client, "w", NOTES, json!({"orderBy": order, "limit": case.limit})).await;
+        let snapshot = sub(&mut client, "w", collection, extent.clone()).await;
         assert_eq!(snapshot["t"], "snapshot", "{snapshot}");
         let until = snapshot.get("until").map(|until| until["value"].clone());
-        let expected = server.window_rows_of(&user(name), NOTES, &Value::Null, &order, until.as_ref()).unwrap();
+        if let End::Until(index) = &case.end {
+            assert_eq!(until, Some(until_value(case.field, *index)), "the snapshot carries the until that the sub gave");
+        }
+        let expected = server.window_rows_of(&user(name), collection, &case.filter, &order, until.as_ref()).unwrap();
         assert_eq!(snapshot["rows"], Value::Array(expected), "the snapshot's rows are the window, in order");
-        let held: std::collections::BTreeMap<String, Value> =
-            snapshot["rows"].as_array().unwrap().iter().map(|row| (row["id"].as_str().unwrap().to_string(), row.clone())).collect();
+        let held = by_id(snapshot["rows"].as_array().unwrap());
         clients.push((name, client, until, held));
     }
     for change in &case.changes {
-        let Ok(seq) = server.write_as(&alice(), json!([op(change)])) else { continue };
+        let Ok(seq) = server.write_as(&alice(), json!([op(collection, change)])) else { continue };
         for (name, client, until, held) in &mut clients {
             for frame in changes_until_commit(client, seq).await {
                 match frame["event"].as_str() {
@@ -634,12 +718,7 @@ async fn run(case: Case) {
                     _ => panic!("{frame}"),
                 }
             }
-            let expected: std::collections::BTreeMap<String, Value> = server
-                .window_rows_of(&user(name), NOTES, &Value::Null, &order, until.as_ref())
-                .unwrap()
-                .into_iter()
-                .map(|row| (row["id"].as_str().unwrap().to_string(), row))
-                .collect();
+            let expected = by_id(&server.window_rows_of(&user(name), collection, &case.filter, &order, until.as_ref()).unwrap());
             let strip = |rows: &std::collections::BTreeMap<String, Value>| -> std::collections::BTreeMap<String, Value> {
                 rows.iter()
                     .map(|(id, row)| {

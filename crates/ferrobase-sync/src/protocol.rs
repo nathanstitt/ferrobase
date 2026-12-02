@@ -54,11 +54,12 @@ pub enum ClientMessage {
         #[serde(default)]
         order_by: Option<Vec<OrderTerm>>,
         /// The window ends at the first-term value of the `limit`-th row (1 to 1000). It needs `orderBy`
-        /// and cannot come with `until`.
-        #[serde(default)]
+        /// and cannot come with `until`. An explicit null is refused: leave the key out.
+        #[serde(default, deserialize_with = "present")]
         limit: Option<usize>,
         /// The window ends at this value of the first term. It needs `orderBy` and cannot come with `limit`.
-        #[serde(default)]
+        /// An explicit null is refused: a null end is `{"value": null}`.
+        #[serde(default, deserialize_with = "present")]
         until: Option<UntilValue>,
     },
     /// Ends a subscription.
@@ -77,6 +78,12 @@ pub enum ClientMessage {
         /// The operations, applied in order.
         ops: Vec<WriteOp>,
     },
+}
+
+/// An optional key whose value, when the key is there, must be a `T`: `null` is refused as a `T` would
+/// refuse it. With `#[serde(default)]`, a missing key is `None`.
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
 }
 
 /// The end value of a window on the wire: `{"value": v}`, where `v` is a value of the first order term's
