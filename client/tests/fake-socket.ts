@@ -7,6 +7,8 @@ export class FakeSocket {
     readonly OPEN = 1
     readyState = 0
     readonly sent: string[] = []
+    /** The time (`Date.now()`, which fake timers control) of each frame of `sent`. */
+    readonly sentAt: number[] = []
     closeCalls = 0
     private readonly listeners = new Map<string, Listener[]>()
 
@@ -16,6 +18,7 @@ export class FakeSocket {
 
     send(data: string): void {
         this.sent.push(data)
+        this.sentAt.push(Date.now())
     }
 
     close(): void {
@@ -68,7 +71,15 @@ export function fakeSockets(): { sockets: FakeSocket[]; factory: (url: string) =
 }
 
 /** The limits that a test server tells in `ready` (the defaults of the spec). */
-export const LIMITS = { maxFrameBytes: 1_048_576, maxLimit: 1000, maxSnapshotRows: 10_000, maxSubscriptions: 100, writeKeyRetentionSeconds: 604_800 }
+export const LIMITS = {
+    maxFrameBytes: 1_048_576,
+    maxLimit: 1000,
+    maxSnapshotRows: 10_000,
+    maxSubscriptions: 100,
+    writeKeyRetentionSeconds: 604_800,
+    ratePerSecond: 50,
+    rateBurst: 200,
+}
 
 /** A `ready` frame of protocol 1, with the fields that the client reads. */
 export function ready(seq = 0, session = 'a'.repeat(32), resumed = false, limits: object = LIMITS): object {

@@ -43,7 +43,7 @@ A client and a server agree on a protocol version. A live query can be ordered a
   - The server reads `t` and `protocol` of a frame before the strict parse. A `hello` whose `protocol` is missing (version 0), is not an unsigned integer in the range of a u32, or is outside the supported range gets `unsupported_protocol` and close 4001, also when it has fields that this version does not know; only a `hello` with a supported version goes to the strict parse, where an unknown field is `invalid_message`.
   - So: a newer server with an older client serves it while the older version is in its range, and else refuses it with a stable code. A newer client with an older server is refused with the same code, and the user reloads when the server is upgraded.
 - `hello` has room for `bundleId` and `schemaVersion` (strings or null). 2a logs them and does not compare them. 1c adds the access token.
-- `ready` carries `protocol` (the version of this connection), `schemaVersion` (the server's), `session` and `resumed` (section 8), and `limits` (section 10), so that a client can see the server's limits.
+- `ready` carries `protocol` (the version of this connection), `schemaVersion` (the server's), `session` and `resumed` (section 8), and `limits` (section 10), so that a client can see the server's limits: `maxFrameBytes`, `maxLimit`, `maxSnapshotRows`, `maxSubscriptions`, `writeKeyRetentionSeconds`, `ratePerSecond` and `rateBurst`.
 
 ## 5. Wire protocol
 
@@ -74,7 +74,7 @@ Examples:
 
 ```json
 {"t":"hello","protocol":1,"userId":"alice","bundleId":null,"schemaVersion":null,"resume":"9f2c41d07a6be3184c55e0a2d7f1b936"}
-{"t":"ready","protocol":1,"seq":57,"schemaVersion":"4be1c0d9a2f37e6b18d5c4a09e7f2b61","session":"9f2c41d07a6be3184c55e0a2d7f1b936","resumed":true,"limits":{"maxFrameBytes":1048576,"maxLimit":1000,"maxSnapshotRows":10000,"maxSubscriptions":100,"writeKeyRetentionSeconds":604800}}
+{"t":"ready","protocol":1,"seq":57,"schemaVersion":"4be1c0d9a2f37e6b18d5c4a09e7f2b61","session":"9f2c41d07a6be3184c55e0a2d7f1b936","resumed":true,"limits":{"maxFrameBytes":1048576,"maxLimit":1000,"maxSnapshotRows":10000,"maxSubscriptions":100,"writeKeyRetentionSeconds":604800,"ratePerSecond":50,"rateBurst":200}}
 {"t":"sub","id":"s3","collection":"notes/notes","where":{"eq":[{"field":"private"},{"value":false}]},"orderBy":[{"field":"title","direction":"asc","nulls":"first"}],"limit":5}
 {"t":"snapshot","sub":"s3","rows":[{"id":"n1","title":"a","private":false,"owner":"alice","_version":1}],"seq":57,"until":{"value":"e"}}
 {"t":"sub","id":"s9","collection":"notes/notes","where":{"eq":[{"field":"private"},{"value":false}]},"orderBy":[{"field":"title","direction":"asc","nulls":"first"}],"until":{"value":"e"},"since":57}
@@ -319,6 +319,8 @@ This holds while sequence numbers only grow. An operator who restores a data dir
 - A browser answers a ping with a pong by itself, so an open tab never reaches the idle timeout. A browser does not show pings to JavaScript, so the client sends its own `ping` when it got no frame for `PING_AFTER_MS` (25 s), and closes and reconnects when no frame comes in `PONG_TIMEOUT_MS` (10 s) after that. This finds a dead socket on a phone that changed networks.
 - A wait that the server makes (a `sub` that waits for one of the `SUB_QUERY_PERMITS`) does not count as a slow client: the connection keeps taking commits while it waits, and leaves the client's frames unread (back-pressure). After the answer it handles the queued commits in order: the new subscription skips those at or below its number, and the other subscriptions of the connection miss none.
 - The slow-client bound stays a count of commits: a commit in the channel is a shared `Arc`, so 1024 of them cost one pointer each for each connection. The large cost of one connection is one snapshot or delta frame, which `MAX_SNAPSHOT_ROWS` and `MAX_DELTA_ENTRIES` bound.
+- **The client paces its frames.** After `ready`, the client sends `sub` and `write` frames through a send queue with its own token bucket: `RATE_MARGIN` (0.8) of `ready.limits.rateBurst` and of `ratePerSecond`; `hello` counts as one token. The frames wait in order. `unsub` and `ping` do not wait. A `sub` that a subscription ends while it waits is never sent, and needs no `unsub`. A write that waits in the queue counts as not sent: at its wait limit it rejects with `offline`.
+- **`rate_limited` is transient for the client.** The pacing can still meet a refusal, because the network can deliver frames closer together than the client sent them. The backstop: a `writeResult` with `rate_limited` makes the client send the write again after `RATE_RETRY_MS` (1 s), with the same key, while its wait limit runs; an `error` with `rate_limited` and the id of a `sub` makes the client send the `sub` again after `RATE_RETRY_MS`, as the same subscription, with its load still pending. The app gets no error for either. The server checks the rate before the write key, so a refused resend of a committed write is sent again and gets the stored answer.
 - The client backs off on reconnect: 250, 500, 1000, 2000, 5000, then 10 000 ms, each with ±20 % random jitter, so that a restarted server is not hit by all clients at once.
 
 ## 11. State machines
@@ -379,6 +381,7 @@ loadSubset ─► loading (sub sent) ─snapshot─► live ─socket closed─�
 | `MAX_WRITE_WAIT_MS` | 60 000 | `client/src/connection.ts` |
 | `PING_AFTER_MS`, `PONG_TIMEOUT_MS` | 25 000, 10 000 | `client/src/connection.ts` |
 | `RECONNECT_DELAYS_MS` | 250, 500, 1000, 2000, 5000, 10 000 (±20 % jitter) | `client/src/connection.ts` |
+| `RATE_MARGIN`, `RATE_RETRY_MS` | 0.8, 1000 ms | `client/src/connection.ts` |
 
 ## 13. Error codes and close codes
 

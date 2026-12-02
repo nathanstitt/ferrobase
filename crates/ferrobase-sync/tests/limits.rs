@@ -136,13 +136,16 @@ async fn a_configured_origin_is_let_in_and_a_look_alike_is_not() {
 
 #[tokio::test]
 async fn ready_tells_the_limits_of_the_server() {
-    let limits = Limits { max_frame_bytes: 4096, ..Limits::default() };
+    let limits = Limits { max_frame_bytes: 4096, rate_per_second: 7, rate_burst: 30, ..Limits::default() };
     let config = HubConfig { limits, write_key_retention: Duration::from_secs(2 * 24 * 3600), ..HubConfig::default() };
     let server = start_with_config(SCHEMA, no_hooks(), config).await;
     let (_client, ready) = Client::connect_resuming(server.port, "alice", None).await;
     assert_eq!(
         ready["limits"],
-        json!({"maxFrameBytes": 4096, "maxLimit": 1000, "maxSnapshotRows": 10_000, "maxSubscriptions": 100, "writeKeyRetentionSeconds": 172_800}),
+        json!({
+            "maxFrameBytes": 4096, "maxLimit": 1000, "maxSnapshotRows": 10_000, "maxSubscriptions": 100,
+            "writeKeyRetentionSeconds": 172_800, "ratePerSecond": 7, "rateBurst": 30
+        }),
     );
 }
 

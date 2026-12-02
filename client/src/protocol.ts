@@ -90,6 +90,10 @@ export interface WireLimits {
     maxSubscriptions: number
     /** How long the server keeps a write key, in seconds. */
     writeKeyRetentionSeconds: number
+    /** The messages per second that the connection may send in the long run; the client paces `sub` and `write` by it. */
+    ratePerSecond: number
+    /** The messages that the connection may send in a burst; `hello` takes one. */
+    rateBurst: number
 }
 
 export type ServerMessage =
@@ -338,13 +342,15 @@ function parseLimits(value: unknown): WireLimits | null {
     if (!isObj(value)) {
         return null
     }
-    const { maxFrameBytes, maxLimit, maxSnapshotRows, maxSubscriptions, writeKeyRetentionSeconds } = value
+    const { maxFrameBytes, maxLimit, maxSnapshotRows, maxSubscriptions, writeKeyRetentionSeconds, ratePerSecond, rateBurst } = value
     return typeof maxFrameBytes === 'number' &&
         typeof maxLimit === 'number' &&
         typeof maxSnapshotRows === 'number' &&
         typeof maxSubscriptions === 'number' &&
-        typeof writeKeyRetentionSeconds === 'number'
-        ? { maxFrameBytes, maxLimit, maxSnapshotRows, maxSubscriptions, writeKeyRetentionSeconds }
+        typeof writeKeyRetentionSeconds === 'number' &&
+        typeof ratePerSecond === 'number' &&
+        typeof rateBurst === 'number'
+        ? { maxFrameBytes, maxLimit, maxSnapshotRows, maxSubscriptions, writeKeyRetentionSeconds, ratePerSecond, rateBurst }
         : null
 }
 

@@ -534,6 +534,11 @@ pub struct WireLimits {
     pub max_subscriptions: usize,
     /// How long the server keeps a write key, in seconds. A write must not be sent again after this time.
     pub write_key_retention_seconds: u64,
+    /// The messages per second that the connection may send in the long run. A client paces its `sub` and
+    /// `write` frames by it and by `rate_burst`, so that the server refuses none with `rate_limited`.
+    pub rate_per_second: u32,
+    /// The messages that the connection may send in a burst; `hello` takes one.
+    pub rate_burst: u32,
 }
 
 /// The range of protocol versions that a server serves, in an `unsupported_protocol` error.

@@ -92,7 +92,15 @@ describe('the numbers of a json value', () => {
 })
 
 describe('parseServerMessage', () => {
-    const limits = { maxFrameBytes: 1_048_576, maxLimit: 1000, maxSnapshotRows: 10_000, maxSubscriptions: 100, writeKeyRetentionSeconds: 604_800 }
+    const limits = {
+        maxFrameBytes: 1_048_576,
+        maxLimit: 1000,
+        maxSnapshotRows: 10_000,
+        maxSubscriptions: 100,
+        writeKeyRetentionSeconds: 604_800,
+        ratePerSecond: 50,
+        rateBurst: 200,
+    }
     const fullReady = { t: 'ready', protocol: 1, seq: 57, schemaVersion: 'a'.repeat(32), session: 'b'.repeat(32), resumed: true, limits }
 
     it('reads a ready with every field', () => {

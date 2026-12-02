@@ -122,6 +122,8 @@ export interface ConnectOptions {
     pongTimeoutMs?: number
     /** A number from 0 (included) to 1 (not included) for the jitter of each back-off. `Math.random` when left out. A test seam. */
     random?: () => number
+    /** The time in ms for the pacing of frames. `Date.now` when left out. A test seam. */
+    now?: () => number
 }
 
 interface Subscription {
@@ -176,6 +178,35 @@ export const RECONNECT_DELAYS_MS: readonly number[] = [250, 500, 1000, 2000, 500
 /** The jitter of each back-off: a wait is its value in {@link RECONNECT_DELAYS_MS}, times 0.8 to 1.2. */
 export const RECONNECT_JITTER = 0.2
 
+/**
+ * The share of the server's message rate and burst (`ready.limits.ratePerSecond`, `rateBurst`) that the
+ * client uses to pace its `sub` and `write` frames. The rest is a margin for the time that frames take on
+ * the network, so that the server refuses none with `rate_limited`.
+ */
+export const RATE_MARGIN = 0.8
+
+/**
+ * The wait before the client sends a frame again that the server refused with `rate_limited`. The refusal is
+ * not an error for the app: a write keeps its key and its wait limit ({@link MAX_WRITE_WAIT_MS}), and a
+ * subscription keeps its load.
+ */
+export const RATE_RETRY_MS = 1000
+
+// The client's copy of the server's message bucket, from `ready.limits`, with the margin of RATE_MARGIN.
+interface SendBucket {
+    tokens: number
+    capacity: number
+    perMs: number
+    last: number
+}
+
+// A frame that waits for a token. `prepare` runs just before the send: false when the frame is no longer
+// wanted (its subscription ended, its write settled); then it is dropped and takes no token.
+interface QueuedFrame {
+    text: string
+    prepare(): boolean
+}
+
 export function connect(options: ConnectOptions): Connection {
     let socket: WebSocket | null = null
     let state: ConnectionStatus = 'connecting'
@@ -188,6 +219,15 @@ export function connect(options: ConnectOptions): Connection {
     const maxWriteWaitMs = options.maxWriteWaitMs ?? MAX_WRITE_WAIT_MS
     const pingAfterMs = options.pingAfterMs ?? PING_AFTER_MS
     const pongTimeoutMs = options.pongTimeoutMs ?? PONG_TIMEOUT_MS
+    const now = options.now ?? Date.now
+    // The pacing of `sub` and `write` frames on the current socket: set at `ready`.
+    let bucket: SendBucket | null = null
+    // The `sub` and `write` frames that wait for a token, in order. Each socket starts with none: after a
+    // reconnect, `ready` sends every subscription and every unanswered write again.
+    const outbox: QueuedFrame[] = []
+    let outboxTimer: ReturnType<typeof setTimeout> | null = null
+    // The waits before a frame that the server refused with `rate_limited` goes out again.
+    const retryTimers = new Set<ReturnType<typeof setTimeout>>()
     // The largest frame that the server takes: its `ready` tells it; until then, the default.
     let maxFrameBytes = DEFAULT_MAX_FRAME_BYTES
     let pingTimer: ReturnType<typeof setTimeout> | null = null
@@ -220,6 +260,73 @@ export function connect(options: ConnectOptions): Connection {
         socket?.send(JSON.stringify(message))
     }
 
+    // Puts a `sub` or `write` frame in the send queue and sends what the bucket allows.
+    function sendPaced(text: string, prepare: () => boolean) {
+        outbox.push({ text, prepare })
+        flushOutbox()
+    }
+
+    function flushOutbox() {
+        const ws = socket
+        if (ws === null || !isReady) {
+            return
+        }
+        while (outbox.length > 0) {
+            const frame = outbox[0] as QueuedFrame
+            if (bucket !== null) {
+                const time = now()
+                bucket.tokens = Math.min(bucket.capacity, bucket.tokens + Math.max(0, time - bucket.last) * bucket.perMs)
+                bucket.last = time
+                if (bucket.tokens < 1) {
+                    scheduleOutbox(bucket)
+                    return
+                }
+            }
+            outbox.shift()
+            if (!frame.prepare()) {
+                continue
+            }
+            if (bucket !== null) {
+                bucket.tokens -= 1
+            }
+            ws.send(frame.text)
+        }
+    }
+
+    // Wakes the queue when the next token is there. With a rate of 0 the queue waits for the next socket.
+    function scheduleOutbox(paced: SendBucket) {
+        if (outboxTimer !== null || paced.perMs <= 0) {
+            return
+        }
+        outboxTimer = setTimeout(() => {
+            outboxTimer = null
+            flushOutbox()
+        }, Math.max(1, Math.ceil((1 - paced.tokens) / paced.perMs)))
+    }
+
+    // The socket is gone: frames that wait for a token and the waits of refused frames end with it.
+    function clearOutbox() {
+        outbox.length = 0
+        if (outboxTimer !== null) {
+            clearTimeout(outboxTimer)
+            outboxTimer = null
+        }
+        for (const timer of retryTimers) {
+            clearTimeout(timer)
+        }
+        retryTimers.clear()
+        bucket = null
+    }
+
+    // Runs `then` after RATE_RETRY_MS, unless the socket closes first.
+    function afterRateRetry(then: () => void) {
+        const timer = setTimeout(() => {
+            retryTimers.delete(timer)
+            then()
+        }, RATE_RETRY_MS)
+        retryTimers.add(timer)
+    }
+
     // True when the frame is larger than the server takes. The limit is in bytes of UTF-8, and a UTF-16
     // unit is at most 3 bytes, so only a frame between a third of the limit and the limit is counted.
     function tooLarge(text: string): boolean {
@@ -246,8 +353,13 @@ export function connect(options: ConnectOptions): Connection {
         sub.wireId = wireId
         subByWireId.set(wireId, sub)
         awaitedSnapshots.add(wireId)
-        unanswered.set(wireId, { sub })
-        socket?.send(text)
+        sendPaced(text, () => {
+            if (subByWireId.get(wireId) !== sub) {
+                return false
+            }
+            unanswered.set(wireId, { sub })
+            return true
+        })
     }
 
     // The `sub` of a subscription: the order and the limit, or after the first snapshot its window end.
@@ -283,10 +395,15 @@ export function connect(options: ConnectOptions): Connection {
             write.reject(frameTooLarge('write'))
             return
         }
-        write.resent = write.firstSentAt !== null
-        write.firstSentAt ??= Date.now()
-        unanswered.set(wireId, { write })
-        socket?.send(text)
+        sendPaced(text, () => {
+            if (writes.get(wireId) !== write || write.seq !== null) {
+                return false
+            }
+            write.resent = write.firstSentAt !== null
+            write.firstSentAt ??= now()
+            unanswered.set(wireId, { write })
+            return true
+        })
     }
 
     function endWait(write: PendingWrite) {
@@ -550,6 +667,7 @@ export function connect(options: ConnectOptions): Connection {
     // frame that caused it: see `failRefusedFrame`. Every other code, 1013 and 4000 too, is a reconnect.
     function handleClose(code?: number) {
         stopKeepalive()
+        clearOutbox()
         if (code === 4001) {
             failPermanently(new FerrobaseError('unsupported_protocol', 'The server closed the connection: it does not serve this protocol version'))
             return
@@ -604,6 +722,11 @@ export function connect(options: ConnectOptions): Connection {
                 // A restarted server can have a lower number; this is the new base.
                 settledSeq = message.seq
                 maxFrameBytes = message.limits.maxFrameBytes
+                {
+                    // `hello` took one token of the server's bucket.
+                    const capacity = Math.max(1, Math.floor(message.limits.rateBurst * RATE_MARGIN))
+                    bucket = { capacity, tokens: capacity - 1, perMs: (message.limits.ratePerSecond * RATE_MARGIN) / 1000, last: now() }
+                }
                 lastSession = message.session
                 resumed = message.resumed
                 isReady = true
@@ -694,6 +817,15 @@ export function connect(options: ConnectOptions): Connection {
                     } else {
                         settleWrites()
                     }
+                } else if (message.error.code === 'rate_limited') {
+                    // Not an error for the app: the server did not run the write. It goes out again with its
+                    // key, inside its wait limit; a socket that closes meanwhile sends it after its ready.
+                    const wireId = message.id
+                    afterRateRetry(() => {
+                        if (writes.get(wireId) === write && write.seq === null) {
+                            sendWrite(wireId, write)
+                        }
+                    })
                 } else {
                     writes.delete(message.id)
                     write.reject(new FerrobaseError(message.error.code, message.error.message))
@@ -717,6 +849,7 @@ export function connect(options: ConnectOptions): Connection {
     function failPermanently(error: FerrobaseError) {
         permanentFailure = error
         stopKeepalive()
+        clearOutbox()
         unanswered.clear()
         stopped = true
         state = 'closed'
@@ -760,6 +893,20 @@ export function connect(options: ConnectOptions): Connection {
             return
         }
         const sub = message.id === undefined ? undefined : subByWireId.get(message.id)
+        if (sub && message.code === 'rate_limited' && message.id !== undefined) {
+            // Not an error for the app: the server did not take the `sub`. It goes out again as the same
+            // subscription; its load stays pending, and so do the writes that wait for the resumed answers.
+            const wireId = message.id
+            unanswered.delete(wireId)
+            afterRateRetry(() => {
+                if (sub.wireId === wireId && subByWireId.get(wireId) === sub) {
+                    subByWireId.delete(wireId)
+                    awaitedSnapshots.delete(wireId)
+                    sendSub(sub)
+                }
+            })
+            return
+        }
         if (sub) {
             endSubscription(sub, error)
             return
@@ -804,9 +951,14 @@ export function connect(options: ConnectOptions): Connection {
                     return
                 }
                 if (sub.wireId !== null) {
-                    subByWireId.delete(sub.wireId)
-                    snapshotNoLongerAwaited(sub.wireId)
-                    send({ t: 'unsub', id: sub.wireId })
+                    const wireId = sub.wireId
+                    // A `sub` that still waits in the send queue is never sent, and needs no `unsub`.
+                    const sent = unanswered.has(wireId) || sub.answered
+                    subByWireId.delete(wireId)
+                    snapshotNoLongerAwaited(wireId)
+                    if (sent) {
+                        send({ t: 'unsub', id: wireId })
+                    }
                     sub.wireId = null
                 }
             }

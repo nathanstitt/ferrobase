@@ -7,6 +7,8 @@ export {
     newWriteKey,
     PING_AFTER_MS,
     PONG_TIMEOUT_MS,
+    RATE_MARGIN,
+    RATE_RETRY_MS,
     RECONNECT_DELAYS_MS,
     RECONNECT_JITTER,
 } from './connection.ts'

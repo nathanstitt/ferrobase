@@ -368,6 +368,8 @@ impl Hub {
             max_snapshot_rows: MAX_SNAPSHOT_ROWS,
             max_subscriptions: MAX_SUBSCRIPTIONS,
             write_key_retention_seconds: self.write_key_retention.as_secs(),
+            rate_per_second: self.limits.rate_per_second,
+            rate_burst: self.limits.rate_burst,
         }
     }
 
