@@ -5,10 +5,38 @@ export type CollectionWrite = { type: 'insert'; row: Row } | { type: 'update'; r
 /**
  * Which subsets hold which rows. A row stays in the collection while one subset holds it.
  * Each method returns the writes for the collection; it does not touch the collection itself.
+ *
+ * `change` runs one method and the store write of its result together: when the store write throws,
+ * every change of the method goes back, so that the holder state never gets ahead of the store.
  */
 export class SubsetRows {
     private readonly owners = new Map<string, Set<string>>()
     private readonly rowIds = new Map<string, Set<string>>()
+    // While `change` runs: the inverse of each mutation, in order.
+    private journal: (() => void)[] | null = null
+
+    /**
+     * Runs `compute` (one of the methods of this class), then `store` with its writes. When `store` (or
+     * `compute`) throws, the holder state goes back to what it was before, and the error is thrown again.
+     */
+    change<R>(compute: () => CollectionWrite[], store: (writes: CollectionWrite[]) => R): R {
+        if (this.journal !== null) {
+            throw new Error('SubsetRows.change does not nest')
+        }
+        const journal: (() => void)[] = []
+        this.journal = journal
+        try {
+            return store(compute())
+        } catch (error) {
+            this.journal = null
+            for (const undo of journal.reverse()) {
+                undo()
+            }
+            throw error
+        } finally {
+            this.journal = null
+        }
+    }
 
     /** The rows of a subset become exactly `rows`: a row that is no longer there is released. */
     applySnapshot(subset: string, rows: Row[]): CollectionWrite[] {
@@ -47,11 +75,14 @@ export class SubsetRows {
     }
 
     applyDelete(subset: string, id: string): CollectionWrite[] {
-        this.idsOf(subset).delete(id)
+        this.removeFrom(this.idsOf(subset), id)
         const holders = this.owners.get(id)
-        holders?.delete(subset)
+        if (holders) {
+            this.removeFrom(holders, subset)
+        }
         if (holders && holders.size === 0) {
             this.owners.delete(id)
+            this.journal?.push(() => this.owners.set(id, holders))
             return [{ type: 'delete', id }]
         }
         return []
@@ -60,7 +91,11 @@ export class SubsetRows {
     /** The subset is gone (unloaded or refused): its rows leave unless another subset holds them. */
     release(subset: string): CollectionWrite[] {
         const writes = [...this.idsOf(subset)].flatMap((id) => this.applyDelete(subset, id))
-        this.rowIds.delete(subset)
+        const ids = this.rowIds.get(subset)
+        if (ids) {
+            this.rowIds.delete(subset)
+            this.journal?.push(() => this.rowIds.set(subset, ids))
+        }
         return writes
     }
 
@@ -74,17 +109,36 @@ export class SubsetRows {
         if (!ids) {
             ids = new Set()
             this.rowIds.set(subset, ids)
+            this.journal?.push(() => this.rowIds.delete(subset))
         }
         return ids
     }
 
     private upsert(subset: string, row: Row): CollectionWrite {
         const id = String(row.id)
-        const isHeld = this.owners.has(id)
-        const holders = this.owners.get(id) ?? new Set<string>()
-        holders.add(subset)
-        this.owners.set(id, holders)
-        this.idsOf(subset).add(id)
+        let holders = this.owners.get(id)
+        const isHeld = holders !== undefined
+        if (!holders) {
+            const created = new Set<string>()
+            holders = created
+            this.owners.set(id, created)
+            this.journal?.push(() => this.owners.delete(id))
+        }
+        this.addTo(holders, subset)
+        this.addTo(this.idsOf(subset), id)
         return { type: isHeld ? 'update' : 'insert', row }
+    }
+
+    private addTo(set: Set<string>, value: string) {
+        if (!set.has(value)) {
+            set.add(value)
+            this.journal?.push(() => set.delete(value))
+        }
+    }
+
+    private removeFrom(set: Set<string>, value: string) {
+        if (set.delete(value)) {
+            this.journal?.push(() => set.add(value))
+        }
     }
 }

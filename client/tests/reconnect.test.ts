@@ -7,6 +7,7 @@
 import { createCollection, createLiveQueryCollection, eq } from '@tanstack/db'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import schema from '../../example/packages/notes/schema.ts'
+import rules from './fixtures/rules/schema.ts'
 import { type Proxy, startProxy } from '../../e2e/proxy.ts'
 import { type Connection, connect, ferrobaseCollection, FerrobaseError, type Row, type WriteOp } from '../src/index.ts'
 import { note, waitFor } from './helpers.ts'
@@ -258,6 +259,36 @@ describe('reconnect by sequence number on the real server', () => {
         await waitFor(() => !mine.notes.isLoadingSubset, 'the loads to settle')
         expect(mine.shown().all.filter((row) => row.startsWith('w1:'))).toEqual(['w1:written:false'])
         expect((await freshShown()).all.filter((row) => row.startsWith('w1:'))).toEqual(['w1:written:false'])
+    })
+
+    it('a since sent for a dependent collection gets a snapshot, and the rows are replaced: a row deleted in the gap goes, a new one comes', async () => {
+        const dave = direct('dave')
+        const op = (collection: string, row: Row): WriteOp => ({ op: 'insert', collection: `rules/${collection}`, row })
+        await dave.write([op('projects', { id: 'p1', name: 'One' }), op('projects', { id: 'p2', name: 'Two' })])
+        await dave.write([op('members', { id: 'm1', project: 'p1', user: 'alice' })])
+        await dave.write([op('tasks', { id: 't1', project: 'p1', title: 'First' }), op('tasks', { id: 't2', project: 'p1', title: 'Second' })])
+        const alice = aliceThroughProxy()
+        const tasks = createCollection(ferrobaseCollection({ connection: alice, package: 'rules', collection: rules.tasks }))
+        const all = createLiveQueryCollection((q) => q.from({ task: tasks }).orderBy(({ task }) => task.id))
+        await all.preload()
+        await waitFor(() => all.toArray.map((row) => row.id).join(' ') === 't1 t2', 'alice to hold t1 and t2')
+
+        proxy.hold()
+        proxy.cut()
+        await waitFor(() => alice.status() !== 'open', 'alice to lose her socket')
+        await dave.write([{ op: 'delete', collection: 'rules/tasks', id: 't1' }])
+        await dave.write([op('tasks', { id: 't3', project: 'p1', title: 'Third' }), op('tasks', { id: 't4', project: 'p2', title: 'Not hers' })])
+        proxy.release()
+
+        await waitFor(() => alice.status() === 'open' && sockets.length === 2, 'alice to reconnect')
+        const second = sockets[1]
+        if (!second) throw new Error('no second socket')
+        await waitFor(() => resumedAnswers(second).length === 1 && resumedAnswers(second).every(({ answer }) => answer !== undefined), 'the answer of the resumed sub')
+        // The sub carried a number, and the server answered with a snapshot: the collection is dependent.
+        expect(resumedAnswers(second).map(({ sub, answer }) => [typeof sub.since, answer])).toEqual([['number', 'snapshot']])
+        await waitFor(() => all.toArray.map((row) => row.id).join(' ') === 't2 t3', `the rows to be t2 t3 (they are ${all.toArray.map((row) => row.id).join(' ')})`)
+        await waitFor(() => !tasks.isLoadingSubset, 'the loads to settle')
+        expect(all.toArray.map((row) => `${row.id}:${row.title}`)).toEqual(['t2:Second', 't3:Third'])
     })
 
     it('a resumed subscription that the server refuses shows in health.failureReason; the status stays ready and the rows stay', async () => {

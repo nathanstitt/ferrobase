@@ -30,6 +30,15 @@ export interface SubscriptionQuery {
  */
 export type WindowEnd = UntilValue | 'open'
 
+/**
+ * What a subscription calls for each frame of the server.
+ *
+ * Every handler must write its rows to the store synchronously, before it returns: when it returns, the
+ * connection counts the frame as applied, and a later reconnect asks the server only for what changed after
+ * it. A handler that writes later (after an `await`, in a timer) can lose rows for ever. A handler that
+ * throws counts as not applied: the subscription asks for a full snapshot at the next reconnect. A handler
+ * that throws must leave the store as it was before the call.
+ */
 export interface SubscriptionHandlers {
     /**
      * The rows of the subscription, in full. `until` is the end of the window of an ordered
@@ -173,7 +182,7 @@ interface PendingWrite {
  * 10). The last one repeats. A `ready` starts the list again. Each wait gets a random jitter of
  * ±{@link RECONNECT_JITTER}, so that the clients of a restarted server do not all connect at once.
  */
-export const RECONNECT_DELAYS_MS: readonly number[] = [250, 500, 1000, 2000, 5000, 10_000]
+export const RECONNECT_DELAYS_MS: readonly number[] = Object.freeze([250, 500, 1000, 2000, 5000, 10_000])
 
 /** The jitter of each back-off: a wait is its value in {@link RECONNECT_DELAYS_MS}, times 0.8 to 1.2. */
 export const RECONNECT_JITTER = 0.2

@@ -573,19 +573,34 @@ export function ferrobaseCollection<C extends CollectionHandle>(
                 const subsets = new Map<string, Subset>()
                 const held = new SubsetRows()
 
-                function apply(writes: CollectionWrite[]): Promise<void> {
+                // Writes to the store in one transaction. When a write throws, the transaction is dropped (a
+                // commit with an aborted signal) and the error is thrown again: no transaction stays open.
+                function store(writes: CollectionWrite[]): Promise<void> {
                     if (writes.length === 0) {
                         return Promise.resolve()
                     }
                     begin()
-                    for (const change of writes) {
-                        if (change.type === 'delete') {
-                            write({ type: 'delete', key: change.id })
-                        } else {
-                            write({ type: change.type, value: change.row as unknown as T })
+                    try {
+                        for (const change of writes) {
+                            if (change.type === 'delete') {
+                                write({ type: 'delete', key: change.id })
+                            } else {
+                                write({ type: change.type, value: change.row as unknown as T })
+                            }
                         }
+                    } catch (error) {
+                        const abandon = new AbortController()
+                        abandon.abort()
+                        void Promise.resolve(commit(abandon.signal)).catch(() => undefined)
+                        throw error
                     }
                     return Promise.resolve(commit()).then(() => undefined)
+                }
+
+                // One change of the holder state and its store writes, together: when the store throws, the
+                // holder state goes back, so it never holds a row that the store lacks.
+                function apply(compute: () => CollectionWrite[]): Promise<void> {
+                    return held.change(compute, store)
                 }
 
                 // Each load that holds a subset, by the exact options object that core gives back to `unloadSubset`.
@@ -661,19 +676,31 @@ export function ferrobaseCollection<C extends CollectionHandle>(
                     subset.unsubscribe = connection.subscribe(address, query, {
                         // Also runs after a reconnect: a diff, so the list does not flash.
                         onSnapshot: (rows, until) => {
+                            let receipt: Promise<void>
+                            try {
+                                receipt = apply(() => held.applySnapshot(owner, rows))
+                            } catch (cause) {
+                                if (!subset.established) {
+                                    // The store refused the first rows: the load fails, as a refused `sub` does.
+                                    const detail = cause instanceof Error ? cause.message : String(cause)
+                                    rejectReady(new FerrobaseError('handler_failed', `The collection did not take the rows of the snapshot: ${detail}`))
+                                    end(subset)
+                                }
+                                throw cause
+                            }
                             if (!subset.established && query.orderBy) {
                                 subset.end = until ?? 'open'
                             }
                             subset.established = true
-                            resolveReady(apply(held.applySnapshot(owner, rows)))
+                            resolveReady(receipt)
                         },
                         // After a reconnect from the last number of the subscription: one commit with the
                         // upserts and the deletes of the ids that this subset holds. A served prefix stays
                         // whole (its window keeps its end), so core needs no `invalidateLoadedSubsets()`.
-                        onDelta: (rows, deletes) => void apply(held.applyDelta(owner, rows, deletes)),
-                        onInsert: (row) => void apply(held.applyInsert(owner, row)),
-                        onUpdate: (row) => void apply(held.applyUpdate(owner, row)),
-                        onDelete: (id) => void apply(held.applyDelete(owner, id)),
+                        onDelta: (rows, deletes) => void apply(() => held.applyDelta(owner, rows, deletes)),
+                        onInsert: (row) => void apply(() => held.applyInsert(owner, row)),
+                        onUpdate: (row) => void apply(() => held.applyUpdate(owner, row)),
+                        onDelete: (id) => void apply(() => held.applyDelete(owner, id)),
                         onError: (error) => {
                             if (!subset.established) {
                                 // A refusal of the first `sub`: the load rejects, and there are no rows.
@@ -710,7 +737,7 @@ export function ferrobaseCollection<C extends CollectionHandle>(
                     if (!subset.established) {
                         subset.abandon()
                     }
-                    void apply(held.release(subset.owner))
+                    void apply(() => held.release(subset.owner))
                     // The demand for an ended subscription is gone: its failure leaves the collection's
                     // health. When no failure is left, the `failureReason` clears.
                     if (subset.failure) {
