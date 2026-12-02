@@ -367,7 +367,7 @@ The client and the server speak JSON frames on one WebSocket at `/ws`. The full 
 
 | Limit | Value | When it is passed |
 |---|---|---|
-| Frame from a client | 1 MiB | The server closes the socket with 1009 |
+| Frame from a client | 1 MiB | The server sends close 1009, then reads and drops the rest of the frame until the client closes |
 | Connections in all | 10 000 (`--max-connections`) | The upgrade gets HTTP 503 |
 | Connections of one user | 32 (`--max-connections-per-user`) | `error` `too_many_connections`, then close 1013 |
 | Message rate of one connection | 50 a second, bursts of 200; `hello` counts | `rate_limited`; `unsub` and `ping` after `hello` are never refused |
@@ -379,7 +379,8 @@ The client and the server speak JSON frames on one WebSocket at `/ws`. The full 
 | An `id` of `sub`, `unsub` or `write` | 128 bytes | `invalid_message`, with no id in the answer |
 | Silence | 75 s with no frame | Close 4000 (`idle`). The server pings every 30 s; a browser answers by itself, and the client sends its own `ping` after 25 s of silence |
 | No `hello` | 10 s after the socket opens | Close 4000 (`no_hello`) |
-| Slow client | 1024 commits that it did not read | Close 1013 (`fell_behind`) |
+| Slow client | 1024 commits that it did not read; while one of its `sub` frames waits for the server, 8192 | Close 1013 (`fell_behind`) |
+| Frames while a `sub` waits | 200 frames wait in order; a `ping` gets its `pong` at once | Past 200, the server stops reading the socket until the `sub` is answered |
 
 Close codes: 1009 frame too large; 1013 try again later (`too_many_connections` or `fell_behind`); 4000 idle or no `hello`; 4001 unsupported protocol; 4002 unknown user. The client connects again after every close except 4001 and 4002.
 
