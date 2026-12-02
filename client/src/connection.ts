@@ -3,6 +3,7 @@ import {
     type ClientMessage,
     type Expr,
     FerrobaseError,
+    PROTOCOL_VERSION,
     parseServerMessage,
     type Row,
     type ServerMessage,
@@ -83,12 +84,14 @@ export function connect(options: ConnectOptions): Connection {
     let stopped = false
     let attempt = 0
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null
-    // Set when the server refused the user for good: retrying cannot help, so the connection never reopens.
+    // Set when the server refused the user or the protocol version for good: retrying cannot help, so the connection never reopens.
     let permanentFailure: FerrobaseError | null = null
     // Never reused for the lifetime of the connection, also across sockets.
     let nextId = 1
     // Highest sequence number the server has told us it committed (ready or commit).
     let settledSeq = 0
+    // The `session` of the last `ready`: the next `hello` sends it as `resume`.
+    let lastSession: string | null = null
     const subs = new Map<number, Subscription>()
     const subByWireId = new Map<string, Subscription>()
     const writes = new Map<string, PendingWrite>()
@@ -208,7 +211,11 @@ export function connect(options: ConnectOptions): Connection {
         socket = ws
         ws.addEventListener('open', () => {
             if (socket === ws) {
-                send({ t: 'hello', userId: options.userId })
+                send(
+                    lastSession === null
+                        ? { t: 'hello', protocol: PROTOCOL_VERSION, userId: options.userId }
+                        : { t: 'hello', protocol: PROTOCOL_VERSION, userId: options.userId, resume: lastSession }
+                )
             }
         })
         ws.addEventListener('message', (event) => {
@@ -270,6 +277,7 @@ export function connect(options: ConnectOptions): Connection {
             case 'ready':
                 // A restarted server can have a lower number; this is the new base.
                 settledSeq = message.seq
+                lastSession = message.session
                 isReady = true
                 state = 'open'
                 attempt = 0
@@ -331,11 +339,11 @@ export function connect(options: ConnectOptions): Connection {
         }
     }
 
-    // The server does not know the user: no later attempt can work. Each pending write settles by what
-    // the server is known to have done: a write that it committed (carried) resolves, as on a close by
-    // the caller; a sent write with no answer rejects with unknown_outcome; a write never sent rejects
-    // with the error. Every subscription load fails with the error, it is reported once, and the
-    // connection stays closed.
+    // The server does not know the user, or does not serve this protocol version: no later attempt can
+    // work. Each pending write settles by what the server is known to have done: a write that it
+    // committed (carried) resolves, as on a close by the caller; a sent write with no answer rejects
+    // with unknown_outcome; a write never sent rejects with the error. Every subscription load fails
+    // with the error, it is reported once, and the connection stays closed.
     function failPermanently(error: FerrobaseError) {
         permanentFailure = error
         stopped = true
@@ -355,7 +363,7 @@ export function connect(options: ConnectOptions): Connection {
             if (write.carried || write.seq !== null) {
                 write.resolve()
             } else if (write.sent) {
-                write.reject(new FerrobaseError('unknown_outcome', 'The server refused the user before it answered the write; the write may or may not be stored'))
+                write.reject(new FerrobaseError('unknown_outcome', `The server refused the connection (${error.code}) before it answered the write; the write may or may not be stored`))
             } else {
                 write.reject(error)
             }
@@ -375,7 +383,7 @@ export function connect(options: ConnectOptions): Connection {
 
     function handleError(message: { code: string; message: string; id?: string }) {
         const error = new FerrobaseError(message.code, message.message)
-        if (message.code === 'unknown_user') {
+        if (message.code === 'unknown_user' || message.code === 'unsupported_protocol') {
             failPermanently(error)
             return
         }

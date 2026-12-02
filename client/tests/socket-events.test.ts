@@ -2,7 +2,7 @@ import { createCollection, createLiveQueryCollection } from '@tanstack/db'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import schema from '../../example/packages/notes/schema.ts'
 import { type Connection, connect, FerrobaseError, ferrobaseCollection, type ServerErrorCode } from '../src/index.ts'
-import { fakeSockets } from './fake-socket.ts'
+import { fakeSockets, ready } from './fake-socket.ts'
 import { note, waitFor } from './helpers.ts'
 
 describe('connection events on a fake socket', () => {
@@ -37,7 +37,7 @@ describe('connection events on a fake socket', () => {
         const socket = sockets[0]
         if (!socket) throw new Error('no socket')
         socket.fireOpen()
-        socket.receive({ t: 'ready', seq: 0 })
+        socket.receive(ready())
         const result = connection.write([{ op: 'insert', collection: 'notes/notes', row: note('n1', 'alice') }])
         const sent = socket.frames().find((frame) => frame.t === 'write')
         socket.receive({ t: 'error', code: 'invalid_message', message: 'bad write', id: sent?.id })
@@ -82,7 +82,7 @@ describe('connection events on a fake socket', () => {
         const fresh = sockets[1]
         if (!fresh) throw new Error('no second socket')
         fresh.fireOpen()
-        fresh.receive({ t: 'ready', seq: 0 })
+        fresh.receive(ready())
         expect(connection.status()).toBe('open')
         old.fireClose()
         expect(connection.status()).toBe('open')
@@ -141,7 +141,7 @@ describe('connection events on a fake socket', () => {
         const { sockets } = fakes
         const old = first(sockets)
         old.fireOpen()
-        old.receive({ t: 'ready', seq: 0 })
+        old.receive(ready())
         const committed = connection.write([{ op: 'insert', collection: 'notes/notes', row: note('n1', 'alice') }])
         const sent = old.frames().find((frame) => frame.t === 'write')
         old.receive({ t: 'writeResult', id: sent?.id, ok: true, seq: 1 })
@@ -159,6 +159,100 @@ describe('connection events on a fake socket', () => {
         expect(reports).toHaveLength(1)
     })
 
+    it('hello carries protocol 1 and no resume on the first socket, and the session of the last ready after a reconnect', () => {
+        vi.useFakeTimers()
+        const { sockets } = openFake()
+        const old = first(sockets)
+        old.fireOpen()
+        expect(old.frames()[0]).toEqual({ t: 'hello', protocol: 1, userId: 'alice' })
+        old.receive(ready(0, 'f'.repeat(32)))
+        old.fireClose()
+        vi.advanceTimersByTime(FIRST_BACKOFF_MS)
+        const second = sockets[1]
+        if (!second) throw new Error('no second socket')
+        second.fireOpen()
+        expect(second.frames()[0]).toEqual({ t: 'hello', protocol: 1, userId: 'alice', resume: 'f'.repeat(32) })
+        // The next ready brings a new session (another role, say): the third hello sends that one.
+        second.receive(ready(0, 'e'.repeat(32)))
+        second.fireClose()
+        vi.advanceTimersByTime(FIRST_BACKOFF_MS)
+        const third = sockets[2]
+        if (!third) throw new Error('no third socket')
+        third.fireOpen()
+        expect(third.frames()[0]).toEqual({ t: 'hello', protocol: 1, userId: 'alice', resume: 'e'.repeat(32) })
+    })
+
+    it('a connection that never got a ready sends no resume', () => {
+        vi.useFakeTimers()
+        const { sockets } = openFake()
+        first(sockets).fireOpen()
+        first(sockets).fireClose()
+        vi.advanceTimersByTime(FIRST_BACKOFF_MS)
+        const second = sockets[1]
+        if (!second) throw new Error('no second socket')
+        second.fireOpen()
+        expect(second.frames()[0]).toEqual({ t: 'hello', protocol: 1, userId: 'alice' })
+    })
+
+    it('an unsupported_protocol error closes the connection for good: no reconnect, one report, every pending call rejected', async () => {
+        vi.useFakeTimers()
+        const fakes = fakeSockets()
+        const reports: unknown[] = []
+        const connection = connect({
+            url: 'ws://fake/ws',
+            userId: 'alice',
+            webSocketFactory: fakes.factory,
+            onProtocolError: (error) => reports.push(error),
+        })
+        connections.push(connection)
+        const { sockets } = fakes
+        const subscriptionErrors: unknown[] = []
+        connection.subscribe('notes/notes', null, {
+            onSnapshot: () => {},
+            onInsert: () => {},
+            onUpdate: () => {},
+            onDelete: () => {},
+            onError: (error) => subscriptionErrors.push(error),
+        })
+        const isUnsupported = (error: unknown) => error instanceof FerrobaseError && error.code === 'unsupported_protocol'
+        const pending = connection.write([{ op: 'insert', collection: 'notes/notes', row: note('n1', 'alice') }])
+        const rejection = expect(pending).rejects.toSatisfy(isUnsupported)
+        const socket = first(sockets)
+        socket.fireOpen()
+        socket.receive({
+            t: 'error',
+            code: 'unsupported_protocol',
+            message: 'this server speaks protocol 2 to 3; the client sent 1',
+            supported: { min: 2, max: 3 },
+        })
+        await rejection
+        expect(connection.status()).toBe('closed')
+        expect(reports).toHaveLength(1)
+        expect(reports[0]).toSatisfy(isUnsupported)
+        expect(subscriptionErrors).toHaveLength(1)
+        expect(subscriptionErrors[0]).toSatisfy(isUnsupported)
+        expect(socket.closeCalls).toBe(1)
+        // The server's close frame (4001) comes after the error: it starts no second attempt.
+        socket.fireClose()
+        vi.advanceTimersByTime(LONG_WAIT_MS)
+        expect(sockets).toHaveLength(1)
+        expect(reports).toHaveLength(1)
+        await expect(connection.write([{ op: 'insert', collection: 'notes/notes', row: note('n2', 'alice') }])).rejects.toSatisfy(isUnsupported)
+        expect(sockets).toHaveLength(1)
+    })
+
+    it('an unsupported_protocol error rejects a write that was sent and not answered with unknown_outcome', async () => {
+        vi.useFakeTimers()
+        const { connection, sockets } = openFake()
+        const socket = first(sockets)
+        socket.fireOpen()
+        socket.receive(ready())
+        const sent = connection.write([{ op: 'insert', collection: 'notes/notes', row: note('n1', 'alice') }])
+        const rejection = expect(sent).rejects.toSatisfy((error: unknown) => error instanceof FerrobaseError && error.code === 'unknown_outcome')
+        socket.receive({ t: 'error', code: 'unsupported_protocol', message: 'no', supported: { min: 2, max: 2 } })
+        await rejection
+    })
+
     function openFakeReporting() {
         const fakes = fakeSockets()
         const reports: FerrobaseError[] = []
@@ -171,7 +265,7 @@ describe('connection events on a fake socket', () => {
         const { connection, sockets, reports } = openFakeReporting()
         const socket = first(sockets)
         socket.fireOpen()
-        socket.receive({ t: 'ready', seq: 0 })
+        socket.receive(ready())
         const errors: FerrobaseError[] = []
         connection.subscribe('notes/notes', null, {
             onSnapshot: () => {},
@@ -195,7 +289,7 @@ describe('connection events on a fake socket', () => {
         const { connection, sockets, reports } = openFakeReporting()
         const socket = first(sockets)
         socket.fireOpen()
-        socket.receive({ t: 'ready', seq: 0 })
+        socket.receive(ready())
         const errors: FerrobaseError[] = []
         connection.subscribe('notes/notes', null, {
             onSnapshot: () => {},
@@ -211,7 +305,7 @@ describe('connection events on a fake socket', () => {
         const fresh = sockets[1]
         if (!fresh) throw new Error('no second socket')
         fresh.fireOpen()
-        fresh.receive({ t: 'ready', seq: 0 })
+        fresh.receive(ready())
         const again = fresh.frames().find((frame) => frame.t === 'sub')
         fresh.receive({ t: 'error', code: 'too_many_subscriptions', message: 'a connection holds at most 100 subscriptions', id: again?.id })
         expect(errors.map((error) => error.code)).toEqual(['too_many_subscriptions'])
@@ -222,7 +316,7 @@ describe('connection events on a fake socket', () => {
         const { connection, sockets, reports } = openFakeReporting()
         const socket = first(sockets)
         socket.fireOpen()
-        socket.receive({ t: 'ready', seq: 0 })
+        socket.receive(ready())
         const errors: FerrobaseError[] = []
         connection.subscribe('notes/nothing', null, {
             onSnapshot: () => {},
@@ -241,7 +335,7 @@ describe('connection events on a fake socket', () => {
         const { connection, sockets, reports } = openFakeReporting()
         const socket = first(sockets)
         socket.fireOpen()
-        socket.receive({ t: 'ready', seq: 0 })
+        socket.receive(ready())
         const notes = createCollection(ferrobaseCollection({ connection, package: 'notes', collection: schema.notes }))
         const view = createLiveQueryCollection((q) => q.from({ note: notes }))
         const loading = view.preload()
@@ -290,7 +384,7 @@ describe('connection events on a fake socket', () => {
         const fresh = sockets[1]
         if (!fresh) throw new Error('no second socket')
         fresh.fireOpen()
-        fresh.receive({ t: 'ready', seq: 0 })
+        fresh.receive(ready())
         const again = fresh.frames().find((frame) => frame.t === 'sub')
         fresh.receive({ t: 'error', code: 'too_many_subscriptions', message: 'a connection holds at most 100 subscriptions', id: again?.id })
         expect(notes.status).toBe('ready')

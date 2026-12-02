@@ -13,7 +13,10 @@ use serde_json::{Value, json};
 use tokio::net::TcpStream;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
 
-use crate::server::{Hub, router};
+use crate::{
+    protocol::PROTOCOL_VERSION,
+    server::{Hub, router},
+};
 
 const TIME_LIMIT: Duration = Duration::from_secs(2);
 
@@ -296,20 +299,28 @@ pub const USERS: [&str; 2] = ["alice", "bob"];
 /// the server's schema is it merged with the core schema. The tables are made by the canonical DDL
 /// of `ferrobase-migrate`, and `users` holds [`USERS`].
 pub async fn start(schema_json: &str, hooks: HooksFactory) -> TestServer {
-    start_with_hub(schema_json, hooks, Hub::new()).await
+    start_with_hub(schema_json, hooks, Hub::new(), TEST_SCHEMA_VERSION).await
+}
+
+/// The schema version that `start` gives the hub. The real server computes it (a hash); a test server needs a fixed one.
+pub const TEST_SCHEMA_VERSION: &str = "00112233445566778899aabbccddeeff";
+
+/// Like `start`, with the schema version `schema_version` for the hub.
+pub async fn start_with_schema_version(schema_json: &str, hooks: HooksFactory, schema_version: &str) -> TestServer {
+    start_with_hub(schema_json, hooks, Hub::new(), schema_version).await
 }
 
 /// Like `start`, with a hub whose connections buffer at most `commits` commits each.
 pub async fn start_with_commit_buffer(schema_json: &str, hooks: HooksFactory, commits: usize) -> TestServer {
-    start_with_hub(schema_json, hooks, Hub::with_commit_buffer(commits)).await
+    start_with_hub(schema_json, hooks, Hub::with_commit_buffer(commits), TEST_SCHEMA_VERSION).await
 }
 
 /// Like `start`, with a hub whose change-feed queries run at most `feed_queries` at a time.
 pub async fn start_with_feed_permits(schema_json: &str, hooks: HooksFactory, feed_queries: usize) -> TestServer {
-    start_with_hub(schema_json, hooks, Hub::with_limits(crate::server::COMMIT_BUFFER, feed_queries)).await
+    start_with_hub(schema_json, hooks, Hub::with_limits(crate::server::COMMIT_BUFFER, feed_queries), TEST_SCHEMA_VERSION).await
 }
 
-async fn start_with_hub(schema_json: &str, hooks: HooksFactory, hub: Arc<Hub>) -> TestServer {
+async fn start_with_hub(schema_json: &str, hooks: HooksFactory, hub: Arc<Hub>, schema_version: &str) -> TestServer {
     let dir = tempfile::tempdir().unwrap();
     let options = Options { hooks, on_commit: hub.on_commit() };
     let mut schema = Schema::from_compiled(&PackageName::core(), CORE_SCHEMA).unwrap();
@@ -328,7 +339,7 @@ async fn start_with_hub(schema_json: &str, hooks: HooksFactory, hub: Arc<Hub>) -
         })
         .unwrap();
     let database = Arc::new(database);
-    hub.attach(database.clone());
+    hub.attach(database.clone(), schema_version.to_string());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(axum::serve(listener, router(hub.clone())).into_future());
@@ -351,7 +362,7 @@ impl Client {
     /// Opens the socket, sends `hello` and waits for `ready`.
     pub async fn connect(port: u16, user: &str) -> Client {
         let mut client = Client::connect_raw(port).await;
-        client.send(json!({"t": "hello", "userId": user})).await;
+        client.send(json!({"t": "hello", "protocol": PROTOCOL_VERSION, "userId": user})).await;
         let ready = client.next().await;
         assert_eq!(ready["t"], "ready", "{ready}");
         client
@@ -382,6 +393,20 @@ impl Client {
                 Message::Text(text) => return serde_json::from_str(text.as_str()).unwrap(),
                 Message::Ping(_) | Message::Pong(_) => {}
                 other => panic!("unexpected frame {other:?}"),
+            }
+        }
+    }
+
+    /// Reads the next frame, which must be a close frame, and returns its code (`None` for a close frame
+    /// with no code). Panics when a message comes first, the socket ends with no close frame, or nothing
+    /// comes in 2 seconds.
+    pub async fn close_code(&mut self) -> Option<u16> {
+        assert!(self.backlog.is_empty(), "unexpected messages {:?}", self.backlog);
+        loop {
+            match tokio::time::timeout(TIME_LIMIT, self.socket.next()).await.expect("no frame in 2 seconds") {
+                Some(Ok(Message::Close(frame))) => return frame.map(|frame| u16::from(frame.code)),
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                other => panic!("expected a close frame, got {other:?}"),
             }
         }
     }

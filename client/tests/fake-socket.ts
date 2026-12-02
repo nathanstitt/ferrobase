@@ -65,3 +65,8 @@ export function fakeSockets(): { sockets: FakeSocket[]; factory: (url: string) =
         },
     }
 }
+
+/** A `ready` frame of protocol 1, with the fields that the client reads. */
+export function ready(seq = 0, session = 'a'.repeat(32), resumed = false): object {
+    return { t: 'ready', protocol: 1, seq, schemaVersion: 'b'.repeat(32), session, resumed }
+}

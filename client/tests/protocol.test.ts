@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { checkWriteOps, FerrobaseError, type WriteOp } from '../src/protocol.ts'
+import { checkWriteOps, FerrobaseError, parseServerMessage, type WriteOp } from '../src/protocol.ts'
 
 function insert(row: Record<string, unknown>): WriteOp[] {
     return [{ op: 'insert', collection: 'app/items', row } as WriteOp]
@@ -88,5 +88,30 @@ describe('the numbers of a json value', () => {
         for (const value of [Number.MAX_SAFE_INTEGER, -Number.MAX_SAFE_INTEGER, { a: [1.5, -0.25] }, 1e21, -1.5e300, 5e-324]) {
             expect(checkWriteOps(insert({ id: 'i1', data: value }), jsonData)).toBeNull()
         }
+    })
+})
+
+describe('parseServerMessage', () => {
+    const fullReady = { t: 'ready', protocol: 1, seq: 57, schemaVersion: 'a'.repeat(32), session: 'b'.repeat(32), resumed: true }
+
+    it('reads a ready with every field', () => {
+        expect(parseServerMessage(JSON.stringify(fullReady))).toEqual(fullReady)
+    })
+
+    it('refuses a ready that lacks a field or has a field of the wrong type', () => {
+        for (const key of ['protocol', 'seq', 'schemaVersion', 'session', 'resumed']) {
+            const { [key]: _removed, ...without } = fullReady as Record<string, unknown>
+            expect(parseServerMessage(JSON.stringify(without)), key).toBeNull()
+        }
+        expect(parseServerMessage(JSON.stringify({ ...fullReady, resumed: 'yes' }))).toBeNull()
+        expect(parseServerMessage(JSON.stringify({ ...fullReady, session: 1 }))).toBeNull()
+    })
+
+    it('reads the supported range of an error, and refuses one that is not a range', () => {
+        const error = { t: 'error', code: 'unsupported_protocol', message: 'm', supported: { min: 1, max: 1 } }
+        expect(parseServerMessage(JSON.stringify(error))).toEqual(error)
+        expect(parseServerMessage(JSON.stringify({ ...error, supported: { min: 1 } }))).toBeNull()
+        expect(parseServerMessage(JSON.stringify({ ...error, supported: 'x' }))).toBeNull()
+        expect(parseServerMessage(JSON.stringify({ t: 'error', code: 'c', message: 'm', id: 's1' }))).toEqual({ t: 'error', code: 'c', message: 'm', id: 's1' })
     })
 })

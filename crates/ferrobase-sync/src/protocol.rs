@@ -2,6 +2,14 @@
 use ferrobase_data::{CollectionName, NameError, Op, Row, RowId, UserId};
 use serde::{Deserialize, Serialize};
 
+/// The protocol version that this server speaks and that its `ready` names. A new message, a new field
+/// or a new meaning of a field is a new version.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// The lowest protocol version that this server still serves. A `hello` below it, or above
+/// `PROTOCOL_VERSION`, gets `unsupported_protocol`.
+pub const MIN_PROTOCOL_VERSION: u32 = 1;
+
 /// A frame from a client. A key that a message does not have makes the frame fail to parse (`invalid_message`):
 /// a misspelt key must not pass as a missing one.
 #[derive(Debug, Clone, Deserialize)]
@@ -10,8 +18,22 @@ pub enum ClientMessage {
     /// The first message: who the user is. The server answers with `ready`.
     #[serde(rename_all = "camelCase")]
     Hello {
+        /// The protocol version of the client. A `hello` without it counts as version 0, which no server
+        /// serves: the client of the thin slice gets `unsupported_protocol`.
+        #[serde(default)]
+        protocol: u32,
         /// The user id. The thin slice trusts it.
         user_id: UserId,
+        /// The id of the client's bundle. The server only logs it.
+        #[serde(default)]
+        bundle_id: Option<String>,
+        /// The schema version that the client was built for. The server only logs it.
+        #[serde(default)]
+        schema_version: Option<String>,
+        /// The `session` of the client's last `ready`. When it equals the new `session`, `ready` has
+        /// `resumed: true`.
+        #[serde(default)]
+        resume: Option<String>,
     },
     /// Starts a subscription. The server answers with a `snapshot`, then sends its changes.
     Sub {
@@ -81,7 +103,7 @@ pub fn parse_failure(text: &str, parse_error: &serde_json::Error) -> ServerMessa
         (Some("write"), Some(id)) => {
             ServerMessage::WriteResult { id, ok: false, seq: None, error: Some(ErrorBody { code: "invalid_message".into(), message }) }
         }
-        (_, id) => ServerMessage::Error { code: "invalid_message".into(), message, id },
+        (_, id) => ServerMessage::Error { code: "invalid_message".into(), message, id, supported: None },
     }
 }
 
@@ -246,9 +268,19 @@ pub struct ErrorBody {
 #[serde(tag = "t", rename_all = "camelCase")]
 pub enum ServerMessage {
     /// The answer to `hello`.
+    #[serde(rename_all = "camelCase")]
     Ready {
+        /// The protocol version of this connection.
+        protocol: u32,
         /// The current sequence number. Every later `commit` has a higher one.
         seq: u64,
+        /// The server's schema version: 32 hex characters, a hash of its compiled schemas and its migration ledger.
+        schema_version: String,
+        /// The session fingerprint: 32 hex characters, a hash of the database id, the schema version,
+        /// the user id and the user's role. The client sends it back as `resume`.
+        session: String,
+        /// True when the `hello`'s `resume` equals `session`.
+        resumed: bool,
     },
     /// The answer to `sub`: the rows at one sequence number.
     Snapshot {
@@ -301,7 +333,19 @@ pub enum ServerMessage {
         /// The id of the message that failed, when it had one.
         #[serde(skip_serializing_if = "Option::is_none")]
         id: Option<String>,
+        /// The versions that the server serves, for `unsupported_protocol` only.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        supported: Option<Supported>,
     },
+}
+
+/// The range of protocol versions that a server serves, in an `unsupported_protocol` error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Supported {
+    /// The lowest version.
+    pub min: u32,
+    /// The highest version.
+    pub max: u32,
 }
 
 #[cfg(test)]
@@ -310,8 +354,8 @@ mod tests {
 
     #[test]
     fn client_messages_parse_from_the_documented_json() {
-        let hello: ClientMessage = serde_json::from_str(r#"{"t":"hello","userId":"alice"}"#).unwrap();
-        assert!(matches!(hello, ClientMessage::Hello { user_id } if user_id == "alice"));
+        let hello: ClientMessage = serde_json::from_str(r#"{"t":"hello","protocol":1,"userId":"alice"}"#).unwrap();
+        assert!(matches!(hello, ClientMessage::Hello { protocol: 1, user_id, .. } if user_id == "alice"));
         let sub: ClientMessage = serde_json::from_str(r#"{"t":"sub","id":"s1","collection":"notes/notes","where":null}"#).unwrap();
         assert!(matches!(sub, ClientMessage::Sub { r#where: None, .. }));
         let write: ClientMessage = serde_json::from_str(

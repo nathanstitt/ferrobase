@@ -11,6 +11,7 @@ mod http;
 pub mod memory;
 pub mod migrate;
 mod schema;
+pub mod schema_version;
 mod static_files;
 
 use std::{io::Write, path::Path, sync::Arc, time::Duration};
@@ -131,6 +132,13 @@ async fn load_web(dir: &Path) -> anyhow::Result<(Arc<StaticSite>, String)> {
     .context("the web files were not loaded")?
 }
 
+/// The rows of the migration ledger as (package, file name, checksum), in order of package and file name.
+fn read_ledger(conn: &mut rusqlite::Connection) -> rusqlite::Result<Vec<(String, String, String)>> {
+    conn.prepare("SELECT package, name, checksum FROM _migrations ORDER BY package, name")?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+        .collect()
+}
+
 /// Builds the app of `app_dir`, opens and migrates its database in `data`, and serves it on
 /// 127.0.0.1:`port` (0 for a free port) until the process ends. When it is ready it prints one JSON
 /// line to stdout: `{"event":"ready","url":...,"seq":...,"buildId":...}`.
@@ -230,8 +238,13 @@ pub async fn serve(
         tracing::info!(given = dev_users.len(), added = applied.added, roles_changed = applied.changed, "dev users");
     }
 
+    // After the migrations and the dev users: the version covers the ledger as it is when clients connect.
+    let ledger =
+        database.with_writer(read_ledger).context("the migration ledger was not read")?.context("cannot read the migration ledger")?;
+    let version = schema_version::schema_version(&app.compiled, &ledger);
+    tracing::info!(schema_version = %version, "schema version");
     let seq = database.seq().map_err(|e| anyhow::anyhow!("cannot read the sequence number: {e}"))?;
-    hub.attach(Arc::new(database));
+    hub.attach(Arc::new(database), version);
 
     let listener =
         tokio::net::TcpListener::bind(("127.0.0.1", port)).await.with_context(|| format!("cannot listen on 127.0.0.1:{port}"))?;

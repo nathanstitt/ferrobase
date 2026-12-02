@@ -361,6 +361,9 @@ pub enum OpenError {
         /// The cause.
         source: rusqlite::Error,
     },
+    /// The OS gave no random bytes for the database id.
+    #[error("cannot make a database id")]
+    Random(#[source] getrandom::Error),
     /// A reader connection cannot be opened.
     #[error("cannot open a reader on {}", path.display())]
     Reader {
@@ -952,7 +955,13 @@ fn open_writer_connection(dir: &Path) -> Result<Connection, OpenError> {
          CREATE TABLE IF NOT EXISTS _meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
          INSERT OR IGNORE INTO _meta (key, value) VALUES ('seq', 0);",
     )
-    .map_err(|source| OpenError::Setup { path, source })?;
+    .map_err(|source| OpenError::Setup { path: path.clone(), source })?;
+    // The id is made once, at creation: the insert does nothing when the row is there. The 8 random
+    // bytes are stored as the bits of an i64, as `_meta.value` is an INTEGER.
+    let mut random = [0_u8; 8];
+    getrandom::fill(&mut random).map_err(OpenError::Random)?;
+    conn.execute("INSERT OR IGNORE INTO _meta (key, value) VALUES ('database_id', ?1)", [i64::from_le_bytes(random)])
+        .map_err(|source| OpenError::Setup { path, source })?;
     Ok(conn)
 }
 
@@ -1119,6 +1128,11 @@ fn projected(collection: &Collection, user: &User, rows: Vec<Row>) -> Vec<Row> {
 fn read_seq(conn: &Connection) -> Result<u64, QueryError> {
     let seq: i64 = conn.query_row("SELECT value FROM _meta WHERE key = 'seq'", [], |r| r.get(0)).map_err(storage)?;
     u64::try_from(seq).map_err(|e| storage(format!("the sequence number {seq} is out of range: {e}")))
+}
+
+fn read_database_id(conn: &Connection) -> Result<u64, QueryError> {
+    let id: i64 = conn.query_row("SELECT value FROM _meta WHERE key = 'database_id'", [], |r| r.get(0)).map_err(storage)?;
+    Ok(u64::from_le_bytes(id.to_le_bytes()))
 }
 
 impl Database {
@@ -1350,6 +1364,17 @@ impl Database {
     /// A SQLite failure.
     pub fn seq(&self) -> Result<u64, QueryError> {
         self.with_reader(read_seq)
+    }
+
+    /// The id of this database: 64 random bits, made when the database was created and stored in
+    /// `_meta('database_id')`. It does not change while the database exists. A client that holds data
+    /// of another database can tell by it.
+    ///
+    /// # Errors
+    ///
+    /// A SQLite failure.
+    pub fn database_id(&self) -> Result<u64, QueryError> {
+        self.with_reader(read_database_id)
     }
 }
 

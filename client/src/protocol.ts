@@ -1,5 +1,11 @@
 // Wire types of the sync protocol. The Rust side is crates/ferrobase-sync/src/protocol.rs.
 
+/**
+ * The protocol version that this client speaks. The client sends exactly this one and never tries a
+ * lower one: a server that does not serve it answers `unsupported_protocol`.
+ */
+export const PROTOCOL_VERSION = 1
+
 export type Scalar = string | number | boolean | null
 /** The value of a `json` field: any value that JSON can carry. */
 export type JsonValue = Scalar | JsonValue[] | { [key: string]: JsonValue }
@@ -27,7 +33,15 @@ export type WriteOp =
     | { op: 'delete'; collection: string; id: string }
 
 export type ClientMessage =
-    | { t: 'hello'; userId: string }
+    | {
+          t: 'hello'
+          protocol: number
+          userId: string
+          bundleId?: string | null
+          schemaVersion?: string | null
+          /** The `session` of the last `ready`: the server then says whether it is the same session. */
+          resume?: string
+      }
     | { t: 'sub'; id: string; collection: string; where: Expr | null }
     | { t: 'unsub'; id: string }
     | { t: 'write'; id: string; ops: WriteOp[] }
@@ -38,7 +52,7 @@ export interface ErrorBody {
 }
 
 export type ServerMessage =
-    | { t: 'ready'; seq: number }
+    | { t: 'ready'; protocol: number; seq: number; schemaVersion: string; session: string; resumed: boolean }
     | { t: 'snapshot'; sub: string; rows: Row[]; seq: number }
     | { t: 'change'; sub: string; seq: number; event: 'insert'; row: Row }
     | { t: 'change'; sub: string; seq: number; event: 'update'; row: Row }
@@ -46,7 +60,7 @@ export type ServerMessage =
     | { t: 'commit'; seq: number }
     | { t: 'writeResult'; id: string; ok: true; seq: number }
     | { t: 'writeResult'; id: string; ok: false; error: ErrorBody }
-    | { t: 'error'; code: string; message: string; id?: string }
+    | { t: 'error'; code: string; message: string; id?: string; supported?: { min: number; max: number } }
 
 /**
  * The error codes that the server sends, in an `error` frame or in a failed `writeResult`.
@@ -54,6 +68,8 @@ export type ServerMessage =
  * the server refuses a larger one, or ends it when it grows past the limit. Narrow its filter.
  * `too_many_subscriptions`: a connection holds at most 100 live subscriptions; the server refuses a
  * `sub` beyond them. An `unsub` frees a slot.
+ * `unsupported_protocol`: the server does not serve the protocol version of this client. The connection
+ * stops and does not reconnect: the app must be reloaded or updated.
  */
 export type ServerErrorCode =
     | 'invalid_message'
@@ -70,6 +86,7 @@ export type ServerErrorCode =
     | 'storage'
     | 'too_many_rows'
     | 'too_many_subscriptions'
+    | 'unsupported_protocol'
 
 export class FerrobaseError extends Error {
     /** A `ServerErrorCode`, or a code of the client (such as `offline` or `unknown_outcome`). */
@@ -200,7 +217,20 @@ export function parseServerMessage(text: string): ServerMessage | null {
     }
     switch (json.t) {
         case 'ready':
-            return typeof json.seq === 'number' ? { t: 'ready', seq: json.seq } : null
+            return typeof json.protocol === 'number' &&
+                typeof json.seq === 'number' &&
+                typeof json.schemaVersion === 'string' &&
+                typeof json.session === 'string' &&
+                typeof json.resumed === 'boolean'
+                ? {
+                      t: 'ready',
+                      protocol: json.protocol,
+                      seq: json.seq,
+                      schemaVersion: json.schemaVersion,
+                      session: json.session,
+                      resumed: json.resumed,
+                  }
+                : null
         case 'commit':
             return typeof json.seq === 'number' ? { t: 'commit', seq: json.seq } : null
         case 'snapshot':
@@ -215,12 +245,25 @@ export function parseServerMessage(text: string): ServerMessage | null {
             if (typeof json.code !== 'string' || typeof json.message !== 'string') {
                 return null
             }
-            return typeof json.id === 'string'
-                ? { t: 'error', code: json.code, message: json.message, id: json.id }
-                : { t: 'error', code: json.code, message: json.message }
+            return parseError(json, json.code, json.message)
         default:
             return null
     }
+}
+
+function parseError(json: Obj, code: string, message: string): ServerMessage | null {
+    const error: ServerMessage & { t: 'error' } = { t: 'error', code, message }
+    if (typeof json.id === 'string') {
+        error.id = json.id
+    }
+    if (json.supported !== undefined) {
+        const supported = json.supported
+        if (!isObj(supported) || typeof supported.min !== 'number' || typeof supported.max !== 'number') {
+            return null
+        }
+        error.supported = { min: supported.min, max: supported.max }
+    }
+    return error
 }
 
 function parseChange(json: Obj): ServerMessage | null {

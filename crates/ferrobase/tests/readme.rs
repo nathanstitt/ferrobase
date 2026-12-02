@@ -69,7 +69,7 @@ async fn the_quick_start_serve_line_of_the_readme_lets_alice_connect() {
     let ready: serde_json::Value = serde_json::from_str(&line).unwrap_or_else(|_| panic!("no ready line for {args:?}: {line:?}"));
     let port: u16 = ready["url"].as_str().unwrap().rsplit(':').next().unwrap().parse().unwrap();
     let mut alice = Client::connect_raw(port).await;
-    alice.send(json!({"t": "hello", "userId": "alice"})).await;
+    alice.send(json!({"t": "hello", "protocol": 1, "userId": "alice"})).await;
     let answer = alice.next().await;
     assert_eq!(answer["t"], "ready", "{answer}");
 }

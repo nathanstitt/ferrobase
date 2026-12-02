@@ -21,13 +21,14 @@ use axum::{
     Router,
     extract::{
         State,
-        ws::{Message, WebSocket, WebSocketUpgrade},
+        ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade},
     },
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::get,
 };
 use ferrobase_data::{CollectionName, Commit, Database, Expr, MAX_DEPENDENT_ROWS, Op, QueryError, RowId, Snapshot, User, UserId, Value};
+use sha2::{Digest, Sha256};
 use tokio::sync::{
     Semaphore,
     mpsc::{self, error::TrySendError},
@@ -37,8 +38,38 @@ use tracing::{Instrument, Span, field::Empty};
 
 use crate::{
     matching::{changed_ids, diff, event_for, fingerprint, id_of},
-    protocol::{ClientMessage, ErrorBody, Event, ServerMessage, collection_name, parse_failure},
+    protocol::{
+        ClientMessage, ErrorBody, Event, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, ServerMessage, Supported, collection_name, parse_failure,
+    },
 };
+
+/// The close code that follows the `unsupported_protocol` error: the `hello`'s protocol version is
+/// outside the range that the server serves. A client does not reconnect after it.
+pub const CLOSE_UNSUPPORTED_PROTOCOL: u16 = 4001;
+
+/// The text that starts the input of the session fingerprint; a change of the fingerprint's input is a new tag.
+const SESSION_TAG: &[u8] = b"ferrobase-session-1";
+
+/// The session fingerprint of `ready`: the first 16 bytes, as 32 lower-case hex characters, of SHA-256 over
+/// the bytes of `"ferrobase-session-1"`, the database id (8 bytes, big endian), the schema version (UTF-8;
+/// 32 characters when `schema_version` made it), the user id (UTF-8), a zero byte and the user's role (UTF-8).
+///
+/// Two connections get the same fingerprint when the database, the schema version, the user id and the
+/// role are the same. It is a hash: it holds no input in clear.
+#[must_use]
+pub fn session_fingerprint(database_id: u64, schema_version: &str, user: &User) -> String {
+    let mut hash = Sha256::new();
+    hash.update(SESSION_TAG);
+    hash.update(database_id.to_be_bytes());
+    hash.update(schema_version.as_bytes());
+    hash.update(user.id.as_str().as_bytes());
+    hash.update([0_u8]);
+    hash.update(user.role.as_bytes());
+    hash.finalize().iter().take(16).fold(String::with_capacity(32), |mut text, byte| {
+        text.push_str(&format!("{byte:02x}"));
+        text
+    })
+}
 
 /// The most commits that one connection's channel holds. A connection whose task falls this far
 /// behind is dropped, because the writer thread must never wait for a client.
@@ -86,6 +117,8 @@ pub struct Hub {
     commit_buffer: usize,
     next_id: AtomicU64,
     database: OnceLock<Arc<Database>>,
+    /// The schema version of the attached database; set with `database`.
+    schema_version: OnceLock<String>,
     counters: Arc<Counters>,
     /// The permits of the change-feed queries: `FEED_QUERY_PERMITS`, or the count given to `with_limits`.
     feed_permits: Arc<Semaphore>,
@@ -143,6 +176,7 @@ impl Hub {
             commit_buffer: commits,
             next_id: AtomicU64::new(1),
             database: OnceLock::new(),
+            schema_version: OnceLock::new(),
             counters: Arc::default(),
             feed_permits: Arc::new(Semaphore::new(feed_queries)),
         })
@@ -172,13 +206,16 @@ impl Hub {
         })
     }
 
-    /// Gives the hub the database it reads and writes. The schema is read from the database.
+    /// Gives the hub the database it reads and writes, and the schema version that `ready` reports. The
+    /// schema is read from the database. The caller computes `schema_version` after the migrations ran.
     ///
     /// # Panics
     ///
     /// When the hub has a database already.
-    pub fn attach(self: &Arc<Self>, database: Arc<Database>) {
+    pub fn attach(self: &Arc<Self>, database: Arc<Database>, schema_version: String) {
         assert!(self.database.set(database).is_ok(), "a hub takes one database");
+        // `set` of the database succeeded, so this is the first call: the cell is empty.
+        let _ = self.schema_version.set(schema_version);
     }
 
     /// What the change feed of dependent subscriptions did so far.
@@ -237,7 +274,7 @@ async fn upgrade(headers: HeaderMap, socket: WebSocketUpgrade, State(hub): State
         return StatusCode::FORBIDDEN.into_response();
     }
     let id = hub.next_connection_id();
-    let span = tracing::debug_span!("connection", id, user.id = Empty);
+    let span = tracing::debug_span!("connection", id, user.id = Empty, protocol = Empty, bundle.id = Empty, client.schema_version = Empty);
     socket.on_upgrade(move |socket| serve(socket, hub, id).instrument(span))
 }
 
@@ -321,10 +358,12 @@ struct Connection {
     /// Set when a change-feed query fails with a storage error: the task closes the socket and sends
     /// nothing more, so that the client reconnects and takes new snapshots.
     closing: bool,
+    /// Set when the task must send a close frame with this code and reason after its frames, and then end.
+    close_with: Option<(u16, &'static str)>,
 }
 
 fn error(code: &str, message: impl Into<String>, id: Option<String>) -> ServerMessage {
-    ServerMessage::Error { code: code.to_string(), message: message.into(), id }
+    ServerMessage::Error { code: code.to_string(), message: message.into(), id, supported: None }
 }
 
 /// Runs blocking database work on tokio's blocking pool, in the current span, so that its events
@@ -409,7 +448,18 @@ impl Connection {
             return vec![error("not_ready", "send hello first", id)];
         }
         match message {
-            ClientMessage::Hello { user_id } => self.hello(user_id).await,
+            ClientMessage::Hello { protocol, user_id, bundle_id, schema_version, resume } => {
+                let span = Span::current();
+                span.record("protocol", protocol);
+                // For the log only; a client's text is cut and cleaned, as a user id is.
+                if let Some(bundle_id) = &bundle_id {
+                    span.record("bundle.id", shown(bundle_id));
+                }
+                if let Some(schema_version) = &schema_version {
+                    span.record("client.schema_version", shown(schema_version));
+                }
+                self.hello(protocol, user_id, resume).await
+            }
             ClientMessage::Sub { id, collection, r#where } => {
                 let span = tracing::debug_span!("sub", id = %id, collection = %collection, rows = Empty, seq = Empty, code = Empty);
                 self.subscribe(id, collection, r#where).instrument(span).await
@@ -430,13 +480,29 @@ impl Connection {
     /// The connection joins the hub before it reads the sequence number, so no commit can fall in
     /// between. `ready` carries that number S; every `commit` after it has a number above S, in
     /// rising order, because the commits with a number of S or lower are dropped.
-    async fn hello(&mut self, user_id: UserId) -> Vec<ServerMessage> {
+    ///
+    /// The protocol version is checked first, before the user: a client that this server cannot serve
+    /// learns that, and the server reads nothing for it. The socket closes after the refusal.
+    async fn hello(&mut self, protocol: u32, user_id: UserId, resume: Option<String>) -> Vec<ServerMessage> {
         if self.session.is_some() {
             return vec![error("invalid_message", "hello was sent already", None)];
+        }
+        if !(MIN_PROTOCOL_VERSION..=PROTOCOL_VERSION).contains(&protocol) {
+            tracing::debug!(protocol, code = "unsupported_protocol", "refused");
+            self.close_with = Some((CLOSE_UNSUPPORTED_PROTOCOL, "unsupported_protocol"));
+            return vec![ServerMessage::Error {
+                code: "unsupported_protocol".into(),
+                message: format!("this server speaks protocol {MIN_PROTOCOL_VERSION} to {PROTOCOL_VERSION}; the client sent {protocol}"),
+                id: None,
+                supported: Some(Supported { min: MIN_PROTOCOL_VERSION, max: PROTOCOL_VERSION }),
+            }];
         }
         let database = match self.database() {
             Ok(database) => database,
             Err(message) => return vec![message],
+        };
+        let Some(schema_version) = self.hub.schema_version.get().cloned() else {
+            return vec![error("storage", "the server has no schema version", None)];
         };
         let user = match find_user(&database, &user_id).await {
             Ok(Some(user)) => user,
@@ -450,8 +516,9 @@ impl Connection {
             }
         };
         let (registration, commits) = self.hub.register(self.id);
-        let seq = match blocking(move || database.seq()).await {
-            Ok(Ok(seq)) => seq,
+        let read = blocking(move || Ok::<_, QueryError>((database.seq()?, database.database_id()?))).await;
+        let (seq, database_id) = match read {
+            Ok(Ok(read)) => read,
             Ok(Err(failure)) => {
                 tracing::error!(error = %failure, "cannot read the sequence number");
                 return vec![error("storage", failure.to_string(), None)];
@@ -462,10 +529,12 @@ impl Connection {
             }
         };
         Span::current().record("user.id", user_id.as_str());
-        tracing::debug!(seq, "ready");
+        let session = session_fingerprint(database_id, &schema_version, &user);
+        let resumed = resume.as_deref() == Some(session.as_str());
+        tracing::debug!(seq, resumed, "ready");
         self.session = Some(Session { user, last_commit: seq, subscriptions: BTreeMap::new(), _registration: registration });
         self.new_commits = Some(commits);
-        vec![ServerMessage::Ready { seq }]
+        vec![ServerMessage::Ready { protocol: PROTOCOL_VERSION, seq, schema_version, session, resumed }]
     }
 
     async fn subscribe(&mut self, id: String, address: String, filter: Option<serde_json::Value>) -> Vec<ServerMessage> {
@@ -782,7 +851,7 @@ async fn send_all(socket: &mut WebSocket, messages: Vec<ServerMessage>) -> bool 
 
 async fn serve(mut socket: WebSocket, hub: Arc<Hub>, id: u64) {
     tracing::debug!("connection opened");
-    let mut connection = Connection { id, hub, session: None, new_commits: None, closing: false };
+    let mut connection = Connection { id, hub, session: None, new_commits: None, closing: false, close_with: None };
     let mut commits = None;
     let mut closed = None;
     let commit_buffer = connection.hub.commit_buffer;
@@ -816,6 +885,11 @@ async fn serve(mut socket: WebSocket, hub: Arc<Hub>, id: u64) {
             sent = send_all(&mut socket, outgoing) => sent,
         };
         if !sent {
+            break;
+        }
+        if let Some((code, reason)) = connection.close_with.take() {
+            // A failed send of the close frame means the client has gone: nothing is left to do.
+            let _ = socket.send(Message::Close(Some(CloseFrame { code, reason: reason.into() }))).await;
             break;
         }
     }

@@ -230,7 +230,7 @@ async fn dev_users_are_added_once_and_a_hello_by_a_user_that_is_not_in_users_is_
     // The create rule needs the owner to be the caller, so a note of a user that is not in `users` cannot
     // be written any more: the hello of that user is refused.
     let mut carol = Client::connect_raw(server.port()).await;
-    carol.send(json!({"t": "hello", "userId": "carol"})).await;
+    carol.send(json!({"t": "hello", "protocol": 1, "userId": "carol"})).await;
     assert_eq!(carol.next().await["code"], "unknown_user");
     drop((alice, carol, server));
     // A second start with the same users adds none and keeps the note.
@@ -714,4 +714,29 @@ fn serve_with_source_maps_serves_the_maps_with_the_source_text_of_the_client_mod
     let help = ferrobase(&["serve", "--help"]).output().unwrap();
     let help = String::from_utf8_lossy(&help.stdout);
     assert!(help.contains("--source-maps") && help.contains("public"), "{help}");
+}
+
+/// The `ready` of a `hello` from alice.
+async fn ready_of_alice(server: &Server) -> serde_json::Value {
+    let mut client = Client::connect_raw(server.port()).await;
+    client.send(json!({"t": "hello", "protocol": 1, "userId": "alice"})).await;
+    let ready = client.next().await;
+    assert_eq!(ready["t"], "ready", "{ready}");
+    ready
+}
+
+/// The schema version hashes the compiled schemas and the ledger, which do not change at a restart or between
+/// two data directories; the session also holds the database id, which differs between data directories.
+#[tokio::test]
+async fn the_schema_version_and_the_session_of_ready_are_stable_across_a_restart() {
+    let data = tempfile::tempdir().unwrap();
+    let first = ready_of_alice(&start_on(data.path())).await;
+    let version = first["schemaVersion"].as_str().unwrap();
+    assert!(version.len() == 32 && version.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)), "{first}");
+    let again = ready_of_alice(&start_on(data.path())).await;
+    assert_eq!((again["schemaVersion"].clone(), again["session"].clone()), (first["schemaVersion"].clone(), first["session"].clone()));
+    let other = tempfile::tempdir().unwrap();
+    let elsewhere = ready_of_alice(&start_on(other.path())).await;
+    assert_eq!(elsewhere["schemaVersion"], first["schemaVersion"]);
+    assert_ne!(elsewhere["session"], first["session"]);
 }
