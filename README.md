@@ -361,6 +361,7 @@ The client and the server speak JSON frames on one WebSocket at `/ws`. The full 
 
 - **Write keys.** Each `write` carries a key of 16 to 64 characters (`[A-Za-z0-9_-]`); the client makes 32 random hex characters. The server stores the key with the commit, for each user, for 7 days by default. A write with a key that the server knows is not applied again: the answer is the stored one. The same key with another payload is `key_reused`.
 - **Pacing.** The client sends its `sub` and `write` frames no faster than the rate that `ready.limits` tells (`ratePerSecond`, `rateBurst`), with a margin. A frame that the server still refuses with `rate_limited` is sent again after 1 s; the app gets no error.
+- **Write rate.** Writes reach the server in the order that the app made them: a write that waits to be sent again holds back the later writes. An app that writes faster than 40 writes a second for 60 s gets `rate_limited` for the writes that could not be sent; a refused write whose later write the server already applied also rejects with `rate_limited`, and is not stored.
 
 ## Limits and flags
 

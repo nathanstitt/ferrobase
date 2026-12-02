@@ -163,7 +163,7 @@ describe('pacing and rate_limited', () => {
         expect(frames.length).toBeGreaterThan(sentBefore)
     })
 
-    it('a write that waits in the send queue until its wait limit passes rejects with offline and is never sent', async () => {
+    it('a write that waits in the send queue while the socket is open until its wait limit passes rejects with rate_limited and is never sent', async () => {
         const fakes = fakeSockets()
         const connection = connect({ url: 'ws://fake/ws', userId: 'alice', webSocketFactory: fakes.factory, maxWriteWaitMs: 5_000, now: () => Date.now() })
         connections.push(connection)
@@ -174,8 +174,48 @@ describe('pacing and rate_limited', () => {
         const first = connection.write(insertOps('n1'))
         const second = connection.write(insertOps('n2'))
         vi.advanceTimersByTime(5_000)
-        await expect(second).rejects.toMatchObject({ code: 'offline' })
+        await expect(second).rejects.toMatchObject({ code: 'rate_limited' })
         await expect(first).rejects.toMatchObject({ code: 'unknown_outcome' })
         expect(socket.frames().filter((frame) => frame.t === 'write').length).toBe(1)
+    })
+
+    it('a write made while an earlier write waits to be sent again goes out after it: the server gets them in the order of the app', async () => {
+        const { connection, socket } = openFake()
+        socket(0).fireOpen()
+        socket(0).receive(ready())
+        const settled: string[] = []
+        const first = connection.write(insertOps('n1')).then(() => settled.push('first'))
+        const refused = socket(0).frames().at(-1) as unknown as { id: string; key: string }
+        socket(0).receive({ t: 'writeResult', id: refused.id, ok: false, error: { code: 'rate_limited', message: 'slow down' } })
+        const second = connection.write([{ op: 'update', collection: 'notes/notes', id: 'n1', set: { title: 'y' } }]).then(() => settled.push('second'))
+        // The later write waits behind the refused one; a sub is not held back.
+        connection.subscribe('notes/notes', { where: null }, NOOP)
+        expect(socket(0).frames().filter((frame) => frame.t === 'write')).toHaveLength(1)
+        expect(socket(0).frames().at(-1)?.t).toBe('sub')
+        vi.advanceTimersByTime(RATE_RETRY_MS)
+        const written = socket(0).frames().filter((frame) => frame.t === 'write') as unknown as { id: string; key: string }[]
+        expect(written.map((frame) => frame.key)).toEqual([refused.key, refused.key, written[2]?.key])
+        expect(written[2]?.key).not.toBe(refused.key)
+        socket(0).receive({ t: 'writeResult', id: written[1]?.id, ok: true, seq: 1 })
+        socket(0).receive({ t: 'writeResult', id: written[2]?.id, ok: true, seq: 2 })
+        socket(0).receive({ t: 'commit', seq: 2 })
+        await Promise.all([first, second])
+        expect(settled).toEqual(['first', 'second'])
+    })
+
+    it('a refused write whose later write the server applied already is not sent again: it rejects with rate_limited', async () => {
+        const { connection, socket } = openFake()
+        socket(0).fireOpen()
+        socket(0).receive(ready())
+        const first = connection.write(insertOps('n1'))
+        const second = connection.write([{ op: 'update', collection: 'notes/notes', id: 'n1', set: { title: 'y' } }])
+        const [one, two] = socket(0).frames().filter((frame) => frame.t === 'write') as unknown as { id: string; key: string }[]
+        socket(0).receive({ t: 'writeResult', id: one?.id, ok: false, error: { code: 'rate_limited', message: 'slow down' } })
+        socket(0).receive({ t: 'writeResult', id: two?.id, ok: true, seq: 1 })
+        socket(0).receive({ t: 'commit', seq: 1 })
+        await second
+        await expect(first).rejects.toMatchObject({ code: 'rate_limited' })
+        vi.advanceTimersByTime(10 * RATE_RETRY_MS)
+        expect(socket(0).frames().filter((frame) => frame.t === 'write')).toHaveLength(2)
     })
 })
