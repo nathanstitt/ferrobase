@@ -180,7 +180,7 @@ async fn a_write_with_a_bad_row_value_or_a_bad_shape_gets_a_write_result_with_it
     let mut client = Client::connect(server.port, "alice").await;
     // An array parses as a row value; the write path refuses it for a text field.
     client
-        .send(json!({"t": "write", "id": "w1", "ops": [{"op": "insert", "collection": "notes/notes", "row": {"id": "n1", "title": ["x"], "private": false, "owner": "alice"}}]}))
+        .send(json!({"t": "write", "id": "w1", "key": "0123456789abcdef", "ops": [{"op": "insert", "collection": "notes/notes", "row": {"id": "n1", "title": ["x"], "private": false, "owner": "alice"}}]}))
         .await;
     let result = client.next().await;
     assert_eq!(
@@ -188,7 +188,7 @@ async fn a_write_with_a_bad_row_value_or_a_bad_shape_gets_a_write_result_with_it
         (json!("writeResult"), json!("w1"), json!(false), json!("invalid_row")),
         "{result}"
     );
-    client.send(json!({"t": "write", "id": "w2", "ops": "garbage"})).await;
+    client.send(json!({"t": "write", "id": "w2", "key": "0123456789abcdef", "ops": "garbage"})).await;
     let result = client.next().await;
     assert_eq!(
         (result["t"].clone(), result["id"].clone(), result["ok"].clone(), result["error"]["code"].clone()),
@@ -227,9 +227,9 @@ async fn a_frame_with_an_unknown_key_gets_invalid_message_with_its_id() {
     assert_eq!((error["code"].as_str(), error["id"].as_str()), (Some("invalid_message"), Some("s1")), "{error}");
 
     let results = [
-        json!({"t": "write", "id": "w1", "ops": [], "atomic": true}),
-        json!({"t": "write", "id": "w2", "ops": [{"op": "insert", "collection": "notes/notes", "row": {"id": "n1", "title": "a", "private": false, "owner": "alice"}, "upsert": true}]}),
-        json!({"t": "write", "id": "w3", "ops": [{"op": "delete", "collection": "notes/notes", "id": "n1", "soft": true}]}),
+        json!({"t": "write", "id": "w1", "key": "0123456789abcdef", "ops": [], "atomic": true}),
+        json!({"t": "write", "id": "w2", "key": "0123456789abcdef", "ops": [{"op": "insert", "collection": "notes/notes", "row": {"id": "n1", "title": "a", "private": false, "owner": "alice"}, "upsert": true}]}),
+        json!({"t": "write", "id": "w3", "key": "0123456789abcdef", "ops": [{"op": "delete", "collection": "notes/notes", "id": "n1", "soft": true}]}),
     ];
     for (index, frame) in results.into_iter().enumerate() {
         client.send(frame).await;
@@ -593,7 +593,7 @@ async fn a_json_value_keeps_its_key_order_and_the_number_text_inside_it() {
     // Sent as text, so that the frame has exactly these numbers and this key order.
     client
         .send_text(
-            r#"{"t":"write","id":"w1","ops":[{"op":"insert","collection":"notes/docs","row":{"id":"d1","data":{"b":1,"a":1.50}}},{"op":"insert","collection":"notes/docs","row":{"id":"d2","data":1.50}}]}"#.into(),
+            r#"{"t":"write","id":"w1","key":"0123456789abcdef","ops":[{"op":"insert","collection":"notes/docs","row":{"id":"d1","data":{"b":1,"a":1.50}}},{"op":"insert","collection":"notes/docs","row":{"id":"d2","data":1.50}}]}"#.into(),
         )
         .await;
     let result = client.next().await;
@@ -784,7 +784,7 @@ async fn a_hello_from_an_unknown_user_gets_unknown_user_and_the_connection_stays
     client.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes"})).await;
     let error = client.next().await;
     assert_eq!((error["code"].as_str(), error["id"].as_str()), (Some("not_ready"), Some("s1")), "{error}");
-    client.send(json!({"t": "write", "id": "w1", "ops": insert("n1", "a", "mallory", false)})).await;
+    client.send(json!({"t": "write", "id": "w1", "key": "0123456789abcdef", "ops": insert("n1", "a", "mallory", false)})).await;
     assert_eq!(client.next().await["code"], "not_ready");
     let ready = hello_error(&mut client, "alice").await;
     assert_eq!(ready["t"], "ready", "{ready}");

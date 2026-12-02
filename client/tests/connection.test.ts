@@ -159,11 +159,13 @@ describe('connection', () => {
         await expect(result).resolves.toBeUndefined()
     })
 
-    it('a write that was sent and has no answer when the connection closes rejects with unknown_outcome', async () => {
+    it('a write that was sent and has no answer after the wait limit rejects with unknown_outcome', async () => {
         const gate = new Gate()
         gate.dropped.add('writeResult')
         gate.dropped.add('commit')
-        const alice = open('alice', gate)
+        // The behaviour under test is a time: the limit is a short test value.
+        const alice = connect({ url: server.wsUrl, userId: 'alice', webSocketFactory: gate.factory, maxWriteWaitMs: 300 })
+        connections.push(alice)
         await waitFor(() => alice.status() === 'open', 'alice to be open')
         const result = alice.write([{ op: 'insert', collection: 'notes/notes', row: note('n1', 'alice') }])
         const rejection = expect(result).rejects.toSatisfy(
@@ -255,10 +257,11 @@ describe('connection', () => {
         expect(reported).toHaveLength(1)
     })
 
-    it('a write queued while the socket is connecting rejects with offline when it closes before ready', async () => {
+    it('a write queued while the socket is connecting rejects with offline when no connection comes in the wait limit', async () => {
         const gate = new Gate()
         gate.offline = true
-        const alice = open('alice', gate)
+        const alice = connect({ url: server.wsUrl, userId: 'alice', webSocketFactory: gate.factory, maxWriteWaitMs: 300 })
+        connections.push(alice)
         expect(alice.status()).toBe('connecting')
         const result = alice.write([{ op: 'insert', collection: 'notes/notes', row: note('n1', 'alice') }])
         await expect(result).rejects.toSatisfy((error: unknown) => error instanceof FerrobaseError && error.code === 'offline')

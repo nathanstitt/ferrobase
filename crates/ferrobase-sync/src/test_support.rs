@@ -360,6 +360,12 @@ impl TestServer {
     }
 }
 
+/// A write key that no other call of this function in the process gets: 32 hex characters.
+pub fn fresh_key() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    format!("{:032x}", NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst))
+}
+
 /// A WebSocket client of the protocol, for tests. Each method panics when the socket fails.
 pub struct Client {
     socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
@@ -464,10 +470,15 @@ impl Client {
         }
     }
 
-    /// Sends a `write` and returns its `writeResult`. A message that comes before the result
-    /// (the `commit` of the write may) is kept, in order, for the next call of `next`.
+    /// Sends a `write` under a new write key and returns its `writeResult`. A message that comes before
+    /// the result (the `commit` of the write may) is kept, in order, for the next call of `next`.
     pub async fn write(&mut self, id: &str, ops: Value) -> Value {
-        self.send(json!({"t": "write", "id": id, "ops": ops})).await;
+        self.write_keyed(id, &fresh_key(), ops).await
+    }
+
+    /// Sends a `write` under `key` and returns its `writeResult`; see [`Client::write`].
+    pub async fn write_keyed(&mut self, id: &str, key: &str, ops: Value) -> Value {
+        self.send(json!({"t": "write", "id": id, "key": key, "ops": ops})).await;
         let mut earlier = Vec::new();
         loop {
             let message = self.next().await;

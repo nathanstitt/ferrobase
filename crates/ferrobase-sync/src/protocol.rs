@@ -57,6 +57,10 @@ pub enum ClientMessage {
     Write {
         /// The client's id for the write.
         id: String,
+        /// The write key: 16 to 64 characters of `[A-Za-z0-9_-]`, scoped to the user. A write sent
+        /// again with the same key and ops applies once. The server parses it (`WriteKey::parse`), so
+        /// that a key that does not fit gets a `writeResult` with `invalid_message`.
+        key: String,
         /// The operations, applied in order.
         ops: Vec<WriteOp>,
     },
@@ -453,7 +457,7 @@ mod tests {
         let sub: ClientMessage = serde_json::from_str(r#"{"t":"sub","id":"s1","collection":"notes/notes","where":null}"#).unwrap();
         assert!(matches!(sub, ClientMessage::Sub { r#where: None, .. }));
         let write: ClientMessage = serde_json::from_str(
-            r#"{"t":"write","id":"w1","ops":[{"op":"insert","collection":"notes/notes","row":{"id":"n1"}},{"op":"update","collection":"notes/notes","id":"n1","set":{"title":"x"}},{"op":"delete","collection":"notes/notes","id":"n1"}]}"#,
+            r#"{"t":"write","id":"w1","key":"0123456789abcdef","ops":[{"op":"insert","collection":"notes/notes","row":{"id":"n1"}},{"op":"update","collection":"notes/notes","id":"n1","set":{"title":"x"}},{"op":"delete","collection":"notes/notes","id":"n1"}]}"#,
         )
         .unwrap();
         assert!(matches!(write, ClientMessage::Write { ops, .. } if ops.len() == 3));

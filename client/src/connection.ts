@@ -42,9 +42,25 @@ export interface Connection {
     close(): void
 }
 
+/**
+ * How long a write that has no answer waits for the reconnect, counted from its first send (or, for a
+ * write that was never sent, from the call). Then it rejects: `unknown_outcome` if it was sent, `offline`
+ * if not. It must stay below the server's write key retention (7 days by default, at least 1 day).
+ */
+export const MAX_WRITE_WAIT_MS = 60_000
+
+/** A new write key: 16 random bytes as 32 lowercase hex characters. `crypto.getRandomValues` also works outside a secure context. */
+export function newWriteKey(): string {
+    const bytes = new Uint8Array(16)
+    crypto.getRandomValues(bytes)
+    return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('')
+}
+
 export interface ConnectOptions {
     url: string
     userId: string
+    /** How long a write waits for the reconnect ({@link MAX_WRITE_WAIT_MS}). A test seam. */
+    maxWriteWaitMs?: number
     /**
      * Frames that are not valid, errors that answer no message, and each error that ends a subscription
      * after its first snapshot (in addition to that subscription's `onError`).
@@ -65,8 +81,16 @@ interface Subscription {
 }
 
 interface PendingWrite {
+    // The write key: the same one on every send of this write.
+    key: string
     ops: WriteOp[]
-    sent: boolean
+    // When the write was made, and when it was first sent (null while it never was), in ms.
+    createdAt: number
+    firstSentAt: number | null
+    // The current send is a repeat: an earlier socket carried this write, so its answer can be a stored one.
+    resent: boolean
+    // Runs while the connection is down: it ends the write when it waited too long.
+    timer: ReturnType<typeof setTimeout> | null
     seq: number | null
     // The server committed it but the connection closed before its commit message: it settles
     // after the next ready and the new snapshots, so the collection holds the committed row.
@@ -84,6 +108,7 @@ export function connect(options: ConnectOptions): Connection {
     let stopped = false
     let attempt = 0
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null
+    const maxWriteWaitMs = options.maxWriteWaitMs ?? MAX_WRITE_WAIT_MS
     // Set when the server refused the user or the protocol version for good: retrying cannot help, so the connection never reopens.
     let permanentFailure: FerrobaseError | null = null
     // Never reused for the lifetime of the connection, also across sockets.
@@ -113,8 +138,48 @@ export function connect(options: ConnectOptions): Connection {
     }
 
     function sendWrite(wireId: string, write: PendingWrite) {
-        write.sent = true
-        send({ t: 'write', id: wireId, ops: write.ops })
+        write.resent = write.firstSentAt !== null
+        write.firstSentAt ??= Date.now()
+        send({ t: 'write', id: wireId, key: write.key, ops: write.ops })
+    }
+
+    function endWait(write: PendingWrite) {
+        if (write.timer !== null) {
+            clearTimeout(write.timer)
+            write.timer = null
+        }
+    }
+
+    // The write waited too long for the reconnect.
+    function lapse(wireId: string, write: PendingWrite) {
+        writes.delete(wireId)
+        if (write.firstSentAt !== null) {
+            write.reject(
+                new FerrobaseError(
+                    'unknown_outcome',
+                    'The connection did not come back before the write timed out; the write may or may not be stored'
+                )
+            )
+        } else {
+            write.reject(new FerrobaseError('offline', 'The connection did not come back before the write could be sent'))
+        }
+    }
+
+    // The socket closed and the caller did not close the connection: a write without an answer waits
+    // for the reconnect, up to the limit. A write that the server answered with `ok` waits for the stream.
+    function holdWritesOnClose() {
+        for (const [wireId, write] of writes) {
+            if (write.seq !== null) {
+                write.carried = true
+                continue
+            }
+            const remaining = (write.firstSentAt ?? write.createdAt) + maxWriteWaitMs - Date.now()
+            if (remaining <= 0) {
+                lapse(wireId, write)
+            } else {
+                write.timer = setTimeout(() => lapse(wireId, write), remaining)
+            }
+        }
     }
 
     function settleWrites() {
@@ -136,7 +201,7 @@ export function connect(options: ConnectOptions): Connection {
                 } else {
                     write.carried = true
                 }
-            } else if (write.sent) {
+            } else if (write.firstSentAt !== null) {
                 writes.delete(wireId)
                 write.reject(
                     new FerrobaseError(
@@ -247,11 +312,12 @@ export function connect(options: ConnectOptions): Connection {
             sub.wireId = null
         }
         awaitedSnapshots.clear()
-        resolveWritesOnClose()
         if (stopped) {
+            resolveWritesOnClose()
             state = 'closed'
             return
         }
+        holdWritesOnClose()
         state = 'closed'
         const delay = RECONNECT_DELAYS_MS[Math.min(attempt, RECONNECT_DELAYS_MS.length - 1)]
         attempt += 1
@@ -284,8 +350,11 @@ export function connect(options: ConnectOptions): Connection {
                 for (const sub of subs.values()) {
                     sendSub(sub)
                 }
+                // Every write without an answer goes out again, with its key, in the order that the
+                // caller made them: a repeat before a write that was made while the socket was down.
                 for (const [wireId, write] of writes) {
-                    if (!write.sent) {
+                    endWait(write)
+                    if (write.seq === null) {
                         sendWrite(wireId, write)
                     }
                 }
@@ -326,7 +395,14 @@ export function connect(options: ConnectOptions): Connection {
                 }
                 if (message.ok) {
                     write.seq = message.seq
-                    settleWrites()
+                    if (write.resent) {
+                        // A stored answer has the original number, which the new `ready` already covers: wait
+                        // for the snapshots or deltas of the resumed subscriptions, as a carried write does.
+                        write.carried = true
+                        settleCarriedWrites()
+                    } else {
+                        settleWrites()
+                    }
                 } else {
                     writes.delete(message.id)
                     write.reject(new FerrobaseError(message.error.code, message.error.message))
@@ -362,7 +438,7 @@ export function connect(options: ConnectOptions): Connection {
         for (const write of pending) {
             if (write.carried || write.seq !== null) {
                 write.resolve()
-            } else if (write.sent) {
+            } else if (write.firstSentAt !== null) {
                 write.reject(new FerrobaseError('unknown_outcome', `The server refused the connection (${error.code}) before it answered the write; the write may or may not be stored`))
             } else {
                 write.reject(error)
@@ -465,7 +541,24 @@ export function connect(options: ConnectOptions): Connection {
             }
             return new Promise<void>((resolve, reject) => {
                 const wireId = newId('w')
-                const write: PendingWrite = { ops, sent: false, seq: null, carried: false, resolve, reject }
+                const write: PendingWrite = {
+                    key: newWriteKey(),
+                    ops,
+                    createdAt: Date.now(),
+                    firstSentAt: null,
+                    resent: false,
+                    timer: null,
+                    seq: null,
+                    carried: false,
+                    resolve: () => {
+                        endWait(write)
+                        resolve()
+                    },
+                    reject: (error) => {
+                        endWait(write)
+                        reject(error)
+                    },
+                }
                 writes.set(wireId, write)
                 if (isReady) {
                     sendWrite(wireId, write)

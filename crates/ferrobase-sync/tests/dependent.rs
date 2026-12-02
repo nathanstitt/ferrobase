@@ -157,7 +157,7 @@ async fn a_note_insert_update_and_delete_by_a_member_reach_the_members_and_no_on
     for (n, (ops, kind)) in writes.into_iter().enumerate() {
         // Alice writes through her own connection: the writeResult comes first, then the frames.
         let (alice_client, _) = &mut clients[0];
-        alice_client.send(json!({"t": "write", "id": format!("w{n}"), "ops": ops})).await;
+        alice_client.send(json!({"t": "write", "id": format!("w{n}"), "key": ferrobase_sync::test_support::fresh_key(), "ops": ops})).await;
         let result = alice_client.next().await;
         assert_eq!((result["t"].as_str(), result["ok"].as_bool()), (Some("writeResult"), Some(true)), "{result}");
         let seq = result["seq"].as_u64().unwrap();

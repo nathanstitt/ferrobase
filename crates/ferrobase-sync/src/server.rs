@@ -27,7 +27,9 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use ferrobase_data::{CollectionName, Commit, Database, Expr, MAX_DEPENDENT_ROWS, Op, QueryError, RowId, Snapshot, User, UserId, Value};
+use ferrobase_data::{
+    CollectionName, Commit, Database, Expr, MAX_DEPENDENT_ROWS, Op, QueryError, RowId, Snapshot, User, UserId, Value, WriteKey,
+};
 use sha2::{Digest, Sha256};
 use tokio::sync::{
     Semaphore,
@@ -484,9 +486,10 @@ impl Connection {
                 }
                 Vec::new()
             }
-            ClientMessage::Write { id, ops } => {
+            ClientMessage::Write { id, key, ops } => {
+                // The key is never logged.
                 let span = tracing::debug_span!("write", id = %id, ops = ops.len(), seq = Empty, code = Empty);
-                self.write(id, ops).instrument(span).await
+                self.write(id, key, ops).instrument(span).await
             }
         }
     }
@@ -624,7 +627,22 @@ impl Connection {
         vec![ServerMessage::Snapshot { sub: id, rows, seq: snapshot.seq }]
     }
 
-    async fn write(&mut self, id: String, ops: Vec<crate::protocol::WriteOp>) -> Vec<ServerMessage> {
+    /// Refuses a key that does not fit; else writes under the key, so that a write sent again (after a
+    /// reconnect) applies once: the answer to a repeat is the stored one, with the original `seq`.
+    async fn write(&mut self, id: String, key: String, ops: Vec<crate::protocol::WriteOp>) -> Vec<ServerMessage> {
+        let key = match WriteKey::parse(&key) {
+            Ok(key) => key,
+            Err(failure) => {
+                let message = failure.to_string();
+                record_failure("invalid_message", &message);
+                return vec![ServerMessage::WriteResult {
+                    id,
+                    ok: false,
+                    seq: None,
+                    error: Some(ErrorBody { code: "invalid_message".into(), message }),
+                }];
+            }
+        };
         let database = match self.database() {
             Ok(database) => database,
             Err(message) => return vec![message],
@@ -644,7 +662,7 @@ impl Connection {
                 }];
             }
         };
-        let result = blocking(move || database.write(&user, ops)).await;
+        let result = blocking(move || database.write_keyed(&user, &key, ops)).await;
         let (code, message) = match result {
             Ok(Ok(seq)) => {
                 Span::current().record("seq", seq);

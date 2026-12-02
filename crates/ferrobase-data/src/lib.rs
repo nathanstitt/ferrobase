@@ -14,6 +14,7 @@ mod rule_sql;
 pub mod scalar;
 pub mod schema;
 mod stamp;
+mod write_key;
 
 pub use database::{
     Change, Clock, Commit, DEFAULT_TOMBSTONE_RETENTION, DEFAULT_WRITE_KEY_RETENTION, Database, HookError, Hooks, HooksFactory,
@@ -25,3 +26,4 @@ pub use names::{CollectionName, NameError, PackageName, RowId, UserId};
 pub use rule::{Exists, Operand, ROW_ALIAS, RowRule, RuleTree, UserValue};
 pub use scalar::{MAX_DATE, MAX_INT, MAX_JSON_DEPTH, NotAScalar, Row, Scalar, StoredValueError, User, Value};
 pub use schema::{Collection, Field, FieldType, FilterSql, Index, OnDelete, Rules, Schema, SchemaError};
+pub use write_key::{WriteKey, WriteKeyError};

@@ -21,6 +21,7 @@ use crate::{
     scalar::{Row, Scalar, User, Value, value_problem},
     schema::{Collection, FieldType, Schema, SchemaError},
     stamp::{SEQ, Stamped, stamp},
+    write_key::{PayloadHash, WriteKey, payload_hash},
 };
 
 const READERS: usize = 4;
@@ -363,6 +364,17 @@ pub enum WriteError {
     /// SQLite failed, or the writer thread stopped; the text holds the cause.
     #[error("storage error: {0}")]
     Storage(String),
+    /// The write key was used before by this user with another payload. The message names no payload.
+    #[error("this write key was used before with another payload")]
+    KeyReused,
+    /// A refusal that this write key got before, read back from `_writes`: the batch did not run again.
+    #[error("{message}")]
+    Stored {
+        /// The code that the first refusal had.
+        code: &'static str,
+        /// The message that the first refusal had.
+        message: String,
+    },
 }
 
 impl WriteError {
@@ -378,9 +390,22 @@ impl WriteError {
             WriteError::NotFound { .. } => "not_found",
             WriteError::Conflict { .. } | WriteError::Referenced { .. } => "conflict",
             WriteError::Storage(_) => "storage",
+            WriteError::KeyReused => "key_reused",
+            WriteError::Stored { code, .. } => code,
         }
     }
+
+    /// Whether the refusal is a decision about this payload, which a retry would get again: the
+    /// writer stores it with the write key. `storage` and `hook_timeout` can pass on a retry, and
+    /// `key_reused` and a stored answer are not new refusals, so none of them is stored.
+    fn is_decided(&self) -> bool {
+        !matches!(self, WriteError::Storage(_) | WriteError::HookTimeout | WriteError::KeyReused | WriteError::Stored { .. })
+    }
 }
+
+/// The codes that the writer stores (see `WriteError::is_decided`), to read a stored code back as a
+/// `&'static str`.
+const STORED_CODES: [&str; 6] = ["rule_denied", "invalid_row", "hook_rejected", "not_found", "conflict", "unknown_collection"];
 
 /// Why `Database::open` failed.
 #[derive(Debug, thiserror::Error)]
@@ -974,22 +999,81 @@ fn apply(
     }
 }
 
-/// Runs the whole batch in one transaction, as the commit with the next sequence number, at the time
-/// `at` (milliseconds). The transaction rolls back when it is dropped without a commit.
+/// One write batch for the writer: who writes, what, at which time, and under which key.
+struct Run<'a> {
+    user: &'a User,
+    ops: Vec<Op>,
+    /// The time in milliseconds, for tombstones and for the stored key.
+    at: i64,
+    /// The write key and the hash of the payload, for a keyed write.
+    key: Option<(&'a WriteKey, &'a PayloadHash)>,
+}
+
+/// How a batch ended.
+enum Applied {
+    /// The batch committed as this number.
+    Committed(u64),
+    /// The key had the same payload before: this is the stored number, and nothing ran.
+    Replayed(u64),
+}
+
+/// What `_writes` holds for a key.
+struct StoredWrite {
+    hash: Vec<u8>,
+    seq: Option<i64>,
+    code: Option<String>,
+    message: Option<String>,
+}
+
+fn lookup_key(conn: &Connection, user: &User, key: &WriteKey) -> Result<Option<StoredWrite>, WriteError> {
+    conn.query_row("SELECT hash, seq, code, message FROM _writes WHERE user = ?1 AND key = ?2", [user.id.as_str(), key.as_str()], |r| {
+        Ok(StoredWrite { hash: r.get(0)?, seq: r.get(1)?, code: r.get(2)?, message: r.get(3)? })
+    })
+    .optional()
+    .map_err(write_storage)
+}
+
+/// The answer that a stored key gives: the stored number, or the stored refusal; or `KeyReused` when the
+/// payload differs. The row says `seq` or a code; a row with neither is damaged and is a storage error.
+fn replay(stored: StoredWrite, hash: &PayloadHash) -> Result<Applied, WriteError> {
+    if stored.hash.as_slice() != hash.as_slice() {
+        return Err(WriteError::KeyReused);
+    }
+    match (stored.seq, stored.code) {
+        (Some(seq), _) => u64::try_from(seq)
+            .map(Applied::Replayed)
+            .map_err(|e| write_storage(format!("the stored sequence number {seq} is out of range: {e}"))),
+        (None, Some(code)) => {
+            let code = STORED_CODES.iter().find(|known| **known == code).copied().unwrap_or("storage");
+            Err(WriteError::Stored { code, message: stored.message.unwrap_or_default() })
+        }
+        (None, None) => Err(WriteError::Storage("a stored write key has neither a sequence number nor a refusal".into())),
+    }
+}
+
+/// Runs the whole batch in one transaction, as the commit with the next sequence number. The
+/// transaction rolls back when it is dropped without a commit.
 ///
 /// The writer is the only writer and the transaction is `IMMEDIATE`, so the number that it reads
 /// before the first op is the number that it stores at the end: each row that the batch changes gets
 /// it in `_seq`, and each row that it deletes a tombstone with it (`stamp`).
+///
+/// A keyed batch first looks its key up in the same transaction (a repeat runs nothing), and stores the
+/// key with the number in that transaction too, so that the commit and its key exist together or not at all.
 fn write_batch(
     conn: &mut Connection,
     schema: &Schema,
     hooks: &mut dyn Hooks,
-    user: &User,
     feed: &Feed<'_>,
-    ops: Vec<Op>,
-    at: i64,
-) -> Result<u64, WriteError> {
+    run: Run<'_>,
+) -> Result<Applied, WriteError> {
+    let Run { user, ops, at, key } = run;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(write_storage)?;
+    if let Some((key, hash)) = key
+        && let Some(stored) = lookup_key(&tx, user, key)?
+    {
+        return replay(stored, hash);
+    }
     let seq: i64 = tx.query_row("SELECT value + 1 FROM _meta WHERE key = 'seq'", [], |r| r.get(0)).map_err(write_storage)?;
     for op in ops {
         apply(&tx, schema, hooks, user, feed, seq, op)?;
@@ -1000,9 +1084,33 @@ fn write_batch(
     if stored != seq {
         return Err(WriteError::Storage(format!("the sequence number moved during the batch: it used {seq}, and stored {stored}")));
     }
+    if let Some((key, hash)) = key {
+        tx.execute(
+            "INSERT INTO _writes (user, key, hash, seq, at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![user.id.as_str(), key.as_str(), hash.as_slice(), seq, at],
+        )
+        .map_err(write_storage)?;
+    }
     tx.commit().map_err(write_storage)?;
     tracing::debug!(seq, stamped, tombstones, "commit");
-    u64::try_from(seq).map_err(|e| write_storage(format!("the sequence number {seq} is out of range: {e}")))
+    u64::try_from(seq).map(Applied::Committed).map_err(|e| write_storage(format!("the sequence number {seq} is out of range: {e}")))
+}
+
+/// Stores a decided refusal under its key, in its own small transaction: the batch's transaction is
+/// rolled back and holds nothing. A failure is logged and the refusal still goes to the caller; a retry
+/// then runs the batch again, which refuses again.
+fn store_refusal(conn: &mut Connection, user: &User, key: &WriteKey, hash: &PayloadHash, at: i64, error: &WriteError) {
+    let stored = (|| {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO _writes (user, key, hash, code, message, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![user.id.as_str(), key.as_str(), hash.as_slice(), error.code(), error.to_string(), at],
+        )?;
+        tx.commit()
+    })();
+    if let Err(failure) = stored {
+        tracing::error!(error = %failure, code = error.code(), "a refusal was not stored with its write key");
+    }
 }
 
 /// A duration in milliseconds, at most `i64::MAX`.
@@ -1044,7 +1152,7 @@ fn raise_horizon(conn: &Connection) -> rusqlite::Result<u64> {
 
 /// Each command carries the caller's span, so that the writer thread's events keep the caller's context.
 enum WriterCommand {
-    Write { user: User, ops: Vec<Op>, span: tracing::Span, reply: Sender<Result<u64, WriteError>> },
+    Write { user: User, ops: Vec<Op>, key: Option<(WriteKey, PayloadHash)>, span: tracing::Span, reply: Sender<Result<u64, WriteError>> },
     Run { job: Box<dyn FnOnce(&mut Connection) + Send>, span: tracing::Span, done: Sender<Result<(), WriterError>> },
     Trim { span: tracing::Span, reply: Sender<Result<TrimReport, WriterError>> },
     Shutdown,
@@ -1155,7 +1263,7 @@ fn writer_loop(
             WriterCommand::Write { ops, reply, .. } if ops.is_empty() => {
                 let _ = reply.send(read_seq(&conn).map_err(write_storage));
             }
-            WriterCommand::Write { user, ops, span, reply } => {
+            WriterCommand::Write { user, ops, key, span, reply } => {
                 let _entered = span.enter();
                 let now = clock.now_ms();
                 // At most once in the interval; a clock that went back trims at once (harmless: the
@@ -1170,9 +1278,14 @@ fn writer_loop(
                 // A change from before this batch must never reach this batch's commit.
                 capture.clear();
                 let feed = Feed { capture: &capture, tables: &tables, columns: &columns };
-                let result = write_batch(&mut conn, &schema, hooks.as_mut(), &user, &feed, ops, now);
+                let run = Run { user: &user, ops, at: now, key: key.as_ref().map(|(key, hash)| (key, hash)) };
+                let result = write_batch(&mut conn, &schema, hooks.as_mut(), &feed, run);
                 let answer = match result {
-                    Ok(seq) => {
+                    Ok(Applied::Replayed(seq)) => {
+                        capture.clear();
+                        Ok(seq)
+                    }
+                    Ok(Applied::Committed(seq)) => {
                         let raw = capture.take();
                         let commit = Arc::new(Commit { seq, changes: to_changes(raw, &schema, &tables, &columns) });
                         // The commit is durable: a failing listener must not turn it into an error.
@@ -1183,6 +1296,9 @@ fn writer_loop(
                     }
                     Err(error) => {
                         capture.clear();
+                        if let (Some((key, hash)), true) = (&key, error.is_decided()) {
+                            store_refusal(&mut conn, &user, key, hash, now, &error);
+                        }
                         Err(error)
                     }
                 };
@@ -1521,7 +1637,33 @@ impl Database {
     pub fn write(&self, user: &User, ops: Vec<Op>) -> Result<u64, WriteError> {
         let (reply, answer) = mpsc::channel();
         self.writer
-            .send(WriterCommand::Write { user: user.clone(), ops, span: tracing::Span::current(), reply })
+            .send(WriterCommand::Write { user: user.clone(), ops, key: None, span: tracing::Span::current(), reply })
+            .map_err(|_| WriteError::Storage("the writer thread has stopped".into()))?;
+        answer.recv().map_err(|_| WriteError::Storage("the writer thread stopped during the write".into()))?
+    }
+
+    /// Like [`Database::write`], under a write key (spec section 9), so that a write sent again applies
+    /// once. The key is scoped to `user`. The hash of the parsed ops is stored with the key, in the
+    /// transaction of the commit.
+    ///
+    /// - A key that this user used before with the same ops gives the stored answer: the same number, or
+    ///   the same refusal ([`WriteError::Stored`]). No hook, no rule check and no commit run.
+    /// - A key that this user used before with other ops is [`WriteError::KeyReused`].
+    /// - A refusal that is a decision about the ops is stored with the key: `rule_denied`,
+    ///   `invalid_row`, `hook_rejected`, `not_found`, `conflict`, `unknown_collection`. `storage` and
+    ///   `hook_timeout` are not stored, so a retry runs the batch again.
+    /// - An empty batch makes no commit and stores no key; it returns the current number.
+    ///
+    /// A key is kept for [`Options::write_key_retention`]; after the trim a repeat is a new write.
+    ///
+    /// # Errors
+    ///
+    /// As [`Database::write`], and `KeyReused`.
+    pub fn write_keyed(&self, user: &User, key: &WriteKey, ops: Vec<Op>) -> Result<u64, WriteError> {
+        let hash = payload_hash(&ops);
+        let (reply, answer) = mpsc::channel();
+        self.writer
+            .send(WriterCommand::Write { user: user.clone(), ops, key: Some((key.clone(), hash)), span: tracing::Span::current(), reply })
             .map_err(|_| WriteError::Storage("the writer thread has stopped".into()))?;
         answer.recv().map_err(|_| WriteError::Storage("the writer thread stopped during the write".into()))?
     }

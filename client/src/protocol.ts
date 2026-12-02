@@ -44,7 +44,8 @@ export type ClientMessage =
       }
     | { t: 'sub'; id: string; collection: string; where: Expr | null }
     | { t: 'unsub'; id: string }
-    | { t: 'write'; id: string; ops: WriteOp[] }
+    /** `key`: the write key (16 to 64 of `[A-Za-z0-9_-]`); a write that is sent again with its key applies once. */
+    | { t: 'write'; id: string; key: string; ops: WriteOp[] }
 
 export interface ErrorBody {
     code: string

@@ -1,7 +1,7 @@
 import { createCollection, createLiveQueryCollection } from '@tanstack/db'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import schema from '../../example/packages/notes/schema.ts'
-import { type Connection, connect, FerrobaseError, ferrobaseCollection, type ServerErrorCode } from '../src/index.ts'
+import { type Connection, connect, FerrobaseError, ferrobaseCollection, MAX_WRITE_WAIT_MS, type ServerErrorCode } from '../src/index.ts'
 import { fakeSockets, ready } from './fake-socket.ts'
 import { note, waitFor } from './helpers.ts'
 
@@ -46,13 +46,12 @@ describe('connection events on a fake socket', () => {
         )
     })
 
-    it('an error before open, with no close, rejects a queued write with offline and schedules one reconnect', async () => {
+    it('an error before open, with no close, keeps a queued write for the reconnect (offline after the wait limit) and schedules one reconnect', async () => {
         vi.useFakeTimers()
         const { connection, sockets } = openFake()
         const result = connection.write([{ op: 'insert', collection: 'notes/notes', row: note('n1', 'alice') }])
         const rejection = expect(result).rejects.toSatisfy((error: unknown) => error instanceof FerrobaseError && error.code === 'offline')
         first(sockets).fireError()
-        await rejection
         expect(connection.status()).toBe('closed')
         expect(first(sockets).closeCalls).toBe(1)
         expect(sockets).toHaveLength(1)
@@ -60,6 +59,8 @@ describe('connection events on a fake socket', () => {
         expect(sockets).toHaveLength(2)
         vi.advanceTimersByTime(LONG_WAIT_MS)
         expect(sockets).toHaveLength(2)
+        vi.advanceTimersByTime(MAX_WRITE_WAIT_MS)
+        await rejection
     })
 
     it('an error and then a close before open schedule one reconnect only', () => {
