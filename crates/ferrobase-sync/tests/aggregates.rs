@@ -1207,3 +1207,92 @@ async fn a_feed_query_runs_while_every_aggregate_permit_is_held() {
     groups.apply(&change);
     assert_eq!(groups.groups.values().next(), Some(&json!({"n": 1})));
 }
+
+// ----------------------------------------------------------------- more of the pending slot of `agg`
+
+/// A second `agg` that comes while the first waits for its permit waits in the frame queue: the first is
+/// answered first, then the second, and a `ping` meanwhile gets its `pong` at once.
+#[tokio::test]
+async fn a_second_agg_waits_behind_a_pending_agg() {
+    let server = serve().await;
+    server.write_as(&alice(), json!([item("i1", "alice", 5), item("i2", "bob", 7)])).unwrap();
+    let (mut client, _) = connect_v(&server, 2, "alice").await;
+    let permits = server.hub.hold_sub_permits().await;
+    client.send(count_all("a1")).await;
+    until("the first agg waits", || server.hub.sub_queries().waiting == 1).await;
+    client.send(by_owner("a2")).await;
+    client.send(json!({"t": "ping"})).await;
+    assert_eq!(client.next().await, json!({"t": "pong"}));
+    assert_eq!(server.hub.sub_queries().waiting, 1, "the second agg waits in the frame queue, not for a permit");
+    drop(permits);
+    let first = client.next().await;
+    assert_eq!((first["t"].as_str(), first["agg"].as_str()), (Some("aggSnapshot"), Some("a1")), "{first}");
+    assert_eq!(first["groups"], json!([{"key": [], "values": {"n": 2}}]));
+    let second = client.next().await;
+    assert_eq!((second["t"].as_str(), second["agg"].as_str()), (Some("aggSnapshot"), Some("a2")), "{second}");
+    assert_eq!(second["groups"].as_array().unwrap().len(), 2, "{second}");
+}
+
+/// A commit that comes while an `agg` waits for its permit is queued; the snapshot reads it (its `seq` is at or
+/// above the commit's), so when the queued commit is handled after the answer it makes the aggregate dirty no
+/// more: no `aggChange` and no query follow for it.
+#[tokio::test]
+async fn a_commit_that_the_snapshot_read_gives_no_agg_change() {
+    let server = serve_live().await;
+    let (mut client, _) = connect_v(&server, 2, "alice").await;
+    let permits = server.hub.hold_sub_permits().await;
+    client.send(count_all("a1")).await;
+    until("the agg waits", || server.hub.sub_queries().waiting == 1).await;
+    let seq = server.write_as(&alice(), json!([item("i1", "alice", 1)])).unwrap();
+    until("the commit is queued", || server.hub.sub_queries().queued_commits == 1).await;
+    drop(permits);
+    let snapshot = client.next().await;
+    assert_eq!(snapshot["t"], "aggSnapshot", "{snapshot}");
+    assert!(snapshot["seq"].as_u64().unwrap() >= seq, "{snapshot}");
+    assert_eq!(snapshot["groups"], json!([{"key": [], "values": {"n": 1}}]));
+    assert_eq!(read_until_quiet(&server, &mut client, seq).await, [json!({"t": "commit", "seq": seq})]);
+    assert_eq!(server.hub.aggregate_queries(), 0, "the commit at or below the snapshot's seq made nothing dirty");
+}
+
+/// An `agg` that does not parse and whose id is over the limit gets `invalid_message` with no id: the server
+/// never echoes an id that it would refuse. An id at the limit is echoed.
+#[tokio::test]
+async fn an_agg_that_does_not_parse_with_a_long_id_gets_no_id_back() {
+    let server = serve().await;
+    let (mut client, _) = connect_v(&server, 2, "alice").await;
+    let frame = |id: &str| json!({"t": "agg", "id": id, "collection": "notes/items", "where": null, "measures": [{"fn": "count", "as": "n"}], "limit": 5});
+    client.send(frame(&"x".repeat(129))).await;
+    let answer = client.next().await;
+    assert_eq!((answer["code"].as_str(), answer.get("id")), (Some("invalid_message"), None), "{answer}");
+    let at_limit = "y".repeat(128);
+    client.send(frame(&at_limit)).await;
+    let answer = client.next().await;
+    assert_eq!((answer["code"].as_str(), answer["id"].as_str()), (Some("invalid_message"), Some(at_limit.as_str())), "{answer}");
+}
+
+/// The peak of the queries of `sub` and `agg` counts the queries of `agg`, and never passes the permits.
+#[tokio::test]
+async fn the_peak_of_sub_queries_counts_agg_and_stays_within_the_permits() {
+    let config = HubConfig {
+        limits: Limits { sub_queries: 1, aggregate_interval: Duration::from_secs(3600), ..Limits::default() },
+        ..HubConfig::default()
+    };
+    let server = start_with_config(SCHEMA, no_hooks(), config).await;
+    assert_eq!(server.hub.sub_queries().peak, 0);
+    let mut clients = Vec::new();
+    for user in ["alice", "bob", "alice"] {
+        clients.push(connect_v(&server, 2, user).await.0);
+    }
+    let permits = server.hub.hold_sub_permits().await;
+    for (index, client) in clients.iter_mut().enumerate() {
+        client.send(count_all(&format!("a{index}"))).await;
+    }
+    until("every agg waits", || server.hub.sub_queries().waiting == 3).await;
+    assert_eq!(server.hub.sub_queries().peak, 0, "no agg ran yet");
+    drop(permits);
+    for client in &mut clients {
+        assert_eq!(client.next().await["t"], "aggSnapshot");
+    }
+    let counts = server.hub.sub_queries();
+    assert_eq!((counts.peak, counts.waiting, counts.running), (1, 0, 0), "{counts:?}");
+}
