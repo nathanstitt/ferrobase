@@ -9,7 +9,7 @@ pub mod aggregate;
 mod capture;
 pub mod database;
 pub mod expr;
-mod names;
+pub mod names;
 pub mod order;
 pub mod rule;
 mod rule_sql;
@@ -28,7 +28,9 @@ pub use database::{
     Snapshot, SystemClock, TRIM_INTERVAL, TrimReport, WriteError, WriterError, replace_database_id,
 };
 pub use expr::{Expr, ExprError};
-pub use names::{CollectionName, NameError, PackageName, RowId, UserId};
+#[cfg(any(test, feature = "test-support"))]
+pub use names::test_id;
+pub use names::{CollectionName, NameError, PackageName, RowId, UserId, is_ulid};
 pub use order::{
     Direction, Extent, MAX_LIMIT, MAX_ORDER_TERMS, Nulls, OrderError, OrderTerm, OrderedSnapshot, Window, WindowEnd, compare_rows,
     effective_filter, window_range,
