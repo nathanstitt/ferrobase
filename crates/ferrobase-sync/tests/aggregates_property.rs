@@ -42,7 +42,7 @@ use ferrobase_data::{
     AggregateFn, AggregateQuery, CollectionName, Expr, Group, Hooks, HooksFactory, MAX_INT, Measure, NoHooks, Scalar, User,
 };
 use ferrobase_sync::test_support::{
-    Client, Deletes, Held, HeldAggregates, TEST_SCHEMA_VERSION, TestServer, start_with_aggregate_interval, test_id,
+    Client, Deletes, Held, HeldAggregates, TEST_SCHEMA_VERSION, TestServer, name_of, start_with_aggregate_interval, test_id,
 };
 use futures_util::FutureExt;
 use proptest::{
@@ -467,13 +467,6 @@ fn task_id(task: usize) -> String {
 /// The id of the user of index `user` in `USERS`.
 fn user_id(user: usize) -> String {
     test_id(USERS[user])
-}
-
-/// The name that `test_id` made `id` of: the bytes of the hex digits after the first `0`, up to the padding.
-fn name_of(id: &str) -> String {
-    let bytes: Vec<u8> =
-        (1..id.len() - 1).step_by(2).map(|at| u8::from_str_radix(&id[at..at + 2], 16).unwrap()).take_while(|byte| *byte != 0).collect();
-    String::from_utf8(bytes).unwrap()
 }
 
 fn optional<T>(value: Option<T>, map: impl FnOnce(T) -> Value) -> Value {

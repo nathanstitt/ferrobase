@@ -4,6 +4,9 @@
 //!
 //! Every migration runs through [`apply`], which runs statements as the runner does. Set
 //! `FERROBASE_BLESS=1` to write the expected files again; review the diff by eye.
+#[path = "support/ids.rs"]
+mod ids;
+
 use std::collections::BTreeMap;
 
 use ferrobase_data::{PackageName, Schema, test_id};
@@ -11,6 +14,7 @@ use ferrobase_migrate::{
     Decisions, Down, GenerateError, Migration, Needed, compare, create_statements, generate, generate_part, parse, read_shape, render,
     run_statements, wanted_shape,
 };
+use ids::ids;
 use rusqlite::{Connection, types::Value as Sql};
 
 const NO_RULES: &str = r#""rules":{"read":null,"create":null,"update":null,"delete":null}"#;
@@ -151,21 +155,6 @@ fn text(value: &str) -> Sql {
 /// The text of the test id of `name`.
 fn id(name: &str) -> Sql {
     Sql::Text(test_id(name))
-}
-
-/// `sql` with each `'@name'` in it replaced by the quoted test id of the name: the ids of the rows of
-/// these tests are test ids, and their SQL names them by their names.
-fn ids(sql: &str) -> String {
-    let mut out = String::with_capacity(sql.len());
-    let mut rest = sql;
-    while let Some(at) = rest.find("'@") {
-        out.push_str(&rest[..=at]);
-        let end = rest[at + 2..].find('\'').expect("a closing quote") + at + 2;
-        out.push_str(&test_id(&rest[at + 2..end]));
-        rest = &rest[end..];
-    }
-    out.push_str(rest);
-    out
 }
 
 /// The fixed case `name`: a database at `old` with `rows`, the migration to `new` with `flags`, its

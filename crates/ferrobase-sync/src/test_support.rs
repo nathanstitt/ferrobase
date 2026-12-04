@@ -30,6 +30,18 @@ use crate::{
 
 const TIME_LIMIT: Duration = Duration::from_secs(2);
 
+/// The name that [`test_id`] made `id` of: the bytes of the hex digits after the first `0`, up to the padding.
+///
+/// # Panics
+///
+/// When `id` is not a test id: its digits are not hex, or its bytes are not UTF-8.
+#[must_use]
+pub fn name_of(id: &str) -> String {
+    let bytes: Vec<u8> =
+        (1..id.len() - 1).step_by(2).map(|at| u8::from_str_radix(&id[at..at + 2], 16).unwrap()).take_while(|byte| *byte != 0).collect();
+    String::from_utf8(bytes).unwrap()
+}
+
 /// A server on a free port of 127.0.0.1, with its database in a temporary directory that lives as long as it.
 pub struct TestServer {
     /// The port.

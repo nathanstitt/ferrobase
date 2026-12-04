@@ -3,6 +3,9 @@
 //! Each refusal names the package and the file; a failed `up` or `down` leaves the database as it was
 //! (compared by its shape, its rows and its `_migrations` rows: a WAL database file is not comparable
 //! byte for byte); foreign keys are off during the transaction and on after it, on every path.
+#[path = "support/ids.rs"]
+mod ids;
+
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
@@ -13,6 +16,7 @@ use ferrobase_migrate::{
     Decisions, MigrationFile, PackageMigrations, RunError, Shape, ShapeCheckError, check_shape, checksum, down, generate, read_shape,
     render, run_statements, status, up,
 };
+use ids::ids;
 use rusqlite::{Connection, functions::FunctionFlags, types::Value as Sql};
 
 const HEADER: &str = "-- ferrobase migration, format 1\n";
@@ -22,21 +26,6 @@ fn notes_package() -> PackageName {
 }
 
 /// A migration file with this up text and, when given, this down text.
-/// `sql` with each `'@name'` in it replaced by the quoted test id of the name: the ids of the rows of
-/// these tests are test ids, and their SQL names them by their names.
-fn ids(sql: &str) -> String {
-    let mut out = String::with_capacity(sql.len());
-    let mut rest = sql;
-    while let Some(at) = rest.find("'@") {
-        out.push_str(&rest[..=at]);
-        let end = rest[at + 2..].find('\'').expect("a closing quote") + at + 2;
-        out.push_str(&test_id(&rest[at + 2..end]));
-        rest = &rest[end..];
-    }
-    out.push_str(rest);
-    out
-}
-
 fn file(name: &str, up_sql: &str, down_sql: Option<&str>) -> MigrationFile {
     let down_part = down_sql.map(|sql| format!("-- down\n{sql}\n")).unwrap_or_default();
     MigrationFile::new(name, format!("{HEADER}-- up\n{up_sql}\n{down_part}"))

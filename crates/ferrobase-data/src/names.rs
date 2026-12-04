@@ -343,4 +343,10 @@ mod tests {
     fn a_test_id_refuses_a_long_name() {
         let _id = test_id("abcdefghijklm");
     }
+
+    #[test]
+    #[should_panic(expected = "1 to at most 12 bytes")]
+    fn a_test_id_refuses_an_empty_name() {
+        let _id = test_id("");
+    }
 }

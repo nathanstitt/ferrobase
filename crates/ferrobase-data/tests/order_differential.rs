@@ -66,8 +66,9 @@ const COLUMNS: [&str; 9] = ["t", "n", "r", "b", "d", "e", "p", "owner", "h"];
 /// The fields that an order term can name.
 const ORDERABLE: [&str; 10] = ["t", "n", "r", "b", "d", "e", "p", "owner", "h", "id"];
 
-/// The names of the ids (each id is `test_id` of its name, so the ids sort as the names do by bytes):
-/// case, a composed and a decomposed é, a character below U+FFFF and one above it.
+/// The names of the ids (each id is `test_id` of its name, so the ids sort as the names do by bytes).
+/// An id is upper-case hex text: it holds no case, no é and no character above U+FFFF. The text
+/// column `t` ([`TEXTS`]) covers those.
 const IDS: [&str; 30] = [
     "a",
     "B",

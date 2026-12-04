@@ -27,7 +27,7 @@ use std::{
 };
 
 use ferrobase_data::{Hooks, HooksFactory, NoHooks, User, replace_database_id};
-use ferrobase_sync::test_support::{Client, Deletes, Held, TEST_SCHEMA_VERSION, TestClock, TestServer, start_with_clock, test_id};
+use ferrobase_sync::test_support::{Client, Deletes, Held, TEST_SCHEMA_VERSION, TestClock, TestServer, name_of, start_with_clock, test_id};
 use proptest::{
     prelude::*,
     test_runner::{Config, FileFailurePersistence, TestCaseError, TestError, TestRunner},
@@ -341,13 +341,6 @@ fn task_id(task: usize) -> String {
 /// The id of the user of index `user` in `USERS`.
 fn user_id(user: usize) -> String {
     test_id(USERS[user])
-}
-
-/// The name that `test_id` made `id` of: the bytes of the hex digits after the first `0`, up to the padding.
-fn name_of(id: &str) -> String {
-    let bytes: Vec<u8> =
-        (1..id.len() - 1).step_by(2).map(|at| u8::from_str_radix(&id[at..at + 2], 16).unwrap()).take_while(|byte| *byte != 0).collect();
-    String::from_utf8(bytes).unwrap()
 }
 
 fn title(title: Option<usize>) -> Value {
