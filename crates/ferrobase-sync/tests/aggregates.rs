@@ -892,44 +892,68 @@ async fn a_change_of_a_dependency_of_an_exists_rule_changes_the_aggregate() {
     assert_fresh(&mut client, &by_origin, request("fresh2", "origin")).await;
 }
 
-/// The connection runs an aggregate only when it is not busy: a commit that comes while a `sub` waits is
-/// handled after the answer, and a `sub` that waits behind it in the queue is answered before the aggregate
-/// (dirty by then) runs. So no `aggChange` comes between an answer and the frames it waits for.
-#[tokio::test]
-async fn a_dirty_aggregate_runs_after_the_pending_sub_is_answered() {
-    let server = serve_live().await;
+/// A live subscription `s0`, a live aggregate `a1`, and a commit whose re-run waits for its permit: the commit's
+/// `change` and `commit` frames come first (the re-run starts only after the commit is handled). Returns the
+/// client, the aggregate's groups, the frames read, and the aggregate permits, which the caller releases.
+async fn dirty_aggregate_waiting_for_its_permit(
+    server: &TestServer,
+) -> (Client, HeldGroups, Vec<Value>, tokio::sync::OwnedSemaphorePermit) {
     server.write_as(&alice(), json!([item("i1", "alice", 5)])).unwrap();
-    let (mut client, _) = connect_v(&server, 2, "alice").await;
-    let mut held = start_agg(&mut client, count_all("a1")).await;
-    let permits = server.hub.hold_sub_permits().await;
-    client.send(sub("s1")).await;
-    until("the sub waits for its permit", || server.hub.sub_queries().waiting == 1).await;
+    let (mut client, _) = connect_v(server, 2, "alice").await;
+    client.send(sub("s0")).await;
+    assert_eq!(client.next().await["t"], "snapshot");
+    let held = start_agg(&mut client, count_all("a1")).await;
+    let permits = server.hub.hold_aggregate_permits().await;
     let seq = server.write_as(&alice(), json!([item("i2", "alice", 6)])).unwrap();
-    until("the commit is queued", || server.hub.sub_queries().queued_commits == 1).await;
-    client.send(sub("s2")).await;
-    client.send(json!({"t": "ping"})).await;
-    assert_eq!(client.next().await, json!({"t": "pong"}));
-    assert_eq!(server.hub.aggregate_queries(), 0, "nothing ran while the sub waits");
-    drop(permits);
-    let kinds =
-        |frame: &Value| (frame["t"].as_str().unwrap().to_string(), frame["sub"].as_str().or(frame["agg"].as_str()).map(str::to_string));
-    let mut frames = Vec::new();
-    for _ in 0..4 {
-        frames.push(client.next().await);
-    }
-    assert_eq!(
-        frames.iter().map(kinds).collect::<Vec<_>>(),
-        [
-            ("snapshot".to_string(), Some("s1".to_string())),
-            ("commit".to_string(), None),
-            ("snapshot".to_string(), Some("s2".to_string())),
-            ("aggChange".to_string(), Some("a1".to_string())),
-        ],
-        "{frames:?}"
-    );
+    let frames = vec![client.next().await, client.next().await];
+    assert_eq!(frames[0]["t"], "change", "{frames:?}");
     assert_eq!(frames[1], json!({"t": "commit", "seq": seq}));
-    held.apply(&frames[3]);
+    until("the re-run waits for its permit", || server.hub.aggregate_reruns().waiting == 1).await;
+    (client, held, frames, permits)
+}
+
+/// The new rule (spec section 8.5): a pending `sub` does not delay a re-run. With the `sub` permits held, `s2`
+/// stays pending; when the aggregate permit comes, `aggChange a1` arrives while `s2` still waits, so before
+/// `snapshot s2`. No `aggChange` lies between a commit's `change` frames and its `commit` frame.
+#[tokio::test]
+async fn a_pending_sub_does_not_delay_a_rerun() {
+    let server = serve_live().await;
+    let (mut client, mut held, mut frames, aggregate_permits) = dirty_aggregate_waiting_for_its_permit(&server).await;
+    let sub_permits = server.hub.hold_sub_permits().await;
+    client.send(sub("s2")).await;
+    until("s2 waits for its permit", || server.hub.sub_queries().waiting == 1).await;
+    drop(aggregate_permits);
+    let change = client.next().await;
+    assert_eq!((change["t"].as_str(), change["agg"].as_str()), (Some("aggChange"), Some("a1")), "{change}");
+    assert_eq!(server.hub.sub_queries().waiting, 1, "s2 still waits");
+    held.apply(&change);
     assert_eq!(held.groups.values().next(), Some(&json!({"n": 2})));
+    frames.push(change);
+    drop(sub_permits);
+    let snapshot = client.next().await;
+    assert_eq!((snapshot["t"].as_str(), snapshot["sub"].as_str()), (Some("snapshot"), Some("s2")), "{snapshot}");
+    frames.push(snapshot);
+    assert_no_agg_change_inside_a_commit(&frames);
+}
+
+/// The mirror: a waiting re-run does not delay a `sub`. With the aggregate permits held, `snapshot s2` arrives;
+/// after the release, `aggChange a1`.
+#[tokio::test]
+async fn a_waiting_rerun_does_not_delay_a_sub() {
+    let server = serve_live().await;
+    let (mut client, mut held, mut frames, aggregate_permits) = dirty_aggregate_waiting_for_its_permit(&server).await;
+    client.send(sub("s2")).await;
+    let snapshot = client.next().await;
+    assert_eq!((snapshot["t"].as_str(), snapshot["sub"].as_str()), (Some("snapshot"), Some("s2")), "{snapshot}");
+    assert_eq!(server.hub.aggregate_reruns().waiting, 1, "the re-run still waits");
+    frames.push(snapshot);
+    drop(aggregate_permits);
+    let change = client.next().await;
+    assert_eq!((change["t"].as_str(), change["agg"].as_str()), (Some("aggChange"), Some("a1")), "{change}");
+    held.apply(&change);
+    assert_eq!(held.groups.values().next(), Some(&json!({"n": 2})));
+    frames.push(change);
+    assert_no_agg_change_inside_a_commit(&frames);
 }
 
 /// The frames of one commit for a subscription (its `change` frames, then its `commit` frame) are never cut
