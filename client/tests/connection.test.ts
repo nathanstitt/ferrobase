@@ -787,7 +787,7 @@ describe('aggregate on a fake socket', () => {
             t: 'agg',
             id: second?.id,
             collection: 'notes/notes',
-            where: { eq: [{ field: 'private' }, { value: false }] },
+            where: { private: { _eq: false } },
             measures: [{ fn: 'max', field: 'title', as: 'last' }],
         })
         expect(second).not.toHaveProperty('groupBy')

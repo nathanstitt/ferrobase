@@ -325,7 +325,7 @@ test.describe('a sync problem after the first load', () => {
             })
         socket.addEventListener('message', (event) => frames.push(JSON.parse(String(event.data))))
         await new Promise((resolve) => socket.addEventListener('open', resolve, { once: true }))
-        socket.send(JSON.stringify({ t: 'hello', protocol: 1, userId: testId('bob') }))
+        socket.send(JSON.stringify({ t: 'hello', protocol: 3, userId: testId('bob') }))
         await next((frame) => frame.t === 'ready')
         for (let batch = 0; batch * 1000 < count; batch += 1) {
             const size = Math.min(1000, count - batch * 1000)

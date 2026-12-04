@@ -1,5 +1,6 @@
 // A package of the client tests' own app (tests/global-setup.ts copies it into the copy of the
-// example as `packages/kinds`): one collection with a field of every type, and one with a field read rule.
+// example as `packages/kinds`): one collection with a field of every type, one with a field read rule, and one
+// with fields named `user` and `value`.
 import { and, bool, collection, date, defineSchema, enumOf, eq, int, json, real, relation, text, user } from '@ferrobase/client/schema'
 
 export default defineSchema({
@@ -29,6 +30,14 @@ export default defineSchema({
             note: text(),
         },
         fieldRules: { note: { read: (card) => eq(card.owner, user.id) } },
+        rules: { read: () => and(), create: () => and(), update: () => and(), delete: () => and() },
+    }),
+    // Fields named `user` and `value`: in the JSON form of a filter they are keys, beside the operand `_user` (spec section 5).
+    words: collection({
+        fields: {
+            user: text(),
+            value: text(),
+        },
         rules: { read: () => and(), create: () => and(), update: () => and(), delete: () => and() },
     }),
 })

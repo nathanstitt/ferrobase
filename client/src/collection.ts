@@ -49,11 +49,14 @@
 //    lt lte and or not`, `isNull(field)` and `isUndefined(field)` as `eq(field, null)` (core's cursor
 //    uses both, utils/cursor.ts; a hidden field is absent from the client's row and null to the
 //    server), and `inArray(field, [...])`, which is `Func { name: 'in', args: [PropRef,
-//    Value] }` with the array as the Value's `value` (functions.ts, `inArray`, line 325). Every other
-//    function, a comparison operand that is not a field or a literal, a nested path, a literal that
-//    is not a string, number, boolean or null, and an `inArray` with more than 100 values or with a
-//    list that is not a literal array fail with a FerrobaseError (code `unsupported_expression`) that
-//    names it. A dropped part would show wrong rows, because the filter narrows what the server sends.
+//    Value] }` with the array as the Value's `value` (functions.ts, `inArray`, line 325). `not` of
+//    an `eq` with null becomes `ne` (`{ f: { _is_null: false } }` in the frame). Every other
+//    function, a comparison operand that is not a field or a literal, a nested path, a field name
+//    that is not `[a-z][a-z0-9_]*`, a literal that is not a string, a finite number, a boolean or
+//    null, a comparison of two literals, an ordering with null, and an `inArray` with more than 100
+//    values or with a list that is not a literal array fail with a FerrobaseError (code
+//    `unsupported_expression`) that names it: the JSON form of a filter (spec section 5) has none of
+//    them. A dropped part would show wrong rows, because the filter narrows what the server sends.
 //
 // 6. How does an ordered and limited load become a window? (spec section 6, "The adapter"; the real
 //    loads are recorded in tests/facts.test.ts, facts B to E.)
@@ -96,14 +99,31 @@ function isComparison(name: string): name is Comparison {
     return (COMPARISONS as readonly string[]).includes(name)
 }
 
+// A literal that JSON carries as it is: NaN and the infinities have no JSON form.
 function isScalar(value: unknown): value is Scalar {
-    return value === null || ['string', 'number', 'boolean'].includes(typeof value)
+    return value === null || typeof value === 'string' || typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))
+}
+
+/** The names that a field can have (the server's rule): the JSON form of a filter has no other. */
+const FIELD_NAME = /^[a-z][a-z0-9_]*$/
+
+const ORDERINGS: readonly string[] = ['gt', 'gte', 'lt', 'lte']
+
+/** `eq(a, b)` with a null literal on one side as `ne(a, b)`: `not(isNull(f))` is "f is not null", `{ f: { _is_null: false } }`. */
+function notOf(inner: Expr): Expr {
+    if ('eq' in inner && inner.eq.some((side) => 'value' in side && side.value === null)) {
+        return { ne: inner.eq }
+    }
+    return { not: inner }
 }
 
 function translateOperand(node: Expression, operator: string): Expr {
     if (node.type === 'ref') {
         if (node.path.length !== 1 || node.path[0] === undefined) {
             throw unsupported(`the nested path "${node.path.join('.')}"`)
+        }
+        if (!FIELD_NAME.test(node.path[0])) {
+            throw unsupported(`the field "${node.path[0]}", which is not a name of a field`)
         }
         return { field: node.path[0] }
     }
@@ -151,7 +171,16 @@ function translateNode(node: Expression): Expr {
         if (node.args.length !== 2 || !first || !second) {
             throw unsupported(`${node.name} with ${node.args.length} arguments`)
         }
-        return { [node.name]: [translateOperand(first, node.name), translateOperand(second, node.name)] } as Expr
+        const a = translateOperand(first, node.name)
+        const b = translateOperand(second, node.name)
+        // The JSON form has no comparison of two literals and no ordering with null; neither needs the server.
+        if ('value' in a && 'value' in b) {
+            throw unsupported(`${node.name} of two literals`)
+        }
+        if (ORDERINGS.includes(node.name) && (('value' in a && a.value === null) || ('value' in b && b.value === null))) {
+            throw unsupported(`${node.name} with null (use isNull)`)
+        }
+        return { [node.name]: [a, b] } as Expr
     }
     switch (node.name) {
         case 'and':
@@ -162,7 +191,7 @@ function translateNode(node: Expression): Expr {
             if (node.args.length !== 1 || !first) {
                 throw unsupported(`not with ${node.args.length} arguments`)
             }
-            return { not: translateNode(first) }
+            return notOf(translateNode(first))
         case 'in':
             return translateIn(node.args)
         case 'isNull':

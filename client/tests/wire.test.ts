@@ -331,6 +331,43 @@ describe('the limits of exists', () => {
     })
 })
 
+describe('the length of a list', () => {
+    // A list that says it is huge, and fails when more than a few of its items are read: a copy before the length check fails.
+    const huge = (length: number): unknown[] => {
+        let reads = 0
+        return new Proxy([], {
+            get(target, key) {
+                if (key === 'length') return length
+                if (typeof key === 'string' && /^[0-9]+$/.test(key)) {
+                    reads += 1
+                    if (reads > 300) throw new Error('the list was copied')
+                }
+                return Reflect.get(target, key)
+            },
+        })
+    }
+    const cond: Expr = { eq: [field('a'), value(1)] }
+
+    it('is checked before the list is copied', () => {
+        expect(() => toWire({ in: [field('a'), huge(1e9)] } as Expr)).toThrow(new Error('an _in list takes at most 100 literals'))
+        expect(() => toWire({ not: { in: [field('a'), huge(1e9)] } } as Expr)).toThrow(new Error('an _nin list takes at most 100 literals'))
+        expect(() => toWire({ and: huge(1e9) } as Expr)).toThrow(new Error('an _and takes at most 256 parts'))
+        expect(() => ruleToWire({ or: huge(1e9) } as RuleExpr)).toThrow(new Error('an _or takes at most 256 parts'))
+        expect(() => toWire({ eq: huge(1e9) } as Expr)).toThrow(new Error(NOT_VALID))
+        expect(() => toWire({ in: huge(1e9) } as Expr)).toThrow(new Error(NOT_VALID))
+        expect(() => ruleToWire({ exists: { collection: 'members', where: huge(1e9) } } as RuleExpr)).toThrow(new Error('an exists takes 1 to 8 pairs'))
+        expect(() => ruleToWire({ exists: { collection: 'members', where: [huge(1e9)] } } as RuleExpr)).toThrow(new Error(NOT_VALID))
+    })
+
+    it('takes 100 literals in an _in and 256 parts in an _and; one more is refused', () => {
+        const literals = (count: number) => Array.from({ length: count }, (_, i) => value(i))
+        expect(toWire({ in: [field('a'), literals(100)] })).toEqual({ a: { _in: Array.from({ length: 100 }, (_, i) => i) } })
+        expect(() => toWire({ in: [field('a'), literals(101)] })).toThrow(new Error('an _in list takes at most 100 literals'))
+        expect((toWire({ and: Array.from({ length: 256 }, () => cond) }) as { _and: unknown[] })._and).toHaveLength(256)
+        expect(() => toWire({ and: Array.from({ length: 257 }, () => cond) })).toThrow(new Error('an _and takes at most 256 parts'))
+    })
+})
+
 describe('random trees', () => {
     // A seeded generator (mulberry32), so that a failure can be run again.
     function random(seed: number): () => number {

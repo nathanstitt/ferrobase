@@ -53,12 +53,32 @@ export function ruleToWire(rule: RuleExpr): Condition {
     return writeCondition(rule, true)
 }
 
-/** A dense copy of a list of the tree; an error for anything that is not an array. */
-function listOf(value: unknown): unknown[] {
+/** The most parts of one `_and` or `_or`, literals of one `_in`, and pairs of one `_exists` (`MAX_NODES`, `MAX_LITERALS`, `MAX_PAIRS` of the server). */
+const MAX_NODES = 256
+const MAX_LITERALS = 100
+const MAX_PAIRS = 8
+
+/**
+ * A dense copy of a list of the tree; an error for anything that is not an array, or for a list longer than `max`.
+ * The length is checked before the copy, so that a huge sparse array is never copied.
+ */
+function listOf(value: unknown, max: number, tooLong = NOT_VALID): unknown[] {
     if (!Array.isArray(value)) {
         throw new Error(NOT_VALID)
     }
+    if (value.length > max) {
+        throw new Error(tooLong)
+    }
     return Array.from(value)
+}
+
+/** A list of exactly two items: the sides of a comparison, the body of `in`, a pair of `exists`. */
+function twoOf(value: unknown): [unknown, unknown] {
+    const list = listOf(value, 2)
+    if (list.length !== 2) {
+        throw new Error(NOT_VALID)
+    }
+    return [list[0], list[1]]
 }
 
 /** The one key of a node and its value; an error for anything that is not an object with one key. */
@@ -101,7 +121,7 @@ function writeCondition(node: unknown, rule: boolean): Condition {
 }
 
 function writeList(body: unknown, rule: boolean, operator: '_and' | '_or'): Condition {
-    const parts = listOf(body).map((part) => writeCondition(part, rule))
+    const parts = listOf(body, MAX_NODES, `an ${operator} takes at most ${MAX_NODES} parts`).map((part) => writeCondition(part, rule))
     if (operator === '_and' && parts.length === 0) {
         return {}
     }
@@ -117,15 +137,12 @@ function writeNot(body: unknown, rule: boolean): Condition {
 }
 
 function writeIn(body: unknown, operator: '_in' | '_nin'): Condition {
-    const [left, list, ...rest] = listOf(body)
-    if (rest.length !== 0) {
-        throw new Error(NOT_VALID)
-    }
+    const [left, list] = twoOf(body)
     const side = sideOf(left)
     if (side.kind !== 'field') {
         throw new Error(NOT_VALID)
     }
-    const literals = listOf(list).map((item) => {
+    const literals = listOf(list, MAX_LITERALS, `an ${operator} list takes at most ${MAX_LITERALS} literals`).map((item) => {
         const literal = sideOf(item)
         if (literal.kind !== 'value') {
             throw new Error(NOT_VALID)
@@ -137,12 +154,9 @@ function writeIn(body: unknown, operator: '_in' | '_nin'): Condition {
 
 /** A comparison: the field goes left, else the user value; `turned` is the operator when the sides swap. */
 function writeComparison(body: unknown, operator: string, turned: string): Condition {
-    const sides = listOf(body)
-    if (sides.length !== 2) {
-        throw new Error(NOT_VALID)
-    }
-    const a = sideOf(sides[0])
-    const b = sideOf(sides[1])
+    const [first, second] = twoOf(body)
+    const a = sideOf(first)
+    const b = sideOf(second)
     if (a.kind === 'value' && b.kind === 'value') {
         throw new Error(TWO_LITERALS)
     }
@@ -214,10 +228,7 @@ function writeExists(body: unknown): Condition {
     const { collection, where } = existsParts(body)
     const on: Record<string, unknown> = {}
     for (const item of where) {
-        const pair = listOf(item)
-        if (pair.length !== 2) {
-            throw new Error(NOT_VALID)
-        }
+        const pair = twoOf(item)
         const name = otherName(pair[0])
         if (Object.hasOwn(on, name)) {
             throw new Error(`an exists names the field "${name}" of the other collection twice`)
@@ -226,9 +237,6 @@ function writeExists(body: unknown): Condition {
     }
     return { _exists: { _collection: collection, _on: on } }
 }
-
-/** The most pairs that one `exists` can have (`MAX_PAIRS` of the server). */
-const MAX_PAIRS = 8
 
 /** The body of `exists`: an object with exactly `collection` (text, not empty) and `where` (1 to 8 pairs). */
 function existsParts(body: unknown): { collection: string; where: unknown[] } {
@@ -239,9 +247,10 @@ function existsParts(body: unknown): { collection: string; where: unknown[] } {
     if (typeof collection !== 'string' || collection === '') {
         throw new Error(NOT_VALID)
     }
-    const where = listOf(list)
-    if (where.length < 1 || where.length > MAX_PAIRS) {
-        throw new Error(`an exists takes 1 to ${MAX_PAIRS} pairs`)
+    const pairs = `an exists takes 1 to ${MAX_PAIRS} pairs`
+    const where = listOf(list, MAX_PAIRS, pairs)
+    if (where.length < 1) {
+        throw new Error(pairs)
     }
     return { collection, where }
 }

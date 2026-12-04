@@ -6,7 +6,8 @@
 import { createCollection, createLiveQueryCollection } from '@tanstack/db'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import schema from '../../example/packages/notes/schema.ts'
-import { type Connection, connect, type Expr, ferrobaseCollection, FerrobaseError, type Row } from '../src/index.ts'
+import { type Connection, connect, ferrobaseCollection, FerrobaseError, type Row } from '../src/index.ts'
+import type { Condition } from '../src/wire.ts'
 import rules from './fixtures/rules/schema.ts'
 import { testId, waitFor } from './helpers.ts'
 import { startServer, type TestServer } from './server.ts'
@@ -14,7 +15,7 @@ import { startServer, type TestServer } from './server.ts'
 interface SentFrame {
     t: string
     id?: string
-    where?: Expr | null
+    where?: Condition | null
     limit?: number
     until?: unknown
 }
@@ -149,7 +150,7 @@ describe('ordered and limited live queries on the real server', () => {
         expect(steady).toEqual({ subs: 1, live: 1 })
         expect(afterTwoDeletes).toEqual({ subs: 3, live: 1, limits: [5, 5, 5] })
         expect(moved).toHaveLength(1)
-        expect(moved[0]?.where).toEqual({ gt: [{ field: 'title' }, { value: 'g' }] })
+        expect(moved[0]?.where).toEqual({ title: { _gt: 'g' } })
         expect(moved[0]?.limit).toBe(5)
         expect(afterMove).toEqual({ subs: 4, live: 2 })
     })

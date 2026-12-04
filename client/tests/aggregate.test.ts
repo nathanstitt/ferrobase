@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'v
 import schema from '../../example/packages/notes/schema.ts'
 import { type Proxy, startProxy } from '../../e2e/proxy.ts'
 import { type AggregateGroup, type Connection, compileFilter, connect, type Expr, ferrobaseAggregate, FerrobaseError, RECONNECT_DELAYS_MS } from '../src/index.ts'
-import { and, core, eq, exists, gt, inList, isNull, lt, lte, ne, not, or, user } from '../src/schema.ts'
+import { and, collection, core, defineSchema, eq, exists, gt, inList, isNull, lt, lte, ne, not, or, text, user } from '../src/schema.ts'
 import { type FakeSocket, fakeSockets, ready } from './fake-socket.ts'
 import kinds from './fixtures/kinds/schema.ts'
 import { note, testId, waitFor } from './helpers.ts'
@@ -71,6 +71,14 @@ describe('compileFilter', () => {
         expect(() => compile((n) => exists(core.users, (u) => eq(u.id, n.owner)))).toThrow(/exists/)
     })
 
+    it('refuses a tree with no JSON form with unsupported_expression, and two literals at the builder', () => {
+        // The builder does not check field names; the JSON form of a filter has none that is not [a-z][a-z0-9_]*.
+        const odd = defineSchema({ odd: collection({ fields: { Title: text() } }) })
+        expect(() => compileFilter(odd.odd, (row) => eq(row.Title, 'x'))).toThrow(expect.toSatisfy(isUnsupported))
+        expect(() => compileFilter(odd.odd, (row) => eq(row.Title, 'x'))).toThrow(/no JSON form \(the tree is not valid\)/)
+        expect(() => compile(() => eq(1, 1))).toThrow(/compare a field or a value of the user/)
+    })
+
     it('refuses what the server refuses, with invalid_expression', () => {
         // An unknown field names the fields of the collection.
         expect(() => compile((n) => eq((n as unknown as { nope: never }).nope, 1))).toThrow(expect.toSatisfy(isInvalid))
@@ -87,6 +95,22 @@ describe('compileFilter', () => {
         // More than 256 nodes: the server's limit.
         expect(() => compile((n) => and(...Array.from({ length: 130 }, () => eq(n.private, false))))).toThrow(expect.toSatisfy(isInvalid))
         expect(() => compile((n) => and(...Array.from({ length: 85 }, () => eq(n.private, false))))).not.toThrow()
+        // A hole that a changed expression puts in a list of the tree is a part that is not an expression.
+        const holed = (make: (n: Parameters<Parameters<typeof compile>[0]>[0]) => ReturnType<typeof eq>, list: (expr: unknown) => unknown[]) => () =>
+            compile((n) => {
+                const expr = make(n)
+                delete list(expr)[0]
+                return expr
+            })
+        for (const where of [
+            holed((n) => and(eq(n.private, false), eq(n.title, 'a')), (expr) => (expr as { and: unknown[] }).and),
+            holed((n) => or(eq(n.private, false), eq(n.title, 'a')), (expr) => (expr as { or: unknown[] }).or),
+            holed((n) => inList(n.owner, [ALICE, BOB]), (expr) => (expr as { in: [unknown, unknown[]] }).in[1]),
+            holed((n) => eq(n.private, false), (expr) => (expr as { eq: unknown[] }).eq),
+        ]) {
+            expect(where).toThrow(expect.toSatisfy(isInvalid))
+            expect(where).toThrow(/the filter has a part that is not an expression/)
+        }
         // 100 literals in an inList are the most; the builder refuses 101.
         expect(compile((n) => inList(n.owner, Array.from({ length: 100 }, (_, index) => testId(`u${index}`))))).toMatchObject({ in: [{ field: 'owner' }, { length: 100 }] })
     })
@@ -172,7 +196,7 @@ describe('ferrobaseAggregate on a fake socket', () => {
                 t: 'agg',
                 id: aggs(socket(0))[0]?.id,
                 collection: 'notes/notes',
-                where: { eq: [{ field: 'private' }, { value: false }] },
+                where: { private: { _eq: false } },
                 groupBy: ['owner'],
                 measures: [
                     { fn: 'count', as: 'notes' },
