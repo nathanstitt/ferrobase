@@ -1,8 +1,11 @@
-import { and, BasicIndex, createCollection, createLiveQueryCollection, eq, gt, gte, IR, inArray, type LoadSubsetOptions, lt, lte, not, or, upper } from '@tanstack/db'
+import { and, BasicIndex, createCollection, createLiveQueryCollection, eq, gt, gte, IR, inArray, isNull, type LoadSubsetOptions, localOnlyCollectionOptions, lt, lte, not, or, upper } from '@tanstack/db'
 import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest'
 import schema from '../../example/packages/notes/schema.ts'
-import { type Connection, connect, type Expr, ferrobaseCollection, FerrobaseError, type FerrobaseRow, tieOf, translateLoad, translateWhere, type WriteOp } from '../src/index.ts'
+import { type Connection, connect, type Expr, ferrobaseCollection, FerrobaseError, type FerrobaseRow, type Row, tieOf, translateLoad, translateWhere, type WriteOp } from '../src/index.ts'
+import { holds } from '../src/collection.ts'
+import type { Scalar } from '../src/protocol.ts'
 import { collection, coreSchema, defineSchema, type InferInsert, json } from '../src/schema.ts'
+import type { Condition } from '../src/wire.ts'
 import { fakeSockets, ready } from './fake-socket.ts'
 import kinds from './fixtures/kinds/schema.ts'
 import { testId, waitFor } from './helpers.ts'
@@ -263,6 +266,128 @@ describe('ferrobaseCollection', () => {
         await expect(notAScalar.preload()).rejects.toSatisfy((error: unknown) => error instanceof FerrobaseError && error.code === 'unsupported_expression')
         // only the filter at the limit reached the connection
         expect(subscribed).toHaveLength(1)
+    })
+
+    type Word = { user: never; value: never }
+    type WordWhere = (word: Word) => IR.BasicExpression<boolean>
+    const ids = (list: readonly object[]) => list.map((row) => String((row as { id?: unknown }).id)).sort()
+
+    /**
+     * The rows of `kinds/words` (fields named `user` and `value`, some null), stored on the server and in a local
+     * TanStack DB copy. `run(where)` gives, for one `where`: the ids that TanStack DB keeps on the local copy, the ids of
+     * the rows that the server sent for the subscription of a live query (from its snapshot frames), and the ids that
+     * the live query shows.
+     */
+    async function wordsOnBoth() {
+        const words = createCollection(ferrobaseCollection({ connection: connectionFor('alice'), package: 'kinds', collection: kinds.words }))
+        const all = createLiveQueryCollection((q) => q.from({ word: words }))
+        await all.preload()
+        const rows = [
+            { id: testId('w1'), user: 'ann', value: 'x' },
+            { id: testId('w2'), user: 'ann', value: null },
+            { id: testId('w3'), user: null, value: 'x' },
+            { id: testId('w4'), user: null, value: null },
+            { id: testId('w5'), user: 'bea', value: 'y' },
+            { id: testId('w6'), user: 'cat', value: '' },
+        ]
+        for (const row of rows) {
+            await words.insert(row).when('settled')
+        }
+        const local = createCollection(localOnlyCollectionOptions({ getKey: (row: (typeof rows)[number]) => row.id, initialData: rows }))
+        const sent: Row[][] = []
+        const real = connect({ url: server.wsUrl, userId: testId('bob') })
+        connections.push(real)
+        const recording: Connection = {
+            ...real,
+            subscribe: (address, query, handlers) =>
+                real.subscribe(address, query, {
+                    ...handlers,
+                    onSnapshot: (snapshot, until) => {
+                        sent.push(snapshot)
+                        handlers.onSnapshot(snapshot, until)
+                    },
+                }),
+        }
+        return async (where: WordWhere) => {
+            const kept = createLiveQueryCollection((q) => q.from({ word: local }).where(({ word }) => where(word as never)))
+            await kept.preload()
+            const fresh = createCollection(ferrobaseCollection({ connection: recording, package: 'kinds', collection: kinds.words }))
+            const view = createLiveQueryCollection((q) => q.from({ word: fresh }).where(({ word }) => where(word as never)))
+            const before = sent.length
+            await view.preload()
+            return { kept: ids(kept.toArray), fromServer: ids(sent.slice(before).flat()), shown: ids(view.toArray) }
+        }
+    }
+
+    const wordIds = (keys: string[]) => keys.map((key) => testId(key)).sort()
+
+    // A differential check of the JSON form (spec section 5), for the forms where the server and TanStack DB agree: for
+    // each `where`, the rows that the server sends equal the rows that TanStack DB keeps for the same `where` over a local
+    // copy of every row. It is NOT a proof that they agree on every filter: on a field that is null, `not(eq(f, v))`,
+    // `inArray(f, [v, null])` and `not(inArray(f, [..]))` differ (the next test). The suite has no differential helper,
+    // so `wordsOnBoth` reads the rows of each snapshot that reaches the connection.
+    it('fields named user and value, isNull, not(isNull) and inArray: the server sends the rows that TanStack DB keeps', async () => {
+        const run = await wordsOnBoth()
+        const wheres: [string, WordWhere, string[]][] = [
+            ['both fields', (word) => and(eq(word.user, 'ann'), eq(word.value, 'x')), ['w1']],
+            ['isNull', (word) => isNull(word.value), ['w2', 'w4']],
+            ['not(isNull)', (word) => not(isNull(word.value)), ['w1', 'w3', 'w5', 'w6']],
+            ['inArray', (word) => inArray(word.value, ['x', 'y']), ['w1', 'w3', 'w5']],
+            ['the field user', (word) => or(eq(word.user, 'bea'), isNull(word.user)), ['w3', 'w4', 'w5']],
+        ]
+        for (const [name, where, expected] of wheres) {
+            const { kept, fromServer, shown } = await run(where)
+            expect(kept, name).toEqual(wordIds(expected))
+            expect(fromServer, name).toEqual(kept)
+            expect(shown, name).toEqual(kept)
+        }
+    })
+
+    // A known limit, asserted as it is today. The server uses two-valued logic (a comparison with null is false, and
+    // `not` of false is true; `null` in an `_in` list matches a null field), and TanStack DB follows SQL (a comparison
+    // with null is unknown, and `not` of unknown is unknown). On a field that is null the server sends more rows than
+    // TanStack DB keeps, never fewer, and the live query shows TanStack DB's set. Which side changes is the owner's
+    // decision (spec section 20); this test changes no meaning.
+    it('known limit: on a null field, a not, an inArray with null, an eq with null and an eq of two fields: the server sends more rows, and the query shows TanStack DB\'s set', async () => {
+        const run = await wordsOnBoth()
+        const wheres: [string, WordWhere, string[], string[]][] = [
+            ['not(eq(f, v))', (word) => not(eq(word.value, 'x')), ['w5', 'w6'], ['w2', 'w4', 'w5', 'w6']],
+            ['inArray(f, [v, null])', (word) => inArray(word.value, ['x', null]), ['w1', 'w3'], ['w1', 'w2', 'w3', 'w4']],
+            ['not(inArray(f, [..]))', (word) => not(inArray(word.value, ['x', 'y'])), ['w6'], ['w2', 'w4', 'w6']],
+            // A variable that is null at run time (`eq(row.parent, selectedId)`) is this case too.
+            ['eq(f, null)', (word) => eq(word.value, null), [], ['w2', 'w4']],
+            ['not(eq(f, null))', (word) => not(eq(word.value, null)), [], ['w1', 'w3', 'w5', 'w6']],
+            ['eq(f, g), both null', (word) => eq(word.user, word.value), [], ['w4']],
+            ['not(gt(f, v))', (word) => not(gt(word.value, 'x')), ['w1', 'w3', 'w6'], ['w1', 'w2', 'w3', 'w4', 'w6']],
+            ['not(and(..)) with an unknown part', (word) => not(and(eq(word.user, 'ann'), eq(word.value, 'x'))), ['w5', 'w6'], ['w2', 'w3', 'w4', 'w5', 'w6']],
+            ['not(or(..)) with an unknown part', (word) => not(or(eq(word.user, 'bea'), eq(word.value, 'x'))), ['w6'], ['w2', 'w4', 'w6']],
+        ]
+        for (const [name, where, tanstack, server] of wheres) {
+            const { kept, fromServer, shown } = await run(where)
+            expect(kept, name).toEqual(wordIds(tanstack))
+            expect(shown, name).toEqual(wordIds(tanstack))
+            expect(fromServer, name).toEqual(wordIds(server))
+        }
+    })
+
+    // A comparison of two literals in a filter folds by the server's rules (true: `{}`, false: `{ _or: [] }`).
+    it('a live query with a comparison of two literals gets the rows of its other condition, or none', async () => {
+        const alice = notesFor('alice')
+        await everything(alice).preload()
+        await alice.insert({ ...newNote('n1', 'alice', 'Public'), private: false }).when('settled')
+        await alice.insert({ ...newNote('n2', 'alice', 'Secret'), private: true }).when('settled')
+        const isAdmin = true
+        const cases: [string, (note: { private: never; title: never }) => IR.BasicExpression<boolean>, string[]][] = [
+            ['and with true', (note) => and(eq(note.private, false), eq(isAdmin, true)), ['n1']],
+            ['and with false', (note) => and(eq(note.private, false), eq(true, false)), []],
+            ['or with false', (note) => or(eq(note.private, false), eq(true, false)), ['n1']],
+            ['or with true', (note) => or(eq(note.private, false), eq(1, 1)), ['n1', 'n2']],
+        ]
+        for (const [name, where, expected] of cases) {
+            const view = createLiveQueryCollection((q) => q.from({ note: notesFor('alice') }).where(({ note }) => where(note as never)))
+            await view.preload()
+            expect(ids(view.toArray), name).toEqual(wordIds(expected))
+        }
     })
 
     it('a filtered view drops a row that leaves the filter while an unfiltered view keeps it', async () => {
@@ -590,6 +715,75 @@ describe('translateWhere', () => {
         const hundred = Array.from({ length: 100 }, (_, i) => i)
         expect(translateWhere(new IR.Func('in', [field('title'), new IR.Value(hundred)]))).toEqual({ in: [{ field: 'title' }, hundred.map((value) => ({ value }))] })
     })
+
+    it('translates not of an eq with null as ne, and keeps any other not', () => {
+        const isNullOf = (name: string) => new IR.Func('isNull', [field(name)])
+        expect(translateWhere(new IR.Func('not', [isNullOf('title')]))).toEqual({ ne: [{ field: 'title' }, { value: null }] })
+        expect(translateWhere(new IR.Func('not', [new IR.Func('isUndefined', [field('title')])]))).toEqual({ ne: [{ field: 'title' }, { value: null }] })
+        expect(translateWhere(new IR.Func('not', [new IR.Func('eq', [new IR.Value(null), field('title')])]))).toEqual({ ne: [{ value: null }, { field: 'title' }] })
+        expect(translateWhere(new IR.Func('not', [new IR.Func('eq', [field('title'), new IR.Value('x')])]))).toEqual({ not: { eq: [{ field: 'title' }, { value: 'x' }] } })
+        expect(translateWhere(new IR.Func('not', [new IR.Func('or', [isNullOf('title'), isNullOf('owner')])]))).toEqual({
+            not: { or: [{ eq: [{ field: 'title' }, { value: null }] }, { eq: [{ field: 'owner' }, { value: null }] }] },
+        })
+    })
+
+    it('folds a comparison of two literals and an ordering with null by the rules of the server: true is and of none, false is or of none', () => {
+        expect(translateWhere(new IR.Func('eq', [new IR.Value(1), new IR.Value(1)]))).toEqual({ and: [] })
+        expect(translateWhere(new IR.Func('eq', [new IR.Value(true), new IR.Value(1)]))).toEqual({ and: [] })
+        expect(translateWhere(new IR.Func('not', [new IR.Func('eq', [new IR.Value('a'), new IR.Value('a')])]))).toEqual({ not: { and: [] } })
+        expect(translateWhere(new IR.Func('eq', [new IR.Value(null), new IR.Value(null)]))).toEqual({ and: [] })
+        expect(translateWhere(new IR.Func('gt', [new IR.Value('a'), new IR.Value(null)]))).toEqual({ or: [] })
+        expect(translateWhere(new IR.Func('gt', [field('title'), new IR.Value(null)]))).toEqual({ or: [] })
+        expect(translateWhere(new IR.Func('lte', [new IR.Value(null), field('title')]))).toEqual({ or: [] })
+        expect(translateWhere(new IR.Func('not', [new IR.Func('lt', [new IR.Value('\u{1F600}'), new IR.Value('\uFFFD')])]))).toEqual({ not: { or: [] } })
+    })
+
+    it('refuses what the JSON form of a filter cannot hold: a name that is not a field name, a number that is not finite', () => {
+        for (const where of [
+            new IR.Func('eq', [field('Title'), new IR.Value('x')]),
+            new IR.Func('eq', [field('$synced'), new IR.Value(true)]),
+            new IR.Func('eq', [field('title'), new IR.Value(Number.NaN)]),
+            new IR.Func('in', [field('title'), new IR.Value([Number.POSITIVE_INFINITY])]),
+        ]) {
+            expect(refused(where)?.code).toBe('unsupported_expression')
+        }
+        expect(refused(new IR.Func('eq', [field('Title'), new IR.Value('x')]))?.message).toMatch(/the field "Title"/)
+    })
+})
+
+describe('holds', () => {
+    const title = (value: Scalar | undefined): Record<string, Scalar> => (value === undefined ? {} : { title: value })
+    const field: Expr = { field: 'title' }
+
+    it('evaluates ne as the negation of eq, as the server does: ne with null is "is not null"', () => {
+        const notNull: Expr = { ne: [field, { value: null }] }
+        expect([title('a'), title(null), title(undefined)].map((row) => holds(notNull, row))).toEqual([true, false, false])
+        const notX: Expr = { ne: [field, { value: 'x' }] }
+        expect([title('y'), title('x'), title(null)].map((row) => holds(notX, row))).toEqual([true, false, true])
+    })
+
+    it('evaluates in, a null in the list matching a null field, and the folded and and or of none', () => {
+        const listed: Expr = { in: [field, [{ value: 'a' }, { value: null }]] }
+        expect([title('a'), title(null), title('b')].map((row) => holds(listed, row))).toEqual([true, true, false])
+        expect(holds({ and: [] }, title('a'))).toBe(true)
+        expect(holds({ or: [] }, title('a'))).toBe(false)
+        expect(holds({ not: { in: [field, [{ value: 'a' }]] } }, title('b'))).toBe(true)
+    })
+
+    it('orders text as the server does, by the bytes of UTF-8, not by the UTF-16 units of JavaScript', () => {
+        // U+1F600 is after U+FF5E by code point; its first UTF-16 unit (U+D83D) is before it.
+        const throughTilde: Expr = { lte: [field, { value: '\uFF5E' }] }
+        expect(holds(throughTilde, title('\u{1F600}'))).toBe(false)
+        expect(holds({ gt: [field, { value: '\uFF5E' }] }, title('\u{1F600}'))).toBe(true)
+        expect(holds(throughTilde, title('\uFF5E'))).toBe(true)
+    })
+
+    it('compares a boolean with a number as the server does: a boolean is the number 0 or 1', () => {
+        const flag: Expr = { field: 'flag' }
+        expect(holds({ eq: [flag, { value: 1 }] }, { flag: true })).toBe(true)
+        expect(holds({ lt: [flag, { value: 1 }] }, { flag: false })).toBe(true)
+        expect(holds({ in: [flag, [{ value: 0 }]] }, { flag: false })).toBe(true)
+    })
 })
 
 // Builders of the IR that core gives `loadSubset` (tests/facts.test.ts records the real loads).
@@ -769,7 +963,7 @@ describe('ordered loads on a fake socket', () => {
         const result = ferrobaseCollection({ connection, package: 'notes', collection: schema.notes }).sync.sync(params)
         if (typeof result !== 'object' || result === null || !result.loadSubset || !result.unloadSubset) throw new Error('the adapter returns no loadSubset')
         const { loadSubset, unloadSubset } = result
-        const subs = () => socket.frames().filter((frame) => frame.t === 'sub') as unknown as { id: string; where: Expr | null; orderBy?: unknown; limit?: number; until?: unknown }[]
+        const subs = () => socket.frames().filter((frame) => frame.t === 'sub') as unknown as { id: string; where: Condition | null; orderBy?: unknown; limit?: number; until?: unknown }[]
         const unsubs = () => socket.frames().filter((frame) => frame.t === 'unsub').map((frame) => frame.id)
         const load = (load: LoadSubsetOptions) => {
             const outcome = loadSubset(load)
@@ -807,9 +1001,9 @@ describe('ordered loads on a fake socket', () => {
         const a = adapter()
         await liveWindow(a, window5(), 'e')
         void a.load(tie('f'))
-        expect(a.subs().at(-1)?.where).toEqual({ eq: [{ field: 'title' }, { value: 'f' }] })
+        expect(a.subs().at(-1)?.where).toEqual({ title: { _eq: 'f' } })
         void a.load(tie('c', fn('eq', ref('private'), val(false))))
-        expect(a.subs().at(-1)?.where).toEqual({ and: [{ eq: [{ field: 'private' }, { value: false }] }, { eq: [{ field: 'title' }, { value: 'c' }] }] })
+        expect(a.subs().at(-1)?.where).toEqual({ _and: [{ private: { _eq: false } }, { title: { _eq: 'c' } }] })
         void a.load({ where: fn('eq', ref('owner'), val(testId('alice'))) })
         expect(a.subs()).toHaveLength(4)
     })
@@ -818,7 +1012,7 @@ describe('ordered loads on a fake socket', () => {
         const a = adapter()
         const cursor = { whereFrom: fn('gt', ref('title'), val('g')), whereCurrent: fn('eq', ref('title'), val('g')) }
         const sub = await liveWindow(a, { orderBy: [term('title', 'asc', 'first', 'lexical')], limit: 5, offset: 5, cursor }, 'l')
-        expect(sub.where).toEqual({ gt: [{ field: 'title' }, { value: 'g' }] })
+        expect(sub.where).toEqual({ title: { _gt: 'g' } })
         expect(sub.limit).toBe(5)
         await a.load(tie('l'))
         await a.load(tie('h'))
@@ -841,6 +1035,14 @@ describe('ordered loads on a fake socket', () => {
         expect(b.subs()).toHaveLength(1)
         void b.load(tie('o'))
         expect(b.subs()).toHaveLength(2)
+    })
+
+    it('a tie load after the end of the window in the server\'s text order sends its own sub, though JavaScript\'s order puts it before the end', async () => {
+        const a = adapter()
+        await liveWindow(a, window5(), '\uFF5E')
+        void a.load(tie('\u{1F600}'))
+        expect(a.subs().at(-1)?.where).toEqual({ title: { _eq: '\u{1F600}' } })
+        expect(a.subs()).toHaveLength(2)
     })
 
     it('a tie load resolves when the window\'s first snapshot has applied, not before', async () => {
@@ -969,7 +1171,7 @@ describe('ordered loads on a fake socket', () => {
                     .limit(5)
             )
         const titlesOf = (live: ReturnType<typeof window5>) => live.toArray.map((row) => row.title).join(' ')
-        const subs = () => socket.frames().filter((frame) => frame.t === 'sub') as unknown as { id: string; where: Expr | null; limit?: number }[]
+        const subs = () => socket.frames().filter((frame) => frame.t === 'sub') as unknown as { id: string; where: Condition | null; limit?: number }[]
         const first = window5()
         const second = window5()
         const loading = Promise.all([first.preload(), second.preload()])
@@ -990,7 +1192,7 @@ describe('ordered loads on a fake socket', () => {
         // The third query joins the old window (its 4 rows), and core asks for the missing row after its end.
         await waitFor(() => subs().length === 4, 'the cursor sub of the third query')
         const cursor = subs()[3]
-        expect(cursor?.where).toEqual({ gt: [{ field: 'title' }, { value: 'e' }] })
+        expect(cursor?.where).toEqual({ title: { _gt: 'e' } })
         expect(cursor?.limit).toBe(1)
         socket.receive({ t: 'snapshot', sub: cursor?.id, rows: [titleRow('n-f', 'f')], seq: 2, until: { value: 'f' } })
         await waitFor(() => titlesOf(third) === 'a b d e f', `the third query to show "a b d e f" (it shows "${titlesOf(third)}")`)
@@ -1033,7 +1235,7 @@ describe('ordered loads on a fake socket', () => {
             const result = ferrobaseCollection({ connection, package: 'notes', collection: schema.notes }).sync.sync(params)
             if (typeof result !== 'object' || result === null || !result.loadSubset || !result.unloadSubset) throw new Error('the adapter returns no loadSubset')
             const { loadSubset, unloadSubset } = result
-            const subsOn = (index: number) => socket(index).frames().filter((frame) => frame.t === 'sub') as unknown as { id: string; where: Expr | null; limit?: number; until?: unknown; since?: number }[]
+            const subsOn = (index: number) => socket(index).frames().filter((frame) => frame.t === 'sub') as unknown as { id: string; where: Condition | null; limit?: number; until?: unknown; since?: number }[]
             const load = (options: LoadSubsetOptions) => {
                 const outcome = loadSubset(options)
                 if (outcome === true) throw new Error('loadSubset returned true')

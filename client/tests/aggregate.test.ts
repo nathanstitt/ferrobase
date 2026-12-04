@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'v
 import schema from '../../example/packages/notes/schema.ts'
 import { type Proxy, startProxy } from '../../e2e/proxy.ts'
 import { type AggregateGroup, type Connection, compileFilter, connect, type Expr, ferrobaseAggregate, FerrobaseError, RECONNECT_DELAYS_MS } from '../src/index.ts'
-import { and, core, eq, exists, gt, inList, isNull, lt, lte, ne, not, or, user } from '../src/schema.ts'
+import { and, collection, core, defineSchema, eq, exists, gt, gte, inList, isNull, lt, lte, ne, not, or, text, user } from '../src/schema.ts'
 import { type FakeSocket, fakeSockets, ready } from './fake-socket.ts'
 import kinds from './fixtures/kinds/schema.ts'
 import { note, testId, waitFor } from './helpers.ts'
@@ -71,6 +71,24 @@ describe('compileFilter', () => {
         expect(() => compile((n) => exists(core.users, (u) => eq(u.id, n.owner)))).toThrow(/exists/)
     })
 
+    it('refuses a tree with no JSON form with unsupported_expression, and folds two literals', () => {
+        // The builder does not check field names; the JSON form of a filter has none that is not [a-z][a-z0-9_]*.
+        const odd = defineSchema({ odd: collection({ fields: { Title: text() } }) })
+        expect(() => compileFilter(odd.odd, (row) => eq(row.Title, 'x'))).toThrow(expect.toSatisfy(isUnsupported))
+        expect(() => compileFilter(odd.odd, (row) => eq(row.Title, 'x'))).toThrow(/no JSON form \(the tree is not valid\)/)
+        // A comparison of two literals folds, by the server's rules: true is an empty and, false an empty or.
+        expect(compile((n) => and(eq(n.private, false), eq(1, 1), gt(1, 2)))).toEqual({ and: [{ eq: [{ field: 'private' }, { value: false }] }, { and: [] }, { or: [] }] })
+        // An ordering with a null literal is false, as the live query's adapter folds it: with a second literal
+        // and with a field.
+        expect(compile(() => lt(null as never, 1))).toEqual({ or: [] })
+        expect(compile(() => gte(null as never, null as never))).toEqual({ or: [] })
+        expect(compile((n) => or(eq(n.private, false), gt(n.title, null as never), lte(null as never, n.title)))).toEqual({
+            or: [{ eq: [{ field: 'private' }, { value: false }] }, { or: [] }, { or: [] }],
+        })
+        // A null with eq and ne is "is null" and "is not null", not a fold.
+        expect(compile((n) => ne(n.title, null))).toEqual({ ne: [{ field: 'title' }, { value: null }] })
+    })
+
     it('refuses what the server refuses, with invalid_expression', () => {
         // An unknown field names the fields of the collection.
         expect(() => compile((n) => eq((n as unknown as { nope: never }).nope, 1))).toThrow(expect.toSatisfy(isInvalid))
@@ -78,15 +96,31 @@ describe('compileFilter', () => {
         // A json field is not comparable (the types refuse it too).
         expect(() => compileFilter(kinds.things, (t) => eq(t.data as never, 1))).toThrow(expect.toSatisfy(isInvalid))
         expect(() => compileFilter(kinds.things, (t) => eq(t.data as never, 1))).toThrow(/json field "data"/)
-        // An ordering operator on a bool, enum or relation field, or with null.
+        // An ordering operator on a bool, enum or relation field.
         expect(() => compile((n) => lt(n.private as never, 1))).toThrow(expect.toSatisfy(isInvalid))
         expect(() => compile((n) => lt(n.owner as never, 'a'))).toThrow(/relation field "owner"/)
-        expect(() => compile((n) => gt(n.title, null as never))).toThrow(/null/)
+        expect(() => compile((n) => lt(n.owner as never, null as never))).toThrow(/relation field "owner"/)
         // A tree that the builder did not make.
         expect(() => compile(() => ({ eq: [{ field: 'private' }, { value: false }] }) as never)).toThrow(expect.toSatisfy(isInvalid))
         // More than 256 nodes: the server's limit.
         expect(() => compile((n) => and(...Array.from({ length: 130 }, () => eq(n.private, false))))).toThrow(expect.toSatisfy(isInvalid))
         expect(() => compile((n) => and(...Array.from({ length: 85 }, () => eq(n.private, false))))).not.toThrow()
+        // A hole that a changed expression puts in a list of the tree is a part that is not an expression.
+        const holed = (make: (n: Parameters<Parameters<typeof compile>[0]>[0]) => ReturnType<typeof eq>, list: (expr: unknown) => unknown[]) => () =>
+            compile((n) => {
+                const expr = make(n)
+                delete list(expr)[0]
+                return expr
+            })
+        for (const where of [
+            holed((n) => and(eq(n.private, false), eq(n.title, 'a')), (expr) => (expr as { and: unknown[] }).and),
+            holed((n) => or(eq(n.private, false), eq(n.title, 'a')), (expr) => (expr as { or: unknown[] }).or),
+            holed((n) => inList(n.owner, [ALICE, BOB]), (expr) => (expr as { in: [unknown, unknown[]] }).in[1]),
+            holed((n) => eq(n.private, false), (expr) => (expr as { eq: unknown[] }).eq),
+        ]) {
+            expect(where).toThrow(expect.toSatisfy(isInvalid))
+            expect(where).toThrow(/the filter has a part that is not an expression/)
+        }
         // 100 literals in an inList are the most; the builder refuses 101.
         expect(compile((n) => inList(n.owner, Array.from({ length: 100 }, (_, index) => testId(`u${index}`))))).toMatchObject({ in: [{ field: 'owner' }, { length: 100 }] })
     })
@@ -172,7 +206,7 @@ describe('ferrobaseAggregate on a fake socket', () => {
                 t: 'agg',
                 id: aggs(socket(0))[0]?.id,
                 collection: 'notes/notes',
-                where: { eq: [{ field: 'private' }, { value: false }] },
+                where: { private: { _eq: false } },
                 groupBy: ['owner'],
                 measures: [
                     { fn: 'count', as: 'notes' },
@@ -848,6 +882,19 @@ describe('ferrobaseAggregate against the real server', () => {
         await bob.write([{ op: 'delete', collection: 'notes/notes', id: testId('n3') }])
         await waitFor(() => notes() === 0, 'the count to go back to 0')
         expect(publicCount.size).toBe(1)
+    })
+
+    it('a where with a comparison of two literals folds: true counts the rows of the other condition, false counts none', async () => {
+        const alice = open('alice')
+        await alice.write([...insertNote('n1', 'alice'), ...insertNote('n2', 'alice', { private: true }), ...insertNote('n3', 'alice')])
+        const counted = (where: Parameters<typeof compileFilter<typeof schema.notes>>[1]) =>
+            createCollection(ferrobaseAggregate({ connection: alice, package: 'notes', collection: schema.notes, where, measures: [{ fn: 'count', as: 'notes' }] }))
+        const withTrue = counted((n) => and(eq(n.private, false), eq(true, true)))
+        const withFalse = counted((n) => and(eq(n.private, false), eq(true, false)))
+        await withTrue.preload()
+        await withFalse.preload()
+        expect(withTrue.toArray.map(plain)).toEqual([{ key: '[]', notes: 2 }])
+        expect(withFalse.toArray.map(plain)).toEqual([{ key: '[]', notes: 0 }])
     })
 
     it('groups by owner with a count and the last title: a group appears, changes, and leaves with its last row', async () => {

@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 /// writes, and the read rule of `notes` OR an `exists`: a `members` row whose `project` is the row's owner
 /// and whose `user` is the reader (the owner shares the private rows), so it is dependent.
 const SCHEMA: &str = r#"{
-    "formatVersion": 2,
+    "formatVersion": 3,
     "collections": {
         "notes": {
             "fields": {
@@ -30,20 +30,20 @@ const SCHEMA: &str = r#"{
                 "done": { "type": "bool", "required": false },
                 "owner": { "type": "text", "required": true },
                 "private": { "type": "bool", "required": true },
-                "secret": { "type": "int", "required": false, "read": { "eq": [{ "field": "owner" }, { "user": "id" }] } },
-                "grade": { "type": "int", "required": false, "read": { "eq": [{ "user": "role" }, { "value": "admin" }] } },
+                "secret": { "type": "int", "required": false, "read": { "owner": { "_eq": { "_user": "id" } } } },
+                "grade": { "type": "int", "required": false, "read": { "_user": { "role": { "_eq": "admin" } } } },
                 "data": { "type": "json", "required": false }
             },
             "indexes": [],
             "rules": {
-                "read": { "or": [{ "eq": [{ "field": "private" }, { "value": false }] }, { "eq": [{ "field": "owner" }, { "user": "id" }] }] },
-                "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] }
+                "read": { "_or": [{ "private": { "_eq": false } }, { "owner": { "_eq": { "_user": "id" } } }] },
+                "create": {}, "update": {}, "delete": {}
             }
         },
         "members": {
             "fields": { "project": { "type": "text", "required": true }, "user": { "type": "text", "required": true } },
             "indexes": [],
-            "rules": { "read": { "eq": [{ "field": "user" }, { "user": "id" }] }, "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] } }
+            "rules": { "read": { "user": { "_eq": { "_user": "id" } } }, "create": {}, "update": {}, "delete": {} }
         },
         "twins": {
             "fields": {
@@ -51,16 +51,12 @@ const SCHEMA: &str = r#"{
                 "rank": { "type": "int", "required": false },
                 "owner": { "type": "text", "required": true },
                 "private": { "type": "bool", "required": true },
-                "secret": { "type": "int", "required": false, "read": { "eq": [{ "field": "owner" }, { "user": "id" }] } }
+                "secret": { "type": "int", "required": false, "read": { "owner": { "_eq": { "_user": "id" } } } }
             },
             "indexes": [],
             "rules": {
-                "read": { "or": [
-                    { "eq": [{ "field": "private" }, { "value": false }] },
-                    { "eq": [{ "field": "owner" }, { "user": "id" }] },
-                    { "exists": { "collection": "members", "where": [[{ "other": "project" }, { "field": "owner" }], [{ "other": "user" }, { "user": "id" }]] } }
-                ] },
-                "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] }
+                "read": { "_or": [{ "private": { "_eq": false } }, { "owner": { "_eq": { "_user": "id" } } }, { "_exists": { "_collection": "members", "_on": { "project": { "_field": "owner" }, "user": { "_user": "id" } } } }] },
+                "create": {}, "update": {}, "delete": {}
             }
         },
         "tasks": {
@@ -72,8 +68,8 @@ const SCHEMA: &str = r#"{
             },
             "indexes": [],
             "rules": {
-                "read": { "exists": { "collection": "members", "where": [[{ "other": "project" }, { "field": "project" }], [{ "other": "user" }, { "user": "id" }]] } },
-                "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] }
+                "read": { "_exists": { "_collection": "members", "_on": { "project": { "_field": "project" }, "user": { "_user": "id" } } } },
+                "create": {}, "update": {}, "delete": {}
             }
         }
     }
@@ -227,7 +223,7 @@ async fn a_row_leaves_the_window_when_it_stops_matching_the_filter_or_the_read_r
     write(&server, json!([note(&test_id("n1"), json!("a"), 1), note(&test_id("n2"), json!("b"), 2), note(&test_id("n3"), json!("c"), 3)]));
     let bob = user(&test_id("bob"));
     let mut client = Client::connect(server.port, &test_id("bob")).await;
-    let filter = json!({"ne": [{"field": "rank"}, {"value": 99}]});
+    let filter = json!({"rank": {"_neq": 99}});
     let snapshot = sub(&mut client, "w", NOTES, json!({"where": filter, "orderBy": asc_last("title"), "limit": 2})).await;
     assert_eq!(
         snapshot,
@@ -570,10 +566,10 @@ async fn the_subscriptions_of_a_connection_hold_at_most_the_connection_rows_and_
     assert_eq!(dependent["rows"].as_array().map(Vec::len), Some(MAX_SNAPSHOT_ROWS));
     // 100 000 rows are held: one row more is refused, and nothing is kept.
     let message = "the subscriptions of a connection hold at most 100000 snapshot rows; send unsub for one first";
-    let small = json!({"orderBy": asc_last("title"), "limit": 1, "where": {"eq": [{"field": "id"}, {"value": test_id("m00000")}]}});
+    let small = json!({"orderBy": asc_last("title"), "limit": 1, "where": {"id": {"_eq": test_id("m00000")}}});
     assert_eq!(sub(&mut client, "x", NOTES, small.clone()).await, refused("x", "too_many_rows", message));
     // At the limit, a sub is refused before its query runs: also one whose snapshot has no row.
-    let none = json!({"where": {"eq": [{"field": "id"}, {"value": test_id("nothing")}]}});
+    let none = json!({"where": {"id": {"_eq": test_id("nothing")}}});
     assert_eq!(sub(&mut client, "empty", NOTES, none).await, refused("empty", "too_many_rows", message));
     // A dependent subscription that grows past the snapshot limit ends, and frees its count.
     let seq = write(&server, json!([task(&test_id("t99999"), &test_id("p1"), "t")]));
@@ -697,9 +693,9 @@ fn case() -> impl Strategy<Value = Case> {
     let end = prop_oneof![(1usize..5).prop_map(End::Limit), proptest::option::of(0usize..4).prop_map(End::Until)];
     let filter = prop_oneof![
         Just(Value::Null),
-        Just(json!({"eq": [{"field": "private"}, {"value": false}]})),
-        Just(json!({"ne": [{"field": "owner"}, {"value": test_id("bob")}]})),
-        Just(json!({"ne": [{"field": "title"}, {"value": "b"}]})),
+        Just(json!({"private": {"_eq": false}})),
+        Just(json!({"owner": {"_neq": test_id("bob")}})),
+        Just(json!({"title": {"_neq": "b"}})),
     ];
     (
         prop_oneof![Just(NOTES), Just(TWINS)],

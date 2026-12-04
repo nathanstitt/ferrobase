@@ -19,12 +19,12 @@ mod support;
 /// user. A row is readable when `e` is not `draft`, or by its owner. `notes` is dependent: a note is
 /// readable by a member of its project.
 const SCHEMA: &str = r#"{
-    "formatVersion": 2,
+    "formatVersion": 3,
     "collections": {
         "parents": {
             "fields": {},
             "indexes": [],
-            "rules": { "read": { "and": [] }, "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] } }
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
         },
         "things": {
             "fields": {
@@ -37,19 +37,19 @@ const SCHEMA: &str = r#"{
                 "p": { "type": "relation", "target": "parents", "onDelete": "restrict", "required": false },
                 "j": { "type": "json", "required": false },
                 "owner": { "type": "text", "required": true },
-                "h": { "type": "int", "required": false, "read": { "eq": [{ "field": "owner" }, { "user": "id" }] } },
-                "open": { "type": "int", "required": false, "read": { "and": [] } }
+                "h": { "type": "int", "required": false, "read": { "owner": { "_eq": { "_user": "id" } } } },
+                "open": { "type": "int", "required": false, "read": {} }
             },
             "indexes": [],
             "rules": {
-                "read": { "or": [{ "ne": [{ "field": "e" }, { "value": "draft" }] }, { "eq": [{ "field": "owner" }, { "user": "id" }] }] },
-                "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] }
+                "read": { "_or": [{ "e": { "_neq": "draft" } }, { "owner": { "_eq": { "_user": "id" } } }] },
+                "create": {}, "update": {}, "delete": {}
             }
         },
         "projects": {
             "fields": {},
             "indexes": [],
-            "rules": { "read": { "and": [] }, "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] } }
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
         },
         "members": {
             "fields": {
@@ -58,8 +58,8 @@ const SCHEMA: &str = r#"{
             },
             "indexes": [],
             "rules": {
-                "read": { "eq": [{ "field": "user" }, { "user": "id" }] },
-                "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] }
+                "read": { "user": { "_eq": { "_user": "id" } } },
+                "create": {}, "update": {}, "delete": {}
             }
         },
         "notes": {
@@ -69,8 +69,8 @@ const SCHEMA: &str = r#"{
             },
             "indexes": [],
             "rules": {
-                "read": { "exists": { "collection": "members", "where": [[{ "other": "project" }, { "field": "project" }], [{ "other": "user" }, { "user": "id" }]] } },
-                "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] }
+                "read": { "_exists": { "_collection": "members", "_on": { "project": { "_field": "project" }, "user": { "_user": "id" } } } },
+                "create": {}, "update": {}, "delete": {}
             }
         }
     }
@@ -321,7 +321,7 @@ fn an_unknown_collection_and_a_refused_filter_are_errors_of_the_query() {
     let db = open(dir.path());
     let unknown = db.query_aggregate(&alice(), &name("nope"), None, &query(&[], vec![count()])).unwrap_err();
     assert_eq!(unknown.code(), "unknown_collection");
-    let bad = aggregate(&db, &alice(), Some(&expr(r#"{"eq": [{"field": "zz"}, {"value": 1}]}"#)), &query(&[], vec![count()])).unwrap_err();
+    let bad = aggregate(&db, &alice(), Some(&expr(r#"{"zz": {"_eq": 1}}"#)), &query(&[], vec![count()])).unwrap_err();
     assert_eq!(bad.code(), "invalid_expression");
 }
 
@@ -457,7 +457,7 @@ fn min_and_max_of_a_bool_are_bools_and_bool_groups_order_false_first() {
     let measures = vec![measure(AggregateFn::Min, Some("b"), "min"), measure(AggregateFn::Max, Some("b"), "max")];
     let all = aggregate(&db, &alice(), None, &query(&[], measures.clone())).unwrap();
     assert_eq!(all.groups, vec![group(vec![], vec![("min", Scalar::Bool(false)), ("max", Scalar::Bool(true))])]);
-    let only_true = aggregate(&db, &alice(), Some(&expr(r#"{"eq": [{"field": "b"}, {"value": true}]}"#)), &query(&[], measures)).unwrap();
+    let only_true = aggregate(&db, &alice(), Some(&expr(r#"{"b": {"_eq": true}}"#)), &query(&[], measures)).unwrap();
     assert_eq!(only_true.groups, vec![group(vec![], vec![("min", Scalar::Bool(true)), ("max", Scalar::Bool(true))])]);
     let grouped = aggregate(&db, &alice(), None, &query(&["b"], vec![count()])).unwrap();
     assert_eq!(
@@ -585,7 +585,7 @@ fn an_answer_over_the_byte_cap_is_refused() {
     assert_eq!(refused.code(), "too_many_groups");
     assert!(refused.to_string().contains("too large"), "{refused}");
     // Ten of them (about 600 000 bytes) are under the cap.
-    let below_r10 = format!(r#"{{"lt": [{{"field": "id"}}, {{"value": "{}"}}]}}"#, test_id("r10"));
+    let below_r10 = format!(r#"{{"id": {{"_lt": "{}"}}}}"#, test_id("r10"));
     let fewer = aggregate(&db, &alice(), Some(&expr(&below_r10)), &request).unwrap();
     assert_eq!(fewer.groups.len(), 10);
 }
@@ -601,7 +601,7 @@ fn more_than_max_groups_is_too_many_groups() {
     let refused = aggregate(&db, &alice(), None, &request).unwrap_err();
     assert_eq!(refused, QueryError::TooManyGroups { limit: 1_000 });
     assert_eq!(refused.code(), "too_many_groups");
-    let fewer = aggregate(&db, &alice(), Some(&expr(r#"{"gt": [{"field": "n"}, {"value": 0}]}"#)), &request).unwrap();
+    let fewer = aggregate(&db, &alice(), Some(&expr(r#"{"n": {"_gt": 0}}"#)), &request).unwrap();
     assert_eq!(fewer.groups.len(), MAX_GROUPS);
     assert_eq!(fewer.groups[0].key, vec![Scalar::Int(1)]);
     assert_eq!(fewer.groups[MAX_GROUPS - 1].key, vec![Scalar::Int(1_000)]);
@@ -621,8 +621,8 @@ fn a_filter_on_a_field_with_a_read_rule_sees_null_where_it_is_hidden() {
         ],
     );
     let request = query(&[], vec![count(), measure(AggregateFn::Sum, Some("n"), "sum")]);
-    let is_five = expr(r#"{"eq": [{"field": "h"}, {"value": 5}]}"#);
-    let is_null = expr(r#"{"eq": [{"field": "h"}, {"value": null}]}"#);
+    let is_five = expr(r#"{"h": {"_eq": 5}}"#);
+    let is_null = expr(r#"{"h": {"_is_null": true}}"#);
     let values = |who: &User, filter: &Expr| aggregate(&db, who, Some(filter), &request).unwrap().groups[0].values.clone();
     let expect = |count: i64, sum: Option<i64>| -> BTreeMap<String, Scalar> {
         [("count".to_string(), Scalar::Int(count)), ("sum".to_string(), sum.map_or(Scalar::Null, Scalar::Int))].into()

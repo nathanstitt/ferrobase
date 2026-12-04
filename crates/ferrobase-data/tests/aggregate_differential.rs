@@ -39,12 +39,12 @@ mod support;
 use aggregate_model::{model, same};
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 2,
+    "formatVersion": 3,
     "collections": {
         "parents": {
             "fields": {},
             "indexes": [],
-            "rules": { "read": { "and": [] }, "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] } }
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
         },
         "things": {
             "fields": {
@@ -56,12 +56,12 @@ const SCHEMA: &str = r#"{
                 "e": { "type": "enum", "values": ["a", "B", "draft", "é"], "required": false },
                 "p": { "type": "relation", "target": "parents", "onDelete": "restrict", "required": false },
                 "owner": { "type": "text", "required": true },
-                "h": { "type": "int", "required": false, "read": { "eq": [{ "field": "owner" }, { "user": "id" }] } }
+                "h": { "type": "int", "required": false, "read": { "owner": { "_eq": { "_user": "id" } } } }
             },
             "indexes": [],
             "rules": {
-                "read": { "or": [{ "ne": [{ "field": "e" }, { "value": "draft" }] }, { "eq": [{ "field": "owner" }, { "user": "id" }] }] },
-                "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] }
+                "read": { "_or": [{ "e": { "_neq": "draft" } }, { "owner": { "_eq": { "_user": "id" } } }] },
+                "create": {}, "update": {}, "delete": {}
             }
         }
     }
@@ -220,12 +220,12 @@ fn filter() -> impl Strategy<Value = Option<Expr>> {
     let json = |text: &str| -> Option<Expr> { Some(serde_json::from_str(text).unwrap()) };
     proptest::sample::select(vec![
         None,
-        json(r#"{"ne": [{"field": "t"}, {"value": "a"}]}"#),
-        json(r#"{"eq": [{"field": "h"}, {"value": null}]}"#),
-        json(r#"{"gte": [{"field": "h"}, {"value": 0}]}"#),
-        json(r#"{"gte": [{"field": "n"}, {"value": 0}]}"#),
-        json(r#"{"in": [{"field": "e"}, [{"value": "a"}, {"value": "B"}, {"value": null}]]}"#),
-        json(r#"{"or": [{"eq": [{"field": "b"}, {"value": true}]}, {"lt": [{"field": "h"}, {"value": 1}]}]}"#),
+        json(r#"{"t": {"_neq": "a"}}"#),
+        json(r#"{"h": {"_is_null": true}}"#),
+        json(r#"{"h": {"_gte": 0}}"#),
+        json(r#"{"n": {"_gte": 0}}"#),
+        json(r#"{"e": {"_in": ["a", "B", null]}}"#),
+        json(r#"{"_or": [{"b": {"_eq": true}}, {"h": {"_lt": 1}}]}"#),
     ])
 }
 

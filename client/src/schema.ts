@@ -6,14 +6,16 @@
 // So this module is pure ES2023: it imports no Node module and reads no clock or random number.
 
 import { type Expr, FerrobaseError, type Scalar } from './protocol.ts'
+import { type ComparisonOperator, foldComparison } from './fold.ts'
+import { type Condition, ruleToWire, toWire } from './wire.ts'
 
 // ---- The compiled schema (the JSON) ----
 
 export type OnDelete = 'restrict' | 'cascade' | 'setNull'
 
 /**
- * A rule tree as the server reads it: the shared `Expr` (`in` included), and `exists` with the operand
- * `{ other }` of its pairs. A field rule never has `exists`.
+ * The client's tree of a rule: the shared `Expr` (`in` included), and `exists` with the operand `{ other }` of
+ * its pairs. A field rule never has `exists`. The compiled schema holds its JSON form (`ruleToWire`, wire.ts).
  */
 export type RuleExpr =
     | { field: string }
@@ -32,21 +34,23 @@ export type RuleExpr =
     | { not: RuleExpr }
     | { exists: { collection: string; where: [RuleExpr, RuleExpr][] } }
 
+/** A field of the compiled schema. `read` and `write`, its field rules, are in the JSON form (spec section 5). */
 export type CompiledField =
-    | { type: 'text' | 'int' | 'real' | 'bool' | 'date' | 'json'; required: boolean; default?: unknown; read?: RuleExpr; write?: RuleExpr }
-    | { type: 'enum'; values: string[]; required: boolean; default?: unknown; read?: RuleExpr; write?: RuleExpr }
-    | { type: 'relation'; target: string; onDelete: OnDelete; required: boolean; default?: unknown; read?: RuleExpr; write?: RuleExpr }
+    | { type: 'text' | 'int' | 'real' | 'bool' | 'date' | 'json'; required: boolean; default?: unknown; read?: Condition; write?: Condition }
+    | { type: 'enum'; values: string[]; required: boolean; default?: unknown; read?: Condition; write?: Condition }
+    | { type: 'relation'; target: string; onDelete: OnDelete; required: boolean; default?: unknown; read?: Condition; write?: Condition }
 
 export interface CompiledIndex {
     fields: string[]
     unique: boolean
 }
 
+/** The row rules of a collection, in the JSON form; null for a rule that is not given (it denies). */
 export interface CompiledRules {
-    read: RuleExpr | null
-    create: RuleExpr | null
-    update: RuleExpr | null
-    delete: RuleExpr | null
+    read: Condition | null
+    create: Condition | null
+    update: Condition | null
+    delete: Condition | null
 }
 
 export interface CompiledCollection {
@@ -56,7 +60,7 @@ export interface CompiledCollection {
 }
 
 export interface CompiledSchema {
-    formatVersion: 2
+    formatVersion: 3
     collections: Record<string, CompiledCollection>
 }
 
@@ -153,23 +157,31 @@ function made(expr: RuleExpr): RuleExpr {
     return expr
 }
 
+/**
+ * The two operands of a comparison. Two literals are allowed here: a filter folds them (fold.ts), and a rule
+ * refuses them in `finishRule`.
+ */
+function sides(helper: string, a: Operand | OrderedOperand, b: Operand | OrderedOperand): [RuleExpr, RuleExpr] {
+    return [operand(helper, a), operand(helper, b)]
+}
+
 export function eq(a: Operand, b: Operand): RuleExpr {
-    return made({ eq: [operand('eq', a), operand('eq', b)] })
+    return made({ eq: sides('eq', a, b) })
 }
 export function ne(a: Operand, b: Operand): RuleExpr {
-    return made({ ne: [operand('ne', a), operand('ne', b)] })
+    return made({ ne: sides('ne', a, b) })
 }
 export function lt(a: OrderedOperand, b: OrderedOperand): RuleExpr {
-    return made({ lt: [operand('lt', a), operand('lt', b)] })
+    return made({ lt: sides('lt', a, b) })
 }
 export function lte(a: OrderedOperand, b: OrderedOperand): RuleExpr {
-    return made({ lte: [operand('lte', a), operand('lte', b)] })
+    return made({ lte: sides('lte', a, b) })
 }
 export function gt(a: OrderedOperand, b: OrderedOperand): RuleExpr {
-    return made({ gt: [operand('gt', a), operand('gt', b)] })
+    return made({ gt: sides('gt', a, b) })
 }
 export function gte(a: OrderedOperand, b: OrderedOperand): RuleExpr {
-    return made({ gte: [operand('gte', a), operand('gte', b)] })
+    return made({ gte: sides('gte', a, b) })
 }
 export function and(...exprs: RuleExpr[]): RuleExpr {
     return made({ and: exprs.map((expr) => expression('and', expr)) })
@@ -195,7 +207,8 @@ export function inList<V>(field: FieldRef<'ordered' | 'equality', V>, values: re
     if (values.length > IN_LIST_LIMIT) {
         throw new Error(`${inRule('inList')}the list has ${values.length} literals; at most ${IN_LIST_LIMIT} are allowed`)
     }
-    const list = values.map((value: unknown): RuleExpr => {
+    // `Array.from`, not `.map`: `.map` skips a hole, which JSON would write as null.
+    const list = Array.from(values, (value: unknown): RuleExpr => {
         if (!isLiteral(value)) {
             throw new Error(`${inRule('inList')}a literal must be a string, a finite number, a boolean or null; got ${describeValue(value)}`)
         }
@@ -499,7 +512,15 @@ function finishRule(walk: RuleWalk, expr: RuleExpr): RuleExpr {
     const fail = (problem: string): never => {
         throw new Error(`collection "${walk.collection}": the ${walk.rule} rule ${problem}`)
     }
+    // A made expression is not frozen, so a list of it can have a hole: `Array.from` sees it as undefined.
+    if (typeof expr !== 'object' || expr === null) {
+        return fail('has a part that is not an expression')
+    }
+    const each = (list: readonly RuleExpr[]) => Array.from(list, (item) => finishRule(walk, item))
     const checkField = (item: RuleExpr, operator: string) => {
+        if (typeof item !== 'object' || item === null) {
+            fail('has a part that is not an expression')
+        }
         if ('field' in item) {
             const type = walk.fields[item.field]?.type
             if (type === 'json') {
@@ -525,10 +546,10 @@ function finishRule(walk: RuleWalk, expr: RuleExpr): RuleExpr {
         return fail(`uses the field "${expr.other}" of the other collection of an exists outside that exists`)
     }
     if ('and' in expr) {
-        return { and: expr.and.map((item) => finishRule(walk, item)) }
+        return { and: each(expr.and) }
     }
     if ('or' in expr) {
-        return { or: expr.or.map((item) => finishRule(walk, item)) }
+        return { or: each(expr.or) }
     }
     if ('not' in expr) {
         return { not: finishRule(walk, expr.not) }
@@ -536,7 +557,7 @@ function finishRule(walk: RuleWalk, expr: RuleExpr): RuleExpr {
     if ('in' in expr) {
         const [field, list] = expr.in
         checkField(field, 'in')
-        return { in: [finishRule(walk, field), list.map((item) => finishRule(walk, item))] }
+        return { in: [finishRule(walk, field), each(list)] }
     }
     if ('exists' in expr) {
         if (walk.fieldRule) {
@@ -549,7 +570,14 @@ function finishRule(walk: RuleWalk, expr: RuleExpr): RuleExpr {
         if (name === undefined || otherFields === undefined) {
             return fail('uses exists on a collection that is not in this schema and is not a core collection')
         }
-        const where = expr.exists.where.map(([other, value]): [RuleExpr, RuleExpr] => {
+        const where = Array.from(expr.exists.where, (pair): [RuleExpr, RuleExpr] => {
+            if (!Array.isArray(pair)) {
+                return fail('has a part that is not an expression')
+            }
+            const [other, value] = Array.from(pair)
+            if (typeof other !== 'object' || other === null || value === undefined) {
+                return fail('has a part that is not an expression')
+            }
             const otherName = 'other' in other ? other.other : ''
             if (otherFields[otherName]?.compiled.type === 'json') {
                 fail(`compares the json field "${otherName}" of the other collection with "eq" in exists; a json field cannot be compared`)
@@ -560,10 +588,15 @@ function finishRule(walk: RuleWalk, expr: RuleExpr): RuleExpr {
         return { exists: { collection: name, where } }
     }
     const [operator, operands] = Object.entries(expr)[0] as [string, [RuleExpr, RuleExpr]]
-    for (const item of operands) {
+    const sides = Array.from(operands)
+    for (const item of sides) {
         checkField(item, operator)
     }
-    return { [operator]: operands.map((item) => finishRule(walk, item)) } as RuleExpr
+    // The JSON form has no comparison of two literals; in a rule it is a mistake (the rule would not read the row).
+    if (sides.every((item) => 'value' in item)) {
+        fail('compares two literals; compare a field or a value of the user')
+    }
+    return { [operator]: sides.map((item) => finishRule(walk, item)) } as RuleExpr
 }
 
 function compileRule(scope: RuleScope, rule: string, fn: ((row: never) => unknown) | undefined, fieldRule: boolean): RuleExpr | null {
@@ -598,6 +631,28 @@ function compileRule(scope: RuleScope, rule: string, fn: ((row: never) => unknow
     return compiled
 }
 
+/**
+ * The JSON form of a compiled rule tree (after `finishRule`, so each `exists` has its collection name). A rule that
+ * is not given stays null. The error names the collection and the rule; the message of `ruleToWire` holds no literal.
+ */
+function wireRule(scope: RuleScope, rule: string, tree: RuleExpr | null): Condition | null {
+    if (tree === null) {
+        return null
+    }
+    try {
+        return ruleToWire(tree)
+    } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error)
+        throw new Error(`collection "${scope.collection}": the ${rule} rule has no JSON form: ${detail}`)
+    }
+}
+
+/** The trees of the field rules of one field, kept beside the JSON form for the checks that read their fields. */
+interface FieldRuleTrees {
+    read: RuleExpr | null
+    write: RuleExpr | null
+}
+
 /** The names of the row's fields that a compiled rule reads, in tree order. */
 function ruleFields(expr: RuleExpr): string[] {
     if ('field' in expr) {
@@ -629,10 +684,10 @@ function ruleFields(expr: RuleExpr): string[] {
  * Refuses, as the server does, a field rule that names a field with a read rule (itself included): it would show
  * or hide its field, or allow or deny a write, by a hidden value.
  */
-function refuseFieldRulesOnHiddenFields(collectionName: string, fields: Readonly<Record<string, CompiledField>>): void {
-    for (const [fieldName, field] of Object.entries(fields)) {
+function refuseFieldRulesOnHiddenFields(collectionName: string, fields: Readonly<Record<string, CompiledField>>, trees: Readonly<Record<string, FieldRuleTrees>>): void {
+    for (const [fieldName, field] of Object.entries(trees)) {
         for (const [kind, rule] of [['read', field.read], ['write', field.write]] as const) {
-            const named = rule === undefined ? undefined : ruleFields(rule).find((name) => fields[name]?.read !== undefined)
+            const named = rule === null ? undefined : ruleFields(rule).find((name) => fields[name]?.read !== undefined)
             if (named !== undefined) {
                 throw new Error(
                     `collection "${collectionName}": the ${fieldName}.${kind} rule names the field "${named}", which has a read rule; a field rule can name only id, fields without a read rule, and the user`
@@ -680,12 +735,13 @@ export function collection<F extends FieldMap, R = {}>(options: CollectionOption
             fields,
             indexes,
             rules: {
-                read: compileRule(scope, 'read', rules?.read, false),
-                create: compileRule(scope, 'create', rules?.create, false),
-                update: compileRule(scope, 'update', rules?.update, false),
-                delete: compileRule(scope, 'delete', rules?.delete, false),
+                read: wireRule(scope, 'read', compileRule(scope, 'read', rules?.read, false)),
+                create: wireRule(scope, 'create', compileRule(scope, 'create', rules?.create, false)),
+                update: wireRule(scope, 'update', compileRule(scope, 'update', rules?.update, false)),
+                delete: wireRule(scope, 'delete', compileRule(scope, 'delete', rules?.delete, false)),
             },
         }
+        const fieldRuleTrees: Record<string, FieldRuleTrees> = {}
         const fieldRules: Readonly<Record<string, FieldRules<F> | undefined>> = options.fieldRules ?? {}
         for (const [fieldName, entry] of Object.entries(fieldRules)) {
             const target = Object.hasOwn(options.fields, fieldName) ? fields[fieldName] : undefined
@@ -696,14 +752,17 @@ export function collection<F extends FieldMap, R = {}>(options: CollectionOption
             }
             const read = compileRule(scope, `${fieldName}.read`, entry?.read, true)
             const write = compileRule(scope, `${fieldName}.write`, entry?.write, true)
-            if (read !== null) {
-                target.read = read
+            fieldRuleTrees[fieldName] = { read, write }
+            const readForm = wireRule(scope, `${fieldName}.read`, read)
+            const writeForm = wireRule(scope, `${fieldName}.write`, write)
+            if (readForm !== null) {
+                target.read = readForm
             }
-            if (write !== null) {
-                target.write = write
+            if (writeForm !== null) {
+                target.write = writeForm
             }
         }
-        refuseFieldRulesOnHiddenFields(name, fields)
+        refuseFieldRulesOnHiddenFields(name, fields, fieldRuleTrees)
         refuseUniqueOnHiddenFields(name, fields, indexes)
         return compiled
     }
@@ -789,6 +848,9 @@ function filterNodes(expr: Expr): number {
 
 /** One operand of a comparison of a filter: a field of the collection (not json; no ordering of a bool, enum or relation) or a literal. */
 function filterOperand(handle: CollectionHandle, operator: string, item: RuleExpr): Expr {
+    if (typeof item !== 'object' || item === null) {
+        throw invalidFilter(`collection "${handle.name}": the filter has a part that is not an expression`)
+    }
     if ('field' in item) {
         const type = item.field === 'id' ? 'text' : handle.compiled.fields[item.field]?.type
         if (type === undefined) {
@@ -805,9 +867,6 @@ function filterOperand(handle: CollectionHandle, operator: string, item: RuleExp
         return { field: item.field }
     }
     if ('value' in item) {
-        if (ORDERINGS.includes(operator) && item.value === null) {
-            throw invalidFilter(`collection "${handle.name}": the filter compares null with "${operator}"; use eq or ne`)
-        }
         return { value: item.value }
     }
     if ('user' in item) {
@@ -816,28 +875,49 @@ function filterOperand(handle: CollectionHandle, operator: string, item: RuleExp
     throw unsupportedInFilter('a field of another collection')
 }
 
+// `Array.from`, not `.map`: a made expression is not frozen, so a list of it can have a hole, which `.map` keeps.
+// `Array.from` gives `undefined` for it, which is refused as a part that is not an expression.
 function filterCondition(handle: CollectionHandle, expr: RuleExpr): Expr {
+    if (typeof expr !== 'object' || expr === null) {
+        throw invalidFilter(`collection "${handle.name}": the filter has a part that is not an expression`)
+    }
     if ('exists' in expr) {
         throw unsupportedInFilter('exists')
     }
     if ('and' in expr) {
-        return { and: expr.and.map((item) => filterCondition(handle, item)) }
+        return { and: Array.from(expr.and, (item) => filterCondition(handle, item)) }
     }
     if ('or' in expr) {
-        return { or: expr.or.map((item) => filterCondition(handle, item)) }
+        return { or: Array.from(expr.or, (item) => filterCondition(handle, item)) }
     }
     if ('not' in expr) {
         return { not: filterCondition(handle, expr.not) }
     }
     if ('in' in expr) {
-        const [field, list] = expr.in
-        return { in: [filterOperand(handle, 'in', field), list.map((item) => filterOperand(handle, 'in', item))] }
+        const [field, list] = Array.from(expr.in)
+        if (field === undefined || Array.isArray(field) || !Array.isArray(list)) {
+            throw invalidFilter(`collection "${handle.name}": the filter has a part that is not an expression`)
+        }
+        return { in: [filterOperand(handle, 'in', field), Array.from(list, (item: RuleExpr) => filterOperand(handle, 'in', item))] }
     }
     if ('field' in expr || 'user' in expr || 'value' in expr || 'other' in expr) {
         throw invalidFilter(`collection "${handle.name}": a filter must be a comparison, inList, and, or or not`)
     }
     const [operator, operands] = Object.entries(expr)[0] as [string, [RuleExpr, RuleExpr]]
-    return { [operator]: operands.map((item) => filterOperand(handle, operator, item)) } as Expr
+    const [a, b] = Array.from(operands, (item) => filterOperand(handle, operator, item))
+    if (a === undefined || b === undefined) {
+        throw invalidFilter(`collection "${handle.name}": the filter has a part that is not an expression`)
+    }
+    // A comparison of two literals needs no row: it folds by the rules of the server, to an `and` of none (true) or
+    // an `or` of none (false). An ordering with null is false for every row, as the server evaluates it. The JSON
+    // form has neither, and the live query's adapter folds both the same way (collection.ts, `translateNode`).
+    if ('value' in a && 'value' in b) {
+        return foldComparison(operator as ComparisonOperator, a.value, b.value) ? { and: [] } : { or: [] }
+    }
+    if (ORDERINGS.includes(operator) && (('value' in a && a.value === null) || ('value' in b && b.value === null))) {
+        return { or: [] }
+    }
+    return { [operator]: [a, b] } as Expr
 }
 
 /**
@@ -845,8 +925,9 @@ function filterCondition(handle: CollectionHandle, expr: RuleExpr): Expr {
  * builder of this module (`eq`, `ne`, `lt`, `lte`, `gt`, `gte`, `inList`, `isNull`, `and`, `or`, `not`) over the
  * typed row of the collection. A client filter reads only the fields of the row: `user` and `exists` throw a
  * `FerrobaseError` with the code `unsupported_expression`. Else it refuses what the server refuses, with the code
- * `invalid_expression`: an unknown field, a json field, an ordering of a bool, enum or relation field or of null, a
- * tree of more than 256 nodes, an expression that this module did not make. A field with a read rule is allowed:
+ * `invalid_expression`: an unknown field, a json field, an ordering of a bool, enum or relation field, a tree of
+ * more than 256 nodes, an expression that this module did not make. A comparison of two literals and an ordering
+ * with null fold by the server's rules, as in the live query: true is an `and` of none, false an `or` of none. A field with a read rule is allowed:
  * the server reads a hidden value as null.
  */
 export function compileFilter<C extends CollectionHandle>(handle: C, where: (row: RowRefs<C>) => RuleExpr): Expr {
@@ -868,6 +949,13 @@ export function compileFilter<C extends CollectionHandle>(handle: C, where: (row
     const nodes = filterNodes(tree)
     if (nodes > FILTER_NODE_LIMIT) {
         throw invalidFilter(`collection "${handle.name}": the filter has ${nodes} nodes; at most ${FILTER_NODE_LIMIT} are allowed`)
+    }
+    // The frame carries the JSON form: a tree that has none (a field name that is not `[a-z][a-z0-9_]*`) is refused here,
+    // so that the connection never meets it. The message of `toWire` holds no literal.
+    try {
+        toWire(tree)
+    } catch (error) {
+        throw unsupportedInFilter(`a tree with no JSON form (${error instanceof Error ? error.message : String(error)})`)
     }
     return tree
 }
@@ -902,7 +990,7 @@ export function isSchema(value: unknown): boolean {
 }
 
 export function defineSchema<const S extends SchemaDefinition>(definitions: S): Schema<S> {
-    const compiled: CompiledSchema = { formatVersion: 2, collections: {} }
+    const compiled: CompiledSchema = { formatVersion: 3, collections: {} }
     const handles: Record<string, CollectionHandle> = {}
     // An exists names a collection of this schema by its name, and a core collection that is not in it as `core/<name>`.
     const names = new Map<object, string>()

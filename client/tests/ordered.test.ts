@@ -3,10 +3,11 @@
 // on the live query's result and on the adapter's loads, never on a time. The test counts the `sub`
 // and `unsub` frames that the client sends through `webSocketFactory`.
 
-import { createCollection, createLiveQueryCollection } from '@tanstack/db'
+import { createCollection, createLiveQueryCollection, eq } from '@tanstack/db'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import schema from '../../example/packages/notes/schema.ts'
-import { type Connection, connect, type Expr, ferrobaseCollection, FerrobaseError, type Row } from '../src/index.ts'
+import { type Connection, connect, ferrobaseCollection, FerrobaseError, type Row } from '../src/index.ts'
+import type { Condition } from '../src/wire.ts'
 import rules from './fixtures/rules/schema.ts'
 import { testId, waitFor } from './helpers.ts'
 import { startServer, type TestServer } from './server.ts'
@@ -14,7 +15,7 @@ import { startServer, type TestServer } from './server.ts'
 interface SentFrame {
     t: string
     id?: string
-    where?: Expr | null
+    where?: Condition | null
     limit?: number
     until?: unknown
 }
@@ -149,7 +150,7 @@ describe('ordered and limited live queries on the real server', () => {
         expect(steady).toEqual({ subs: 1, live: 1 })
         expect(afterTwoDeletes).toEqual({ subs: 3, live: 1, limits: [5, 5, 5] })
         expect(moved).toHaveLength(1)
-        expect(moved[0]?.where).toEqual({ gt: [{ field: 'title' }, { value: 'g' }] })
+        expect(moved[0]?.where).toEqual({ title: { _gt: 'g' } })
         expect(moved[0]?.limit).toBe(5)
         expect(afterMove).toEqual({ subs: 4, live: 2 })
     })
@@ -186,10 +187,10 @@ describe('ordered and limited live queries on the real server', () => {
         await shows('a b c d e')
         const second = window5()
         await second.preload()
+        await waitFor(() => titlesOf(second) === 'a b c d e', `the second query to show "a b c d e" (it shows "${titlesOf(second)}")`)
         await idle()
         // The second query joins the live window: no new sub.
         expect(subFrames()).toHaveLength(1)
-        expect(titlesOf(second)).toBe('a b c d e')
 
         for (const [name, expected] of [['n17', 'a b d e f'], ['n16', 'a b e f g']] as const) {
             await bob.write([{ op: 'delete', collection: 'notes/notes', id: testId(name) }])
@@ -215,10 +216,27 @@ describe('ordered and limited live queries on the real server', () => {
         const { notes, view, shows } = firstNotes(5)
         await view.preload()
         await shows('a b c d e')
-        expect(['t4', 't5', 't6'].every((name) => notes.has(testId(name)))).toBe(true)
+        // The view can show "e" with one of the three rows; the tie load brings the others.
+        await waitFor(() => ['t4', 't5', 't6'].every((name) => notes.has(testId(name))), 'the store to hold t4, t5 and t6')
         expect(notes.has(testId('t7'))).toBe(false)
         await bob.write([{ op: 'delete', collection: 'notes/notes', id: testId('t0') }])
         await shows('b c d e e')
+    })
+
+    it('a tie load after the window\'s end in the server\'s text order loads its rows, though JavaScript\'s order puts its value before the end', async () => {
+        // The server orders by UTF-8 bytes, so its window of 5 ends at U+FF5E and holds no U+1F600 row.
+        // JavaScript puts U+1F600 first, so the view shows the row that the id query loaded as the fifth
+        // row, and core loads the tie of U+1F600. That load must reach the server for the second row.
+        const rows: Row[] = ['a', 'b', 'c', 'd', '\uFF5E', '\u{1F600}', '\u{1F600}'].map((title, index) => ({ id: testId(`u${index}`), title, private: false, owner: testId('bob') }))
+        await writer(rows)
+        const { notes, view, shows } = firstNotes(5)
+        const one = createLiveQueryCollection((q) => q.from({ note: notes }).where(({ note }) => eq(note.id, testId('u5'))))
+        await one.preload()
+        await waitFor(() => notes.has(testId('u5')), 'the id query to load u5')
+        await view.preload()
+        await shows('a b c d \u{1F600}')
+        // The view can show the fifth row with u5 alone; the tie load brings u6.
+        await waitFor(() => notes.has(testId('u6')), 'the tie load to bring u6')
     })
 
     it('a hidden field sorts as null: erin, who cannot read the salary of frank\'s rows, sees them first', async () => {
@@ -243,12 +261,16 @@ describe('ordered and limited live queries on the real server', () => {
         const daves = bySalary('dave')
         await erins.preload()
         await daves.preload()
-        await waitFor(() => erins.toArray.length === 4 && daves.toArray.length === 4, 'both windows')
-        // Frank's three rows are null for erin, so they come first; then erin's own lowest salary.
-        expect(new Set(erins.toArray.slice(0, 3).map((row) => row.id))).toEqual(new Set([testId('s2'), testId('s3'), testId('s5')]))
-        expect(erins.toArray[3]?.id).toBe(testId('s1'))
+        const idsOf = (live: typeof erins) => live.toArray.map((row) => row.id)
+        // Frank's three rows are null for erin, so they come first (in any order); then erin's own lowest salary.
+        const franks = [testId('s2'), testId('s3'), testId('s5')].sort().join(' ')
+        await waitFor(
+            () => idsOf(erins).length === 4 && [...idsOf(erins).slice(0, 3)].sort().join(' ') === franks && idsOf(erins)[3] === testId('s1'),
+            `erin's window to hold frank's rows, then s1 (it holds ${idsOf(erins).join(' ')})`
+        )
         // Dave, an admin, reads every salary: null first, then by value.
-        expect(daves.toArray.map((row) => row.id)).toEqual([testId('s5'), testId('s3'), testId('s2'), testId('s1')])
+        const daveOrder = [testId('s5'), testId('s3'), testId('s2'), testId('s1')].join(' ')
+        await waitFor(() => idsOf(daves).join(' ') === daveOrder, `dave's window to hold s5 s3 s2 s1 (it holds ${idsOf(daves).join(' ')})`)
     })
 
     it('a locale order fails with unsupported_order and sends no sub', async () => {

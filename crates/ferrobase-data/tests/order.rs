@@ -17,12 +17,12 @@ mod support;
 /// an admin only: hidden from a member in every row). `notes` is dependent: a member of its project
 /// reads it.
 const SCHEMA: &str = r#"{
-    "formatVersion": 2,
+    "formatVersion": 3,
     "collections": {
         "parents": {
             "fields": {},
             "indexes": [],
-            "rules": { "read": { "and": [] }, "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] } }
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
         },
         "items": {
             "fields": {
@@ -35,23 +35,23 @@ const SCHEMA: &str = r#"{
                 "parent": { "type": "relation", "target": "parents", "onDelete": "restrict", "required": false },
                 "data": { "type": "json", "required": false },
                 "owner": { "type": "text", "required": true },
-                "secret": { "type": "int", "required": true, "read": { "eq": [{ "field": "owner" }, { "user": "id" }] } },
-                "grade": { "type": "int", "required": false, "read": { "eq": [{ "user": "role" }, { "value": "admin" }] } }
+                "secret": { "type": "int", "required": true, "read": { "owner": { "_eq": { "_user": "id" } } } },
+                "grade": { "type": "int", "required": false, "read": { "_user": { "role": { "_eq": "admin" } } } }
             },
             "indexes": [{ "fields": ["title"], "unique": false }],
-            "rules": { "read": { "and": [] }, "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] } }
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
         },
         "members": {
             "fields": { "project": { "type": "text", "required": true }, "user": { "type": "text", "required": true } },
             "indexes": [],
-            "rules": { "read": { "eq": [{ "field": "user" }, { "user": "id" }] }, "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] } }
+            "rules": { "read": { "user": { "_eq": { "_user": "id" } } }, "create": {}, "update": {}, "delete": {} }
         },
         "notes": {
             "fields": { "project": { "type": "text", "required": true }, "title": { "type": "text", "required": true } },
             "indexes": [],
             "rules": {
-                "read": { "exists": { "collection": "members", "where": [[{ "other": "project" }, { "field": "project" }], [{ "other": "user" }, { "user": "id" }]] } },
-                "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] }
+                "read": { "_exists": { "_collection": "members", "_on": { "project": { "_field": "project" }, "user": { "_user": "id" } } } },
+                "create": {}, "update": {}, "delete": {}
             }
         }
     }
@@ -129,8 +129,9 @@ fn ids(rows: &[Row]) -> Vec<String> {
         .collect()
 }
 
+/// The filter of a test, read from its text as the server reads a frame.
 fn expr(json: serde_json::Value) -> Expr {
-    serde_json::from_value(json).unwrap()
+    ferrobase_data::condition_from_str(&json.to_string()).unwrap()
 }
 
 fn ordered(db: &Database, who: &User, order: &[OrderTerm], extent: &Extent) -> OrderedSnapshot {
@@ -194,7 +195,7 @@ fn window_range_is_the_table_of_the_spec_and_selects_the_rows_at_or_before_the_e
 #[test]
 fn effective_filter_adds_the_range_of_the_first_term_to_the_filter() {
     let order = [asc_last("f"), term("g", Direction::Desc, Nulls::First)];
-    let filter = expr(json!({ "eq": [{ "field": "g" }, { "value": 1 }] }));
+    let filter = expr(json!({ "g": { "_eq": 1 } }));
     let end = WindowEnd::Until(Scalar::Int(2));
     assert_eq!(effective_filter(None, &order, &WindowEnd::Open), None);
     assert_eq!(effective_filter(Some(&filter), &order, &WindowEnd::Open), Some(filter.clone()));
@@ -371,11 +372,11 @@ fn a_filter_and_an_order_work_together() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
     sample(&db);
-    let filter = expr(json!({ "ne": [{ "field": "owner" }, { "value": test_id("bob") }] }));
+    let filter = expr(json!({ "owner": { "_neq": test_id("bob") } }));
     let window = db.query_ordered(&alice(), &items(), Some(&filter), &[asc_last("title")], &Extent::Limit(2)).unwrap();
     assert_eq!(ids(&window.rows), [test_id("i1"), test_id("i3")]);
     assert_eq!(window.end, WindowEnd::Until(Scalar::Text("c".into())));
-    let bad = expr(json!({ "eq": [{ "field": "nope" }, { "value": 1 }] }));
+    let bad = expr(json!({ "nope": { "_eq": 1 } }));
     let error = db.query_ordered(&alice(), &items(), Some(&bad), &[asc_last("title")], &Extent::All).unwrap_err();
     assert_eq!(error.code(), "invalid_expression");
 }
@@ -521,8 +522,8 @@ fn a_filter_that_the_range_would_take_past_the_node_limit_is_refused() {
     let db = open(dir.path());
     sample(&db);
     // 1 + 85 * 3 = 256 nodes: the largest filter. The range adds up to 8 nodes.
-    let one = || json!({ "ne": [{ "field": "rank" }, { "value": 99 }] });
-    let filter = |count: usize| expr(json!({ "and": (0..count).map(|_| one()).collect::<Vec<_>>() }));
+    let one = || json!({ "rank": { "_neq": 99 } });
+    let filter = |count: usize| expr(json!({ "_and": (0..count).map(|_| one()).collect::<Vec<_>>() }));
     assert_eq!(db.query(&alice(), &items(), Some(&filter(85))).unwrap().rows.len(), 6);
     let error = db.query_ordered(&alice(), &items(), Some(&filter(85)), &[asc_last("title")], &Extent::Limit(2)).unwrap_err();
     assert_eq!(error, QueryError::InvalidExpression(ExprError::TooLarge));
@@ -576,7 +577,7 @@ fn the_comparator_and_the_sql_give_the_literal_orders() {
         rows.push(item_row(&null, Value::Null));
         let ascending: Vec<String> = (0..values.len()).map(id).collect();
         db.write(&alice(), rows.iter().map(|row| Op::Insert { collection: items(), row: row.clone() }).collect()).unwrap();
-        let only = expr(json!({ "in": [{ "field": "id" }, rows.iter().map(|row| json!({ "value": row["id"] })).collect::<Vec<_>>()] }));
+        let only = expr(json!({ "id": { "_in": rows.iter().map(|row| json!(row["id"])).collect::<Vec<_>>() } }));
         for (direction, nulls) in
             [(Direction::Asc, Nulls::First), (Direction::Asc, Nulls::Last), (Direction::Desc, Nulls::First), (Direction::Desc, Nulls::Last)]
         {
@@ -698,7 +699,7 @@ fn a_window_query_puts_a_range_on_a_bool_an_enum_and_a_relation_where_a_client_f
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
     kinds(&db);
-    let filter = expr(json!({ "ne": [{ "field": "owner" }, { "value": test_id("nobody") }] }));
+    let filter = expr(json!({ "owner": { "_neq": test_id("nobody") } }));
     let cases = [
         (term("done", Direction::Asc, Nulls::Last), Scalar::Bool(false)),
         (term("done", Direction::Desc, Nulls::First), Scalar::Bool(true)),
@@ -736,7 +737,7 @@ fn a_window_query_checks_the_client_filter_the_order_and_the_end_value() {
     let db = open(dir.path());
     kinds(&db);
     let window = |field: &str, end: WindowEnd| Window { order: vec![asc_last(field)], end };
-    let bool_order = expr(json!({ "lte": [{ "field": "done" }, { "value": true }] }));
+    let bool_order = expr(json!({ "done": { "_lte": true } }));
     let open = window("done", WindowEnd::Open);
     let error = db.query_window(&alice(), &items(), Some(&bool_order), &open).unwrap_err();
     assert_eq!(error.code(), "invalid_expression", "a client filter keeps its operator check");

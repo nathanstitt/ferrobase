@@ -34,8 +34,8 @@ use axum::{
     routing::get,
 };
 use ferrobase_data::{
-    AggregateQuery, AggregateSnapshot, CollectionName, Commit, Database, Delta, Expr, Extent, MAX_SNAPSHOT_ROWS, Op, OrderTerm, QueryError,
-    Resume, Row, RowId, Snapshot, User, UserId, Value, Window, WindowEnd, WriteKey, effective_filter, is_ulid,
+    AggregateQuery, AggregateSnapshot, CollectionName, Commit, Database, Delta, Expr, Extent, Json, MAX_SNAPSHOT_ROWS, Op, OrderTerm,
+    QueryError, Resume, Row, RowId, Snapshot, User, UserId, Value, Window, WindowEnd, WriteKey, effective_filter, is_ulid, read_condition,
 };
 use futures_util::{SinkExt, StreamExt};
 use hyper_util::rt::TokioIo;
@@ -61,8 +61,8 @@ use crate::{
     limits::{AllowedOrigin, HubConfig, Limits, TokenBucket},
     matching::{changed_ids, diff, event_for, fingerprint, id_of},
     protocol::{
-        AGGREGATE_PROTOCOL, ClientMessage, ErrorBody, Event, HelloProtocol, MAX_ID_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION,
-        ServerMessage, Supported, UntilValue, WireLimits, collection_name, hello_protocol, parse_failure, rate_limited,
+        ClientMessage, ErrorBody, Event, HelloProtocol, MAX_ID_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, ServerMessage, Supported,
+        UntilValue, WireLimits, collection_name, hello_protocol, parse_failure, rate_limited,
     },
 };
 
@@ -900,8 +900,6 @@ pub(crate) struct Session {
     /// The `resumed` of `ready`: the `hello`'s `resume` was this session's fingerprint (the same
     /// database, schema version, user and role). When it is false, the server ignores every `since`.
     resumed: bool,
-    /// The protocol version of the `hello`: what the server may send, and what it accepts, on this connection.
-    protocol: u32,
     subscriptions: BTreeMap<String, Subscription>,
     /// The live aggregates. An id is in `subscriptions` or here, never in both. Each counts against
     /// `MAX_SUBSCRIPTIONS` with the subscriptions, and against `MAX_AGGREGATES`.
@@ -1349,7 +1347,6 @@ impl Connection {
             user,
             last_commit: seq,
             resumed,
-            protocol,
             subscriptions: BTreeMap::new(),
             aggregates: BTreeMap::new(),
             next_generation: 1,
@@ -1386,7 +1383,7 @@ impl Connection {
         &mut self,
         id: String,
         address: String,
-        filter: Option<serde_json::Value>,
+        filter: Option<Json>,
         order: Order,
         since: Option<u64>,
         span: Span,
@@ -1421,7 +1418,7 @@ impl Connection {
         let Some(definition) = database.schema().collections.get(&collection) else {
             return unknown(format!("unknown collection \"{collection}\""));
         };
-        let filter = match filter.map(serde_json::from_value::<Expr>).transpose() {
+        let filter = match filter.as_ref().map(read_condition).transpose() {
             Ok(filter) => filter,
             Err(failure) => {
                 let message = format!("invalid filter: {failure}");
@@ -1459,24 +1456,12 @@ impl Connection {
     ///
     /// A refusal answers at once and keeps nothing. The request is checked in the data layer: the checks
     /// that need no read (the fields, the kinds, the names) run here; the filter is checked with the query.
-    fn aggregate(
-        &mut self,
-        id: String,
-        address: String,
-        filter: Option<serde_json::Value>,
-        query: AggregateQuery,
-        span: Span,
-    ) -> Vec<ServerMessage> {
+    fn aggregate(&mut self, id: String, address: String, filter: Option<Json>, query: AggregateQuery, span: Span) -> Vec<ServerMessage> {
         let database = match self.database() {
             Ok(database) => database,
             Err(message) => return vec![message],
         };
         let Some(session) = self.session.as_mut() else { return Vec::new() };
-        if session.protocol < AGGREGATE_PROTOCOL {
-            let message = format!("agg needs protocol {AGGREGATE_PROTOCOL}");
-            record_failure("invalid_message", &message);
-            return vec![error("invalid_message", message, Some(id))];
-        }
         if let Some(holder) = session.holder(&id) {
             let message = format!("{holder} \"{id}\" exists already");
             record_failure("invalid_message", &message);
@@ -1503,7 +1488,7 @@ impl Connection {
         let Some(definition) = database.schema().collections.get(&collection) else {
             return unknown(format!("unknown collection \"{collection}\""));
         };
-        let filter = match filter.map(serde_json::from_value::<Expr>).transpose() {
+        let filter = match filter.as_ref().map(read_condition).transpose() {
             Ok(filter) => filter,
             Err(failure) => {
                 let message = format!("invalid filter: {failure}");

@@ -1,5 +1,9 @@
-import { describe, expect, it } from 'vitest'
-import { checkWriteOps, FerrobaseError, parseServerMessage, PROTOCOL_VERSION, type WriteOp } from '../src/protocol.ts'
+import { and, createCollection, createLiveQueryCollection, eq, inArray, isNull, isUndefined, not, or } from '@tanstack/db'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { compileFilter, type Connection, connect, ferrobaseAggregate, ferrobaseCollection, type RowRefs } from '../src/index.ts'
+import { checkWriteOps, type Expr, FerrobaseError, parseServerMessage, PROTOCOL_VERSION, type WriteOp } from '../src/protocol.ts'
+import { bool, collection, defineSchema, and as ruleAnd, eq as ruleEq, isNull as ruleIsNull, lt as ruleLt, ne as ruleNe, not as ruleNot, or as ruleOr, inList, type RuleExpr, text } from '../src/schema.ts'
+import { type FakeSocket, fakeSockets, ready } from './fake-socket.ts'
 import { testId } from './helpers.ts'
 
 function insert(row: Record<string, unknown>): WriteOp[] {
@@ -168,8 +172,8 @@ describe('parseServerMessage', () => {
 describe('aggregate frames (protocol 2)', () => {
     const group = { key: [testId('alice')], values: { notes: 3, last: 'c', none: null, flag: true } }
 
-    it('speaks protocol 2', () => {
-        expect(PROTOCOL_VERSION).toBe(2)
+    it('speaks protocol 3', () => {
+        expect(PROTOCOL_VERSION).toBe(3)
     })
 
     it('reads an aggSnapshot and an aggChange, with a key of any scalar kind and an empty key', () => {
@@ -205,5 +209,230 @@ describe('aggregate frames (protocol 2)', () => {
         for (const frame of bad) {
             expect(parseServerMessage(JSON.stringify(frame)), JSON.stringify(frame)).toBeNull()
         }
+    })
+})
+
+// ---- The JSON form of a filter in the frames that leave the client (protocol 3, spec section 5) ----
+
+// A collection of the fake app: the fake socket needs no server, so it can have the field `author`.
+const fakeApp = defineSchema({
+    notes: collection({
+        fields: { title: text({ required: true }), private: bool({ required: true }), author: text() },
+        rules: { read: () => ruleAnd() },
+    }),
+})
+
+const FILTER_SESSION = 'f'.repeat(32)
+
+interface SentFrame {
+    t: string
+    id: string
+    where?: unknown
+    since?: number
+    until?: unknown
+    limit?: number
+    protocol?: number
+}
+
+describe('the filter of each frame that leaves the client', () => {
+    const connections: Connection[] = []
+    afterEach(() => {
+        for (const connection of connections.splice(0)) connection.close()
+        vi.useRealTimers()
+    })
+
+    function openFake() {
+        vi.useFakeTimers()
+        const fakes = fakeSockets()
+        const reports: FerrobaseError[] = []
+        const connection = connect({ url: 'ws://fake/ws', userId: testId('alice'), webSocketFactory: fakes.factory, random: () => 0.5, onProtocolError: (error) => reports.push(error) })
+        connections.push(connection)
+        const socket = (index: number): FakeSocket => {
+            const found = fakes.sockets[index]
+            if (!found) throw new Error(`no socket ${index}`)
+            return found
+        }
+        const frames = (index: number, t: string) => (socket(index).frames() as SentFrame[]).filter((frame) => frame.t === t)
+        const notes = createCollection(ferrobaseCollection({ connection, package: 'app', collection: fakeApp.notes }))
+        return { connection, socket, frames, notes, reports }
+    }
+
+    const flush = () => vi.advanceTimersByTimeAsync(0)
+
+    it('hello sends protocol 3', async () => {
+        const { socket } = openFake()
+        socket(0).fireOpen()
+        await flush()
+        expect(socket(0).frames()[0]).toMatchObject({ t: 'hello', protocol: 3 })
+    })
+
+    it('a live query sends its where in the JSON form: _and, _eq and _is_null', async () => {
+        const { socket, frames, notes } = openFake()
+        const view = createLiveQueryCollection((q) => q.from({ note: notes }).where(({ note }) => and(eq(note.private, false), isNull(note.author))))
+        view.subscribeChanges(() => {}, { includeInitialState: true })
+        socket(0).fireOpen()
+        socket(0).receive(ready(0, FILTER_SESSION))
+        await flush()
+        expect(frames(0, 'sub').map((frame) => frame.where)).toEqual([{ _and: [{ private: { _eq: false } }, { author: { _is_null: true } }] }])
+    })
+
+    it('not(isNull), not(isUndefined) and not(eq(.., null)) send _is_null false; inArray sends _in and not(inArray) _nin', async () => {
+        const { connection, socket, frames, notes } = openFake()
+        // A collection shares a sub among loads with the same tree, so each spelling of "is not null" gets its own collection.
+        const own = () => createCollection(ferrobaseCollection({ connection, package: 'app', collection: fakeApp.notes }))
+        const [second, third] = [own(), own()]
+        const views = [
+            createLiveQueryCollection((q) => q.from({ note: notes }).where(({ note }) => not(isNull(note.author)))),
+            createLiveQueryCollection((q) => q.from({ note: second }).where(({ note }) => not(isUndefined(note.author)))),
+            createLiveQueryCollection((q) => q.from({ note: third }).where(({ note }) => not(eq(note.author, null)))),
+            createLiveQueryCollection((q) => q.from({ note: notes }).where(({ note }) => inArray(note.author, ['ann', null]))),
+            createLiveQueryCollection((q) => q.from({ note: notes }).where(({ note }) => not(inArray(note.author, ['ann', 'bea'])))),
+        ]
+        for (const view of views) view.subscribeChanges(() => {}, { includeInitialState: true })
+        socket(0).fireOpen()
+        socket(0).receive(ready(0, FILTER_SESSION))
+        await flush()
+        expect(frames(0, 'sub').map((frame) => frame.where)).toEqual([
+            { author: { _is_null: false } },
+            { author: { _is_null: false } },
+            { author: { _is_null: false } },
+            { author: { _in: ['ann', null] } },
+            { author: { _nin: ['ann', 'bea'] } },
+        ])
+    })
+
+    it('after a reconnect the sub (with since, and with the until of a window) and the agg send the JSON form again', async () => {
+        const { connection, socket, frames, notes } = openFake()
+        const filtered = createLiveQueryCollection((q) => q.from({ note: notes }).where(({ note }) => eq(note.private, false)))
+        const window = createLiveQueryCollection((q) =>
+            q
+                .from({ note: notes })
+                .where(({ note }) => not(isNull(note.author)))
+                .orderBy(({ note }) => note.title)
+                .limit(2)
+        )
+        filtered.subscribeChanges(() => {}, { includeInitialState: true })
+        window.subscribeChanges(() => {}, { includeInitialState: true })
+        const groups = createCollection(
+            ferrobaseAggregate({ connection, package: 'app', collection: fakeApp.notes, where: (n) => ruleNe(n.author, null), measures: [{ fn: 'count', as: 'notes' }] })
+        )
+        groups.subscribeChanges(() => {}, { includeInitialState: true })
+        socket(0).fireOpen()
+        socket(0).receive(ready(0, FILTER_SESSION))
+        await flush()
+        const row = (name: string, title: string) => ({ _version: 1, id: testId(name), title, private: false, author: 'ann' })
+        for (const sub of frames(0, 'sub')) {
+            const rows = sub.limit === undefined ? [] : [row('n1', 'a'), row('n2', 'b')]
+            socket(0).receive(sub.limit === undefined ? { t: 'snapshot', sub: sub.id, rows, seq: 3 } : { t: 'snapshot', sub: sub.id, rows, seq: 3, until: { value: 'b' } })
+        }
+        for (const agg of frames(0, 'agg')) socket(0).receive({ t: 'aggSnapshot', agg: agg.id, seq: 3, groups: [] })
+        await flush()
+        expect(frames(0, 'agg').map((frame) => frame.where)).toEqual([{ author: { _is_null: false } }])
+        socket(0).fireClose(1006)
+        await vi.advanceTimersByTimeAsync(1000)
+        socket(1).fireOpen()
+        socket(1).receive(ready(3, FILTER_SESSION, true))
+        await flush()
+        const again = frames(1, 'sub')
+        expect(again.map((frame) => ({ where: frame.where, since: frame.since, until: frame.until }))).toEqual(
+            expect.arrayContaining([
+                { where: { private: { _eq: false } }, since: 3, until: undefined },
+                { where: { author: { _is_null: false } }, since: 3, until: { value: 'b' } },
+            ])
+        )
+        expect(frames(1, 'agg').map((frame) => frame.where)).toEqual([{ author: { _is_null: false } }])
+    })
+
+    it('a filter with no JSON form fails its own subscription or aggregate with unsupported_expression, sends nothing, and the connection stays open', async () => {
+        const { connection, socket, frames } = openFake()
+        socket(0).fireOpen()
+        socket(0).receive(ready(0, FILTER_SESSION))
+        await flush()
+        const twoLiterals: Expr = { eq: [{ value: 1 }, { value: 1 }] }
+        const errors: FerrobaseError[] = []
+        const handlers = { onSnapshot: () => {}, onDelta: () => {}, onInsert: () => {}, onUpdate: () => {}, onDelete: () => {}, onError: (error: FerrobaseError) => errors.push(error) }
+        connection.subscribe('app/notes', { where: twoLiterals }, handlers)
+        connection.aggregate('app/notes', { where: twoLiterals, groupBy: [], measures: [{ fn: 'count', as: 'notes' }] }, { onSnapshot: () => {}, onChange: () => {}, onError: (error) => errors.push(error) })
+        await flush()
+        expect(errors.map((error) => error.code)).toEqual(['unsupported_expression', 'unsupported_expression'])
+        expect(errors.every((error) => error instanceof FerrobaseError)).toBe(true)
+        expect(frames(0, 'sub')).toEqual([])
+        expect(frames(0, 'agg')).toEqual([])
+        expect(connection.status()).toBe('open')
+        connection.subscribe('app/notes', { where: { eq: [{ field: 'private' }, { value: true }] } }, handlers)
+        await flush()
+        expect(frames(0, 'sub').map((frame) => frame.where)).toEqual([{ private: { _eq: true } }])
+    })
+
+    it('a live query folds a comparison of two literals: true is {}, false is { _or: [] }', async () => {
+        const { connection, socket, frames, notes } = openFake()
+        const isAdmin = true
+        const other = createCollection(ferrobaseCollection({ connection, package: 'app', collection: fakeApp.notes }))
+        const third = createCollection(ferrobaseCollection({ connection, package: 'app', collection: fakeApp.notes }))
+        // TanStack DB evaluates a where that reads no field itself, and splits a top-level and: such a part never
+        // reaches the adapter. Inside an `or` with a field, the comparison of two literals does.
+        const views = [
+            createLiveQueryCollection((q) => q.from({ note: notes }).where(({ note }) => or(eq(note.title, 'x'), eq(1, 1)))),
+            createLiveQueryCollection((q) => q.from({ note: other }).where(({ note }) => or(eq(note.title, 'x'), eq(true, false)))),
+            createLiveQueryCollection((q) => q.from({ note: third }).where(({ note }) => and(eq(note.private, false), eq(isAdmin, true)))),
+        ]
+        for (const view of views) view.subscribeChanges(() => {}, { includeInitialState: true })
+        socket(0).fireOpen()
+        socket(0).receive(ready(0, FILTER_SESSION))
+        await flush()
+        expect(frames(0, 'sub').map((frame) => frame.where)).toEqual([
+            { _or: [{ title: { _eq: 'x' } }, {}] },
+            { _or: [{ title: { _eq: 'x' } }, { _or: [] }] },
+            { private: { _eq: false } },
+        ])
+        for (const sub of frames(0, 'sub')) socket(0).receive({ t: 'snapshot', sub: sub.id, rows: [], seq: 1 })
+        await flush()
+        expect(views.map((view) => view.status)).toEqual(['ready', 'ready', 'ready'])
+    })
+
+    it('an aggregate filter folds a comparison of two literals: and(eq(f, false), eq(true, true)) sends {} as its second part, eq(true, false) { _or: [] }', async () => {
+        const { connection, socket, frames } = openFake()
+        const wheres: ((n: RowRefs<typeof fakeApp.notes>) => RuleExpr)[] = [
+            (n) => ruleAnd(ruleEq(n.private, false), ruleEq(true, true)),
+            (n) => ruleAnd(ruleEq(n.private, false), ruleEq(true, false)),
+        ]
+        for (const where of wheres) {
+            createCollection(ferrobaseAggregate({ connection, package: 'app', collection: fakeApp.notes, where, measures: [{ fn: 'count', as: 'notes' }] })).subscribeChanges(() => {}, {
+                includeInitialState: true,
+            })
+        }
+        socket(0).fireOpen()
+        socket(0).receive(ready(0, FILTER_SESSION))
+        await flush()
+        expect(frames(0, 'agg').map((frame) => frame.where)).toEqual([
+            { _and: [{ private: { _eq: false } }, {}] },
+            { _and: [{ private: { _eq: false } }, { _or: [] }] },
+        ])
+        // The tree of compileFilter holds the folded parts: an empty and is true, an empty or is false.
+        expect(compileFilter(fakeApp.notes, () => ruleOr(ruleEq(1, 1), ruleLt('b', 'a')))).toEqual({ or: [{ and: [] }, { or: [] }] })
+    })
+
+    it('an aggregate filter sends _in, _nin, _not and _is_null', async () => {
+        const { connection, socket, frames } = openFake()
+        const wheres: ((n: RowRefs<typeof fakeApp.notes>) => RuleExpr)[] = [
+            (n) => inList(n.author, ['ann', null]),
+            (n) => ruleNot(inList(n.author, ['ann'])),
+            (n) => ruleNot(ruleEq(n.title, 'x')),
+            (n) => ruleIsNull(n.author),
+        ]
+        for (const where of wheres) {
+            createCollection(ferrobaseAggregate({ connection, package: 'app', collection: fakeApp.notes, where, measures: [{ fn: 'count', as: 'notes' }] })).subscribeChanges(() => {}, {
+                includeInitialState: true,
+            })
+        }
+        socket(0).fireOpen()
+        socket(0).receive(ready(0, FILTER_SESSION))
+        await flush()
+        expect(frames(0, 'agg').map((frame) => frame.where)).toEqual([
+            { author: { _in: ['ann', null] } },
+            { author: { _nin: ['ann'] } },
+            { _not: { title: { _eq: 'x' } } },
+            { author: { _is_null: true } },
+        ])
     })
 })

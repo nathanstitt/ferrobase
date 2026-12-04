@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 /// `notes`: readable when not private or owned by the user; `secret` is readable by the row's owner.
 /// `tasks` is dependent: a member of its project reads it.
 const SCHEMA: &str = r#"{
-    "formatVersion": 2,
+    "formatVersion": 3,
     "collections": {
         "notes": {
             "fields": {
@@ -23,25 +23,25 @@ const SCHEMA: &str = r#"{
                 "rank": { "type": "int", "required": false },
                 "owner": { "type": "text", "required": true },
                 "private": { "type": "bool", "required": true },
-                "secret": { "type": "int", "required": false, "read": { "eq": [{ "field": "owner" }, { "user": "id" }] } }
+                "secret": { "type": "int", "required": false, "read": { "owner": { "_eq": { "_user": "id" } } } }
             },
             "indexes": [],
             "rules": {
-                "read": { "or": [{ "eq": [{ "field": "private" }, { "value": false }] }, { "eq": [{ "field": "owner" }, { "user": "id" }] }] },
-                "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] }
+                "read": { "_or": [{ "private": { "_eq": false } }, { "owner": { "_eq": { "_user": "id" } } }] },
+                "create": {}, "update": {}, "delete": {}
             }
         },
         "members": {
             "fields": { "project": { "type": "text", "required": true }, "user": { "type": "text", "required": true } },
             "indexes": [],
-            "rules": { "read": { "eq": [{ "field": "user" }, { "user": "id" }] }, "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] } }
+            "rules": { "read": { "user": { "_eq": { "_user": "id" } } }, "create": {}, "update": {}, "delete": {} }
         },
         "tasks": {
             "fields": { "project": { "type": "text", "required": true }, "title": { "type": "text", "required": false } },
             "indexes": [],
             "rules": {
-                "read": { "exists": { "collection": "members", "where": [[{ "other": "project" }, { "field": "project" }], [{ "other": "user" }, { "user": "id" }]] } },
-                "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] }
+                "read": { "_exists": { "_collection": "members", "_on": { "project": { "_field": "project" }, "user": { "_user": "id" } } } },
+                "create": {}, "update": {}, "delete": {}
             }
         }
     }
@@ -415,7 +415,7 @@ async fn a_refused_sub_with_since_keeps_nothing_and_its_errors_are_those_of_a_sn
         answer,
         json!({"t": "error", "code": "invalid_order", "message": "invalid order: the until value does not fit the field \"title\"", "id": "w"})
     );
-    let bad = sub(&mut client, "f", NOTES, json!({"where": {"eq": [{"field": "nope"}, {"value": 1}]}, "since": n})).await;
+    let bad = sub(&mut client, "f", NOTES, json!({"where": {"nope": {"_eq": 1}}, "since": n})).await;
     assert_eq!((bad["code"].as_str(), bad["id"].as_str()), (Some("invalid_expression"), Some("f")));
     let seq = write(&server, json!([note(&test_id("n9"), "z", &test_id("alice"), false)]));
     assert_eq!(client.next().await, json!({"t": "commit", "seq": seq}), "nothing was kept");
@@ -436,7 +436,7 @@ async fn the_rows_of_a_delta_count_against_the_connection_rows_and_unsub_frees_t
         let snapshot = sub(&mut client, &format!("s{i}"), NOTES, json!({})).await;
         assert_eq!(snapshot["rows"].as_array().map(Vec::len), Some(10_000));
     }
-    let most = sub(&mut client, "most", NOTES, json!({"where": {"ne": [{"field": "id"}, {"value": test_id("m00000")}]}})).await;
+    let most = sub(&mut client, "most", NOTES, json!({"where": {"id": {"_neq": test_id("m00000")}}})).await;
     assert_eq!(most["rows"].as_array().map(Vec::len), Some(9_999));
     // 99 999 rows are held. A delta of 2 rows does not fit; a delta of 1 row does.
     write(&server, json!([note(&test_id("x1"), "x", &test_id("alice"), false)]));

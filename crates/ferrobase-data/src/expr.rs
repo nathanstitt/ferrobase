@@ -2,25 +2,28 @@
 //! It compiles to SQL (for a query) and evaluates in memory (for a change event); both must agree.
 //!
 //! An `Expr` is pure: it reads only the row and the user. A row rule that reads another collection
-//! (`exists`) is a `RowRule::WithExists` of the `rule` module, which has no in-memory evaluation.
+//! (`_exists`) is a `RowRule::WithExists` of the `rule` module, which has no in-memory evaluation.
+//!
+//! The JSON form (Hasura's spelling) is read and written by the `wire` module.
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
 };
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 pub use crate::scalar::User;
 use crate::{
     scalar::{Row, Scalar},
     schema::{Field, FieldType},
+    wire::{self, Json},
 };
 
-/// A rule or a filter, in its JSON form: `{"eq": [{"field": "owner"}, {"user": "id"}]}`.
+/// A rule or a filter. Its JSON form is `{"owner": {"_eq": {"_user": "id"}}}`: `Deserialize` reads it
+/// with `wire::read_condition`, and `Serialize` writes the canonical form with `wire::write_condition`.
 ///
 /// A tree must pass `check` before `to_sql`; `eval` and `to_sql` give false for a tree that does not.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
     /// The value of a field of the row.
     Field(String),
@@ -42,8 +45,8 @@ pub enum Expr {
     Gte(Box<Expr>, Box<Expr>),
     /// The field (the first part, which must be a `Field`) equals one of the literals by the rule of
     /// `Eq`: null is in a list with null; an empty list is false. At most `MAX_LITERALS` literals. The
-    /// JSON form is `{"in": [{"field": "state"}, [{"value": "draft"}, {"value": null}]]}`.
-    In(Box<Expr>, #[serde(with = "literals")] Vec<Scalar>),
+    /// JSON form is `{"state": {"_in": ["draft", null]}}`; `Not(In(..))` is `{"state": {"_nin": [..]}}`.
+    In(Box<Expr>, Vec<Scalar>),
     /// All conditions; true when empty.
     And(Vec<Expr>),
     /// Any condition; false when empty.
@@ -54,7 +57,6 @@ pub enum Expr {
     /// how a filter reads a field with a read rule, so that a hidden value reads as null (see
     /// `Collection::masked_filter`). Only the server builds it: it has no JSON form (a client filter and a
     /// compiled schema cannot hold it), and `check` refuses it.
-    #[serde(skip)]
     Masked {
         /// The field.
         field: String,
@@ -70,32 +72,21 @@ pub(crate) const MAX_NODES: usize = 256;
 /// The most literals that an `In` can have.
 pub const MAX_LITERALS: usize = 100;
 
-/// The user values that a rule can read: `{"user": "id"}` and `{"user": "role"}`.
-const USER_KEYS: [&str; 2] = ["id", "role"];
+/// The user values that a rule can read: `{"_user": "id"}` and `{"_user": "role"}`.
+pub(crate) const USER_KEYS: [&str; 2] = ["id", "role"];
 
-/// The JSON form of the literals of `In`: a list of `{"value": v}`.
-mod literals {
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-    use crate::scalar::Scalar;
-
-    #[derive(Serialize)]
-    struct Borrowed<'a> {
-        value: &'a Scalar,
+/// The canonical JSON form; an error for a tree that has none (see `wire::write_condition`).
+impl Serialize for Expr {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        wire::write_condition(self).map_err(serde::ser::Error::custom)?.serialize(serializer)
     }
+}
 
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Owned {
-        value: Scalar,
-    }
-
-    pub(super) fn serialize<S: Serializer>(values: &[Scalar], serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(values.iter().map(|value| Borrowed { value }))
-    }
-
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Scalar>, D::Error> {
-        Ok(Vec::<Owned>::deserialize(deserializer)?.into_iter().map(|literal| literal.value).collect())
+/// Reads the JSON form with `wire::read_condition`: a filter or a field rule (no `_exists`). Read it
+/// from text (`serde_json::from_str`): a `serde_json::Value` has already lost a duplicate key.
+impl<'de> Deserialize<'de> for Expr {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Expr, D::Error> {
+        wire::read_condition(&Json::deserialize(deserializer)?).map_err(serde::de::Error::custom)
     }
 }
 
@@ -106,17 +97,17 @@ pub enum ExprError {
     /// A field that the collection does not have.
     #[error("unknown field \"{0}\"")]
     UnknownField(String),
-    /// A `user` value in a filter: only rules may use one.
+    /// A user value (`_user`) in a filter: only rules may use one.
     #[error("a filter cannot use a user value")]
     UserNotAllowed,
-    /// A `user` key other than `id` and `role`.
+    /// A user value other than `id` and `role`.
     #[error("unknown user value \"{0}\"; a rule can use \"id\" and \"role\"")]
     UnknownUserValue(String),
     /// A comparison with a condition as an operand.
     #[error("a comparison can only compare a field, a user value or a literal")]
     NotAnOperand,
     /// A field, user value or literal where a condition must be.
-    #[error("a filter or rule must be a comparison, or and/or/not of comparisons")]
+    #[error("a filter or rule must be a comparison, or \"_and\", \"_or\" or \"_not\" of comparisons")]
     NotACondition,
     /// A `json` field as an operand: a rule or a filter cannot compare a JSON value.
     #[error("field \"{field}\" is a json field; a rule or a filter cannot compare it")]
@@ -124,9 +115,9 @@ pub enum ExprError {
         /// The field.
         field: String,
     },
-    /// An ordering operator (`lt`, `lte`, `gt`, `gte`) on a `bool`, `enum` or `relation` field: these
-    /// fields have `eq` and `ne` only.
-    #[error("field \"{field}\" cannot be compared with \"{operator}\"; a bool, enum or relation field has eq and ne only")]
+    /// An ordering operator (`_lt`, `_lte`, `_gt`, `_gte`) on a `bool`, `enum` or `relation` field: these
+    /// fields have `_eq` and `_neq` only.
+    #[error("field \"{field}\" cannot be compared with \"{operator}\"; a bool, enum or relation field has \"_eq\" and \"_neq\" only")]
     OperatorNotAllowed {
         /// The field.
         field: String,
@@ -134,7 +125,7 @@ pub enum ExprError {
         operator: String,
     },
     /// A literal `null` with an ordering operator: an ordering with null is always false, so it is refused.
-    #[error("a null literal cannot be compared with \"{operator}\"; use eq or ne")]
+    #[error("a null literal cannot be compared with \"{operator}\"; use \"_is_null\"")]
     NullOrdering {
         /// The operator.
         operator: String,
@@ -142,11 +133,12 @@ pub enum ExprError {
     /// More than 256 nodes.
     #[error("the expression has more than 256 nodes")]
     TooLarge,
-    /// An `in` whose first part is not a field.
-    #[error("the first part of \"in\" must be a field")]
+    /// An `In` whose first part is not a field.
+    #[error("\"_in\" needs a field")]
     InNeedsAField,
-    /// An `in` with more than `MAX_LITERALS` literals.
-    #[error("\"in\" has {0} literals; at most {MAX_LITERALS}")]
+    /// An `In` with more than `MAX_LITERALS` literals. The reader of the JSON form refuses such a list
+    /// first; this is the guard for a tree built in code.
+    #[error("\"_in\" has {0} literals; at most {MAX_LITERALS}")]
     TooManyLiterals(usize),
     /// A masked operand, which only the server builds.
     #[error("a filter or rule cannot hold a masked operand")]
@@ -234,7 +226,7 @@ pub(crate) fn compare(a: &Scalar, b: &Scalar) -> Option<Ordering> {
     }
 }
 
-/// The value of `{"user": key}`; `None` for a key that `check` refuses.
+/// The value of `{"_user": key}`; `None` for a key that `check` refuses.
 fn user_value(key: &str, user: &User) -> Option<Scalar> {
     match key {
         "id" => Some(Scalar::Text(user.id.to_string())),
@@ -468,21 +460,21 @@ impl Expr {
     /// The name of a comparison's operator in the JSON form; empty for another node.
     fn operator(&self) -> &'static str {
         match self {
-            Expr::Eq(..) => "eq",
-            Expr::Ne(..) => "ne",
-            Expr::Lt(..) => "lt",
-            Expr::Lte(..) => "lte",
-            Expr::Gt(..) => "gt",
-            Expr::Gte(..) => "gte",
-            Expr::In(..) => "in",
+            Expr::Eq(..) => "_eq",
+            Expr::Ne(..) => "_neq",
+            Expr::Lt(..) => "_lt",
+            Expr::Lte(..) => "_lte",
+            Expr::Gt(..) => "_gt",
+            Expr::Gte(..) => "_gte",
+            Expr::In(..) => "_in",
             _ => "",
         }
     }
 
     /// Checks the tree against a collection's fields: its shape and size; each field exists and is not
-    /// a `json` field; `user` only where it is permitted, and only `id` and `role`; an ordering operator
-    /// (`lt`, `lte`, `gt`, `gte`) has no `bool`, `enum` or `relation` field and no `null` literal as an
-    /// operand; `in` follows `eq`. A literal of another type than its field (a text field with a number)
+    /// a `json` field; a user value only where it is permitted, and only `id` and `role`; an ordering
+    /// (`_lt`, `_lte`, `_gt`, `_gte`) has no `bool`, `enum` or `relation` field and no `null` literal as an
+    /// operand; `_in` follows `_eq`. A literal of another type than its field (a text field with a number)
     /// is allowed: the comparison is false.
     ///
     /// # Errors
@@ -627,7 +619,7 @@ mod tests {
 
     #[test]
     fn json_form_round_trips() {
-        let json = r#"{"or":[{"eq":[{"field":"private"},{"value":false}]},{"eq":[{"field":"owner"},{"user":"id"}]}]}"#;
+        let json = r#"{"_or":[{"private":{"_eq":false}},{"owner":{"_eq":{"_user":"id"}}}]}"#;
         let expr: Expr = serde_json::from_str(json).unwrap();
         assert_eq!(serde_json::to_string(&expr).unwrap(), json);
     }
@@ -793,7 +785,7 @@ mod tests {
 
     type Op = fn(Box<Expr>, Box<Expr>) -> Expr;
 
-    const ORDERING: [(Op, &str); 4] = [(Expr::Lt, "lt"), (Expr::Lte, "lte"), (Expr::Gt, "gt"), (Expr::Gte, "gte")];
+    const ORDERING: [(Op, &str); 4] = [(Expr::Lt, "_lt"), (Expr::Lte, "_lte"), (Expr::Gt, "_gt"), (Expr::Gte, "_gte")];
     const EQUALITY: [Op; 2] = [Expr::Eq, Expr::Ne];
 
     fn compare(op: Op, a: Expr, b: Expr) -> Expr {
@@ -902,12 +894,21 @@ mod tests {
 
     #[test]
     fn in_json_form_round_trips() {
-        let json = r#"{"in":[{"field":"state"},[{"value":"draft"},{"value":null},{"value":1}]]}"#;
+        let json = r#"{"state":{"_in":["draft",null,1]}}"#;
         let expr: Expr = serde_json::from_str(json).unwrap();
         assert_eq!(expr, is_in("state", vec![Scalar::Text("draft".into()), Scalar::Null, Scalar::Int(1)]));
         assert_eq!(serde_json::to_string(&expr).unwrap(), json);
-        assert_eq!(serde_json::from_str::<Expr>(r#"{"in":[{"field":"n"},[]]}"#).unwrap(), is_in("n", vec![]));
-        assert!(serde_json::from_str::<Expr>(r#"{"in":[{"field":"n"},[{"field":"m"}]]}"#).is_err(), "a list item is a literal");
+        assert_eq!(serde_json::from_str::<Expr>(r#"{"n":{"_in":[]}}"#).unwrap(), is_in("n", vec![]));
+        assert!(serde_json::from_str::<Expr>(r#"{"n":{"_in":[{"_field":"m"}]}}"#).is_err(), "a list item is a literal");
+    }
+
+    #[test]
+    fn serialize_refuses_a_tree_with_no_json_form() {
+        let two_literals = eq(Expr::Value(Scalar::Int(1)), Expr::Value(Scalar::Int(1)));
+        let error = serde_json::to_string(&two_literals).unwrap_err().to_string();
+        assert!(error.contains("a comparison of two literals has no JSON form"), "{error}");
+        let error = serde_json::from_str::<Expr>(r#"{"a":{"_eq":1},"a":{"_eq":2}}"#).unwrap_err().to_string();
+        assert!(error.contains(r#"the key "a" appears twice"#), "{error}");
     }
 
     #[test]
@@ -967,6 +968,23 @@ mod tests {
             assert!(!bad.eval(&row(&[("n", Scalar::Int(500))]), &user()));
             assert_eq!(bad.to_sql(&user()), ("(0)".to_string(), vec![]));
         }
+    }
+
+    /// A message of `check` names an operator or a key as the JSON form spells it.
+    #[test]
+    fn check_messages_use_the_names_of_the_json_form() {
+        let message = |expr: Expr| expr.check(&typed_fields(), true).unwrap_err().to_string();
+        assert_eq!(
+            message(compare(Expr::Lte, field("b"), Expr::Value(Scalar::Int(1)))),
+            r#"field "b" cannot be compared with "_lte"; a bool, enum or relation field has "_eq" and "_neq" only"#
+        );
+        assert_eq!(
+            message(compare(Expr::Gt, field("n"), Expr::Value(Scalar::Null))),
+            r#"a null literal cannot be compared with "_gt"; use "_is_null""#
+        );
+        assert_eq!(message(Expr::In(Box::new(Expr::Value(Scalar::Int(1))), vec![])), r#""_in" needs a field"#);
+        assert_eq!(message(is_in("n", (0..101).map(Scalar::Int).collect())), r#""_in" has 101 literals; at most 100"#);
+        assert_eq!(message(Expr::Field("n".into())), r#"a filter or rule must be a comparison, or "_and", "_or" or "_not" of comparisons"#);
     }
 
     #[test]

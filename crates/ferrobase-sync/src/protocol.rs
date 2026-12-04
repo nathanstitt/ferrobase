@@ -1,18 +1,16 @@
 //! JSON messages of the WebSocket protocol. The TypeScript client is written from the same table.
-use ferrobase_data::{CollectionName, Group, Measure, NameError, Op, OrderTerm, Row, RowId, Scalar, UserId};
+use ferrobase_data::{CollectionName, Group, Json, Measure, NameError, Op, OrderTerm, Row, RowId, Scalar, UserId};
 use serde::{Deserialize, Serialize};
 
 /// The newest protocol version that this server serves. A new message, a new field or a new meaning of a
 /// field is a new version. A connection is answered in the version of its `hello`: `ready` names it.
-pub const PROTOCOL_VERSION: u32 = 2;
+/// Version 3 spells a filter in Hasura's form (`{"owner": {"_eq": "x"}}`).
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// The lowest protocol version that this server still serves. A `hello` below it, or above
-/// `PROTOCOL_VERSION`, gets `unsupported_protocol`.
-pub const MIN_PROTOCOL_VERSION: u32 = 1;
-
-/// The first protocol version that has the `agg` message (and `aggSnapshot` and `aggChange`). An `agg` on
-/// a connection of a lower version is `invalid_message`.
-pub const AGGREGATE_PROTOCOL: u32 = 2;
+/// `PROTOCOL_VERSION`, gets `unsupported_protocol`. Versions 1 and 2 spelled a filter in the old form,
+/// which this server does not read.
+pub const MIN_PROTOCOL_VERSION: u32 = 3;
 
 /// A frame from a client. A key that a message does not have makes the frame fail to parse (`invalid_message`):
 /// a misspelt key must not pass as a missing one.
@@ -49,11 +47,12 @@ pub enum ClientMessage {
         /// The collection's address, such as `notes/notes`. It is parsed by the server, so that an
         /// address that does not parse gets `unknown_collection`, not `invalid_message`.
         collection: String,
-        /// A filter on the rows (an `Expr` in its JSON form), or none for all that the read rule allows.
-        /// It is read by the server, so that a filter that is not an `Expr` (one with `exists` or
-        /// `other`) gets `invalid_expression`, as one that `Expr::check` refuses does.
+        /// A filter on the rows in its JSON form (`{"title": {"_eq": "a"}}`), or none for all that the
+        /// read rule allows. The frame keeps it as `Json` (a duplicate key too) and the server reads it with
+        /// `read_condition`, so that a filter that cannot be read (a duplicate key, `_exists`, an unknown
+        /// operator) gets `invalid_expression`, as one that `Expr::check` refuses does.
         #[serde(default)]
-        r#where: Option<serde_json::Value>,
+        r#where: Option<Json>,
         /// The order: 1 to 3 terms. Without it the subscription is not ordered.
         #[serde(default)]
         order_by: Option<Vec<OrderTerm>>,
@@ -72,7 +71,7 @@ pub enum ClientMessage {
         #[serde(default, deserialize_with = "present")]
         since: Option<u64>,
     },
-    /// Starts a live aggregate of one collection (protocol 2). The server answers with an `aggSnapshot`,
+    /// Starts a live aggregate of one collection. The server answers with an `aggSnapshot`,
     /// or an `error` with the `id`. It shares the id space of `sub`.
     #[serde(rename_all = "camelCase")]
     Agg {
@@ -82,7 +81,7 @@ pub enum ClientMessage {
         collection: String,
         /// A filter on the rows, as for `Sub`. The key is required; its value may be null (no filter).
         #[serde(deserialize_with = "nullable")]
-        r#where: Option<serde_json::Value>,
+        r#where: Option<Json>,
         /// The group fields: 0 to 2. An explicit null is refused: leave the key out.
         #[serde(default, deserialize_with = "present")]
         group_by: Option<Vec<String>>,
@@ -499,7 +498,7 @@ pub enum ServerMessage {
         /// after `since`. No id is also in `rows`.
         deletes: Vec<RowId>,
     },
-    /// The answer to `agg`: the groups of the aggregate at one sequence number (protocol 2).
+    /// The answer to `agg`: the groups of the aggregate at one sequence number.
     AggSnapshot {
         /// The aggregate's id.
         agg: String,
@@ -508,7 +507,7 @@ pub enum ServerMessage {
         /// The groups, in key order.
         groups: Vec<Group>,
     },
-    /// What changed in a live aggregate (protocol 2): the groups that are new or whose values changed, and
+    /// What changed in a live aggregate: the groups that are new or whose values changed, and
     /// the keys of the groups that are gone.
     AggChange {
         /// The aggregate's id.
@@ -607,8 +606,8 @@ mod tests {
     #[test]
     fn client_messages_parse_from_the_documented_json() {
         let alice = test_id("alice");
-        let hello: ClientMessage = serde_json::from_str(&format!(r#"{{"t":"hello","protocol":1,"userId":"{alice}"}}"#)).unwrap();
-        assert!(matches!(hello, ClientMessage::Hello { protocol: 1, user_id, .. } if user_id == alice.as_str()));
+        let hello: ClientMessage = serde_json::from_str(&format!(r#"{{"t":"hello","protocol":3,"userId":"{alice}"}}"#)).unwrap();
+        assert!(matches!(hello, ClientMessage::Hello { protocol: 3, user_id, .. } if user_id == alice.as_str()));
         let sub: ClientMessage = serde_json::from_str(r#"{"t":"sub","id":"s1","collection":"notes/notes","where":null}"#).unwrap();
         assert!(matches!(sub, ClientMessage::Sub { r#where: None, order_by: None, limit: None, until: None, .. }));
         let ordered: ClientMessage = serde_json::from_str(

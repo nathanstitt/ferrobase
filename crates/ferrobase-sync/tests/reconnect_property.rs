@@ -35,12 +35,12 @@ use proptest::{
 use serde_json::{Value, json};
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 2,
+    "formatVersion": 3,
     "collections": {
         "projects": {
             "fields": { "name": { "type": "text", "required": false } },
             "indexes": [],
-            "rules": { "read": { "and": [] }, "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] } }
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
         },
         "notes": {
             "fields": {
@@ -48,20 +48,20 @@ const SCHEMA: &str = r#"{
                 "rank": { "type": "int", "required": false },
                 "owner": { "type": "text", "required": true },
                 "private": { "type": "bool", "required": true },
-                "secret": { "type": "text", "required": false, "read": { "eq": [{ "field": "owner" }, { "user": "id" }] } },
+                "secret": { "type": "text", "required": false, "read": { "owner": { "_eq": { "_user": "id" } } } },
                 "project": { "type": "relation", "target": "projects", "onDelete": "cascade", "required": false },
                 "origin": { "type": "relation", "target": "projects", "onDelete": "setNull", "required": false }
             },
             "indexes": [],
             "rules": {
-                "read": { "or": [{ "eq": [{ "field": "private" }, { "value": false }] }, { "eq": [{ "field": "owner" }, { "user": "id" }] }] },
-                "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] }
+                "read": { "_or": [{ "private": { "_eq": false } }, { "owner": { "_eq": { "_user": "id" } } }] },
+                "create": {}, "update": {}, "delete": {}
             }
         },
         "members": {
             "fields": { "project": { "type": "text", "required": true }, "user": { "type": "text", "required": true } },
             "indexes": [],
-            "rules": { "read": { "eq": [{ "field": "user" }, { "user": "id" }] }, "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] } }
+            "rules": { "read": { "user": { "_eq": { "_user": "id" } } }, "create": {}, "update": {}, "delete": {} }
         },
         "tasks": {
             "fields": {
@@ -71,8 +71,8 @@ const SCHEMA: &str = r#"{
             },
             "indexes": [],
             "rules": {
-                "read": { "exists": { "collection": "members", "where": [[{ "other": "project" }, { "field": "project" }], [{ "other": "user" }, { "user": "id" }]] } },
-                "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] }
+                "read": { "_exists": { "_collection": "members", "_on": { "project": { "_field": "project" }, "user": { "_user": "id" } } } },
+                "create": {}, "update": {}, "delete": {}
             }
         }
     }
@@ -519,10 +519,10 @@ struct Sub {
 fn note_filter_json(filter: &NoteFilter) -> Value {
     match filter {
         NoteFilter::None => Value::Null,
-        NoteFilter::Public => json!({"eq": [{"field": "private"}, {"value": false}]}),
-        NoteFilter::Title(index) => json!({"eq": [{"field": "title"}, {"value": TITLES[*index]}]}),
-        NoteFilter::Secret(index) => json!({"eq": [{"field": "secret"}, {"value": SECRETS[*index]}]}),
-        NoteFilter::Owner(index) => json!({"eq": [{"field": "owner"}, {"value": user_id(*index)}]}),
+        NoteFilter::Public => json!({"private": {"_eq": false}}),
+        NoteFilter::Title(index) => json!({"title": {"_eq": TITLES[*index]}}),
+        NoteFilter::Secret(index) => json!({"secret": {"_eq": SECRETS[*index]}}),
+        NoteFilter::Owner(index) => json!({"owner": {"_eq": user_id(*index)}}),
     }
 }
 
@@ -544,9 +544,7 @@ fn sub_of(index: usize, kind: &SubKind) -> Sub {
         },
         SubKind::Projects => plain(PROJECTS, Value::Null),
         SubKind::Members => plain(MEMBERS, Value::Null),
-        SubKind::Tasks(project) => {
-            plain(TASKS, project.map_or(Value::Null, |p| json!({"eq": [{"field": "project"}, {"value": project_id(p)}]})))
-        }
+        SubKind::Tasks(project) => plain(TASKS, project.map_or(Value::Null, |p| json!({"project": {"_eq": project_id(p)}}))),
         SubKind::TasksWindow { field, desc, nulls_last, limit } => Sub {
             id,
             address: TASKS,

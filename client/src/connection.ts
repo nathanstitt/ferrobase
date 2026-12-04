@@ -14,6 +14,7 @@ import {
     type UntilValue,
     type WriteOp,
 } from './protocol.ts'
+import { type Condition, toWire } from './wire.ts'
 
 /**
  * What a subscription asks the server for. `orderBy` makes it an ordered subscription, a window
@@ -117,9 +118,9 @@ export interface Connection {
      */
     subscribe(collection: string, query: SubscriptionQuery, handlers: SubscriptionHandlers): () => void
     /**
-     * Starts a live aggregate of a collection (protocol 2); the result ends it and tells the server (`unsub`). The `agg`
+     * Starts a live aggregate of a collection (added in protocol 2); the result ends it and tells the server (`unsub`). The `agg`
      * frame goes through the paced send queue as a `sub` does, and after every reconnect the connection sends it again with
-     * a new id. A server that does not serve protocol 2 refuses the connection (`unsupported_protocol`): `onError` gets that.
+     * a new id. A server that does not serve protocol 3 refuses the connection (`unsupported_protocol`): `onError` gets that.
      */
     aggregate(collection: string, query: AggregateQuery, handlers: AggregateHandlers): () => void
     /** Resolves when the write is settled, rejects with a FerrobaseError. */
@@ -184,6 +185,9 @@ export interface ConnectOptions {
 interface Subscription {
     collection: string
     query: SubscriptionQuery
+    // The JSON form of `query.where` (spec section 5), written once when the subscription is made. Every `sub` of the
+    // subscription (after a reconnect too) sends this value; `query.where` stays the client's tree and is never written over.
+    where: Condition | null
     // The end of the window from its first snapshot; null before it, and for a sub with no order.
     end: WindowEnd | null
     handlers: SubscriptionHandlers
@@ -208,6 +212,8 @@ interface Subscription {
 interface LiveAggregate {
     collection: string
     query: AggregateQuery
+    // The JSON form of `query.where`, written once when the aggregate is made, as for a subscription.
+    where: Condition | null
     handlers: AggregateHandlers
     // The id of the current `agg` on the wire. A new one is made after each reconnect.
     wireId: string | null
@@ -284,6 +290,23 @@ interface QueuedFrame {
 
 // The wire ids of aggregates start with this letter, those of subscriptions with `s` and those of writes with `w`.
 const AGG_ID_PREFIX = 'a'
+
+/**
+ * The JSON form of a filter for its frames, or the error of a filter that has none. The adapter and `compileFilter`
+ * refuse such a filter before it gets here, so the error is a guard: it fails the one subscription or aggregate,
+ * never the socket. The message of `toWire` holds no literal.
+ */
+function writeWhere(where: Expr | null): { where: Condition | null; error: FerrobaseError | null } {
+    if (where === null) {
+        return { where: null, error: null }
+    }
+    try {
+        return { where: toWire(where), error: null }
+    } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error)
+        return { where: null, error: new FerrobaseError('unsupported_expression', `The filter cannot be sent: ${detail}`) }
+    }
+}
 
 export function connect(options: ConnectOptions): Connection {
     let socket: WebSocket | null = null
@@ -498,8 +521,8 @@ export function connect(options: ConnectOptions): Connection {
     // The `groupBy` key is left out when empty. A new id each time, so that a late frame of an older `agg` is dropped.
     function sendAgg(agg: LiveAggregate) {
         const wireId = newId(AGG_ID_PREFIX)
-        const { where, groupBy, measures } = agg.query
-        const message: ClientMessage & { t: 'agg' } = { t: 'agg', id: wireId, collection: agg.collection, where, measures }
+        const { groupBy, measures } = agg.query
+        const message: ClientMessage & { t: 'agg' } = { t: 'agg', id: wireId, collection: agg.collection, where: agg.where, measures }
         if (groupBy.length > 0) {
             message.groupBy = groupBy
         }
@@ -527,8 +550,8 @@ export function connect(options: ConnectOptions): Connection {
     // On a resumed socket, a subscription with a known number adds `since` (spec section 8). An absent
     // field is left out: the server refuses an explicit null.
     function subMessage(wireId: string, sub: Subscription): ClientMessage {
-        const { where, orderBy, limit } = sub.query
-        const message: ClientMessage & { t: 'sub' } = { t: 'sub', id: wireId, collection: sub.collection, where }
+        const { orderBy, limit } = sub.query
+        const message: ClientMessage & { t: 'sub' } = { t: 'sub', id: wireId, collection: sub.collection, where: sub.where }
         if (orderBy !== undefined) {
             message.orderBy = orderBy
             if (sub.end === null) {
@@ -1247,7 +1270,8 @@ export function connect(options: ConnectOptions): Connection {
         subscribe(collection, query, handlers) {
             // Closed for good (by the server's refusal, or by the app): no socket will ever carry it. It fails at
             // once, as a write does, so that a load does not wait for ever.
-            const failure = permanentFailure ?? (stopped ? new FerrobaseError('offline', 'The connection is closed') : null)
+            const written = writeWhere(query.where)
+            const failure = permanentFailure ?? (stopped ? new FerrobaseError('offline', 'The connection is closed') : null) ?? written.error
             if (failure) {
                 const onError = handlers.onError
                 if (onError) {
@@ -1256,7 +1280,7 @@ export function connect(options: ConnectOptions): Connection {
                 return () => {}
             }
             const key = nextId++
-            const sub: Subscription = { collection, query, end: null, handlers, wireId: null, established: false, appliedSeq: null, answered: false }
+            const sub: Subscription = { collection, query, where: written.where, end: null, handlers, wireId: null, established: false, appliedSeq: null, answered: false }
             subs.set(key, sub)
             if (isReady) {
                 sendSub(sub)
@@ -1282,7 +1306,8 @@ export function connect(options: ConnectOptions): Connection {
         aggregate(collection, query, handlers) {
             // Closed for good (by the server's refusal, or by the app): no socket will ever carry it. It fails at
             // once, as a write does, so that a load does not wait for ever.
-            const failure = permanentFailure ?? (stopped ? new FerrobaseError('offline', 'The connection is closed') : null)
+            const written = writeWhere(query.where)
+            const failure = permanentFailure ?? (stopped ? new FerrobaseError('offline', 'The connection is closed') : null) ?? written.error
             if (failure) {
                 const onError = handlers.onError
                 if (onError) {
@@ -1291,7 +1316,7 @@ export function connect(options: ConnectOptions): Connection {
                 return () => {}
             }
             const key = nextId++
-            const agg: LiveAggregate = { collection, query, handlers, wireId: null, established: false, answered: false }
+            const agg: LiveAggregate = { collection, query, where: written.where, handlers, wireId: null, established: false, answered: false }
             aggs.set(key, agg)
             if (isReady) {
                 sendAgg(agg)

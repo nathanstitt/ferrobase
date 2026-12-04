@@ -13,7 +13,7 @@ mod support;
 
 /// The literals `s0` to `s<n-1>`, as compiled literals.
 fn texts(n: usize) -> Vec<serde_json::Value> {
-    (0..n).map(|i| json!({ "value": format!("s{i}") })).collect()
+    (0..n).map(|i| json!(format!("s{i}"))).collect()
 }
 
 /// `items`: `f` is readable when `status` is one of 40 texts (a rule that reads the row); `g0` to
@@ -21,13 +21,13 @@ fn texts(n: usize) -> Vec<serde_json::Value> {
 fn schema(wide: usize) -> Schema {
     let mut fields = serde_json::Map::new();
     fields.insert("status".into(), json!({ "type": "text", "required": true }));
-    fields.insert("f".into(), json!({ "type": "int", "required": false, "read": { "in": [{ "field": "status" }, texts(40)] } }));
+    fields.insert("f".into(), json!({ "type": "int", "required": false, "read": { "status": { "_in": texts(40) } } }));
     for i in 0..wide {
-        fields.insert(format!("g{i}"), json!({ "type": "int", "required": false, "read": { "in": [{ "field": "status" }, texts(100)] } }));
+        fields.insert(format!("g{i}"), json!({ "type": "int", "required": false, "read": { "status": { "_in": texts(100) } } }));
     }
-    let all = json!({ "and": [] });
+    let all = json!({});
     let compiled = json!({
-        "formatVersion": 2,
+        "formatVersion": 3,
         "collections": { "items": { "fields": fields, "indexes": [], "rules": { "read": all, "create": all, "update": all, "delete": all } } }
     });
     Schema::from_compiled(&PackageName::parse("app").unwrap(), &compiled.to_string()).unwrap()
@@ -56,8 +56,9 @@ fn item(id: &str, status: &str, f: i64) -> Op {
     Op::Insert { collection: items(), row }
 }
 
+/// The filter of a test, read from its text as the server reads a frame.
 fn expr(json: serde_json::Value) -> Expr {
-    serde_json::from_value(json).unwrap()
+    ferrobase_data::condition_from_str(&json.to_string()).unwrap()
 }
 
 fn ids_of(rows: &[Row]) -> Vec<String> {
@@ -89,8 +90,8 @@ fn a_filter_with_100_literals_on_a_field_whose_rule_has_40_literals_runs_in_quer
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path(), 0);
     sample(&db);
-    let literals: Vec<serde_json::Value> = (0..100).map(|i| json!({ "value": i })).collect();
-    let filter = expr(json!({ "in": [{ "field": "f" }, literals] }));
+    let literals: Vec<serde_json::Value> = (0..100).map(|i| json!(i)).collect();
+    let filter = expr(json!({ "f": { "_in": literals } }));
     // the model: f is visible (status s0..s39) and is one of 0..99
     let rows = db.query(&alice(), &items(), Some(&filter)).unwrap().rows;
     assert_eq!(ids_of(&rows), [test_id("i1")]);
@@ -106,11 +107,11 @@ fn query_ids_with_a_filter_on_a_row_dependent_hidden_field_is_query_restricted_t
     let db = open(dir.path(), 0);
     sample(&db);
     let filters = [
-        json!({ "eq": [{ "field": "f" }, { "value": null }] }),
-        json!({ "eq": [{ "field": "f" }, { "value": 5 }] }),
-        json!({ "gt": [{ "field": "f" }, { "value": 6 }] }),
-        json!({ "or": [{ "eq": [{ "field": "f" }, { "value": 7 }] }, { "eq": [{ "field": "status" }, { "value": "zz" }] }] }),
-        json!({ "not": { "in": [{ "field": "f" }, [{ "value": 5 }, { "value": null }]] } }),
+        json!({ "f": { "_is_null": true } }),
+        json!({ "f": { "_eq": 5 } }),
+        json!({ "f": { "_gt": 6 } }),
+        json!({ "_or": [{ "f": { "_eq": 7 } }, { "status": { "_eq": "zz" } }] }),
+        json!({ "f": { "_nin": [5, null] } }),
     ];
     for filter in filters {
         let filter = expr(filter);
@@ -126,7 +127,7 @@ fn query_ids_with_a_filter_on_a_row_dependent_hidden_field_is_query_restricted_t
         }
     }
     // the hidden values read as null: i2 and i4 match the null test, not their real values
-    let null = expr(json!({ "eq": [{ "field": "f" }, { "value": null }] }));
+    let null = expr(json!({ "f": { "_is_null": true } }));
     assert_eq!(ids_of(&db.query(&alice(), &items(), Some(&null)).unwrap().rows), [test_id("i2"), test_id("i4")]);
 }
 
@@ -137,9 +138,7 @@ fn a_filter_whose_sql_would_bind_too_many_values_is_invalid_expression() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path(), 70);
     sample(&db);
-    let filter = |n: usize| {
-        expr(json!({ "and": (0..n).map(|i| json!({ "eq": [{ "field": format!("g{i}") }, { "value": null }] })).collect::<Vec<_>>() }))
-    };
+    let filter = |n: usize| expr(json!({ "_and": (0..n).map(|i| json!({ format!("g{i}"): { "_is_null": true } })).collect::<Vec<_>>() }));
     let refused = db.query(&alice(), &items(), Some(&filter(70))).unwrap_err();
     assert!(matches!(refused, QueryError::InvalidExpression(ExprError::FilterTooLarge { .. })), "{refused:?}");
     assert_eq!(refused.code(), "invalid_expression");
@@ -162,7 +161,7 @@ fn the_derived_table_keeps_the_search_by_id_and_the_index_of_an_exists() {
     conn.execute_batch(&support::ddl(&schema(0))).unwrap();
     conn.execute_batch("CREATE TABLE mem (id TEXT PRIMARY KEY, status TEXT) STRICT; CREATE INDEX mem_status ON mem (status);").unwrap();
     let schema = schema(0);
-    let filter = expr(json!({ "in": [{ "field": "f" }, [{ "value": 1 }, { "value": 2 }]] }));
+    let filter = expr(json!({ "f": { "_in": [1, 2] } }));
     let sql = schema.collections[&items()].filter_sql("app_items", &filter, &alice());
     assert!(sql.source.starts_with("(SELECT m.*,"), "{}", sql.source);
     let plan = |rule: &str| -> Vec<String> {

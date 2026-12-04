@@ -11,7 +11,7 @@ use ferrobase_data::{
 };
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 2,
+    "formatVersion": 3,
     "collections": {
         "notes": {
             "fields": {
@@ -21,10 +21,10 @@ const SCHEMA: &str = r#"{
             },
             "indexes": [],
             "rules": {
-                "read": { "or": [{ "eq": [{ "field": "private" }, { "value": false }] }, { "eq": [{ "field": "owner" }, { "user": "id" }] }] },
-                "create": { "eq": [{ "field": "owner" }, { "user": "id" }] },
-                "update": { "eq": [{ "field": "owner" }, { "user": "id" }] },
-                "delete": { "eq": [{ "field": "owner" }, { "user": "id" }] }
+                "read": { "_or": [{ "private": { "_eq": false } }, { "owner": { "_eq": { "_user": "id" } } }] },
+                "create": { "owner": { "_eq": { "_user": "id" } } },
+                "update": { "owner": { "_eq": { "_user": "id" } } },
+                "delete": { "owner": { "_eq": { "_user": "id" } } }
             }
         },
         "scores": {
@@ -35,10 +35,10 @@ const SCHEMA: &str = r#"{
             },
             "indexes": [],
             "rules": {
-                "read": { "eq": [{ "field": "owner" }, { "user": "id" }] },
-                "create": { "eq": [{ "field": "owner" }, { "user": "id" }] },
-                "update": { "eq": [{ "field": "owner" }, { "user": "id" }] },
-                "delete": { "eq": [{ "field": "owner" }, { "user": "id" }] }
+                "read": { "owner": { "_eq": { "_user": "id" } } },
+                "create": { "owner": { "_eq": { "_user": "id" } } },
+                "update": { "owner": { "_eq": { "_user": "id" } } },
+                "delete": { "owner": { "_eq": { "_user": "id" } } }
             }
         }
     }
@@ -108,12 +108,12 @@ fn a_filter_cannot_use_a_user_value_or_an_unknown_field() {
 fn a_schema_with_a_bad_name_or_a_rule_on_an_unknown_field_is_refused() {
     let compiled = |name: &str, read: &str| {
         format!(
-            r#"{{"formatVersion":2,"collections":{{"{name}":{{"fields":{{}},"indexes":[],"rules":{{"read":{read},"create":null,"update":null,"delete":null}}}}}}}}"#
+            r#"{{"formatVersion":3,"collections":{{"{name}":{{"fields":{{}},"indexes":[],"rules":{{"read":{read},"create":null,"update":null,"delete":null}}}}}}}}"#
         )
     };
     let package = PackageName::parse("notes").unwrap();
     assert!(Schema::from_compiled(&package, &compiled("Notes; DROP", "null")).is_err());
-    assert!(Schema::from_compiled(&package, &compiled("notes", r#"{"eq":[{"field":"nope"},{"value":1}]}"#)).is_err());
+    assert!(Schema::from_compiled(&package, &compiled("notes", r#"{"nope":{"_eq":1}}"#)).is_err());
     assert!(Schema::from_compiled(&package, &compiled("notes", "null")).is_ok());
 }
 
@@ -173,7 +173,7 @@ fn merge_refuses_an_invalid_collection() {
 #[test]
 fn a_collection_with_no_read_rule_gives_no_rows() {
     let dir = tempfile::tempdir().unwrap();
-    let compiled = r#"{"formatVersion":2,"collections":{"secrets":{"fields":{"body":{"type":"text","required":true}},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
+    let compiled = r#"{"formatVersion":3,"collections":{"secrets":{"fields":{"body":{"type":"text","required":true}},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
     let schema = Schema::from_compiled(&PackageName::parse("secrets").unwrap(), compiled).unwrap();
     let secrets = CollectionName::parse("secrets/secrets").unwrap();
     let db = Database::open(&dir.path().join("data"), schema, Options::default()).unwrap();
@@ -745,12 +745,12 @@ mod support;
 
 /// Every rule is true: these tests are about values, not access.
 const TYPES: &str = r#"{
-    "formatVersion": 2,
+    "formatVersion": 3,
     "collections": {
         "people": {
             "fields": { "name": { "type": "text", "required": true } },
             "indexes": [],
-            "rules": { "read": { "and": [] }, "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] } }
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
         },
         "items": {
             "fields": {
@@ -766,7 +766,7 @@ const TYPES: &str = r#"{
                 "person": { "type": "relation", "target": "people", "onDelete": "restrict", "required": false }
             },
             "indexes": [],
-            "rules": { "read": { "and": [] }, "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] } }
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
         }
     }
 }"#;
@@ -863,10 +863,7 @@ fn the_create_rule_and_the_hook_see_the_defaults() {
 
     // A create rule on a defaulted field passes on a row that leaves the field out.
     let (people_part, items_part) = TYPES.split_at(TYPES.find("\"items\"").unwrap());
-    let rule = format!(
-        "{people_part}{}",
-        items_part.replace(r#""create": { "and": [] }"#, r#""create": { "eq": [{ "field": "state" }, { "value": "draft" }] }"#)
-    );
+    let rule = format!("{people_part}{}", items_part.replace(r#""create": {}"#, r#""create": { "state": { "_eq": "draft" } }"#));
     let schema = Schema::from_compiled(&PackageName::parse("app").unwrap(), &rule).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let ddl = support::ddl(&schema);
@@ -1285,7 +1282,7 @@ fn an_insert_hook_cannot_change_the_id() {
 
 // ---- Relations in the change feed: cascades, set-null updates and restrict (data core 1a, Task 10) ----
 
-const TRUE: &str = r#"{ "and": [] }"#;
+const TRUE: &str = r#"{}"#;
 
 /// Every collection can be read and created. `kids`, `pets`, `grandkids` and `toys` have no update and no
 /// delete rule, so that only a relation's action can change or delete their rows.
@@ -1329,7 +1326,7 @@ fn relations_json() -> String {
         ("ys", collection(vec![("x", relation("xs", "cascade"))], &all)),
     ];
     let collections: Vec<String> = collections.iter().map(|(name, spec)| format!(r#""{name}": {spec}"#)).collect();
-    format!(r#"{{ "formatVersion": 2, "collections": {{ {} }} }}"#, collections.join(", "))
+    format!(r#"{{ "formatVersion": 3, "collections": {{ {} }} }}"#, collections.join(", "))
 }
 
 fn relations_schema() -> Schema {
@@ -1737,10 +1734,10 @@ fn a_cascaded_row_that_does_not_convert_is_a_delete_with_its_id() {
 /// with the row's id, and the writer keeps working.
 #[test]
 fn a_cascaded_row_with_text_that_is_not_utf8_is_a_delete_with_its_id() {
-    const SCHEMA: &str = r#"{"formatVersion":2,"collections":{
-        "owners":{"fields":{},"indexes":[],"rules":{"read":{"and":[]},"create":{"and":[]},"update":{"and":[]},"delete":{"and":[]}}},
+    const SCHEMA: &str = r#"{"formatVersion":3,"collections":{
+        "owners":{"fields":{},"indexes":[],"rules":{"read":{},"create":{},"update":{},"delete":{}}},
         "notes":{"fields":{"owner":{"type":"relation","target":"owners","onDelete":"cascade","required":true},"body":{"type":"text","required":false}},
-            "indexes":[],"rules":{"read":{"and":[]},"create":{"and":[]},"update":{"and":[]},"delete":{"and":[]}}}}}"#;
+            "indexes":[],"rules":{"read":{},"create":{},"update":{},"delete":{}}}}}"#;
     let schema = Schema::from_compiled(&PackageName::parse("app").unwrap(), SCHEMA).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let commits = Arc::new(Mutex::new(Vec::new()));
@@ -1849,11 +1846,11 @@ fn a_column_that_a_closure_adds_is_a_key_of_the_next_change() {
 
 /// `members` has pure rules; each rule of `notes` is pure or has an exists on `members`, as `exists_in` says.
 fn with_exists(exists_in: [bool; 4]) -> Schema {
-    let exists = r#"{"exists":{"collection":"members","where":[[{"other":"user"},{"user":"id"}]]}}"#;
-    let all = r#"{"and":[]}"#;
+    let exists = r#"{"_exists":{"_collection":"members","_on":{"user":{"_user":"id"}}}}"#;
+    let all = r#"{}"#;
     let [read, create, update, delete] = exists_in.map(|with| if with { exists } else { all });
     let json = format!(
-        r#"{{"formatVersion":2,"collections":{{
+        r#"{{"formatVersion":3,"collections":{{
             "members":{{"fields":{{"user":{{"type":"text","required":true}}}},"indexes":[],"rules":{{"read":{all},"create":{all},"update":null,"delete":null}}}},
             "notes":{{"fields":{{"title":{{"type":"text","required":true}}}},"indexes":[],"rules":{{"read":{read},"create":{create},"update":{update},"delete":{delete}}}}}}}}}"#
     );
@@ -1906,13 +1903,12 @@ fn a_collection_with_exists_in_its_read_rule_is_dependent_after_open() {
 /// `members` can be created and deleted by an admin (a pure rule). A note can be created, updated and
 /// deleted by a member of its project (a rule with exists on `members`).
 fn team_schema() -> Schema {
-    let all = r#"{"and":[]}"#;
-    let admin = r#"{"eq":[{"user":"role"},{"value":"admin"}]}"#;
-    let member =
-        r#"{"exists":{"collection":"members","where":[[{"other":"project"},{"field":"project"}],[{"other":"user"},{"user":"id"}]]}}"#;
+    let all = r#"{}"#;
+    let admin = r#"{"_user":{"role":{"_eq":"admin"}}}"#;
+    let member = r#"{"_exists":{"_collection":"members","_on":{"project":{"_field":"project"},"user":{"_user":"id"}}}}"#;
     let project = r#"{"type":"relation","target":"projects","onDelete":"cascade","required":true}"#;
     let json = format!(
-        r#"{{"formatVersion":2,"collections":{{
+        r#"{{"formatVersion":3,"collections":{{
             "projects":{{"fields":{{"name":{{"type":"text","required":false}}}},"indexes":[],"rules":{{"read":{all},"create":{all},"delete":{all}}}}},
             "members":{{"fields":{{"project":{project},"user":{{"type":"text","required":true}}}},"indexes":[],"rules":{{"read":{all},"create":{admin},"delete":{admin}}}}},
             "notes":{{"fields":{{"project":{project},"title":{{"type":"text","required":true}}}},"indexes":[],
@@ -2121,12 +2117,11 @@ fn a_rule_with_exists_runs_one_select_for_each_check_and_a_pure_rule_none() {
 // ---- A rule whose exists reads its own collection: "no double booking" ----
 
 fn slots_schema() -> Schema {
-    let free =
-        r#"{"not":{"exists":{"collection":"slots","where":[[{"other":"room"},{"field":"room"}],[{"other":"hour"},{"field":"hour"}]]}}}"#;
+    let free = r#"{"_not":{"_exists":{"_collection":"slots","_on":{"hour":{"_field":"hour"},"room":{"_field":"room"}}}}}"#;
     let json = format!(
-        r#"{{"formatVersion":2,"collections":{{
+        r#"{{"formatVersion":3,"collections":{{
             "slots":{{"fields":{{"room":{{"type":"text","required":true}},"hour":{{"type":"int","required":true}},"label":{{"type":"text","required":false}}}},
-                "indexes":[],"rules":{{"read":{{"and":[]}},"create":{free},"update":{free},"delete":{free}}}}}}}}}"#
+                "indexes":[],"rules":{{"read":{{}},"create":{free},"update":{free},"delete":{free}}}}}}}}}"#
     );
     Schema::from_compiled(&PackageName::parse("book").unwrap(), &json).unwrap()
 }

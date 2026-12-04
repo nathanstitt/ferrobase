@@ -10,33 +10,33 @@ use serde_json::{Value, json};
 /// `staff`: every row is readable and writable. `salary` is readable by the row's owner; `grade` by an
 /// admin. `docs` is dependent: a doc is readable by a member of its project, and its `secret` by its owner.
 const SCHEMA: &str = r#"{
-    "formatVersion": 2,
+    "formatVersion": 3,
     "collections": {
         "staff": {
             "fields": {
                 "name": { "type": "text", "required": true },
                 "owner": { "type": "text", "required": true },
-                "salary": { "type": "int", "required": false, "read": { "eq": [{ "field": "owner" }, { "user": "id" }] } },
-                "grade": { "type": "int", "required": false, "read": { "eq": [{ "user": "role" }, { "value": "admin" }] } }
+                "salary": { "type": "int", "required": false, "read": { "owner": { "_eq": { "_user": "id" } } } },
+                "grade": { "type": "int", "required": false, "read": { "_user": { "role": { "_eq": "admin" } } } }
             },
             "indexes": [],
-            "rules": { "read": { "and": [] }, "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] } }
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
         },
         "members": {
             "fields": { "project": { "type": "text", "required": true }, "user": { "type": "text", "required": true } },
             "indexes": [],
-            "rules": { "read": { "eq": [{ "field": "user" }, { "user": "id" }] }, "create": { "and": [] }, "update": null, "delete": null }
+            "rules": { "read": { "user": { "_eq": { "_user": "id" } } }, "create": {}, "update": null, "delete": null }
         },
         "docs": {
             "fields": {
                 "project": { "type": "text", "required": true },
                 "owner": { "type": "text", "required": true },
-                "secret": { "type": "text", "required": false, "read": { "eq": [{ "field": "owner" }, { "user": "id" }] } }
+                "secret": { "type": "text", "required": false, "read": { "owner": { "_eq": { "_user": "id" } } } }
             },
             "indexes": [],
             "rules": {
-                "read": { "exists": { "collection": "members", "where": [[{ "other": "project" }, { "field": "project" }], [{ "other": "user" }, { "user": "id" }]] } },
-                "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] }
+                "read": { "_exists": { "_collection": "members", "_on": { "project": { "_field": "project" }, "user": { "_user": "id" } } } },
+                "create": {}, "update": {}, "delete": {}
             }
         }
     }
@@ -156,9 +156,9 @@ async fn a_change_of_owner_moves_the_key_from_one_row_to_the_other() {
 async fn a_filter_on_a_hidden_field_sees_null_and_a_change_of_the_hidden_value_sends_nothing() {
     let server = serve().await;
     let mut alice = Client::connect(server.port, &test_id("alice")).await;
-    let snapshot = subscribe(&mut alice, "s", "staff", json!({"gt": [{"field": "salary"}, {"value": 50}]})).await;
+    let snapshot = subscribe(&mut alice, "s", "staff", json!({"salary": {"_gt": 50}})).await;
     assert_eq!(snapshot["rows"], json!([]), "s2's salary is over 50 but hidden: {snapshot}");
-    let nulls = subscribe(&mut alice, "n", "staff", json!({"eq": [{"field": "salary"}, {"value": null}]})).await;
+    let nulls = subscribe(&mut alice, "n", "staff", json!({"salary": {"_is_null": true}})).await;
     assert_eq!(nulls["rows"].as_array().unwrap().len(), 1, "{nulls}");
     assert_eq!(nulls["rows"][0]["id"], test_id("s2"));
 
@@ -173,7 +173,7 @@ async fn a_filter_on_a_hidden_field_sees_null_and_a_change_of_the_hidden_value_s
 async fn a_row_enters_and_leaves_a_filter_on_a_field_whose_visibility_changes() {
     let server = serve().await;
     let mut alice = Client::connect(server.port, &test_id("alice")).await;
-    let snapshot = subscribe(&mut alice, "s", "staff", json!({"gt": [{"field": "salary"}, {"value": 50}]})).await;
+    let snapshot = subscribe(&mut alice, "s", "staff", json!({"salary": {"_gt": 50}})).await;
     assert_eq!(snapshot["rows"], json!([]));
     let seq = server.write_as(&carol(), update("staff", &test_id("s2"), json!({"owner": test_id("alice")}))).unwrap();
     let frames = changes_until_commit(&mut alice, seq).await;
@@ -198,7 +198,7 @@ async fn a_delete_frame_has_the_id_only() {
 async fn a_filter_on_a_statically_hidden_field_is_refused_and_names_the_field_only() {
     let server = serve().await;
     let mut alice = Client::connect(server.port, &test_id("alice")).await;
-    let refused = subscribe(&mut alice, "s", "staff", json!({"eq": [{"field": "grade"}, {"value": 3}]})).await;
+    let refused = subscribe(&mut alice, "s", "staff", json!({"grade": {"_eq": 3}})).await;
     assert_eq!(
         (refused["t"].clone(), refused["code"].clone(), refused["id"].clone()),
         (json!("error"), json!("invalid_expression"), json!("s"))
@@ -206,7 +206,7 @@ async fn a_filter_on_a_statically_hidden_field_is_refused_and_names_the_field_on
     let message = refused["message"].as_str().unwrap();
     assert!(message.contains("\"grade\"") && !message.contains('3') && !message.contains(&test_id("s1")), "{message}");
     let mut admin = Client::connect(server.port, &test_id("carol")).await;
-    let snapshot = subscribe(&mut admin, "s", "staff", json!({"eq": [{"field": "grade"}, {"value": 3}]})).await;
+    let snapshot = subscribe(&mut admin, "s", "staff", json!({"grade": {"_eq": 3}})).await;
     assert_eq!(snapshot["rows"].as_array().unwrap().len(), 2, "{snapshot}");
 }
 
@@ -214,7 +214,7 @@ async fn a_filter_on_a_statically_hidden_field_is_refused_and_names_the_field_on
 async fn a_client_filter_with_a_masked_node_is_an_invalid_expression() {
     let server = serve().await;
     let mut alice = Client::connect(server.port, &test_id("alice")).await;
-    let masked = json!({"eq": [{"masked": {"field": "salary", "rule": {"and": []}}}, {"value": 100}]});
+    let masked = json!({"salary": {"_eq": {"_masked": {"_field": "salary", "rule": {}}}}});
     let refused = subscribe(&mut alice, "s", "staff", masked).await;
     assert_eq!((refused["code"].clone(), refused["id"].clone()), (json!("invalid_expression"), json!("s")), "{refused}");
 }
@@ -278,9 +278,9 @@ async fn a_dependent_collection_with_a_filter_on_a_row_dependent_hidden_field_se
         .unwrap();
     let mut alice = Client::connect(server.port, &test_id("alice")).await;
     // null, then 99 texts: a large filter that matches a null secret
-    let mut literals = vec![json!({"value": null})];
-    literals.extend((0..99).map(|i| json!({"value": format!("t{i}")})));
-    let filter = json!({"in": [{"field": "secret"}, literals]});
+    let mut literals = vec![json!(null)];
+    literals.extend((0..99).map(|i| json!(format!("t{i}"))));
+    let filter = json!({"secret": {"_in": literals}});
     let snapshot = subscribe(&mut alice, "d", "docs", filter).await;
     let ids = |rows: &Value| rows.as_array().unwrap().iter().map(|row| row["id"].clone()).collect::<Vec<_>>();
     assert_eq!(ids(&snapshot["rows"]), [json!(test_id("d2"))], "d1's secret is alice's and not null; d2's is hidden: {snapshot}");

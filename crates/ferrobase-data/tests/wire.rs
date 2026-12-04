@@ -1,0 +1,462 @@
+//! The JSON form of a filter and a rule (Hasura's spelling): the reader builds the named tree, the writer
+//! gives the canonical form, each refusal has its message, and the canonical form reads back to the same tree.
+//!
+//! `tests/fixtures/wire_vectors.json` is shared with the TypeScript client: each vector holds a tree in the
+//! old form (the client's tree form) and its canonical form.
+use ferrobase_data::{Expr, Row, Scalar, User, Value, condition_from_str, test_id, write_condition};
+use proptest::prelude::*;
+
+fn vectors() -> Vec<serde_json::Value> {
+    let text = include_str!("fixtures/wire_vectors.json");
+    serde_json::from_str::<Vec<serde_json::Value>>(text).expect("the vectors file is JSON")
+}
+
+#[test]
+fn every_vector_is_a_fixed_point() {
+    for vector in vectors() {
+        let name = &vector["name"];
+        let wire = &vector["wire"];
+        let tree = condition_from_str(&wire.to_string()).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(&write_condition(&tree).unwrap_or_else(|e| panic!("{name}: {e}")), wire, "{name}");
+    }
+}
+
+/// A literal of the client's tree form.
+fn tree_scalar(json: &serde_json::Value) -> Scalar {
+    match json {
+        serde_json::Value::Null => Scalar::Null,
+        serde_json::Value::Bool(value) => Scalar::Bool(*value),
+        serde_json::Value::Number(number) => number.as_i64().map_or_else(|| Scalar::Real(number.as_f64().unwrap()), Scalar::Int),
+        serde_json::Value::String(value) => Scalar::Text(value.clone()),
+        other => panic!("not a literal: {other}"),
+    }
+}
+
+/// The tree of the client's tree form (`{"eq": [{"field": "a"}, {"value": 1}]}`). The product has no reader
+/// of this form; the vectors keep it so that the client checks its own trees against the same wire form.
+fn tree_of(json: &serde_json::Value) -> Expr {
+    let (key, body) = json.as_object().and_then(|map| map.iter().next()).unwrap_or_else(|| panic!("not a tree: {json}"));
+    let pair = || {
+        let [left, right] = body.as_array().map(Vec::as_slice).unwrap_or_default() else { panic!("not a pair: {body}") };
+        (Box::new(tree_of(left)), Box::new(tree_of(right)))
+    };
+    let list = || body.as_array().unwrap().iter().map(tree_of).collect();
+    match key.as_str() {
+        "field" => Expr::Field(body.as_str().unwrap().into()),
+        "user" => Expr::User(body.as_str().unwrap().into()),
+        "value" => Expr::Value(tree_scalar(body)),
+        "eq" => {
+            let (a, b) = pair();
+            Expr::Eq(a, b)
+        }
+        "ne" => {
+            let (a, b) = pair();
+            Expr::Ne(a, b)
+        }
+        "lt" => {
+            let (a, b) = pair();
+            Expr::Lt(a, b)
+        }
+        "lte" => {
+            let (a, b) = pair();
+            Expr::Lte(a, b)
+        }
+        "gt" => {
+            let (a, b) = pair();
+            Expr::Gt(a, b)
+        }
+        "gte" => {
+            let (a, b) = pair();
+            Expr::Gte(a, b)
+        }
+        "in" => {
+            let [field, literals] = body.as_array().map(Vec::as_slice).unwrap_or_default() else { panic!("not an in: {body}") };
+            let literals = literals.as_array().unwrap().iter().map(|literal| tree_scalar(&literal["value"])).collect();
+            Expr::In(Box::new(tree_of(field)), literals)
+        }
+        "and" => Expr::And(list()),
+        "or" => Expr::Or(list()),
+        "not" => Expr::Not(Box::new(tree_of(body))),
+        other => panic!("not a node of the tree form: {other}"),
+    }
+}
+
+#[test]
+fn every_vector_tree_writes_its_wire_form() {
+    for vector in vectors() {
+        let name = &vector["name"];
+        let tree = tree_of(&vector["tree"]);
+        assert_eq!(&write_condition(&tree).unwrap_or_else(|e| panic!("{name}: {e}")), &vector["wire"], "{name}");
+    }
+}
+
+fn field(name: &str) -> Box<Expr> {
+    Box::new(Expr::Field(name.into()))
+}
+
+fn user(key: &str) -> Box<Expr> {
+    Box::new(Expr::User(key.into()))
+}
+
+fn int(value: i64) -> Box<Expr> {
+    Box::new(Expr::Value(Scalar::Int(value)))
+}
+
+fn text(value: &str) -> Box<Expr> {
+    Box::new(Expr::Value(Scalar::Text(value.into())))
+}
+
+#[test]
+fn the_reader_builds_the_named_tree() {
+    let cases = [
+        (
+            r#"{"a":{"_gt":1,"_lt":5},"b":{"_eq":2}}"#,
+            Expr::And(vec![Expr::And(vec![Expr::Gt(field("a"), int(1)), Expr::Lt(field("a"), int(5))]), Expr::Eq(field("b"), int(2))]),
+        ),
+        (r#"{"b":{"_eq":2},"a":{"_eq":1}}"#, Expr::And(vec![Expr::Eq(field("a"), int(1)), Expr::Eq(field("b"), int(2))])),
+        (
+            r#"{"_user":{"role":{"_eq":"admin"},"id":{"_neq":"x"}}}"#,
+            Expr::And(vec![Expr::Ne(user("id"), text("x")), Expr::Eq(user("role"), text("admin"))]),
+        ),
+        (r#"{"_and":[]}"#, Expr::And(vec![])),
+        (r#"{}"#, Expr::And(vec![])),
+        (r#"{"a":{"_eq":{"_field":"b"}}}"#, Expr::Eq(field("a"), field("b"))),
+        (
+            r#"{"user":{"_eq":"_field"},"value":{"_in":["id"]}}"#,
+            Expr::And(vec![Expr::Eq(field("user"), text("_field")), Expr::In(field("value"), vec![Scalar::Text("id".into())])]),
+        ),
+        (r#"{"a":{"_nin":[null,1]}}"#, Expr::Not(Box::new(Expr::In(field("a"), vec![Scalar::Null, Scalar::Int(1)])))),
+        (r#"{"a":{"_is_null":true}}"#, Expr::Eq(field("a"), Box::new(Expr::Value(Scalar::Null)))),
+        (r#"{"a":{"_is_null":false}}"#, Expr::Ne(field("a"), Box::new(Expr::Value(Scalar::Null)))),
+        (r#"{"_not":{}}"#, Expr::Not(Box::new(Expr::And(vec![])))),
+        (r#"{"a":{"_eq":{"_user":"role"}}}"#, Expr::Eq(field("a"), user("role"))),
+        (
+            r#"{"a":{"_gte":1.5,"_neq":9007199254740993}}"#,
+            Expr::And(vec![
+                Expr::Gte(field("a"), Box::new(Expr::Value(Scalar::Real(1.5)))),
+                Expr::Ne(field("a"), int(9_007_199_254_740_993)),
+            ]),
+        ),
+    ];
+    for (json, tree) in cases {
+        assert_eq!(condition_from_str(json), Ok(tree), "{json}");
+    }
+}
+
+/// The text literals of a JSON value (not its keys).
+fn text_literals(json: &serde_json::Value, out: &mut Vec<String>) {
+    match json {
+        serde_json::Value::String(text) => out.push(text.clone()),
+        serde_json::Value::Array(items) => items.iter().for_each(|item| text_literals(item, out)),
+        serde_json::Value::Object(entries) => entries.values().for_each(|value| text_literals(value, out)),
+        _ => {}
+    }
+}
+
+/// Asserts that reading `json` fails with an error that contains `message`, and that the error does not
+/// quote a text literal of the input (a literal that the message itself names, such as "id", is allowed).
+fn assert_refused(json: &str, message: &str) {
+    let error = match condition_from_str(json) {
+        Ok(tree) => panic!("{json} was read as {tree:?}"),
+        Err(error) => error,
+    };
+    assert!(error.contains(message), "{json}: {error:?} does not contain {message:?}");
+    // A duplicate key does not parse into a `serde_json::Value` with both entries, nor does a deep tree; the
+    // other inputs do.
+    let mut literals = Vec::new();
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(json) {
+        text_literals(&value, &mut literals);
+    }
+    for literal in literals {
+        let quoted = format!("\"{literal}\"");
+        assert!(message.contains(&quoted) || !error.contains(&quoted), "{json}: {error:?} holds the literal {quoted}");
+    }
+}
+
+/// The names of spec section 5.6: refused as "not supported", as a key of a condition and as an operator.
+const RESERVED: [&str; 21] = [
+    "_like",
+    "_nlike",
+    "_ilike",
+    "_nilike",
+    "_similar",
+    "_nsimilar",
+    "_regex",
+    "_nregex",
+    "_iregex",
+    "_niregex",
+    "_contains",
+    "_contained_in",
+    "_has_key",
+    "_has_keys_any",
+    "_has_keys_all",
+    "_ceq",
+    "_cne",
+    "_cgt",
+    "_clt",
+    "_cgte",
+    "_clte",
+];
+
+const COMPARISONS: [&str; 6] = ["_eq", "_neq", "_gt", "_gte", "_lt", "_lte"];
+
+const OPERAND: &str = r#"an operand is a literal, {"_field": name} or {"_user": "id" or "role"}"#;
+
+#[test]
+fn each_refusal_has_its_message() {
+    for json in ["[1]", r#""a""#, "null", "1", "true"] {
+        assert_refused(json, "a condition is an object");
+    }
+    assert_refused(r#"{"a":{"_eq":1},"a":{"_eq":2}}"#, r#"the key "a" appears twice"#);
+    assert_refused(r#"{"a":{"_eq":1,"_eq":2}}"#, r#"the key "_eq" appears twice"#);
+    assert_refused(r#"{"_or":[{"b":{"_eq":"x","_eq":"y"}}]}"#, r#"the key "_eq" appears twice"#);
+    assert_refused(r#"{"a":1}"#, r#"the field "a" takes an object of operators"#);
+    assert_refused(r#"{"a":[]}"#, r#"the field "a" takes an object of operators"#);
+    assert_refused(r#"{"a":{}}"#, r#"the field "a" has no operator"#);
+    for json in [r#"{"A":{"_eq":1}}"#, r#"{"a-b":{"_eq":1}}"#, r#"{"":{"_eq":1}}"#, r#"{"1a":{"_eq":1}}"#] {
+        assert_refused(json, "is not a field name");
+    }
+    assert_refused(r#"{"_foo":{}}"#, r#""_foo" is not a key of a condition"#);
+    assert_refused(r#"{"_field":"a"}"#, r#""_field" is not a key of a condition"#);
+    for name in RESERVED {
+        let not_supported = format!("\"{name}\" is not supported");
+        assert_refused(&format!(r#"{{"{name}":{{}}}}"#), &not_supported);
+        assert_refused(&format!(r#"{{"a":{{"{name}":"x"}}}}"#), &not_supported);
+    }
+    for json in [r#"{"a":{"_foo":1}}"#, r#"{"a":{"eq":1}}"#, r#"{"a":{"_and":[]}}"#] {
+        assert_refused(json, "is not an operator");
+    }
+    for operator in COMPARISONS {
+        assert_refused(&format!(r#"{{"a":{{"{operator}":null}}}}"#), &format!(r#""{operator}" cannot take null; use "_is_null""#));
+    }
+    for json in [
+        r#"{"a":{"_eq":[1]}}"#,
+        r#"{"a":{"_eq":{"_field":1}}}"#,
+        r#"{"a":{"_eq":{"_field":"b","_user":"id"}}}"#,
+        r#"{"a":{"_eq":{"x":1}}}"#,
+        r#"{"a":{"_eq":{}}}"#,
+        r#"{"a":{"_lt":{"_value":1}}}"#,
+    ] {
+        assert_refused(json, OPERAND);
+    }
+    assert_refused(r#"{"a":{"_eq":{"_user":"name"}}}"#, r#""_user" takes "id" or "role""#);
+    assert_refused(r#"{"a":{"_eq":{"_user":1}}}"#, r#""_user" takes "id" or "role""#);
+    assert_refused(r#"{"a":{"_eq":{"_field":"Bad"}}}"#, "is not a field name");
+    for json in [r#"{"a":{"_in":1}}"#, r#"{"a":{"_in":[{"_field":"b"}]}}"#, r#"{"a":{"_nin":[[1]]}}"#, r#"{"a":{"_in":{}}}"#] {
+        assert_refused(json, "takes a list of literals");
+    }
+    let too_many = format!(r#"{{"a":{{"_in":[{}]}}}}"#, (0..=100).map(|n| n.to_string()).collect::<Vec<_>>().join(","));
+    assert_refused(&too_many, r#""_in" takes at most 100 literals"#);
+    for json in [r#"{"a":{"_is_null":1}}"#, r#"{"a":{"_is_null":null}}"#, r#"{"a":{"_is_null":"true"}}"#] {
+        assert_refused(json, r#""_is_null" takes true or false"#);
+    }
+    for json in [r#"{"_and":{}}"#, r#"{"_or":1}"#] {
+        assert_refused(json, "takes a list of conditions");
+    }
+    assert_refused(r#"{"_and":[1]}"#, "a condition is an object");
+    for json in [r#"{"_not":[]}"#, r#"{"_not":null}"#] {
+        assert_refused(json, r#""_not" takes a condition"#);
+    }
+    for json in [r#"{"_user":{"name":{"_eq":1}}}"#, r#"{"_user":"id"}"#, r#"{"_user":{}}"#] {
+        assert_refused(json, r#""_user" takes "id" or "role""#);
+    }
+    assert_refused(r#"{"_user":{"id":1}}"#, r#"the user value "id" takes an object of operators"#);
+    assert_refused(r#"{"_user":{"id":{"_in":["x"]}}}"#, r#""_in" needs a field"#);
+    assert_refused(r#"{"_user":{"role":{"_nin":["x"]}}}"#, r#""_nin" needs a field"#);
+    let exists = r#"{"_exists":{"_collection":"members","_on":{"user":{"_user":"id"}}}}"#;
+    assert_refused(exists, r#"cannot use "_exists""#);
+    assert_refused(&format!(r#"{{"_or":[{exists}]}}"#), r#"cannot use "_exists""#);
+}
+
+/// Each place that names a key of the input: a duplicate key, a key of a condition, a field name, an operator.
+fn key_messages(key: &str) -> Vec<String> {
+    let key = serde_json::to_string(key).unwrap();
+    [
+        format!(r#"{{{key}:{{"_eq":1}},{key}:{{"_eq":2}}}}"#),
+        format!(r#"{{"a":{{{key}:1,{key}:2}}}}"#),
+        format!(r#"{{{key}:1}}"#),
+        format!(r#"{{"_{}:{{}}}}"#, &key[1..]),
+        format!(r#"{{"a":{{{key}:1}}}}"#),
+        format!(r#"{{"a":{{"_{}:1}}}}"#, &key[1..]),
+    ]
+    .iter()
+    .map(|json| condition_from_str(json).expect_err(json))
+    .collect()
+}
+
+#[test]
+fn an_echoed_key_is_escaped_and_cut() {
+    for message in key_messages(&"a".repeat(10_000)) {
+        assert!(message.len() < 200, "{} bytes: {message}", message.len());
+        assert!(message.contains(&format!("{}…\"", "a".repeat(63))), "{message}");
+    }
+    for message in key_messages("a\nb\0c") {
+        assert!(!message.contains('\n') && !message.contains('\0'), "{message:?}");
+        assert!(message.contains(r"\n") && message.contains(r"\u0000"), "{message:?}");
+    }
+    let wide = "é".repeat(100);
+    for message in key_messages(&wide) {
+        assert!(message.contains(&format!("{}…\"", "é".repeat(63))), "{message}");
+    }
+}
+
+#[test]
+fn a_deep_tree_is_an_error_and_no_panic() {
+    let deep = format!("{}{{}}{}", r#"{"_not":"#.repeat(200), "}".repeat(200));
+    assert!(condition_from_str(&deep).is_err());
+    let deep_list = format!("{}{{}}{}", r#"{"_and":["#.repeat(200), "]}".repeat(200));
+    assert!(condition_from_str(&deep_list).is_err());
+}
+
+fn bx(expr: Expr) -> Box<Expr> {
+    Box::new(expr)
+}
+
+#[test]
+fn write_refuses_what_has_no_form() {
+    let null = || bx(Expr::Value(Scalar::Null));
+    let two_literals = "a comparison of two literals has no JSON form";
+    assert_eq!(write_condition(&Expr::Eq(int(1), int(1))), Err(two_literals.into()));
+    assert_eq!(write_condition(&Expr::Ne(null(), text("x"))), Err(two_literals.into()));
+    assert_eq!(write_condition(&Expr::Lt(int(1), int(2))), Err(two_literals.into()));
+    let null_ordering = "an ordering with null has no JSON form";
+    for ordering in [Expr::Lt, Expr::Lte, Expr::Gt, Expr::Gte] {
+        assert_eq!(write_condition(&ordering(field("a"), null())), Err(null_ordering.into()));
+        assert_eq!(write_condition(&ordering(null(), user("id"))), Err(null_ordering.into()));
+    }
+    let masked = || bx(Expr::Masked { field: "a".into(), rule: bx(Expr::And(vec![])) });
+    let masked_error = Err("a masked operand has no JSON form".to_string());
+    assert_eq!(write_condition(&Expr::Eq(masked(), int(1))), masked_error);
+    assert_eq!(write_condition(&Expr::Or(vec![Expr::Ne(field("b"), masked())])), masked_error);
+    assert_eq!(write_condition(&Expr::In(masked(), vec![])), masked_error);
+    let not_finite = Err("a number that is not finite has no JSON form".to_string());
+    for number in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let real = || bx(Expr::Value(Scalar::Real(number)));
+        assert_eq!(write_condition(&Expr::In(field("a"), vec![Scalar::Int(1), Scalar::Real(number)])), not_finite);
+        assert_eq!(write_condition(&Expr::Not(bx(Expr::In(field("a"), vec![Scalar::Real(number)])))), not_finite);
+        assert_eq!(write_condition(&Expr::Eq(field("a"), real())), not_finite);
+        assert_eq!(write_condition(&Expr::Lt(real(), field("a"))), not_finite);
+        assert_eq!(write_condition(&Expr::Ne(user("id"), real())), not_finite);
+    }
+    let not_valid = Err("the tree is not valid".to_string());
+    let condition = || bx(Expr::Eq(field("a"), int(1)));
+    for bad in [
+        Expr::Eq(condition(), int(1)),
+        Expr::Lt(field("a"), condition()),
+        Expr::In(int(1), vec![]),
+        Expr::In(user("id"), vec![Scalar::Int(1)]),
+        Expr::Not(bx(Expr::In(int(1), vec![]))),
+        Expr::Field("a".into()),
+        Expr::Not(bx(Expr::Value(Scalar::Bool(true)))),
+        Expr::And(vec![Expr::User("id".into())]),
+        Expr::Eq(user("name"), int(1)),
+        Expr::Eq(field("Bad"), int(1)),
+        Expr::Eq(field("a"), field("_b")),
+    ] {
+        assert_eq!(write_condition(&bad), not_valid, "{bad:?}");
+    }
+}
+
+const FIELDS: [&str; 5] = ["a", "b", "owner", "due", "state"];
+
+fn literal() -> impl Strategy<Value = Scalar> {
+    prop_oneof![
+        any::<bool>().prop_map(Scalar::Bool),
+        any::<i64>().prop_map(Scalar::Int),
+        (-9_007_199_254_740_993i64..=9_007_199_254_740_993).prop_map(Scalar::Int),
+        any::<f64>().prop_filter("a finite real", |real| real.is_finite()).prop_map(Scalar::Real),
+        proptest::sample::select(vec!["", "x", "_user", "_field", "id", "A b", "é", "a\"b", "a\\b", "a\nb", "\u{1}\u{1f}", "\u{1F600}"])
+            .prop_map(|s| Scalar::Text(s.into())),
+        any::<String>().prop_map(Scalar::Text),
+    ]
+}
+
+fn a_field() -> impl Strategy<Value = Expr> {
+    proptest::sample::select(FIELDS.to_vec()).prop_map(|name| Expr::Field(name.into()))
+}
+
+fn a_user() -> impl Strategy<Value = Expr> {
+    proptest::sample::select(vec!["id", "role"]).prop_map(|key| Expr::User(key.into()))
+}
+
+fn compare(op: u8, a: Expr, b: Expr) -> Expr {
+    let (a, b) = (Box::new(a), Box::new(b));
+    match op {
+        0 => Expr::Eq(a, b),
+        1 => Expr::Ne(a, b),
+        2 => Expr::Lt(a, b),
+        3 => Expr::Lte(a, b),
+        4 => Expr::Gt(a, b),
+        _ => Expr::Gte(a, b),
+    }
+}
+
+/// A comparison in the canonical shape: a field on the left (or a user value when the right is no field),
+/// never two literals, and null only with `eq` or `ne`.
+fn canonical_comparison() -> impl Strategy<Value = Expr> {
+    let right_of_field = prop_oneof![a_field(), a_user(), literal().prop_map(Expr::Value)];
+    let right_of_user = prop_oneof![a_user(), literal().prop_map(Expr::Value)];
+    let with_field = (a_field(), right_of_field, 0u8..6).prop_map(|(a, b, op)| compare(op, a, b));
+    let with_user = (a_user(), right_of_user, 0u8..6).prop_map(|(a, b, op)| compare(op, a, b));
+    let is_null = (prop_oneof![a_field(), a_user()], 0u8..2).prop_map(|(a, op)| compare(op, a, Expr::Value(Scalar::Null)));
+    let in_list = (a_field(), proptest::collection::vec(prop_oneof![literal(), Just(Scalar::Null)], 0..5))
+        .prop_map(|(a, literals)| Expr::In(Box::new(a), literals));
+    prop_oneof![3 => with_field, 2 => with_user, 1 => is_null, 1 => in_list]
+}
+
+fn canonical_tree() -> impl Strategy<Value = Expr> {
+    canonical_comparison().prop_recursive(4, 32, 4, |inner| {
+        prop_oneof![
+            proptest::collection::vec(inner.clone(), 0..4).prop_map(Expr::And),
+            proptest::collection::vec(inner.clone(), 0..4).prop_map(Expr::Or),
+            inner.prop_map(|tree| Expr::Not(Box::new(tree))),
+        ]
+    })
+}
+
+/// A comparison with the field on the right and a literal or a user value on the left; no ordering with null.
+fn turned_comparison() -> impl Strategy<Value = Expr> {
+    let left = prop_oneof![a_user(), literal().prop_map(Expr::Value), Just(Expr::Value(Scalar::Null))];
+    (left, a_field(), 0u8..6)
+        .prop_filter("an ordering with null has no JSON form", |(left, _, op)| *op < 2 || *left != Expr::Value(Scalar::Null))
+        .prop_map(|(a, b, op)| compare(op, a, b))
+}
+
+/// A value of the row: null, a number, a boolean or text, with texts that equal a user's id or role.
+fn cell() -> impl Strategy<Value = Value> {
+    prop_oneof![
+        Just(Value::Null),
+        any::<bool>().prop_map(Value::Bool),
+        (-3i64..=3).prop_map(Value::Int),
+        any::<i64>().prop_map(Value::Int),
+        (-3.0f64..3.0).prop_map(Value::Real),
+        proptest::sample::select(vec!["", "x", "A b", "member", "admin"]).prop_map(|s| Value::Text(s.into())),
+        Just(Value::Text(test_id("alice"))),
+    ]
+}
+
+fn row() -> impl Strategy<Value = Row> {
+    proptest::collection::vec(cell(), FIELDS.len()).prop_map(|cells| FIELDS.iter().map(ToString::to_string).zip(cells).collect())
+}
+
+fn the_user() -> impl Strategy<Value = User> {
+    (proptest::sample::select(vec!["alice", "bob"]), proptest::sample::select(vec!["member", "admin", "x"]))
+        .prop_map(|(id, role)| User { id: test_id(id).as_str().into(), role: role.into() })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(512))]
+
+    #[test]
+    fn a_canonical_tree_survives_write_then_read(tree in canonical_tree()) {
+        let wire = write_condition(&tree).map_err(TestCaseError::fail)?;
+        prop_assert_eq!(condition_from_str(&wire.to_string()).map_err(TestCaseError::fail)?, tree);
+    }
+
+    #[test]
+    fn a_turned_comparison_keeps_its_meaning(tree in turned_comparison(), row in row(), user in the_user()) {
+        let wire = write_condition(&tree).map_err(TestCaseError::fail)?;
+        let read = condition_from_str(&wire.to_string()).map_err(TestCaseError::fail)?;
+        prop_assert_eq!(read.eval(&row, &user), tree.eval(&row, &user), "{:?} as {}", tree, wire);
+    }
+}

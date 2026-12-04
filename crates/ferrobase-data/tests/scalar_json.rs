@@ -25,9 +25,14 @@ fn an_array_or_an_object_reads_as_a_json_value_and_the_write_path_checks_it() {
 
 #[test]
 fn a_literal_of_an_expression_cannot_be_an_array_or_an_object() {
-    let error = serde_json::from_str::<Expr>(r#"{"eq":[{"field":"a"},{"value":[1]}]}"#).unwrap_err().to_string();
-    assert!(error.contains("a literal must be a string, a number, a boolean or null"), "{error}");
-    assert!(serde_json::from_str::<Expr>(r#"{"eq":[{"field":"a"},{"value":{"b":1}}]}"#).is_err());
+    // A list or an object where an operand must be is not a literal: the reader refuses it as an operand.
+    let operand = r#"an operand is a literal, {"_field": name} or {"_user": "id" or "role"}"#;
+    let error = serde_json::from_str::<Expr>(r#"{"a":{"_eq":[1]}}"#).unwrap_err().to_string();
+    assert!(error.contains(operand), "{error}");
+    let error = serde_json::from_str::<Expr>(r#"{"a":{"_eq":{"b":1}}}"#).unwrap_err().to_string();
+    assert!(error.contains(operand), "{error}");
+    let error = serde_json::from_str::<Expr>(r#"{"a":{"_in":[[1],{"b":1}]}}"#).unwrap_err().to_string();
+    assert!(error.contains(r#""_in" takes a list of literals"#), "{error}");
 }
 
 #[test]
@@ -42,7 +47,7 @@ fn a_scalar_writes_to_json_as_before() {
 
 #[test]
 fn an_expression_value_node_reads_a_fraction() {
-    let expr: Expr = serde_json::from_str(r#"{"eq":[{"field":"score"},{"value":1.5}]}"#).unwrap();
+    let expr: Expr = serde_json::from_str(r#"{"score":{"_eq":1.5}}"#).unwrap();
     let row: Row = [("score".to_string(), Value::Real(1.5))].into();
     assert!(expr.eval(&row, &ferrobase_data::User { id: ferrobase_data::test_id("u").into(), role: "member".into() }));
 }
