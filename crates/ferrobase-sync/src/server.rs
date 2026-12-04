@@ -34,8 +34,8 @@ use axum::{
     routing::get,
 };
 use ferrobase_data::{
-    AggregateQuery, AggregateSnapshot, CollectionName, Commit, Database, Delta, Expr, Extent, MAX_SNAPSHOT_ROWS, Op, OrderTerm, QueryError,
-    Resume, Row, RowId, Snapshot, User, UserId, Value, Window, WindowEnd, WriteKey, effective_filter,
+    AggregateQuery, AggregateSnapshot, CollectionName, Commit, Database, Delta, ExpandPlan, Expr, Extent, MAX_SNAPSHOT_ROWS, NodeRows, Op,
+    OrderTerm, QueryError, Resume, Row, RowId, Snapshot, User, UserId, Value, Window, WindowEnd, WriteKey, effective_filter,
 };
 use futures_util::{SinkExt, StreamExt};
 use hyper_util::rt::TokioIo;
@@ -58,11 +58,12 @@ use tracing::{Instrument, Span, field::Empty};
 
 use crate::{
     aggregates::{LiveAggregate, Rerun, rerun_result},
+    expand::Expansion,
     limits::{AllowedOrigin, HubConfig, Limits, TokenBucket},
     matching::{changed_ids, diff, event_for, fingerprint, id_of},
     protocol::{
-        AGGREGATE_PROTOCOL, ClientMessage, ErrorBody, Event, HelloProtocol, MAX_ID_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION,
-        ServerMessage, Supported, UntilValue, WireLimits, collection_name, hello_protocol, parse_failure, rate_limited,
+        AGGREGATE_PROTOCOL, ClientMessage, EXPAND_PROTOCOL, ErrorBody, Event, HelloProtocol, MAX_ID_BYTES, MIN_PROTOCOL_VERSION,
+        PROTOCOL_VERSION, ServerMessage, Supported, UntilValue, WireLimits, collection_name, hello_protocol, parse_failure, rate_limited,
     },
 };
 
@@ -130,7 +131,8 @@ pub const MAX_SUBSCRIPTIONS: usize = 100;
 pub const MAX_AGGREGATES: usize = 16;
 
 /// The most snapshot rows that the live subscriptions of one connection hold in total. Each
-/// subscription counts the rows of its snapshot when the snapshot is sent, or the rows of its delta when
+/// subscription counts the rows of its snapshot when the snapshot is sent (for a `sub` with `expand`, its
+/// root rows and the rows of every node), or the rows of its delta when
 /// the delta is sent (the server does not know which rows the client held before), also rows that another
 /// subscription of the connection holds too; rows that enter a subscription later are not counted (the
 /// server keeps no state for them). A `sub` whose snapshot or delta would take the connection past it gets
@@ -761,7 +763,8 @@ struct Subscription {
     /// The window of an ordered subscription: its order and the end that its snapshot fixed. The queried
     /// path passes it to `Database::query_window` and `query_window_ids`, apart from the client's filter.
     window: Option<Window>,
-    /// The rows of the snapshot (or of the delta), counted against `MAX_CONNECTION_ROWS` while the subscription lives.
+    /// The rows of the snapshot (or of the delta), counted against `MAX_CONNECTION_ROWS` while the subscription
+    /// lives: for a `sub` with `expand`, the root rows and the rows of every node.
     rows: usize,
     tracking: Tracking,
     /// The client's rows for this subscription include every commit up to this sequence number, so a
@@ -770,6 +773,18 @@ struct Subscription {
     /// handled); after an id query it moves to the commit being handled only, because that query read
     /// the later state for the changed ids alone (see `follow`).
     synced_seq: u64,
+    /// The expansion of a `sub` with `expand`: its plan. The root follows the commits as any subscription;
+    /// the nodes are not followed after the snapshot.
+    expansion: Option<Expansion>,
+}
+
+/// A `sub` as it came, apart from its order.
+struct SubRequest {
+    id: String,
+    address: String,
+    filter: Option<serde_json::Value>,
+    since: Option<u64>,
+    expand: Option<Vec<String>>,
 }
 
 /// The order part of a `sub`, as it came.
@@ -801,8 +816,9 @@ impl Order {
 
 /// The answer to a `sub`, before its frame.
 enum Answer {
-    /// The rows at `seq`; the window that the snapshot fixed, for an ordered `sub`.
-    Snapshot { rows: Vec<Row>, seq: u64, window: Option<Window> },
+    /// The rows at `seq`; the window that the snapshot fixed, for an ordered `sub`; the rows of each node of
+    /// the plan, for a `sub` with `expand`.
+    Snapshot { rows: Vec<Row>, seq: u64, window: Option<Window>, nodes: Option<Vec<NodeRows>> },
     /// What changed after `since`; the window that the `sub` gave, for an ordered `sub`.
     Delta { since: u64, delta: Delta, window: Option<Window> },
 }
@@ -826,15 +842,21 @@ struct SubQuery {
     ordered: Option<(Vec<OrderTerm>, Extent)>,
     /// The client's number, for the log.
     since: Option<u64>,
-    /// The number to give a delta from: the client's, on a resumed connection, for a collection that is not dependent.
+    /// The number to give a delta from: the client's, on a resumed connection, for a collection that is not
+    /// dependent and a `sub` with no `expand`.
     resume_from: Option<u64>,
     dependent: bool,
+    /// The plan of a `sub` with `expand`: the query reads the root and every node in one read transaction.
+    plan: Option<ExpandPlan>,
+    /// The most children of one parent in a back node (`Limits::back_relation_rows`).
+    cap: usize,
 }
 
 /// The query of a `sub`, on a blocking thread: a delta from `resume_from` when the server can give one,
-/// else a snapshot (an ordered window for an ordered `sub`).
+/// else a snapshot (an ordered window for an ordered `sub`; the root and every node of the plan for a `sub`
+/// with `expand`).
 fn answer_sub(database: &Database, user: &User, query: SubQuery) -> Result<Answer, QueryError> {
-    let SubQuery { collection, filter, ordered, since, resume_from, dependent } = query;
+    let SubQuery { collection, filter, ordered, since, resume_from, dependent, plan, cap } = query;
     let (collection, filter) = (&collection, filter.as_ref());
     if let Some(since) = resume_from {
         match known_window(ordered.as_ref()) {
@@ -855,7 +877,23 @@ fn answer_sub(database: &Database, user: &User, query: SubQuery) -> Result<Answe
             }
         }
     } else if since.is_some() {
-        Span::current().record("no_delta", if dependent { "dependent" } else { "not_resumed" });
+        let reason = if plan.is_some() {
+            "expand"
+        } else if dependent {
+            "dependent"
+        } else {
+            "not_resumed"
+        };
+        Span::current().record("no_delta", reason);
+    }
+    if let Some(plan) = &plan {
+        let order = ordered.as_ref().map(|(terms, extent)| (terms.as_slice(), extent));
+        let snapshot = database.query_expanded(user, collection, filter, order, plan, cap)?;
+        let window = match (ordered, snapshot.end) {
+            (Some((terms, _)), Some(end)) => Some(Window { order: terms, end }),
+            _ => None,
+        };
+        return Ok(Answer::Snapshot { rows: snapshot.rows, seq: snapshot.seq, window, nodes: Some(snapshot.nodes) });
     }
     // An ordered sub reads its window (the end value, then the rows, in one read transaction); the
     // end value is checked there against the first term's field.
@@ -864,11 +902,13 @@ fn answer_sub(database: &Database, user: &User, query: SubQuery) -> Result<Answe
             rows: snapshot.rows,
             seq: snapshot.seq,
             window: None,
+            nodes: None,
         }),
         Some((terms, extent)) => database.query_ordered(user, collection, filter, &terms, &extent).map(|snapshot| Answer::Snapshot {
             rows: snapshot.rows,
             seq: snapshot.seq,
             window: Some(Window { order: terms, end: snapshot.end }),
+            nodes: None,
         }),
     }
 }
@@ -973,6 +1013,8 @@ pub(crate) struct PendingSub {
     filter: Option<Expr>,
     definition: ferrobase_data::Collection,
     dependent: bool,
+    /// The plan of a `sub` with `expand`; the subscription keeps it.
+    plan: Option<ExpandPlan>,
     span: Span,
     work: std::pin::Pin<Box<dyn std::future::Future<Output = SubResult> + Send>>,
 }
@@ -1222,8 +1264,9 @@ impl Connection {
                 }
                 self.hello(protocol, user_id, resume).await
             }
-            ClientMessage::Sub { id, collection, r#where, order_by, limit, until, since } => {
+            ClientMessage::Sub { id, collection, r#where, order_by, limit, until, since, expand } => {
                 // The until value is never logged; only the number of terms and whether there is a limit.
+                // Of `expand`, only the number of paths, then of nodes and of their rows.
                 let terms = order_by.as_ref().map_or(0, Vec::len);
                 let span = tracing::debug_span!(
                     "sub",
@@ -1232,6 +1275,9 @@ impl Connection {
                     terms,
                     limit = limit.is_some(),
                     since = since,
+                    paths = expand.as_ref().map(Vec::len),
+                    nodes = Empty,
+                    node_rows = Empty,
                     answer = Empty,
                     no_delta = Empty,
                     open = Empty,
@@ -1241,8 +1287,9 @@ impl Connection {
                     code = Empty
                 );
                 let order = Order { terms: order_by, limit, until };
+                let request = SubRequest { id, address: collection, filter: r#where, since, expand };
                 // A refusal answers at once; a query becomes the pending `sub`, which the task loop waits for.
-                span.in_scope(|| self.subscribe(id, collection, r#where, order, since, span.clone()))
+                span.in_scope(|| self.subscribe(request, order, span.clone()))
             }
             ClientMessage::Agg { id, collection, r#where, group_by, measures } => {
                 // Only the sizes are logged: the filter and the names are the client's text.
@@ -1374,20 +1421,23 @@ impl Connection {
     /// refuses the rest (`since` below the horizon or above the current number, too many entries). Each
     /// other case takes the snapshot path, as a `sub` with no `since`. So a dependent subscription always
     /// builds its `sent` map from a snapshot.
-    fn subscribe(
-        &mut self,
-        id: String,
-        address: String,
-        filter: Option<serde_json::Value>,
-        order: Order,
-        since: Option<u64>,
-        span: Span,
-    ) -> Vec<ServerMessage> {
+    ///
+    /// A `sub` with `expand` (protocol 3) always takes the snapshot path: its `since` is ignored (spec section
+    /// 6.6). Its plan is made from the schema before the query (a refused path is `invalid_expand`), and its
+    /// query reads the root and every node for the session's user in one read transaction
+    /// (`Database::query_expanded`), as the same pending query as any `sub`.
+    fn subscribe(&mut self, request: SubRequest, order: Order, span: Span) -> Vec<ServerMessage> {
+        let SubRequest { id, address, filter, since, expand } = request;
         let database = match self.database() {
             Ok(database) => database,
             Err(message) => return vec![message],
         };
         let Some(session) = self.session.as_mut() else { return Vec::new() };
+        if expand.is_some() && session.protocol < EXPAND_PROTOCOL {
+            let message = format!("expand needs protocol {EXPAND_PROTOCOL}");
+            record_failure("invalid_message", &message);
+            return vec![error("invalid_message", message, Some(id))];
+        }
         if let Some(holder) = session.holder(&id) {
             let message = format!("{holder} \"{id}\" exists already");
             record_failure("invalid_message", &message);
@@ -1428,19 +1478,41 @@ impl Connection {
                 return vec![error("invalid_order", message, Some(id))];
             }
         };
+        // The plan depends on the schema and the paths alone, never on a user or a row.
+        let plan = match expand.map(|paths| database.schema().expand_plan(&collection, &paths)).transpose() {
+            Ok(plan) => plan,
+            Err(failure) => {
+                let failure = QueryError::InvalidExpand(failure);
+                let message = failure.to_string();
+                record_failure(failure.code(), &message);
+                return vec![error(failure.code(), message, Some(id))];
+            }
+        };
+        if let Some(plan) = &plan {
+            span.record("nodes", plan.nodes.len());
+        }
         let dependent = database.schema().is_dependent(&collection);
         let definition = definition.clone();
         let user = session.user.clone();
         // `since` is a claim of the client: it is used only on a resumed connection, and the delta is
-        // computed for this session's user and the rules of now.
-        let resume_from = since.filter(|_| session.resumed && !dependent);
-        let query = SubQuery { collection: collection.clone(), filter: filter.clone(), ordered, since, resume_from, dependent };
+        // computed for this session's user and the rules of now. A `sub` with `expand` takes a snapshot.
+        let resume_from = since.filter(|_| session.resumed && !dependent && plan.is_none());
+        let query = SubQuery {
+            collection: collection.clone(),
+            filter: filter.clone(),
+            ordered,
+            since,
+            resume_from,
+            dependent,
+            plan: plan.clone(),
+            cap: self.hub.limits.back_relation_rows,
+        };
         // The query takes a permit first (`SUB_QUERY_PERMITS`); the task loop waits for the permit and the
         // query and keeps reading the socket and the commits meanwhile.
         let work = permitted_query(&self.hub.counters, &self.hub.sub_permits, SUB_COUNTS, span.clone(), move || {
             answer_sub(&database, &user, query)
         });
-        self.pending = Some(PendingQuery::Sub(Box::new(PendingSub { id, collection, filter, definition, dependent, span, work })));
+        self.pending = Some(PendingQuery::Sub(Box::new(PendingSub { id, collection, filter, definition, dependent, plan, span, work })));
         Vec::new()
     }
 
@@ -1552,7 +1624,7 @@ impl Connection {
 
     /// Answers the pending `sub` with the result of its query: the `snapshot` or `delta` frame, or the error.
     fn finish_sub(&mut self, pending: PendingSub, result: SubResult) -> Vec<ServerMessage> {
-        let PendingSub { id, collection, filter, definition, dependent, span, .. } = pending;
+        let PendingSub { id, collection, filter, definition, dependent, plan, span, .. } = pending;
         let _entered = span.enter();
         let Some(answer) = result else {
             return vec![error("storage", "the permits of the sub queries are closed", Some(id))];
@@ -1569,10 +1641,11 @@ impl Connection {
                 return vec![error("storage", failure.to_string(), Some(id))];
             }
         };
-        let (rows, seq, window) = match &answer {
-            Answer::Snapshot { rows, seq, window } => (rows, *seq, window),
-            Answer::Delta { delta, window, .. } => (&delta.rows, delta.seq, window),
+        let (rows, seq, window, nodes) = match &answer {
+            Answer::Snapshot { rows, seq, window, nodes } => (rows, *seq, window, nodes.as_deref()),
+            Answer::Delta { delta, window, .. } => (&delta.rows, delta.seq, window, None),
         };
+        let node_rows: usize = nodes.unwrap_or_default().iter().map(|node| node.rows.len()).sum();
         let span = Span::current();
         span.record("answer", if matches!(answer, Answer::Delta { .. }) { "delta" } else { "snapshot" });
         span.record("rows", rows.len());
@@ -1583,12 +1656,16 @@ impl Connection {
         if let Some(window) = window {
             span.record("open", window.end == WindowEnd::Open);
         }
+        if nodes.is_some() {
+            span.record("node_rows", node_rows);
+        }
         let Some(session) = self.session.as_mut() else { return Vec::new() };
         // The server does not know which rows the client holds: a delta counts its rows, as a snapshot does.
-        if session.rows.saturating_add(rows.len()) > MAX_CONNECTION_ROWS {
+        // The rows of the nodes count with the root's.
+        let count = rows.len().saturating_add(node_rows);
+        if session.rows.saturating_add(count) > MAX_CONNECTION_ROWS {
             return too_many_connection_rows(id);
         }
-        let count = rows.len();
         // The query projected the rows for the user, and refused a filter or an order on a field that the
         // user can read in no row.
         let tracking = if dependent {
@@ -1606,20 +1683,27 @@ impl Connection {
             Tracking::InMemory { masked_filter: live.as_ref().map(|live| definition.masked_filter(live)) }
         };
         session.rows += count;
-        let (frame, window) = match answer {
-            Answer::Snapshot { rows, seq, window } => {
+        let (mut frame, window, nodes) = match answer {
+            Answer::Snapshot { rows, seq, window, nodes } => {
                 let until = match &window {
                     Some(Window { end: WindowEnd::Until(value), .. }) => Some(UntilValue { value: value.clone() }),
                     _ => None,
                 };
-                (ServerMessage::Snapshot { sub: id.clone(), rows, seq, until }, window)
+                (ServerMessage::Snapshot { sub: id.clone(), rows, seq, until, expanded: None }, window, nodes)
             }
             Answer::Delta { since, delta, window } => {
-                (ServerMessage::Delta { sub: id.clone(), since, seq: delta.seq, rows: delta.rows, deletes: delta.deletes }, window)
+                (ServerMessage::Delta { sub: id.clone(), since, seq: delta.seq, rows: delta.rows, deletes: delta.deletes }, window, None)
             }
         };
         // After a delta as after a snapshot, the feed continues from its number: commits at or below it are skipped.
-        session.subscriptions.insert(id, Subscription { collection, filter, window, rows: count, tracking, synced_seq: seq });
+        let subscription =
+            Subscription { collection, filter, window, rows: count, tracking, synced_seq: seq, expansion: plan.map(Expansion::new) };
+        // The `expanded` list follows the kept plan: one entry for each node, in its order. A `sub` with no
+        // `expand` (so every `sub` of a connection below protocol 3) gets no `expanded`.
+        if let (ServerMessage::Snapshot { expanded, .. }, Some(expansion), Some(nodes)) = (&mut frame, &subscription.expansion, nodes) {
+            *expanded = Some(expansion.snapshot_nodes(nodes));
+        }
+        session.subscriptions.insert(id, subscription);
         vec![frame]
     }
 
@@ -1771,7 +1855,7 @@ impl Connection {
                             continue;
                         };
                         let id_for_delete = (event == Event::Delete).then_some(row_id);
-                        out.push(ServerMessage::Change { sub: id.clone(), seq: commit.seq, event, row, id: id_for_delete });
+                        out.push(ServerMessage::Change { sub: id.clone(), seq: commit.seq, path: None, event, row, id: id_for_delete });
                     }
                 }
                 Tracking::Queried { sent } => {

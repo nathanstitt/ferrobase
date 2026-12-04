@@ -100,8 +100,8 @@ async fn until(what: &str, mut done: impl FnMut() -> bool) {
 // ---------------------------------------------------------------------------------------------- the JSON
 
 #[test]
-fn the_constants_are_protocol_2_with_a_minimum_of_1() {
-    assert_eq!((PROTOCOL_VERSION, MIN_PROTOCOL_VERSION, AGGREGATE_PROTOCOL), (2, 1, 2));
+fn the_constants_are_protocol_3_with_a_minimum_of_1() {
+    assert_eq!((PROTOCOL_VERSION, MIN_PROTOCOL_VERSION, AGGREGATE_PROTOCOL), (3, 1, 2));
     assert_eq!(MAX_AGGREGATES, 16);
 }
 
@@ -223,13 +223,13 @@ async fn ready_names_the_version_of_the_hello() {
 }
 
 #[tokio::test]
-async fn protocol_3_is_unsupported_with_the_range_1_to_2() {
+async fn protocol_4_is_unsupported_with_the_range_1_to_3() {
     let server = serve().await;
     let mut client = Client::connect_raw(server.port).await;
-    client.send(json!({"t": "hello", "protocol": 3, "userId": "alice"})).await;
+    client.send(json!({"t": "hello", "protocol": 4, "userId": "alice"})).await;
     let error = client.next().await;
     assert_eq!(error["code"], "unsupported_protocol", "{error}");
-    assert_eq!(error["supported"], json!({"min": 1, "max": 2}), "{error}");
+    assert_eq!(error["supported"], json!({"min": 1, "max": 3}), "{error}");
     assert_eq!(client.close_code().await, Some(CLOSE_UNSUPPORTED_PROTOCOL));
 }
 

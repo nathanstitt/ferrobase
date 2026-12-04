@@ -592,6 +592,13 @@ pub async fn start_with_aggregate_interval(schema_json: &str, hooks: HooksFactor
     start_with_config(schema_json, hooks, HubConfig { limits, ..HubConfig::default() }).await
 }
 
+/// Like `start`, with a hub whose back-relation nodes keep at most `cap` children for each parent
+/// (`Limits::back_relation_rows`).
+pub async fn start_with_back_relation_rows(schema_json: &str, hooks: HooksFactory, cap: usize) -> TestServer {
+    let limits = Limits { back_relation_rows: cap, ..Limits::default() };
+    start_with_config(schema_json, hooks, HubConfig { limits, ..HubConfig::default() }).await
+}
+
 /// Like `start`, with the writer's clock `clock` and the tombstone retention `tombstone_retention`, for a
 /// test of the trim. [`TestServer::restart`] opens the database again with the same settings.
 pub async fn start_with_clock(schema_json: &str, hooks: HooksFactory, clock: TestClock, tombstone_retention: Duration) -> TestServer {

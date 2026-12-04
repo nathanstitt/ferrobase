@@ -37,8 +37,8 @@ async fn ready_of(server: &TestServer, hello: Value) -> Value {
 }
 
 #[test]
-fn the_constants_are_version_2_with_a_minimum_of_1() {
-    assert_eq!((PROTOCOL_VERSION, MIN_PROTOCOL_VERSION, CLOSE_UNSUPPORTED_PROTOCOL), (2, 1, 4001));
+fn the_constants_are_version_3_with_a_minimum_of_1() {
+    assert_eq!((PROTOCOL_VERSION, MIN_PROTOCOL_VERSION, CLOSE_UNSUPPORTED_PROTOCOL), (3, 1, 4001));
 }
 
 #[test]
@@ -103,13 +103,13 @@ fn ready_and_the_refusal_serialize_to_the_json_of_the_spec() {
     assert_eq!(serde_json::to_string(&ServerMessage::Pong).unwrap(), r#"{"t":"pong"}"#);
     let refusal = ServerMessage::Error {
         code: "unsupported_protocol".into(),
-        message: "this server speaks protocol 1 to 2; the client sent 3".into(),
+        message: "this server speaks protocol 1 to 3; the client sent 4".into(),
         id: None,
-        supported: Some(Supported { min: 1, max: 2 }),
+        supported: Some(Supported { min: 1, max: 3 }),
     };
     assert_eq!(
         serde_json::to_string(&refusal).unwrap(),
-        r#"{"t":"error","code":"unsupported_protocol","message":"this server speaks protocol 1 to 2; the client sent 3","supported":{"min":1,"max":2}}"#
+        r#"{"t":"error","code":"unsupported_protocol","message":"this server speaks protocol 1 to 3; the client sent 4","supported":{"min":1,"max":3}}"#
     );
     let plain = ServerMessage::Error { code: "not_ready".into(), message: "m".into(), id: Some("s1".into()), supported: None };
     assert_eq!(serde_json::to_string(&plain).unwrap(), r#"{"t":"error","code":"not_ready","message":"m","id":"s1"}"#);
@@ -140,7 +140,7 @@ async fn protocol_1_gets_ready_with_every_field() {
 #[tokio::test]
 async fn ready_names_the_version_of_the_hello_for_each_served_version() {
     let server = serve().await;
-    for protocol in [1, 2] {
+    for protocol in [1, 2, 3] {
         let ready = ready_of(&server, json!({"t": "hello", "protocol": protocol, "userId": "alice"})).await;
         assert_eq!((ready["t"].as_str(), ready["protocol"].as_u64()), (Some("ready"), Some(protocol)), "{ready}");
     }
@@ -162,10 +162,10 @@ async fn a_hello_with_an_unsupported_protocol_gets_the_refusal_then_close_4001_a
     let server = serve().await;
     for hello in [
         json!({"t": "hello", "userId": "alice"}),
-        json!({"t": "hello", "protocol": 3, "userId": "alice"}),
+        json!({"t": "hello", "protocol": 4, "userId": "alice"}),
         json!({"t": "hello", "protocol": 0, "userId": "alice"}),
         // A newer client may send a field that this version does not know: the version decides first.
-        json!({"t": "hello", "protocol": 3, "userId": "alice", "token": "x"}),
+        json!({"t": "hello", "protocol": 4, "userId": "alice", "token": "x"}),
         json!({"t": "hello", "protocol": "2", "userId": "alice"}),
         json!({"t": "hello", "protocol": "1", "userId": "alice"}),
         json!({"t": "hello", "protocol": -1, "userId": "alice"}),
@@ -178,7 +178,7 @@ async fn a_hello_with_an_unsupported_protocol_gets_the_refusal_then_close_4001_a
         let error = client.next().await;
         assert_eq!(error["t"], "error", "{hello}: {error}");
         assert_eq!(error["code"], "unsupported_protocol", "{hello}: {error}");
-        assert_eq!(error["supported"], json!({"min": 1, "max": 2}), "{error}");
+        assert_eq!(error["supported"], json!({"min": 1, "max": 3}), "{error}");
         assert!(error.get("id").is_none(), "{error}");
         assert!(error["message"].as_str().is_some_and(|m| !m.is_empty()));
         assert_eq!(client.close_code().await, Some(CLOSE_UNSUPPORTED_PROTOCOL), "{hello}");
@@ -190,7 +190,7 @@ async fn a_hello_with_an_unsupported_protocol_gets_the_refusal_then_close_4001_a
 async fn the_protocol_is_checked_before_the_user() {
     let server = serve().await;
     let mut client = Client::connect_raw(server.port).await;
-    client.send(json!({"t": "hello", "protocol": 3, "userId": "nobody"})).await;
+    client.send(json!({"t": "hello", "protocol": 4, "userId": "nobody"})).await;
     assert_eq!(client.next().await["code"], "unsupported_protocol");
     assert_eq!(client.close_code().await, Some(CLOSE_UNSUPPORTED_PROTOCOL));
 }

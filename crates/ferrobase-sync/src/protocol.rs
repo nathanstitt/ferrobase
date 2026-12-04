@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 /// The newest protocol version that this server serves. A new message, a new field or a new meaning of a
 /// field is a new version. A connection is answered in the version of its `hello`: `ready` names it.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// The lowest protocol version that this server still serves. A `hello` below it, or above
 /// `PROTOCOL_VERSION`, gets `unsupported_protocol`.
@@ -13,6 +13,11 @@ pub const MIN_PROTOCOL_VERSION: u32 = 1;
 /// The first protocol version that has the `agg` message (and `aggSnapshot` and `aggChange`). An `agg` on
 /// a connection of a lower version is `invalid_message`.
 pub const AGGREGATE_PROTOCOL: u32 = 2;
+
+/// The first protocol version that has `expand` in `sub` (and `expanded` in `snapshot`, `path` in `change`,
+/// and the message `cap`). A `sub` with `expand` on a connection of a lower version is `invalid_message`, and
+/// a connection of a lower version never gets one of these fields or messages.
+pub const EXPAND_PROTOCOL: u32 = 3;
 
 /// A frame from a client. A key that a message does not have makes the frame fail to parse (`invalid_message`):
 /// a misspelt key must not pass as a missing one.
@@ -71,6 +76,11 @@ pub enum ClientMessage {
         /// explicit null is refused: leave the key out.
         #[serde(default, deserialize_with = "present")]
         since: Option<u64>,
+        /// The relation paths whose related rows come with the subscription (protocol 3): 1 to 16 paths,
+        /// such as `author` or `comments_via_note.author` (spec section 6.2). The `snapshot` then has
+        /// `expanded`, and the server ignores `since`. An explicit null is refused: leave the key out.
+        #[serde(default, deserialize_with = "present")]
+        expand: Option<Vec<String>>,
     },
     /// Starts a live aggregate of one collection (protocol 2). The server answers with an `aggSnapshot`,
     /// or an `error` with the `id`. It shares the id space of `sub`.
@@ -437,6 +447,22 @@ pub enum Event {
     Delete,
 }
 
+/// The related rows of one node of an expansion, in a `snapshot` (protocol 3).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExpandedNode {
+    /// The node's path: a prefix of a path of the `sub`, such as `comments_via_note.author`.
+    pub path: String,
+    /// The address of the node's collection, such as `notes/authors`.
+    pub collection: String,
+    /// The node's rows that the user may read, projected for the user, in id order.
+    pub rows: Vec<Row>,
+    /// For a back-relation node only: the parents that have more children than the cap, in id order (an
+    /// empty list when none). Absent for a forward node.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capped: Option<Vec<RowId>>,
+}
+
 /// The error of a failed `writeResult`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ErrorBody {
@@ -481,6 +507,10 @@ pub enum ServerMessage {
         /// open window and for a `sub` with no order.
         #[serde(skip_serializing_if = "Option::is_none")]
         until: Option<UntilValue>,
+        /// The related rows of each node, in breadth-first order, for a `sub` with `expand` only (protocol
+        /// 3); absent for a `sub` with no `expand`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        expanded: Option<Vec<ExpandedNode>>,
     },
     /// The answer to a `sub` with `since`, when the server can give what changed after it: the client
     /// applies it to the rows that it holds for the subscription (upsert `rows`, remove `deletes`; a
@@ -526,7 +556,11 @@ pub enum ServerMessage {
         sub: String,
         /// The sequence number of the commit.
         seq: u64,
-        /// What the change does to the subscription.
+        /// The path of the expanded node whose row this is (protocol 3); absent for a row of the
+        /// subscription itself.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        /// What the change does to the subscription (or, with `path`, to the node).
         event: Event,
         /// The row, for an insert or an update.
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -534,6 +568,20 @@ pub enum ServerMessage {
         /// The row's `id`, for a delete.
         #[serde(skip_serializing_if = "Option::is_none")]
         id: Option<RowId>,
+    },
+    /// A parent of a back-relation node became capped (it has more children than the cap) or complete
+    /// (protocol 3).
+    Cap {
+        /// The subscription's id.
+        sub: String,
+        /// The sequence number of the commit.
+        seq: u64,
+        /// The path of the back-relation node.
+        path: String,
+        /// The parent's id.
+        parent: RowId,
+        /// True when the parent became capped, false when it became complete.
+        capped: bool,
     },
     /// The end of one commit, sent to each connection, also one with no change from it.
     Commit {
@@ -638,12 +686,18 @@ mod tests {
             rows: Vec::new(),
             seq: 57,
             until: Some(UntilValue { value: Scalar::Text("e".into()) }),
+            expanded: None,
         };
         assert_eq!(serde_json::to_string(&snapshot).unwrap(), r#"{"t":"snapshot","sub":"s3","rows":[],"seq":57,"until":{"value":"e"}}"#);
-        let open = ServerMessage::Snapshot { sub: "s1".into(), rows: Vec::new(), seq: 3, until: None };
+        let open = ServerMessage::Snapshot { sub: "s1".into(), rows: Vec::new(), seq: 3, until: None, expanded: None };
         assert_eq!(serde_json::to_string(&open).unwrap(), r#"{"t":"snapshot","sub":"s1","rows":[],"seq":3}"#);
-        let null_end =
-            ServerMessage::Snapshot { sub: "s1".into(), rows: Vec::new(), seq: 3, until: Some(UntilValue { value: Scalar::Null }) };
+        let null_end = ServerMessage::Snapshot {
+            sub: "s1".into(),
+            rows: Vec::new(),
+            seq: 3,
+            until: Some(UntilValue { value: Scalar::Null }),
+            expanded: None,
+        };
         assert_eq!(serde_json::to_string(&null_end).unwrap(), r#"{"t":"snapshot","sub":"s1","rows":[],"seq":3,"until":{"value":null}}"#);
         let commit = serde_json::to_string(&ServerMessage::Commit { seq: 7 }).unwrap();
         assert_eq!(commit, r#"{"t":"commit","seq":7}"#);
@@ -657,7 +711,7 @@ mod tests {
             serde_json::to_string(&failed).unwrap(),
             r#"{"t":"writeResult","id":"w1","ok":false,"error":{"code":"rule_denied","message":"no"}}"#
         );
-        let delete = ServerMessage::Change { sub: "s1".into(), seq: 3, event: Event::Delete, row: None, id: Some("n1".into()) };
+        let delete = ServerMessage::Change { sub: "s1".into(), seq: 3, path: None, event: Event::Delete, row: None, id: Some("n1".into()) };
         assert_eq!(serde_json::to_string(&delete).unwrap(), r#"{"t":"change","sub":"s1","seq":3,"event":"delete","id":"n1"}"#);
     }
 

@@ -178,7 +178,7 @@ pub fn diff(
             Some(_) => continue,
         };
         *count += 1;
-        out.push(ServerMessage::Change { sub: sub.to_string(), seq, event, row: Some(row), id: None });
+        out.push(ServerMessage::Change { sub: sub.to_string(), seq, path: None, event, row: Some(row), id: None });
     }
     let gone: Vec<RowId> = match scope {
         None => sent.keys().filter(|id| !found.contains(*id)).cloned().collect(),
@@ -187,7 +187,7 @@ pub fn diff(
     for id in gone {
         sent.remove(&id);
         counts.deletes += 1;
-        out.push(ServerMessage::Change { sub: sub.to_string(), seq, event: Event::Delete, row: None, id: Some(id) });
+        out.push(ServerMessage::Change { sub: sub.to_string(), seq, path: None, event: Event::Delete, row: None, id: Some(id) });
     }
     counts
 }

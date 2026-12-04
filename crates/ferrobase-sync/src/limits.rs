@@ -71,6 +71,9 @@ pub struct Limits {
     /// The least time between two queries of one live aggregate ([`AGGREGATE_INTERVAL`]). Zero runs a
     /// dirty aggregate at the first free turn of its connection's loop.
     pub aggregate_interval: Duration,
+    /// The most children that one parent keeps in a back-relation node of an expansion
+    /// ([`ferrobase_data::MAX_BACK_RELATION_ROWS`]); a parent with more is capped. Tests use a small cap.
+    pub back_relation_rows: usize,
 }
 
 impl Default for Limits {
@@ -89,6 +92,7 @@ impl Default for Limits {
             sub_queries: crate::server::SUB_QUERY_PERMITS,
             aggregate_queries: crate::server::AGGREGATE_QUERY_PERMITS,
             aggregate_interval: AGGREGATE_INTERVAL,
+            back_relation_rows: ferrobase_data::MAX_BACK_RELATION_ROWS,
         }
     }
 }
