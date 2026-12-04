@@ -14,9 +14,9 @@ use std::{
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 use crate::{
-    aggregate::{AggregateError, AggregateQuery, AggregateSnapshot, MAX_AGGREGATE_BYTES, MAX_GROUPS, group_bytes},
+    aggregate::{AggregateError, AggregateQuery, AggregateSnapshot, MAX_AGGREGATE_BYTES, MAX_GROUPS, group_bytes, json_bytes},
     capture::{Capture, load_columns, raw_id, table_names, to_changes},
-    expand::ExpandError,
+    expand::{Children, ExpandError, ExpandPlan, ExpandedSnapshot, Link, MAX_EXPANDED_BYTES, NodeRows},
     expr::{Expr, ExprError, MAX_NODES},
     names::{CollectionName, RowId},
     order::{CheckedOrder, Extent, OrderError, OrderTerm, OrderedSnapshot, Window, WindowEnd, effective_filter},
@@ -337,9 +337,17 @@ pub enum QueryError {
         /// The most bytes of an answer.
         limit: usize,
     },
-    /// The expand paths do not pass `Schema::expand_plan`.
+    /// The expand paths do not pass `Schema::expand_plan`, or an expand plan or a back field does not
+    /// fit the schema.
     #[error("invalid expand: {0}")]
     InvalidExpand(ExpandError),
+    /// The rows of an expanded answer are larger than `limit` bytes as JSON (`MAX_EXPANDED_BYTES`). Its
+    /// code is `too_many_rows`: the client narrows it as it narrows too many rows.
+    #[error("the expanded answer is too large: more than {limit} bytes; a filter, a limit or fewer paths must narrow it")]
+    ExpandTooLarge {
+        /// The most bytes of an expanded answer.
+        limit: usize,
+    },
     /// SQLite failed; the text holds the cause.
     #[error("storage error: {0}")]
     Storage(String),
@@ -352,7 +360,7 @@ impl QueryError {
         match self {
             QueryError::UnknownCollection(_) => "unknown_collection",
             QueryError::InvalidExpression(_) => "invalid_expression",
-            QueryError::TooManyRows { .. } => "too_many_rows",
+            QueryError::TooManyRows { .. } | QueryError::ExpandTooLarge { .. } => "too_many_rows",
             QueryError::InvalidOrder(_) => "invalid_order",
             QueryError::InvalidAggregate(_) => "invalid_aggregate",
             QueryError::TooManyGroups { .. } | QueryError::AggregateTooLarge { .. } => "too_many_groups",
@@ -1541,11 +1549,27 @@ fn select_statement(condition: &Condition<'_>, limit: Option<usize>) -> Result<(
 }
 
 fn select_rows(conn: &Connection, name: &CollectionName, condition: &Condition<'_>, limit: Option<usize>) -> Result<Vec<Row>, QueryError> {
-    let collection = condition.definition;
     let (text, params) = select_statement(condition, limit)?;
-    let mut statement = conn.prepare(&text).map_err(storage)?;
-    let mut rows = statement.query(rusqlite::params_from_iter(params.iter())).map_err(storage)?;
     let mut out = Vec::new();
+    each_row(conn, name, condition.definition, &text, &params, |row| {
+        out.push(row);
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// Runs a statement whose columns are the fields of `collection` (in field order), then `_version`, and
+/// gives each row to `each` in the statement's order. An error of `each` stops the read and is the result.
+fn each_row(
+    conn: &Connection,
+    name: &CollectionName,
+    collection: &Collection,
+    text: &str,
+    params: &[Scalar],
+    mut each: impl FnMut(Row) -> Result<(), QueryError>,
+) -> Result<(), QueryError> {
+    let mut statement = conn.prepare(text).map_err(storage)?;
+    let mut rows = statement.query(rusqlite::params_from_iter(params.iter())).map_err(storage)?;
     while let Some(raw) = rows.next().map_err(storage)? {
         let mut row = Row::new();
         for (index, (field, spec)) in collection.fields.iter().enumerate() {
@@ -1555,9 +1579,176 @@ fn select_rows(conn: &Connection, name: &CollectionName, condition: &Condition<'
         }
         let version: i64 = raw.get(collection.fields.len()).map_err(storage)?;
         row.insert("_version".into(), Value::Int(version));
-        out.push(row);
+        each(row)?;
     }
-    Ok(out)
+    Ok(())
+}
+
+/// The statement of one chunk of an id query and its bound values: the rows of the condition whose id is
+/// one of `ids` (bound values), in id order, with no limit. `query_ids` and a forward node of an
+/// expansion read with it.
+fn ids_statement(condition: &Condition<'_>, ids: &[&RowId]) -> Result<(String, Vec<Scalar>), QueryError> {
+    let marks = vec!["?"; ids.len()].join(", ");
+    let mut chunk = Condition { sql: format!("({}) AND {ROW_ALIAS}.\"id\" IN ({marks})", condition.sql), ..condition.clone() };
+    chunk.params.extend(ids.iter().map(|id| Scalar::Text(id.to_string())));
+    select_statement(&chunk, None)
+}
+
+/// The statement of one chunk of a children query (spec section 6.4) and its bound values: the rows of
+/// the condition whose `field` is one of `parents` (bound values), numbered within each parent in id
+/// order, at most `cap + 1` for each parent (a bound value), ordered by parent, then id. The rule is in
+/// the inner `WHERE`, before `ROW_NUMBER`, so a row that the user may not read is never counted. A row
+/// numbered `cap + 1` only marks its parent capped. `field` is a relation field of the condition's
+/// collection, checked by the caller, so it is safe as a quoted identifier.
+fn children_statement(condition: &Condition<'_>, field: &str, parents: &[&RowId], cap: usize) -> Result<(String, Vec<Scalar>), QueryError> {
+    let Condition { definition, source, sql, params, .. } = condition;
+    let inner: Vec<String> = definition.fields.keys().map(|f| format!("{ROW_ALIAS}.\"{f}\"")).collect();
+    let outer: Vec<String> = definition.fields.keys().map(|f| format!("\"{f}\"")).collect();
+    let marks = vec!["?"; parents.len()].join(", ");
+    let mut params = params.clone();
+    params.extend(parents.iter().map(|id| Scalar::Text(id.to_string())));
+    params.push(Scalar::Int(i64::try_from(cap.saturating_add(1)).unwrap_or(i64::MAX)));
+    let text = format!(
+        "SELECT {}, \"_version\" FROM (SELECT {}, {ROW_ALIAS}.\"_version\", ROW_NUMBER() OVER (PARTITION BY {ROW_ALIAS}.\"{field}\" ORDER BY {ROW_ALIAS}.\"id\" COLLATE BINARY) AS \"__n\" FROM {source} WHERE ({sql}) AND {ROW_ALIAS}.\"{field}\" IN ({marks})) WHERE \"__n\" <= ? ORDER BY \"{field}\" COLLATE BINARY, \"id\" COLLATE BINARY",
+        outer.join(", "),
+        inner.join(", ")
+    );
+    Ok((text, params))
+}
+
+/// A row as `user` may see it (`Collection::project`); a collection with no field read rule gives the row as it is.
+fn project_row(collection: &Collection, user: &User, row: Row) -> Row {
+    if collection.has_field_read_rules() { collection.project(&row, user) } else { row }
+}
+
+/// The rows of the condition whose id is one of `ids` (distinct, in byte order), projected for `user`,
+/// in id order. The ids are bound in chunks of [`ID_CHUNK`]. Each row goes to `keep` as it is read; an
+/// error of `keep` stops the read.
+fn rows_by_ids(
+    conn: &Connection,
+    name: &CollectionName,
+    condition: &Condition<'_>,
+    user: &User,
+    ids: &[&RowId],
+    mut keep: impl FnMut(&Row) -> Result<(), QueryError>,
+) -> Result<Vec<Row>, QueryError> {
+    let mut rows = Vec::new();
+    for chunk in ids.chunks(ID_CHUNK) {
+        let (text, params) = ids_statement(condition, chunk)?;
+        each_row(conn, name, condition.definition, &text, &params, |row| {
+            let row = project_row(condition.definition, user, row);
+            keep(&row)?;
+            rows.push(row);
+            Ok(())
+        })?;
+    }
+    Ok(rows)
+}
+
+/// The rows of the condition whose `field` is one of `parents` (distinct, in byte order), at most `cap`
+/// for each parent (the first by id), projected for `user`, in id order; and the parents with more, in id
+/// order. The parents are bound in chunks of [`ID_CHUNK`]. Each kept row goes to `keep` as it is read; an
+/// error of `keep` stops the read.
+fn read_children(
+    conn: &Connection,
+    name: &CollectionName,
+    condition: &Condition<'_>,
+    user: &User,
+    (field, cap): (&str, usize),
+    parents: &[&RowId],
+    mut keep: impl FnMut(&Row) -> Result<(), QueryError>,
+) -> Result<(Vec<Row>, Vec<RowId>), QueryError> {
+    let (mut rows, mut capped) = (Vec::new(), Vec::new());
+    for chunk in parents.chunks(ID_CHUNK) {
+        let (text, params) = children_statement(condition, field, chunk, cap)?;
+        // The rows come by parent, then id: count the rows of the current parent.
+        let mut current: (Option<RowId>, usize) = (None, 0);
+        each_row(conn, name, condition.definition, &text, &params, |row| {
+            let parent = link_value(&row, field);
+            if current.0 != parent {
+                current = (parent.clone(), 0);
+            }
+            current.1 += 1;
+            if current.1 > cap {
+                capped.extend(parent);
+                return Ok(());
+            }
+            let row = project_row(condition.definition, user, row);
+            keep(&row)?;
+            rows.push(row);
+            Ok(())
+        })?;
+    }
+    rows.sort_by(|a, b| row_id(a).cmp(&row_id(b)));
+    Ok((rows, capped))
+}
+
+/// Checks that `field` is a relation field of `owner` with no read rule, to `target` when it is given.
+/// `path` names the expand path in the refusal.
+fn check_link_field(owner: &Collection, field: &str, target: Option<&CollectionName>, path: &str) -> Result<(), QueryError> {
+    let refused = |error: ExpandError| Err(QueryError::InvalidExpand(error));
+    let Some(definition) = owner.fields.get(field) else {
+        return refused(ExpandError::NotARelation { path: path.to_string(), segment: field.to_string() });
+    };
+    let FieldType::Relation { target: points_to, .. } = &definition.field_type else {
+        return refused(ExpandError::NotARelation { path: path.to_string(), segment: field.to_string() });
+    };
+    if target.is_some_and(|target| target != points_to) {
+        return refused(ExpandError::WrongTarget { path: path.to_string(), segment: field.to_string() });
+    }
+    if definition.read.is_some() {
+        return refused(ExpandError::HiddenLink { path: path.to_string(), field: field.to_string() });
+    }
+    Ok(())
+}
+
+/// The value of the relation field `field` of `row` as an id; `None` for a null.
+fn link_value(row: &Row, field: &str) -> Option<RowId> {
+    match row.get(field) {
+        Some(Value::Text(id)) => Some(RowId::from(id.as_str())),
+        _ => None,
+    }
+}
+
+/// The id of a row, for its order: byte by byte, as SQLite's `COLLATE BINARY`.
+fn row_id(row: &Row) -> Option<&str> {
+    match row.get("id") {
+        Some(Value::Text(id)) => Some(id.as_str()),
+        _ => None,
+    }
+}
+
+/// The bytes of the rows of an expanded answer as JSON, counted as they are read, against [`MAX_EXPANDED_BYTES`].
+#[derive(Default)]
+struct AnswerBytes {
+    used: usize,
+}
+
+impl AnswerBytes {
+    /// Counts `row` and a comma; `ExpandTooLarge` when the answer passes the cap.
+    fn add(&mut self, row: &Row) -> Result<(), QueryError> {
+        let budget = MAX_EXPANDED_BYTES.saturating_sub(self.used);
+        let size = json_bytes(row, budget).ok_or(QueryError::ExpandTooLarge { limit: MAX_EXPANDED_BYTES })?;
+        self.used = self.used.saturating_add(size).saturating_add(1);
+        Ok(())
+    }
+}
+
+/// What the checks of an ordered query give (`Database::ordered_read`), for its read in a transaction
+/// (`Database::read_window`).
+struct OrderedRead<'a> {
+    definition: &'a Collection,
+    filter: Option<&'a Expr>,
+    order: CheckedOrder<'a>,
+    extent: &'a Extent,
+    /// The condition of the filter alone: the end value of a `Limit` is read from it.
+    base: Condition<'a>,
+}
+
+/// The root of an expanded answer, checked: a plain query or an ordered one.
+enum RootRead<'a> {
+    Plain(Condition<'a>),
+    Ordered(OrderedRead<'a>),
 }
 
 /// The statement of the changed rows of a delta and its bound values: the columns of the collection,
@@ -1997,6 +2188,32 @@ impl Database {
         order: &[OrderTerm],
         extent: &Extent,
     ) -> Result<OrderedSnapshot, QueryError> {
+        let read = self.ordered_read(user, collection, filter, order, extent)?;
+        let snapshot = self.with_reader(|conn| {
+            // The first read of the transaction fixes its snapshot; both statements read the same one.
+            let seq = read_seq(conn)?;
+            let (rows, end) = self.read_window(conn, user, collection, &read)?;
+            Ok(OrderedSnapshot { rows, seq, end })
+        })?;
+        let dependent = self.schema.is_dependent(collection);
+        let open = snapshot.end == WindowEnd::Open;
+        if snapshot.rows.len() > MAX_SNAPSHOT_ROWS {
+            tracing::debug!(collection = %collection, dependent, open, limit = MAX_SNAPSHOT_ROWS, "an ordered query has too many rows");
+            return Err(QueryError::TooManyRows { limit: MAX_SNAPSHOT_ROWS });
+        }
+        tracing::debug!(collection = %collection, dependent, terms = order.len(), open, rows = snapshot.rows.len(), seq = snapshot.seq, "ordered query");
+        Ok(snapshot)
+    }
+
+    /// The checks of `query_ordered`, before its read transaction.
+    fn ordered_read<'a>(
+        &'a self,
+        user: &User,
+        collection: &CollectionName,
+        filter: Option<&'a Expr>,
+        order: &'a [OrderTerm],
+        extent: &'a Extent,
+    ) -> Result<OrderedRead<'a>, QueryError> {
         let definition = self.definition(collection)?;
         if let Some(filter) = filter {
             definition.check_filter(filter, user).map_err(QueryError::InvalidExpression)?;
@@ -2013,27 +2230,28 @@ impl Database {
             self.condition(definition, user, collection, widest.as_ref(), order)?;
         }
         let base = self.condition(definition, user, collection, filter, order)?;
-        let snapshot = self.with_reader(|conn| {
-            // The first read of the transaction fixes its snapshot; both statements read the same one.
-            let seq = read_seq(conn)?;
-            let end = match extent {
-                Extent::All => WindowEnd::Open,
-                Extent::Until(value) => WindowEnd::Until(value.clone()),
-                Extent::Limit(limit) => end_value(conn, &base, order, *limit)?,
-            };
-            let window = effective_filter(filter, order.terms(), &end);
-            let condition = self.condition(definition, user, collection, window.as_ref(), order)?;
-            let rows = select_rows(conn, collection, &condition, Some(MAX_SNAPSHOT_ROWS + 1))?;
-            Ok(OrderedSnapshot { rows: projected(definition, user, rows), seq, end })
-        })?;
-        let dependent = self.schema.is_dependent(collection);
-        let open = snapshot.end == WindowEnd::Open;
-        if snapshot.rows.len() > MAX_SNAPSHOT_ROWS {
-            tracing::debug!(collection = %collection, dependent, open, limit = MAX_SNAPSHOT_ROWS, "an ordered query has too many rows");
-            return Err(QueryError::TooManyRows { limit: MAX_SNAPSHOT_ROWS });
-        }
-        tracing::debug!(collection = %collection, dependent, terms = order.terms().len(), open, rows = snapshot.rows.len(), seq = snapshot.seq, "ordered query");
-        Ok(snapshot)
+        Ok(OrderedRead { definition, filter, order, extent, base })
+    }
+
+    /// The rows of the window of `read` and its end, in the read transaction of `conn`: the end value,
+    /// then at most [`MAX_SNAPSHOT_ROWS`] + 1 rows, projected for `user`.
+    fn read_window(
+        &self,
+        conn: &Connection,
+        user: &User,
+        collection: &CollectionName,
+        read: &OrderedRead<'_>,
+    ) -> Result<(Vec<Row>, WindowEnd), QueryError> {
+        let OrderedRead { definition, filter, order, extent, base } = read;
+        let end = match extent {
+            Extent::All => WindowEnd::Open,
+            Extent::Until(value) => WindowEnd::Until(value.clone()),
+            Extent::Limit(limit) => end_value(conn, base, *order, *limit)?,
+        };
+        let window = effective_filter(*filter, order.terms(), &end);
+        let condition = self.condition(definition, user, collection, window.as_ref(), *order)?;
+        let rows = select_rows(conn, collection, &condition, Some(MAX_SNAPSHOT_ROWS + 1))?;
+        Ok((projected(definition, user, rows), end))
     }
 
     /// An aggregate of the rows of `collection` that the read rule lets `user` see and that match
@@ -2173,19 +2391,177 @@ impl Database {
         let snapshot = self.with_reader(|conn| {
             // The first read of the transaction fixes its snapshot; every chunk reads the same one.
             let seq = read_seq(conn)?;
-            let mut rows = Vec::new();
-            for chunk in unique.chunks(ID_CHUNK) {
-                let marks = vec!["?"; chunk.len()].join(", ");
-                let mut chunk_condition =
-                    Condition { sql: format!("({}) AND {ROW_ALIAS}.\"id\" IN ({marks})", condition.sql), ..condition.clone() };
-                chunk_condition.params.extend(chunk.iter().map(|id| Scalar::Text(id.to_string())));
-                rows.extend(select_rows(conn, collection, &chunk_condition, None)?);
-            }
-            Ok(Snapshot { rows: projected(condition.definition, user, rows), seq })
+            let rows = rows_by_ids(conn, collection, &condition, user, &unique, |_| Ok(()))?;
+            Ok(Snapshot { rows, seq })
         })?;
         let dependent = self.schema.is_dependent(collection);
         tracing::debug!(collection = %collection, dependent, ids = unique.len(), rows = snapshot.rows.len(), seq = snapshot.seq, "id query");
         Ok(snapshot)
+    }
+
+    /// The root rows (as `query`, or `query_ordered` when `order` is given) and every node of `plan`, in one read transaction (spec section 6.4).
+    ///
+    /// In the transaction: `seq`, the root rows, then each node in plan order (breadth-first), from the
+    /// rows of its parent node (the root rows for a node of depth 1) as they are in the answer:
+    /// - a forward node on the field `f`: the rows of the target whose id is a value of `f` in the parent
+    ///   rows (each value once, nulls left out), with the id statements of `query_ids`;
+    /// - a back node on the child's field `f`: for each parent row, the children whose `f` is its id, at
+    ///   most `cap` of them (the first by id); a parent with more is in the node's `capped`.
+    ///
+    /// Each node's rows pass the read rule of the node's own collection (also with `exists`) for `user`,
+    /// and are projected with its field read rules, by the same condition as `query`: a row that `user`
+    /// may not read is not in the answer, gives no link value to a deeper node, and never counts toward a
+    /// cap. A node's rows are in id order; a row can be in more than one node. The keys and the parents
+    /// are bound in chunks of 500.
+    ///
+    /// # Errors
+    ///
+    /// The checks and errors of `query` (no `order`) or of `query_ordered` (with an `order`) for the root;
+    /// a plan whose nodes do not fit the schema and `collection` (a link that is not a relation of the
+    /// node before it, a link field with a read rule, a parent after its child), `QueryError::InvalidExpand`;
+    /// a node of more than [`MAX_SNAPSHOT_ROWS`] rows (`QueryError::TooManyRows`); root and node rows of
+    /// more than [`MAX_EXPANDED_BYTES`] as JSON (`QueryError::ExpandTooLarge`); or a SQLite failure.
+    pub fn query_expanded(
+        &self,
+        user: &User,
+        collection: &CollectionName,
+        filter: Option<&Expr>,
+        order: Option<(&[OrderTerm], &Extent)>,
+        plan: &ExpandPlan,
+        cap: usize,
+    ) -> Result<ExpandedSnapshot, QueryError> {
+        let root = match order {
+            None => RootRead::Plain(self.checked_condition(user, collection, filter, None)?),
+            Some((terms, extent)) => RootRead::Ordered(self.ordered_read(user, collection, filter, terms, extent)?),
+        };
+        self.check_plan(collection, plan)?;
+        // The nodes have no filter and the id order: the condition is the read rule over the table.
+        let conditions = plan
+            .nodes
+            .iter()
+            .map(|node| self.condition(self.definition(&node.collection)?, user, &node.collection, None, CheckedOrder::ID))
+            .collect::<Result<Vec<_>, _>>()?;
+        let answer = self.with_reader(|conn| {
+            // The first read of the transaction fixes its snapshot; the root and every node read the same one.
+            let seq = read_seq(conn)?;
+            let (rows, end) = match &root {
+                RootRead::Plain(condition) => {
+                    let rows = select_rows(conn, collection, condition, Some(MAX_SNAPSHOT_ROWS + 1))?;
+                    (projected(condition.definition, user, rows), None)
+                }
+                RootRead::Ordered(read) => {
+                    let (rows, end) = self.read_window(conn, user, collection, read)?;
+                    (rows, Some(end))
+                }
+            };
+            if rows.len() > MAX_SNAPSHOT_ROWS {
+                return Err(QueryError::TooManyRows { limit: MAX_SNAPSHOT_ROWS });
+            }
+            let mut bytes = AnswerBytes::default();
+            rows.iter().try_for_each(|row| bytes.add(row))?;
+            let mut nodes: Vec<NodeRows> = Vec::with_capacity(plan.nodes.len());
+            for (node, condition) in plan.nodes.iter().zip(&conditions) {
+                let parent_rows = match node.parent {
+                    None => &rows,
+                    Some(parent) => &nodes[parent].rows,
+                };
+                let mut count = 0_usize;
+                let keep = |row: &Row| {
+                    count += 1;
+                    if count > MAX_SNAPSHOT_ROWS {
+                        return Err(QueryError::TooManyRows { limit: MAX_SNAPSHOT_ROWS });
+                    }
+                    bytes.add(row)
+                };
+                let read = match &node.link {
+                    Link::Forward { field } => {
+                        let keys: BTreeSet<RowId> = parent_rows.iter().filter_map(|row| link_value(row, field)).collect();
+                        let keys: Vec<&RowId> = keys.iter().collect();
+                        NodeRows { rows: rows_by_ids(conn, &node.collection, condition, user, &keys, keep)?, capped: Vec::new() }
+                    }
+                    Link::Back { field } => {
+                        let parents: BTreeSet<RowId> = parent_rows.iter().filter_map(|row| link_value(row, "id")).collect();
+                        let parents: Vec<&RowId> = parents.iter().collect();
+                        let (rows, capped) = read_children(conn, &node.collection, condition, user, (field, cap), &parents, keep)?;
+                        NodeRows { rows, capped }
+                    }
+                };
+                nodes.push(read);
+            }
+            Ok(ExpandedSnapshot { rows, end, nodes, seq })
+        });
+        let dependent = self.schema.is_dependent(collection);
+        match &answer {
+            Ok(answer) => {
+                let node_rows: usize = answer.nodes.iter().map(|node| node.rows.len()).sum();
+                let capped: usize = answer.nodes.iter().map(|node| node.capped.len()).sum();
+                tracing::debug!(collection = %collection, dependent, nodes = plan.nodes.len(), rows = answer.rows.len(), node_rows, capped, seq = answer.seq, "expanded query");
+            }
+            Err(error) => {
+                tracing::debug!(collection = %collection, dependent, nodes = plan.nodes.len(), code = error.code(), "an expanded query is refused");
+            }
+        }
+        answer
+    }
+
+    /// The readable rows of `child` whose `field` is one of `parents`, at most `cap` for each parent (the first by id); a parent with more is in `capped`. No row limit beyond the cap.
+    ///
+    /// The children query of a back node (spec section 6.4), for the change feed of an expansion: the
+    /// rows pass the read rule of `child` (also with `exists`) for `user` and are projected with its
+    /// field read rules; a row that `user` may not read never counts toward the cap. The rows are in id
+    /// order and the capped parents too. A parent given twice counts once; the parents are bound in chunks
+    /// of 500, all in one read transaction, with `seq`.
+    ///
+    /// # Errors
+    ///
+    /// An unknown collection; a `field` that is not a relation field of `child` or that has a read rule
+    /// (`QueryError::InvalidExpand`); or a SQLite failure.
+    pub fn query_children(
+        &self,
+        user: &User,
+        child: &CollectionName,
+        field: &str,
+        parents: &[RowId],
+        cap: usize,
+    ) -> Result<Children, QueryError> {
+        let definition = self.definition(child)?;
+        check_link_field(definition, field, None, field)?;
+        let condition = self.condition(definition, user, child, None, CheckedOrder::ID)?;
+        let unique: Vec<&RowId> = parents.iter().collect::<BTreeSet<_>>().into_iter().collect();
+        let children = self.with_reader(|conn| {
+            // The first read of the transaction fixes its snapshot; every chunk reads the same one.
+            let seq = read_seq(conn)?;
+            let (rows, capped) = read_children(conn, child, &condition, user, (field, cap), &unique, |_| Ok(()))?;
+            Ok(Children { rows, capped, seq })
+        })?;
+        let dependent = self.schema.is_dependent(child);
+        tracing::debug!(collection = %child, field, dependent, parents = unique.len(), rows = children.rows.len(), capped = children.capped.len(), seq = children.seq, "children query");
+        Ok(children)
+    }
+
+    /// Checks that each node of `plan` fits the schema with `root` as its root: its collection exists,
+    /// its parent comes before it, and its link is a relation field with no read rule, of the parent's
+    /// collection to the node's (forward) or of the node's collection to the parent's (back). So the SQL of
+    /// a node names only fields of the schema, and no link value that a field rule hides drives a node.
+    fn check_plan(&self, root: &CollectionName, plan: &ExpandPlan) -> Result<(), QueryError> {
+        for (index, node) in plan.nodes.iter().enumerate() {
+            let parent = match node.parent {
+                None => root,
+                Some(parent) if parent < index => &plan.nodes[parent].collection,
+                Some(_) => {
+                    return Err(QueryError::InvalidExpand(ExpandError::UnknownSegment {
+                        path: node.path.clone(),
+                        segment: node.path.clone(),
+                    }));
+                }
+            };
+            let target = self.definition(&node.collection)?;
+            match &node.link {
+                Link::Forward { field } => check_link_field(self.definition(parent)?, field, Some(&node.collection), &node.path)?,
+                Link::Back { field } => check_link_field(target, field, Some(parent), &node.path)?,
+            }
+        }
+        Ok(())
     }
 
     /// What changed for a subscription (the client's `filter`, no window) after `since` (spec section 8):
@@ -2570,6 +2946,105 @@ mod tests {
         let (end, rows) = plans("rank", Scalar::Int(5));
         assert_eq!(end, ["SCAN r", "USE TEMP B-TREE FOR ORDER BY"]);
         assert_eq!(rows, ["SCAN r", "USE TEMP B-TREE FOR ORDER BY"]);
+    }
+
+    /// `authors`, readable when public or own, with a field that only its owner reads; `comments`, with
+    /// the same rules and an index on `note`; `loose`, with no index on `note`.
+    const EXPAND_SCHEMA: &str = r#"{"formatVersion":2,"collections":{
+        "notes":{"fields":{},"indexes":[],"rules":{"read":{"and":[]}}},
+        "authors":{"fields":{
+            "owner":{"type":"text","required":true},
+            "private":{"type":"bool","required":true},
+            "secret":{"type":"text","required":false,"read":{"eq":[{"field":"owner"},{"user":"id"}]}}},
+            "indexes":[],
+            "rules":{"read":{"or":[{"eq":[{"field":"private"},{"value":false}]},{"eq":[{"field":"owner"},{"user":"id"}]}]}}},
+        "comments":{"fields":{
+            "note":{"type":"relation","target":"notes","onDelete":"cascade","required":false},
+            "owner":{"type":"text","required":true},
+            "private":{"type":"bool","required":true},
+            "secret":{"type":"text","required":false,"read":{"eq":[{"field":"owner"},{"user":"id"}]}}},
+            "indexes":[{"fields":["note"],"unique":false}],
+            "rules":{"read":{"or":[{"eq":[{"field":"private"},{"value":false}]},{"eq":[{"field":"owner"},{"user":"id"}]}]}}},
+        "loose":{"fields":{
+            "note":{"type":"relation","target":"notes","onDelete":"cascade","required":false}},
+            "indexes":[],
+            "rules":{"read":{"and":[]}}}}}"#;
+
+    const EXPAND_DDL: &str = r#"CREATE TABLE "app_notes" ("id" TEXT PRIMARY KEY, "_version" INTEGER NOT NULL DEFAULT 1, "_seq" INTEGER NOT NULL DEFAULT 0) STRICT;
+        CREATE TABLE "app_authors" ("id" TEXT PRIMARY KEY, "owner" TEXT NOT NULL, "private" INTEGER NOT NULL CHECK ("private" IN (0, 1)), "secret" TEXT,
+            "_version" INTEGER NOT NULL DEFAULT 1, "_seq" INTEGER NOT NULL DEFAULT 0) STRICT;
+        CREATE TABLE "app_comments" ("id" TEXT PRIMARY KEY, "note" TEXT REFERENCES "app_notes"("id") ON DELETE CASCADE, "owner" TEXT NOT NULL,
+            "private" INTEGER NOT NULL CHECK ("private" IN (0, 1)), "secret" TEXT, "_version" INTEGER NOT NULL DEFAULT 1, "_seq" INTEGER NOT NULL DEFAULT 0) STRICT;
+        CREATE INDEX "ix_app_comments:note" ON "app_comments" ("note");
+        CREATE TABLE "app_loose" ("id" TEXT PRIMARY KEY, "note" TEXT REFERENCES "app_notes"("id") ON DELETE CASCADE,
+            "_version" INTEGER NOT NULL DEFAULT 1, "_seq" INTEGER NOT NULL DEFAULT 0) STRICT;"#;
+
+    /// The plans of the statements of an expansion (spec section 6.4, fact X7), from the statement texts
+    /// that `query_expanded` and `query_children` run (`ids_statement`, `children_statement`) over the
+    /// conditions that they build: a forward node searches the target's primary key for its keys; a back
+    /// node searches the index on the child's field for its parents, with the read rule in the window's
+    /// source. With no index on the field, the children query scans the table (which `expand_plan` refuses).
+    #[test]
+    fn an_expansion_reads_a_forward_node_by_primary_key_and_a_back_node_by_the_index_on_its_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let schema = Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), EXPAND_SCHEMA).unwrap();
+        let db = Database::open(dir.path(), schema, Options::default()).unwrap();
+        db.with_writer(|conn| conn.execute_batch(EXPAND_DDL)).unwrap().unwrap();
+        let explain = |text: &str, params: &[Scalar]| -> Vec<String> {
+            db.with_reader(|conn| {
+                let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {text}")).map_err(storage)?;
+                let rows = statement.query_map(rusqlite::params_from_iter(params.iter()), |r| r.get::<_, String>(3)).map_err(storage)?;
+                rows.collect::<Result<Vec<_>, _>>().map_err(storage)
+            })
+            .unwrap()
+        };
+        let condition = |short: &str| {
+            let name = CollectionName::parse(&format!("app/{short}")).unwrap();
+            let definition = db.definition(&name).unwrap();
+            db.condition(definition, &member(), &name, None, CheckedOrder::ID).unwrap()
+        };
+        let keys = [RowId::from("a1"), RowId::from("a2"), RowId::from("a3")];
+        let keys: Vec<&RowId> = keys.iter().collect();
+
+        let ids: Vec<Scalar> = keys.iter().map(|id| Scalar::Text(id.to_string())).collect();
+        // The read rule's SQL is that of `RowRule::to_sql` (tested there); here: where it stands.
+        let (text, params) = ids_statement(&condition("authors"), &keys).unwrap();
+        let prefix = r#"SELECT r."id", r."owner", r."private", r."secret", r."_version" FROM "app_authors" AS r WHERE (("#;
+        let suffix = r#")) AND r."id" IN (?, ?, ?) ORDER BY r."id" COLLATE BINARY ASC"#;
+        assert!(text.starts_with(prefix) && text.ends_with(suffix), "{text}");
+        assert!(params.ends_with(&ids), "{params:?}");
+        let forward = explain(&text, &params);
+        assert_eq!(forward, ["SEARCH r USING INDEX sqlite_autoindex_app_authors_1 (id=?)"], "{forward:?}");
+
+        let (text, params) = children_statement(&condition("comments"), "note", &keys, 2).unwrap();
+        let prefix = concat!(
+            r#"SELECT "id", "note", "owner", "private", "secret", "_version" FROM (SELECT r."id", r."note", r."owner", r."private", r."secret", r."_version", "#,
+            r#"ROW_NUMBER() OVER (PARTITION BY r."note" ORDER BY r."id" COLLATE BINARY) AS "__n" FROM "app_comments" AS r WHERE (("#
+        );
+        let suffix = r#")) AND r."note" IN (?, ?, ?)) WHERE "__n" <= ? ORDER BY "note" COLLATE BINARY, "id" COLLATE BINARY"#;
+        assert!(text.starts_with(prefix) && text.ends_with(suffix), "{text}");
+        let mut tail = ids.clone();
+        tail.push(Scalar::Int(3));
+        assert!(params.ends_with(&tail), "the parents, then the cap + 1: {params:?}");
+        let back = explain(&text, &params);
+        // The plan of fact X7: the window's source searches the index; it never scans the table.
+        assert_eq!(
+            back,
+            [
+                "CO-ROUTINE (subquery-1)",
+                "CO-ROUTINE (subquery-3)",
+                "SEARCH r USING INDEX ix_app_comments:note (note=?)",
+                "USE TEMP B-TREE FOR LAST TERM OF ORDER BY",
+                "SCAN (subquery-3)",
+                "SCAN (subquery-1)",
+                "USE TEMP B-TREE FOR ORDER BY"
+            ],
+            "{back:?}"
+        );
+
+        let (text, params) = children_statement(&condition("loose"), "note", &keys, 2).unwrap();
+        let unindexed = explain(&text, &params);
+        assert!(unindexed.iter().any(|step| step == "SCAN r"), "{unindexed:?}");
     }
 
     /// The plans of the statements of a delta (`delta_statement` over the conditions that

@@ -5,7 +5,9 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    names::{CollectionName, PackageName},
+    names::{CollectionName, PackageName, RowId},
+    order::WindowEnd,
+    scalar::Row,
     schema::{Collection, FieldType, Schema},
 };
 
@@ -20,6 +22,47 @@ pub const MAX_EXPAND_PATHS: usize = 16;
 
 /// The most children that one parent keeps in a back-relation node.
 pub const MAX_BACK_RELATION_ROWS: usize = 1_000;
+
+/// The most bytes of the rows of one expanded answer (`Database::query_expanded`): the root rows and
+/// the rows of every node, each counted as its JSON and a comma, while they are read. A larger answer is
+/// refused with `QueryError::ExpandTooLarge` (code `too_many_rows`).
+pub const MAX_EXPANDED_BYTES: usize = 64 * 1_048_576;
+
+/// The rows of one node of an expansion.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NodeRows {
+    /// The rows of the node that the user may read, projected for the user, in id order (byte by byte).
+    pub rows: Vec<Row>,
+    /// For a back node: the parents that have more readable children than the cap, in id order. Empty
+    /// for a forward node.
+    pub capped: Vec<RowId>,
+}
+
+/// The root rows of a subscription and the rows of every node of its expand plan, from one read
+/// transaction (spec section 6.4).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExpandedSnapshot {
+    /// The root rows, as `Database::query` (in id order) or `Database::query_ordered` (in the order)
+    /// gives them.
+    pub rows: Vec<Row>,
+    /// The end of the window for an ordered root; `None` for a root with no order.
+    pub end: Option<WindowEnd>,
+    /// One entry for each node of the plan, in plan order.
+    pub nodes: Vec<NodeRows>,
+    /// The sequence number of the last commit that every row includes.
+    pub seq: u64,
+}
+
+/// The children of some parents in a back node (`Database::query_children`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Children {
+    /// The readable children, at most the cap for each parent, projected for the user, in id order.
+    pub rows: Vec<Row>,
+    /// The parents that have more readable children than the cap, in id order.
+    pub capped: Vec<RowId>,
+    /// The sequence number of the last commit that the rows include.
+    pub seq: u64,
+}
 
 /// How a node's rows relate to its parent's rows.
 #[derive(Debug, Clone, PartialEq, Eq)]

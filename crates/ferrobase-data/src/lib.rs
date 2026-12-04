@@ -3,7 +3,7 @@
 //!
 //! A server reads each package's compiled schema with [`Schema::from_compiled`], merges them, opens a
 //! [`Database`] with the merged [`Schema`], runs the migrations and checks the tables through
-//! [`Database::with_writer`] (the runner is in `ferrobase-migrate`), then queries with [`Database::query`] (or [`Database::query_ordered`] for an ordered window, [`Database::query_delta`] for what changed after a sequence number, and [`Database::query_aggregate`] for the groups of an aggregate) and writes with [`Database::write`]. Each write
+//! [`Database::with_writer`] (the runner is in `ferrobase-migrate`), then queries with [`Database::query`] (or [`Database::query_ordered`] for an ordered window, [`Database::query_delta`] for what changed after a sequence number, and [`Database::query_aggregate`] for the groups of an aggregate, [`Database::query_expanded`] for the root rows and the related rows of an expand plan) and writes with [`Database::write`]. Each write
 //! batch that commits goes to [`Options::on_commit`] as a [`Commit`].
 pub mod aggregate;
 mod capture;
@@ -28,7 +28,10 @@ pub use database::{
     HooksFactory, MAX_DELTA_ENTRIES, MAX_SNAPSHOT_ROWS, NoHooks, OldRow, Op, OpenError, Options, QueryError, Resume, ResumeRefusal,
     Snapshot, SystemClock, TRIM_INTERVAL, TrimReport, WriteError, WriterError, replace_database_id,
 };
-pub use expand::{ExpandError, ExpandNode, ExpandPlan, Link, MAX_BACK_RELATION_ROWS, MAX_EXPAND_DEPTH, MAX_EXPAND_PATHS};
+pub use expand::{
+    Children, ExpandError, ExpandNode, ExpandPlan, ExpandedSnapshot, Link, MAX_BACK_RELATION_ROWS, MAX_EXPAND_DEPTH, MAX_EXPAND_PATHS,
+    MAX_EXPANDED_BYTES, NodeRows,
+};
 pub use expr::{Expr, ExprError};
 pub use names::{CollectionName, NameError, PackageName, RowId, UserId};
 pub use order::{
