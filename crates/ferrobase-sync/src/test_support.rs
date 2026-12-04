@@ -434,6 +434,172 @@ impl Held {
     }
 }
 
+/// The rows that a client holds for ONE subscription with `expand` (spec sections 6.4, 6.5 and 7.2): the root
+/// rows, and for each node (by `path`) its rows and its capped parents. It is built from the server's frames:
+/// a `snapshot` replaces the root and every node; a `change` without `path` changes the root, one with `path`
+/// changes that node; a `cap` sets or clears a capped parent. A parent that leaves its parent holder is not
+/// capped any more (the server sends no `cap` frame for it): the model drops such marks at each `commit`.
+///
+/// It checks the rules of the frames: a node `insert` never comes for a row that the node holds, an `update`
+/// and a `delete` only for a row that it holds; a `cap` changes the mark; no frame names a path that the
+/// snapshot did not have.
+///
+/// [`ExpandModel::fresh`] gives what a client must hold: a new evaluation (`Database::query_expanded`) for the
+/// user. Compare the two with `assert_eq!` after each `commit` frame.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExpandModel {
+    /// The root rows, as JSON by `id`.
+    pub root: BTreeMap<String, Value>,
+    /// The nodes, by path.
+    pub nodes: BTreeMap<String, ModelNode>,
+}
+
+/// The rows of one node of an [`ExpandModel`] and its capped parents.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModelNode {
+    /// The rows, as JSON by `id`.
+    pub rows: BTreeMap<String, Value>,
+    /// The capped parents (always empty for a forward node).
+    pub capped: BTreeSet<String>,
+}
+
+/// The path of the holder that a node's parent rows are in: the path without its last segment, or `None` for the root.
+fn parent_path(path: &str) -> Option<&str> {
+    path.rsplit_once('.').map(|(parent, _)| parent)
+}
+
+impl ExpandModel {
+    /// Applies one frame of the server, when it is for `sub` (or a `commit`); other frames are ignored.
+    ///
+    /// # Panics
+    ///
+    /// When the frame breaks a rule of the type's list.
+    pub fn apply(&mut self, sub: &str, frame: &Value) {
+        if frame["t"] == "commit" {
+            self.drop_marks_of_gone_parents();
+            return;
+        }
+        if frame["sub"] != sub {
+            return;
+        }
+        match frame["t"].as_str() {
+            Some("snapshot") => {
+                let by_id = |rows: &Value| -> BTreeMap<String, Value> {
+                    rows.as_array().expect("rows are a list").iter().map(|row| (id_of(row), row.clone())).collect()
+                };
+                self.root = by_id(&frame["rows"]);
+                self.nodes = frame["expanded"]
+                    .as_array()
+                    .expect("a snapshot of a sub with expand has expanded")
+                    .iter()
+                    .map(|node| {
+                        let capped = node.get("capped").map_or_else(BTreeSet::new, |capped| {
+                            capped.as_array().expect("capped is a list").iter().map(|id| id.as_str().expect("an id").to_string()).collect()
+                        });
+                        (node["path"].as_str().expect("a node has a path").to_string(), ModelNode { rows: by_id(&node["rows"]), capped })
+                    })
+                    .collect();
+            }
+            Some("change") => {
+                let rows = match frame["path"].as_str() {
+                    None => &mut self.root,
+                    Some(path) => &mut self.nodes.get_mut(path).unwrap_or_else(|| panic!("a change of an unknown path: {frame}")).rows,
+                };
+                match frame["event"].as_str() {
+                    Some("insert") => {
+                        let row = &frame["row"];
+                        let held = rows.insert(id_of(row), row.clone());
+                        assert!(held.is_none() || frame.get("path").is_none(), "a node insert of a row that the node holds: {frame}");
+                    }
+                    Some("update") => {
+                        let row = &frame["row"];
+                        let held = rows.insert(id_of(row), row.clone());
+                        assert!(
+                            held.is_some() || frame.get("path").is_none(),
+                            "a node update of a row that the node does not hold: {frame}"
+                        );
+                    }
+                    Some("delete") => {
+                        let held = rows.remove(frame["id"].as_str().expect("a delete has an id"));
+                        assert!(
+                            held.is_some() || frame.get("path").is_none(),
+                            "a node delete of a row that the node does not hold: {frame}"
+                        );
+                    }
+                    _ => panic!("an unknown event: {frame}"),
+                }
+            }
+            Some("cap") => {
+                let path = frame["path"].as_str().expect("a cap has a path");
+                // The parent can come later in the same commit: the frames of the deepest node come first.
+                let parent = frame["parent"].as_str().expect("a cap has a parent").to_string();
+                let node = self.nodes.get_mut(path).unwrap_or_else(|| panic!("a cap of an unknown path: {frame}"));
+                let changed = if frame["capped"] == true { node.capped.insert(parent) } else { node.capped.remove(&parent) };
+                assert!(changed, "a cap that does not change the mark: {frame}");
+            }
+            Some("error") => {
+                *self = ExpandModel::default();
+            }
+            _ => {}
+        }
+    }
+
+    fn drop_marks_of_gone_parents(&mut self) {
+        let paths: Vec<String> = self.nodes.keys().cloned().collect();
+        for path in paths {
+            let parents: BTreeSet<String> = match parent_path(&path) {
+                None => self.root.keys().cloned().collect(),
+                Some(parent_path) => self.nodes.get(parent_path).map(|node| node.rows.keys().cloned().collect()).unwrap_or_default(),
+            };
+            if let Some(node) = self.nodes.get_mut(&path) {
+                node.capped.retain(|parent| parents.contains(parent));
+            }
+        }
+    }
+
+    /// What a client must hold for a subscription of `address` for `user` with the JSON `filter`, the
+    /// optional ordered window (`orderBy` JSON and the `Extent` that its snapshot fixed), the `expand`
+    /// paths and the cap: a new `Database::query_expanded`, keyed as the model is.
+    ///
+    /// # Panics
+    ///
+    /// When an argument does not parse or the query fails.
+    #[must_use]
+    pub fn fresh(
+        database: &Database,
+        user: &User,
+        address: &str,
+        filter: &Value,
+        window: Option<(&Value, Extent)>,
+        paths: &[&str],
+        cap: usize,
+    ) -> ExpandModel {
+        let collection = CollectionName::parse(address).unwrap();
+        let filter: Option<Expr> = serde_json::from_value(filter.clone()).unwrap();
+        let paths: Vec<String> = paths.iter().map(ToString::to_string).collect();
+        let plan = database.schema().expand_plan(&collection, &paths).unwrap();
+        let order: Option<(Vec<OrderTerm>, Extent)> =
+            window.map(|(order, extent)| (serde_json::from_value(order.clone()).unwrap(), extent));
+        let order_ref = order.as_ref().map(|(terms, extent)| (terms.as_slice(), extent));
+        let answer = database.query_expanded(user, &collection, filter.as_ref(), order_ref, &plan, cap).unwrap();
+        let by_id = |rows: &[ferrobase_data::Row]| -> BTreeMap<String, Value> {
+            rows.iter().map(|row| (id_of(&row_json(row)), row_json(row))).collect()
+        };
+        ExpandModel {
+            root: by_id(&answer.rows),
+            nodes: plan
+                .nodes()
+                .iter()
+                .zip(&answer.nodes)
+                .map(|(node, rows)| {
+                    let capped = rows.capped.iter().map(ToString::to_string).collect();
+                    (node.path.clone(), ModelNode { rows: by_id(&rows.rows), capped })
+                })
+                .collect(),
+        }
+    }
+}
+
 /// The groups that one connection holds for each of its live aggregates, built from the server's frames as
 /// the client's `ferrobaseAggregate` builds them: an `aggSnapshot` replaces the groups of its aggregate, an
 /// `aggChange` upserts its groups and removes the keys of its deletes, and an `error` with an aggregate's id

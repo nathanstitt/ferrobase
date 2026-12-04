@@ -2,19 +2,22 @@
 //! `expand`, of `snapshot` with `expanded`, of `change` with `path` and of `cap`; the gating by the protocol
 //! version of the session; each refusal of a path; the snapshot of a `sub` with `expand` (the nodes in
 //! breadth-first order, the cap of a back node, the rules of each node's collection, a window); a `since`
-//! that is ignored; the limits of rows and bytes. After the snapshot only the root is live: the nodes are not
-//! kept current yet (a test pins it).
+//! that is ignored; the limits of rows and bytes. Part 2: the live expansion (spec section 6.5),
+//! on its own schema (`LIVE`): after each `commit` frame, the rows that a client holds (an `ExpandModel` built
+//! from the frames) equal a new evaluation for its user.
 //!
 //! The tests run on tokio's current-thread runtime: `TestServer::write_as` blocks that thread until the
 //! commit. No test waits for a time.
-use ferrobase_data::{Hooks, HooksFactory, MAX_BACK_RELATION_ROWS, MAX_EXPAND_PATH_BYTES, MAX_SNAPSHOT_ROWS, NoHooks, Row, RowId, User};
+use ferrobase_data::{
+    Extent, Hooks, HooksFactory, MAX_BACK_RELATION_ROWS, MAX_EXPAND_PATH_BYTES, MAX_SNAPSHOT_ROWS, NoHooks, Row, RowId, Scalar, User,
+};
 use ferrobase_sync::{
     limits::{HubConfig, Limits},
     protocol::{
         AGGREGATE_PROTOCOL, ClientMessage, EXPAND_PROTOCOL, Event, ExpandedNode, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, ServerMessage,
     },
     server::{CLOSE_UNSUPPORTED_PROTOCOL, MAX_CONNECTION_ROWS},
-    test_support::{Client, TestServer, start, start_with_back_relation_rows, start_with_config},
+    test_support::{Client, ExpandModel, TestServer, start, start_with_back_relation_rows, start_with_config},
 };
 use serde_json::{Value, json};
 
@@ -547,10 +550,11 @@ async fn a_sub_with_expand_and_since_on_a_resumed_connection_gets_a_snapshot() {
 
 // ---------------------------------------------------------------------------------------------- the live feed
 
-/// This task makes only the root live: a change of a root row gets its `change` frame (with no `path`), and a
-/// change of a node row gets none. Task 5 makes the nodes live and changes this test.
+/// The root and the nodes are live: a change of a root row gets its `change` frame with no `path`, and a
+/// change of a node row gets its frame with the node's `path`, before the root's frames. Nodes of one depth
+/// come in reverse plan order (`author` is before `comments_via_note` in the plan).
 #[tokio::test]
-async fn after_the_snapshot_the_root_is_live_and_the_nodes_are_not_followed_yet() {
+async fn after_the_snapshot_the_root_and_the_nodes_are_live() {
     let server = serve().await;
     fill(&server);
     let mut client = Client::connect(server.port, "alice").await;
@@ -574,7 +578,16 @@ async fn after_the_snapshot_the_root_is_live_and_the_nodes_are_not_followed_yet(
             ]),
         )
         .unwrap();
-    assert_eq!(frames_until_commit(&mut client, seq).await, [json!({"t": "commit", "seq": seq})]);
+    assert_eq!(
+        frames_until_commit(&mut client, seq).await,
+        [
+            json!({"t": "change", "sub": "s", "seq": seq, "path": "comments_via_note", "event": "insert",
+                   "row": {"id": "c5", "note": "n1", "loose": null, "author": null, "body": "b-c5", "owner": "alice", "private": false, "_version": 1}}),
+            json!({"t": "change", "sub": "s", "seq": seq, "path": "author", "event": "update",
+                   "row": {"id": "alice", "name": "Alice B.", "user": "alice", "private": false, "secret": "s-alice", "_version": 2}}),
+            json!({"t": "commit", "seq": seq}),
+        ]
+    );
 }
 
 // ---------------------------------------------------------------------------------------------- the pending query
@@ -687,4 +700,684 @@ async fn the_root_and_node_rows_count_against_the_connection_rows_and_unsub_and_
     fill(&server);
     let snapshot = sub(&mut client, "after", json!(["author"])).await;
     assert_eq!(snapshot["t"], "snapshot", "{snapshot}");
+}
+
+// ---------------------------------------------------------------------------------------------- part 2: the live expansion
+
+/// Package `notes`, for the live expansion:
+/// - `authors`, `notes`, `comments`: a user reads a row that is not private, and the own rows (`user` of an
+///   author, `owner` of a note or a comment); `authors.secret` only the author's own user reads.
+/// - `notes.author` to `authors`, `notes.parent` to `notes` (a tree), `notes.label` to `labels`;
+///   `comments.note` (cascade) to `notes`, `comments.author` to `authors`; `tasks.note` (cascade) to `notes`.
+/// - `labels` and `tasks` are dependent: a user reads them for the projects that a `members` row of the user names.
+/// - Each field that a back-relation reads has an index: `notes.author`, `notes.parent`, `comments.note`, `tasks.note`.
+const LIVE: &str = r#"{
+    "formatVersion": 2,
+    "collections": {
+        "authors": {
+            "fields": {
+                "name": { "type": "text", "required": false },
+                "user": { "type": "text", "required": true },
+                "private": { "type": "bool", "required": true },
+                "secret": { "type": "text", "required": false, "read": { "eq": [{ "field": "user" }, { "user": "id" }] } }
+            },
+            "indexes": [],
+            "rules": {
+                "read": { "or": [{ "eq": [{ "field": "private" }, { "value": false }] }, { "eq": [{ "field": "user" }, { "user": "id" }] }] },
+                "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] }
+            }
+        },
+        "notes": {
+            "fields": {
+                "title": { "type": "text", "required": false },
+                "owner": { "type": "text", "required": true },
+                "private": { "type": "bool", "required": true },
+                "author": { "type": "relation", "target": "authors", "onDelete": "setNull", "required": false },
+                "parent": { "type": "relation", "target": "notes", "onDelete": "setNull", "required": false },
+                "label": { "type": "relation", "target": "labels", "onDelete": "setNull", "required": false }
+            },
+            "indexes": [{ "fields": ["author"], "unique": false }, { "fields": ["parent"], "unique": false }],
+            "rules": {
+                "read": { "or": [{ "eq": [{ "field": "private" }, { "value": false }] }, { "eq": [{ "field": "owner" }, { "user": "id" }] }] },
+                "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] }
+            }
+        },
+        "comments": {
+            "fields": {
+                "note": { "type": "relation", "target": "notes", "onDelete": "cascade", "required": false },
+                "author": { "type": "relation", "target": "authors", "onDelete": "setNull", "required": false },
+                "owner": { "type": "text", "required": true },
+                "private": { "type": "bool", "required": true }
+            },
+            "indexes": [{ "fields": ["note"], "unique": false }],
+            "rules": {
+                "read": { "or": [{ "eq": [{ "field": "private" }, { "value": false }] }, { "eq": [{ "field": "owner" }, { "user": "id" }] }] },
+                "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] }
+            }
+        },
+        "members": {
+            "fields": { "project": { "type": "text", "required": true }, "user": { "type": "text", "required": true } },
+            "indexes": [],
+            "rules": { "read": { "eq": [{ "field": "user" }, { "user": "id" }] }, "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] } }
+        },
+        "labels": {
+            "fields": { "project": { "type": "text", "required": true }, "name": { "type": "text", "required": false } },
+            "indexes": [],
+            "rules": {
+                "read": { "exists": { "collection": "members", "where": [[{ "other": "project" }, { "field": "project" }], [{ "other": "user" }, { "user": "id" }]] } },
+                "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] }
+            }
+        },
+        "tasks": {
+            "fields": {
+                "note": { "type": "relation", "target": "notes", "onDelete": "cascade", "required": true },
+                "project": { "type": "text", "required": true },
+                "title": { "type": "text", "required": false }
+            },
+            "indexes": [{ "fields": ["note"], "unique": false }],
+            "rules": {
+                "read": { "exists": { "collection": "members", "where": [[{ "other": "project" }, { "field": "project" }], [{ "other": "user" }, { "user": "id" }]] } },
+                "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] }
+            }
+        }
+    }
+}"#;
+
+fn bob() -> User {
+    User { id: "bob".into(), role: "member".into() }
+}
+
+fn live_note(id: &str, title: &str, owner: &str, private: bool, author: Option<&str>) -> Value {
+    insert("notes", json!({"id": id, "title": title, "owner": owner, "private": private, "author": author}))
+}
+
+fn live_comment(id: &str, note: &str, author: Option<&str>, owner: &str, private: bool) -> Value {
+    insert("comments", json!({"id": id, "note": note, "author": author, "owner": owner, "private": private}))
+}
+
+fn update(collection: &str, id: &str, set: Value) -> Value {
+    json!({"op": "update", "collection": format!("notes/{collection}"), "id": id, "set": set})
+}
+
+fn delete(collection: &str, id: &str) -> Value {
+    json!({"op": "delete", "collection": format!("notes/{collection}"), "id": id})
+}
+
+/// Authors `alice` (public) and `bob` (public) and `carol` (private, of bob); notes `n1` ("a", alice's, by
+/// alice), `n2` ("b", bob's, by bob), `n3` ("c", bob's, private, by carol); no parents.
+fn live_rows() -> Value {
+    json!([
+        author("alice", "Alice", "alice", false),
+        author("bob", "Bob", "bob", false),
+        author("carol", "Carol", "bob", true),
+        live_note("n1", "a", "alice", false, Some("alice")),
+        live_note("n2", "b", "bob", false, Some("bob")),
+        live_note("n3", "c", "bob", true, Some("carol")),
+    ])
+}
+
+/// One client with one `sub` with `expand` (id `s`), and the rows that it holds.
+struct Watcher {
+    client: Client,
+    user: User,
+    model: ExpandModel,
+    address: String,
+    filter: Value,
+    /// The `orderBy` and the end value (`until`) of an ordered sub, from its snapshot.
+    window: Option<(Value, Option<Value>)>,
+    paths: Vec<&'static str>,
+}
+
+/// A server with the `LIVE` schema and the watchers of a test.
+struct Live {
+    server: TestServer,
+    cap: usize,
+    watchers: Vec<Watcher>,
+}
+
+impl Live {
+    /// A server whose back nodes keep at most `cap` children of a parent, with the rows `rows`.
+    async fn start(cap: usize, rows: Value) -> Live {
+        let server = start_with_back_relation_rows(LIVE, no_hooks(), cap).await;
+        server.write_as(&alice(), rows).unwrap();
+        Live { server, cap, watchers: Vec::new() }
+    }
+
+    /// A new client of `user` with a `sub` of the notes with `expand: paths` and the keys of `extra`
+    /// (`where`, `orderBy`, `limit`); its snapshot must equal a new evaluation.
+    async fn watch(&mut self, user: User, paths: &[&'static str], extra: Value) {
+        self.watch_of(user, "notes/notes", paths, extra).await;
+    }
+
+    async fn watch_of(&mut self, user: User, address: &str, paths: &[&'static str], extra: Value) {
+        let mut client = Client::connect(self.server.port, user.id.as_str()).await;
+        let mut extra = extra;
+        extra["expand"] = json!(paths);
+        let snapshot = sub_of(&mut client, "s", address, extra.clone()).await;
+        assert_eq!(snapshot["t"], "snapshot", "{snapshot}");
+        let mut model = ExpandModel::default();
+        model.apply("s", &snapshot);
+        let window = extra.get("orderBy").map(|order| (order.clone(), snapshot.get("until").map(|until| until["value"].clone())));
+        let filter = extra.get("where").cloned().unwrap_or(Value::Null);
+        let watcher = Watcher { client, user, model, address: address.to_string(), filter, window, paths: paths.to_vec() };
+        self.check(&watcher);
+        self.watchers.push(watcher);
+    }
+
+    /// The client's rows equal a new evaluation for its user.
+    fn check(&self, watcher: &Watcher) {
+        let window = watcher.window.as_ref().map(|(order, until)| {
+            let extent = match until {
+                Some(value) => Extent::Until(serde_json::from_value::<Scalar>(value.clone()).unwrap()),
+                None => Extent::All,
+            };
+            (order, extent)
+        });
+        let fresh =
+            ExpandModel::fresh(&self.server.database, &watcher.user, &watcher.address, &watcher.filter, window, &watcher.paths, self.cap);
+        assert_eq!(watcher.model, fresh, "user {}", watcher.user.id.as_str());
+    }
+
+    /// Writes `ops` (as alice) and reads each watcher's frames up to and with the `commit` frame; after it,
+    /// each watcher's rows equal a new evaluation. Returns the frames of each watcher, in watch order.
+    async fn commit(&mut self, ops: Value) -> Vec<Vec<Value>> {
+        let seq = self.server.write_as(&alice(), ops).unwrap();
+        self.frames_until(seq).await
+    }
+
+    async fn frames_until(&mut self, seq: u64) -> Vec<Vec<Value>> {
+        let mut all = Vec::new();
+        for index in 0..self.watchers.len() {
+            let frames = frames_until_commit(&mut self.watchers[index].client, seq).await;
+            for frame in &frames {
+                self.watchers[index].model.apply("s", frame);
+            }
+            self.check(&self.watchers[index]);
+            all.push(frames);
+        }
+        all
+    }
+}
+
+/// The frames of one commit in short: `<path or root> <event> <id>`, `cap <path> <parent> <capped>`,
+/// `error <code> <id>`, and `commit`.
+fn summary(frames: &[Value]) -> Vec<String> {
+    frames
+        .iter()
+        .map(|frame| match frame["t"].as_str() {
+            Some("change") => {
+                let id = frame["id"].as_str().or_else(|| frame["row"]["id"].as_str()).unwrap_or("?");
+                format!("{} {} {id}", frame["path"].as_str().unwrap_or("root"), frame["event"].as_str().unwrap_or("?"))
+            }
+            Some("cap") => {
+                format!("cap {} {} {}", frame["path"].as_str().unwrap_or("?"), frame["parent"].as_str().unwrap_or("?"), frame["capped"])
+            }
+            Some("error") => format!("error {} {}", frame["code"].as_str().unwrap_or("?"), frame["id"].as_str().unwrap_or("?")),
+            Some(other) => other.to_string(),
+            None => frame.to_string(),
+        })
+        .collect()
+}
+
+fn summaries(frames: &[Vec<Value>]) -> Vec<Vec<String>> {
+    frames.iter().map(|frames| summary(frames)).collect()
+}
+
+/// Source 1: a target row changes (an update), a field of it becomes hidden or visible (the user's view of
+/// a field rule), and the row itself becomes hidden and visible again by its read rule.
+#[tokio::test]
+async fn a_target_row_change_is_a_node_update_and_its_rules_hide_a_field_or_the_row() {
+    let mut live = Live::start(MAX_BACK_RELATION_ROWS, live_rows()).await;
+    live.watch(alice(), &["author"], json!({})).await;
+    live.watch(bob(), &["author"], json!({})).await;
+    let frames = live.commit(json!([update("authors", "bob", json!({"name": "Bob B."}))])).await;
+    let seq = live.server.database.seq().unwrap();
+    assert_eq!(
+        frames[0],
+        [
+            json!({"t": "change", "sub": "s", "seq": seq, "path": "author", "event": "update",
+                   "row": {"id": "bob", "name": "Bob B.", "user": "bob", "private": false, "_version": 2}}),
+            json!({"t": "commit", "seq": seq}),
+        ]
+    );
+    assert_eq!(summary(&frames[1]), ["author update bob", "commit"]);
+    // The author alice moves to the user bob: alice no longer reads its secret, bob does.
+    let frames = live.commit(json!([update("authors", "alice", json!({"user": "bob"}))])).await;
+    let seq = live.server.database.seq().unwrap();
+    assert_eq!(
+        frames[0][0],
+        json!({"t": "change", "sub": "s", "seq": seq, "path": "author", "event": "update",
+               "row": {"id": "alice", "name": "Alice", "user": "bob", "private": false, "_version": 2}})
+    );
+    assert_eq!(frames[1][0]["row"]["secret"], "s-alice", "{}", frames[1][0]);
+    // bob's author becomes private: alice may not read it any more; bob still does.
+    let frames = live.commit(json!([update("authors", "bob", json!({"private": true}))])).await;
+    assert_eq!(summaries(&frames), [vec!["author delete bob", "commit"], vec!["author update bob", "commit"]]);
+    // A change of carol, whom alice cannot read and whom no note of hers names: nothing for alice.
+    let frames = live.commit(json!([update("authors", "carol", json!({"name": "Carol B."}))])).await;
+    assert_eq!(summaries(&frames), [vec!["commit"], vec!["author update carol", "commit"]]);
+    let frames = live.commit(json!([update("authors", "bob", json!({"private": false}))])).await;
+    assert_eq!(summaries(&frames), [vec!["author insert bob", "commit"], vec!["author update bob", "commit"]]);
+}
+
+/// Source 2 and 8: a parent's link moves from one target to another (the old target leaves only when no
+/// other parent row of the node names it; the new one enters), and the parent's own frame comes last.
+#[tokio::test]
+async fn a_parent_link_moves_and_a_target_leaves_only_with_its_last_parent() {
+    let mut live = Live::start(MAX_BACK_RELATION_ROWS, live_rows()).await;
+    live.watch(alice(), &["author"], json!({})).await;
+    live.watch(bob(), &["author"], json!({})).await;
+    // n1: alice -> carol. carol is hidden from alice; bob holds carol already (for n3).
+    let frames = live.commit(json!([update("notes", "n1", json!({"author": "carol"}))])).await;
+    assert_eq!(
+        summaries(&frames),
+        [vec!["author delete alice", "root update n1", "commit"], vec!["author delete alice", "root update n1", "commit"]]
+    );
+    // n1: carol -> alice: alice enters again.
+    let frames = live.commit(json!([update("notes", "n1", json!({"author": "alice"}))])).await;
+    let seq = live.server.database.seq().unwrap();
+    assert_eq!(
+        frames[0],
+        [
+            json!({"t": "change", "sub": "s", "seq": seq, "path": "author", "event": "insert",
+                   "row": {"id": "alice", "name": "Alice", "user": "alice", "private": false, "secret": "s-alice", "_version": 1}}),
+            json!({"t": "change", "sub": "s", "seq": seq, "event": "update",
+                   "row": {"id": "n1", "title": "a", "owner": "alice", "private": false, "author": "alice", "parent": null, "label": null, "_version": 3}}),
+            json!({"t": "commit", "seq": seq}),
+        ]
+    );
+    // n2 names alice too: two parents share alice, and bob has no parent left.
+    let frames = live.commit(json!([update("notes", "n2", json!({"author": "alice"}))])).await;
+    assert_eq!(summaries(&frames), vec![vec!["author delete bob", "root update n2", "commit"]; 2]);
+    // n1 leaves alice: n2 still names her, so she stays.
+    let frames = live.commit(json!([update("notes", "n1", json!({"author": "bob"}))])).await;
+    assert_eq!(summaries(&frames), vec![vec!["author insert bob", "root update n1", "commit"]; 2]);
+    // n2 leaves alice too: now she goes.
+    let frames = live.commit(json!([update("notes", "n2", json!({"author": null}))])).await;
+    assert_eq!(summaries(&frames), vec![vec!["author delete alice", "root update n2", "commit"]; 2]);
+}
+
+/// Source 3: a parent row enters and leaves the root by an insert, the filter, the read rule and a delete:
+/// its targets and its children enter and leave with it.
+#[tokio::test]
+async fn a_parent_that_enters_or_leaves_the_root_brings_or_takes_its_targets_and_children() {
+    let mut rows = live_rows();
+    rows.as_array_mut().unwrap().extend([live_comment("c1", "n1", None, "alice", false), live_comment("c2", "n2", None, "bob", false)]);
+    let mut live = Live::start(MAX_BACK_RELATION_ROWS, rows).await;
+    let filter = json!({"ne": [{"field": "title"}, {"value": "x"}]});
+    live.watch(alice(), &["author", "comments_via_note"], json!({"where": filter})).await;
+    live.watch(bob(), &["author", "comments_via_note"], json!({"where": filter})).await;
+    let both = |frames: &[Vec<Value>], expected: &[&str]| {
+        for frames in frames {
+            assert_eq!(summary(frames), expected);
+        }
+    };
+    // An insert: the note, its new author and its comment in one commit.
+    let frames = live
+        .commit(json!([
+            author("dave", "Dave", "alice", false),
+            live_note("n4", "d", "alice", false, Some("dave")),
+            live_comment("c4", "n4", None, "alice", false),
+        ]))
+        .await;
+    both(&frames, &["comments_via_note insert c4", "author insert dave", "root insert n4", "commit"]);
+    // The filter: the note leaves, then enters again.
+    let frames = live.commit(json!([update("notes", "n4", json!({"title": "x"}))])).await;
+    both(&frames, &["comments_via_note delete c4", "author delete dave", "root delete n4", "commit"]);
+    let frames = live.commit(json!([update("notes", "n4", json!({"title": "y"}))])).await;
+    both(&frames, &["comments_via_note insert c4", "author insert dave", "root insert n4", "commit"]);
+    // The read rule: n2 becomes private; alice loses it, bob (its owner) keeps it.
+    let frames = live.commit(json!([update("notes", "n2", json!({"private": true}))])).await;
+    assert_eq!(summary(&frames[0]), ["comments_via_note delete c2", "author delete bob", "root delete n2", "commit"]);
+    assert_eq!(summary(&frames[1]), ["root update n2", "commit"]);
+    // A delete, with the cascade to its comment.
+    let frames = live.commit(json!([delete("notes", "n4")])).await;
+    both(&frames, &["comments_via_note delete c4", "author delete dave", "root delete n4", "commit"]);
+}
+
+/// Source 3 for a window: a row that leaves the window's range takes its targets; one that enters brings them.
+#[tokio::test]
+async fn a_row_that_leaves_or_enters_the_range_of_a_window_takes_or_brings_its_targets() {
+    let mut live = Live::start(MAX_BACK_RELATION_ROWS, live_rows()).await;
+    let order = json!([{"field": "title", "direction": "asc", "nulls": "last"}]);
+    live.watch(bob(), &["author"], json!({"orderBy": order, "limit": 2})).await;
+    assert_eq!(live.watchers[0].window.as_ref().and_then(|(_, until)| until.clone()), Some(json!("b")));
+    let frames = live.commit(json!([update("notes", "n2", json!({"title": "z"}))])).await;
+    assert_eq!(summary(&frames[0]), ["author delete bob", "root delete n2", "commit"]);
+    let frames = live.commit(json!([update("notes", "n3", json!({"title": "a"}))])).await;
+    assert_eq!(summary(&frames[0]), ["author insert carol", "root insert n3", "commit"]);
+}
+
+/// Source 4: a child is inserted, deleted, moved between parents; and at the cap (3): a parent that gets one
+/// child more is capped (the first 3 by id stay), a capped parent that loses a child takes the next one,
+/// and a parent that falls to the cap is complete again. A child that the user may not read never counts.
+#[tokio::test]
+async fn children_enter_leave_and_move_and_the_cap_is_exact() {
+    let mut rows = live_rows();
+    rows.as_array_mut().unwrap().extend([
+        live_comment("c00", "n1", None, "bob", true),
+        live_comment("c1", "n1", None, "alice", false),
+        live_comment("c2", "n1", None, "alice", false),
+        live_comment("c3", "n1", None, "alice", false),
+        live_comment("c4", "n2", None, "alice", false),
+    ]);
+    let mut live = Live::start(3, rows).await;
+    live.watch(alice(), &["comments_via_note"], json!({})).await;
+    live.watch(bob(), &["comments_via_note"], json!({})).await;
+    // bob reads c00 too: n1 has 4 children for him and is capped from the snapshot.
+    assert_eq!(live.watchers[1].model.nodes["comments_via_note"].capped, ["n1".to_string()].into());
+    assert!(live.watchers[0].model.nodes["comments_via_note"].capped.is_empty());
+    let frames = live.commit(json!([live_comment("c5", "n2", None, "alice", false)])).await;
+    assert_eq!(summaries(&frames), vec![vec!["comments_via_note insert c5", "commit"]; 2]);
+    let frames = live.commit(json!([delete("comments", "c5")])).await;
+    assert_eq!(summaries(&frames), vec![vec!["comments_via_note delete c5", "commit"]; 2]);
+    // c3 moves from n1 to n2 and back. For bob, n1 is capped: c3 leaves and the next child does not exist.
+    let frames = live.commit(json!([update("comments", "c3", json!({"note": "n2"}))])).await;
+    assert_eq!(summary(&frames[0]), ["comments_via_note update c3", "commit"]);
+    assert_eq!(summary(&frames[1]), ["comments_via_note insert c3", "cap comments_via_note n1 false", "commit"]);
+    let frames = live.commit(json!([update("comments", "c3", json!({"note": "n1"}))])).await;
+    assert_eq!(summary(&frames[0]), ["comments_via_note update c3", "commit"]);
+    assert_eq!(summary(&frames[1]), ["comments_via_note delete c3", "cap comments_via_note n1 true", "commit"]);
+    // alice: n1 holds 3 (c1, c2, c3); c0 comes first by id and pushes c3 out.
+    let frames = live.commit(json!([live_comment("c0", "n1", None, "alice", false)])).await;
+    assert_eq!(
+        summary(&frames[0]),
+        ["comments_via_note insert c0", "comments_via_note delete c3", "cap comments_via_note n1 true", "commit"]
+    );
+    assert_eq!(summary(&frames[1]), ["comments_via_note insert c0", "comments_via_note delete c2", "commit"]);
+    // A child after the first 3 by id: nothing changes.
+    let frames = live.commit(json!([live_comment("c9", "n1", None, "alice", false)])).await;
+    assert_eq!(summaries(&frames), vec![vec!["commit"]; 2]);
+    // A capped parent loses a child: the next one by id enters, and the parent stays capped.
+    let frames = live.commit(json!([delete("comments", "c1")])).await;
+    assert_eq!(summary(&frames[0]), ["comments_via_note delete c1", "comments_via_note insert c3", "commit"]);
+    assert_eq!(summary(&frames[1]), ["comments_via_note delete c1", "comments_via_note insert c2", "commit"]);
+    // alice: c0, c2, c3 and c9: one more delete makes n1 complete.
+    let frames = live.commit(json!([delete("comments", "c9")])).await;
+    assert_eq!(summary(&frames[0]), ["cap comments_via_note n1 false", "commit"]);
+    assert_eq!(summary(&frames[1]), ["commit"], "bob reads c0, c00, c2 and c3: still capped");
+    // bob's private c00 becomes public: for alice a child that was hidden becomes visible at the cap.
+    let frames = live.commit(json!([update("comments", "c00", json!({"private": false}))])).await;
+    assert_eq!(
+        summary(&frames[0]),
+        ["comments_via_note insert c00", "comments_via_note delete c3", "cap comments_via_note n1 true", "commit"]
+    );
+    assert_eq!(summary(&frames[1]), ["comments_via_note update c00", "commit"]);
+}
+
+/// Source 5: dependent target collections change visibility through their dependency (`members`), with no
+/// change of their own rows; their rows that change are read again by id.
+#[tokio::test]
+async fn a_dependent_forward_and_back_node_follow_their_dependency() {
+    let mut rows = live_rows();
+    rows.as_array_mut().unwrap().extend([
+        insert("labels", json!({"id": "l1", "project": "p1", "name": "one"})),
+        insert("labels", json!({"id": "l2", "project": "p2", "name": "two"})),
+        update("notes", "n1", json!({"label": "l1"})),
+        update("notes", "n2", json!({"label": "l2"})),
+        insert("tasks", json!({"id": "t1", "note": "n1", "project": "p1"})),
+        insert("tasks", json!({"id": "t2", "note": "n2", "project": "p2"})),
+    ]);
+    let mut live = Live::start(MAX_BACK_RELATION_ROWS, rows).await;
+    live.watch(alice(), &["label", "tasks_via_note"], json!({})).await;
+    live.watch(bob(), &["label", "tasks_via_note"], json!({})).await;
+    assert!(live.watchers[0].model.nodes.values().all(|node| node.rows.is_empty()));
+    let frames = live.commit(json!([insert("members", json!({"id": "m1", "project": "p1", "user": "alice"}))])).await;
+    assert_eq!(summaries(&frames), [vec!["tasks_via_note insert t1", "label insert l1", "commit"], vec!["commit"]]);
+    let frames = live.commit(json!([update("tasks", "t1", json!({"title": "x"})), update("labels", "l1", json!({"name": "uno"}))])).await;
+    assert_eq!(summaries(&frames), [vec!["tasks_via_note update t1", "label update l1", "commit"], vec!["commit"]]);
+    let frames = live.commit(json!([insert("tasks", json!({"id": "t3", "note": "n1", "project": "p1"}))])).await;
+    assert_eq!(summaries(&frames), [vec!["tasks_via_note insert t3", "commit"], vec!["commit"]]);
+    // n2's label moves to l1: bob still reads no label; alice gets nothing new either (l1 is held).
+    let frames = live.commit(json!([update("notes", "n2", json!({"label": "l1"}))])).await;
+    assert_eq!(summaries(&frames), vec![vec!["root update n2", "commit"]; 2]);
+    let frames = live.commit(json!([insert("members", json!({"id": "m2", "project": "p2", "user": "bob"}))])).await;
+    assert_eq!(summaries(&frames), [vec!["commit"], vec!["tasks_via_note insert t2", "commit"]]);
+    let frames = live.commit(json!([delete("members", "m1")])).await;
+    assert_eq!(
+        summaries(&frames),
+        [vec!["tasks_via_note delete t1", "tasks_via_note delete t3", "label delete l1", "commit"], vec!["commit"]]
+    );
+}
+
+/// Source 6: `setNull` and a cascade inside one commit.
+#[tokio::test]
+async fn set_null_and_cascades_inside_one_commit() {
+    let mut rows = live_rows();
+    rows.as_array_mut()
+        .unwrap()
+        .extend([live_comment("c1", "n1", Some("bob"), "alice", false), live_comment("c2", "n2", Some("alice"), "alice", false)]);
+    let mut live = Live::start(MAX_BACK_RELATION_ROWS, rows).await;
+    let paths = ["author", "comments_via_note", "comments_via_note.author"];
+    live.watch(alice(), &paths, json!({})).await;
+    // Deleting the author bob sets `n2.author` and `c1.author` to null.
+    let frames = live.commit(json!([delete("authors", "bob")])).await;
+    assert_eq!(
+        summary(&frames[0]),
+        ["comments_via_note.author delete bob", "comments_via_note update c1", "author delete bob", "root update n2", "commit"]
+    );
+    // Deleting n1 deletes c1 by the cascade: one delete of it.
+    let frames = live.commit(json!([delete("notes", "n1")])).await;
+    assert_eq!(summary(&frames[0]), ["comments_via_note delete c1", "author delete alice", "root delete n1", "commit"]);
+}
+
+/// Source 7: one commit changes three levels: a parent's link, the new target's own row, and a new child
+/// whose link names a target. The frames come deepest node first, then the root.
+#[tokio::test]
+async fn one_commit_that_changes_several_levels_sends_the_deepest_node_first() {
+    let mut rows = live_rows();
+    rows.as_array_mut().unwrap().push(live_comment("c1", "n1", Some("alice"), "alice", false));
+    let mut live = Live::start(MAX_BACK_RELATION_ROWS, rows).await;
+    live.watch(alice(), &["author", "comments_via_note", "comments_via_note.author"], json!({})).await;
+    let frames = live
+        .commit(json!([
+            update("notes", "n1", json!({"author": "bob"})),
+            update("authors", "bob", json!({"name": "Bob B."})),
+            live_comment("c5", "n1", Some("bob"), "alice", false),
+        ]))
+        .await;
+    assert_eq!(
+        summary(&frames[0]),
+        [
+            "comments_via_note.author insert bob",
+            "comments_via_note insert c5",
+            "author delete alice",
+            "author update bob",
+            "root update n1",
+            "commit"
+        ]
+    );
+    assert_eq!(live.watchers[0].model.nodes["comments_via_note.author"].rows["bob"]["name"], "Bob B.");
+}
+
+/// Source 8: a row held by two nodes leaves each node on its own.
+#[tokio::test]
+async fn a_row_in_two_nodes_leaves_each_node_with_its_own_last_reference() {
+    let mut rows = live_rows();
+    rows.as_array_mut().unwrap().push(live_comment("c1", "n1", Some("alice"), "alice", false));
+    let mut live = Live::start(MAX_BACK_RELATION_ROWS, rows).await;
+    live.watch(alice(), &["author", "comments_via_note.author"], json!({})).await;
+    let frames = live.commit(json!([update("notes", "n1", json!({"author": null}))])).await;
+    assert_eq!(summary(&frames[0]), ["author delete alice", "root update n1", "commit"]);
+    assert!(live.watchers[0].model.nodes["comments_via_note.author"].rows.contains_key("alice"));
+    let frames = live.commit(json!([delete("comments", "c1")])).await;
+    assert_eq!(summary(&frames[0]), ["comments_via_note.author delete alice", "comments_via_note delete c1", "commit"]);
+}
+
+/// Source 9: depth 3, self-relations (forward and back), and a path back, forward, back.
+#[tokio::test]
+async fn depth_3_and_self_relations_stay_live() {
+    let mut rows = live_rows();
+    rows.as_array_mut().unwrap().extend([
+        update("notes", "n2", json!({"parent": "n1"})),
+        update("notes", "n3", json!({"parent": "n2"})),
+        live_note("n4", "d", "bob", false, Some("alice")),
+        update("notes", "n4", json!({"parent": "n3"})),
+        live_comment("c1", "n4", Some("bob"), "bob", false),
+    ]);
+    let mut live = Live::start(2, rows).await;
+    let paths = ["parent.parent.parent", "notes_via_parent.notes_via_parent", "comments_via_note.author.notes_via_author"];
+    live.watch(alice(), &paths, json!({})).await;
+    live.watch(bob(), &paths, json!({})).await;
+    live.commit(json!([update("notes", "n3", json!({"parent": null}))])).await;
+    live.commit(json!([update("notes", "n3", json!({"parent": "n1", "private": false}))])).await;
+    live.commit(json!([live_note("n5", "e", "bob", false, Some("bob")), update("notes", "n5", json!({"parent": "n1"}))])).await;
+    live.commit(json!([update("notes", "n2", json!({"author": "alice"})), live_comment("c2", "n1", Some("alice"), "alice", false)])).await;
+    live.commit(json!([delete("notes", "n1")])).await;
+    live.commit(json!([delete("authors", "alice")])).await;
+}
+
+/// A dependent root whose dependency changes is read in full: the rows that enter it bring their nodes, to
+/// depth 2.
+#[tokio::test]
+async fn rows_that_enter_a_dependent_root_bring_their_nodes() {
+    let mut rows = live_rows();
+    rows.as_array_mut().unwrap().extend([
+        insert("tasks", json!({"id": "t1", "note": "n1", "project": "p1"})),
+        insert("tasks", json!({"id": "t2", "note": "n2", "project": "p2"})),
+        live_comment("c1", "n1", None, "alice", false),
+    ]);
+    let mut live = Live::start(MAX_BACK_RELATION_ROWS, rows).await;
+    live.watch_of(alice(), "notes/tasks", &["note", "note.comments_via_note", "note.author"], json!({})).await;
+    let frames = live.commit(json!([insert("members", json!({"id": "m1", "project": "p1", "user": "alice"}))])).await;
+    assert_eq!(
+        summary(&frames[0]),
+        ["note.author insert alice", "note.comments_via_note insert c1", "note insert n1", "root insert t1", "commit"]
+    );
+    let frames = live
+        .commit(json!([
+            insert("members", json!({"id": "m2", "project": "p2", "user": "alice"})),
+            update("authors", "bob", json!({"name": "B"}))
+        ]))
+        .await;
+    assert_eq!(summary(&frames[0]), ["note.author insert bob", "note insert n2", "root insert t2", "commit"]);
+}
+
+/// Spec section 6.5, step 3: a full read of a dependent root reads a state after its commit (two commits are
+/// made before the connection runs), so the commits up to that state are skipped; every node is read in full
+/// in the same step. Without it, the change of a held target in the skipped commit would be lost.
+#[tokio::test]
+async fn a_full_read_of_the_root_past_its_commit_reads_every_node_in_full() {
+    let mut rows = live_rows();
+    rows.as_array_mut().unwrap().extend([
+        insert("members", json!({"id": "m2", "project": "p2", "user": "alice"})),
+        insert("tasks", json!({"id": "t1", "note": "n1", "project": "p1"})),
+        insert("tasks", json!({"id": "t2", "note": "n2", "project": "p2"})),
+        live_comment("c1", "n1", None, "alice", false),
+    ]);
+    let mut live = Live::start(MAX_BACK_RELATION_ROWS, rows).await;
+    live.watch_of(alice(), "notes/tasks", &["note", "note.comments_via_note", "note.author"], json!({})).await;
+    let skipped = live.server.hub.feed_counts().skipped_commits;
+    // The test's thread makes both commits before the connection's task runs.
+    live.server.write_as(&alice(), json!([insert("members", json!({"id": "m1", "project": "p1", "user": "alice"}))])).unwrap();
+    let last = live.server.write_as(&alice(), json!([update("authors", "bob", json!({"name": "B2"}))])).unwrap();
+    let frames = live.frames_until(last).await;
+    assert_eq!(
+        summary(&frames[0]),
+        [
+            "note.author insert alice",
+            "note.author update bob",
+            "note.comments_via_note insert c1",
+            "note insert n1",
+            "root insert t1",
+            "commit",
+            "commit"
+        ]
+    );
+    assert_eq!(live.watchers[0].model.nodes["note.author"].rows["bob"]["name"], "B2");
+    assert_eq!(live.server.hub.feed_counts().skipped_commits, skipped + 1);
+}
+
+// ---------------------------------------------------------------------------------------------- the live bounds
+
+/// A forward node whose added key is read by one id query; a change of a held target row of a collection
+/// that is not dependent is decided in memory, with no query.
+#[tokio::test]
+async fn a_held_target_change_runs_no_query_and_an_added_key_runs_one_id_query() {
+    let mut live = Live::start(MAX_BACK_RELATION_ROWS, live_rows()).await;
+    live.watch(alice(), &["author"], json!({})).await;
+    let before = live.server.hub.feed_counts().expand_queries;
+    live.commit(json!([update("authors", "alice", json!({"name": "A"}))])).await;
+    assert_eq!(live.server.hub.feed_counts().expand_queries, before);
+    live.commit(json!([author("dave", "Dave", "alice", false), live_note("n4", "d", "alice", false, Some("dave"))])).await;
+    assert_eq!(live.server.hub.feed_counts().expand_queries, before + 1);
+}
+
+/// A live node that passes `MAX_SNAPSHOT_ROWS` members ends the subscription with `too_many_rows` and its id;
+/// nothing more comes for it.
+#[tokio::test]
+async fn a_live_node_past_max_snapshot_rows_ends_the_subscription() {
+    let mut rows = vec![live_note("n1", "a", "alice", false, None)];
+    rows.extend((0..MAX_SNAPSHOT_ROWS).map(|index| live_comment(&format!("c{index:05}"), "n1", None, "alice", false)));
+    let mut live = Live::start(2 * MAX_SNAPSHOT_ROWS, Value::Array(rows)).await;
+    live.watch(alice(), &["comments_via_note"], json!({})).await;
+    let seq = live.server.write_as(&alice(), json!([live_comment("c99999", "n1", None, "alice", false)])).unwrap();
+    let frames = frames_until_commit(&mut live.watchers[0].client, seq).await;
+    assert_eq!(
+        frames,
+        [
+            json!({"t": "error", "code": "too_many_rows", "message": "the result has more than 10000 rows; a filter or a limit must narrow it", "id": "s"}),
+            json!({"t": "commit", "seq": seq}),
+        ]
+    );
+    let seq = live.server.write_as(&alice(), json!([update("notes", "n1", json!({"title": "b"}))])).unwrap();
+    assert_eq!(frames_until_commit(&mut live.watchers[0].client, seq).await, [json!({"t": "commit", "seq": seq})]);
+}
+
+/// The rows of a live expansion count against `MAX_CONNECTION_ROWS` as they grow: the subscription whose
+/// growth passes the limit ends with `too_many_rows` and frees its rows, and the others go on.
+#[tokio::test]
+async fn a_live_expansion_that_takes_the_connection_past_its_rows_ends() {
+    let config = HubConfig { limits: Limits { rate_burst: 1000, ..Limits::default() }, ..HubConfig::default() };
+    let server = start_with_config(LIVE, no_hooks(), config).await;
+    let mut ops = Vec::new();
+    for index in 0..5000 {
+        ops.push(author(&format!("a{index:04}"), "n", "alice", false));
+        ops.push(live_note(&format!("n{index:04}"), "t", "alice", false, Some(&format!("a{index:04}"))));
+    }
+    server.write_as(&alice(), Value::Array(ops)).unwrap();
+    let mut client = Client::connect(server.port, "alice").await;
+    for index in 0..10 {
+        let snapshot = sub_of(&mut client, &format!("e{index}"), NOTES, json!({"expand": ["author"]})).await;
+        assert_eq!(snapshot["t"], "snapshot", "{}", snapshot["t"]);
+    }
+    // 100 000 rows: one more note with its own author grows each subscription by 2.
+    let seq =
+        server.write_as(&alice(), json!([author("z", "n", "alice", false), live_note("nz", "t", "alice", false, Some("z"))])).unwrap();
+    let frames = frames_until_commit(&mut client, seq).await;
+    let message = "the subscriptions of a connection hold at most 100000 snapshot rows; send unsub for one first";
+    let errors: Vec<&Value> = frames.iter().filter(|frame| frame["t"] == "error").collect();
+    assert_eq!(errors, [&json!({"t": "error", "code": "too_many_rows", "message": message, "id": "e0"})]);
+    let others: Vec<String> =
+        frames.iter().filter(|frame| frame["t"] == "change").map(|frame| frame["sub"].as_str().unwrap().to_string()).collect();
+    assert_eq!(others.len(), 18, "{others:?}");
+    assert!(!others.contains(&"e0".to_string()));
+}
+
+/// A storage failure of a query of the live expansion closes the connection with no frame of that commit,
+/// as a failure of the change feed does. The target table is renamed away, and a commit that adds a key is
+/// given to the hub by hand.
+#[tokio::test]
+async fn a_storage_failure_of_a_live_expansion_closes_the_connection() {
+    use ferrobase_data::{Change, CollectionName, Commit, OldRow, Value as Data};
+    use std::{collections::BTreeMap, sync::Arc};
+
+    let mut live = Live::start(MAX_BACK_RELATION_ROWS, live_rows()).await;
+    live.watch(alice(), &["author"], json!({})).await;
+    live.server.database.with_writer(|conn| conn.execute_batch("ALTER TABLE notes_authors RENAME TO notes_gone")).unwrap().unwrap();
+    let text = |value: &str| Data::Text(value.into());
+    let row = BTreeMap::from([
+        ("id".to_string(), text("n9")),
+        ("title".to_string(), text("z")),
+        ("owner".to_string(), text("alice")),
+        ("private".to_string(), Data::Bool(false)),
+        ("author".to_string(), text("someone")),
+        ("parent".to_string(), Data::Null),
+        ("label".to_string(), Data::Null),
+        ("_version".to_string(), Data::Int(1)),
+    ]);
+    let seq = live.server.database.seq().unwrap() + 1;
+    let change = Change { collection: CollectionName::parse(NOTES).unwrap(), old: OldRow::Absent, new: Some(row) };
+    live.server.hub.on_commit()(Arc::new(Commit { seq, changes: vec![change] }));
+    assert_eq!(live.watchers[0].client.read_until_closed().await, 0, "no frame of the commit");
 }

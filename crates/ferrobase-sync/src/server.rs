@@ -11,6 +11,11 @@
 //! what it sent before. The query can read a state after the commit that it handles; the subscription's
 //! `synced_seq` then skips the commits that the query has read already (see `Subscription::synced_seq`).
 //!
+//! A subscription with `expand` also follows each commit for its nodes, in the same step: after the
+//! subscription's own frames are known, `Expansion::follow` (module `expand`) decides the node changes in
+//! memory where it can and queries where it must, with the permits of the feed queries; the node frames go
+//! out before the subscription's own frames.
+//!
 //! A live aggregate is not queried in a commit's step either: a commit that can change it only marks it
 //! dirty. The task loop waits on a timer for the earliest dirty aggregate whose interval has passed since
 //! its last query (`Limits::aggregate_interval`); when the timer fires and no re-run of the connection is in
@@ -58,7 +63,7 @@ use tracing::{Instrument, Span, field::Empty};
 
 use crate::{
     aggregates::{LiveAggregate, Rerun, rerun_result},
-    expand::Expansion,
+    expand::{ExpandQuery, Expansion},
     limits::{AllowedOrigin, HubConfig, Limits, TokenBucket},
     matching::{changed_ids, diff, event_for, fingerprint, id_of},
     protocol::{
@@ -131,11 +136,12 @@ pub const MAX_SUBSCRIPTIONS: usize = 100;
 pub const MAX_AGGREGATES: usize = 16;
 
 /// The most snapshot rows that the live subscriptions of one connection hold in total. Each
-/// subscription counts the rows of its snapshot when the snapshot is sent (for a `sub` with `expand`, its
-/// root rows and the rows of every node), or the rows of its delta when
+/// subscription counts the rows of its snapshot when the snapshot is sent, or the rows of its delta when
 /// the delta is sent (the server does not know which rows the client held before), also rows that another
 /// subscription of the connection holds too; rows that enter a subscription later are not counted (the
-/// server keeps no state for them). A `sub` whose snapshot or delta would take the connection past it gets
+/// server keeps no state for them). A `sub` with `expand` counts the members of its root and of every
+/// node, and its count follows them after each commit: one whose growth takes the connection past the
+/// limit ends with `too_many_rows`. A `sub` whose snapshot or delta would take the connection past it gets
 /// `too_many_rows` and nothing is kept; a `sub` on a connection that holds the limit already gets it
 /// before any query runs. An `unsub`, or a subscription that ends, frees its count.
 pub const MAX_CONNECTION_ROWS: usize = 100_000;
@@ -308,6 +314,8 @@ pub(crate) struct Counters {
     partly_ahead_reads: AtomicU64,
     /// The highest commit number that `on_commit` has seen.
     latest_commit: AtomicU64,
+    /// The queries of live expansions that ran (`FeedCounts::expand_queries`).
+    pub(crate) expand_queries: AtomicU64,
     sub_waiting: AtomicUsize,
     sub_running: AtomicUsize,
     sub_peak: AtomicUsize,
@@ -383,6 +391,9 @@ pub struct FeedCounts {
     /// Of `ahead_reads`, those whose state was not the newest either: a later commit had reached the
     /// hub when the query ended. Such a query read some, not all, of the commits after its own.
     pub partly_ahead_reads: u64,
+    /// The queries that live expansions ran after commits (spec section 6.5): id queries of a node's
+    /// collection and children queries of a back node. A commit that a live expansion decides in memory runs none.
+    pub expand_queries: u64,
 }
 
 impl Hub {
@@ -560,6 +571,7 @@ impl Hub {
             skipped_commits: self.counters.skipped_commits.load(Ordering::Relaxed),
             ahead_reads: self.counters.ahead_reads.load(Ordering::Relaxed),
             partly_ahead_reads: self.counters.partly_ahead_reads.load(Ordering::Relaxed),
+            expand_queries: self.counters.expand_queries.load(Ordering::Relaxed),
         }
     }
 
@@ -773,8 +785,9 @@ struct Subscription {
     /// handled); after an id query it moves to the commit being handled only, because that query read
     /// the later state for the changed ids alone (see `follow`).
     synced_seq: u64,
-    /// The expansion of a `sub` with `expand`: its plan. The root follows the commits as any subscription;
-    /// the nodes are not followed after the snapshot.
+    /// The expansion of a `sub` with `expand`: its plan and the members of its root and nodes. After each
+    /// commit that the subscription does not skip, the root follows it as any subscription does, then
+    /// `Expansion::follow` follows it for every node. While it lives, `rows` is the expansion's member count.
     expansion: Option<Expansion>,
 }
 
@@ -1122,7 +1135,7 @@ pub(crate) fn error(code: &str, message: impl Into<String>, id: Option<String>) 
 
 /// Runs blocking database work on tokio's blocking pool, in the current span, so that its events
 /// (and the writer thread's, which takes the span on) keep the connection's context.
-async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, tokio::task::JoinError> {
+pub(crate) async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, tokio::task::JoinError> {
     let span = Span::current();
     tokio::task::spawn_blocking(move || span.in_scope(work)).await
 }
@@ -1169,9 +1182,14 @@ async fn find_user(database: &Arc<Database>, user_id: &UserId) -> Result<Option<
     }
 }
 
+/// The message of `too_many_rows` when the subscriptions of a connection would hold more than `MAX_CONNECTION_ROWS` rows.
+fn connection_rows_message() -> String {
+    format!("the subscriptions of a connection hold at most {MAX_CONNECTION_ROWS} snapshot rows; send unsub for one first")
+}
+
 /// The refusal of a `sub` that would take its connection past `MAX_CONNECTION_ROWS`; nothing is kept.
 fn too_many_connection_rows(id: String) -> Vec<ServerMessage> {
-    let message = format!("the subscriptions of a connection hold at most {MAX_CONNECTION_ROWS} snapshot rows; send unsub for one first");
+    let message = connection_rows_message();
     record_failure("too_many_rows", &message);
     vec![error("too_many_rows", message, Some(id))]
 }
@@ -1625,6 +1643,7 @@ impl Connection {
     /// Answers the pending `sub` with the result of its query: the `snapshot` or `delta` frame, or the error.
     fn finish_sub(&mut self, pending: PendingSub, result: SubResult) -> Vec<ServerMessage> {
         let PendingSub { id, collection, filter, definition, dependent, plan, span, .. } = pending;
+        let schema = self.hub.database.get().cloned();
         let _entered = span.enter();
         let Some(answer) = result else {
             return vec![error("storage", "the permits of the sub queries are closed", Some(id))];
@@ -1683,6 +1702,13 @@ impl Connection {
             Tracking::InMemory { masked_filter: live.as_ref().map(|live| definition.masked_filter(live)) }
         };
         session.rows += count;
+        // The members of the root and of every node come from the rows of the snapshot (spec section 6.5).
+        let expansion = match (plan, &answer, &schema) {
+            (Some(plan), Answer::Snapshot { rows, nodes: Some(nodes), .. }, Some(database)) => {
+                Some(Expansion::from_snapshot(database.schema(), plan, rows, nodes))
+            }
+            _ => None,
+        };
         let (mut frame, window, nodes) = match answer {
             Answer::Snapshot { rows, seq, window, nodes } => {
                 let until = match &window {
@@ -1696,8 +1722,7 @@ impl Connection {
             }
         };
         // After a delta as after a snapshot, the feed continues from its number: commits at or below it are skipped.
-        let subscription =
-            Subscription { collection, filter, window, rows: count, tracking, synced_seq: seq, expansion: plan.map(Expansion::new) };
+        let subscription = Subscription { collection, filter, window, rows: count, tracking, synced_seq: seq, expansion };
         // The `expanded` list follows the kept plan: one entry for each node, in its order. A `sub` with no
         // `expand` (so every `sub` of a connection below protocol 3) gets no `expanded`.
         if let (ServerMessage::Snapshot { expanded, .. }, Some(expansion), Some(nodes)) = (&mut frame, &subscription.expansion, nodes) {
@@ -1831,7 +1856,7 @@ impl Connection {
         } else {
             BTreeSet::new()
         };
-        let Session { user, subscriptions, aggregates, .. } = &mut *session;
+        let Session { user, subscriptions, aggregates, rows: connection_rows, .. } = &mut *session;
         // No query here: an aggregate that the commit can change becomes dirty, and the task loop runs it
         // when its interval has passed. A commit that its last query read already changes nothing.
         for aggregate in aggregates.values_mut() {
@@ -1848,6 +1873,8 @@ impl Connection {
             }
             // The schema does not change while the server runs, and `subscribe` found the collection in it.
             let Some(definition) = database.schema().collections.get(&subscription.collection) else { continue };
+            // The subscription's own frames of this commit. A subscription with `expand` sends its node frames first.
+            let mut own = Vec::new();
             match &mut subscription.tracking {
                 Tracking::InMemory { masked_filter } => {
                     for change in commit.changes.iter().filter(|change| change.collection == subscription.collection) {
@@ -1855,38 +1882,80 @@ impl Connection {
                             continue;
                         };
                         let id_for_delete = (event == Event::Delete).then_some(row_id);
-                        out.push(ServerMessage::Change { sub: id.clone(), seq: commit.seq, path: None, event, row, id: id_for_delete });
+                        own.push(ServerMessage::Change { sub: id.clone(), seq: commit.seq, path: None, event, row, id: id_for_delete });
                     }
                 }
                 Tracking::Queried { sent } => {
                     let requery = if affected.contains(&subscription.collection) {
-                        Requery::Full
+                        Some(Requery::Full)
                     } else if touched.contains(&subscription.collection) {
-                        Requery::Ids(changed_ids(commit, &subscription.collection).into_iter().collect())
+                        Some(Requery::Ids(changed_ids(commit, &subscription.collection).into_iter().collect()))
                     } else {
                         // Nothing that the rows read changed: they are those of this commit too.
                         subscription.synced_seq = commit.seq;
-                        continue;
+                        None
                     };
-                    let query = Query {
-                        database: &database,
-                        user,
-                        collection: &subscription.collection,
-                        filter: subscription.filter.as_ref(),
-                        window: subscription.window.as_ref(),
-                        counters: &hub.counters,
-                        permits: &hub.feed_permits,
-                    };
-                    match follow(query, id, commit.seq, sent, requery, &mut out).await {
-                        Ok(seq) => subscription.synced_seq = seq,
-                        Err(Ended { code: "storage", .. }) => {
-                            self.closing = true;
-                            return Vec::new();
+                    if let Some(requery) = requery {
+                        let query = Query {
+                            database: &database,
+                            user,
+                            collection: &subscription.collection,
+                            filter: subscription.filter.as_ref(),
+                            window: subscription.window.as_ref(),
+                            counters: &hub.counters,
+                            permits: &hub.feed_permits,
+                        };
+                        match follow(query, id, commit.seq, sent, requery, &mut own).await {
+                            Ok(seq) => subscription.synced_seq = seq,
+                            Err(Ended { code: "storage", .. }) => {
+                                self.closing = true;
+                                return Vec::new();
+                            }
+                            Err(failure) => {
+                                ended.push((id.clone(), failure));
+                                continue;
+                            }
                         }
-                        Err(failure) => ended.push((id.clone(), failure)),
                     }
                 }
             }
+            if let Some(expansion) = &mut subscription.expansion {
+                let query = ExpandQuery {
+                    database: &database,
+                    user,
+                    counters: &hub.counters,
+                    permits: &hub.feed_permits,
+                    cap: hub.limits.back_relation_rows,
+                };
+                // A full read of the root moved `synced_seq` past this commit: the nodes are read in full too.
+                let full = subscription.synced_seq > commit.seq;
+                let mut node_frames = Vec::new();
+                match expansion.follow(query, id, commit, &own, full, &mut node_frames).await {
+                    Ok(()) => {}
+                    Err(Ended { code: "storage", .. }) => {
+                        self.closing = true;
+                        return Vec::new();
+                    }
+                    // Nothing more goes out for it: not its frames of this commit either.
+                    Err(failure) => {
+                        ended.push((id.clone(), failure));
+                        continue;
+                    }
+                }
+                // The rows of a live expansion count against the connection's rows as they grow. A subscription
+                // that takes the connection past the limit ends, and its rows are free at once for the next ones.
+                let held = expansion.rows();
+                *connection_rows = connection_rows.saturating_sub(subscription.rows).saturating_add(held);
+                subscription.rows = held;
+                if *connection_rows > MAX_CONNECTION_ROWS {
+                    *connection_rows -= held;
+                    subscription.rows = 0;
+                    ended.push((id.clone(), Ended { code: "too_many_rows", message: connection_rows_message() }));
+                    continue;
+                }
+                out.extend(node_frames);
+            }
+            out.extend(own);
         }
         for (id, Ended { code, message }) in ended {
             session.remove(&id);
