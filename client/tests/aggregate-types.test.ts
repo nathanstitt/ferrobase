@@ -317,6 +317,17 @@ describe('what the types refuse', () => {
         })
     })
 
+    it('no measure: measures is an empty list', () => {
+        typeOnly(() => {
+            ferrobaseAggregate({
+                connection,
+                collection: notes.notes,
+                // @ts-expect-error: an aggregate has at least one measure
+                measures: [],
+            })
+        })
+    })
+
     it('a measure with an unknown function', () => {
         typeOnly(() => {
             ferrobaseAggregate({

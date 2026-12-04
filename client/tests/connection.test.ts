@@ -806,6 +806,32 @@ describe('aggregate on a fake socket', () => {
         expect(aggs(socket(0))).toHaveLength(1)
     })
 
+    it('an agg that still waits in the paced send queue when the socket closes is sent exactly once after the next ready', () => {
+        const { connection, socket } = openFake()
+        socket(0).fireOpen()
+        // hello took the only token: the agg waits 250 ms in the queue.
+        socket(0).receive(ready(0, SESSION, false, { ...LIMITS, rateBurst: 2, ratePerSecond: 5 }))
+        const { handlers, seen } = record()
+        connection.aggregate('notes/notes', QUERY, handlers)
+        vi.advanceTimersByTime(100)
+        expect(aggs(socket(0))).toEqual([])
+        socket(0).fireClose()
+        // The time at which the queued frame was due passes while the socket is down: nothing goes out.
+        vi.advanceTimersByTime(RECONNECT_DELAYS_MS[0] ?? 0)
+        expect(aggs(socket(0))).toEqual([])
+        socket(1).fireOpen()
+        socket(1).receive(ready(3, SESSION, true))
+        // Past the paced time of the old socket and of the new one (within the keepalive time, so the socket stays).
+        vi.advanceTimersByTime(1000)
+        expect(aggs(socket(0))).toEqual([])
+        const sent = aggs(socket(1))
+        expect(sent).toHaveLength(1)
+        expect(sent[0]).toMatchObject({ collection: 'notes/notes', groupBy: ['owner'] })
+        socket(1).receive({ t: 'aggSnapshot', agg: sent[0]?.id, seq: 3, groups: [group('alice', 1)] })
+        expect(seen.snapshots).toEqual([[group('alice', 1)]])
+        expect(reports).toEqual([])
+    })
+
     it('routes aggSnapshot, aggChange and an error to the handlers of the aggregate with that id only', () => {
         const { connection, socket } = openFake()
         const one = record()
