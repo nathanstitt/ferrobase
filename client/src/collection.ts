@@ -907,22 +907,27 @@ export function adapterConfig<C extends CollectionHandle>(
                     if (subset.ended || subset.failure || !subset.expansion || !handlers) {
                         return
                     }
-                    subset.expansion.setLive(false)
-                    subset.expansion.checkCovers()
                     if (subset.refreshing) {
                         if (reason === 'cleanup') {
                             return
                         }
                         // A second failure before the fresh snapshot applied: the subscription stops. Its rows stay
-                        // (stale) until the demand ends, and the collection's health shows the error.
+                        // (stale) until the demand ends, and the collection's health shows the error. Its loans stop
+                        // waiting: each is promoted.
                         const detail = cause instanceof Error ? cause.message : String(cause)
                         subset.unsubscribe()
                         subset.unsubscribe = () => {}
                         subset.refreshing = false
                         subset.failure = new FerrobaseError('handler_failed', `The collections did not take the rows of a subscription with expand again, after a fresh snapshot: ${detail}`)
+                        subset.expansion.setLive(false)
+                        subset.expansion.checkCovers()
                         reportError(subset.failure)
                         return
                     }
+                    // The nodes are not live until the fresh snapshot applies; the loans that they cover wait for it
+                    // (the subscription answers again) and are checked when it applies.
+                    subset.expansion.setLive(false, true)
+                    subset.expansion.checkCovers()
                     subset.refreshing = true
                     subset.unsubscribe()
                     subset.unsubscribe = connection.subscribe(address, subset.query, handlers)

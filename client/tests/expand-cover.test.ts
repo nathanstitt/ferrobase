@@ -72,6 +72,7 @@ describe('coveringNode', () => {
             parents: new Set(sets.parents),
             capped: new Set(sets.capped),
             live,
+            waiting: false,
         }
     }
 
@@ -484,6 +485,89 @@ describe('covered loads on a fake socket', () => {
         } finally {
             warn.mockRestore()
         }
+    })
+
+    it('a covered load of a collection that a hot reload replaces is promoted to a sub into its own store', async () => {
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+        try {
+            const s = setup()
+            const { sub } = await expanded(s)
+            const covered = authorsIn(s, ['a1'])
+            await covered.preload()
+            expect(s.subs()).toHaveLength(1)
+            createFerrobaseCollection({ connection: s.connection, package: 'expand', collection: schema.authors })
+            // The expansion asks for a fresh snapshot; each covered load of the old collection (this one and the
+            // expansion's own join) gets its own sub.
+            expect(s.unsubs()).toEqual([sub.id])
+            const ids = (frame: SubFrame) => JSON.stringify(frame.where)
+            const a1 = JSON.stringify({ in: [{ field: 'id' }, [{ value: 'a1' }]] })
+            const both = JSON.stringify({ in: [{ field: 'id' }, [{ value: 'a1' }, { value: 'a2' }]] })
+            const sent = s.subs().slice(1).map((one) => [one.collection, one.expand ?? null, ids(one)])
+            expect(sent).toHaveLength(3)
+            expect(sent).toEqual(
+                expect.arrayContaining([
+                    [AUTHORS, null, a1],
+                    [AUTHORS, null, both],
+                    [NOTES, ['author', 'comments_via_note'], 'null'],
+                ])
+            )
+            const own = s.subs().find((one) => ids(one) === a1) as SubFrame
+            s.socket().receive({ t: 'snapshot', sub: own.id, rows: [author('a1', 'Ann')], seq: 9 })
+            await waitFor(() => covered.toArray[0]?.name === 'Ann', 'the row of its own sub')
+            expect(s.subs()).toHaveLength(4)
+        } finally {
+            warn.mockRestore()
+        }
+    })
+
+    it('a covered load waits while its covering subscription asks for a fresh snapshot, and stays covered after it: no sub', async () => {
+        const s = setup()
+        const { sub } = await expanded(s)
+        const covered = authorsIn(s, ['a1'])
+        await covered.preload()
+        // A cleanup of the comments collection: the expansion asks for a fresh snapshot (it refreshes).
+        await s.comments.cleanup()
+        expect(s.unsubs()).toEqual([sub.id])
+        expect(s.subs()).toHaveLength(2)
+        const again = s.subs().at(-1) as SubFrame
+        expect(again).toMatchObject({ collection: NOTES, expand: ['author', 'comments_via_note'] })
+        expect(covered.toArray.map((row) => row.id)).toEqual(['a1'])
+        s.socket().receive(snapshot(again, { seq: 9, authors: [author('a1', 'Ann'), author('a2')] }))
+        await waitFor(() => covered.toArray[0]?.name === 'Ann', 'the fresh row')
+        expect(s.subs()).toHaveLength(2)
+        expect(s.unsubs()).toEqual([sub.id])
+        expect(s.authors.health.failureReason).toBeNull()
+        // The loan still holds the refreshed subscription: it gets the later changes.
+        s.socket().receive({ t: 'change', sub: again.id, seq: 10, path: 'author', event: 'update', row: author('a1', 'Anna', 3) })
+        s.socket().receive({ t: 'commit', seq: 10 })
+        expect(covered.toArray.map((row) => row.name)).toEqual(['Anna'])
+    })
+
+    it('a promotion that failed (more than 100 values) borrows again when a live node covers the load again, and the health clears', async () => {
+        const ids = Array.from({ length: 150 }, (_, index) => `a${index}`)
+        const s = setup()
+        const { sub } = await expanded(s, (frame) => snapshot(frame, { rows: ids.map((id, index) => note(`n${index}`, id)), authors: ids.map((id) => author(id)), comments: [] }))
+        const covered = authorsIn(s, ids)
+        await covered.preload()
+        expect(covered.size).toBe(150)
+        // n149 leaves, with a149: the load loses its cover, and its promotion fails before any sub (150 values).
+        s.socket().receive({ t: 'change', sub: sub.id, seq: 4, path: 'author', event: 'delete', id: 'a149' })
+        s.socket().receive({ t: 'change', sub: sub.id, seq: 4, event: 'delete', id: 'n149' })
+        s.socket().receive({ t: 'commit', seq: 4 })
+        await waitFor(() => s.authors.health.failureReason !== null, 'the failed promotion in the health')
+        expect(s.authors.health.failureReason).toMatchObject({ code: 'unsupported_expression' })
+        // n149 comes back with a149: the node covers the load again.
+        s.socket().receive({ t: 'change', sub: sub.id, seq: 5, path: 'author', event: 'insert', row: author('a149') })
+        s.socket().receive({ t: 'change', sub: sub.id, seq: 5, event: 'insert', row: note('n149', 'a149') })
+        s.socket().receive({ t: 'commit', seq: 5 })
+        await waitFor(() => s.authors.health.failureReason === null, 'the health to clear')
+        expect(covered.size).toBe(150)
+        expect(s.subs()).toHaveLength(1)
+        expect(s.unsubs()).toEqual([])
+        // A later loss promotes again from the new loan.
+        s.socket().receive({ t: 'change', sub: sub.id, seq: 6, path: 'author', event: 'update', row: author('a0', 'Zero', 2) })
+        s.socket().receive({ t: 'commit', seq: 6 })
+        expect(covered.toArray.find((row) => row.id === 'a0')?.name).toBe('Zero')
     })
 
     it('the registry lends only nodes of a live subscription; a cleanup of the target gives every reference back', async () => {

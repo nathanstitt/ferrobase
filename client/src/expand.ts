@@ -32,6 +32,11 @@ export interface NodeMirror {
     capped: Set<string>
     /** The node's subscription has applied its newest snapshot and has no failure: its rows are complete. */
     live: boolean
+    /**
+     * The node is not live only because its subscription asked for a fresh snapshot (a refresh), which will come:
+     * the loads that borrow from it keep their loans until the snapshot applies, and are checked then.
+     */
+    waiting: boolean
 }
 
 /**
@@ -161,6 +166,7 @@ export function expandNodes(
                 parents: new Set(),
                 capped: new Set(),
                 live: false,
+                waiting: false,
             }
             byPath.set(path, node)
             nodes.push(node)
@@ -373,10 +379,14 @@ export class Expansion {
         }
     }
 
-    /** Marks every node live (its rows complete) or not. */
-    setLive(live: boolean) {
+    /**
+     * Marks every node live (its rows complete) or not. `waiting`: not live only until the fresh snapshot that the
+     * subscription asked for applies (its loans wait for it).
+     */
+    setLive(live: boolean, waiting = false) {
         for (const node of this.mirror.nodes) {
             node.live = live && !this.released
+            node.waiting = !live && waiting && !this.released
         }
     }
 

@@ -67,8 +67,17 @@ export interface Registry {
      * no lender.
      */
     borrow(node: NodeMirror, borrower: Borrower): (() => void) | null
-    /** Checks the loans of these nodes: each borrower that the node no longer covers loses its loan (`lost`). */
+    /**
+     * Checks the loans of these nodes: each borrower that the node no longer covers loses its loan (`lost`). A node
+     * that waits for a fresh snapshot (`waiting`) keeps its borrowers until then. Then the watchers of the nodes'
+     * collections run (`watchCovers`).
+     */
     checkCovers(nodes: readonly NodeMirror[]): void
+    /**
+     * Runs `check` after each `checkCovers` of a node of the collection of `address`: a load whose promotion failed
+     * can then borrow again. The result ends the watch.
+     */
+    watchCovers(address: string, check: () => void): () => void
     /** Tells the tracked nodes of the collection of `address` that its store was cleaned up or replaced. */
     cleanedUp(address: string): void
 }
@@ -95,6 +104,7 @@ function newRegistry(): Registry {
     const targets = new Map<string, FiledTarget>()
     const nodes = new Map<string, Map<NodeMirror, Tracked>>()
     const warned = new Set<string>()
+    const watchers = new Map<string, Set<() => void>>()
     const registry: Registry = {
         register(address, target) {
             const old = targets.get(address)
@@ -157,11 +167,31 @@ function newRegistry(): Registry {
         checkCovers(checked) {
             for (const node of checked) {
                 const entry = nodes.get(node.collection)?.get(node)
-                if (entry !== undefined) {
+                if (entry !== undefined && !node.waiting) {
                     loseAll(
                         entry,
                         [...entry.borrowers].filter((borrower) => !nodeCovers(node, borrower.cover))
                     )
+                }
+            }
+            for (const address of new Set(checked.map((node) => node.collection))) {
+                for (const check of [...(watchers.get(address) ?? [])]) {
+                    check()
+                }
+            }
+        },
+        watchCovers(address, check) {
+            let set = watchers.get(address)
+            if (set === undefined) {
+                set = new Set()
+                watchers.set(address, set)
+            }
+            set.add(check)
+            const own = set
+            return () => {
+                own.delete(check)
+                if (own.size === 0 && watchers.get(address) === own) {
+                    watchers.delete(address)
                 }
             }
         },

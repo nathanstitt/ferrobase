@@ -34,13 +34,18 @@ interface Loan {
     giveBack: () => void
     // A promotion that failed: the old rows stay (stale) until the unload, with the error in the health.
     failure: FerrobaseError | null
+    // The load lost its cover and its promotion runs (or failed): it is not promoted a second time.
+    promoting: boolean
 }
 
 /** The covered loads of one collection, by the exact options object that core gives back to `unloadSubset`. */
 export class CoveredLoads {
     private readonly loans = new Map<LoadSubsetOptions, Loan>()
+    private readonly unwatch: () => void
 
-    constructor(private readonly hooks: CoverHooks) {}
+    constructor(private readonly hooks: CoverHooks) {
+        this.unwatch = hooks.registry.watchCovers(hooks.address, () => this.retry())
+    }
 
     /**
      * Covers a load when a live node of the connection holds every row that it can select: takes one reference on
@@ -66,10 +71,34 @@ export class CoveredLoads {
 
     /** The collection's sync ends: every reference goes back, and no load is promoted. */
     clear() {
+        this.unwatch()
         const loans = [...this.loans.values()]
         this.loans.clear()
         for (const loan of loans) {
             loan.giveBack()
+        }
+    }
+
+    // A load whose promotion failed holds its old reference (stale rows) with the error in the health. When a live
+    // node covers it again, it borrows from that node: the old reference goes back and the error clears.
+    // A collection that a hot reload replaced: its covered loads lose their cover (the nodes file into the new
+    // collection), each is promoted to a subscription into this collection's own store.
+    private retry() {
+        if (this.hooks.retired()) {
+            for (const loan of [...this.loans.values()]) {
+                this.lost(loan)
+            }
+            return
+        }
+        for (const loan of [...this.loans.values()]) {
+            const failure = loan.failure
+            if (failure === null || this.loans.get(loan.options) !== loan) {
+                continue
+            }
+            if (this.borrow(loan.options, loan.cover)) {
+                loan.giveBack()
+                this.hooks.reportHealthy(failure)
+            }
         }
     }
 
@@ -81,7 +110,7 @@ export class CoveredLoads {
         if (node === null) {
             return false
         }
-        const loan: Loan = { options, cover, giveBack: () => {}, failure: null }
+        const loan: Loan = { options, cover, giveBack: () => {}, failure: null, promoting: false }
         const giveBack = this.hooks.registry.borrow(node, { cover, lost: () => this.lost(loan) })
         if (giveBack === null) {
             return false
@@ -93,9 +122,10 @@ export class CoveredLoads {
 
     // The node does not cover the load any more. Another live node can; else the load gets its own subscription.
     private lost(loan: Loan) {
-        if (this.loans.get(loan.options) !== loan) {
+        if (this.loans.get(loan.options) !== loan || loan.promoting) {
             return
         }
+        loan.promoting = true
         if (this.borrow(loan.options, loan.cover)) {
             loan.giveBack()
             return
