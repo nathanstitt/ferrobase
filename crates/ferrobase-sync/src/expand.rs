@@ -779,17 +779,31 @@ impl Expansion {
 
 #[cfg(test)]
 mod tests {
+    use ferrobase_data::test_id;
+
     use super::*;
+
+    /// The id of a short name: `test_id` of it.
+    fn id(name: &str) -> RowId {
+        RowId::from(test_id(name).as_str())
+    }
+
+    /// The name that `test_id` made `id` of.
+    fn name_of(id: &str) -> String {
+        let bytes: Vec<u8> =
+            (1..id.len() - 1).step_by(2).map(|at| u8::from_str_radix(&id[at..at + 2], 16).unwrap()).take_while(|byte| *byte != 0).collect();
+        String::from_utf8(bytes).unwrap()
+    }
 
     /// `notes/notes` (`author` to `notes/authors`) and `notes/comments` (`note` to `notes/notes`, indexed).
     fn schema() -> Schema {
-        let json = r#"{"formatVersion":2,"collections":{
-            "authors":{"fields":{"name":{"type":"text","required":false}},"indexes":[],"rules":{"read":{"and":[]},"create":null,"update":null,"delete":null}},
+        let json = r#"{"formatVersion":3,"collections":{
+            "authors":{"fields":{"name":{"type":"text","required":false}},"indexes":[],"rules":{"read":{},"create":null,"update":null,"delete":null}},
             "notes":{"fields":{"author":{"type":"relation","target":"authors","onDelete":"setNull","required":false}},"indexes":[],
-                     "rules":{"read":{"and":[]},"create":null,"update":null,"delete":null}},
+                     "rules":{"read":{},"create":null,"update":null,"delete":null}},
             "comments":{"fields":{"note":{"type":"relation","target":"notes","onDelete":"cascade","required":false},
                                   "author":{"type":"relation","target":"authors","onDelete":"setNull","required":false}},
-                        "indexes":[{"fields":["note"],"unique":false}],"rules":{"read":{"and":[]},"create":null,"update":null,"delete":null}}}}"#;
+                        "indexes":[{"fields":["note"],"unique":false}],"rules":{"read":{},"create":null,"update":null,"delete":null}}}}"#;
         Schema::from_compiled(&ferrobase_data::PackageName::parse("notes").unwrap(), json).unwrap()
     }
 
@@ -797,9 +811,11 @@ mod tests {
         CollectionName::parse(&format!("notes/{short}")).unwrap()
     }
 
+    /// A row of the cells; the value of `id` and of each link field (`author`, `note`) is the `test_id` of its name.
     fn row(cells: &[(&str, Option<&str>)]) -> Row {
+        let cell = |key: &str, value: &str| if matches!(key, "id" | "author" | "note") { test_id(value) } else { value.to_string() };
         let mut row: Row =
-            cells.iter().map(|(key, value)| (key.to_string(), value.map_or(Value::Null, |value| Value::Text(value.into())))).collect();
+            cells.iter().map(|(key, value)| (key.to_string(), value.map_or(Value::Null, |value| Value::Text(cell(key, value))))).collect();
         row.insert("_version".into(), Value::Int(1));
         row
     }
@@ -810,32 +826,30 @@ mod tests {
     }
 
     fn ids(set: impl IntoIterator<Item = RowId>) -> Vec<String> {
-        set.into_iter().map(String::from).collect()
+        set.into_iter().map(|id| name_of(id.as_str())).collect()
     }
 
     fn links(values: &[Option<&str>]) -> Option<Links> {
-        Some(values.iter().map(|value| value.map(RowId::from)).collect())
+        Some(values.iter().map(|value| value.map(id)).collect())
     }
 
     #[test]
     fn a_key_leaves_with_its_last_parent_and_a_key_that_leaves_and_comes_back_in_one_commit_is_neither() {
-        let mut keys: BTreeMap<RowId, usize> = [("a".into(), 2), ("b".into(), 1)].into();
+        let mut keys: BTreeMap<RowId, usize> = [(id("a"), 2), (id("b"), 1)].into();
         // One of the two parents of `a` leaves; `b`'s only parent moves to `c`.
-        let changes: Changes =
-            [("n1".into(), (links(&[Some("a")]), None)), ("n2".into(), (links(&[Some("b")]), links(&[Some("c")])))].into();
+        let changes: Changes = [(id("n1"), (links(&[Some("a")]), None)), (id("n2"), (links(&[Some("b")]), links(&[Some("c")])))].into();
         let (added, removed) = count_keys(&mut keys, &changes, 0).unwrap();
         assert_eq!((ids(added), ids(removed)), (vec!["c".to_string()], vec!["b".to_string()]));
-        assert_eq!(keys, [("a".into(), 1), ("c".into(), 1)].into());
+        assert_eq!(keys, [(id("a"), 1), (id("c"), 1)].into());
         // `a` goes to 0 by one parent and back to 1 by another: it stays held, so it is neither.
-        let changes: Changes = [("n1".into(), (links(&[Some("a")]), links(&[None]))), ("n3".into(), (None, links(&[Some("a")])))].into();
+        let changes: Changes = [(id("n1"), (links(&[Some("a")]), links(&[None]))), (id("n3"), (None, links(&[Some("a")])))].into();
         let (added, removed) = count_keys(&mut keys, &changes, 0).unwrap();
         assert!(added.is_empty() && removed.is_empty(), "{added:?} {removed:?}");
         // A key that comes and goes in one commit is neither too.
-        let changes: Changes =
-            [("n4".into(), (None, links(&[Some("d")]))), ("n5".into(), (links(&[Some("c")]), links(&[Some("c")])))].into();
+        let changes: Changes = [(id("n4"), (None, links(&[Some("d")]))), (id("n5"), (links(&[Some("c")]), links(&[Some("c")])))].into();
         let (added, _) = count_keys(&mut keys, &changes, 0).unwrap();
         assert_eq!(ids(added), ["d"]);
-        let changes: Changes = [("n4".into(), (links(&[Some("d")]), None))].into();
+        let changes: Changes = [(id("n4"), (links(&[Some("d")]), None))].into();
         let (added, removed) = count_keys(&mut keys, &changes, 0).unwrap();
         assert_eq!((ids(added), ids(removed)), (vec![], vec!["d".to_string()]));
     }
@@ -844,8 +858,8 @@ mod tests {
     /// server's state: `storage`, never a silent skip.
     #[test]
     fn a_key_that_the_node_does_not_count_is_an_internal_error() {
-        let mut keys: BTreeMap<RowId, usize> = [("a".into(), 1)].into();
-        let changes: Changes = [("n1".into(), (links(&[Some("b")]), links(&[Some("a")])))].into();
+        let mut keys: BTreeMap<RowId, usize> = [(id("a"), 1)].into();
+        let changes: Changes = [(id("n1"), (links(&[Some("b")]), links(&[Some("a")])))].into();
         let failure = count_keys(&mut keys, &changes, 0).unwrap_err();
         assert!(matches!(failure, QueryError::Internal(_)), "{failure:?}");
         assert_eq!(failure.code(), "storage");
@@ -875,20 +889,20 @@ mod tests {
             NodeRows { rows: vec![row(&[("id", Some("a")), ("name", None)])], capped: vec![] },
             NodeRows {
                 rows: vec![comment("c1", "n1", Some("b")), comment("c2", "n1", Some("b")), comment("c3", "n2", None)],
-                capped: vec!["n1".into()],
+                capped: vec![id("n1")],
             },
             NodeRows { rows: vec![row(&[("id", Some("b")), ("name", None)])], capped: vec![] },
         ];
         let expansion = Expansion::from_snapshot(&schema, plan, &root, &nodes);
-        assert_eq!(expansion.root["n1"].links, vec![Some(RowId::from("a"))]);
-        assert_eq!(expansion.nodes[0].keys, [("a".into(), 2)].into(), "two parents name a; the null of n3 is no key");
-        assert_eq!(expansion.nodes[1].children["n1"], ["c1".into(), "c2".into()].into());
-        assert_eq!(expansion.nodes[1].members["c3"].parent, Some("n2".into()));
-        assert_eq!(expansion.nodes[1].capped, ["n1".into()].into());
-        assert_eq!(expansion.nodes[2].keys, [("b".into(), 2)].into());
+        assert_eq!(expansion.root[&id("n1")].links, vec![Some(id("a"))]);
+        assert_eq!(expansion.nodes[0].keys, [(id("a"), 2)].into(), "two parents name a; the null of n3 is no key");
+        assert_eq!(expansion.nodes[1].children[&id("n1")], [id("c1"), id("c2")].into());
+        assert_eq!(expansion.nodes[1].members[&id("c3")].parent, Some(id("n2")));
+        assert_eq!(expansion.nodes[1].capped, [id("n1")].into());
+        assert_eq!(expansion.nodes[2].keys, [(id("b"), 2)].into());
         assert_eq!(expansion.rows(), 3 + 1 + 3 + 1);
         let print = fingerprint(&schema.collections[&name("authors")], &nodes[0].rows[0]);
-        assert_eq!(expansion.nodes[0].members["a"].fingerprint, print);
+        assert_eq!(expansion.nodes[0].members[&id("a")].fingerprint, print);
     }
 
     #[test]
@@ -900,13 +914,13 @@ mod tests {
             &[row(&[("id", Some("n1")), ("author", Some("a"))])],
             &[NodeRows { rows: vec![], capped: vec![] }],
         );
-        let change = |event, row: Option<Row>, id: Option<&str>| ServerMessage::Change {
+        let change = |event, row: Option<Row>, key: Option<&str>| ServerMessage::Change {
             sub: "s".into(),
             seq: 2,
             path: None,
             event,
             row,
-            id: id.map(RowId::from),
+            id: key.map(id),
         };
         let own = [
             change(Event::Update, Some(row(&[("id", Some("n1")), ("author", Some("a"))])), None),
@@ -915,7 +929,7 @@ mod tests {
             change(Event::Delete, None, Some("unknown")),
         ];
         let changes = expansion.follow_root(&own);
-        assert_eq!(changes, [("n1".into(), (links(&[Some("a")]), None)), ("n2".into(), (None, links(&[Some("b")])))].into());
+        assert_eq!(changes, [(id("n1"), (links(&[Some("a")]), None)), (id("n2"), (None, links(&[Some("b")])))].into());
         assert_eq!(ids(expansion.root.keys().cloned()), ["n2"]);
     }
 
@@ -938,15 +952,14 @@ mod tests {
         let comment = |id: &str, note: &str, author: &str| row(&[("id", Some(id)), ("note", Some(note)), ("author", Some(author))]);
         let mut state = NodeState::default();
         let mut out = Vec::new();
-        let place = |row: Row, parent: &str| Some((row, Some(RowId::from(parent))));
-        let target: Target =
-            [("c1".into(), place(comment("c1", "n1", "a"), "n1")), ("c2".into(), place(comment("c2", "n1", "b"), "n1"))].into();
+        let place = |row: Row, parent: &str| Some((row, Some(id(parent))));
+        let target: Target = [(id("c1"), place(comment("c1", "n1", "a"), "n1")), (id("c2"), place(comment("c2", "n1", "b"), "n1"))].into();
         let changes = apply(&mut state, &step, target, &mut out);
         assert_eq!(changes.len(), 2);
-        assert_eq!(state.children["n1"].len(), 2);
+        assert_eq!(state.children[&id("n1")].len(), 2);
         // The same row: no frame and no change. c1 moves to n2 (an update); c2 is gone (a delete).
         out.clear();
-        let target: Target = [("c1".into(), place(comment("c1", "n2", "a"), "n2")), ("c2".into(), None), ("c9".into(), None)].into();
+        let target: Target = [(id("c1"), place(comment("c1", "n2", "a"), "n2")), (id("c2"), None), (id("c9"), None)].into();
         let changes = apply(&mut state, &step, target, &mut out);
         let events: Vec<(Event, Option<&RowId>)> = out
             .iter()
@@ -955,11 +968,11 @@ mod tests {
                 other => panic!("{other:?}"),
             })
             .collect();
-        assert_eq!(events, [(Event::Update, None), (Event::Delete, Some(&RowId::from("c2")))]);
-        assert_eq!(changes, [("c2".into(), (links(&[Some("b")]), None))].into(), "c1's links did not change");
-        assert_eq!(state.children, [("n2".into(), ["c1".into()].into())].into(), "n1 has no member left");
+        assert_eq!(events, [(Event::Update, None), (Event::Delete, Some(&id("c2")))]);
+        assert_eq!(changes, [(id("c2"), (links(&[Some("b")]), None))].into(), "c1's links did not change");
+        assert_eq!(state.children, [(id("n2"), [id("c1")].into())].into(), "n1 has no member left");
         out.clear();
-        let unchanged: Target = [("c1".into(), place(comment("c1", "n2", "a"), "n2"))].into();
+        let unchanged: Target = [(id("c1"), place(comment("c1", "n2", "a"), "n2"))].into();
         assert!(apply(&mut state, &step, unchanged, &mut out).is_empty());
         assert!(out.is_empty());
     }
@@ -973,13 +986,15 @@ mod tests {
         let schema = schema();
         let plan = plan(&["author", "comments_via_note", "comments_via_note.author"]);
         let count = MAX_SNAPSHOT_ROWS;
-        let id = |prefix: &str, index: usize| format!("{prefix}{index:015}");
-        let root: Vec<Row> = (0..count).map(|index| row(&[("id", Some(&id("n", index))), ("author", Some(&id("a", index)))])).collect();
-        let authors =
-            NodeRows { rows: (0..count).map(|index| row(&[("id", Some(&id("a", index))), ("name", Some("x"))])).collect(), capped: vec![] };
+        let key = |prefix: &str, index: usize| format!("{prefix}{index:05}");
+        let root: Vec<Row> = (0..count).map(|index| row(&[("id", Some(&key("n", index))), ("author", Some(&key("a", index)))])).collect();
+        let authors = NodeRows {
+            rows: (0..count).map(|index| row(&[("id", Some(&key("a", index))), ("name", Some("x"))])).collect(),
+            capped: vec![],
+        };
         let comments = NodeRows {
             rows: (0..count)
-                .map(|index| row(&[("id", Some(&id("c", index))), ("note", Some(&id("n", index))), ("author", Some(&id("a", index)))]))
+                .map(|index| row(&[("id", Some(&key("c", index))), ("note", Some(&key("n", index))), ("author", Some(&key("a", index)))]))
                 .collect(),
             capped: vec![],
         };

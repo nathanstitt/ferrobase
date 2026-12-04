@@ -710,7 +710,8 @@ mod tests {
             r#"{"t":"writeResult","id":"w1","ok":false,"error":{"code":"rule_denied","message":"no"}}"#
         );
         let n1 = test_id("n1");
-        let delete = ServerMessage::Change { sub: "s1".into(), seq: 3, path: None, event: Event::Delete, row: None, id: Some(n1.clone().into()) };
+        let delete =
+            ServerMessage::Change { sub: "s1".into(), seq: 3, path: None, event: Event::Delete, row: None, id: Some(n1.clone().into()) };
         assert_eq!(serde_json::to_string(&delete).unwrap(), format!(r#"{{"t":"change","sub":"s1","seq":3,"event":"delete","id":"{n1}"}}"#));
     }
 

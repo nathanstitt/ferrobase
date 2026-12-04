@@ -54,8 +54,8 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use ferrobase_data::{CollectionName, Extent, Hooks, HooksFactory, MAX_SNAPSHOT_ROWS, NoHooks, Scalar, User};
-use ferrobase_sync::test_support::{Client, ExpandModel, TEST_SCHEMA_VERSION, TestServer, start_with_back_relation_rows};
+use ferrobase_data::{CollectionName, Extent, Hooks, HooksFactory, MAX_SNAPSHOT_ROWS, NoHooks, Scalar, User, test_id};
+use ferrobase_sync::test_support::{Client, ExpandModel, TEST_SCHEMA_VERSION, TestServer, name_of, start_with_back_relation_rows};
 use proptest::{
     prelude::*,
     test_runner::{Config, FileFailurePersistence, TestCaseError, TestError, TestRunner},
@@ -63,19 +63,19 @@ use proptest::{
 use serde_json::{Value, json};
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 2,
+    "formatVersion": 3,
     "collections": {
         "authors": {
             "fields": {
                 "name": { "type": "text", "required": false },
                 "user": { "type": "text", "required": true },
                 "private": { "type": "bool", "required": true },
-                "secret": { "type": "text", "required": false, "read": { "eq": [{ "field": "user" }, { "user": "id" }] } }
+                "secret": { "type": "text", "required": false, "read": { "user": { "_eq": { "_user": "id" } } } }
             },
             "indexes": [],
             "rules": {
-                "read": { "or": [{ "eq": [{ "field": "private" }, { "value": false }] }, { "eq": [{ "field": "user" }, { "user": "id" }] }] },
-                "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] }
+                "read": { "_or": [{ "private": { "_eq": false } }, { "user": { "_eq": { "_user": "id" } } }] },
+                "create": {}, "update": {}, "delete": {}
             }
         },
         "notes": {
@@ -90,8 +90,8 @@ const SCHEMA: &str = r#"{
             },
             "indexes": [{ "fields": ["author"], "unique": false }, { "fields": ["parent"], "unique": false }],
             "rules": {
-                "read": { "or": [{ "eq": [{ "field": "private" }, { "value": false }] }, { "eq": [{ "field": "owner" }, { "user": "id" }] }] },
-                "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] }
+                "read": { "_or": [{ "private": { "_eq": false } }, { "owner": { "_eq": { "_user": "id" } } }] },
+                "create": {}, "update": {}, "delete": {}
             }
         },
         "comments": {
@@ -104,21 +104,21 @@ const SCHEMA: &str = r#"{
             },
             "indexes": [{ "fields": ["note"], "unique": false }, { "fields": ["author"], "unique": false }],
             "rules": {
-                "read": { "or": [{ "eq": [{ "field": "private" }, { "value": false }] }, { "eq": [{ "field": "owner" }, { "user": "id" }] }] },
-                "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] }
+                "read": { "_or": [{ "private": { "_eq": false } }, { "owner": { "_eq": { "_user": "id" } } }] },
+                "create": {}, "update": {}, "delete": {}
             }
         },
         "members": {
             "fields": { "project": { "type": "text", "required": true }, "user": { "type": "text", "required": true } },
             "indexes": [],
-            "rules": { "read": { "eq": [{ "field": "user" }, { "user": "id" }] }, "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] } }
+            "rules": { "read": { "user": { "_eq": { "_user": "id" } } }, "create": {}, "update": {}, "delete": {} }
         },
         "labels": {
             "fields": { "project": { "type": "text", "required": true }, "name": { "type": "text", "required": false } },
             "indexes": [],
             "rules": {
-                "read": { "exists": { "collection": "members", "where": [[{ "other": "project" }, { "field": "project" }], [{ "other": "user" }, { "user": "id" }]] } },
-                "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] }
+                "read": { "_exists": { "_collection": "members", "_on": { "project": { "_field": "project" }, "user": { "_user": "id" } } } },
+                "create": {}, "update": {}, "delete": {}
             }
         },
         "tasks": {
@@ -129,8 +129,8 @@ const SCHEMA: &str = r#"{
             },
             "indexes": [{ "fields": ["note"], "unique": false }],
             "rules": {
-                "read": { "exists": { "collection": "members", "where": [[{ "other": "project" }, { "field": "project" }], [{ "other": "user" }, { "user": "id" }]] } },
-                "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] }
+                "read": { "_exists": { "_collection": "members", "_on": { "project": { "_field": "project" }, "user": { "_user": "id" } } } },
+                "create": {}, "update": {}, "delete": {}
             }
         }
     }
@@ -388,27 +388,32 @@ fn member_link_op() -> impl Strategy<Value = Op> {
 // ---- The ids and the JSON of the writes ----
 
 fn note_id(index: usize) -> String {
-    format!("n{index}")
+    test_id(&format!("n{index}"))
 }
 
 fn author_id(index: usize) -> String {
-    format!("a{index}")
+    test_id(&format!("a{index}"))
 }
 
 fn comment_id(index: usize) -> String {
-    format!("c{index}")
+    test_id(&format!("c{index}"))
 }
 
 fn task_id(index: usize) -> String {
-    format!("t{index}")
+    test_id(&format!("t{index}"))
 }
 
 fn label_id(index: usize) -> String {
-    format!("l{index}")
+    test_id(&format!("l{index}"))
 }
 
 fn member_id(project: usize, user: usize) -> String {
-    format!("m{project}{user}")
+    test_id(&format!("m{project}{user}"))
+}
+
+/// The id of the user `USERS[index]`.
+fn user_id(index: usize) -> String {
+    test_id(USERS[index])
 }
 
 fn optional(value: Option<usize>, id: impl FnOnce(usize) -> String) -> Value {
@@ -422,14 +427,14 @@ fn op_json(op: &Op) -> Value {
     match op {
         Op::NoteInsert { note, title, rank, owner, private, author, parent, label } => insert(
             NOTES,
-            json!({"id": note_id(*note), "title": TITLES[*title], "rank": rank, "owner": USERS[*owner], "private": private,
+            json!({"id": note_id(*note), "title": TITLES[*title], "rank": rank, "owner": user_id(*owner), "private": private,
                    "author": author_id(*author), "parent": optional(*parent, note_id), "label": optional(*label, label_id)}),
         ),
         Op::NoteSet { note, set } => {
             let set = match set {
                 NoteSet::Title(title) => json!({"title": TITLES[*title]}),
                 NoteSet::Rank(rank) => json!({"rank": rank}),
-                NoteSet::Owner(owner) => json!({"owner": USERS[*owner]}),
+                NoteSet::Owner(owner) => json!({"owner": user_id(*owner)}),
                 NoteSet::Private(private) => json!({"private": private}),
                 NoteSet::Author(author) => json!({"author": author_id(*author)}),
                 NoteSet::Parent(parent) => json!({"parent": optional(*parent, note_id)}),
@@ -440,7 +445,7 @@ fn op_json(op: &Op) -> Value {
         Op::NoteDelete { note } => delete(NOTES, note_id(*note)),
         Op::AuthorInsert { author, user, private, secret } => insert(
             AUTHORS,
-            json!({"id": author_id(*author), "name": NAMES[0], "user": USERS[*user], "private": private,
+            json!({"id": author_id(*author), "name": NAMES[0], "user": user_id(*user), "private": private,
                    "secret": secret.map_or(Value::Null, |secret| json!(SECRETS[secret]))}),
         ),
         Op::AuthorSet { author, set } => {
@@ -448,7 +453,7 @@ fn op_json(op: &Op) -> Value {
                 AuthorSet::Name(name) => json!({"name": NAMES[*name]}),
                 AuthorSet::Private(private) => json!({"private": private}),
                 AuthorSet::Secret(secret) => json!({"secret": secret.map_or(Value::Null, |secret| json!(SECRETS[secret]))}),
-                AuthorSet::User(user) => json!({"user": USERS[*user]}),
+                AuthorSet::User(user) => json!({"user": user_id(*user)}),
             };
             update(AUTHORS, author_id(*author), set)
         }
@@ -456,14 +461,14 @@ fn op_json(op: &Op) -> Value {
         Op::CommentInsert { comment, note, author, owner, private } => insert(
             COMMENTS,
             json!({"id": comment_id(*comment), "note": optional(*note, note_id), "author": optional(*author, author_id),
-                   "owner": USERS[*owner], "private": private, "body": "b"}),
+                   "owner": user_id(*owner), "private": private, "body": "b"}),
         ),
         Op::CommentSet { comment, set } => {
             let set = match set {
                 CommentSet::Note(note) => json!({"note": optional(*note, note_id)}),
                 CommentSet::Author(author) => json!({"author": optional(*author, author_id)}),
                 CommentSet::Private(private) => json!({"private": private}),
-                CommentSet::Owner(owner) => json!({"owner": USERS[*owner]}),
+                CommentSet::Owner(owner) => json!({"owner": user_id(*owner)}),
             };
             update(COMMENTS, comment_id(*comment), set)
         }
@@ -478,7 +483,7 @@ fn op_json(op: &Op) -> Value {
         Op::LabelProject { label, project } => update(LABELS, label_id(*label), json!({"project": PROJECTS[*project]})),
         Op::LabelDelete { label } => delete(LABELS, label_id(*label)),
         Op::MemberInsert { project, user } => {
-            insert(MEMBERS, json!({"id": member_id(*project, *user), "project": PROJECTS[*project], "user": USERS[*user]}))
+            insert(MEMBERS, json!({"id": member_id(*project, *user), "project": PROJECTS[*project], "user": user_id(*user)}))
         }
         Op::MemberDelete { project, user } => delete(MEMBERS, member_id(*project, *user)),
     }
@@ -545,16 +550,21 @@ fn ids(server: &TestServer, sql: &'static str, parameter: Option<String>) -> Vec
 }
 
 fn stored(server: &TestServer) -> Stored {
-    let indexes = |sql: &'static str| -> Vec<usize> { ids(server, sql, None).iter().map(|id| id[1..].parse().unwrap()).collect() };
+    // Each id is the `test_id` of a name of one letter and the index ("n3"); the flood's notes and its author
+    // have other names and are not counted.
+    let names = |sql: &'static str| -> Vec<String> { ids(server, sql, None).iter().map(|id| name_of(id)).collect() };
+    let indexes = |sql: &'static str, letter: char| -> Vec<usize> {
+        names(sql).iter().filter(|name| name.len() == 2).filter_map(|name| name.strip_prefix(letter)?.parse().ok()).collect()
+    };
     Stored {
-        notes: indexes("SELECT id FROM notes_notes WHERE id GLOB 'n[0-9]' ORDER BY id"),
-        authors: indexes("SELECT id FROM notes_authors WHERE id GLOB 'a[0-9]' ORDER BY id"),
-        comments: indexes("SELECT id FROM notes_comments ORDER BY id"),
-        tasks: indexes("SELECT id FROM notes_tasks ORDER BY id"),
-        labels: indexes("SELECT id FROM notes_labels ORDER BY id"),
-        members: ids(server, "SELECT id FROM notes_members ORDER BY id", None)
+        notes: indexes("SELECT id FROM notes_notes ORDER BY id", 'n'),
+        authors: indexes("SELECT id FROM notes_authors ORDER BY id", 'a'),
+        comments: indexes("SELECT id FROM notes_comments ORDER BY id", 'c'),
+        tasks: indexes("SELECT id FROM notes_tasks ORDER BY id", 't'),
+        labels: indexes("SELECT id FROM notes_labels ORDER BY id", 'l'),
+        members: names("SELECT id FROM notes_members ORDER BY id")
             .iter()
-            .map(|id| (id[1..2].parse().unwrap(), id[2..3].parse().unwrap()))
+            .map(|name| (name[1..2].parse().unwrap(), name[2..3].parse().unwrap()))
             .collect(),
     }
 }
@@ -749,11 +759,11 @@ fn sub_kind() -> impl Strategy<Value = SubKind> {
 fn filter_json(index: usize) -> Value {
     match index {
         0 => Value::Null,
-        1 => json!({"eq": [{"field": "private"}, {"value": false}]}),
-        2 => json!({"gte": [{"field": "rank"}, {"value": 0}]}),
-        3 => json!({"in": [{"field": "title"}, [{"value": "a"}, {"value": "b"}]]}),
-        4 => json!({"eq": [{"field": "owner"}, {"value": "bob"}]}),
-        _ => json!({"eq": [{"field": "author"}, {"value": "a0"}]}),
+        1 => json!({"private": {"_eq": false}}),
+        2 => json!({"rank": {"_gte": 0}}),
+        3 => json!({"title": {"_in": ["a", "b"]}}),
+        4 => json!({"owner": {"_eq": user_id(1)}}),
+        _ => json!({"author": {"_eq": author_id(0)}}),
     }
 }
 
@@ -1046,7 +1056,7 @@ impl Run<'_> {
                 })
                 .collect()
         };
-        let writer = User { id: USERS[user].into(), role: "member".into() };
+        let writer = User { id: user_id(user).into(), role: "member".into() };
         let made = self.server().write_as(&writer, Value::Array(ops.iter().map(op_json).collect())).is_ok();
         if made {
             add(&self.counts.commits);
@@ -1350,9 +1360,9 @@ impl Run<'_> {
     /// passes `MAX_SNAPSHOT_ROWS`.
     fn flood(&mut self) {
         let rows: Vec<Value> = (0..FLOOD_ROWS)
-            .map(|index| json!({"op": "insert", "collection": NOTES, "row": {"id": format!("f{index:05}"), "title": "z", "owner": "alice", "private": true, "author": FLOOD_AUTHOR}}))
+            .map(|index| json!({"op": "insert", "collection": NOTES, "row": {"id": test_id(&format!("f{index:05}")), "title": "z", "owner": test_id("alice"), "private": true, "author": test_id(FLOOD_AUTHOR)}}))
             .collect();
-        let alice = User { id: "alice".into(), role: "member".into() };
+        let alice = User { id: test_id("alice").into(), role: "member".into() };
         self.server().write_as(&alice, Value::Array(rows)).unwrap();
         add(&self.counts.commits);
     }
@@ -1441,7 +1451,7 @@ impl Run<'_> {
                     let children = |run: &Self| -> Vec<usize> {
                         ids(run.server(), "SELECT id FROM notes_comments WHERE note = ?1 ORDER BY id", Some(note_id(note)))
                             .iter()
-                            .map(|id| id[1..].parse().unwrap())
+                            .map(|id| name_of(id)[1..].parse().unwrap())
                             .collect()
                     };
                     for (seed, set) in updates {
@@ -1504,7 +1514,7 @@ fn no_hooks() -> HooksFactory {
 
 async fn run(case: Case, counts: &Counts, defect: Defect) {
     let server = start_with_back_relation_rows(SCHEMA, no_hooks(), CAP).await;
-    server.add_users(&["carol".to_string()]);
+    server.add_users(&[test_id("carol")]);
     let root = CollectionName::parse(NOTES).unwrap();
     let conns = case
         .connections
@@ -1522,7 +1532,7 @@ async fn run(case: Case, counts: &Counts, defect: Defect) {
                 })
                 .collect();
             Conn {
-                user: User { id: USERS[index].into(), role: "member".into() },
+                user: User { id: user_id(index).into(), role: "member".into() },
                 client: None,
                 subs,
                 models: BTreeMap::new(),
@@ -1542,9 +1552,9 @@ async fn run(case: Case, counts: &Counts, defect: Defect) {
         .collect();
     let mut run = Run { server: Some(server), conns, counts, defect };
     // The authors and labels first, and the flood's author, so that notes can name them.
-    let alice = User { id: "alice".into(), role: "member".into() };
+    let alice = User { id: test_id("alice").into(), role: "member".into() };
     run.server()
-        .write_as(&alice, json!([{"op": "insert", "collection": AUTHORS, "row": {"id": FLOOD_AUTHOR, "user": "alice", "private": true}}]))
+        .write_as(&alice, json!([{"op": "insert", "collection": AUTHORS, "row": {"id": test_id(FLOOD_AUTHOR), "user": test_id("alice"), "private": true}}]))
         .unwrap();
     let mut first: Vec<Op> =
         (0..AUTHOR_IDS).map(|author| Op::AuthorInsert { author, user: author, private: author == 2, secret: Some(0) }).collect();
@@ -1898,11 +1908,11 @@ async fn next_until_commit(client: &mut Client, model: &mut ExpandModel, seq: u6
 }
 
 fn note_row(id: &str, author: &str) -> Value {
-    json!({"op": "insert", "collection": NOTES, "row": {"id": id, "title": "a", "owner": "alice", "private": false, "author": author}})
+    json!({"op": "insert", "collection": NOTES, "row": {"id": test_id(id), "title": "a", "owner": test_id("alice"), "private": false, "author": test_id(author)}})
 }
 
 fn author_row(id: &str, name: &str) -> Value {
-    json!({"op": "insert", "collection": AUTHORS, "row": {"id": id, "name": name, "user": "alice", "private": false}})
+    json!({"op": "insert", "collection": AUTHORS, "row": {"id": test_id(id), "name": name, "user": test_id("alice"), "private": false}})
 }
 
 /// A1: node queries that read ahead of their commit. The feed permits are held, so the connection handles
@@ -1911,9 +1921,9 @@ fn author_row(id: &str, name: &str) -> Value {
 #[tokio::test]
 async fn node_queries_that_read_a_later_state_than_their_commit_settle_to_a_fresh_query() {
     let server = start_with_back_relation_rows(SCHEMA, no_hooks(), CAP).await;
-    let alice = User { id: "alice".into(), role: "member".into() };
+    let alice = User { id: test_id("alice").into(), role: "member".into() };
     server.write_as(&alice, json!([author_row("a0", "A"), author_row("ax", "X"), note_row("n1", "a0"), note_row("n2", "a0")])).unwrap();
-    let mut client = Client::connect(server.port, "alice").await;
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
     client.send(json!({"t": "sub", "id": "s", "collection": NOTES, "where": null, "expand": ["author", "comments_via_note"]})).await;
     let mut model = ExpandModel::default();
     let snapshot = client.next().await;
@@ -1924,10 +1934,10 @@ async fn node_queries_that_read_a_later_state_than_their_commit_settle_to_a_fres
     assert_eq!(model, fresh(&server));
     let before = server.hub.feed_counts().expand_queries;
     let permits = server.hub.hold_feed_permits().await;
-    let update = |id: &str, set: Value| json!([{"op": "update", "collection": NOTES, "id": id, "set": set}]);
-    server.write_as(&alice, update("n1", json!({"author": "ax"}))).unwrap();
-    server.write_as(&alice, json!([{"op": "update", "collection": AUTHORS, "id": "ax", "set": {"name": "X2"}}])).unwrap();
-    let last = server.write_as(&alice, update("n1", json!({"author": "a0"}))).unwrap();
+    let update = |id: &str, set: Value| json!([{"op": "update", "collection": NOTES, "id": test_id(id), "set": set}]);
+    server.write_as(&alice, update("n1", json!({"author": test_id("ax")}))).unwrap();
+    server.write_as(&alice, json!([{"op": "update", "collection": AUTHORS, "id": test_id("ax"), "set": {"name": "X2"}}])).unwrap();
+    let last = server.write_as(&alice, update("n1", json!({"author": test_id("a0")}))).unwrap();
     drop(permits);
     next_until_commit(&mut client, &mut model, last).await;
     assert_eq!(model, fresh(&server));
@@ -1940,14 +1950,14 @@ async fn node_queries_that_read_a_later_state_than_their_commit_settle_to_a_fres
 #[tokio::test]
 async fn a_cut_at_any_frame_of_a_commit_then_a_reconnect_snapshot_equals_a_fresh_query() {
     let server = start_with_back_relation_rows(SCHEMA, no_hooks(), CAP).await;
-    let alice = User { id: "alice".into(), role: "member".into() };
+    let alice = User { id: test_id("alice").into(), role: "member".into() };
     server.write_as(&alice, json!([author_row("a0", "A"), author_row("a1", "B"), note_row("n1", "a0")])).unwrap();
     let paths = ["author", "comments_via_note"];
     let sub = json!({"t": "sub", "id": "s", "collection": NOTES, "where": null, "expand": paths});
     let fresh = |server: &TestServer| ExpandModel::fresh(&server.database, &alice, NOTES, &Value::Null, None, &paths, CAP);
     let mut cuts = 0;
     for round in 0.. {
-        let mut client = Client::connect(server.port, "alice").await;
+        let mut client = Client::connect(server.port, &test_id("alice")).await;
         client.send(sub.clone()).await;
         let mut model = ExpandModel::default();
         model.apply("s", &client.next().await);
@@ -1955,9 +1965,12 @@ async fn a_cut_at_any_frame_of_a_commit_then_a_reconnect_snapshot_equals_a_fresh
         // One commit: n1 moves to the other author (node insert and delete), a comment comes (node insert), and
         // the root's update comes last.
         let author = if round % 2 == 0 { "a1" } else { "a0" };
-        let comment = json!({"op": "insert", "collection": COMMENTS, "row": {"id": format!("c{round}"), "note": "n1", "owner": "alice", "private": false}});
+        let comment = json!({"op": "insert", "collection": COMMENTS, "row": {"id": test_id(&format!("c{round}")), "note": test_id("n1"), "owner": test_id("alice"), "private": false}});
         let seq = server
-            .write_as(&alice, json!([{"op": "update", "collection": NOTES, "id": "n1", "set": {"author": author}}, comment]))
+            .write_as(
+                &alice,
+                json!([{"op": "update", "collection": NOTES, "id": test_id("n1"), "set": {"author": test_id(author)}}, comment]),
+            )
             .unwrap();
         let mut frames = Vec::new();
         for _ in 0..=round {
@@ -1980,7 +1993,7 @@ async fn a_cut_at_any_frame_of_a_commit_then_a_reconnect_snapshot_equals_a_fresh
         drop(client);
     }
     assert!(cuts >= 3, "cuts after a node frame, between node and root frames, and before the commit frame");
-    let mut client = Client::connect(server.port, "alice").await;
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
     client.send(sub).await;
     let mut model = ExpandModel::default();
     model.apply("s", &client.next().await);

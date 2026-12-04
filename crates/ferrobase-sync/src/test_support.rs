@@ -619,7 +619,7 @@ impl ExpandModel {
         cap: usize,
     ) -> Result<ExpandModel, QueryError> {
         let collection = CollectionName::parse(address).unwrap();
-        let filter: Option<Expr> = serde_json::from_value(filter.clone()).unwrap();
+        let filter = filter_of(filter);
         let paths: Vec<String> = paths.iter().map(ToString::to_string).collect();
         let plan = database.schema().expand_plan(&collection, &paths).unwrap();
         let order: Option<(Vec<OrderTerm>, Extent)> =

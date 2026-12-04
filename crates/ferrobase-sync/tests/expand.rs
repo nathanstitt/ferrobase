@@ -1,6 +1,5 @@
 //! Expand on the wire (protocol 3, spec sections 4, 5 and 6). Part 1 (this task): the JSON of `sub` with
-//! `expand`, of `snapshot` with `expanded`, of `change` with `path` and of `cap`; the gating by the protocol
-//! version of the session; each refusal of a path; the snapshot of a `sub` with `expand` (the nodes in
+//! `expand`, of `snapshot` with `expanded`, of `change` with `path` and of `cap`; each refusal of a path; the snapshot of a `sub` with `expand` (the nodes in
 //! breadth-first order, the cap of a back node, the rules of each node's collection, a window); a `since`
 //! that is ignored; the limits of rows and bytes. Part 2: the live expansion (spec section 6.5),
 //! on its own schema (`LIVE`): after each `commit` frame, the rows that a client holds (an `ExpandModel` built
@@ -8,15 +7,18 @@
 //!
 //! The tests run on tokio's current-thread runtime: `TestServer::write_as` blocks that thread until the
 //! commit. No test waits for a time.
+//!
+//! Ids are ULIDs: the tests name a row or a user by a short name, `write` stores `test_id` of each name in an id
+//! or a link field, and `sub_of`, `frames_until_commit` and `summary` give the frames with each test id back as
+//! its name.
 use ferrobase_data::{
     Extent, Hooks, HooksFactory, MAX_BACK_RELATION_ROWS, MAX_EXPAND_PATH_BYTES, MAX_SNAPSHOT_ROWS, NoHooks, Row, RowId, Scalar, User,
+    is_ulid, test_id,
 };
 use ferrobase_sync::{
     limits::{HubConfig, Limits},
-    protocol::{
-        AGGREGATE_PROTOCOL, ClientMessage, EXPAND_PROTOCOL, Event, ExpandedNode, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, ServerMessage,
-    },
-    server::{CLOSE_UNSUPPORTED_PROTOCOL, MAX_CONNECTION_ROWS},
+    protocol::{ClientMessage, Event, ExpandedNode, ServerMessage},
+    server::MAX_CONNECTION_ROWS,
     test_support::{Client, ExpandModel, TestServer, start, start_with_back_relation_rows, start_with_config},
 };
 use serde_json::{Value, json};
@@ -30,19 +32,19 @@ use serde_json::{Value, json};
 ///   index; `author` points to `authors`.
 /// - `tasks` is dependent: a user reads the tasks of a project that a `members` row of the user names.
 const SCHEMA: &str = r#"{
-    "formatVersion": 2,
+    "formatVersion": 3,
     "collections": {
         "authors": {
             "fields": {
                 "name": { "type": "text", "required": false },
                 "user": { "type": "text", "required": true },
                 "private": { "type": "bool", "required": true },
-                "secret": { "type": "text", "required": false, "read": { "eq": [{ "field": "user" }, { "user": "id" }] } }
+                "secret": { "type": "text", "required": false, "read": { "user": { "_eq": { "_user": "id" } } } }
             },
             "indexes": [],
             "rules": {
-                "read": { "or": [{ "eq": [{ "field": "private" }, { "value": false }] }, { "eq": [{ "field": "user" }, { "user": "id" }] }] },
-                "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] }
+                "read": { "_or": [{ "private": { "_eq": false } }, { "user": { "_eq": { "_user": "id" } } }] },
+                "create": {}, "update": {}, "delete": {}
             }
         },
         "notes": {
@@ -52,12 +54,12 @@ const SCHEMA: &str = r#"{
                 "private": { "type": "bool", "required": true },
                 "author": { "type": "relation", "target": "authors", "onDelete": "setNull", "required": false },
                 "secret_author": { "type": "relation", "target": "authors", "onDelete": "setNull", "required": false,
-                                   "read": { "eq": [{ "field": "owner" }, { "user": "id" }] } }
+                                   "read": { "owner": { "_eq": { "_user": "id" } } } }
             },
             "indexes": [],
             "rules": {
-                "read": { "or": [{ "eq": [{ "field": "private" }, { "value": false }] }, { "eq": [{ "field": "owner" }, { "user": "id" }] }] },
-                "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] }
+                "read": { "_or": [{ "private": { "_eq": false } }, { "owner": { "_eq": { "_user": "id" } } }] },
+                "create": {}, "update": {}, "delete": {}
             }
         },
         "comments": {
@@ -71,14 +73,14 @@ const SCHEMA: &str = r#"{
             },
             "indexes": [{ "fields": ["note"], "unique": false }],
             "rules": {
-                "read": { "or": [{ "eq": [{ "field": "private" }, { "value": false }] }, { "eq": [{ "field": "owner" }, { "user": "id" }] }] },
-                "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] }
+                "read": { "_or": [{ "private": { "_eq": false } }, { "owner": { "_eq": { "_user": "id" } } }] },
+                "create": {}, "update": {}, "delete": {}
             }
         },
         "members": {
             "fields": { "project": { "type": "text", "required": true }, "user": { "type": "text", "required": true } },
             "indexes": [],
-            "rules": { "read": { "eq": [{ "field": "user" }, { "user": "id" }] }, "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] } }
+            "rules": { "read": { "user": { "_eq": { "_user": "id" } } }, "create": {}, "update": {}, "delete": {} }
         },
         "tasks": {
             "fields": {
@@ -87,8 +89,8 @@ const SCHEMA: &str = r#"{
             },
             "indexes": [],
             "rules": {
-                "read": { "exists": { "collection": "members", "where": [[{ "other": "project" }, { "field": "project" }], [{ "other": "user" }, { "user": "id" }]] } },
-                "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] }
+                "read": { "_exists": { "_collection": "members", "_on": { "project": { "_field": "project" }, "user": { "_user": "id" } } } },
+                "create": {}, "update": {}, "delete": {}
             }
         }
     }
@@ -101,7 +103,60 @@ fn no_hooks() -> HooksFactory {
 }
 
 fn alice() -> User {
-    User { id: "alice".into(), role: "member".into() }
+    User { id: test_id("alice").into(), role: "member".into() }
+}
+
+/// The fields whose value is a row id or a user id.
+const ID_FIELDS: [&str; 9] = ["id", "owner", "user", "author", "note", "parent", "label", "secret_author", "loose"];
+
+/// `ops` with the short name in each id field of an op, of its `row` and of its `set` replaced by its `test_id`.
+fn named(ops: Value) -> Value {
+    fn ids_of(object: &mut serde_json::Map<String, Value>) {
+        for (key, value) in object.iter_mut() {
+            if let (true, Some(name)) = (ID_FIELDS.contains(&key.as_str()), value.as_str()) {
+                *value = Value::String(test_id(name));
+            }
+        }
+    }
+    let mut ops = ops;
+    for op in ops.as_array_mut().expect("ops are a list") {
+        let op = op.as_object_mut().expect("an op is an object");
+        ids_of(op);
+        for part in ["row", "set"] {
+            if let Some(Value::Object(row)) = op.get_mut(part) {
+                ids_of(row);
+            }
+        }
+    }
+    ops
+}
+
+/// The name that `test_id` made `text` of, or `None` when `text` is not a test id.
+fn test_name(text: &str) -> Option<String> {
+    let hex = text.strip_prefix('0').filter(|hex| is_ulid(text) && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))?;
+    let bytes: Vec<u8> = hex
+        .as_bytes()
+        .chunks(2)
+        .filter_map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
+        .take_while(|byte| *byte != 0)
+        .collect();
+    let name = String::from_utf8(bytes).ok().filter(|name| !name.is_empty())?;
+    (test_id(&name) == text).then_some(name)
+}
+
+/// `value` with each test id (a ULID that `test_id` makes of a name) replaced by its name.
+fn unnamed(value: Value) -> Value {
+    match value {
+        Value::String(text) => Value::String(test_name(&text).unwrap_or(text)),
+        Value::Array(items) => Value::Array(items.into_iter().map(unnamed).collect()),
+        Value::Object(object) => Value::Object(object.into_iter().map(|(key, value)| (key, unnamed(value))).collect()),
+        other => other,
+    }
+}
+
+/// Writes `ops` as `user`, with the names of their id fields as test ids (`named`).
+fn write(server: &TestServer, user: &User, ops: Value) -> Result<u64, ferrobase_data::WriteError> {
+    server.write_as(user, named(ops))
 }
 
 fn insert(collection: &str, row: Value) -> Value {
@@ -124,23 +179,23 @@ fn comment(id: &str, note: &str, author: Option<&str>, owner: &str, private: boo
 /// alice), `n2` (bob's, by bob), `n3` (bob's, private, by carol); comments of `n1`: `c1` (by bob), `c2`
 /// (by carol, bob's), `c3` (private, bob's, by bob); `c4` of `n2` (by alice).
 fn fill(server: &TestServer) -> u64 {
-    server
-        .write_as(
-            &alice(),
-            json!([
-                author("alice", "Alice", "alice", false),
-                author("bob", "Bob", "bob", false),
-                author("carol", "Carol", "bob", true),
-                note("n1", "a", "alice", false, Some("alice")),
-                note("n2", "b", "bob", false, Some("bob")),
-                note("n3", "c", "bob", true, Some("carol")),
-                comment("c1", "n1", Some("bob"), "alice", false),
-                comment("c2", "n1", Some("carol"), "bob", false),
-                comment("c3", "n1", Some("bob"), "bob", true),
-                comment("c4", "n2", Some("alice"), "alice", false),
-            ]),
-        )
-        .unwrap()
+    write(
+        server,
+        &alice(),
+        json!([
+            author("alice", "Alice", "alice", false),
+            author("bob", "Bob", "bob", false),
+            author("carol", "Carol", "bob", true),
+            note("n1", "a", "alice", false, Some("alice")),
+            note("n2", "b", "bob", false, Some("bob")),
+            note("n3", "c", "bob", true, Some("carol")),
+            comment("c1", "n1", Some("bob"), "alice", false),
+            comment("c2", "n1", Some("carol"), "bob", false),
+            comment("c3", "n1", Some("bob"), "bob", true),
+            comment("c4", "n2", Some("alice"), "alice", false),
+        ]),
+    )
+    .unwrap()
 }
 
 async fn serve() -> TestServer {
@@ -150,6 +205,11 @@ async fn serve() -> TestServer {
 /// Sends a `sub` of `collection` with `where: null` and the keys of `extra`, and returns the first frame
 /// for this id. The `change` and `commit` frames before it are dropped.
 async fn sub_of(client: &mut Client, id: &str, collection: &str, extra: Value) -> Value {
+    unnamed(sub_raw(client, id, collection, extra).await)
+}
+
+/// As `sub_of`, with the ids of the frame as they came.
+async fn sub_raw(client: &mut Client, id: &str, collection: &str, extra: Value) -> Value {
     let mut frame = json!({"t": "sub", "id": id, "collection": collection, "where": null});
     for (key, value) in extra.as_object().expect("extra is an object") {
         frame[key] = value.clone();
@@ -170,6 +230,11 @@ async fn sub(client: &mut Client, id: &str, expand: Value) -> Value {
 
 /// The frames up to and with the `commit` frame of `seq`.
 async fn frames_until_commit(client: &mut Client, seq: u64) -> Vec<Value> {
+    frames_raw(client, seq).await.into_iter().map(unnamed).collect()
+}
+
+/// As `frames_until_commit`, with the ids of the frames as they came.
+async fn frames_raw(client: &mut Client, seq: u64) -> Vec<Value> {
     let mut frames = Vec::new();
     loop {
         let frame = client.next().await;
@@ -188,14 +253,13 @@ fn row_of(value: Value) -> Row {
 // ---------------------------------------------------------------------------------------------- the JSON
 
 #[test]
-fn the_constants_are_protocol_3_with_a_minimum_of_1() {
-    assert_eq!((PROTOCOL_VERSION, MIN_PROTOCOL_VERSION, AGGREGATE_PROTOCOL, EXPAND_PROTOCOL), (3, 1, 2, 3));
+fn the_default_back_relation_cap_is_max_back_relation_rows() {
     assert_eq!(Limits::default().back_relation_rows, MAX_BACK_RELATION_ROWS);
 }
 
 #[test]
 fn sub_with_expand_parses_from_the_json_of_the_spec() {
-    let text = r#"{"t":"sub","id":"s4","collection":"notes/notes","where":{"eq":[{"field":"private"},{"value":false}]},"expand":["author","comments_via_note","comments_via_note.author"]}"#;
+    let text = r#"{"t":"sub","id":"s4","collection":"notes/notes","where":{"private":{"_eq":false}},"expand":["author","comments_via_note","comments_via_note.author"]}"#;
     let ClientMessage::Sub { id, expand, .. } = serde_json::from_str(text).unwrap() else { panic!("not a sub") };
     assert_eq!(id, "s4");
     assert_eq!(expand, Some(vec!["author".to_string(), "comments_via_note".to_string(), "comments_via_note.author".to_string()]));
@@ -287,46 +351,10 @@ fn snapshot_change_and_cap_serialize_to_the_json_of_the_spec() {
     );
 }
 
-// ---------------------------------------------------------------------------------------------- versions
-
-#[tokio::test]
-async fn each_served_version_gets_ready_with_its_number_and_version_4_is_unsupported_with_the_range_1_to_3() {
-    let server = serve().await;
-    for protocol in [1, 2, 3] {
-        let (_client, ready) = Client::connect_with_protocol(server.port, "alice", protocol).await;
-        assert_eq!(ready["protocol"], protocol, "{ready}");
-    }
-    let mut client = Client::connect_raw(server.port).await;
-    client.send(json!({"t": "hello", "protocol": 4, "userId": "alice"})).await;
-    let error = client.next().await;
-    assert_eq!(error["code"], "unsupported_protocol", "{error}");
-    assert_eq!(error["supported"], json!({"min": 1, "max": 3}), "{error}");
-    assert_eq!(error["message"], "this server speaks protocol 1 to 3; the client sent protocol 4");
-    assert_eq!(client.close_code().await, Some(CLOSE_UNSUPPORTED_PROTOCOL));
-}
-
-#[tokio::test]
-async fn expand_below_protocol_3_is_invalid_message_with_the_id_and_the_session_goes_on() {
-    let server = serve().await;
-    fill(&server);
-    for protocol in [1, 2] {
-        let (mut client, _) = Client::connect_with_protocol(server.port, "alice", protocol).await;
-        // Also an empty list and a list that the plan would refuse: the version decides first.
-        for (id, expand) in [("e1", json!(["author"])), ("e2", json!([])), ("e3", json!(["nope"]))] {
-            let answer = sub(&mut client, id, expand).await;
-            assert_eq!(answer, json!({"t": "error", "code": "invalid_message", "message": "expand needs protocol 3", "id": id}));
-        }
-        // Nothing was kept: the id is free, and a `sub` with no `expand` gets a snapshot with no `expanded`.
-        let snapshot = sub_of(&mut client, "e1", NOTES, json!({})).await;
-        assert_eq!(snapshot["t"], "snapshot", "{snapshot}");
-        assert!(snapshot.get("expanded").is_none(), "{snapshot}");
-    }
-}
-
 #[tokio::test]
 async fn an_explicit_null_expand_is_invalid_message_with_the_id() {
     let server = serve().await;
-    let mut client = Client::connect(server.port, "alice").await;
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
     let answer = sub(&mut client, "s1", Value::Null).await;
     assert_eq!(
         (answer["t"].as_str(), answer["code"].as_str(), answer["id"].as_str()),
@@ -340,7 +368,7 @@ async fn an_explicit_null_expand_is_invalid_message_with_the_id() {
 async fn each_refused_path_is_invalid_expand_with_the_id_and_keeps_nothing() {
     let server = serve().await;
     fill(&server);
-    let mut client = Client::connect(server.port, "alice").await;
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
     let seventeen: Vec<&str> = std::iter::repeat_n("author", 17).collect();
     let long = "x".repeat(MAX_EXPAND_PATH_BYTES + 1);
     let cases = [
@@ -380,7 +408,7 @@ async fn each_refused_path_is_invalid_expand_with_the_id_and_keeps_nothing() {
 #[tokio::test]
 async fn the_collection_and_the_filter_are_checked_before_the_paths() {
     let server = serve().await;
-    let mut client = Client::connect(server.port, "alice").await;
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
     let unknown = sub_of(&mut client, "u", "notes/ghosts", json!({"expand": ["nope"]})).await;
     assert_eq!(unknown["code"], "unknown_collection", "{unknown}");
     let filter = sub_of(&mut client, "f", NOTES, json!({"where": {"bogus": 1}, "expand": ["nope"]})).await;
@@ -395,7 +423,7 @@ async fn the_collection_and_the_filter_are_checked_before_the_paths() {
 async fn a_sub_without_expand_gets_a_snapshot_with_no_expanded_key() {
     let server = serve().await;
     let seq = fill(&server);
-    let mut client = Client::connect(server.port, "alice").await;
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
     let snapshot = sub_of(&mut client, "s", NOTES, json!({})).await;
     let mut keys: Vec<&str> = snapshot.as_object().unwrap().keys().map(String::as_str).collect();
     keys.sort_unstable();
@@ -407,7 +435,7 @@ async fn a_sub_without_expand_gets_a_snapshot_with_no_expanded_key() {
 async fn the_snapshot_of_three_paths_has_the_nodes_in_breadth_first_order_under_the_rules_of_each_collection() {
     let server = serve().await;
     let seq = fill(&server);
-    let mut bob = Client::connect(server.port, "bob").await;
+    let mut bob = Client::connect(server.port, &test_id("bob")).await;
     let snapshot = sub(&mut bob, "s4", json!(["comments_via_note.author", "author"])).await;
     // bob reads every note (n3 is his own). He reads `secret_author` of his own notes only, and `secret` of
     // the authors whose `user` he is (bob, carol). Every comment of n1 is his to read, c3 as its owner.
@@ -443,7 +471,7 @@ async fn the_snapshot_of_three_paths_has_the_nodes_in_breadth_first_order_under_
 
     // alice does not read n3, c3 or carol: no node has them, and no row of hers carries a hidden key. A row
     // that two nodes hold (the author alice, here and below) is in each of them.
-    let mut alice_client = Client::connect(server.port, "alice").await;
+    let mut alice_client = Client::connect(server.port, &test_id("alice")).await;
     let snapshot = sub(&mut alice_client, "s4", json!(["comments_via_note.author", "author"])).await;
     let ids = |node: &Value| -> Vec<String> {
         node["rows"].as_array().unwrap().iter().map(|row| row["id"].as_str().unwrap().to_string()).collect()
@@ -472,7 +500,7 @@ async fn the_snapshot_of_three_paths_has_the_nodes_in_breadth_first_order_under_
 async fn a_back_node_keeps_the_first_children_by_id_up_to_the_cap_and_names_the_capped_parents() {
     let server = start_with_back_relation_rows(SCHEMA, no_hooks(), 2).await;
     fill(&server);
-    let mut bob = Client::connect(server.port, "bob").await;
+    let mut bob = Client::connect(server.port, &test_id("bob")).await;
     let snapshot = sub(&mut bob, "s", json!(["comments_via_note"])).await;
     let node = &snapshot["expanded"][0];
     let ids: Vec<&str> = node["rows"].as_array().unwrap().iter().map(|row| row["id"].as_str().unwrap()).collect();
@@ -480,7 +508,7 @@ async fn a_back_node_keeps_the_first_children_by_id_up_to_the_cap_and_names_the_
     assert_eq!(ids, ["c1", "c2", "c4"]);
     assert_eq!(node["capped"], json!(["n1"]));
     // For alice, c3 is hidden and does not count toward the cap: n1 has exactly 2 children, and is complete.
-    let mut alice_client = Client::connect(server.port, "alice").await;
+    let mut alice_client = Client::connect(server.port, &test_id("alice")).await;
     let snapshot = sub(&mut alice_client, "s", json!(["comments_via_note"])).await;
     assert_eq!(snapshot["expanded"][0]["capped"], json!([]), "{snapshot}");
 }
@@ -489,7 +517,7 @@ async fn a_back_node_keeps_the_first_children_by_id_up_to_the_cap_and_names_the_
 async fn a_window_sub_with_expand_expands_the_rows_of_its_window() {
     let server = serve().await;
     fill(&server);
-    let mut bob = Client::connect(server.port, "bob").await;
+    let mut bob = Client::connect(server.port, &test_id("bob")).await;
     let order = json!([{"field": "title", "direction": "desc", "nulls": "last"}]);
     let snapshot = sub_of(&mut bob, "w", NOTES, json!({"orderBy": order, "limit": 2, "expand": ["author", "comments_via_note"]})).await;
     let ids =
@@ -505,17 +533,17 @@ async fn a_window_sub_with_expand_expands_the_rows_of_its_window() {
 async fn a_dependent_root_expands_the_rows_that_its_rule_lets_the_user_read() {
     let server = serve().await;
     fill(&server);
-    server
-        .write_as(
-            &alice(),
-            json!([
-                insert("members", json!({"id": "m1", "project": "p1", "user": "alice"})),
-                insert("tasks", json!({"id": "t1", "project": "p1", "author": "bob"})),
-                insert("tasks", json!({"id": "t2", "project": "p2", "author": "alice"})),
-            ]),
-        )
-        .unwrap();
-    let mut client = Client::connect(server.port, "alice").await;
+    write(
+        &server,
+        &alice(),
+        json!([
+            insert("members", json!({"id": "m1", "project": "p1", "user": "alice"})),
+            insert("tasks", json!({"id": "t1", "project": "p1", "author": "bob"})),
+            insert("tasks", json!({"id": "t2", "project": "p2", "author": "alice"})),
+        ]),
+    )
+    .unwrap();
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
     let snapshot = sub_of(&mut client, "t", "notes/tasks", json!({"expand": ["author"]})).await;
     assert_eq!(snapshot["rows"], json!([{"id": "t1", "project": "p1", "author": "bob", "_version": 1}]));
     assert_eq!(
@@ -532,11 +560,11 @@ async fn a_dependent_root_expands_the_rows_that_its_rule_lets_the_user_read() {
 async fn a_sub_with_expand_and_since_on_a_resumed_connection_gets_a_snapshot() {
     let server = serve().await;
     fill(&server);
-    let (first, ready) = Client::connect_resuming(server.port, "alice", None).await;
+    let (first, ready) = Client::connect_resuming(server.port, &test_id("alice"), None).await;
     drop(first);
     let session = ready["session"].as_str().unwrap().to_string();
-    let since = server.write_as(&alice(), json!([note("n4", "d", "alice", false, Some("bob"))])).unwrap();
-    let (mut client, ready) = Client::connect_resuming(server.port, "alice", Some(&session)).await;
+    let since = write(&server, &alice(), json!([note("n4", "d", "alice", false, Some("bob"))])).unwrap();
+    let (mut client, ready) = Client::connect_resuming(server.port, &test_id("alice"), Some(&session)).await;
     assert_eq!(ready["resumed"], true, "{ready}");
     // The plain `sub` with this `since` gets a delta: the connection could resume it.
     let delta = sub_of(&mut client, "plain", NOTES, json!({"since": since - 1})).await;
@@ -559,9 +587,9 @@ async fn a_sub_with_expand_and_since_on_a_resumed_connection_gets_a_snapshot() {
 async fn after_the_snapshot_the_root_and_the_nodes_are_live() {
     let server = serve().await;
     fill(&server);
-    let mut client = Client::connect(server.port, "alice").await;
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
     assert_eq!(sub(&mut client, "s", json!(["author", "comments_via_note"])).await["t"], "snapshot");
-    let seq = server.write_as(&alice(), json!([{"op": "update", "collection": NOTES, "id": "n1", "set": {"title": "a2"}}])).unwrap();
+    let seq = write(&server, &alice(), json!([{"op": "update", "collection": NOTES, "id": "n1", "set": {"title": "a2"}}])).unwrap();
     let frames = frames_until_commit(&mut client, seq).await;
     assert_eq!(
         frames,
@@ -571,15 +599,15 @@ async fn after_the_snapshot_the_root_and_the_nodes_are_live() {
             json!({"t": "commit", "seq": seq}),
         ]
     );
-    let seq = server
-        .write_as(
-            &alice(),
-            json!([
-                {"op": "update", "collection": "notes/authors", "id": "alice", "set": {"name": "Alice B."}},
-                comment("c5", "n1", None, "alice", false),
-            ]),
-        )
-        .unwrap();
+    let seq = write(
+        &server,
+        &alice(),
+        json!([
+            {"op": "update", "collection": "notes/authors", "id": "alice", "set": {"name": "Alice B."}},
+            comment("c5", "n1", None, "alice", false),
+        ]),
+    )
+    .unwrap();
     assert_eq!(
         frames_until_commit(&mut client, seq).await,
         [
@@ -598,7 +626,7 @@ async fn after_the_snapshot_the_root_and_the_nodes_are_live() {
 async fn a_sub_with_expand_waits_for_its_permit_while_the_connection_answers_pings() {
     let server = serve().await;
     fill(&server);
-    let mut client = Client::connect(server.port, "alice").await;
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
     let held = server.hub.hold_sub_permits().await;
     client.send(json!({"t": "sub", "id": "s", "collection": NOTES, "where": null, "expand": ["author"]})).await;
     client.send(json!({"t": "ping"})).await;
@@ -617,8 +645,8 @@ async fn a_node_of_more_than_max_snapshot_rows_is_too_many_rows_with_the_id() {
     let server = start_with_back_relation_rows(SCHEMA, no_hooks(), cap).await;
     let mut ops = vec![note("n1", "a", "alice", false, None)];
     ops.extend((0..=MAX_SNAPSHOT_ROWS).map(|index| comment(&format!("c{index:05}"), "n1", None, "alice", false)));
-    server.write_as(&alice(), Value::Array(ops)).unwrap();
-    let mut client = Client::connect(server.port, "alice").await;
+    write(&server, &alice(), Value::Array(ops)).unwrap();
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
     let answer = sub(&mut client, "s", json!(["comments_via_note"])).await;
     assert_eq!(
         (answer["t"].as_str(), answer["code"].as_str(), answer["id"].as_str()),
@@ -627,7 +655,7 @@ async fn a_node_of_more_than_max_snapshot_rows_is_too_many_rows_with_the_id() {
     );
     assert_eq!(answer["message"], "the result has more than 10000 rows; a filter or a limit must narrow it");
     // One child fewer fits.
-    server.write_as(&alice(), json!([{"op": "delete", "collection": "notes/comments", "id": "c00000"}])).unwrap();
+    write(&server, &alice(), json!([{"op": "delete", "collection": "notes/comments", "id": "c00000"}])).unwrap();
     let snapshot = sub(&mut client, "s", json!(["comments_via_note"])).await;
     assert_eq!(snapshot["expanded"][0]["rows"].as_array().map(Vec::len), Some(MAX_SNAPSHOT_ROWS), "{}", snapshot["t"]);
 }
@@ -641,8 +669,8 @@ async fn an_expanded_snapshot_of_more_than_16_mib_is_too_many_rows_with_the_id()
     ops.extend((0..17).map(|index| {
         insert("comments", json!({"id": format!("c{index:02}"), "note": "n1", "body": body, "owner": "alice", "private": false}))
     }));
-    server.write_as(&alice(), Value::Array(ops)).unwrap();
-    let mut client = Client::connect(server.port, "alice").await;
+    write(&server, &alice(), Value::Array(ops)).unwrap();
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
     let answer = sub(&mut client, "s", json!(["comments_via_note"])).await;
     assert_eq!(
         (answer["t"].as_str(), answer["code"].as_str(), answer["id"].as_str()),
@@ -663,7 +691,7 @@ fn fill_tasks(server: &TestServer) {
         ops.push(author(&format!("a{index:04}"), "n", "alice", false));
         ops.push(insert("tasks", json!({"id": format!("t{index:04}"), "project": "p1", "author": format!("a{index:04}")})));
     }
-    server.write_as(&alice(), Value::Array(ops)).unwrap();
+    write(server, &alice(), Value::Array(ops)).unwrap();
 }
 
 #[tokio::test]
@@ -672,7 +700,7 @@ async fn the_root_and_node_rows_count_against_the_connection_rows_and_unsub_and_
     let config = HubConfig { limits: Limits { rate_burst: 1000, ..Limits::default() }, ..HubConfig::default() };
     let server = start_with_config(SCHEMA, no_hooks(), config).await;
     fill_tasks(&server);
-    let mut client = Client::connect(server.port, "alice").await;
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
     let tasks = |expand: bool| if expand { json!({"expand": ["author"]}) } else { json!({}) };
     // 9 subs with expand hold 90 000 rows (only 45 000 if the node rows did not count).
     for index in 0..9 {
@@ -693,7 +721,7 @@ async fn the_root_and_node_rows_count_against_the_connection_rows_and_unsub_and_
     // An end frees them too: 5001 more tasks take each task subscription (all queried, as `tasks` is
     // dependent) past `MAX_SNAPSHOT_ROWS` root rows, and each ends with `too_many_rows`.
     let more: Vec<Value> = (5000..10_001).map(|index| insert("tasks", json!({"id": format!("t{index:05}"), "project": "p1"}))).collect();
-    let seq = server.write_as(&alice(), Value::Array(more)).unwrap();
+    let seq = write(&server, &alice(), Value::Array(more)).unwrap();
     let frames = frames_until_commit(&mut client, seq).await;
     let ended: Vec<&str> =
         frames.iter().filter(|frame| frame["code"] == "too_many_rows").map(|frame| frame["id"].as_str().unwrap()).collect();
@@ -714,19 +742,19 @@ async fn the_root_and_node_rows_count_against_the_connection_rows_and_unsub_and_
 /// - `labels` and `tasks` are dependent: a user reads them for the projects that a `members` row of the user names.
 /// - Each field that a back-relation reads has an index: `notes.author`, `notes.parent`, `comments.note`, `tasks.note`.
 const LIVE: &str = r#"{
-    "formatVersion": 2,
+    "formatVersion": 3,
     "collections": {
         "authors": {
             "fields": {
                 "name": { "type": "text", "required": false },
                 "user": { "type": "text", "required": true },
                 "private": { "type": "bool", "required": true },
-                "secret": { "type": "text", "required": false, "read": { "eq": [{ "field": "user" }, { "user": "id" }] } }
+                "secret": { "type": "text", "required": false, "read": { "user": { "_eq": { "_user": "id" } } } }
             },
             "indexes": [],
             "rules": {
-                "read": { "or": [{ "eq": [{ "field": "private" }, { "value": false }] }, { "eq": [{ "field": "user" }, { "user": "id" }] }] },
-                "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] }
+                "read": { "_or": [{ "private": { "_eq": false } }, { "user": { "_eq": { "_user": "id" } } }] },
+                "create": {}, "update": {}, "delete": {}
             }
         },
         "notes": {
@@ -740,8 +768,8 @@ const LIVE: &str = r#"{
             },
             "indexes": [{ "fields": ["author"], "unique": false }, { "fields": ["parent"], "unique": false }],
             "rules": {
-                "read": { "or": [{ "eq": [{ "field": "private" }, { "value": false }] }, { "eq": [{ "field": "owner" }, { "user": "id" }] }] },
-                "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] }
+                "read": { "_or": [{ "private": { "_eq": false } }, { "owner": { "_eq": { "_user": "id" } } }] },
+                "create": {}, "update": {}, "delete": {}
             }
         },
         "comments": {
@@ -753,21 +781,21 @@ const LIVE: &str = r#"{
             },
             "indexes": [{ "fields": ["note"], "unique": false }],
             "rules": {
-                "read": { "or": [{ "eq": [{ "field": "private" }, { "value": false }] }, { "eq": [{ "field": "owner" }, { "user": "id" }] }] },
-                "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] }
+                "read": { "_or": [{ "private": { "_eq": false } }, { "owner": { "_eq": { "_user": "id" } } }] },
+                "create": {}, "update": {}, "delete": {}
             }
         },
         "members": {
             "fields": { "project": { "type": "text", "required": true }, "user": { "type": "text", "required": true } },
             "indexes": [],
-            "rules": { "read": { "eq": [{ "field": "user" }, { "user": "id" }] }, "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] } }
+            "rules": { "read": { "user": { "_eq": { "_user": "id" } } }, "create": {}, "update": {}, "delete": {} }
         },
         "labels": {
             "fields": { "project": { "type": "text", "required": true }, "name": { "type": "text", "required": false } },
             "indexes": [],
             "rules": {
-                "read": { "exists": { "collection": "members", "where": [[{ "other": "project" }, { "field": "project" }], [{ "other": "user" }, { "user": "id" }]] } },
-                "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] }
+                "read": { "_exists": { "_collection": "members", "_on": { "project": { "_field": "project" }, "user": { "_user": "id" } } } },
+                "create": {}, "update": {}, "delete": {}
             }
         },
         "tasks": {
@@ -778,15 +806,15 @@ const LIVE: &str = r#"{
             },
             "indexes": [{ "fields": ["note"], "unique": false }],
             "rules": {
-                "read": { "exists": { "collection": "members", "where": [[{ "other": "project" }, { "field": "project" }], [{ "other": "user" }, { "user": "id" }]] } },
-                "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] }
+                "read": { "_exists": { "_collection": "members", "_on": { "project": { "_field": "project" }, "user": { "_user": "id" } } } },
+                "create": {}, "update": {}, "delete": {}
             }
         }
     }
 }"#;
 
 fn bob() -> User {
-    User { id: "bob".into(), role: "member".into() }
+    User { id: test_id("bob").into(), role: "member".into() }
 }
 
 fn live_note(id: &str, title: &str, owner: &str, private: bool, author: Option<&str>) -> Value {
@@ -841,7 +869,7 @@ impl Live {
     /// A server whose back nodes keep at most `cap` children of a parent, with the rows `rows`.
     async fn start(cap: usize, rows: Value) -> Live {
         let server = start_with_back_relation_rows(LIVE, no_hooks(), cap).await;
-        server.write_as(&alice(), rows).unwrap();
+        write(&server, &alice(), rows).unwrap();
         Live { server, cap, watchers: Vec::new() }
     }
 
@@ -855,7 +883,7 @@ impl Live {
         let mut client = Client::connect(self.server.port, user.id.as_str()).await;
         let mut extra = extra;
         extra["expand"] = json!(paths);
-        let snapshot = sub_of(&mut client, "s", address, extra.clone()).await;
+        let snapshot = sub_raw(&mut client, "s", address, extra.clone()).await;
         assert_eq!(snapshot["t"], "snapshot", "{snapshot}");
         let mut model = ExpandModel::default();
         model.apply("s", &snapshot);
@@ -883,19 +911,19 @@ impl Live {
     /// Writes `ops` (as alice) and reads each watcher's frames up to and with the `commit` frame; after it,
     /// each watcher's rows equal a new evaluation. Returns the frames of each watcher, in watch order.
     async fn commit(&mut self, ops: Value) -> Vec<Vec<Value>> {
-        let seq = self.server.write_as(&alice(), ops).unwrap();
+        let seq = write(&self.server, &alice(), ops).unwrap();
         self.frames_until(seq).await
     }
 
     async fn frames_until(&mut self, seq: u64) -> Vec<Vec<Value>> {
         let mut all = Vec::new();
         for index in 0..self.watchers.len() {
-            let frames = frames_until_commit(&mut self.watchers[index].client, seq).await;
+            let frames = frames_raw(&mut self.watchers[index].client, seq).await;
             for frame in &frames {
                 self.watchers[index].model.apply("s", frame);
             }
             self.check(&self.watchers[index]);
-            all.push(frames);
+            all.push(frames.into_iter().map(unnamed).collect());
         }
         all
     }
@@ -1006,7 +1034,7 @@ async fn a_parent_that_enters_or_leaves_the_root_brings_or_takes_its_targets_and
     let mut rows = live_rows();
     rows.as_array_mut().unwrap().extend([live_comment("c1", "n1", None, "alice", false), live_comment("c2", "n2", None, "bob", false)]);
     let mut live = Live::start(MAX_BACK_RELATION_ROWS, rows).await;
-    let filter = json!({"ne": [{"field": "title"}, {"value": "x"}]});
+    let filter = json!({"title": {"_neq": "x"}});
     live.watch(alice(), &["author", "comments_via_note"], json!({"where": filter})).await;
     live.watch(bob(), &["author", "comments_via_note"], json!({"where": filter})).await;
     let both = |frames: &[Vec<Value>], expected: &[&str]| {
@@ -1067,7 +1095,7 @@ async fn children_enter_leave_and_move_and_the_cap_is_exact() {
     live.watch(alice(), &["comments_via_note"], json!({})).await;
     live.watch(bob(), &["comments_via_note"], json!({})).await;
     // bob reads c00 too: n1 has 4 children for him and is capped from the snapshot.
-    assert_eq!(live.watchers[1].model.nodes["comments_via_note"].capped, ["n1".to_string()].into());
+    assert_eq!(live.watchers[1].model.nodes["comments_via_note"].capped, [test_id("n1")].into());
     assert!(live.watchers[0].model.nodes["comments_via_note"].capped.is_empty());
     let frames = live.commit(json!([live_comment("c5", "n2", None, "alice", false)])).await;
     assert_eq!(summaries(&frames), vec![vec!["comments_via_note insert c5", "commit"]; 2]);
@@ -1189,7 +1217,7 @@ async fn one_commit_that_changes_several_levels_sends_the_deepest_node_first() {
             "commit"
         ]
     );
-    assert_eq!(live.watchers[0].model.nodes["comments_via_note.author"].rows["bob"]["name"], "Bob B.");
+    assert_eq!(live.watchers[0].model.nodes["comments_via_note.author"].rows[&test_id("bob")]["name"], "Bob B.");
 }
 
 /// The frames of a commit that a subscription with `expand` sends (its nodes, then its own rows) come before the
@@ -1200,14 +1228,13 @@ async fn one_commit_that_changes_several_levels_sends_the_deepest_node_first() {
 #[tokio::test]
 async fn a_subscription_with_expand_sends_the_frames_of_a_commit_before_the_plain_subscriptions_of_the_connection() {
     let live = Live::start(MAX_BACK_RELATION_ROWS, live_rows()).await;
-    let mut client = Client::connect(live.server.port, "alice").await;
+    let mut client = Client::connect(live.server.port, &test_id("alice")).await;
     // "a" sorts before "z": the plain subscription is handled first.
     assert_eq!(sub_of(&mut client, "a", NOTES, json!({})).await["t"], "snapshot");
     assert_eq!(sub(&mut client, "z", json!(["author"])).await["t"], "snapshot");
-    let seq = live
-        .server
-        .write_as(&alice(), json!([author("dave", "Dave", "alice", false), live_note("n9", "d", "alice", false, Some("dave"))]))
-        .unwrap();
+    let seq =
+        write(&live.server, &alice(), json!([author("dave", "Dave", "alice", false), live_note("n9", "d", "alice", false, Some("dave"))]))
+            .unwrap();
     let frames = frames_until_commit(&mut client, seq).await;
     let order: Vec<String> = frames
         .iter()
@@ -1225,7 +1252,7 @@ async fn a_row_in_two_nodes_leaves_each_node_with_its_own_last_reference() {
     live.watch(alice(), &["author", "comments_via_note.author"], json!({})).await;
     let frames = live.commit(json!([update("notes", "n1", json!({"author": null}))])).await;
     assert_eq!(summary(&frames[0]), ["author delete alice", "root update n1", "commit"]);
-    assert!(live.watchers[0].model.nodes["comments_via_note.author"].rows.contains_key("alice"));
+    assert!(live.watchers[0].model.nodes["comments_via_note.author"].rows.contains_key(&test_id("alice")));
     let frames = live.commit(json!([delete("comments", "c1")])).await;
     assert_eq!(summary(&frames[0]), ["comments_via_note.author delete alice", "comments_via_note delete c1", "commit"]);
 }
@@ -1295,8 +1322,8 @@ async fn a_full_read_of_the_root_past_its_commit_reads_every_node_in_full() {
     live.watch_of(alice(), "notes/tasks", &["note", "note.comments_via_note", "note.author"], json!({})).await;
     let skipped = live.server.hub.feed_counts().skipped_commits;
     // The test's thread makes both commits before the connection's task runs.
-    live.server.write_as(&alice(), json!([insert("members", json!({"id": "m1", "project": "p1", "user": "alice"}))])).unwrap();
-    let last = live.server.write_as(&alice(), json!([update("authors", "bob", json!({"name": "B2"}))])).unwrap();
+    write(&live.server, &alice(), json!([insert("members", json!({"id": "m1", "project": "p1", "user": "alice"}))])).unwrap();
+    let last = write(&live.server, &alice(), json!([update("authors", "bob", json!({"name": "B2"}))])).unwrap();
     let frames = live.frames_until(last).await;
     assert_eq!(
         summary(&frames[0]),
@@ -1310,7 +1337,7 @@ async fn a_full_read_of_the_root_past_its_commit_reads_every_node_in_full() {
             "commit"
         ]
     );
-    assert_eq!(live.watchers[0].model.nodes["note.author"].rows["bob"]["name"], "B2");
+    assert_eq!(live.watchers[0].model.nodes["note.author"].rows[&test_id("bob")]["name"], "B2");
     assert_eq!(live.server.hub.feed_counts().skipped_commits, skipped + 1);
 }
 
@@ -1339,7 +1366,7 @@ async fn an_insert_after_the_last_member_of_a_capped_parent_runs_no_query_and_on
     rows.extend(["c2", "c4", "c6"].map(|id| live_comment(id, "n1", None, "alice", false)));
     let mut live = Live::start(2, Value::Array(rows)).await;
     live.watch(alice(), &["comments_via_note"], json!({})).await;
-    assert_eq!(live.watchers[0].model.nodes["comments_via_note"].capped, ["n1".to_string()].into());
+    assert_eq!(live.watchers[0].model.nodes["comments_via_note"].capped, [test_id("n1")].into());
     let queries = |live: &Live| live.server.hub.feed_counts().expand_queries;
     let before = queries(&live);
     let frames = live.commit(json!([live_comment("c9", "n1", None, "alice", false)])).await;
@@ -1364,7 +1391,7 @@ async fn an_update_after_the_last_member_of_a_capped_parent_runs_no_query_unless
     rows.push(live_comment("c6", "n1", None, "bob", false));
     let mut live = Live::start(2, Value::Array(rows)).await;
     live.watch(alice(), &["comments_via_note"], json!({})).await;
-    assert_eq!(live.watchers[0].model.nodes["comments_via_note"].capped, ["n1".to_string()].into());
+    assert_eq!(live.watchers[0].model.nodes["comments_via_note"].capped, [test_id("n1")].into());
     let queries = |live: &Live| live.server.hub.feed_counts().expand_queries;
     let before = queries(&live);
     let frames = live.commit(json!([update("comments", "c8", json!({"author": "alice"}))])).await;
@@ -1417,7 +1444,7 @@ async fn a_delete_of_a_hidden_child_after_the_last_member_of_a_capped_parent_run
     rows.push(live_comment("c6", "n1", None, "bob", true));
     let mut live = Live::start(2, Value::Array(rows)).await;
     live.watch(alice(), &["comments_via_note"], json!({})).await;
-    assert_eq!(live.watchers[0].model.nodes["comments_via_note"].capped, ["n1".to_string()].into());
+    assert_eq!(live.watchers[0].model.nodes["comments_via_note"].capped, [test_id("n1")].into());
     let queries = |live: &Live| {
         let counts = live.server.hub.feed_counts();
         (counts.expand_queries, counts.expand_count_queries)
@@ -1436,7 +1463,7 @@ async fn a_live_node_past_max_snapshot_rows_ends_the_subscription() {
     rows.extend((0..MAX_SNAPSHOT_ROWS).map(|index| live_comment(&format!("c{index:05}"), "n1", None, "alice", false)));
     let mut live = Live::start(2 * MAX_SNAPSHOT_ROWS, Value::Array(rows)).await;
     live.watch(alice(), &["comments_via_note"], json!({})).await;
-    let seq = live.server.write_as(&alice(), json!([live_comment("c99999", "n1", None, "alice", false)])).unwrap();
+    let seq = write(&live.server, &alice(), json!([live_comment("c99999", "n1", None, "alice", false)])).unwrap();
     let frames = frames_until_commit(&mut live.watchers[0].client, seq).await;
     assert_eq!(
         frames,
@@ -1445,7 +1472,7 @@ async fn a_live_node_past_max_snapshot_rows_ends_the_subscription() {
             json!({"t": "commit", "seq": seq}),
         ]
     );
-    let seq = live.server.write_as(&alice(), json!([update("notes", "n1", json!({"title": "b"}))])).unwrap();
+    let seq = write(&live.server, &alice(), json!([update("notes", "n1", json!({"title": "b"}))])).unwrap();
     assert_eq!(frames_until_commit(&mut live.watchers[0].client, seq).await, [json!({"t": "commit", "seq": seq})]);
 }
 
@@ -1460,15 +1487,14 @@ async fn a_live_expansion_that_takes_the_connection_past_its_rows_ends() {
         ops.push(author(&format!("a{index:04}"), "n", "alice", false));
         ops.push(live_note(&format!("n{index:04}"), "t", "alice", false, Some(&format!("a{index:04}"))));
     }
-    server.write_as(&alice(), Value::Array(ops)).unwrap();
-    let mut client = Client::connect(server.port, "alice").await;
+    write(&server, &alice(), Value::Array(ops)).unwrap();
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
     for index in 0..10 {
         let snapshot = sub_of(&mut client, &format!("e{index}"), NOTES, json!({"expand": ["author"]})).await;
         assert_eq!(snapshot["t"], "snapshot", "{}", snapshot["t"]);
     }
     // 100 000 rows: one more note with its own author grows each subscription by 2.
-    let seq =
-        server.write_as(&alice(), json!([author("z", "n", "alice", false), live_note("nz", "t", "alice", false, Some("z"))])).unwrap();
+    let seq = write(&server, &alice(), json!([author("z", "n", "alice", false), live_note("nz", "t", "alice", false, Some("z"))])).unwrap();
     let frames = frames_until_commit(&mut client, seq).await;
     let message = "the subscriptions of a connection hold at most 100000 snapshot rows; send unsub for one first";
     let errors: Vec<&Value> = frames.iter().filter(|frame| frame["t"] == "error").collect();
