@@ -118,9 +118,9 @@ export interface Connection {
      */
     subscribe(collection: string, query: SubscriptionQuery, handlers: SubscriptionHandlers): () => void
     /**
-     * Starts a live aggregate of a collection (protocol 2); the result ends it and tells the server (`unsub`). The `agg`
+     * Starts a live aggregate of a collection (added in protocol 2); the result ends it and tells the server (`unsub`). The `agg`
      * frame goes through the paced send queue as a `sub` does, and after every reconnect the connection sends it again with
-     * a new id. A server that does not serve protocol 2 refuses the connection (`unsupported_protocol`): `onError` gets that.
+     * a new id. A server that does not serve protocol 3 refuses the connection (`unsupported_protocol`): `onError` gets that.
      */
     aggregate(collection: string, query: AggregateQuery, handlers: AggregateHandlers): () => void
     /** Resolves when the write is settled, rejects with a FerrobaseError. */

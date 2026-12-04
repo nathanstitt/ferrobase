@@ -102,8 +102,8 @@ export type ClientMessage =
     | { t: 'sub'; id: string; collection: string; where: Condition | null; orderBy?: OrderTerm[]; limit?: number; until?: UntilValue; since?: number }
     | { t: 'unsub'; id: string }
     /**
-     * A live aggregate (protocol 2, spec section 8). `where` is required and may be null. `groupBy` (0 to 2
-     * fields) is left out when empty. The server answers with `aggSnapshot`, later `aggChange`, or `error`
+     * A live aggregate (added in protocol 2; spec section 8). `where` is required, in the JSON form of protocol 3,
+     * and may be null. `groupBy` (0 to 2 fields) is left out when empty. The server answers with `aggSnapshot`, later `aggChange`, or `error`
      * with this `id`. `unsub` with the same `id` ends it.
      */
     | { t: 'agg'; id: string; collection: string; where: Condition | null; groupBy?: string[]; measures: Measure[] }
