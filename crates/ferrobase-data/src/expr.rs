@@ -622,7 +622,7 @@ mod tests {
     }
 
     fn user() -> User {
-        User { id: "alice".into(), role: "member".into() }
+        User { id: crate::test_id("alice").into(), role: "member".into() }
     }
 
     #[test]
@@ -680,8 +680,8 @@ mod tests {
     #[test]
     fn user_value_resolves() {
         let mine = Expr::Eq(Box::new(Expr::Field("owner".into())), Box::new(Expr::User("id".into())));
-        assert!(mine.eval(&row(&[("owner", Scalar::Text("alice".into()))]), &user()));
-        assert!(!mine.eval(&row(&[("owner", Scalar::Text("bob".into()))]), &user()));
+        assert!(mine.eval(&row(&[("owner", Scalar::Text(crate::test_id("alice")))]), &user()));
+        assert!(!mine.eval(&row(&[("owner", Scalar::Text(crate::test_id("bob")))]), &user()));
     }
 
     #[test]
@@ -971,7 +971,7 @@ mod tests {
 
     #[test]
     fn user_role_is_the_role_as_text() {
-        let admin = User { id: "alice".into(), role: "admin".into() };
+        let admin = User { id: crate::test_id("alice").into(), role: "admin".into() };
         let is_admin = eq(Expr::User("role".into()), Expr::Value(Scalar::Text("admin".into())));
         assert!(is_admin.eval(&Row::new(), &admin));
         assert!(!is_admin.eval(&Row::new(), &user()));

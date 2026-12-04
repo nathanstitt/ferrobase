@@ -2,6 +2,7 @@ import { connect, ferrobaseAggregate, ferrobaseCollection, type FerrobaseRow } f
 import { createCollection } from '@tanstack/react-db'
 import { coreSchema, eq } from '@ferrobase/client/schema'
 import schema from '../packages/notes/schema'
+import { USERS, userIdOf } from './users'
 
 /** A note as the app reads it; the type comes from `packages/notes/schema.ts`. */
 export type Note = FerrobaseRow<typeof schema.notes>
@@ -9,8 +10,10 @@ export type Note = FerrobaseRow<typeof schema.notes>
 const location = globalThis.location
 const params = new URLSearchParams(location?.search ?? '')
 
-// The slice has no authentication: the user id comes from the URL.
-export const userId = params.get('user') ?? 'anonymous'
+// The slice has no authentication: the user comes from the URL, as a user id or the name of a user of `./users`. With no
+// `user` in the URL, the page is the first fixed user's: the server takes only a ULID as a user id.
+const user = params.get('user')
+export const userId = user === null ? USERS[0].id : userIdOf(user)
 
 const scheme = location?.protocol === 'https:' ? 'wss' : 'ws'
 const wsUrl = `${scheme}://${location?.host ?? '127.0.0.1:4200'}/ws`

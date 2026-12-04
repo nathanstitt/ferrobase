@@ -4,7 +4,7 @@
 //! integers above 2^53, large and tiny reals, JSON objects, arrays and scalars.
 use std::collections::{BTreeMap, BTreeSet};
 
-use ferrobase_data::{FieldType, Schema};
+use ferrobase_data::{FieldType, Schema, test_id};
 use rusqlite::{Connection, types::Value as Sql};
 
 use super::{
@@ -17,8 +17,9 @@ pub type Row = BTreeMap<String, Sql>;
 /// The rows of each table, in id order.
 pub type Rows = BTreeMap<String, Vec<Row>>;
 
+/// The id of row `r` of a table: the test id of the table's short name and `r`.
 fn id(short: &str, r: usize) -> String {
-    format!("{short}{r}'{}", if r.is_multiple_of(2) { ";--" } else { "é" })
+    test_id(&format!("{short}{r}"))
 }
 
 fn small(r: usize) -> i64 {
@@ -123,7 +124,7 @@ pub fn rows_for(schema: &Schema, seed: u64) -> Rows {
                     // only for an insert that leaves it out, so give the default's value here.
                     match &field.default {
                         Some(default) => v = stored_default(default),
-                        None => v = Sql::Text("<no parent>".into()),
+                        None => v = Sql::Text(test_id("no parent")),
                     }
                 }
                 row.insert(field_name.clone(), v);

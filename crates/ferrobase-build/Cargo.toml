@@ -37,7 +37,8 @@ rolldown = { workspace = true, features = ["experimental"] }
 oxc = { workspace = true, features = ["semantic", "transformer", "codegen"] }
 oxc_sourcemap.workspace = true
 tokio.workspace = true
-ferrobase-data = { path = "../ferrobase-data" }
+# `test_id`: the fixed ULIDs of the test rows.
+ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
 ferrobase-js = { path = "../ferrobase-js" }
 
 [lints]

@@ -18,13 +18,14 @@ use std::{
 };
 
 use ferrobase_data::{Hooks, HooksFactory, NoHooks, User};
-use ferrobase_sync::test_support::{Client, Deletes, Held, PROJECTS_SCHEMA, TestServer, start};
+use ferrobase_sync::test_support::{Client, Deletes, Held, PROJECTS_SCHEMA, TestServer, name_of, start, test_id};
 use proptest::{
     prelude::*,
     test_runner::{Config, FileFailurePersistence, TestRunner},
 };
 use serde_json::{Value, json};
 
+/// The names of the users; their ids are `test_id` of the names (`user_id`).
 const USERS: [&str; 3] = ["alice", "bob", "carol"];
 const TITLES: [&str; 3] = ["x", "y", "z"];
 const SECRETS: [&str; 2] = ["s", "t"];
@@ -207,15 +208,20 @@ fn case() -> impl Strategy<Value = Case> {
 }
 
 fn project_id(project: usize) -> String {
-    format!("p{project}")
+    test_id(&format!("p{project}"))
 }
 
 fn member_id(project: usize, user: usize) -> String {
-    format!("m{project}{user}")
+    test_id(&format!("m{project}{user}"))
 }
 
 fn note_id(note: usize) -> String {
-    format!("n{note}")
+    test_id(&format!("n{note}"))
+}
+
+/// The id of the user of index `user` in `USERS`.
+fn user_id(user: usize) -> String {
+    test_id(USERS[user])
 }
 
 fn thread_name(thread: usize) -> String {
@@ -223,20 +229,20 @@ fn thread_name(thread: usize) -> String {
 }
 
 fn post_id(thread: usize, user: usize) -> String {
-    format!("t{thread}{user}")
+    test_id(&format!("t{thread}{user}"))
 }
 
 fn op(write: &Write) -> Value {
     match write {
         Write::MemberInsert { project, user } => json!({"op": "insert", "collection": "notes/members", "row": {
-            "id": member_id(*project, *user), "project": project_id(*project), "user": USERS[*user]
+            "id": member_id(*project, *user), "project": project_id(*project), "user": user_id(*user)
         }}),
         Write::MemberDelete { project, user } => json!({"op": "delete", "collection": "notes/members", "id": member_id(*project, *user)}),
         Write::NoteInsert { note, project, title, owner } => json!({"op": "insert", "collection": "notes/notes", "row": {
-            "id": note_id(*note), "project": project_id(*project), "title": TITLES[*title], "owner": USERS[*owner]
+            "id": note_id(*note), "project": project_id(*project), "title": TITLES[*title], "owner": user_id(*owner)
         }}),
         Write::NoteOwner { note, owner } => {
-            json!({"op": "update", "collection": "notes/notes", "id": note_id(*note), "set": {"owner": USERS[*owner]}})
+            json!({"op": "update", "collection": "notes/notes", "id": note_id(*note), "set": {"owner": user_id(*owner)}})
         }
         Write::NoteSecret { note, secret } => {
             json!({"op": "update", "collection": "notes/notes", "id": note_id(*note), "set": {"secret": secret.map(|s| SECRETS[s])}})
@@ -252,7 +258,7 @@ fn op(write: &Write) -> Value {
         }
         Write::NoteDelete { note } => json!({"op": "delete", "collection": "notes/notes", "id": note_id(*note)}),
         Write::ThreadInsert { thread, user } => json!({"op": "insert", "collection": "notes/threads", "row": {
-            "id": post_id(*thread, *user), "thread": thread_name(*thread), "user": USERS[*user]
+            "id": post_id(*thread, *user), "thread": thread_name(*thread), "user": user_id(*user)
         }}),
         Write::ThreadDelete { thread, user } => json!({"op": "delete", "collection": "notes/threads", "id": post_id(*thread, *user)}),
     }
@@ -307,7 +313,7 @@ fn users(case: &Case) -> Vec<User> {
     USERS
         .iter()
         .zip(case.admins)
-        .map(|(id, admin)| User { id: (*id).into(), role: if admin { "admin" } else { "member" }.into() })
+        .map(|(name, admin)| User { id: test_id(name).into(), role: if admin { "admin" } else { "member" }.into() })
         .collect()
 }
 
@@ -318,9 +324,9 @@ fn load(server: &TestServer, case: &Case) {
         .database
         .with_writer(move |conn| {
             let tx = conn.transaction().unwrap();
-            tx.execute("INSERT INTO users (id) VALUES ('carol')", []).unwrap();
+            tx.execute("INSERT INTO users (id) VALUES (?1)", [test_id("carol")]).unwrap();
             for (user, admin) in USERS.iter().zip(case.admins) {
-                tx.execute("UPDATE users SET role = ?1 WHERE id = ?2", [if admin { "admin" } else { "member" }, user]).unwrap();
+                tx.execute("UPDATE users SET role = ?1 WHERE id = ?2", [if admin { "admin" } else { "member" }, &test_id(user)]).unwrap();
             }
             for project in 0..case.projects {
                 tx.execute("INSERT INTO notes_projects (id) VALUES (?1)", [project_id(project)]).unwrap();
@@ -328,21 +334,21 @@ fn load(server: &TestServer, case: &Case) {
             for (project, user) in &case.members {
                 tx.execute(
                     "INSERT OR IGNORE INTO notes_members (id, project, user) VALUES (?1, ?2, ?3)",
-                    [member_id(*project, *user), project_id(*project), USERS[*user].to_string()],
+                    [member_id(*project, *user), project_id(*project), user_id(*user)],
                 )
                 .unwrap();
             }
             for (note, (project, title, owner, secret)) in case.notes.iter().enumerate() {
                 tx.execute(
                     "INSERT INTO notes_notes (id, project, title, owner, secret) VALUES (?1, ?2, ?3, ?4, ?5)",
-                    (note_id(note), project_id(*project), TITLES[*title], USERS[*owner], secret.map(|s| SECRETS[s])),
+                    (note_id(note), project_id(*project), TITLES[*title], user_id(*owner), secret.map(|s| SECRETS[s])),
                 )
                 .unwrap();
             }
             for (thread, user) in &case.threads {
                 tx.execute(
                     "INSERT OR IGNORE INTO notes_threads (id, thread, user) VALUES (?1, ?2, ?3)",
-                    [post_id(*thread, *user), thread_name(*thread), USERS[*user].to_string()],
+                    [post_id(*thread, *user), thread_name(*thread), user_id(*user)],
                 )
                 .unwrap();
             }
@@ -360,9 +366,10 @@ struct Stored {
     posts: Vec<(usize, usize)>,
 }
 
-/// The two digits after the first character of an id, as a pair.
+/// The two digits after the first character of the name of an id, as a pair.
 fn pair_of(id: &str) -> (usize, usize) {
-    (id[1..2].parse().unwrap(), id[2..3].parse().unwrap())
+    let name = name_of(id);
+    (name[1..2].parse().unwrap(), name[2..3].parse().unwrap())
 }
 
 fn stored(server: &TestServer) -> Stored {
@@ -371,7 +378,7 @@ fn stored(server: &TestServer) -> Stored {
         .with_writer(|conn| {
             let mut notes = conn.prepare("SELECT id FROM notes_notes").unwrap();
             let notes: Vec<usize> =
-                notes.query_map([], |row| row.get::<_, String>(0)).unwrap().map(|id| id.unwrap()[1..].parse().unwrap()).collect();
+                notes.query_map([], |row| row.get::<_, String>(0)).unwrap().map(|id| name_of(&id.unwrap())[1..].parse().unwrap()).collect();
             let pairs = |table: &str| -> Vec<(usize, usize)> {
                 let mut statement = conn.prepare(&format!("SELECT id FROM {table}")).unwrap();
                 statement.query_map([], |row| row.get::<_, String>(0)).unwrap().map(|id| pair_of(&id.unwrap())).collect()
@@ -448,7 +455,7 @@ fn allowed_writers(server: &TestServer, users: &[User], write: &Write) -> Vec<us
     };
     let in_projects = |projects: Vec<String>| -> Vec<usize> {
         let lists: Vec<Vec<String>> = projects.into_iter().map(members).collect();
-        (0..USERS.len()).filter(|user| lists.iter().all(|list| list.iter().any(|id| id == USERS[*user]))).collect()
+        (0..USERS.len()).filter(|user| lists.iter().all(|list| list.iter().any(|id| *id == user_id(*user)))).collect()
     };
     match write {
         Write::MemberInsert { .. } | Write::MemberDelete { .. } => (0..users.len()).filter(|user| users[*user].role == "admin").collect(),
@@ -551,10 +558,10 @@ async fn run(case: Case, coverage: &Coverage) {
     let users = users(&case);
     let mut connections: Vec<Connection> = Vec::new();
     for (index, sub) in case.subs.iter().enumerate() {
-        let position = match connections.iter().position(|c| c.user.id.as_str() == USERS[sub.connection]) {
+        let position = match connections.iter().position(|c| c.user.id.as_str() == user_id(sub.connection)) {
             Some(position) => position,
             None => {
-                let client = Client::connect(server.port, USERS[sub.connection]).await;
+                let client = Client::connect(server.port, &user_id(sub.connection)).await;
                 let held = Held::with_deletes(deletes.clone());
                 connections.push(Connection { user: users[sub.connection].clone(), client, held, subs: Vec::new() });
                 connections.len() - 1

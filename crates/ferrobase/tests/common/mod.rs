@@ -7,6 +7,8 @@ use std::{
     sync::OnceLock,
 };
 
+use ferrobase_sync::test_support::test_id;
+
 pub const EXAMPLE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../example");
 
 /// A running server; dropping it stops the process.
@@ -44,14 +46,17 @@ pub fn ferrobase(args: &[&str]) -> Command {
     command
 }
 
-/// The users that the tests act as; each server start adds them with `--dev-user`.
-pub const DEV_USERS: [&str; 4] = ["--dev-user", "alice", "--dev-user", "bob"];
+/// The users that the tests act as, alice and bob by their test ids; each server start adds them with
+/// `--dev-user`.
+pub fn dev_users() -> [String; 4] {
+    ["--dev-user".into(), test_id("alice"), "--dev-user".into(), test_id("bob")]
+}
 
 /// `serve` of `app` on `data`, port 0, with the insecure flag and the dev users.
 pub fn serve_command(app: &Path, data: &Path) -> Command {
     let mut command =
         ferrobase(&["serve", "--app", app.to_str().unwrap(), "--data", data.to_str().unwrap(), "--port", "0", "--insecure-dev-auth"]);
-    command.args(DEV_USERS);
+    command.args(dev_users());
     command
 }
 

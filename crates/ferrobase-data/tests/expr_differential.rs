@@ -11,7 +11,7 @@
 //! the row first.
 use std::collections::BTreeMap;
 
-use ferrobase_data::{Collection, CollectionName, Expr, Field, FieldType, OnDelete, Row, Rules, Scalar, User, Value};
+use ferrobase_data::{Collection, CollectionName, Expr, Field, FieldType, OnDelete, Row, Rules, Scalar, User, Value, test_id};
 use proptest::prelude::*;
 
 /// The columns: text, int, real, bool, date, enum, and two relations. Each is nullable or not at random.
@@ -19,14 +19,30 @@ const FIELDS: &[&str] = &["t", "n", "r", "b", "d", "e", "p", "q"];
 
 const ENUM_VALUES: &[&str] = &["a", "B", "draft", "é"];
 
+/// Alice's id in lower case: it differs from her id only in case, so that a comparison that a NOCASE
+/// collation changes is tested. It is not a ULID; nothing in this test needs one.
+fn alice_lower() -> String {
+    test_id("alice").to_lowercase()
+}
+
 /// Texts that differ only in case, non-ASCII ones (a composed and a decomposed é), and the user ids.
-const TEXTS: &[&str] = &["", "1", "a", "A", "B", "alice", "ALICE", "Alice", "é", "É", "e\u{301}", "x'y", "draft", "bob", "p1"];
+fn texts() -> Vec<String> {
+    let mut texts: Vec<String> = ["", "1", "a", "A", "B"].map(String::from).to_vec();
+    texts.extend([test_id("alice"), alice_lower()]);
+    texts.extend(["Alice", "é", "É", "e\u{301}", "x'y", "draft"].map(String::from));
+    texts.extend([test_id("bob"), test_id("p1")]);
+    texts
+}
 
 /// The ids of the parent rows that a relation can point to; they overlap the texts and the user ids.
-const PARENT_IDS: &[&str] = &["alice", "ALICE", "bob", "é", "p1"];
+fn parent_ids() -> Vec<String> {
+    vec![test_id("alice"), alice_lower(), test_id("bob"), test_id("é"), test_id("p1")]
+}
 
 /// The calling user: "nobody" is in no row.
-const USER_IDS: &[&str] = &["alice", "ALICE", "bob", "é", "nobody"];
+fn user_ids() -> Vec<String> {
+    vec![test_id("alice"), alice_lower(), test_id("bob"), test_id("é"), test_id("nobody")]
+}
 
 /// The role of the calling user; "draft" and "a" are also texts and enum values, so a comparison with a field can be true.
 const ROLES: &[&str] = &["member", "admin", "draft", "a"];
@@ -49,7 +65,7 @@ fn field_type(column: &str) -> FieldType {
 }
 
 fn text() -> impl Strategy<Value = Scalar> {
-    proptest::sample::select(TEXTS).prop_map(|s| Scalar::Text(s.to_string()))
+    proptest::sample::select(texts()).prop_map(Scalar::Text)
 }
 
 /// Reals include -0.0 and large magnitudes. NaN is not here: SQLite stores a NaN as NULL, so no
@@ -91,7 +107,7 @@ fn scalar() -> impl Strategy<Value = Scalar> {
         .prop_map(Scalar::Int),
         real().prop_map(Scalar::Real),
         text(),
-        proptest::sample::select(USER_IDS).prop_map(|s| Scalar::Text(s.to_string())),
+        proptest::sample::select(user_ids()).prop_map(Scalar::Text),
         proptest::sample::select(ROLES).prop_map(|s| Scalar::Text(s.to_string())),
     ]
 }
@@ -171,7 +187,7 @@ fn cell(column: &'static str) -> BoxedStrategy<(bool, Scalar)> {
         "b" => any::<bool>().prop_map(Scalar::Bool).boxed(),
         "d" => prop_oneof![(-MAX_DATE..=MAX_DATE), Just(MAX_DATE), Just(-MAX_DATE), Just(0i64), (-5i64..5)].prop_map(Scalar::Int).boxed(),
         "e" => proptest::sample::select(ENUM_VALUES).prop_map(|s| Scalar::Text(s.to_string())).boxed(),
-        _ => proptest::sample::select(PARENT_IDS).prop_map(|s| Scalar::Text(s.to_string())).boxed(),
+        _ => proptest::sample::select(parent_ids()).prop_map(Scalar::Text).boxed(),
     };
     (any::<bool>(), proptest::bool::weighted(0.4), value)
         .prop_map(|(nullable, null, value)| (nullable, if nullable && null { Scalar::Null } else { value }))
@@ -189,9 +205,9 @@ struct Table {
 
 fn table() -> impl Strategy<Value = Table> {
     let columns = FIELDS.iter().map(|column| cell(column)).collect::<Vec<_>>();
-    (columns, proptest::sample::select(USER_IDS), proptest::sample::select(ROLES)).prop_map(|(columns, user, role)| {
+    (columns, proptest::sample::select(user_ids()), proptest::sample::select(ROLES)).prop_map(|(columns, user, role)| {
         let (nullable, cells) = columns.into_iter().unzip();
-        Table { nullable, cells, user: user.to_string(), role: role.to_string() }
+        Table { nullable, cells, user, role: role.to_string() }
     })
 }
 
@@ -213,7 +229,7 @@ fn ddl(nullable: &[bool]) -> String {
         .zip(nullable)
         .map(|(column, null)| if *null { (*column).to_string() } else { format!("{column} NOT NULL") })
         .collect();
-    let parents: Vec<String> = PARENT_IDS.iter().map(|id| format!("('{id}')")).collect();
+    let parents: Vec<String> = parent_ids().iter().map(|id| format!("('{id}')")).collect();
     format!(
         "PRAGMA foreign_keys = ON; CREATE TABLE parent (id TEXT PRIMARY KEY) STRICT; INSERT INTO parent VALUES {};
          CREATE TABLE x ({}) STRICT;",

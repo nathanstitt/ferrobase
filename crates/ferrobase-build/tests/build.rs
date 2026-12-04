@@ -9,9 +9,11 @@ async fn the_server_bundle_is_one_script_that_defines_the_hooks() {
     assert!(bundle.contains("__ferrobaseHooks"));
     // The bundle must run in the hook runtime: the cross-crate check.
     let mut runtime = ferrobase_js::HookRuntime::new(&bundle, std::time::Duration::from_millis(100)).unwrap();
-    let row: ferrobase_data::Row =
-        [("id".to_string(), ferrobase_data::Value::Text("n1".into())), ("title".to_string(), ferrobase_data::Value::Text("  hi  ".into()))]
-            .into();
+    let row: ferrobase_data::Row = [
+        ("id".to_string(), ferrobase_data::Value::Text(ferrobase_data::test_id("n1"))),
+        ("title".to_string(), ferrobase_data::Value::Text("  hi  ".into())),
+    ]
+    .into();
     use ferrobase_data::Hooks;
     assert_eq!(
         runtime.before_create(&ferrobase_data::CollectionName::parse("notes/notes").unwrap(), row).unwrap()["title"],
@@ -50,8 +52,13 @@ async fn a_missing_export_and_an_unresolved_package_are_errors() {
     assert!(format!("{error:#}").contains("no-such-package"), "{error:#}");
 }
 
+/// A note with the test id of the name `id`.
 fn note(id: &str) -> ferrobase_data::Row {
-    [("id".to_string(), ferrobase_data::Value::Text(id.into())), ("title".to_string(), ferrobase_data::Value::Text("x".into()))].into()
+    [
+        ("id".to_string(), ferrobase_data::Value::Text(ferrobase_data::test_id(id))),
+        ("title".to_string(), ferrobase_data::Value::Text("x".into())),
+    ]
+    .into()
 }
 
 fn address(text: &str) -> ferrobase_data::CollectionName {
@@ -148,7 +155,7 @@ async fn a_collection_named_constructor_works_and_a_bad_collection_name_fails() 
     let bundle = ferrobase_build::build_server_bundle(dir.path()).await.unwrap();
     let mut runtime = ferrobase_js::HookRuntime::new(&bundle, std::time::Duration::from_millis(100)).unwrap();
     use ferrobase_data::Hooks;
-    let row: ferrobase_data::Row = [("id".to_string(), ferrobase_data::Value::Text("n1".into()))].into();
+    let row: ferrobase_data::Row = [("id".to_string(), ferrobase_data::Value::Text(ferrobase_data::test_id("n1")))].into();
     assert_eq!(runtime.before_create(&address("notes/constructor"), row).unwrap()["title"], ferrobase_data::Value::Text("set".into()));
 
     let hooks = "import { defineHooks } from 'ferrobase:server'\n";

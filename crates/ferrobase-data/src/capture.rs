@@ -312,9 +312,15 @@ mod tests {
         CollectionName::parse("app/items").unwrap()
     }
 
-    /// The values of a row of `app_items`, in the column order `id, name, done, _version`.
+    /// The values of a row of `app_items`, in the column order `id, name, done, _version`. The id is
+    /// `test_id(id)`.
     fn stored(id: &str, name: &str, done: i64, version: i64) -> Vec<Stored> {
-        vec![Stored::Text(id.into()), Stored::Text(name.as_bytes().to_vec()), Stored::Integer(done), Stored::Integer(version)]
+        vec![
+            Stored::Text(crate::test_id(id).into_bytes()),
+            Stored::Text(name.as_bytes().to_vec()),
+            Stored::Integer(done),
+            Stored::Integer(version),
+        ]
     }
 
     fn raw(old: Option<Vec<Stored>>, new: Option<Vec<Stored>>) -> RawChange {
@@ -327,9 +333,10 @@ mod tests {
         to_changes(raw, &schema, &table_names(&schema), &columns)
     }
 
+    /// A row whose id is `test_id(id)`.
     fn row(id: &str, name: &str, version: i64) -> Row {
         [
-            ("id".to_string(), Value::Text(id.into())),
+            ("id".to_string(), Value::Text(crate::test_id(id))),
             ("name".to_string(), Value::Text(name.into())),
             ("done".to_string(), Value::Bool(false)),
             ("_version".to_string(), Value::Int(version)),
@@ -383,14 +390,14 @@ mod tests {
     fn an_old_row_that_does_not_convert_keeps_its_id() {
         let bad = || stored("i1", "a", 2, 1);
         let deleted = convert(vec![raw(Some(bad()), None)]);
-        assert_eq!(deleted, vec![change(OldRow::Unreadable { id: "i1".into() }, None)]);
+        assert_eq!(deleted, vec![change(OldRow::Unreadable { id: crate::test_id("i1").into() }, None)]);
         let repaired = convert(vec![raw(Some(bad()), Some(stored("i1", "a", 0, 2)))]);
-        assert_eq!(repaired, vec![change(OldRow::Unreadable { id: "i1".into() }, Some(row("i1", "a", 2)))]);
+        assert_eq!(repaired, vec![change(OldRow::Unreadable { id: crate::test_id("i1").into() }, Some(row("i1", "a", 2)))]);
         // An insert whose row does not convert was never sent: there is nothing to send.
         assert_eq!(convert(vec![raw(None, Some(bad()))]), vec![]);
         // Text that is not UTF-8 does not convert either.
         let mut not_utf8 = stored("i1", "a", 0, 1);
         not_utf8[1] = Stored::Text(vec![0xff]);
-        assert_eq!(convert(vec![raw(Some(not_utf8), None)]), vec![change(OldRow::Unreadable { id: "i1".into() }, None)]);
+        assert_eq!(convert(vec![raw(Some(not_utf8), None)]), vec![change(OldRow::Unreadable { id: crate::test_id("i1").into() }, None)]);
     }
 }

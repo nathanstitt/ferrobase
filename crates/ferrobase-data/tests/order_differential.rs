@@ -22,7 +22,7 @@ use std::{
 
 use ferrobase_data::{
     Collection, CollectionName, Database, Direction, Expr, Extent, MAX_DATE, MAX_INT, MAX_ORDER_TERMS, Nulls, Options, OrderTerm,
-    OrderedSnapshot, PackageName, Row, Scalar, Schema, User, Value, WindowEnd, compare_rows, effective_filter,
+    OrderedSnapshot, PackageName, Row, Scalar, Schema, User, Value, WindowEnd, compare_rows, effective_filter, test_id,
 };
 use proptest::{
     prelude::*,
@@ -66,8 +66,9 @@ const COLUMNS: [&str; 9] = ["t", "n", "r", "b", "d", "e", "p", "owner", "h"];
 /// The fields that an order term can name.
 const ORDERABLE: [&str; 10] = ["t", "n", "r", "b", "d", "e", "p", "owner", "h", "id"];
 
-/// Ids with ties broken by bytes: case, a composed and a decomposed é, a character below U+FFFF
-/// and one above it.
+/// The names of the ids (each id is `test_id` of its name, so the ids sort as the names do by bytes).
+/// An id is upper-case hex text: it holds no case, no é and no character above U+FFFF. The text
+/// column `t` ([`TEXTS`]) covers those.
 const IDS: [&str; 30] = [
     "a",
     "B",
@@ -107,8 +108,10 @@ const TEXTS: [&str; 12] = ["", "a", "A", "B", "b", "é", "e\u{301}", "\u{E000}",
 
 const ENUM_VALUES: [&str; 4] = ["a", "B", "draft", "é"];
 
+/// The names of the parent ids (each id is `test_id` of its name).
 const PARENTS: [&str; 3] = ["p1", "p2", "P1"];
 
+/// The names of the user ids (each id is `test_id` of its name).
 const USERS: [&str; 3] = ["alice", "bob", "carol"];
 
 fn rows() -> CollectionName {
@@ -119,8 +122,9 @@ fn schema() -> Schema {
     Schema::from_compiled(&PackageName::parse("app").unwrap(), SCHEMA).unwrap()
 }
 
-fn user(id: &str) -> User {
-    User { id: id.into(), role: "member".into() }
+/// The user whose id is `test_id(name)`.
+fn user(name: &str) -> User {
+    User { id: test_id(name).into(), role: "member".into() }
 }
 
 /// A value of `column`, or null (30 %) where the column can hold it.
@@ -135,8 +139,8 @@ fn cell(column: &'static str) -> BoxedStrategy<Scalar> {
         "b" => any::<bool>().prop_map(Scalar::Bool).boxed(),
         "d" => prop_oneof![Just(-MAX_DATE), Just(MAX_DATE), Just(0i64), Just(1)].prop_map(Scalar::Int).boxed(),
         "e" => text(&ENUM_VALUES).boxed(),
-        "p" => text(&PARENTS).boxed(),
-        "owner" => return text(&USERS[..2]).boxed(),
+        "p" => proptest::sample::select(&PARENTS).prop_map(|name| Scalar::Text(test_id(name))).boxed(),
+        "owner" => return proptest::sample::select(&USERS[..2]).prop_map(|name| Scalar::Text(test_id(name))).boxed(),
         _ => prop_oneof![(-1i64..=1), Just(MAX_INT)].prop_map(Scalar::Int).boxed(),
     };
     (proptest::bool::weighted(0.3), value).prop_map(|(null, value)| if null { Scalar::Null } else { value }).boxed()
@@ -154,7 +158,7 @@ fn data() -> impl Strategy<Value = Data> {
             let row = COLUMNS.iter().map(|column| cell(column)).collect::<Vec<_>>();
             (proptest::sample::subsequence(IDS.to_vec(), count), proptest::collection::vec(row, count))
         })
-        .prop_map(|(ids, cells)| Data { rows: ids.into_iter().map(str::to_string).zip(cells).collect() })
+        .prop_map(|(ids, cells)| Data { rows: ids.into_iter().map(test_id).zip(cells).collect() })
 }
 
 fn term() -> impl Strategy<Value = OrderTerm> {
@@ -305,7 +309,7 @@ fn check(db: &Database, collection: &Collection, case: &Case) -> Result<(), Test
     let mut other = case.data.clone();
     let column = |name: &str| COLUMNS.iter().position(|column| *column == name).unwrap();
     let (h, owner) = (column("h"), column("owner"));
-    let hidden: Vec<usize> = (0..other.rows.len()).filter(|i| other.rows[*i].1[owner] != Scalar::Text("alice".into())).collect();
+    let hidden: Vec<usize> = (0..other.rows.len()).filter(|i| other.rows[*i].1[owner] != Scalar::Text(test_id("alice"))).collect();
     let values: Vec<Scalar> = hidden.iter().map(|i| other.rows[*i].1[h].clone()).collect();
     for (position, index) in hidden.iter().enumerate() {
         // Rotated among the hidden rows; a single hidden value changes between null and a value.
@@ -338,7 +342,9 @@ fn open(dir: &Path) -> Database {
     let ddl = support::ddl(&schema());
     db.with_writer(move |conn| {
         conn.execute_batch(&ddl).unwrap();
-        conn.execute_batch("INSERT INTO app_parents (id) VALUES ('p1'), ('p2'), ('P1');").unwrap();
+        for parent in PARENTS {
+            conn.execute("INSERT INTO app_parents (id) VALUES (?1)", [test_id(parent)]).unwrap();
+        }
     })
     .unwrap();
     db

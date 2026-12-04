@@ -153,7 +153,7 @@ mod tests {
         conn.execute_batch("CREATE TABLE app_items (id TEXT PRIMARY KEY, name TEXT, _seq INTEGER NOT NULL DEFAULT 0)").unwrap();
         let capture = Capture::default();
         capture.install(&conn);
-        conn.execute("INSERT INTO app_items (id, name) VALUES ('i1', 'a')", []).unwrap();
+        conn.execute("INSERT INTO app_items (id, name) VALUES (?1, 'a')", [crate::test_id("i1")]).unwrap();
         let schema = schema();
         let tables = table_names(&schema);
         let no_columns = BTreeMap::new();

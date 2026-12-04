@@ -41,7 +41,9 @@ use std::{
 use ferrobase_data::{
     AggregateFn, AggregateQuery, CollectionName, Expr, Group, Hooks, HooksFactory, MAX_INT, Measure, NoHooks, Scalar, User,
 };
-use ferrobase_sync::test_support::{Client, Deletes, Held, HeldAggregates, TEST_SCHEMA_VERSION, TestServer, start_with_aggregate_interval};
+use ferrobase_sync::test_support::{
+    Client, Deletes, Held, HeldAggregates, TEST_SCHEMA_VERSION, TestServer, name_of, start_with_aggregate_interval, test_id,
+};
 use futures_util::FutureExt;
 use proptest::{
     prelude::*,
@@ -105,6 +107,7 @@ const PROJECTS: &str = "notes/projects";
 const MEMBERS: &str = "notes/members";
 const TASKS: &str = "notes/tasks";
 
+/// The names of the users; their ids are `test_id` of the names (`user_id`).
 const USERS: [&str; 3] = ["alice", "bob", "carol"];
 const CATS: [&str; 3] = ["a", "B", "é"];
 const TAGS: [&str; 3] = ["x", "Y", "é"];
@@ -298,7 +301,7 @@ impl Target {
                 json!({"eq": [{"field": "h"}, {"value": null}]}),
                 json!({"gte": [{"field": "h"}, {"value": 0}]}),
                 json!({"or": [{"eq": [{"field": "b"}, {"value": true}]}, {"lt": [{"field": "h"}, {"value": 1}]}]}),
-                json!({"eq": [{"field": "owner"}, {"value": "bob"}]}),
+                json!({"eq": [{"field": "owner"}, {"value": test_id("bob")}]}),
             ],
             Target::Tasks => {
                 vec![Value::Null, json!({"gte": [{"field": "size"}, {"value": 0}]}), json!({"ne": [{"field": "tag"}, {"value": "x"}]})]
@@ -446,19 +449,24 @@ fn case() -> impl Strategy<Value = Case> {
 // ---- The ids and the JSON of the writes ----
 
 fn project_id(project: usize) -> String {
-    format!("p{project}")
+    test_id(&format!("p{project}"))
 }
 
 fn item_id(item: usize) -> String {
-    format!("i{item}")
+    test_id(&format!("i{item}"))
 }
 
 fn member_id(project: usize, user: usize) -> String {
-    format!("m{project}{user}")
+    test_id(&format!("m{project}{user}"))
 }
 
 fn task_id(task: usize) -> String {
-    format!("t{task}")
+    test_id(&format!("t{task}"))
+}
+
+/// The id of the user of index `user` in `USERS`.
+fn user_id(user: usize) -> String {
+    test_id(USERS[user])
 }
 
 fn optional<T>(value: Option<T>, map: impl FnOnce(T) -> Value) -> Value {
@@ -468,13 +476,13 @@ fn optional<T>(value: Option<T>, map: impl FnOnce(T) -> Value) -> Value {
 fn op_json(op: &Op) -> Value {
     match op {
         Op::ItemInsert { item, row } => json!({"op": "insert", "collection": ITEMS, "row": {
-            "id": item_id(*item), "owner": USERS[row.owner], "cat": optional(row.cat, |c| json!(CATS[c])), "n": row.n,
+            "id": item_id(*item), "owner": user_id(row.owner), "cat": optional(row.cat, |c| json!(CATS[c])), "n": row.n,
             "r": optional(row.r, |r| json!(REALS[r])), "b": row.b, "private": row.private, "h": row.h,
             "project": optional(row.project, |p| json!(project_id(p))), "origin": optional(row.origin, |p| json!(project_id(p)))
         }}),
         Op::ItemSet { item, set } => {
             let set = match set {
-                ItemSet::Owner(owner) => json!({"owner": USERS[*owner]}),
+                ItemSet::Owner(owner) => json!({"owner": user_id(*owner)}),
                 ItemSet::Cat(cat) => json!({"cat": optional(*cat, |c| json!(CATS[c]))}),
                 ItemSet::N(n) => json!({"n": n}),
                 ItemSet::R(r) => json!({"r": optional(*r, |r| json!(REALS[r]))}),
@@ -490,7 +498,7 @@ fn op_json(op: &Op) -> Value {
         Op::ProjectInsert { project } => json!({"op": "insert", "collection": PROJECTS, "row": {"id": project_id(*project), "name": "x"}}),
         Op::ProjectDelete { project } => json!({"op": "delete", "collection": PROJECTS, "id": project_id(*project)}),
         Op::MemberInsert { project, user } => json!({"op": "insert", "collection": MEMBERS, "row": {
-            "id": member_id(*project, *user), "project": project_id(*project), "user": USERS[*user]
+            "id": member_id(*project, *user), "project": project_id(*project), "user": user_id(*user)
         }}),
         Op::MemberDelete { project, user } => json!({"op": "delete", "collection": MEMBERS, "id": member_id(*project, *user)}),
         Op::TaskInsert { task, project, tag, size } => json!({"op": "insert", "collection": TASKS, "row": {
@@ -549,13 +557,15 @@ fn stored(server: &TestServer) -> Stored {
                 let mut statement = conn.prepare(sql).unwrap();
                 statement.query_map([], |row| row.get::<_, String>(0)).unwrap().map(Result::unwrap).collect()
             };
-            let index = |id: &String| id[1..].parse::<usize>().unwrap();
+            let index = |id: &String| name_of(id)[1..].parse::<usize>().unwrap();
             Stored {
                 projects: ids("SELECT id FROM notes_projects ORDER BY id").iter().map(index).collect(),
-                items: ids("SELECT id FROM notes_items WHERE id LIKE 'i%' ORDER BY id").iter().map(index).collect(),
+                // The items of the ops, not those of a flood (`f0000` ...).
+                items: ids("SELECT id FROM notes_items ORDER BY id").iter().filter(|id| name_of(id).starts_with('i')).map(index).collect(),
                 members: ids("SELECT id FROM notes_members ORDER BY id")
                     .iter()
-                    .map(|id| (id[1..2].parse().unwrap(), id[2..3].parse().unwrap()))
+                    .map(|id| name_of(id))
+                    .map(|name| (name[1..2].parse().unwrap(), name[2..3].parse().unwrap()))
                     .collect(),
                 tasks: ids("SELECT id FROM notes_tasks ORDER BY id").iter().map(index).collect(),
             }
@@ -738,7 +748,7 @@ impl Run<'_> {
             })
             .collect();
         let frames: Vec<Value> = fitted.iter().map(op_json).collect();
-        let writer = User { id: USERS[user].into(), role: "member".into() };
+        let writer = User { id: user_id(user).into(), role: "member".into() };
         if self.server().write_as(&writer, Value::Array(frames)).is_ok() {
             add(&self.counts.commits);
             for op in &fitted {
@@ -757,9 +767,9 @@ impl Run<'_> {
     /// 1001 public items in one commit: an aggregate grouped by `id` has too many groups from then on.
     fn flood(&mut self) {
         let rows: Vec<Value> = (0..FLOOD_ROWS)
-            .map(|index| json!({"op": "insert", "collection": ITEMS, "row": {"id": format!("f{index:04}"), "owner": "alice", "cat": "a", "n": 1, "private": false}}))
+            .map(|index| json!({"op": "insert", "collection": ITEMS, "row": {"id": test_id(&format!("f{index:04}")), "owner": test_id("alice"), "cat": "a", "n": 1, "private": false}}))
             .collect();
-        let alice = User { id: "alice".into(), role: "member".into() };
+        let alice = User { id: test_id("alice").into(), role: "member".into() };
         if self.server().write_as(&alice, Value::Array(rows)).is_ok() {
             add(&self.counts.floods);
             add(&self.counts.commits);
@@ -1065,7 +1075,7 @@ fn no_hooks() -> HooksFactory {
 
 async fn run(case: Case, counts: &Counts, defect: Defect) {
     let server = start_with_aggregate_interval(SCHEMA, no_hooks(), Duration::ZERO).await;
-    server.add_users(&["carol".to_string()]);
+    server.add_users(&[test_id("carol")]);
     let deletes = Deletes::default();
     let mut next = 0;
     let conns = case
@@ -1073,7 +1083,7 @@ async fn run(case: Case, counts: &Counts, defect: Defect) {
         .iter()
         .enumerate()
         .map(|(index, kind)| Conn {
-            user: User { id: USERS[index].into(), role: "member".into() },
+            user: User { id: user_id(index).into(), role: "member".into() },
             client: None,
             aggs: kind
                 .aggs

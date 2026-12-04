@@ -264,3 +264,89 @@ impl<'de> Deserialize<'de> for CollectionName {
         CollectionName::parse(&text).map_err(serde::de::Error::custom)
     }
 }
+
+/// True when `text` is a ULID as Ferrobase takes it: 26 characters of Crockford base 32 in upper case,
+/// the first `0` to `7` (the value has 128 bits). The time part is not checked.
+#[must_use]
+pub fn is_ulid(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() == 26
+        && matches!(bytes[0], b'0'..=b'7')
+        && bytes.iter().all(|byte| matches!(byte, b'0'..=b'9' | b'A'..=b'H' | b'J' | b'K' | b'M' | b'N' | b'P'..=b'T' | b'V'..=b'Z'))
+}
+
+/// A fixed ULID for a short name, for tests: `0`, then the name's bytes as upper-case hex, then `0`s.
+/// The ids sort as the names do (by bytes), so a test that needs an order picks names in that order.
+///
+/// # Panics
+///
+/// When the name is empty or has more than 12 bytes.
+#[cfg(any(test, feature = "test-support"))]
+#[must_use]
+pub fn test_id(name: &str) -> String {
+    use std::fmt::Write as _;
+    assert!(!name.is_empty() && name.len() <= 12, "a test id name has 1 to at most 12 bytes: {name:?}");
+    let mut id = String::with_capacity(26);
+    id.push('0');
+    for byte in name.bytes() {
+        write!(id, "{byte:02X}").expect("a String takes every write");
+    }
+    while id.len() < 26 {
+        id.push('0');
+    }
+    id
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_ulid, test_id};
+
+    #[test]
+    fn a_ulid_is_26_characters_of_crockford_base_32_in_upper_case() {
+        assert!(is_ulid("01ARYZ6S41TSV4RRFFQ69G5FAV"));
+        assert!(is_ulid("00000000000000000000000000"));
+        assert!(is_ulid("7ZZZZZZZZZZZZZZZZZZZZZZZZZ"));
+        for bad in [
+            "",
+            "01ARYZ6S41TSV4RRFFQ69G5FA",   // 25 characters
+            "01ARYZ6S41TSV4RRFFQ69G5FAVV", // 27 characters
+            "01aryz6s41tsv4rrffq69g5fav",  // lower case
+            "8ZZZZZZZZZZZZZZZZZZZZZZZZZ",  // more than 128 bits
+            "01ARYZ6S41TSV4RRFFQ69G5FAI",  // I
+            "01ARYZ6S41TSV4RRFFQ69G5FAL",  // L
+            "01ARYZ6S41TSV4RRFFQ69G5FAO",  // O
+            "01ARYZ6S41TSV4RRFFQ69G5FAU",  // U
+            "01ARYZ6S41TSV4RRFFQ69G5FA-",
+            "01ARYZ6S41TSV4RRFFQ69G5FÄ", // 26 characters, 27 bytes
+        ] {
+            assert!(!is_ulid(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_test_id_is_a_ulid_and_keeps_the_order_of_the_names() {
+        assert_eq!(test_id("n1"), "06E31000000000000000000000");
+        assert_eq!(test_id("alice"), "0616C696365000000000000000");
+        for name in ["a", "n1", "alice", "abcdefghijkl"] {
+            assert!(is_ulid(&test_id(name)), "{name}");
+        }
+        let mut names = ["n10", "n2", "n1", "alice", "bob", "a", "n"];
+        names.sort_unstable();
+        let ids: Vec<String> = names.iter().map(|name| test_id(name)).collect();
+        let mut sorted = ids.clone();
+        sorted.sort_unstable();
+        assert_eq!(ids, sorted);
+    }
+
+    #[test]
+    #[should_panic(expected = "at most 12 bytes")]
+    fn a_test_id_refuses_a_long_name() {
+        let _id = test_id("abcdefghijklm");
+    }
+
+    #[test]
+    #[should_panic(expected = "1 to at most 12 bytes")]
+    fn a_test_id_refuses_an_empty_name() {
+        let _id = test_id("");
+    }
+}

@@ -3,7 +3,7 @@ mod support;
 
 use std::collections::BTreeSet;
 
-use ferrobase_data::{FieldType, PackageName, Schema};
+use ferrobase_data::{FieldType, PackageName, Schema, test_id};
 use ferrobase_migrate::{
     Check, Column, DdlError, IndexShape, ObjectKind, Reference, SEQ_COLUMN, SchemaObject, ShapeError, Table, compare, create_statements,
     read_shape, seq_index_name,
@@ -478,14 +478,14 @@ fn sample(field: &ferrobase_data::Field) -> String {
         FieldType::Bool => "1".into(),
         FieldType::Enum(values) => literal(&ferrobase_data::Value::Text(values[0].clone())).expect("literal"),
         FieldType::Json => "'[1]'".into(),
-        FieldType::Relation { .. } => "'missing'".into(),
+        FieldType::Relation { .. } => literal(&ferrobase_data::Value::Text(test_id("missing"))).expect("literal"),
     }
 }
 
-/// `INSERT` of a row with the id `id`: each field that cannot hold null and has no default gets its
+/// `INSERT` of a row with the id `test_id(id)`: each field that cannot hold null and has no default gets its
 /// sample, then `overrides` (field name, SQL value) replace or add values.
 fn insert(table: &str, collection: &ferrobase_data::Collection, id: &str, overrides: &[(&str, String)]) -> String {
-    let mut values: Vec<(String, String)> = vec![("id".into(), format!("'{id}'"))];
+    let mut values: Vec<(String, String)> = vec![("id".into(), literal(&ferrobase_data::Value::Text(test_id(id))).expect("literal"))];
     for (name, field) in &collection.fields {
         if name != "id" && field.required && field.default.is_none() {
             values.push((name.clone(), sample(field)));

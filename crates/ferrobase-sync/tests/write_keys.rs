@@ -8,7 +8,7 @@ use std::{
 };
 
 use ferrobase_data::{CollectionName, HookError, Hooks, HooksFactory, Row, User, Value};
-use ferrobase_sync::test_support::{Client, TestServer, start};
+use ferrobase_sync::test_support::{Client, TestServer, start, test_id};
 use serde_json::{Value as Json, json};
 
 const SCHEMA: &str = r#"{
@@ -61,7 +61,7 @@ fn insert(id: &str, title: &str, owner: &str) -> Json {
 }
 
 fn rows(server: &TestServer) -> usize {
-    let user = User { id: "alice".into(), role: "member".into() };
+    let user = User { id: test_id("alice").into(), role: "member".into() };
     server.rows_of(&user, "notes/notes", &Json::Null).unwrap().len()
 }
 
@@ -78,9 +78,9 @@ async fn result_of(client: &mut Client, id: &str) -> Json {
 #[tokio::test]
 async fn two_connections_of_one_user_that_send_one_key_at_once_apply_it_once() {
     let (server, calls) = serve().await;
-    let mut first = Client::connect(server.port, "alice").await;
-    let mut second = Client::connect(server.port, "alice").await;
-    let frame = |id: &str| json!({"t": "write", "id": id, "key": KEY, "ops": insert("n1", "a", "alice")});
+    let mut first = Client::connect(server.port, &test_id("alice")).await;
+    let mut second = Client::connect(server.port, &test_id("alice")).await;
+    let frame = |id: &str| json!({"t": "write", "id": id, "key": KEY, "ops": insert(&test_id("n1"), "a", &test_id("alice"))});
     first.send(frame("a1")).await;
     second.send(frame("b1")).await;
     let (one, two) = (result_of(&mut first, "a1").await, result_of(&mut second, "b1").await);
@@ -95,15 +95,15 @@ async fn two_connections_of_one_user_that_send_one_key_at_once_apply_it_once() {
 #[tokio::test]
 async fn a_repeat_on_a_new_connection_gets_the_original_seq_and_makes_no_commit() {
     let (server, calls) = serve().await;
-    let mut alice = Client::connect(server.port, "alice").await;
-    let first = alice.write_keyed("w1", KEY, insert("n1", "a", "alice")).await;
+    let mut alice = Client::connect(server.port, &test_id("alice")).await;
+    let first = alice.write_keyed("w1", KEY, insert(&test_id("n1"), "a", &test_id("alice"))).await;
     assert_eq!(first["seq"], 1);
-    let mut bob = Client::connect(server.port, "bob").await;
-    assert_eq!(bob.write("w2", insert("n2", "b", "bob")).await["seq"], 2);
+    let mut bob = Client::connect(server.port, &test_id("bob")).await;
+    assert_eq!(bob.write("w2", insert(&test_id("n2"), "b", &test_id("bob"))).await["seq"], 2);
     // Alice's socket is gone; she sends the write again on a new one, and the ready has seq 2.
     drop(alice);
-    let mut again = Client::connect(server.port, "alice").await;
-    let repeat = again.write_keyed("w1", KEY, insert("n1", "a", "alice")).await;
+    let mut again = Client::connect(server.port, &test_id("alice")).await;
+    let repeat = again.write_keyed("w1", KEY, insert(&test_id("n1"), "a", &test_id("alice"))).await;
     assert_eq!((repeat["ok"].as_bool(), repeat["seq"].as_u64()), (Some(true), Some(1)), "{repeat}");
     assert_eq!(server.database.seq().unwrap(), 2);
     assert_eq!(calls.load(Ordering::SeqCst), 2, "no hook ran for the repeat");
@@ -113,30 +113,30 @@ async fn a_repeat_on_a_new_connection_gets_the_original_seq_and_makes_no_commit(
 #[tokio::test]
 async fn the_key_of_another_user_is_a_separate_key() {
     let (server, _calls) = serve().await;
-    let mut alice = Client::connect(server.port, "alice").await;
-    let mut bob = Client::connect(server.port, "bob").await;
-    assert_eq!(alice.write_keyed("w1", KEY, insert("n1", "a", "alice")).await["seq"], 1);
+    let mut alice = Client::connect(server.port, &test_id("alice")).await;
+    let mut bob = Client::connect(server.port, &test_id("bob")).await;
+    assert_eq!(alice.write_keyed("w1", KEY, insert(&test_id("n1"), "a", &test_id("alice"))).await["seq"], 1);
     // Bob's write with the same key and the same ops runs as his own: the create rule denies it for him.
-    let same = bob.write_keyed("w1", KEY, insert("n1", "a", "alice")).await;
+    let same = bob.write_keyed("w1", KEY, insert(&test_id("n1"), "a", &test_id("alice"))).await;
     assert_eq!((same["ok"].as_bool(), same["error"]["code"].as_str()), (Some(false), Some("rule_denied")), "{same}");
 }
 
 #[tokio::test]
 async fn another_user_with_the_same_key_and_other_ops_is_no_key_reused() {
     let (server, _calls) = serve().await;
-    let mut alice = Client::connect(server.port, "alice").await;
-    let mut bob = Client::connect(server.port, "bob").await;
-    assert_eq!(alice.write_keyed("w1", KEY, insert("n1", "a", "alice")).await["seq"], 1);
-    let other = bob.write_keyed("w2", KEY, insert("n2", "b", "bob")).await;
+    let mut alice = Client::connect(server.port, &test_id("alice")).await;
+    let mut bob = Client::connect(server.port, &test_id("bob")).await;
+    assert_eq!(alice.write_keyed("w1", KEY, insert(&test_id("n1"), "a", &test_id("alice"))).await["seq"], 1);
+    let other = bob.write_keyed("w2", KEY, insert(&test_id("n2"), "b", &test_id("bob"))).await;
     assert_eq!((other["ok"].as_bool(), other["seq"].as_u64()), (Some(true), Some(2)), "{other}");
 }
 
 #[tokio::test]
 async fn the_same_key_with_other_ops_is_key_reused() {
     let (server, _calls) = serve().await;
-    let mut alice = Client::connect(server.port, "alice").await;
-    assert_eq!(alice.write_keyed("w1", KEY, insert("n1", "a", "alice")).await["ok"], true);
-    let reused = alice.write_keyed("w2", KEY, insert("n1", "SECRET-OTHER", "alice")).await;
+    let mut alice = Client::connect(server.port, &test_id("alice")).await;
+    assert_eq!(alice.write_keyed("w1", KEY, insert(&test_id("n1"), "a", &test_id("alice"))).await["ok"], true);
+    let reused = alice.write_keyed("w2", KEY, insert(&test_id("n1"), "SECRET-OTHER", &test_id("alice"))).await;
     assert_eq!((reused["ok"].as_bool(), reused["error"]["code"].as_str()), (Some(false), Some("key_reused")), "{reused}");
     assert!(!reused.to_string().contains("SECRET-OTHER"));
     assert_eq!(rows(&server), 1);
@@ -145,11 +145,11 @@ async fn the_same_key_with_other_ops_is_key_reused() {
 #[tokio::test]
 async fn a_refused_write_sent_again_gets_the_same_refusal_and_no_hook_runs() {
     let (server, calls) = serve().await;
-    let mut alice = Client::connect(server.port, "alice").await;
-    let first = alice.write_keyed("w1", KEY, insert("n1", "reject", "alice")).await;
+    let mut alice = Client::connect(server.port, &test_id("alice")).await;
+    let first = alice.write_keyed("w1", KEY, insert(&test_id("n1"), "reject", &test_id("alice"))).await;
     assert_eq!(first["error"]["code"], "hook_rejected", "{first}");
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    let again = alice.write_keyed("w1", KEY, insert("n1", "reject", "alice")).await;
+    let again = alice.write_keyed("w1", KEY, insert(&test_id("n1"), "reject", &test_id("alice"))).await;
     assert_eq!(again["error"], first["error"]);
     assert_eq!(calls.load(Ordering::SeqCst), 1, "the hook did not run for the repeat");
     assert_eq!(server.database.seq().unwrap(), 0);
@@ -158,14 +158,14 @@ async fn a_refused_write_sent_again_gets_the_same_refusal_and_no_hook_runs() {
 #[tokio::test]
 async fn a_key_that_does_not_fit_or_is_missing_is_invalid_message() {
     let (server, calls) = serve().await;
-    let mut alice = Client::connect(server.port, "alice").await;
+    let mut alice = Client::connect(server.port, &test_id("alice")).await;
     for (n, key) in ["short", "0123456789abcdef 0123", &"a".repeat(65), ""].into_iter().enumerate() {
         let id = format!("w{n}");
-        let result = alice.write_keyed(&id, key, insert("n1", "a", "alice")).await;
+        let result = alice.write_keyed(&id, key, insert(&test_id("n1"), "a", &test_id("alice"))).await;
         assert_eq!((result["ok"].as_bool(), result["error"]["code"].as_str()), (Some(false), Some("invalid_message")), "{key:?}: {result}");
         assert!(!result["error"]["message"].as_str().unwrap().contains("0123456789abcdef 0123"));
     }
-    alice.send(json!({"t": "write", "id": "nokey", "ops": insert("n1", "a", "alice")})).await;
+    alice.send(json!({"t": "write", "id": "nokey", "ops": insert(&test_id("n1"), "a", &test_id("alice"))})).await;
     let missing = result_of(&mut alice, "nokey").await;
     assert_eq!(missing["error"]["code"], "invalid_message", "{missing}");
     assert_eq!((rows(&server), calls.load(Ordering::SeqCst)), (0, 0));

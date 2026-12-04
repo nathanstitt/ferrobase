@@ -99,6 +99,16 @@ One data directory holds the databases, files, bundles, the dependency store, th
 - SQLite in WAL mode. One writer task and a pool of reader connections. All writes go through the writer, so the change feed has one order.
 - Logs and jobs are in a separate SQLite file, so they do not slow down data writes.
 
+### Row ids
+
+The spec is `docs/specs/2026-12-04-sync-2b-keys-and-filter-spelling-design.md`, sections 4a to 4e.
+
+- The `id` of every row, and so every user id, is a ULID: 26 characters of Crockford base 32 in upper case, the first one `0` to `7` (`^[0-7][0-9A-HJKMNP-TV-Z]{25}$`): 48 bits of time in milliseconds, then 80 random bits.
+- The client makes the id: `newId()` of `@ferrobase/client`. Inside one millisecond it raises the random part by one, so the ids of one client sort in the order of creation. The server makes no id.
+- The server refuses another text: an insert gets `invalid_row` ("the id must be a ULID (26 characters, upper case)"), a `hello` gets `invalid_message`. A lower-case ULID is refused. An update or a delete of a row that exists is not checked again; a literal in a filter or a rule and the SQL of a migration are not checked. A relation value needs no check: its foreign key needs a row whose id passed the check.
+- The storage does not change: `"id" TEXT PRIMARY KEY`, relation fields `TEXT`.
+- Ids sort by creation time. An id shows its creation time to each user who sees the id: a client that gets the id of a row that it cannot read (see "Reconnect") can learn when that row was made.
+
 ### Schema and migrations
 
 Part 1a built this section; its spec is `docs/specs/2026-11-30-data-core-1a-schema-migrations-design.md`.
@@ -212,7 +222,7 @@ A rule can read other tables (for example, "the user is a member of this project
 
 ### Writes
 
-- The client sends a batch of operations, with ids that the client makes, in one transaction.
+- The client sends a batch of operations, with ids that the client makes (ULIDs, see "Row ids"), in one transaction.
 - Each batch carries a write key that the client makes. The server stores the key with the commit, in the same transaction, for 7 days by default. A batch that the client sends again with the same key is not applied again: the answer is the stored one (part 2a).
 - The TanStack DB adapter shows the change at once (optimistic).
 - The server reply carries the commit sequence number. The adapter drops the optimistic state when the stream reaches that number. A rejected write reverts.

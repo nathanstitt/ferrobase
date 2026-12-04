@@ -1,4 +1,5 @@
 import { type Browser, expect, type Page, test as base } from '@playwright/test'
+import { testId } from './test-id'
 
 interface Opened {
     page: Page
@@ -19,6 +20,7 @@ const test = base.extend<{ open: (user: string) => Promise<Page> }>({
     },
 })
 
+// Opens a page of the user named `user`: the URL holds the user id, `testId(user)`.
 const openPage = async (browser: Browser, user: string): Promise<Opened> => {
     const context = await browser.newContext()
     const page = await context.newPage()
@@ -31,7 +33,7 @@ const openPage = async (browser: Browser, user: string): Promise<Opened> => {
         // give core no reason for any of them, so each one fails the test, whatever its type.
         else if (message.text().includes('[TanStack DB]')) errors.push(message.text())
     })
-    await page.goto(`/?user=${user}`)
+    await page.goto(`/?user=${testId(user)}`)
     await expect(page.getByTestId('notes-count')).toBeVisible()
     return { page, errors }
 }

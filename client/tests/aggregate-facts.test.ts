@@ -6,6 +6,7 @@
 
 import { count, createCollection, createLiveQueryCollection, eq, IR, type LoadSubsetOptions } from '@tanstack/db'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { testId } from './helpers.ts'
 
 interface Note {
     id: string
@@ -42,13 +43,14 @@ function recorded(options: LoadSubsetOptions): unknown {
     )
 }
 
+// The names of the owners; a user id is `testId(name)`.
 const OWNERS = ['alice', 'bob', 'carol']
 
 /** 20 notes: `n00` to `n19`, owners in turn, every third one private. */
 function notes(): Note[] {
     return Array.from({ length: 20 }, (_, index) => ({
-        id: `n${String(index).padStart(2, '0')}`,
-        owner: OWNERS[index % 3] as string,
+        id: testId(`n${String(index).padStart(2, '0')}`),
+        owner: testId(OWNERS[index % 3] as string),
         private: index % 3 === 0,
     }))
 }
@@ -166,8 +168,8 @@ describe('fact A-a: a live query with groupBy and count over an on-demand collec
         // 20 rows: 7 private (index 0, 3, ..., 18), so 13 public. The count is over the loaded rows.
         expect(counts).toMatchInlineSnapshot(`
           {
-            "bob": 7,
-            "carol": 6,
+            "0626F620000000000000000000": 7,
+            "06361726F6C000000000000000": 6,
           }
         `)
         expect(Object.values(counts).reduce((sum, n) => sum + n, 0)).toBe(13)
@@ -197,9 +199,9 @@ describe('fact A-a: a live query with groupBy and count over an on-demand collec
         // The table has 20 rows (alice 7, bob 7, carol 6); the count shows the 7 that came.
         expect(counts).toMatchInlineSnapshot(`
           {
-            "alice": 3,
-            "bob": 2,
-            "carol": 2,
+            "0616C696365000000000000000": 3,
+            "0626F620000000000000000000": 2,
+            "06361726F6C000000000000000": 2,
           }
         `)
         expect(Object.values(counts).reduce((sum, n) => sum + n, 0)).toBe(7)
@@ -224,13 +226,13 @@ describe('fact A-b: a collection with no onInsert, onUpdate and onDelete', () =>
             return 'did not throw'
         }
         const results = {
-            insert: failure(() => collection.insert({ id: 'x', owner: 'alice', private: false })),
+            insert: failure(() => collection.insert({ id: testId('x'), owner: testId('alice'), private: false })),
             update: failure(() =>
-                collection.update('n01', (draft) => {
-                    draft.owner = 'bob'
+                collection.update(testId('n01'), (draft) => {
+                    draft.owner = testId('bob')
                 })
             ),
-            delete: failure(() => collection.delete('n01')),
+            delete: failure(() => collection.delete(testId('n01'))),
         }
         expect(results).toMatchInlineSnapshot(`
           {
@@ -276,7 +278,7 @@ describe('fact A-d: an eager collection that is ready after a first frame, or th
                     // The first frame comes after 100 ms of the fake clock.
                     setTimeout(() => {
                         begin()
-                        write({ type: 'insert', value: { id: 'n00', owner: 'alice', private: true } })
+                        write({ type: 'insert', value: { id: testId('n00'), owner: testId('alice'), private: true } })
                         commit()
                         firstFrame({ markReady, fail, reportError })
                     }, 100)

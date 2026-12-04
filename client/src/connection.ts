@@ -317,6 +317,10 @@ export function connect(options: ConnectOptions): Connection {
     const random = options.random ?? Math.random
     // Set when the server refused the user or the protocol version for good: retrying cannot help, so the connection never reopens.
     let permanentFailure: FerrobaseError | null = null
+    // An error with no id that came before `ready` on the current socket: the server's refusal of the `hello`
+    // (for example `invalid_message` for a user id that is no ULID). It is reported once: by `failPermanently`
+    // when the close 4002 follows, else at `ready` or at the close.
+    let refusal: FerrobaseError | null = null
     // Never reused for the lifetime of the connection, also across sockets.
     let nextId = 1
     // Highest sequence number the server has told us it committed (ready or commit).
@@ -843,6 +847,7 @@ export function connect(options: ConnectOptions): Connection {
     function open() {
         state = 'connecting'
         isReady = false
+        refusal = null
         const ws = (options.webSocketFactory ?? ((url) => new WebSocket(url)))(options.url)
         socket = ws
         ws.addEventListener('open', () => {
@@ -878,8 +883,9 @@ export function connect(options: ConnectOptions): Connection {
     }
 
     // The server's close codes (spec section 13): 4001, the protocol is not served, and 4002, the user is not
-    // known, stop the connection for good (an `unsupported_protocol` or `unknown_user` error frame comes
-    // before it, and has stopped it already). 1009 and the
+    // known or the user id is no ULID, stop the connection for good (an `unsupported_protocol` or `unknown_user`
+    // error frame comes before it, and has stopped it already; an `invalid_message` frame before it is the
+    // error of the stop). 1009 and the
     // frame that caused it: see `failRefusedFrame`. Every other code, 1013 and 4000 too, is a reconnect.
     function handleClose(code?: number) {
         stopKeepalive()
@@ -889,9 +895,11 @@ export function connect(options: ConnectOptions): Connection {
             return
         }
         if (code === 4002) {
-            failPermanently(new FerrobaseError('unknown_user', 'The server closed the connection: it does not know this user'))
+            // The refusal before the close says why; with none, the server did not know the user.
+            failPermanently(refusal ?? new FerrobaseError('unknown_user', 'The server closed the connection: it does not know this user'))
             return
         }
+        reportRefusal()
         if (code === 1009) {
             failRefusedFrame()
         }
@@ -951,6 +959,7 @@ export function connect(options: ConnectOptions): Connection {
                 }
                 lastSession = message.session
                 resumed = message.resumed
+                reportRefusal()
                 isReady = true
                 state = 'open'
                 attempt = 0
@@ -1154,6 +1163,14 @@ export function connect(options: ConnectOptions): Connection {
         ws?.close()
     }
 
+    function reportRefusal() {
+        if (refusal !== null) {
+            const error = refusal
+            refusal = null
+            report(error)
+        }
+    }
+
     function handleError(message: { code: string; message: string; id?: string }) {
         const error = new FerrobaseError(message.code, message.message)
         if (message.code === 'unknown_user' || message.code === 'unsupported_protocol') {
@@ -1206,6 +1223,12 @@ export function connect(options: ConnectOptions): Connection {
         // The error of an aggregate that the client no longer holds (it ended, or the server answered an `agg` of an
         // older socket): as a late `aggChange`, it is nothing.
         if (message.id?.startsWith(AGG_ID_PREFIX)) {
+            return
+        }
+        // Before `ready`, an error with no id refuses the `hello`: it waits for the close, whose code says
+        // whether the refusal is final (4002).
+        if (!isReady && message.id === undefined && message.code !== 'too_many_connections') {
+            refusal = error
             return
         }
         // The server closes with 1013 after it, and the client tries again with its back-off.

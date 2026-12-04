@@ -1,3 +1,4 @@
+import { newId } from '@ferrobase/client'
 import { eq, useLiveQuery } from '@tanstack/react-db'
 import { useMemo, useState, useSyncExternalStore } from 'react'
 import { Pressable, StyleSheet, Switch, Text, TextInput, View } from 'react-native'
@@ -24,7 +25,7 @@ function useNotes() {
     const settle = useMemo(() => createSettle(setError), [])
 
     const addNote = async () => {
-        const transaction = notesCollection.insert({ id: crypto.randomUUID(), title, private: isPrivate, owner: userId })
+        const transaction = notesCollection.insert({ id: newId(), title, private: isPrivate, owner: userId })
         setTitle('')
         setIsPrivate(false)
         await settle(transaction)

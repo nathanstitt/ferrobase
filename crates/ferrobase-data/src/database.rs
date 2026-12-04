@@ -817,6 +817,18 @@ fn check_types(name: &CollectionName, spec: &Collection, row: &Row, complete: bo
     Ok(())
 }
 
+/// Refuses a new row whose id is no ULID. Only an insert is checked: the merged row of an update keeps
+/// the stored id, and a row that exists is not checked again. The message does not hold the id. An id
+/// that is not text is refused before, by the type check.
+fn check_new_id(name: &CollectionName, row: &Row) -> Result<(), WriteError> {
+    match row.get("id") {
+        Some(Value::Text(id)) if !crate::names::is_ulid(id) => {
+            Err(WriteError::InvalidRow { collection: name.clone(), message: "the id must be a ULID (26 characters, upper case)".into() })
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Fills each field that an insert leaves out: with its default, else with null when the field can
 /// hold null. The server does this, not the column's `DEFAULT`, so that the create rule, the hook and
 /// the change feed see the row that is stored. A required field with no default stays missing, and the
@@ -1060,6 +1072,7 @@ fn apply(
             // value than the server fills; the hook's changes below are not checked.
             check_field_writes(&collection, spec, insert_changes(spec, &sent, &row), &row, user)?;
             check_types(&collection, spec, &row, true)?;
+            check_new_id(&collection, &row)?;
             let id = id_text(&row);
             let mut row = run_hook(|| hooks.before_create(&collection, row))?;
             normalize(spec, &mut row);
@@ -2450,24 +2463,29 @@ mod tests {
              CREATE TABLE p (id TEXT PRIMARY KEY) STRICT;
              CREATE TABLE c (id TEXT PRIMARY KEY, p TEXT REFERENCES p(id) ON DELETE RESTRICT,
                  e TEXT CHECK (e IN ('a')), n INTEGER NOT NULL DEFAULT 0, j TEXT CHECK (json_valid(j))) STRICT;
-             INSERT INTO p VALUES ('p1'); INSERT INTO c (id, p) VALUES ('c1', 'p1');",
+",
         )
         .unwrap();
+        let (p1, c1, c2, nobody) = (crate::test_id("p1"), crate::test_id("c1"), crate::test_id("c2"), crate::test_id("nobody"));
+        conn.execute("INSERT INTO p VALUES (?1)", [&p1]).unwrap();
+        conn.execute("INSERT INTO c (id, p) VALUES (?1, ?2)", [&c1, &p1]).unwrap();
         let name = CollectionName::parse("app/c").unwrap();
-        let id = RowId::from("c2");
-        let failed = |sql: &str, statement: Statement| sqlite_error(&name, &id, statement, conn.execute(sql, []).unwrap_err());
-        let cases = [
-            ("INSERT INTO c (id, p) VALUES ('c2', 'nobody')", Statement::Insert, "invalid_row", "FOREIGN KEY"),
-            ("UPDATE c SET p = 'nobody'", Statement::Update, "invalid_row", "FOREIGN KEY"),
-            ("INSERT INTO c (id, e) VALUES ('c2', 'z')", Statement::Insert, "invalid_row", "e IN"),
-            ("INSERT INTO c (id, j) VALUES ('c2', '{')", Statement::Insert, "invalid_row", "json_valid"),
-            ("INSERT INTO c (id, n) VALUES ('c2', NULL)", Statement::Insert, "invalid_row", "c.n"),
-            ("INSERT INTO c (id, n) VALUES ('c2', 'text')", Statement::Insert, "invalid_row", "c.n"),
-            ("INSERT INTO c (id) VALUES ('c1')", Statement::Insert, "conflict", "exists already"),
-            ("DELETE FROM p WHERE id = 'p1'", Statement::Delete, "conflict", "onDelete restrict"),
+        let id = RowId::from(c2.as_str());
+        let failed = |sql: &str, params: &[&String], statement: Statement| {
+            sqlite_error(&name, &id, statement, conn.execute(sql, rusqlite::params_from_iter(params)).unwrap_err())
+        };
+        let cases: [(&str, Vec<&String>, Statement, &str, &str); 8] = [
+            ("INSERT INTO c (id, p) VALUES (?1, ?2)", vec![&c2, &nobody], Statement::Insert, "invalid_row", "FOREIGN KEY"),
+            ("UPDATE c SET p = ?1", vec![&nobody], Statement::Update, "invalid_row", "FOREIGN KEY"),
+            ("INSERT INTO c (id, e) VALUES (?1, 'z')", vec![&c2], Statement::Insert, "invalid_row", "e IN"),
+            ("INSERT INTO c (id, j) VALUES (?1, '{')", vec![&c2], Statement::Insert, "invalid_row", "json_valid"),
+            ("INSERT INTO c (id, n) VALUES (?1, NULL)", vec![&c2], Statement::Insert, "invalid_row", "c.n"),
+            ("INSERT INTO c (id, n) VALUES (?1, 'text')", vec![&c2], Statement::Insert, "invalid_row", "c.n"),
+            ("INSERT INTO c (id) VALUES (?1)", vec![&c1], Statement::Insert, "conflict", "exists already"),
+            ("DELETE FROM p WHERE id = ?1", vec![&p1], Statement::Delete, "conflict", "onDelete restrict"),
         ];
-        for (sql, statement, code, text) in cases {
-            let error = failed(sql, statement);
+        for (sql, params, statement, code, text) in cases {
+            let error = failed(sql, &params, statement);
             assert_eq!(error.code(), code, "{sql}: {error}");
             assert!(error.to_string().contains(text), "{sql}: {error}");
         }
@@ -2500,7 +2518,7 @@ mod tests {
     }
 
     fn member() -> User {
-        User { id: "alice".into(), role: "member".into() }
+        User { id: crate::test_id("alice").into(), role: "member".into() }
     }
 
     #[test]

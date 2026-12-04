@@ -9,6 +9,7 @@ use std::{
 
 use ferrobase_data::{
     CollectionName, Database, Expr, MAX_SNAPSHOT_ROWS, Op, Options, PackageName, QueryError, Row, RowId, Schema, Snapshot, User, Value,
+    test_id,
 };
 use proptest::{
     prelude::*,
@@ -69,8 +70,16 @@ fn members() -> CollectionName {
     name("members")
 }
 
-fn user(id: &str) -> User {
-    User { id: id.into(), role: "member".into() }
+/// The user whose id is `test_id(name)`.
+fn user(name: &str) -> User {
+    User { id: test_id(name).into(), role: "member".into() }
+}
+
+/// The name of a test id: the inverse of `test_id`.
+fn name_of(id: &str) -> String {
+    let bytes: Vec<u8> =
+        (1..id.len() - 1).step_by(2).map(|at| u8::from_str_radix(&id[at..at + 2], 16).unwrap()).take_while(|byte| *byte != 0).collect();
+    String::from_utf8(bytes).unwrap()
 }
 
 fn text(value: &str) -> Value {
@@ -108,6 +117,11 @@ struct Data {
 }
 
 impl Member {
+    /// A member whose id, project and user are `test_id` of the names.
+    fn new(id: impl AsRef<str>, project: impl AsRef<str>, user: impl AsRef<str>) -> Self {
+        Member { id: test_id(id.as_ref()), project: test_id(project.as_ref()), user: test_id(user.as_ref()) }
+    }
+
     fn row(&self) -> Row {
         [("id", text(&self.id)), ("project", text(&self.project)), ("user", text(&self.user)), ("_version", Value::Int(1))]
             .into_iter()
@@ -117,6 +131,11 @@ impl Member {
 }
 
 impl Note {
+    /// A note whose id, project and owner are `test_id` of the names.
+    fn new(id: impl AsRef<str>, project: impl AsRef<str>, title: impl Into<String>, owner: impl AsRef<str>) -> Self {
+        Note { id: test_id(id.as_ref()), project: test_id(project.as_ref()), title: title.into(), owner: test_id(owner.as_ref()) }
+    }
+
     fn row(&self) -> Row {
         [
             ("id", text(&self.id)),
@@ -207,29 +226,27 @@ fn row_id_list(ids: &[&str]) -> Vec<RowId> {
 
 /// Projects p0..p5; users u0..u3 are members of some projects (u0 twice of p1), u4 of none; 60 notes.
 fn sample() -> Data {
-    let projects: Vec<String> = (0..6).map(|p| format!("p{p}")).collect();
+    let projects: Vec<String> = (0..6).map(|p| test_id(&format!("p{p}"))).collect();
     let mut members = Vec::new();
     for u in 0..4 {
         for p in 0..6 {
             if (u * 3 + p) % 4 != 0 {
-                members.push(Member { id: format!("m{u}{p}"), project: format!("p{p}"), user: format!("u{u}") });
+                members.push(Member::new(format!("m{u}{p}"), format!("p{p}"), format!("u{u}")));
             }
         }
     }
-    members.push(Member { id: "m_dup".into(), project: "p1".into(), user: "u0".into() });
+    members.push(Member::new("m_dup", "p1", "u0"));
     let titles = ["a", "b", "m", "x", "z"];
-    let notes = (0..60)
-        .map(|i| Note { id: format!("n{i:02}"), project: format!("p{}", i % 6), title: titles[i % 5].into(), owner: format!("u{}", i % 3) })
-        .collect();
+    let notes = (0..60).map(|i| Note::new(format!("n{i:02}"), format!("p{}", i % 6), titles[i % 5], format!("u{}", i % 3))).collect();
     Data { projects, members, notes }
 }
 
 fn filters() -> Vec<Expr> {
     vec![
-        expr(serde_json::json!({"eq": [{"field": "owner"}, {"value": "u1"}]})),
+        expr(serde_json::json!({"eq": [{"field": "owner"}, {"value": test_id("u1")}]})),
         expr(serde_json::json!({"gt": [{"field": "title"}, {"value": "m"}]})),
         expr(
-            serde_json::json!({"or": [{"eq": [{"field": "owner"}, {"value": "u0"}]}, {"in": [{"field": "project"}, [{"value": "p2"}, {"value": "p3"}]]}]}),
+            serde_json::json!({"or": [{"eq": [{"field": "owner"}, {"value": test_id("u0")}]}, {"in": [{"field": "project"}, [{"value": test_id("p2")}, {"value": test_id("p3")}]]}]}),
         ),
         expr(serde_json::json!({"not": {"eq": [{"field": "title"}, {"value": "b"}]}})),
     ]
@@ -257,7 +274,7 @@ fn a_query_of_a_dependent_collection_gives_the_rows_of_the_model_for_each_user_w
         }
     }
     // u0 is a member of p1 twice: each note of p1 comes once
-    let p1 = expr(serde_json::json!({"eq": [{"field": "project"}, {"value": "p1"}]}));
+    let p1 = expr(serde_json::json!({"eq": [{"field": "project"}, {"value": test_id("p1")}]}));
     assert_eq!(db.query(&user("u0"), &notes(), Some(&p1)).unwrap().rows.len(), 10);
 }
 
@@ -270,11 +287,11 @@ fn a_dependent_query_reads_the_member_rows_as_they_are_now() {
     let u1 = user("u1");
     let before = db.query(&u1, &notes(), None).unwrap();
     // u1 leaves p0 (m10): the notes of p0 leave the snapshot, and the snapshot has the commit's seq
-    let seq = db.write(&u1, vec![Op::Delete { collection: members(), id: "m10".into() }]).unwrap();
+    let seq = db.write(&u1, vec![Op::Delete { collection: members(), id: test_id("m10").into() }]).unwrap();
     let after = db.query(&u1, &notes(), None).unwrap();
     assert_eq!(after.seq, seq);
     let mut changed = data.clone();
-    changed.members.retain(|m| m.id != "m10");
+    changed.members.retain(|m| m.id != test_id("m10"));
     assert_eq!(after.rows, model_notes(&changed, &u1, None));
     assert!(after.rows.len() < before.rows.len());
 }
@@ -285,13 +302,14 @@ fn query_ids_gives_the_visible_rows_among_the_ids_once_each_in_id_order() {
     let db = open(dir.path());
     let data = sample();
     load(&db, &data);
-    let seq = db.write(&user("u1"), vec![Op::Delete { collection: name("notes"), id: "n59".into() }]).unwrap();
+    let seq = db.write(&user("u1"), vec![Op::Delete { collection: name("notes"), id: test_id("n59").into() }]).unwrap();
     let u1 = user("u1");
-    let visible: Vec<String> = model_notes(&data, &u1, None).iter().map(|row| id_of(row).to_string()).filter(|id| id != "n59").collect();
-    let hidden: Vec<String> = data.notes.iter().map(|n| n.id.clone()).filter(|id| !visible.contains(id) && id != "n59").collect();
+    let n59 = test_id("n59");
+    let visible: Vec<String> = model_notes(&data, &u1, None).iter().map(|row| id_of(row).to_string()).filter(|id| *id != n59).collect();
+    let hidden: Vec<String> = data.notes.iter().map(|n| n.id.clone()).filter(|id| !visible.contains(id) && *id != n59).collect();
     let (v1, v2, h1) = (visible[3].as_str(), visible[0].as_str(), hidden[0].as_str());
     // a visible id twice, a hidden id, an id that does not exist, the deleted id; the order of the list does not count
-    let snapshot = db.query_ids(&u1, &notes(), None, &row_id_list(&[v1, "nobody", h1, v2, v1, "n59"])).unwrap();
+    let snapshot = db.query_ids(&u1, &notes(), None, &row_id_list(&[v1, &test_id("nobody"), h1, v2, v1, &n59])).unwrap();
     assert_eq!(row_ids(&snapshot), vec![v2.to_string(), v1.to_string()]);
     assert_eq!(snapshot.seq, seq);
     let full = db.query(&u1, &notes(), None).unwrap();
@@ -303,8 +321,9 @@ fn query_ids_gives_the_visible_rows_among_the_ids_once_each_in_id_order() {
     let empty = db.query_ids(&u1, &notes(), None, &[]).unwrap();
     assert_eq!((empty.rows.len(), empty.seq), (0, seq));
     // a pure collection: u1's own member rows only
-    let own = db.query_ids(&u1, &members(), None, &row_id_list(&["m13", "m01", "m12", "m13"])).unwrap();
-    assert_eq!(row_ids(&own), vec!["m12".to_string(), "m13".to_string()]);
+    let own =
+        db.query_ids(&u1, &members(), None, &row_id_list(&[&test_id("m13"), &test_id("m01"), &test_id("m12"), &test_id("m13")])).unwrap();
+    assert_eq!(row_ids(&own), vec![test_id("m12"), test_id("m13")]);
 }
 
 #[test]
@@ -312,7 +331,7 @@ fn query_ids_refuses_an_unknown_collection_and_a_bad_filter_as_query_does() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
     let unknown = name("nothing");
-    let ids = row_id_list(&["n1"]);
+    let ids = row_id_list(&[&test_id("n1")]);
     assert_eq!(db.query_ids(&user("u0"), &unknown, None, &ids).unwrap_err(), db.query(&user("u0"), &unknown, None).unwrap_err());
     let bad = expr(serde_json::json!({"eq": [{"field": "owner"}, {"user": "id"}]}));
     let error = db.query_ids(&user("u0"), &notes(), Some(&bad), &ids).unwrap_err();
@@ -325,18 +344,16 @@ fn query_ids_with_more_ids_than_one_chunk_reads_every_chunk() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
     let data = Data {
-        projects: vec!["p0".into(), "p1".into()],
-        members: vec![Member { id: "m0".into(), project: "p0".into(), user: "u0".into() }],
-        notes: (0..1300)
-            .map(|i| Note { id: format!("n{i:04}"), project: format!("p{}", i % 7 / 6), title: format!("t{}", i % 2), owner: "u0".into() })
-            .collect(),
+        projects: vec![test_id("p0"), test_id("p1")],
+        members: vec![Member::new("m0", "p0", "u0")],
+        notes: (0..1300).map(|i| Note::new(format!("n{i:04}"), format!("p{}", i % 7 / 6), format!("t{}", i % 2), "u0")).collect(),
     };
     load(&db, &data);
     let u0 = user("u0");
     // 1 200 ids in reverse order, plus 30 that do not exist: three chunks
-    let mut ids: Vec<RowId> = (0..1200).rev().map(|i| RowId::from(format!("n{i:04}").as_str())).collect();
-    ids.extend((0..30).map(|i| RowId::from(format!("x{i}").as_str())));
-    let wanted: BTreeSet<String> = (0..1200).map(|i| format!("n{i:04}")).collect();
+    let mut ids: Vec<RowId> = (0..1200).rev().map(|i| RowId::from(test_id(&format!("n{i:04}")))).collect();
+    ids.extend((0..30).map(|i| RowId::from(test_id(&format!("x{i}")))));
+    let wanted: BTreeSet<String> = (0..1200).map(|i| test_id(&format!("n{i:04}"))).collect();
     let expected: Vec<Row> = model_notes(&data, &u0, None).into_iter().filter(|row| wanted.contains(id_of(row))).collect();
     assert!(expected.len() > 1000, "most of them are visible: {}", expected.len());
     assert_eq!(db.query_ids(&u0, &notes(), None, &ids).unwrap().rows, expected);
@@ -347,15 +364,9 @@ fn query_ids_with_more_ids_than_one_chunk_reads_every_chunk() {
 
 /// `count` notes of p0 that u0 can read, and 50 of p1 that u0 cannot.
 fn many_notes(count: usize) -> Data {
-    let mut notes: Vec<Note> = (0..count)
-        .map(|i| Note { id: format!("n{i:05}"), project: "p0".into(), title: format!("t{}", i % 2), owner: "u0".into() })
-        .collect();
-    notes.extend((0..50).map(|i| Note { id: format!("h{i:05}"), project: "p1".into(), title: "t0".into(), owner: "u0".into() }));
-    Data {
-        projects: vec!["p0".into(), "p1".into()],
-        members: vec![Member { id: "m0".into(), project: "p0".into(), user: "u0".into() }],
-        notes,
-    }
+    let mut notes: Vec<Note> = (0..count).map(|i| Note::new(format!("n{i:05}"), "p0", format!("t{}", i % 2), "u0")).collect();
+    notes.extend((0..50).map(|i| Note::new(format!("h{i:05}"), "p1", "t0", "u0")));
+    Data { projects: vec![test_id("p0"), test_id("p1")], members: vec![Member::new("m0", "p0", "u0")], notes }
 }
 
 #[test]
@@ -375,7 +386,7 @@ fn a_dependent_query_gives_at_most_ten_thousand_rows_and_refuses_more_with_too_m
     let filter = expr(serde_json::json!({"eq": [{"field": "title"}, {"value": "t1"}]}));
     assert_eq!(db.query(&u0, &notes(), Some(&filter)).unwrap().rows.len(), 5_000);
     // query_ids has no limit: its input bounds it
-    let ids: Vec<RowId> = (0..10_001).map(|i| RowId::from(format!("n{i:05}").as_str())).collect();
+    let ids: Vec<RowId> = (0..10_001).map(|i| RowId::from(test_id(&format!("n{i:05}")))).collect();
     assert_eq!(db.query_ids(&u0, &notes(), None, &ids).unwrap().rows.len(), 10_001);
 }
 
@@ -385,8 +396,8 @@ fn a_collection_whose_read_rule_has_no_exists_has_the_same_row_limit() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
     let data = Data {
-        projects: vec!["p0".into()],
-        members: (0..10_001).map(|i| Member { id: format!("m{i:05}"), project: "p0".into(), user: "u0".into() }).collect(),
+        projects: vec![test_id("p0")],
+        members: (0..10_001).map(|i| Member::new(format!("m{i:05}"), "p0", "u0")).collect(),
         notes: vec![],
     };
     load(&db, &data);
@@ -402,7 +413,7 @@ fn project_after(n: u64) -> &'static str {
 }
 
 fn note_id(n: u64) -> String {
-    format!("n{n:06}")
+    test_id(&format!("n{n:06}"))
 }
 
 /// The state at seq `s`: commit k (1..=s) added note k to `project_after(k)` and moved alice's member
@@ -414,9 +425,9 @@ fn assert_state_at_seq(snapshot: &Snapshot, among: Option<&BTreeSet<u64>>) {
         (1..=s).filter(|k| k % 2 == s % 2).filter(|k| among.is_none_or(|ids| ids.contains(k))).map(note_id).collect();
     assert_eq!(row_ids(snapshot), expected, "seq {s}");
     for row in &snapshot.rows {
-        let n: u64 = id_of(row)[1..].parse().unwrap();
+        let n: u64 = name_of(id_of(row))[1..].parse().unwrap();
         assert_eq!(row["title"], text(&n.to_string()), "seq {s}");
-        assert_eq!(row["project"], text(project_after(n)), "seq {s}");
+        assert_eq!(row["project"], text(&test_id(project_after(n))), "seq {s}");
     }
 }
 
@@ -429,8 +440,8 @@ fn a_snapshot_is_the_state_at_its_seq_while_a_writer_commits() {
     load(
         &db,
         &Data {
-            projects: vec!["pa".into(), "pb".into()],
-            members: vec![Member { id: "m_alice".into(), project: project_after(0).into(), user: "alice".into() }],
+            projects: vec![test_id("pa"), test_id("pb")],
+            members: vec![Member::new("m_alice", project_after(0), "alice")],
             notes: vec![],
         },
     );
@@ -443,9 +454,9 @@ fn a_snapshot_is_the_state_at_its_seq_while_a_writer_commits() {
                 n += 1;
                 let note: Row = [
                     ("id", text(&note_id(n))),
-                    ("project", text(project_after(n))),
+                    ("project", text(&test_id(project_after(n)))),
                     ("title", text(&n.to_string())),
-                    ("owner", text("alice")),
+                    ("owner", text(&test_id("alice"))),
                 ]
                 .into_iter()
                 .map(|(key, value)| (key.to_string(), value))
@@ -454,8 +465,8 @@ fn a_snapshot_is_the_state_at_its_seq_while_a_writer_commits() {
                     Op::Insert { collection: notes(), row: note },
                     Op::Update {
                         collection: members(),
-                        id: "m_alice".into(),
-                        set: [("project".to_string(), text(project_after(n)))].into(),
+                        id: test_id("m_alice").into(),
+                        set: [("project".to_string(), text(&test_id(project_after(n))))].into(),
                     },
                 ];
                 assert_eq!(db.write(&alice, ops).unwrap(), n);
@@ -512,21 +523,16 @@ fn case() -> impl Strategy<Value = Case> {
     (members, notes, 0..4usize, proptest::option::of(0..5usize), proptest::option::of(0..3usize), ids(), ids()).prop_map(
         |(members, notes, user, note_filter, member_filter, note_ids, member_ids)| Case {
             data: Data {
-                projects: (0..4).map(|p| format!("p{p}")).collect(),
+                projects: (0..4).map(|p| test_id(&format!("p{p}"))).collect(),
                 members: members
                     .into_iter()
                     .enumerate()
-                    .map(|(i, (p, u))| Member { id: format!("m{i:02}"), project: format!("p{p}"), user: format!("u{u}") })
+                    .map(|(i, (p, u))| Member::new(format!("m{i:02}"), format!("p{p}"), format!("u{u}")))
                     .collect(),
                 notes: notes
                     .into_iter()
                     .enumerate()
-                    .map(|(i, (p, t, o))| Note {
-                        id: format!("n{i:02}"),
-                        project: format!("p{p}"),
-                        title: TITLES[t].into(),
-                        owner: format!("u{o}"),
-                    })
+                    .map(|(i, (p, t, o))| Note::new(format!("n{i:02}"), format!("p{p}"), TITLES[t], format!("u{o}")))
                     .collect(),
             },
             user,
@@ -541,16 +547,16 @@ fn case() -> impl Strategy<Value = Case> {
 fn note_filter(index: usize) -> Expr {
     let mut all = filters();
     all.push(expr(
-        serde_json::json!({"and": [{"eq": [{"field": "owner"}, {"value": "u2"}]}, {"lte": [{"field": "title"}, {"value": "m"}]}]}),
+        serde_json::json!({"and": [{"eq": [{"field": "owner"}, {"value": test_id("u2")}]}, {"lte": [{"field": "title"}, {"value": "m"}]}]}),
     ));
     all.swap_remove(index)
 }
 
 fn member_filter(index: usize) -> Expr {
     let all = [
-        serde_json::json!({"eq": [{"field": "project"}, {"value": "p1"}]}),
-        serde_json::json!({"in": [{"field": "project"}, [{"value": "p0"}, {"value": "p3"}]]}),
-        serde_json::json!({"not": {"eq": [{"field": "project"}, {"value": "p2"}]}}),
+        serde_json::json!({"eq": [{"field": "project"}, {"value": test_id("p1")}]}),
+        serde_json::json!({"in": [{"field": "project"}, [{"value": test_id("p0")}, {"value": test_id("p3")}]]}),
+        serde_json::json!({"not": {"eq": [{"field": "project"}, {"value": test_id("p2")}]}}),
     ];
     expr(all[index].clone())
 }
@@ -584,7 +590,7 @@ fn query_ids_equals_query_restricted_to_the_ids_for_a_dependent_and_a_pure_colle
             load(&db, &case.data);
             let user = user(&format!("u{}", case.user));
             let ids =
-                |list: &[usize], prefix: &str| list.iter().map(|i| RowId::from(format!("{prefix}{i:02}").as_str())).collect::<Vec<_>>();
+                |list: &[usize], prefix: &str| list.iter().map(|i| RowId::from(test_id(&format!("{prefix}{i:02}")))).collect::<Vec<_>>();
             let filter = case.note_filter.map(note_filter);
             let model = model_notes(&case.data, &user, filter.as_ref());
             check(&db, &notes(), &user, filter.as_ref(), &ids(&case.note_ids, "n"), &model)?;
@@ -601,13 +607,10 @@ fn query_ids_equals_query_restricted_to_the_ids_for_a_dependent_and_a_pure_colle
 fn a_dependent_query_searches_the_index_of_the_dependency() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
-    let projects: Vec<String> = (0..50).map(|p| format!("p{p:02}")).collect();
-    let mut members: Vec<Member> =
-        (0..5).map(|p| Member { id: format!("ma{p}"), project: format!("p{p:02}"), user: "alice".into() }).collect();
-    members.extend((0..1995).map(|i| Member { id: format!("m{i:04}"), project: format!("p{:02}", i % 50), user: format!("x{}", i % 400) }));
-    let notes_rows: Vec<Note> = (0..5000)
-        .map(|i| Note { id: format!("n{i:04}"), project: format!("p{:02}", i % 50), title: "t".into(), owner: "x".into() })
-        .collect();
+    let projects: Vec<String> = (0..50).map(|p| test_id(&format!("p{p:02}"))).collect();
+    let mut members: Vec<Member> = (0..5).map(|p| Member::new(format!("ma{p}"), format!("p{p:02}"), "alice")).collect();
+    members.extend((0..1995).map(|i| Member::new(format!("m{i:04}"), format!("p{:02}", i % 50), format!("x{}", i % 400))));
+    let notes_rows: Vec<Note> = (0..5000).map(|i| Note::new(format!("n{i:04}"), format!("p{:02}", i % 50), "t", "x")).collect();
     load(&db, &Data { projects, members, notes: notes_rows });
     let alice = user("alice");
     let started = Instant::now();

@@ -1,5 +1,6 @@
 //! The quick start of README.md must work: its `serve` command line runs, with this test's port and
-//! data directory, and a `hello` as `alice` gets `ready`.
+//! data directory, its `--dev-user` ids are the fixed users of the example, and a `hello` as the first
+//! of them gets `ready`.
 use std::{
     io::{BufRead, BufReader},
     path::Path,
@@ -55,8 +56,14 @@ fn with_test_data_and_port(args: &[String], data: &Path) -> Vec<String> {
     out
 }
 
+/// The ids of the fixed users of the example, in the order of `example/lib/users.ts`.
+fn example_user_ids() -> Vec<String> {
+    let users = std::fs::read_to_string(Path::new(ROOT).join("example/lib/users.ts")).unwrap();
+    users.split("id: '").skip(1).map(|rest| rest.split('\'').next().unwrap().to_string()).collect()
+}
+
 #[tokio::test]
-async fn the_quick_start_serve_line_of_the_readme_lets_alice_connect() {
+async fn the_quick_start_serve_line_of_the_readme_lets_its_first_dev_user_connect() {
     let args = quick_start_serve_args();
     assert!(args.iter().any(|a| a == "--data") && args.iter().any(|a| a == "--port"), "{args:?}");
     let data = tempfile::tempdir().unwrap();
@@ -68,8 +75,12 @@ async fn the_quick_start_serve_line_of_the_readme_lets_alice_connect() {
     BufReader::new(server.0.stdout.take().unwrap()).read_line(&mut line).unwrap();
     let ready: serde_json::Value = serde_json::from_str(&line).unwrap_or_else(|_| panic!("no ready line for {args:?}: {line:?}"));
     let port: u16 = ready["url"].as_str().unwrap().rsplit(':').next().unwrap().parse().unwrap();
-    let mut alice = Client::connect_raw(port).await;
-    alice.send(json!({"t": "hello", "protocol": 1, "userId": "alice"})).await;
-    let answer = alice.next().await;
+    // The users of the `--dev-user` arguments of the quick start, without their roles.
+    let users: Vec<String> =
+        args.windows(2).filter(|pair| pair[0] == "--dev-user").map(|pair| pair[1].split(':').next().unwrap().to_string()).collect();
+    assert_eq!(users, example_user_ids(), "the quick start creates the fixed users of the example");
+    let mut client = Client::connect_raw(port).await;
+    client.send(json!({"t": "hello", "protocol": 1, "userId": users[0]})).await;
+    let answer = client.next().await;
     assert_eq!(answer["t"], "ready", "{answer}");
 }

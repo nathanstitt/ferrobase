@@ -1,14 +1,15 @@
 //! `Collection::visible_fields`, `project`, `statically_hidden` and `has_field_read_rules`: what a user may read of a row.
 use std::collections::BTreeSet;
 
-use ferrobase_data::{Collection, CollectionName, PackageName, Row, Schema, User, Value};
+use ferrobase_data::{Collection, CollectionName, PackageName, Row, Schema, User, Value, test_id};
 use proptest::prelude::*;
 
 const ADMIN: &str = r#"{"eq":[{"user":"role"},{"value":"admin"}]}"#;
 const OWNER: &str = r#"{"eq":[{"field":"owner"},{"user":"id"}]}"#;
 
-fn user(id: &str, role: &str) -> User {
-    User { id: id.into(), role: role.into() }
+/// The user whose id is `test_id(name)`.
+fn user(name: &str, role: &str) -> User {
+    User { id: test_id(name).into(), role: role.into() }
 }
 
 /// The collection `notes/people`: `name` (no rule), `owner`, `salary`, `bonus` and `note`, each with the given read rule (or none).
@@ -35,11 +36,12 @@ fn compile(salary: &str, bonus: &str, note: &str) -> Result<Collection, ferrobas
     Ok(schema.collections[&CollectionName::parse("notes/people").unwrap()].clone())
 }
 
+/// The row `r1`, whose owner is the user `test_id(owner)`.
 fn row(owner: &str, salary: i64, bonus: i64) -> Row {
     Row::from([
-        ("id".to_string(), Value::Text("r1".into())),
+        ("id".to_string(), Value::Text(test_id("r1"))),
         ("name".to_string(), Value::Text("Ann".into())),
-        ("owner".to_string(), Value::Text(owner.into())),
+        ("owner".to_string(), Value::Text(test_id(owner))),
         ("salary".to_string(), Value::Int(salary)),
         ("bonus".to_string(), Value::Int(bonus)),
         ("note".to_string(), Value::Text("hi".into())),
@@ -126,7 +128,7 @@ fn id_and_version_always_stay_and_a_field_without_a_rule_stays() {
 #[test]
 fn project_of_a_partial_row_does_not_panic_and_a_missing_field_is_null() {
     let people = people(r#"{"eq":[{"field":"bonus"},{"value":null}]}"#, "", "");
-    let partial = Row::from([("id".to_string(), Value::Text("r1".into())), ("salary".to_string(), Value::Int(9))]);
+    let partial = Row::from([("id".to_string(), Value::Text(test_id("r1"))), ("salary".to_string(), Value::Int(9))]);
     // `bonus` is missing, so it reads as null and the rule passes: salary stays
     assert_eq!(people.project(&partial, &user("u1", "member")), partial);
     let empty = Row::new();
@@ -158,8 +160,11 @@ fn has_field_read_rules_is_true_when_any_field_has_one() {
 
 #[test]
 fn statically_hidden_is_true_only_for_a_false_rule_that_names_no_row_field() {
-    let people =
-        people(ADMIN, OWNER, r#"{"and":[{"in":[{"field":"name"},[{"value":"x"}]]},{"not":{"eq":[{"user":"id"},{"value":"u1"}]}}]}"#);
+    let note = format!(
+        r#"{{"and":[{{"in":[{{"field":"name"}},[{{"value":"x"}}]]}},{{"not":{{"eq":[{{"user":"id"}},{{"value":"{}"}}]}}}}]}}"#,
+        test_id("u1")
+    );
+    let people = people(ADMIN, OWNER, &note);
     let member = user("u1", "member");
     let admin = user("u1", "admin");
     assert!(!people.statically_hidden("name", &member), "no rule");
@@ -173,20 +178,28 @@ fn statically_hidden_is_true_only_for_a_false_rule_that_names_no_row_field() {
 
 #[test]
 fn statically_hidden_with_a_rule_on_the_user_only_inside_not_and_or() {
-    let people = people(r#"{"or":[{"not":{"eq":[{"user":"id"},{"value":"u1"}]}},{"eq":[{"user":"role"},{"value":"admin"}]}]}"#, "", "");
+    let salary = format!(
+        r#"{{"or":[{{"not":{{"eq":[{{"user":"id"}},{{"value":"{}"}}]}}}},{{"eq":[{{"user":"role"}},{{"value":"admin"}}]}}]}}"#,
+        test_id("u1")
+    );
+    let people = people(&salary, "", "");
     assert!(people.statically_hidden("salary", &user("u1", "member")));
     assert!(!people.statically_hidden("salary", &user("u2", "member")));
     assert!(!people.statically_hidden("salary", &user("u1", "admin")));
 }
 
-const RULES: [&str; 6] = [
-    ADMIN,
-    OWNER,
-    r#"{"ne":[{"field":"name"},{"value":"Ann"}]}"#,
-    r#"{"not":{"in":[{"field":"owner"},[{"value":"u1"},{"value":null}]]}}"#,
-    r#"{"eq":[{"field":"id"},{"value":"r1"}]}"#,
-    r#"{"or":[{"eq":[{"field":"owner"},{"field":"name"}]},{"eq":[{"user":"id"},{"value":"u1"}]}]}"#,
-];
+/// The rules of the property: the ids in them are `test_id("u1")` and `test_id("r1")`.
+fn rule_texts() -> [String; 6] {
+    let (u1, r1) = (test_id("u1"), test_id("r1"));
+    [
+        ADMIN.to_string(),
+        OWNER.to_string(),
+        r#"{"ne":[{"field":"name"},{"value":"Ann"}]}"#.to_string(),
+        format!(r#"{{"not":{{"in":[{{"field":"owner"}},[{{"value":"{u1}"}},{{"value":null}}]]}}}}"#),
+        format!(r#"{{"eq":[{{"field":"id"}},{{"value":"{r1}"}}]}}"#),
+        format!(r#"{{"or":[{{"eq":[{{"field":"owner"}},{{"field":"name"}}]}},{{"eq":[{{"user":"id"}},{{"value":"{u1}"}}]}}]}}"#),
+    ]
+}
 
 proptest! {
     #[test]
@@ -199,7 +212,8 @@ proptest! {
         id in prop::sample::select(vec!["u1", "u2"]),
         role in prop::sample::select(vec!["member", "admin"]),
     ) {
-        let pick = |i: usize| if i == 6 { "" } else { RULES[i] };
+        let all = rule_texts();
+        let pick = |i: usize| if i == 6 { "" } else { all[i].as_str() };
         let people = people(pick(rules[0]), pick(rules[1]), pick(rules[2]));
         let mut full = row(owner, 0, 0);
         for (name, value) in [("salary", salary.map(Value::Int)), ("bonus", bonus.map(Value::Int)), ("note", note.map(|n| Value::Text(n.into())))] {
