@@ -90,15 +90,41 @@ async fn the_quick_start_serve_line_of_the_readme_lets_its_first_dev_user_connec
 /// The heading of the README part with the JSON conditions.
 const JSON_PART: &str = "\n## Filters and rules as JSON\n";
 
+/// The languages of a fenced block in the README part "Filters and rules as JSON" that is not a JSON example.
+/// A block of another language, or with no language, fails the test: its conditions would not be checked.
+const OTHER_LANGUAGES: &[&str] = &["ts"];
+
+/// The number of JSON conditions in the README part "Filters and rules as JSON". A changed count is a changed
+/// README: update it here on purpose.
+const JSON_CONDITION_COUNT: usize = 9;
+
 /// Each line of each fenced `json` block of the README part "Filters and rules as JSON": one condition a line.
+/// Panics at a fenced block whose language is not `json` and not in `OTHER_LANGUAGES`, and at a block that does not end.
 fn json_conditions() -> Vec<String> {
     let readme = std::fs::read_to_string(Path::new(ROOT).join("README.md")).unwrap();
     let (_, part) = readme.split_once(JSON_PART).unwrap_or_else(|| panic!("README.md has no part {JSON_PART:?}"));
     let part = part.split("\n## ").next().unwrap();
     let mut conditions = Vec::new();
-    for block in part.split("```json\n").skip(1) {
-        let (block, _) = block.split_once("```").expect("the block ends");
-        conditions.extend(block.lines().filter(|line| !line.trim().is_empty()).map(str::to_string));
+    let mut lines = part.lines();
+    while let Some(line) = lines.next() {
+        let Some(language) = line.trim_start().strip_prefix("```") else { continue };
+        let language = language.trim();
+        let is_json = language == "json";
+        assert!(
+            is_json || OTHER_LANGUAGES.contains(&language),
+            "a fenced block of the language {language:?} in the README part {JSON_PART:?}: write a condition as `json`, or add the language to OTHER_LANGUAGES"
+        );
+        let mut ended = false;
+        for line in lines.by_ref() {
+            if line.trim_start().starts_with("```") {
+                ended = true;
+                break;
+            }
+            if is_json && !line.trim().is_empty() {
+                conditions.push(line.to_string());
+            }
+        }
+        assert!(ended, "a fenced block of the language {language:?} in the README part {JSON_PART:?} does not end");
     }
     conditions
 }
@@ -132,7 +158,7 @@ fn schema_with_read_rule(read: &str) -> String {
 #[test]
 fn each_json_condition_of_the_readme_is_read_by_the_server() {
     let conditions = json_conditions();
-    assert!(conditions.len() >= 8, "the part shows the examples of the grammar: {conditions:?}");
+    assert_eq!(conditions.len(), JSON_CONDITION_COUNT, "the part shows the examples of the grammar: {conditions:?}");
     let package = PackageName::parse("notes").unwrap();
     for condition in &conditions {
         // As a row rule: read, then checked against the fields of the collection.
