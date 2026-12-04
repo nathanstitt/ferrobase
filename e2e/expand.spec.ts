@@ -3,7 +3,7 @@ import { type Proxy, startProxy } from './proxy'
 
 // Expand in the browser (docs/specs/2026-12-03-sync-2b-expand-aggregates-design.md, section 9). The notes list reads
 // through `notesCollection.fetchRelations('author')`: the server sends the author row of each note with the notes and
-// keeps it live, and the page's `left` join on the authors collection reads it from the store. Alice's page goes through
+// keeps it live, and the page's `left` join on the authors collection reads it from the store. Carol's page goes through
 // a proxy that the test cuts. Each wait is on a state of a page or on a frame, never on a time. The names hold a token
 // of the run, so rows that other specs (or an earlier run on the same database) left do not matter.
 
