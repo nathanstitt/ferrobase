@@ -484,8 +484,8 @@ From the earlier parts, unchanged:
 | `since` on a connection that is not resumed (section 12) | Yes, for a number that this connection gave |
 | Pull request 7 | Close it when Part B's branch exists |
 | The order | Pull request 6, Part 0, Part A, Part B |
+| A field against a field, and a value of the user | Operand objects (`{"_field": ...}`, `{"_user": ...}`), not the `_ceq` family |
 
-Open: operand objects, or Hasura's `_ceq` family, for a field against a field. This spec has operand objects.
 
 ## 20. Known limits
 
