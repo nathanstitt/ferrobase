@@ -17,5 +17,5 @@ export {
 export type { AggregateHandlers, AggregateQuery, Connection, ConnectionStatus, ConnectOptions, SubscriptionHandlers, SubscriptionQuery, WindowEnd, WriteOptions } from './connection.ts'
 export { FerrobaseError } from './protocol.ts'
 export { compileFilter } from './schema.ts'
-export type { CollectionHandle, RowRefs } from './schema.ts'
+export type { CollectionHandle, ExpandPath, RowRefs } from './schema.ts'
 export type { AggregateFn, AggregateGroup, Expr, JsonValue, Measure, OrderTerm, Row, Scalar, ServerErrorCode, UntilValue, WriteOp } from './protocol.ts'
