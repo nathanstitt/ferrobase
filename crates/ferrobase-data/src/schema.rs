@@ -602,15 +602,54 @@ fn name_problem(name: &str) -> Option<&'static str> {
 struct CompiledSchema {
     #[serde(rename = "formatVersion")]
     _format_version: u64,
-    collections: BTreeMap<String, CompiledCollection>,
+    collections: Entries<CompiledCollection>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CompiledCollection {
-    fields: BTreeMap<String, CompiledField>,
+    fields: Entries<CompiledField>,
     indexes: Vec<Index>,
     rules: CompiledRules,
+}
+
+/// The entries of a JSON object in their order, a key that appears twice included. A `BTreeMap` would
+/// keep only the last entry of a key, so a field given twice would lose the rules of the first without a
+/// word; `unique` refuses it where the collection's name is known for the message.
+struct Entries<T>(Vec<(String, T)>);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Entries<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visit<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Visit<T> {
+            type Value = Entries<T>;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("an object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut entries = Vec::new();
+                while let Some(entry) = map.next_entry()? {
+                    entries.push(entry);
+                }
+                Ok(Entries(entries))
+            }
+        }
+        deserializer.deserialize_map(Visit(std::marker::PhantomData))
+    }
+}
+
+impl<T> Entries<T> {
+    /// The entries as a map; a key that appears twice is refused with `the <what> "<key>" appears twice`.
+    fn unique(self, what: &str) -> Result<BTreeMap<String, T>, String> {
+        let mut map = BTreeMap::new();
+        for (key, value) in self.0 {
+            if map.contains_key(&key) {
+                return Err(format!("the {what} {} appears twice", shown_key(&key)));
+            }
+            map.insert(key, value);
+        }
+        Ok(map)
+    }
 }
 
 /// The `formatVersion` of a compiled schema, read before its shape; every other key is skipped.
@@ -897,7 +936,12 @@ impl Schema {
         }
         // From the text, not from a `serde_json::Value`: the rules keep a duplicate key (see `CompiledRules`).
         let compiled: CompiledSchema = serde_json::from_str(json).map_err(SchemaError::Parse)?;
-        let local: BTreeSet<String> = compiled.collections.keys().cloned().collect();
+        let compiled_collections = compiled.collections.unique("collection").map_err(|message| SchemaError::Invalid {
+            collection: package.to_string(),
+            field: None,
+            message,
+        })?;
+        let local: BTreeSet<String> = compiled_collections.keys().cloned().collect();
         let resolve = |text: &str| -> Result<CollectionName, String> {
             let (owner, short) = match text.strip_prefix("core/") {
                 Some(short) => (PackageName::core(), short),
@@ -906,13 +950,18 @@ impl Schema {
             CollectionName::new(&owner, short).map_err(|e| format!("\"_exists\" names the collection {}: {e}", shown_key(text)))
         };
         let mut collections = BTreeMap::new();
-        for (short, CompiledCollection { fields: compiled_fields, indexes, rules }) in compiled.collections {
+        for (short, CompiledCollection { fields: compiled_fields, indexes, rules }) in compiled_collections {
             let name = CollectionName::new(package, &short).map_err(|source| SchemaError::Name {
                 collection: if package.is_core() { short.clone() } else { format!("{package}/{short}") },
                 source,
             })?;
             let invalid =
                 |field: &str, message: String| SchemaError::Invalid { collection: name.to_string(), field: Some(field.into()), message };
+            let compiled_fields = compiled_fields.unique("field").map_err(|message| SchemaError::Invalid {
+                collection: name.to_string(),
+                field: None,
+                message,
+            })?;
             let mut fields = BTreeMap::new();
             for (field_name, field) in compiled_fields {
                 if field_name == "id" {

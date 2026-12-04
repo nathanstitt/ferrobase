@@ -1264,16 +1264,28 @@ async fn the_limits_of_a_filter_keep_their_codes_and_a_deep_filter_gets_an_error
     let refused = client.next().await;
     assert_eq!((refused["code"].clone(), refused["id"].clone()), (json!("invalid_expression"), json!("s1")), "{refused}");
     assert!(refused["message"].as_str().unwrap().contains(r#""_in" takes at most 100 literals"#), "{refused}");
-    // `_and` and 86 comparisons of 3 nodes each: 259 nodes
-    let wide: Vec<Value> = (0..86).map(|n| json!({"a": {"_neq": n}})).collect();
-    client.send(json!({"t": "sub", "id": "s2", "collection": "notes/numbers", "where": {"_and": wide}})).await;
+    // Nodes as `check` counts them: `_and` is 1; `{"a": {"_neq": n}}` is 3 (the comparison, the field,
+    // the literal); `{"a": {"_in": [..]}}` is 2 and 1 for each literal. So `_and` of 84 `_neq` and an
+    // `_in` of one literal is 1 + 252 + 3 = 256 nodes, and with two literals it is 257.
+    let wide = |literals: Vec<i64>| {
+        let mut items: Vec<Value> = (100..184).map(|n| json!({"a": {"_neq": n}})).collect();
+        items.push(json!({"a": {"_in": literals}}));
+        json!({"_and": items})
+    };
+    let accepted = subscribe_to(&mut client, "s2", "numbers", wide(vec![3])).await;
+    assert_eq!((accepted["t"].clone(), accepted["sub"].clone()), (json!("snapshot"), json!("s2")), "256 nodes: {accepted}");
+    client.send(json!({"t": "sub", "id": "s5", "collection": "notes/numbers", "where": wide(vec![3, 4])})).await;
     let refused = client.next().await;
-    assert_eq!((refused["code"].clone(), refused["id"].clone()), (json!("invalid_expression"), json!("s2")), "{refused}");
+    assert_eq!((refused["code"].clone(), refused["id"].clone()), (json!("invalid_expression"), json!("s5")), "257 nodes: {refused}");
     assert!(refused["message"].as_str().unwrap().contains("more than 256 nodes"), "{refused}");
     let deep =
         format!(r#"{{"t":"sub","id":"s3","collection":"notes/numbers","where":{}{{}}{}}}"#, r#"{"_not":"#.repeat(200), "}".repeat(200));
     let refused = refusal(&mut client, &deep).await;
-    assert_eq!((refused["t"].clone(), refused["id"].clone()), (json!("error"), json!("s3")), "{refused}");
+    assert_eq!(
+        (refused["t"].clone(), refused["code"].clone(), refused["id"].clone()),
+        (json!("error"), json!("invalid_message"), json!("s3")),
+        "{refused}"
+    );
     let snapshot = subscribe_to(&mut client, "s4", "numbers", json!({"b": {"_eq": 1}})).await;
     assert_eq!(snapshot["rows"].as_array().map(Vec::len), Some(1), "the connection stays usable: {snapshot}");
 }

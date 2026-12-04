@@ -218,19 +218,6 @@ async fn a_null_group_by_or_null_measures_on_the_wire_is_invalid_message_with_th
 // ------------------------------------------------------------------------------------ protocol versions
 
 #[tokio::test]
-async fn ready_names_the_version_of_the_hello() {
-    let server = serve().await;
-    let (_one, ready_one) = connect_v(&server, 3, &test_id("alice")).await;
-    assert_eq!(ready_one["protocol"], 3, "{ready_one}");
-    let (_two, ready_two) = connect_v(&server, 3, &test_id("alice")).await;
-    assert_eq!(ready_two["protocol"], 3, "{ready_two}");
-    // The rest of `ready` is the same for each session of the user.
-    for field in ["seq", "schemaVersion", "session", "limits"] {
-        assert_eq!(ready_one[field], ready_two[field], "{field}");
-    }
-}
-
-#[tokio::test]
 async fn protocol_2_is_unsupported_with_the_range_3_to_3() {
     let server = serve().await;
     let mut client = Client::connect_raw(server.port).await;

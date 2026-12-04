@@ -978,3 +978,64 @@ fn a_field_rule_with_exists_in_the_new_form_is_refused() {
     let error = refused_field_rule(&format!(r#","write":{exists}"#), "salary.write");
     assert!(error.contains(r#"a field rule cannot use "_exists""#), "{error}");
 }
+
+/// A name given twice in a map of the compiled schema is refused: a `BTreeMap` would keep the last
+/// entry, and the first one's rules would be lost without a word.
+#[test]
+fn a_field_given_twice_is_refused_and_its_read_rule_is_not_lost() {
+    let fields = r#""s":{"type":"text","required":false,"read":{"_user":{"role":{"_eq":"admin"}}}},"s":{"type":"int","required":false}"#;
+    let error = refused(&compiled(&[("t", with_rules(fields, ["null", "null", "null", "null"]))]));
+    assert!(error.contains(r#"collection "notes/t": the field "s" appears twice"#), "{error}");
+}
+
+#[test]
+fn a_collection_given_twice_is_refused() {
+    let open = with_rules(r#""a":{"type":"text","required":false}"#, ["{}", "null", "null", "null"]);
+    let closed = with_rules(r#""a":{"type":"text","required":false}"#, ["null", "null", "null", "null"]);
+    let error = refused(&compiled(&[("t", closed), ("t", open)]));
+    assert!(error.contains(r#"the collection "t" appears twice"#), "{error}");
+}
+
+#[test]
+fn a_name_given_twice_is_cut_and_escaped_in_the_message() {
+    let long = format!("a\\\"{}", "x".repeat(100));
+    let fields = format!(r#""{long}":{{"type":"text","required":false}},"{long}":{{"type":"text","required":false}}"#);
+    let error = refused(&compiled(&[("t", with_rules(&fields, ["null", "null", "null", "null"]))]));
+    // 64 characters are shown: `a`, `"` and 62 `x`.
+    let shown = format!("the field \"a\\\"{}…\" appears twice", "x".repeat(62));
+    assert!(error.contains(&shown), "{error}");
+}
+
+/// The derived structs of the compiled schema refuse a key given twice (`duplicate field`): the top
+/// level, a collection, its rules, a field, and an index.
+#[test]
+fn a_key_of_a_struct_given_twice_is_refused() {
+    let field = r#""a":{"type":"text","required":false}"#;
+    let cases = [
+        r#"{"formatVersion":3,"collections":{},"collections":{}}"#.to_string(),
+        compiled(&[(
+            "t",
+            format!(
+                r#"{{"fields":{{}},"fields":{{{field}}},"indexes":[],"rules":{{"read":null,"create":null,"update":null,"delete":null}}}}"#
+            ),
+        )]),
+        compiled(&[(
+            "t",
+            format!(
+                r#"{{"fields":{{{field}}},"indexes":[],"rules":{{"read":null,"read":{{}},"create":null,"update":null,"delete":null}}}}"#
+            ),
+        )]),
+        compiled(&[("t", with_rules(r#""a":{"type":"text","type":"int","required":false}"#, ["null", "null", "null", "null"]))]),
+        compiled(&[("t", with_rules(r#""a":{"type":"text","required":false,"read":null,"read":{}}"#, ["null", "null", "null", "null"]))]),
+        compiled(&[(
+            "t",
+            format!(
+                r#"{{"fields":{{{field}}},"indexes":[{{"fields":["a"],"unique":false,"unique":true}}],"rules":{{"read":null,"create":null,"update":null,"delete":null}}}}"#
+            ),
+        )]),
+    ];
+    for json in cases {
+        let error = refused(&json);
+        assert!(error.contains("duplicate field"), "{json}: {error}");
+    }
+}
