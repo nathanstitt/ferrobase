@@ -756,7 +756,11 @@ export function adapterConfig<C extends CollectionHandle>(
                     acquisitions.set(loadOptions, subset)
                     if (nodes !== null) {
                         try {
-                            subset.expansion = new Expansion(nodes, registry, () => refresh(subset, 'cleanup', null))
+                            subset.expansion = new Expansion(nodes, registry, () => refresh(subset, 'cleanup', null), {
+                                address,
+                                holder: owner,
+                                file: (compute) => apply(() => compute(held)),
+                            })
                         } catch (error) {
                             subsets.delete(key)
                             acquisitions.delete(loadOptions)
@@ -768,9 +772,9 @@ export function adapterConfig<C extends CollectionHandle>(
                     function onSnapshot(rows: Row[], until?: UntilValue, expanded?: ExpandedNode[]) {
                         let receipt: Promise<void>
                         try {
-                            // The nodes first, deepest first, then the root rows (2b spec section 7.2, fact X5).
-                            const receipts = subset.expansion ? subset.expansion.fileSnapshot(expanded) : []
-                            receipts.push(apply(() => held.applySnapshot(owner, rows)))
+                            // With expand: the upserts of each collection, the targets first, then the releases (2b spec
+                            // section 7.2, fact X5): a row that moves between holders never leaves its store.
+                            const receipts = subset.expansion ? subset.expansion.fileSnapshot(rows, expanded) : [apply(() => held.applySnapshot(owner, rows))]
                             subset.expansion?.afterSnapshot(rows, expanded ?? [])
                             receipt = Promise.all(receipts).then(() => undefined)
                         } catch (cause) {
@@ -832,9 +836,14 @@ export function adapterConfig<C extends CollectionHandle>(
                             }),
                         onDelete: (id) =>
                             guarded(() => {
-                                void apply(() => held.applyDelete(owner, id))
-                                subset.expansion?.rootDelete(id)
+                                // With expand, the release waits for the commit's `commit` frame.
+                                if (subset.expansion) {
+                                    subset.expansion.rootDelete(id)
+                                } else {
+                                    void apply(() => held.applyDelete(owner, id))
+                                }
                             }),
+                        onCommit: () => guarded(() => subset.expansion?.flushReleases()),
                         onExpanded: (change: ExpandedChange) =>
                             guarded(() => {
                                 void subset.expansion?.applyChange(change)

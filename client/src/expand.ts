@@ -4,6 +4,7 @@
 import type { ExpandedChange } from './connection.ts'
 import { type ExpandedNode, FerrobaseError, type Row } from './protocol.ts'
 import type { FiledTarget, Registry } from './registry.ts'
+import type { CollectionWrite, SubsetRows } from './subset-rows.ts'
 import { core, type CompiledCollection } from './schema.ts'
 
 /**
@@ -185,11 +186,33 @@ function count(keys: Map<string, number>, key: string, by: 1 | -1) {
     }
 }
 
+/** The subscription's own collection, as an expansion files its root rows: the holder of the root rows and its store. */
+export interface RootFiler {
+    /** The address of the subscription's collection. */
+    readonly address: string
+    /** The holder name of the subscription's own rows in that collection. */
+    readonly holder: string
+    /** Runs `compute` on the collection's holder table and writes the result in one store transaction (as `FiledTarget.file`). */
+    file(compute: (rows: SubsetRows) => CollectionWrite[]): Promise<void>
+}
+
+/** The holders of one collection in one subscription: the root's (level `''`) and the nodes' that file into it. */
+interface CollectionGroup {
+    file(compute: (rows: SubsetRows) => CollectionWrite[]): Promise<void>
+    levels: { level: string; holder: string }[]
+}
+
 /**
  * The expansion of one subset with `expand`: its nodes and their mirror, the holds on the target collections,
- * and the filing of each node's rows into its target under the node's holder (2b spec section 7.2). Each method
- * that writes does so synchronously, through the target's own sync; a store that throws makes the method throw
- * after the target's holder table went back.
+ * and the filing of the subscription's rows into their collections under holders (2b spec section 7.2). Each
+ * method that writes does so synchronously, through each collection's own sync; a store that throws makes the
+ * method throw after that collection's holder table went back.
+ *
+ * Within one server answer a held row never leaves a store and comes back. A snapshot is applied for each
+ * collection: first the upserts of every holder of the subscription in it (the collections that rows point to
+ * first, the root's collection last), then the releases (the root's collection first). The deletes of a live
+ * commit (of the root and of the nodes) wait for the commit's `commit` frame (`flushReleases`); an upsert of the
+ * same row by the same holder in the meantime cancels its delete.
  */
 export class Expansion {
     readonly mirror: ExpandMirror
@@ -198,16 +221,22 @@ export class Expansion {
     private readonly children = new Map<string, NodeMirror[]>()
     private readonly targets = new Map<NodeMirror, FiledTarget>()
     private readonly endings: (() => void)[] = []
+    // The collections of the subscription, the collections that rows point to first (deepest node first), the
+    // root's collection last. A collection that the root and a node share (a self link) is one group.
+    private readonly groups: CollectionGroup[] = []
+    // The ids that each level ('' for the root) let go in the commit now, released at its `commit` frame.
+    private readonly pending = new Map<string, Set<string>>()
     private released = false
 
     /**
-     * `nodes` from `expandNodes`. Every node's collection must be registered. `onTargetCleanup` runs when the
-     * collection of a node is cleaned up while the expansion holds rows in it.
+     * `nodes` from `expandNodes`. Every node's collection must be registered. `root` files the subscription's own
+     * rows. `onTargetCleanup` runs when the collection of a node is cleaned up while the expansion holds rows in it.
      */
     constructor(
         nodes: NodeMirror[],
         private readonly registry: Registry,
-        onTargetCleanup: () => void
+        onTargetCleanup: () => void,
+        private readonly root: RootFiler
     ) {
         this.mirror = { nodes, links: new Map(), members: new Map([['', new Set()]]) }
         this.byPath = new Map(nodes.map((node) => [node.path, node]))
@@ -224,6 +253,21 @@ export class Expansion {
                 this.mirror.links.set(node.path, new Map())
             }
         }
+        const byAddress = new Map<string, CollectionGroup>()
+        const addTo = (address: string, file: CollectionGroup['file'], level: string, holder: string) => {
+            let group = byAddress.get(address)
+            if (group === undefined) {
+                group = { file, levels: [] }
+                byAddress.set(address, group)
+                this.groups.push(group)
+            }
+            group.levels.push({ level, holder })
+        }
+        for (const node of [...nodes].reverse()) {
+            const target = this.targetOf(node)
+            addTo(node.collection, (compute) => target.file(compute), node.path, node.holder)
+        }
+        addTo(root.address, (compute) => root.file(compute), '', root.holder)
         for (const node of nodes) {
             const target = this.targets.get(node)
             if (target) {
@@ -241,12 +285,15 @@ export class Expansion {
     }
 
     /**
-     * Files the nodes of a snapshot into their targets, each as `applySnapshot` of its holder, from the deepest
-     * node to the first (so that a parent row never reaches a store before the rows that it points to). Returns
-     * the receipts. Throws `invalid_message` when `expanded` does not hold each node once, with its collection.
-     * The mirror changes only in `afterSnapshot`, once the root rows are in their store too.
+     * Files a snapshot: the root rows and the rows of each node, each holder's rows becoming exactly its rows of
+     * the snapshot. First one transaction of upserts for each collection, the collections that rows point to first
+     * (so that a parent row never reaches a store before the rows that it points to); then one transaction of
+     * releases for each collection, the root's collection first (so that a parent row never points to a row that
+     * left). A row that moves from one holder to another never leaves its store. Releases that a live commit kept
+     * back are dropped: the snapshot replaces them. Returns the receipts. Throws `invalid_message` when `expanded`
+     * does not hold each node once, with its collection. The mirror changes only in `afterSnapshot`.
      */
-    fileSnapshot(expanded: ExpandedNode[] | undefined): Promise<void>[] {
+    fileSnapshot(rows: Row[], expanded: ExpandedNode[] | undefined): Promise<void>[] {
         const entries = new Map((expanded ?? []).map((entry) => [entry.path, entry]))
         if (expanded === undefined || entries.size !== expanded.length || entries.size !== this.mirror.nodes.length) {
             throw protocolError(`The server sent a snapshot whose expanded nodes are not the ${this.mirror.nodes.length} nodes of the subscription`)
@@ -257,12 +304,46 @@ export class Expansion {
                 throw protocolError(`The server sent a snapshot whose expanded node "${node.path}" is missing or not of "${node.collection}"`)
             }
         }
+        this.pending.clear()
+        const rowsOf = (level: string) => (level === '' ? rows : (entries.get(level)?.rows ?? []))
         const receipts: Promise<void>[] = []
-        for (const node of [...this.mirror.nodes].reverse()) {
-            const rows = entries.get(node.path)?.rows ?? []
-            receipts.push(this.targetOf(node).file((held) => held.applySnapshot(node.holder, rows)))
+        for (const group of this.groups) {
+            receipts.push(group.file((held) => group.levels.flatMap(({ level, holder }) => held.upsertRows(holder, rowsOf(level)))))
+        }
+        for (const group of [...this.groups].reverse()) {
+            receipts.push(
+                group.file((held) => group.levels.flatMap(({ level, holder }) => held.retain(holder, new Set(rowsOf(level).map((row) => String(row.id))))))
+            )
         }
         return receipts
+    }
+
+    /**
+     * The `commit` frame of a live commit: the releases that its frames kept back are applied, one transaction for
+     * each collection, the root's collection first. A row that got another holder in the meantime stays. When a
+     * store throws, the other collections are still released, and the first error is thrown at the end.
+     */
+    flushReleases() {
+        if (this.pending.size === 0) {
+            return
+        }
+        const pending = new Map(this.pending)
+        this.pending.clear()
+        let failure: unknown = null
+        for (const group of [...this.groups].reverse()) {
+            const releases = group.levels.flatMap(({ level, holder }) => [...(pending.get(level) ?? [])].map((id) => ({ holder, id })))
+            if (releases.length === 0) {
+                continue
+            }
+            try {
+                void group.file((held) => releases.flatMap(({ holder, id }) => held.applyDelete(holder, id)))
+            } catch (error) {
+                failure ??= error
+            }
+        }
+        if (failure !== null) {
+            throw failure
+        }
     }
 
     /** The mirror after a snapshot whose rows are all in their stores: rebuilt from the root rows and the nodes. */
@@ -296,20 +377,23 @@ export class Expansion {
         }
     }
 
-    /** A root row was inserted or updated (its store write is done). */
+    /** A root row was inserted or updated (its store write is done): a release of it that waits for the commit is dropped. */
     rootUpsert(row: Row) {
+        this.pending.get('')?.delete(String(row.id))
         this.setMember('', row)
     }
 
-    /** A root row left the subscription (its store write is done). */
+    /** A root row left the subscription: the mirror changes now; the row's release waits for the commit's `commit` frame. */
     rootDelete(id: string) {
+        this.keepBack('', id)
         this.removeMember('', id)
     }
 
     /**
-     * Applies a change of a node: an `insert`, `update` or `delete` for the node's holder in its target, then the
-     * mirror; a `cap` changes the node's capped set (a `cap` for a forward node is `invalid_message`). Returns the
-     * store's receipt. The node exists: the connection drops a frame whose path is not a node.
+     * Applies a change of a node: an `insert` or `update` for the node's holder in its target, then the mirror; a
+     * `delete` changes the mirror now, and its release waits for the commit's `commit` frame (`flushReleases`); a
+     * `cap` changes the node's capped set (a `cap` for a forward node is `invalid_message`). Returns the store's
+     * receipt. The node exists: the connection drops a frame whose path is not a node.
      */
     applyChange(change: ExpandedChange): Promise<void> {
         const node = this.byPath.get(change.path)
@@ -327,14 +411,13 @@ export class Expansion {
                     node.capped.delete(change.parent)
                 }
                 return Promise.resolve()
-            case 'delete': {
-                const id = change.id
-                const receipt = this.targetOf(node).file((held) => held.applyDelete(node.holder, id))
-                this.removeMember(node.path, id)
-                return receipt
-            }
+            case 'delete':
+                this.keepBack(node.path, change.id)
+                this.removeMember(node.path, change.id)
+                return Promise.resolve()
             default: {
                 const row = change.row
+                this.pending.get(node.path)?.delete(String(row.id))
                 const receipt = this.targetOf(node).file((held) => (change.event === 'insert' ? held.applyInsert(node.holder, row) : held.applyUpdate(node.holder, row)))
                 this.setMember(node.path, row)
                 return receipt
@@ -352,6 +435,7 @@ export class Expansion {
             return
         }
         this.released = true
+        this.pending.clear()
         this.setLive(false)
         let failure: unknown = null
         for (const node of this.mirror.nodes) {
@@ -367,6 +451,15 @@ export class Expansion {
         if (failure !== null) {
             throw failure
         }
+    }
+
+    private keepBack(level: string, id: string) {
+        let ids = this.pending.get(level)
+        if (ids === undefined) {
+            ids = new Set()
+            this.pending.set(level, ids)
+        }
+        ids.add(id)
     }
 
     private targetOf(node: NodeMirror): FiledTarget {

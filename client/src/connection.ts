@@ -95,6 +95,14 @@ export interface SubscriptionHandlers {
      */
     onExpanded?(change: ExpandedChange): void
     /**
+     * The `commit` frame of commit `seq`: every `change` and `cap` frame of the commit came before it. It runs only
+     * after the subscription's answer on the current socket (a `snapshot` or a `delta`). A subscription with `expand`
+     * applies here the releases that it kept back from the frames of the commit, so that within one commit a row
+     * that moves from one holder to another never leaves the store. It writes synchronously; when it throws, the
+     * subscription has no number any more.
+     */
+    onCommit?(seq: number): void
+    /**
      * The server refused the `sub` (for example an unknown collection or a bad filter), or ended it later
      * (`too_many_rows` when the rows pass the server's limit, `storage` when its query failed). The
      * subscription is over: it is not sent again after a reconnect. An error that ends a subscription
@@ -1095,7 +1103,14 @@ export function connect(options: ConnectOptions): Connection {
                 settledSeq = Math.max(settledSeq, message.seq)
                 // Every change of this commit came before this frame (see `Subscription.appliedSeq`).
                 for (const sub of subs.values()) {
-                    if (sub.answered && sub.appliedSeq !== null) {
+                    if (!sub.answered) {
+                        continue
+                    }
+                    const onCommit = sub.handlers.onCommit
+                    if (onCommit !== undefined) {
+                        callRowHandler(sub, () => onCommit(message.seq))
+                    }
+                    if (sub.appliedSeq !== null) {
                         sub.appliedSeq = Math.max(sub.appliedSeq, message.seq)
                     }
                 }

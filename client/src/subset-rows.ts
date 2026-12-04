@@ -40,14 +40,20 @@ export class SubsetRows {
 
     /** The rows of a subset become exactly `rows`: a row that is no longer there is released. */
     applySnapshot(subset: string, rows: Row[]): CollectionWrite[] {
-        const writes = rows.map((row) => this.upsert(subset, row))
-        const incoming = new Set(rows.map((row) => String(row.id)))
-        for (const id of [...this.idsOf(subset)]) {
-            if (!incoming.has(id)) {
-                writes.push(...this.applyDelete(subset, id))
-            }
-        }
-        return writes
+        return [...this.upsertRows(subset, rows), ...this.retain(subset, new Set(rows.map((row) => String(row.id))))]
+    }
+
+    /** The first half of `applySnapshot`: each row of `rows` is upserted and held by the subset. */
+    upsertRows(subset: string, rows: Row[]): CollectionWrite[] {
+        return rows.map((row) => this.upsert(subset, row))
+    }
+
+    /**
+     * The second half of `applySnapshot`: the subset lets go of every row whose id is not in `ids`; such a row
+     * leaves the collection when no other subset holds it.
+     */
+    retain(subset: string, ids: ReadonlySet<string>): CollectionWrite[] {
+        return [...this.idsOf(subset)].filter((id) => !ids.has(id)).flatMap((id) => this.applyDelete(subset, id))
     }
 
     /**

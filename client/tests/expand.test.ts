@@ -399,7 +399,8 @@ describe('expand on a fake socket', () => {
             s.socket().receive({ t: 'change', sub: id, seq: 6, path: 'comments_via_note.author', event: 'delete', id: 'a2' })
             s.socket().receive({ t: 'change', sub: id, seq: 6, path: 'comments_via_note', event: 'delete', id: 'c1' })
             s.socket().receive({ t: 'commit', seq: 6 })
-            expect(s.log).toEqual(['authors delete a2', 'comments delete c1'])
+            // The releases wait for the commit frame, and go parents first.
+            expect(s.log).toEqual(['comments delete c1', 'authors delete a2'])
             expect(mirrorOf(nodesOf(s.connection, AUTHORS)['comments_via_note.author'])?.keys).toEqual({ a1: 1, a4: 1 })
 
             // Commit 7: n3 leaves the root: the server first sends the node deletes of its rows, then the root delete.
@@ -408,7 +409,7 @@ describe('expand on a fake socket', () => {
             s.socket().receive({ t: 'change', sub: id, seq: 7, path: 'comments_via_note', event: 'delete', id: 'c3' })
             s.socket().receive({ t: 'change', sub: id, seq: 7, event: 'delete', id: 'n3' })
             s.socket().receive({ t: 'commit', seq: 7 })
-            expect(s.log).toEqual(['authors delete a4', 'comments delete c3', 'notes delete n3'])
+            expect(s.log).toEqual(['notes delete n3', 'comments delete c3', 'authors delete a4'])
             expect(mirrorOf(nodesOf(s.connection, AUTHORS).author)?.keys).toEqual({ a1: 1, a3: 1 })
             expect(mirrorOf(nodesOf(s.connection, COMMENTS).comments_via_note)?.parents).toEqual(['n1', 'n2'])
             expect(stored(s.authors)).toEqual(byId(author('a1', 'Ann B.', 3), author('a3')))
@@ -564,6 +565,150 @@ describe('expand on a fake socket', () => {
         })
     })
 
+    describe('a held row never leaves a store and comes back within one server answer', () => {
+        const DEEP = ['author', 'comments_via_note.author'] as const
+
+        function reconnect(s: Setup) {
+            const index = s.sockets.length - 1
+            s.socket(index).fireClose()
+            return waitFor(() => s.sockets.length > index + 1, 'the next socket').then(() => {
+                const next = s.socket(index + 1)
+                next.fireOpen()
+                next.receive(ready(50, 'a'.repeat(32), true))
+                return next
+            })
+        }
+
+        /** n1 with no author; its comment c1 is by A: A is held only by the deep node `comments_via_note.author`. */
+        function deepOnly(sub: SubFrame): SnapshotFrame {
+            return {
+                t: 'snapshot',
+                sub: sub.id,
+                rows: [note('n1', null)],
+                seq: 3,
+                expanded: [
+                    { path: 'author', collection: AUTHORS, rows: [] },
+                    { path: 'comments_via_note', collection: COMMENTS, rows: [comment('c1', 'n1', 'A')], capped: [] },
+                    { path: 'comments_via_note.author', collection: AUTHORS, rows: [author('A')] },
+                ],
+            }
+        }
+
+        it('a reconnect snapshot that moves a row from a deep node to a shallow node: no delete of the row', async () => {
+            const s = setup()
+            s.watch()
+            await liveAll(s, s.notes.fetchRelations(...DEEP), deepOnly)
+            s.log.length = 0
+            const next = await reconnect(s)
+            const resent = s.subs().at(-1)
+            // While the socket was down, c1 was deleted and n1's author became A.
+            next.receive({
+                t: 'snapshot',
+                sub: resent?.id,
+                rows: [note('n1', 'A', { _version: 2 })],
+                seq: 60,
+                expanded: [
+                    { path: 'author', collection: AUTHORS, rows: [author('A')] },
+                    { path: 'comments_via_note', collection: COMMENTS, rows: [], capped: [] },
+                    { path: 'comments_via_note.author', collection: AUTHORS, rows: [] },
+                ],
+            })
+            await waitFor(() => !s.comments.has('c1'), 'c1 to leave')
+            // A is never deleted (an update to the same row emits no change).
+            expect(s.log.filter((entry) => entry.startsWith('authors'))).toEqual([])
+            expect(stored(s.authors)).toEqual(byId(author('A')))
+            expect(stored(s.notes)).toEqual(byId(note('n1', 'A', { _version: 2 })))
+        })
+
+        it('a reconnect snapshot that moves a row from a self-link node to the root: no delete of the row', async () => {
+            const s = setup()
+            s.watch()
+            const query = createLiveQueryCollection((q) => q.from({ note: s.notes.fetchRelations('parent') }).where(({ note }) => eq(note.title, 'child')))
+            const loaded = query.preload()
+            await waitFor(() => s.subs().length === 1, 'the sub')
+            s.socket().receive({
+                t: 'snapshot',
+                sub: s.subs()[0]?.id,
+                rows: [note('n2', null, { title: 'child', parent: 'n1' })],
+                seq: 3,
+                expanded: [{ path: 'parent', collection: NOTES, rows: [note('n1', null)] }],
+            })
+            await loaded
+            s.log.length = 0
+            const next = await reconnect(s)
+            // While the socket was down, n1 became a child itself (no parent), and n2 left.
+            next.receive({
+                t: 'snapshot',
+                sub: s.subs().at(-1)?.id,
+                rows: [note('n1', null, { title: 'child', _version: 2 })],
+                seq: 60,
+                expanded: [{ path: 'parent', collection: NOTES, rows: [] }],
+            })
+            await waitFor(() => !s.notes.has('n2'), 'n2 to leave')
+            expect(s.log).toEqual(['notes update n1', 'notes delete n2'])
+            expect(query.toArray.map((row) => row.id)).toEqual(['n1'])
+            await query.cleanup()
+        })
+
+        it('a live commit that deletes a row in a deep node and inserts it in a shallow node: no delete of the row', async () => {
+            const s = setup()
+            s.watch()
+            const { sub } = await liveAll(s, s.notes.fetchRelations(...DEEP), deepOnly)
+            s.log.length = 0
+            s.socket().receive({ t: 'change', sub: sub.id, seq: 4, path: 'comments_via_note.author', event: 'delete', id: 'A' })
+            s.socket().receive({ t: 'change', sub: sub.id, seq: 4, path: 'comments_via_note', event: 'delete', id: 'c1' })
+            s.socket().receive({ t: 'change', sub: sub.id, seq: 4, path: 'author', event: 'insert', row: author('A') })
+            s.socket().receive({ t: 'change', sub: sub.id, seq: 4, event: 'update', row: note('n1', 'A', { _version: 2 }) })
+            expect(s.log).toEqual(['notes update n1'])
+            s.socket().receive({ t: 'commit', seq: 4 })
+            expect(s.log).toEqual(['notes update n1', 'comments delete c1'])
+            expect(stored(s.authors)).toEqual(byId(author('A')))
+        })
+
+        it('a real delete of a live commit: the rows leave at its commit frame, not before; parents before the rows that they point to', async () => {
+            const s = setup()
+            s.watch()
+            const { sub } = await liveAll(s, s.notes.fetchRelations(...DEEP), deepOnly)
+            s.log.length = 0
+            s.socket().receive({ t: 'change', sub: sub.id, seq: 4, path: 'comments_via_note.author', event: 'delete', id: 'A' })
+            s.socket().receive({ t: 'change', sub: sub.id, seq: 4, path: 'comments_via_note', event: 'delete', id: 'c1' })
+            s.socket().receive({ t: 'change', sub: sub.id, seq: 4, event: 'delete', id: 'n1' })
+            expect(s.log).toEqual([])
+            expect(Object.keys(stored(s.authors))).toEqual(['A'])
+            s.socket().receive({ t: 'commit', seq: 4 })
+            expect(s.log).toEqual(['notes delete n1', 'comments delete c1', 'authors delete A'])
+            expect([stored(s.notes), stored(s.comments), stored(s.authors)]).toEqual([{}, {}, {}])
+        })
+
+        it('a socket that closes before the commit frame: the deleted rows stay, and the next snapshot removes them', async () => {
+            const s = setup()
+            s.watch()
+            const { sub } = await liveAll(s, s.notes.fetchRelations(...DEEP), deepOnly)
+            s.log.length = 0
+            s.socket().receive({ t: 'change', sub: sub.id, seq: 4, path: 'comments_via_note.author', event: 'delete', id: 'A' })
+            s.socket().receive({ t: 'change', sub: sub.id, seq: 4, path: 'comments_via_note', event: 'delete', id: 'c1' })
+            const next = await reconnect(s)
+            expect(s.log).toEqual([])
+            expect(Object.keys(stored(s.authors))).toEqual(['A'])
+            // A commit of another subscription on the new socket, before the snapshot, applies nothing of the old one.
+            next.receive({ t: 'commit', seq: 51 })
+            expect(s.log).toEqual([])
+            next.receive({
+                t: 'snapshot',
+                sub: s.subs().at(-1)?.id,
+                rows: [note('n1', null)],
+                seq: 60,
+                expanded: [
+                    { path: 'author', collection: AUTHORS, rows: [] },
+                    { path: 'comments_via_note', collection: COMMENTS, rows: [], capped: [] },
+                    { path: 'comments_via_note.author', collection: AUTHORS, rows: [] },
+                ],
+            })
+            await waitFor(() => !s.authors.has('A'), 'A to leave')
+            expect(s.log.filter((entry) => entry.includes(' delete '))).toEqual(['comments delete c1', 'authors delete A'])
+        })
+    })
+
     describe('reconnect and errors', () => {
         function reconnect(s: Setup, resumed: boolean) {
             const index = s.sockets.length - 1
@@ -605,7 +750,7 @@ describe('expand on a fake socket', () => {
                 expect(stored(s.authors)).toEqual(byId(author('a1')))
                 expect(stored(s.comments)).toEqual(byId(comment('c1', 'n1', 'a1', 2), comment('c2', 'n1', 'a1')))
                 // Only the rows that left were deleted: a kept row was never absent.
-                expect(s.log.filter((entry) => entry.includes('delete'))).toEqual(['authors delete a2', 'notes delete n2'])
+                expect(s.log.filter((entry) => entry.includes('delete'))).toEqual(['notes delete n2', 'authors delete a2'])
                 expect(mirrorOf(nodesOf(s.connection, AUTHORS).author)?.keys).toEqual({ a1: 1 })
                 expect(mirrorOf(nodesOf(s.connection, COMMENTS).comments_via_note)?.parents).toEqual(['n1'])
             })
