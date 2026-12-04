@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 80023f94ede56f37905ada1cb2b046afdf6949a61d58f91d75d3722d69b21726 # shrinks to tree = Lt(Value(Int(-1)), Field("due")), row = {"a": Null, "b": Null, "due": Bool(false), "owner": Null, "state": Null}, user = User { id: UserId("0616C696365000000000000000"), role: "member" }

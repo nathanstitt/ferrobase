@@ -71,7 +71,7 @@ pub(crate) const MAX_NODES: usize = 256;
 pub const MAX_LITERALS: usize = 100;
 
 /// The user values that a rule can read: `{"user": "id"}` and `{"user": "role"}`.
-const USER_KEYS: [&str; 2] = ["id", "role"];
+pub(crate) const USER_KEYS: [&str; 2] = ["id", "role"];
 
 /// The JSON form of the literals of `In`: a list of `{"value": v}`.
 mod literals {

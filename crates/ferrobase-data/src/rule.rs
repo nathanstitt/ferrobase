@@ -103,7 +103,7 @@ impl RuleTree {
     }
 
     /// The same tree as an `Expr`; `None` when it holds an `exists`.
-    fn to_expr(&self) -> Option<Expr> {
+    pub(crate) fn to_expr(&self) -> Option<Expr> {
         Some(match self {
             RuleTree::Condition(expr) => expr.clone(),
             RuleTree::Exists(_) => return None,
