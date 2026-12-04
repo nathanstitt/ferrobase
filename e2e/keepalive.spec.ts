@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { expect, test, type WebSocket } from '@playwright/test'
+import { testId } from './test-id'
 
 // The keepalive of the sync socket (design 2a, section 10). A server with a short idle time and a short
 // ping interval, set by the test settings `--idle-timeout-ms` and `--ping-interval-ms`: a connection
@@ -33,9 +34,9 @@ test.beforeAll(async () => {
         String(port),
         '--insecure-dev-auth',
         '--dev-user',
-        'alice',
+        testId('alice'),
         '--dev-user',
-        'bob',
+        testId('bob'),
         '--idle-timeout-ms',
         String(IDLE_MS),
         '--ping-interval-ms',
@@ -70,7 +71,7 @@ test('a page that sits idle for three idle times stays on its socket and still g
         if (message.type() === 'error') errors.push(message.text())
     })
     alice.on('websocket', (socket) => sockets.push(socket))
-    await alice.goto(`${base}/?user=alice`)
+    await alice.goto(`${base}/?user=${testId('alice')}`)
     await expect(alice.getByTestId('notes-count')).toBeVisible()
     await expect.poll(() => sockets.length).toBe(1)
 
@@ -83,7 +84,7 @@ test('a page that sits idle for three idle times stays on its socket and still g
     // The socket is alive: a note that another user writes reaches the idle page.
     const bob = await (await browser.newContext()).newPage()
     bob.on('pageerror', (error) => errors.push(error.message))
-    await bob.goto(`${base}/?user=bob`)
+    await bob.goto(`${base}/?user=${testId('bob')}`)
     await expect(bob.getByTestId('notes-count')).toBeVisible()
     await bob.getByTestId('note-title-input').fill('written while alice was idle')
     await bob.getByTestId('note-add').click()

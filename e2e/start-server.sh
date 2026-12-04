@@ -12,10 +12,13 @@ if [ -n "$(ls -A "$EMPTY")" ]; then
     exit 1
 fi
 DATA="$(mktemp -d)"
+# The users alice, bob and carol (an admin). A user id is a ULID: each is the test id of the name (`testId` in
+# test-id.ts), the same ids as example/lib/users.ts.
+USERS="--dev-user 0616C696365000000000000000 --dev-user 0626F620000000000000000000 --dev-user 06361726F6C000000000000000:admin"
 # FERROBASE_E2E_PREBUILT=1: build into a directory first and serve it with --prebuilt (playwright.prebuilt.config.ts).
 if [ "${FERROBASE_E2E_PREBUILT:-}" = "1" ]; then
     WEB="$(mktemp -d)/web"
     env -i HOME="$HOME" PATH="$EMPTY" "$ROOT/target/release/ferrobase" build --app "$ROOT/example" --out "$WEB" >/dev/null
-    exec env -i HOME="$HOME" PATH="$EMPTY" "$ROOT/target/release/ferrobase" serve --app "$ROOT/example" --data "$DATA" --port "$PORT" --insecure-dev-auth --dev-user alice --dev-user bob --dev-user carol:admin --prebuilt "$WEB"
+    exec env -i HOME="$HOME" PATH="$EMPTY" "$ROOT/target/release/ferrobase" serve --app "$ROOT/example" --data "$DATA" --port "$PORT" --insecure-dev-auth $USERS --prebuilt "$WEB"
 fi
-exec env -i HOME="$HOME" PATH="$EMPTY" "$ROOT/target/release/ferrobase" serve --app "$ROOT/example" --data "$DATA" --port "$PORT" --insecure-dev-auth --dev-user alice --dev-user bob --dev-user carol:admin
+exec env -i HOME="$HOME" PATH="$EMPTY" "$ROOT/target/release/ferrobase" serve --app "$ROOT/example" --data "$DATA" --port "$PORT" --insecure-dev-auth $USERS

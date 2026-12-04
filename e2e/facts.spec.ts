@@ -1,5 +1,6 @@
 import { expect, type Page, test, type WebSocket } from '@playwright/test'
 import { type Proxy, startProxy } from './proxy'
+import { testId } from './test-id'
 
 // Fact G of the sync 2a spec (docs/specs/2026-12-02-sync-2a-queries-reconnect-design.md, section 16):
 // a TCP proxy in the harness cuts a page's WebSocket and lets it reconnect, and Playwright's
@@ -70,7 +71,7 @@ test('a cut of the proxy closes the page\'s WebSocket, and after the release a n
         sockets.push({ socket, frames: recordFrames(socket), closed: socket.waitForEvent('close') })
     })
 
-    await page.goto(`http://127.0.0.1:${proxy.port}/?user=alice`)
+    await page.goto(`http://127.0.0.1:${proxy.port}/?user=${testId('alice')}`)
     // What the fact is, whatever the data: once the page is done loading, every `sub` that it sent on the first
     // socket has exactly one answer, a snapshot.
     await expect.poll(async () => (await doneLoading(page)) && sockets[0] !== undefined && subsOf(sockets[0].frames).answered).toBe(true)
