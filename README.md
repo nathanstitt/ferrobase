@@ -338,15 +338,95 @@ When the socket closes, the client connects again with a back-off: 250 ms, 500 m
 - The server sends a full snapshot in place of a delta when `resumed` is false, when the client was away longer than the tombstone retention (7 days by default), for a collection whose read rule has `exists`, and when the delta has more than 10 000 entries.
 - A write that the app makes while the client is away, or a write whose answer the socket lost, waits up to 60 s for the reconnect. The client then sends it again with the same write key, and the server applies it once. After 60 s the write rejects: `unknown_outcome` when the client sent it at least once, `offline` when it never sent it.
 
+## Aggregates
+
+An aggregate is a live count, sum, average, minimum or maximum of one collection. The server computes it in SQL and sends a small collection: one row for each group. Use it for a number that a list cannot give, such as the count of all public notes when the list holds only some of them.
+
+```ts
+import { connect, ferrobaseAggregate } from '@ferrobase/client'
+import { eq } from '@ferrobase/client/schema'
+import { createCollection, useLiveQuery } from '@tanstack/react-db'
+import schema from '../packages/notes/schema'
+
+// A count with a filter: one row, because there is no `groupBy`.
+const publicCount = createCollection(
+    ferrobaseAggregate({
+        connection,
+        package: 'notes',
+        collection: schema.notes,
+        where: (note) => eq(note.private, false),
+        measures: [{ fn: 'count', as: 'total' }],
+    })
+)
+const { data } = useLiveQuery((query) => query.from({ count: publicCount }))
+// data[0] is { key: '[]', total: 5 }
+
+// A grouped sum: one row for each owner (`stars` is an `int` field of the collection).
+const starsByOwner = createCollection(
+    ferrobaseAggregate({
+        connection,
+        package: 'notes',
+        collection: schema.notes,
+        groupBy: ['owner'],
+        measures: [
+            { fn: 'count', as: 'notes' },
+            { fn: 'sum', field: 'stars', as: 'stars' },
+        ],
+    })
+)
+// a row: { key: '["alice"]', owner: 'alice', notes: 3, stars: 12 }
+```
+
+- **Measures.** `count` (with no field: every row; with a field: the rows where it is not null), `sum` and `avg` (an `int` or `real` field), `min` and `max` (`id`, text, enum, relation, `int`, `real`, `date` or `bool`). Each measure has a name, `as`, that is unique. `count` is a number. `sum`, `avg`, `min` and `max` are `null` when no row has a value.
+- **A row.** `key` is the JSON text of the group's values and is the collection's key. Then come the group fields and the measures. The types follow the schema. A group field with no `groupBy` is not there, and the result is always one row, also on an empty collection (`count` is 0).
+- **`where`.** Write it with the filter builder of `@ferrobase/client/schema` (`eq`, `ne`, `lt`, `lte`, `gt`, `gte`, `and`, `or`, `not`, `inList`, `isNull`). `user` and `exists` are not allowed in it.
+- **The collection is read-only.** An insert, update or delete on it throws.
+
+### What the server computes, and when
+
+- The server runs the aggregate when the collection is first used, and sends the groups as `aggSnapshot`. After a commit that changes the collection (or a rule dependency of it), the aggregate is dirty. The server runs it again at most once every 250 ms and sends an `aggChange` with the groups that changed. A burst of writes costs one run at its end.
+- So the count can lag a list for a moment (the list shows a new row at once, the count a quarter of a second later at most, plus the time of the query). Do not compare the two in one render.
+- After a reconnect, the client asks again and gets a new snapshot. The groups change in one step: the screen does not flash.
+- Aggregates have no `_version` and no resume. Each reconnect costs one query for each aggregate.
+
+### Rules and limits
+
+- **The read rule applies.** The server counts only the rows that the user may read. Two users can see two different counts.
+- **A field with a read rule cannot be a group field or a measure field**, also for a user who may read it: the refusal must tell nothing about a hidden value. A filter may use such a field (it reads as null where it is hidden). The types refuse these fields at compile time.
+- A group field is `id` or a field of kind text, enum, bool, int, date or relation. A `real` field and a `json` field cannot group rows. `sum` and `avg` of a `date` field are refused. The types cannot tell a `real` from an `int`, or a `date` from an `int`, so the server refuses these two cases with `invalid_aggregate`.
+- `key` is reserved: a group field or a measure cannot be named `key`.
+- An integer `sum` outside ±(2^53 − 1) is an error (`aggregate_overflow`): JavaScript cannot hold it exactly. Sums and averages of `real` fields can differ in the last bits from a sum that you compute in another order.
+
+| Limit | Value | When it is passed |
+|---|---|---|
+| Measures | 8 | `invalid_aggregate` |
+| Group fields | 2 | `invalid_aggregate` (a type error in TypeScript) |
+| Groups | 1000 | `too_many_groups` |
+| Aggregates on one connection | 16 (each also counts as a subscription) | `too_many_aggregates` |
+
+### Errors and recovery
+
+- An error for the first request (for example `invalid_aggregate`) puts the collection in the status `error`, and `preload()` rejects with it.
+- An error after the first load (`too_many_groups` or `aggregate_overflow` when a write grows the aggregate past a limit) ends the aggregate. The collection stays `ready` and keeps its last groups, which are now stale. Read the problem from `collection.health.failureReason`, as in "Sync errors".
+- To start again, call `await collection.cleanup()` and then `collection.preload()`. The client sends a new request, the groups become current, and `health.failureReason` clears.
+- A frame that the local store does not take after the first load makes the client ask for a fresh snapshot, once. When that fails too, the aggregate stops and the error is in `health.failureReason`.
+
+### Cost
+
+Each run reads every row that the user may read in the collection and that the filter keeps. The limit of 1000 groups bounds the answer, not the rows read. An aggregate over a very large collection is expensive, for each aggregate that is live and for each re-run (up to 4 a second). Use a `where` that keeps few rows, and keep few aggregates live.
+
 ## Sync protocol
 
 The client and the server speak JSON frames on one WebSocket at `/ws`. The full protocol is in [spec 2a, section 5](docs/specs/2026-12-02-sync-2a-queries-reconnect-design.md#5-wire-protocol).
 
+The protocol version is 2. A client that sends 1 still works, but it cannot send `agg` (the server answers `invalid_message`); `ready.protocol` is the version of the `hello`. The client of this repository always sends 2.
+
 | Client to server | What it does |
 |---|---|
-| `hello` | Starts the connection: `protocol` (1), `userId`, and `resume` (the session of an earlier `ready`) |
+| `hello` | Starts the connection: `protocol` (1 or 2), `userId`, and `resume` (the session of an earlier `ready`) |
 | `sub` | Subscribes: `id`, `collection`, `where`; for a window `orderBy` and `limit` or `until`; after a reconnect `since` |
-| `unsub` | Ends a subscription |
+| `unsub` | Ends a subscription or an aggregate |
+| `agg` | Asks for a live aggregate (protocol 2): `id`, `collection`, `where`, `groupBy`, `measures` |
 | `write` | A batch of operations: `id`, `key` (the write key), `ops` |
 | `ping` | Asks for a `pong` |
 
@@ -356,6 +436,7 @@ The client and the server speak JSON frames on one WebSocket at `/ws`. The full 
 | `snapshot` | The rows of a subscription at `seq`; `until` for a window with an end |
 | `delta` | What changed after `since`: `rows` and `deletes` |
 | `change`, `commit` | A live change of a subscription, and the end of each commit |
+| `aggSnapshot`, `aggChange` | The groups of an aggregate at `seq`; then the groups that changed (`upserts`) and the keys that left (`deletes`) |
 | `writeResult` | `ok` with `seq`, or `error` |
 | `error`, `pong` | An error with a code; the answer to `ping` |
 
@@ -371,7 +452,7 @@ The client and the server speak JSON frames on one WebSocket at `/ws`. The full 
 | Connections in all | 10 000 (`--max-connections`) | The upgrade gets HTTP 503 |
 | Connections of one user | 32 (`--max-connections-per-user`) | `error` `too_many_connections`, then close 1013 |
 | Message rate of one connection | 50 a second, bursts of 200; `hello` counts | `rate_limited`; `unsub` and `ping` after `hello` are never refused |
-| Subscriptions of one connection | 100 | `too_many_subscriptions` |
+| Subscriptions of one connection | 100 (aggregates count) | `too_many_subscriptions` |
 | Rows of one snapshot | 10 000 | `too_many_rows` |
 | Rows of all subscriptions of one connection | 100 000 | `too_many_rows` |
 | `limit` of a window | 1000 | `invalid_order` |
@@ -457,4 +538,5 @@ spike/                        # the earlier spike and its answers
 - [Data core part 1b: rules](docs/specs/2026-12-01-data-core-1b-rules-design.md)
 - [Build part 5a: production web build](docs/specs/2026-12-01-build-5a-web-build-design.md)
 - [Sync part 2a: protocol version, ordered queries, reconnect, idempotent writes and limits](docs/specs/2026-12-02-sync-2a-queries-reconnect-design.md)
+- [Sync part 2b: aggregates (built) and expand (planned)](docs/specs/2026-12-03-sync-2b-expand-aggregates-design.md)
 - [Spike summary](spike/answers/SUMMARY.md)
