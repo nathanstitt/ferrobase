@@ -10,7 +10,7 @@ import schema from '../../example/packages/notes/schema.ts'
 import rules from './fixtures/rules/schema.ts'
 import { type Proxy, startProxy } from '../../e2e/proxy.ts'
 import { type Connection, connect, ferrobaseCollection, FerrobaseError, type Row, type WriteOp } from '../src/index.ts'
-import { note, waitFor } from './helpers.ts'
+import { note, testId, waitFor } from './helpers.ts'
 import { startServer, type TestServer } from './server.ts'
 import { Gate } from './sockets.ts'
 
@@ -30,7 +30,7 @@ interface SocketLog {
     received: Frame[]
 }
 
-/** 20 public notes `n00` to `n19` with the titles `t` down to `a`, owned by bob. */
+/** 20 public notes named `n00` to `n19` with the titles `t` down to `a`, owned by bob. */
 function twentyNotes(): Row[] {
     return Array.from({ length: 20 }, (_, index) => note(`n${String(index).padStart(2, '0')}`, 'bob', { title: String.fromCharCode('t'.charCodeAt(0) - index) }))
 }
@@ -85,13 +85,14 @@ describe('reconnect by sequence number on the real server', () => {
 
     /** Alice, through the proxy, with every frame recorded, and every error that has no caller in `reports`. */
     function aliceThroughProxy(make?: (url: string) => WebSocket): Connection {
-        const connection = connect({ url: `ws://127.0.0.1:${proxy.port}/ws`, userId: 'alice', webSocketFactory: recording(make), onProtocolError: (error) => reports.push(error) })
+        const connection = connect({ url: `ws://127.0.0.1:${proxy.port}/ws`, userId: testId('alice'), webSocketFactory: recording(make), onProtocolError: (error) => reports.push(error) })
         connections.push(connection)
         return connection
     }
 
-    function direct(userId: string): Connection {
-        const connection = connect({ url: server.wsUrl, userId })
+    // A direct connection of the user named `name`: its user id is `testId(name)`.
+    function direct(name: string): Connection {
+        const connection = connect({ url: server.wsUrl, userId: testId(name) })
         connections.push(connection)
         return connection
     }
@@ -162,11 +163,11 @@ describe('reconnect by sequence number on the real server', () => {
         // In the gap: an insert before the window's end, an insert after it, an update of a title, a
         // public note that becomes private, and a delete inside the window and one outside it.
         await bob.write(insertOps([note('x1', 'bob', { title: 'bb' }), note('x2', 'bob', { title: 'zz' })]))
-        await bob.write([{ op: 'update', collection: 'notes/notes', id: 'n10', set: { title: 'j2' } }])
-        await bob.write([{ op: 'update', collection: 'notes/notes', id: 'n05', set: { private: true } }])
+        await bob.write([{ op: 'update', collection: 'notes/notes', id: testId('n10'), set: { title: 'j2' } }])
+        await bob.write([{ op: 'update', collection: 'notes/notes', id: testId('n05'), set: { private: true } }])
         await bob.write([
-            { op: 'delete', collection: 'notes/notes', id: 'n17' },
-            { op: 'delete', collection: 'notes/notes', id: 'n02' },
+            { op: 'delete', collection: 'notes/notes', id: testId('n17') },
+            { op: 'delete', collection: 'notes/notes', id: testId('n02') },
         ])
         proxy.release()
 
@@ -194,8 +195,8 @@ describe('reconnect by sequence number on the real server', () => {
         const flashes = watch.moments.filter((moment) => kept.some((id) => !moment.has(id)))
         expect(flashes).toEqual([])
         // The deleted notes and bob's note that became private left the store; the new notes are in it.
-        expect(['n17', 'n02', 'n05'].filter((id) => after.has(id))).toEqual([])
-        expect(['x1', 'x2', 'p1'].filter((id) => after.has(id))).toEqual(['x1', 'x2', 'p1'])
+        expect(['n17', 'n02', 'n05'].map(testId).filter((id) => after.has(id))).toEqual([])
+        expect(['x1', 'x2', 'p1'].map(testId).filter((id) => after.has(id))).toEqual(['x1', 'x2', 'p1'].map(testId))
     })
 
     it('a server restart on the same data directory gives deltas, and the views equal a fresh client', async () => {
@@ -211,7 +212,7 @@ describe('reconnect by sequence number on the real server', () => {
         await server.restart()
         await waitFor(() => alice.status() !== 'open', 'alice to lose her socket')
         await waitFor(() => bob.status() === 'open', 'bob to reconnect')
-        await bob.write([{ op: 'delete', collection: 'notes/notes', id: 'n18' }])
+        await bob.write([{ op: 'delete', collection: 'notes/notes', id: testId('n18') }])
         await bob.write(insertOps([note('x1', 'bob', { title: 'aa' })]))
         proxy.release()
 
@@ -244,7 +245,7 @@ describe('reconnect by sequence number on the real server', () => {
         // The server committed: bob sees the row. Alice got no answer.
         const bob = views(direct('bob'))
         await bob.preload()
-        await waitFor(() => bob.shown().all.some((row) => row.startsWith('w1:')), 'bob to see the committed row')
+        await waitFor(() => bob.shown().all.some((row) => row.startsWith(`${testId('w1')}:`)), 'bob to see the committed row')
         expect(outcome).toBe('pending')
 
         gate.dropped.clear()
@@ -257,27 +258,28 @@ describe('reconnect by sequence number on the real server', () => {
         expect(last?.sent.filter((frame) => frame.t === 'write')).toHaveLength(1)
         expect(resumedAnswers(last ?? { sent: [], received: [] }).every(({ answer }) => answer === 'delta')).toBe(true)
         await waitFor(() => !mine.notes.isLoadingSubset, 'the loads to settle')
-        expect(mine.shown().all.filter((row) => row.startsWith('w1:'))).toEqual(['w1:written:false'])
-        expect((await freshShown()).all.filter((row) => row.startsWith('w1:'))).toEqual(['w1:written:false'])
+        expect(mine.shown().all.filter((row) => row.startsWith(`${testId('w1')}:`))).toEqual([`${testId('w1')}:written:false`])
+        expect((await freshShown()).all.filter((row) => row.startsWith(`${testId('w1')}:`))).toEqual([`${testId('w1')}:written:false`])
     })
 
     it('a since sent for a dependent collection gets a snapshot, and the rows are replaced: a row deleted in the gap goes, a new one comes', async () => {
         const dave = direct('dave')
         const op = (collection: string, row: Row): WriteOp => ({ op: 'insert', collection: `rules/${collection}`, row })
-        await dave.write([op('projects', { id: 'p1', name: 'One' }), op('projects', { id: 'p2', name: 'Two' })])
-        await dave.write([op('members', { id: 'm1', project: 'p1', user: 'alice' })])
-        await dave.write([op('tasks', { id: 't1', project: 'p1', title: 'First' }), op('tasks', { id: 't2', project: 'p1', title: 'Second' })])
+        await dave.write([op('projects', { id: testId('p1'), name: 'One' }), op('projects', { id: testId('p2'), name: 'Two' })])
+        await dave.write([op('members', { id: testId('m1'), project: testId('p1'), user: testId('alice') })])
+        await dave.write([op('tasks', { id: testId('t1'), project: testId('p1'), title: 'First' }), op('tasks', { id: testId('t2'), project: testId('p1'), title: 'Second' })])
         const alice = aliceThroughProxy()
         const tasks = createCollection(ferrobaseCollection({ connection: alice, package: 'rules', collection: rules.tasks }))
         const all = createLiveQueryCollection((q) => q.from({ task: tasks }).orderBy(({ task }) => task.id))
         await all.preload()
-        await waitFor(() => all.toArray.map((row) => row.id).join(' ') === 't1 t2', 'alice to hold t1 and t2')
+        const ids = () => all.toArray.map((row) => row.id).join(' ')
+        await waitFor(() => ids() === [testId('t1'), testId('t2')].join(' '), 'alice to hold t1 and t2')
 
         proxy.hold()
         proxy.cut()
         await waitFor(() => alice.status() !== 'open', 'alice to lose her socket')
-        await dave.write([{ op: 'delete', collection: 'rules/tasks', id: 't1' }])
-        await dave.write([op('tasks', { id: 't3', project: 'p1', title: 'Third' }), op('tasks', { id: 't4', project: 'p2', title: 'Not hers' })])
+        await dave.write([{ op: 'delete', collection: 'rules/tasks', id: testId('t1') }])
+        await dave.write([op('tasks', { id: testId('t3'), project: testId('p1'), title: 'Third' }), op('tasks', { id: testId('t4'), project: testId('p2'), title: 'Not hers' })])
         proxy.release()
 
         await waitFor(() => alice.status() === 'open' && sockets.length === 2, 'alice to reconnect')
@@ -286,9 +288,9 @@ describe('reconnect by sequence number on the real server', () => {
         await waitFor(() => resumedAnswers(second).length === 1 && resumedAnswers(second).every(({ answer }) => answer !== undefined), 'the answer of the resumed sub')
         // The sub carried a number, and the server answered with a snapshot: the collection is dependent.
         expect(resumedAnswers(second).map(({ sub, answer }) => [typeof sub.since, answer])).toEqual([['number', 'snapshot']])
-        await waitFor(() => all.toArray.map((row) => row.id).join(' ') === 't2 t3', `the rows to be t2 t3 (they are ${all.toArray.map((row) => row.id).join(' ')})`)
+        await waitFor(() => ids() === [testId('t2'), testId('t3')].join(' '), `the rows to be t2 t3 (they are ${ids()})`)
         await waitFor(() => !tasks.isLoadingSubset, 'the loads to settle')
-        expect(all.toArray.map((row) => `${row.id}:${row.title}`)).toEqual(['t2:Second', 't3:Third'])
+        expect(all.toArray.map((row) => `${row.id}:${row.title}`)).toEqual([`${testId('t2')}:Second`, `${testId('t3')}:Third`])
     })
 
     it('a resumed subscription that the server refuses shows in health.failureReason; the status stays ready and the rows stay', async () => {

@@ -12,6 +12,7 @@ import {
     type Row,
 } from '../src/index.ts'
 import { type FakeSocket, fakeSockets, LIMITS, ready } from './fake-socket.ts'
+import { testId } from './helpers.ts'
 
 const NOOP = {
     onSnapshot: () => {},
@@ -45,7 +46,7 @@ describe('keepalive and close codes', () => {
         const fakes = fakeSockets()
         const connection = connect({
             url: 'ws://fake/ws',
-            userId: 'alice',
+            userId: testId('alice'),
             webSocketFactory: fakes.factory,
             random: () => 0.5,
             onProtocolError: (error) => reports.push(error),
@@ -179,7 +180,7 @@ describe('keepalive and close codes', () => {
         expect(connection.status()).toBe('closed')
         expect(errors.map((error) => error.code)).toEqual(['unsupported_protocol'])
         expect(reports.map((error) => error.code)).toEqual(['unsupported_protocol'])
-        return expect(connection.write(insertOps({ id: 'n1' }))).rejects.toMatchObject({ code: 'unsupported_protocol' })
+        return expect(connection.write(insertOps({ id: testId('n1') }))).rejects.toMatchObject({ code: 'unsupported_protocol' })
     })
 
     it('the close code 4002 (unknown user) stops the connection for good, also with no error frame before it', () => {
@@ -189,7 +190,7 @@ describe('keepalive and close codes', () => {
         expect(count()).toBe(1)
         expect(connection.status()).toBe('closed')
         expect(reports.map((error) => error.code)).toEqual(['unknown_user'])
-        return expect(connection.write(insertOps({ id: 'n1' }))).rejects.toMatchObject({ code: 'unknown_user' })
+        return expect(connection.write(insertOps({ id: testId('n1') }))).rejects.toMatchObject({ code: 'unknown_user' })
     })
 
     it('an unknown_user error and then close 4002 report once and never reconnect', () => {
@@ -237,7 +238,7 @@ describe('keepalive and close codes', () => {
     })
 
     describe('a frame that is too large', () => {
-        const bigRow = (bytes: number): Row => ({ id: 'n1', title: 'x'.repeat(bytes) })
+        const bigRow = (bytes: number): Row => ({ id: testId('n1'), title: 'x'.repeat(bytes) })
 
         it('a write over the limit that ready told rejects at once with frame_too_large and sends nothing', async () => {
             const { connection, socket } = openFake({ ready: false })
@@ -245,10 +246,10 @@ describe('keepalive and close codes', () => {
             const sentBefore = socket(0).sent.length
             await expect(connection.write(insertOps(bigRow(2000)))).rejects.toMatchObject({ code: 'frame_too_large' })
             // The limit is in bytes: 400 characters of 3 bytes are 1200 bytes.
-            await expect(connection.write(insertOps({ id: 'n2', title: '€'.repeat(400) }))).rejects.toMatchObject({ code: 'frame_too_large' })
+            await expect(connection.write(insertOps({ id: testId('n2'), title: '€'.repeat(400) }))).rejects.toMatchObject({ code: 'frame_too_large' })
             expect(socket(0).sent.length).toBe(sentBefore)
             // A small write goes out.
-            void connection.write(insertOps({ id: 'n3', title: 'ok' }))
+            void connection.write(insertOps({ id: testId('n3'), title: 'ok' }))
             expect(socket(0).frames().at(-1)?.t).toBe('write')
         })
 
@@ -276,7 +277,7 @@ describe('keepalive and close codes', () => {
             socket(0).receive(ready())
             socket(0).fireClose()
             const big = connection.write(insertOps(bigRow(5000)))
-            const small = connection.write(insertOps({ id: 'n2', title: 'ok' }))
+            const small = connection.write(insertOps({ id: testId('n2'), title: 'ok' }))
             vi.advanceTimersByTime(250)
             expect(count()).toBe(2)
             socket(1).fireOpen()
@@ -294,13 +295,13 @@ describe('keepalive and close codes', () => {
         it('the close code 1009 rejects the first frame that the server did not answer, and sends the others again', async () => {
             const { connection, socket, count } = openFake()
             const errors: FerrobaseError[] = []
-            const first = connection.write(insertOps({ id: 'n1', title: 'first' }))
-            const second = connection.write(insertOps({ id: 'n2', title: 'second' }))
+            const first = connection.write(insertOps({ id: testId('n1'), title: 'first' }))
+            const second = connection.write(insertOps({ id: testId('n2'), title: 'second' }))
             const sent = socket(0).frames().filter((frame) => frame.t === 'write')
             expect(sent).toHaveLength(2)
             // The server answered nothing for the first write, so the first one is the frame that it refused to read.
             const [firstFrame, secondFrame] = [JSON.parse(socket(0).sent[socket(0).sent.length - 2] ?? '{}'), JSON.parse(socket(0).sent.at(-1) ?? '{}')]
-            expect([firstFrame.ops[0].row.id, secondFrame.ops[0].row.id]).toEqual(['n1', 'n2'])
+            expect([firstFrame.ops[0].row.id, secondFrame.ops[0].row.id]).toEqual([testId('n1'), testId('n2')])
             const settled = first.then(
                 () => 'resolved',
                 (error: FerrobaseError) => {
@@ -317,7 +318,7 @@ describe('keepalive and close codes', () => {
             socket(1).receive(ready())
             const again = socket(1).frames().filter((frame) => frame.t === 'write')
             expect(again).toHaveLength(1)
-            expect(JSON.parse(socket(1).sent.at(-1) ?? '{}').ops[0].row.id).toBe('n2')
+            expect(JSON.parse(socket(1).sent.at(-1) ?? '{}').ops[0].row.id).toBe(testId('n2'))
             socket(1).receive({ t: 'writeResult', id: again[0]?.id, ok: true, seq: 1 })
             socket(1).receive({ t: 'commit', seq: 1 })
             await expect(second).resolves.toBeUndefined()

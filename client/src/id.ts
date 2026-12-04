@@ -37,14 +37,17 @@ export function newId(): string {
         crypto.getRandomValues(lastRandom)
         return encodeUlid(lastTime, lastRandom)
     }
+    // Add one to the 80-bit random part: a byte of 255 becomes 0 and carries to the byte before it.
     let index = lastRandom.length - 1
-    while (index >= 0 && lastRandom[index] === 255) {
+    for (; index >= 0; index -= 1) {
+        const byte = lastRandom[index] ?? 0
+        if (byte < 255) {
+            lastRandom[index] = byte + 1
+            break
+        }
         lastRandom[index] = 0
-        index -= 1
     }
-    if (index >= 0) {
-        lastRandom[index] += 1
-    } else {
+    if (index < 0) {
         // 2^80 ids in one millisecond: take the next millisecond.
         lastTime += 1
         crypto.getRandomValues(lastRandom)

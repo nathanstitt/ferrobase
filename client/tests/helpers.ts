@@ -19,6 +19,7 @@ export function testId(name: string): string {
     return `0${hex}`.padEnd(26, '0')
 }
 
-export function note(id: string, owner: string, extra: Partial<Row> = {}): Row {
-    return { id, title: `Note ${id}`, private: false, owner, ...extra }
+/** A public note named `name` of the user named `owner`: its id is `testId(name)` and its owner `testId(owner)`. */
+export function note(name: string, owner: string, extra: Partial<Row> = {}): Row {
+    return { id: testId(name), title: `Note ${name}`, private: false, owner: testId(owner), ...extra }
 }

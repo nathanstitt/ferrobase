@@ -2,18 +2,20 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { type Connection, connect, FerrobaseError, type Row } from '../src/index.ts'
 import { MAX_WRITE_WAIT_MS, newWriteKey } from '../src/connection.ts'
 import { fakeSockets, ready } from './fake-socket.ts'
-import { note, waitFor } from './helpers.ts'
+import { note, testId, waitFor } from './helpers.ts'
 import { startServer, type TestServer } from './server.ts'
 import { Gate } from './sockets.ts'
 
-const insert = (id: string, owner = 'alice') => [{ op: 'insert' as const, collection: 'notes/notes', row: note(id, owner) }]
+// An insert of the note named `name` of the user named `owner` (see `note`).
+const insert = (name: string, owner = 'alice') => [{ op: 'insert' as const, collection: 'notes/notes', row: note(name, owner) }]
 
 describe('a write that waits for the reconnect, on a real server', () => {
     let server: TestServer
     const connections: Connection[] = []
 
-    function open(userId: string, gate?: Gate): Connection {
-        const connection = connect({ url: server.wsUrl, userId, webSocketFactory: gate?.factory })
+    // A connection of the user named `name`: its user id is `testId(name)`.
+    function open(name: string, gate?: Gate): Connection {
+        const connection = connect({ url: server.wsUrl, userId: testId(name), webSocketFactory: gate?.factory })
         connections.push(connection)
         return connection
     }
@@ -66,7 +68,7 @@ describe('a write that waits for the reconnect, on a real server', () => {
             onDelta: () => {},
             onDelete: () => {},
         })
-        await waitFor(() => seen.includes('n1'), 'the committed row')
+        await waitFor(() => seen.includes(testId('n1')), 'the committed row')
         expect(outcome).toBe('pending')
 
         gate.offline = true
@@ -77,7 +79,7 @@ describe('a write that waits for the reconnect, on a real server', () => {
         gate.dropped.clear()
         await result
         expect(outcome).toBe('resolved')
-        expect((await rowsNow()).map((row) => row.id)).toEqual(['n1'])
+        expect((await rowsNow()).map((row) => row.id)).toEqual([testId('n1')])
     })
 
     it('a write that was not sent when the socket closed is sent after the reconnect', async () => {
@@ -89,7 +91,7 @@ describe('a write that waits for the reconnect, on a real server', () => {
         await waitFor(() => alice.status() === 'closed', 'the failed connect')
         gate.offline = false
         await result
-        expect((await rowsNow()).map((row) => row.id)).toEqual(['n1'])
+        expect((await rowsNow()).map((row) => row.id)).toEqual([testId('n1')])
     })
 })
 
@@ -109,7 +111,7 @@ describe('a write that waits for the reconnect, on a fake socket', () => {
     function openFake(maxWriteWaitMs = WAIT_MS) {
         vi.useFakeTimers()
         const fakes = fakeSockets()
-        const connection = connect({ url: 'ws://fake/ws', userId: 'alice', webSocketFactory: fakes.factory, maxWriteWaitMs })
+        const connection = connect({ url: 'ws://fake/ws', userId: testId('alice'), webSocketFactory: fakes.factory, maxWriteWaitMs })
         connections.push(connection)
         const at = (index: number) => {
             const socket = fakes.sockets[index]
@@ -238,7 +240,7 @@ describe('a write that waits for the reconnect, on a fake socket', () => {
         at(1).fireOpen()
         at(1).receive(ready(2))
         const [sent] = writeFrames(at(1))
-        expect(sent?.ops[0]?.row.id).toBe('n1')
+        expect(sent?.ops[0]?.row.id).toBe(testId('n1'))
         at(1).receive({ t: 'writeResult', id: sent?.id, ok: true, seq: 3 })
         at(1).receive({ t: 'commit', seq: 3 })
         await pending
@@ -345,7 +347,7 @@ describe('a write that waits for the reconnect, on a fake socket', () => {
         at(1).fireOpen()
         at(1).receive(ready())
         const after = writeFrames(at(1))
-        expect(after.map((frame) => frame.ops[0]?.row.id)).toEqual(['a', 'b', 'c'])
+        expect(after.map((frame) => frame.ops[0]?.row.id)).toEqual([testId('a'), testId('b'), testId('c')])
         expect(after.slice(0, 2).map((frame) => frame.key)).toEqual(before.map((frame) => frame.key))
         expect(new Set(after.map((frame) => frame.key)).size).toBe(3)
     })

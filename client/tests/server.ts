@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
+import { testId } from './helpers.ts'
 
 const repo = resolve(import.meta.dirname, '../..')
 const binary = join(repo, 'target/release/ferrobase')
@@ -38,9 +39,9 @@ interface Started {
 
 const START_DEADLINE_MS = 60_000
 
-// The users that the client tests act as: `owner` is a relation to `users`, so each must exist.
-// tests/rules.test.ts acts as dave (an admin), erin and frank.
-const DEV_USERS = ['alice', 'bob', 'dave:admin', 'erin', 'frank']
+// The users that the client tests act as: `owner` is a relation to `users`, so each must exist. A user id is
+// `testId(name)`. tests/rules.test.ts acts as dave (an admin), erin and frank.
+const DEV_USERS = [testId('alice'), testId('bob'), `${testId('dave')}:admin`, testId('erin'), testId('frank')]
 
 /** What a test can change in the server that it starts. */
 export interface ServerOptions {

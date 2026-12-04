@@ -2,7 +2,7 @@ import { createCollection, createLiveQueryCollection, inArray } from '@tanstack/
 import { afterEach, beforeEach, describe, expect, expectTypeOf, it } from 'vitest'
 import { type Connection, connect, type Expr, ferrobaseCollection, FerrobaseError, type FerrobaseRow, type WriteOp } from '../src/index.ts'
 import rules from './fixtures/rules/schema.ts'
-import { waitFor } from './helpers.ts'
+import { testId, waitFor } from './helpers.ts'
 import { startServer, type TestServer } from './server.ts'
 
 // The rule forms of part 1b from a real client against the real server: `user.role`, `exists`, `inList`,
@@ -12,8 +12,9 @@ describe('rules', () => {
     const connections: Connection[] = []
     const subscribed: { collection: string; where: Expr | null }[] = []
 
-    function connectionFor(userId: string): Connection {
-        const real = connect({ url: server.wsUrl, userId })
+    // A connection of the user named `name`: its user id is `testId(name)`.
+    function connectionFor(name: string): Connection {
+        const real = connect({ url: server.wsUrl, userId: testId(name) })
         connections.push(real)
         return {
             ...real,
@@ -25,13 +26,13 @@ describe('rules', () => {
     }
 
     // One typed collection for each fixture collection; a generic helper would lose the row types.
-    const reportsFor = (userId: string) => createCollection(ferrobaseCollection({ connection: connectionFor(userId), package: 'rules', collection: rules.reports }))
-    const projectsFor = (userId: string) => createCollection(ferrobaseCollection({ connection: connectionFor(userId), package: 'rules', collection: rules.projects }))
-    const membersFor = (userId: string) => createCollection(ferrobaseCollection({ connection: connectionFor(userId), package: 'rules', collection: rules.members }))
-    const tasksFor = (userId: string) => createCollection(ferrobaseCollection({ connection: connectionFor(userId), package: 'rules', collection: rules.tasks }))
-    const ticketsFor = (userId: string) => createCollection(ferrobaseCollection({ connection: connectionFor(userId), package: 'rules', collection: rules.tickets }))
-    const staffFor = (userId: string) => {
-        const connection = connectionFor(userId)
+    const reportsFor = (user: string) => createCollection(ferrobaseCollection({ connection: connectionFor(user), package: 'rules', collection: rules.reports }))
+    const projectsFor = (user: string) => createCollection(ferrobaseCollection({ connection: connectionFor(user), package: 'rules', collection: rules.projects }))
+    const membersFor = (user: string) => createCollection(ferrobaseCollection({ connection: connectionFor(user), package: 'rules', collection: rules.members }))
+    const tasksFor = (user: string) => createCollection(ferrobaseCollection({ connection: connectionFor(user), package: 'rules', collection: rules.tasks }))
+    const ticketsFor = (user: string) => createCollection(ferrobaseCollection({ connection: connectionFor(user), package: 'rules', collection: rules.tickets }))
+    const staffFor = (user: string) => {
+        const connection = connectionFor(user)
         return { connection, rows: createCollection(ferrobaseCollection({ connection, package: 'rules', collection: rules.staff })) }
     }
 
@@ -59,15 +60,15 @@ describe('rules', () => {
         await createLiveQueryCollection((q) => q.from({ report: erin })).preload()
         await franksView.preload()
         await davesView.preload()
-        await erin.insert({ id: 'r1', title: 'Report', owner: 'erin' }).when('settled')
+        await erin.insert({ id: testId('r1'), title: 'Report', owner: testId('erin') }).when('settled')
         await waitFor(() => franksView.toArray.length === 1 && davesView.toArray.length === 1, 'frank and dave to see the report')
 
-        const denied = frank.delete('r1')
+        const denied = frank.delete(testId('r1'))
         expect(franksView.toArray).toHaveLength(0)
         await expect(denied.when('settled')).rejects.toSatisfy(isDenied())
-        expect(franksView.toArray.map((row) => row.id)).toEqual(['r1'])
+        expect(franksView.toArray.map((row) => row.id)).toEqual([testId('r1')])
 
-        await dave.delete('r1').when('settled')
+        await dave.delete(testId('r1')).when('settled')
         await waitFor(() => franksView.toArray.length === 0, 'frank to see the admin\'s delete')
     })
 
@@ -77,11 +78,11 @@ describe('rules', () => {
         await createLiveQueryCollection((q) => q.from({ project: dave.projects })).preload()
         await createLiveQueryCollection((q) => q.from({ member: dave.members })).preload()
         await createLiveQueryCollection((q) => q.from({ task: dave.tasks })).preload()
-        await dave.projects.insert({ id: 'p1', name: 'One' }).when('settled')
-        await dave.projects.insert({ id: 'p2', name: 'Two' }).when('settled')
-        await dave.tasks.insert({ id: 't1', project: 'p1', title: 'First' }).when('settled')
-        await dave.tasks.insert({ id: 't2', project: 'p1', title: 'Second' }).when('settled')
-        await dave.tasks.insert({ id: 't3', project: 'p2', title: 'Elsewhere' }).when('settled')
+        await dave.projects.insert({ id: testId('p1'), name: 'One' }).when('settled')
+        await dave.projects.insert({ id: testId('p2'), name: 'Two' }).when('settled')
+        await dave.tasks.insert({ id: testId('t1'), project: testId('p1'), title: 'First' }).when('settled')
+        await dave.tasks.insert({ id: testId('t2'), project: testId('p1'), title: 'Second' }).when('settled')
+        await dave.tasks.insert({ id: testId('t3'), project: testId('p2'), title: 'Elsewhere' }).when('settled')
 
         const franksTasks = tasksFor('frank')
         const view = createLiveQueryCollection((q) => q.from({ task: franksTasks }))
@@ -89,15 +90,15 @@ describe('rules', () => {
         expect(view.toArray).toEqual([])
         const subscriptions = subscribed.filter((s) => s.collection === 'rules/tasks').length
 
-        await dave.members.insert({ id: 'm1', project: 'p1', user: 'frank' }).when('settled')
+        await dave.members.insert({ id: testId('m1'), project: testId('p1'), user: testId('frank') }).when('settled')
         await waitFor(() => view.toArray.length === 2, 'frank to see the tasks of p1')
-        expect(view.toArray.map((row) => row.id).sort()).toEqual(['t1', 't2'])
+        expect(view.toArray.map((row) => row.id).sort()).toEqual([testId('t1'), testId('t2')])
 
         // A new task of the project reaches the member too.
-        await dave.tasks.insert({ id: 't4', project: 'p1', title: 'Third' }).when('settled')
+        await dave.tasks.insert({ id: testId('t4'), project: testId('p1'), title: 'Third' }).when('settled')
         await waitFor(() => view.toArray.length === 3, 'frank to see the new task')
 
-        await dave.members.delete('m1').when('settled')
+        await dave.members.delete(testId('m1')).when('settled')
         await waitFor(() => view.toArray.length === 0, 'the tasks to leave frank\'s collection')
         // The rows came and went on the one subscription: the client did not subscribe again.
         expect(subscribed.filter((s) => s.collection === 'rules/tasks')).toHaveLength(subscriptions)
@@ -134,7 +135,7 @@ describe('rules', () => {
         }
         await Promise.all(Object.values(views).map((view) => view.preload()))
 
-        await dave.insert({ id: 's1', title: 'Engineer', owner: 'erin', salary: 5000 }).when('settled')
+        await dave.insert({ id: testId('s1'), title: 'Engineer', owner: testId('erin'), salary: 5000 }).when('settled')
         await waitFor(() => views.erin.toArray.length === 1 && views.frank.toArray.length === 1, 'erin and frank to see the row')
         expect(views.dave.toArray[0]?.salary).toBe(5000)
         expect(views.erin.toArray[0]?.salary).toBe(5000)
@@ -148,20 +149,20 @@ describe('rules', () => {
 
         // The bypass: a member who sets the owner to herself would then read the salary. The field that
         // the read rule names has its own write rule, so the take is denied and names that field.
-        const taken = frank.update('s1', (draft) => {
-            draft.owner = 'frank'
+        const taken = frank.update(testId('s1'), (draft) => {
+            draft.owner = testId('frank')
         })
         await expect(taken.when('settled')).rejects.toSatisfy(isDenied('owner'))
-        await waitFor(() => views.frank.toArray[0]?.owner === 'erin', 'the take to roll back')
+        await waitFor(() => views.frank.toArray[0]?.owner === testId('erin'), 'the take to roll back')
         expect('salary' in (views.frank.toArray[0] ?? {})).toBe(false)
 
-        await dave.update('s1', (draft) => {
-            draft.owner = 'frank'
+        await dave.update(testId('s1'), (draft) => {
+            draft.owner = testId('frank')
         }).when('settled')
         await waitFor(() => views.frank.toArray[0]?.salary === 5000, 'frank to gain the salary')
-        await waitFor(() => views.erin.toArray[0]?.owner === 'frank' && !('salary' in (views.erin.toArray[0] ?? {})), 'the salary to leave erin\'s row')
-        await waitFor(() => views.dave.toArray[0]?.owner === 'frank', 'the admin\'s own view to show the new owner')
-        expect(views.dave.toArray[0]).toMatchObject({ owner: 'frank', salary: 5000 })
+        await waitFor(() => views.erin.toArray[0]?.owner === testId('frank') && !('salary' in (views.erin.toArray[0] ?? {})), 'the salary to leave erin\'s row')
+        await waitFor(() => views.dave.toArray[0]?.owner === testId('frank'), 'the admin\'s own view to show the new owner')
+        expect(views.dave.toArray[0]).toMatchObject({ owner: testId('frank'), salary: 5000 })
     })
 
     it('a field write rule: a member writes back an unchanged salary, cannot change it, and cannot write one that she cannot read; an admin can change it', async () => {
@@ -173,30 +174,30 @@ describe('rules', () => {
         await createLiveQueryCollection((q) => q.from({ row: dave })).preload()
         await erinsView.preload()
         await franksView.preload()
-        await dave.insert({ id: 's1', title: 'Engineer', owner: 'erin', salary: 5000 }).when('settled')
+        await dave.insert({ id: testId('s1'), title: 'Engineer', owner: testId('erin'), salary: 5000 }).when('settled')
         await waitFor(() => erinsView.toArray[0]?.salary === 5000 && franksView.toArray.length === 1, 'erin and frank to see the row')
 
         // The row that erin read, sent back whole with a new title: the salary is unchanged, so it passes.
         const read = erinsView.toArray[0]
         if (!read) throw new Error('no row')
-        await erin.rows.update('s1', (draft) => {
+        await erin.rows.update(testId('s1'), (draft) => {
             Object.assign(draft, { ...read, title: 'Senior engineer' })
         }).when('settled')
-        const sendBack: WriteOp = { op: 'update', collection: 'rules/staff', id: 's1', set: { title: 'Lead engineer', salary: 5000 } }
+        const sendBack: WriteOp = { op: 'update', collection: 'rules/staff', id: testId('s1'), set: { title: 'Lead engineer', salary: 5000 } }
         await erin.connection.write([sendBack])
         await waitFor(() => franksView.toArray[0]?.title === 'Lead engineer', 'frank to see the new title')
 
-        const raise = erin.rows.update('s1', (draft) => {
+        const raise = erin.rows.update(testId('s1'), (draft) => {
             draft.salary = 9000
         })
         await expect(raise.when('settled')).rejects.toSatisfy(isDenied('salary'))
         expect(erinsView.toArray[0]?.salary).toBe(5000)
 
         // Frank cannot read the salary: even its true value is refused, so the write rule tells him nothing.
-        const guess: WriteOp = { op: 'update', collection: 'rules/staff', id: 's1', set: { salary: 5000 } }
+        const guess: WriteOp = { op: 'update', collection: 'rules/staff', id: testId('s1'), set: { salary: 5000 } }
         await expect(frank.connection.write([guess])).rejects.toSatisfy(isDenied('salary'))
 
-        await dave.update('s1', (draft) => {
+        await dave.update(testId('s1'), (draft) => {
             draft.salary = 6000
         }).when('settled')
         await waitFor(() => erinsView.toArray[0]?.salary === 6000, 'erin to see the admin\'s change')
@@ -206,9 +207,9 @@ describe('rules', () => {
         const erin = ticketsFor('erin')
         const frank = ticketsFor('frank')
         await createLiveQueryCollection((q) => q.from({ ticket: erin })).preload()
-        await erin.insert({ id: 'k1', title: 'Draft', owner: 'erin' }).when('settled')
-        await erin.insert({ id: 'k2', title: 'Open', owner: 'erin', state: 'open' }).when('settled')
-        await erin.insert({ id: 'k3', title: 'Closed', owner: 'erin', state: 'closed' }).when('settled')
+        await erin.insert({ id: testId('k1'), title: 'Draft', owner: testId('erin') }).when('settled')
+        await erin.insert({ id: testId('k2'), title: 'Open', owner: testId('erin'), state: 'open' }).when('settled')
+        await erin.insert({ id: testId('k3'), title: 'Closed', owner: testId('erin'), state: 'closed' }).when('settled')
 
         const all = createLiveQueryCollection((q) => q.from({ ticket: frank }))
         const open = createLiveQueryCollection((q) => q.from({ ticket: frank }).where(({ ticket }) => inArray(ticket.state, ['open'])))
@@ -216,17 +217,17 @@ describe('rules', () => {
         await open.preload()
         expect(subscribed.at(-1)).toEqual({ collection: 'rules/tickets', where: { in: [{ field: 'state' }, [{ value: 'open' }]] } })
         await waitFor(() => all.toArray.length === 2 && open.toArray.length === 1, 'frank to see the open and closed tickets')
-        expect(all.toArray.map((row) => row.id).sort()).toEqual(['k2', 'k3'])
-        expect(open.toArray.map((row) => row.id)).toEqual(['k2'])
+        expect(all.toArray.map((row) => row.id).sort()).toEqual([testId('k2'), testId('k3')])
+        expect(open.toArray.map((row) => row.id)).toEqual([testId('k2')])
 
-        await erin.update('k1', (draft) => {
+        await erin.update(testId('k1'), (draft) => {
             draft.state = 'open'
         }).when('settled')
         await waitFor(() => open.toArray.length === 2 && all.toArray.length === 3, 'the ticket that leaves draft to reach frank')
-        await erin.update('k2', (draft) => {
+        await erin.update(testId('k2'), (draft) => {
             draft.state = 'draft'
         }).when('settled')
         await waitFor(() => open.toArray.length === 1 && all.toArray.length === 2, 'the ticket that goes back to draft to leave frank')
-        expect(all.toArray.map((row) => row.id).sort()).toEqual(['k1', 'k3'])
+        expect(all.toArray.map((row) => row.id).sort()).toEqual([testId('k1'), testId('k3')])
     })
 })

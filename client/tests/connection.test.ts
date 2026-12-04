@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, type MockInstance, vi } from 'vitest'
 import { type AggregateGroup, type Connection, connect, FerrobaseError, RATE_RETRY_MS, RECONNECT_DELAYS_MS, type Row } from '../src/index.ts'
 import { type FakeSocket, fakeSockets, LIMITS, ready } from './fake-socket.ts'
-import { note, waitFor } from './helpers.ts'
+import { note, testId, waitFor } from './helpers.ts'
 import { Gate } from './sockets.ts'
 import { startServer, type TestServer } from './server.ts'
 
@@ -31,8 +31,9 @@ describe('connection', () => {
     let server: TestServer
     const connections: Connection[] = []
 
-    function open(userId: string, gate?: Gate): Connection {
-        const connection = connect({ url: server.wsUrl, userId, webSocketFactory: gate?.factory })
+    // A connection of the user named `name`: its user id is `testId(name)`.
+    function open(name: string, gate?: Gate): Connection {
+        const connection = connect({ url: server.wsUrl, userId: testId(name), webSocketFactory: gate?.factory })
         connections.push(connection)
         return connection
     }
@@ -58,7 +59,7 @@ describe('connection', () => {
 
         await bob.write([{ op: 'insert', collection: 'notes/notes', row: note('n1', 'bob') }])
         await waitFor(() => seen.inserts.length === 1, 'the insert from bob')
-        expect(seen.inserts[0]).toMatchObject({ id: 'n1', owner: 'bob', title: 'Note n1' })
+        expect(seen.inserts[0]).toMatchObject({ id: testId('n1'), owner: testId('bob'), title: 'Note n1' })
     })
 
     it('write resolves only after the change is in the stream', async () => {
@@ -68,7 +69,7 @@ describe('connection', () => {
         await waitFor(() => seen.snapshots.length === 1, 'the snapshot')
 
         await alice.write([{ op: 'insert', collection: 'notes/notes', row: note('n1', 'alice') }])
-        expect(seen.inserts.map((row) => row.id)).toEqual(['n1'])
+        expect(seen.inserts.map((row) => row.id)).toEqual([testId('n1')])
     })
 
     it('a rejected write rejects with the server code', async () => {
@@ -102,12 +103,12 @@ describe('connection', () => {
         expect(seen.snapshots).toHaveLength(1)
         await bob.write([{ op: 'insert', collection: 'notes/notes', row: note('n2', 'bob') }])
 
-        await waitFor(() => seen.inserts.some((row) => row.id === 'n2'), 'the insert after the restart')
+        await waitFor(() => seen.inserts.some((row) => row.id === testId('n2')), 'the insert after the restart')
         expect(alice.status()).toBe('open')
     })
 
     it('a write while the connection waits to retry is never sent and rejects with offline at the limit', async () => {
-        const alice = connect({ url: server.wsUrl, userId: 'alice', maxWriteWaitMs: 300 })
+        const alice = connect({ url: server.wsUrl, userId: testId('alice'), maxWriteWaitMs: 300 })
         connections.push(alice)
         await waitFor(() => alice.status() === 'open', 'alice to be open')
         await server.stop()
@@ -152,7 +153,7 @@ describe('connection', () => {
         expect(outcome).toBe('resolved')
         // The session resumed: the subscription got a delta from its last number, with the row of the write.
         expect(seen.snapshots).toHaveLength(1)
-        expect(seen.deltas.map((delta) => delta.rows.map((row) => row.id))).toEqual([['n1']])
+        expect(seen.deltas.map((delta) => delta.rows.map((row) => row.id))).toEqual([[testId('n1')]])
     })
 
     it('a write that the caller closes after the server committed it resolves at once', async () => {
@@ -171,7 +172,7 @@ describe('connection', () => {
         gate.dropped.add('writeResult')
         gate.dropped.add('commit')
         // The behaviour under test is a time: the limit is a short test value.
-        const alice = connect({ url: server.wsUrl, userId: 'alice', webSocketFactory: gate.factory, maxWriteWaitMs: 300 })
+        const alice = connect({ url: server.wsUrl, userId: testId('alice'), webSocketFactory: gate.factory, maxWriteWaitMs: 300 })
         connections.push(alice)
         await waitFor(() => alice.status() === 'open', 'alice to be open')
         const result = alice.write([{ op: 'insert', collection: 'notes/notes', row: note('n1', 'alice') }])
@@ -214,7 +215,7 @@ describe('connection', () => {
 
     it('a handler that throws does not break the connection and its error is reported', async () => {
         const reported: FerrobaseError[] = []
-        const alice = connect({ url: server.wsUrl, userId: 'alice', onProtocolError: (error) => reported.push(error) })
+        const alice = connect({ url: server.wsUrl, userId: testId('alice'), onProtocolError: (error) => reported.push(error) })
         connections.push(alice)
         alice.subscribe('notes/notes', { where: null }, {
             ...collector().handlers,
@@ -234,7 +235,7 @@ describe('connection', () => {
         const reported: FerrobaseError[] = []
         const alice = connect({
             url: server.wsUrl,
-            userId: 'alice',
+            userId: testId('alice'),
             webSocketFactory: gate.factory,
             onProtocolError: (error) => reported.push(error),
         })
@@ -269,7 +270,7 @@ describe('connection', () => {
     it('a write queued while the socket is connecting rejects with offline when no connection comes in the wait limit', async () => {
         const gate = new Gate()
         gate.offline = true
-        const alice = connect({ url: server.wsUrl, userId: 'alice', webSocketFactory: gate.factory, maxWriteWaitMs: 300 })
+        const alice = connect({ url: server.wsUrl, userId: testId('alice'), webSocketFactory: gate.factory, maxWriteWaitMs: 300 })
         connections.push(alice)
         expect(alice.status()).toBe('connecting')
         const result = alice.write([{ op: 'insert', collection: 'notes/notes', row: note('n1', 'alice') }])
@@ -290,7 +291,7 @@ describe('connection', () => {
             gate.dropped.add('commit')
             const alice = connect({
                 url: server.wsUrl,
-                userId: 'alice',
+                userId: testId('alice'),
                 webSocketFactory: gate.factory,
                 onProtocolError: () => {
                     throw new Error('reporter failed')
@@ -353,7 +354,7 @@ describe('connection', () => {
 
     it('a user that the server does not know gets unknown_user, also for later writes', async () => {
         const reports: FerrobaseError[] = []
-        const mallory = connect({ url: server.wsUrl, userId: 'mallory', onProtocolError: (error) => reports.push(error) })
+        const mallory = connect({ url: server.wsUrl, userId: testId('mallory'), onProtocolError: (error) => reports.push(error) })
         connections.push(mallory)
         const isUnknownUser = (error: unknown) => error instanceof FerrobaseError && error.code === 'unknown_user'
         await expect(mallory.write([{ op: 'insert', collection: 'notes/notes', row: note('n1', 'mallory') }])).rejects.toSatisfy(isUnknownUser)
@@ -380,7 +381,7 @@ describe('the window end of an ordered subscription', () => {
     function openFake() {
         vi.useFakeTimers()
         const fakes = fakeSockets()
-        const connection = connect({ url: 'ws://fake/ws', userId: 'alice', webSocketFactory: fakes.factory })
+        const connection = connect({ url: 'ws://fake/ws', userId: testId('alice'), webSocketFactory: fakes.factory })
         connections.push(connection)
         const socket = (index: number) => {
             const found = fakes.sockets[index]
@@ -469,7 +470,7 @@ describe('reconnect by sequence number on a fake socket', () => {
     function openFake(random: () => number = () => 0.5, onProtocolError?: (error: FerrobaseError) => void) {
         vi.useFakeTimers()
         const fakes = fakeSockets()
-        const connection = connect({ url: 'ws://fake/ws', userId: 'alice', webSocketFactory: fakes.factory, random, onProtocolError })
+        const connection = connect({ url: 'ws://fake/ws', userId: testId('alice'), webSocketFactory: fakes.factory, random, onProtocolError })
         connections.push(connection)
         const socket = (index: number) => {
             const found = fakes.sockets[index]
@@ -501,7 +502,8 @@ describe('reconnect by sequence number on a fake socket', () => {
         return { sub, seen }
     }
 
-    const row = (id: string) => ({ id, title: id, private: false, owner: 'alice', _version: 1 })
+    // A row named `name`: its id is `testId(name)`.
+    const row = (name: string) => ({ id: testId(name), title: name, private: false, owner: testId('alice'), _version: 1 })
 
     it('appliedSeq follows the snapshot, then a delta, then each commit: the sub after a resumed ready sends it as since', () => {
         const { connection, socket } = openFake()
@@ -511,7 +513,7 @@ describe('reconnect by sequence number on a fake socket', () => {
         const second = reconnect(socket, 0)
         const resent = subs(second)[0]
         expect(resent).toEqual({ t: 'sub', id: resent?.id, collection: 'notes/notes', where: null, since: 3 })
-        second.receive({ t: 'delta', sub: resent?.id, since: 3, seq: 7, rows: [row('n2')], deletes: ['n1'] })
+        second.receive({ t: 'delta', sub: resent?.id, since: 3, seq: 7, rows: [row('n2')], deletes: [testId('n1')] })
         const third = reconnect(socket, 1)
         const again = subs(third)[0]
         expect(again?.since).toBe(7)
@@ -532,7 +534,7 @@ describe('reconnect by sequence number on a fake socket', () => {
         // Commit 5 changes two rows; the socket dies after the first change frame.
         socket(0).receive({ t: 'change', sub: sub.id, seq: 5, event: 'insert', row: row('n2') })
         const second = reconnect(socket, 0)
-        expect(seen.inserts.map((inserted) => inserted.id)).toEqual(['n1', 'n2'])
+        expect(seen.inserts.map((inserted) => inserted.id)).toEqual([testId('n1'), testId('n2')])
         expect(subs(second)[0]?.since).toBe(4)
         // A commit frame on the new socket before the answer of the sub does not raise it.
         second.receive({ t: 'commit', seq: 6 })
@@ -590,8 +592,8 @@ describe('reconnect by sequence number on a fake socket', () => {
         socket(0).receive({ t: 'snapshot', sub: subs(socket(0))[0]?.id, rows: [], seq: 1 })
         const second = reconnect(socket, 0)
         second.receive({ t: 'delta', sub: 'nope', since: 1, seq: 5, rows: [row('x')], deletes: [] })
-        second.receive({ t: 'delta', sub: subs(second)[0]?.id, since: 1, seq: 5, rows: [row('n2')], deletes: ['n1'] })
-        expect(deltas).toEqual([[[row('n2')], ['n1']]])
+        second.receive({ t: 'delta', sub: subs(second)[0]?.id, since: 1, seq: 5, rows: [row('n2')], deletes: [testId('n1')] })
+        expect(deltas).toEqual([[[row('n2')], [testId('n1')]]])
     })
 
     it('the back-off is 250, 500, 1000, 2000, 5000, then 10 000 ms, each within ±20 %, and the last repeats', () => {
@@ -665,8 +667,8 @@ describe('aggregate on a real connection', () => {
     })
 
     it('an aggregate gets its snapshot and then the changes of another connection, and unsub frees it', async () => {
-        const alice = connect({ url: server.wsUrl, userId: 'alice' })
-        const bob = connect({ url: server.wsUrl, userId: 'bob' })
+        const alice = connect({ url: server.wsUrl, userId: testId('alice') })
+        const bob = connect({ url: server.wsUrl, userId: testId('bob') })
         connections.push(alice, bob)
         const snapshots: AggregateGroup[][] = []
         const changes: { upserts: AggregateGroup[]; deletes: unknown[][] }[] = []
@@ -679,10 +681,10 @@ describe('aggregate on a real connection', () => {
         expect(snapshots[0]).toEqual([])
         await bob.write([{ op: 'insert', collection: 'notes/notes', row: note('n1', 'bob') }])
         await waitFor(() => changes.length === 1, 'the change')
-        expect(changes[0]).toEqual({ upserts: [{ key: ['bob'], values: { notes: 1 } }], deletes: [] })
-        await bob.write([{ op: 'delete', collection: 'notes/notes', id: 'n1' }])
+        expect(changes[0]).toEqual({ upserts: [{ key: [testId('bob')], values: { notes: 1 } }], deletes: [] })
+        await bob.write([{ op: 'delete', collection: 'notes/notes', id: testId('n1') }])
         await waitFor(() => changes.length === 2, 'the delete of the group')
-        expect(changes[1]).toEqual({ upserts: [], deletes: [['bob']] })
+        expect(changes[1]).toEqual({ upserts: [], deletes: [[testId('bob')]] })
         end()
         await bob.write([{ op: 'insert', collection: 'notes/notes', row: note('n2', 'bob') }])
         // The connection still answers, and the ended aggregate gets nothing more.
@@ -693,7 +695,7 @@ describe('aggregate on a real connection', () => {
     })
 
     it('a refused aggregate ends with the server\'s code and is not sent again', async () => {
-        const alice = connect({ url: server.wsUrl, userId: 'alice' })
+        const alice = connect({ url: server.wsUrl, userId: testId('alice') })
         connections.push(alice)
         const errors: FerrobaseError[] = []
         alice.aggregate(
@@ -728,7 +730,7 @@ describe('aggregate on a fake socket', () => {
         const fakes = fakeSockets()
         const connection = connect({
             url: 'ws://fake/ws',
-            userId: 'alice',
+            userId: testId('alice'),
             webSocketFactory: fakes.factory,
             random: () => 0.5,
             now: () => Date.now(),
@@ -768,7 +770,8 @@ describe('aggregate on a fake socket', () => {
         }
     }
 
-    const group = (owner: string, notes: number): AggregateGroup => ({ key: [owner], values: { notes } })
+    // The group of the owner named `owner`: its key is `testId(owner)`.
+    const group = (owner: string, notes: number): AggregateGroup => ({ key: [testId(owner)], values: { notes } })
 
     it('sends one agg when the socket is ready, and one frame has the exact fields (no groupBy when it is empty)', () => {
         const { connection, socket } = openFake()
@@ -844,7 +847,7 @@ describe('aggregate on a fake socket', () => {
         const subErrors: FerrobaseError[] = []
         connection.subscribe('notes/notes', { where: null }, { onSnapshot: () => {}, onDelta: () => {}, onInsert: () => {}, onUpdate: () => {}, onDelete: () => {}, onError: (error) => subErrors.push(error) })
         expect(subErrors.map((error) => error.code)).toEqual(['offline'])
-        await expect(connection.write([{ op: 'delete', collection: 'notes/notes', id: 'n1' }])).rejects.toMatchObject({ code: 'offline', message: 'The connection is closed' })
+        await expect(connection.write([{ op: 'delete', collection: 'notes/notes', id: testId('n1') }])).rejects.toMatchObject({ code: 'offline', message: 'The connection is closed' })
         vi.advanceTimersByTime(60_000)
         expect(socket(0).frames().filter((frame) => frame.t === 'agg' || frame.t === 'sub')).toEqual([])
     })
@@ -860,9 +863,9 @@ describe('aggregate on a fake socket', () => {
         const [a, b] = aggs(socket(0))
         socket(0).receive({ t: 'aggSnapshot', agg: a?.id, seq: 1, groups: [group('alice', 1)] })
         socket(0).receive({ t: 'aggSnapshot', agg: b?.id, seq: 1, groups: [] })
-        socket(0).receive({ t: 'aggChange', agg: a?.id, seq: 2, upserts: [group('bob', 2)], deletes: [['alice']] })
+        socket(0).receive({ t: 'aggChange', agg: a?.id, seq: 2, upserts: [group('bob', 2)], deletes: [[testId('alice')]] })
         expect(one.seen.snapshots).toEqual([[group('alice', 1)]])
-        expect(one.seen.changes).toEqual([{ upserts: [group('bob', 2)], deletes: [['alice']] }])
+        expect(one.seen.changes).toEqual([{ upserts: [group('bob', 2)], deletes: [[testId('alice')]] }])
         expect(two.seen.snapshots).toEqual([[]])
         expect(two.seen.changes).toEqual([])
         socket(0).receive({ t: 'error', code: 'too_many_groups', message: 'more than 1000 groups', id: b?.id })

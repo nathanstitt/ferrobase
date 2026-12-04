@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import type { Row } from '../src/index.ts'
 import { SubsetRows } from '../src/subset-rows.ts'
+import { testId } from './helpers.ts'
 
-function row(id: string, title = id): Row {
-    return { id, title }
+// The row named `name`: its id is `testId(name)`.
+function row(name: string, title = name): Row {
+    return { id: testId(name), title }
 }
 
 describe('SubsetRows', () => {
@@ -23,10 +25,10 @@ describe('SubsetRows', () => {
         const rows = new SubsetRows()
         rows.applySnapshot('a', [row('shared'), row('only-a')])
         rows.applySnapshot('b', [row('shared'), row('only-b')])
-        expect(rows.release('a')).toEqual([{ type: 'delete', id: 'only-a' }])
+        expect(rows.release('a')).toEqual([{ type: 'delete', id: testId('only-a') }])
         expect(rows.release('b')).toEqual([
-            { type: 'delete', id: 'shared' },
-            { type: 'delete', id: 'only-b' },
+            { type: 'delete', id: testId('shared') },
+            { type: 'delete', id: testId('only-b') },
         ])
     })
 
@@ -39,8 +41,8 @@ describe('SubsetRows', () => {
         rows.applySnapshot('a', [row('shared'), row('only-a')])
         rows.applySnapshot('b', [row('shared')])
         // The collection calls release(key) from onError; the rows of `a` leave, `shared` stays.
-        expect(rows.release('a')).toEqual([{ type: 'delete', id: 'only-a' }])
-        expect(rows.applyDelete('b', 'shared')).toEqual([{ type: 'delete', id: 'shared' }])
+        expect(rows.release('a')).toEqual([{ type: 'delete', id: testId('only-a') }])
+        expect(rows.applyDelete('b', testId('shared'))).toEqual([{ type: 'delete', id: testId('shared') }])
     })
 
     it('a snapshot without a row removes it only when no other subset holds it', () => {
@@ -48,7 +50,7 @@ describe('SubsetRows', () => {
         rows.applySnapshot('a', [row('shared'), row('only-a'), row('kept')])
         rows.applySnapshot('b', [row('shared')])
         const writes = rows.applySnapshot('a', [row('kept')])
-        expect(writes).toEqual([{ type: 'update', row: row('kept') }, { type: 'delete', id: 'only-a' }])
+        expect(writes).toEqual([{ type: 'update', row: row('kept') }, { type: 'delete', id: testId('only-a') }])
     })
 
     it('a snapshot after a reconnect removes a row deleted while offline and adds a new one', () => {
@@ -58,7 +60,7 @@ describe('SubsetRows', () => {
         expect(writes).toEqual([
             { type: 'update', row: row('A') },
             { type: 'insert', row: row('C') },
-            { type: 'delete', id: 'B' },
+            { type: 'delete', id: testId('B') },
         ])
     })
 
@@ -71,8 +73,8 @@ describe('SubsetRows', () => {
         ])
         // The new row belongs to the subset: its release removes it.
         expect(rows.release('a')).toEqual([
-            { type: 'delete', id: '1' },
-            { type: 'delete', id: '2' },
+            { type: 'delete', id: testId('1') },
+            { type: 'delete', id: testId('2') },
         ])
     })
 
@@ -81,18 +83,18 @@ describe('SubsetRows', () => {
         rows.applySnapshot('b', [row('1')])
         expect(rows.applyDelta('a', [row('1', 'new')], [])).toEqual([{ type: 'update', row: row('1', 'new') }])
         expect(rows.release('b')).toEqual([])
-        expect(rows.release('a')).toEqual([{ type: 'delete', id: '1' }])
+        expect(rows.release('a')).toEqual([{ type: 'delete', id: testId('1') }])
     })
 
     it('a delta delete removes a held id that no other subset holds; an id held elsewhere or unknown gives nothing', () => {
         const rows = new SubsetRows()
         rows.applySnapshot('a', [row('only-a'), row('shared')])
         rows.applySnapshot('b', [row('shared'), row('only-b')])
-        expect(rows.applyDelta('a', [], ['only-a', 'shared', 'only-b', 'unknown'])).toEqual([{ type: 'delete', id: 'only-a' }])
+        expect(rows.applyDelta('a', [], ['only-a', 'shared', 'only-b', 'unknown'].map(testId))).toEqual([{ type: 'delete', id: testId('only-a') }])
         // `b` still holds both of its rows: its own delta decides for them.
         expect(rows.release('b')).toEqual([
-            { type: 'delete', id: 'shared' },
-            { type: 'delete', id: 'only-b' },
+            { type: 'delete', id: testId('shared') },
+            { type: 'delete', id: testId('only-b') },
         ])
         expect(rows.release('a')).toEqual([])
     })
@@ -101,7 +103,7 @@ describe('SubsetRows', () => {
         const rows = new SubsetRows()
         rows.applySnapshot('a', [row('1')])
         rows.applySnapshot('b', [row('1')])
-        expect(rows.applyDelete('a', '1')).toEqual([])
-        expect(rows.applyDelete('b', '1')).toEqual([{ type: 'delete', id: '1' }])
+        expect(rows.applyDelete('a', testId('1'))).toEqual([])
+        expect(rows.applyDelete('b', testId('1'))).toEqual([{ type: 'delete', id: testId('1') }])
     })
 })
