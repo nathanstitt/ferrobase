@@ -479,7 +479,9 @@ impl ExpandModel {
             self.drop_marks_of_gone_parents();
             return;
         }
-        if frame["sub"] != sub {
+        // An `error` names its subscription in `id`; every other frame of a subscription in `sub`.
+        let named = if frame["t"] == "error" { &frame["id"] } else { &frame["sub"] };
+        if named != sub {
             return;
         }
         match frame["t"].as_str() {
@@ -574,6 +576,27 @@ impl ExpandModel {
         paths: &[&str],
         cap: usize,
     ) -> ExpandModel {
+        ExpandModel::try_fresh(database, user, address, filter, window, paths, cap).unwrap()
+    }
+
+    /// As [`ExpandModel::fresh`], with the query's refusal (such as `too_many_rows`) as the error.
+    ///
+    /// # Panics
+    ///
+    /// When an argument does not parse or a path is refused.
+    ///
+    /// # Errors
+    ///
+    /// The error of `Database::query_expanded`.
+    pub fn try_fresh(
+        database: &Database,
+        user: &User,
+        address: &str,
+        filter: &Value,
+        window: Option<(&Value, Extent)>,
+        paths: &[&str],
+        cap: usize,
+    ) -> Result<ExpandModel, QueryError> {
         let collection = CollectionName::parse(address).unwrap();
         let filter: Option<Expr> = serde_json::from_value(filter.clone()).unwrap();
         let paths: Vec<String> = paths.iter().map(ToString::to_string).collect();
@@ -581,11 +604,11 @@ impl ExpandModel {
         let order: Option<(Vec<OrderTerm>, Extent)> =
             window.map(|(order, extent)| (serde_json::from_value(order.clone()).unwrap(), extent));
         let order_ref = order.as_ref().map(|(terms, extent)| (terms.as_slice(), extent));
-        let answer = database.query_expanded(user, &collection, filter.as_ref(), order_ref, &plan, cap).unwrap();
+        let answer = database.query_expanded(user, &collection, filter.as_ref(), order_ref, &plan, cap)?;
         let by_id = |rows: &[ferrobase_data::Row]| -> BTreeMap<String, Value> {
             rows.iter().map(|row| (id_of(&row_json(row)), row_json(row))).collect()
         };
-        ExpandModel {
+        Ok(ExpandModel {
             root: by_id(&answer.rows),
             nodes: plan
                 .nodes()
@@ -596,7 +619,7 @@ impl ExpandModel {
                     (node.path.clone(), ModelNode { rows: by_id(&rows.rows), capped })
                 })
                 .collect(),
-        }
+        })
     }
 }
 
