@@ -396,6 +396,33 @@ describe('ferrobaseAggregate on a fake socket', () => {
         expect(unsubs(socket(1))).toEqual([])
     })
 
+    it('after a live error, cleanup() and then preload() ask for the aggregate again: the groups are current and the failure is clear', async () => {
+        const { socket, collection, preloaded } = byOwner()
+        await flush()
+        const first = aggs(socket(0))[0]?.id
+        socket(0).receive({ t: 'aggSnapshot', agg: first, seq: 4, groups: [group(['alice'], { notes: 3, last: 'c' })] })
+        await preloaded
+        socket(0).receive({ t: 'error', code: 'aggregate_overflow', message: 'sum of "total" is too large', id: first })
+        await flush()
+        expect(collection.health.failureReason).toMatchObject({ code: 'aggregate_overflow' })
+
+        await collection.cleanup()
+        const again = collection.preload()
+        await flush()
+        const sent = aggs(socket(0))
+        expect(sent).toHaveLength(2)
+        expect(sent[1]?.id).not.toBe(first)
+        socket(0).receive({ t: 'aggSnapshot', agg: sent[1]?.id, seq: 9, groups: [group(['bob'], { notes: 1, last: 'x' })] })
+        await again
+        expect(collection.status).toBe('ready')
+        expect(collection.toArray.map(plain)).toEqual([{ key: '["bob"]', owner: 'bob', notes: 1, last: 'x' }])
+        expect(collection.health.failureReason).toBeNull()
+        // The new aggregate is live: a change applies.
+        socket(0).receive({ t: 'aggChange', agg: sent[1]?.id, seq: 10, upserts: [group(['bob'], { notes: 2, last: 'y' })], deletes: [] })
+        await flush()
+        expect(collection.toArray.map(plain)).toEqual([{ key: '["bob"]', owner: 'bob', notes: 2, last: 'y' }])
+    })
+
     it('a group that does not fit the aggregate fails the collection before it is ready', async () => {
         const { socket, collection, preloaded } = byOwner()
         const rejected = expect(preloaded).rejects.toSatisfy((error: unknown) => error instanceof FerrobaseError && error.code === 'invalid_message')

@@ -132,7 +132,9 @@ function sameRow(a: AggregateRowValue, b: AggregateRowValue): boolean {
  * connection sends the `agg` again and the new snapshot replaces the groups in one transaction (a group that the snapshot
  * lacks leaves, the others are written only when they changed), so the collection is never empty in between. A refusal of
  * the first `agg` makes the status `error`; an error for the live aggregate goes to `health.failureReason`, the groups
- * stay, and the aggregate is not asked for again until the collection is cleaned up and used again.
+ * stay (stale), and the aggregate is not asked for again by itself. To recover, the app calls `await collection.cleanup()`
+ * and then `collection.preload()` (TanStack DB 1.0.0-rc.1.6): the sync starts again with a new `agg`, the new snapshot
+ * gives the current groups, and `health.failureReason` is clear.
  *
  * Throws a `FerrobaseError` (`unsupported_expression`, `invalid_expression`) when `where` cannot be sent, and
  * (`invalid_aggregate`) when a group field or a measure is named `key`. The server checks the rest (spec section 8.2)
