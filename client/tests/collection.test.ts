@@ -149,6 +149,37 @@ describe('ferrobaseCollection', () => {
         expect(view.toArray).toHaveLength(0)
     })
 
+    it('a user id that is no ULID fails every load and write with the server\'s invalid_message, and the client does not reconnect', async () => {
+        let opened = 0
+        const reports: FerrobaseError[] = []
+        const connection = connect({
+            url: server.wsUrl,
+            userId: 'alice',
+            webSocketFactory: (url) => {
+                opened += 1
+                return new WebSocket(url)
+            },
+            onProtocolError: (error) => reports.push(error),
+        })
+        connections.push(connection)
+        const notes = createCollection(ferrobaseCollection({ connection, package: 'notes', collection: schema.notes }))
+        const isRefusal = (error: unknown) =>
+            error instanceof FerrobaseError && error.code === 'invalid_message' && /the user id must be a ULID/.test(error.message)
+        const view = everything(notes)
+        await expect(view.preload()).rejects.toSatisfy(isRefusal)
+        await waitFor(() => connection.status() === 'closed', 'the connection to be closed')
+        // The health of the live query holds the same error as the load.
+        expect(view.status).toBe('error')
+        expect(view.health.error).toMatchObject({ code: 'invalid_message', message: expect.stringMatching(/the user id must be a ULID/) })
+        expect(reports).toHaveLength(1)
+        expect(reports[0]).toSatisfy(isRefusal)
+        await expect(connection.write([{ op: 'insert', collection: 'notes/notes', row: newNote('n1', 'alice') }])).rejects.toSatisfy(isRefusal)
+        // Closed for good: a load after the refusal fails at once, and no socket opened after the first.
+        await expect(everything(notes).preload()).rejects.toSatisfy(isRefusal)
+        expect(opened).toBe(1)
+        expect(connection.status()).toBe('closed')
+    })
+
     it('a where filter reaches the server', async () => {
         const alice = notesFor('alice')
         const view = createLiveQueryCollection((q) =>

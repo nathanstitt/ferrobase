@@ -202,6 +202,27 @@ describe('keepalive and close codes', () => {
         expect(reports.map((error) => error.code)).toEqual(['unknown_user'])
     })
 
+    it('an error with no id before ready, then close 4002, stops the connection for good with that error, reported once', () => {
+        const { connection, socket, count } = openFake({ ready: false })
+        socket(0).receive({ t: 'error', code: 'invalid_message', message: 'the user id must be a ULID' })
+        expect(reports).toEqual([])
+        socket(0).fireClose(4002)
+        vi.advanceTimersByTime(10 * (PING_AFTER_MS + PONG_TIMEOUT_MS))
+        expect(count()).toBe(1)
+        expect(connection.status()).toBe('closed')
+        expect(reports.map((error) => [error.code, error.message])).toEqual([['invalid_message', 'the user id must be a ULID']])
+        return expect(connection.write(insertOps({ id: testId('n1') }))).rejects.toMatchObject({ code: 'invalid_message' })
+    })
+
+    it('an error with no id before ready, then another close, is reported once and the client reconnects', () => {
+        const { socket, count } = openFake({ ready: false })
+        socket(0).receive({ t: 'error', code: 'storage', message: 'the server has no schema version' })
+        socket(0).fireClose(1013)
+        expect(reports.map((error) => error.code)).toEqual(['storage'])
+        vi.advanceTimersByTime(300)
+        expect(count()).toBe(2)
+    })
+
     it('the close codes 1013 and 4000 reconnect with the back-off', () => {
         const { socket, count } = openFake()
         socket(0).fireClose(1013)
