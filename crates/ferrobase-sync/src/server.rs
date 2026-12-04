@@ -137,14 +137,24 @@ pub const MAX_AGGREGATES: usize = 16;
 /// before any query runs. An `unsub`, or a subscription that ends, frees its count.
 pub const MAX_CONNECTION_ROWS: usize = 100_000;
 
-/// The most change-feed queries (the queries of dependent subscriptions after a commit, and the queries of
-/// live aggregates after their interval) that run at once, over all connections of a hub. They take a
-/// permit before their blocking task; writes, `hello` and the snapshot of a `sub` or an `agg` do not, so a
-/// flood of feed queries cannot make them wait for a thread.
+/// The most change-feed queries (the queries of dependent subscriptions after a commit) that run at once,
+/// over all connections of a hub. They take a permit before their blocking task; writes, `hello`, the
+/// snapshot of a `sub` or an `agg` and the re-runs of live aggregates do not (a re-run takes one of
+/// `AGGREGATE_QUERY_PERMITS`), so a flood of other queries cannot make a feed query wait, and a flood of feed
+/// queries cannot make the others wait for a thread. A connection waits for its feed query in its commit's
+/// step: it reads no frame meanwhile, so these permits must never wait behind a long scan.
 /// Four is the number of readers that the database opens at start: SQLite runs that many WAL reads side
 /// by side, and the threads that are left serve the writes and the other connections. A connection that
 /// waits for a permit is slower; its commits wait in its channel, which `COMMIT_BUFFER` bounds.
 pub const FEED_QUERY_PERMITS: usize = 4;
+
+/// The most re-runs of live aggregates (spec section 8.5) whose queries run at once, over all connections of a
+/// hub. A re-run takes one of these permits, and no other: an aggregate scans every row of its collection
+/// that its user may read, so a re-run can take long, and the feed queries of dependent subscriptions (which
+/// `FEED_QUERY_PERMITS` bounds, and which a connection waits for in its commit's step) must never wait behind
+/// re-runs. The first answer of an `agg` takes a permit of `SUB_QUERY_PERMITS`, as a `sub` does. Four, as
+/// `FEED_QUERY_PERMITS`: with both kinds busy, eight reads run beside the writer.
+pub const AGGREGATE_QUERY_PERMITS: usize = 4;
 
 /// The own queue of a connection whose `sub` waits holds at most this many times `COMMIT_BUFFER` commits
 /// (see `Connection::queued`); one more closes it with `fell_behind`.
@@ -248,6 +258,8 @@ pub struct Hub {
     feed_permits: Arc<Semaphore>,
     /// The permits of the queries of `sub`: `SUB_QUERY_PERMITS`, or the count given to `with_sub_queries`.
     sub_permits: Arc<Semaphore>,
+    /// The permits of the re-runs of live aggregates: `AGGREGATE_QUERY_PERMITS`, or `Limits::aggregate_queries`.
+    aggregate_permits: Arc<Semaphore>,
 }
 
 /// How many queries of `sub` wait for a permit, run now, and ran at once at most, for tests and diagnostics.
@@ -328,7 +340,7 @@ impl Counters {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct AggregateReruns {
-    /// The re-runs that wait for a permit of `FEED_QUERY_PERMITS`.
+    /// The re-runs that wait for a permit of `AGGREGATE_QUERY_PERMITS`.
     pub waiting: usize,
     /// The re-runs whose query runs now.
     pub running: usize,
@@ -410,14 +422,15 @@ impl Hub {
     ///
     /// # Panics
     ///
-    /// When `commit_buffer` is 0, at the first `hello`. When `feed_queries` or `sub_queries` is 0, no
-    /// query of that kind ever runs: give at least 1.
+    /// When `commit_buffer` is 0, at the first `hello`. When `feed_queries`, `sub_queries` or
+    /// `aggregate_queries` is 0, no query of that kind ever runs: give at least 1.
     pub fn with_config(config: HubConfig) -> Arc<Hub> {
         let HubConfig { limits, allowed_origins, write_key_retention } = config;
         Arc::new(Hub {
             connections: Connections::default(),
             feed_permits: Arc::new(Semaphore::new(limits.feed_queries)),
             sub_permits: Arc::new(Semaphore::new(limits.sub_queries)),
+            aggregate_permits: Arc::new(Semaphore::new(limits.aggregate_queries)),
             limits,
             allowed_origins,
             write_key_retention,
@@ -499,6 +512,14 @@ impl Hub {
     pub async fn hold_feed_permits(&self) -> tokio::sync::OwnedSemaphorePermit {
         let all = u32::try_from(self.feed_permits.available_permits()).expect("the permit count fits u32");
         self.feed_permits.clone().acquire_many_owned(all).await.expect("the hub never closes its semaphore")
+    }
+
+    /// Takes every free permit of the re-runs of live aggregates and holds them until the guard is dropped: no
+    /// re-run starts its query meanwhile. A test hook, to make the re-runs wait deterministically.
+    #[cfg(feature = "test-support")]
+    pub async fn hold_aggregate_permits(&self) -> tokio::sync::OwnedSemaphorePermit {
+        let all = u32::try_from(self.aggregate_permits.available_permits()).expect("the permit count fits u32");
+        self.aggregate_permits.clone().acquire_many_owned(all).await.expect("the hub never closes its semaphore")
     }
 
     /// For `ferrobase_data::Options`. It runs on the writer thread and never waits: a connection
@@ -1097,7 +1118,7 @@ async fn pending_result(pending: &mut Option<PendingQuery>) -> QueryResult {
 /// The permit moves into the blocking task, so it is held exactly while the query runs, also when the
 /// connection's task ends meanwhile. `counts` names the counters of its kind: the queries of `sub` and
 /// `agg` take `SUB_QUERY_PERMITS` and count in `Hub::sub_queries`; the re-runs of live aggregates take
-/// `FEED_QUERY_PERMITS` and count in `Hub::aggregate_reruns`.
+/// `AGGREGATE_QUERY_PERMITS` and count in `Hub::aggregate_reruns`.
 fn permitted_query<T: Send + 'static>(
     counters: &Arc<Counters>,
     permits: &Arc<Semaphore>,
@@ -1916,7 +1937,7 @@ impl Connection {
     }
 
     /// Starts the re-run of the dirty aggregate that is due first (spec section 8.5) as the connection's
-    /// pending query: it waits for a permit of `FEED_QUERY_PERMITS` and runs on a blocking thread while the
+    /// pending query: it waits for a permit of `AGGREGATE_QUERY_PERMITS` and runs on a blocking thread while the
     /// task loop keeps reading (a `ping` is answered; commits and other frames wait in the queues). The task
     /// loop calls it only when the connection is not busy, so one query of the connection is pending at a time.
     fn start_rerun(&mut self) {
@@ -1937,7 +1958,7 @@ impl Connection {
         let (user, collection, filter, query) =
             (session.user.clone(), aggregate.collection.clone(), aggregate.filter.clone(), aggregate.query.clone());
         let counters = self.hub.counters.clone();
-        let work = permitted_query(&self.hub.counters, &self.hub.feed_permits, RERUN_COUNTS, span.clone(), move || {
+        let work = permitted_query(&self.hub.counters, &self.hub.aggregate_permits, RERUN_COUNTS, span.clone(), move || {
             counters.aggregate_queries.fetch_add(1, Ordering::Relaxed);
             database.query_aggregate(&user, &collection, filter.as_ref(), &query)
         });
@@ -1966,7 +1987,7 @@ impl Connection {
         let Some(aggregate) = session.aggregates.get_mut(&id) else { return Vec::new() };
         let (code, message) = match result {
             Some(Ok(Ok(snapshot))) => return apply_rerun(aggregate, id, snapshot, last_commit),
-            None => ("storage", "the change feed's permits are closed".to_string()),
+            None => ("storage", "the permits of the aggregate re-runs are closed".to_string()),
             Some(Err(failure)) => ("storage", failure.to_string()),
             Some(Ok(Err(failure))) => (failure.code(), failure.to_string()),
         };

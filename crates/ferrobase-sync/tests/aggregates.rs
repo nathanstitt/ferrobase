@@ -1038,7 +1038,7 @@ async fn a_rerun_that_waits_for_its_permit_lets_the_connection_answer_and_queue(
         held.apply(&client.next().await);
     }
     let mut groups = start_agg(&mut client, by_owner("a1")).await;
-    let permits = server.hub.hold_feed_permits().await;
+    let permits = server.hub.hold_aggregate_permits().await;
     let first = server.write_as(&alice(), json!([item("i2", "bob", 2)])).unwrap();
     for frame in client.apply_until_commit(&mut held, first).await {
         assert_ne!(frame["t"], "aggChange", "{frame}");
@@ -1103,7 +1103,7 @@ async fn queued_frames_are_handled_before_the_next_due_rerun() {
     let (mut client, _) = connect_v(&server, 2, "alice").await;
     start_agg(&mut client, count_all("a1")).await;
     start_agg(&mut client, count_all("a2")).await;
-    let permits = server.hub.hold_feed_permits().await;
+    let permits = server.hub.hold_aggregate_permits().await;
     let seq = server.write_as(&alice(), json!([item("i1", "alice", 1)])).unwrap();
     assert_eq!(client.next().await, json!({"t": "commit", "seq": seq}));
     until("the first re-run waits", || server.hub.aggregate_reruns().waiting == 1).await;
@@ -1127,7 +1127,7 @@ async fn unsub_of_an_aggregate_whose_rerun_waits_is_handled_after_it() {
     let server = serve_live().await;
     let (mut client, _) = connect_v(&server, 2, "alice").await;
     start_agg(&mut client, count_all("a1")).await;
-    let permits = server.hub.hold_feed_permits().await;
+    let permits = server.hub.hold_aggregate_permits().await;
     let seq = server.write_as(&alice(), json!([item("i1", "alice", 1)])).unwrap();
     assert_eq!(client.next().await, json!({"t": "commit", "seq": seq}));
     until("the re-run waits", || server.hub.aggregate_reruns().waiting == 1).await;
@@ -1138,4 +1138,72 @@ async fn unsub_of_an_aggregate_whose_rerun_waits_is_handled_after_it() {
     assert_eq!(read_until_quiet(&server, &mut client, seq).await, [json!({"t": "commit", "seq": seq})]);
     client.send(count_all("a1")).await;
     assert_eq!(client.next().await["t"], "aggSnapshot", "the id is free");
+}
+
+// ------------------------------------------------------------- the permits of re-runs and of feed queries
+
+/// The re-runs of aggregates have their own permits (`AGGREGATE_QUERY_PERMITS`): while every permit of the
+/// change-feed queries is held, a dirty aggregate still runs and its `aggChange` comes.
+#[tokio::test]
+async fn a_rerun_runs_while_every_feed_permit_is_held() {
+    let server = serve_live().await;
+    let (mut client, _) = connect_v(&server, 2, "alice").await;
+    let mut held = start_agg(&mut client, count_all("a1")).await;
+    let permits = server.hub.hold_feed_permits().await;
+    let seq = server.write_as(&alice(), json!([item("i1", "alice", 1)])).unwrap();
+    assert_eq!(client.next().await, json!({"t": "commit", "seq": seq}));
+    let change = client.next().await;
+    assert_eq!(
+        (change["t"].as_str(), change["agg"].as_str(), change["seq"].as_u64()),
+        (Some("aggChange"), Some("a1"), Some(seq)),
+        "{change}"
+    );
+    held.apply(&change);
+    assert_eq!(held.groups.values().next(), Some(&json!({"n": 1})));
+    drop(permits);
+}
+
+/// The feed queries of a dependent subscription do not wait behind the re-runs of aggregates: while every
+/// permit of the re-runs is held (and a re-run of another connection waits for one), a commit that changes a
+/// dependent subscription gives its `change` frames and its `commit` frame.
+#[tokio::test]
+async fn a_feed_query_runs_while_every_aggregate_permit_is_held() {
+    let server = start_with_aggregate_interval(PROJECTS_SCHEMA, no_hooks(), Duration::ZERO).await;
+    server.add_user_with_role("carol", "admin");
+    let carol = User { id: "carol".into(), role: "admin".into() };
+    let insert = |collection: &str, row: Value| json!({"op": "insert", "collection": collection, "row": row});
+    let note = |id: &str| insert("notes/notes", json!({"id": id, "project": "p1", "title": id, "owner": "carol", "origin": null}));
+    server.write_as(&carol, json!([insert("notes/projects", json!({"id": "p1", "name": null}))])).unwrap();
+    server
+        .write_as(
+            &carol,
+            json!([
+                insert("notes/members", json!({"id": "a1", "project": "p1", "user": "alice"})),
+                insert("notes/members", json!({"id": "b1", "project": "p1", "user": "bob"})),
+                insert("notes/members", json!({"id": "c1", "project": "p1", "user": "carol"}))
+            ]),
+        )
+        .unwrap();
+    let (mut alice_client, _) = connect_v(&server, 2, "alice").await;
+    let mut held = Held::default();
+    alice_client.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null})).await;
+    held.apply(&alice_client.next().await);
+    let (mut bob_client, _) = connect_v(&server, 2, "bob").await;
+    let count = json!({"t": "agg", "id": "a1", "collection": "notes/notes", "where": null, "measures": [{"fn": "count", "as": "n"}]});
+    let mut groups = start_agg(&mut bob_client, count).await;
+
+    let permits = server.hub.hold_aggregate_permits().await;
+    let seq = server.write_as(&carol, json!([note("n1")])).unwrap();
+    assert_eq!(bob_client.next().await, json!({"t": "commit", "seq": seq}));
+    until("bob's re-run waits for its permit", || server.hub.aggregate_reruns().waiting == 1).await;
+    let frames = alice_client.apply_until_commit(&mut held, seq).await;
+    assert_eq!(frames.len(), 2, "{frames:?}");
+    assert_eq!((frames[0]["t"].as_str(), frames[0]["event"].as_str()), (Some("change"), Some("insert")), "{frames:?}");
+    assert_eq!(server.hub.aggregate_queries(), 0, "the re-run still waits");
+
+    drop(permits);
+    let change = bob_client.next().await;
+    assert_eq!((change["t"].as_str(), change["seq"].as_u64()), (Some("aggChange"), Some(seq)), "{change}");
+    groups.apply(&change);
+    assert_eq!(groups.groups.values().next(), Some(&json!({"n": 1})));
 }
