@@ -5,8 +5,8 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use ferrobase_data::{
-    Children, Database, Direction, ExpandError, ExpandNode, ExpandPlan, ExpandedSnapshot, Expr, Extent, Link, MAX_BACK_RELATION_ROWS,
-    MAX_EXPANDED_BYTES, MAX_SNAPSHOT_ROWS, NodeRows, Nulls, Op, OrderTerm, QueryError, Row, RowId, Scalar, User, Value, WindowEnd,
+    Children, Database, Direction, ExpandError, ExpandPlan, ExpandedSnapshot, Expr, Extent, MAX_BACK_RELATION_ROWS, MAX_EXPANDED_BYTES,
+    MAX_SNAPSHOT_ROWS, NodeRows, Nulls, Op, OrderTerm, QueryError, Row, RowId, Scalar, User, Value, WindowEnd,
 };
 
 #[path = "support/expand_fixture.rs"]
@@ -193,7 +193,7 @@ fn nodes_nest_to_depth_3_and_a_row_can_be_in_two_nodes() {
     fixture(&db);
     let answer = expand(&db, "alice", &["parent.parent.parent", "comments_via_note.author"], 2);
     let nested = plan(&["parent.parent.parent", "comments_via_note.author"]);
-    let paths: Vec<&str> = nested.nodes.iter().map(|node| node.path.as_str()).collect();
+    let paths: Vec<&str> = nested.nodes().iter().map(|node| node.path.as_str()).collect();
     assert_eq!(paths, ["parent", "comments_via_note", "parent.parent", "comments_via_note.author", "parent.parent.parent"]);
     // Root n1..n4. Parents: of n2 n1, of n3 n2, of n4 n3; theirs: n1 (of n2), n2 (of n3); theirs: n1 (of n2).
     assert_eq!(ids(&answer.nodes[0].rows), ["n1", "n2", "n3"]);
@@ -252,7 +252,7 @@ fn query_children_reads_the_children_of_given_parents_with_the_cap() {
     let db = open(dir.path());
     fixture(&db);
     let alice = user("alice");
-    // n5 is hidden from alice: as a parent it has no readable child; "nx" does not exist.
+    // n5 (bob's private note, hidden from alice) has no children, and "nx" does not exist: neither gives a row.
     let parents = row_ids(&["n4", "n1", "nx", "n2", "n5", "n1"]);
     let children = db.query_children(&alice, &name("comments"), "note", &parents, 2).unwrap();
     let expanded = expand(&db, "alice", &["comments_via_note"], 2);
@@ -269,18 +269,6 @@ fn a_plan_or_a_field_that_does_not_fit_the_schema_is_refused() {
     let db = open(dir.path());
     fixture(&db);
     let alice = user("alice");
-    // A plan built by hand through the hidden link `secret_author`, which `expand_plan` refuses.
-    let hidden = ExpandPlan {
-        nodes: vec![ExpandNode {
-            path: "secret_author".into(),
-            parent: None,
-            collection: name("authors"),
-            link: Link::Forward { field: "secret_author".into() },
-        }],
-    };
-    let refused = db.query_expanded(&alice, &name("notes"), None, None, &hidden, 2).unwrap_err();
-    assert!(matches!(refused, QueryError::InvalidExpand(ExpandError::HiddenLink { .. })), "{refused:?}");
-    assert_eq!(refused.code(), "invalid_expand");
     // A plan of another root: `comments` has no field `parent`.
     let other_root = plan(&["parent"]);
     let refused = db.query_expanded(&alice, &name("comments"), None, None, &other_root, 2).unwrap_err();
@@ -290,6 +278,9 @@ fn a_plan_or_a_field_that_does_not_fit_the_schema_is_refused() {
         let refused = db.query_children(&alice, &name("notes"), field, &row_ids(&["a1"]), 2).unwrap_err();
         assert_eq!(refused.code(), "invalid_expand", "{field}: {refused:?}");
     }
+    // A relation field that is the first column of no index: the read would scan the child table.
+    let unindexed = db.query_children(&alice, &name("comments"), "author", &row_ids(&["a1"]), 2).unwrap_err();
+    assert!(matches!(unindexed, QueryError::InvalidExpand(ExpandError::UnindexedLink { .. })), "{unindexed:?}");
     let unknown = db.query_children(&alice, &name("nothing"), "note", &row_ids(&["n1"]), 2).unwrap_err();
     assert_eq!(unknown.code(), "unknown_collection");
 }
@@ -327,6 +318,82 @@ fn a_node_of_more_than_max_snapshot_rows_is_too_many_rows() {
         db.query_expanded(&user("alice"), &name("notes"), Some(&ten), None, &plan(&["comments_via_note"]), MAX_BACK_RELATION_ROWS).unwrap();
     assert_eq!(answer.nodes[0].rows.len(), MAX_SNAPSHOT_ROWS);
     assert_eq!(answer.nodes[0].capped, Vec::<RowId>::new());
+}
+
+/// The real cap: a parent with exactly `MAX_BACK_RELATION_ROWS` readable children is complete; one more
+/// child makes it capped, and the node keeps the first 1000 by id.
+#[test]
+fn at_the_real_cap_1000_children_are_complete_and_1001_are_capped() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let note = |id: &str| vec![("id", text(Some(id))), ("owner", text(Some("alice"))), ("private", Scalar::Bool(false))];
+    put(&db, "notes", vec![note("full"), note("over")]);
+    let comment = |note: &str, index: usize| {
+        vec![
+            ("id", Scalar::Text(format!("{note}{index:04}"))),
+            ("note", text(Some(note))),
+            ("owner", text(Some("alice"))),
+            ("private", Scalar::Bool(false)),
+        ]
+    };
+    let mut rows: Vec<_> = (0..MAX_BACK_RELATION_ROWS).map(|index| comment("full", index)).collect();
+    rows.extend((0..=MAX_BACK_RELATION_ROWS).map(|index| comment("over", index)));
+    put(&db, "comments", rows);
+    let answer = expand(&db, "alice", &["comments_via_note"], MAX_BACK_RELATION_ROWS);
+    assert_eq!(answer.nodes[0].capped, row_ids(&["over"]));
+    let kept = ids(&answer.nodes[0].rows);
+    assert_eq!(kept.len(), 2 * MAX_BACK_RELATION_ROWS);
+    assert_eq!(kept.iter().filter(|id| id.starts_with("full")).count(), MAX_BACK_RELATION_ROWS);
+    assert!(!kept.contains(&format!("over{MAX_BACK_RELATION_ROWS:04}")), "the 1001st child by id is not kept");
+    let children =
+        db.query_children(&user("alice"), &name("comments"), "note", &row_ids(&["full", "over"]), MAX_BACK_RELATION_ROWS).unwrap();
+    assert_eq!((children.rows, children.capped), (answer.nodes[0].rows.clone(), row_ids(&["over"])));
+}
+
+/// `query_children` is bounded per call as a node of a snapshot is: more than `MAX_SNAPSHOT_ROWS` kept rows
+/// is `TooManyRows`, and more than `MAX_EXPANDED_BYTES` of rows is `ExpandTooLarge`; never a cut answer.
+#[test]
+fn query_children_refuses_more_than_max_snapshot_rows_or_max_expanded_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let notes = 11;
+    let note =
+        |index: usize| vec![("id", Scalar::Text(format!("n{index:02}"))), ("owner", text(Some("alice"))), ("private", Scalar::Bool(false))];
+    put(&db, "notes", (0..notes).map(note).collect());
+    let comment = |index: usize| {
+        vec![
+            ("id", Scalar::Text(format!("c{index:05}"))),
+            ("note", Scalar::Text(format!("n{:02}", index % notes))),
+            ("owner", text(Some("alice"))),
+            ("private", Scalar::Bool(false)),
+        ]
+    };
+    put(&db, "comments", (0..notes * MAX_BACK_RELATION_ROWS).map(comment).collect());
+    let all: Vec<RowId> = (0..notes).map(|index| RowId::from(format!("n{index:02}").as_str())).collect();
+    let refused = db.query_children(&user("alice"), &name("comments"), "note", &all, MAX_BACK_RELATION_ROWS).unwrap_err();
+    assert_eq!(refused, QueryError::TooManyRows { limit: MAX_SNAPSHOT_ROWS });
+    let ten = db.query_children(&user("alice"), &name("comments"), "note", &all[..10], MAX_BACK_RELATION_ROWS).unwrap();
+    assert_eq!(ten.rows.len(), MAX_SNAPSHOT_ROWS);
+
+    let big = tempfile::tempdir().unwrap();
+    let db = open(big.path());
+    put(&db, "notes", vec![note(0)]);
+    let body = "x".repeat(4 * 1_048_576 - 4096);
+    let children = MAX_EXPANDED_BYTES / (4 * 1_048_576) + 1;
+    let large = |index: usize| {
+        vec![
+            ("id", Scalar::Text(format!("c{index:02}"))),
+            ("note", text(Some("n00"))),
+            ("owner", text(Some("alice"))),
+            ("private", Scalar::Bool(false)),
+            ("body", Scalar::Text(body.clone())),
+        ]
+    };
+    put(&db, "comments", (0..children).map(large).collect());
+    let refused = db.query_children(&user("alice"), &name("comments"), "note", &row_ids(&["n00"]), 100).unwrap_err();
+    assert_eq!(refused, QueryError::ExpandTooLarge { limit: MAX_EXPANDED_BYTES });
+    let fits = db.query_children(&user("alice"), &name("comments"), "note", &row_ids(&["n00"]), children - 1).unwrap();
+    assert_eq!(fits.rows.len(), children - 1);
 }
 
 /// A root of `MAX_SNAPSHOT_ROWS` notes, each with its own author: the forward node binds 10 000 distinct

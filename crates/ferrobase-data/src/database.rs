@@ -351,6 +351,11 @@ pub enum QueryError {
     /// SQLite failed; the text holds the cause.
     #[error("storage error: {0}")]
     Storage(String),
+    /// A fault of the server itself (an invariant of a value that only the server makes does not hold).
+    /// Its code is `storage`: the client can do nothing about it, and the change feed closes the
+    /// connection on it, as on a failure of SQLite.
+    #[error("internal error: {0}")]
+    Internal(String),
 }
 
 impl QueryError {
@@ -366,7 +371,7 @@ impl QueryError {
             QueryError::TooManyGroups { .. } | QueryError::AggregateTooLarge { .. } => "too_many_groups",
             QueryError::AggregateOverflow { .. } => "aggregate_overflow",
             QueryError::InvalidExpand(_) => "invalid_expand",
-            QueryError::Storage(_) => "storage",
+            QueryError::Storage(_) | QueryError::Internal(_) => "storage",
         }
     }
 }
@@ -1702,6 +1707,19 @@ fn check_link_field(owner: &Collection, field: &str, target: Option<&CollectionN
     Ok(())
 }
 
+/// Checks that `field` of the child collection `owner` (named `name`) is the first column of an index, so
+/// that a children query seeks and never scans. `path` names the expand path in the refusal.
+fn check_back_index(owner: &Collection, name: &CollectionName, field: &str, path: &str) -> Result<(), QueryError> {
+    if owner.indexes.iter().any(|index| index.fields.first().map(String::as_str) == Some(field)) {
+        return Ok(());
+    }
+    Err(QueryError::InvalidExpand(ExpandError::UnindexedLink {
+        path: path.to_string(),
+        collection: name.clone(),
+        field: field.to_string(),
+    }))
+}
+
 /// The value of the relation field `field` of `row` as an id; `None` for a null.
 fn link_value(row: &Row, field: &str) -> Option<RowId> {
     match row.get(field) {
@@ -2514,8 +2532,11 @@ impl Database {
     ///
     /// # Errors
     ///
-    /// An unknown collection; a `field` that is not a relation field of `child` or that has a read rule
-    /// (`QueryError::InvalidExpand`); or a SQLite failure.
+    /// An unknown collection; a `field` that is not a relation field of `child`, that has a read rule, or
+    /// that is the first column of no index of `child` (`QueryError::InvalidExpand`); more than
+    /// [`MAX_SNAPSHOT_ROWS`] kept rows (`QueryError::TooManyRows`) or more than [`MAX_EXPANDED_BYTES`] of
+    /// kept rows as JSON (`QueryError::ExpandTooLarge`), counted while they are read, so that one call
+    /// never builds a larger answer; or a SQLite failure.
     pub fn query_children(
         &self,
         user: &User,
@@ -2526,12 +2547,21 @@ impl Database {
     ) -> Result<Children, QueryError> {
         let definition = self.definition(child)?;
         check_link_field(definition, field, None, field)?;
+        check_back_index(definition, child, field, field)?;
         let condition = self.condition(definition, user, child, None, CheckedOrder::ID)?;
         let unique: Vec<&RowId> = parents.iter().collect::<BTreeSet<_>>().into_iter().collect();
         let children = self.with_reader(|conn| {
             // The first read of the transaction fixes its snapshot; every chunk reads the same one.
             let seq = read_seq(conn)?;
-            let (rows, capped) = read_children(conn, child, &condition, user, (field, cap), &unique, |_| Ok(()))?;
+            let (mut count, mut bytes) = (0_usize, AnswerBytes::default());
+            let keep = |row: &Row| {
+                count += 1;
+                if count > MAX_SNAPSHOT_ROWS {
+                    return Err(QueryError::TooManyRows { limit: MAX_SNAPSHOT_ROWS });
+                }
+                bytes.add(row)
+            };
+            let (rows, capped) = read_children(conn, child, &condition, user, (field, cap), &unique, keep)?;
             Ok(Children { rows, capped, seq })
         })?;
         let dependent = self.schema.is_dependent(child);
@@ -2541,24 +2571,27 @@ impl Database {
 
     /// Checks that each node of `plan` fits the schema with `root` as its root: its collection exists,
     /// its parent comes before it, and its link is a relation field with no read rule, of the parent's
-    /// collection to the node's (forward) or of the node's collection to the parent's (back). So the SQL of
-    /// a node names only fields of the schema, and no link value that a field rule hides drives a node.
+    /// collection to the node's (forward) or of the node's collection to the parent's (back), and a back
+    /// field is the first column of an index. So the SQL of a node names only fields of the schema, no
+    /// link value that a field rule hides drives a node, and no node scans a table. Only
+    /// `Schema::expand_plan` makes a plan, so a plan of another root is the one refusal that a caller can
+    /// cause; a parent at or after its node is a fault of the server (`QueryError::Internal`).
     fn check_plan(&self, root: &CollectionName, plan: &ExpandPlan) -> Result<(), QueryError> {
         for (index, node) in plan.nodes.iter().enumerate() {
             let parent = match node.parent {
                 None => root,
                 Some(parent) if parent < index => &plan.nodes[parent].collection,
                 Some(_) => {
-                    return Err(QueryError::InvalidExpand(ExpandError::UnknownSegment {
-                        path: node.path.clone(),
-                        segment: node.path.clone(),
-                    }));
+                    return Err(QueryError::Internal(format!("the node \"{}\" of an expand plan comes before its parent", node.path)));
                 }
             };
             let target = self.definition(&node.collection)?;
             match &node.link {
                 Link::Forward { field } => check_link_field(self.definition(parent)?, field, Some(&node.collection), &node.path)?,
-                Link::Back { field } => check_link_field(target, field, Some(parent), &node.path)?,
+                Link::Back { field } => {
+                    check_link_field(target, field, Some(parent), &node.path)?;
+                    check_back_index(target, &node.collection, field, &node.path)?;
+                }
             }
         }
         Ok(())
@@ -3069,5 +3102,30 @@ mod tests {
         }
         let tombstones = explain(TOMBSTONE_STATEMENT, &[Scalar::Text("app/items".into()), Scalar::Int(3), Scalar::Int(10)]);
         assert_eq!(tombstones, ["SEARCH _tombstones USING COVERING INDEX _tombstones_seq (collection=? AND seq>?)"]);
+    }
+
+    /// Only `Schema::expand_plan` makes a plan; inside the crate a plan can be built by hand, and
+    /// `check_plan` still refuses one that would scan a table (a back field with no index) or whose node
+    /// comes before its parent (a fault of the server, never `UnknownSegment`).
+    #[test]
+    fn check_plan_refuses_an_unindexed_back_field_and_a_parent_after_its_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let schema = Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), EXPAND_SCHEMA).unwrap();
+        let db = Database::open(dir.path(), schema, Options::default()).unwrap();
+        db.with_writer(|conn| conn.execute_batch(EXPAND_DDL)).unwrap().unwrap();
+        let notes = CollectionName::parse("app/notes").unwrap();
+        let node = |path: &str, parent, collection: &str| crate::ExpandNode {
+            path: path.into(),
+            parent,
+            collection: CollectionName::parse(collection).unwrap(),
+            link: Link::Back { field: "note".into() },
+        };
+        let unindexed = ExpandPlan { nodes: vec![node("loose_via_note", None, "app/loose")] };
+        let refused = db.query_expanded(&member(), &notes, None, None, &unindexed, 2).unwrap_err();
+        assert!(matches!(refused, QueryError::InvalidExpand(ExpandError::UnindexedLink { .. })), "{refused:?}");
+        let backwards = ExpandPlan { nodes: vec![node("comments_via_note", Some(0), "app/comments")] };
+        let refused = db.query_expanded(&member(), &notes, None, None, &backwards, 2).unwrap_err();
+        assert!(matches!(refused, QueryError::Internal(_)), "{refused:?}");
+        assert_eq!(refused.code(), "storage");
     }
 }

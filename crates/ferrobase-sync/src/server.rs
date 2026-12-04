@@ -1489,7 +1489,7 @@ impl Connection {
             }
         };
         if let Some(plan) = &plan {
-            span.record("nodes", plan.nodes.len());
+            span.record("nodes", plan.nodes().len());
         }
         let dependent = database.schema().is_dependent(&collection);
         let definition = definition.clone();

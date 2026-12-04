@@ -101,7 +101,7 @@ type Shape = (String, Option<usize>, String, String);
 
 /// A node as a short tuple: path, parent index, collection, and the link.
 fn shape(plan: &ExpandPlan) -> Vec<Shape> {
-    plan.nodes
+    plan.nodes()
         .iter()
         .map(|node| {
             let link = match &node.link {
@@ -145,7 +145,7 @@ fn a_prefix_and_a_repeat_are_not_errors() {
     let once = expand("notes/notes", &["author.team"]).unwrap();
     let with_prefix_and_repeat = expand("notes/notes", &["author", "author.team", "author.team", "author"]).unwrap();
     assert_eq!(once, with_prefix_and_repeat);
-    assert_eq!(once.nodes.len(), 2);
+    assert_eq!(once.nodes().len(), 2);
 }
 
 #[test]
@@ -158,10 +158,10 @@ fn the_plan_is_the_same_each_time_it_is_made() {
 fn every_parent_is_before_its_children() {
     let plan =
         expand("notes/notes", &["comments_via_note.author.team", "author.team.lead", "author", "comments_via_note.reply_to"]).unwrap();
-    for (index, node) in plan.nodes.iter().enumerate() {
+    for (index, node) in plan.nodes().iter().enumerate() {
         assert!(node.parent.is_none_or(|parent| parent < index), "{} has a later parent", node.path);
     }
-    let depths: Vec<usize> = plan.nodes.iter().map(|node| node.path.split('.').count()).collect();
+    let depths: Vec<usize> = plan.nodes().iter().map(|node| node.path.split('.').count()).collect();
     assert!(depths.is_sorted(), "{depths:?}");
 }
 
@@ -216,17 +216,17 @@ fn a_self_relation_goes_to_depth_three_in_both_directions() {
         ]
     );
     let back = expand("notes/nodes", &["nodes_via_parent.nodes_via_parent.nodes_via_parent"]).unwrap();
-    assert_eq!(back.nodes.len(), 3);
-    assert!(back.nodes.iter().all(|node| node.link == Link::Back { field: "parent".into() }));
+    assert_eq!(back.nodes().len(), 3);
+    assert!(back.nodes().iter().all(|node| node.link == Link::Back { field: "parent".into() }));
     let mixed = expand("notes/nodes", &["nodes_via_parent.parent.nodes_via_parent"]).unwrap();
-    assert_eq!(mixed.nodes[2].parent, Some(1));
+    assert_eq!(mixed.nodes()[2].parent, Some(1));
     assert!(matches!(expand("notes/nodes", &["parent.parent.parent.parent"]), Err(ExpandError::TooDeep { .. })));
 }
 
 #[test]
 fn a_cycle_through_two_collections_goes_to_depth_three() {
     let plan = expand("notes/authors", &["team.lead.team"]).unwrap();
-    let collections: Vec<String> = plan.nodes.iter().map(|node| node.collection.to_string()).collect();
+    let collections: Vec<String> = plan.nodes().iter().map(|node| node.collection.to_string()).collect();
     assert_eq!(collections, ["notes/teams", "notes/authors", "notes/teams"]);
 }
 
@@ -246,8 +246,8 @@ fn the_split_is_at_the_last_via_when_it_is_the_only_reading() {
     document["collections"]["a"]["indexes"] = json!([{ "fields": ["b"], "unique": false }]);
     document["collections"]["things"]["fields"].as_object_mut().unwrap().remove("a_via_b");
     let plan = plan_in(&schema_of(&document), "notes/things", &["a_via_b_via_c"]).unwrap();
-    assert_eq!(plan.nodes[0].collection, name("notes/a_via_b"));
-    assert_eq!(plan.nodes[0].link, Link::Back { field: "c".into() });
+    assert_eq!(plan.nodes()[0].collection, name("notes/a_via_b"));
+    assert_eq!(plan.nodes()[0].link, Link::Back { field: "c".into() });
 }
 
 #[test]

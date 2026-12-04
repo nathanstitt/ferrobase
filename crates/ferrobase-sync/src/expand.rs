@@ -27,7 +27,7 @@ impl Expansion {
     /// capped parents (an empty list when none); a forward node has no `capped`.
     pub(crate) fn snapshot_nodes(&self, nodes: Vec<NodeRows>) -> Vec<ExpandedNode> {
         self.plan
-            .nodes
+            .nodes()
             .iter()
             .zip(nodes)
             .map(|(node, NodeRows { rows, capped })| ExpandedNode {

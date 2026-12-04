@@ -89,8 +89,8 @@ const COMMENT_IDS: [&str; 26] = [
 const TITLES: [&str; 4] = ["a", "B", "b", "é"];
 
 /// The paths that a case picks from: forward, back, self (`parent`, `notes_via_parent`), nested to depth
-/// 3, and through the dependent `teams`.
-const PATHS: [&str; 15] = [
+/// 3, back then forward then back (`comments_via_note.author.notes_via_author`), and through the dependent `teams`.
+const PATHS: [&str; 16] = [
     "author",
     "author.team",
     "author.team.authors_via_team",
@@ -103,6 +103,7 @@ const PATHS: [&str; 15] = [
     "comments_via_note",
     "comments_via_note.author",
     "comments_via_note.author.team",
+    "comments_via_note.author.notes_via_author",
     "notes_via_parent",
     "notes_via_parent.comments_via_note",
     "notes_via_parent.notes_via_parent.notes_via_parent",
@@ -319,6 +320,8 @@ struct Seen {
     /// Non-empty nodes of `teams` (dependent) and of depth 3.
     dependent_rows: usize,
     deep_rows: usize,
+    /// Non-empty nodes of a path back, then forward, then back.
+    back_forward_back_rows: usize,
 }
 
 /// The model of spec section 6.4: `Database::query` for the readable rows of each collection, then the
@@ -327,7 +330,7 @@ fn model(db: &Database, who: &User, root_rows: &[Row], plan: &ExpandPlan, cap: u
     let mut readable: BTreeMap<CollectionName, Vec<Row>> = BTreeMap::new();
     let mut all_ids: BTreeMap<CollectionName, Vec<Row>> = BTreeMap::new();
     let mut nodes: Vec<NodeRows> = Vec::new();
-    for node in &plan.nodes {
+    for node in plan.nodes() {
         let rows = readable.entry(node.collection.clone()).or_insert_with(|| db.query(who, &node.collection, None).unwrap().rows).clone();
         // Every row of the collection, read as alice and bob together, to tell a hidden row from a missing one.
         let every = all_ids
@@ -394,6 +397,9 @@ fn model(db: &Database, who: &User, root_rows: &[Row], plan: &ExpandPlan, cap: u
         if !result.rows.is_empty() && node.path.split('.').count() == 3 {
             seen.deep_rows += 1;
         }
+        if !result.rows.is_empty() && node.path == "comments_via_note.author.notes_via_author" {
+            seen.back_forward_back_rows += 1;
+        }
         nodes.push(result);
     }
     nodes
@@ -409,6 +415,7 @@ struct Coverage {
     hidden_fields: AtomicUsize,
     dependent_rows: AtomicUsize,
     deep_rows: AtomicUsize,
+    back_forward_back_rows: AtomicUsize,
     windows: AtomicUsize,
     differing_users: AtomicUsize,
 }
@@ -425,6 +432,7 @@ impl Coverage {
         add(&self.hidden_fields, seen.hidden_fields);
         add(&self.dependent_rows, seen.dependent_rows);
         add(&self.deep_rows, seen.deep_rows);
+        add(&self.back_forward_back_rows, seen.back_forward_back_rows);
     }
 }
 
@@ -452,7 +460,7 @@ fn check(db: &Database, case: &Case, coverage: &Coverage) -> Result<(), TestCase
         prop_assert_eq!(&answer.end, &end, "user {}: the end", who.id.as_str());
         prop_assert_eq!(answer.seq, seq);
         prop_assert_eq!(answer.nodes.len(), nodes.len());
-        for ((node, actual), expected) in plan.nodes.iter().zip(&answer.nodes).zip(&nodes) {
+        for ((node, actual), expected) in plan.nodes().iter().zip(&answer.nodes).zip(&nodes) {
             prop_assert_eq!(actual, expected, "user {}, node {}", who.id.as_str(), node.path.as_str());
             if let Link::Back { field } = &node.link {
                 let parent_rows = match node.parent {
@@ -494,7 +502,8 @@ fn the_expanded_snapshot_equals_the_in_memory_model() {
 
 /// Each shape occurs in the generated cases: a target that the user may not read, a null link, parents
 /// with 0, 1, cap - 1, cap and more readable children, a parent at the cap with hidden children beyond
-/// it, a hidden field, a non-empty dependent node, a non-empty node of depth 3, a window with an end,
+/// it, a hidden field, a non-empty dependent node, a non-empty node of depth 3, a non-empty node of a path
+/// back, then forward, then back, a window with an end,
 /// users with different nodes. A fixed seed, so that a count of zero is a defect of the strategy and
 /// never a chance of one run.
 #[test]
@@ -516,6 +525,7 @@ fn the_strategy_reaches_every_shape_on_a_fixed_seed() {
         ("rows with a hidden field", load(&coverage.hidden_fields)),
         ("dependent nodes with rows", load(&coverage.dependent_rows)),
         ("depth-3 nodes with rows", load(&coverage.deep_rows)),
+        ("back-forward-back nodes with rows", load(&coverage.back_forward_back_rows)),
         ("windows with an end", load(&coverage.windows)),
         ("cases where users differ", load(&coverage.differing_users)),
     ];

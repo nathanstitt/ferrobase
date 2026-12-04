@@ -98,13 +98,27 @@ pub struct ExpandNode {
 }
 
 /// The nodes of an expansion.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+///
+/// Only `Schema::expand_plan` makes one, so every plan passed the checks of spec section 6.2 (depth, path
+/// count, no hidden link, an index on each back field) for its root; a plan cannot be built by hand:
+///
+/// ```compile_fail
+/// let plan = ferrobase_data::ExpandPlan { nodes: Vec::new() };
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExpandPlan {
     /// Breadth-first: by depth, then by first appearance in the path list. Every parent is before its children.
-    pub nodes: Vec<ExpandNode>,
+    pub(crate) nodes: Vec<ExpandNode>,
 }
 
 impl ExpandPlan {
+    /// The nodes, in breadth-first order: by depth, then by first appearance in the path list. Every
+    /// parent is before its children.
+    #[must_use]
+    pub fn nodes(&self) -> &[ExpandNode] {
+        &self.nodes
+    }
+
     /// The nodes whose parent is `parent` (`None`: the root), with their indexes, in node order.
     #[must_use = "the nodes are found only when the iterator is read"]
     pub fn children(&self, parent: Option<usize>) -> impl Iterator<Item = (usize, &ExpandNode)> {
