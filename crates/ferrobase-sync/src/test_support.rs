@@ -11,7 +11,7 @@ use std::{
 };
 
 use ferrobase_data::{
-    Clock, CollectionName, Database, Expr, Extent, HooksFactory, Op, Options, OrderTerm, PackageName, QueryError, Scalar, Schema,
+    Clock, CollectionName, Database, Expr, Extent, Group, HooksFactory, Op, Options, OrderTerm, PackageName, QueryError, Scalar, Schema,
     SystemClock, User, WriteError,
 };
 use ferrobase_migrate::{create_statements, run_statements};
@@ -46,6 +46,8 @@ pub struct TestServer {
 /// The settings of a test server's database, kept for `TestServer::restart`.
 struct Reopen {
     schema_json: String,
+    /// The hub's limits at the start: a restart keeps them (an aggregate interval of 0, for example).
+    limits: Limits,
     clock: Arc<dyn Clock>,
     tombstone_retention: Duration,
 }
@@ -432,6 +434,111 @@ impl Held {
     }
 }
 
+/// The groups that one connection holds for each of its live aggregates, built from the server's frames as
+/// the client's `ferrobaseAggregate` builds them: an `aggSnapshot` replaces the groups of its aggregate, an
+/// `aggChange` upserts its groups and removes the keys of its deletes, and an `error` with an aggregate's id
+/// ends the aggregate (its groups stay, as the client keeps them).
+///
+/// It also checks the rules of the protocol for one aggregate: an `aggChange` comes only after the
+/// aggregate's `aggSnapshot` on the same connection; the `seq` of the frames of one aggregate on one
+/// connection never goes down, and that of an `aggChange` rises; a delete names a group that is held; no frame
+/// comes for an aggregate after its `error`.
+#[derive(Debug, Default)]
+pub struct HeldAggregates {
+    /// The groups of each aggregate: the JSON text of the group's key to the JSON object of its values.
+    pub groups: BTreeMap<String, BTreeMap<String, Value>>,
+    /// The aggregates that ended with an `error`, with its code.
+    pub ended: BTreeMap<String, String>,
+    /// The `seq` of the last `aggSnapshot` or `aggChange` of each aggregate on the current connection.
+    seqs: BTreeMap<String, u64>,
+}
+
+impl HeldAggregates {
+    /// Starts a new connection: the groups stay until the new `aggSnapshot` replaces them; the order rules
+    /// start again, as they are rules of one connection.
+    pub fn reconnect(&mut self) {
+        self.seqs.clear();
+    }
+
+    /// The `seq` of the last `aggSnapshot` or `aggChange` of `agg` on the current connection.
+    #[must_use]
+    pub fn seq(&self, agg: &str) -> Option<u64> {
+        self.seqs.get(agg).copied()
+    }
+
+    /// Applies one frame of the server; returns the id of the aggregate that it was for (`None` for a frame
+    /// that is not an aggregate's: an `error` with no id or the id of no aggregate that `agg` names).
+    ///
+    /// # Panics
+    ///
+    /// When the frame breaks a rule of the type's list.
+    pub fn apply(&mut self, frame: &Value) -> Option<String> {
+        let kind = frame["t"].as_str();
+        let id = match kind {
+            Some("aggSnapshot" | "aggChange") => frame["agg"].as_str().expect("an aggregate frame has an agg").to_string(),
+            Some("error") => frame["id"].as_str()?.to_string(),
+            _ => return None,
+        };
+        assert!(!self.ended.contains_key(&id), "a frame for the aggregate {id} after its error: {frame}");
+        let key = |group: &Value| group["key"].to_string();
+        match kind {
+            Some("aggSnapshot") => {
+                let seq = frame["seq"].as_u64().expect("an aggSnapshot has a seq");
+                assert!(
+                    self.seqs.get(&id).is_none_or(|last| *last <= seq),
+                    "an aggSnapshot of seq {seq} after a frame of a higher seq: {frame}"
+                );
+                let groups = frame["groups"].as_array().expect("an aggSnapshot has groups");
+                self.groups.insert(id.clone(), groups.iter().map(|group| (key(group), group["values"].clone())).collect());
+                self.seqs.insert(id.clone(), seq);
+            }
+            Some("aggChange") => {
+                let seq = frame["seq"].as_u64().expect("an aggChange has a seq");
+                let last = self.seqs.get(&id).copied().unwrap_or_else(|| panic!("an aggChange before the aggSnapshot of {id}: {frame}"));
+                assert!(seq > last, "an aggChange of seq {seq} after a frame of seq {last} for {id}: {frame}");
+                let held = self.groups.entry(id.clone()).or_default();
+                for group in frame["upserts"].as_array().expect("an aggChange has upserts") {
+                    held.insert(key(group), group["values"].clone());
+                }
+                for deleted in frame["deletes"].as_array().expect("an aggChange has deletes") {
+                    assert!(held.remove(&deleted.to_string()).is_some(), "a delete of a group that {id} does not hold: {frame}");
+                }
+                self.seqs.insert(id.clone(), seq);
+            }
+            _ => {
+                if !self.groups.contains_key(&id) && !self.seqs.contains_key(&id) {
+                    // The error of something else: a subscription or a write.
+                    return None;
+                }
+                self.ended.insert(id.clone(), frame["code"].as_str().unwrap_or_default().to_string());
+            }
+        }
+        Some(id)
+    }
+
+    /// Marks `agg` as an aggregate of this connection whose `agg` was sent: an `error` with its id ends it,
+    /// also before its first `aggSnapshot`.
+    pub fn sent(&mut self, agg: &str) {
+        self.groups.entry(agg.to_string()).or_default();
+    }
+
+    /// The groups that `agg` holds, as groups of the data layer, in no order.
+    ///
+    /// # Panics
+    ///
+    /// When a held key or value is not a scalar.
+    #[must_use]
+    pub fn groups_of(&self, agg: &str) -> Vec<Group> {
+        let Some(held) = self.groups.get(agg) else { return Vec::new() };
+        held.iter()
+            .map(|(key, values)| Group {
+                key: serde_json::from_str(key).expect("a held key is a JSON array of scalars"),
+                values: serde_json::from_value(values.clone()).expect("held values are scalars by name"),
+            })
+            .collect()
+    }
+}
+
 /// The package of the test server's schema: its collections have the addresses `notes/<collection>`.
 pub const PACKAGE: &str = "notes";
 
@@ -540,7 +647,7 @@ async fn start_with_options(
     let database = Arc::new(database);
     hub.attach(database.clone(), schema_version.to_string());
     let (port, serve) = listen(&hub).await;
-    let reopen = Some(Reopen { schema_json: schema_json.to_string(), clock, tombstone_retention });
+    let reopen = Some(Reopen { schema_json: schema_json.to_string(), limits: hub.limits.clone(), clock, tombstone_retention });
     TestServer { port, hub, database, serve, reopen, _dir: dir }
 }
 
@@ -579,7 +686,7 @@ impl TestServer {
     }
 
     /// Stops the server and opens the same data directory again with a new hub of the schema version
-    /// `schema_version`, on a new port, as a restart of the process does. With `restore`, the database file
+    /// `schema_version` and the limits of the first start, on a new port, as a restart of the process does. With `restore`, the database file
     /// is replaced by that backup first, as an operator who restores a data directory by hand does. Every
     /// client must have dropped its socket before the call: the database closes only when no connection
     /// holds it.
@@ -618,7 +725,7 @@ impl TestServer {
             }
             std::fs::copy(backup, data.join("data.sqlite")).unwrap();
         }
-        let hub = Hub::new();
+        let hub = Hub::with_config(HubConfig { limits: reopen.limits.clone(), ..HubConfig::default() });
         let options = Options {
             on_commit: hub.on_commit(),
             tombstone_retention: reopen.tombstone_retention,
