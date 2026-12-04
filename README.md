@@ -218,6 +218,7 @@ notes.insert({ id: crypto.randomUUID(), title: 'Milk', private: false, owner: 'a
 - The address on the wire is `<package>/<collection>`, here `notes/notes`. Leave out `package` for a core collection such as `users`.
 - An insert takes `InferInsert`: a field with a default, or a field that can hold `null`, can be left out. A field whose value is `undefined` counts as left out, also in an update. The new row shows the defaults at once.
 - `_version` comes from the server. A write never sends it, so a row read from the collection can be spread into an update.
+- To read related rows with a list (`expand`), make the collections with `createFerrobaseCollection` in place of `createCollection(ferrobaseCollection(...))`. See "Related rows (expand)".
 - A value that the schema refuses (an unknown field, `null` for a required field, an enum value outside the list, an `int` or a `date` that is not an integer in its range) rejects the write with `invalid_row` before it leaves the client.
 
 A hook in `server.ts` gets its row type the same way, with a type-only import that the server bundle leaves out:
@@ -335,7 +336,7 @@ When the socket closes, the client connects again with a back-off: 250 ms, 500 m
 
 - The server gives each connection a session (`ready.session`). The client sends it back in its next `hello`. `ready.resumed` is true when the session is the same: the same data directory, the same schema, the same user and the same role.
 - When `resumed` is true, the client sends for each subscription the number of the last commit that it applied. The server answers with a `delta`: the rows that changed after that number, and the ids of the rows that left. The client applies it with no flash of an empty list.
-- The server sends a full snapshot in place of a delta when `resumed` is false, when the client was away longer than the tombstone retention (7 days by default), for a collection whose read rule has `exists`, and when the delta has more than 10 000 entries.
+- The server sends a full snapshot in place of a delta when `resumed` is false, when the client was away longer than the tombstone retention (7 days by default), for a collection whose read rule has `exists`, and when the delta has more than 10 000 entries. A subscription with `expand` always gets a snapshot (see "Related rows (expand)").
 - A write that the app makes while the client is away, or a write whose answer the socket lost, waits up to 60 s for the reconnect. The client then sends it again with the same write key, and the server applies it once. After 60 s the write rejects: `unknown_outcome` when the client sent it at least once, `offline` when it never sent it.
 
 ## Aggregates
@@ -418,16 +419,159 @@ const byOwner = createCollection(
 
 Each run reads every row that the user may read in the collection and that the filter keeps. The limit of 1000 groups bounds the answer, not the rows read. An aggregate over a very large collection is expensive, for each aggregate that is live and for each re-run (up to 4 a second). Use a `where` that keeps few rows, and keep few aggregates live.
 
+## Related rows (expand)
+
+A list of notes often shows a value from another row: the name of each note's author, or the comments of each note. Expand gets these related rows with the list. The server finds them, checks each one against its own collection's rules, sends them with the list, and keeps them live. The client puts each related row into its own collection. A join or an include on those rows then reads them from the store and opens no subscription of its own.
+
+Expand needs protocol 3. Upgrade the server first: a client of protocol 3 stops with `unsupported_protocol` against a server of protocol 2. A server of protocol 3 still serves clients of protocol 1 and 2.
+
+### The schema side
+
+A path follows the relations of the schema. The example's `notes` package:
+
+```ts
+import { and, bool, collection, defineSchema, eq, relation, text, user } from '@ferrobase/client/schema'
+
+export default defineSchema({
+    authors: collection({
+        fields: {
+            name: text({ required: true }),
+            user: relation('users', { required: true, unique: true, onDelete: 'cascade' }),
+        },
+        rules: { read: () => and(), create: (a) => eq(a.user, user.id), update: (a) => eq(a.user, user.id), delete: (a) => eq(a.user, user.id) },
+    }),
+    notes: collection({
+        fields: {
+            title: text({ required: true }),
+            private: bool({ required: true }),
+            owner: relation('users', { required: true, onDelete: 'cascade' }),
+            author: relation('authors', { onDelete: 'setNull' }),
+        },
+        rules: { /* ... */ },
+    }),
+    // Only in this README: a collection that points back to notes.
+    comments: collection({
+        fields: {
+            note: relation('notes', { required: true, onDelete: 'cascade' }),
+            author: relation('authors'),
+            body: text(),
+        },
+        // A back-relation (`comments_via_note`) reads the comments by `note`: the field needs an index.
+        indexes: [{ fields: ['note'] }],
+        rules: { /* ... */ },
+    }),
+})
+```
+
+- **A forward relation** follows a relation field: `author` on `notes` gives the author row of each note.
+- **A back-relation** gives the rows that point to a row: `comments_via_note` on `notes` gives the comments whose `note` is the note. The server reads the children by the link field, so that field must be the first field of an index of the child collection (a unique index or an index of more fields counts). Without one, the path is refused with `invalid_expand`. The server makes no index for a relation field by itself.
+- **A link field with a read rule cannot be expanded.** The related row would tell the hidden value. Such a path is `invalid_expand`. A related row still loses its own hidden fields.
+
+### The client side
+
+Make each collection that takes part in an expand with `createFerrobaseCollection`. It makes the TanStack DB collection and registers it with the connection, so that the client can put related rows into it. Make the collections once, at module scope.
+
+```ts
+import { connect, createFerrobaseCollection } from '@ferrobase/client'
+import schema from '../packages/notes/schema'
+
+export const connection = connect({ url, userId })
+export const authors = createFerrobaseCollection({ connection, package: 'notes', collection: schema.authors })
+export const comments = createFerrobaseCollection({ connection, package: 'notes', collection: schema.comments })
+export const notes = createFerrobaseCollection({ connection, package: 'notes', collection: schema.notes })
+```
+
+There are two ways to ask for related rows:
+
+- `alwaysFetchRelations: ['author']` in the options of `createFerrobaseCollection`: every load of the collection asks for these paths.
+- `notes.fetchRelations('author')`: a view of the collection. It shares the store and the writes of `notes`. Only the live queries that read from the view ask for the paths (and for the paths of `alwaysFetchRelations`). The types allow only the paths of the schema.
+
+A forward relation, through a `left` join (the example app does this):
+
+```ts
+import { eq, useLiveQuery } from '@tanstack/react-db'
+import { authors, notes } from '../lib/db'
+
+const { data } = useLiveQuery((q) =>
+    q
+        .from({ note: notes.fetchRelations('author') })
+        .join({ author: authors }, ({ note, author }) => eq(note.author, author.id), 'left')
+        .orderBy(({ note }) => note.title)
+        .select(({ note, author }) => ({ ...note, authorName: author?.name }))
+)
+// One `sub` for notes/notes with `expand: ["author"]`. The join's loads of `authors` are served from the store.
+```
+
+A back-relation, through an include:
+
+```ts
+import { eq, toArray, useLiveQuery } from '@tanstack/react-db'
+import { comments, notes } from '../lib/db'
+
+const { data } = useLiveQuery((q) =>
+    q
+        .from({ note: notes.fetchRelations('comments_via_note', 'comments_via_note.author') })
+        .where(({ note }) => eq(note.id, noteId))
+        .select(({ note }) => ({
+            id: note.id,
+            title: note.title,
+            // Correlate on the parent's id: the load of the comments is served from the store.
+            comments: toArray(q.from({ comment: comments }).where(({ comment }) => eq(comment.note, note.id))),
+        }))
+)
+```
+
+**Use a `left` join or an include, not an `inner` join.** TanStack DB picks which side of an `inner` join loads first by the size of the two stores when the query compiles. When the related collection is that side, it asks for every row of it. No expansion covers such a load, so it becomes a subscription of the whole related collection (and `too_many_rows` above 10 000 rows).
+
+### Paths
+
+- A path is up to 3 segments joined with `.`: `author`, `comments_via_note`, `comments_via_note.author`. Each segment is read against the collection of the segment before it.
+- A back-relation segment is `<child>_via_<field>`, with the SHORT name of the child collection (`comments`, not `notes/comments`). The child is in the same package as the parent. A core collection (such as `users`) has back-relations only from core collections.
+- A path asks also for each of its prefixes: `comments_via_note.author` also gives `comments_via_note`. A path given twice is not an error.
+- A load has at most 16 paths. A path has at most 256 bytes.
+
+### What the server guarantees
+
+- **Rules.** Each related row passes the read rule of its OWN collection for the user, and loses the fields that its field read rules hide. A related row that the user may not read is not sent, and nothing tells that it exists. The filter of the list does not apply to the related rows.
+- **Live.** A change of a related row reaches the client. So does a change that makes a row enter or leave an expansion: a note gets another author, a comment is added or moves to another note, a rule now hides a row. In one commit, the related rows reach the client before the rows that point to them.
+- **The cap of a back-relation.** The server sends at most 1000 children of one parent: the first 1000 by id. Such a parent is "capped". For a parent that is not capped, the client holds every child that the user may read, and an include of its children is served from the store. For a capped parent, the client holds only the first 1000, so an include of its children opens a subscription of its own, which loads the children from the server (at most 10 000 rows). To show many children, query the child collection with `orderBy` and `limit`.
+- **Reconnect.** A subscription with expand takes a full snapshot (with the related rows) after each reconnect. It does not resume with a delta. The client applies the snapshot as a difference, so the screen does not flash.
+
+### Costs and limits
+
+| Limit | Value | When it is passed |
+|---|---|---|
+| Depth of a path | 3 | `invalid_expand` |
+| Paths of a load | 16 | `invalid_expand` |
+| Bytes of a path | 256 | `invalid_expand` |
+| Children of one parent in a back-relation | 1000 | The parent is capped (not an error) |
+| Rows of one related level | 10 000 | `too_many_rows` |
+| Bytes of one answer with expand (all rows as JSON) | 16 MiB | `too_many_rows` |
+| Rows of all subscriptions of one connection, related rows included | 100 000 | `too_many_rows` |
+
+- A subscription with expand is one subscription of the 100 of a connection.
+- Each reconnect sends the whole list and its related rows again. Keep the lists with expand small, or give them a `limit`.
+- A join or an include over more than 100 keys that no expansion covers is refused with `unsupported_expression` (the limit of `inArray`). Add the relation to `fetchRelations` or `alwaysFetchRelations` of the parent collection: a covered load has no such limit.
+- A write that the app makes shows at once (optimistic), before the server answers. When it points a row to a related row that no expansion holds yet (for example the first note of a new author), the join cannot read that row from the store, and opens a subscription of its own for it. The rows are correct; the cost is one more subscription.
+- When the list loses a parent row (a note leaves the list, or its author changes), another query whose join read that parent's related row from the store gets its own subscription. Until that subscription's first answer, the related row can be absent for a moment: a `left` join shows null, an include shows no child.
+
+### Errors
+
+- `invalid_expand` refuses the load (its `preload()` rejects). The causes: an unknown field or child collection; a field that is not a relation; a child field that does not point to the parent collection; a back-relation into another package, or from core into a package; a segment that names more than one relation (a name with `_via_` that can be read in two ways); a link field with a read rule; a back-relation over a field that is the first field of no index; more than 3 segments, more than 16 paths, a path over 256 bytes, or an empty path or segment. The message names the path and the segment (but not a path over 256 bytes).
+- `unregistered_collection` (from the client, before anything is sent): a path goes through a collection that was not made with `createFerrobaseCollection` on this connection.
+- `too_many_rows`: the limits above. At the first answer, the load rejects. Later (when writes grow a related level past 10 000 rows), the subscription ends and the rows stay; see "Sync errors".
+- A second `createFerrobaseCollection` of the same collection on one connection replaces the first, with a console warning. This keeps a module hot reload working.
+
 ## Sync protocol
 
 The client and the server speak JSON frames on one WebSocket at `/ws`. The full protocol is in [spec 2a, section 5](docs/specs/2026-12-02-sync-2a-queries-reconnect-design.md#5-wire-protocol).
 
-The protocol version is 2. A client that sends 1 still works, but it cannot send `agg` (the server answers `invalid_message`); `ready.protocol` is the version of the `hello`. The client of this repository always sends 2.
+The protocol version is 3. The server serves versions 1 to 3, and `ready.protocol` is the version of the `hello`. A client of version 1 cannot send `agg`, and a client below version 3 cannot send `expand`: the server answers `invalid_message`. The server never sends a field or a message of a version above the client's. The client of this repository always sends 3, so upgrade the server before the clients.
 
 | Client to server | What it does |
 |---|---|
-| `hello` | Starts the connection: `protocol` (1 or 2), `userId`, and `resume` (the session of an earlier `ready`) |
-| `sub` | Subscribes: `id`, `collection`, `where`; for a window `orderBy` and `limit` or `until`; after a reconnect `since` |
+| `hello` | Starts the connection: `protocol` (1 to 3), `userId`, and `resume` (the session of an earlier `ready`) |
+| `sub` | Subscribes: `id`, `collection`, `where`; for a window `orderBy` and `limit` or `until`; after a reconnect `since`; `expand`, the paths of the related rows (protocol 3) |
 | `unsub` | Ends a subscription or an aggregate |
 | `agg` | Asks for a live aggregate (protocol 2): `id`, `collection`, `where`, `groupBy`, `measures` |
 | `write` | A batch of operations: `id`, `key` (the write key), `ops` |
@@ -436,9 +580,10 @@ The protocol version is 2. A client that sends 1 still works, but it cannot send
 | Server to client | What it says |
 |---|---|
 | `ready` | `protocol`, `seq`, `schemaVersion`, `session`, `resumed`, `limits` |
-| `snapshot` | The rows of a subscription at `seq`; `until` for a window with an end |
+| `snapshot` | The rows of a subscription at `seq`; `until` for a window with an end; for a `sub` with `expand`, `expanded`: for each path, its collection, its rows and (for a back-relation) the capped parents |
 | `delta` | What changed after `since`: `rows` and `deletes` |
-| `change`, `commit` | A live change of a subscription, and the end of each commit |
+| `change`, `commit` | A live change of a subscription (with `path` for a related row), and the end of each commit |
+| `cap` | A parent of a back-relation became capped or complete (protocol 3) |
 | `aggSnapshot`, `aggChange` | The groups of an aggregate at `seq`; then the groups that changed (`upserts`) and the keys that left (`deletes`) |
 | `writeResult` | `ok` with `seq`, or `error` |
 | `error`, `pong` | An error with a code; the answer to `ping` |
@@ -541,5 +686,5 @@ spike/                        # the earlier spike and its answers
 - [Data core part 1b: rules](docs/specs/2026-12-01-data-core-1b-rules-design.md)
 - [Build part 5a: production web build](docs/specs/2026-12-01-build-5a-web-build-design.md)
 - [Sync part 2a: protocol version, ordered queries, reconnect, idempotent writes and limits](docs/specs/2026-12-02-sync-2a-queries-reconnect-design.md)
-- [Sync part 2b: aggregates (built) and expand (planned)](docs/specs/2026-12-03-sync-2b-expand-aggregates-design.md)
+- [Sync part 2b: aggregates and expand](docs/specs/2026-12-03-sync-2b-expand-aggregates-design.md)
 - [Spike summary](spike/answers/SUMMARY.md)

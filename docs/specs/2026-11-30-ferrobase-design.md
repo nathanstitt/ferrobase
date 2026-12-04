@@ -184,7 +184,7 @@ Part 1b built this section; its spec is `docs/specs/2026-12-01-data-core-1b-rule
 
 - The client sends a structured query: one collection, a `where` expression tree, `orderBy`, `limit`, `offset`, and a cursor. This matches TanStack DB on-demand sync (`loadSubset`).
 - Ordered and limited queries are built (part 2a): `orderBy` on up to 3 fields and `limit` up to 1000. The server serves an ordered query as a window: every matching row from the start of the order up to a fixed end value of the first order field. The adapter folds a cursor and an `offset` into this form.
-- Related rows can be requested as in the `expand` of PocketBase and pbtsdb (part 2b, decided): the pbtsdb names `fetchRelations` and `alwaysFetchRelations`; the relations come from the schema; forward relations and back-relations (`x_via_y`); a depth of 3 at most; at most 1000 rows for each back-relation. The adapter copies each expanded row into its own TanStack DB collection, as pbtsdb does. Each expanded row is under its own read rule and field rules. A change of an expanded row reaches the client.
+- Related rows (`expand`) are built (part 2b-2), with the pbtsdb names `fetchRelations` and `alwaysFetchRelations`: forward relations and back-relations (`x_via_y`), to a depth of 3, at most 1000 children for each parent of a back-relation. The server computes the related rows under each collection's own read rule and field rules, sends them with the snapshot and keeps them live; the adapter files each row into its own TanStack DB collection, and a join or an include on those rows is served from the store. A subscription with `expand` takes a snapshot on each reconnect. The protocol version is 3.
 - Counts and aggregates are a separate live aggregate query (part 2b-1, built): count, sum, avg, min and max; one collection; a `where`; at most 2 `groupBy` fields. The read rule applies, and a field that has a read rule cannot be aggregated. The result is a small live collection. The server runs a dirty aggregate again at most once every 250 ms, so a count can lag a list for a moment. The protocol version is 2.
 - The server converts the tree to SQL with bound values and adds the access rules, also for expanded rows.
 
@@ -226,7 +226,7 @@ A rule can read other tables (for example, "the user is a member of this project
 
 - There is no change log. The client keeps one number for each subscription: the last commit sequence number that it applied. After a reconnect it sends that number (part 2a).
 - Each row has a system column `_seq`: the number of the commit that last changed it. A delete leaves a tombstone (the collection, the id and the number; no field). The trim removes old tombstones and raises the horizon: the number below which a reconnect is not complete.
-- The server answers with a delta (the rows changed after the number, and deletes) when the session is the same (database, schema, user and role), the number is at or above the horizon and not above the current number, the read rule of the collection has no `exists`, and the delta has at most 10 000 entries. Else it sends a full snapshot.
+- The server answers with a delta (the rows changed after the number, and deletes) when the session is the same (database, schema, user and role), the number is at or above the horizon and not above the current number, the read rule of the collection has no `exists`, the delta has at most 10 000 entries, and the subscription has no `expand`. Else it sends a full snapshot. A subscription with `expand` always takes a snapshot (part 2b-2).
 - The accepted cost: the server cannot know which rows the client held, so the delta has a delete for each row that changed and does not match now, and for each row that was deleted. A client can learn that a row with such an id exists or existed; no field is sent.
 
 ### Yjs
@@ -567,7 +567,7 @@ Sub-project 2 is built in four parts (2b is built in two plans). Each part has i
 | Part | Contents | Depends on | State |
 |---|---|---|---|
 | 2a | Protocol version, ordered and limited queries, reconnect by sequence number, idempotent writes, connection and frame limits, TanStack DB 1.0 | 1b | built |
-| 2b | Expand and aggregates, in two plans: 2b-1 aggregates, 2b-2 expand | 2a | 2b-1 (aggregates) built; 2b-2 (expand) planned |
+| 2b | Expand and aggregates, in two plans: 2b-1 aggregates, 2b-2 expand | 2a | built (2b-1 aggregates; 2b-2 expand) |
 | 2c | Offline write queue and local persistence | 2a | |
 | 2d | RPC, channels, Yjs | 2a, sub-project 3 | |
 
