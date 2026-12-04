@@ -8,6 +8,7 @@
 pub mod aggregate;
 mod capture;
 pub mod database;
+pub mod expand;
 pub mod expr;
 mod names;
 pub mod order;
@@ -27,6 +28,7 @@ pub use database::{
     HooksFactory, MAX_DELTA_ENTRIES, MAX_SNAPSHOT_ROWS, NoHooks, OldRow, Op, OpenError, Options, QueryError, Resume, ResumeRefusal,
     Snapshot, SystemClock, TRIM_INTERVAL, TrimReport, WriteError, WriterError, replace_database_id,
 };
+pub use expand::{ExpandError, ExpandNode, ExpandPlan, Link, MAX_BACK_RELATION_ROWS, MAX_EXPAND_DEPTH, MAX_EXPAND_PATHS};
 pub use expr::{Expr, ExprError};
 pub use names::{CollectionName, NameError, PackageName, RowId, UserId};
 pub use order::{

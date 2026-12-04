@@ -16,6 +16,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use crate::{
     aggregate::{AggregateError, AggregateQuery, AggregateSnapshot, MAX_AGGREGATE_BYTES, MAX_GROUPS, group_bytes},
     capture::{Capture, load_columns, raw_id, table_names, to_changes},
+    expand::ExpandError,
     expr::{Expr, ExprError, MAX_NODES},
     names::{CollectionName, RowId},
     order::{CheckedOrder, Extent, OrderError, OrderTerm, OrderedSnapshot, Window, WindowEnd, effective_filter},
@@ -336,6 +337,9 @@ pub enum QueryError {
         /// The most bytes of an answer.
         limit: usize,
     },
+    /// The expand paths do not pass `Schema::expand_plan`.
+    #[error("invalid expand: {0}")]
+    InvalidExpand(ExpandError),
     /// SQLite failed; the text holds the cause.
     #[error("storage error: {0}")]
     Storage(String),
@@ -353,6 +357,7 @@ impl QueryError {
             QueryError::InvalidAggregate(_) => "invalid_aggregate",
             QueryError::TooManyGroups { .. } | QueryError::AggregateTooLarge { .. } => "too_many_groups",
             QueryError::AggregateOverflow { .. } => "aggregate_overflow",
+            QueryError::InvalidExpand(_) => "invalid_expand",
             QueryError::Storage(_) => "storage",
         }
     }
