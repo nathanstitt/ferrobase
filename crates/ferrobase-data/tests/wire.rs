@@ -174,14 +174,17 @@ fn assert_refused(json: &str, message: &str) {
 }
 
 /// The names of spec section 5.6: refused as "not supported", as a key of a condition and as an operator.
-const RESERVED: [&str; 18] = [
+const RESERVED: [&str; 21] = [
     "_like",
     "_nlike",
     "_ilike",
     "_nilike",
     "_similar",
+    "_nsimilar",
     "_regex",
+    "_nregex",
     "_iregex",
+    "_niregex",
     "_contains",
     "_contained_in",
     "_has_key",

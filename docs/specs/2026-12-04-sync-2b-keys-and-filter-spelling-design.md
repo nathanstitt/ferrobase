@@ -164,7 +164,7 @@ The README gets this table.
 
 ### 5.6 Reserved names
 
-`_like`, `_nlike`, `_ilike`, `_nilike`, `_similar`, `_regex`, `_iregex`, `_contains`, `_contained_in`, `_has_key`, `_has_keys_any`, `_has_keys_all`, `_ceq`, `_cne`, `_cgt`, `_clt`, `_cgte`, `_clte`. Today each is refused as "not supported". A later part can add them with Hasura's meaning where the three evaluators (SQLite, the server's in-memory check, TanStack DB) can agree.
+`_like`, `_nlike`, `_ilike`, `_nilike`, `_similar`, `_nsimilar`, `_regex`, `_nregex`, `_iregex`, `_niregex`, `_contains`, `_contained_in`, `_has_key`, `_has_keys_any`, `_has_keys_all`, `_ceq`, `_cne`, `_cgt`, `_clt`, `_cgte`, `_clte`. Today each is refused as "not supported". A later part can add them with Hasura's meaning where the three evaluators (SQLite, the server's in-memory check, TanStack DB) can agree.
 
 ## 6. The tree in the code
 

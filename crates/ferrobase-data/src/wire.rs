@@ -130,14 +130,17 @@ impl<'de> Deserialize<'de> for Json {
 }
 
 /// The names of spec section 5.6: Hasura has them, Ferrobase does not yet.
-const NOT_SUPPORTED: [&str; 18] = [
+const NOT_SUPPORTED: [&str; 21] = [
     "_like",
     "_nlike",
     "_ilike",
     "_nilike",
     "_similar",
+    "_nsimilar",
     "_regex",
+    "_nregex",
     "_iregex",
+    "_niregex",
     "_contains",
     "_contained_in",
     "_has_key",

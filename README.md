@@ -380,7 +380,7 @@ The server refuses these forms. The message names the key:
 - A field with no operator: `{"a": {}}`.
 - `_in` and `_nin` under `_user`.
 - A field name that does not match `^[a-z][a-z0-9_]*$`, and a key that starts with `_` and is not in the tables above.
-- These names of Hasura, as "not supported": `_like`, `_nlike`, `_ilike`, `_nilike`, `_similar`, `_regex`, `_iregex`, `_contains`, `_contained_in`, `_has_key`, `_has_keys_any`, `_has_keys_all`, `_ceq`, `_cne`, `_cgt`, `_clt`, `_cgte`, `_clte`.
+- These names of Hasura, as "not supported": `_like`, `_nlike`, `_ilike`, `_nilike`, `_similar`, `_nsimilar`, `_regex`, `_nregex`, `_iregex`, `_niregex`, `_contains`, `_contained_in`, `_has_key`, `_has_keys_any`, `_has_keys_all`, `_ceq`, `_cne`, `_cgt`, `_clt`, `_cgte`, `_clte`.
 
 A message shows a key of the input as JSON text, cut to 64 characters.
 
