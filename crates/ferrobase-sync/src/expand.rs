@@ -345,6 +345,8 @@ struct Moved {
     row: Option<Row>,
     /// The new place of the child: its row and its parent, when the row is readable and names a parent.
     place: Option<(Row, RowId)>,
+    /// The commit inserted the child: its first change of the commit had no old row.
+    inserted: bool,
 }
 
 /// The step of a back node (spec section 6.5, step 2, back). `parents` are the parent level's members after
@@ -402,7 +404,8 @@ async fn follow_back(
                     entry.row = row;
                 }
                 None => {
-                    moved.insert(id, Moved { member_parent, named, row, place: None });
+                    let inserted = matches!(change.old, OldRow::Absent);
+                    moved.insert(id, Moved { member_parent, named, row, place: None, inserted });
                 }
             }
         }
@@ -416,11 +419,23 @@ async fn follow_back(
                 }
             }
         }
-        for entry in moved.values_mut() {
+        for (id, entry) in &mut moved {
             entry.place = entry
                 .row
                 .take()
                 .and_then(|row| link_id(&row, field).filter(|parent| parents.contains_key(parent)).map(|parent| (row, parent)));
+            // A new child of a capped parent whose id sorts after the parent's last member is not among the first
+            // children by id, and the parent stays capped: it changes nothing, so it needs no children query.
+            if let Some((_, parent)) = &entry.place
+                && entry.inserted
+                && entry.member_parent.is_none()
+                && entry.named.iter().all(|named| named == parent)
+                && state.capped.contains(parent)
+                && state.children.get(parent).and_then(BTreeSet::last).is_some_and(|last| id > last)
+            {
+                entry.named.clear();
+                entry.place = None;
+            }
         }
         let mut counts: BTreeMap<&RowId, isize> = BTreeMap::new();
         for Moved { member_parent, named, place, .. } in moved.values() {

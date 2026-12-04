@@ -1305,6 +1305,29 @@ async fn a_held_target_change_runs_no_query_and_an_added_key_runs_one_id_query()
     assert_eq!(live.server.hub.feed_counts().expand_queries, before + 1);
 }
 
+/// Under a capped parent (cap 2: members c2 and c4 of n1, c6 beyond), a readable child inserted after the last
+/// member changes neither the members nor the mark: no query. One inserted before the last member is read again
+/// with the children query (one query: it enters, c4 leaves). A delete of the member c2 also reads n1 again.
+/// After each commit the client equals a fresh evaluation (`Live::commit`).
+#[tokio::test]
+async fn an_insert_after_the_last_member_of_a_capped_parent_runs_no_query_and_one_before_it_runs_one() {
+    let mut rows = live_rows().as_array().unwrap().clone();
+    rows.extend(["c2", "c4", "c6"].map(|id| live_comment(id, "n1", None, "alice", false)));
+    let mut live = Live::start(2, Value::Array(rows)).await;
+    live.watch(alice(), &["comments_via_note"], json!({})).await;
+    assert_eq!(live.watchers[0].model.nodes["comments_via_note"].capped, ["n1".to_string()].into());
+    let queries = |live: &Live| live.server.hub.feed_counts().expand_queries;
+    let before = queries(&live);
+    let frames = live.commit(json!([live_comment("c9", "n1", None, "alice", false)])).await;
+    assert_eq!(summaries(&frames), [["commit"]]);
+    assert_eq!(queries(&live), before, "an insert after the last member of a capped parent runs no query");
+    let frames = live.commit(json!([live_comment("c3", "n1", None, "alice", false)])).await;
+    assert_eq!(summaries(&frames), [["comments_via_note insert c3", "comments_via_note delete c4", "commit"]]);
+    assert_eq!(queries(&live), before + 1, "an insert before the last member runs one children query");
+    live.commit(json!([delete("comments", "c2")])).await;
+    assert_eq!(queries(&live), before + 2, "a delete of a member reads the capped parent again");
+}
+
 /// A live node that passes `MAX_SNAPSHOT_ROWS` members ends the subscription with `too_many_rows` and its id;
 /// nothing more comes for it.
 #[tokio::test]
