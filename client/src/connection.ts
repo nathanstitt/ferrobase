@@ -1,12 +1,15 @@
 import {
+    type AggregateGroup,
     checkWriteOps,
     type ClientMessage,
     type Expr,
     FerrobaseError,
+    type Measure,
     type OrderTerm,
     PROTOCOL_VERSION,
     parseServerMessage,
     type Row,
+    type Scalar,
     type ServerMessage,
     type UntilValue,
     type WriteOp,
@@ -64,6 +67,39 @@ export interface SubscriptionHandlers {
     onError?(error: FerrobaseError): void
 }
 
+/**
+ * What a live aggregate asks the server for (spec section 8): the rows of one collection that `where` keeps,
+ * in groups by the values of `groupBy` (0 to 2 fields), with `measures` for each group.
+ */
+export interface AggregateQuery {
+    where: Expr | null
+    groupBy: string[]
+    measures: Measure[]
+}
+
+/**
+ * What an aggregate calls for each frame of the server. As for a subscription, a handler must write to the
+ * store before it returns, and a handler that throws is reported (`handler_failed`) and does not stop the
+ * connection. An aggregate has no sequence number: after every reconnect the connection sends the `agg` again
+ * and `onSnapshot` gets the groups in full, so the app replaces its groups with them.
+ */
+export interface AggregateHandlers {
+    /** All the groups of the aggregate: the first answer, and the answer to each `agg` that the connection sends again. */
+    onSnapshot(groups: AggregateGroup[]): void
+    /**
+     * What changed since the last frame: upsert each group of `upserts` (a new group, or a group with other values) and
+     * remove each key of `deletes` that the aggregate holds. Only after `onSnapshot` of the same `agg` frame.
+     */
+    onChange(upserts: AggregateGroup[], deletes: Scalar[][]): void
+    /**
+     * The server refused the `agg` (`invalid_aggregate`, `too_many_groups`, `aggregate_overflow`, `too_many_aggregates`,
+     * `too_many_subscriptions`, `unknown_collection`, `invalid_expression`) or ended it later (`too_many_groups` or
+     * `aggregate_overflow` after a change), or the connection stopped for good. The aggregate is over: it is not sent
+     * again after a reconnect. An error after its first snapshot also goes to `onProtocolError`.
+     */
+    onError?(error: FerrobaseError): void
+}
+
 export type ConnectionStatus = 'connecting' | 'open' | 'closed'
 
 export interface WriteOptions {
@@ -74,8 +110,18 @@ export interface WriteOptions {
 const NO_JSON_FIELDS: ReadonlySet<string> = new Set()
 
 export interface Connection {
-    /** Subscribes to the rows of a collection that `query` selects; the result ends the subscription. */
+    /**
+     * Subscribes to the rows of a collection that `query` selects; the result ends the subscription. On a connection
+     * that is closed for good (`close()`, or a refusal of the server) it fails at once: `onError` gets the error
+     * (`offline` after `close()`), and nothing is sent. The same holds for `aggregate`.
+     */
     subscribe(collection: string, query: SubscriptionQuery, handlers: SubscriptionHandlers): () => void
+    /**
+     * Starts a live aggregate of a collection (protocol 2); the result ends it and tells the server (`unsub`). The `agg`
+     * frame goes through the paced send queue as a `sub` does, and after every reconnect the connection sends it again with
+     * a new id. A server that does not serve protocol 2 refuses the connection (`unsupported_protocol`): `onError` gets that.
+     */
+    aggregate(collection: string, query: AggregateQuery, handlers: AggregateHandlers): () => void
     /** Resolves when the write is settled, rejects with a FerrobaseError. */
     write(ops: WriteOp[], options?: WriteOptions): Promise<void>
     status(): ConnectionStatus
@@ -159,6 +205,18 @@ interface Subscription {
     answered: boolean
 }
 
+interface LiveAggregate {
+    collection: string
+    query: AggregateQuery
+    handlers: AggregateHandlers
+    // The id of the current `agg` on the wire. A new one is made after each reconnect.
+    wireId: string | null
+    // Its first snapshot has come (on any socket): an error that ends it then is always reported.
+    established: boolean
+    // The `aggSnapshot` of the current `agg` has come: a change before it cannot be applied.
+    answered: boolean
+}
+
 interface PendingWrite {
     // The write key: the same one on every send of this write.
     key: string
@@ -224,6 +282,9 @@ interface QueuedFrame {
     write?: PendingWrite
 }
 
+// The wire ids of aggregates start with this letter, those of subscriptions with `s` and those of writes with `w`.
+const AGG_ID_PREFIX = 'a'
+
 export function connect(options: ConnectOptions): Connection {
     let socket: WebSocket | null = null
     let state: ConnectionStatus = 'connecting'
@@ -237,10 +298,10 @@ export function connect(options: ConnectOptions): Connection {
     const pingAfterMs = options.pingAfterMs ?? PING_AFTER_MS
     const pongTimeoutMs = options.pongTimeoutMs ?? PONG_TIMEOUT_MS
     const now = options.now ?? Date.now
-    // The pacing of `sub` and `write` frames on the current socket: set at `ready`.
+    // The pacing of `sub`, `agg` and `write` frames on the current socket: set at `ready`.
     let bucket: SendBucket | null = null
-    // The `sub` and `write` frames that wait for a token, in order. Each socket starts with none: after a
-    // reconnect, `ready` sends every subscription and every unanswered write again.
+    // The `sub`, `agg` and `write` frames that wait for a token, in order. Each socket starts with none: after a
+    // reconnect, `ready` sends every subscription, every aggregate and every unanswered write again.
     const outbox: QueuedFrame[] = []
     let outboxTimer: ReturnType<typeof setTimeout> | null = null
     // The waits before a frame that the server refused with `rate_limited` goes out again.
@@ -252,7 +313,7 @@ export function connect(options: ConnectOptions): Connection {
     // The `sub` and `write` frames that the current socket carries and the server has not answered, in the
     // order of sending, by wire id. After a close 1009 the first of them is the frame that the server
     // refused to read (spec section 10): it is the one that must not be sent again.
-    const unanswered = new Map<string, { sub: Subscription } | { write: PendingWrite }>()
+    const unanswered = new Map<string, { sub: Subscription } | { write: PendingWrite } | { agg: LiveAggregate }>()
     const random = options.random ?? Math.random
     // Set when the server refused the user or the protocol version for good: retrying cannot help, so the connection never reopens.
     let permanentFailure: FerrobaseError | null = null
@@ -267,6 +328,8 @@ export function connect(options: ConnectOptions): Connection {
     let reportedTooManyConnections = false
     const subs = new Map<number, Subscription>()
     const subByWireId = new Map<string, Subscription>()
+    const aggs = new Map<number, LiveAggregate>()
+    const aggByWireId = new Map<string, LiveAggregate>()
     const writes = new Map<string, PendingWrite>()
 
     function newId(prefix: string): string {
@@ -425,6 +488,35 @@ export function connect(options: ConnectOptions): Connection {
             unanswered.set(wireId, { sub })
             return true
         } })
+    }
+
+    // The `agg` of an aggregate. It has no `since`: after a reconnect the server answers with all the groups.
+    // The `groupBy` key is left out when empty. A new id each time, so that a late frame of an older `agg` is dropped.
+    function sendAgg(agg: LiveAggregate) {
+        const wireId = newId(AGG_ID_PREFIX)
+        const { where, groupBy, measures } = agg.query
+        const message: ClientMessage & { t: 'agg' } = { t: 'agg', id: wireId, collection: agg.collection, where, measures }
+        if (groupBy.length > 0) {
+            message.groupBy = groupBy
+        }
+        const text = JSON.stringify(message)
+        if (tooLarge(text)) {
+            endAggregate(agg, frameTooLarge('aggregate'))
+            return
+        }
+        agg.wireId = wireId
+        agg.answered = false
+        aggByWireId.set(wireId, agg)
+        sendPaced({
+            text,
+            prepare: () => {
+                if (aggByWireId.get(wireId) !== agg) {
+                    return false
+                }
+                unanswered.set(wireId, { agg })
+                return true
+            },
+        })
     }
 
     // The `sub` of a subscription: the order and the limit, or after the first snapshot its window end.
@@ -624,6 +716,29 @@ export function connect(options: ConnectOptions): Connection {
         }
     }
 
+    // The aggregate ends for good: it is not sent again after a reconnect. Its `onError` gets the error, and an
+    // error that ends an established aggregate (or one with no `onError`) is reported too, as for a subscription.
+    function endAggregate(agg: LiveAggregate, error: FerrobaseError) {
+        const wireId = agg.wireId
+        if (wireId !== null) {
+            aggByWireId.delete(wireId)
+            unanswered.delete(wireId)
+            agg.wireId = null
+        }
+        for (const [key, candidate] of aggs) {
+            if (candidate === agg) {
+                aggs.delete(key)
+            }
+        }
+        const onError = agg.handlers.onError
+        if (onError) {
+            callHandler(() => onError(error))
+        }
+        if (agg.established || !onError) {
+            report(error)
+        }
+    }
+
     function stopKeepalive() {
         if (pingTimer !== null) {
             clearTimeout(pingTimer)
@@ -671,13 +786,21 @@ export function connect(options: ConnectOptions): Connection {
                 pending.write.reject(
                     new FerrobaseError('frame_too_large', 'The server closed the connection because this write was larger than it takes in one frame; the write was not stored')
                 )
-            } else {
+            } else if ('sub' in pending) {
                 if (subByWireId.get(wireId) !== pending.sub) {
                     continue
                 }
                 endSubscription(
                     pending.sub,
                     new FerrobaseError('frame_too_large', 'The server closed the connection because this subscription was larger than it takes in one frame')
+                )
+            } else {
+                if (aggByWireId.get(wireId) !== pending.agg) {
+                    continue
+                }
+                endAggregate(
+                    pending.agg,
+                    new FerrobaseError('frame_too_large', 'The server closed the connection because this aggregate was larger than it takes in one frame')
                 )
             }
             return
@@ -692,7 +815,7 @@ export function connect(options: ConnectOptions): Connection {
             return true
         } catch (cause) {
             const detail = cause instanceof Error ? cause.message : String(cause)
-            report(new FerrobaseError('handler_failed', `A subscription handler threw: ${detail}`))
+            report(new FerrobaseError('handler_failed', `A handler of a subscription or an aggregate threw: ${detail}`))
             return false
         }
     }
@@ -782,6 +905,12 @@ export function connect(options: ConnectOptions): Connection {
             sub.answered = false
         }
         awaitedSnapshots.clear()
+        // An aggregate keeps its groups for the next socket: its `agg` goes out again at the next `ready`.
+        aggByWireId.clear()
+        for (const agg of aggs.values()) {
+            agg.wireId = null
+            agg.answered = false
+        }
         if (stopped) {
             resolveWritesOnClose()
             state = 'closed'
@@ -833,6 +962,11 @@ export function connect(options: ConnectOptions): Connection {
                         sub.appliedSeq = null
                     }
                     sendSub(sub)
+                }
+                // An aggregate has no number to resume from, resumed or not: it is asked for again, and the
+                // answer replaces its groups.
+                for (const agg of aggs.values()) {
+                    sendAgg(agg)
                 }
                 // Every write without an answer goes out again, with its key, in the order that the
                 // caller made them: a repeat before a write that was made while the socket was down.
@@ -893,6 +1027,31 @@ export function connect(options: ConnectOptions): Connection {
                 }
                 settleWrites()
                 break
+            case 'aggSnapshot': {
+                // A frame for an id that the client no longer holds (it ended, or an older socket carried it) is nothing.
+                const agg = aggByWireId.get(message.agg)
+                if (agg) {
+                    unanswered.delete(message.agg)
+                    agg.established = true
+                    agg.answered = true
+                    callHandler(() => agg.handlers.onSnapshot(message.groups))
+                }
+                break
+            }
+            case 'aggChange': {
+                const agg = aggByWireId.get(message.agg)
+                if (!agg) {
+                    break
+                }
+                // The server sends the snapshot first. A change with no groups to apply it to would show wrong
+                // numbers: it is dropped, and the app learns of it. The snapshot, when it comes, is complete.
+                if (!agg.answered) {
+                    report(new FerrobaseError('invalid_message', `The server sent aggChange for aggregate ${message.agg} before its aggSnapshot; the change was dropped`))
+                    break
+                }
+                callHandler(() => agg.handlers.onChange(message.upserts, message.deletes))
+                break
+            }
             case 'writeResult': {
                 const write = writes.get(message.id)
                 unanswered.delete(message.id)
@@ -981,6 +1140,16 @@ export function connect(options: ConnectOptions): Connection {
                 callHandler(() => onError(error))
             }
         }
+        const failedAggs = [...aggs.values()]
+        aggs.clear()
+        aggByWireId.clear()
+        for (const agg of failedAggs) {
+            agg.wireId = null
+            const onError = agg.handlers.onError
+            if (onError) {
+                callHandler(() => onError(error))
+            }
+        }
         report(error)
         ws?.close()
     }
@@ -989,6 +1158,23 @@ export function connect(options: ConnectOptions): Connection {
         const error = new FerrobaseError(message.code, message.message)
         if (message.code === 'unknown_user' || message.code === 'unsupported_protocol') {
             failPermanently(error)
+            return
+        }
+        const agg = message.id === undefined ? undefined : aggByWireId.get(message.id)
+        if (agg && message.code === 'rate_limited' && message.id !== undefined) {
+            // As for a `sub`: not an error for the app. The `agg` goes out again, with a new id, after a wait.
+            const wireId = message.id
+            unanswered.delete(wireId)
+            afterRateRetry(() => {
+                if (agg.wireId === wireId && aggByWireId.get(wireId) === agg) {
+                    aggByWireId.delete(wireId)
+                    sendAgg(agg)
+                }
+            })
+            return
+        }
+        if (agg) {
+            endAggregate(agg, error)
             return
         }
         const sub = message.id === undefined ? undefined : subByWireId.get(message.id)
@@ -1017,6 +1203,11 @@ export function connect(options: ConnectOptions): Connection {
             write.reject(error)
             return
         }
+        // The error of an aggregate that the client no longer holds (it ended, or the server answered an `agg` of an
+        // older socket): as a late `aggChange`, it is nothing.
+        if (message.id?.startsWith(AGG_ID_PREFIX)) {
+            return
+        }
         // The server closes with 1013 after it, and the client tries again with its back-off.
         if (message.code === 'too_many_connections') {
             if (reportedTooManyConnections) {
@@ -1031,7 +1222,9 @@ export function connect(options: ConnectOptions): Connection {
 
     return {
         subscribe(collection, query, handlers) {
-            const failure = permanentFailure
+            // Closed for good (by the server's refusal, or by the app): no socket will ever carry it. It fails at
+            // once, as a write does, so that a load does not wait for ever.
+            const failure = permanentFailure ?? (stopped ? new FerrobaseError('offline', 'The connection is closed') : null)
             if (failure) {
                 const onError = handlers.onError
                 if (onError) {
@@ -1059,6 +1252,41 @@ export function connect(options: ConnectOptions): Connection {
                         send({ t: 'unsub', id: wireId })
                     }
                     sub.wireId = null
+                }
+            }
+        },
+
+        aggregate(collection, query, handlers) {
+            // Closed for good (by the server's refusal, or by the app): no socket will ever carry it. It fails at
+            // once, as a write does, so that a load does not wait for ever.
+            const failure = permanentFailure ?? (stopped ? new FerrobaseError('offline', 'The connection is closed') : null)
+            if (failure) {
+                const onError = handlers.onError
+                if (onError) {
+                    callHandler(() => onError(failure))
+                }
+                return () => {}
+            }
+            const key = nextId++
+            const agg: LiveAggregate = { collection, query, handlers, wireId: null, established: false, answered: false }
+            aggs.set(key, agg)
+            if (isReady) {
+                sendAgg(agg)
+            }
+            return () => {
+                if (!aggs.delete(key)) {
+                    return
+                }
+                const wireId = agg.wireId
+                if (wireId !== null) {
+                    // An `agg` that still waits in the send queue is never sent, and needs no `unsub`.
+                    const sent = unanswered.has(wireId) || agg.answered
+                    aggByWireId.delete(wireId)
+                    unanswered.delete(wireId)
+                    agg.wireId = null
+                    if (sent) {
+                        send({ t: 'unsub', id: wireId })
+                    }
                 }
             }
         },

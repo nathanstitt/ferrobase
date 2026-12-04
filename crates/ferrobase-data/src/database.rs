@@ -14,6 +14,7 @@ use std::{
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 use crate::{
+    aggregate::{AggregateError, AggregateQuery, AggregateSnapshot, MAX_AGGREGATE_BYTES, MAX_GROUPS, group_bytes},
     capture::{Capture, load_columns, raw_id, table_names, to_changes},
     expr::{Expr, ExprError, MAX_NODES},
     names::{CollectionName, RowId},
@@ -311,6 +312,30 @@ pub enum QueryError {
     /// The order, the `limit` or the `until` value does not pass `Collection::check_order`.
     #[error("invalid order: {0}")]
     InvalidOrder(OrderError),
+    /// The aggregate request does not pass `Collection::check_aggregate`.
+    #[error("invalid aggregate: {0}")]
+    InvalidAggregate(AggregateError),
+    /// The aggregate has more than `limit` groups (`MAX_GROUPS`); the client must narrow its filter or
+    /// its group fields.
+    #[error("the aggregate has more than {limit} groups")]
+    TooManyGroups {
+        /// The most groups of an aggregate.
+        limit: usize,
+    },
+    /// An int `sum` of the aggregate is outside ±`MAX_INT` (2^53 - 1), which a JavaScript number cannot
+    /// hold exactly, or SQLite's sum overflowed.
+    #[error("the measure \"{measure}\" is outside the safe integer range")]
+    AggregateOverflow {
+        /// The name (`as`) of the measure.
+        measure: String,
+    },
+    /// The answer of the aggregate (its groups as JSON) is larger than `limit` bytes (`MAX_AGGREGATE_BYTES`). Its
+    /// code is `too_many_groups`: the client narrows it as it narrows too many groups.
+    #[error("the answer of the aggregate is too large: more than {limit} bytes; narrow it with a filter or fewer group fields")]
+    AggregateTooLarge {
+        /// The most bytes of an answer.
+        limit: usize,
+    },
     /// SQLite failed; the text holds the cause.
     #[error("storage error: {0}")]
     Storage(String),
@@ -325,6 +350,9 @@ impl QueryError {
             QueryError::InvalidExpression(_) => "invalid_expression",
             QueryError::TooManyRows { .. } => "too_many_rows",
             QueryError::InvalidOrder(_) => "invalid_order",
+            QueryError::InvalidAggregate(_) => "invalid_aggregate",
+            QueryError::TooManyGroups { .. } | QueryError::AggregateTooLarge { .. } => "too_many_groups",
+            QueryError::AggregateOverflow { .. } => "aggregate_overflow",
             QueryError::Storage(_) => "storage",
         }
     }
@@ -2001,6 +2029,93 @@ impl Database {
         }
         tracing::debug!(collection = %collection, dependent, terms = order.terms().len(), open, rows = snapshot.rows.len(), seq = snapshot.seq, "ordered query");
         Ok(snapshot)
+    }
+
+    /// An aggregate of the rows of `collection` that the read rule lets `user` see and that match
+    /// `filter` (spec section 8): the groups of `query`, in key order, with the sequence number that they
+    /// include. The request goes through `Collection::check_aggregate` (no group field and no measure's
+    /// field has a read rule) and the filter through `Collection::check_filter`; the filter sees a field
+    /// that is hidden from `user` as null, as in `query`. The rows, the groups and `seq` come from one
+    /// read transaction, and the read rule (also with `exists`) is in the same statement.
+    ///
+    /// One statement (`CheckedAggregate::statement`) with `LIMIT MAX_GROUPS + 1`: one group more than
+    /// the limit tells a full result from one that is too large. The limit bounds the groups that come
+    /// back, not the rows that are read: `GROUP BY ... ORDER BY` reads every row that the user may read
+    /// and the filter keeps, on each call, with no row limit. Values follow
+    /// spec section 8.4: an int `sum` outside ±`MAX_INT`, or SQLite's "integer overflow", is
+    /// `QueryError::AggregateOverflow`, naming the first such measure in group order, then measure order
+    /// (for SQLite's error, the first `sum` or `avg` of an int field, which can be another measure than
+    /// the one whose running total left i64); a bool `min` or `max` is a bool; a zero `min` or `max` of
+    /// a real is `0.0`.
+    ///
+    /// # Errors
+    ///
+    /// An unknown collection; a request that `check_aggregate` refuses (`QueryError::InvalidAggregate`);
+    /// a filter that `check_filter` refuses or whose SQL passes the bound-value budget
+    /// (`QueryError::InvalidExpression`); more than [`MAX_GROUPS`] groups (`QueryError::TooManyGroups`); groups over [`MAX_AGGREGATE_BYTES`] as JSON (`QueryError::AggregateTooLarge`);
+    /// an int sum out of range (`QueryError::AggregateOverflow`); or a SQLite failure.
+    pub fn query_aggregate(
+        &self,
+        user: &User,
+        collection: &CollectionName,
+        filter: Option<&Expr>,
+        query: &AggregateQuery,
+    ) -> Result<AggregateSnapshot, QueryError> {
+        let definition = self.definition(collection)?;
+        let aggregate = definition.checked_aggregate(query).map_err(QueryError::InvalidAggregate)?;
+        if let Some(filter) = filter {
+            definition.check_filter(filter, user).map_err(QueryError::InvalidExpression)?;
+        }
+        let condition = self.condition(definition, user, collection, filter, CheckedOrder::ID)?;
+        let text = aggregate.statement(&condition.source, &condition.sql);
+        let mut params = condition.params.clone();
+        params.push(Scalar::Int(i64::try_from(MAX_GROUPS + 1).map_err(storage)?));
+        let (groups, overflow, seq) = self.with_reader(|conn| {
+            // The first read of the transaction fixes its snapshot; the groups come from the same one.
+            let seq = read_seq(conn)?;
+            let overflowed = |error: rusqlite::Error| match &error {
+                rusqlite::Error::SqliteFailure(_, Some(message)) if message == "integer overflow" => match aggregate.int_sum_measure() {
+                    Some(measure) => QueryError::AggregateOverflow { measure },
+                    None => storage(error),
+                },
+                _ => storage(error),
+            };
+            let mut statement = conn.prepare(&text).map_err(storage)?;
+            let mut rows = statement.query(rusqlite::params_from_iter(params.iter())).map_err(overflowed)?;
+            let (mut groups, mut overflow, mut bytes) = (Vec::new(), None, 0_usize);
+            while let Some(raw) = rows.next().map_err(overflowed)? {
+                let (group, overflowed) = aggregate.group(raw)?;
+                overflow = overflow.or(overflowed);
+                // The groups as the JSON array of a frame: each group and a comma, counted as they come, so that
+                // reading stops at the cap.
+                let budget = MAX_AGGREGATE_BYTES.saturating_sub(bytes);
+                let Some(size) = group_bytes(&group, budget) else {
+                    return Ok(Err(QueryError::AggregateTooLarge { limit: MAX_AGGREGATE_BYTES }));
+                };
+                bytes = bytes.saturating_add(size).saturating_add(1);
+                groups.push(group);
+            }
+            Ok(Ok((groups, overflow, seq)))
+        })??;
+        let dependent = self.schema.is_dependent(collection);
+        if groups.len() > MAX_GROUPS {
+            tracing::debug!(collection = %collection, dependent, limit = MAX_GROUPS, "an aggregate has too many groups");
+            return Err(QueryError::TooManyGroups { limit: MAX_GROUPS });
+        }
+        if let Some(measure) = overflow {
+            tracing::debug!(collection = %collection, dependent, measure = %measure, "an aggregate overflows");
+            return Err(QueryError::AggregateOverflow { measure });
+        }
+        tracing::debug!(
+            collection = %collection,
+            dependent,
+            group_fields = query.group_by.len(),
+            measures = query.measures.len(),
+            groups = groups.len(),
+            seq,
+            "aggregate query"
+        );
+        Ok(AggregateSnapshot { groups, seq })
     }
 
     /// The rows among `ids` that the read rule lets `user` see and that match `filter`, with the

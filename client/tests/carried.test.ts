@@ -116,6 +116,7 @@ function recordingConnection() {
             handlers.push(subscription)
             return () => {}
         },
+        aggregate: () => () => {},
         write: () => Promise.resolve(),
         status: () => 'open',
         close: () => {},

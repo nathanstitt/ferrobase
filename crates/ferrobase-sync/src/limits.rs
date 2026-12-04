@@ -34,8 +34,14 @@ pub const IDLE_TIMEOUT: Duration = Duration::from_secs(75);
 /// total limit.
 pub const PRE_HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// A dirty live aggregate runs its query again when this time has passed since its last query, never
+/// earlier (spec section 8.5): one aggregate runs at most 4 queries a second, however many commits come.
+/// The binary's hidden test flag `--aggregate-interval-ms` changes it.
+pub const AGGREGATE_INTERVAL: Duration = Duration::from_millis(250);
+
 /// What a hub bounds. `Limits::default()` has the values of the spec; the binary changes the two
-/// connection limits, and only tests change the others.
+/// connection limits, and with hidden test flags the keepalive times and the aggregate interval; only
+/// tests change the others.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Limits {
     /// The largest text frame in bytes ([`MAX_FRAME_BYTES`]).
@@ -60,6 +66,11 @@ pub struct Limits {
     pub feed_queries: usize,
     /// The queries of `sub` that run at once ([`crate::server::SUB_QUERY_PERMITS`]).
     pub sub_queries: usize,
+    /// The re-runs of live aggregates whose queries run at once ([`crate::server::AGGREGATE_QUERY_PERMITS`]).
+    pub aggregate_queries: usize,
+    /// The least time between two queries of one live aggregate ([`AGGREGATE_INTERVAL`]). Zero runs a
+    /// dirty aggregate at the first free turn of its connection's loop.
+    pub aggregate_interval: Duration,
 }
 
 impl Default for Limits {
@@ -76,6 +87,8 @@ impl Default for Limits {
             commit_buffer: crate::server::COMMIT_BUFFER,
             feed_queries: crate::server::FEED_QUERY_PERMITS,
             sub_queries: crate::server::SUB_QUERY_PERMITS,
+            aggregate_queries: crate::server::AGGREGATE_QUERY_PERMITS,
+            aggregate_interval: AGGREGATE_INTERVAL,
         }
     }
 }
@@ -283,6 +296,7 @@ mod tests {
         assert_eq!((limits.max_connections, limits.max_connections_per_user), (10_000, 32));
         assert_eq!((limits.rate_per_second, limits.rate_burst), (50, 200));
         assert_eq!((limits.ping_interval, limits.idle_timeout), (Duration::from_secs(30), Duration::from_secs(75)));
-        assert_eq!((limits.commit_buffer, limits.feed_queries, limits.sub_queries), (1024, 4, 8));
+        assert_eq!((limits.commit_buffer, limits.feed_queries, limits.sub_queries, limits.aggregate_queries), (1024, 4, 8, 4));
+        assert_eq!((limits.aggregate_interval, AGGREGATE_INTERVAL), (Duration::from_millis(250), Duration::from_millis(250)));
     }
 }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { checkWriteOps, FerrobaseError, parseServerMessage, type WriteOp } from '../src/protocol.ts'
+import { checkWriteOps, FerrobaseError, parseServerMessage, PROTOCOL_VERSION, type WriteOp } from '../src/protocol.ts'
 
 function insert(row: Record<string, unknown>): WriteOp[] {
     return [{ op: 'insert', collection: 'app/items', row } as WriteOp]
@@ -159,6 +159,49 @@ describe('parseServerMessage', () => {
         }
         for (const wrong of [{ since: '57' }, { seq: null }, { rows: [1] }, { deletes: [3] }, { deletes: 'n2' }, { sub: 9 }]) {
             expect(parseServerMessage(JSON.stringify({ ...delta, ...wrong })), JSON.stringify(wrong)).toBeNull()
+        }
+    })
+})
+
+describe('aggregate frames (protocol 2)', () => {
+    const group = { key: ['alice'], values: { notes: 3, last: 'c', none: null, flag: true } }
+
+    it('speaks protocol 2', () => {
+        expect(PROTOCOL_VERSION).toBe(2)
+    })
+
+    it('reads an aggSnapshot and an aggChange, with a key of any scalar kind and an empty key', () => {
+        const snapshot = { t: 'aggSnapshot', agg: 'a1', seq: 57, groups: [group, { key: [], values: { all: 5 } }, { key: [null, 1, 'x', false], values: {} }] }
+        expect(parseServerMessage(JSON.stringify(snapshot))).toEqual(snapshot)
+        const change = { t: 'aggChange', agg: 'a1', seq: 63, upserts: [group], deletes: [['bob'], [], [null, 2]] }
+        expect(parseServerMessage(JSON.stringify(change))).toEqual(change)
+    })
+
+    it('refuses an aggSnapshot or an aggChange with a missing or wrong field', () => {
+        const snapshot = { t: 'aggSnapshot', agg: 'a1', seq: 57, groups: [group] }
+        const change = { t: 'aggChange', agg: 'a1', seq: 63, upserts: [group], deletes: [['bob']] }
+        for (const key of ['agg', 'seq', 'groups']) {
+            const { [key]: _removed, ...without } = snapshot as Record<string, unknown>
+            expect(parseServerMessage(JSON.stringify(without)), key).toBeNull()
+        }
+        for (const key of ['agg', 'seq', 'upserts', 'deletes']) {
+            const { [key]: _removed, ...without } = change as Record<string, unknown>
+            expect(parseServerMessage(JSON.stringify(without)), key).toBeNull()
+        }
+        const bad: unknown[] = [
+            { ...snapshot, groups: 'x' },
+            { ...snapshot, groups: [{ key: 'alice', values: {} }] },
+            { ...snapshot, groups: [{ key: [['nested']], values: {} }] },
+            { ...snapshot, groups: [{ key: [], values: { a: [1] } }] },
+            { ...snapshot, groups: [{ key: [], values: null }] },
+            { ...snapshot, groups: [{ values: {} }] },
+            { ...change, deletes: ['bob'] },
+            { ...change, deletes: [[{ a: 1 }]] },
+            { ...change, upserts: [{ key: [], values: { a: {} } }] },
+            { ...change, agg: 1 },
+        ]
+        for (const frame of bad) {
+            expect(parseServerMessage(JSON.stringify(frame)), JSON.stringify(frame)).toBeNull()
         }
     })
 })

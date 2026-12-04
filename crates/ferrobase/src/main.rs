@@ -112,6 +112,10 @@ enum Command {
         /// A test setting: a connection that sent no frame for this long closes with code 4000, in ms.
         #[arg(long, value_name = "MS", hide = true, value_parser = clap::value_parser!(u64).range(1..))]
         idle_timeout_ms: Option<u64>,
+        /// A test setting: a dirty live aggregate runs its query again when this time has passed since its
+        /// last query, in ms (0 or more; 0 runs it at the first free turn of its connection).
+        #[arg(long, value_name = "MS", hide = true)]
+        aggregate_interval_ms: Option<u64>,
     },
     /// Write, check, list and reverse migrations.
     Migrate {
@@ -383,6 +387,7 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
             max_connections_per_user,
             ping_interval_ms,
             idle_timeout_ms,
+            aggregate_interval_ms,
         } => {
             if !insecure_dev_auth {
                 bail!(
@@ -401,6 +406,7 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
                 allowed_origins: allow_origin,
                 ping_interval,
                 idle_timeout,
+                aggregate_interval: aggregate_interval_ms.map_or(defaults.aggregate_interval, std::time::Duration::from_millis),
             };
             let settings = ferrobase::Settings { retention, sync };
             ferrobase::serve(&app, &data, port, &dev_user, source_maps, prebuilt.as_deref(), settings).await.map(done)

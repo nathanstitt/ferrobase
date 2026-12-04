@@ -2,7 +2,7 @@ import { eq, useLiveQuery } from '@tanstack/react-db'
 import { useMemo, useState, useSyncExternalStore } from 'react'
 import { Pressable, StyleSheet, Switch, Text, TextInput, View } from 'react-native'
 import { createSettle } from '../lib/settle'
-import { type Note, notesCollection, userId, usersCollection } from '../lib/db'
+import { type Note, notesCollection, publicCountCollection, userId, usersCollection } from '../lib/db'
 
 // The user's own `users` row holds the role. Until it has loaded, the user is not an admin, so no extra delete buttons show.
 function useCurrentUser() {
@@ -177,10 +177,51 @@ function NotesCount({ isVisible, count }: NotesCountProps) {
     return <Text testID="notes-count">{count}</Text>
 }
 
+// The first row of the aggregate is the only one: the aggregate has no group field. It stays hidden until the first
+// answer of the server, so a test that waits for the text never reads a count that is not the server's.
+function usePublicCount() {
+    const { data, isReady } = useLiveQuery((query) => query.from({ count: publicCountCollection }))
+    return { isReady, total: data[0]?.total ?? 0 }
+}
+
+// A problem of the count: a refusal of its first answer (status `error`, the error in `health.error`), or an error that
+// ended it after its first answer (`health.failureReason`; the last count stays). Without it a count in error would
+// show nothing for ever.
+function useCountProblem(): string {
+    return useSyncExternalStore(
+        (changed) => {
+            const offStatus = publicCountCollection.on('status:change', changed)
+            const offHealth = publicCountCollection.on('health:change', changed)
+            return () => {
+                offStatus()
+                offHealth()
+            }
+        },
+        () => {
+            const { error, failureReason } = publicCountCollection.health
+            const cause = error ?? failureReason?.cause
+            if (cause === undefined || cause === null) return ''
+            return cause instanceof Error ? cause.message : String(cause)
+        }
+    )
+}
+
+interface PublicCountProps {
+    isVisible: boolean
+    total: number
+}
+
+function PublicCount({ isVisible, total }: PublicCountProps) {
+    if (!isVisible) return null
+    return <Text testID="public-count">Public notes: {total}</Text>
+}
+
 export default function NotesScreen() {
     const { notes, isReady, isAdmin, title, setTitle, isPrivate, setIsPrivate, error, hasError, addNote, deleteNote, togglePrivate } = useNotes()
     const firstFive = useFirstFive()
     const syncProblem = useSyncProblem()
+    const publicCount = usePublicCount()
+    const countProblem = useCountProblem()
     const rows = notes.map((note) => <NoteRow key={note.id} note={note} isAdmin={isAdmin} onDelete={deleteNote} onTogglePrivate={togglePrivate} />)
 
     return (
@@ -196,7 +237,9 @@ export default function NotesScreen() {
             </View>
             <ErrorLine isVisible={hasError} message={error} />
             <SyncProblem message={syncProblem} />
+            <SyncProblem message={countProblem} />
             <FirstFive notes={firstFive} />
+            <PublicCount isVisible={publicCount.isReady} total={publicCount.total} />
             <NotesCount isVisible={isReady} count={notes.length} />
             {rows}
         </View>

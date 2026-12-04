@@ -81,7 +81,7 @@ export const LIMITS = {
     rateBurst: 200,
 }
 
-/** A `ready` frame of protocol 1, with the fields that the client reads. */
+/** A `ready` frame of protocol 2, with the fields that the client reads. */
 export function ready(seq = 0, session = 'a'.repeat(32), resumed = false, limits: object = LIMITS): object {
-    return { t: 'ready', protocol: 1, seq, schemaVersion: 'b'.repeat(32), session, resumed, limits }
+    return { t: 'ready', protocol: 2, seq, schemaVersion: 'b'.repeat(32), session, resumed, limits }
 }

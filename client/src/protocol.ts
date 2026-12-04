@@ -2,9 +2,11 @@
 
 /**
  * The protocol version that this client speaks. The client sends exactly this one and never tries a
- * lower one: a server that does not serve it answers `unsupported_protocol`.
+ * lower one: a server that does not serve it answers `unsupported_protocol`. Version 2 adds aggregates
+ * (`agg`, `aggSnapshot`, `aggChange`). Because the client always sends 2, every session that the server
+ * accepts for this client can carry an `agg`; a server that speaks only version 1 refuses the `hello`.
  */
-export const PROTOCOL_VERSION = 1
+export const PROTOCOL_VERSION = 2
 
 export type Scalar = string | number | boolean | null
 /** The value of a `json` field: any value that JSON can carry. */
@@ -46,6 +48,28 @@ export interface UntilValue {
     value: Scalar
 }
 
+/** The function of an aggregate measure. */
+export type AggregateFn = 'count' | 'sum' | 'avg' | 'min' | 'max'
+
+/**
+ * One measure of an aggregate: `fn` over `field` (`count` may leave it out and then counts rows), named `as`
+ * in the group's `values`. The server checks it (spec section 8.2).
+ */
+export interface Measure {
+    fn: AggregateFn
+    field?: string
+    as: string
+}
+
+/**
+ * One group of an aggregate on the wire: `key` holds the values of the `groupBy` fields in their order (an
+ * empty list when there is no `groupBy`), and `values` holds each measure under its `as` name.
+ */
+export interface AggregateGroup {
+    key: Scalar[]
+    values: Record<string, Scalar>
+}
+
 export type WriteOp =
     | { op: 'insert'; collection: string; row: Row }
     | { op: 'update'; collection: string; id: string; set: Row }
@@ -71,6 +95,12 @@ export type ClientMessage =
      */
     | { t: 'sub'; id: string; collection: string; where: Expr | null; orderBy?: OrderTerm[]; limit?: number; until?: UntilValue; since?: number }
     | { t: 'unsub'; id: string }
+    /**
+     * A live aggregate (protocol 2, spec section 8). `where` is required and may be null. `groupBy` (0 to 2
+     * fields) is left out when empty. The server answers with `aggSnapshot`, later `aggChange`, or `error`
+     * with this `id`. `unsub` with the same `id` ends it.
+     */
+    | { t: 'agg'; id: string; collection: string; where: Expr | null; groupBy?: string[]; measures: Measure[] }
     /** A keepalive: the server answers with `pong`. Sent when no frame came for a while (spec section 10). */
     | { t: 'ping' }
     /** `key`: the write key (16 to 64 of `[A-Za-z0-9_-]`); a write that is sent again with its key applies once. */
@@ -112,6 +142,10 @@ export type ServerMessage =
     | { t: 'change'; sub: string; seq: number; event: 'update'; row: Row }
     | { t: 'change'; sub: string; seq: number; event: 'delete'; id: string }
     | { t: 'commit'; seq: number }
+    /** The groups of an aggregate, in full; also the answer to an `agg` that the client sends again after a reconnect. */
+    | { t: 'aggSnapshot'; agg: string; seq: number; groups: AggregateGroup[] }
+    /** What changed in an aggregate: the groups to upsert (new, or with other values) and the keys of the groups that are gone. */
+    | { t: 'aggChange'; agg: string; seq: number; upserts: AggregateGroup[]; deletes: Scalar[][] }
     | { t: 'writeResult'; id: string; ok: true; seq: number }
     | { t: 'writeResult'; id: string; ok: false; error: ErrorBody }
     | { t: 'error'; code: string; message: string; id?: string; supported?: { min: number; max: number } }
@@ -130,6 +164,11 @@ export type ServerMessage =
  * the server refuses that message and keeps the connection. `unsub` and `ping` are never refused.
  * `too_many_connections`: the user holds the most connections that the server allows (32 by default);
  * the server then closes the socket with 1013 and the client tries again with its back-off.
+ * `invalid_aggregate`: the server refuses an `agg` (an unknown field, a field with a read rule, a kind that the
+ * function cannot take, a bad measure name, too many group fields or measures).
+ * `too_many_groups`: an aggregate has more than 1000 groups, or an answer over 1 MiB, at its snapshot or later (then it ends).
+ * `aggregate_overflow`: an int `sum` or `avg` is outside +-(2^53 - 1), at its snapshot or later (then it ends).
+ * `too_many_aggregates`: a connection holds at most 16 aggregates. An `unsub` frees one.
  * `unsupported_protocol`: the server does not serve the protocol version of this client. The connection
  * stops and does not reconnect: the app must be reloaded or updated.
  */
@@ -150,6 +189,10 @@ export type ServerErrorCode =
     | 'too_many_rows'
     | 'too_many_subscriptions'
     | 'too_many_connections'
+    | 'too_many_groups'
+    | 'aggregate_overflow'
+    | 'too_many_aggregates'
+    | 'invalid_aggregate'
     | 'rate_limited'
     | 'unsupported_protocol'
 
@@ -272,6 +315,22 @@ function isStrings(value: unknown): value is string[] {
     return Array.isArray(value) && value.every((item: unknown) => typeof item === 'string')
 }
 
+function isScalars(value: unknown): value is Scalar[] {
+    return Array.isArray(value) && value.every(isScalarValue)
+}
+
+function isKeys(value: unknown): value is Scalar[][] {
+    return Array.isArray(value) && value.every(isScalars)
+}
+
+function isGroup(value: unknown): value is AggregateGroup {
+    return isObj(value) && isScalars(value.key) && isObj(value.values) && Object.values(value.values).every(isScalarValue)
+}
+
+function isGroups(value: unknown): value is AggregateGroup[] {
+    return Array.isArray(value) && value.every(isGroup)
+}
+
 function parseErrorBody(value: unknown): ErrorBody | null {
     if (!isObj(value) || typeof value.code !== 'string' || typeof value.message !== 'string') {
         return null
@@ -326,6 +385,14 @@ export function parseServerMessage(text: string): ServerMessage | null {
                 : null
         case 'change':
             return parseChange(json)
+        case 'aggSnapshot':
+            return typeof json.agg === 'string' && typeof json.seq === 'number' && isGroups(json.groups)
+                ? { t: 'aggSnapshot', agg: json.agg, seq: json.seq, groups: json.groups }
+                : null
+        case 'aggChange':
+            return typeof json.agg === 'string' && typeof json.seq === 'number' && isGroups(json.upserts) && isKeys(json.deletes)
+                ? { t: 'aggChange', agg: json.agg, seq: json.seq, upserts: json.upserts, deletes: json.deletes }
+                : null
         case 'writeResult':
             return parseWriteResult(json)
         case 'error':

@@ -50,7 +50,7 @@ impl Default for Retention {
 }
 
 /// What `serve` takes for the sync server: the connection limits and the allowed origins
-/// (`--max-connections`, `--max-connections-per-user`, `--allow-origin`), and the two times that only a test
+/// (`--max-connections`, `--max-connections-per-user`, `--allow-origin`), and the three times that only a test
 /// changes.
 #[derive(Debug, Clone)]
 pub struct SyncSettings {
@@ -64,6 +64,8 @@ pub struct SyncSettings {
     pub ping_interval: Duration,
     /// The silence after which a connection closes. A test setting (`--idle-timeout-ms`).
     pub idle_timeout: Duration,
+    /// The least time between two queries of one live aggregate. A test setting (`--aggregate-interval-ms`).
+    pub aggregate_interval: Duration,
 }
 
 impl Default for SyncSettings {
@@ -75,6 +77,7 @@ impl Default for SyncSettings {
             allowed_origins: Vec::new(),
             ping_interval: limits.ping_interval,
             idle_timeout: limits.idle_timeout,
+            aggregate_interval: limits.aggregate_interval,
         }
     }
 }
@@ -268,6 +271,7 @@ pub async fn serve(
         max_connections_per_user: sync.max_connections_per_user,
         ping_interval: sync.ping_interval,
         idle_timeout: sync.idle_timeout,
+        aggregate_interval: sync.aggregate_interval,
         ..Limits::default()
     };
     let hub = Hub::with_config(HubConfig { limits, allowed_origins: sync.allowed_origins, write_key_retention: retention.write_keys });

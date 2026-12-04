@@ -59,8 +59,10 @@ jobs:
               working-directory: example
             - run: pnpm exec vitest run
               working-directory: client
+            # The download hung once for the 90 minutes of the job limit. A hang now fails after 10 minutes.
             - run: pnpm exec playwright install --with-deps chromium
               working-directory: e2e
+              timeout-minutes: 10
             - run: pnpm exec playwright test
               working-directory: e2e
             # The tests of the example app again, on the `--prebuilt` path (the build in a directory, then `serve --prebuilt`).

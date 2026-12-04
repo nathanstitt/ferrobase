@@ -1,14 +1,18 @@
 //! JSON messages of the WebSocket protocol. The TypeScript client is written from the same table.
-use ferrobase_data::{CollectionName, NameError, Op, OrderTerm, Row, RowId, Scalar, UserId};
+use ferrobase_data::{CollectionName, Group, Measure, NameError, Op, OrderTerm, Row, RowId, Scalar, UserId};
 use serde::{Deserialize, Serialize};
 
-/// The protocol version that this server speaks and that its `ready` names. A new message, a new field
-/// or a new meaning of a field is a new version.
-pub const PROTOCOL_VERSION: u32 = 1;
+/// The newest protocol version that this server serves. A new message, a new field or a new meaning of a
+/// field is a new version. A connection is answered in the version of its `hello`: `ready` names it.
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// The lowest protocol version that this server still serves. A `hello` below it, or above
 /// `PROTOCOL_VERSION`, gets `unsupported_protocol`.
 pub const MIN_PROTOCOL_VERSION: u32 = 1;
+
+/// The first protocol version that has the `agg` message (and `aggSnapshot` and `aggChange`). An `agg` on
+/// a connection of a lower version is `invalid_message`.
+pub const AGGREGATE_PROTOCOL: u32 = 2;
 
 /// A frame from a client. A key that a message does not have makes the frame fail to parse (`invalid_message`):
 /// a misspelt key must not pass as a missing one.
@@ -68,6 +72,23 @@ pub enum ClientMessage {
         #[serde(default, deserialize_with = "present")]
         since: Option<u64>,
     },
+    /// Starts a live aggregate of one collection (protocol 2). The server answers with an `aggSnapshot`,
+    /// or an `error` with the `id`. It shares the id space of `sub`.
+    #[serde(rename_all = "camelCase")]
+    Agg {
+        /// The client's id for the aggregate. A live `sub` or `agg` of the connection cannot have it.
+        id: String,
+        /// The collection's address; see `Sub`.
+        collection: String,
+        /// A filter on the rows, as for `Sub`. The key is required; its value may be null (no filter).
+        #[serde(deserialize_with = "nullable")]
+        r#where: Option<serde_json::Value>,
+        /// The group fields: 0 to 2. An explicit null is refused: leave the key out.
+        #[serde(default, deserialize_with = "present")]
+        group_by: Option<Vec<String>>,
+        /// The measures: 1 to 8. The data layer checks the number and each measure.
+        measures: Vec<Measure>,
+    },
     /// A keepalive: the server answers with `pong`. A browser cannot see the WebSocket ping of the server,
     /// so the client sends this when it has heard nothing for a while. It counts as a frame for the idle
     /// timeout and never against the message rate.
@@ -94,6 +115,12 @@ pub enum ClientMessage {
 /// refuse it. With `#[serde(default)]`, a missing key is `None`.
 fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<Option<T>, D::Error> {
     T::deserialize(deserializer).map(Some)
+}
+
+/// A key that must be there, whose value may be null (`None`). Without `#[serde(default)]`, a missing key
+/// is an error, which a bare `Option` field would not make.
+fn nullable<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<Option<T>, D::Error> {
+    Option::<T>::deserialize(deserializer)
 }
 
 /// The end value of a window on the wire: `{"value": v}`, where `v` is a value of the first order term's
@@ -135,7 +162,7 @@ pub enum WriteOp {
     },
 }
 
-/// The longest `id` of a `sub`, `unsub` or `write`, in bytes. A frame with a longer id is `invalid_message`,
+/// The longest `id` of a `sub`, `agg`, `unsub` or `write`, in bytes. A frame with a longer id is `invalid_message`,
 /// and no answer of the server echoes such an id: a refused frame must not make the server send back
 /// what the client sent.
 pub const MAX_ID_BYTES: usize = 128;
@@ -471,6 +498,27 @@ pub enum ServerMessage {
         /// The ids of the rows that changed after `since` and do not match now, and of the rows deleted
         /// after `since`. No id is also in `rows`.
         deletes: Vec<RowId>,
+    },
+    /// The answer to `agg`: the groups of the aggregate at one sequence number (protocol 2).
+    AggSnapshot {
+        /// The aggregate's id.
+        agg: String,
+        /// The sequence number of the read transaction that gave the groups.
+        seq: u64,
+        /// The groups, in key order.
+        groups: Vec<Group>,
+    },
+    /// What changed in a live aggregate (protocol 2): the groups that are new or whose values changed, and
+    /// the keys of the groups that are gone.
+    AggChange {
+        /// The aggregate's id.
+        agg: String,
+        /// The sequence number of the read transaction that gave the new groups.
+        seq: u64,
+        /// The new groups and the groups whose values changed.
+        upserts: Vec<Group>,
+        /// The keys of the groups that are gone.
+        deletes: Vec<Vec<Scalar>>,
     },
     /// One row change for one subscription.
     Change {
