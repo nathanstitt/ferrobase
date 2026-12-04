@@ -436,6 +436,51 @@ describe('inList and isNull', () => {
         expect(() => things({ read: (row) => inList(row.n, 'abc' as never) })).toThrow(/inList/)
     })
 
+    it('refuses a hole in the list of inList, naming the collection and rule', () => {
+        // `.map` skips a hole, so the builder must see it as undefined.
+        for (const values of [[, 'done'], ['draft', , 'done'], ['draft', ,], new Array(2)]) {
+            expect(() => things({ read: (row) => inList(row.state, values as never) }), String(values.length)).toThrow(
+                /collection "things": the read rule: inList: a literal must be a string, a finite number, a boolean or null; got undefined/
+            )
+        }
+    })
+
+    it('refuses an undefined argument of and and or', () => {
+        expect(() => things({ read: (row) => and(eq(row.n, 1), undefined as never) })).toThrow(/and: an argument must be an expression/)
+        expect(() => things({ read: (row) => or(...([, eq(row.n, 1)] as never[])) })).toThrow(/or: an argument must be an expression/)
+    })
+
+    it('refuses a hole that a changed expression puts in a list of the tree', () => {
+        const holeIn = (list: unknown[], index: number) => {
+            delete list[index]
+        }
+        const cases: ((row: AnyRow) => ReturnType<typeof eq>)[] = [
+            (row) => {
+                const expr = and(eq(row.n, 1), eq(row.n, 2))
+                holeIn((expr as { and: unknown[] }).and, 0)
+                return expr
+            },
+            (row) => {
+                const expr = or(eq(row.n, 1), eq(row.n, 2))
+                holeIn((expr as { or: unknown[] }).or, 1)
+                return expr
+            },
+            (row) => {
+                const expr = inList(row.n, [1, 2])
+                holeIn((expr as { in: [unknown, unknown[]] }).in[1], 0)
+                return expr
+            },
+            (row) => {
+                const expr = eq(row.n, 1)
+                holeIn((expr as { eq: unknown[] }).eq, 1)
+                return expr
+            },
+        ]
+        for (const read of cases) {
+            expect(() => things({ read })).toThrow(/collection "things": the read rule has a part that is not an expression/)
+        }
+    })
+
     it('refuses a json field in inList, naming the collection and rule', () => {
         expect(() => things({ delete: (row) => inList(row.data, [1]) })).toThrow(/collection "things": the delete rule compares the json field "data" with "in"/)
     })
@@ -661,6 +706,15 @@ describe('exists', () => {
         expect(() => withMembers((note) => exists(members, (m) => eq(m.role, note.data)))).toThrow(
             /collection "notes": the read rule compares the json field "data" with "eq"/
         )
+    })
+
+    it('refuses a hole that a changed exists puts in its pairs', () => {
+        const read = (note: AnyRow) => {
+            const expr = exists(members, (m) => and(eq(m.project, note.project), eq(m.user, user.id)))
+            delete (expr as { exists: { where: unknown[] } }).exists.where[0]
+            return expr
+        }
+        expect(() => withMembers(read)).toThrow(/collection "notes": the read rule has a part that is not an expression/)
     })
 })
 

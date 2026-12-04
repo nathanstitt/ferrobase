@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import type { Expr, Scalar } from '../src/protocol.ts'
 import type { RuleExpr } from '../src/schema.ts'
-import { ruleToWire, toWire } from '../src/wire.ts'
+import { type Condition, ruleToWire, toWire } from '../src/wire.ts'
 
 interface Vector {
     name: string
@@ -270,5 +270,188 @@ describe('ruleToWire', () => {
 
     it('toWire refuses an exists', () => {
         expect(() => toWire(members([[{ other: 'a' }, { value: 1 }]]) as Expr)).toThrow(new Error(NOT_VALID))
+    })
+})
+
+describe('holes in a list of the tree', () => {
+    const done: Expr = { value: 'done' }
+    const cond: Expr = { eq: [field('a'), value(1)] }
+    // Each list has a hole at the start, in the middle or at the end; `new Array(2)` has only holes.
+    const sparse = (items: unknown[], at: number): unknown[] => {
+        const list = [...items]
+        list.splice(at, 0, 'x')
+        delete list[at]
+        return list
+    }
+
+    it('refuses a hole in an in list', () => {
+        for (const list of [sparse([done], 0), sparse([done, done], 1), sparse([done], 1), new Array(2)]) {
+            for (const tree of [{ in: [field('state'), list] }, { not: { in: [field('state'), list] } }]) {
+                expect(() => toWire(tree as Expr)).toThrow(new Error(NOT_VALID))
+                expect(() => ruleToWire(tree as RuleExpr)).toThrow(new Error(NOT_VALID))
+            }
+        }
+    })
+
+    it('refuses a hole in an and or an or', () => {
+        for (const list of [sparse([cond], 0), sparse([cond, cond], 1), sparse([cond], 1), new Array(1), new Array(2)]) {
+            for (const tree of [{ and: list }, { or: list }]) {
+                expect(() => toWire(tree as Expr)).toThrow(new Error(NOT_VALID))
+                expect(() => ruleToWire(tree as RuleExpr)).toThrow(new Error(NOT_VALID))
+            }
+        }
+    })
+
+    it('refuses a hole in a comparison, in the pairs of an exists and in a pair', () => {
+        expect(() => toWire({ eq: sparse([field('a')], 1) } as Expr)).toThrow(new Error(NOT_VALID))
+        expect(() => toWire({ eq: new Array(2) } as Expr)).toThrow(new Error(NOT_VALID))
+        expect(() => toWire({ in: sparse([[done]], 0) } as Expr)).toThrow(new Error(NOT_VALID))
+        const pair = [{ other: 'user' }, { user: 'id' }]
+        for (const where of [sparse([pair], 0), sparse([pair, [{ other: 'a' }, { value: 1 }]], 1), sparse([pair], 1)]) {
+            expect(() => ruleToWire({ exists: { collection: 'members', where } } as RuleExpr)).toThrow(new Error(NOT_VALID))
+        }
+        for (const bad of [sparse([{ user: 'id' }], 0), sparse([{ other: 'user' }], 1), new Array(2)]) {
+            expect(() => ruleToWire({ exists: { collection: 'members', where: [bad] } } as RuleExpr)).toThrow(new Error(NOT_VALID))
+        }
+    })
+})
+
+describe('the limits of exists', () => {
+    const pairs = (count: number): [RuleExpr, RuleExpr][] => Array.from({ length: count }, (_, i) => [{ other: `f${i}` }, { value: i }])
+
+    it('takes 1 to 8 pairs', () => {
+        expect(() => ruleToWire({ exists: { collection: 'members', where: pairs(0) } })).toThrow(new Error('an exists takes 1 to 8 pairs'))
+        expect(() => ruleToWire({ exists: { collection: 'members', where: pairs(9) } })).toThrow(new Error('an exists takes 1 to 8 pairs'))
+        expect(Object.keys((ruleToWire({ exists: { collection: 'members', where: pairs(8) } }) as { _exists: { _on: object } })._exists._on)).toHaveLength(8)
+        expect(ruleToWire({ exists: { collection: 'members', where: pairs(1) } })).toEqual({ _exists: { _collection: 'members', _on: { f0: 0 } } })
+    })
+
+    it('refuses an empty collection name', () => {
+        expect(() => ruleToWire({ exists: { collection: '', where: pairs(1) } })).toThrow(new Error(NOT_VALID))
+    })
+})
+
+describe('random trees', () => {
+    // A seeded generator (mulberry32), so that a failure can be run again.
+    function random(seed: number): () => number {
+        let state = seed >>> 0
+        return () => {
+            state = (state + 0x6d2b79f5) >>> 0
+            let t = state
+            t = Math.imul(t ^ (t >>> 15), t | 1)
+            t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
+            return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+        }
+    }
+
+    function tree(next: () => number, depth: number): unknown {
+        const pick = <T>(items: readonly T[]): T => items[Math.floor(next() * items.length)] as T
+        const chance = (p: number) => next() < p
+        const junk = () =>
+            pick<unknown>([undefined, Number.NaN, Number.POSITIVE_INFINITY, null, 'a', 1, [], {}, { field: 'a', value: 1 }, { field: 'A' }, { user: 'name' }, () => 1, Symbol('s'), 10n, new Date(0), [[1]], { other: 'a' }])
+        const list = (make: () => unknown): unknown[] => {
+            const items = Array.from({ length: Math.floor(next() * 4) }, make)
+            if (chance(0.05)) {
+                delete items[Math.floor(next() * (items.length + 1))]
+            }
+            if (chance(0.03)) {
+                items.length += 1
+            }
+            return items
+        }
+        const literal = () => pick<unknown>([null, 'x', '_user', 0, -2, 1.5, 2 ** 53, true, false])
+        const side = () => {
+            if (chance(0.04)) {
+                return junk()
+            }
+            return pick([() => ({ field: pick(['a', 'owner', 'b_2']) }), () => ({ user: pick(['id', 'role']) }), () => ({ value: literal() })])()
+        }
+        if (chance(0.04)) {
+            return junk()
+        }
+        const kinds = depth <= 0 ? ['cmp', 'in'] : ['cmp', 'in', 'and', 'or', 'not', 'exists']
+        switch (pick(kinds)) {
+            case 'cmp':
+                return { [pick(['eq', 'ne', 'lt', 'lte', 'gt', 'gte'])]: chance(0.03) ? list(side) : [side(), side()] }
+            case 'in':
+                return { in: [chance(0.9) ? { field: 'state' } : side(), list(() => (chance(0.97) ? { value: literal() } : junk()))] }
+            case 'and':
+                return { and: list(() => tree(next, depth - 1)) }
+            case 'or':
+                return { or: list(() => tree(next, depth - 1)) }
+            case 'not':
+                return { not: tree(next, depth - 1) }
+            default:
+                return {
+                    exists: {
+                        collection: chance(0.95) ? 'members' : pick(['', 1]),
+                        where: list(() => (chance(0.95) ? [{ other: pick(['user', 'project', 'kind', 'rank']) }, side()] : junk())),
+                    },
+                }
+        }
+    }
+
+    /** The places where a null may stand: an item of `_in` / `_nin`, and a value of `_on`. */
+    function check(value: unknown, nullAllowed: boolean): void {
+        if (value === null) {
+            expect(nullAllowed).toBe(true)
+            return
+        }
+        switch (typeof value) {
+            case 'string':
+            case 'boolean':
+                return
+            case 'number':
+                expect(Number.isFinite(value)).toBe(true)
+                return
+            case 'object':
+                break
+            default:
+                throw new Error(`a value of type ${typeof value} in the result`)
+        }
+        if (Array.isArray(value)) {
+            for (let index = 0; index < value.length; index += 1) {
+                expect(index in value).toBe(true)
+                check(value[index], false)
+            }
+            return
+        }
+        expect(Object.getPrototypeOf(value)).toBe(Object.prototype)
+        expect(Object.getOwnPropertySymbols(value)).toEqual([])
+        for (const [key, item] of Object.entries(value)) {
+            if ((key === '_in' || key === '_nin') && Array.isArray(item)) {
+                for (const literal of item) {
+                    check(literal, true)
+                }
+            } else if (key === '_on' && typeof item === 'object' && item !== null) {
+                for (const operand of Object.values(item)) {
+                    check(operand, true)
+                }
+            } else {
+                check(item, false)
+            }
+        }
+    }
+
+    it('either throws or gives JSON with no hole, no undefined and no null outside a literal list or _on', () => {
+        const next = random(20261204)
+        let written = 0
+        for (let index = 0; index < 500; index += 1) {
+            const input = tree(next, 3)
+            for (const write of [toWire, ruleToWire] as ((tree: unknown) => Condition)[]) {
+                let result: Condition
+                try {
+                    result = write(input)
+                } catch (error) {
+                    expect(error).toBeInstanceOf(Error)
+                    continue
+                }
+                written += 1
+                expect(JSON.parse(JSON.stringify(result))).toStrictEqual(result)
+                check(result, false)
+            }
+        }
+        // The generator must make valid trees too, or the test proves nothing.
+        expect(written).toBeGreaterThan(150)
     })
 })

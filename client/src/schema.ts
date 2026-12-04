@@ -195,7 +195,8 @@ export function inList<V>(field: FieldRef<'ordered' | 'equality', V>, values: re
     if (values.length > IN_LIST_LIMIT) {
         throw new Error(`${inRule('inList')}the list has ${values.length} literals; at most ${IN_LIST_LIMIT} are allowed`)
     }
-    const list = values.map((value: unknown): RuleExpr => {
+    // `Array.from`, not `.map`: `.map` skips a hole, which JSON would write as null.
+    const list = Array.from(values, (value: unknown): RuleExpr => {
         if (!isLiteral(value)) {
             throw new Error(`${inRule('inList')}a literal must be a string, a finite number, a boolean or null; got ${describeValue(value)}`)
         }
@@ -499,7 +500,15 @@ function finishRule(walk: RuleWalk, expr: RuleExpr): RuleExpr {
     const fail = (problem: string): never => {
         throw new Error(`collection "${walk.collection}": the ${walk.rule} rule ${problem}`)
     }
+    // A made expression is not frozen, so a list of it can have a hole: `Array.from` sees it as undefined.
+    if (typeof expr !== 'object' || expr === null) {
+        return fail('has a part that is not an expression')
+    }
+    const each = (list: readonly RuleExpr[]) => Array.from(list, (item) => finishRule(walk, item))
     const checkField = (item: RuleExpr, operator: string) => {
+        if (typeof item !== 'object' || item === null) {
+            fail('has a part that is not an expression')
+        }
         if ('field' in item) {
             const type = walk.fields[item.field]?.type
             if (type === 'json') {
@@ -525,10 +534,10 @@ function finishRule(walk: RuleWalk, expr: RuleExpr): RuleExpr {
         return fail(`uses the field "${expr.other}" of the other collection of an exists outside that exists`)
     }
     if ('and' in expr) {
-        return { and: expr.and.map((item) => finishRule(walk, item)) }
+        return { and: each(expr.and) }
     }
     if ('or' in expr) {
-        return { or: expr.or.map((item) => finishRule(walk, item)) }
+        return { or: each(expr.or) }
     }
     if ('not' in expr) {
         return { not: finishRule(walk, expr.not) }
@@ -536,7 +545,7 @@ function finishRule(walk: RuleWalk, expr: RuleExpr): RuleExpr {
     if ('in' in expr) {
         const [field, list] = expr.in
         checkField(field, 'in')
-        return { in: [finishRule(walk, field), list.map((item) => finishRule(walk, item))] }
+        return { in: [finishRule(walk, field), each(list)] }
     }
     if ('exists' in expr) {
         if (walk.fieldRule) {
@@ -549,7 +558,14 @@ function finishRule(walk: RuleWalk, expr: RuleExpr): RuleExpr {
         if (name === undefined || otherFields === undefined) {
             return fail('uses exists on a collection that is not in this schema and is not a core collection')
         }
-        const where = expr.exists.where.map(([other, value]): [RuleExpr, RuleExpr] => {
+        const where = Array.from(expr.exists.where, (pair): [RuleExpr, RuleExpr] => {
+            if (!Array.isArray(pair)) {
+                return fail('has a part that is not an expression')
+            }
+            const [other, value] = Array.from(pair)
+            if (typeof other !== 'object' || other === null || value === undefined) {
+                return fail('has a part that is not an expression')
+            }
             const otherName = 'other' in other ? other.other : ''
             if (otherFields[otherName]?.compiled.type === 'json') {
                 fail(`compares the json field "${otherName}" of the other collection with "eq" in exists; a json field cannot be compared`)
@@ -560,10 +576,11 @@ function finishRule(walk: RuleWalk, expr: RuleExpr): RuleExpr {
         return { exists: { collection: name, where } }
     }
     const [operator, operands] = Object.entries(expr)[0] as [string, [RuleExpr, RuleExpr]]
-    for (const item of operands) {
+    const sides = Array.from(operands)
+    for (const item of sides) {
         checkField(item, operator)
     }
-    return { [operator]: operands.map((item) => finishRule(walk, item)) } as RuleExpr
+    return { [operator]: sides.map((item) => finishRule(walk, item)) } as RuleExpr
 }
 
 function compileRule(scope: RuleScope, rule: string, fn: ((row: never) => unknown) | undefined, fieldRule: boolean): RuleExpr | null {

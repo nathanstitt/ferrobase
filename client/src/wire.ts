@@ -5,6 +5,17 @@
 //
 // The schema is compiled in QuickJS, so this module is pure ES2023: no Node API, and only type imports.
 // An error message never holds a literal of the tree.
+//
+// The result is JSON by construction, on every path:
+// - Each list of the tree is read through `listOf`, which gives a dense copy: a hole is `undefined`, and
+//   `undefined` is not a node or a literal, so it is refused. (`.map` keeps a hole, and JSON.stringify
+//   writes a hole as `null`: a hole in an `_in` list would add "or null" to a rule.)
+// - Each value put in the result is text checked by `typeof`, a boolean of `_is_null`, a literal that
+//   `isLiteral` accepts (text, a boolean, a finite number or null), or a plain object or array that this
+//   module builds from those. Keys are operators of this module or names that match FIELD_NAME, so no key
+//   is `__proto__`.
+// - A null literal is written only as an item of `_in` / `_nin` or as a value of `_on`: a null beside
+//   a comparison operator becomes `_is_null`.
 
 import type { Expr, Scalar } from './protocol.ts'
 import type { RuleExpr } from './schema.ts'
@@ -40,6 +51,14 @@ export function toWire(expr: Expr): Condition {
 /** The canonical form of a rule: `toWire`, and `exists` with its `{ other }` pairs as `_exists`. */
 export function ruleToWire(rule: RuleExpr): Condition {
     return writeCondition(rule, true)
+}
+
+/** A dense copy of a list of the tree; an error for anything that is not an array. */
+function listOf(value: unknown): unknown[] {
+    if (!Array.isArray(value)) {
+        throw new Error(NOT_VALID)
+    }
+    return Array.from(value)
 }
 
 /** The one key of a node and its value; an error for anything that is not an object with one key. */
@@ -82,10 +101,7 @@ function writeCondition(node: unknown, rule: boolean): Condition {
 }
 
 function writeList(body: unknown, rule: boolean, operator: '_and' | '_or'): Condition {
-    if (!Array.isArray(body)) {
-        throw new Error(NOT_VALID)
-    }
-    const parts = body.map((part) => writeCondition(part, rule))
+    const parts = listOf(body).map((part) => writeCondition(part, rule))
     if (operator === '_and' && parts.length === 0) {
         return {}
     }
@@ -101,15 +117,15 @@ function writeNot(body: unknown, rule: boolean): Condition {
 }
 
 function writeIn(body: unknown, operator: '_in' | '_nin'): Condition {
-    if (!Array.isArray(body) || body.length !== 2) {
+    const [left, list, ...rest] = listOf(body)
+    if (rest.length !== 0) {
         throw new Error(NOT_VALID)
     }
-    const [left, list] = body
     const side = sideOf(left)
-    if (side.kind !== 'field' || !Array.isArray(list)) {
+    if (side.kind !== 'field') {
         throw new Error(NOT_VALID)
     }
-    const literals = list.map((item) => {
+    const literals = listOf(list).map((item) => {
         const literal = sideOf(item)
         if (literal.kind !== 'value') {
             throw new Error(NOT_VALID)
@@ -121,11 +137,12 @@ function writeIn(body: unknown, operator: '_in' | '_nin'): Condition {
 
 /** A comparison: the field goes left, else the user value; `turned` is the operator when the sides swap. */
 function writeComparison(body: unknown, operator: string, turned: string): Condition {
-    if (!Array.isArray(body) || body.length !== 2) {
+    const sides = listOf(body)
+    if (sides.length !== 2) {
         throw new Error(NOT_VALID)
     }
-    const a = sideOf(body[0])
-    const b = sideOf(body[1])
+    const a = sideOf(sides[0])
+    const b = sideOf(sides[1])
     if (a.kind === 'value' && b.kind === 'value') {
         throw new Error(TWO_LITERALS)
     }
@@ -196,8 +213,9 @@ function isLiteral(value: unknown): value is Scalar {
 function writeExists(body: unknown): Condition {
     const { collection, where } = existsParts(body)
     const on: Record<string, unknown> = {}
-    for (const pair of where) {
-        if (!Array.isArray(pair) || pair.length !== 2) {
+    for (const item of where) {
+        const pair = listOf(item)
+        if (pair.length !== 2) {
             throw new Error(NOT_VALID)
         }
         const name = otherName(pair[0])
@@ -209,14 +227,21 @@ function writeExists(body: unknown): Condition {
     return { _exists: { _collection: collection, _on: on } }
 }
 
-/** The body of `exists`: an object with exactly `collection` (text) and `where` (a list). */
+/** The most pairs that one `exists` can have (`MAX_PAIRS` of the server). */
+const MAX_PAIRS = 8
+
+/** The body of `exists`: an object with exactly `collection` (text, not empty) and `where` (1 to 8 pairs). */
 function existsParts(body: unknown): { collection: string; where: unknown[] } {
     if (typeof body !== 'object' || body === null || Array.isArray(body) || Object.keys(body).length !== 2) {
         throw new Error(NOT_VALID)
     }
-    const { collection, where } = body as Record<string, unknown>
-    if (typeof collection !== 'string' || !Array.isArray(where)) {
+    const { collection, where: list } = body as Record<string, unknown>
+    if (typeof collection !== 'string' || collection === '') {
         throw new Error(NOT_VALID)
+    }
+    const where = listOf(list)
+    if (where.length < 1 || where.length > MAX_PAIRS) {
+        throw new Error(`an exists takes 1 to ${MAX_PAIRS} pairs`)
     }
     return { collection, where }
 }
