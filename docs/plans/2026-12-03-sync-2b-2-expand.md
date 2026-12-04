@@ -61,6 +61,7 @@ Each later task builds on the earlier one's result; it adds and does not rename.
 |---|---|---|
 | 2, 3, 4, 5, 6 | `ExpandPlan`, `ExpandNode`, `Link`, `ExpandError`, `Schema::expand_plan` | 2 defines them; the rest use them as they are |
 | 3, 4, 5, 6 | `query_expanded`, `query_children`, `ExpandedSnapshot`, `NodeRows`, `Children` | 3 defines them; 4 and 5 call them; 6 uses `query_expanded` as the fresh evaluation |
+| 2, 3, 4, 5, 6 | the test schemas of back-relations | each child field that a test expands through a back-relation is the first column of a declared index (`expand_plan` refuses it otherwise: spec section 6.2) |
 | 2, 3 | `crates/ferrobase-data/src/expand.rs` | 2: paths, plan, errors, constants. 3: the queries' row types |
 | 2, 3 | `crates/ferrobase-data/src/database.rs` | 2: `QueryError::InvalidExpand`. 3: `query_expanded`, `query_children` |
 | 4, 5 | `crates/ferrobase-sync/src/server.rs`: `Subscription`, `answer_sub`, `finish_sub`, `on_commit` | 4: the plan in `subscribe`, the snapshot with `expanded`, `Subscription.expansion` built from it, `since` ignored. 5: `Expansion::follow` called from `on_commit`, the frame order |
@@ -127,9 +128,14 @@ impl ExpandPlan {
 #[derive(Debug, thiserror::Error)] #[non_exhaustive]
 pub enum ExpandError {
     NoPaths, TooManyPaths { limit: usize }, EmptySegment { path: String }, TooDeep { path: String, limit: usize },
+    UnknownRoot { collection: CollectionName },
     UnknownSegment { path: String, segment: String }, NotARelation { path: String, segment: String },
     WrongTarget { path: String, segment: String }, OtherPackage { path: String, segment: String },
+    /// A segment that names more than one relation (a forward field and a back split, or two splits at `_via_`).
+    AmbiguousSegment { path: String, segment: String },
     HiddenLink { path: String, field: String },
+    /// A back-relation over a field that is the first column of no index of the child collection (fact X7).
+    UnindexedLink { path: String, collection: CollectionName, field: String },
 }
 // ferrobase-data::schema
 impl Schema { pub fn expand_plan(&self, root: &CollectionName, paths: &[String]) -> Result<ExpandPlan, ExpandError>; }
@@ -137,9 +143,9 @@ impl Schema { pub fn expand_plan(&self, root: &CollectionName, paths: &[String])
 QueryError::InvalidExpand(ExpandError)      // code "invalid_expand"
 ```
 
-The rules are spec section 6.2 exactly (the split of a back-relation segment at the last `_via_`; package scope; no link field with a read rule; prefixes added and repeats removed).
+The rules are spec section 6.2 exactly (the split of a back-relation segment at the last `_via_`, and a segment that names more than one relation is refused; package scope; no link field with a read rule; a back field must be the first column of an index; prefixes added and repeats merged, not refused).
 
-- [ ] **Step 1: Tests (`expand_paths.rs`).** The bullet "Paths" of spec section 12, and: `link_fields` of the root and of a node; a forward relation to core `users` from a package; a self relation (`parent` of a tree) to depth 3; a back-relation and a forward segment with the same target in one plan are two nodes.
+- [ ] **Step 1: Tests (`expand_paths.rs`).** The bullet "Paths" of spec section 12, and: `link_fields` of the root and of a node; a forward relation to core `users` from a package; a self relation (`parent` of a tree) to depth 3; a back-relation and a forward segment with the same target in one plan are two nodes; a back-relation over a field with no index is refused, and over the first column of a unique index and of a multi-column index it is allowed (over the second column it is refused); an ambiguous segment (`a_via_b_via_c`) is refused.
 - [ ] **Step 2:** See them fail; implement. All checks. Commit: `feat(data): expand paths and the expand plan from the schema's relations`.
 
 ---
@@ -280,9 +286,10 @@ export interface RelationSpec<T extends string> { readonly [relationTarget]: T }
 export function relation<const T extends string, O extends FieldOptions<string> & { onDelete?: OnDelete } = {}>(
     target: T, options?: O
 ): FieldSpec<string, IsRequired<O>, HasDefault<O>, 'equality'> & RelationSpec<T>
-// CollectionHandle gains two phantom types (no runtime value): its name and its schema's definitions
+// CollectionHandle gains two phantom type parameters (no runtime value): its name N and its schema's definitions S
 export interface CollectionHandle<F extends FieldMap = FieldMap, H extends PropertyKey = PropertyKey, N extends string = string, S = unknown> { ...; readonly [nameType]: N; readonly [schemaType]: S }
-export type ExpandPath<C extends CollectionHandle>    // spec section 7.6, "Types": forward and back segments, joined with '.', depth 3; no link field with a read rule
+// ExpandPath is NON-RECURSIVE (fact X6; a recursive alias fails with TS2589): Graph<S> once for each schema, then Depth1<G>, Depth2<G> (uses Depth1), Depth3<G> (uses Depth2); ExpandPath<C> = Depth3<Graph<S>>[N]
+export type ExpandPath<C extends CollectionHandle>    // spec section 7.6, "Types": forward and back segments, joined with '.', depth 3; no link field with a read rule; a back segment tests `[Target] extends [never]` first
 ```
 
 `defineSchema` gives each handle its name and the definitions; the compiled output and the runtime objects do not change. `index.ts` exports `ExpandPath`. Every existing type test passes unchanged.
@@ -347,7 +354,7 @@ export function createFerrobaseCollection<C extends CollectionHandle>(options: F
 
 The behaviour is spec section 7.1 to 7.5 (without covered loads, which are Task 9): registration (a second registration of one address throws); `unregistered_collection` before any `sub`; the view of `fetchRelations` (fact X3); the demand key with the expand list; filing a snapshot's nodes deepest first, then the root (or the order of fact X5); `change` with `path` and `cap` to the node's holder and mirror; release of the node holders and the hold at `end`; a snapshot after a reconnect applied as a diff to every holder.
 
-- [ ] **Step 1: Unit tests.** `expandNodes` gives the server's order; the mirror's keys, parents and capped sets after a snapshot and after each kind of frame; holders: a row held by two nodes and by an own subset leaves the target only when the last lets go; `unregistered_collection`; a second registration throws; the demand key includes the expand list; a `sub` with `expand` never carries `since` after a resumed `ready`; `fetchRelations` returns one cached view per path set and the view's loads send the paths.
+- [ ] **Step 1: Unit tests.** `expandNodes` gives the server's order; the mirror's keys, parents and capped sets after a snapshot and after each kind of frame; holders: a row held by two nodes and by an own subset leaves the target only when the last lets go; `unregistered_collection`; a second registration throws; the demand key includes the expand list; a `sub` with `expand` never carries `since` after a resumed `ready`; `fetchRelations` returns one cached view per path set and the view's loads send the paths, also the first load of an unordered query, which runs inside `subscribeChanges` before the subscription is in the `WeakMap` (fact X3: the adapter keeps the "view that is subscribing now" beside the `WeakMap` and a load whose subscription is not in the map uses it).
 - [ ] **Step 2: Real-server tests (`expand.test.ts`).** The bullet "Client (vitest, real server)" of spec section 12 for filing: the two queries of spec section 7.6 show the related rows; changes on another connection (a link change, a target change, a child insert and delete) show; a reconnect snapshot gives no moment without a held row (recorded through the collections' change events). The socket count of `sub` frames is recorded here and asserted in Task 9.
 - [ ] **Step 3:** See them fail; implement. All checks, including e2e. Commit: `feat(client): expanded rows filed into their own collections under holders`.
 
@@ -388,7 +395,7 @@ Spec section 7.4: a covered load sends no `sub`, takes one reference on the cove
 
 **Interfaces:**
 - Consumes: `createFerrobaseCollection`, `alwaysFetchRelations` (Task 8); covered loads (Task 9).
-- Produces: spec section 9, expand: the `authors` collection, the field `notes.author`, the "Your name" field (`testID="author-name"`, a save button `testID="author-save"`), each list row's author text `testID="note-author-<id>"`.
+- Produces: spec section 9, expand: the `authors` collection, the field `notes.author`, the "Your name" field (`testID="author-name"`, a save button `testID="author-save"`), each list row's author text `testID="note-author-<id>"`. The example reads authors with a `left` join (never an `inner` join: fact X1).
 
 - [ ] **Step 1: Schema and migration.** Add `authors` and `notes.author` as spec section 9 says; run `./target/release/ferrobase migrate generate --app example` and commit its file; `migrate check --app example` passes.
 - [ ] **Step 2: Browser test (`expand.spec.ts`).** Spec section 9, expand. The test waits for each page's list to show the server's notes before it reads anything; it reads Alice's WebSocket frames through `page.on('websocket')` and asserts no `sub` with `"collection":"notes/authors"`; no console error.
@@ -405,7 +412,7 @@ Spec section 7.4: a covered load sends no `sub`, takes one reference on the cove
 - Consumes: the built result and the task reports.
 - Produces: documents that agree with the code.
 
-- [ ] **Step 1: README.** A section "Expand": `createFerrobaseCollection`, `alwaysFetchRelations`, `fetchRelations`, the path rules (forward, `<child>_via_<field>`, depth 3, the package scope, no link field with a read rule), the two queries of spec section 7.6, covered loads, the cap and "complete", the limits and error codes, the snapshot on reconnect; protocol version 3 in "Sync protocol".
+- [ ] **Step 1: README.** A section "Expand": `createFerrobaseCollection`, `alwaysFetchRelations`, `fetchRelations`, the path rules (forward, `<child>_via_<field>`, depth 3, the package scope, no link field with a read rule), the two queries of spec section 7.6 (a `left` join or an include; an `inner` join can make a plain subscription that loads the whole target, fact X1), the index that a back-relation needs on the child's relation field (`invalid_expand` otherwise), covered loads, the cap and "complete", the limits and error codes, the snapshot on reconnect; protocol version 3 in "Sync protocol".
 - [ ] **Step 2: The overall design.** Section 5, "Queries": the expand sentence says "built (part 2b-2)", with the server-computed expansion and the snapshot on reconnect. Section 5, "Reconnect": a `sub` with `expand` takes a snapshot. Section 12: the 2b row is marked built. Change nothing else.
 - [ ] **Step 3: The 2b spec.** `Status: built`; a section "Changes made during the build (2b-2)" with each ruling of the build that changed the expand design.
 - [ ] **Step 4:** All checks. Commit: `docs: expand of part 2b-2`.
