@@ -423,6 +423,14 @@ describe('ferrobaseAggregate on a fake socket', () => {
         expect(collection.toArray.map(plain)).toEqual([{ key: '["bob"]', owner: 'bob', notes: 2, last: 'y' }])
     })
 
+    it('an aggregate collection on a closed connection fails at once with offline, not loading for ever', async () => {
+        const { connection } = openFake()
+        connection.close()
+        const collection = createCollection(ferrobaseAggregate({ connection, package: 'notes', collection: schema.notes, measures: [{ fn: 'count', as: 'all' }] }))
+        await expect(collection.preload()).rejects.toSatisfy((error: unknown) => error instanceof FerrobaseError && error.code === 'offline')
+        expect(collection.status).toBe('error')
+    })
+
     it('a group that does not fit the aggregate fails the collection before it is ready', async () => {
         const { socket, collection, preloaded } = byOwner()
         const rejected = expect(preloaded).rejects.toSatisfy((error: unknown) => error instanceof FerrobaseError && error.code === 'invalid_message')

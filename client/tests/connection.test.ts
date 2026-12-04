@@ -832,6 +832,23 @@ describe('aggregate on a fake socket', () => {
         expect(reports).toEqual([])
     })
 
+    it('aggregate and subscribe after close() fail at once with offline, as a write does, and send nothing', async () => {
+        const { connection, socket } = openFake()
+        socket(0).fireOpen()
+        socket(0).receive(ready(0, SESSION))
+        connection.close()
+        socket(0).fireClose()
+        const { handlers, seen } = record()
+        connection.aggregate('notes/notes', QUERY, handlers)
+        expect(seen.errors.map((error) => [error.code, error.message])).toEqual([['offline', 'The connection is closed']])
+        const subErrors: FerrobaseError[] = []
+        connection.subscribe('notes/notes', { where: null }, { onSnapshot: () => {}, onDelta: () => {}, onInsert: () => {}, onUpdate: () => {}, onDelete: () => {}, onError: (error) => subErrors.push(error) })
+        expect(subErrors.map((error) => error.code)).toEqual(['offline'])
+        await expect(connection.write([{ op: 'delete', collection: 'notes/notes', id: 'n1' }])).rejects.toMatchObject({ code: 'offline', message: 'The connection is closed' })
+        vi.advanceTimersByTime(60_000)
+        expect(socket(0).frames().filter((frame) => frame.t === 'agg' || frame.t === 'sub')).toEqual([])
+    })
+
     it('routes aggSnapshot, aggChange and an error to the handlers of the aggregate with that id only', () => {
         const { connection, socket } = openFake()
         const one = record()

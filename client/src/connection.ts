@@ -110,7 +110,11 @@ export interface WriteOptions {
 const NO_JSON_FIELDS: ReadonlySet<string> = new Set()
 
 export interface Connection {
-    /** Subscribes to the rows of a collection that `query` selects; the result ends the subscription. */
+    /**
+     * Subscribes to the rows of a collection that `query` selects; the result ends the subscription. On a connection
+     * that is closed for good (`close()`, or a refusal of the server) it fails at once: `onError` gets the error
+     * (`offline` after `close()`), and nothing is sent. The same holds for `aggregate`.
+     */
     subscribe(collection: string, query: SubscriptionQuery, handlers: SubscriptionHandlers): () => void
     /**
      * Starts a live aggregate of a collection (protocol 2); the result ends it and tells the server (`unsub`). The `agg`
@@ -1218,7 +1222,9 @@ export function connect(options: ConnectOptions): Connection {
 
     return {
         subscribe(collection, query, handlers) {
-            const failure = permanentFailure
+            // Closed for good (by the server's refusal, or by the app): no socket will ever carry it. It fails at
+            // once, as a write does, so that a load does not wait for ever.
+            const failure = permanentFailure ?? (stopped ? new FerrobaseError('offline', 'The connection is closed') : null)
             if (failure) {
                 const onError = handlers.onError
                 if (onError) {
@@ -1251,7 +1257,9 @@ export function connect(options: ConnectOptions): Connection {
         },
 
         aggregate(collection, query, handlers) {
-            const failure = permanentFailure
+            // Closed for good (by the server's refusal, or by the app): no socket will ever carry it. It fails at
+            // once, as a write does, so that a load does not wait for ever.
+            const failure = permanentFailure ?? (stopped ? new FerrobaseError('offline', 'The connection is closed') : null)
             if (failure) {
                 const onError = handlers.onError
                 if (onError) {
