@@ -6,7 +6,7 @@ use ferrobase_sync::test_support::{Client, TestServer, start, start_with_commit_
 use serde_json::{Value, json};
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 2,
+    "formatVersion": 3,
     "collections": {
         "notes": {
             "fields": {
@@ -16,21 +16,26 @@ const SCHEMA: &str = r#"{
             },
             "indexes": [],
             "rules": {
-                "read": { "or": [{ "eq": [{ "field": "private" }, { "value": false }] }, { "eq": [{ "field": "owner" }, { "user": "id" }] }] },
-                "create": { "eq": [{ "field": "owner" }, { "user": "id" }] },
-                "update": { "eq": [{ "field": "owner" }, { "user": "id" }] },
-                "delete": { "eq": [{ "field": "owner" }, { "user": "id" }] }
+                "read": { "_or": [{ "private": { "_eq": false } }, { "owner": { "_eq": { "_user": "id" } } }] },
+                "create": { "owner": { "_eq": { "_user": "id" } } },
+                "update": { "owner": { "_eq": { "_user": "id" } } },
+                "delete": { "owner": { "_eq": { "_user": "id" } } }
             }
         },
         "docs": {
             "fields": { "data": { "type": "json", "required": false } },
             "indexes": [],
-            "rules": { "read": { "eq": [{ "field": "id" }, { "field": "id" }] }, "create": { "and": [] }, "update": null, "delete": null }
+            "rules": { "read": { "id": { "_eq": { "_field": "id" } } }, "create": {}, "update": null, "delete": null }
         },
         "secrets": {
             "fields": { "text": { "type": "text", "required": true } },
             "indexes": [],
-            "rules": { "read": { "eq": [{ "user": "role" }, { "value": "admin" }] }, "create": { "and": [] }, "update": null, "delete": null }
+            "rules": { "read": { "_user": { "role": { "_eq": "admin" } } }, "create": {}, "update": null, "delete": null }
+        },
+        "numbers": {
+            "fields": { "a": { "type": "int", "required": false }, "b": { "type": "int", "required": false } },
+            "indexes": [],
+            "rules": { "read": {}, "create": {}, "update": null, "delete": null }
         }
     }
 }"#;
@@ -59,7 +64,7 @@ async fn a_message_before_hello_gets_not_ready() {
     client.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes"})).await;
     let error = client.next().await;
     assert_eq!((error["t"].as_str(), error["code"].as_str()), (Some("error"), Some("not_ready")), "{error}");
-    client.send(json!({"t": "hello", "protocol": 1, "userId": test_id("alice")})).await;
+    client.send(json!({"t": "hello", "protocol": 3, "userId": test_id("alice")})).await;
     assert_eq!(client.next().await["t"], "ready");
 }
 
@@ -129,7 +134,7 @@ async fn a_filter_limits_a_subscription() {
     let server = serve().await;
     let mut alice = Client::connect(server.port, &test_id("alice")).await;
     let mut bob = Client::connect(server.port, &test_id("bob")).await;
-    subscribe(&mut bob, "s1", json!({"eq": [{"field": "title"}, {"value": "a"}]})).await;
+    subscribe(&mut bob, "s1", json!({"title": {"_eq": "a"}})).await;
     alice.write("w1", insert(&test_id("n1"), "a", &test_id("alice"), false)).await;
     alice.write("w2", insert(&test_id("n2"), "b", &test_id("alice"), false)).await;
     let change = bob.next().await;
@@ -164,12 +169,12 @@ async fn bad_messages_get_an_error_and_the_connection_stays_open() {
     client.send(json!({"t": "sub", "id": "s1b", "collection": "Not/An/Address"})).await;
     let unparsed = client.next().await;
     assert_eq!((unparsed["code"].clone(), unparsed["id"].clone()), (json!("unknown_collection"), json!("s1b")), "{unparsed}");
-    client.send(json!({"t": "sub", "id": "s2", "collection": "notes/notes", "where": {"eq": [{"field": "owner"}, {"user": "id"}]}})).await;
+    client.send(json!({"t": "sub", "id": "s2", "collection": "notes/notes", "where": {"owner": {"_eq": {"_user": "id"}}}})).await;
     let with_user = client.next().await;
     assert_eq!((with_user["code"].clone(), with_user["id"].clone()), (json!("invalid_expression"), json!("s2")), "{with_user}");
-    client.send(json!({"t": "sub", "id": "s3", "collection": "notes/notes", "where": {"eq": [{"field": "nope"}, {"value": 1}]}})).await;
+    client.send(json!({"t": "sub", "id": "s3", "collection": "notes/notes", "where": {"nope": {"_eq": 1}}})).await;
     assert_eq!(client.next().await["code"], "invalid_expression");
-    client.send(json!({"t": "hello", "protocol": 1, "userId": test_id("alice")})).await;
+    client.send(json!({"t": "hello", "protocol": 3, "userId": test_id("alice")})).await;
     assert_eq!(client.next().await["code"], "invalid_message");
     assert_eq!(subscribe(&mut client, "s4", Value::Null).await["t"], "snapshot");
 }
@@ -209,10 +214,10 @@ async fn a_write_with_a_bad_row_value_or_a_bad_shape_gets_a_write_result_with_it
 async fn a_frame_with_an_unknown_key_gets_invalid_message_with_its_id() {
     let server = serve().await;
     let mut client = Client::connect_raw(server.port).await;
-    client.send(json!({"t": "hello", "protocol": 1, "userId": test_id("alice"), "token": "x"})).await;
+    client.send(json!({"t": "hello", "protocol": 3, "userId": test_id("alice"), "token": "x"})).await;
     let error = client.next().await;
     assert_eq!((error["t"].as_str(), error["code"].as_str(), error.get("id")), (Some("error"), Some("invalid_message"), None), "{error}");
-    client.send(json!({"t": "hello", "protocol": 1, "userId": test_id("alice")})).await;
+    client.send(json!({"t": "hello", "protocol": 3, "userId": test_id("alice")})).await;
     assert_eq!(client.next().await["t"], "ready");
 
     client.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null, "offset": 5})).await;
@@ -341,8 +346,7 @@ async fn commits_that_wait_behind_a_slow_snapshot_are_not_sent_twice() {
             }
         });
         bob.send(json!({"t": "sub", "id": "a", "collection": "notes/notes"})).await;
-        bob.send(json!({"t": "sub", "id": "b", "collection": "notes/notes", "where": {"eq": [{"field": "title"}, {"value": title}]}}))
-            .await;
+        bob.send(json!({"t": "sub", "id": "b", "collection": "notes/notes", "where": {"title": {"_eq": title}}})).await;
         let (returned, last) = writes.await.unwrap();
         alice = returned;
         let mut ids: Vec<String> = Vec::new();
@@ -493,9 +497,7 @@ async fn a_write_to_an_address_that_does_not_parse_is_unknown_collection_and_sto
 async fn a_filter_that_names_a_json_field_is_an_invalid_expression() {
     let server = serve().await;
     let mut client = Client::connect(server.port, &test_id("alice")).await;
-    client
-        .send(json!({"t": "sub", "id": "s1", "collection": "notes/docs", "where": {"not": {"eq": [{"field": "data"}, {"value": 1}]}}}))
-        .await;
+    client.send(json!({"t": "sub", "id": "s1", "collection": "notes/docs", "where": {"_not": {"data": {"_eq": 1}}}})).await;
     let refused = client.next().await;
     assert_eq!((refused["code"].clone(), refused["id"].clone()), (json!("invalid_expression"), json!("s1")), "{refused}");
     assert!(refused["message"].as_str().unwrap().contains("data"), "{refused}");
@@ -618,12 +620,12 @@ async fn a_json_value_keeps_its_key_order_and_the_number_text_inside_it() {
 
 /// `kids` hides a private kid from all but its owner. No child can be updated or deleted directly.
 const RELATIONS: &str = r#"{
-    "formatVersion": 2,
+    "formatVersion": 3,
     "collections": {
         "parents": {
             "fields": {},
             "indexes": [],
-            "rules": { "read": { "and": [] }, "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] } }
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
         },
         "kids": {
             "fields": {
@@ -633,14 +635,14 @@ const RELATIONS: &str = r#"{
             },
             "indexes": [],
             "rules": {
-                "read": { "or": [{ "eq": [{ "field": "private" }, { "value": false }] }, { "eq": [{ "field": "owner" }, { "user": "id" }] }] },
-                "create": { "and": [] }, "update": null, "delete": null
+                "read": { "_or": [{ "private": { "_eq": false } }, { "owner": { "_eq": { "_user": "id" } } }] },
+                "create": {}, "update": null, "delete": null
             }
         },
         "toys": {
             "fields": { "parent": { "type": "relation", "target": "parents", "onDelete": "setNull", "required": false } },
             "indexes": [],
-            "rules": { "read": { "and": [] }, "create": { "and": [] }, "update": null, "delete": null }
+            "rules": { "read": {}, "create": {}, "update": null, "delete": null }
         },
         "flags": {
             "fields": {
@@ -648,7 +650,7 @@ const RELATIONS: &str = r#"{
                 "done": { "type": "bool", "required": false }
             },
             "indexes": [],
-            "rules": { "read": { "and": [] }, "create": { "and": [] }, "update": null, "delete": null }
+            "rules": { "read": {}, "create": {}, "update": null, "delete": null }
         }
     }
 }"#;
@@ -740,7 +742,7 @@ async fn a_set_null_child_is_an_update_with_the_raised_version_or_a_delete_where
     .await;
     assert_eq!(bob.next().await, json!({"t": "commit", "seq": setup}));
     subscribe_to(&mut bob, "all", "toys", Value::Null).await;
-    let under_p1 = subscribe_to(&mut bob, "p1", "toys", json!({"eq": [{"field": "parent"}, {"value": test_id("p1")}]})).await;
+    let under_p1 = subscribe_to(&mut bob, "p1", "toys", json!({"parent": {"_eq": test_id("p1")}})).await;
     assert_eq!(under_p1["rows"][0]["id"], test_id("y1"));
 
     let seq = write_ok(&mut alice, "w2", delete_parent(&test_id("p1"))).await;
@@ -778,7 +780,7 @@ async fn a_cascaded_row_that_does_not_convert_is_deleted_for_every_subscriber_of
     .await;
     assert_eq!(bob.next().await, json!({"t": "commit", "seq": setup}));
     subscribe_to(&mut bob, "all", "flags", Value::Null).await;
-    subscribe_to(&mut bob, "other", "flags", json!({"eq": [{"field": "id"}, {"value": test_id("f2")}]})).await;
+    subscribe_to(&mut bob, "other", "flags", json!({"id": {"_eq": test_id("f2")}})).await;
     // A bool column holding 2, written past the CHECK and outside capture.
     server
         .database
@@ -798,7 +800,7 @@ async fn a_cascaded_row_that_does_not_convert_is_deleted_for_every_subscriber_of
 }
 
 async fn hello_error(client: &mut Client, user: &str) -> Value {
-    client.send(json!({"t": "hello", "protocol": 1, "userId": user})).await;
+    client.send(json!({"t": "hello", "protocol": 3, "userId": user})).await;
     client.next().await
 }
 
@@ -903,7 +905,7 @@ async fn a_sub_to_users_gives_the_row_of_the_caller_only_with_the_role() {
 async fn a_sub_to_users_that_names_another_user_gives_no_row_and_no_error() {
     let server = serve().await;
     let mut alice = Client::connect(server.port, &test_id("alice")).await;
-    let filter = json!({"eq": [{"field": "id"}, {"value": test_id("bob")}]});
+    let filter = json!({"id": {"_eq": test_id("bob")}});
     alice.send(json!({"t": "sub", "id": "s1", "collection": "users", "where": filter})).await;
     let snapshot = alice.next().await;
     assert_eq!((snapshot["t"].as_str(), snapshot["rows"].clone()), (Some("snapshot"), json!([])), "{snapshot}");
@@ -964,7 +966,7 @@ async fn a_filter_with_in_gives_the_rows_in_the_list_and_stays_live() {
     alice.write("w1", insert(&test_id("n1"), "a", &test_id("alice"), false)).await;
     alice.write("w2", insert(&test_id("n2"), "b", &test_id("alice"), false)).await;
     let mut bob = Client::connect(server.port, &test_id("bob")).await;
-    let filter = json!({"in": [{"field": "title"}, [{"value": "a"}, {"value": null}, {"value": 1}, {"value": "c"}]]});
+    let filter = json!({"title": {"_in": ["a", null, 1, "c"]}});
     let snapshot = subscribe(&mut bob, "s1", filter).await;
     assert_eq!(
         snapshot["rows"].as_array().unwrap().iter().map(|row| row["id"].clone()).collect::<Vec<_>>(),
@@ -985,11 +987,11 @@ async fn a_filter_with_exists_other_or_a_user_value_is_an_invalid_expression() {
     let server = serve().await;
     let mut client = Client::connect(server.port, &test_id("alice")).await;
     let filters = [
-        json!({"exists": {"collection": "notes", "where": [[{"other": "owner"}, {"value": test_id("alice")}]]}}),
-        json!({"not": {"exists": {"collection": "notes", "where": [[{"other": "owner"}, {"field": "owner"}]]}}}),
-        json!({"eq": [{"other": "owner"}, {"value": test_id("alice")}]}),
-        json!({"eq": [{"field": "owner"}, {"user": "role"}]}),
-        json!({"in": [{"user": "id"}, [{"value": test_id("alice")}]]}),
+        json!({"_exists": {"_collection": "notes", "_on": {"owner": test_id("alice")}}}),
+        json!({"_not": {"_exists": {"_collection": "notes", "_on": {"owner": {"_field": "owner"}}}}}),
+        json!({"owner": {"_eq": {"_other": "owner"}}}),
+        json!({"owner": {"_eq": {"_user": "role"}}}),
+        json!({"_user": {"id": {"_in": [test_id("alice")]}}}),
     ];
     for (index, filter) in filters.into_iter().enumerate() {
         let id = format!("s{index}");
@@ -1001,19 +1003,19 @@ async fn a_filter_with_exists_other_or_a_user_value_is_an_invalid_expression() {
 
 /// `members` is pure; `notes` reads and writes through `exists` on `members`, which Tasks 5 to 7 evaluate.
 const WITH_EXISTS: &str = r#"{
-    "formatVersion": 2,
+    "formatVersion": 3,
     "collections": {
         "members": {
             "fields": { "user": { "type": "text", "required": true } },
             "indexes": [],
-            "rules": { "read": { "eq": [{ "field": "user" }, { "user": "id" }] }, "create": { "and": [] }, "update": null, "delete": null }
+            "rules": { "read": { "user": { "_eq": { "_user": "id" } } }, "create": {}, "update": null, "delete": null }
         },
         "notes": {
             "fields": { "title": { "type": "text", "required": true } },
             "indexes": [],
             "rules": {
-                "read": { "exists": { "collection": "members", "where": [[{ "other": "user" }, { "user": "id" }]] } },
-                "create": { "exists": { "collection": "members", "where": [[{ "other": "user" }, { "user": "id" }]] } },
+                "read": { "_exists": { "_collection": "members", "_on": { "user": { "_user": "id" } } } },
+                "create": { "_exists": { "_collection": "members", "_on": { "user": { "_user": "id" } } } },
                 "update": null,
                 "delete": null
             }
@@ -1050,7 +1052,7 @@ async fn a_write_under_a_rule_with_exists_is_checked_and_a_sub_whose_read_rule_h
 
 /// `pay`: `salary` is readable by the owner and an admin, and writable by an admin.
 const FIELD_WRITE: &str = r#"{
-    "formatVersion": 2,
+    "formatVersion": 3,
     "collections": {
         "pay": {
             "fields": {
@@ -1058,12 +1060,12 @@ const FIELD_WRITE: &str = r#"{
                 "title": { "type": "text", "required": true },
                 "salary": {
                     "type": "int", "required": false,
-                    "read": { "or": [{ "eq": [{ "field": "owner" }, { "user": "id" }] }, { "eq": [{ "user": "role" }, { "value": "admin" }] }] },
-                    "write": { "eq": [{ "user": "role" }, { "value": "admin" }] }
+                    "read": { "_or": [{ "owner": { "_eq": { "_user": "id" } } }, { "_user": { "role": { "_eq": "admin" } } }] },
+                    "write": { "_user": { "role": { "_eq": "admin" } } }
                 }
             },
             "indexes": [],
-            "rules": { "read": { "and": [] }, "create": { "and": [] }, "update": { "and": [] }, "delete": null }
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": null }
         }
     }
 }"#;
@@ -1164,4 +1166,114 @@ async fn a_storage_error_frame_names_the_collection_and_field_but_no_stored_valu
         assert!(message.contains(&format!("collection \"{collection}\"")) && message.contains(&format!("field \"{field}\"")), "{message}");
         assert!(!message.contains("SECRET"), "the message holds the stored value: {message}");
     }
+}
+
+// ---- The filter spelling (Part A): the server reads only the Hasura spelling, protocol 3 ----
+
+/// Five rows of `numbers`: only `n1` holds `a > 1`, `a < 5` and `b = 2`; each other row holds two of them.
+async fn numbers(server: &TestServer) -> Client {
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    let rows = [("n1", 3, 2), ("n2", 3, 1), ("n3", 7, 2), ("n4", 1, 2), ("n5", 5, 2)];
+    let ops: Vec<Value> = rows
+        .iter()
+        .map(|(id, a, b)| json!({"op": "insert", "collection": "notes/numbers", "row": {"id": test_id(id), "a": a, "b": b}}))
+        .collect();
+    assert_eq!(client.write("w1", Value::Array(ops)).await["ok"], true);
+    assert_eq!(client.next().await, json!({"t": "commit", "seq": 1}));
+    client
+}
+
+#[tokio::test]
+async fn a_filter_in_the_new_form_gets_exactly_the_rows_that_hold_every_comparison() {
+    let server = serve().await;
+    let mut client = numbers(&server).await;
+    let filter = json!({"a": {"_gt": 1, "_lt": 5}, "b": {"_eq": 2}});
+    client.send(json!({"t": "sub", "id": "s1", "collection": "notes/numbers", "where": filter})).await;
+    let snapshot = client.next().await;
+    assert_eq!(snapshot, json!({"t": "snapshot", "sub": "s1", "rows": [{"id": test_id("n1"), "a": 3, "b": 2, "_version": 1}], "seq": 1}));
+}
+
+/// The frame as text: a `json!` value would keep only the last entry of a duplicate key.
+async fn refusal(client: &mut Client, frame: &str) -> Value {
+    client.send_text(frame.to_string()).await;
+    client.next().await
+}
+
+#[tokio::test]
+async fn a_duplicate_key_in_the_where_of_a_sub_or_an_agg_is_an_invalid_expression() {
+    let server = serve().await;
+    let mut client = numbers(&server).await;
+    let sub = r#"{"t":"sub","id":"s1","collection":"notes/numbers","where":{"a":{"_eq":1},"a":{"_eq":2}}}"#;
+    let refused = refusal(&mut client, sub).await;
+    assert_eq!(
+        (refused["t"].clone(), refused["code"].clone(), refused["id"].clone()),
+        (json!("error"), json!("invalid_expression"), json!("s1"))
+    );
+    assert!(refused["message"].as_str().unwrap().contains(r#"the key "a" appears twice"#), "{refused}");
+    let agg = r#"{"t":"agg","id":"g1","collection":"notes/numbers","where":{"b":{"_gt":0,"_gt":1}},"measures":[{"fn":"count","as":"n"}]}"#;
+    let refused = refusal(&mut client, agg).await;
+    assert_eq!(
+        (refused["t"].clone(), refused["code"].clone(), refused["id"].clone()),
+        (json!("error"), json!("invalid_expression"), json!("g1"))
+    );
+    assert!(refused["message"].as_str().unwrap().contains(r#"the key "_gt" appears twice"#), "{refused}");
+    let snapshot = subscribe_to(&mut client, "s2", "numbers", json!({"a": {"_eq": 3}})).await;
+    assert_eq!(snapshot["rows"].as_array().map(Vec::len), Some(2), "the connection stays usable: {snapshot}");
+}
+
+#[tokio::test]
+async fn eq_null_the_old_form_and_a_user_value_in_a_filter_are_invalid_expressions() {
+    let server = serve().await;
+    let mut client = numbers(&server).await;
+    let cases = [
+        (json!({"a": {"_eq": null}}), r#""_eq" cannot take null; use "_is_null""#),
+        // The old spelling: "eq" reads as a field name whose value is not an object of operators.
+        (json!({"eq": [{"field": "a"}, {"value": 1}]}), r#"the field "eq" takes an object of operators"#),
+        (json!({"a": {"_eq": {"_user": "id"}}}), "a filter cannot use a user value"),
+        (json!({"_user": {"role": {"_eq": "admin"}}}), "a filter cannot use a user value"),
+    ];
+    for (index, (filter, message)) in cases.into_iter().enumerate() {
+        let id = format!("s{index}");
+        client.send(json!({"t": "sub", "id": id, "collection": "notes/numbers", "where": filter})).await;
+        let refused = client.next().await;
+        assert_eq!((refused["code"].clone(), refused["id"].clone()), (json!("invalid_expression"), json!(id)), "{filter}: {refused}");
+        assert!(refused["message"].as_str().unwrap().contains(message), "{filter}: {refused}");
+    }
+}
+
+#[tokio::test]
+async fn a_hello_with_protocol_1_or_2_gets_unsupported_protocol() {
+    let server = serve().await;
+    for protocol in [1, 2] {
+        let mut client = Client::connect_raw(server.port).await;
+        client.send(json!({"t": "hello", "protocol": protocol, "userId": test_id("alice")})).await;
+        let error = client.next().await;
+        assert_eq!(error["code"], "unsupported_protocol", "{error}");
+        assert_eq!(error["supported"], json!({"min": 3, "max": 3}), "{error}");
+    }
+    let (_, ready) = Client::connect_with_protocol(server.port, &test_id("alice"), 3).await;
+    assert_eq!((ready["t"].clone(), ready["protocol"].clone()), (json!("ready"), json!(3)), "{ready}");
+}
+
+#[tokio::test]
+async fn the_limits_of_a_filter_keep_their_codes_and_a_deep_filter_gets_an_error() {
+    let server = serve().await;
+    let mut client = numbers(&server).await;
+    let literals: Vec<i64> = (0..101).collect();
+    client.send(json!({"t": "sub", "id": "s1", "collection": "notes/numbers", "where": {"a": {"_in": literals}}})).await;
+    let refused = client.next().await;
+    assert_eq!((refused["code"].clone(), refused["id"].clone()), (json!("invalid_expression"), json!("s1")), "{refused}");
+    assert!(refused["message"].as_str().unwrap().contains(r#""_in" takes at most 100 literals"#), "{refused}");
+    // `_and` and 86 comparisons of 3 nodes each: 259 nodes
+    let wide: Vec<Value> = (0..86).map(|n| json!({"a": {"_neq": n}})).collect();
+    client.send(json!({"t": "sub", "id": "s2", "collection": "notes/numbers", "where": {"_and": wide}})).await;
+    let refused = client.next().await;
+    assert_eq!((refused["code"].clone(), refused["id"].clone()), (json!("invalid_expression"), json!("s2")), "{refused}");
+    assert!(refused["message"].as_str().unwrap().contains("more than 256 nodes"), "{refused}");
+    let deep =
+        format!(r#"{{"t":"sub","id":"s3","collection":"notes/numbers","where":{}{{}}{}}}"#, r#"{"_not":"#.repeat(200), "}".repeat(200));
+    let refused = refusal(&mut client, &deep).await;
+    assert_eq!((refused["t"].clone(), refused["id"].clone()), (json!("error"), json!("s3")), "{refused}");
+    let snapshot = subscribe_to(&mut client, "s4", "numbers", json!({"b": {"_eq": 1}})).await;
+    assert_eq!(snapshot["rows"].as_array().map(Vec::len), Some(1), "the connection stays usable: {snapshot}");
 }

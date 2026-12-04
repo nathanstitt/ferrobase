@@ -11,10 +11,11 @@ use crate::{
     order::{CheckedOrder, Direction, Nulls},
     rule::{ROW_ALIAS, RowRule, parse_field_rule, parse_row_rule},
     scalar::{Row, Scalar, User, Value, value_problem},
+    wire::{Json, shown_key},
 };
 
 /// The `formatVersion` of the compiled schema that this crate reads.
-pub const FORMAT_VERSION: u64 = 2;
+pub const FORMAT_VERSION: u64 = 3;
 
 /// The keywords of SQLite 3.50 (<https://www.sqlite.org/lang_keywords.html>), in upper case. A name
 /// of a collection, a field or a table must not be one of them. A test compares the list with what SQLite parses.
@@ -612,14 +613,23 @@ struct CompiledCollection {
     rules: CompiledRules,
 }
 
-/// The rule trees, read by `rule::parse_row_rule` once the collection's name is known.
+/// The `formatVersion` of a compiled schema, read before its shape; every other key is skipped.
+#[derive(Deserialize)]
+struct VersionProbe {
+    #[serde(rename = "formatVersion")]
+    format_version: Option<serde_json::Value>,
+}
+
+/// The rule trees, read by `rule::parse_row_rule` once the collection's name is known. They are `Json`,
+/// read in the one parse of the schema's text, so that a duplicate key in a rule is seen (a
+/// `serde_json::Value` would keep only its last entry) and refused with the collection and the rule.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CompiledRules {
-    read: Option<serde_json::Value>,
-    create: Option<serde_json::Value>,
-    update: Option<serde_json::Value>,
-    delete: Option<serde_json::Value>,
+    read: Option<Json>,
+    create: Option<Json>,
+    update: Option<Json>,
+    delete: Option<Json>,
 }
 
 #[derive(Deserialize)]
@@ -633,8 +643,8 @@ struct CompiledField {
     values: Option<Vec<String>>,
     target: Option<String>,
     on_delete: Option<String>,
-    read: Option<serde_json::Value>,
-    write: Option<serde_json::Value>,
+    read: Option<Json>,
+    write: Option<Json>,
 }
 
 /// A key that is present is `Some`, also with the value `null`, so that `"default": null` is refused.
@@ -672,7 +682,7 @@ fn default_value(field_type: &FieldType, json: serde_json::Value) -> Result<Valu
 /// An error of a field rule names the rule (`<field>.read`, `<field>.write`); `name` is the field's name.
 fn compile_field(package: &PackageName, local: &BTreeSet<String>, name: &str, compiled: CompiledField) -> Result<Field, String> {
     let CompiledField { field_type, required, default, values, target, on_delete, read, write } = compiled;
-    let field_rule = |kind: &str, json: Option<serde_json::Value>| {
+    let field_rule = |kind: &str, json: Option<Json>| {
         json.map(|json| parse_field_rule(&json).map_err(|e| format!("rule \"{name}.{kind}\": {e}"))).transpose()
     };
     let (read, write) = (field_rule("read", read)?, field_rule("write", write)?);
@@ -874,25 +884,26 @@ impl Schema {
     /// does not parse, or a collection that the checks of `validate` refuse (other than its relation
     /// targets and the core collections of its `exists`).
     pub fn from_compiled(package: &PackageName, json: &str) -> Result<Schema, SchemaError> {
-        let document: serde_json::Value = serde_json::from_str(json).map_err(SchemaError::Parse)?;
-        match document.get("formatVersion") {
+        // The version first, so that a schema of another format gets the version message, not an error of its shape.
+        let version: VersionProbe = serde_json::from_str(json).map_err(SchemaError::Parse)?;
+        match version.format_version {
             Some(version) if version.as_u64() == Some(FORMAT_VERSION) => {}
             other => {
                 return Err(SchemaError::FormatVersion {
                     package: package.to_string(),
-                    found: other.map_or_else(|| "null".into(), ToString::to_string),
+                    found: other.map_or_else(|| "null".into(), |version| version.to_string()),
                 });
             }
         }
-        let compiled: CompiledSchema = serde_json::from_value(document).map_err(SchemaError::Parse)?;
+        // From the text, not from a `serde_json::Value`: the rules keep a duplicate key (see `CompiledRules`).
+        let compiled: CompiledSchema = serde_json::from_str(json).map_err(SchemaError::Parse)?;
         let local: BTreeSet<String> = compiled.collections.keys().cloned().collect();
         let resolve = |text: &str| -> Result<CollectionName, String> {
             let (owner, short) = match text.strip_prefix("core/") {
                 Some(short) => (PackageName::core(), short),
                 None => (package.clone(), text),
             };
-            CollectionName::new(&owner, short)
-                .map_err(|e| format!("\"_exists\" names the collection {}: {e}", crate::wire::shown_key(text)))
+            CollectionName::new(&owner, short).map_err(|e| format!("\"_exists\" names the collection {}: {e}", shown_key(text)))
         };
         let mut collections = BTreeMap::new();
         for (short, CompiledCollection { fields: compiled_fields, indexes, rules }) in compiled.collections {
@@ -911,7 +922,7 @@ impl Schema {
                 fields.insert(field_name, field);
             }
             fields.insert("id".into(), id_field());
-            let row_rule = |rule_name: &str, json: Option<serde_json::Value>| {
+            let row_rule = |rule_name: &str, json: Option<Json>| {
                 json.map(|json| {
                     parse_row_rule(&json, &resolve).map_err(|message| SchemaError::Invalid {
                         collection: name.to_string(),

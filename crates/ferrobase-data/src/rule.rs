@@ -1,18 +1,17 @@
 //! Row rules: the read, create, update and delete rules of a collection. A row rule is a pure `Expr`, or
-//! a tree that also holds `exists` on another collection.
+//! a tree that also holds `_exists` on another collection.
 //!
-//! The two have two types, so that a rule with `exists` cannot reach the in-memory evaluator: `Expr::eval`
+//! The two have two types, so that a rule with `_exists` cannot reach the in-memory evaluator: `Expr::eval`
 //! takes an `Expr`, and the only way to get one from a `RowRule` is `RowRule::pure`, which gives `None`
-//! for a rule with `exists`. A field rule and a client filter are `Expr`s: they cannot hold `exists`.
+//! for a rule with `_exists`. A field rule and a client filter are `Expr`s: they cannot hold `_exists`.
 use std::collections::{BTreeMap, BTreeSet};
-
-use serde::Deserialize;
 
 use crate::{
     expr::{Expr, ExprError, MAX_NODES},
     names::CollectionName,
     scalar::Scalar,
     schema::{Field, FieldType},
+    wire::{self, Json},
 };
 
 /// The most `exists` nodes that one rule can have.
@@ -24,19 +23,18 @@ pub const MAX_PAIRS: usize = 8;
 /// The alias that a query must give the rule's own table for `RowRule::to_sql`: `FROM "<table>" AS r`.
 pub const ROW_ALIAS: &str = "r";
 
-/// A value of the calling user that an `exists` pair can compare.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
+/// A value of the calling user that an `_exists` pair can compare.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UserValue {
-    /// `{"user": "id"}`.
+    /// `{"_user": "id"}`.
     Id,
-    /// `{"user": "role"}`.
+    /// `{"_user": "role"}`.
     Role,
 }
 
-/// The side of an `exists` pair that is not a field of the other collection.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(rename_all = "lowercase")]
+/// The side of an `_exists` pair that is not a field of the other collection: in the JSON form, the value
+/// of a key of `_on` (`{"_field": name}`, `{"_user": "id" | "role"}` or a literal).
+#[derive(Debug, Clone, PartialEq)]
 pub enum Operand {
     /// A field of the row that the rule is evaluated on.
     Field(String),
@@ -230,61 +228,19 @@ fn check_field(fields: &BTreeMap<String, Field>, name: &str, other: Option<&Coll
     }
 }
 
-/// The JSON form of an `exists`: `{"collection": "members", "where": [[{"other": "user"}, {"user": "id"}], ...]}`.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CompiledExists {
-    collection: String,
-    #[serde(rename = "where")]
-    pairs: Vec<(OtherField, Operand)>,
-}
-
-/// `{"other": name}`: a field of the other collection of an `exists`.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct OtherField {
-    other: String,
-}
-
-/// Turns the name of an `exists` collection in the compiled schema into a collection name; `None` for
-/// a rule that cannot hold `exists` (a field rule).
+/// Turns the name in `_collection` of the compiled schema into a collection name; `None` for a rule that
+/// cannot hold `_exists` (a field rule, a filter).
 pub(crate) type Resolve<'a> = Option<&'a dyn Fn(&str) -> Result<CollectionName, String>>;
 
-/// Reads a rule tree of the compiled schema. `and`, `or`, `not` and `exists` are read here; any other
-/// node is read as an `Expr`. With no `resolve`, an `exists` is refused.
-pub(crate) fn parse_tree(json: &serde_json::Value, resolve: Resolve<'_>) -> Result<RuleTree, String> {
-    let single = json.as_object().filter(|object| object.len() == 1).and_then(|object| object.iter().next());
-    match single {
-        Some((key, serde_json::Value::Array(items))) if key == "and" || key == "or" => {
-            let items = items.iter().map(|item| parse_tree(item, resolve)).collect::<Result<Vec<_>, _>>()?;
-            Ok(if key == "and" { RuleTree::And(items) } else { RuleTree::Or(items) })
-        }
-        Some((key, inner)) if key == "not" => Ok(RuleTree::Not(Box::new(parse_tree(inner, resolve)?))),
-        Some((key, body)) if key == "exists" => {
-            let Some(resolve) = resolve else { return Err("a field rule cannot use exists".into()) };
-            let compiled = CompiledExists::deserialize(body).map_err(|e| format!("exists is not valid: {e}"))?;
-            let collection = resolve(&compiled.collection)?;
-            Ok(RuleTree::Exists(Exists {
-                collection,
-                pairs: compiled.pairs.into_iter().map(|(other, operand)| (other.other, operand)).collect(),
-            }))
-        }
-        _ => Expr::deserialize(json).map(RuleTree::Condition).map_err(|e| e.to_string()),
-    }
+/// Reads a row rule of the compiled schema (see `wire::read_rule`).
+pub(crate) fn parse_row_rule(json: &Json, resolve: &dyn Fn(&str) -> Result<CollectionName, String>) -> Result<RowRule, String> {
+    wire::read_rule(json, resolve).map(RowRule::new)
 }
 
-/// Reads a row rule of the compiled schema.
-pub(crate) fn parse_row_rule(
-    json: &serde_json::Value,
-    resolve: &dyn Fn(&str) -> Result<CollectionName, String>,
-) -> Result<RowRule, String> {
-    parse_tree(json, Some(resolve)).map(RowRule::new)
-}
-
-/// Reads a field rule of the compiled schema: a pure condition.
-pub(crate) fn parse_field_rule(json: &serde_json::Value) -> Result<Expr, String> {
-    let tree = parse_tree(json, None)?;
-    tree.to_expr().ok_or_else(|| "a field rule cannot use exists".into())
+/// Reads a field rule of the compiled schema: a pure condition, so `_exists` is refused (`a filter or a
+/// field rule cannot use "_exists"`).
+pub(crate) fn parse_field_rule(json: &Json) -> Result<Expr, String> {
+    wire::read_condition(json)
 }
 
 #[cfg(test)]

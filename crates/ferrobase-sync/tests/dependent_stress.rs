@@ -176,7 +176,7 @@ async fn under_concurrent_commits_every_client_ends_with_the_rows_of_a_new_snaps
     let last = start_seq + COMMITS;
 
     // (user, sub id, address, filter) of each subscription; carol's second one is of a pure collection.
-    let title_x = json!({"eq": [{"field": "title"}, {"value": "x"}]});
+    let title_x = json!({"title": {"_eq": "x"}});
     let plan: Vec<(User, Vec<Subscription>)> = vec![
         (member_user("alice"), vec![("a", "notes/notes", Value::Null)]),
         (member_user("bob"), vec![("b", "notes/notes", title_x)]),

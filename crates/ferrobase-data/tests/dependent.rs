@@ -21,12 +21,12 @@ mod support;
 /// `notes` is dependent: a note is visible to a member of its project. `members` has a pure read rule:
 /// a user reads the own member rows. `members` declares an index on `project`.
 const SCHEMA: &str = r#"{
-    "formatVersion": 2,
+    "formatVersion": 3,
     "collections": {
         "projects": {
             "fields": { "name": { "type": "text", "required": false } },
             "indexes": [],
-            "rules": { "read": { "and": [] }, "create": { "and": [] }, "update": null, "delete": null }
+            "rules": { "read": {}, "create": {}, "update": null, "delete": null }
         },
         "members": {
             "fields": {
@@ -35,8 +35,8 @@ const SCHEMA: &str = r#"{
             },
             "indexes": [{ "fields": ["project"], "unique": false }],
             "rules": {
-                "read": { "eq": [{ "field": "user" }, { "user": "id" }] },
-                "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] }
+                "read": { "user": { "_eq": { "_user": "id" } } },
+                "create": {}, "update": {}, "delete": {}
             }
         },
         "notes": {
@@ -47,8 +47,8 @@ const SCHEMA: &str = r#"{
             },
             "indexes": [],
             "rules": {
-                "read": { "exists": { "collection": "members", "where": [[{ "other": "project" }, { "field": "project" }], [{ "other": "user" }, { "user": "id" }]] } },
-                "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] }
+                "read": { "_exists": { "_collection": "members", "_on": { "project": { "_field": "project" }, "user": { "_user": "id" } } } },
+                "create": {}, "update": {}, "delete": {}
             }
         }
     }
@@ -216,8 +216,9 @@ fn row_ids(snapshot: &Snapshot) -> Vec<String> {
     snapshot.rows.iter().map(|row| id_of(row).to_string()).collect()
 }
 
+/// The filter of a test, read from its text as the server reads a frame.
 fn expr(json: serde_json::Value) -> Expr {
-    serde_json::from_value(json).unwrap()
+    ferrobase_data::condition_from_str(&json.to_string()).unwrap()
 }
 
 fn row_id_list(ids: &[&str]) -> Vec<RowId> {
@@ -243,12 +244,10 @@ fn sample() -> Data {
 
 fn filters() -> Vec<Expr> {
     vec![
-        expr(serde_json::json!({"eq": [{"field": "owner"}, {"value": test_id("u1")}]})),
-        expr(serde_json::json!({"gt": [{"field": "title"}, {"value": "m"}]})),
-        expr(
-            serde_json::json!({"or": [{"eq": [{"field": "owner"}, {"value": test_id("u0")}]}, {"in": [{"field": "project"}, [{"value": test_id("p2")}, {"value": test_id("p3")}]]}]}),
-        ),
-        expr(serde_json::json!({"not": {"eq": [{"field": "title"}, {"value": "b"}]}})),
+        expr(serde_json::json!({"owner": {"_eq": test_id("u1")}})),
+        expr(serde_json::json!({"title": {"_gt": "m"}})),
+        expr(serde_json::json!({"_or": [{"owner": {"_eq": test_id("u0")}}, {"project": {"_in": [test_id("p2"), test_id("p3")]}}]})),
+        expr(serde_json::json!({"_not": {"title": {"_eq": "b"}}})),
     ]
 }
 
@@ -274,7 +273,7 @@ fn a_query_of_a_dependent_collection_gives_the_rows_of_the_model_for_each_user_w
         }
     }
     // u0 is a member of p1 twice: each note of p1 comes once
-    let p1 = expr(serde_json::json!({"eq": [{"field": "project"}, {"value": test_id("p1")}]}));
+    let p1 = expr(serde_json::json!({"project": {"_eq": test_id("p1")}}));
     assert_eq!(db.query(&user("u0"), &notes(), Some(&p1)).unwrap().rows.len(), 10);
 }
 
@@ -315,7 +314,7 @@ fn query_ids_gives_the_visible_rows_among_the_ids_once_each_in_id_order() {
     let full = db.query(&u1, &notes(), None).unwrap();
     assert_eq!(snapshot.rows, full.rows.iter().filter(|row| [v1, v2].contains(&id_of(row))).cloned().collect::<Vec<_>>());
     // with a filter
-    let filter = expr(serde_json::json!({"eq": [{"field": "id"}, {"value": v1}]}));
+    let filter = expr(serde_json::json!({"id": {"_eq": v1}}));
     assert_eq!(row_ids(&db.query_ids(&u1, &notes(), Some(&filter), &row_id_list(&[v1, v2])).unwrap()), vec![v1.to_string()]);
     // an empty list: no rows, the current seq
     let empty = db.query_ids(&u1, &notes(), None, &[]).unwrap();
@@ -333,7 +332,7 @@ fn query_ids_refuses_an_unknown_collection_and_a_bad_filter_as_query_does() {
     let unknown = name("nothing");
     let ids = row_id_list(&[&test_id("n1")]);
     assert_eq!(db.query_ids(&user("u0"), &unknown, None, &ids).unwrap_err(), db.query(&user("u0"), &unknown, None).unwrap_err());
-    let bad = expr(serde_json::json!({"eq": [{"field": "owner"}, {"user": "id"}]}));
+    let bad = expr(serde_json::json!({"owner": {"_eq": {"_user": "id"}}}));
     let error = db.query_ids(&user("u0"), &notes(), Some(&bad), &ids).unwrap_err();
     assert_eq!(error, db.query(&user("u0"), &notes(), Some(&bad)).unwrap_err());
     assert_eq!(error.code(), "invalid_expression");
@@ -357,7 +356,7 @@ fn query_ids_with_more_ids_than_one_chunk_reads_every_chunk() {
     let expected: Vec<Row> = model_notes(&data, &u0, None).into_iter().filter(|row| wanted.contains(id_of(row))).collect();
     assert!(expected.len() > 1000, "most of them are visible: {}", expected.len());
     assert_eq!(db.query_ids(&u0, &notes(), None, &ids).unwrap().rows, expected);
-    let filter = expr(serde_json::json!({"eq": [{"field": "title"}, {"value": "t1"}]}));
+    let filter = expr(serde_json::json!({"title": {"_eq": "t1"}}));
     let expected: Vec<Row> = model_notes(&data, &u0, Some(&filter)).into_iter().filter(|row| wanted.contains(id_of(row))).collect();
     assert_eq!(db.query_ids(&u0, &notes(), Some(&filter), &ids).unwrap().rows, expected);
 }
@@ -383,7 +382,7 @@ fn a_dependent_query_gives_at_most_ten_thousand_rows_and_refuses_more_with_too_m
     assert_eq!(error.code(), "too_many_rows");
     assert!(error.to_string().contains("10000"), "{error}");
     // a filter that narrows the result passes
-    let filter = expr(serde_json::json!({"eq": [{"field": "title"}, {"value": "t1"}]}));
+    let filter = expr(serde_json::json!({"title": {"_eq": "t1"}}));
     assert_eq!(db.query(&u0, &notes(), Some(&filter)).unwrap().rows.len(), 5_000);
     // query_ids has no limit: its input bounds it
     let ids: Vec<RowId> = (0..10_001).map(|i| RowId::from(test_id(&format!("n{i:05}")))).collect();
@@ -546,17 +545,15 @@ fn case() -> impl Strategy<Value = Case> {
 
 fn note_filter(index: usize) -> Expr {
     let mut all = filters();
-    all.push(expr(
-        serde_json::json!({"and": [{"eq": [{"field": "owner"}, {"value": test_id("u2")}]}, {"lte": [{"field": "title"}, {"value": "m"}]}]}),
-    ));
+    all.push(expr(serde_json::json!({"_and": [{"owner": {"_eq": test_id("u2")}}, {"title": {"_lte": "m"}}]})));
     all.swap_remove(index)
 }
 
 fn member_filter(index: usize) -> Expr {
     let all = [
-        serde_json::json!({"eq": [{"field": "project"}, {"value": test_id("p1")}]}),
-        serde_json::json!({"in": [{"field": "project"}, [{"value": test_id("p0")}, {"value": test_id("p3")}]]}),
-        serde_json::json!({"not": {"eq": [{"field": "project"}, {"value": test_id("p2")}]}}),
+        serde_json::json!({"project": {"_eq": test_id("p1")}}),
+        serde_json::json!({"project": {"_in": [test_id("p0"), test_id("p3")]}}),
+        serde_json::json!({"_not": {"project": {"_eq": test_id("p2")}}}),
     ];
     expr(all[index].clone())
 }

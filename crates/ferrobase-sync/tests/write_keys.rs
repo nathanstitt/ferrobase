@@ -12,7 +12,7 @@ use ferrobase_sync::test_support::{Client, TestServer, start, test_id};
 use serde_json::{Value as Json, json};
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 2,
+    "formatVersion": 3,
     "collections": {
         "notes": {
             "fields": {
@@ -21,10 +21,10 @@ const SCHEMA: &str = r#"{
             },
             "indexes": [],
             "rules": {
-                "read": { "and": [] },
-                "create": { "eq": [{ "field": "owner" }, { "user": "id" }] },
-                "update": { "eq": [{ "field": "owner" }, { "user": "id" }] },
-                "delete": { "eq": [{ "field": "owner" }, { "user": "id" }] }
+                "read": {},
+                "create": { "owner": { "_eq": { "_user": "id" } } },
+                "update": { "owner": { "_eq": { "_user": "id" } } },
+                "delete": { "owner": { "_eq": { "_user": "id" } } }
             }
         }
     }

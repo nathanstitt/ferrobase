@@ -211,10 +211,10 @@ mod tests {
 
     /// `notes/notes`: readable when not private or owned; with `salary_rule`, a `salary` field readable by the owner.
     fn notes(read: bool, salary_rule: bool) -> Collection {
-        let rule = r#"{"or":[{"eq":[{"field":"private"},{"value":false}]},{"eq":[{"field":"owner"},{"user":"id"}]}]}"#;
-        let salary = if salary_rule { r#","read":{"eq":[{"field":"owner"},{"user":"id"}]}"# } else { "" };
+        let rule = r#"{"_or":[{"private":{"_eq":false}},{"owner":{"_eq":{"_user":"id"}}}]}"#;
+        let salary = if salary_rule { r#","read":{"owner":{"_eq":{"_user":"id"}}}"# } else { "" };
         let json = format!(
-            r#"{{"formatVersion":2,"collections":{{"notes":{{"fields":{{"title":{{"type":"text","required":false}},"private":{{"type":"bool","required":false}},"owner":{{"type":"text","required":false}},"salary":{{"type":"int","required":false{salary}}}}},"indexes":[],"rules":{{"read":{},"create":null,"update":null,"delete":null}}}}}}}}"#,
+            r#"{{"formatVersion":3,"collections":{{"notes":{{"fields":{{"title":{{"type":"text","required":false}},"private":{{"type":"bool","required":false}},"owner":{{"type":"text","required":false}},"salary":{{"type":"int","required":false{salary}}}}},"indexes":[],"rules":{{"read":{},"create":null,"update":null,"delete":null}}}}}}}}"#,
             if read { rule } else { "null" }
         );
         let schema = ferrobase_data::Schema::from_compiled(&ferrobase_data::PackageName::parse("notes").unwrap(), &json).unwrap();
@@ -311,7 +311,7 @@ mod tests {
 
     #[test]
     fn the_filter_and_the_rule_must_both_match() {
-        let filter: Expr = serde_json::from_str(r#"{"eq":[{"field":"title"},{"value":"a"}]}"#).unwrap();
+        let filter: Expr = serde_json::from_str(r#"{"title":{"_eq":"a"}}"#).unwrap();
         let leaves_filter = event_for(
             &plain(),
             Some(&filter),

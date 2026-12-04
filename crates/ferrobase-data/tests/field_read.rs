@@ -13,25 +13,25 @@ mod support;
 /// rule cannot name a field that has a read rule).
 /// `pay`: the row's read rule reads `amount`, which nobody but an admin may read.
 const SCHEMA: &str = r#"{
-    "formatVersion": 2,
+    "formatVersion": 3,
     "collections": {
         "people": {
             "fields": {
                 "name": { "type": "text", "required": true },
                 "owner": { "type": "text", "required": true },
-                "salary": { "type": "int", "required": false, "read": { "eq": [{ "field": "owner" }, { "user": "id" }] } },
-                "grade": { "type": "int", "required": false, "read": { "eq": [{ "user": "role" }, { "value": "admin" }] } },
-                "bonus": { "type": "int", "required": false, "read": { "ne": [{ "field": "owner" }, { "user": "id" }] } }
+                "salary": { "type": "int", "required": false, "read": { "owner": { "_eq": { "_user": "id" } } } },
+                "grade": { "type": "int", "required": false, "read": { "_user": { "role": { "_eq": "admin" } } } },
+                "bonus": { "type": "int", "required": false, "read": { "owner": { "_neq": { "_user": "id" } } } }
             },
             "indexes": [],
-            "rules": { "read": { "and": [] }, "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] } }
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
         },
         "pay": {
             "fields": {
-                "amount": { "type": "int", "required": true, "read": { "eq": [{ "user": "role" }, { "value": "admin" }] } }
+                "amount": { "type": "int", "required": true, "read": { "_user": { "role": { "_eq": "admin" } } } }
             },
             "indexes": [],
-            "rules": { "read": { "gt": [{ "field": "amount" }, { "value": 5 }] }, "create": { "and": [] }, "update": { "and": [] }, "delete": null }
+            "rules": { "read": { "amount": { "_gt": 5 } }, "create": {}, "update": {}, "delete": null }
         }
     }
 }"#;
@@ -78,8 +78,9 @@ fn set_salary(id: &str, salary: i64) -> Op {
     Op::Update { collection: people(), id: id.into(), set: [("salary".to_string(), Value::Int(salary))].into() }
 }
 
+/// The filter of a test, read from its text as the server reads a frame.
 fn expr(json: serde_json::Value) -> Expr {
-    serde_json::from_value(json).unwrap()
+    ferrobase_data::condition_from_str(&json.to_string()).unwrap()
 }
 
 fn keys(row: &Row) -> BTreeSet<&str> {
@@ -142,18 +143,17 @@ fn query_ids_projects_the_rows_as_query_does() {
 
 /// Review focus 1: the filters that an attacker can build to probe a hidden salary.
 fn probes() -> Vec<Expr> {
-    let salary = || serde_json::json!({ "field": "salary" });
     [
-        serde_json::json!({ "eq": [salary(), { "value": 100 }] }),
-        serde_json::json!({ "eq": [salary(), { "value": 10 }] }),
-        serde_json::json!({ "gt": [salary(), { "value": 50 }] }),
-        serde_json::json!({ "lte": [{ "value": 50 }, salary()] }),
-        serde_json::json!({ "in": [salary(), [{ "value": 10 }, { "value": 100 }]] }),
-        serde_json::json!({ "not": { "eq": [salary(), { "value": 10 }] } }),
-        serde_json::json!({ "eq": [salary(), { "value": null }] }),
-        serde_json::json!({ "ne": [salary(), { "value": null }] }),
-        serde_json::json!({ "ne": [salary(), { "field": "owner" }] }),
-        serde_json::json!({ "and": [{ "ne": [salary(), { "value": 10 }] }, { "ne": [{ "field": "owner" }, { "value": test_id("alice") }] }] }),
+        serde_json::json!({ "salary": { "_eq": 100 } }),
+        serde_json::json!({ "salary": { "_eq": 10 } }),
+        serde_json::json!({ "salary": { "_gt": 50 } }),
+        serde_json::json!({ "salary": { "_gte": 50 } }),
+        serde_json::json!({ "salary": { "_in": [10, 100] } }),
+        serde_json::json!({ "_not": { "salary": { "_eq": 10 } } }),
+        serde_json::json!({ "salary": { "_is_null": true } }),
+        serde_json::json!({ "salary": { "_is_null": false } }),
+        serde_json::json!({ "salary": { "_neq": { "_field": "owner" } } }),
+        serde_json::json!({ "_and": [{ "salary": { "_neq": 10 } }, { "owner": { "_neq": test_id("alice") } }] }),
     ]
     .into_iter()
     .map(expr)
@@ -194,9 +194,7 @@ fn a_filter_on_a_statically_hidden_field_is_invalid_expression_and_names_the_fie
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
     sample(&db);
-    let filter = expr(
-        serde_json::json!({ "or": [{ "eq": [{ "field": "name" }, { "value": "x" }] }, { "in": [{ "field": "grade" }, [{ "value": 3 }]] }] }),
-    );
+    let filter = expr(serde_json::json!({ "_or": [{ "name": { "_eq": "x" } }, { "grade": { "_in": [3] } }] }));
     let refused = db.query(&alice(), &people(), Some(&filter)).unwrap_err();
     assert_eq!(refused, QueryError::InvalidExpression(ExprError::HiddenField { field: "grade".into() }));
     assert_eq!(refused.code(), "invalid_expression");
@@ -225,10 +223,10 @@ fn the_read_rule_of_the_row_sees_the_real_value_of_a_hidden_field() {
 
 #[test]
 fn a_masked_node_cannot_come_from_json_and_check_refuses_it() {
-    let json = serde_json::json!({ "masked": { "field": "salary", "rule": { "and": [] } } });
-    assert!(serde_json::from_value::<Expr>(json).is_err());
-    let nested = serde_json::json!({ "eq": [{ "masked": { "field": "salary", "rule": { "and": [] } } }, { "value": 1 }] });
-    assert!(serde_json::from_value::<Expr>(nested).is_err());
+    let json = r#"{ "_masked": { "_field": "salary", "rule": {} } }"#;
+    assert!(serde_json::from_str::<Expr>(json).is_err());
+    let nested = r#"{ "salary": { "_eq": { "_masked": { "_field": "salary", "rule": {} } } } }"#;
+    assert!(serde_json::from_str::<Expr>(nested).is_err());
     let masked = Expr::Eq(
         Box::new(Expr::Masked { field: "salary".into(), rule: Box::new(Expr::And(vec![])) }),
         Box::new(Expr::Value(ferrobase_data::Scalar::Int(1))),

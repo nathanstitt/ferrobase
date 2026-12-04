@@ -12,7 +12,7 @@ mod support;
 /// writable by an admin; `title` has no rules. The create and update rules deny a row whose title is
 /// `frozen`, so that a test can fail the row rule and a field rule at once.
 const SCHEMA: &str = r#"{
-    "formatVersion": 2,
+    "formatVersion": 3,
     "collections": {
         "pay": {
             "fields": {
@@ -20,19 +20,19 @@ const SCHEMA: &str = r#"{
                 "title": { "type": "text", "required": true },
                 "salary": {
                     "type": "int", "required": false,
-                    "read": { "or": [{ "eq": [{ "field": "owner" }, { "user": "id" }] }, { "eq": [{ "user": "role" }, { "value": "admin" }] }] },
-                    "write": { "eq": [{ "user": "role" }, { "value": "admin" }] }
+                    "read": { "_or": [{ "owner": { "_eq": { "_user": "id" } } }, { "_user": { "role": { "_eq": "admin" } } }] },
+                    "write": { "_user": { "role": { "_eq": "admin" } } }
                 },
-                "locked": { "type": "bool", "required": true, "default": false, "write": { "eq": [{ "field": "owner" }, { "user": "id" }] } },
-                "rate": { "type": "real", "required": false, "write": { "eq": [{ "user": "role" }, { "value": "admin" }] } },
-                "meta": { "type": "json", "required": false, "write": { "eq": [{ "user": "role" }, { "value": "admin" }] } }
+                "locked": { "type": "bool", "required": true, "default": false, "write": { "owner": { "_eq": { "_user": "id" } } } },
+                "rate": { "type": "real", "required": false, "write": { "_user": { "role": { "_eq": "admin" } } } },
+                "meta": { "type": "json", "required": false, "write": { "_user": { "role": { "_eq": "admin" } } } }
             },
             "indexes": [],
             "rules": {
-                "read": { "and": [] },
-                "create": { "ne": [{ "field": "title" }, { "value": "frozen" }] },
-                "update": { "ne": [{ "field": "title" }, { "value": "frozen" }] },
-                "delete": { "and": [] }
+                "read": {},
+                "create": { "title": { "_neq": "frozen" } },
+                "update": { "title": { "_neq": "frozen" } },
+                "delete": {}
             }
         }
     }
@@ -326,36 +326,36 @@ fn a_batch_with_one_denied_field_stores_nothing() {
 /// (which has no read rule). `shared`: the same, but a user reads a row when a `members` row links the
 /// user to the row's project (a read rule with `exists`).
 const UNREADABLE: &str = r#"{
-    "formatVersion": 2,
+    "formatVersion": 3,
     "collections": {
         "members": {
             "fields": { "project": { "type": "text", "required": true }, "user": { "type": "text", "required": true } },
             "indexes": [],
-            "rules": { "read": { "and": [] }, "create": { "and": [] }, "update": null, "delete": null }
+            "rules": { "read": {}, "create": {}, "update": null, "delete": null }
         },
         "tasks": {
             "fields": {
                 "owner": { "type": "text", "required": true },
-                "status": { "type": "text", "required": true, "write": { "eq": [{ "user": "role" }, { "value": "admin" }] } }
+                "status": { "type": "text", "required": true, "write": { "_user": { "role": { "_eq": "admin" } } } }
             },
             "indexes": [],
             "rules": {
-                "read": { "eq": [{ "field": "owner" }, { "user": "id" }] },
-                "create": { "and": [] },
-                "update": { "or": [{ "eq": [{ "user": "role" }, { "value": "worker" }] }, { "eq": [{ "user": "role" }, { "value": "admin" }] }] },
+                "read": { "owner": { "_eq": { "_user": "id" } } },
+                "create": {},
+                "update": { "_or": [{ "_user": { "role": { "_eq": "worker" } } }, { "_user": { "role": { "_eq": "admin" } } }] },
                 "delete": null
             }
         },
         "shared": {
             "fields": {
                 "project": { "type": "text", "required": true },
-                "status": { "type": "text", "required": true, "write": { "eq": [{ "user": "role" }, { "value": "admin" }] } }
+                "status": { "type": "text", "required": true, "write": { "_user": { "role": { "_eq": "admin" } } } }
             },
             "indexes": [],
             "rules": {
-                "read": { "exists": { "collection": "members", "where": [[{ "other": "project" }, { "field": "project" }], [{ "other": "user" }, { "user": "id" }]] } },
-                "create": { "and": [] },
-                "update": { "or": [{ "eq": [{ "user": "role" }, { "value": "worker" }] }, { "eq": [{ "user": "role" }, { "value": "admin" }] }] },
+                "read": { "_exists": { "_collection": "members", "_on": { "project": { "_field": "project" }, "user": { "_user": "id" } } } },
+                "create": {},
+                "update": { "_or": [{ "_user": { "role": { "_eq": "worker" } } }, { "_user": { "role": { "_eq": "admin" } } }] },
                 "delete": null
             }
         }

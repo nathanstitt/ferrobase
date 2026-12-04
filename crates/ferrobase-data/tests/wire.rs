@@ -21,11 +21,71 @@ fn every_vector_is_a_fixed_point() {
     }
 }
 
+/// A literal of the client's tree form.
+fn tree_scalar(json: &serde_json::Value) -> Scalar {
+    match json {
+        serde_json::Value::Null => Scalar::Null,
+        serde_json::Value::Bool(value) => Scalar::Bool(*value),
+        serde_json::Value::Number(number) => number.as_i64().map_or_else(|| Scalar::Real(number.as_f64().unwrap()), Scalar::Int),
+        serde_json::Value::String(value) => Scalar::Text(value.clone()),
+        other => panic!("not a literal: {other}"),
+    }
+}
+
+/// The tree of the client's tree form (`{"eq": [{"field": "a"}, {"value": 1}]}`). The product has no reader
+/// of this form; the vectors keep it so that the client checks its own trees against the same wire form.
+fn tree_of(json: &serde_json::Value) -> Expr {
+    let (key, body) = json.as_object().and_then(|map| map.iter().next()).unwrap_or_else(|| panic!("not a tree: {json}"));
+    let pair = || {
+        let [left, right] = body.as_array().map(Vec::as_slice).unwrap_or_default() else { panic!("not a pair: {body}") };
+        (Box::new(tree_of(left)), Box::new(tree_of(right)))
+    };
+    let list = || body.as_array().unwrap().iter().map(tree_of).collect();
+    match key.as_str() {
+        "field" => Expr::Field(body.as_str().unwrap().into()),
+        "user" => Expr::User(body.as_str().unwrap().into()),
+        "value" => Expr::Value(tree_scalar(body)),
+        "eq" => {
+            let (a, b) = pair();
+            Expr::Eq(a, b)
+        }
+        "ne" => {
+            let (a, b) = pair();
+            Expr::Ne(a, b)
+        }
+        "lt" => {
+            let (a, b) = pair();
+            Expr::Lt(a, b)
+        }
+        "lte" => {
+            let (a, b) = pair();
+            Expr::Lte(a, b)
+        }
+        "gt" => {
+            let (a, b) = pair();
+            Expr::Gt(a, b)
+        }
+        "gte" => {
+            let (a, b) = pair();
+            Expr::Gte(a, b)
+        }
+        "in" => {
+            let [field, literals] = body.as_array().map(Vec::as_slice).unwrap_or_default() else { panic!("not an in: {body}") };
+            let literals = literals.as_array().unwrap().iter().map(|literal| tree_scalar(&literal["value"])).collect();
+            Expr::In(Box::new(tree_of(field)), literals)
+        }
+        "and" => Expr::And(list()),
+        "or" => Expr::Or(list()),
+        "not" => Expr::Not(Box::new(tree_of(body))),
+        other => panic!("not a node of the tree form: {other}"),
+    }
+}
+
 #[test]
 fn every_vector_tree_writes_its_wire_form() {
     for vector in vectors() {
         let name = &vector["name"];
-        let tree: Expr = serde_json::from_value(vector["tree"].clone()).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let tree = tree_of(&vector["tree"]);
         assert_eq!(&write_condition(&tree).unwrap_or_else(|e| panic!("{name}: {e}")), &vector["wire"], "{name}");
     }
 }

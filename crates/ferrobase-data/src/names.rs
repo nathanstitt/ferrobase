@@ -80,7 +80,7 @@ string_id!(
 );
 
 string_id!(
-    /// The id of a user, as `hello` gives it and as the rules see it in `{"user": "id"}`.
+    /// The id of a user, as `hello` gives it and as the rules see it in `{"_user": "id"}`.
     UserId
 );
 

@@ -24,14 +24,14 @@ use proptest::{
     test_runner::{Config, FileFailurePersistence, TestRunner},
 };
 
-const ALL: &str = r#""create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] }"#;
+const ALL: &str = r#""create": {}, "update": {}, "delete": {}"#;
 
 /// `items`: readable when not private or owned by the user; `secret` is readable by the row's owner.
 /// `deps` is dependent: readable when an `items` row with the id in `item` exists. `closed` has no read rule.
 fn schema_json() -> String {
     format!(
         r#"{{
-        "formatVersion": 2,
+        "formatVersion": 3,
         "collections": {{
             "items": {{
                 "fields": {{
@@ -39,11 +39,11 @@ fn schema_json() -> String {
                     "rank": {{ "type": "int", "required": false }},
                     "owner": {{ "type": "text", "required": true }},
                     "private": {{ "type": "bool", "required": true }},
-                    "secret": {{ "type": "int", "required": false, "read": {{ "eq": [{{ "field": "owner" }}, {{ "user": "id" }}] }} }}
+                    "secret": {{ "type": "int", "required": false, "read": {{ "owner": {{ "_eq": {{ "_user": "id" }} }} }} }}
                 }},
                 "indexes": [],
                 "rules": {{
-                    "read": {{ "or": [{{ "eq": [{{ "field": "private" }}, {{ "value": false }}] }}, {{ "eq": [{{ "field": "owner" }}, {{ "user": "id" }}] }}] }},
+                    "read": {{ "_or": [{{ "private": {{ "_eq": false }} }}, {{ "owner": {{ "_eq": {{ "_user": "id" }} }} }}] }},
                     {ALL}
                 }}
             }},
@@ -51,7 +51,7 @@ fn schema_json() -> String {
                 "fields": {{ "item": {{ "type": "text", "required": true }} }},
                 "indexes": [],
                 "rules": {{
-                    "read": {{ "exists": {{ "collection": "items", "where": [[{{ "other": "id" }}, {{ "field": "item" }}]] }} }},
+                    "read": {{ "_exists": {{ "_collection": "items", "_on": {{ "id": {{ "_field": "item" }} }} }} }},
                     {ALL}
                 }}
             }},
@@ -280,7 +280,7 @@ fn a_filter_and_a_window_make_a_row_that_leaves_them_a_delete_and_a_row_that_ent
     let windowed = delta(db.query_window_delta(&alice, &items(), None, &window, n).unwrap());
     assert_eq!((ids(&windowed.rows), deleted(&windowed)), (vec![test_id("b"), test_id("d")], vec![test_id("a")]));
     // A filter: title is not "e".
-    let filter: Expr = serde_json::from_value(serde_json::json!({"ne": [{"field": "title"}, {"value": "e"}]})).unwrap();
+    let filter: Expr = serde_json::from_str(r#"{"title": {"_neq": "e"}}"#).unwrap();
     let filtered = delta(db.query_delta(&alice, &items(), Some(&filter), n).unwrap());
     assert_eq!((ids(&filtered.rows), deleted(&filtered)), (vec![test_id("b"), test_id("d")], vec![test_id("a")]));
     // An open window is the filter alone.
@@ -333,7 +333,7 @@ fn a_filter_or_a_window_that_the_checks_refuse_is_an_error_and_not_a_refusal() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
     let alice = user(&test_id("alice"));
-    let bad: Expr = serde_json::from_value(serde_json::json!({"eq": [{"field": "nope"}, {"value": 1}]})).unwrap();
+    let bad: Expr = serde_json::from_str(r#"{"nope": {"_eq": 1}}"#).unwrap();
     assert!(matches!(db.query_delta(&alice, &items(), Some(&bad), 0), Err(QueryError::InvalidExpression(_))));
     let wrong = Window { order: vec![asc_last("title")], end: WindowEnd::Until(Scalar::Int(3)) };
     assert!(matches!(db.query_window_delta(&alice, &items(), None, &wrong, 0), Err(QueryError::InvalidOrder(_))));
@@ -520,10 +520,10 @@ struct Subscription {
 fn subscription() -> impl Strategy<Value = Subscription> {
     let filter = prop_oneof![
         Just(None),
-        Just(Some(serde_json::json!({"ne": [{"field": "title"}, {"value": "b"}]}))),
-        Just(Some(serde_json::json!({"eq": [{"field": "private"}, {"value": false}]}))),
+        Just(Some(serde_json::json!({"title": {"_neq": "b"}}))),
+        Just(Some(serde_json::json!({"private": {"_eq": false}}))),
         // A filter on the hidden field: it sees null where the field is hidden.
-        Just(Some(serde_json::json!({"ne": [{"field": "secret"}, {"value": 1}]}))),
+        Just(Some(serde_json::json!({"secret": {"_neq": 1}}))),
     ];
     let end = prop_oneof![
         Just(WindowEnd::Open),
@@ -640,17 +640,17 @@ fn the_rows_at_n_with_the_delta_applied_equal_a_snapshot_at_the_delta_seq() {
 fn shelf_schema() -> Schema {
     let schema = format!(
         r#"{{
-        "formatVersion": 2,
+        "formatVersion": 3,
         "collections": {{
             "shelf": {{
                 "fields": {{
                     "zone": {{ "type": "text", "required": true }},
                     "kind": {{ "type": "text", "required": true }},
                     "rank": {{ "type": "int", "required": true }},
-                    "note": {{ "type": "text", "required": false, "read": {{ "eq": [{{ "user": "role" }}, {{ "value": "editor" }}] }} }}
+                    "note": {{ "type": "text", "required": false, "read": {{ "_user": {{ "role": {{ "_eq": "editor" }} }} }} }}
                 }},
                 "indexes": [],
-                "rules": {{ "read": {{ "eq": [{{ "field": "zone" }}, {{ "value": "north" }}] }}, {ALL} }}
+                "rules": {{ "read": {{ "zone": {{ "_eq": "north" }} }}, {ALL} }}
             }}
         }}
     }}"#
@@ -692,11 +692,7 @@ fn every_bound_value_of_the_delta_statement_is_in_its_place() {
     for row in rows {
         db.write(&editor, vec![row]).unwrap();
     }
-    let filter: Expr = serde_json::from_value(serde_json::json!({"and": [
-        {"eq": [{"field": "kind"}, {"value": "book"}]},
-        {"eq": [{"field": "note"}, {"value": "vellum"}]}
-    ]}))
-    .unwrap();
+    let filter: Expr = serde_json::from_str(r#"{"_and": [{"kind": {"_eq": "book"}}, {"note": {"_eq": "vellum"}}]}"#).unwrap();
     let window = Window { order: vec![asc_last("rank")], end: WindowEnd::Until(Scalar::Int(30)) };
     let collection = name("shelf");
     let windowed = delta(db.query_window_delta(&editor, &collection, Some(&filter), &window, since).unwrap());
@@ -725,18 +721,18 @@ fn every_bound_value_of_the_delta_statement_is_in_its_place() {
 fn family_schema() -> Schema {
     let schema = format!(
         r#"{{
-        "formatVersion": 2,
+        "formatVersion": 3,
         "collections": {{
-            "parents": {{ "fields": {{ "label": {{ "type": "text", "required": false }} }}, "indexes": [], "rules": {{ "read": {{ "and": [] }}, {ALL} }} }},
+            "parents": {{ "fields": {{ "label": {{ "type": "text", "required": false }} }}, "indexes": [], "rules": {{ "read": {{}}, {ALL} }} }},
             "kids": {{
                 "fields": {{ "parent": {{ "type": "relation", "target": "parents", "onDelete": "cascade", "required": true }} }},
                 "indexes": [],
-                "rules": {{ "read": {{ "and": [] }}, {ALL} }}
+                "rules": {{ "read": {{}}, {ALL} }}
             }},
             "links": {{
                 "fields": {{ "parent": {{ "type": "relation", "target": "parents", "onDelete": "setNull", "required": false }} }},
                 "indexes": [],
-                "rules": {{ "read": {{ "and": [] }}, {ALL} }}
+                "rules": {{ "read": {{}}, {ALL} }}
             }}
         }}
     }}"#

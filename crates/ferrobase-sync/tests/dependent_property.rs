@@ -267,13 +267,13 @@ fn op(write: &Write) -> Value {
 fn filter_json(filter: &Filter) -> Value {
     match filter {
         Filter::None => Value::Null,
-        Filter::Title(title) => json!({"eq": [{"field": "title"}, {"value": TITLES[*title]}]}),
+        Filter::Title(title) => json!({"title": {"_eq": TITLES[*title]}}),
         Filter::Titles(titles) => {
-            json!({"in": [{"field": "title"}, titles.iter().map(|t| json!({"value": TITLES[*t]})).collect::<Vec<_>>()]})
+            json!({"title": {"_in": titles.iter().map(|t| json!(TITLES[*t])).collect::<Vec<_>>()}})
         }
-        Filter::Project(project) => json!({"eq": [{"field": "project"}, {"value": project_id(*project)}]}),
-        Filter::Thread(thread) => json!({"eq": [{"field": "thread"}, {"value": thread_name(*thread)}]}),
-        Filter::Secret(secret) => json!({"eq": [{"field": "secret"}, {"value": SECRETS[*secret]}]}),
+        Filter::Project(project) => json!({"project": {"_eq": project_id(*project)}}),
+        Filter::Thread(thread) => json!({"thread": {"_eq": thread_name(*thread)}}),
+        Filter::Secret(secret) => json!({"secret": {"_eq": SECRETS[*secret]}}),
     }
 }
 
@@ -282,10 +282,8 @@ fn filter_json(filter: &Filter) -> Value {
 fn schema() -> String {
     let mut schema: Value = serde_json::from_str(PROJECTS_SCHEMA).unwrap();
     let fields = &mut schema["collections"]["notes"]["fields"];
-    fields["secret"] = json!({"type": "text", "required": false, "read": {"or": [
-        {"eq": [{"field": "owner"}, {"user": "id"}]}, {"eq": [{"user": "role"}, {"value": "admin"}]}
-    ]}});
-    fields["score"] = json!({"type": "int", "required": false, "read": {"eq": [{"user": "role"}, {"value": "admin"}]}});
+    fields["secret"] = json!({"type": "text", "required": false, "read": {"_or": [{"owner": {"_eq": {"_user": "id"}}}, {"_user": {"role": {"_eq": "admin"}}}]}});
+    fields["score"] = json!({"type": "int", "required": false, "read": {"_user": {"role": {"_eq": "admin"}}}});
     schema.to_string()
 }
 

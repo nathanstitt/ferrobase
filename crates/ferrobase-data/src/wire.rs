@@ -5,10 +5,11 @@
 //! reading the canonical form gives the same tree back.
 //!
 //! The reader refuses what has no meaning in the grammar (an unknown key, a wrong kind of value, `null`
-//! as an operand of a comparison, a duplicate key). The limits that need the schema or the whole tree
+//! as an operand of a comparison, a duplicate key). The input is read from text into `Json`, never from a
+//! `serde_json::Value`: a `Value` keeps only the last entry of a duplicate key, so the reader could not see it. The limits that need the schema or the whole tree
 //! (`MAX_NODES`, the fields of the collection, `MAX_EXISTS`) stay with `Expr::check` and `RowRule::check`.
 //! A message names a key (a field or an operator), never a literal of the input.
-use std::{collections::BTreeSet, fmt};
+use std::fmt;
 
 use serde::{
     Deserialize, Deserializer,
@@ -22,11 +23,13 @@ use crate::{
     scalar::Scalar,
 };
 
-/// A JSON value that keeps the entries of an object in a list. Its `Deserialize` refuses an object
-/// that has one key twice: `the key "<key>" appears twice`. A `serde_json::Value` cannot do this: its
-/// map keeps the last entry of a key, so `{"a": {"_eq": 1}, "a": {"_eq": 2}}` would read as one entry.
+/// A JSON value that keeps the entries of an object in a list, a duplicate key too. The reader refuses
+/// an object that has one key twice (`the key "<key>" appears twice`), so a filter in a frame or a rule
+/// in a compiled schema is refused with its context, while the frame or the schema still parses. A
+/// `serde_json::Value` cannot do this: its map keeps the last entry of a key, so
+/// `{"a": {"_eq": 1}, "a": {"_eq": 2}}` would read as one entry.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum Json {
+pub enum Json {
     /// Null, a boolean, a number or text, read by `Scalar`'s rules (an integer above 2^53 stays an integer).
     Literal(Scalar),
     /// A list.
@@ -104,18 +107,14 @@ impl<'de> Visitor<'de> for JsonVisitor {
         Ok(Json::List(items))
     }
 
-    /// The entries one by one, so that a second entry of a key is seen and refused.
+    /// The entries one by one, a second entry of a key too: the reader refuses it.
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Json, A::Error> {
         let mut entries: Vec<(String, Json)> = Vec::new();
-        let mut keys = BTreeSet::new();
         while let Some(key) = map.next_key::<String>()? {
             if entries.is_empty() && key == NUMBER_TOKEN {
                 let text: String = map.next_value()?;
                 let number = text.parse::<serde_json::Number>().map_err(de::Error::custom)?;
                 return Self::number(number);
-            }
-            if !keys.insert(key.clone()) {
-                return Err(de::Error::custom(format!("the key {} appears twice", shown_key(&key))));
             }
             let value = map.next_value()?;
             entries.push((key, value));
@@ -163,11 +162,15 @@ const OPERAND: &str = r#"an operand is a literal, {"_field": name} or {"_user": 
 
 const USER_KEYS_MESSAGE: &str = r#""_user" takes "id" or "role""#;
 
-/// The entries of an object, sorted by key as text: the order of `And` does not depend on the text.
-fn sorted(entries: &[(String, Json)]) -> Vec<&(String, Json)> {
+/// The entries of an object, sorted by key as text: the order of `And` does not depend on the text. A
+/// key that appears twice is refused.
+fn sorted(entries: &[(String, Json)]) -> Result<Vec<&(String, Json)>, String> {
     let mut sorted: Vec<_> = entries.iter().collect();
     sorted.sort_by(|a, b| a.0.cmp(&b.0));
-    sorted
+    match sorted.windows(2).find(|pair| pair[0].0 == pair[1].0) {
+        Some(pair) => Err(format!("the key {} appears twice", shown_key(&pair[0].0))),
+        None => Ok(sorted),
+    }
 }
 
 /// One part, or `And` of the parts.
@@ -180,7 +183,7 @@ fn all(mut parts: Vec<RuleTree>) -> RuleTree {
 /// # Errors
 ///
 /// A message that names the first key that does not fit the grammar.
-pub(crate) fn read_condition(json: &Json) -> Result<Expr, String> {
+pub fn read_condition(json: &Json) -> Result<Expr, String> {
     read_tree(json, None)?.to_expr().ok_or_else(|| r#"a filter or a field rule cannot use "_exists""#.to_string())
 }
 
@@ -189,7 +192,6 @@ pub(crate) fn read_condition(json: &Json) -> Result<Expr, String> {
 /// # Errors
 ///
 /// A message that names the first key that does not fit the grammar, or the error of `resolve`.
-#[allow(dead_code, reason = "Task 3 reads the row rules of the compiled schema with it")]
 pub(crate) fn read_rule(json: &Json, resolve: &dyn Fn(&str) -> Result<CollectionName, String>) -> Result<RuleTree, String> {
     read_tree(json, Some(resolve))
 }
@@ -198,8 +200,8 @@ pub(crate) fn read_rule(json: &Json, resolve: &dyn Fn(&str) -> Result<Collection
 ///
 /// # Errors
 ///
-/// Text that is not JSON (also a duplicate key, or nesting deeper than serde_json's limit of 128), or a
-/// refusal of `read_condition`.
+/// Text that is not JSON (also nesting deeper than serde_json's limit of 128), or a refusal of
+/// `read_condition` (a duplicate key among them).
 pub fn condition_from_str(text: &str) -> Result<Expr, String> {
     let json: Json = serde_json::from_str(text).map_err(|e| e.to_string())?;
     read_condition(&json)
@@ -208,7 +210,7 @@ pub fn condition_from_str(text: &str) -> Result<Expr, String> {
 /// A condition: an object whose entries all hold. With no `resolve`, `_exists` is refused.
 fn read_tree(json: &Json, resolve: Resolve<'_>) -> Result<RuleTree, String> {
     let Json::Object(entries) = json else { return Err("a condition is an object".into()) };
-    let parts = sorted(entries).into_iter().map(|(key, value)| read_entry(key, value, resolve)).collect::<Result<Vec<_>, _>>()?;
+    let parts = sorted(entries)?.into_iter().map(|(key, value)| read_entry(key, value, resolve)).collect::<Result<Vec<_>, _>>()?;
     Ok(all(parts))
 }
 
@@ -243,7 +245,7 @@ fn read_user(value: &Json) -> Result<Expr, String> {
         _ => return Err(USER_KEYS_MESSAGE.into()),
     };
     let mut parts = Vec::new();
-    for (key, operators) in sorted(entries) {
+    for (key, operators) in sorted(entries)? {
         if !USER_KEYS.contains(&key.as_str()) {
             return Err(USER_KEYS_MESSAGE.into());
         }
@@ -260,7 +262,7 @@ fn read_operators(left: &Expr, subject: &str, value: &Json) -> Result<Expr, Stri
         return Err(format!("{subject} has no operator"));
     }
     let mut parts =
-        sorted(operators).into_iter().map(|(operator, operand)| read_operator(left, operator, operand)).collect::<Result<Vec<_>, _>>()?;
+        sorted(operators)?.into_iter().map(|(operator, operand)| read_operator(left, operator, operand)).collect::<Result<Vec<_>, _>>()?;
     Ok(if parts.len() == 1 { parts.remove(0) } else { Expr::And(parts) })
 }
 
@@ -304,7 +306,7 @@ fn read_literals(operator: &str, value: &Json) -> Result<Vec<Scalar>, String> {
 fn read_operand(value: &Json) -> Result<Expr, String> {
     let entry = match value {
         Json::Literal(literal) => return Ok(Expr::Value(literal.clone())),
-        Json::Object(entries) if entries.len() == 1 => &entries[0],
+        Json::Object(entries) if sorted(entries)?.len() == 1 => &entries[0],
         _ => return Err(OPERAND.into()),
     };
     match entry {
@@ -324,6 +326,7 @@ fn read_operand(value: &Json) -> Result<Expr, String> {
 /// `{"_collection": c, "_on": {"<other field>": operand, ..}}`; the pairs in the order of the keys as text.
 fn read_exists(value: &Json, resolve: &dyn Fn(&str) -> Result<CollectionName, String>) -> Result<Exists, String> {
     let Json::Object(entries) = value else { return Err(r#""_exists" takes an object with "_collection" and "_on""#.into()) };
+    sorted(entries)?;
     if let Some((key, _)) = entries.iter().find(|(key, _)| key != "_collection" && key != "_on") {
         return Err(format!("{} is not a key of \"_exists\"", shown_key(key)));
     }
@@ -337,7 +340,7 @@ fn read_exists(value: &Json, resolve: &dyn Fn(&str) -> Result<CollectionName, St
         return Err(format!("\"_on\" takes 1 to {MAX_PAIRS} pairs"));
     }
     let mut pairs = Vec::new();
-    for (key, operand) in sorted(on) {
+    for (key, operand) in sorted(on)? {
         if !short_name_ok(key) {
             return Err(format!("{} is not a field name", shown_key(key)));
         }
@@ -472,15 +475,17 @@ mod tests {
     }
 
     /// Question 2 of the plan: serde_json gives `visit_map` each entry of a duplicate key when it reads
-    /// text (`from_str`, `from_slice`), so `Json` refuses it there. A `serde_json::Value` already keeps
-    /// only the last entry, so `from_value` cannot see the duplicate: rules must be read from text.
+    /// text (`from_str`, `from_slice`), so `Json` keeps both and the reader refuses the key. A
+    /// `serde_json::Value` already keeps only the last entry, so `from_value` cannot see the duplicate:
+    /// filters and rules must be read from text.
     #[test]
     fn a_duplicate_key_is_seen_in_text_and_lost_in_a_value() {
         let text = r#"{"a":{"_eq":1},"a":{"_eq":2}}"#;
-        let from_str = serde_json::from_str::<Json>(text).unwrap_err().to_string();
-        assert!(from_str.contains(r#"the key "a" appears twice"#), "{from_str}");
-        let from_slice = serde_json::from_slice::<Json>(text.as_bytes()).unwrap_err().to_string();
-        assert!(from_slice.contains(r#"the key "a" appears twice"#), "{from_slice}");
+        let two = |n: i64| ("a".to_string(), Json::Object(vec![("_eq".into(), Json::Literal(Scalar::Int(n)))]));
+        assert_eq!(serde_json::from_str::<Json>(text).unwrap(), Json::Object(vec![two(1), two(2)]));
+        let from_slice = serde_json::from_slice::<Json>(text.as_bytes()).unwrap();
+        let error = read_condition(&from_slice).unwrap_err();
+        assert_eq!(error, r#"the key "a" appears twice"#);
         let value: serde_json::Value = serde_json::from_str(text).unwrap();
         let from_value = serde_json::from_value::<Json>(value).unwrap();
         assert_eq!(from_value, json(r#"{"a":{"_eq":2}}"#), "the value kept only the last entry");
@@ -543,8 +548,9 @@ mod tests {
         refused(r#"{"_exists":{"_collection":"members","_on":{"a":{"_user":"name"}}}}"#, USER_KEYS_MESSAGE);
         refused(r#"{"_exists":[]}"#, r#""_exists" takes an object with "_collection" and "_on""#);
         refused(r#"{"_exists":{"_collection":"nope","_on":{"a":1}}}"#, r#"no collection "nope""#);
-        let error = serde_json::from_str::<Json>(r#"{"_exists":{"_collection":"members","_on":{"a":1,"a":2}}}"#).unwrap_err().to_string();
-        assert!(error.contains(r#"the key "a" appears twice"#), "{error}");
+        refused(r#"{"_exists":{"_collection":"members","_on":{"a":1,"a":2}}}"#, r#"the key "a" appears twice"#);
+        refused(r#"{"_exists":{"_collection":"members","_on":{"a":1},"_on":{"b":1}}}"#, r#"the key "_on" appears twice"#);
+        refused(r#"{"_exists":{"_collection":"members","_on":{"a":{"_field":"b","_field":"c"}}}}"#, r#"the key "_field" appears twice"#);
     }
 
     #[test]

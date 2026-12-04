@@ -15,18 +15,18 @@ use ferrobase_data::{
     Value, WriteError, WriteKey, test_id,
 };
 
-const ALL: &str = r#"{ "read": { "and": [] }, "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] } }"#;
+const ALL: &str = r#"{ "read": {}, "create": {}, "update": {}, "delete": {} }"#;
 
 fn schema() -> Schema {
     let json = format!(
         r#"{{
-        "formatVersion": 2,
+        "formatVersion": 3,
         "collections": {{
             "parents": {{ "fields": {{ "title": {{ "type": "text", "required": true }} }}, "indexes": [], "rules": {ALL} }},
             "docs": {{ "fields": {{ "data": {{ "type": "json", "required": false }} }}, "indexes": [], "rules": {ALL} }},
             "locked": {{
                 "fields": {{ "title": {{ "type": "text", "required": true }} }}, "indexes": [],
-                "rules": {{ "read": {{ "and": [] }}, "create": null, "update": null, "delete": null }}
+                "rules": {{ "read": {{}}, "create": null, "update": null, "delete": null }}
             }}
         }}
     }}"#

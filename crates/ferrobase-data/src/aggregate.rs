@@ -480,7 +480,7 @@ mod tests {
     };
 
     const SCHEMA: &str = r#"{
-        "formatVersion": 2,
+        "formatVersion": 3,
         "collections": {
             "things": {
                 "fields": {
@@ -489,10 +489,10 @@ mod tests {
                     "r": { "type": "real", "required": false },
                     "b": { "type": "bool", "required": false },
                     "owner": { "type": "text", "required": true },
-                    "h": { "type": "int", "required": false, "read": { "eq": [{ "field": "owner" }, { "user": "id" }] } }
+                    "h": { "type": "int", "required": false, "read": { "owner": { "_eq": { "_user": "id" } } } }
                 },
                 "indexes": [],
-                "rules": { "read": { "and": [] } }
+                "rules": { "read": {} }
             }
         }
     }"#;
@@ -546,7 +546,7 @@ mod tests {
     #[test]
     fn a_filter_on_a_hidden_field_reads_the_masked_column_of_the_source() {
         let collection = things();
-        let filter: Expr = serde_json::from_str(r#"{"eq": [{"field": "h"}, {"value": 5}]}"#).unwrap();
+        let filter: Expr = serde_json::from_str(r#"{"h": {"_eq": 5}}"#).unwrap();
         let user = User { id: crate::test_id("alice").into(), role: "member".into() };
         let sql = collection.filter_sql("app_things", &filter, &user);
         let query = AggregateQuery { group_by: vec!["t".into()], measures: vec![measure(AggregateFn::Sum, Some("n"), "sumN")] };

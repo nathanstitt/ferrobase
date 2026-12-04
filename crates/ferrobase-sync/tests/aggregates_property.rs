@@ -57,12 +57,12 @@ mod aggregate_model;
 use aggregate_model::{ModelGroup, compare_values, model, same};
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 2,
+    "formatVersion": 3,
     "collections": {
         "projects": {
             "fields": { "name": { "type": "text", "required": false } },
             "indexes": [],
-            "rules": { "read": { "and": [] }, "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] } }
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
         },
         "items": {
             "fields": {
@@ -72,20 +72,20 @@ const SCHEMA: &str = r#"{
                 "r": { "type": "real", "required": false },
                 "b": { "type": "bool", "required": false },
                 "private": { "type": "bool", "required": true },
-                "h": { "type": "int", "required": false, "read": { "eq": [{ "field": "owner" }, { "user": "id" }] } },
+                "h": { "type": "int", "required": false, "read": { "owner": { "_eq": { "_user": "id" } } } },
                 "project": { "type": "relation", "target": "projects", "onDelete": "cascade", "required": false },
                 "origin": { "type": "relation", "target": "projects", "onDelete": "setNull", "required": false }
             },
             "indexes": [],
             "rules": {
-                "read": { "or": [{ "eq": [{ "field": "private" }, { "value": false }] }, { "eq": [{ "field": "owner" }, { "user": "id" }] }] },
-                "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] }
+                "read": { "_or": [{ "private": { "_eq": false } }, { "owner": { "_eq": { "_user": "id" } } }] },
+                "create": {}, "update": {}, "delete": {}
             }
         },
         "members": {
             "fields": { "project": { "type": "text", "required": true }, "user": { "type": "text", "required": true } },
             "indexes": [],
-            "rules": { "read": { "eq": [{ "field": "user" }, { "user": "id" }] }, "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] } }
+            "rules": { "read": { "user": { "_eq": { "_user": "id" } } }, "create": {}, "update": {}, "delete": {} }
         },
         "tasks": {
             "fields": {
@@ -95,8 +95,8 @@ const SCHEMA: &str = r#"{
             },
             "indexes": [],
             "rules": {
-                "read": { "exists": { "collection": "members", "where": [[{ "other": "project" }, { "field": "project" }], [{ "other": "user" }, { "user": "id" }]] } },
-                "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] }
+                "read": { "_exists": { "_collection": "members", "_on": { "project": { "_field": "project" }, "user": { "_user": "id" } } } },
+                "create": {}, "update": {}, "delete": {}
             }
         }
     }
@@ -295,16 +295,16 @@ impl Target {
         match self {
             Target::Items => vec![
                 Value::Null,
-                json!({"eq": [{"field": "private"}, {"value": false}]}),
-                json!({"in": [{"field": "cat"}, [{"value": "a"}, {"value": null}]]}),
-                json!({"gte": [{"field": "n"}, {"value": 0}]}),
-                json!({"eq": [{"field": "h"}, {"value": null}]}),
-                json!({"gte": [{"field": "h"}, {"value": 0}]}),
-                json!({"or": [{"eq": [{"field": "b"}, {"value": true}]}, {"lt": [{"field": "h"}, {"value": 1}]}]}),
-                json!({"eq": [{"field": "owner"}, {"value": test_id("bob")}]}),
+                json!({"private": {"_eq": false}}),
+                json!({"cat": {"_in": ["a", null]}}),
+                json!({"n": {"_gte": 0}}),
+                json!({"h": {"_is_null": true}}),
+                json!({"h": {"_gte": 0}}),
+                json!({"_or": [{"b": {"_eq": true}}, {"h": {"_lt": 1}}]}),
+                json!({"owner": {"_eq": test_id("bob")}}),
             ],
             Target::Tasks => {
-                vec![Value::Null, json!({"gte": [{"field": "size"}, {"value": 0}]}), json!({"ne": [{"field": "tag"}, {"value": "x"}]})]
+                vec![Value::Null, json!({"size": {"_gte": 0}}), json!({"tag": {"_neq": "x"}})]
             }
         }
     }
@@ -1094,9 +1094,7 @@ async fn run(case: Case, counts: &Counts, defect: Defect) {
                 })
                 .collect(),
             held: HeldAggregates::default(),
-            sub: kind.sub.map(|public| {
-                (format!("s{index}"), if public { json!({"eq": [{"field": "private"}, {"value": false}]}) } else { Value::Null })
-            }),
+            sub: kind.sub.map(|public| (format!("s{index}"), if public { json!({"private": {"_eq": false}}) } else { Value::Null })),
             rows: Held::with_deletes(deletes.clone()),
             sockets: 0,
             ready_seq: 0,

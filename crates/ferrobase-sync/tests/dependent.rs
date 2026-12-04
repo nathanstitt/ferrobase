@@ -264,7 +264,7 @@ async fn one_connection_with_a_dependent_and_a_plain_subscription_gets_both_befo
 #[tokio::test]
 async fn a_filter_limits_a_dependent_subscription_on_a_member_change_and_on_a_note_change() {
     let server = serve().await;
-    let filter = json!({"eq": [{"field": "title"}, {"value": "x"}]});
+    let filter = json!({"title": {"_eq": "x"}});
     let mut client = Client::connect(server.port, &test_id("bob")).await;
     let mut held = Held::default();
     subscribe(&mut client, &mut held, "x", NOTES, &filter).await;
@@ -480,7 +480,7 @@ async fn a_sub_with_more_rows_than_the_limit_gets_too_many_rows_and_is_not_creat
         (refused["t"].as_str(), refused["code"].as_str(), refused["id"].as_str()),
         (Some("error"), Some("too_many_rows"), Some("all"))
     );
-    let filter = json!({"eq": [{"field": "title"}, {"value": "one"}]});
+    let filter = json!({"title": {"_eq": "one"}});
     assert_eq!(ids(&subscribe(&mut client, &mut held, "one", NOTES, &filter).await["rows"]), [test_id("n1")]);
     // The refused subscription does not exist: a change of a note it would see sends nothing for it.
     let seq = commit(&server, &carol(), json!([update(&test_id("n2"), json!({"title": "one"}))]));
@@ -496,7 +496,7 @@ async fn a_member_change_that_brings_a_subscription_over_the_limit_ends_it_with_
     let mut client = Client::connect(server.port, &test_id("bob")).await;
     let mut held = Held::default();
     assert_eq!(ids(&subscribe(&mut client, &mut held, "all", NOTES, &Value::Null).await["rows"]), [test_id("n3")]);
-    let filter = json!({"eq": [{"field": "title"}, {"value": "x"}]});
+    let filter = json!({"title": {"_eq": "x"}});
     subscribe(&mut client, &mut held, "x", NOTES, &filter).await;
     subscribe(&mut client, &mut held, "m", MEMBERS, &Value::Null).await;
 
@@ -525,7 +525,7 @@ async fn a_note_insert_that_brings_a_subscription_over_the_limit_ends_it_with_to
     let mut held = Held::default();
     let snapshot = subscribe(&mut client, &mut held, "all", NOTES, &Value::Null).await;
     assert_eq!(snapshot["rows"].as_array().unwrap().len(), ferrobase_data::MAX_SNAPSHOT_ROWS);
-    subscribe(&mut client, &mut held, "x", NOTES, &json!({"eq": [{"field": "title"}, {"value": "x"}]})).await;
+    subscribe(&mut client, &mut held, "x", NOTES, &json!({"title": {"_eq": "x"}})).await;
 
     let seq = commit(&server, &carol(), json!([note(&test_id("n4"), &test_id("p1"), "x")]));
     let frames = client.apply_until_commit(&mut held, seq).await;

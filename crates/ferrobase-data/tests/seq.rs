@@ -18,12 +18,12 @@ use ferrobase_data::{
 
 use rusqlite::OptionalExtension;
 
-const ALL: &str = r#"{ "read": { "and": [] }, "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] } }"#;
+const ALL: &str = r#"{ "read": {}, "create": {}, "update": {}, "delete": {} }"#;
 
 fn schema_json() -> String {
     format!(
         r#"{{
-        "formatVersion": 2,
+        "formatVersion": 3,
         "collections": {{
             "parents": {{ "fields": {{ "title": {{ "type": "text", "required": true }} }}, "indexes": [], "rules": {ALL} }},
             "children": {{
@@ -375,7 +375,13 @@ fn a_client_cannot_write_or_filter_by_seq() {
     let refused = db.write(&user, vec![set_seq]).unwrap_err();
     assert!(matches!(refused, WriteError::InvalidRow { .. }), "{refused}");
     assert_eq!(seqs(&db, "parents"), BTreeMap::from([(test_id("p1"), 1)]));
-    let filter: Expr = serde_json::from_str(r#"{ "gt": [{ "field": "_seq" }, { "value": 0 }] }"#).unwrap();
+    // A key that starts with `_` is not a field: the reader refuses `_seq` as a key of a condition.
+    let error = serde_json::from_str::<Expr>(r#"{ "_seq": { "_gt": 0 } }"#).unwrap_err().to_string();
+    assert!(error.contains(r#""_seq" is not a key of a condition"#), "{error}");
+    let error = serde_json::from_str::<Expr>(r#"{ "title": { "_neq": { "_field": "_seq" } } }"#).unwrap_err().to_string();
+    assert!(error.contains(r#"the value of "_field" is not a field name"#), "{error}");
+    // A tree built in Rust that names `_seq` passes the reader by; the query's check refuses it.
+    let filter = Expr::Gt(Box::new(Expr::Field("_seq".into())), Box::new(Expr::Value(ferrobase_data::Scalar::Int(0))));
     let refused = db.query(&user, &name("parents"), Some(&filter)).unwrap_err();
     assert_eq!(refused.code(), "invalid_expression", "{refused}");
 }
