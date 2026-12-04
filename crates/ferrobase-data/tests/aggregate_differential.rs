@@ -19,22 +19,24 @@
 //! 2. Its `seq` is the `seq` of `query`.
 //! 3. For alice, the values of `h` that she cannot read do not change her result.
 use std::{
-    cmp::Ordering,
-    collections::BTreeMap,
     path::Path,
     sync::atomic::{AtomicUsize, Ordering as Atomic},
 };
 
 use ferrobase_data::{
-    AggregateFn, AggregateQuery, CollectionName, Database, Expr, Group, MAX_DATE, MAX_GROUP_FIELDS, MAX_GROUPS, MAX_INT, MAX_MEASURES,
-    Measure, Options, PackageName, QueryError, Row, Scalar, Schema, User, Value,
+    AggregateFn, AggregateQuery, CollectionName, Database, Expr, MAX_DATE, MAX_GROUP_FIELDS, MAX_INT, MAX_MEASURES, Measure, Options,
+    PackageName, QueryError, Row, Scalar, Schema, User, Value,
 };
 use proptest::{
     prelude::*,
     test_runner::{Config, TestCaseError, TestRunner},
 };
 
+#[path = "support/aggregate_model.rs"]
+mod aggregate_model;
 mod support;
+
+use aggregate_model::{model, same};
 
 const SCHEMA: &str = r#"{
     "formatVersion": 2,
@@ -115,9 +117,6 @@ const ENUM_VALUES: [&str; 4] = ["a", "B", "draft", "é"];
 const PARENTS: [&str; 3] = ["p1", "p2", "P1"];
 
 const USERS: [&str; 3] = ["alice", "bob", "carol"];
-
-/// The relative tolerance of a real `sum` and `avg` (spec section 8.4).
-const TOLERANCE: f64 = 1e-9;
 
 fn things() -> CollectionName {
     CollectionName::parse("app/things").unwrap()
@@ -254,140 +253,6 @@ fn store(db: &Database, data: &Data) {
         tx.commit().unwrap();
     })
     .unwrap();
-}
-
-// ---- The model ----
-
-/// The value of `field` in a projected row: a missing field is null.
-fn value(row: &Row, field: &str) -> Scalar {
-    row.get(field).map_or(Scalar::Null, |value| Scalar::try_from(value).unwrap())
-}
-
-/// The order of two values of one field, null first: text by bytes (Rust's `str` order), numbers by
-/// value, false before true.
-fn compare_values(a: &Scalar, b: &Scalar) -> Ordering {
-    match (a, b) {
-        (Scalar::Null, Scalar::Null) => Ordering::Equal,
-        (Scalar::Null, _) => Ordering::Less,
-        (_, Scalar::Null) => Ordering::Greater,
-        (Scalar::Text(x), Scalar::Text(y)) => x.as_bytes().cmp(y.as_bytes()),
-        (Scalar::Int(x), Scalar::Int(y)) => x.cmp(y),
-        (Scalar::Real(x), Scalar::Real(y)) => x.partial_cmp(y).unwrap(),
-        (Scalar::Bool(x), Scalar::Bool(y)) => x.cmp(y),
-        other => panic!("values of two kinds in one field: {other:?}"),
-    }
-}
-
-/// A sum of reals with Neumaier's compensation.
-fn compensated_sum(values: &[f64]) -> f64 {
-    let (mut sum, mut compensation) = (0.0_f64, 0.0_f64);
-    for &x in values {
-        let t = sum + x;
-        compensation += if sum.abs() >= x.abs() { (sum - t) + x } else { (x - t) + sum };
-        sum = t;
-    }
-    sum + compensation
-}
-
-/// One measure's value in the model, and for a real `sum` or `avg` the scale of its tolerance (the sum of
-/// the magnitudes of its terms, divided by the count for an `avg`). `Err` holds an int sum outside ±MAX_INT.
-fn model_measure(measure: &Measure, rows: &[&Row]) -> Result<(Scalar, Option<f64>), ()> {
-    let Some(field) = &measure.field else {
-        return Ok((Scalar::Int(i64::try_from(rows.len()).unwrap()), None));
-    };
-    let values: Vec<Scalar> = rows.iter().map(|row| value(row, field)).filter(|value| *value != Scalar::Null).collect();
-    let count = i64::try_from(values.len()).unwrap();
-    let real = field == "r";
-    Ok(match measure.function {
-        AggregateFn::Count => (Scalar::Int(count), None),
-        _ if values.is_empty() => (Scalar::Null, None),
-        AggregateFn::Sum | AggregateFn::Avg if real => {
-            let reals: Vec<f64> = values.iter().map(|v| if let Scalar::Real(x) = v { *x } else { panic!("{v:?}") }).collect();
-            let sum = compensated_sum(&reals);
-            let scale = reals.iter().map(|x| x.abs()).sum::<f64>();
-            #[expect(clippy::cast_precision_loss, reason = "at most 24 rows")]
-            let n = count as f64;
-            if measure.function == AggregateFn::Sum { (Scalar::Real(sum), Some(scale)) } else { (Scalar::Real(sum / n), Some(scale / n)) }
-        }
-        AggregateFn::Sum | AggregateFn::Avg => {
-            let sum: i128 = values.iter().map(|v| if let Scalar::Int(x) = v { i128::from(*x) } else { panic!("{v:?}") }).sum();
-            if measure.function == AggregateFn::Sum {
-                if sum.abs() > i128::from(MAX_INT) {
-                    return Err(());
-                }
-                (Scalar::Int(i64::try_from(sum).unwrap()), None)
-            } else {
-                // The exact sum, divided once.
-                #[expect(clippy::cast_precision_loss, reason = "the model rounds the exact sum once, as SQLite's CAST does")]
-                let mean = sum as f64 / count as f64;
-                (Scalar::Real(mean), None)
-            }
-        }
-        AggregateFn::Min => (values.iter().min_by(|a, b| compare_values(a, b)).cloned().unwrap(), None),
-        AggregateFn::Max => (values.iter().max_by(|a, b| compare_values(a, b)).cloned().unwrap(), None),
-    })
-}
-
-/// A model group: its key, and each measure's value and tolerance scale.
-type ModelGroup = (Vec<Scalar>, BTreeMap<String, (Scalar, Option<f64>)>);
-
-/// The model's answer: the groups, or the error.
-fn model(rows: &[Row], query: &AggregateQuery) -> Result<Vec<ModelGroup>, QueryError> {
-    let mut grouped: Vec<(Vec<Scalar>, Vec<&Row>)> = Vec::new();
-    if query.group_by.is_empty() {
-        grouped.push((Vec::new(), rows.iter().collect()));
-    } else {
-        for row in rows {
-            let key: Vec<Scalar> = query.group_by.iter().map(|field| value(row, field)).collect();
-            match grouped.iter_mut().find(|(other, _)| *other == key) {
-                Some((_, members)) => members.push(row),
-                None => grouped.push((key, vec![row])),
-            }
-        }
-    }
-    grouped.sort_by(|(a, _), (b, _)| a.iter().zip(b).map(|(x, y)| compare_values(x, y)).find(|o| o.is_ne()).unwrap_or(Ordering::Equal));
-    if grouped.len() > MAX_GROUPS {
-        return Err(QueryError::TooManyGroups { limit: MAX_GROUPS });
-    }
-    let mut out = Vec::new();
-    for (key, members) in &grouped {
-        let mut values = BTreeMap::new();
-        for measure in &query.measures {
-            let Ok(value) = model_measure(measure, members) else {
-                return Err(QueryError::AggregateOverflow { measure: measure.name.clone() });
-            };
-            values.insert(measure.name.clone(), value);
-        }
-        out.push((key.clone(), values));
-    }
-    Ok(out)
-}
-
-/// The server's groups equal the model's: keys exactly, values exactly except a real `sum` or `avg`.
-fn same(actual: &[Group], expected: &[ModelGroup]) -> Result<(), TestCaseError> {
-    let keys = |groups: &[Group]| groups.iter().map(|group| group.key.clone()).collect::<Vec<_>>();
-    prop_assert_eq!(keys(actual), expected.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>());
-    for (group, (_, values)) in actual.iter().zip(expected) {
-        prop_assert_eq!(group.values.keys().collect::<Vec<_>>(), values.keys().collect::<Vec<_>>());
-        for (name, (want, scale)) in values {
-            let got = &group.values[name];
-            match (got, want, scale) {
-                (Scalar::Real(x), Scalar::Real(y), Some(scale)) => {
-                    prop_assert!(
-                        (x - y).abs() <= TOLERANCE * scale,
-                        "{} of group {:?}: {} against {} (scale {})",
-                        name,
-                        group.key,
-                        x,
-                        y,
-                        scale
-                    );
-                }
-                _ => prop_assert_eq!(got, want, "{} of group {:?}", name, group.key),
-            }
-        }
-    }
-    Ok(())
 }
 
 /// What the cases covered, so that the test shows that each outcome occurs.
