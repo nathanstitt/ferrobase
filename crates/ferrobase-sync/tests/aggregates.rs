@@ -1312,3 +1312,42 @@ async fn an_answer_over_the_byte_cap_is_refused_and_a_live_one_ends() {
     let ended = frames.iter().find(|frame| frame["t"] == "error").unwrap_or_else(|| panic!("no error: {} frames", frames.len()));
     assert_eq!((ended["code"].as_str(), ended["id"].as_str()), (Some("too_many_groups"), Some("a2")));
 }
+
+// ------------------------------------------------ cuts that the property test reaches by chance, forced here
+
+/// A cut while an aggregate is dirty (its re-run waits for a permit) and a cut between the `change` frames of a
+/// commit and its `commit` frame: after each, a new connection's `aggSnapshot` equals a fresh query, and the hub
+/// has no dirty aggregate left of the cut connection.
+#[tokio::test]
+async fn a_cut_inside_a_commit_and_a_cut_while_dirty_leave_nothing_behind() {
+    let server = serve_live().await;
+    // A cut while dirty.
+    let (mut client, _) = connect_v(&server, 2, "alice").await;
+    start_agg(&mut client, by_owner("a1")).await;
+    let permits = server.hub.hold_aggregate_permits().await;
+    let seq = server.write_as(&alice(), json!([item("i1", "alice", 1)])).unwrap();
+    assert_eq!(client.next().await, json!({"t": "commit", "seq": seq}));
+    until("the re-run waits", || server.hub.aggregate_reruns().waiting == 1).await;
+    assert!(server.hub.aggregates_settled().now_or_never().is_none(), "the aggregate is dirty at the cut");
+    drop(client);
+    until("the connection ends", || server.hub.connection_count() == 0).await;
+    settled(&server).await;
+    drop(permits);
+    let (mut client, _) = connect_v(&server, 2, "alice").await;
+    let held = start_agg(&mut client, by_owner("a1")).await;
+    assert_fresh(&mut client, &held, by_owner("fresh")).await;
+
+    // A cut inside a commit: two `change` frames of one commit; the cut falls after the first.
+    client.send(sub("s1")).await;
+    assert_eq!(client.next().await["t"], "snapshot");
+    let seq = server.write_as(&alice(), json!([item("i2", "bob", 2), item("i3", "carol", 3)])).unwrap();
+    let first = client.next().await;
+    assert_eq!((first["t"].as_str(), first["seq"].as_u64()), (Some("change"), Some(seq)), "{first}");
+    drop(client);
+    until("the connection ends", || server.hub.connection_count() == 0).await;
+    settled(&server).await;
+    let (mut client, _) = connect_v(&server, 2, "alice").await;
+    let held = start_agg(&mut client, by_owner("a1")).await;
+    assert_eq!(held.groups.len(), 3, "{held:?}");
+    assert_fresh(&mut client, &held, by_owner("fresh")).await;
+}

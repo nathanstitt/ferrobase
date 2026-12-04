@@ -418,3 +418,40 @@ async fn the_rows_of_a_delta_count_against_the_connection_rows_and_unsub_frees_t
     let again = sub(&mut client, "again", NOTES, json!({"since": n + 1})).await;
     assert_eq!(again["t"], "delta", "{again}");
 }
+
+// ---- Cuts that the property test reaches by chance, forced here ----
+
+/// A cut between the `change` frames of a commit and its `commit` frame: the client's number stays at its last
+/// complete commit (the snapshot's), so the resumed `sub` gets a delta with both rows of the cut commit; then a
+/// cut while a resumed `sub` is unanswered: the next resumed `sub` with the same number gets the same delta.
+#[tokio::test]
+async fn a_cut_inside_a_commit_and_a_cut_during_a_sub_resume_with_a_delta_of_what_was_cut() {
+    let server = serve().await;
+    let a = alice();
+    write(&server, json!([note("n1", "a", "alice", false)]));
+    let session = session_of(&server, "alice").await;
+    let mut first = resumed(&server, "alice", &session).await;
+    let mut held = Held::default();
+    let snapshot = sub(&mut first, "s", NOTES, json!({})).await;
+    held.apply(&snapshot);
+    let n = snapshot["seq"].as_u64().unwrap();
+    let cut = write(&server, json!([note("n2", "b", "alice", false), note("n3", "c", "bob", false)]));
+    let change = first.next().await;
+    assert_eq!((change["t"].as_str(), change["seq"].as_u64()), (Some("change"), Some(cut)), "{change}");
+    held.apply(&change);
+    drop(first);
+    assert_eq!(held.applied("s"), Some(n), "the cut commit's frame did not come: the number is the snapshot's");
+
+    // The resumed `sub` is cut before its answer.
+    let mut second = resumed(&server, "alice", &session).await;
+    second.send(json!({"t": "sub", "id": "s", "collection": NOTES, "where": null, "since": n})).await;
+    drop(second);
+
+    let mut client = resumed(&server, "alice", &session).await;
+    held.reconnect();
+    let delta = sub(&mut client, "s", NOTES, json!({"since": n})).await;
+    assert_eq!(delta["t"], "delta", "{delta}");
+    assert_eq!(delta["rows"], json!([row(&server, &a, "n2"), row(&server, &a, "n3")]), "{delta}");
+    held.apply(&delta);
+    assert_eq!(held.subs["s"], rows_now(&server, &a, NOTES));
+}

@@ -1146,36 +1146,124 @@ fn live_aggregates_equal_a_fresh_query_and_the_model_over_random_histories_disco
         .unwrap();
 }
 
-/// The strategy reaches each shape (a reconnect snapshot, a live `aggChange` with deletes, an overflow, ...).
-/// A fixed seed, so that a count of zero is a defect of the strategy and never a chance of one run.
+/// What the strategy generated, counted from the cases themselves: deterministic on a fixed seed, so a coverage
+/// assertion on it never depends on the timing of threads.
+#[derive(Default)]
+struct Plan {
+    writes: usize,
+    syncs: usize,
+    cuts: usize,
+    writes_then_cuts: usize,
+    reconnects: usize,
+    races: usize,
+    cuts_after_a_reconnect: usize,
+    restarts: usize,
+    floods: usize,
+    project_deletes: usize,
+    member_ops: usize,
+    task_ops: usize,
+    hidden_changes: usize,
+    item_deletes: usize,
+    max_ints: usize,
+    task_aggregates: usize,
+    two_field_aggregates: usize,
+    real_sums: usize,
+    int_sums: usize,
+    id_groups: usize,
+    hidden_filters: usize,
+    subscriptions: usize,
+    connections_of_three: usize,
+}
+
+impl Plan {
+    fn ops(&mut self, ops: &[Op]) {
+        for op in ops {
+            match op {
+                Op::ProjectDelete { .. } => self.project_deletes += 1,
+                Op::MemberInsert { .. } | Op::MemberDelete { .. } => self.member_ops += 1,
+                Op::TaskInsert { .. } | Op::TaskSet { .. } | Op::TaskDelete { .. } => self.task_ops += 1,
+                Op::ItemSet { set: ItemSet::H(_), .. } => self.hidden_changes += 1,
+                Op::ItemSet { set: ItemSet::N(Some(MAX_INT)), .. } => self.max_ints += 1,
+                Op::ItemDelete { .. } => self.item_deletes += 1,
+                _ => {}
+            }
+        }
+    }
+
+    fn add(&mut self, case: &Case) {
+        self.ops(&case.initial);
+        self.floods += usize::from(case.flood.is_some());
+        self.connections_of_three += usize::from(case.connections.len() == 3);
+        for connection in &case.connections {
+            self.subscriptions += usize::from(connection.sub.is_some());
+            for (index, kind) in connection.aggs.iter().enumerate() {
+                let agg = agg_of(index, kind);
+                self.task_aggregates += usize::from(agg.address == TASKS);
+                self.two_field_aggregates += usize::from(agg.query.group_by.len() == 2);
+                self.id_groups += usize::from(agg.query.group_by.iter().any(|field| field == "id"));
+                self.hidden_filters += usize::from(agg.filter.to_string().contains("\"h\""));
+                for measure in &agg.query.measures {
+                    let summed = matches!(measure.function, AggregateFn::Sum | AggregateFn::Avg);
+                    self.real_sums += usize::from(summed && measure.field.as_deref() == Some("r"));
+                    self.int_sums += usize::from(summed && measure.field.as_deref() == Some("n"));
+                }
+            }
+        }
+        for step in &case.steps {
+            match step {
+                Step::Write { ops, .. } => {
+                    self.writes += 1;
+                    self.ops(ops);
+                }
+                Step::Sync => self.syncs += 1,
+                Step::Cut { .. } => self.cuts += 1,
+                Step::WriteThenCut { ops, .. } => {
+                    self.writes_then_cuts += 1;
+                    self.ops(ops);
+                }
+                Step::Reconnect { cut_after, race, .. } => {
+                    self.reconnects += 1;
+                    self.cuts_after_a_reconnect += usize::from(cut_after.is_some());
+                    if let Some((_, ops)) = race {
+                        self.races += 1;
+                        self.ops(ops);
+                    }
+                }
+                Step::Restart => self.restarts += 1,
+            }
+        }
+    }
+}
+
+/// The strategy generates each shape (cuts, reconnects with races, restarts, floods, cascades, writes of the
+/// dependency, hidden changes, `MAX_INT`, aggregates of each kind). A fixed seed, and counts of what the
+/// strategy GENERATED only: a count of an observed outcome (frames, cuts that fell inside a commit, errors)
+/// depends on the timing of threads and is printed, not asserted. Each such outcome is proved by a
+/// deterministic example in `tests/aggregates.rs` (see `a_cut_inside_a_commit_and_a_cut_while_dirty_*` and the
+/// tests of live changes, `aggregate_overflow` and `too_many_groups`).
 #[test]
-fn the_strategy_reaches_every_shape_of_the_aggregate_property_on_a_fixed_seed() {
+fn the_strategy_generates_every_shape_of_the_aggregate_property_on_a_fixed_seed() {
     let started = std::time::Instant::now();
     let counts = Counts::default();
+    let plan = std::sync::Mutex::new(Plan::default());
     let config = Config { cases: CASES, failure_persistence: None, max_shrink_iters: 0, ..Config::default() };
     let mut runner =
         TestRunner::new_with_rng(config, proptest::test_runner::TestRng::deterministic_rng(proptest::test_runner::RngAlgorithm::ChaCha));
     runner
         .run(&case(), |case| {
+            plan.lock().unwrap().add(&case);
             run_case(case, &counts, Defect::None);
             Ok(())
         })
         .unwrap();
     let count = |counter: &AtomicUsize| counter.load(Ordering::Relaxed);
-    let report = [
+    let observed = [
         ("commits", count(&counts.commits)),
         ("aggChange frames", count(&counts.agg_changes)),
         ("aggChange frames with deletes", count(&counts.agg_deletes)),
         ("aggSnapshot frames after a reconnect", count(&counts.reconnect_snapshots)),
         ("cuts inside a commit", count(&counts.cuts_in_a_commit)),
         ("cuts while an aggregate is dirty", count(&counts.cuts_while_dirty)),
-        ("restarts", count(&counts.restarts)),
-        ("races", count(&counts.races)),
-        ("cascades", count(&counts.cascades)),
-        ("member writes", count(&counts.member_writes)),
-        ("task writes", count(&counts.task_writes)),
-        ("hidden changes", count(&counts.hidden_changes)),
-        ("floods", count(&counts.floods)),
         ("too_many_groups", count(&counts.too_many_groups)),
         ("aggregate_overflow", count(&counts.overflows)),
         ("frame checks", count(&counts.frame_checks)),
@@ -1184,9 +1272,35 @@ fn the_strategy_reaches_every_shape_of_the_aggregate_property_on_a_fixed_seed() 
         ("settled checks of real sums", count(&counts.real_checks)),
         ("settled checks of the dependent collection", count(&counts.dependent_checks)),
     ];
-    println!("{CASES} cases in {:.1} s: {report:?}", started.elapsed().as_secs_f64());
-    for (name, value) in report {
-        assert!(value > 0, "the strategy never reached: {name}");
+    let plan = plan.into_inner().unwrap();
+    let generated = [
+        ("write steps", plan.writes),
+        ("sync steps", plan.syncs),
+        ("cut steps", plan.cuts),
+        ("write-then-cut steps", plan.writes_then_cuts),
+        ("reconnect steps", plan.reconnects),
+        ("reconnects with a racing write", plan.races),
+        ("reconnects cut again", plan.cuts_after_a_reconnect),
+        ("restart steps", plan.restarts),
+        ("floods", plan.floods),
+        ("project deletes (cascade and setNull)", plan.project_deletes),
+        ("member writes (the exists dependency)", plan.member_ops),
+        ("task writes", plan.task_ops),
+        ("hidden-field changes", plan.hidden_changes),
+        ("item deletes", plan.item_deletes),
+        ("updates to MAX_INT", plan.max_ints),
+        ("aggregates of the dependent collection", plan.task_aggregates),
+        ("aggregates with two group fields", plan.two_field_aggregates),
+        ("real sums and averages", plan.real_sums),
+        ("int sums and averages", plan.int_sums),
+        ("aggregates grouped by id", plan.id_groups),
+        ("filters on the hidden field", plan.hidden_filters),
+        ("subscriptions", plan.subscriptions),
+        ("cases of three connections", plan.connections_of_three),
+    ];
+    println!("{CASES} cases in {:.1} s: generated {generated:?}; observed {observed:?}", started.elapsed().as_secs_f64());
+    for (name, value) in generated {
+        assert!(value > 0, "the strategy never generated: {name}");
     }
 }
 

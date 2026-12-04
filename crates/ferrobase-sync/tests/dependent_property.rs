@@ -659,14 +659,69 @@ fn every_client_holds_the_rows_of_a_new_snapshot_after_each_commit() {
     run_cases(TestRunner::new(config));
 }
 
+/// What the strategy generated, counted from the cases themselves: deterministic on a fixed seed.
+#[derive(Default)]
+struct Plan {
+    batches: usize,
+    back_to_back: usize,
+    deletes: usize,
+    owner_changes: usize,
+    hidden_writes: usize,
+    member_writes: usize,
+    thread_writes: usize,
+    note_subs: usize,
+    secret_filters: usize,
+}
+
+impl Plan {
+    fn add(&mut self, case: &Case) {
+        for sub in &case.subs {
+            self.note_subs += usize::from(sub.collection == Subscribed::Notes);
+            self.secret_filters += usize::from(matches!(sub.filter, Filter::Secret(_)));
+        }
+        for batch in &case.batches {
+            self.batches += 1;
+            self.back_to_back += usize::from(batch.back_to_back);
+            for write in &batch.writes {
+                match write {
+                    Write::MemberDelete { .. } | Write::NoteDelete { .. } | Write::ThreadDelete { .. } => self.deletes += 1,
+                    Write::NoteOwner { .. } => self.owner_changes += 1,
+                    Write::NoteSecret { .. } | Write::NoteScore { .. } => self.hidden_writes += 1,
+                    _ => {}
+                }
+                self.member_writes += usize::from(matches!(write, Write::MemberInsert { .. } | Write::MemberDelete { .. }));
+                self.thread_writes += usize::from(matches!(write, Write::ThreadInsert { .. } | Write::ThreadDelete { .. }));
+            }
+        }
+    }
+}
+
 /// The strategy reaches enough of each shape. A fixed seed, so that a low count is a defect of the strategy
-/// and never a chance of one run.
+/// and never a chance of one run. Only counts that do not depend on the timing of threads are asserted: what
+/// the strategy generated, and the commits and their kinds (the data that a case writes does not depend on
+/// timing). The frames, the deletes and the visibility frames that the clients observe depend on whether a
+/// feed query read ahead (it then sends fewer frames), so they are printed, not asserted. Their outcomes are
+/// proved by deterministic examples: deletes in `tests/dependent.rs`
+/// (`a_new_member_gets_the_notes_of_the_project_as_inserts_and_a_removed_member_gets_deletes`,
+/// `a_note_insert_update_and_delete_by_a_member_reach_the_members_and_no_one_else`), visibility frames in
+/// `tests/field_read.rs` (`a_change_of_owner_moves_the_key_from_one_row_to_the_other`,
+/// `a_write_of_a_hidden_field_only_sends_nothing_to_who_cannot_read_it_and_an_update_to_who_can`).
 #[test]
 fn the_strategy_reaches_enough_of_each_shape_on_a_fixed_seed() {
     let config = Config { cases: CASES, failure_persistence: None, max_shrink_iters: 0, ..Config::default() };
-    let runner =
+    let mut runner =
         TestRunner::new_with_rng(config, proptest::test_runner::TestRng::deterministic_rng(proptest::test_runner::RngAlgorithm::ChaCha));
-    let coverage = run_cases(runner);
+    let plan = std::sync::Mutex::new(Plan::default());
+    let coverage = Coverage::default();
+    runner
+        .run(&case(), |case| {
+            plan.lock().unwrap().add(&case);
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(run(case, &coverage));
+            Ok(())
+        })
+        .unwrap();
+    let plan = plan.into_inner().unwrap();
     let count = |counter: &AtomicUsize| counter.load(Ordering::Relaxed);
     let (commits, member_commits, thread_commits, groups, frames, deletes) = (
         count(&coverage.commits),
@@ -682,11 +737,21 @@ fn the_strategy_reaches_enough_of_each_shape_on_a_fixed_seed() {
         count(&coverage.visibility_frames),
     );
     println!(
-        "commits {commits}, member commits with a dependent sub {member_commits}, thread commits with a thread sub {thread_commits}, back-to-back groups {groups}, frames {frames}, deletes {deletes}, hidden-only commits with a notes sub {hidden}, owner commits with a notes sub {owners}, visibility frames {visibility}"
+        "generated: batches {}, back-to-back {}, deletes {}, owner changes {}, hidden writes {}, member writes {}, thread writes {}, notes subs {}, secret filters {}; commits {commits}, member commits with a dependent sub {member_commits}, thread commits with a thread sub {thread_commits}, back-to-back groups {groups}, hidden-only commits with a notes sub {hidden}, owner commits with a notes sub {owners}; observed (not asserted): frames {frames}, deletes {deletes}, visibility frames {visibility}",
+        plan.batches,
+        plan.back_to_back,
+        plan.deletes,
+        plan.owner_changes,
+        plan.hidden_writes,
+        plan.member_writes,
+        plan.thread_writes,
+        plan.note_subs,
+        plan.secret_filters
     );
     assert!(
-        commits >= 600 && member_commits >= 150 && thread_commits >= 60 && groups >= 50 && frames >= 600 && deletes >= 100,
-        "the strategy reaches too little"
+        plan.deletes >= 100 && plan.owner_changes >= 50 && plan.hidden_writes >= 50 && plan.secret_filters > 0 && plan.back_to_back >= 50,
+        "the strategy generates too little"
     );
-    assert!(hidden >= 60 && owners >= 100 && visibility >= 8, "the strategy reaches too little of the field rules");
+    assert!(commits >= 600 && member_commits >= 150 && thread_commits >= 60 && groups >= 50, "the strategy reaches too little");
+    assert!(hidden >= 60 && owners >= 100, "the strategy reaches too little of the field rules");
 }

@@ -1047,23 +1047,106 @@ fn after_every_reconnect_each_client_holds_a_new_snapshot_and_no_frame_holds_wha
         .unwrap();
 }
 
-/// The strategy reaches each shape (deltas, window deltas, restarts, restores, ...). A fixed seed, so that a
-/// count of zero is a defect of the strategy and never a chance of one run.
+/// What the strategy generated, counted from the cases themselves: deterministic on a fixed seed.
+#[derive(Default)]
+struct Plan {
+    writes: usize,
+    syncs: usize,
+    cuts: usize,
+    writes_then_cuts: usize,
+    reconnects: usize,
+    races: usize,
+    cuts_after_a_reconnect: usize,
+    trims: usize,
+    restarts: usize,
+    version_changes: usize,
+    new_ids: usize,
+    backups: usize,
+    restores: usize,
+    reinserts: usize,
+    project_deletes: usize,
+    hidden_changes: usize,
+    windows: usize,
+    task_subs: usize,
+}
+
+impl Plan {
+    fn ops(&mut self, ops: &[Op]) {
+        for op in ops {
+            match op {
+                Op::NoteReinsert { .. } => self.reinserts += 1,
+                Op::ProjectDelete { .. } => self.project_deletes += 1,
+                Op::NoteSet { set: NoteSet::Secret(_), .. } => self.hidden_changes += 1,
+                _ => {}
+            }
+        }
+    }
+
+    fn add(&mut self, case: &Case) {
+        self.ops(&case.initial);
+        for kind in case.connections.iter().flatten() {
+            self.windows += usize::from(matches!(kind, SubKind::NotesWindow { .. } | SubKind::TasksWindow { .. }));
+            self.task_subs += usize::from(matches!(kind, SubKind::Tasks(_) | SubKind::TasksWindow { .. }));
+        }
+        for step in &case.steps {
+            match step {
+                Step::Write { ops, .. } => {
+                    self.writes += 1;
+                    self.ops(ops);
+                }
+                Step::Sync => self.syncs += 1,
+                Step::Cut { .. } => self.cuts += 1,
+                Step::WriteThenCut { ops, .. } => {
+                    self.writes_then_cuts += 1;
+                    self.ops(ops);
+                }
+                Step::Reconnect { cut_after, race, .. } => {
+                    self.reconnects += 1;
+                    self.cuts_after_a_reconnect += usize::from(cut_after.is_some());
+                    if let Some((_, ops)) = race {
+                        self.races += 1;
+                        self.ops(ops);
+                    }
+                }
+                Step::Trim => self.trims += 1,
+                Step::Restart { version_change, new_id } => {
+                    self.restarts += 1;
+                    self.version_changes += usize::from(*version_change);
+                    self.new_ids += usize::from(*new_id);
+                }
+                Step::Backup => self.backups += 1,
+                Step::Restore => self.restores += 1,
+            }
+        }
+    }
+}
+
+/// The strategy generates each shape (cuts, reconnects with races, trims, restarts with and without a new
+/// schema version or database id, backups and restores, reinserts, cascades, hidden changes, windows). A fixed
+/// seed, and counts of what the strategy GENERATED only: an observed outcome (a delta, a snapshot in place of a
+/// delta, a cut that fell inside a commit or during a `sub`) depends on the timing of threads and is printed,
+/// not asserted. Each such outcome is proved by a deterministic example in `tests/reconnect.rs`: deltas
+/// (`a_resumed_sub_with_since_gets_a_delta_*`, `a_window_with_until_and_since_gets_a_delta_of_its_range`),
+/// snapshots in place of a delta (`a_since_below_the_horizon_gets_a_snapshot`,
+/// `a_connection_that_is_not_resumed_ignores_every_since`, `a_since_above_the_current_number_gets_a_snapshot`),
+/// and the cuts (`a_cut_inside_a_commit_and_a_cut_during_a_sub_resume_with_a_delta_of_what_was_cut`).
 #[test]
-fn the_strategy_reaches_every_shape_of_the_reconnect_property_on_a_fixed_seed() {
+fn the_strategy_generates_every_shape_of_the_reconnect_property_on_a_fixed_seed() {
     let started = std::time::Instant::now();
     let counts = Counts::default();
+    let plan = std::sync::Mutex::new(Plan::default());
     let config = Config { cases: CASES, failure_persistence: None, max_shrink_iters: 0, ..Config::default() };
     let mut runner =
         TestRunner::new_with_rng(config, proptest::test_runner::TestRng::deterministic_rng(proptest::test_runner::RngAlgorithm::ChaCha));
     runner
         .run(&case(), |case| {
+            plan.lock().unwrap().add(&case);
             run_case(case, &counts, 0);
             Ok(())
         })
         .unwrap();
     let count = |counter: &AtomicUsize| counter.load(Ordering::Relaxed);
-    let report = [
+    let observed = [
         ("commits", count(&counts.commits)),
         ("deltas", count(&counts.deltas)),
         ("window deltas", count(&counts.window_deltas)),
@@ -1081,11 +1164,31 @@ fn the_strategy_reaches_every_shape_of_the_reconnect_property_on_a_fixed_seed() 
         ("checks", count(&counts.checks)),
         ("frames", count(&counts.frames)),
     ];
-    println!("{CASES} cases in {:.1} s: {report:?}", started.elapsed().as_secs_f64());
-    for (name, value) in report {
-        assert!(value > 0, "the strategy never reached: {name}");
+    let plan = plan.into_inner().unwrap();
+    let generated = [
+        ("write steps", plan.writes),
+        ("sync steps", plan.syncs),
+        ("cut steps", plan.cuts),
+        ("write-then-cut steps", plan.writes_then_cuts),
+        ("reconnect steps", plan.reconnects),
+        ("reconnects with a racing write", plan.races),
+        ("reconnects cut again", plan.cuts_after_a_reconnect),
+        ("trim steps", plan.trims),
+        ("restart steps", plan.restarts),
+        ("restarts with a new schema version", plan.version_changes),
+        ("restarts with a new database id", plan.new_ids),
+        ("backup steps", plan.backups),
+        ("restore steps", plan.restores),
+        ("reinserts", plan.reinserts),
+        ("project deletes", plan.project_deletes),
+        ("hidden changes", plan.hidden_changes),
+        ("window subscriptions", plan.windows),
+        ("subscriptions of the dependent collection", plan.task_subs),
+    ];
+    println!("{CASES} cases in {:.1} s: generated {generated:?}; observed {observed:?}", started.elapsed().as_secs_f64());
+    for (name, value) in generated {
+        assert!(value > 0, "the strategy never generated: {name}");
     }
-    assert!(count(&counts.deltas) >= 200 && count(&counts.fallbacks) >= 100, "too few deltas or snapshots: {report:?}");
 }
 
 /// The property finds a defect of the client model: a `since` one commit too high (the number raised
