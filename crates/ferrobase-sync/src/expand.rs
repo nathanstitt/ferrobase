@@ -19,8 +19,8 @@
 //!   order of the children: a parent that is capped, or that would pass the cap, is read again with the
 //!   children query (`Database::query_children`), so that a parent that is not capped always holds every child
 //!   that the user may read. A change after a capped parent's last member that cannot change its first children
-//!   by id reads nothing (an insert; an update that keeps the parent and the readability), and a delete of a
-//!   readable child there runs one count query (`Database::has_child_after`) that decides the mark;
+//!   by id reads nothing (an insert; an update that keeps the parent and the readability; a delete of a child
+//!   that the user could not read), and a delete of a readable child there runs one count query (`Database::has_child_after`) that decides the mark;
 //! - a dependent node collection whose dependency changed, and every node when the root was read in full,
 //!   is read again in full.
 //!
@@ -362,8 +362,9 @@ struct Moved {
 /// Where a changed child that is no member stands against a capped parent, when its change cannot change the
 /// parent's first children by id (so it needs no children query).
 enum Beyond {
-    /// An update after the parent's last member that keeps the parent and the readability: nothing changes.
-    Update,
+    /// An update after the parent's last member that keeps the parent and the readability, or a delete of a child
+    /// there that the user could not read (it never counted): nothing changes.
+    Unchanged,
     /// A delete of a readable child after the parent's last member: the members stay; the parent stays capped
     /// exactly when a readable child after the last member is left (one count query).
     Delete(RowId),
@@ -371,7 +372,7 @@ enum Beyond {
 
 /// Whether the change of `entry` (child `id`, no member) lies beyond the window of a capped parent, in a
 /// collection that is not dependent: after the parent's last member, with the same parent before and after (an
-/// update) or a readable old row (a delete), and the same readability (an update).
+/// update) or a known old row (a delete), and the same readability (an update).
 fn beyond_window(state: &NodeState, id: &RowId, entry: &Moved, new_readable: bool) -> Option<Beyond> {
     if entry.inserted || entry.member_parent.is_some() {
         return None;
@@ -384,8 +385,9 @@ fn beyond_window(state: &NodeState, id: &RowId, entry: &Moved, new_readable: boo
         return None;
     }
     match &entry.new {
-        Some(Some(new_parent)) if *new_parent == parent && old_readable == new_readable => Some(Beyond::Update),
+        Some(Some(new_parent)) if *new_parent == parent && old_readable == new_readable => Some(Beyond::Unchanged),
         None if old_readable => Some(Beyond::Delete(parent)),
+        None => Some(Beyond::Unchanged),
         _ => None,
     }
 }
@@ -490,7 +492,7 @@ async fn follow_back(
                 entry.place = None;
             }
             // A change after the last member of a capped parent that keeps the parent and the readability, or a
-            // delete of a readable child there, leaves the first children by id as they are.
+            // delete of a child there, leaves the first children by id as they are.
             if let Some(beyond) = beyond {
                 entry.named.clear();
                 entry.place = None;
