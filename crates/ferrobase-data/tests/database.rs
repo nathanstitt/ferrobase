@@ -2202,7 +2202,17 @@ fn a_delete_rule_that_reads_its_own_collection_counts_the_row_itself() {
 fn an_insert_with_an_id_that_is_no_ulid_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
-    for bad in ["n1", "01aryz6s41tsv4rrffq69g5fav", "01ARYZ6S41TSV4RRFFQ69G5FA", "8ZZZZZZZZZZZZZZZZZZZZZZZZZ"] {
+    for bad in [
+        "n1",
+        "01aryz6s41tsv4rrffq69g5fav",
+        "01ARYZ6S41TSV4RRFFQ69G5FA",
+        "01ARYZ6S41TSV4RRFFQ69G5FAVX",
+        "8ZZZZZZZZZZZZZZZZZZZZZZZZZ",
+        "01ARYZ6S41TSV4RRFFQ69G5FAI",
+        "01ARYZ6S41TSV4RRFFQ69G5FAL",
+        "01ARYZ6S41TSV4RRFFQ69G5FAO",
+        "01ARYZ6S41TSV4RRFFQ69G5FAU",
+    ] {
         let error = db.write(&alice(), vec![insert(bad, "x", false, &test_id("alice"))]).unwrap_err();
         let WriteError::InvalidRow { message, .. } = &error else { panic!("{error:?}") };
         assert_eq!(message, "the id must be a ULID (26 characters, upper case)");

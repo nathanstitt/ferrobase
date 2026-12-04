@@ -140,10 +140,23 @@ mod tests {
     #[test]
     fn an_id_that_is_no_ulid_is_refused_with_the_rule() {
         let lower = test_id("alice").to_lowercase();
-        for text in ["alice", "alice:admin", lower.as_str()] {
-            let message = DevUser::parse(text).unwrap_err();
-            assert!(message.contains("ULID") && message.contains("26 characters"), "{message}");
-            assert!(!message.contains("alice") && !message.contains(&lower), "the message holds the value: {message}");
+        let refused = [
+            "alice",
+            lower.as_str(),
+            "01ARYZ6S41TSV4RRFFQ69G5FA",
+            "01ARYZ6S41TSV4RRFFQ69G5FAVX",
+            "01ARYZ6S41TSV4RRFFQ69G5FAI",
+            "01ARYZ6S41TSV4RRFFQ69G5FAL",
+            "01ARYZ6S41TSV4RRFFQ69G5FAO",
+            "01ARYZ6S41TSV4RRFFQ69G5FAU",
+            "8ZZZZZZZZZZZZZZZZZZZZZZZZZ",
+        ];
+        for id in refused {
+            for text in [id.to_string(), format!("{id}:admin")] {
+                let message = DevUser::parse(&text).unwrap_err();
+                assert!(message.contains("ULID") && message.contains("26 characters"), "{message}");
+                assert!(!message.contains(id), "the message holds the value: {message}");
+            }
         }
     }
 

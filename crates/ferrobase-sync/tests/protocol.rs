@@ -843,11 +843,24 @@ async fn a_hello_with_a_user_id_that_is_no_ulid_gets_invalid_message_and_the_soc
     let server = serve().await;
     let lower = test_id("alice").to_lowercase();
     let long = format!("x\n\u{1b}[31m{}", "y".repeat(500));
-    for id in ["alice", lower.as_str(), long.as_str()] {
+    let refused = [
+        "alice",
+        lower.as_str(),
+        long.as_str(),
+        "01ARYZ6S41TSV4RRFFQ69G5FA",
+        "01ARYZ6S41TSV4RRFFQ69G5FAVX",
+        "01ARYZ6S41TSV4RRFFQ69G5FAI",
+        "01ARYZ6S41TSV4RRFFQ69G5FAL",
+        "01ARYZ6S41TSV4RRFFQ69G5FAO",
+        "01ARYZ6S41TSV4RRFFQ69G5FAU",
+        "8ZZZZZZZZZZZZZZZZZZZZZZZZZ",
+    ];
+    for id in refused {
         let mut client = Client::connect_raw(server.port).await;
         let error = hello_error(&mut client, id).await;
         assert_eq!((error["t"].as_str(), error["code"].as_str()), (Some("error"), Some("invalid_message")), "{error}");
         assert_eq!(error["message"], "the user id must be a ULID", "{error}");
+        assert!(!error.to_string().contains(id), "the error holds the value: {error}");
         assert_eq!(server.hub.connection_count(), 0);
         assert_eq!(client.read_close().await.map(|(code, _)| code), Some(ferrobase_sync::server::CLOSE_UNKNOWN_USER));
     }
