@@ -812,9 +812,10 @@ enum Step {
     Burst { batches: Vec<(usize, Vec<Op>)> },
     /// One row touched twice across commits; with `read_between`, every connection reads up to each commit.
     Twice { kind: Twice, user: usize, child: usize, first: usize, second: usize, read_between: bool },
-    /// Readable children of one note around the cap (each its own commit, or one batch), then deletes of some
-    /// of its children (members or children beyond the cap).
-    Crowd { user: usize, note: usize, inserts: Vec<usize>, deletes: Vec<usize>, one_batch: bool },
+    /// Readable children of one note around the cap (each its own commit, or one batch), then updates of some of
+    /// its children (a link, the readability, or a move), then deletes of some of its children (members or
+    /// children beyond the cap). Updates and deletes beyond the cap are the cases that need no children query.
+    Crowd { user: usize, note: usize, inserts: Vec<usize>, updates: Vec<(usize, CommentSet)>, deletes: Vec<usize>, one_batch: bool },
     /// Membership changes interleaved with the link changes of the rows they make visible, each its own commit.
     MemberLinks { user: usize, ops: Vec<Op> },
     /// Every connected client reads up to the last commit.
@@ -842,6 +843,16 @@ fn twice() -> impl Strategy<Value = Twice> {
     ]
 }
 
+/// An update of a child of a crowd: mostly a change that keeps its parent and its readability (a link), so that
+/// children beyond the cap are updated in place.
+fn crowd_update() -> impl Strategy<Value = CommentSet> {
+    prop_oneof![
+        3 => prop::option::of(0..AUTHOR_IDS).prop_map(CommentSet::Author),
+        1 => any::<bool>().prop_map(CommentSet::Private),
+        1 => (0..3usize).prop_map(|note| CommentSet::Note(Some(note))),
+    ]
+}
+
 fn step(connections: usize) -> impl Strategy<Value = Step> {
     let conn = 0..connections;
     let user = 0..USERS.len();
@@ -850,8 +861,15 @@ fn step(connections: usize) -> impl Strategy<Value = Step> {
         4 => prop::collection::vec((user.clone(), ops()), 2..=4).prop_map(|batches| Step::Burst { batches }),
         3 => (twice(), user.clone(), 0..COMMENT_IDS, 0..NOTE_IDS, 0..NOTE_IDS, any::<bool>())
             .prop_map(|(kind, user, child, first, second, read_between)| Step::Twice { kind, user, child, first, second, read_between }),
-        3 => (user.clone(), 0..3usize, prop::collection::vec(0..COMMENT_IDS, 2..=4), prop::collection::vec(0..COMMENT_IDS, 0..=2), any::<bool>())
-            .prop_map(|(user, note, inserts, deletes, one_batch)| Step::Crowd { user, note, inserts, deletes, one_batch }),
+        3 => (
+            user.clone(),
+            0..3usize,
+            prop::collection::vec(0..COMMENT_IDS, 2..=4),
+            prop::collection::vec((0..COMMENT_IDS, crowd_update()), 0..=2),
+            prop::collection::vec(0..COMMENT_IDS, 0..=2),
+            any::<bool>(),
+        )
+            .prop_map(|(user, note, inserts, updates, deletes, one_batch)| Step::Crowd { user, note, inserts, updates, deletes, one_batch }),
         2 => (user.clone(), prop::collection::vec(member_link_op(), 2..=5)).prop_map(|(user, ops)| Step::MemberLinks { user, ops }),
         3 => Just(Step::Sync),
         2 => (conn.clone(), 0..10usize).prop_map(|(conn, frames)| Step::Cut { conn, frames }),
@@ -1414,17 +1432,24 @@ impl Run<'_> {
                     }
                 }
             }
-            Step::Crowd { user, note, inserts, deletes, one_batch } => {
+            Step::Crowd { user, note, inserts, updates, deletes, one_batch } => {
                 let (note, batches) = self.crowd_batches(*user, *note, inserts, *one_batch);
                 for batch in batches {
                     self.write(*user, &batch, true);
                 }
                 if let Some(note) = note {
-                    let children: Vec<usize> =
-                        ids(self.server(), "SELECT id FROM notes_comments WHERE note = ?1 ORDER BY id", Some(note_id(note)))
+                    let children = |run: &Self| -> Vec<usize> {
+                        ids(run.server(), "SELECT id FROM notes_comments WHERE note = ?1 ORDER BY id", Some(note_id(note)))
                             .iter()
                             .map(|id| id[1..].parse().unwrap())
-                            .collect();
+                            .collect()
+                    };
+                    for (seed, set) in updates {
+                        if let Some(comment) = pick(&children(self), *seed) {
+                            self.write(*user, &[Op::CommentSet { comment, set: set.clone() }], true);
+                        }
+                    }
+                    let children = children(self);
                     for seed in deletes {
                         if let Some(comment) = pick(&children, *seed) {
                             self.write(*user, &[Op::CommentDelete { comment }], true);
@@ -1667,8 +1692,11 @@ impl Plan {
                         self.add("step: one row touched twice, read between the commits");
                     }
                 }
-                Step::Crowd { deletes, one_batch, .. } => {
+                Step::Crowd { updates, deletes, one_batch, .. } => {
                     self.add("step: a crowd of children of one parent around the cap (A3)");
+                    if !updates.is_empty() {
+                        self.add("step: a crowd with updates of children (A3)");
+                    }
                     if !deletes.is_empty() {
                         self.add("step: a crowd with deletes of children (A3)");
                     }
@@ -1752,6 +1780,7 @@ fn expected_shapes() -> Vec<String> {
             "step: burst of commits before the connections read (A1)",
             "step: one row touched twice, read between the commits",
             "step: a crowd of children of one parent around the cap (A3)",
+            "step: a crowd with updates of children (A3)",
             "step: a crowd with deletes of children (A3)",
             "step: a crowd in one batch (A3)",
             "step: memberships interleaved with links (A4)",

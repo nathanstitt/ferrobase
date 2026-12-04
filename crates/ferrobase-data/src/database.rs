@@ -1621,6 +1621,19 @@ fn children_statement(condition: &Condition<'_>, field: &str, parents: &[&RowId]
     Ok((text, params))
 }
 
+/// The statement of `Database::has_child_after`: one readable row of the condition whose `field` is `parent` and
+/// whose id sorts after `after` (by bytes), or none. The index on `field` gives the rows of the parent; the read
+/// rule and the id test run on them, and the read stops at the first row that passes.
+fn child_after_statement(condition: &Condition<'_>, field: &str, parent: &RowId, after: &RowId) -> (String, Vec<Scalar>) {
+    let Condition { source, sql, params, .. } = condition;
+    let mut params = params.clone();
+    params.push(Scalar::Text(parent.to_string()));
+    params.push(Scalar::Text(after.to_string()));
+    let text =
+        format!("SELECT 1 FROM {source} WHERE ({sql}) AND {ROW_ALIAS}.\"{field}\" = ? AND {ROW_ALIAS}.\"id\" COLLATE BINARY > ? LIMIT 1");
+    (text, params)
+}
+
 /// A row as `user` may see it (`Collection::project`); a collection with no field read rule gives the row as it is.
 fn project_row(collection: &Collection, user: &User, row: Row) -> Row {
     if collection.has_field_read_rules() { collection.project(&row, user) } else { row }
@@ -2569,6 +2582,37 @@ impl Database {
         Ok(children)
     }
 
+    /// True when `child` holds a row that `user` may read whose `field` is `parent` and whose id sorts after
+    /// `after` (by bytes). The count query of a back node: after a delete of a child beyond the last member
+    /// `after` of a capped parent, the parent stays capped exactly when such a row is left. It reads one row at
+    /// most, through the index on `field`.
+    ///
+    /// # Errors
+    ///
+    /// As `query_children`: an unknown collection; a `field` that is not a relation field of `child`, that has a
+    /// read rule, or that is the first column of no index of `child` (`QueryError::InvalidExpand`); or a
+    /// SQLite failure.
+    pub fn has_child_after(
+        &self,
+        user: &User,
+        child: &CollectionName,
+        field: &str,
+        parent: &RowId,
+        after: &RowId,
+    ) -> Result<bool, QueryError> {
+        let definition = self.definition(child)?;
+        check_link_field(definition, field, None, field)?;
+        check_back_index(definition, child, field, field)?;
+        let condition = self.condition(definition, user, child, None, CheckedOrder::ID)?;
+        let (text, params) = child_after_statement(&condition, field, parent, after);
+        let found = self.with_reader(|conn| {
+            let mut statement = conn.prepare_cached(&text).map_err(storage)?;
+            statement.exists(rusqlite::params_from_iter(params.iter())).map_err(storage)
+        })?;
+        tracing::debug!(collection = %child, field, found, "count query of a capped parent");
+        Ok(found)
+    }
+
     /// Checks that each node of `plan` fits the schema with `root` as its root: its collection exists,
     /// its parent comes before it, and its link is a relation field with no read rule, of the parent's
     /// collection to the node's (forward) or of the node's collection to the parent's (back), and a back
@@ -3069,6 +3113,53 @@ mod tests {
         let (text, params) = children_statement(&condition("loose"), "note", &keys, 2).unwrap();
         let unindexed = explain(&text, &params);
         assert!(unindexed.iter().any(|step| step == "SCAN r"), "{unindexed:?}");
+    }
+
+    /// The count query of a capped parent (`has_child_after`): its text, its bound values, and its plan, a search
+    /// of the index on the child's field (never a scan of the table); and its answer, under the read rule.
+    #[test]
+    fn the_count_query_of_a_capped_parent_searches_the_index_on_the_child_field_and_reads_only_readable_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let schema = Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), EXPAND_SCHEMA).unwrap();
+        let db = Database::open(dir.path(), schema, Options::default()).unwrap();
+        db.with_writer(|conn| {
+            conn.execute_batch(EXPAND_DDL)?;
+            conn.execute_batch(
+                r#"INSERT INTO "app_notes" ("id") VALUES ('n1'), ('n2');
+                INSERT INTO "app_comments" ("id", "note", "owner", "private") VALUES
+                    ('c1', 'n1', 'bob', 0), ('c5', 'n1', 'bob', 1), ('c7', 'n2', 'bob', 0);"#,
+            )
+        })
+        .unwrap()
+        .unwrap();
+        let name = CollectionName::parse("app/comments").unwrap();
+        let definition = db.definition(&name).unwrap();
+        let condition = db.condition(definition, &member(), &name, None, CheckedOrder::ID).unwrap();
+        let (text, params) = child_after_statement(&condition, "note", &RowId::from("n1"), &RowId::from("c2"));
+        assert!(text.starts_with(r#"SELECT 1 FROM "app_comments" AS r WHERE (("#), "{text}");
+        assert!(text.ends_with(r#")) AND r."note" = ? AND r."id" COLLATE BINARY > ? LIMIT 1"#), "{text}");
+        assert!(params.ends_with(&[Scalar::Text("n1".into()), Scalar::Text("c2".into())]), "{params:?}");
+        let plan = db
+            .with_reader(|conn| {
+                let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {text}")).map_err(storage)?;
+                let rows = statement.query_map(rusqlite::params_from_iter(params.iter()), |r| r.get::<_, String>(3)).map_err(storage)?;
+                rows.collect::<Result<Vec<_>, _>>().map_err(storage)
+            })
+            .unwrap();
+        assert_eq!(plan, [r#"SEARCH r USING INDEX ix_app_comments:note (note=?)"#], "{plan:?}");
+        // c5 is after c2 but private and bob's: alice may not read it. c7 is of another parent.
+        let after = |parent: &str, id: &str| db.has_child_after(&member(), &name, "note", &RowId::from(parent), &RowId::from(id)).unwrap();
+        assert!(!after("n1", "c2"));
+        assert!(after("n1", "c0"));
+        assert!(after("n2", "c6"));
+        assert!(!after("n2", "c7"));
+        let bob = User { id: "bob".into(), role: "member".into() };
+        assert!(db.has_child_after(&bob, &name, "note", &RowId::from("n1"), &RowId::from("c2")).unwrap());
+        let loose = CollectionName::parse("app/loose").unwrap();
+        assert!(matches!(
+            db.has_child_after(&member(), &loose, "note", &RowId::from("n1"), &RowId::from("c2")),
+            Err(QueryError::InvalidExpand(_))
+        ));
     }
 
     /// The plans of the statements of a delta (`delta_statement` over the conditions that

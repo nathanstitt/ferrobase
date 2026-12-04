@@ -1352,6 +1352,62 @@ async fn an_insert_after_the_last_member_of_a_capped_parent_runs_no_query_and_on
     assert_eq!(queries(&live), before + 2, "a delete of a member reads the capped parent again");
 }
 
+/// Under a capped parent (cap 2: members c2 and c4 of n1; c3 hidden from alice; c6 and c8 beyond), an update of a
+/// readable child after the last member that keeps its link and its readability changes neither the members nor
+/// the mark: no query. An update that changes readability, one that changes the link, and an update of a child
+/// before the last member read the parent again. After each commit the client equals a fresh evaluation.
+#[tokio::test]
+async fn an_update_after_the_last_member_of_a_capped_parent_runs_no_query_unless_it_changes_the_link_or_readability() {
+    let mut rows = live_rows().as_array().unwrap().clone();
+    rows.extend(["c2", "c4", "c8"].map(|id| live_comment(id, "n1", None, "alice", false)));
+    rows.push(live_comment("c3", "n1", None, "bob", true));
+    rows.push(live_comment("c6", "n1", None, "bob", false));
+    let mut live = Live::start(2, Value::Array(rows)).await;
+    live.watch(alice(), &["comments_via_note"], json!({})).await;
+    assert_eq!(live.watchers[0].model.nodes["comments_via_note"].capped, ["n1".to_string()].into());
+    let queries = |live: &Live| live.server.hub.feed_counts().expand_queries;
+    let before = queries(&live);
+    let frames = live.commit(json!([update("comments", "c8", json!({"author": "alice"}))])).await;
+    assert_eq!(summaries(&frames), [["commit"]]);
+    assert_eq!(queries(&live), before, "an update after the last member that keeps its link and readability runs no query");
+    live.commit(json!([update("comments", "c6", json!({"private": true}))])).await;
+    assert_eq!(queries(&live), before + 1, "an update that changes readability reads the parent again");
+    let frames = live.commit(json!([update("comments", "c8", json!({"note": "n2"}))])).await;
+    assert_eq!(queries(&live), before + 2, "an update that changes the link reads the parent again");
+    assert!(summary(&frames[0]).contains(&"cap comments_via_note n1 false".to_string()), "{:?}", summaries(&frames));
+    live.commit(json!([live_comment("c9", "n1", None, "alice", false)])).await;
+    let before = queries(&live);
+    live.commit(json!([update("comments", "c3", json!({"author": "bob"}))])).await;
+    assert_eq!(queries(&live), before + 1, "an update of a child before the last member reads the parent again");
+}
+
+/// Under a capped parent (cap 2: members c2 and c4 of n1; c6 and c8 beyond), a delete of a readable child after
+/// the last member cannot change the members: one count query asks whether a readable child after the last member
+/// is left. With one left, no frame; with none left, `cap` false. A delete of a member reads the parent again.
+#[tokio::test]
+async fn a_delete_after_the_last_member_of_a_capped_parent_runs_one_count_query_and_clears_the_mark_when_none_is_left() {
+    let mut rows = live_rows().as_array().unwrap().clone();
+    rows.extend(["c2", "c4", "c6", "c8"].map(|id| live_comment(id, "n1", None, "alice", false)));
+    let mut live = Live::start(2, Value::Array(rows)).await;
+    live.watch(alice(), &["comments_via_note"], json!({})).await;
+    let queries = |live: &Live| {
+        let counts = live.server.hub.feed_counts();
+        (counts.expand_queries, counts.expand_count_queries)
+    };
+    let (before, counts) = queries(&live);
+    let frames = live.commit(json!([delete("comments", "c6")])).await;
+    assert_eq!(summaries(&frames), [["commit"]]);
+    assert_eq!(queries(&live), (before + 1, counts + 1), "one count query and no children query");
+    let frames = live.commit(json!([delete("comments", "c8")])).await;
+    assert_eq!(summaries(&frames), [["cap comments_via_note n1 false", "commit"]]);
+    assert_eq!(queries(&live), (before + 2, counts + 2), "one count query and no children query");
+    assert!(live.watchers[0].model.nodes["comments_via_note"].capped.is_empty());
+    live.commit(json!([live_comment("c9", "n1", None, "alice", false)])).await;
+    let (before, counts) = queries(&live);
+    live.commit(json!([delete("comments", "c2")])).await;
+    assert_eq!(queries(&live), (before + 1, counts), "a delete of a member reads the parent again");
+}
+
 /// A live node that passes `MAX_SNAPSHOT_ROWS` members ends the subscription with `too_many_rows` and its id;
 /// nothing more comes for it.
 #[tokio::test]

@@ -18,7 +18,9 @@
 //!   decides a changed child in memory (a dependent collection: an id query), except where the cap needs the
 //!   order of the children: a parent that is capped, or that would pass the cap, is read again with the
 //!   children query (`Database::query_children`), so that a parent that is not capped always holds every child
-//!   that the user may read;
+//!   that the user may read. A change after a capped parent's last member that cannot change its first children
+//!   by id reads nothing (an insert; an update that keeps the parent and the readability), and a delete of a
+//!   readable child there runs one count query (`Database::has_child_after`) that decides the mark;
 //! - a dependent node collection whose dependency changed, and every node when the root was read in full,
 //!   is read again in full.
 //!
@@ -109,6 +111,9 @@ impl ExpandQuery<'_> {
             return Err(end_with(collection, kind, "storage", "the change feed's permits are closed".to_string()));
         };
         self.counters.expand_queries.fetch_add(1, Ordering::Relaxed);
+        if kind == "count" {
+            self.counters.expand_count_queries.fetch_add(1, Ordering::Relaxed);
+        }
         let result = blocking(move || {
             let _permit = permit;
             work(&database, &user)
@@ -347,6 +352,42 @@ struct Moved {
     place: Option<(Row, RowId)>,
     /// The commit inserted the child: its first change of the commit had no old row.
     inserted: bool,
+    /// The row before the commit, when it is known (`OldRow::Row`): its parent, and whether the user could read
+    /// it (`None` for a dependent collection, whose readability the in-memory check cannot decide).
+    old: Option<(Option<RowId>, Option<bool>)>,
+    /// The commit's last change of the child: its new parent (`None` when the commit deleted the child).
+    new: Option<Option<RowId>>,
+}
+
+/// Where a changed child that is no member stands against a capped parent, when its change cannot change the
+/// parent's first children by id (so it needs no children query).
+enum Beyond {
+    /// An update after the parent's last member that keeps the parent and the readability: nothing changes.
+    Update,
+    /// A delete of a readable child after the parent's last member: the members stay; the parent stays capped
+    /// exactly when a readable child after the last member is left (one count query).
+    Delete(RowId),
+}
+
+/// Whether the change of `entry` (child `id`, no member) lies beyond the window of a capped parent, in a
+/// collection that is not dependent: after the parent's last member, with the same parent before and after (an
+/// update) or a readable old row (a delete), and the same readability (an update).
+fn beyond_window(state: &NodeState, id: &RowId, entry: &Moved, new_readable: bool) -> Option<Beyond> {
+    if entry.inserted || entry.member_parent.is_some() {
+        return None;
+    }
+    let (Some(parent), Some(old_readable)) = entry.old.clone()? else { return None };
+    if !entry.named.iter().all(|named| *named == parent) || !state.capped.contains(&parent) {
+        return None;
+    }
+    if !state.children.get(&parent).and_then(BTreeSet::last).is_some_and(|last| id > last) {
+        return None;
+    }
+    match &entry.new {
+        Some(Some(new_parent)) if *new_parent == parent && old_readable == new_readable => Some(Beyond::Update),
+        None if old_readable => Some(Beyond::Delete(parent)),
+        _ => None,
+    }
 }
 
 /// The step of a back node (spec section 6.5, step 2, back). `parents` are the parent level's members after
@@ -362,6 +403,8 @@ async fn follow_back(
 ) -> Result<Changes, Ended> {
     let mut target = Target::new();
     let mut requery = BTreeSet::new();
+    // The capped parents that lost a readable child after their last member: each needs a count query.
+    let mut counted: BTreeSet<RowId> = BTreeSet::new();
     for (parent, (old, new)) in parent_changes {
         match (old, new) {
             (Some(_), None) => {
@@ -397,15 +440,24 @@ async fn follow_back(
                 continue;
             }
             let row = if step.dependent { None } else { change.new.as_ref().and_then(|row| readable(step.definition, query.user, row)) };
+            let new = change.new.as_ref().map(|row| link_id(row, field));
             // A row that the commit changed twice: the parents of both changes count, and the last row.
             match moved.get_mut(&id) {
                 Some(entry) => {
                     entry.named.extend(named);
                     entry.row = row;
+                    entry.new = new;
                 }
                 None => {
                     let inserted = matches!(change.old, OldRow::Absent);
-                    moved.insert(id, Moved { member_parent, named, row, place: None, inserted });
+                    let old = match &change.old {
+                        OldRow::Row(old) => {
+                            let old_readable = (!step.dependent).then(|| readable(step.definition, query.user, old).is_some());
+                            Some((link_id(old, field), old_readable))
+                        }
+                        OldRow::Absent | OldRow::Unreadable { .. } => None,
+                    };
+                    moved.insert(id, Moved { member_parent, named, row, place: None, inserted, old, new });
                 }
             }
         }
@@ -420,6 +472,7 @@ async fn follow_back(
             }
         }
         for (id, entry) in &mut moved {
+            let beyond = if step.dependent { None } else { beyond_window(state, id, entry, entry.row.is_some()) };
             entry.place = entry
                 .row
                 .take()
@@ -435,6 +488,15 @@ async fn follow_back(
             {
                 entry.named.clear();
                 entry.place = None;
+            }
+            // A change after the last member of a capped parent that keeps the parent and the readability, or a
+            // delete of a readable child there, leaves the first children by id as they are.
+            if let Some(beyond) = beyond {
+                entry.named.clear();
+                entry.place = None;
+                if let Beyond::Delete(parent) = beyond {
+                    counted.insert(parent);
+                }
             }
         }
         let mut counts: BTreeMap<&RowId, isize> = BTreeMap::new();
@@ -478,6 +540,19 @@ async fn follow_back(
         }
     }
     let mut caps = Vec::new();
+    // A parent that the children query reads again needs no count query.
+    counted.retain(|parent| !requery.contains(parent));
+    for parent in counted {
+        let Some(last) = state.children.get(&parent).and_then(BTreeSet::last).cloned() else { continue };
+        let (collection, field_name, id) = (step.collection.clone(), field.to_string(), parent.clone());
+        let left = query
+            .run(step.collection, "count", move |database, user| database.has_child_after(user, &collection, &field_name, &id, &last))
+            .await?;
+        if !left {
+            state.capped.remove(&parent);
+            caps.push(ServerMessage::Cap { sub: step.sub.to_string(), seq: step.seq, path: step.path.to_string(), parent, capped: false });
+        }
+    }
     if !requery.is_empty() {
         let (collection, field_name, ids, cap) =
             (step.collection.clone(), field.to_string(), requery.iter().cloned().collect::<Vec<_>>(), query.cap);

@@ -316,6 +316,8 @@ pub(crate) struct Counters {
     latest_commit: AtomicU64,
     /// The queries of live expansions that ran (`FeedCounts::expand_queries`).
     pub(crate) expand_queries: AtomicU64,
+    /// The count queries of live expansions (`FeedCounts::expand_count_queries`).
+    pub(crate) expand_count_queries: AtomicU64,
     sub_waiting: AtomicUsize,
     sub_running: AtomicUsize,
     sub_peak: AtomicUsize,
@@ -394,6 +396,9 @@ pub struct FeedCounts {
     /// The queries that live expansions ran after commits (spec section 6.5): id queries of a node's
     /// collection and children queries of a back node. A commit that a live expansion decides in memory runs none.
     pub expand_queries: u64,
+    /// Of `expand_queries`, the count queries of a back node: whether a readable child after the last member of a
+    /// capped parent is left, after a delete beyond the parent's window.
+    pub expand_count_queries: u64,
 }
 
 impl Hub {
@@ -572,6 +577,7 @@ impl Hub {
             ahead_reads: self.counters.ahead_reads.load(Ordering::Relaxed),
             partly_ahead_reads: self.counters.partly_ahead_reads.load(Ordering::Relaxed),
             expand_queries: self.counters.expand_queries.load(Ordering::Relaxed),
+            expand_count_queries: self.counters.expand_count_queries.load(Ordering::Relaxed),
         }
     }
 
