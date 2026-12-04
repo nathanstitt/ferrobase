@@ -13,10 +13,10 @@
 //!
 //! A live aggregate is not queried in a commit's step either: a commit that can change it only marks it
 //! dirty. The task loop waits on a timer for the earliest dirty aggregate whose interval has passed since
-//! its last query (`Limits::aggregate_interval`); when the timer fires and the connection is not busy, the
-//! re-run of that aggregate becomes the connection's pending query, as a `sub` does (`Connection::start_rerun`):
-//! the task keeps reading meanwhile. Its answer is an `aggChange` when the groups changed. After the answer
-//! the queued commits, then the queued client frames, are handled before the next due re-run starts.
+//! its last query (`Limits::aggregate_interval`); when the timer fires and no re-run of the connection is in
+//! flight, the re-run of that aggregate starts as a future of the loop of its own (`Connection::start_rerun`):
+//! commits and client frames are handled as they come meanwhile, as if no re-run ran. Its answer is an
+//! `aggChange` when the groups changed, sent between two turns of the loop.
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     sync::{
@@ -57,7 +57,7 @@ use tokio_tungstenite::{
 use tracing::{Instrument, Span, field::Empty};
 
 use crate::{
-    aggregates::{LiveAggregate, PendingRerun},
+    aggregates::{LiveAggregate, Rerun, rerun_result},
     limits::{AllowedOrigin, HubConfig, Limits, TokenBucket},
     matching::{changed_ids, diff, event_for, fingerprint, id_of},
     protocol::{
@@ -907,6 +907,9 @@ pub(crate) struct Session {
     pub(crate) aggregates: BTreeMap<String, LiveAggregate>,
     /// The sum of `Subscription::rows` over `subscriptions`: at most `MAX_CONNECTION_ROWS`.
     rows: usize,
+    /// The number that the next live aggregate takes (`LiveAggregate::generation`): a re-run's answer is for
+    /// the aggregate of its id and number only, never for a later aggregate that took the same id.
+    next_generation: u64,
     _registration: Registration,
     /// The place of this connection in its user's limit.
     _user_slot: UserSlot,
@@ -946,12 +949,11 @@ enum QueuedFrame {
 }
 
 /// The query that runs (or waits for its permit) while the connection keeps reading: one slot, taken by a
-/// `sub`, by an `agg`, or by the re-run of a live aggregate.
+/// `sub` or by an `agg`. (The re-run of a live aggregate is not in this slot: see `Connection::rerun`.)
 pub(crate) enum PendingQuery {
     // Boxed: one slot of the connection, so the enum stays small.
     Sub(Box<PendingSub>),
     Agg(Box<PendingAgg>),
-    Rerun(Box<PendingRerun>),
 }
 
 impl PendingQuery {
@@ -960,7 +962,6 @@ impl PendingQuery {
         match self {
             PendingQuery::Sub(_) => "sub",
             PendingQuery::Agg(_) => "agg",
-            PendingQuery::Rerun(_) => "rerun",
         }
     }
 }
@@ -1000,7 +1001,6 @@ pub(crate) type AggResult = QueryOutcome<Result<AggregateSnapshot, QueryError>>;
 enum QueryResult {
     Sub(SubResult),
     Agg(AggResult),
-    Rerun(AggResult),
 }
 
 /// Ends when the pending query has its result; pending for ever when there is none.
@@ -1008,7 +1008,6 @@ async fn pending_result(pending: &mut Option<PendingQuery>) -> QueryResult {
     match pending {
         Some(PendingQuery::Sub(pending)) => QueryResult::Sub(pending.work.as_mut().await),
         Some(PendingQuery::Agg(pending)) => QueryResult::Agg(pending.work.as_mut().await),
-        Some(PendingQuery::Rerun(pending)) => QueryResult::Rerun(pending.work.as_mut().await),
         None => std::future::pending().await,
     }
 }
@@ -1052,12 +1051,15 @@ pub(crate) struct Connection {
     new_commits: Option<FeedReceiver>,
     /// The channel of the hub's commits for this connection, after `hello`.
     commits: Option<mpsc::Receiver<Arc<Commit>>>,
-    /// The commits that came while a pending query (`sub`, `agg` or re-run) waited for its permit or its query, and those that came while
+    /// The commits that came while a pending query (`sub` or `agg`) waited for its permit or its query, and those that came while
     /// the queue was not empty, in order. They are handled one at a time after the answer, before the
     /// queued frames of the client. At most `commit_buffer * QUEUE_FACTOR`.
     queued: VecDeque<Arc<Commit>>,
-    /// The `sub`, `agg` or aggregate re-run whose permit or query the connection waits for.
+    /// The `sub` or `agg` whose permit or query the connection waits for.
     pub(crate) pending: Option<PendingQuery>,
+    /// The re-run of a live aggregate that waits for its permit or runs: at most one for each connection. It
+    /// does not make the connection busy: commits and client frames are handled as they come meanwhile.
+    pub(crate) rerun: Option<Rerun>,
     /// The client frames (other than `ping`) that came while the connection was busy, in order. At most
     /// `rate_burst` of them; then the task stops reading the socket until they are handled.
     queued_frames: VecDeque<QueuedFrame>,
@@ -1342,6 +1344,7 @@ impl Connection {
             protocol,
             subscriptions: BTreeMap::new(),
             aggregates: BTreeMap::new(),
+            next_generation: 1,
             rows: 0,
             _registration: registration,
             _user_slot: user_slot,
@@ -1540,7 +1543,9 @@ impl Connection {
         span.record("seq", snapshot.seq);
         let Some(session) = self.session.as_mut() else { return Vec::new() };
         let AggregateSnapshot { groups, seq } = snapshot;
-        let live = LiveAggregate::new(collection, filter, query, &groups, seq, self.hub.counters.clone());
+        let generation = session.next_generation;
+        session.next_generation += 1;
+        let live = LiveAggregate::new(collection, filter, query, &groups, seq, generation, self.hub.counters.clone());
         session.aggregates.insert(id.clone(), live);
         vec![ServerMessage::AggSnapshot { agg: id, seq, groups }]
     }
@@ -1618,7 +1623,7 @@ impl Connection {
         vec![frame]
     }
 
-    /// True while the connection waits for a pending query (`sub`, `agg` or re-run) or has queued work: then a commit and a client frame
+    /// True while the connection waits for a pending query (`sub` or `agg`) or has queued work: then a commit and a client frame
     /// (other than `ping`) wait in the queues, so that they are handled in arrival order after the answer.
     fn busy(&self) -> bool {
         self.pending.is_some() || !self.queued.is_empty() || !self.queued_frames.is_empty()
@@ -1998,6 +2003,7 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, _slot: SocketSlot) {
         commits: None,
         queued: VecDeque::new(),
         pending: None,
+        rerun: None,
         queued_frames: VecDeque::new(),
         closing: false,
         close_with: None,
@@ -2039,8 +2045,10 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, _slot: SocketSlot) {
             None
         };
         let busy = connection.busy();
-        // The time of the first dirty aggregate's next query; it waits while the connection is busy.
-        let aggregate_due = connection.next_aggregate_run();
+        // A re-run whose aggregate ended (`unsub`, or an id given to a new aggregate) is dropped, and its permit with it.
+        connection.drop_stale_rerun();
+        // The time of the first dirty aggregate's next query; it waits while a re-run is in flight.
+        let aggregate_due = connection.next_aggregate_run().filter(|_| connection.rerun.is_none());
         let reading = connection.queued_frames.len() < frame_queue_bound;
         // While the frame queue is full the server chose not to read the socket: the idle time does not run
         // against the client then, and starts again from the moment the server reads again.
@@ -2063,7 +2071,6 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, _slot: SocketSlot) {
                 match (connection.pending.take(), result) {
                     (Some(PendingQuery::Sub(pending)), QueryResult::Sub(result)) => connection.finish_sub(*pending, result),
                     (Some(PendingQuery::Agg(pending)), QueryResult::Agg(result)) => connection.finish_agg(*pending, result),
-                    (Some(PendingQuery::Rerun(pending)), QueryResult::Rerun(result)) => connection.finish_rerun(*pending, result),
                     // The result is of the kind of the slot that made it: no other pair occurs. Should one
                     // occur, the pending query is dropped: say so loudly, as its client never gets an answer.
                     (pending, _) => {
@@ -2073,10 +2080,19 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, _slot: SocketSlot) {
                     }
                 }
             }
-            // Before the socket and the commits: a stream of commits or frames that is always ready must not
-            // keep a due aggregate from its re-run. The re-run becomes the pending query; while it is pending
-            // the connection is busy, and after its answer the queued commits and frames go first.
-            () = tokio::time::sleep_until(aggregate_due.unwrap_or_else(tokio::time::Instant::now)), if aggregate_due.is_some() && !busy => {
+            // The re-run's answer, then the re-run timer, both before the socket and the commits: a stream of
+            // commits or frames that is always ready must not keep a due aggregate from its re-run, nor its answer
+            // from the client. Neither starves the socket or the commits: the answer is ready once for each re-run,
+            // and the timer starts a re-run only when none is in flight, which then takes a query's time. The
+            // answer is a send of its own, between two turns of the loop, so it never lies between a commit's
+            // `change` frames and its `commit` frame.
+            result = rerun_result(&mut connection.rerun), if connection.rerun.is_some() => {
+                match connection.rerun.take() {
+                    Some(rerun) => connection.finish_rerun(rerun, result),
+                    None => Vec::new(),
+                }
+            }
+            () = tokio::time::sleep_until(aggregate_due.unwrap_or_else(tokio::time::Instant::now)), if aggregate_due.is_some() => {
                 connection.start_rerun();
                 Vec::new()
             }

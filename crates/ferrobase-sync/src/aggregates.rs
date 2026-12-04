@@ -1,6 +1,6 @@
 //! Live aggregates of a connection (spec section 8.5): what the connection keeps for each, when one is
-//! dirty and due, the start of its re-run as the connection's pending query, and the `aggChange` of its
-//! answer. The serve loop that calls these is in `server.rs`.
+//! dirty and due, the start of its re-run (a future of the connection's loop of its own, which does not make
+//! the connection busy), and the `aggChange` of its answer. The serve loop that calls these is in `server.rs`.
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, atomic::Ordering},
@@ -11,7 +11,7 @@ use tracing::{Span, field::Empty};
 
 use crate::{
     protocol::ServerMessage,
-    server::{AggResult, Connection, Counters, Ended, PendingQuery, RERUN_COUNTS, end_with, error, permitted_query},
+    server::{AggResult, Connection, Counters, Ended, RERUN_COUNTS, end_with, error, permitted_query},
 };
 
 /// The key of a group: the values of the group fields. A group field is never a real or json, so the key
@@ -80,6 +80,12 @@ pub(crate) struct LiveAggregate {
     groups: BTreeMap<GroupKey, BTreeMap<String, Scalar>>,
     /// The `seq` of the read transaction that gave `groups`. A commit at or below it needs no new query.
     synced_seq: u64,
+    /// The highest commit that the connection handled and that can change the aggregate (its collection or a
+    /// dependency of its read rule). A re-run whose read is below it leaves the aggregate dirty.
+    last_relevant: u64,
+    /// The number of this aggregate on its connection: unique, so that a re-run's answer never reaches a later
+    /// aggregate that took the same id.
+    generation: u64,
     /// A commit above `synced_seq` changed the collection or a dependency of its read rule: the next turn of
     /// the loop after `last_run + Limits::aggregate_interval` queries the aggregate again. Set and cleared
     /// only through `mark_dirty` and `clear_dirty`, which keep the hub's count of dirty aggregates.
@@ -98,6 +104,7 @@ impl LiveAggregate {
         query: AggregateQuery,
         groups: &[Group],
         seq: u64,
+        generation: u64,
         counters: Arc<Counters>,
     ) -> LiveAggregate {
         let live = LiveAggregate {
@@ -106,6 +113,8 @@ impl LiveAggregate {
             query,
             groups: groups.iter().map(|group| (GroupKey(group.key.clone()), group.values.clone())).collect(),
             synced_seq: seq,
+            last_relevant: 0,
+            generation,
             dirty: false,
             last_run: tokio::time::Instant::now(),
             counters,
@@ -127,7 +136,11 @@ impl LiveAggregate {
     /// query did not read it) and it changed the aggregate's collection (`touched`) or a dependency of its
     /// read rule (`affected`: the collections whose read rule reads a touched collection). No query runs here.
     pub(crate) fn follow_commit(&mut self, seq: u64, touched: &BTreeSet<&CollectionName>, affected: &BTreeSet<CollectionName>) {
-        if seq > self.synced_seq && (touched.contains(&self.collection) || affected.contains(&self.collection)) {
+        if !touched.contains(&self.collection) && !affected.contains(&self.collection) {
+            return;
+        }
+        self.last_relevant = self.last_relevant.max(seq);
+        if seq > self.synced_seq {
             self.mark_dirty();
         }
     }
@@ -160,11 +173,22 @@ impl Drop for LiveAggregate {
     }
 }
 
-/// The re-run of a dirty live aggregate, with what `Connection::finish_rerun` needs: the aggregate's id.
-pub(crate) struct PendingRerun {
+/// The re-run of a dirty live aggregate, in flight: the aggregate's id and number, and the query, which waits
+/// for a permit of `AGGREGATE_QUERY_PERMITS` and then runs on a blocking thread. Dropping it drops the wait (or,
+/// for a query that runs, its permit when the query ends).
+pub(crate) struct Rerun {
     id: String,
+    generation: u64,
     span: Span,
-    pub(crate) work: std::pin::Pin<Box<dyn std::future::Future<Output = AggResult> + Send>>,
+    work: std::pin::Pin<Box<dyn std::future::Future<Output = AggResult> + Send>>,
+}
+
+/// Ends when the re-run in flight has its result; pending for ever when there is none.
+pub(crate) async fn rerun_result(rerun: &mut Option<Rerun>) -> AggResult {
+    match rerun {
+        Some(rerun) => rerun.work.as_mut().await,
+        None => std::future::pending().await,
+    }
 }
 
 impl Connection {
@@ -174,10 +198,10 @@ impl Connection {
         self.session.as_ref()?.aggregates.values().filter_map(|aggregate| aggregate.due(interval)).min()
     }
 
-    /// Starts the re-run of the dirty aggregate that is due first (spec section 8.5) as the connection's
-    /// pending query: it waits for a permit of `AGGREGATE_QUERY_PERMITS` and runs on a blocking thread while the
-    /// task loop keeps reading (a `ping` is answered; commits and other frames wait in the queues). The task
-    /// loop calls it only when the connection is not busy, so one query of the connection is pending at a time.
+    /// Starts the re-run of the dirty aggregate that is due first (spec section 8.5) as the connection's re-run
+    /// in flight (`Connection::rerun`): it waits for a permit of `AGGREGATE_QUERY_PERMITS` and runs on a blocking
+    /// thread while the task loop handles commits and client frames as they come. The task loop calls it only
+    /// when no re-run is in flight, so a connection has at most one.
     pub(crate) fn start_rerun(&mut self) {
         let now = tokio::time::Instant::now();
         let interval = self.hub.limits.aggregate_interval;
@@ -209,7 +233,7 @@ impl Connection {
             tracing::warn!(id = %id, "an aggregate re-run is not due yet; it waits for its time");
             return;
         }
-        let id = id.clone();
+        let (id, generation) = (id.clone(), aggregate.generation);
         let span = tracing::debug_span!("aggregate", id = %id, collection = %aggregate.collection, seq = Empty, code = Empty);
         let (user, collection, filter, query) =
             (session.user.clone(), aggregate.collection.clone(), aggregate.filter.clone(), aggregate.query.clone());
@@ -218,31 +242,48 @@ impl Connection {
             counters.aggregate_queries.fetch_add(1, Ordering::Relaxed);
             database.query_aggregate(&user, &collection, filter.as_ref(), &query)
         });
-        self.pending = Some(PendingQuery::Rerun(Box::new(PendingRerun { id, span, work })));
+        self.rerun = Some(Rerun { id, generation, span, work });
+    }
+
+    /// Drops the re-run in flight when its aggregate has ended (an `unsub`, an error, or a new aggregate that
+    /// took the id): its answer would be for no live aggregate, and dropping it frees its wait for a permit.
+    pub(crate) fn drop_stale_rerun(&mut self) {
+        let Some(rerun) = &self.rerun else { return };
+        let live = self
+            .session
+            .as_ref()
+            .and_then(|session| session.aggregates.get(&rerun.id))
+            .is_some_and(|aggregate| aggregate.generation == rerun.generation);
+        if !live {
+            tracing::debug!(id = %rerun.id, "the aggregate of a re-run in flight ended; the re-run is dropped");
+            self.rerun = None;
+        }
     }
 
     /// Answers a re-run: keeps the new groups and gives the `aggChange` of the difference from the groups
     /// that the client holds, or nothing when no group changed. The frame's `seq` is the number of the
-    /// query's read transaction, which becomes the aggregate's `synced_seq`. The frame goes out as the answer
-    /// of the pending query, before the commits that waited in the queue meanwhile, and so never between a
-    /// commit's `change` frames and its `commit` frame.
+    /// query's read transaction, which becomes the aggregate's `synced_seq`. The frame goes out as a send of its
+    /// own, between two turns of the loop, so never between a commit's `change` frames and its `commit` frame.
+    /// An answer for an aggregate that ended, or for an earlier aggregate of the same id, is dropped.
     ///
-    /// The dirty mark is cleared only when the query read every commit that the connection has handled
-    /// (`last_commit`). The commits that waited in the queue are handled after the answer: one above the
-    /// query's number that can change the aggregate makes it dirty again, so no commit is lost.
+    /// The dirty mark is cleared only when no commit that the connection handled and that can change the
+    /// aggregate is above the query's number (`LiveAggregate::last_relevant`): such a commit came while the
+    /// re-run was in flight, after its read. A commit that the connection handles later and that is above the
+    /// query's number makes the aggregate dirty again, so no commit is lost.
     ///
     /// A storage failure (also closed permits or a failed task) sets `closing` and gives no frame, as a
     /// change-feed query does. Any other failure (`too_many_groups`, `aggregate_overflow`) ends the
     /// aggregate: it is removed, and an `error` frame with its id tells the client that its groups are stale.
-    pub(crate) fn finish_rerun(&mut self, pending: PendingRerun, result: AggResult) -> Vec<ServerMessage> {
-        let PendingRerun { id, span, .. } = pending;
+    pub(crate) fn finish_rerun(&mut self, rerun: Rerun, result: AggResult) -> Vec<ServerMessage> {
+        let Rerun { id, generation, span, .. } = rerun;
         let _entered = span.enter();
         let Some(session) = self.session.as_mut() else { return Vec::new() };
-        let last_commit = session.last_commit;
-        // The aggregate cannot end while its re-run is pending (an `unsub` waits in the queue).
-        let Some(aggregate) = session.aggregates.get_mut(&id) else { return Vec::new() };
+        let Some(aggregate) = session.aggregates.get_mut(&id).filter(|aggregate| aggregate.generation == generation) else {
+            tracing::debug!("the answer of a re-run whose aggregate ended is dropped");
+            return Vec::new();
+        };
         let (code, message) = match result {
-            Some(Ok(Ok(snapshot))) => return apply_rerun(aggregate, id, snapshot, last_commit),
+            Some(Ok(Ok(snapshot))) => return apply_rerun(aggregate, id, snapshot),
             None => ("storage", "the permits of the aggregate re-runs are closed".to_string()),
             Some(Err(failure)) => ("storage", failure.to_string()),
             Some(Ok(Err(failure))) => (failure.code(), failure.to_string()),
@@ -260,7 +301,7 @@ impl Connection {
 
 /// Keeps the groups of a re-run's query and gives the `aggChange` of the difference from the groups that
 /// the client held, or nothing when no group changed; see `Connection::finish_rerun`.
-fn apply_rerun(aggregate: &mut LiveAggregate, id: String, snapshot: AggregateSnapshot, last_commit: u64) -> Vec<ServerMessage> {
+fn apply_rerun(aggregate: &mut LiveAggregate, id: String, snapshot: AggregateSnapshot) -> Vec<ServerMessage> {
     let AggregateSnapshot { groups, seq } = snapshot;
     Span::current().record("seq", seq);
     let fresh: BTreeMap<GroupKey, BTreeMap<String, Scalar>> =
@@ -273,7 +314,7 @@ fn apply_rerun(aggregate: &mut LiveAggregate, id: String, snapshot: AggregateSna
     aggregate.groups = fresh;
     aggregate.synced_seq = aggregate.synced_seq.max(seq);
     aggregate.last_run = tokio::time::Instant::now();
-    if seq >= last_commit {
+    if aggregate.last_relevant <= seq {
         aggregate.clear_dirty();
     }
     if upserts.is_empty() && deletes.is_empty() {
