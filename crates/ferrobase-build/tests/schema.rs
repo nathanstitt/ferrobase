@@ -229,10 +229,10 @@ const EXAMPLE_COMPILED: &str = r#"{
             },
             "indexes": [{ "fields": ["user"], "unique": true }],
             "rules": {
-                "read": { "and": [] },
-                "create": { "eq": [{ "field": "user" }, { "user": "id" }] },
-                "update": { "eq": [{ "field": "user" }, { "user": "id" }] },
-                "delete": { "eq": [{ "field": "user" }, { "user": "id" }] }
+                "read": {},
+                "create": { "user": { "_eq": { "_user": "id" } } },
+                "update": { "user": { "_eq": { "_user": "id" } } },
+                "delete": { "user": { "_eq": { "_user": "id" } } }
             }
         },
         "notes": {
