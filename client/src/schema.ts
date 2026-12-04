@@ -867,9 +867,6 @@ function filterOperand(handle: CollectionHandle, operator: string, item: RuleExp
         return { field: item.field }
     }
     if ('value' in item) {
-        if (ORDERINGS.includes(operator) && item.value === null) {
-            throw invalidFilter(`collection "${handle.name}": the filter compares null with "${operator}"; use eq or ne`)
-        }
         return { value: item.value }
     }
     if ('user' in item) {
@@ -912,9 +909,13 @@ function filterCondition(handle: CollectionHandle, expr: RuleExpr): Expr {
         throw invalidFilter(`collection "${handle.name}": the filter has a part that is not an expression`)
     }
     // A comparison of two literals needs no row: it folds by the rules of the server, to an `and` of none (true) or
-    // an `or` of none (false). The JSON form has no such comparison.
+    // an `or` of none (false). An ordering with null is false for every row, as the server evaluates it. The JSON
+    // form has neither, and the live query's adapter folds both the same way (collection.ts, `translateNode`).
     if ('value' in a && 'value' in b) {
         return foldComparison(operator as ComparisonOperator, a.value, b.value) ? { and: [] } : { or: [] }
+    }
+    if (ORDERINGS.includes(operator) && (('value' in a && a.value === null) || ('value' in b && b.value === null))) {
+        return { or: [] }
     }
     return { [operator]: [a, b] } as Expr
 }
@@ -924,8 +925,9 @@ function filterCondition(handle: CollectionHandle, expr: RuleExpr): Expr {
  * builder of this module (`eq`, `ne`, `lt`, `lte`, `gt`, `gte`, `inList`, `isNull`, `and`, `or`, `not`) over the
  * typed row of the collection. A client filter reads only the fields of the row: `user` and `exists` throw a
  * `FerrobaseError` with the code `unsupported_expression`. Else it refuses what the server refuses, with the code
- * `invalid_expression`: an unknown field, a json field, an ordering of a bool, enum or relation field or of null, a
- * tree of more than 256 nodes, an expression that this module did not make. A field with a read rule is allowed:
+ * `invalid_expression`: an unknown field, a json field, an ordering of a bool, enum or relation field, a tree of
+ * more than 256 nodes, an expression that this module did not make. A comparison of two literals and an ordering
+ * with null fold by the server's rules, as in the live query: true is an `and` of none, false an `or` of none. A field with a read rule is allowed:
  * the server reads a hidden value as null.
  */
 export function compileFilter<C extends CollectionHandle>(handle: C, where: (row: RowRefs<C>) => RuleExpr): Expr {

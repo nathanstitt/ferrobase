@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'v
 import schema from '../../example/packages/notes/schema.ts'
 import { type Proxy, startProxy } from '../../e2e/proxy.ts'
 import { type AggregateGroup, type Connection, compileFilter, connect, type Expr, ferrobaseAggregate, FerrobaseError, RECONNECT_DELAYS_MS } from '../src/index.ts'
-import { and, collection, core, defineSchema, eq, exists, gt, inList, isNull, lt, lte, ne, not, or, text, user } from '../src/schema.ts'
+import { and, collection, core, defineSchema, eq, exists, gt, gte, inList, isNull, lt, lte, ne, not, or, text, user } from '../src/schema.ts'
 import { type FakeSocket, fakeSockets, ready } from './fake-socket.ts'
 import kinds from './fixtures/kinds/schema.ts'
 import { note, testId, waitFor } from './helpers.ts'
@@ -78,6 +78,15 @@ describe('compileFilter', () => {
         expect(() => compileFilter(odd.odd, (row) => eq(row.Title, 'x'))).toThrow(/no JSON form \(the tree is not valid\)/)
         // A comparison of two literals folds, by the server's rules: true is an empty and, false an empty or.
         expect(compile((n) => and(eq(n.private, false), eq(1, 1), gt(1, 2)))).toEqual({ and: [{ eq: [{ field: 'private' }, { value: false }] }, { and: [] }, { or: [] }] })
+        // An ordering with a null literal is false, as the live query's adapter folds it: with a second literal
+        // and with a field.
+        expect(compile(() => lt(null as never, 1))).toEqual({ or: [] })
+        expect(compile(() => gte(null as never, null as never))).toEqual({ or: [] })
+        expect(compile((n) => or(eq(n.private, false), gt(n.title, null as never), lte(null as never, n.title)))).toEqual({
+            or: [{ eq: [{ field: 'private' }, { value: false }] }, { or: [] }, { or: [] }],
+        })
+        // A null with eq and ne is "is null" and "is not null", not a fold.
+        expect(compile((n) => ne(n.title, null))).toEqual({ ne: [{ field: 'title' }, { value: null }] })
     })
 
     it('refuses what the server refuses, with invalid_expression', () => {
@@ -87,10 +96,10 @@ describe('compileFilter', () => {
         // A json field is not comparable (the types refuse it too).
         expect(() => compileFilter(kinds.things, (t) => eq(t.data as never, 1))).toThrow(expect.toSatisfy(isInvalid))
         expect(() => compileFilter(kinds.things, (t) => eq(t.data as never, 1))).toThrow(/json field "data"/)
-        // An ordering operator on a bool, enum or relation field, or with null.
+        // An ordering operator on a bool, enum or relation field.
         expect(() => compile((n) => lt(n.private as never, 1))).toThrow(expect.toSatisfy(isInvalid))
         expect(() => compile((n) => lt(n.owner as never, 'a'))).toThrow(/relation field "owner"/)
-        expect(() => compile((n) => gt(n.title, null as never))).toThrow(/null/)
+        expect(() => compile((n) => lt(n.owner as never, null as never))).toThrow(/relation field "owner"/)
         // A tree that the builder did not make.
         expect(() => compile(() => ({ eq: [{ field: 'private' }, { value: false }] }) as never)).toThrow(expect.toSatisfy(isInvalid))
         // More than 256 nodes: the server's limit.
