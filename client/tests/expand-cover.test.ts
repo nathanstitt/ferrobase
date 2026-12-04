@@ -89,7 +89,8 @@ describe('coveringNode', () => {
         expect(coveringNode({ field: 'author', values: ['a1'] }, nodes)).toBeNull()
         expect(coveringNode({ field: 'id', values: [] }, nodes)).toBeNull()
         expect(coveringNode({ field: 'id', values: [null] }, nodes)).toBeNull()
-        expect(coveringNode({ field: 'id', values: [1] }, nodes)).toBeNull()        // A member (a row that the node holds) covers its id too; a value that is neither a key nor a member does not.
+        expect(coveringNode({ field: 'id', values: [1] }, nodes)).toBeNull()
+        // A member (a row that the node holds) covers its id too; a value that is neither a key nor a member does not.
         const held = node('forward', 'author', { keys: ['a1'], members: ['a1', 'a5'] })
         expect(coveringNode({ field: 'id', values: ['a1', 'a5'] }, new Set([held]))).toBe(held)
         expect(coveringNode({ field: 'id', values: ['a5', 'a6'] }, new Set([held]))).toBeNull()
