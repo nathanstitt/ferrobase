@@ -702,6 +702,40 @@ describe('ferrobaseAggregate store writes', () => {
         expect(started).toBe(0)
     })
 
+    it('a store write that fails once after ready asks for a fresh snapshot: the old aggregate ends, a new one starts, and its snapshot is applied', () => {
+        const { given, calls, refuseOnce, ended, started, reported } = start()
+        given().onSnapshot([group('alice', 1), group('bob', 2)])
+        calls.length = 0
+        refuseOnce()
+        // The error goes to the connection, which reports it once (handler_failed).
+        expect(() => given().onChange([group('carol', 1)], [['alice']])).toThrow('store refused once')
+        expect([ended(), started()]).toEqual([1, 2])
+        // The server's base had alice gone and carol in; the store has neither change. The fresh snapshot brings it there.
+        given().onSnapshot([group('bob', 2), group('carol', 1)])
+        expect(calls).toEqual(['begin', 'commit', 'begin', 'delete ["alice"]', 'insert ["carol"]', 'commit'])
+        expect(reported()).toBeNull()
+        // The new aggregate is live: a change applies on the fresh base.
+        calls.length = 0
+        given().onChange([group('bob', 3)], [])
+        expect(calls).toEqual(['begin', 'update ["bob"]', 'commit'])
+        expect([ended(), started()]).toEqual([1, 2])
+    })
+
+    it('when the fresh snapshot fails too, the aggregate stops: the error goes to health once and nothing is asked again', () => {
+        const { given, calls, refuseWrites, ended, started, reported } = start()
+        given().onSnapshot([group('alice', 1)])
+        refuseWrites()
+        expect(() => given().onChange([group('bob', 1)], [])).toThrow('store refused')
+        expect([ended(), started()]).toEqual([1, 2])
+        calls.length = 0
+        given().onSnapshot([group('bob', 1)])
+        expect(calls).toEqual(['begin', 'commit', 'reportError'])
+        expect(reported()).toMatchObject({ code: 'handler_failed', message: expect.stringContaining('store refused') })
+        expect([ended(), started()]).toEqual([2, 2])
+        given().onChange([group('carol', 1)], [])
+        expect(calls).toEqual(['begin', 'commit', 'reportError'])
+    })
+
     it('cleanup ends the aggregate once', () => {
         const { cleanup, ended } = start()
         cleanup()

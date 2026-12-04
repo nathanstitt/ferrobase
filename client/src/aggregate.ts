@@ -135,6 +135,8 @@ function sameRow(a: AggregateRowValue, b: AggregateRowValue): boolean {
  * stay (stale), and the aggregate is not asked for again by itself. To recover, the app calls `await collection.cleanup()`
  * and then `collection.preload()` (TanStack DB 1.0.0-rc.1.6): the sync starts again with a new `agg`, the new snapshot
  * gives the current groups, and `health.failureReason` is clear.
+ * A frame that the store does not take after the first ready makes the aggregate start again with a fresh snapshot (the
+ * error is reported once); a second failure in a row stops it, with the error in `health.failureReason`.
  *
  * Throws a `FerrobaseError` (`unsupported_expression`, `invalid_expression`) when `where` cannot be sent, and
  * (`invalid_aggregate`) when a group field or a measure is named `key`. The server checks the rest (spec section 8.2)
@@ -231,6 +233,8 @@ export function ferrobaseAggregate<
 
                 // The aggregate on the connection: `start` asks the server for it (a new `agg`), `stop` ends it (`unsub`).
                 let end: (() => void) | null = null
+                // A fresh snapshot was asked for after a handler failure; cleared when a snapshot applies.
+                let refreshing = false
                 const query = { where, groupBy, measures }
                 function start() {
                     end = connection.aggregate(address, query, handlers)
@@ -241,8 +245,22 @@ export function ferrobaseAggregate<
                     ending?.()
                 }
 
-                // A frame of an established aggregate that the store did not take: the connection reports it.
-                function afterFailure(cause: unknown): never {
+                // A frame of an established aggregate that the store did not take: the store keeps its rows (the
+                // transaction was dropped, and `held` with it), but the server's next `aggChange` would build on the
+                // groups that it sent and the store never took. So the aggregate starts again: the old one ends, a new
+                // `agg` gets a fresh snapshot, which `replace` applies as a diff from the rows of the store. The error
+                // is reported once, by the connection (`handler_failed`). When the fresh snapshot fails too, the
+                // aggregate stops for good: the error goes to `health.failureReason`, and the app recovers with
+                // `cleanup()` and `preload()`.
+                function afterFailure(cause: unknown) {
+                    stop()
+                    if (refreshing) {
+                        failed = true
+                        reportError(problem(cause))
+                        return
+                    }
+                    refreshing = true
+                    start()
                     throw cause
                 }
 
@@ -266,6 +284,7 @@ export function ferrobaseAggregate<
                             fail(problem(cause))
                             return
                         }
+                        refreshing = false
                         if (!isReady) {
                             isReady = true
                             markReady()
