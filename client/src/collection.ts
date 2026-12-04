@@ -71,7 +71,7 @@
 //    `sub` (`tieOf`). Core calls `unloadSubset` with the exact options object of the load
 //    (`subscription.ts`, `releaseAcquisition`), also after a load that failed.
 
-import { BasicIndex, type Collection, type CollectionConfig, createCollection, type IR, type LoadSubsetOptions, type NonSingleResult, type UtilsRecord } from '@tanstack/db'
+import { BasicIndex, type CollectionConfig, type IR, type LoadSubsetOptions } from '@tanstack/db'
 import type { Connection, ExpandedChange, SubscriptionHandlers, SubscriptionQuery, WindowEnd } from './connection.ts'
 import { Expansion, expandNodes } from './expand.ts'
 import { type ExpandedNode, type Expr, FerrobaseError, type OrderTerm, type Row, type Scalar, type UntilValue, type WriteOp } from './protocol.ts'
@@ -542,7 +542,7 @@ export interface FerrobaseCollectionOptions<C extends CollectionHandle> {
  * subscription that a view's `subscribeChanges` returned, and of the view whose `subscribeChanges` runs now),
  * and the holder table and the store of the sync that runs now, so that other collections can file rows here.
  */
-interface AdapterLinks {
+export interface AdapterLinks {
     readonly tags: WeakMap<object, readonly string[]>
     subscribing: readonly string[] | undefined
     running: { held: SubsetRows; apply(compute: () => CollectionWrite[]): Promise<void> } | null
@@ -551,11 +551,12 @@ interface AdapterLinks {
 }
 
 /** The sorted list of distinct paths. */
-function normalizePaths(paths: readonly string[]): string[] {
+export function normalizePaths(paths: readonly string[]): string[] {
     return [...new Set(paths)].sort()
 }
 
-function addressOf(options: { package?: string; collection: CollectionHandle }): string {
+/** The address of a collection on the wire: `<package>/<name>`, or `<name>` for a core collection. */
+export function addressOf(options: { package?: string; collection: CollectionHandle }): string {
     return options.package === undefined ? options.collection.name : `${options.package}/${options.collection.name}`
 }
 
@@ -571,7 +572,11 @@ export function ferrobaseCollection<C extends CollectionHandle>(
     return adapterConfig(options, null)
 }
 
-function adapterConfig<C extends CollectionHandle>(
+/**
+ * The options of `ferrobaseCollection`; with `links`, also the parts that `createFerrobaseCollection` shares with the
+ * sync, so that the collection can be an expand target and can have views.
+ */
+export function adapterConfig<C extends CollectionHandle>(
     options: FerrobaseCollectionOptions<C>,
     links: AdapterLinks | null
 ): CollectionConfig<FerrobaseRow<C>, string, RowSchema<C>> & { schema: RowSchema<C> } {
@@ -974,136 +979,4 @@ function adapterConfig<C extends CollectionHandle>(
             },
         },
     }
-}
-
-/**
- * A collection that `createFerrobaseCollection` makes: a TanStack DB collection of the rows of one Ferrobase
- * collection, registered on its connection, so that the expansions of other collections can file rows into it.
- */
-export type FerrobaseCollection<C extends CollectionHandle> = Collection<FerrobaseRow<C>, string, UtilsRecord, RowSchema<C>, InferInsert<C>> &
-    NonSingleResult & {
-        /**
-         * A view of the collection whose loads also send these expand paths (2b spec section 7.6). It shares the
-         * collection's store, subsets and writes; a live query that reads from it (`q.from({ note: view })`)
-         * asks the server for the related rows of each path, which go into their own registered collections.
-         * The same set of paths gives the same view; a view of no new path is the collection itself.
-         */
-        fetchRelations<const P extends readonly ExpandPath<C>[]>(...paths: P): FerrobaseCollection<C>
-    }
-
-/**
- * Makes the TanStack DB collection of one Ferrobase collection (`createCollection(ferrobaseCollection(options))`)
- * and registers it on its connection under its address, so that it can receive the expanded rows of other
- * collections' subscriptions; it gets `fetchRelations`. Throws a `FerrobaseError` (`duplicate_collection`) when
- * the connection has a collection of that address already.
- *
- * @example
- * export const authors = createFerrobaseCollection({ connection, package: 'notes', collection: schema.authors })
- * export const notes = createFerrobaseCollection({ connection, package: 'notes', collection: schema.notes, alwaysFetchRelations: ['author'] })
- */
-export function createFerrobaseCollection<C extends CollectionHandle>(options: FerrobaseCollectionOptions<C>): FerrobaseCollection<C> {
-    const address = addressOf(options)
-    const links: AdapterLinks = { tags: new WeakMap(), subscribing: undefined, running: null, cleaning: false }
-    // Set below, before any expansion can file a row here (a load runs only after this function returns).
-    let made: FerrobaseCollection<C> | null = null
-    const made$ = (): FerrobaseCollection<C> => {
-        if (made === null) {
-            throw new FerrobaseError('handler_failed', `The collection "${address}" is not made yet`)
-        }
-        return made
-    }
-    let holds = 0
-    let hold: { unsubscribe(): void } | null = null
-    // Registered first: a second collection of the address throws before anything is made.
-    registryOf(options.connection).register(address, {
-        address,
-        definition: options.collection.compiled,
-        file(compute) {
-            // The store and the holder table are being dropped: the rows go with them.
-            if (links.cleaning) {
-                return Promise.resolve()
-            }
-            if (links.running === null) {
-                made$().startSyncImmediate()
-            }
-            const running = links.running
-            if (running === null) {
-                throw new FerrobaseError('handler_failed', `The collection "${address}" did not start its sync, so it cannot take expanded rows`)
-            }
-            return running.apply(() => compute(running.held))
-        },
-        hold() {
-            holds += 1
-            if (holds === 1) {
-                const collection = made$()
-                collection.startSyncImmediate()
-                hold = collection.subscribeChanges(() => {}, { includeInitialState: false })
-            }
-            let ended = false
-            return () => {
-                if (ended) {
-                    return
-                }
-                ended = true
-                holds -= 1
-                if (holds === 0) {
-                    hold?.unsubscribe()
-                    hold = null
-                }
-            }
-        },
-    })
-
-    // For a concrete handle, `createCollection` of these options gives exactly this type (the tests check it); for
-    // the generic `C` TypeScript cannot reduce `InferSchemaOutput<RowSchema<C>>`, so the overload is named here.
-    const create = createCollection as unknown as (
-        config: ReturnType<typeof adapterConfig<C>>
-    ) => Collection<FerrobaseRow<C>, string, UtilsRecord, RowSchema<C>, InferInsert<C>> & NonSingleResult
-    const base = create(adapterConfig(options, links))
-    const alwaysFetch = normalizePaths(options.alwaysFetchRelations ?? [])
-
-    // A subscription of a view is tagged with the view's paths; one of the collection itself with none. The tag
-    // of the view whose `subscribeChanges` runs now is the fallback of a load that runs inside it (fact X3).
-    const ownSubscribe = base.subscribeChanges.bind(base)
-    function subscribeTagged(paths: readonly string[] | undefined, args: Parameters<typeof ownSubscribe>) {
-        const outer = links.subscribing
-        links.subscribing = paths
-        try {
-            const subscription = ownSubscribe(...args)
-            if (paths !== undefined) {
-                links.tags.set(subscription, paths)
-            }
-            return subscription
-        } finally {
-            links.subscribing = outer
-        }
-    }
-
-    const views = new Map<string, FerrobaseCollection<C>>()
-    function viewFor(paths: readonly string[]): FerrobaseCollection<C> {
-        const collection = made$()
-        const all = normalizePaths([...alwaysFetch, ...paths])
-        if (all.every((path) => alwaysFetch.includes(path))) {
-            return collection
-        }
-        const key = all.join(',')
-        const cached = views.get(key)
-        if (cached) {
-            return cached
-        }
-        const view: FerrobaseCollection<C> = Object.create(collection)
-        Object.defineProperties(view, {
-            id: { value: `${collection.id}?expand=${key}` },
-            subscribeChanges: { value: (...args: Parameters<typeof ownSubscribe>) => subscribeTagged(all, args) },
-            fetchRelations: { value: (...more: readonly string[]) => viewFor([...all, ...more]) },
-        })
-        views.set(key, view)
-        return view
-    }
-    Object.defineProperties(base, {
-        subscribeChanges: { value: (...args: Parameters<typeof ownSubscribe>) => subscribeTagged(undefined, args) },
-        fetchRelations: { value: (...paths: readonly string[]) => viewFor(paths) },
-    })
-    made = base as FerrobaseCollection<C>
-    return made
 }
