@@ -679,7 +679,7 @@ describe('reconnect by sequence number on a fake socket', () => {
         expect(reported[0]?.message).toContain('editor')
     })
 
-    it('a snapshot whose expanded names a path that is no node of the subscription, or that a sub with no expand gets, is a protocol error: reported, not applied', () => {
+    it('a snapshot whose expanded names a path that is no node of the subscription, or that a sub with no expand gets, is a protocol error: reported, not applied, and the sub ends', () => {
         const reported: FerrobaseError[] = []
         const { connection, socket } = openFake(() => 0.5, (error) => reported.push(error))
         const expanding = expandSub(connection, socket(0), ['author'])
@@ -689,6 +689,8 @@ describe('reconnect by sequence number on a fake socket', () => {
         expect(expanding.snapshots).toEqual([])
         expect(plain.snapshots).toEqual([])
         expect(reported.map((error) => error.code)).toEqual(['invalid_message', 'invalid_message'])
+        // A first answer that cannot apply ends the subscription: the server's subscription is ended too.
+        expect(socket(0).frames().filter((frame) => frame.t === 'unsub').map((frame) => frame.id)).toEqual([expanding.sub.id, plain.sub.id])
     })
 
     it('drops a change with a path and a cap for a subscription that it no longer holds', () => {

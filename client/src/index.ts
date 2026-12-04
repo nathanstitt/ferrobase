@@ -4,12 +4,6 @@ export { ferrobaseCollection, tieOf, translateLoad, translateWhere } from './col
 export type { FerrobaseCollectionOptions, FerrobaseRow, RowSchema } from './collection.ts'
 export { createFerrobaseCollection } from './registered.ts'
 export type { FerrobaseCollection } from './registered.ts'
-export { Expansion, expandNodes } from './expand.ts'
-export type { ExpandMirror, NodeMirror } from './expand.ts'
-export { registryOf } from './registry.ts'
-export type { FiledTarget, Registry } from './registry.ts'
-export { SubsetRows } from './subset-rows.ts'
-export type { CollectionWrite } from './subset-rows.ts'
 export {
     connect,
     DEFAULT_MAX_FRAME_BYTES,

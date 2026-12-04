@@ -3,25 +3,13 @@
 // runs on a fake socket, so that every frame and its order is exact; the second part runs against the real
 // server, which computes real expansions.
 
-import { createLiveQueryCollection, eq } from '@tanstack/db'
+import { createLiveQueryCollection, eq, IR } from '@tanstack/db'
 import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest'
-import {
-    type CollectionWrite,
-    type Connection,
-    connect,
-    createFerrobaseCollection,
-    type ExpandPath,
-    expandNodes,
-    type Expr,
-    type FerrobaseCollection,
-    FerrobaseError,
-    type FerrobaseRow,
-    type FiledTarget,
-    type NodeMirror,
-    type Row,
-    registryOf,
-    SubsetRows,
-} from '../src/index.ts'
+import { type Connection, connect, createFerrobaseCollection, type ExpandPath, type Expr, type FerrobaseCollection, FerrobaseError, type FerrobaseRow, type Row } from '../src/index.ts'
+// Internal parts of the client (not exported from the package): the tests read the registry and the mirror.
+import { expandNodes, type NodeMirror } from '../src/expand.ts'
+import { type FiledTarget, registryOf } from '../src/registry.ts'
+import { type CollectionWrite, SubsetRows } from '../src/subset-rows.ts'
 import { coreSchema } from '../src/schema.ts'
 import { type FakeSocket, fakeSockets, ready } from './fake-socket.ts'
 import schema from './fixtures/expand/schema.ts'
@@ -353,6 +341,34 @@ describe('expand on a fake socket', () => {
             expect(query.toArray.map((row) => row.id)).toEqual(['n1', 'n2'])
             // Core's tie load of the page's end value went to the adapter with the view's paths: the window covers it.
             expect(s.subs()).toHaveLength(1)
+        })
+
+        it("a load of the collection's own subscription that runs while a view subscribes does not take the view's paths", async () => {
+            const s = setup()
+            const plain = s.notes.subscribeChanges(() => {}, { includeInitialState: false })
+            let asked = false
+            const options = {
+                // Core reads its options inside subscribeChanges: the load of the plain subscription runs there.
+                get includeInitialState() {
+                    if (!asked) {
+                        asked = true
+                        plain.requestSnapshot({ where: new IR.Func('eq', [new IR.PropRef(['title']), new IR.Value('x')]) })
+                    }
+                    return false
+                },
+            }
+            s.notes.fetchRelations('author').subscribeChanges(() => {}, options)
+            expect(asked).toBe(true)
+            await waitFor(() => s.subs().length === 1, 'the sub of the plain load')
+            expect(s.subs()[0]).not.toHaveProperty('expand')
+        })
+
+        it('two views of other paths hash apart: each has its own enumerable id', () => {
+            const s = setup()
+            const a = s.notes.fetchRelations('author')
+            const b = s.notes.fetchRelations('comments_via_note')
+            expect(Object.entries(a)).toEqual([['id', `${s.notes.id}?expand=author`]])
+            expect(Object.entries(b)).toEqual([['id', `${s.notes.id}?expand=comments_via_note`]])
         })
 
         it('the view types: only the expand paths of the collection, and the rows of the collection', () => {
@@ -798,6 +814,66 @@ describe('expand on a fake socket', () => {
             s.socket().receive({ t: 'error', code: 'invalid_expand', message: 'declare an index', id: s.subs()[0]?.id })
             await expect(loaded).rejects.toMatchObject({ code: 'invalid_expand' })
             expect(registryOf(s.connection).nodesTargeting(AUTHORS).size).toBe(0)
+        })
+
+        it('a first snapshot with an expanded path that is not a node rejects the load with invalid_message and ends the sub', async () => {
+            const s = setup()
+            const query = createLiveQueryCollection((q) => q.from({ note: s.notes.fetchRelations('author') }))
+            const loaded = query.preload()
+            await waitFor(() => s.subs().length === 1, 'the sub')
+            const sub = s.subs()[0]
+            s.socket().receive({
+                t: 'snapshot',
+                sub: sub?.id,
+                rows: [note('n1', 'a1')],
+                seq: 3,
+                expanded: [
+                    { path: 'author', collection: AUTHORS, rows: [author('a1')] },
+                    { path: 'parent', collection: NOTES, rows: [] },
+                ],
+            })
+            await expect(loaded).rejects.toMatchObject({ code: 'invalid_message' })
+            expect(s.unsubs()).toEqual([sub?.id])
+            expect(s.reported.map((error) => error.code)).toEqual(['invalid_message'])
+            expect([s.notes.size, s.authors.size]).toEqual([0, 0])
+        })
+
+        it('a later snapshot with an expanded path that is not a node: a fresh snapshot is asked for once; a second one ends the subscription', async () => {
+            const s = setup()
+            const { sub } = await liveAll(s, s.notes.fetchRelations('author'), (frame) => ({ ...fullSnapshot(frame), expanded: fullSnapshot(frame).expanded.slice(0, 1) }))
+            const strange = (id: string | undefined, seq: number) => ({
+                t: 'snapshot',
+                sub: id,
+                rows: [note('n1', 'a1')],
+                seq,
+                expanded: [
+                    { path: 'author', collection: AUTHORS, rows: [author('a1')] },
+                    { path: 'parent', collection: NOTES, rows: [] },
+                ],
+            })
+            // The answer after a reconnect is strange.
+            let socket = await reconnect(s, true)
+            const second = s.subs().at(-1)
+            socket.receive(strange(second?.id, 55))
+            expect(s.unsubs()).toEqual([second?.id])
+            const third = s.subs().at(-1)
+            expect(third?.id).not.toBe(second?.id)
+            expect(third).toEqual({ t: 'sub', id: third?.id, collection: NOTES, where: null, expand: ['author'] })
+            socket.receive({ ...fullSnapshot(third as SubFrame, 56), expanded: fullSnapshot(third as SubFrame).expanded.slice(0, 1) })
+            expect(s.notes.health.failureReason).toBeNull()
+            // A good snapshot resets the rule: the next strange answer asks again once, the one after ends it.
+            socket = await reconnect(s, true)
+            const fourth = s.subs().at(-1)
+            socket.receive(strange(fourth?.id, 57))
+            const fifth = s.subs().at(-1)
+            expect(fifth?.id).not.toBe(fourth?.id)
+            socket.receive(strange(fifth?.id, 58))
+            expect(s.subs().at(-1)?.id).toBe(fifth?.id)
+            expect(s.unsubs()).toEqual([fourth?.id, fifth?.id])
+            expect(sub.id).not.toBe(second?.id)
+            // The rows stay (stale) until the demand ends, as after any error that ends an established subscription.
+            expect(Object.keys(stored(s.authors))).toEqual(['a1', 'a2'])
+            expect(s.notes.health.failureReason).toMatchObject({ code: 'invalid_message' })
         })
 
         it('an error that ends a subscription after its snapshot goes to the root health; the node rows stay until the demand ends', async () => {

@@ -250,6 +250,9 @@ interface Subscription {
     appliedSeq: number | null
     // The answer to the `sub` on the current socket (a `snapshot` or a `delta`) has come.
     answered: boolean
+    // A snapshot of this subscription was refused (a path that is not a node) and a fresh one asked for; cleared
+    // by a snapshot that applies.
+    refusedSnapshot: boolean
 }
 
 interface LiveAggregate {
@@ -1033,12 +1036,18 @@ export function connect(options: ConnectOptions): Connection {
                 const sub = subByWireId.get(message.sub)
                 const strange = sub === undefined ? undefined : message.expanded?.find((node) => sub.nodes === null || !sub.nodes.has(node.path))
                 if (sub && strange) {
-                    // A node that the subscription did not ask for: the snapshot is not applied. The load waits
-                    // for a valid answer (after a reconnect).
-                    report(new FerrobaseError('invalid_message', `The server sent a snapshot for subscription ${message.sub} with the expanded path "${strange.path}", which is not a node of its expand; the snapshot was dropped`))
+                    // A node that the subscription did not ask for: the snapshot is not applied, and the server's
+                    // subscription ends. A first answer fails the load; a later one asks for a fresh snapshot once
+                    // (a second such answer before a good snapshot ends the subscription).
+                    refuseSnapshot(
+                        sub,
+                        message.sub,
+                        new FerrobaseError('invalid_message', `The server sent a snapshot for subscription ${message.sub} with the expanded path "${strange.path}", which is not a node of its expand; the snapshot was dropped`)
+                    )
                     break
                 }
                 if (sub) {
+                    sub.refusedSnapshot = false
                     if (!sub.established && sub.query.orderBy !== undefined) {
                         sub.end = message.until ?? 'open'
                     }
@@ -1188,6 +1197,32 @@ export function connect(options: ConnectOptions): Connection {
         }
     }
 
+    // A snapshot that the client cannot apply (a path that is not a node): the server's subscription ends (`unsub`).
+    // Before the first snapshot the subscription ends with `error`, so that its load fails. After it, the
+    // subscription has no number and is sent again for a fresh snapshot, once; a second refusal before a good
+    // snapshot ends it with `error`.
+    function refuseSnapshot(sub: Subscription, wireId: string, error: FerrobaseError) {
+        subByWireId.delete(wireId)
+        unanswered.delete(wireId)
+        sub.wireId = null
+        send({ t: 'unsub', id: wireId })
+        snapshotNoLongerAwaited(wireId)
+        if (!sub.established || sub.refusedSnapshot) {
+            // `endSubscription` reports the error of an established subscription, or of one with no `onError`.
+            const reported = sub.established || !sub.handlers.onError
+            endSubscription(sub, error)
+            if (!reported) {
+                report(error)
+            }
+            return
+        }
+        report(error)
+        sub.refusedSnapshot = true
+        sub.appliedSeq = null
+        sub.answered = false
+        sendSub(sub)
+    }
+
     // True when `path` is a node of the subscription's expand. Else the frame is a protocol error: it is
     // reported and not applied, and the store may now lack a change, so the subscription has no number.
     function isNode(sub: Subscription, wireId: string, path: string, frame: 'change' | 'cap'): boolean {
@@ -1333,7 +1368,7 @@ export function connect(options: ConnectOptions): Connection {
                 return () => {}
             }
             const key = nextId++
-            const sub: Subscription = { collection, query, nodes: nodePaths(query.expand), end: null, handlers, wireId: null, established: false, appliedSeq: null, answered: false }
+            const sub: Subscription = { collection, query, nodes: nodePaths(query.expand), end: null, handlers, wireId: null, established: false, appliedSeq: null, answered: false, refusedSnapshot: false }
             subs.set(key, sub)
             if (isReady) {
                 sendSub(sub)

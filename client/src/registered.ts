@@ -58,14 +58,12 @@ export function createFerrobaseCollection<C extends CollectionHandle>(options: F
     // A subscription of a view is tagged with the view's paths; one of the collection itself with none. The tag
     // of the view whose `subscribeChanges` runs now is the fallback of a load that runs inside it (fact X3).
     const ownSubscribe = base.subscribeChanges.bind(base)
-    function subscribeTagged(paths: readonly string[] | undefined, args: Parameters<typeof ownSubscribe>) {
+    function subscribeTagged(paths: readonly string[], args: Parameters<typeof ownSubscribe>) {
         const outer = links.subscribing
         links.subscribing = paths
         try {
             const subscription = ownSubscribe(...args)
-            if (paths !== undefined) {
-                links.tags.set(subscription, paths)
-            }
+            links.tags.set(subscription, paths)
             return subscription
         } finally {
             links.subscribing = outer
@@ -86,7 +84,11 @@ export function createFerrobaseCollection<C extends CollectionHandle>(options: F
         }
         const view: FerrobaseCollection<C> = Object.create(collection)
         Object.defineProperties(view, {
-            id: { value: `${collection.id}?expand=${key}` },
+            // Enumerable, as the collection's own `id`: TanStack DB hashes a value that holds a view by its
+            // enumerable fields (it registers only the collection itself as an opaque handle, with
+            // `registerOpaqueHash` of `@tanstack/db-ivm`, which `@tanstack/db` does not export), so two views of
+            // other paths never hash the same.
+            id: { value: `${collection.id}?expand=${key}`, enumerable: true },
             subscribeChanges: { value: (...args: Parameters<typeof ownSubscribe>) => subscribeTagged(all, args) },
             fetchRelations: { value: (...more: readonly string[]) => viewFor([...all, ...more]) },
         })
@@ -94,7 +96,9 @@ export function createFerrobaseCollection<C extends CollectionHandle>(options: F
         return view
     }
     Object.defineProperties(base, {
-        subscribeChanges: { value: (...args: Parameters<typeof ownSubscribe>) => subscribeTagged(undefined, args) },
+        // Tagged with no path: a later load of such a subscription that runs inside a view's `subscribeChanges`
+        // must not take the view's paths.
+        subscribeChanges: { value: (...args: Parameters<typeof ownSubscribe>) => subscribeTagged([], args) },
         fetchRelations: { value: (...paths: readonly string[]) => viewFor(paths) },
     })
     made = base as FerrobaseCollection<C>
