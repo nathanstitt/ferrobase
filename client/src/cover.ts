@@ -14,6 +14,11 @@ export interface CoverHooks {
     /** The address of the collection. */
     readonly address: string
     readonly registry: Registry
+    /**
+     * True when another collection of the address replaced this one (a module hot reload): the nodes file into the
+     * new collection's store, so they cover no load of this one.
+     */
+    retired(): boolean
     /** Starts the load as if no node covered it (a server subscription); rejects when it cannot. */
     promote(options: LoadSubsetOptions): Promise<void>
     /** Puts an error in the collection's health (a promotion that failed: nothing else learns of it). */
@@ -69,6 +74,9 @@ export class CoveredLoads {
     }
 
     private borrow(options: LoadSubsetOptions, cover: Cover): boolean {
+        if (this.hooks.retired()) {
+            return false
+        }
         const node = coveringNode(cover, this.hooks.registry.nodesTargeting(this.hooks.address))
         if (node === null) {
             return false

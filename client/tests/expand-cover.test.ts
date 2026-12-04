@@ -4,7 +4,7 @@
 // flows are in tests/expand.test.ts.
 
 import { createLiveQueryCollection, eq, IR, inArray, type LoadSubsetOptions, toArray } from '@tanstack/db'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { type Connection, connect, createFerrobaseCollection, type Expr, type FerrobaseCollection, type FerrobaseError, type Row } from '../src/index.ts'
 import { coverOf, coveringNode, type NodeMirror } from '../src/expand.ts'
 import { registryOf } from '../src/registry.ts'
@@ -458,6 +458,32 @@ describe('covered loads on a fake socket', () => {
         sync.unloadSubset(loadOptions)
         await waitFor(() => s.unsubs().length === 1, 'the unsub')
         expect(s.unsubs()).toEqual([sub.id])
+    })
+
+    it('a collection that a second registration replaced (a hot reload) covers no load: its load is a sub into its own store', async () => {
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+        try {
+            const s = setup()
+            const { sub } = await expanded(s)
+            createFerrobaseCollection({ connection: s.connection, package: 'expand', collection: schema.authors })
+            // The expansion asks for a fresh snapshot, which files into the new collection.
+            expect(s.unsubs()).toEqual([sub.id])
+            const again = s.subs().at(-1) as SubFrame
+            s.socket().receive(snapshot(again, { seq: 9 }))
+            await waitFor(() => !s.notes.isLoadingSubset, 'the fresh snapshot')
+            const before = s.subs().length
+            // A live query compiled before the reload still reads the old collection: its load is not covered.
+            const old = authorsIn(s, ['a1'])
+            const loaded = old.preload()
+            const own = await nextSub(s, before)
+            expect(own).toEqual({ t: 'sub', id: own.id, collection: AUTHORS, where: { in: [{ field: 'id' }, [{ value: 'a1' }]] } })
+            s.socket().receive({ t: 'snapshot', sub: own.id, rows: [author('a1', 'Ann')], seq: 9 })
+            await loaded
+            expect(old.toArray.map((row) => row.name)).toEqual(['Ann'])
+            expect(s.subs()).toHaveLength(before + 1)
+        } finally {
+            warn.mockRestore()
+        }
     })
 
     it('the registry lends only nodes of a live subscription; a cleanup of the target gives every reference back', async () => {

@@ -999,7 +999,7 @@ export function adapterConfig<C extends CollectionHandle>(
 
                 // The loads of this collection that expansions cover; only a registered collection can be a target.
                 const covered = links
-                    ? new CoveredLoads({ address, registry, promote: uncoveredLoad, reportError, reportHealthy })
+                    ? new CoveredLoads({ address, registry, retired: () => links.retired, promote: uncoveredLoad, reportError, reportHealthy })
                     : null
 
                 markReady()
