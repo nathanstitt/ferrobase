@@ -175,7 +175,7 @@ Client to server:
 | Message | Fields |
 |---|---|
 | `sub` | as 2a, with EXACTLY ONE of `where` (a condition or null; with the optional `orderBy`, `limit`, `until`) and `keys` (`{field, values}`). Optional with both: `expand` (1 to 16 paths) and `since`. |
-| `keys` | `sub`, and at least one of `add` (a list of values) and `remove` (a list of values); optional `since` (applies to `add`) |
+| `keys` | `sub`, `n` (a number that the client chooses, larger for each `keys` of the subscription), and at least one of `add` (a list of values) and `remove` (a list of values); optional `since` (applies to `add`) |
 
 Server to client:
 
@@ -183,7 +183,7 @@ Server to client:
 |---|---|
 | `snapshot`, `delta` | as 2a, and `expanded` when the `sub` has `expand` (section 10) |
 | `change` | as 2a, and `expanded` on an `insert` or `update` when the server computed one (section 10.3). No `path`. |
-| `keyed` | `sub`, `seq`, `values` (the added values), `rows`, `deletes` (only when the `keys` had `since`), `full` (boolean), and `expanded` |
+| `keyed` | `sub`, `n` (of its `keys`), `seq`, `values` (the added values), `rows`, `deletes` (only when the `keys` had `since`), `full` (boolean), and `expanded` |
 
 The frames `cap` and `change.path` of pull request 7 do not exist.
 
@@ -196,8 +196,8 @@ The frames `cap` and `change.path` of pull request 7 do not exist.
 {"t":"delta","sub":"k2","seq":57,"rows":[],"deletes":[]}
 {"t":"change","sub":"s4","seq":58,"event":"insert","row":{"id":"n2","title":"b","private":false,"owner":"u2","author":"a2","_version":1},"expanded":[{"path":"author","collection":"notes/authors","rows":[{"id":"a2","name":"Bob","user":"u2","_version":1}]},{"path":"comments_via_note","collection":"notes/comments","rows":[],"capped":[]}]}
 {"t":"commit","seq":58}
-{"t":"keys","sub":"k1","add":["a2"],"since":58}
-{"t":"keyed","sub":"k1","seq":58,"values":["a2"],"rows":[],"deletes":[],"full":false}
+{"t":"keys","sub":"k1","n":1,"add":["a2"],"since":58}
+{"t":"keyed","sub":"k1","n":1,"seq":58,"values":["a2"],"rows":[],"deletes":[],"full":false}
 {"t":"change","sub":"k1","seq":59,"event":"update","row":{"id":"a2","name":"Bob B.","user":"u2","_version":2}}
 {"t":"commit","seq":59}
 ```
@@ -297,7 +297,10 @@ The key set owns one key subscription (a second one when it passes `MAX_KEY_VALU
 - A value whose count goes from 0 to 1 is added; a value whose count goes to 0 is removed. Changes of one tick go in one `keys` frame, `add` in chunks of `KEY_ADD_CHUNK` (500).
 - A value is **live** when its `snapshot`, `delta` or `keyed` arrived. A load resolves when all its values are live; when they are live already, it resolves at once with no frame.
 - A row that arrives for the key subscription is held under the holder (key set, the row's value of the field). When a value is removed, its holder ends, and a row with no other holder leaves the store.
-- An `error` for a `keys`: the loads that asked for those values reject with it, and the collection's health shows it. The other values stay live.
+- An `error` for a `keys`: the collection's health shows it, and the other values stay live. A load that asked for those values REJECTS only for an error that cannot go away by itself (`invalid_keys`, `too_many_rows`, `forbidden`). For every other error (`storage`, `rate_limited`, a closed socket) the load stays pending and the client sends the values again. Why: a live query whose first load rejects stays in the error state for its whole sync run (lesson 6 of section 21).
+- **An old answer.** A value can be added, removed and added again before the first answer arrives. The client keeps, for each value, the `n` of the `keys` that last added it. A `keyed` applies only to the values whose stored `n` equals its `n`; for every other value its rows are dropped.
+- **A row that moves inside the set.** When a row's field changes from one value of the set to another, its holder moves to the new value in the same step.
+- The client never sends an empty text or null as a value.
 
 ### 11.3 Filings
 
@@ -316,14 +319,15 @@ A key subscription whose key set has expand paths files its own rows the same wa
 
 In this order, in one step for each collection (the two-phase rule of pull request 7 stays, so that a joined row never shows without its relation):
 
-1. The rows of `expanded`, into their target collections, each under the holder of the key set and value that a filing of step 3 will need.
-2. The frame's own rows.
-3. The filings of those rows. A value is **prefetched** when its node has an entry and, for a back node, its parent is not in `capped`.
-   - A prefetched value is added with `since` = the frame's `seq`. The answer is then a small delta, most often empty.
-   - Every other value is added without `since`. The answer has its rows.
-4. The releases (old link values, rows that left).
+1. **Count first.** From the frame's own rows (after the version rule below), compute the filings and raise the counts of their values. A value is **prefetched** when its node has an entry and, for a back node, its parent is not in `capped`; the client records this with the frame's `seq`. This step writes no row. It comes first because TanStack DB asks for a join's new key INSIDE the write of the parent row (step 3): the key set must know the value, and that it is prefetched, before that load arrives.
+2. The rows of `expanded`, into their target collections, each under the holder of its key set and value.
+3. The frame's own rows.
+4. The `keys` frames for the new values: a prefetched value with `since` = the frame's `seq` (the answer is a small delta, most often empty), every other value without `since`.
+5. The releases: old link values, rows that left, and every holder of step 2 whose value has a count of 0 (a prefetched row that no filing claimed).
 
-A row never goes back in time: a row whose `_version` is lower than the stored one does not replace it; its holder is still added. (Task 1 of the plan checks what the client does today.)
+- All five steps of one frame run with no `await` between them, and frames are applied one at a time in the order of arrival. A step that must wait blocks every later frame.
+- When a step throws, the steps before it are undone (counts and holders), so that the counts and the stores never disagree.
+- **The version rule.** A row whose `_version` is lower than the stored one does not replace it; its holder is still added. Filings are computed from the row that the store holds after this rule, not from the incoming row. The rule is in ONE function that every frame type uses. (Today `SubsetRows.upsert` has no such check.)
 
 ### 11.5 What is removed
 
@@ -412,6 +416,11 @@ From the earlier parts, unchanged:
 5. (B) Whether the adapter keeps an unloaded subset for a grace time. If yes, a value whose count goes to 0 uses the same time, so that a remount sends nothing.
 6. (B) How TanStack DB rc.1.6 asks for the lazy side of a join and of an include (the exact `where`), so that section 11.2 catches it.
 7. (B) How the pending query slot takes a `keys` behind a `sub` with no change of the client's strict write order.
+8. (B) Every shape of a lazy load in rc.1.6 besides a bare `inArray`: a join whose lazy side has its own `where` (`and(w, inArray(...))`), an include, `eq` for one key. Each shape that carries more than 100 keys must reach the key set (with the extra condition applied by TanStack DB on the client), or the limit of 100 comes back for it.
+9. (B) Every path on which rc.1.6 aborts a load, and whether each calls `unloadSubset`. A path that does not would leak values.
+10. (B) Whether a live query in rc.1.6 can leave the error state after a rejected first load. The rule of section 11.2 assumes that it cannot.
+11. (B) What `collection.reload()` and a restarted sync session do in rc.1.6 (the study reports a `DuplicateKeySyncError` and rows with no holder), and what the remount of a query does when there is no grace time.
+12. (B) Whether an optimistic insert of a related row disappears between the settle of its write and its `keyed` answer when the `change` had no `expanded`.
 
 ## 18. Decisions made in this spec
 
@@ -440,3 +449,28 @@ From the earlier parts, unchanged:
 - A related row of a dependent collection shows one round trip after its parent.
 - Under load, and above 100 inserted rows in one commit, a new related row shows one round trip after its parent.
 - A link field with a read rule cannot be expanded, and a back-relation needs an index, as before.
+
+## 21. Lessons from pbtsdb that bind the Part B plan
+
+Source: a study of pbtsdb 2.1.5 (its source, its design notes, its 321 commits, its bug reports and TinyCld's rules for app code). 67 lessons in two lists; the plan's author reads the lists again from pbtsdb when they are needed.
+
+**What the sequence numbers remove.** Of 17 lessons about timing, 6 are about the order of a fetch against a server event. They are gone: one read transaction gives a snapshot and its feed the same `seq`; a row that leaves a filter gets a `delete`; a delta replaces a reload; one socket replaces two channels. The other 11 are about order INSIDE the client (an `await` between two steps, an unmount during a wait, TanStack DB's own steps). No protocol removes those. Part B adds client accounting, so these rules bind it:
+
+| # | Lesson (what failed in pbtsdb) | Rule for the plan |
+|---|---|---|
+| 1 | Counts of filings went wrong across an `await`; a discarded result kept its filings (about 17 fixes) | The key-set ledger is synchronous. A release is computed from the counts at the moment it runs, never before a wait. A model-based property test drives it. |
+| 2 | An async filing step let a later event pass an earlier one (lived 5 weeks) | One apply queue; section 11.4 has no `await` |
+| 3 | TanStack DB asks for a join's key inside the parent's write | Section 11.4, step 1 |
+| 4 | A rejected or aborted first load left the live query in error for good (reproduced on TanStack DB alone) | Section 11.2; an aborted load resolves with no rows and never rejects |
+| 5 | An old answer applied after a newer request | `n` on `keys` and `keyed`; every write checks that its subscription and value are still current |
+| 6 | A stale row replaced a newer one (the rule changed 3 times) | The version rule of section 11.4, in one function |
+| 7 | Parking an unloaded subset for a grace time: 4 defects (an empty subset parked during its load; adopted during a reload; a parked window left short) | No grace time in Part B unless Task 1 item 11 shows that a remount flickers. If one is added: only live values park, the server subscription stays live while parked, and a window is never answered from a parked one. |
+| 8 | A mutation handler that waited for its rows to be visible waited for itself: TanStack DB holds sync writes while a mutation persists (still so in rc.1.6) | Anything a mutation handler can reach waits for acceptance, never for visibility |
+| 9 | TanStack DB dropped a sync session without `unloadSubset`; values leaked | On sync cleanup the session's counts go to zero and the client sends `keys` remove or `unsub`. A target collection that is cleaned up resets "live" for its values. |
+| 10 | An inner join's driving side is chosen by store size, so a row that a new membership made readable never arrived | A test: a membership added while mounted, in both mount orders. The README keeps TinyCld's rule (read through a left join or an include). |
+| 11 | Status changes during a React render | Health notifications go out in a microtask, compared by value |
+| 12 | A delete for a row that the client no longer held threw, and the error overlay made other tests fail | An unknown delete is nothing (2a); a test |
+| 13 | Defects that only a loaded CI machine showed | A test server that holds back and releases each frame by hand, so that every order above is a deterministic test. No test waits on time. |
+| 14 | React Native: no `AbortSignal.any` | The client uses none; the client tests run once with the React Native polyfills |
+
+Not carried over, because the cause is gone: the `'*'` topic and the `ACCEPTED` holder (each query is its own server subscription, and a write settles on its `commit` frame); the lost events of a reconnect; the subscribe-before-fetch order; auth carried on a second channel.
