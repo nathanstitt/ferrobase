@@ -132,7 +132,7 @@ test('the count of public notes is right at load and follows adds and deletes of
     await writesAnswered(bobOpened)
 })
 
-test('the count is right after a real cut of the connection and a reconnect, with no reload', async ({ browser }) => {
+test('the count is right after a real cut of the connection and a reconnect, with no reload, and leaves out a private note', async ({ browser }) => {
     const bob = await open(browser, direct, 'bob')
     proxy = await startProxy(port)
     const alice = await open(browser, `http://127.0.0.1:${proxy.port}`, 'alice')
@@ -146,6 +146,9 @@ test('the count is right after a real cut of the connection and a reconnect, wit
     await add(bob.page, 'Agg R1')
     await add(bob.page, 'Agg R2', true)
     await expect(rowWithTitle(bob.page, 'Agg R2')).toBeVisible()
+    // Both writes are stored before Alice comes back, so the snapshot of her new connection reads both: a count that
+    // included the private note would be `start + 2` from its first value on, never `start + 1`.
+    await writesAnswered(bob)
     proxy.release()
 
     await expect(alice.page.getByTestId('public-count')).toHaveText(countText(start + 1))

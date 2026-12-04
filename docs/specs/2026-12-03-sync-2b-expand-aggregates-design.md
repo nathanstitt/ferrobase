@@ -49,7 +49,7 @@ Why aggregates first: they are smaller, they touch only one collection and one n
   - `sub` with `expand` on a connection below version 3 is `invalid_message` ("expand needs protocol 3"), with the `sub`'s id.
   - The server never sends a field or a message of a version above the connection's: a connection below 3 has no `expand`, so it never gets `expanded`, `path` or `cap`.
 - `ready.limits` does not change. The new limits are constants of this spec (section 10). A client that passes one gets the error of section 11.
-- The client sends exactly one version: 2 after plan 2b-1, 3 after plan 2b-2.
+- The client sends exactly one version: 2 after plan 2b-1, 3 after plan 2b-2. So upgrade the server before the clients: a client of version 2 stops (`unsupported_protocol`) against a server that speaks only version 1.
 
 ## 5. Wire protocol
 
@@ -603,6 +603,7 @@ Each bullet becomes a test.
 - Each query of an aggregate (the snapshot and each run after a commit) reads all rows that the user may read in the collection, with no row limit; a large collection makes each run slow.
 - An aggregate reads every row that the user may read in the collection, for each run (the snapshot and each re-run), with no row limit. Many live aggregates over a large collection use much reader time; the permits (`AGGREGATE_QUERY_PERMITS`) bound only how many run at once.
 - SQLite raises "integer overflow" when a running total leaves i64, and the running total depends on the scan order. The error names the first `sum` or `avg` of an int field of the request, which can be another measure than the one that overflowed (section 8.4).
+- A commit that the user cannot see (it changes only rows that the user may not read) still makes the user's aggregate of that collection run again. No frame goes out when its groups do not change, but the run takes time and a permit, so a user who measures the timing of the server can learn that some commit touched the collection, never its content.
 - The client types cannot tell a `real` field from an `int` field, or a `date` field from an `int` field. A `real` group field and a `sum` or `avg` of a `date` field pass the types and the server refuses them with `invalid_aggregate`.
 - The count can lag a list: the list shows a commit at once, the aggregate after the next run (at most 250 ms and the time of the query later). The two are not compared in one render.
 - The server keeps, for each live aggregate, the keys of its groups and a 16-byte fingerprint of each group's values. The keys are bounded by the 1 MiB of the answer that carried them, so a connection keeps at most 16 MiB of keys (16 aggregates). An `aggChange` carries the values of the changed groups from the re-run's result, which the same cap bounds.

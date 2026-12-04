@@ -342,6 +342,8 @@ When the socket closes, the client connects again with a back-off: 250 ms, 500 m
 
 An aggregate is a live count, sum, average, minimum or maximum of one collection. The server computes it in SQL and sends a small collection: one row for each group. Use it for a number that a list cannot give, such as the count of all public notes when the list holds only some of them.
 
+Aggregates need protocol 2. Upgrade the server before the clients that use it: a client of protocol 2 stops with `unsupported_protocol` against a server that speaks only protocol 1.
+
 ```ts
 import { connect, ferrobaseAggregate } from '@ferrobase/client'
 import { eq } from '@ferrobase/client/schema'
@@ -361,8 +363,8 @@ const publicCount = createCollection(
 const { data } = useLiveQuery((query) => query.from({ count: publicCount }))
 // data[0] is { key: '[]', total: 5 }
 
-// A grouped sum: one row for each owner (`stars` is an `int` field of the collection).
-const starsByOwner = createCollection(
+// A grouped count and the last title: one row for each owner.
+const byOwner = createCollection(
     ferrobaseAggregate({
         connection,
         package: 'notes',
@@ -370,11 +372,11 @@ const starsByOwner = createCollection(
         groupBy: ['owner'],
         measures: [
             { fn: 'count', as: 'notes' },
-            { fn: 'sum', field: 'stars', as: 'stars' },
+            { fn: 'max', field: 'title', as: 'last' },
         ],
     })
 )
-// a row: { key: '["alice"]', owner: 'alice', notes: 3, stars: 12 }
+// a row: { key: '["alice"]', owner: 'alice', notes: 3, last: 'c' }
 ```
 
 - **Measures.** `count` (with no field: every row; with a field: the rows where it is not null), `sum` and `avg` (an `int` or `real` field), `min` and `max` (`id`, text, enum, relation, `int`, `real`, `date` or `bool`). Each measure has a name, `as`, that is unique. `count` is a number. `sum`, `avg`, `min` and `max` are `null` when no row has a value.

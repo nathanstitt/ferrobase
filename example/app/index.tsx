@@ -184,6 +184,28 @@ function usePublicCount() {
     return { isReady, total: data[0]?.total ?? 0 }
 }
 
+// A problem of the count: a refusal of its first answer (status `error`, the error in `health.error`), or an error that
+// ended it after its first answer (`health.failureReason`; the last count stays). Without it a count in error would
+// show nothing for ever.
+function useCountProblem(): string {
+    return useSyncExternalStore(
+        (changed) => {
+            const offStatus = publicCountCollection.on('status:change', changed)
+            const offHealth = publicCountCollection.on('health:change', changed)
+            return () => {
+                offStatus()
+                offHealth()
+            }
+        },
+        () => {
+            const { error, failureReason } = publicCountCollection.health
+            const cause = error ?? failureReason?.cause
+            if (cause === undefined || cause === null) return ''
+            return cause instanceof Error ? cause.message : String(cause)
+        }
+    )
+}
+
 interface PublicCountProps {
     isVisible: boolean
     total: number
@@ -199,6 +221,7 @@ export default function NotesScreen() {
     const firstFive = useFirstFive()
     const syncProblem = useSyncProblem()
     const publicCount = usePublicCount()
+    const countProblem = useCountProblem()
     const rows = notes.map((note) => <NoteRow key={note.id} note={note} isAdmin={isAdmin} onDelete={deleteNote} onTogglePrivate={togglePrivate} />)
 
     return (
@@ -214,6 +237,7 @@ export default function NotesScreen() {
             </View>
             <ErrorLine isVisible={hasError} message={error} />
             <SyncProblem message={syncProblem} />
+            <SyncProblem message={countProblem} />
             <FirstFive notes={firstFive} />
             <PublicCount isVisible={publicCount.isReady} total={publicCount.total} />
             <NotesCount isVisible={isReady} count={notes.length} />

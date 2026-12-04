@@ -236,8 +236,15 @@ export function ferrobaseAggregate<
                 // A fresh snapshot was asked for after a handler failure; cleared when a snapshot applies.
                 let refreshing = false
                 const query = { where, groupBy, measures }
-                function start() {
-                    end = connection.aggregate(address, query, handlers)
+                // Set by `onError`: the aggregate on the connection ended. A connection that is closed for good calls
+                // `onError` inside `connection.aggregate`, before `start` gets its handle.
+                let ended = false
+                // Starts the aggregate; false when the connection ended it at once (its `onError` reported why).
+                function start(): boolean {
+                    ended = false
+                    const handle = connection.aggregate(address, query, handlers)
+                    end = ended ? null : handle
+                    return !ended
                 }
                 function stop() {
                     const ending = end
@@ -260,7 +267,12 @@ export function ferrobaseAggregate<
                         return
                     }
                     refreshing = true
-                    start()
+                    if (!start()) {
+                        // The refresh was refused at once (a connection closed for good): its `onError` reported that
+                        // error, and the aggregate is over. One report is enough.
+                        failed = true
+                        return
+                    }
                     throw cause
                 }
 
@@ -308,6 +320,7 @@ export function ferrobaseAggregate<
                         }
                     },
                     onError: (error: FerrobaseError) => {
+                        ended = true
                         end = null
                         if (isReady) {
                             // The server ended the aggregate after its snapshot: nothing updates the groups any more.

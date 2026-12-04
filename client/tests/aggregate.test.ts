@@ -736,6 +736,48 @@ describe('ferrobaseAggregate store writes', () => {
         expect(calls).toEqual(['begin', 'commit', 'reportError'])
     })
 
+    it('a refresh on a connection that is closed for good is reported once, not twice', () => {
+        const reports: unknown[] = []
+        let handlers: Parameters<Connection['aggregate']>[2] | undefined
+        let calls = 0
+        const connection = {
+            aggregate: (_collection: string, _query: unknown, given: Parameters<Connection['aggregate']>[2]) => {
+                calls += 1
+                handlers = given
+                // The refresh: the connection is closed for good and fails the new aggregate at once.
+                if (calls > 1) given.onError?.(new FerrobaseError('offline', 'The connection is closed'))
+                return () => {}
+            },
+        } as unknown as Connection
+        const config = ferrobaseAggregate({ connection, package: 'notes', collection: schema.notes, groupBy: ['owner'], measures: [{ fn: 'count', as: 'notes' }] })
+        let refuse = false
+        const params = {
+            begin: () => {},
+            write: () => {
+                if (refuse) throw new Error('store refused')
+            },
+            commit: () => true,
+            markReady: () => {},
+            reportError: (error: unknown) => reports.push(error),
+            reportHealthy: () => {},
+            fail: (error: unknown) => reports.push(error),
+            truncate: () => {},
+            invalidateLoadedSubsets: () => {},
+        }
+        config.sync.sync(params as unknown as Parameters<typeof config.sync.sync>[0])
+        handlers?.onSnapshot([{ key: ['alice'], values: { notes: 1 } }])
+        refuse = true
+        // What the handler throws, the connection reports; count it as a report too.
+        try {
+            handlers?.onChange([{ key: ['bob'], values: { notes: 1 } }], [])
+        } catch (error) {
+            reports.push(error)
+        }
+        expect(calls).toBe(2)
+        expect(reports).toHaveLength(1)
+        expect(reports[0]).toMatchObject({ code: 'offline' })
+    })
+
     it('cleanup ends the aggregate once', () => {
         const { cleanup, ended } = start()
         cleanup()
