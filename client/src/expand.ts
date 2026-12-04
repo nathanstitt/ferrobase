@@ -263,16 +263,29 @@ export class Expansion {
             }
             group.levels.push({ level, holder })
         }
-        for (const node of [...nodes].reverse()) {
-            const target = this.targetOf(node)
-            addTo(node.collection, (compute) => target.file(compute), node.path, node.holder)
-        }
+        // The root's collection files through the subscription's own sync, also the rows of a node of a self link.
         addTo(root.address, (compute) => root.file(compute), '', root.holder)
+        for (const node of [...nodes].reverse()) {
+            addTo(node.collection, (compute) => this.targetOf(node).file(compute), node.path, node.holder)
+        }
+        // The root's collection is last: the collections that rows point to come first.
+        this.groups.push(...this.groups.splice(0, 1))
         for (const node of nodes) {
             const target = this.targets.get(node)
             if (target) {
-                this.endings.push(registry.track(node, onTargetCleanup))
-                this.endings.push(target.hold())
+                let hold = { target, end: target.hold() }
+                this.endings.push(
+                    registry.track(node, () => {
+                        // A collection of the address replaced the old one: the hold moves to the new one.
+                        const current = registry.target(node.collection)
+                        if (current !== undefined && current !== hold.target && !this.released) {
+                            hold.end()
+                            hold = { target: current, end: current.hold() }
+                        }
+                        onTargetCleanup()
+                    })
+                )
+                this.endings.push(() => hold.end())
             }
         }
     }
@@ -462,8 +475,9 @@ export class Expansion {
         ids.add(id)
     }
 
+    // The collection registered for the node's address now (a hot reload can replace it), else the one at the load.
     private targetOf(node: NodeMirror): FiledTarget {
-        const target = this.targets.get(node)
+        const target = this.registry.target(node.collection) ?? this.targets.get(node)
         if (target === undefined) {
             throw unregistered(node.collection, node.path)
         }

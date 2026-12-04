@@ -4,7 +4,7 @@
 // server, which computes real expansions.
 
 import { createLiveQueryCollection, eq } from '@tanstack/db'
-import { afterEach, beforeEach, describe, expect, expectTypeOf, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest'
 import {
     type CollectionWrite,
     type Connection,
@@ -227,16 +227,50 @@ describe('expand on a fake socket', () => {
     })
 
     describe('the registry', () => {
-        it('a second collection of one address on one connection throws; another connection takes it', () => {
+        it('another connection registers the same address on its own registry', () => {
             const s = setup()
-            expect(() => createFerrobaseCollection({ connection: s.connection, package: 'expand', collection: schema.authors })).toThrow(
-                expect.objectContaining({ code: 'duplicate_collection' })
-            )
             const other = connect({ url: 'ws://fake/ws', userId: 'alice', webSocketFactory: fakeSockets().factory })
             connections.push(other)
-            expect(() => createFerrobaseCollection({ connection: other, package: 'expand', collection: schema.authors })).not.toThrow()
+            const theirs = createFerrobaseCollection({ connection: other, package: 'expand', collection: schema.authors })
+            expect(theirs).not.toBe(s.authors)
             expect(registryOf(s.connection).target(AUTHORS)?.address).toBe(AUTHORS)
+            expect(registryOf(other).target(AUTHORS)).not.toBe(registryOf(s.connection).target(AUTHORS))
             expect(registryOf(s.connection).target('expand/nothing')).toBeUndefined()
+        })
+
+        it('a second collection of one address (a module hot reload) replaces the first: the rows go to the new one, the old one gets nothing more, no sub leaks', async () => {
+            const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+            try {
+                const s = setup()
+                const { sub } = await liveAll(s, s.notes.fetchRelations('author'), (frame) => ({ ...fullSnapshot(frame), expanded: fullSnapshot(frame).expanded.slice(0, 1) }))
+                expect(Object.keys(stored(s.authors))).toEqual(['a1', 'a2'])
+                const fresh = createFerrobaseCollection({ connection: s.connection, package: 'expand', collection: schema.authors })
+                expect(warn).toHaveBeenCalledTimes(1)
+                expect(String(warn.mock.calls[0]?.[0])).toContain(`"${AUTHORS}"`)
+                // The subscription with a node into the address asks for a fresh snapshot, which files into the new collection.
+                expect(s.unsubs()).toEqual([sub.id])
+                const again = s.subs().at(-1)
+                expect(s.subs()).toHaveLength(2)
+                expect(again).toMatchObject({ collection: NOTES, expand: ['author'] })
+                s.socket().receive({ ...fullSnapshot(again as SubFrame, 9), expanded: fullSnapshot(again as SubFrame).expanded.slice(0, 1) })
+                await waitFor(() => fresh.size === 2, 'the rows in the new collection')
+                expect(stored(fresh)).toEqual(byId(author('a1'), author('a2')))
+                expect(fresh.status).toBe('ready')
+                s.socket().receive({ t: 'change', sub: again?.id, seq: 10, path: 'author', event: 'insert', row: author('a3') })
+                s.socket().receive({ t: 'change', sub: again?.id, seq: 10, event: 'insert', row: note('n3', 'a3') })
+                s.socket().receive({ t: 'commit', seq: 10 })
+                expect(fresh.has('a3')).toBe(true)
+                expect(s.authors.has('a3')).toBe(false)
+                // A cleanup of the old collection does not disturb the subscriptions of the new one.
+                await s.authors.cleanup()
+                expect(s.subs()).toHaveLength(2)
+                expect(s.unsubs()).toEqual([sub.id])
+                // A third registration replaces again, with no second warning for the address.
+                createFerrobaseCollection({ connection: s.connection, package: 'expand', collection: schema.authors })
+                expect(warn).toHaveBeenCalledTimes(1)
+            } finally {
+                warn.mockRestore()
+            }
         })
 
         it('a load whose expand names a collection that is not registered rejects with unregistered_collection and sends no sub', async () => {

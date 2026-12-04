@@ -5,7 +5,6 @@
 
 import type { Connection } from './connection.ts'
 import type { NodeMirror } from './expand.ts'
-import { FerrobaseError } from './protocol.ts'
 import type { CompiledCollection } from './schema.ts'
 import type { CollectionWrite, SubsetRows } from './subset-rows.ts'
 
@@ -24,11 +23,20 @@ export interface FiledTarget {
     file(compute: (rows: SubsetRows) => CollectionWrite[]): Promise<void>
     /** Holds the target live (startSyncImmediate when idle, and a subscribeChanges hold); the result ends the hold. */
     hold(): () => void
+    /**
+     * Another collection of the same address replaced this one on the connection (a module hot reload made it
+     * again): the target ends its hold and takes no more rows.
+     */
+    retire?(): void
 }
 
 /** The collections of one connection, by address, and the expanded nodes that file rows into each. */
 export interface Registry {
-    /** Registers a collection. A second registration of one address throws a `FerrobaseError` (`duplicate_collection`). */
+    /**
+     * Registers a collection. A second registration of one address replaces the first (module hot reload in
+     * development makes a collection again): the old one retires, every subscription with a node into the address
+     * asks for a fresh snapshot (which files into the new one), and `console.warn` says so, once for each address.
+     */
     register(address: string, target: FiledTarget): void
     /** The registered collection of an address, or undefined. */
     target(address: string): FiledTarget | undefined
@@ -39,10 +47,11 @@ export interface Registry {
     nodesTargeting(address: string): ReadonlySet<NodeMirror>
     /**
      * Adds a node to the nodes of its target collection. `onTargetCleanup` runs when that collection is cleaned
-     * up while the node is tracked (its filed rows left with the store). The result removes the node.
+     * up, or replaced by another collection of its address, while the node is tracked (its filed rows are not in
+     * the registered collection's store). The result removes the node.
      */
     track(node: NodeMirror, onTargetCleanup: () => void): () => void
-    /** Tells the tracked nodes of the collection of `address` that its store was cleaned up. */
+    /** Tells the tracked nodes of the collection of `address` that its store was cleaned up or replaced. */
     cleanedUp(address: string): void
 }
 
@@ -51,15 +60,23 @@ const NO_NODES: ReadonlySet<NodeMirror> = new Set()
 function newRegistry(): Registry {
     const targets = new Map<string, FiledTarget>()
     const nodes = new Map<string, Map<NodeMirror, () => void>>()
-    return {
+    const warned = new Set<string>()
+    const registry: Registry = {
         register(address, target) {
-            if (targets.has(address)) {
-                throw new FerrobaseError(
-                    'duplicate_collection',
-                    `The collection "${address}" is registered on this connection already: make one createFerrobaseCollection for each collection and connection`
+            const old = targets.get(address)
+            targets.set(address, target)
+            if (old === undefined) {
+                return
+            }
+            // The client has no development flag: the warning comes always, once for each address.
+            if (!warned.has(address)) {
+                warned.add(address)
+                console.warn(
+                    `Ferrobase: a second createFerrobaseCollection for "${address}" on one connection replaced the first (as a module hot reload does). The old collection gets no more expanded rows.`
                 )
             }
-            targets.set(address, target)
+            old.retire?.()
+            registry.cleanedUp(address)
         },
         target: (address) => targets.get(address),
         nodesTargeting(address) {
@@ -87,6 +104,7 @@ function newRegistry(): Registry {
             }
         },
     }
+    return registry
 }
 
 const registries = new WeakMap<Connection, Registry>()

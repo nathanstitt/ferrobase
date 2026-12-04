@@ -230,8 +230,7 @@ export class FerrobaseError extends Error {
      * (a `where` that the adapter cannot send), `unsupported_order` (an order that the adapter cannot
      * send: a term that is not one field, a `locale` or `custom` text order, or more than 1000 rows),
      * `unregistered_collection` (an expand path names a collection that is not registered with
-     * `createFerrobaseCollection` on the connection), `duplicate_collection` (a second
-     * `createFerrobaseCollection` of one address on one connection), `invalid_expand` also from the client (a
+     * `createFerrobaseCollection` on the connection), `invalid_expand` also from the client (a
      * path that the registered collections cannot follow).
      */
     readonly code: string

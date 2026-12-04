@@ -26,8 +26,8 @@ export type FerrobaseCollection<C extends CollectionHandle> = Collection<Ferroba
 /**
  * Makes the TanStack DB collection of one Ferrobase collection (`createCollection(ferrobaseCollection(options))`)
  * and registers it on its connection under its address, so that it can receive the expanded rows of other
- * collections' subscriptions; it gets `fetchRelations`. Throws a `FerrobaseError` (`duplicate_collection`) when
- * the connection has a collection of that address already.
+ * collections' subscriptions; it gets `fetchRelations`. When the connection has a collection of that address
+ * already (a module hot reload made it again), the new one replaces it in the registry: see `Registry.register`.
  *
  * @example
  * export const authors = createFerrobaseCollection({ connection, package: 'notes', collection: schema.authors })
@@ -35,8 +35,8 @@ export type FerrobaseCollection<C extends CollectionHandle> = Collection<Ferroba
  */
 export function createFerrobaseCollection<C extends CollectionHandle>(options: FerrobaseCollectionOptions<C>): FerrobaseCollection<C> {
     const address = addressOf(options)
-    const links: AdapterLinks = { tags: new WeakMap(), subscribing: undefined, running: null, cleaning: false }
-    // Set below, before any expansion can file a row here (a load runs only after this function returns).
+    const links: AdapterLinks = { tags: new WeakMap(), subscribing: undefined, running: null, cleaning: false, retired: false }
+    // Set below, before the collection is registered: no expansion can file a row here before.
     let made: FerrobaseCollection<C> | null = null
     const made$ = (): FerrobaseCollection<C> => {
         if (made === null) {
@@ -46,45 +46,6 @@ export function createFerrobaseCollection<C extends CollectionHandle>(options: F
     }
     let holds = 0
     let hold: { unsubscribe(): void } | null = null
-    // Registered first: a second collection of the address throws before anything is made.
-    registryOf(options.connection).register(address, {
-        address,
-        definition: options.collection.compiled,
-        file(compute) {
-            // The store and the holder table are being dropped: the rows go with them.
-            if (links.cleaning) {
-                return Promise.resolve()
-            }
-            if (links.running === null) {
-                made$().startSyncImmediate()
-            }
-            const running = links.running
-            if (running === null) {
-                throw new FerrobaseError('handler_failed', `The collection "${address}" did not start its sync, so it cannot take expanded rows`)
-            }
-            return running.apply(() => compute(running.held))
-        },
-        hold() {
-            holds += 1
-            if (holds === 1) {
-                const collection = made$()
-                collection.startSyncImmediate()
-                hold = collection.subscribeChanges(() => {}, { includeInitialState: false })
-            }
-            let ended = false
-            return () => {
-                if (ended) {
-                    return
-                }
-                ended = true
-                holds -= 1
-                if (holds === 0) {
-                    hold?.unsubscribe()
-                    hold = null
-                }
-            }
-        },
-    })
 
     // For a concrete handle, `createCollection` of these options gives exactly this type (the tests check it); for
     // the generic `C` TypeScript cannot reduce `InferSchemaOutput<RowSchema<C>>`, so the overload is named here.
@@ -137,5 +98,52 @@ export function createFerrobaseCollection<C extends CollectionHandle>(options: F
         fetchRelations: { value: (...paths: readonly string[]) => viewFor(paths) },
     })
     made = base as FerrobaseCollection<C>
+    // Registered last: a registration that replaces an older collection moves the holds to this one at once.
+    registryOf(options.connection).register(address, {
+        address,
+        definition: options.collection.compiled,
+        file(compute) {
+            // The store and the holder table are being dropped: the rows go with them. A retired collection takes nothing.
+            if (links.cleaning || links.retired) {
+                return Promise.resolve()
+            }
+            if (links.running === null) {
+                made$().startSyncImmediate()
+            }
+            const running = links.running
+            if (running === null) {
+                throw new FerrobaseError('handler_failed', `The collection "${address}" did not start its sync, so it cannot take expanded rows`)
+            }
+            return running.apply(() => compute(running.held))
+        },
+        hold() {
+            if (links.retired) {
+                return () => {}
+            }
+            holds += 1
+            if (holds === 1) {
+                const collection = made$()
+                collection.startSyncImmediate()
+                hold = collection.subscribeChanges(() => {}, { includeInitialState: false })
+            }
+            let ended = false
+            return () => {
+                if (ended) {
+                    return
+                }
+                ended = true
+                holds -= 1
+                if (holds === 0) {
+                    hold?.unsubscribe()
+                    hold = null
+                }
+            }
+        },
+        retire() {
+            links.retired = true
+            hold?.unsubscribe()
+            hold = null
+        },
+    })
     return made
 }

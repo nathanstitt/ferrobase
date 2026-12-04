@@ -548,6 +548,9 @@ export interface AdapterLinks {
     running: { held: SubsetRows; apply(compute: () => CollectionWrite[]): Promise<void> } | null
     // True while the sync's cleanup runs: the store and the holder table are being dropped.
     cleaning: boolean
+    // Another collection of the address replaced this one in the registry (a module hot reload): its cleanup
+    // tells the registry nothing, because the nodes file into the new collection.
+    retired: boolean
 }
 
 /** The sorted list of distinct paths. */
@@ -979,7 +982,9 @@ export function adapterConfig<C extends CollectionHandle>(
                                 links.running = null
                                 // The nodes of other collections' subscriptions that filed rows here lost them:
                                 // each such subscription asks for a fresh snapshot.
-                                registry.cleanedUp(address)
+                                if (!links.retired) {
+                                    registry.cleanedUp(address)
+                                }
                                 links.cleaning = false
                             }
                         }
