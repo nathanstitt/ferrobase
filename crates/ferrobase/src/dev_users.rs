@@ -26,16 +26,33 @@ pub fn is_valid_role(text: &str) -> bool {
 }
 
 /// One `--dev-user` argument: a user id, and the role to give the user, if any.
+///
+/// [`DevUser::parse`] is the only way to make one, so its id is always a ULID and its role is valid:
+///
+/// ```compile_fail,E0451
+/// use ferrobase::dev_users::DevUser;
+/// let user = DevUser { id: "alice".into(), role: None };
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DevUser {
-    /// The user id, a ULID.
-    pub id: UserId,
-    /// The role to create the user with or to set; `None` creates the user with the default role and
-    /// leaves the role of an existing user.
-    pub role: Option<String>,
+    id: UserId,
+    role: Option<String>,
 }
 
 impl DevUser {
+    /// The user id, a ULID.
+    #[must_use]
+    pub fn id(&self) -> &UserId {
+        &self.id
+    }
+
+    /// The role to create the user with or to set; `None` creates the user with the default role and
+    /// leaves the role of an existing user.
+    #[must_use]
+    pub fn role(&self) -> Option<&str> {
+        self.role.as_deref()
+    }
+
     /// Parses `<id>` or `<id>:<role>`. The id is the text before the first `:`, so it cannot hold a
     /// `:`; the text after it must be a valid role ([`is_valid_role`]).
     ///
