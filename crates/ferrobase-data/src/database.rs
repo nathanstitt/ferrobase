@@ -14,7 +14,7 @@ use std::{
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 use crate::{
-    aggregate::{AggregateError, AggregateQuery, AggregateSnapshot, MAX_GROUPS},
+    aggregate::{AggregateError, AggregateQuery, AggregateSnapshot, MAX_AGGREGATE_BYTES, MAX_GROUPS, group_bytes},
     capture::{Capture, load_columns, raw_id, table_names, to_changes},
     expr::{Expr, ExprError, MAX_NODES},
     names::{CollectionName, RowId},
@@ -329,6 +329,13 @@ pub enum QueryError {
         /// The name (`as`) of the measure.
         measure: String,
     },
+    /// The answer of the aggregate (its groups as JSON) is larger than `limit` bytes (`MAX_AGGREGATE_BYTES`). Its
+    /// code is `too_many_groups`: the client narrows it as it narrows too many groups.
+    #[error("the answer of the aggregate is too large: more than {limit} bytes; narrow it with a filter or fewer group fields")]
+    AggregateTooLarge {
+        /// The most bytes of an answer.
+        limit: usize,
+    },
     /// SQLite failed; the text holds the cause.
     #[error("storage error: {0}")]
     Storage(String),
@@ -344,7 +351,7 @@ impl QueryError {
             QueryError::TooManyRows { .. } => "too_many_rows",
             QueryError::InvalidOrder(_) => "invalid_order",
             QueryError::InvalidAggregate(_) => "invalid_aggregate",
-            QueryError::TooManyGroups { .. } => "too_many_groups",
+            QueryError::TooManyGroups { .. } | QueryError::AggregateTooLarge { .. } => "too_many_groups",
             QueryError::AggregateOverflow { .. } => "aggregate_overflow",
             QueryError::Storage(_) => "storage",
         }
@@ -2045,7 +2052,7 @@ impl Database {
     ///
     /// An unknown collection; a request that `check_aggregate` refuses (`QueryError::InvalidAggregate`);
     /// a filter that `check_filter` refuses or whose SQL passes the bound-value budget
-    /// (`QueryError::InvalidExpression`); more than [`MAX_GROUPS`] groups (`QueryError::TooManyGroups`);
+    /// (`QueryError::InvalidExpression`); more than [`MAX_GROUPS`] groups (`QueryError::TooManyGroups`); groups over [`MAX_AGGREGATE_BYTES`] as JSON (`QueryError::AggregateTooLarge`);
     /// an int sum out of range (`QueryError::AggregateOverflow`); or a SQLite failure.
     pub fn query_aggregate(
         &self,
@@ -2075,14 +2082,21 @@ impl Database {
             };
             let mut statement = conn.prepare(&text).map_err(storage)?;
             let mut rows = statement.query(rusqlite::params_from_iter(params.iter())).map_err(overflowed)?;
-            let (mut groups, mut overflow) = (Vec::new(), None);
+            let (mut groups, mut overflow, mut bytes) = (Vec::new(), None, 0_usize);
             while let Some(raw) = rows.next().map_err(overflowed)? {
                 let (group, overflowed) = aggregate.group(raw)?;
                 overflow = overflow.or(overflowed);
+                // The groups as the JSON array of a frame: each group and a comma, counted as they come, so that
+                // reading stops at the cap.
+                let budget = MAX_AGGREGATE_BYTES.saturating_sub(bytes);
+                let Some(size) = group_bytes(&group, budget) else {
+                    return Ok(Err(QueryError::AggregateTooLarge { limit: MAX_AGGREGATE_BYTES }));
+                };
+                bytes = bytes.saturating_add(size).saturating_add(1);
                 groups.push(group);
             }
-            Ok((groups, overflow, seq))
-        })?;
+            Ok(Ok((groups, overflow, seq)))
+        })??;
         let dependent = self.schema.is_dependent(collection);
         if groups.len() > MAX_GROUPS {
             tracing::debug!(collection = %collection, dependent, limit = MAX_GROUPS, "an aggregate has too many groups");

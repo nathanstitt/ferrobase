@@ -19,8 +19,8 @@ mod stamp;
 mod write_key;
 
 pub use aggregate::{
-    AggregateError, AggregateFn, AggregateQuery, AggregateSnapshot, Group, MAX_GROUP_FIELDS, MAX_GROUPS, MAX_MEASURE_NAME_BYTES,
-    MAX_MEASURES, Measure,
+    AggregateError, AggregateFn, AggregateQuery, AggregateSnapshot, Group, MAX_AGGREGATE_BYTES, MAX_GROUP_FIELDS, MAX_GROUPS,
+    MAX_MEASURE_NAME_BYTES, MAX_MEASURES, Measure, group_bytes,
 };
 pub use database::{
     Change, Clock, Commit, DEFAULT_TOMBSTONE_RETENTION, DEFAULT_WRITE_KEY_RETENTION, Database, DatabaseIdError, Delta, HookError, Hooks,

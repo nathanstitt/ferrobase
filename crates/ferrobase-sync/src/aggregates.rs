@@ -7,6 +7,7 @@ use std::{
 };
 
 use ferrobase_data::{AggregateQuery, AggregateSnapshot, CollectionName, Expr, Group, Scalar};
+use sha2::{Digest, Sha256};
 use tracing::{Span, field::Empty};
 
 use crate::{
@@ -75,9 +76,10 @@ pub(crate) struct LiveAggregate {
     filter: Option<Expr>,
     /// The request that the data layer accepted.
     query: AggregateQuery,
-    /// The groups that the client holds: the key of each, with its values by measure name. At most
-    /// `ferrobase_data::MAX_GROUPS`, which the query enforces.
-    groups: BTreeMap<GroupKey, BTreeMap<String, Scalar>>,
+    /// The groups that the client holds: the key of each, with a fingerprint of its values (`fingerprint`), not
+    /// the values: a value can be a long text. At most `ferrobase_data::MAX_GROUPS` keys, which the answer that
+    /// carried them bounded to `ferrobase_data::MAX_AGGREGATE_BYTES` in all.
+    groups: BTreeMap<GroupKey, u128>,
     /// The `seq` of the read transaction that gave `groups`. A commit at or below it needs no new query.
     synced_seq: u64,
     /// The highest commit that the connection handled and that can change the aggregate (its collection or a
@@ -111,7 +113,7 @@ impl LiveAggregate {
             collection,
             filter,
             query,
-            groups: groups.iter().map(|group| (GroupKey(group.key.clone()), group.values.clone())).collect(),
+            groups: fingerprints(groups),
             synced_seq: seq,
             last_relevant: 0,
             generation,
@@ -171,6 +173,34 @@ impl Drop for LiveAggregate {
     fn drop(&mut self) {
         self.clear_dirty();
     }
+}
+
+/// A fingerprint of the values of a group: the first 16 bytes of SHA-256 over their JSON (the measures in name
+/// order). Two different values have the same fingerprint with a chance of about 2^-128, so the diff of a re-run
+/// compares fingerprints and keeps no value.
+fn fingerprint(values: &BTreeMap<String, Scalar>) -> u128 {
+    struct HashWriter(Sha256);
+    impl std::io::Write for HashWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut hash = HashWriter(Sha256::new());
+    // A map of scalars always serializes; an error would only make two values look equal to the same digest.
+    let _ = serde_json::to_writer(&mut hash, values);
+    let digest = hash.0.finalize();
+    let mut first = [0_u8; 16];
+    first.copy_from_slice(&digest[..16]);
+    u128::from_be_bytes(first)
+}
+
+/// The key and the fingerprint of the values of each group.
+fn fingerprints(groups: &[Group]) -> BTreeMap<GroupKey, u128> {
+    groups.iter().map(|group| (GroupKey(group.key.clone()), fingerprint(&group.values))).collect()
 }
 
 /// The re-run of a dirty live aggregate, in flight: the aggregate's id and number, and the query, which waits
@@ -304,11 +334,16 @@ impl Connection {
 fn apply_rerun(aggregate: &mut LiveAggregate, id: String, snapshot: AggregateSnapshot) -> Vec<ServerMessage> {
     let AggregateSnapshot { groups, seq } = snapshot;
     Span::current().record("seq", seq);
-    let fresh: BTreeMap<GroupKey, BTreeMap<String, Scalar>> =
-        groups.iter().map(|group| (GroupKey(group.key.clone()), group.values.clone())).collect();
+    let fresh = fingerprints(&groups);
     let deletes: Vec<Vec<Scalar>> = aggregate.groups.keys().filter(|key| !fresh.contains_key(*key)).map(|key| key.0.clone()).collect();
-    let upserts: Vec<Group> =
-        groups.into_iter().filter(|group| aggregate.groups.get(&GroupKey(group.key.clone())) != Some(&group.values)).collect();
+    // The upserts carry the fresh values of the re-run's result; the fingerprints only say which changed.
+    let upserts: Vec<Group> = groups
+        .into_iter()
+        .filter(|group| {
+            let key = GroupKey(group.key.clone());
+            aggregate.groups.get(&key) != fresh.get(&key)
+        })
+        .collect();
     // Sizes and numbers only: the keys and the values are the rows' data.
     tracing::debug!(groups = fresh.len(), upserts = upserts.len(), deletes = deletes.len(), seq, "an aggregate ran");
     aggregate.groups = fresh;
@@ -321,4 +356,51 @@ fn apply_rerun(aggregate: &mut LiveAggregate, id: String, snapshot: AggregateSna
         return Vec::new();
     }
     vec![ServerMessage::AggChange { agg: id, seq, upserts, deletes }]
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::BTreeMap, sync::Arc};
+
+    use ferrobase_data::{AggregateQuery, CollectionName, Group, Scalar};
+
+    use super::{LiveAggregate, fingerprint};
+
+    fn group(key: &str, last: &str) -> Group {
+        Group { key: vec![Scalar::Text(key.into())], values: BTreeMap::from([("last".to_string(), Scalar::Text(last.into()))]) }
+    }
+
+    /// A live aggregate keeps the keys and 16 bytes for each group, not the values: after an answer whose values
+    /// hold 2 MB of text, what it keeps is the size of its keys.
+    #[test]
+    fn a_live_aggregate_keeps_keys_and_fingerprints_not_values() {
+        let long = "x".repeat(1_000_000);
+        let groups = vec![group("a", &long), group("b", &long)];
+        let live = LiveAggregate::new(
+            CollectionName::parse("notes/items").unwrap(),
+            None,
+            AggregateQuery { group_by: vec!["title".into()], measures: Vec::new() },
+            &groups,
+            1,
+            1,
+            Arc::default(),
+        );
+        let kept: usize = live
+            .groups
+            .keys()
+            .map(|key| key.0.iter().map(|value| if let Scalar::Text(text) = value { text.len() } else { 8 }).sum::<usize>())
+            .sum();
+        assert_eq!((live.groups.len(), kept), (2, 2));
+        assert_eq!(std::mem::size_of_val(live.groups.values().next().unwrap()), 16);
+    }
+
+    #[test]
+    fn the_fingerprint_tells_values_apart() {
+        let values = |text: &str| BTreeMap::from([("last".to_string(), Scalar::Text(text.into()))]);
+        assert_eq!(fingerprint(&values("a")), fingerprint(&values("a")));
+        assert_ne!(fingerprint(&values("a")), fingerprint(&values("b")));
+        let int = BTreeMap::from([("n".to_string(), Scalar::Int(1))]);
+        let real = BTreeMap::from([("n".to_string(), Scalar::Real(1.0))]);
+        assert_ne!(fingerprint(&int), fingerprint(&real), "an int and a real of the same number differ on the wire");
+    }
 }

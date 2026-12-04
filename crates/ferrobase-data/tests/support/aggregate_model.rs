@@ -6,10 +6,13 @@
 //! the read rule, the masked filter, the projection), groups them and computes each measure in plain Rust:
 //! `count` exact; an int `sum` in i128, refused outside ±`MAX_INT`; an int `avg` as the exact sum divided once;
 //! a real `sum` and `avg` with a compensated (Neumaier) sum; `min` and `max` by kind (text by bytes, a bool as
-//! false before true); nulls ignored; one group `[]` with no `groupBy`; groups in key order, null first.
+//! false before true); nulls ignored; one group `[]` with no `groupBy`; groups in key order, null first; an
+//! answer over `MAX_AGGREGATE_BYTES` refused, then more than `MAX_GROUPS` groups, then an overflow.
 use std::{cmp::Ordering, collections::BTreeMap};
 
-use ferrobase_data::{AggregateFn, AggregateQuery, Group, MAX_GROUPS, MAX_INT, Measure, QueryError, Row, Scalar};
+use ferrobase_data::{
+    AggregateFn, AggregateQuery, Group, MAX_AGGREGATE_BYTES, MAX_GROUPS, MAX_INT, Measure, QueryError, Row, Scalar, group_bytes,
+};
 use proptest::{prelude::*, test_runner::TestCaseError};
 
 /// The relative tolerance of a real `sum` and `avg` (spec section 8.4).
@@ -103,19 +106,34 @@ pub fn model(rows: &[Row], query: &AggregateQuery) -> Result<Vec<ModelGroup>, Qu
         }
     }
     grouped.sort_by(|(a, _), (b, _)| a.iter().zip(b).map(|(x, y)| compare_values(x, y)).find(|o| o.is_ne()).unwrap_or(Ordering::Equal));
-    if grouped.len() > MAX_GROUPS {
-        return Err(QueryError::TooManyGroups { limit: MAX_GROUPS });
-    }
+    // The server reads at most `MAX_GROUPS + 1` groups and counts their bytes as it reads; then it checks the
+    // count of groups; then an overflow.
     let mut out = Vec::new();
-    for (key, members) in &grouped {
+    let mut overflow = None;
+    for (key, members) in grouped.iter().take(MAX_GROUPS + 1) {
         let mut values = BTreeMap::new();
         for measure in &query.measures {
-            let Ok(value) = model_measure(measure, members) else {
-                return Err(QueryError::AggregateOverflow { measure: measure.name.clone() });
-            };
+            let value = model_measure(measure, members).unwrap_or_else(|()| {
+                overflow = overflow.clone().or_else(|| Some(measure.name.clone()));
+                (Scalar::Null, None)
+            });
             values.insert(measure.name.clone(), value);
         }
         out.push((key.clone(), values));
+    }
+    let mut bytes = 0_usize;
+    for (key, values) in &out {
+        let group = Group { key: key.clone(), values: values.iter().map(|(name, (value, _))| (name.clone(), value.clone())).collect() };
+        let Some(size) = group_bytes(&group, MAX_AGGREGATE_BYTES.saturating_sub(bytes)) else {
+            return Err(QueryError::AggregateTooLarge { limit: MAX_AGGREGATE_BYTES });
+        };
+        bytes = bytes.saturating_add(size).saturating_add(1);
+    }
+    if grouped.len() > MAX_GROUPS {
+        return Err(QueryError::TooManyGroups { limit: MAX_GROUPS });
+    }
+    if let Some(measure) = overflow {
+        return Err(QueryError::AggregateOverflow { measure });
     }
     Ok(out)
 }

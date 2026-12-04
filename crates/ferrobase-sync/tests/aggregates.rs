@@ -1270,3 +1270,45 @@ async fn unsub_of_an_aggregate_whose_rerun_waits_drops_the_rerun() {
     again.apply(changes[0]);
     assert_fresh(&mut client, &again, by_owner("fresh")).await;
 }
+
+// ----------------------------------------------------------------------- the byte cap of an answer
+
+/// Inserts `count` items whose titles are about `bytes` long, with ids `prefix0`, `prefix1`, ...
+fn long_items(server: &TestServer, prefix: &str, count: usize, bytes: usize) -> u64 {
+    let ops: Vec<Value> = (0..count)
+        .map(|index| {
+            let id = format!("{prefix}{index:02}");
+            json!({"op": "insert", "collection": "notes/items", "row": {"id": id, "owner": "alice", "title": format!("{id}{}", "x".repeat(bytes)), "amount": 1}})
+        })
+        .collect();
+    server.write_as(&alice(), Value::Array(ops)).unwrap()
+}
+
+/// A group for each row with the `max` of a long title: an answer over `MAX_AGGREGATE_BYTES` is refused with
+/// `too_many_groups` and keeps nothing (the id is free, and a smaller aggregate of the same rows is answered);
+/// a live aggregate that grows over the cap ends with `too_many_groups`.
+#[tokio::test]
+async fn an_answer_over_the_byte_cap_is_refused_and_a_live_one_ends() {
+    let server = serve_live().await;
+    long_items(&server, "a", 20, 60_000);
+    let (mut client, _) = connect_v(&server, 2, "alice").await;
+    let per_row = || agg("a1", json!(["id"]), json!([{"fn": "max", "field": "title", "as": "last"}]));
+    client.send(per_row()).await;
+    let answer = client.next().await;
+    assert_eq!((answer["code"].as_str(), answer["id"].as_str()), (Some("too_many_groups"), Some("a1")), "{}", &answer.to_string()[..200]);
+    assert!(answer["message"].as_str().unwrap().contains("too large"), "{answer}");
+    client.send(count_all("a1")).await;
+    assert_eq!(client.next().await["groups"], json!([{"key": [], "values": {"n": 20}}]), "nothing was kept: the id is free");
+
+    // A live aggregate under the cap that grows over it.
+    client
+        .send(json!({"t": "agg", "id": "a2", "collection": "notes/items", "where": {"lt": [{"field": "id"}, {"value": "a10"}]},
+            "groupBy": ["id"], "measures": [{"fn": "max", "field": "title", "as": "last"}]}))
+        .await;
+    let snapshot = client.next().await;
+    assert_eq!((snapshot["t"].as_str(), snapshot["groups"].as_array().map(Vec::len)), (Some("aggSnapshot"), Some(10)));
+    let seq = long_items(&server, "a0", 9, 60_000);
+    let frames = read_until_quiet(&server, &mut client, seq).await;
+    let ended = frames.iter().find(|frame| frame["t"] == "error").unwrap_or_else(|| panic!("no error: {} frames", frames.len()));
+    assert_eq!((ended["code"].as_str(), ended["id"].as_str()), (Some("too_many_groups"), Some("a2")));
+}

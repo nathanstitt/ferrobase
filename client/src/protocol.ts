@@ -166,7 +166,7 @@ export type ServerMessage =
  * the server then closes the socket with 1013 and the client tries again with its back-off.
  * `invalid_aggregate`: the server refuses an `agg` (an unknown field, a field with a read rule, a kind that the
  * function cannot take, a bad measure name, too many group fields or measures).
- * `too_many_groups`: an aggregate has more than 1000 groups, at its snapshot or later (then it ends).
+ * `too_many_groups`: an aggregate has more than 1000 groups, or an answer over 1 MiB, at its snapshot or later (then it ends).
  * `aggregate_overflow`: an int `sum` or `avg` is outside +-(2^53 - 1), at its snapshot or later (then it ends).
  * `too_many_aggregates`: a connection holds at most 16 aggregates. An `unsub` frees one.
  * `unsupported_protocol`: the server does not serve the protocol version of this client. The connection

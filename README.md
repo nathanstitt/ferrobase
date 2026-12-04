@@ -402,6 +402,7 @@ const starsByOwner = createCollection(
 | Measures | 8 | `invalid_aggregate` |
 | Group fields | 2 | `invalid_aggregate` (a type error in TypeScript) |
 | Groups | 1000 | `too_many_groups` |
+| Bytes of an answer (the groups as JSON) | 1 MiB | `too_many_groups` ("the answer of the aggregate is too large") |
 | Aggregates on one connection | 16 (each also counts as a subscription) | `too_many_aggregates` |
 
 ### Errors and recovery

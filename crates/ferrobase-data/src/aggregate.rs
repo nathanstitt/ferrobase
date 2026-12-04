@@ -26,6 +26,12 @@ pub const MAX_MEASURES: usize = 8;
 /// The most groups of an aggregate; a larger result is refused with `QueryError::TooManyGroups`.
 pub const MAX_GROUPS: usize = 1_000;
 
+/// The largest answer of an aggregate (its snapshot, or the result of a re-run): the bytes of its groups as JSON.
+/// A larger answer is refused with `QueryError::AggregateTooLarge` (the code `too_many_groups`). It bounds the
+/// frame of an `aggSnapshot` and the group keys that a server keeps for a live aggregate: a group with the `max`
+/// of a long text, for each row, can be large even under `MAX_GROUPS`.
+pub const MAX_AGGREGATE_BYTES: usize = 1_048_576;
+
 /// The longest name (`as`) of a measure, in bytes.
 pub const MAX_MEASURE_NAME_BYTES: usize = 64;
 
@@ -437,6 +443,30 @@ fn storage(error: impl std::fmt::Display) -> QueryError {
 fn stored_scalar(field_type: &FieldType, stored: ValueRef<'_>) -> Result<Scalar, String> {
     let value = Value::from_stored(field_type, stored).map_err(|e| e.to_string())?;
     Scalar::try_from(&value).map_err(|e| e.to_string())
+}
+
+/// The bytes of `group` as JSON, when they fit in `budget`; `None` when they do not. It counts as it serializes
+/// and stops at the budget, so a large group never becomes a large string.
+#[must_use]
+pub fn group_bytes(group: &Group, budget: usize) -> Option<usize> {
+    struct Count {
+        bytes: usize,
+        budget: usize,
+    }
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.bytes = self.bytes.saturating_add(bytes.len());
+            if self.bytes > self.budget {
+                return Err(std::io::Error::other("over the budget"));
+            }
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count { bytes: 0, budget };
+    serde_json::to_writer(&mut count, group).ok().map(|()| count.bytes)
 }
 
 #[cfg(test)]

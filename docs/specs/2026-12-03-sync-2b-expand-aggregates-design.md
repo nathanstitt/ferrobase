@@ -381,7 +381,7 @@ LIMIT ?                                                                       --
 - The select list holds only the measures that the request names, in its order. `<gN>` is `r."<field>"`; `<source>` is the table or the masked derived table of `Collection::filter_sql` (a filter on a hidden field), as for a `sub`. The read rule's `exists` is the SQL of part 1b. All values are bound.
 - `avg` of an int field is `CAST(SUM(r."f") AS REAL) / COUNT(r."f")` (null when the count is 0), so its value is the exact integer sum divided once. `avg` of a real field is `AVG(r."f")`.
 - With no `groupBy` the statement has no `GROUP BY` and gives exactly one group, with the key `[]`: on no rows, `count` is 0 and every other measure is null. With `groupBy`, a group with no row does not exist: when its last row leaves, the group is deleted.
-- More than `MAX_GROUPS` (1000) groups is `too_many_groups`.
+- More than `MAX_GROUPS` (1000) groups is `too_many_groups`. An answer (a snapshot or the result of a re-run) whose groups take more than `MAX_AGGREGATE_BYTES` (1 MiB) as JSON is `too_many_groups` too, with the message "the answer of the aggregate is too large". The size is counted while the rows are read, group by group as it serializes, and the read stops at the cap, so no unbounded string is built.
 - The rows, the groups and `seq` come from one read transaction.
 
 ### 8.4 Numbers
@@ -401,7 +401,7 @@ The goal: the server's value equals what a client computes over the same readabl
 
 ### 8.5 Live aggregates (A4)
 
-- The connection keeps, for each live aggregate: the request, the groups that the client holds (key to values), `synced_seq` (the `seq` of the last query) and a flag **dirty**.
+- The connection keeps, for each live aggregate: the request, the keys of the groups that the client holds, each with a 128-bit fingerprint of its values (the first 16 bytes of SHA-256 over their JSON), not the values, `synced_seq` (the `seq` of the last query) and a flag **dirty**.
 - After a commit c with `c > synced_seq` that changes the aggregate's collection, or a dependency of it (`Schema::dependents_of`, for a read rule with `exists`), the aggregate becomes dirty. The connection does not query in the commit's step.
 - **Bound and rule.** A dirty aggregate runs again when `AGGREGATE_INTERVAL` (250 ms) has passed since its last query, never earlier. Commits that come meanwhile only keep it dirty. So one aggregate runs at most 4 queries a second, however many commits come, and a burst of commits costs one query at its end. Each query takes a permit of `AGGREGATE_QUERY_PERMITS` (4), and of no other kind: not those of `sub` and `agg` (`SUB_QUERY_PERMITS`), so re-runs do not delay the answers of `sub`; and not those of the feed queries (`FEED_QUERY_PERMITS`), because a connection waits for the feed query of a dependent subscription in its commit's step, and must not wait there behind the scans of the aggregates of other connections (**changed during the build, plan 2b-1, Task 6**: the re-runs first shared the feed permits).
 - The connection's task loop waits on a timer for the earliest due dirty aggregate. When it fires and no re-run of the connection is in flight, the re-run of the aggregate that is due first starts as a **future of the loop of its own** (not the pending query of `sub` and `agg`): at most one re-run is in flight for each connection. While it waits for its permit and runs its query, the connection is NOT busy: it handles commits and client frames as they come (a `change`, a `writeResult` and a `sub` answer are not delayed by it). A real pending `sub` or `agg` keeps its own rules (2a section 10).
@@ -421,6 +421,7 @@ The goal: the server's value equals what a client computes over the same readabl
 | Group fields | `MAX_GROUP_FIELDS` 2 | `invalid_aggregate` |
 | Measures | `MAX_MEASURES` 8 | `invalid_aggregate` |
 | Groups | `MAX_GROUPS` 1000 | `too_many_groups` |
+| Bytes of an answer (the groups as JSON) | `MAX_AGGREGATE_BYTES` 1 MiB | `too_many_groups` ("the answer of the aggregate is too large") |
 | Aggregates on one connection | `MAX_AGGREGATES` 16; each also counts against `MAX_SUBSCRIPTIONS` (100) | `too_many_aggregates` (or `too_many_subscriptions`) |
 | Queries of one aggregate | one per `AGGREGATE_INTERVAL` (250 ms) | (a bound, not an error) |
 
@@ -482,6 +483,7 @@ const byOwner = createCollection(
 | `MAX_GROUP_FIELDS` | 2 | `ferrobase-data` `aggregate.rs` |
 | `MAX_MEASURES` | 8 | `ferrobase-data` `aggregate.rs` |
 | `MAX_GROUPS` | 1000 | `ferrobase-data` `aggregate.rs` |
+| `MAX_AGGREGATE_BYTES` | 1 048 576: the bytes of the groups of one answer as JSON | `ferrobase-data` `aggregate.rs` |
 | `MAX_MEASURE_NAME_BYTES` | 64 | `ferrobase-data` `aggregate.rs` |
 | `MAX_AGGREGATES` | 16 for each connection | `ferrobase-sync` `server.rs` |
 | `AGGREGATE_QUERY_PERMITS` | 4: the re-runs of live aggregates that query at once, over all connections (`Limits::aggregate_queries`) | `ferrobase-sync` `server.rs` |
@@ -495,7 +497,7 @@ New server codes:
 |---|---|---|
 | `invalid_expand` | `error` with the sub's id | A path that section 6.2 refuses |
 | `invalid_aggregate` | `error` with the agg's id | A request that section 8.2 refuses |
-| `too_many_groups` | `error` with the agg's id | More than 1000 groups, at the snapshot or later (the aggregate ends) |
+| `too_many_groups` | `error` with the agg's id | More than 1000 groups, or an answer over 1 MiB, at the snapshot or later (the aggregate ends) |
 | `aggregate_overflow` | `error` with the agg's id | An int `sum` outside ±(2^53 − 1), at the snapshot or later (the aggregate ends) |
 | `too_many_aggregates` | `error` with the agg's id | The connection holds 16 aggregates |
 
@@ -603,6 +605,7 @@ Each bullet becomes a test.
 - SQLite raises "integer overflow" when a running total leaves i64, and the running total depends on the scan order. The error names the first `sum` or `avg` of an int field of the request, which can be another measure than the one that overflowed (section 8.4).
 - The client types cannot tell a `real` field from an `int` field, or a `date` field from an `int` field. A `real` group field and a `sum` or `avg` of a `date` field pass the types and the server refuses them with `invalid_aggregate`.
 - The count can lag a list: the list shows a commit at once, the aggregate after the next run (at most 250 ms and the time of the query later). The two are not compared in one render.
+- The server keeps, for each live aggregate, the keys of its groups and a 16-byte fingerprint of each group's values. The keys are bounded by the 1 MiB of the answer that carried them, so a connection keeps at most 16 MiB of keys (16 aggregates). An `aggChange` carries the values of the changed groups from the re-run's result, which the same cap bounds.
 - A back-relation from a core collection into a package collection, and any expand across packages, is not possible.
 - A join over more than 100 keys that no expansion covers fails (2a).
 
@@ -621,5 +624,6 @@ The build of plan 2b-1 (aggregates) changed these points of the design. Each one
 - **"Never wait for a time" has one exception.** A test may wait a fixed time to show that a frame does NOT come. Such a wait can only miss a defect, never fail a correct server.
 - **The cost of a run.** The design said a query reads at most 1001 rows. That is false: `GROUP BY` scans every readable row, and `MAX_GROUPS` bounds the groups that come back. Section 8.6 and "Known limits" say so.
 - **Overflow and int `avg`.** An int `avg` whose `SUM` leaves i64 is refused with `aggregate_overflow`, as a `sum` is. An int `avg` with an exact sum between 2^53 and i64::MAX is sent (rounded once). The overflow error names the first `sum` or `avg` of an int field (section 8.4).
+- **Aggregate memory is bounded by bytes.** The final review found that the server kept every group's values (a `max` of a long text for each row could hold megabytes for each group) and that an `aggSnapshot` had no size bound. The server now keeps a 128-bit fingerprint of each group's values, and an answer over `MAX_AGGREGATE_BYTES` (1 MiB) is refused, or ends a live aggregate, with `too_many_groups` (sections 8.3, 8.6, 10).
 - **Zero signs.** `min` and `max` of a real send `0.0`, never `-0.0`.
 - **Tests.** The property tests of the project assert their coverage counters on a fixed seed and the property itself on a random seed. A count of zero on a random seed would fail a run by chance; on a fixed seed it is a defect of the strategy. The browser test of the example deletes its notes at the end, because another spec counts the first snapshots of a page (section 9).

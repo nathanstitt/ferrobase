@@ -8,8 +8,9 @@ use std::{
 };
 
 use ferrobase_data::{
-    AggregateError, AggregateFn, AggregateQuery, AggregateSnapshot, CollectionName, Database, Expr, Group, MAX_GROUP_FIELDS, MAX_GROUPS,
-    MAX_INT, MAX_MEASURE_NAME_BYTES, MAX_MEASURES, Measure, Op, Options, PackageName, QueryError, Row, Scalar, Schema, User, Value,
+    AggregateError, AggregateFn, AggregateQuery, AggregateSnapshot, CollectionName, Database, Expr, Group, MAX_AGGREGATE_BYTES,
+    MAX_GROUP_FIELDS, MAX_GROUPS, MAX_INT, MAX_MEASURE_NAME_BYTES, MAX_MEASURES, Measure, Op, Options, PackageName, QueryError, Row,
+    Scalar, Schema, User, Value,
 };
 
 mod support;
@@ -563,6 +564,26 @@ fn sqlite_integer_overflow_is_an_aggregate_overflow() {
     // The other measures of the same rows are not an error.
     let fine = aggregate(&db, &alice(), None, &query(&[], vec![count(), measure(AggregateFn::Max, Some("n"), "top")])).unwrap();
     assert_eq!(fine.groups, vec![group(vec![], vec![("count", Scalar::Int(1025)), ("top", Scalar::Int(MAX_INT))])]);
+}
+
+/// An answer larger than `MAX_AGGREGATE_BYTES` (its groups as JSON) is refused with the code of
+/// `too_many_groups`: a group for each row with the `max` of a long text. Under the cap it is answered.
+#[test]
+fn an_answer_over_the_byte_cap_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let long = "x".repeat(60_000);
+    let rows: Vec<(String, Vec<(&str, Scalar)>)> =
+        (0..20).map(|i| (format!("r{i:02}"), vec![("t", Scalar::Text(format!("{i:02}{long}")))])).collect();
+    insert(&db, rows.iter().map(|(id, cells)| (id.as_str(), cells.clone())).collect());
+    let request = query(&["id"], vec![measure(AggregateFn::Max, Some("t"), "last")]);
+    let refused = aggregate(&db, &alice(), None, &request).unwrap_err();
+    assert_eq!(refused, QueryError::AggregateTooLarge { limit: MAX_AGGREGATE_BYTES });
+    assert_eq!(refused.code(), "too_many_groups");
+    assert!(refused.to_string().contains("too large"), "{refused}");
+    // Ten of them (about 600 000 bytes) are under the cap.
+    let fewer = aggregate(&db, &alice(), Some(&expr(r#"{"lt": [{"field": "id"}, {"value": "r10"}]}"#)), &request).unwrap();
+    assert_eq!(fewer.groups.len(), 10);
 }
 
 #[test]
