@@ -39,8 +39,9 @@ use axum::{
     routing::get,
 };
 use ferrobase_data::{
-    AggregateQuery, AggregateSnapshot, CollectionName, Commit, Database, Delta, ExpandPlan, Expr, Extent, MAX_SNAPSHOT_ROWS, NodeRows, Op,
-    OrderTerm, QueryError, Resume, Row, RowId, Snapshot, User, UserId, Value, Window, WindowEnd, WriteKey, effective_filter,
+    AggregateQuery, AggregateSnapshot, CollectionName, Commit, Database, Delta, ExpandPlan, Expr, Extent, Json, MAX_SNAPSHOT_ROWS, NodeRows,
+    Op, OrderTerm, QueryError, Resume, Row, RowId, Snapshot, User, UserId, Value, Window, WindowEnd, WriteKey, effective_filter, is_ulid,
+    read_condition,
 };
 use futures_util::{SinkExt, StreamExt};
 use hyper_util::rt::TokioIo;
@@ -67,8 +68,8 @@ use crate::{
     limits::{AllowedOrigin, HubConfig, Limits, TokenBucket},
     matching::{changed_ids, diff, event_for, fingerprint, id_of},
     protocol::{
-        AGGREGATE_PROTOCOL, ClientMessage, EXPAND_PROTOCOL, ErrorBody, Event, HelloProtocol, MAX_ID_BYTES, MIN_PROTOCOL_VERSION,
-        PROTOCOL_VERSION, ServerMessage, Supported, UntilValue, WireLimits, collection_name, hello_protocol, parse_failure, rate_limited,
+        ClientMessage, ErrorBody, Event, HelloProtocol, MAX_ID_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, ServerMessage, Supported,
+        UntilValue, WireLimits, collection_name, hello_protocol, parse_failure, rate_limited,
     },
 };
 
@@ -88,8 +89,9 @@ pub const CLOSE_TRY_AGAIN: u16 = 1013;
 /// pre-hello time. A client reconnects.
 pub const CLOSE_IDLE: u16 = 4000;
 
-/// The close code after an `unknown_user` error: the server does not know the user of the `hello`. A client
-/// stops: it does not reconnect.
+/// The close code after an `unknown_user` error: the server does not know the user of the `hello`; also
+/// after the `invalid_message` error of a `hello` whose user id is no ULID. A client stops: it does not
+/// reconnect.
 pub const CLOSE_UNKNOWN_USER: u16 = 4002;
 
 /// The text that starts the input of the session fingerprint; a change of the fingerprint's input is a new tag.
@@ -801,7 +803,7 @@ struct Subscription {
 struct SubRequest {
     id: String,
     address: String,
-    filter: Option<serde_json::Value>,
+    filter: Option<Json>,
     since: Option<u64>,
     expand: Option<Vec<String>>,
 }
@@ -958,8 +960,6 @@ pub(crate) struct Session {
     /// The `resumed` of `ready`: the `hello`'s `resume` was this session's fingerprint (the same
     /// database, schema version, user and role). When it is false, the server ignores every `since`.
     resumed: bool,
-    /// The protocol version of the `hello`: what the server may send, and what it accepts, on this connection.
-    protocol: u32,
     subscriptions: BTreeMap<String, Subscription>,
     /// The live aggregates. An id is in `subscriptions` or here, never in both. Each counts against
     /// `MAX_SUBSCRIPTIONS` with the subscriptions, and against `MAX_AGGREGATES`.
@@ -1357,13 +1357,20 @@ impl Connection {
     /// rising order, because the commits with a number of S or lower are dropped.
     ///
     /// The protocol version is checked first, before the user: a client that this server cannot serve
-    /// learns that, and the server reads nothing for it. The socket closes after the refusal.
+    /// learns that, and the server reads nothing for it. Then the user id must be a ULID (`invalid_message`),
+    /// before the server looks the user up. The socket closes after each refusal.
     async fn hello(&mut self, protocol: u32, user_id: UserId, resume: Option<String>) -> Vec<ServerMessage> {
         if self.session.is_some() {
             return vec![error("invalid_message", "hello was sent already", None)];
         }
         if !(MIN_PROTOCOL_VERSION..=PROTOCOL_VERSION).contains(&protocol) {
             return self.refuse_protocol(format!("protocol {protocol}"));
+        }
+        if !is_ulid(user_id.as_str()) {
+            tracing::debug!(code = "invalid_message", "refused: the user id is no ULID");
+            // No such id names a user, so the client stops, as at `unknown_user`.
+            self.close_with = Some((CLOSE_UNKNOWN_USER, "invalid_message"));
+            return vec![error("invalid_message", "the user id must be a ULID", None)];
         }
         let database = match self.database() {
             Ok(database) => database,
@@ -1412,7 +1419,6 @@ impl Connection {
             user,
             last_commit: seq,
             resumed,
-            protocol,
             subscriptions: BTreeMap::new(),
             aggregates: BTreeMap::new(),
             next_generation: 1,
@@ -1446,7 +1452,7 @@ impl Connection {
     /// other case takes the snapshot path, as a `sub` with no `since`. So a dependent subscription always
     /// builds its `sent` map from a snapshot.
     ///
-    /// A `sub` with `expand` (protocol 3) always takes the snapshot path: its `since` is ignored (spec section
+    /// A `sub` with `expand` always takes the snapshot path: its `since` is ignored (spec section
     /// 6.6). Its plan is made from the schema before the query (a refused path is `invalid_expand`), and its
     /// query reads the root and every node for the session's user in one read transaction
     /// (`Database::query_expanded`), as the same pending query as any `sub`.
@@ -1457,11 +1463,6 @@ impl Connection {
             Err(message) => return vec![message],
         };
         let Some(session) = self.session.as_mut() else { return Vec::new() };
-        if expand.is_some() && session.protocol < EXPAND_PROTOCOL {
-            let message = format!("expand needs protocol {EXPAND_PROTOCOL}");
-            record_failure("invalid_message", &message);
-            return vec![error("invalid_message", message, Some(id))];
-        }
         if let Some(holder) = session.holder(&id) {
             let message = format!("{holder} \"{id}\" exists already");
             record_failure("invalid_message", &message);
@@ -1487,7 +1488,7 @@ impl Connection {
         let Some(definition) = database.schema().collections.get(&collection) else {
             return unknown(format!("unknown collection \"{collection}\""));
         };
-        let filter = match filter.map(serde_json::from_value::<Expr>).transpose() {
+        let filter = match filter.as_ref().map(read_condition).transpose() {
             Ok(filter) => filter,
             Err(failure) => {
                 let message = format!("invalid filter: {failure}");
@@ -1547,24 +1548,12 @@ impl Connection {
     ///
     /// A refusal answers at once and keeps nothing. The request is checked in the data layer: the checks
     /// that need no read (the fields, the kinds, the names) run here; the filter is checked with the query.
-    fn aggregate(
-        &mut self,
-        id: String,
-        address: String,
-        filter: Option<serde_json::Value>,
-        query: AggregateQuery,
-        span: Span,
-    ) -> Vec<ServerMessage> {
+    fn aggregate(&mut self, id: String, address: String, filter: Option<Json>, query: AggregateQuery, span: Span) -> Vec<ServerMessage> {
         let database = match self.database() {
             Ok(database) => database,
             Err(message) => return vec![message],
         };
         let Some(session) = self.session.as_mut() else { return Vec::new() };
-        if session.protocol < AGGREGATE_PROTOCOL {
-            let message = format!("agg needs protocol {AGGREGATE_PROTOCOL}");
-            record_failure("invalid_message", &message);
-            return vec![error("invalid_message", message, Some(id))];
-        }
         if let Some(holder) = session.holder(&id) {
             let message = format!("{holder} \"{id}\" exists already");
             record_failure("invalid_message", &message);
@@ -1591,7 +1580,7 @@ impl Connection {
         let Some(definition) = database.schema().collections.get(&collection) else {
             return unknown(format!("unknown collection \"{collection}\""));
         };
-        let filter = match filter.map(serde_json::from_value::<Expr>).transpose() {
+        let filter = match filter.as_ref().map(read_condition).transpose() {
             Ok(filter) => filter,
             Err(failure) => {
                 let message = format!("invalid filter: {failure}");
@@ -1730,7 +1719,7 @@ impl Connection {
         // After a delta as after a snapshot, the feed continues from its number: commits at or below it are skipped.
         let subscription = Subscription { collection, filter, window, rows: count, tracking, synced_seq: seq, expansion };
         // The `expanded` list follows the kept plan: one entry for each node, in its order. A `sub` with no
-        // `expand` (so every `sub` of a connection below protocol 3) gets no `expanded`.
+        // `expand` gets no `expanded`.
         if let (ServerMessage::Snapshot { expanded, .. }, Some(expansion), Some(nodes)) = (&mut frame, &subscription.expansion, nodes) {
             *expanded = Some(expansion.snapshot_nodes(nodes));
         }
@@ -2343,7 +2332,7 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, _slot: SocketSlot) {
 mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
-    use ferrobase_data::UserId;
+    use ferrobase_data::{UserId, test_id};
 
     use super::{Hub, origin_allowed};
     use crate::limits::{HubConfig, Limits};
@@ -2356,7 +2345,7 @@ mod tests {
             limits: Limits { max_connections: 2, max_connections_per_user: 2, ..Limits::default() },
             ..HubConfig::default()
         });
-        let alice = UserId::from("alice");
+        let alice = UserId::from(test_id("alice"));
         let (socket, user) = (hub.admit_socket().unwrap(), hub.admit_user(&alice).unwrap());
         assert_eq!((hub.open_sockets(), hub.user_connections(&alice)), (1, 1));
         drop((socket, user));
@@ -2378,7 +2367,7 @@ mod tests {
             limits: Limits { max_connections: 1, max_connections_per_user: 1, ..Limits::default() },
             ..HubConfig::default()
         });
-        let alice = UserId::from("alice");
+        let alice = UserId::from(test_id("alice"));
         let (_socket, _user) = (hub.admit_socket().unwrap(), hub.admit_user(&alice).unwrap());
         assert!(hub.admit_socket().is_none() && hub.admit_user(&alice).is_none());
         assert_eq!((hub.open_sockets(), hub.user_connections(&alice)), (1, 1));

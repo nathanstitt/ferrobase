@@ -10,9 +10,11 @@ use std::{
     time::Duration,
 };
 
+/// A fixed ULID for a short name: the id of a row or a user in a test.
+pub use ferrobase_data::test_id;
 use ferrobase_data::{
     Clock, CollectionName, Database, Expr, Extent, Group, HooksFactory, Op, Options, OrderTerm, PackageName, QueryError, Scalar, Schema,
-    SystemClock, User, WriteError,
+    SystemClock, User, WriteError, condition_from_str,
 };
 use ferrobase_migrate::{create_statements, run_statements};
 use futures_util::{SinkExt, StreamExt};
@@ -27,6 +29,18 @@ use crate::{
 };
 
 const TIME_LIMIT: Duration = Duration::from_secs(2);
+
+/// The name that [`test_id`] made `id` of: the bytes of the hex digits after the first `0`, up to the padding.
+///
+/// # Panics
+///
+/// When `id` is not a test id: its digits are not hex, or its bytes are not UTF-8.
+#[must_use]
+pub fn name_of(id: &str) -> String {
+    let bytes: Vec<u8> =
+        (1..id.len() - 1).step_by(2).map(|at| u8::from_str_radix(&id[at..at + 2], 16).unwrap()).take_while(|byte| *byte != 0).collect();
+    String::from_utf8(bytes).unwrap()
+}
 
 /// A server on a free port of 127.0.0.1, with its database in a temporary directory that lives as long as it.
 pub struct TestServer {
@@ -123,7 +137,7 @@ impl TestServer {
     /// The query's error, such as `too_many_rows`.
     pub fn rows_of(&self, user: &User, address: &str, filter: &Value) -> Result<BTreeMap<String, Value>, QueryError> {
         let collection = CollectionName::parse(address).unwrap();
-        let filter: Option<Expr> = serde_json::from_value(filter.clone()).unwrap();
+        let filter = filter_of(filter);
         let snapshot = self.database.query(user, &collection, filter.as_ref())?;
         Ok(snapshot.rows.into_iter().map(|row| (id_of(&row_json(&row)), row_json(&row))).collect())
     }
@@ -149,7 +163,7 @@ impl TestServer {
         until: Option<&Value>,
     ) -> Result<Vec<Value>, QueryError> {
         let collection = CollectionName::parse(address).unwrap();
-        let filter: Option<Expr> = serde_json::from_value(filter.clone()).unwrap();
+        let filter = filter_of(filter);
         let order: Vec<OrderTerm> = serde_json::from_value(order.clone()).unwrap();
         let extent = match until {
             Some(value) => Extent::Until(serde_json::from_value::<Scalar>(value.clone()).unwrap()),
@@ -158,6 +172,13 @@ impl TestServer {
         let snapshot = self.database.query_ordered(user, &collection, filter.as_ref(), &order, &extent)?;
         Ok(snapshot.rows.iter().map(row_json).collect())
     }
+}
+
+/// The filter of a test, `null` for none. It is read from its text, as the server reads a frame: the
+/// test built it with `json!`, which keeps only the last entry of a duplicate key, so a duplicate never
+/// reaches this reader.
+fn filter_of(filter: &Value) -> Option<Expr> {
+    (!filter.is_null()).then(|| condition_from_str(&filter.to_string()).unwrap())
 }
 
 fn row_json(row: &ferrobase_data::Row) -> Value {
@@ -178,16 +199,16 @@ fn id_of(row: &Value) -> String {
 /// `threads` is dependent on itself: a row is readable by a user who has a row of the same `thread`. Every
 /// user creates and deletes rows.
 pub const PROJECTS_SCHEMA: &str = r#"{
-    "formatVersion": 2,
+    "formatVersion": 3,
     "collections": {
         "projects": {
             "fields": { "name": { "type": "text", "required": false } },
             "indexes": [],
             "rules": {
-                "read": { "and": [] },
-                "create": { "eq": [{ "user": "role" }, { "value": "admin" }] },
+                "read": {},
+                "create": { "_user": { "role": { "_eq": "admin" } } },
                 "update": null,
-                "delete": { "eq": [{ "user": "role" }, { "value": "admin" }] }
+                "delete": { "_user": { "role": { "_eq": "admin" } } }
             }
         },
         "members": {
@@ -197,10 +218,10 @@ pub const PROJECTS_SCHEMA: &str = r#"{
             },
             "indexes": [{ "fields": ["project"], "unique": false }],
             "rules": {
-                "read": { "eq": [{ "field": "user" }, { "user": "id" }] },
-                "create": { "eq": [{ "user": "role" }, { "value": "admin" }] },
+                "read": { "user": { "_eq": { "_user": "id" } } },
+                "create": { "_user": { "role": { "_eq": "admin" } } },
                 "update": null,
-                "delete": { "eq": [{ "user": "role" }, { "value": "admin" }] }
+                "delete": { "_user": { "role": { "_eq": "admin" } } }
             }
         },
         "notes": {
@@ -212,20 +233,20 @@ pub const PROJECTS_SCHEMA: &str = r#"{
             },
             "indexes": [{ "fields": ["project"], "unique": false }],
             "rules": {
-                "read": { "exists": { "collection": "members", "where": [[{ "other": "project" }, { "field": "project" }], [{ "other": "user" }, { "user": "id" }]] } },
-                "create": { "exists": { "collection": "members", "where": [[{ "other": "project" }, { "field": "project" }], [{ "other": "user" }, { "user": "id" }]] } },
-                "update": { "exists": { "collection": "members", "where": [[{ "other": "project" }, { "field": "project" }], [{ "other": "user" }, { "user": "id" }]] } },
-                "delete": { "exists": { "collection": "members", "where": [[{ "other": "project" }, { "field": "project" }], [{ "other": "user" }, { "user": "id" }]] } }
+                "read": { "_exists": { "_collection": "members", "_on": { "project": { "_field": "project" }, "user": { "_user": "id" } } } },
+                "create": { "_exists": { "_collection": "members", "_on": { "project": { "_field": "project" }, "user": { "_user": "id" } } } },
+                "update": { "_exists": { "_collection": "members", "_on": { "project": { "_field": "project" }, "user": { "_user": "id" } } } },
+                "delete": { "_exists": { "_collection": "members", "_on": { "project": { "_field": "project" }, "user": { "_user": "id" } } } }
             }
         },
         "threads": {
             "fields": { "thread": { "type": "text", "required": true }, "user": { "type": "text", "required": true } },
             "indexes": [],
             "rules": {
-                "read": { "exists": { "collection": "threads", "where": [[{ "other": "thread" }, { "field": "thread" }], [{ "other": "user" }, { "user": "id" }]] } },
-                "create": { "and": [] },
+                "read": { "_exists": { "_collection": "threads", "_on": { "thread": { "_field": "thread" }, "user": { "_user": "id" } } } },
+                "create": {},
                 "update": null,
-                "delete": { "and": [] }
+                "delete": {}
             }
         }
     }
@@ -733,9 +754,10 @@ pub const PACKAGE: &str = "notes";
 
 /// The compiled core schema: the `users` collection, with its `role`. It must equal `crates/ferrobase/core/schema.compiled.json`;
 /// a test of the `ferrobase` crate compares them.
-pub const CORE_SCHEMA: &str = r#"{"formatVersion":2,"collections":{"users":{"fields":{"role":{"type":"text","required":true,"default":"member"}},"indexes":[],"rules":{"read":{"eq":[{"field":"id"},{"user":"id"}]},"create":null,"update":null,"delete":null}}}}"#;
+pub const CORE_SCHEMA: &str = r#"{"formatVersion":3,"collections":{"users":{"fields":{"role":{"type":"text","required":true,"default":"member"}},"indexes":[],"rules":{"read":{"id":{"_eq":{"_user":"id"}}},"create":null,"update":null,"delete":null}}}}"#;
 
-/// The users that the test server has in `users`, as `--dev-user` gives them to the real server.
+/// The names of the users that the test server has in `users`, as `--dev-user` gives them to the real
+/// server. The id of each is [`test_id`] of its name.
 pub const USERS: [&str; 2] = ["alice", "bob"];
 
 /// Serves a new database on a free port. `schema_json` is the compiled schema of the package `notes`;
@@ -836,7 +858,7 @@ async fn start_with_options(
         .with_writer(move |conn| {
             run_statements(conn, &statements).unwrap();
             for user in USERS {
-                conn.execute("INSERT INTO users (id) VALUES (?1)", [user]).unwrap();
+                conn.execute("INSERT INTO users (id) VALUES (?1)", [test_id(user)]).unwrap();
             }
         })
         .unwrap();

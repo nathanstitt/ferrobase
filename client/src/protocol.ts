@@ -1,12 +1,13 @@
 // Wire types of the sync protocol. The Rust side is crates/ferrobase-sync/src/protocol.rs.
 
+import type { Condition } from './wire.ts'
+
 /**
  * The protocol version that this client speaks. The client sends exactly this one and never tries a
- * lower one: a server that does not serve it answers `unsupported_protocol`. Version 2 adds aggregates
- * (`agg`, `aggSnapshot`, `aggChange`). Version 3 adds expand (the `expand` of `sub`, the `expanded` of
- * `snapshot`, the `path` of `change`, and `cap`). Because the client always sends 3, every session that
- * the server accepts for this client can carry an `agg` and an `expand`; a server that speaks only an
- * older version refuses the `hello`.
+ * lower one: a server that does not serve it answers `unsupported_protocol`. Version 2 added aggregates
+ * (`agg`, `aggSnapshot`, `aggChange`). Version 3 writes the `where` of `sub` and `agg` in the JSON form of
+ * spec section 5 (`{"owner": {"_eq": "x"}}`); the server reads no other form. Version 3 also has expand
+ * (the `expand` of `sub`, the `expanded` of `snapshot`, the `path` of `change`, and `cap`).
  */
 export const PROTOCOL_VERSION = 3
 
@@ -16,6 +17,10 @@ export type JsonValue = Scalar | JsonValue[] | { [key: string]: JsonValue }
 /** A row on the wire. A value is a scalar, or for a `json` field any JSON value. */
 export type Row = Record<string, JsonValue>
 
+/**
+ * The client's tree of a filter. It stays inside the client: the adapter, the window ranges and the cursors
+ * work on it, and `toWire` (wire.ts) writes its JSON form (`Condition`) only into a frame that leaves the client.
+ */
 export type Expr =
     | { field: string }
     | { user: string }
@@ -110,14 +115,14 @@ export type ClientMessage =
      * `expand` (protocol 3, 1 to 16 paths) asks for the related rows of each path; such a sub never sends
      * `since`, because the server answers it with a `snapshot` always.
      */
-    | { t: 'sub'; id: string; collection: string; where: Expr | null; orderBy?: OrderTerm[]; limit?: number; until?: UntilValue; since?: number; expand?: string[] }
+    | { t: 'sub'; id: string; collection: string; where: Condition | null; orderBy?: OrderTerm[]; limit?: number; until?: UntilValue; since?: number; expand?: string[] }
     | { t: 'unsub'; id: string }
     /**
-     * A live aggregate (protocol 2, spec section 8). `where` is required and may be null. `groupBy` (0 to 2
-     * fields) is left out when empty. The server answers with `aggSnapshot`, later `aggChange`, or `error`
+     * A live aggregate (added in protocol 2; spec section 8). `where` is required, in the JSON form of protocol 3,
+     * and may be null. `groupBy` (0 to 2 fields) is left out when empty. The server answers with `aggSnapshot`, later `aggChange`, or `error`
      * with this `id`. `unsub` with the same `id` ends it.
      */
-    | { t: 'agg'; id: string; collection: string; where: Expr | null; groupBy?: string[]; measures: Measure[] }
+    | { t: 'agg'; id: string; collection: string; where: Condition | null; groupBy?: string[]; measures: Measure[] }
     /** A keepalive: the server answers with `pong`. Sent when no frame came for a while (spec section 10). */
     | { t: 'ping' }
     /** `key`: the write key (16 to 64 of `[A-Za-z0-9_-]`); a write that is sent again with its key applies once. */

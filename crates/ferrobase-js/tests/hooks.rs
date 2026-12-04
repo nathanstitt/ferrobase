@@ -31,7 +31,7 @@ globalThis.__ferrobaseHooks = {
 
 fn row(title: &str) -> Row {
     [
-        ("id".to_string(), Value::Text("n1".into())),
+        ("id".to_string(), Value::Text(ferrobase_data::test_id("n1"))),
         ("title".to_string(), Value::Text(title.into())),
         ("private".to_string(), Value::Bool(true)),
         ("count".to_string(), Value::Int(3)),

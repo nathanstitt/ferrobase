@@ -8,7 +8,9 @@ export default defineConfig({
     testDir: '.',
     workers: 1,
     fullyParallel: false,
-    reporter: 'line',
+    // The line reporter for the terminal, and every result with its full failure message in a file, so that a run whose
+    // output was filtered or cut still keeps each message. Not under test-results/: Playwright empties that at each start.
+    reporter: [['line'], ['junit', { outputFile: '.results/results.xml' }]],
     use: { baseURL: `http://127.0.0.1:${port}`, trace: 'retain-on-failure' },
     webServer: {
         command: './start-server.sh',

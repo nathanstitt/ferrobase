@@ -27,7 +27,7 @@ use std::{
 };
 
 use ferrobase_data::{Hooks, HooksFactory, NoHooks, User, replace_database_id};
-use ferrobase_sync::test_support::{Client, Deletes, Held, TEST_SCHEMA_VERSION, TestClock, TestServer, start_with_clock};
+use ferrobase_sync::test_support::{Client, Deletes, Held, TEST_SCHEMA_VERSION, TestClock, TestServer, name_of, start_with_clock, test_id};
 use proptest::{
     prelude::*,
     test_runner::{Config, FileFailurePersistence, TestCaseError, TestError, TestRunner},
@@ -35,12 +35,12 @@ use proptest::{
 use serde_json::{Value, json};
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 2,
+    "formatVersion": 3,
     "collections": {
         "projects": {
             "fields": { "name": { "type": "text", "required": false } },
             "indexes": [],
-            "rules": { "read": { "and": [] }, "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] } }
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
         },
         "notes": {
             "fields": {
@@ -48,20 +48,20 @@ const SCHEMA: &str = r#"{
                 "rank": { "type": "int", "required": false },
                 "owner": { "type": "text", "required": true },
                 "private": { "type": "bool", "required": true },
-                "secret": { "type": "text", "required": false, "read": { "eq": [{ "field": "owner" }, { "user": "id" }] } },
+                "secret": { "type": "text", "required": false, "read": { "owner": { "_eq": { "_user": "id" } } } },
                 "project": { "type": "relation", "target": "projects", "onDelete": "cascade", "required": false },
                 "origin": { "type": "relation", "target": "projects", "onDelete": "setNull", "required": false }
             },
             "indexes": [],
             "rules": {
-                "read": { "or": [{ "eq": [{ "field": "private" }, { "value": false }] }, { "eq": [{ "field": "owner" }, { "user": "id" }] }] },
-                "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] }
+                "read": { "_or": [{ "private": { "_eq": false } }, { "owner": { "_eq": { "_user": "id" } } }] },
+                "create": {}, "update": {}, "delete": {}
             }
         },
         "members": {
             "fields": { "project": { "type": "text", "required": true }, "user": { "type": "text", "required": true } },
             "indexes": [],
-            "rules": { "read": { "eq": [{ "field": "user" }, { "user": "id" }] }, "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] } }
+            "rules": { "read": { "user": { "_eq": { "_user": "id" } } }, "create": {}, "update": {}, "delete": {} }
         },
         "tasks": {
             "fields": {
@@ -71,8 +71,8 @@ const SCHEMA: &str = r#"{
             },
             "indexes": [],
             "rules": {
-                "read": { "exists": { "collection": "members", "where": [[{ "other": "project" }, { "field": "project" }], [{ "other": "user" }, { "user": "id" }]] } },
-                "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] }
+                "read": { "_exists": { "_collection": "members", "_on": { "project": { "_field": "project" }, "user": { "_user": "id" } } } },
+                "create": {}, "update": {}, "delete": {}
             }
         }
     }
@@ -83,6 +83,7 @@ const PROJECTS: &str = "notes/projects";
 const MEMBERS: &str = "notes/members";
 const TASKS: &str = "notes/tasks";
 
+/// The names of the users; their ids are `test_id` of the names (`user_id`).
 const USERS: [&str; 3] = ["alice", "bob", "carol"];
 /// The titles: a capital letter, small letters and a letter with an accent, so that the window ends fall
 /// between them in code point order.
@@ -322,19 +323,24 @@ fn case() -> impl Strategy<Value = Case> {
 // ---- The ids and the JSON of the writes ----
 
 fn project_id(project: usize) -> String {
-    format!("p{project}")
+    test_id(&format!("p{project}"))
 }
 
 fn note_id(note: usize) -> String {
-    format!("n{note}")
+    test_id(&format!("n{note}"))
 }
 
 fn member_id(project: usize, user: usize) -> String {
-    format!("m{project}{user}")
+    test_id(&format!("m{project}{user}"))
 }
 
 fn task_id(task: usize) -> String {
-    format!("t{task}")
+    test_id(&format!("t{task}"))
+}
+
+/// The id of the user of index `user` in `USERS`.
+fn user_id(user: usize) -> String {
+    test_id(USERS[user])
 }
 
 fn title(title: Option<usize>) -> Value {
@@ -346,7 +352,7 @@ fn project_ref(project: Option<usize>) -> Value {
 }
 
 fn op_json(op: &Op) -> Vec<Value> {
-    let note_row = |note: usize, title_index: Option<usize>, rank: Option<i64>, owner: usize, private: bool| json!({"id": note_id(note), "title": title(title_index), "rank": rank, "owner": USERS[owner], "private": private});
+    let note_row = |note: usize, title_index: Option<usize>, rank: Option<i64>, owner: usize, private: bool| json!({"id": note_id(note), "title": title(title_index), "rank": rank, "owner": user_id(owner), "private": private});
     match op {
         Op::NoteInsert { note, title, rank, owner, private, secret, project, origin } => {
             let mut row = note_row(*note, *title, *rank, *owner, *private);
@@ -360,7 +366,7 @@ fn op_json(op: &Op) -> Vec<Value> {
                 NoteSet::Title(index) => json!({"title": title(*index)}),
                 NoteSet::Rank(rank) => json!({"rank": rank}),
                 NoteSet::Private(private) => json!({"private": private}),
-                NoteSet::Owner(owner) => json!({"owner": USERS[*owner]}),
+                NoteSet::Owner(owner) => json!({"owner": user_id(*owner)}),
                 NoteSet::Secret(secret) => json!({"secret": secret.map_or(Value::Null, |index| json!(SECRETS[index]))}),
                 NoteSet::Project(project) => json!({"project": project_ref(*project)}),
                 NoteSet::Origin(project) => json!({"origin": project_ref(*project)}),
@@ -377,7 +383,7 @@ fn op_json(op: &Op) -> Vec<Value> {
         }
         Op::ProjectDelete { project } => vec![json!({"op": "delete", "collection": PROJECTS, "id": project_id(*project)})],
         Op::MemberInsert { project, user } => vec![json!({"op": "insert", "collection": MEMBERS, "row": {
-            "id": member_id(*project, *user), "project": project_id(*project), "user": USERS[*user]
+            "id": member_id(*project, *user), "project": project_id(*project), "user": user_id(*user)
         }})],
         Op::MemberDelete { project, user } => vec![json!({"op": "delete", "collection": MEMBERS, "id": member_id(*project, *user)})],
         Op::TaskInsert { task, project, title: title_index, rank } => vec![json!({"op": "insert", "collection": TASKS, "row": {
@@ -431,7 +437,7 @@ impl Stored {
 }
 
 fn index_of(id: &str) -> usize {
-    id[1..].parse().unwrap()
+    name_of(id)[1..].parse().unwrap()
 }
 
 fn stored(server: &TestServer) -> Stored {
@@ -445,7 +451,11 @@ fn stored(server: &TestServer) -> Stored {
             Stored {
                 projects: ids("notes_projects").iter().map(|id| index_of(id)).collect(),
                 notes: ids("notes_notes").iter().map(|id| index_of(id)).collect(),
-                members: ids("notes_members").iter().map(|id| (id[1..2].parse().unwrap(), id[2..3].parse().unwrap())).collect(),
+                members: ids("notes_members")
+                    .iter()
+                    .map(|id| name_of(id))
+                    .map(|name| (name[1..2].parse().unwrap(), name[2..3].parse().unwrap()))
+                    .collect(),
                 tasks: ids("notes_tasks").iter().map(|id| index_of(id)).collect(),
             }
         })
@@ -509,10 +519,10 @@ struct Sub {
 fn note_filter_json(filter: &NoteFilter) -> Value {
     match filter {
         NoteFilter::None => Value::Null,
-        NoteFilter::Public => json!({"eq": [{"field": "private"}, {"value": false}]}),
-        NoteFilter::Title(index) => json!({"eq": [{"field": "title"}, {"value": TITLES[*index]}]}),
-        NoteFilter::Secret(index) => json!({"eq": [{"field": "secret"}, {"value": SECRETS[*index]}]}),
-        NoteFilter::Owner(index) => json!({"eq": [{"field": "owner"}, {"value": USERS[*index]}]}),
+        NoteFilter::Public => json!({"private": {"_eq": false}}),
+        NoteFilter::Title(index) => json!({"title": {"_eq": TITLES[*index]}}),
+        NoteFilter::Secret(index) => json!({"secret": {"_eq": SECRETS[*index]}}),
+        NoteFilter::Owner(index) => json!({"owner": {"_eq": user_id(*index)}}),
     }
 }
 
@@ -534,9 +544,7 @@ fn sub_of(index: usize, kind: &SubKind) -> Sub {
         },
         SubKind::Projects => plain(PROJECTS, Value::Null),
         SubKind::Members => plain(MEMBERS, Value::Null),
-        SubKind::Tasks(project) => {
-            plain(TASKS, project.map_or(Value::Null, |p| json!({"eq": [{"field": "project"}, {"value": project_id(p)}]})))
-        }
+        SubKind::Tasks(project) => plain(TASKS, project.map_or(Value::Null, |p| json!({"project": {"_eq": project_id(p)}}))),
         SubKind::TasksWindow { field, desc, nulls_last, limit } => Sub {
             id,
             address: TASKS,
@@ -662,7 +670,7 @@ impl Run<'_> {
             })
             .collect();
         let frames: Vec<Value> = fitted.iter().flat_map(op_json).collect();
-        let writer = User { id: USERS[user].into(), role: "member".into() };
+        let writer = User { id: user_id(user).into(), role: "member".into() };
         if self.server().write_as(&writer, Value::Array(frames)).is_ok() {
             add(&self.counts.commits);
             for op in &fitted {
@@ -967,7 +975,7 @@ fn no_hooks() -> HooksFactory {
 async fn run(case: Case, counts: &Counts, since_skew: u64) {
     let clock = TestClock::at(1_000_000_000_000);
     let server = start_with_clock(SCHEMA, no_hooks(), clock.clone(), TOMBSTONE_RETENTION).await;
-    server.add_users(&["carol".to_string()]);
+    server.add_users(&[test_id("carol")]);
     let deletes = Deletes::default();
     let mut run = Run {
         server: Some(server),
@@ -995,7 +1003,7 @@ async fn run(case: Case, counts: &Counts, since_skew: u64) {
             })
             .collect();
         run.conns.push(Conn {
-            user: User { id: USERS[index].into(), role: "member".into() },
+            user: User { id: user_id(index).into(), role: "member".into() },
             client: None,
             held: Held::with_deletes(deletes.clone()),
             subs,

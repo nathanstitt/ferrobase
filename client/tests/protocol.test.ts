@@ -1,12 +1,17 @@
-import { describe, expect, it } from 'vitest'
-import { checkWriteOps, FerrobaseError, parseServerMessage, PROTOCOL_VERSION, type WriteOp } from '../src/protocol.ts'
+import { and, createCollection, createLiveQueryCollection, eq, inArray, isNull, isUndefined, not, or } from '@tanstack/db'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { compileFilter, type Connection, connect, ferrobaseAggregate, ferrobaseCollection, type RowRefs } from '../src/index.ts'
+import { checkWriteOps, type Expr, FerrobaseError, parseServerMessage, PROTOCOL_VERSION, type WriteOp } from '../src/protocol.ts'
+import { bool, collection, defineSchema, and as ruleAnd, eq as ruleEq, isNull as ruleIsNull, lt as ruleLt, ne as ruleNe, not as ruleNot, or as ruleOr, inList, type RuleExpr, text } from '../src/schema.ts'
+import { type FakeSocket, fakeSockets, ready } from './fake-socket.ts'
+import { testId } from './helpers.ts'
 
 function insert(row: Record<string, unknown>): WriteOp[] {
     return [{ op: 'insert', collection: 'app/items', row } as WriteOp]
 }
 
 function update(set: Record<string, unknown>): WriteOp[] {
-    return [{ op: 'update', collection: 'app/items', id: 'i1', set } as WriteOp]
+    return [{ op: 'update', collection: 'app/items', id: testId('i1'), set } as WriteOp]
 }
 
 const noJson: ReadonlySet<string> = new Set()
@@ -14,12 +19,12 @@ const jsonData: ReadonlySet<string> = new Set(['data'])
 
 describe('checkWriteOps', () => {
     it('accepts scalars for any field', () => {
-        expect(checkWriteOps(insert({ id: 'i1', title: 't', count: 2, done: false, note: null }), noJson)).toBeNull()
+        expect(checkWriteOps(insert({ id: testId('i1'), title: 't', count: 2, done: false, note: null }), noJson)).toBeNull()
     })
 
     it('refuses an object or an array for a field that is not a json field, and names the field', () => {
         for (const value of [{ a: 1 }, [1, 2]]) {
-            for (const ops of [insert({ id: 'i1', data: value }), update({ data: value })]) {
+            for (const ops of [insert({ id: testId('i1'), data: value }), update({ data: value })]) {
                 const error = checkWriteOps(ops, noJson)
                 expect(error).toBeInstanceOf(FerrobaseError)
                 expect(error?.code).toBe('invalid_row')
@@ -30,7 +35,7 @@ describe('checkWriteOps', () => {
 
     it('accepts an object, an array and any plain value for a json field', () => {
         for (const value of [{ a: [1, { b: null }] }, [1, 'two'], 'text', 3.5, true, null]) {
-            expect(checkWriteOps(insert({ id: 'i1', data: value }), jsonData)).toBeNull()
+            expect(checkWriteOps(insert({ id: testId('i1'), data: value }), jsonData)).toBeNull()
             expect(checkWriteOps(update({ data: value }), jsonData)).toBeNull()
         }
     })
@@ -39,14 +44,14 @@ describe('checkWriteOps', () => {
         const cyclic: Record<string, unknown> = {}
         cyclic.self = cyclic
         for (const value of [{ a: Number.NaN }, [Infinity], { a: undefined }, { f: () => 1 }, cyclic, new Date(0), { a: 1n }]) {
-            const error = checkWriteOps(insert({ id: 'i1', data: value }), jsonData)
+            const error = checkWriteOps(insert({ id: testId('i1'), data: value }), jsonData)
             expect(error?.code).toBe('invalid_row')
             expect(error?.message).toContain('"data"')
         }
     })
 
     it('still refuses an object for another field when the json set has other names', () => {
-        expect(checkWriteOps(insert({ id: 'i1', title: { a: 1 } }), jsonData)?.code).toBe('invalid_row')
+        expect(checkWriteOps(insert({ id: testId('i1'), title: { a: 1 } }), jsonData)?.code).toBe('invalid_row')
     })
 })
 
@@ -60,8 +65,8 @@ describe('the depth of a json value', () => {
     }
 
     it('may be 64 and no more: 65 rejects locally with invalid_row', () => {
-        expect(checkWriteOps(insert({ id: 'i1', data: nested(64) }), jsonData)).toBeNull()
-        const error = checkWriteOps(insert({ id: 'i1', data: nested(65) }), jsonData)
+        expect(checkWriteOps(insert({ id: testId('i1'), data: nested(64) }), jsonData)).toBeNull()
+        const error = checkWriteOps(insert({ id: testId('i1'), data: nested(65) }), jsonData)
         expect(error?.code).toBe('invalid_row')
         expect(error?.message).toContain('"data"')
         expect(error?.message).toContain('64')
@@ -78,7 +83,7 @@ describe('the numbers of a json value', () => {
         // A JavaScript client gets such a number only from a parsed literal beyond 2^53, which JSON.parse rounds.
         const parsed: unknown = JSON.parse('{"n": 9007199254740993}')
         for (const value of [parsed, [Number.MAX_SAFE_INTEGER + 1], { a: { b: -(2 ** 60) } }, 1.5e16, -1e20]) {
-            const error = checkWriteOps(insert({ id: 'i1', data: value }), jsonData)
+            const error = checkWriteOps(insert({ id: testId('i1'), data: value }), jsonData)
             expect(error?.code).toBe('invalid_row')
             expect(error?.message).toMatch(/field "data" must be a JSON value .*numbers/)
         }
@@ -86,7 +91,7 @@ describe('the numbers of a json value', () => {
 
     it('accepts a safe integer, a fraction and a number that JavaScript writes with an exponent', () => {
         for (const value of [Number.MAX_SAFE_INTEGER, -Number.MAX_SAFE_INTEGER, { a: [1.5, -0.25] }, 1e21, -1.5e300, 5e-324]) {
-            expect(checkWriteOps(insert({ id: 'i1', data: value }), jsonData)).toBeNull()
+            expect(checkWriteOps(insert({ id: testId('i1'), data: value }), jsonData)).toBeNull()
         }
     })
 })
@@ -138,7 +143,7 @@ describe('parseServerMessage', () => {
     })
 
     it('reads the until of a snapshot (a null end too), and refuses one that is not {value: scalar}', () => {
-        const snapshot = { t: 'snapshot', sub: 's1', rows: [{ id: 'n1' }], seq: 3 }
+        const snapshot = { t: 'snapshot', sub: 's1', rows: [{ id: testId('n1') }], seq: 3 }
         expect(parseServerMessage(JSON.stringify(snapshot))).toEqual(snapshot)
         for (const value of ['e', 4, false, null]) {
             expect(parseServerMessage(JSON.stringify({ ...snapshot, until: { value } }))).toEqual({ ...snapshot, until: { value } })
@@ -149,33 +154,38 @@ describe('parseServerMessage', () => {
     })
 
     it('reads a delta (the JSON of spec section 5), and refuses one that lacks a field or has a field of the wrong type', () => {
-        const text = '{"t":"delta","sub":"s9","since":57,"seq":63,"rows":[{"id":"n4","title":"c","private":false,"owner":"bob","_version":2}],"deletes":["n2","n8"]}'
-        expect(parseServerMessage(text)).toEqual({ t: 'delta', sub: 's9', since: 57, seq: 63, rows: [{ id: 'n4', title: 'c', private: false, owner: 'bob', _version: 2 }], deletes: ['n2', 'n8'] })
+        const [n4, bob, n2, n8] = ['n4', 'bob', 'n2', 'n8'].map(testId)
+        const text = `{"t":"delta","sub":"s9","since":57,"seq":63,"rows":[{"id":"${n4}","title":"c","private":false,"owner":"${bob}","_version":2}],"deletes":["${n2}","${n8}"]}`
+        expect(parseServerMessage(text)).toEqual({ t: 'delta', sub: 's9', since: 57, seq: 63, rows: [{ id: n4, title: 'c', private: false, owner: bob, _version: 2 }], deletes: [n2, n8] })
         const delta = { t: 'delta', sub: 's9', since: 57, seq: 63, rows: [], deletes: [] }
         expect(parseServerMessage(JSON.stringify(delta))).toEqual(delta)
         for (const key of ['sub', 'since', 'seq', 'rows', 'deletes'] as const) {
             const { [key]: _left, ...without } = delta
             expect(parseServerMessage(JSON.stringify(without)), key).toBeNull()
         }
-        for (const wrong of [{ since: '57' }, { seq: null }, { rows: [1] }, { deletes: [3] }, { deletes: 'n2' }, { sub: 9 }]) {
+        for (const wrong of [{ since: '57' }, { seq: null }, { rows: [1] }, { deletes: [3] }, { deletes: testId('n2') }, { sub: 9 }]) {
             expect(parseServerMessage(JSON.stringify({ ...delta, ...wrong })), JSON.stringify(wrong)).toBeNull()
         }
     })
 })
 
 describe('aggregate frames (protocol 2)', () => {
-    const group = { key: ['alice'], values: { notes: 3, last: 'c', none: null, flag: true } }
+    const group = { key: [testId('alice')], values: { notes: 3, last: 'c', none: null, flag: true } }
+
+    it('speaks protocol 3', () => {
+        expect(PROTOCOL_VERSION).toBe(3)
+    })
 
     it('reads an aggSnapshot and an aggChange, with a key of any scalar kind and an empty key', () => {
         const snapshot = { t: 'aggSnapshot', agg: 'a1', seq: 57, groups: [group, { key: [], values: { all: 5 } }, { key: [null, 1, 'x', false], values: {} }] }
         expect(parseServerMessage(JSON.stringify(snapshot))).toEqual(snapshot)
-        const change = { t: 'aggChange', agg: 'a1', seq: 63, upserts: [group], deletes: [['bob'], [], [null, 2]] }
+        const change = { t: 'aggChange', agg: 'a1', seq: 63, upserts: [group], deletes: [[testId('bob')], [], [null, 2]] }
         expect(parseServerMessage(JSON.stringify(change))).toEqual(change)
     })
 
     it('refuses an aggSnapshot or an aggChange with a missing or wrong field', () => {
         const snapshot = { t: 'aggSnapshot', agg: 'a1', seq: 57, groups: [group] }
-        const change = { t: 'aggChange', agg: 'a1', seq: 63, upserts: [group], deletes: [['bob']] }
+        const change = { t: 'aggChange', agg: 'a1', seq: 63, upserts: [group], deletes: [[testId('bob')]] }
         for (const key of ['agg', 'seq', 'groups']) {
             const { [key]: _removed, ...without } = snapshot as Record<string, unknown>
             expect(parseServerMessage(JSON.stringify(without)), key).toBeNull()
@@ -186,12 +196,12 @@ describe('aggregate frames (protocol 2)', () => {
         }
         const bad: unknown[] = [
             { ...snapshot, groups: 'x' },
-            { ...snapshot, groups: [{ key: 'alice', values: {} }] },
+            { ...snapshot, groups: [{ key: testId('alice'), values: {} }] },
             { ...snapshot, groups: [{ key: [['nested']], values: {} }] },
             { ...snapshot, groups: [{ key: [], values: { a: [1] } }] },
             { ...snapshot, groups: [{ key: [], values: null }] },
             { ...snapshot, groups: [{ values: {} }] },
-            { ...change, deletes: ['bob'] },
+            { ...change, deletes: [testId('bob')] },
             { ...change, deletes: [[{ a: 1 }]] },
             { ...change, upserts: [{ key: [], values: { a: {} } }] },
             { ...change, agg: 1 },
@@ -204,10 +214,6 @@ describe('aggregate frames (protocol 2)', () => {
 
 describe('expand frames (protocol 3)', () => {
     const author = { id: 'alice', name: 'Alice', _version: 3 }
-
-    it('speaks protocol 3', () => {
-        expect(PROTOCOL_VERSION).toBe(3)
-    })
 
     it('reads a snapshot with expanded nodes, a back node with its capped parents, and a node with no rows', () => {
         const snapshot = {
@@ -276,5 +282,230 @@ describe('expand frames (protocol 3)', () => {
         for (const wrong of [{ capped: 'true' }, { capped: null }, { parent: 1 }, { path: null }, { seq: '60' }, { sub: 4 }]) {
             expect(parseServerMessage(JSON.stringify({ ...cap, ...wrong })), JSON.stringify(wrong)).toBeNull()
         }
+    })
+})
+
+// ---- The JSON form of a filter in the frames that leave the client (protocol 3, spec section 5) ----
+
+// A collection of the fake app: the fake socket needs no server, so it can have the field `author`.
+const fakeApp = defineSchema({
+    notes: collection({
+        fields: { title: text({ required: true }), private: bool({ required: true }), author: text() },
+        rules: { read: () => ruleAnd() },
+    }),
+})
+
+const FILTER_SESSION = 'f'.repeat(32)
+
+interface SentFrame {
+    t: string
+    id: string
+    where?: unknown
+    since?: number
+    until?: unknown
+    limit?: number
+    protocol?: number
+}
+
+describe('the filter of each frame that leaves the client', () => {
+    const connections: Connection[] = []
+    afterEach(() => {
+        for (const connection of connections.splice(0)) connection.close()
+        vi.useRealTimers()
+    })
+
+    function openFake() {
+        vi.useFakeTimers()
+        const fakes = fakeSockets()
+        const reports: FerrobaseError[] = []
+        const connection = connect({ url: 'ws://fake/ws', userId: testId('alice'), webSocketFactory: fakes.factory, random: () => 0.5, onProtocolError: (error) => reports.push(error) })
+        connections.push(connection)
+        const socket = (index: number): FakeSocket => {
+            const found = fakes.sockets[index]
+            if (!found) throw new Error(`no socket ${index}`)
+            return found
+        }
+        const frames = (index: number, t: string) => (socket(index).frames() as SentFrame[]).filter((frame) => frame.t === t)
+        const notes = createCollection(ferrobaseCollection({ connection, package: 'app', collection: fakeApp.notes }))
+        return { connection, socket, frames, notes, reports }
+    }
+
+    const flush = () => vi.advanceTimersByTimeAsync(0)
+
+    it('hello sends protocol 3', async () => {
+        const { socket } = openFake()
+        socket(0).fireOpen()
+        await flush()
+        expect(socket(0).frames()[0]).toMatchObject({ t: 'hello', protocol: 3 })
+    })
+
+    it('a live query sends its where in the JSON form: _and, _eq and _is_null', async () => {
+        const { socket, frames, notes } = openFake()
+        const view = createLiveQueryCollection((q) => q.from({ note: notes }).where(({ note }) => and(eq(note.private, false), isNull(note.author))))
+        view.subscribeChanges(() => {}, { includeInitialState: true })
+        socket(0).fireOpen()
+        socket(0).receive(ready(0, FILTER_SESSION))
+        await flush()
+        expect(frames(0, 'sub').map((frame) => frame.where)).toEqual([{ _and: [{ private: { _eq: false } }, { author: { _is_null: true } }] }])
+    })
+
+    it('not(isNull), not(isUndefined) and not(eq(.., null)) send _is_null false; inArray sends _in and not(inArray) _nin', async () => {
+        const { connection, socket, frames, notes } = openFake()
+        // A collection shares a sub among loads with the same tree, so each spelling of "is not null" gets its own collection.
+        const own = () => createCollection(ferrobaseCollection({ connection, package: 'app', collection: fakeApp.notes }))
+        const [second, third] = [own(), own()]
+        const views = [
+            createLiveQueryCollection((q) => q.from({ note: notes }).where(({ note }) => not(isNull(note.author)))),
+            createLiveQueryCollection((q) => q.from({ note: second }).where(({ note }) => not(isUndefined(note.author)))),
+            createLiveQueryCollection((q) => q.from({ note: third }).where(({ note }) => not(eq(note.author, null)))),
+            createLiveQueryCollection((q) => q.from({ note: notes }).where(({ note }) => inArray(note.author, ['ann', null]))),
+            createLiveQueryCollection((q) => q.from({ note: notes }).where(({ note }) => not(inArray(note.author, ['ann', 'bea'])))),
+        ]
+        for (const view of views) view.subscribeChanges(() => {}, { includeInitialState: true })
+        socket(0).fireOpen()
+        socket(0).receive(ready(0, FILTER_SESSION))
+        await flush()
+        expect(frames(0, 'sub').map((frame) => frame.where)).toEqual([
+            { author: { _is_null: false } },
+            { author: { _is_null: false } },
+            { author: { _is_null: false } },
+            { author: { _in: ['ann', null] } },
+            { author: { _nin: ['ann', 'bea'] } },
+        ])
+    })
+
+    it('after a reconnect the sub (with since, and with the until of a window) and the agg send the JSON form again', async () => {
+        const { connection, socket, frames, notes } = openFake()
+        const filtered = createLiveQueryCollection((q) => q.from({ note: notes }).where(({ note }) => eq(note.private, false)))
+        const window = createLiveQueryCollection((q) =>
+            q
+                .from({ note: notes })
+                .where(({ note }) => not(isNull(note.author)))
+                .orderBy(({ note }) => note.title)
+                .limit(2)
+        )
+        filtered.subscribeChanges(() => {}, { includeInitialState: true })
+        window.subscribeChanges(() => {}, { includeInitialState: true })
+        const groups = createCollection(
+            ferrobaseAggregate({ connection, package: 'app', collection: fakeApp.notes, where: (n) => ruleNe(n.author, null), measures: [{ fn: 'count', as: 'notes' }] })
+        )
+        groups.subscribeChanges(() => {}, { includeInitialState: true })
+        socket(0).fireOpen()
+        socket(0).receive(ready(0, FILTER_SESSION))
+        await flush()
+        const row = (name: string, title: string) => ({ _version: 1, id: testId(name), title, private: false, author: 'ann' })
+        for (const sub of frames(0, 'sub')) {
+            const rows = sub.limit === undefined ? [] : [row('n1', 'a'), row('n2', 'b')]
+            socket(0).receive(sub.limit === undefined ? { t: 'snapshot', sub: sub.id, rows, seq: 3 } : { t: 'snapshot', sub: sub.id, rows, seq: 3, until: { value: 'b' } })
+        }
+        for (const agg of frames(0, 'agg')) socket(0).receive({ t: 'aggSnapshot', agg: agg.id, seq: 3, groups: [] })
+        await flush()
+        expect(frames(0, 'agg').map((frame) => frame.where)).toEqual([{ author: { _is_null: false } }])
+        socket(0).fireClose(1006)
+        await vi.advanceTimersByTimeAsync(1000)
+        socket(1).fireOpen()
+        socket(1).receive(ready(3, FILTER_SESSION, true))
+        await flush()
+        const again = frames(1, 'sub')
+        expect(again.map((frame) => ({ where: frame.where, since: frame.since, until: frame.until }))).toEqual(
+            expect.arrayContaining([
+                { where: { private: { _eq: false } }, since: 3, until: undefined },
+                { where: { author: { _is_null: false } }, since: 3, until: { value: 'b' } },
+            ])
+        )
+        expect(frames(1, 'agg').map((frame) => frame.where)).toEqual([{ author: { _is_null: false } }])
+    })
+
+    it('a filter with no JSON form fails its own subscription or aggregate with unsupported_expression, sends nothing, and the connection stays open', async () => {
+        const { connection, socket, frames } = openFake()
+        socket(0).fireOpen()
+        socket(0).receive(ready(0, FILTER_SESSION))
+        await flush()
+        const twoLiterals: Expr = { eq: [{ value: 1 }, { value: 1 }] }
+        const errors: FerrobaseError[] = []
+        const handlers = { onSnapshot: () => {}, onDelta: () => {}, onInsert: () => {}, onUpdate: () => {}, onDelete: () => {}, onError: (error: FerrobaseError) => errors.push(error) }
+        connection.subscribe('app/notes', { where: twoLiterals }, handlers)
+        connection.aggregate('app/notes', { where: twoLiterals, groupBy: [], measures: [{ fn: 'count', as: 'notes' }] }, { onSnapshot: () => {}, onChange: () => {}, onError: (error) => errors.push(error) })
+        await flush()
+        expect(errors.map((error) => error.code)).toEqual(['unsupported_expression', 'unsupported_expression'])
+        expect(errors.every((error) => error instanceof FerrobaseError)).toBe(true)
+        expect(frames(0, 'sub')).toEqual([])
+        expect(frames(0, 'agg')).toEqual([])
+        expect(connection.status()).toBe('open')
+        connection.subscribe('app/notes', { where: { eq: [{ field: 'private' }, { value: true }] } }, handlers)
+        await flush()
+        expect(frames(0, 'sub').map((frame) => frame.where)).toEqual([{ private: { _eq: true } }])
+    })
+
+    it('a live query folds a comparison of two literals: true is {}, false is { _or: [] }', async () => {
+        const { connection, socket, frames, notes } = openFake()
+        const isAdmin = true
+        const other = createCollection(ferrobaseCollection({ connection, package: 'app', collection: fakeApp.notes }))
+        const third = createCollection(ferrobaseCollection({ connection, package: 'app', collection: fakeApp.notes }))
+        // TanStack DB evaluates a where that reads no field itself, and splits a top-level and: such a part never
+        // reaches the adapter. Inside an `or` with a field, the comparison of two literals does.
+        const views = [
+            createLiveQueryCollection((q) => q.from({ note: notes }).where(({ note }) => or(eq(note.title, 'x'), eq(1, 1)))),
+            createLiveQueryCollection((q) => q.from({ note: other }).where(({ note }) => or(eq(note.title, 'x'), eq(true, false)))),
+            createLiveQueryCollection((q) => q.from({ note: third }).where(({ note }) => and(eq(note.private, false), eq(isAdmin, true)))),
+        ]
+        for (const view of views) view.subscribeChanges(() => {}, { includeInitialState: true })
+        socket(0).fireOpen()
+        socket(0).receive(ready(0, FILTER_SESSION))
+        await flush()
+        expect(frames(0, 'sub').map((frame) => frame.where)).toEqual([
+            { _or: [{ title: { _eq: 'x' } }, {}] },
+            { _or: [{ title: { _eq: 'x' } }, { _or: [] }] },
+            { private: { _eq: false } },
+        ])
+        for (const sub of frames(0, 'sub')) socket(0).receive({ t: 'snapshot', sub: sub.id, rows: [], seq: 1 })
+        await flush()
+        expect(views.map((view) => view.status)).toEqual(['ready', 'ready', 'ready'])
+    })
+
+    it('an aggregate filter folds a comparison of two literals: and(eq(f, false), eq(true, true)) sends {} as its second part, eq(true, false) { _or: [] }', async () => {
+        const { connection, socket, frames } = openFake()
+        const wheres: ((n: RowRefs<typeof fakeApp.notes>) => RuleExpr)[] = [
+            (n) => ruleAnd(ruleEq(n.private, false), ruleEq(true, true)),
+            (n) => ruleAnd(ruleEq(n.private, false), ruleEq(true, false)),
+        ]
+        for (const where of wheres) {
+            createCollection(ferrobaseAggregate({ connection, package: 'app', collection: fakeApp.notes, where, measures: [{ fn: 'count', as: 'notes' }] })).subscribeChanges(() => {}, {
+                includeInitialState: true,
+            })
+        }
+        socket(0).fireOpen()
+        socket(0).receive(ready(0, FILTER_SESSION))
+        await flush()
+        expect(frames(0, 'agg').map((frame) => frame.where)).toEqual([
+            { _and: [{ private: { _eq: false } }, {}] },
+            { _and: [{ private: { _eq: false } }, { _or: [] }] },
+        ])
+        // The tree of compileFilter holds the folded parts: an empty and is true, an empty or is false.
+        expect(compileFilter(fakeApp.notes, () => ruleOr(ruleEq(1, 1), ruleLt('b', 'a')))).toEqual({ or: [{ and: [] }, { or: [] }] })
+    })
+
+    it('an aggregate filter sends _in, _nin, _not and _is_null', async () => {
+        const { connection, socket, frames } = openFake()
+        const wheres: ((n: RowRefs<typeof fakeApp.notes>) => RuleExpr)[] = [
+            (n) => inList(n.author, ['ann', null]),
+            (n) => ruleNot(inList(n.author, ['ann'])),
+            (n) => ruleNot(ruleEq(n.title, 'x')),
+            (n) => ruleIsNull(n.author),
+        ]
+        for (const where of wheres) {
+            createCollection(ferrobaseAggregate({ connection, package: 'app', collection: fakeApp.notes, where, measures: [{ fn: 'count', as: 'notes' }] })).subscribeChanges(() => {}, {
+                includeInitialState: true,
+            })
+        }
+        socket(0).fireOpen()
+        socket(0).receive(ready(0, FILTER_SESSION))
+        await flush()
+        expect(frames(0, 'agg').map((frame) => frame.where)).toEqual([
+            { author: { _in: ['ann', null] } },
+            { author: { _nin: ['ann'] } },
+            { _not: { title: { _eq: 'x' } } },
+            { author: { _is_null: true } },
+        ])
     })
 })

@@ -75,13 +75,13 @@ Server to client (new and changed only):
 Examples:
 
 ```json
-{"t":"sub","id":"s4","collection":"notes/notes","where":{"eq":[{"field":"private"},{"value":false}]},"expand":["author","comments_via_note","comments_via_note.author"]}
+{"t":"sub","id":"s4","collection":"notes/notes","where":{"private":{"_eq":false}},"expand":["author","comments_via_note","comments_via_note.author"]}
 {"t":"snapshot","sub":"s4","rows":[{"id":"n1","title":"a","private":false,"owner":"alice","author":"alice","_version":1}],"seq":57,"expanded":[{"path":"author","collection":"notes/authors","rows":[{"id":"alice","name":"Alice","user":"alice","_version":3}]},{"path":"comments_via_note","collection":"notes/comments","rows":[{"id":"c1","note":"n1","author":"bob","body":"hi","_version":1}],"capped":[]},{"path":"comments_via_note.author","collection":"notes/authors","rows":[{"id":"bob","name":"Bob","user":"bob","_version":1}]}]}
 {"t":"change","sub":"s4","seq":58,"path":"author","event":"update","row":{"id":"alice","name":"Alice B.","user":"alice","_version":4}}
 {"t":"change","sub":"s4","seq":59,"path":"comments_via_note","event":"delete","id":"c1"}
 {"t":"cap","sub":"s4","seq":60,"path":"comments_via_note","parent":"n1","capped":true}
 {"t":"commit","seq":60}
-{"t":"agg","id":"a1","collection":"notes/notes","where":{"eq":[{"field":"private"},{"value":false}]},"groupBy":["owner"],"measures":[{"fn":"count","as":"notes"},{"fn":"max","field":"title","as":"last"}]}
+{"t":"agg","id":"a1","collection":"notes/notes","where":{"private":{"_eq":false}},"groupBy":["owner"],"measures":[{"fn":"count","as":"notes"},{"fn":"max","field":"title","as":"last"}]}
 {"t":"aggSnapshot","agg":"a1","seq":57,"groups":[{"key":["alice"],"values":{"notes":3,"last":"c"}},{"key":["bob"],"values":{"notes":1,"last":"x"}}]}
 {"t":"aggChange","agg":"a1","seq":63,"upserts":[{"key":["carol"],"values":{"notes":1,"last":"m"}}],"deletes":[["bob"]]}
 {"t":"agg","id":"a2","collection":"notes/notes","where":null,"measures":[{"fn":"count","as":"all"}]}

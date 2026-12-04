@@ -175,7 +175,7 @@ pub fn schema() -> impl Strategy<Value = Schema> {
 
 /// A compiled schema with no rules, from the JSON text of its collections.
 pub fn compiled(package: &PackageName, collections: &str) -> Schema {
-    Schema::from_compiled(package, &format!(r#"{{"formatVersion":2,"collections":{{{collections}}}}}"#)).expect("schema")
+    Schema::from_compiled(package, &format!(r#"{{"formatVersion":3,"collections":{{{collections}}}}}"#)).expect("schema")
 }
 
 const NO_RULES: &str = r#""rules":{"read":null,"create":null,"update":null,"delete":null}"#;

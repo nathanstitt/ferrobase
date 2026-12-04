@@ -8,16 +8,22 @@ import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'v
 import schema from '../../example/packages/notes/schema.ts'
 import { type Proxy, startProxy } from '../../e2e/proxy.ts'
 import { type AggregateGroup, type Connection, compileFilter, connect, type Expr, ferrobaseAggregate, FerrobaseError, RECONNECT_DELAYS_MS } from '../src/index.ts'
-import { and, core, eq, exists, gt, inList, isNull, lt, lte, ne, not, or, user } from '../src/schema.ts'
+import { and, collection, core, defineSchema, eq, exists, gt, gte, inList, isNull, lt, lte, ne, not, or, text, user } from '../src/schema.ts'
 import { type FakeSocket, fakeSockets, ready } from './fake-socket.ts'
 import kinds from './fixtures/kinds/schema.ts'
-import { note, waitFor } from './helpers.ts'
+import { note, testId, waitFor } from './helpers.ts'
 import { startServer, type TestServer } from './server.ts'
 
 /** A row without the virtual properties (`$key`, `$origin`, ...) that TanStack DB adds to each row that it gives out. */
 function plain(row: object | undefined): object | undefined {
     return row === undefined ? undefined : Object.fromEntries(Object.entries(row).filter(([name]) => !name.startsWith('$')))
 }
+
+// The user ids of the fixtures.
+const ALICE = testId('alice')
+const BOB = testId('bob')
+const CAROL = testId('carol')
+const DAVE = testId('dave')
 
 const isInvalid = (error: unknown) => error instanceof FerrobaseError && error.code === 'invalid_expression'
 const isUnsupported = (error: unknown) => error instanceof FerrobaseError && error.code === 'unsupported_expression'
@@ -27,17 +33,17 @@ describe('compileFilter', () => {
 
     it('gives the wire tree of each operator of the builder', () => {
         expect(compile((n) => eq(n.private, false))).toEqual({ eq: [{ field: 'private' }, { value: false }] })
-        expect(compile((n) => ne(n.owner, 'alice'))).toEqual({ ne: [{ field: 'owner' }, { value: 'alice' }] })
+        expect(compile((n) => ne(n.owner, ALICE))).toEqual({ ne: [{ field: 'owner' }, { value: ALICE }] })
         expect(compile((n) => lt(n.title, 'm'))).toEqual({ lt: [{ field: 'title' }, { value: 'm' }] })
         expect(compile((n) => lte(n.title, 'm'))).toEqual({ lte: [{ field: 'title' }, { value: 'm' }] })
         expect(compile((n) => gt(n.title, 'm'))).toEqual({ gt: [{ field: 'title' }, { value: 'm' }] })
         expect(compile((n) => isNull(n.title))).toEqual({ eq: [{ field: 'title' }, { value: null }] })
-        expect(compile((n) => inList(n.owner, ['alice', 'bob']))).toEqual({ in: [{ field: 'owner' }, [{ value: 'alice' }, { value: 'bob' }]] })
-        expect(compile((n) => eq(n.id, 'n1'))).toEqual({ eq: [{ field: 'id' }, { value: 'n1' }] })
-        expect(compile((n) => and(eq(n.private, false), or(eq(n.owner, 'alice'), not(ne(n.title, 'x')))))).toEqual({
+        expect(compile((n) => inList(n.owner, [ALICE, BOB]))).toEqual({ in: [{ field: 'owner' }, [{ value: ALICE }, { value: BOB }]] })
+        expect(compile((n) => eq(n.id, testId('n1')))).toEqual({ eq: [{ field: 'id' }, { value: testId('n1') }] })
+        expect(compile((n) => and(eq(n.private, false), or(eq(n.owner, ALICE), not(ne(n.title, 'x')))))).toEqual({
             and: [
                 { eq: [{ field: 'private' }, { value: false }] },
-                { or: [{ eq: [{ field: 'owner' }, { value: 'alice' }] }, { not: { ne: [{ field: 'title' }, { value: 'x' }] } }] },
+                { or: [{ eq: [{ field: 'owner' }, { value: ALICE }] }, { not: { ne: [{ field: 'title' }, { value: 'x' }] } }] },
             ],
         })
         expect(compile(() => and())).toEqual({ and: [] })
@@ -65,6 +71,24 @@ describe('compileFilter', () => {
         expect(() => compile((n) => exists(core.users, (u) => eq(u.id, n.owner)))).toThrow(/exists/)
     })
 
+    it('refuses a tree with no JSON form with unsupported_expression, and folds two literals', () => {
+        // The builder does not check field names; the JSON form of a filter has none that is not [a-z][a-z0-9_]*.
+        const odd = defineSchema({ odd: collection({ fields: { Title: text() } }) })
+        expect(() => compileFilter(odd.odd, (row) => eq(row.Title, 'x'))).toThrow(expect.toSatisfy(isUnsupported))
+        expect(() => compileFilter(odd.odd, (row) => eq(row.Title, 'x'))).toThrow(/no JSON form \(the tree is not valid\)/)
+        // A comparison of two literals folds, by the server's rules: true is an empty and, false an empty or.
+        expect(compile((n) => and(eq(n.private, false), eq(1, 1), gt(1, 2)))).toEqual({ and: [{ eq: [{ field: 'private' }, { value: false }] }, { and: [] }, { or: [] }] })
+        // An ordering with a null literal is false, as the live query's adapter folds it: with a second literal
+        // and with a field.
+        expect(compile(() => lt(null as never, 1))).toEqual({ or: [] })
+        expect(compile(() => gte(null as never, null as never))).toEqual({ or: [] })
+        expect(compile((n) => or(eq(n.private, false), gt(n.title, null as never), lte(null as never, n.title)))).toEqual({
+            or: [{ eq: [{ field: 'private' }, { value: false }] }, { or: [] }, { or: [] }],
+        })
+        // A null with eq and ne is "is null" and "is not null", not a fold.
+        expect(compile((n) => ne(n.title, null))).toEqual({ ne: [{ field: 'title' }, { value: null }] })
+    })
+
     it('refuses what the server refuses, with invalid_expression', () => {
         // An unknown field names the fields of the collection.
         expect(() => compile((n) => eq((n as unknown as { nope: never }).nope, 1))).toThrow(expect.toSatisfy(isInvalid))
@@ -72,17 +96,33 @@ describe('compileFilter', () => {
         // A json field is not comparable (the types refuse it too).
         expect(() => compileFilter(kinds.things, (t) => eq(t.data as never, 1))).toThrow(expect.toSatisfy(isInvalid))
         expect(() => compileFilter(kinds.things, (t) => eq(t.data as never, 1))).toThrow(/json field "data"/)
-        // An ordering operator on a bool, enum or relation field, or with null.
+        // An ordering operator on a bool, enum or relation field.
         expect(() => compile((n) => lt(n.private as never, 1))).toThrow(expect.toSatisfy(isInvalid))
         expect(() => compile((n) => lt(n.owner as never, 'a'))).toThrow(/relation field "owner"/)
-        expect(() => compile((n) => gt(n.title, null as never))).toThrow(/null/)
+        expect(() => compile((n) => lt(n.owner as never, null as never))).toThrow(/relation field "owner"/)
         // A tree that the builder did not make.
         expect(() => compile(() => ({ eq: [{ field: 'private' }, { value: false }] }) as never)).toThrow(expect.toSatisfy(isInvalid))
         // More than 256 nodes: the server's limit.
         expect(() => compile((n) => and(...Array.from({ length: 130 }, () => eq(n.private, false))))).toThrow(expect.toSatisfy(isInvalid))
         expect(() => compile((n) => and(...Array.from({ length: 85 }, () => eq(n.private, false))))).not.toThrow()
+        // A hole that a changed expression puts in a list of the tree is a part that is not an expression.
+        const holed = (make: (n: Parameters<Parameters<typeof compile>[0]>[0]) => ReturnType<typeof eq>, list: (expr: unknown) => unknown[]) => () =>
+            compile((n) => {
+                const expr = make(n)
+                delete list(expr)[0]
+                return expr
+            })
+        for (const where of [
+            holed((n) => and(eq(n.private, false), eq(n.title, 'a')), (expr) => (expr as { and: unknown[] }).and),
+            holed((n) => or(eq(n.private, false), eq(n.title, 'a')), (expr) => (expr as { or: unknown[] }).or),
+            holed((n) => inList(n.owner, [ALICE, BOB]), (expr) => (expr as { in: [unknown, unknown[]] }).in[1]),
+            holed((n) => eq(n.private, false), (expr) => (expr as { eq: unknown[] }).eq),
+        ]) {
+            expect(where).toThrow(expect.toSatisfy(isInvalid))
+            expect(where).toThrow(/the filter has a part that is not an expression/)
+        }
         // 100 literals in an inList are the most; the builder refuses 101.
-        expect(compile((n) => inList(n.owner, Array.from({ length: 100 }, (_, index) => `u${index}`)))).toMatchObject({ in: [{ field: 'owner' }, { length: 100 }] })
+        expect(compile((n) => inList(n.owner, Array.from({ length: 100 }, (_, index) => testId(`u${index}`))))).toMatchObject({ in: [{ field: 'owner' }, { length: 100 }] })
     })
 })
 
@@ -112,7 +152,7 @@ describe('ferrobaseAggregate on a fake socket', () => {
         const fakes = fakeSockets()
         const connection = connect({
             url: 'ws://fake/ws',
-            userId: 'alice',
+            userId: ALICE,
             webSocketFactory: fakes.factory,
             random: () => 0.5,
             now: () => Date.now(),
@@ -166,7 +206,7 @@ describe('ferrobaseAggregate on a fake socket', () => {
                 t: 'agg',
                 id: aggs(socket(0))[0]?.id,
                 collection: 'notes/notes',
-                where: { eq: [{ field: 'private' }, { value: false }] },
+                where: { private: { _eq: false } },
                 groupBy: ['owner'],
                 measures: [
                     { fn: 'count', as: 'notes' },
@@ -176,13 +216,13 @@ describe('ferrobaseAggregate on a fake socket', () => {
         ])
         expect(collection.status).toBe('loading')
         expect(collection.isReady()).toBe(false)
-        socket(0).receive({ t: 'aggSnapshot', agg: aggs(socket(0))[0]?.id, seq: 4, groups: [group(['alice'], { notes: 3, last: 'c' }), group(['bob'], { notes: 1, last: null })] })
+        socket(0).receive({ t: 'aggSnapshot', agg: aggs(socket(0))[0]?.id, seq: 4, groups: [group([ALICE], { notes: 3, last: 'c' }), group([BOB], { notes: 1, last: null })] })
         await preloaded
         expect(collection.status).toBe('ready')
         expect(collection.size).toBe(2)
         // A row is its key, its group fields and its measures, with the wire types.
-        expect(plain(collection.get('["alice"]'))).toEqual({ key: '["alice"]', owner: 'alice', notes: 3, last: 'c' })
-        expect(plain(collection.get('["bob"]'))).toEqual({ key: '["bob"]', owner: 'bob', notes: 1, last: null })
+        expect(plain(collection.get(`["${ALICE}"]`))).toEqual({ key: `["${ALICE}"]`, owner: ALICE, notes: 3, last: 'c' })
+        expect(plain(collection.get(`["${BOB}"]`))).toEqual({ key: `["${BOB}"]`, owner: BOB, notes: 1, last: null })
     })
 
     it('a snapshot with no group makes the collection ready with no row', async () => {
@@ -208,12 +248,12 @@ describe('ferrobaseAggregate on a fake socket', () => {
         expect(one).not.toHaveProperty('groupBy')
         expect(two?.groupBy).toEqual(['owner', 'private'])
         socket(0).receive({ t: 'aggSnapshot', agg: one?.id, seq: 1, groups: [group([], { all: 5 })] })
-        socket(0).receive({ t: 'aggSnapshot', agg: two?.id, seq: 1, groups: [group(['alice', false], { notes: 2 }), group(['alice', true], { notes: 1 })] })
+        socket(0).receive({ t: 'aggSnapshot', agg: two?.id, seq: 1, groups: [group([ALICE, false], { notes: 2 }), group([ALICE, true], { notes: 1 })] })
         await Promise.all(loads)
         expect(total.toArray.map(plain)).toEqual([{ key: '[]', all: 5 }])
         expect(grouped.toArray.map(plain)).toEqual([
-            { key: '["alice",false]', owner: 'alice', private: false, notes: 2 },
-            { key: '["alice",true]', owner: 'alice', private: true, notes: 1 },
+            { key: `["${ALICE}",false]`, owner: ALICE, private: false, notes: 2 },
+            { key: `["${ALICE}",true]`, owner: ALICE, private: true, notes: 1 },
         ])
     })
 
@@ -242,24 +282,24 @@ describe('ferrobaseAggregate on a fake socket', () => {
         const { socket, collection, batches, preloaded } = byOwner()
         await flush()
         const id = aggs(socket(0))[0]?.id
-        socket(0).receive({ t: 'aggSnapshot', agg: id, seq: 4, groups: [group(['alice'], { notes: 3, last: 'c' }), group(['bob'], { notes: 1, last: 'x' })] })
+        socket(0).receive({ t: 'aggSnapshot', agg: id, seq: 4, groups: [group([ALICE], { notes: 3, last: 'c' }), group([BOB], { notes: 1, last: 'x' })] })
         await preloaded
         batches.length = 0
-        socket(0).receive({ t: 'aggChange', agg: id, seq: 5, upserts: [group(['carol'], { notes: 1, last: 'm' }), group(['alice'], { notes: 4, last: 'd' })], deletes: [['bob'], ['zed']] })
+        socket(0).receive({ t: 'aggChange', agg: id, seq: 5, upserts: [group([CAROL], { notes: 1, last: 'm' }), group([ALICE], { notes: 4, last: 'd' })], deletes: [[BOB], [testId('zed')]] })
         await flush()
         expect(batches).toHaveLength(1)
         expect([...(batches[0]?.changes ?? [])].sort((a, b) => a.key.localeCompare(b.key))).toEqual([
-            { type: 'update', key: '["alice"]' },
-            { type: 'delete', key: '["bob"]' },
-            { type: 'insert', key: '["carol"]' },
+            { type: 'update', key: `["${ALICE}"]` },
+            { type: 'delete', key: `["${BOB}"]` },
+            { type: 'insert', key: `["${CAROL}"]` },
         ])
         expect(collection.toArray.map((row) => [row.key, row.notes, row.last])).toEqual([
-            ['["alice"]', 4, 'd'],
-            ['["carol"]', 1, 'm'],
+            [`["${ALICE}"]`, 4, 'd'],
+            [`["${CAROL}"]`, 1, 'm'],
         ])
         // An upsert that changes nothing is no change event.
         batches.length = 0
-        socket(0).receive({ t: 'aggChange', agg: id, seq: 6, upserts: [group(['alice'], { notes: 4, last: 'd' })], deletes: [] })
+        socket(0).receive({ t: 'aggChange', agg: id, seq: 6, upserts: [group([ALICE], { notes: 4, last: 'd' })], deletes: [] })
         await flush()
         expect(batches).toEqual([])
     })
@@ -271,7 +311,7 @@ describe('ferrobaseAggregate on a fake socket', () => {
             t: 'aggSnapshot',
             agg: aggs(socket(0))[0]?.id,
             seq: 4,
-            groups: [group(['alice'], { notes: 3, last: 'c' }), group(['bob'], { notes: 1, last: 'x' }), group(['carol'], { notes: 2, last: 'q' })],
+            groups: [group([ALICE], { notes: 3, last: 'c' }), group([BOB], { notes: 1, last: 'x' }), group([CAROL], { notes: 2, last: 'q' })],
         })
         await preloaded
         expect(collection.size).toBe(3)
@@ -298,20 +338,20 @@ describe('ferrobaseAggregate on a fake socket', () => {
             t: 'aggSnapshot',
             agg: again[0]?.id,
             seq: 9,
-            groups: [group(['alice'], { notes: 3, last: 'c' }), group(['bob'], { notes: 5, last: 'x' }), group(['dave'], { notes: 1, last: 'z' })],
+            groups: [group([ALICE], { notes: 3, last: 'c' }), group([BOB], { notes: 5, last: 'x' }), group([DAVE], { notes: 1, last: 'z' })],
         })
         await flush()
         expect(batches).toHaveLength(1)
         expect([...(batches[0]?.changes ?? [])].sort((a, b) => a.key.localeCompare(b.key))).toEqual([
-            { type: 'update', key: '["bob"]' },
-            { type: 'delete', key: '["carol"]' },
-            { type: 'insert', key: '["dave"]' },
+            { type: 'update', key: `["${BOB}"]` },
+            { type: 'delete', key: `["${CAROL}"]` },
+            { type: 'insert', key: `["${DAVE}"]` },
         ])
         expect(batches.every((batch) => batch.size > 0)).toBe(true)
         expect(collection.toArray.map((row) => [row.key, row.notes])).toEqual([
-            ['["alice"]', 3],
-            ['["bob"]', 5],
-            ['["dave"]', 1],
+            [`["${ALICE}"]`, 3],
+            [`["${BOB}"]`, 5],
+            [`["${DAVE}"]`, 1],
         ])
         expect(collection.status).toBe('ready')
         expect(reports).toEqual([])
@@ -320,7 +360,7 @@ describe('ferrobaseAggregate on a fake socket', () => {
     it('a reconnect with an identical snapshot changes nothing; a new session (resumed false) is the same', async () => {
         const { socket, collection, batches, preloaded } = byOwner()
         await flush()
-        const groups = [group(['alice'], { notes: 3, last: 'c' })]
+        const groups = [group([ALICE], { notes: 3, last: 'c' })]
         socket(0).receive({ t: 'aggSnapshot', agg: aggs(socket(0))[0]?.id, seq: 4, groups })
         await preloaded
         batches.length = 0
@@ -338,16 +378,16 @@ describe('ferrobaseAggregate on a fake socket', () => {
     it('insert, update and delete throw the missing-handler errors of TanStack DB', async () => {
         const { socket, collection, preloaded } = byOwner()
         await flush()
-        socket(0).receive({ t: 'aggSnapshot', agg: aggs(socket(0))[0]?.id, seq: 4, groups: [group(['alice'], { notes: 3, last: 'c' })] })
+        socket(0).receive({ t: 'aggSnapshot', agg: aggs(socket(0))[0]?.id, seq: 4, groups: [group([ALICE], { notes: 3, last: 'c' })] })
         await preloaded
-        expect(() => collection.insert({ key: '["x"]', owner: 'x', notes: 1, last: null })).toThrow(MissingInsertHandlerError)
+        expect(() => collection.insert({ key: `["${testId('x')}"]`, owner: testId('x'), notes: 1, last: null })).toThrow(MissingInsertHandlerError)
         expect(() =>
-            collection.update('["alice"]', (draft) => {
+            collection.update(`["${ALICE}"]`, (draft) => {
                 draft.notes = 9
             })
         ).toThrow(MissingUpdateHandlerError)
-        expect(() => collection.delete('["alice"]')).toThrow(MissingDeleteHandlerError)
-        expect(collection.get('["alice"]')).toMatchObject({ notes: 3 })
+        expect(() => collection.delete(`["${ALICE}"]`)).toThrow(MissingDeleteHandlerError)
+        expect(collection.get(`["${ALICE}"]`)).toMatchObject({ notes: 3 })
         expect(socket(0).frames().some((frame) => frame.t === 'write')).toBe(false)
     })
 
@@ -371,7 +411,7 @@ describe('ferrobaseAggregate on a fake socket', () => {
         const { socket, collection, preloaded } = byOwner()
         await flush()
         const id = aggs(socket(0))[0]?.id
-        socket(0).receive({ t: 'aggSnapshot', agg: id, seq: 4, groups: [group(['alice'], { notes: 3, last: 'c' })] })
+        socket(0).receive({ t: 'aggSnapshot', agg: id, seq: 4, groups: [group([ALICE], { notes: 3, last: 'c' })] })
         await preloaded
         socket(0).receive({ t: 'error', code: 'too_many_groups', message: 'more than 1000 groups', id })
         await flush()
@@ -400,7 +440,7 @@ describe('ferrobaseAggregate on a fake socket', () => {
         const { socket, collection, preloaded } = byOwner()
         await flush()
         const first = aggs(socket(0))[0]?.id
-        socket(0).receive({ t: 'aggSnapshot', agg: first, seq: 4, groups: [group(['alice'], { notes: 3, last: 'c' })] })
+        socket(0).receive({ t: 'aggSnapshot', agg: first, seq: 4, groups: [group([ALICE], { notes: 3, last: 'c' })] })
         await preloaded
         socket(0).receive({ t: 'error', code: 'aggregate_overflow', message: 'sum of "total" is too large', id: first })
         await flush()
@@ -412,15 +452,15 @@ describe('ferrobaseAggregate on a fake socket', () => {
         const sent = aggs(socket(0))
         expect(sent).toHaveLength(2)
         expect(sent[1]?.id).not.toBe(first)
-        socket(0).receive({ t: 'aggSnapshot', agg: sent[1]?.id, seq: 9, groups: [group(['bob'], { notes: 1, last: 'x' })] })
+        socket(0).receive({ t: 'aggSnapshot', agg: sent[1]?.id, seq: 9, groups: [group([BOB], { notes: 1, last: 'x' })] })
         await again
         expect(collection.status).toBe('ready')
-        expect(collection.toArray.map(plain)).toEqual([{ key: '["bob"]', owner: 'bob', notes: 1, last: 'x' }])
+        expect(collection.toArray.map(plain)).toEqual([{ key: `["${BOB}"]`, owner: BOB, notes: 1, last: 'x' }])
         expect(collection.health.failureReason).toBeNull()
         // The new aggregate is live: a change applies.
-        socket(0).receive({ t: 'aggChange', agg: sent[1]?.id, seq: 10, upserts: [group(['bob'], { notes: 2, last: 'y' })], deletes: [] })
+        socket(0).receive({ t: 'aggChange', agg: sent[1]?.id, seq: 10, upserts: [group([BOB], { notes: 2, last: 'y' })], deletes: [] })
         await flush()
-        expect(collection.toArray.map(plain)).toEqual([{ key: '["bob"]', owner: 'bob', notes: 2, last: 'y' }])
+        expect(collection.toArray.map(plain)).toEqual([{ key: `["${BOB}"]`, owner: BOB, notes: 2, last: 'y' }])
     })
 
     it('an aggregate collection on a closed connection fails at once with offline, not loading for ever', async () => {
@@ -455,14 +495,14 @@ describe('ferrobaseAggregate on a fake socket', () => {
         const { socket, collection, batches, preloaded } = byOwner()
         await flush()
         const id = aggs(socket(0))[0]?.id
-        socket(0).receive({ t: 'aggSnapshot', agg: id, seq: 4, groups: [group(['alice'], { notes: 3, last: 'c' })] })
+        socket(0).receive({ t: 'aggSnapshot', agg: id, seq: 4, groups: [group([ALICE], { notes: 3, last: 'c' })] })
         await preloaded
         await collection.cleanup()
         expect(unsubs(socket(0))).toEqual([{ t: 'unsub', id }])
         expect(collection.size).toBe(0)
         batches.length = 0
-        socket(0).receive({ t: 'aggChange', agg: id, seq: 5, upserts: [group(['bob'], { notes: 1, last: 'x' })], deletes: [] })
-        socket(0).receive({ t: 'aggSnapshot', agg: id, seq: 6, groups: [group(['bob'], { notes: 1, last: 'x' })] })
+        socket(0).receive({ t: 'aggChange', agg: id, seq: 5, upserts: [group([BOB], { notes: 1, last: 'x' })], deletes: [] })
+        socket(0).receive({ t: 'aggSnapshot', agg: id, seq: 6, groups: [group([BOB], { notes: 1, last: 'x' })] })
         await flush()
         expect(collection.size).toBe(0)
         expect(batches).toEqual([])
@@ -630,12 +670,13 @@ describe('ferrobaseAggregate store writes', () => {
         }
     }
 
-    const group = (owner: string, notes: number): AggregateGroup => ({ key: [owner], values: { notes } })
+    // The group of the user named `owner`: its key is `testId(owner)`.
+    const group = (owner: string, notes: number): AggregateGroup => ({ key: [testId(owner)], values: { notes } })
 
     it('the first snapshot is one transaction, and the collection is ready after its commit', () => {
         const { given, calls } = start()
         given().onSnapshot([group('alice', 1), group('bob', 2)])
-        expect(calls).toEqual(['begin', 'insert ["alice"]', 'insert ["bob"]', 'commit', 'ready'])
+        expect(calls).toEqual(['begin', `insert ["${ALICE}"]`, `insert ["${BOB}"]`, 'commit', 'ready'])
     })
 
     it('an empty first snapshot makes the collection ready with no transaction', () => {
@@ -649,7 +690,7 @@ describe('ferrobaseAggregate store writes', () => {
         given().onSnapshot([group('alice', 1), group('bob', 2), group('carol', 3)])
         calls.length = 0
         given().onSnapshot([group('alice', 1), group('bob', 5), group('dave', 1)])
-        expect(calls).toEqual(['begin', 'delete ["carol"]', 'update ["bob"]', 'insert ["dave"]', 'commit'])
+        expect(calls).toEqual(['begin', `delete ["${CAROL}"]`, `update ["${BOB}"]`, `insert ["${DAVE}"]`, 'commit'])
         calls.length = 0
         given().onSnapshot([group('alice', 1), group('bob', 5), group('dave', 1)])
         expect(calls).toEqual([])
@@ -659,8 +700,8 @@ describe('ferrobaseAggregate store writes', () => {
         const { given, calls } = start()
         given().onSnapshot([group('alice', 1), group('bob', 2)])
         calls.length = 0
-        given().onChange([group('bob', 2), group('carol', 1)], [['alice'], ['nobody']])
-        expect(calls).toEqual(['begin', 'delete ["alice"]', 'insert ["carol"]', 'commit'])
+        given().onChange([group('bob', 2), group('carol', 1)], [[ALICE], [testId('nobody')]])
+        expect(calls).toEqual(['begin', `delete ["${ALICE}"]`, `insert ["${CAROL}"]`, 'commit'])
     })
 
     it('a store that throws leaves the held groups as they were, so the next frame writes them again', () => {
@@ -708,16 +749,16 @@ describe('ferrobaseAggregate store writes', () => {
         calls.length = 0
         refuseOnce()
         // The error goes to the connection, which reports it once (handler_failed).
-        expect(() => given().onChange([group('carol', 1)], [['alice']])).toThrow('store refused once')
+        expect(() => given().onChange([group('carol', 1)], [[ALICE]])).toThrow('store refused once')
         expect([ended(), started()]).toEqual([1, 2])
         // The server's base had alice gone and carol in; the store has neither change. The fresh snapshot brings it there.
         given().onSnapshot([group('bob', 2), group('carol', 1)])
-        expect(calls).toEqual(['begin', 'commit', 'begin', 'delete ["alice"]', 'insert ["carol"]', 'commit'])
+        expect(calls).toEqual(['begin', 'commit', 'begin', `delete ["${ALICE}"]`, `insert ["${CAROL}"]`, 'commit'])
         expect(reported()).toBeNull()
         // The new aggregate is live: a change applies on the fresh base.
         calls.length = 0
         given().onChange([group('bob', 3)], [])
-        expect(calls).toEqual(['begin', 'update ["bob"]', 'commit'])
+        expect(calls).toEqual(['begin', `update ["${BOB}"]`, 'commit'])
         expect([ended(), started()]).toEqual([1, 2])
     })
 
@@ -765,11 +806,11 @@ describe('ferrobaseAggregate store writes', () => {
             invalidateLoadedSubsets: () => {},
         }
         config.sync.sync(params as unknown as Parameters<typeof config.sync.sync>[0])
-        handlers?.onSnapshot([{ key: ['alice'], values: { notes: 1 } }])
+        handlers?.onSnapshot([{ key: [ALICE], values: { notes: 1 } }])
         refuse = true
         // What the handler throws, the connection reports; count it as a report too.
         try {
-            handlers?.onChange([{ key: ['bob'], values: { notes: 1 } }], [])
+            handlers?.onChange([{ key: [BOB], values: { notes: 1 } }], [])
         } catch (error) {
             reports.push(error)
         }
@@ -810,14 +851,16 @@ describe('ferrobaseAggregate against the real server', () => {
         await server.stop()
     })
 
-    function open(userId: string, url = server.wsUrl, factory?: (url: string) => WebSocket): Connection {
-        const connection = connect({ url, userId, webSocketFactory: factory, onProtocolError: (error) => reports.push(error) })
+    // A connection of the user named `name`: its user id is `testId(name)`.
+    function open(name: string, url = server.wsUrl, factory?: (url: string) => WebSocket): Connection {
+        const connection = connect({ url, userId: testId(name), webSocketFactory: factory, onProtocolError: (error) => reports.push(error) })
         connections.push(connection)
         return connection
     }
 
-    const insertNote = (id: string, owner: string, extra: Record<string, boolean | string> = {}) =>
-        [{ op: 'insert' as const, collection: 'notes/notes', row: note(id, owner, extra) }]
+    // An insert of the note named `name` of the user named `owner` (see `note`).
+    const insertNote = (name: string, owner: string, extra: Record<string, boolean | string> = {}) =>
+        [{ op: 'insert' as const, collection: 'notes/notes', row: note(name, owner, extra) }]
 
     it('shows the count of public notes and follows the writes of another connection: an insert, a change of the filter, a delete', async () => {
         const alice = open('alice')
@@ -834,11 +877,24 @@ describe('ferrobaseAggregate against the real server', () => {
         await bob.write(insertNote('n2', 'bob', { private: true }))
         await bob.write(insertNote('n3', 'bob'))
         await waitFor(() => notes() === 2, 'the count to be 2')
-        await bob.write([{ op: 'update', collection: 'notes/notes', id: 'n1', set: { private: true } }])
+        await bob.write([{ op: 'update', collection: 'notes/notes', id: testId('n1'), set: { private: true } }])
         await waitFor(() => notes() === 1, 'the count to go back to 1')
-        await bob.write([{ op: 'delete', collection: 'notes/notes', id: 'n3' }])
+        await bob.write([{ op: 'delete', collection: 'notes/notes', id: testId('n3') }])
         await waitFor(() => notes() === 0, 'the count to go back to 0')
         expect(publicCount.size).toBe(1)
+    })
+
+    it('a where with a comparison of two literals folds: true counts the rows of the other condition, false counts none', async () => {
+        const alice = open('alice')
+        await alice.write([...insertNote('n1', 'alice'), ...insertNote('n2', 'alice', { private: true }), ...insertNote('n3', 'alice')])
+        const counted = (where: Parameters<typeof compileFilter<typeof schema.notes>>[1]) =>
+            createCollection(ferrobaseAggregate({ connection: alice, package: 'notes', collection: schema.notes, where, measures: [{ fn: 'count', as: 'notes' }] }))
+        const withTrue = counted((n) => and(eq(n.private, false), eq(true, true)))
+        const withFalse = counted((n) => and(eq(n.private, false), eq(true, false)))
+        await withTrue.preload()
+        await withFalse.preload()
+        expect(withTrue.toArray.map(plain)).toEqual([{ key: '[]', notes: 2 }])
+        expect(withFalse.toArray.map(plain)).toEqual([{ key: '[]', notes: 0 }])
     })
 
     it('groups by owner with a count and the last title: a group appears, changes, and leaves with its last row', async () => {
@@ -859,17 +915,17 @@ describe('ferrobaseAggregate against the real server', () => {
         await byOwner.preload()
         expect(byOwner.size).toBe(0)
         await bob.write([...insertNote('n1', 'bob', { title: 'b' }), ...insertNote('n2', 'bob', { title: 'd' })])
-        await waitFor(() => byOwner.get('["bob"]')?.notes === 2, 'the group of bob')
-        expect(plain(byOwner.get('["bob"]'))).toEqual({ key: '["bob"]', owner: 'bob', notes: 2, last: 'd' })
+        await waitFor(() => byOwner.get(`["${BOB}"]`)?.notes === 2, 'the group of bob')
+        expect(plain(byOwner.get(`["${BOB}"]`))).toEqual({ key: `["${BOB}"]`, owner: BOB, notes: 2, last: 'd' })
         await alice.write(insertNote('a1', 'alice', { title: 'a' }))
         await waitFor(() => byOwner.size === 2, 'the group of alice')
-        await bob.write([{ op: 'delete', collection: 'notes/notes', id: 'n2' }])
-        await waitFor(() => byOwner.get('["bob"]')?.last === 'b', 'the last title of bob to fall back')
-        await bob.write([{ op: 'delete', collection: 'notes/notes', id: 'n1' }])
+        await bob.write([{ op: 'delete', collection: 'notes/notes', id: testId('n2') }])
+        await waitFor(() => byOwner.get(`["${BOB}"]`)?.last === 'b', 'the last title of bob to fall back')
+        await bob.write([{ op: 'delete', collection: 'notes/notes', id: testId('n1') }])
         await waitFor(() => byOwner.size === 1, 'the group of bob to leave')
-        expect(byOwner.toArray.map((row) => row.key)).toEqual(['["alice"]'])
+        expect(byOwner.toArray.map((row) => row.key)).toEqual([`["${ALICE}"]`])
         // An insert into an aggregate collection throws.
-        expect(() => byOwner.insert({ key: '["x"]', owner: 'x', notes: 1, last: null })).toThrow(MissingInsertHandlerError)
+        expect(() => byOwner.insert({ key: `["${testId('x')}"]`, owner: testId('x'), notes: 1, last: null })).toThrow(MissingInsertHandlerError)
     })
 
     it('the server refuses what the types cannot see: a sum of text is invalid_aggregate, and a field with a read rule too', async () => {
@@ -895,10 +951,10 @@ describe('ferrobaseAggregate against the real server', () => {
             ferrobaseAggregate({ connection: alice, package: 'kinds', collection: kinds.things, measures: [{ fn: 'sum', field: 'count', as: 'total' }] })
         )
         const half = 2 ** 52
-        await alice.write([{ op: 'insert', collection: 'kinds/things', row: { id: 't1', title: 'a', owner: 'alice', count: half } }])
+        await alice.write([{ op: 'insert', collection: 'kinds/things', row: { id: testId('t1'), title: 'a', owner: ALICE, count: half } }])
         await sum.preload()
         expect(sum.get('[]')?.total).toBe(half)
-        await alice.write([{ op: 'insert', collection: 'kinds/things', row: { id: 't2', title: 'b', owner: 'alice', count: half } }])
+        await alice.write([{ op: 'insert', collection: 'kinds/things', row: { id: testId('t2'), title: 'b', owner: ALICE, count: half } }])
         await waitFor(() => sum.health.failureReason !== null, 'the failure of the aggregate')
         expect(sum.health.failureReason).toMatchObject({ code: 'aggregate_overflow' })
         expect(sum.status).toBe('ready')
@@ -941,7 +997,7 @@ describe('ferrobaseAggregate against the real server', () => {
         const alice = open('alice', `ws://127.0.0.1:${proxy.port}/ws`, recording)
         const byOwner = createCollection(ferrobaseAggregate({ connection: alice, package: 'notes', collection: schema.notes, groupBy: ['owner'], measures: [{ fn: 'count', as: 'notes' }] }))
         await byOwner.preload()
-        expect(byOwner.get('["bob"]')?.notes).toBe(3)
+        expect(byOwner.get(`["${BOB}"]`)?.notes).toBe(3)
         const sizes: number[] = []
         byOwner.subscribeChanges(() => sizes.push(byOwner.size))
 
@@ -950,12 +1006,12 @@ describe('ferrobaseAggregate against the real server', () => {
         await waitFor(() => alice.status() !== 'open', 'alice to lose her socket')
         // The groups stay while the socket is down.
         expect(byOwner.size).toBe(1)
-        await bob.write([{ op: 'delete', collection: 'notes/notes', id: 'n1' }, ...insertNote('n4', 'bob')])
+        await bob.write([{ op: 'delete', collection: 'notes/notes', id: testId('n1') }, ...insertNote('n4', 'bob')])
         await bob.write(insertNote('n5', 'bob'))
         await open('alice').write(insertNote('a1', 'alice'))
         proxy.release()
 
-        await waitFor(() => byOwner.get('["bob"]')?.notes === 4 && byOwner.get('["alice"]')?.notes === 1, 'the groups after the reconnect')
+        await waitFor(() => byOwner.get(`["${BOB}"]`)?.notes === 4 && byOwner.get(`["${ALICE}"]`)?.notes === 1, 'the groups after the reconnect')
         expect(sent).toHaveLength(2)
         const again = sent[1]?.filter((frame) => frame.t === 'agg')
         expect(again).toHaveLength(1)

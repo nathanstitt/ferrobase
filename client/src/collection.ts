@@ -49,11 +49,14 @@
 //    lt lte and or not`, `isNull(field)` and `isUndefined(field)` as `eq(field, null)` (core's cursor
 //    uses both, utils/cursor.ts; a hidden field is absent from the client's row and null to the
 //    server), and `inArray(field, [...])`, which is `Func { name: 'in', args: [PropRef,
-//    Value] }` with the array as the Value's `value` (functions.ts, `inArray`, line 325). Every other
-//    function, a comparison operand that is not a field or a literal, a nested path, a literal that
-//    is not a string, number, boolean or null, and an `inArray` with more than 100 values or with a
-//    list that is not a literal array fail with a FerrobaseError (code `unsupported_expression`) that
-//    names it. A dropped part would show wrong rows, because the filter narrows what the server sends.
+//    Value] }` with the array as the Value's `value` (functions.ts, `inArray`, line 325). `not` of
+//    an `eq` with null becomes `ne` (`{ f: { _is_null: false } }` in the frame). Every other
+//    function, a comparison operand that is not a field or a literal, a nested path, a field name
+//    that is not `[a-z][a-z0-9_]*`, a literal that is not a string, a finite number, a boolean or
+//    null, and an `inArray` with more than 100 values or with a list that is not a literal array fail
+//    with a FerrobaseError (code `unsupported_expression`) that names it: the JSON form of a filter
+//    (spec section 5) has none of them. A comparison of two literals and an ordering with null need no
+//    row: they fold by the rules of the server (fold.ts) to `and` of none (true) or `or` of none (false). A dropped part would show wrong rows, because the filter narrows what the server sends.
 //
 // 6. How does an ordered and limited load become a window? (spec section 6, "The adapter"; the real
 //    loads are recorded in tests/facts.test.ts, facts B to E.)
@@ -75,6 +78,7 @@ import { BasicIndex, type CollectionConfig, type IR, type LoadSubsetOptions } fr
 import type { Connection, ExpandedChange, SubscriptionHandlers, SubscriptionQuery, WindowEnd } from './connection.ts'
 import { CoveredLoads } from './cover.ts'
 import { Expansion, expandNodes } from './expand.ts'
+import { compareAsServer, equalAsServer, foldComparison } from './fold.ts'
 import { type ExpandedNode, type Expr, FerrobaseError, type OrderTerm, type Row, type Scalar, type UntilValue, type WriteOp } from './protocol.ts'
 import { registryOf } from './registry.ts'
 import type { CollectionHandle, CompiledCollection, ExpandPath, InferInsert, InferRow } from './schema.ts'
@@ -99,14 +103,31 @@ function isComparison(name: string): name is Comparison {
     return (COMPARISONS as readonly string[]).includes(name)
 }
 
+// A literal that JSON carries as it is: NaN and the infinities have no JSON form.
 function isScalar(value: unknown): value is Scalar {
-    return value === null || ['string', 'number', 'boolean'].includes(typeof value)
+    return value === null || typeof value === 'string' || typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))
+}
+
+/** The names that a field can have (the server's rule): the JSON form of a filter has no other. */
+const FIELD_NAME = /^[a-z][a-z0-9_]*$/
+
+const ORDERINGS: readonly string[] = ['gt', 'gte', 'lt', 'lte']
+
+/** `eq(a, b)` with a null literal on one side as `ne(a, b)`: `not(isNull(f))` is "f is not null", `{ f: { _is_null: false } }`. */
+function notOf(inner: Expr): Expr {
+    if ('eq' in inner && inner.eq.some((side) => 'value' in side && side.value === null)) {
+        return { ne: inner.eq }
+    }
+    return { not: inner }
 }
 
 function translateOperand(node: Expression, operator: string): Expr {
     if (node.type === 'ref') {
         if (node.path.length !== 1 || node.path[0] === undefined) {
             throw unsupported(`the nested path "${node.path.join('.')}"`)
+        }
+        if (!FIELD_NAME.test(node.path[0])) {
+            throw unsupported(`the field "${node.path[0]}", which is not a name of a field`)
         }
         return { field: node.path[0] }
     }
@@ -156,7 +177,17 @@ function translateNode(node: Expression): Expr {
         if (node.args.length !== 2 || !first || !second) {
             throw unsupported(`${node.name} with ${node.args.length} arguments`)
         }
-        return { [node.name]: [translateOperand(first, node.name), translateOperand(second, node.name)] } as Expr
+        const a = translateOperand(first, node.name)
+        const b = translateOperand(second, node.name)
+        // The JSON form has no comparison of two literals and no ordering with null. Neither needs a row, so each folds
+        // by the rules of the server: true is an `and` of none, false an `or` of none (an ordering with null is false).
+        if ('value' in a && 'value' in b) {
+            return foldComparison(node.name, a.value, b.value) ? { and: [] } : { or: [] }
+        }
+        if (ORDERINGS.includes(node.name) && (('value' in a && a.value === null) || ('value' in b && b.value === null))) {
+            return { or: [] }
+        }
+        return { [node.name]: [a, b] } as Expr
     }
     switch (node.name) {
         case 'and':
@@ -167,7 +198,7 @@ function translateNode(node: Expression): Expr {
             if (node.args.length !== 1 || !first) {
                 throw unsupported(`not with ${node.args.length} arguments`)
             }
-            return { not: translateNode(first) }
+            return notOf(translateNode(first))
         case 'in':
             return translateIn(node.args)
         case 'isNull':
@@ -292,12 +323,18 @@ function operandValue(node: Expr, row: Readonly<Record<string, Scalar>>): Scalar
     return undefined
 }
 
-// The order of two values of one kind; null when either is null or the kinds differ.
-function compareScalars(a: Scalar | undefined, b: Scalar | undefined): number | null {
-    if (a === null || a === undefined || b === null || b === undefined || typeof a !== typeof b) {
-        return null
-    }
-    return a === b ? 0 : a < b ? -1 : 1
+// `eq` of two operands for `holds`, by the server's `equal`: null equals null, and a comparison with one null is false.
+function equalOperands(left: Expr, right: Expr, row: Readonly<Record<string, Scalar>>): boolean {
+    const a = operandValue(left, row)
+    const b = operandValue(right, row)
+    return a !== undefined && b !== undefined && equalAsServer(a, b)
+}
+
+// The order of two operands for `holds`, by the server's `compare`: null when either is null or the kinds differ.
+function compareOperands(left: Expr, right: Expr, row: Readonly<Record<string, Scalar>>): number | null {
+    const a = operandValue(left, row)
+    const b = operandValue(right, row)
+    return a === undefined || b === undefined ? null : compareAsServer(a, b)
 }
 
 const ORDER_TESTS = {
@@ -309,21 +346,22 @@ const ORDER_TESTS = {
 
 /**
  * Evaluates a translated filter for a row of a few fields, as the server does: a comparison with null
- * is false, and `eq` with null is "is null". It is only for the window ranges and the cursors that the
- * adapter makes (comparisons of one field with literals); any other node is false.
+ * is false, `eq` with null is "is null", `ne` is not `eq`, and `in` is `eq` with one of its literals. It is
+ * for the window ranges and the cursors that the adapter makes, and it takes each node that `translateWhere`
+ * makes. It orders and compares with the server's rules (fold.ts): text by the bytes of UTF-8, and a boolean as
+ * the number 0 or 1. A node of another kind (`user`, which a filter never has) is false.
  */
-function holds(node: Expr, row: Readonly<Record<string, Scalar>>): boolean {
+export function holds(node: Expr, row: Readonly<Record<string, Scalar>>): boolean {
     if ('and' in node) return node.and.every((part) => holds(part, row))
     if ('or' in node) return node.or.some((part) => holds(part, row))
     if ('not' in node) return !holds(node.not, row)
-    if ('eq' in node) {
-        const [a, b] = node.eq.map((operand) => operandValue(operand, row))
-        return a === null || b === null ? a === b : compareScalars(a, b) === 0
-    }
+    if ('eq' in node) return equalOperands(node.eq[0], node.eq[1], row)
+    if ('ne' in node) return !equalOperands(node.ne[0], node.ne[1], row)
+    if ('in' in node) return node.in[1].some((literal) => equalOperands(node.in[0], literal, row))
     for (const name of ['lt', 'lte', 'gt', 'gte'] as const) {
         if (name in node) {
             const operands = (node as Record<typeof name, [Expr, Expr]>)[name]
-            const order = compareScalars(operandValue(operands[0], row), operandValue(operands[1], row))
+            const order = compareOperands(operands[0], operands[1], row)
             return order !== null && ORDER_TESTS[name](order)
         }
     }

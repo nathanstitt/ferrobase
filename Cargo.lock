@@ -928,6 +928,7 @@ dependencies = [
 name = "ferrobase-data"
 version = "0.0.1"
 dependencies = [
+ "ferrobase-data",
  "getrandom 0.3.4",
  "proptest",
  "rusqlite",

@@ -4,7 +4,7 @@ mod common;
 use std::path::Path;
 
 use common::{example_copy, ferrobase, start_app};
-use ferrobase_sync::test_support::Client;
+use ferrobase_sync::test_support::{Client, test_id};
 use serde_json::{Value, json};
 
 fn text(path: &Path) -> &str {
@@ -20,7 +20,7 @@ fn stored_id(data: &Path) -> String {
 
 /// Connects as `alice`, resuming `resume`, and returns the `session` and `resumed` of `ready`.
 async fn session_of(port: u16, resume: Option<&str>) -> (String, bool) {
-    let (_client, ready) = Client::connect_resuming(port, "alice", resume).await;
+    let (_client, ready) = Client::connect_resuming(port, &test_id("alice"), resume).await;
     (ready["session"].as_str().unwrap().to_string(), ready["resumed"].as_bool().unwrap())
 }
 

@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { expect, test } from '@playwright/test'
+import { testId } from './test-id'
 
 // `ferrobase build --out <dir>` and then `ferrobase serve --prebuilt <dir>`: the page loads with no console
 // error, a hashed asset is immutable and the document is no-cache. (`serve` still reads --app for the schema
@@ -26,7 +27,7 @@ test.beforeAll(async () => {
     const example = join(root, 'example')
     const web = join(work, 'web')
     execFileSync(binary, ['build', '--app', example, '--out', web], { env, stdio: 'pipe' })
-    const args = ['serve', '--app', example, '--data', join(work, 'data'), '--port', String(port), '--insecure-dev-auth', '--dev-user', 'alice', '--dev-user', 'bob', '--prebuilt', web]
+    const args = ['serve', '--app', example, '--data', join(work, 'data'), '--port', String(port), '--insecure-dev-auth', '--dev-user', testId('alice'), '--dev-user', testId('bob'), '--prebuilt', web]
     server = spawn(binary, args, { env, stdio: ['ignore', 'pipe', 'pipe'] })
     // The log goes to the error message if the server stops before it listens.
     let log = ''
@@ -60,7 +61,7 @@ test('a prebuilt directory loads with no console error, immutable assets and a n
         if (response.status() >= 400) errors.push(`${path}: ${response.status()}`)
         cache[path] = response.headers()['cache-control'] ?? ''
     })
-    const document = await page.goto(`${base}/?user=alice`)
+    const document = await page.goto(`${base}/?user=${testId('alice')}`)
     expect(document?.headers()['cache-control']).toBe('no-cache')
     expect(document?.headers()['x-content-type-options']).toBe('nosniff')
     await expect(page.getByTestId('notes-count')).toBeVisible()

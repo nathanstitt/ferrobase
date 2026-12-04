@@ -59,10 +59,10 @@ async fn the_fixture_schema_bundles_and_evaluates_to_its_compiled_json() {
     assert_eq!(
         json,
         concat!(
-            r#"{"formatVersion":2,"collections":{"notes":{"fields":{"#,
+            r#"{"formatVersion":3,"collections":{"notes":{"fields":{"#,
             r#""title":{"type":"text","required":true},"private":{"type":"bool","required":false,"default":false},"owner":{"type":"text","required":true}},"#,
-            r#""indexes":[],"rules":{"read":{"or":[{"eq":[{"field":"private"},{"value":false}]},{"eq":[{"field":"owner"},{"user":"id"}]}]},"#,
-            r#""create":{"eq":[{"field":"owner"},{"user":"id"}]},"update":null,"delete":null}}}}"#
+            r#""indexes":[],"rules":{"read":{"_or":[{"private":{"_eq":false}},{"owner":{"_eq":{"_user":"id"}}}]},"#,
+            r#""create":{"owner":{"_eq":{"_user":"id"}}},"update":null,"delete":null}}}}"#
         )
     );
 }
@@ -220,7 +220,7 @@ async fn thirty_collections_evaluate_to_the_same_bytes_in_insertion_order() {
 /// The example's compiled schema: `owner` is a relation to the core `users` since data core 1a, Task 9; `authors`
 /// and `notes.author` since sync 2b-2, Task 10 (a `unique` field compiles to a unique index).
 const EXAMPLE_COMPILED: &str = r#"{
-    "formatVersion": 2,
+    "formatVersion": 3,
     "collections": {
         "authors": {
             "fields": {
@@ -244,10 +244,10 @@ const EXAMPLE_COMPILED: &str = r#"{
             },
             "indexes": [],
             "rules": {
-                "read": { "or": [{ "eq": [{ "field": "private" }, { "value": false }] }, { "eq": [{ "field": "owner" }, { "user": "id" }] }] },
-                "create": { "eq": [{ "field": "owner" }, { "user": "id" }] },
-                "update": { "eq": [{ "field": "owner" }, { "user": "id" }] },
-                "delete": { "or": [{ "eq": [{ "field": "owner" }, { "user": "id" }] }, { "eq": [{ "user": "role" }, { "value": "admin" }] }] }
+                "read": { "_or": [{ "private": { "_eq": false } }, { "owner": { "_eq": { "_user": "id" } } }] },
+                "create": { "owner": { "_eq": { "_user": "id" } } },
+                "update": { "owner": { "_eq": { "_user": "id" } } },
+                "delete": { "_or": [{ "owner": { "_eq": { "_user": "id" } } }, { "_user": { "role": { "_eq": "admin" } } }] }
             }
         }
     }

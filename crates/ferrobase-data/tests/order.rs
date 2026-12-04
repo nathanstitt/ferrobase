@@ -6,7 +6,7 @@ use std::{cmp::Ordering, path::Path};
 use ferrobase_data::{
     CollectionName, Database, Direction, Expr, ExprError, Extent, MAX_LIMIT, MAX_ORDER_TERMS, MAX_SNAPSHOT_ROWS, Nulls, Op, Options,
     OrderError, OrderTerm, OrderedSnapshot, PackageName, QueryError, Row, Scalar, Schema, User, Value, Window, WindowEnd, compare_rows,
-    effective_filter, window_range,
+    effective_filter, test_id, window_range,
 };
 use serde_json::json;
 
@@ -17,12 +17,12 @@ mod support;
 /// an admin only: hidden from a member in every row). `notes` is dependent: a member of its project
 /// reads it.
 const SCHEMA: &str = r#"{
-    "formatVersion": 2,
+    "formatVersion": 3,
     "collections": {
         "parents": {
             "fields": {},
             "indexes": [],
-            "rules": { "read": { "and": [] }, "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] } }
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
         },
         "items": {
             "fields": {
@@ -35,23 +35,23 @@ const SCHEMA: &str = r#"{
                 "parent": { "type": "relation", "target": "parents", "onDelete": "restrict", "required": false },
                 "data": { "type": "json", "required": false },
                 "owner": { "type": "text", "required": true },
-                "secret": { "type": "int", "required": true, "read": { "eq": [{ "field": "owner" }, { "user": "id" }] } },
-                "grade": { "type": "int", "required": false, "read": { "eq": [{ "user": "role" }, { "value": "admin" }] } }
+                "secret": { "type": "int", "required": true, "read": { "owner": { "_eq": { "_user": "id" } } } },
+                "grade": { "type": "int", "required": false, "read": { "_user": { "role": { "_eq": "admin" } } } }
             },
             "indexes": [{ "fields": ["title"], "unique": false }],
-            "rules": { "read": { "and": [] }, "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] } }
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
         },
         "members": {
             "fields": { "project": { "type": "text", "required": true }, "user": { "type": "text", "required": true } },
             "indexes": [],
-            "rules": { "read": { "eq": [{ "field": "user" }, { "user": "id" }] }, "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] } }
+            "rules": { "read": { "user": { "_eq": { "_user": "id" } } }, "create": {}, "update": {}, "delete": {} }
         },
         "notes": {
             "fields": { "project": { "type": "text", "required": true }, "title": { "type": "text", "required": true } },
             "indexes": [],
             "rules": {
-                "read": { "exists": { "collection": "members", "where": [[{ "other": "project" }, { "field": "project" }], [{ "other": "user" }, { "user": "id" }]] } },
-                "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] }
+                "read": { "_exists": { "_collection": "members", "_on": { "project": { "_field": "project" }, "user": { "_user": "id" } } } },
+                "create": {}, "update": {}, "delete": {}
             }
         }
     }
@@ -74,11 +74,11 @@ fn user(id: &str, role: &str) -> User {
 }
 
 fn alice() -> User {
-    user("alice", "member")
+    user(&test_id("alice"), "member")
 }
 
 fn bob() -> User {
-    user("bob", "member")
+    user(&test_id("bob"), "member")
 }
 
 fn open(dir: &Path) -> Database {
@@ -129,8 +129,9 @@ fn ids(rows: &[Row]) -> Vec<String> {
         .collect()
 }
 
+/// The filter of a test, read from its text as the server reads a frame.
 fn expr(json: serde_json::Value) -> Expr {
-    serde_json::from_value(json).unwrap()
+    ferrobase_data::condition_from_str(&json.to_string()).unwrap()
 }
 
 fn ordered(db: &Database, who: &User, order: &[OrderTerm], extent: &Extent) -> OrderedSnapshot {
@@ -194,7 +195,7 @@ fn window_range_is_the_table_of_the_spec_and_selects_the_rows_at_or_before_the_e
 #[test]
 fn effective_filter_adds_the_range_of_the_first_term_to_the_filter() {
     let order = [asc_last("f"), term("g", Direction::Desc, Nulls::First)];
-    let filter = expr(json!({ "eq": [{ "field": "g" }, { "value": 1 }] }));
+    let filter = expr(json!({ "g": { "_eq": 1 } }));
     let end = WindowEnd::Until(Scalar::Int(2));
     assert_eq!(effective_filter(None, &order, &WindowEnd::Open), None);
     assert_eq!(effective_filter(Some(&filter), &order, &WindowEnd::Open), Some(filter.clone()));
@@ -212,7 +213,7 @@ fn effective_filter_adds_the_range_of_the_first_term_to_the_filter() {
 fn check_order_refuses_each_problem_with_its_error() {
     let schema = schema();
     let items = &schema.collections[&items()];
-    let (member, admin) = (alice(), user("root", "admin"));
+    let (member, admin) = (alice(), user(&test_id("root"), "admin"));
     let all = Extent::All;
     assert_eq!(items.check_order(&[], &all, &member), Err(OrderError::NoTerms));
     let four = vec![asc_last("title"), asc_last("rank"), asc_last("score"), asc_last("id")];
@@ -243,7 +244,7 @@ fn check_order_refuses_each_problem_with_its_error() {
     assert_eq!(until("secret", Scalar::Null), Ok(()), "a required field with a read rule reads as null where it is hidden");
     // Each orderable kind with a value of its kind.
     for (field, value) in [
-        ("id", Scalar::Text("i1".into())),
+        ("id", Scalar::Text(test_id("i1"))),
         ("title", Scalar::Text("x".into())),
         ("rank", Scalar::Int(-3)),
         ("score", Scalar::Real(0.5)),
@@ -251,7 +252,7 @@ fn check_order_refuses_each_problem_with_its_error() {
         ("done", Scalar::Bool(true)),
         ("due", Scalar::Int(0)),
         ("state", Scalar::Text("b".into())),
-        ("parent", Scalar::Text("p1".into())),
+        ("parent", Scalar::Text(test_id("p1"))),
     ] {
         assert_eq!(until(field, value.clone()), Ok(()), "{field} {value:?}");
     }
@@ -276,12 +277,12 @@ fn sample(db: &Database) {
     db.write(
         &alice(),
         vec![
-            item("i4", Some("c"), 3, "bob", 40),
-            item("i1", Some("a"), 1, "alice", 10),
-            item("i6", None, 0, "bob", 60),
-            item("i3", Some("c"), 5, "alice", 30),
-            item("i5", Some("d"), 4, "alice", 50),
-            item("i2", Some("b"), 2, "bob", 20),
+            item(&test_id("i4"), Some("c"), 3, &test_id("bob"), 40),
+            item(&test_id("i1"), Some("a"), 1, &test_id("alice"), 10),
+            item(&test_id("i6"), None, 0, &test_id("bob"), 60),
+            item(&test_id("i3"), Some("c"), 5, &test_id("alice"), 30),
+            item(&test_id("i5"), Some("d"), 4, &test_id("alice"), 50),
+            item(&test_id("i2"), Some("b"), 2, &test_id("bob"), 20),
         ],
     )
     .unwrap();
@@ -293,7 +294,7 @@ fn a_limit_with_a_tie_at_its_end_returns_the_whole_tie_and_the_end_value() {
     let db = open(dir.path());
     sample(&db);
     let window = ordered(&db, &alice(), &[asc_last("title")], &Extent::Limit(3));
-    assert_eq!(ids(&window.rows), ["i1", "i2", "i3", "i4"], "the tie of the 3rd row's value, by id");
+    assert_eq!(ids(&window.rows), [test_id("i1"), test_id("i2"), test_id("i3"), test_id("i4")], "the tie of the 3rd row's value, by id");
     assert_eq!(window.end, WindowEnd::Until(Scalar::Text("c".into())));
     assert_eq!(window.seq, 1);
     // Until(v) gives the same window as the limit that made v.
@@ -301,9 +302,9 @@ fn a_limit_with_a_tie_at_its_end_returns_the_whole_tie_and_the_end_value() {
     assert_eq!(again, window);
     // A second term orders inside the tie.
     let by_rank = ordered(&db, &alice(), &[asc_last("title"), term("rank", Direction::Desc, Nulls::Last)], &Extent::Limit(3));
-    assert_eq!(ids(&by_rank.rows), ["i1", "i2", "i3", "i4"], "i3 has rank 5, i4 rank 3");
+    assert_eq!(ids(&by_rank.rows), [test_id("i1"), test_id("i2"), test_id("i3"), test_id("i4")], "i3 has rank 5, i4 rank 3");
     let by_rank = ordered(&db, &alice(), &[asc_last("title"), asc_last("rank")], &Extent::Limit(3));
-    assert_eq!(ids(&by_rank.rows), ["i1", "i2", "i4", "i3"]);
+    assert_eq!(ids(&by_rank.rows), [test_id("i1"), test_id("i2"), test_id("i4"), test_id("i3")]);
 }
 
 #[test]
@@ -312,7 +313,7 @@ fn fewer_rows_than_the_limit_give_an_open_window_and_all_gives_every_row_in_orde
     let db = open(dir.path());
     sample(&db);
     let window = ordered(&db, &alice(), &[asc_last("title")], &Extent::Limit(7));
-    assert_eq!(ids(&window.rows), ["i1", "i2", "i3", "i4", "i5", "i6"]);
+    assert_eq!(ids(&window.rows), [test_id("i1"), test_id("i2"), test_id("i3"), test_id("i4"), test_id("i5"), test_id("i6")]);
     assert_eq!(window.end, WindowEnd::Open);
     let all = ordered(&db, &alice(), &[asc_last("title")], &Extent::All);
     assert_eq!(all, window);
@@ -333,12 +334,22 @@ fn descending_and_nulls_first_and_last_order_the_window() {
     let db = open(dir.path());
     sample(&db);
     let cases = [
-        (term("title", Direction::Asc, Nulls::First), 2, vec!["i6", "i1"], WindowEnd::Until(Scalar::Text("a".into()))),
-        (term("title", Direction::Asc, Nulls::First), 1, vec!["i6"], WindowEnd::Until(Scalar::Null)),
-        (term("title", Direction::Desc, Nulls::First), 2, vec!["i6", "i5"], WindowEnd::Until(Scalar::Text("d".into()))),
-        (term("title", Direction::Desc, Nulls::Last), 2, vec!["i5", "i3", "i4"], WindowEnd::Until(Scalar::Text("c".into()))),
-        (term("title", Direction::Desc, Nulls::Last), 6, vec!["i5", "i3", "i4", "i2", "i1", "i6"], WindowEnd::Until(Scalar::Null)),
-        (term("rank", Direction::Desc, Nulls::Last), 2, vec!["i3", "i5"], WindowEnd::Until(Scalar::Int(4))),
+        (term("title", Direction::Asc, Nulls::First), 2, vec![test_id("i6"), test_id("i1")], WindowEnd::Until(Scalar::Text("a".into()))),
+        (term("title", Direction::Asc, Nulls::First), 1, vec![test_id("i6")], WindowEnd::Until(Scalar::Null)),
+        (term("title", Direction::Desc, Nulls::First), 2, vec![test_id("i6"), test_id("i5")], WindowEnd::Until(Scalar::Text("d".into()))),
+        (
+            term("title", Direction::Desc, Nulls::Last),
+            2,
+            vec![test_id("i5"), test_id("i3"), test_id("i4")],
+            WindowEnd::Until(Scalar::Text("c".into())),
+        ),
+        (
+            term("title", Direction::Desc, Nulls::Last),
+            6,
+            vec![test_id("i5"), test_id("i3"), test_id("i4"), test_id("i2"), test_id("i1"), test_id("i6")],
+            WindowEnd::Until(Scalar::Null),
+        ),
+        (term("rank", Direction::Desc, Nulls::Last), 2, vec![test_id("i3"), test_id("i5")], WindowEnd::Until(Scalar::Int(4))),
     ];
     for (order, limit, expected, end) in cases {
         let window = ordered(&db, &alice(), std::slice::from_ref(&order), &Extent::Limit(limit));
@@ -361,11 +372,11 @@ fn a_filter_and_an_order_work_together() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
     sample(&db);
-    let filter = expr(json!({ "ne": [{ "field": "owner" }, { "value": "bob" }] }));
+    let filter = expr(json!({ "owner": { "_neq": test_id("bob") } }));
     let window = db.query_ordered(&alice(), &items(), Some(&filter), &[asc_last("title")], &Extent::Limit(2)).unwrap();
-    assert_eq!(ids(&window.rows), ["i1", "i3"]);
+    assert_eq!(ids(&window.rows), [test_id("i1"), test_id("i3")]);
     assert_eq!(window.end, WindowEnd::Until(Scalar::Text("c".into())));
-    let bad = expr(json!({ "eq": [{ "field": "nope" }, { "value": 1 }] }));
+    let bad = expr(json!({ "nope": { "_eq": 1 } }));
     let error = db.query_ordered(&alice(), &items(), Some(&bad), &[asc_last("title")], &Extent::All).unwrap_err();
     assert_eq!(error.code(), "invalid_expression");
 }
@@ -380,19 +391,19 @@ fn a_hidden_field_sorts_as_null_for_the_user_who_cannot_read_it() {
     let order = [asc_last("secret")];
     // alice reads the secrets of i1 (10), i3 (30), i5 (50); bob's rows sort as null, after them, by id.
     let window = ordered(&db, &alice(), &order, &Extent::All);
-    assert_eq!(ids(&window.rows), ["i1", "i3", "i5", "i2", "i4", "i6"]);
+    assert_eq!(ids(&window.rows), [test_id("i1"), test_id("i3"), test_id("i5"), test_id("i2"), test_id("i4"), test_id("i6")]);
     assert!(!window.rows[3].contains_key("secret"), "the row is projected");
     let window = ordered(&db, &bob(), &order, &Extent::All);
-    assert_eq!(ids(&window.rows), ["i2", "i4", "i6", "i1", "i3", "i5"]);
+    assert_eq!(ids(&window.rows), [test_id("i2"), test_id("i4"), test_id("i6"), test_id("i1"), test_id("i3"), test_id("i5")]);
     // An end value in the hidden part is null, never the hidden value.
     let window = ordered(&db, &bob(), &order, &Extent::Limit(4));
     assert_eq!(window.end, WindowEnd::Until(Scalar::Null));
-    assert_eq!(ids(&window.rows), ["i2", "i4", "i6", "i1", "i3", "i5"]);
+    assert_eq!(ids(&window.rows), [test_id("i2"), test_id("i4"), test_id("i6"), test_id("i1"), test_id("i3"), test_id("i5")]);
     // The range of a hidden field reads the masked value too.
     let window = ordered(&db, &bob(), &order, &Extent::Until(Scalar::Int(45)));
-    assert_eq!(ids(&window.rows), ["i2", "i4"], "i1, i3, i5 are null for bob, after every value");
+    assert_eq!(ids(&window.rows), [test_id("i2"), test_id("i4")], "i1, i3, i5 are null for bob, after every value");
     let window = ordered(&db, &bob(), &[term("secret", Direction::Asc, Nulls::First)], &Extent::Limit(1));
-    assert_eq!((ids(&window.rows), window.end), (vec!["i1".to_string(), "i3".into(), "i5".into()], WindowEnd::Until(Scalar::Null)));
+    assert_eq!((ids(&window.rows), window.end), (vec![test_id("i1"), test_id("i3"), test_id("i5")], WindowEnd::Until(Scalar::Null)));
 }
 
 #[test]
@@ -406,12 +417,12 @@ fn the_order_of_a_user_does_not_depend_on_the_values_hidden_from_that_user() {
         .write(
             &alice(),
             vec![
-                item("i4", Some("c"), 3, "bob", 1),
-                item("i1", Some("a"), 1, "alice", 10),
-                item("i6", None, 0, "bob", 99),
-                item("i3", Some("c"), 5, "alice", 30),
-                item("i5", Some("d"), 4, "alice", 50),
-                item("i2", Some("b"), 2, "bob", 70),
+                item(&test_id("i4"), Some("c"), 3, &test_id("bob"), 1),
+                item(&test_id("i1"), Some("a"), 1, &test_id("alice"), 10),
+                item(&test_id("i6"), None, 0, &test_id("bob"), 99),
+                item(&test_id("i3"), Some("c"), 5, &test_id("alice"), 30),
+                item(&test_id("i5"), Some("d"), 4, &test_id("alice"), 50),
+                item(&test_id("i2"), Some("b"), 2, &test_id("bob"), 70),
             ],
         )
         .unwrap();
@@ -429,7 +440,7 @@ fn a_field_hidden_in_every_row_cannot_order_and_an_admin_orders_by_it() {
     sample(&db);
     let error = db.query_ordered(&alice(), &items(), None, &[asc_last("grade")], &Extent::All).unwrap_err();
     assert_eq!(error, QueryError::InvalidOrder(OrderError::HiddenField { field: "grade".into() }));
-    assert!(db.query_ordered(&user("root", "admin"), &items(), None, &[asc_last("grade")], &Extent::All).is_ok());
+    assert!(db.query_ordered(&user(&test_id("root"), "admin"), &items(), None, &[asc_last("grade")], &Extent::All).is_ok());
 }
 
 // ---- A dependent collection ----
@@ -449,22 +460,22 @@ fn a_dependent_collection_gives_the_rows_that_its_rule_allows_in_order() {
     db.write(
         &alice(),
         vec![
-            member("m1", "p1", "alice"),
-            note("n1", "p1", "d"),
-            note("n2", "p2", "a"),
-            note("n3", "p1", "b"),
-            note("n4", "p1", "b"),
-            note("n5", "p2", "c"),
-            note("n6", "p1", "e"),
+            member(&test_id("m1"), &test_id("p1"), &test_id("alice")),
+            note(&test_id("n1"), &test_id("p1"), "d"),
+            note(&test_id("n2"), &test_id("p2"), "a"),
+            note(&test_id("n3"), &test_id("p1"), "b"),
+            note(&test_id("n4"), &test_id("p1"), "b"),
+            note(&test_id("n5"), &test_id("p2"), "c"),
+            note(&test_id("n6"), &test_id("p1"), "e"),
         ],
     )
     .unwrap();
     let window = db.query_ordered(&alice(), &name("notes"), None, &[asc_last("title")], &Extent::Limit(1)).unwrap();
-    assert_eq!(ids(&window.rows), ["n3", "n4"]);
+    assert_eq!(ids(&window.rows), [test_id("n3"), test_id("n4")]);
     assert_eq!(window.end, WindowEnd::Until(Scalar::Text("b".into())));
     let window =
         db.query_ordered(&alice(), &name("notes"), None, &[term("title", Direction::Desc, Nulls::Last)], &Extent::Limit(2)).unwrap();
-    assert_eq!(ids(&window.rows), ["n6", "n1"]);
+    assert_eq!(ids(&window.rows), [test_id("n6"), test_id("n1")]);
     let window = db.query_ordered(&bob(), &name("notes"), None, &[asc_last("title")], &Extent::All).unwrap();
     assert_eq!((window.rows.len(), window.end), (0, WindowEnd::Open));
 }
@@ -473,7 +484,7 @@ fn a_dependent_collection_gives_the_rows_that_its_rule_allows_in_order() {
 
 /// `count` items with the title `title`, written in one batch.
 fn many(db: &Database, count: usize, title: &str) {
-    let ops = (0..count).map(|i| item(&format!("m{i:05}"), Some(title), 0, "alice", 0)).collect();
+    let ops = (0..count).map(|i| item(&test_id(&format!("m{i:05}")), Some(title), 0, &test_id("alice"), 0)).collect();
     db.write(&alice(), ops).unwrap();
 }
 
@@ -484,21 +495,22 @@ fn every_snapshot_holds_at_most_ten_thousand_rows() {
     many(&db, MAX_SNAPSHOT_ROWS, "t");
     assert_eq!(db.query(&alice(), &items(), None).unwrap().rows.len(), MAX_SNAPSHOT_ROWS);
     assert_eq!(ordered(&db, &alice(), &[asc_last("id")], &Extent::All).rows.len(), MAX_SNAPSHOT_ROWS);
-    db.write(&alice(), vec![item("x", Some("u"), 0, "alice", 0)]).unwrap();
+    db.write(&alice(), vec![item(&test_id("x"), Some("u"), 0, &test_id("alice"), 0)]).unwrap();
     let too_many = QueryError::TooManyRows { limit: 10_000 };
     assert_eq!(db.query(&alice(), &items(), None).unwrap_err(), too_many, "a plain collection has the limit too");
     assert_eq!(db.query(&alice(), &items(), None).unwrap_err().code(), "too_many_rows");
     assert_eq!(db.query_ordered(&alice(), &items(), None, &[asc_last("id")], &Extent::All).unwrap_err(), too_many);
     // A limited window reads what it needs.
     let window = ordered(&db, &alice(), &[term("title", Direction::Desc, Nulls::Last)], &Extent::Limit(1));
-    assert_eq!((ids(&window.rows), window.end), (vec!["x".to_string()], WindowEnd::Until(Scalar::Text("u".into()))));
+    assert_eq!((ids(&window.rows), window.end), (vec![test_id("x")], WindowEnd::Until(Scalar::Text("u".into()))));
     // A tie of exactly the limit passes; a tie at the end that passes the limit is refused.
     assert_eq!(ordered(&db, &alice(), &[asc_last("title")], &Extent::Limit(1)).rows.len(), MAX_SNAPSHOT_ROWS);
-    db.write(&alice(), vec![item("m10000", Some("t"), 0, "alice", 0)]).unwrap();
+    db.write(&alice(), vec![item(&test_id("m10000"), Some("t"), 0, &test_id("alice"), 0)]).unwrap();
     let error = db.query_ordered(&alice(), &items(), None, &[asc_last("title")], &Extent::Limit(1)).unwrap_err();
     assert_eq!(error, too_many);
     // query_ids has no limit: its ids bound it.
-    let all: Vec<ferrobase_data::RowId> = (0..=MAX_SNAPSHOT_ROWS).map(|i| format!("m{i:05}").as_str().into()).chain(["x".into()]).collect();
+    let all: Vec<ferrobase_data::RowId> =
+        (0..=MAX_SNAPSHOT_ROWS).map(|i| test_id(&format!("m{i:05}")).into()).chain([test_id("x").into()]).collect();
     assert_eq!(db.query_ids(&alice(), &items(), None, &all).unwrap().rows.len(), MAX_SNAPSHOT_ROWS + 2);
 }
 
@@ -510,13 +522,13 @@ fn a_filter_that_the_range_would_take_past_the_node_limit_is_refused() {
     let db = open(dir.path());
     sample(&db);
     // 1 + 85 * 3 = 256 nodes: the largest filter. The range adds up to 8 nodes.
-    let one = || json!({ "ne": [{ "field": "rank" }, { "value": 99 }] });
-    let filter = |count: usize| expr(json!({ "and": (0..count).map(|_| one()).collect::<Vec<_>>() }));
+    let one = || json!({ "rank": { "_neq": 99 } });
+    let filter = |count: usize| expr(json!({ "_and": (0..count).map(|_| one()).collect::<Vec<_>>() }));
     assert_eq!(db.query(&alice(), &items(), Some(&filter(85))).unwrap().rows.len(), 6);
     let error = db.query_ordered(&alice(), &items(), Some(&filter(85)), &[asc_last("title")], &Extent::Limit(2)).unwrap_err();
     assert_eq!(error, QueryError::InvalidExpression(ExprError::TooLarge));
     let window = db.query_ordered(&alice(), &items(), Some(&filter(82)), &[asc_last("title")], &Extent::Limit(2)).unwrap();
-    assert_eq!(ids(&window.rows), ["i1", "i2"]);
+    assert_eq!(ids(&window.rows), [test_id("i1"), test_id("i2")]);
     // An open extent adds no range: a filter at the node limit passes, as in `query`.
     let all = db.query_ordered(&alice(), &items(), Some(&filter(85)), &[asc_last("title")], &Extent::All).unwrap();
     assert_eq!(all.rows.len(), 6);
@@ -542,13 +554,13 @@ fn the_comparator_and_the_sql_give_the_literal_orders() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
     let parent = |id: &str| Op::Insert { collection: name("parents"), row: row(&[("id", text(id))]) };
-    db.write(&alice(), vec![parent("P"), parent("p"), parent("p1"), parent("q")]).unwrap();
+    db.write(&alice(), vec![parent(&test_id("P")), parent(&test_id("p")), parent(&test_id("p1")), parent(&test_id("q"))]).unwrap();
     let texts = ["", "B", "a", "b", "e\u{301}", "z", "\u{e9}"];
     // Each case: the field, and its values in their literal ascending order (null comes in by the term).
     let cases: Vec<(&str, Vec<Value>)> = vec![
         ("title", texts.iter().map(|t| text(t)).collect()),
         ("state", ["a", "b", "c"].map(text).to_vec()),
-        ("parent", ["P", "p", "p1", "q"].map(text).to_vec()),
+        ("parent", ["P", "p", "p1", "q"].map(|name| text(&test_id(name))).to_vec()),
         ("rank", [-5, 0, 3, 40].map(Value::Int).to_vec()),
         ("score", [-1e300, -0.5, 0.25, 1e300].map(Value::Real).to_vec()),
         ("done", vec![Value::Bool(false), Value::Bool(true)]),
@@ -556,15 +568,16 @@ fn the_comparator_and_the_sql_give_the_literal_orders() {
     ];
     for (field, values) in cases {
         // Ids in reverse of the value order, so that the id tie-break cannot give the right answer.
-        let id = |index: usize| format!("{field}{:02}", 50 - index);
-        let null = format!("{field}99");
-        let item_row =
-            |id: &str, value: Value| row(&[("id", text(id)), (field, value), ("owner", text("alice")), ("secret", Value::Int(0))]);
+        let id = |index: usize| test_id(&format!("{field}{:02}", 50 - index));
+        let null = test_id(&format!("{field}99"));
+        let item_row = |id: &str, value: Value| {
+            row(&[("id", text(id)), (field, value), ("owner", text(&test_id("alice"))), ("secret", Value::Int(0))])
+        };
         let mut rows: Vec<Row> = values.iter().enumerate().map(|(index, value)| item_row(&id(index), value.clone())).collect();
         rows.push(item_row(&null, Value::Null));
         let ascending: Vec<String> = (0..values.len()).map(id).collect();
         db.write(&alice(), rows.iter().map(|row| Op::Insert { collection: items(), row: row.clone() }).collect()).unwrap();
-        let only = expr(json!({ "in": [{ "field": "id" }, rows.iter().map(|row| json!({ "value": row["id"] })).collect::<Vec<_>>()] }));
+        let only = expr(json!({ "id": { "_in": rows.iter().map(|row| json!(row["id"])).collect::<Vec<_>>() } }));
         for (direction, nulls) in
             [(Direction::Asc, Nulls::First), (Direction::Asc, Nulls::Last), (Direction::Desc, Nulls::First), (Direction::Desc, Nulls::Last)]
         {
@@ -592,7 +605,7 @@ fn the_comparator_and_the_sql_give_the_literal_orders() {
 #[test]
 fn compare_rows_orders_nulls_by_the_term_in_both_directions_and_ties_by_id() {
     let r = |id: &str, f: Value| row(&[("id", text(id)), ("f", f)]);
-    let (null, one, two) = (r("b", Value::Null), r("c", Value::Int(1)), r("a", Value::Int(2)));
+    let (null, one, two) = (r(&test_id("b"), Value::Null), r(&test_id("c"), Value::Int(1)), r(&test_id("a"), Value::Int(2)));
     let cmp = |order: &OrderTerm, a: &Row, b: &Row| compare_rows(std::slice::from_ref(order), a, b);
     assert_eq!(cmp(&term("f", Direction::Asc, Nulls::First), &null, &one), Ordering::Less);
     assert_eq!(cmp(&term("f", Direction::Desc, Nulls::First), &null, &one), Ordering::Less);
@@ -601,14 +614,14 @@ fn compare_rows_orders_nulls_by_the_term_in_both_directions_and_ties_by_id() {
     assert_eq!(cmp(&term("f", Direction::Asc, Nulls::Last), &one, &two), Ordering::Less);
     assert_eq!(cmp(&term("f", Direction::Desc, Nulls::Last), &one, &two), Ordering::Greater);
     // A missing field (a projected row's hidden field) is null; a tie goes to the id, ascending.
-    let missing = row(&[("id", text("a"))]);
+    let missing = row(&[("id", text(&test_id("a")))]);
     assert_eq!(cmp(&term("f", Direction::Asc, Nulls::First), &missing, &null), Ordering::Less);
     assert_eq!(cmp(&term("f", Direction::Desc, Nulls::First), &missing, &null), Ordering::Less, "the id tie-break is always ascending");
     assert_eq!(compare_rows(&[], &two, &null), Ordering::Less);
     // -0.0 and 0.0 tie; true is after false.
-    let (neg, pos) = (r("a", Value::Real(-0.0)), r("b", Value::Real(0.0)));
+    let (neg, pos) = (r(&test_id("a"), Value::Real(-0.0)), r(&test_id("b"), Value::Real(0.0)));
     assert_eq!(cmp(&term("f", Direction::Desc, Nulls::Last), &pos, &neg), Ordering::Greater, "a tie, then the id");
-    assert_eq!(cmp(&asc_last("f"), &r("a", Value::Bool(true)), &r("b", Value::Bool(false))), Ordering::Greater);
+    assert_eq!(cmp(&asc_last("f"), &r(&test_id("a"), Value::Bool(true)), &r(&test_id("b"), Value::Bool(false))), Ordering::Greater);
 }
 
 /// KNOWN AND ACCEPTED (open decision 1 of the spec): the server orders text by UTF-8 bytes (code
@@ -620,13 +633,17 @@ fn text_orders_by_code_point_which_differs_from_utf16_above_u_ffff() {
     let (private_use, emoji) = ("\u{FFFD}", "\u{1F600}");
     assert_eq!(private_use.as_bytes().cmp(emoji.as_bytes()), Ordering::Less, "code point order");
     assert_eq!(private_use.encode_utf16().cmp(emoji.encode_utf16()), Ordering::Greater, "JavaScript's order");
-    let a = row(&[("id", text("1")), ("title", text(private_use))]);
-    let b = row(&[("id", text("2")), ("title", text(emoji))]);
+    let a = row(&[("id", text(&test_id("1"))), ("title", text(private_use))]);
+    let b = row(&[("id", text(&test_id("2"))), ("title", text(emoji))]);
     assert_eq!(compare_rows(&[asc_last("title")], &a, &b), Ordering::Less);
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
-    db.write(&alice(), vec![item("e", Some(emoji), 0, "alice", 0), item("p", Some(private_use), 0, "alice", 0)]).unwrap();
-    assert_eq!(ids(&ordered(&db, &alice(), &[asc_last("title")], &Extent::All).rows), ["p", "e"]);
+    db.write(
+        &alice(),
+        vec![item(&test_id("e"), Some(emoji), 0, &test_id("alice"), 0), item(&test_id("p"), Some(private_use), 0, &test_id("alice"), 0)],
+    )
+    .unwrap();
+    assert_eq!(ids(&ordered(&db, &alice(), &[asc_last("title")], &Extent::All).rows), [test_id("p"), test_id("e")]);
 }
 
 // ---- Duplicate terms ----
@@ -647,7 +664,7 @@ fn check_order_refuses_a_term_that_names_a_field_twice() {
 /// allow `eq` and `ne` only.
 fn kinds(db: &Database) {
     let parent = |id: &str| Op::Insert { collection: name("parents"), row: row(&[("id", text(id))]) };
-    db.write(&alice(), vec![parent("p1"), parent("p2")]).unwrap();
+    db.write(&alice(), vec![parent(&test_id("p1")), parent(&test_id("p2"))]).unwrap();
     let kind = |id: &str, done: Value, state: Value, parent: Value, owner: &str, secret: i64| Op::Insert {
         collection: items(),
         row: row(&[
@@ -662,10 +679,10 @@ fn kinds(db: &Database) {
     db.write(
         &alice(),
         vec![
-            kind("k1", Value::Bool(false), text("a"), text("p1"), "alice", 5),
-            kind("k2", Value::Bool(true), text("b"), text("p2"), "bob", 1),
-            kind("k3", Value::Null, text("c"), Value::Null, "alice", 9),
-            kind("k4", Value::Bool(false), Value::Null, text("p2"), "bob", 7),
+            kind(&test_id("k1"), Value::Bool(false), text("a"), text(&test_id("p1")), &test_id("alice"), 5),
+            kind(&test_id("k2"), Value::Bool(true), text("b"), text(&test_id("p2")), &test_id("bob"), 1),
+            kind(&test_id("k3"), Value::Null, text("c"), Value::Null, &test_id("alice"), 9),
+            kind(&test_id("k4"), Value::Bool(false), Value::Null, text(&test_id("p2")), &test_id("bob"), 7),
         ],
     )
     .unwrap();
@@ -682,12 +699,12 @@ fn a_window_query_puts_a_range_on_a_bool_an_enum_and_a_relation_where_a_client_f
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
     kinds(&db);
-    let filter = expr(json!({ "ne": [{ "field": "owner" }, { "value": "nobody" }] }));
+    let filter = expr(json!({ "owner": { "_neq": test_id("nobody") } }));
     let cases = [
         (term("done", Direction::Asc, Nulls::Last), Scalar::Bool(false)),
         (term("done", Direction::Desc, Nulls::First), Scalar::Bool(true)),
         (term("state", Direction::Asc, Nulls::First), Scalar::Text("b".into())),
-        (term("parent", Direction::Desc, Nulls::Last), Scalar::Text("p2".into())),
+        (term("parent", Direction::Desc, Nulls::Last), Scalar::Text(test_id("p2"))),
         (term("parent", Direction::Asc, Nulls::First), Scalar::Null),
     ];
     for (first, end) in cases {
@@ -698,12 +715,13 @@ fn a_window_query_puts_a_range_on_a_bool_an_enum_and_a_relation_where_a_client_f
         let got = db.query_window(&alice(), &items(), Some(&filter), &window).unwrap();
         assert_eq!(sorted_ids(&got.rows), sorted_ids(&expected.rows), "{first:?} {end:?}");
         assert_eq!(got.seq, expected.seq);
-        let all: Vec<ferrobase_data::RowId> = ["k1", "k2", "k3", "k4", "k9"].map(Into::into).to_vec();
+        let all: Vec<ferrobase_data::RowId> = ["k1", "k2", "k3", "k4", "k9"].map(|name| test_id(name).into()).to_vec();
         let by_ids = db.query_window_ids(&alice(), &items(), Some(&filter), &window, &all).unwrap();
         assert_eq!(sorted_ids(&by_ids.rows), sorted_ids(&expected.rows), "ids {first:?} {end:?}");
-        let some: Vec<ferrobase_data::RowId> = vec!["k1".into(), "k2".into()];
+        let some: Vec<ferrobase_data::RowId> = vec![test_id("k1").into(), test_id("k2").into()];
         let by_some = db.query_window_ids(&alice(), &items(), Some(&filter), &window, &some).unwrap();
-        let wanted: Vec<String> = sorted_ids(&expected.rows).into_iter().filter(|id| id == "k1" || id == "k2").collect();
+        let wanted: Vec<String> =
+            sorted_ids(&expected.rows).into_iter().filter(|id| *id == test_id("k1") || *id == test_id("k2")).collect();
         assert_eq!(sorted_ids(&by_some.rows), wanted, "some ids {first:?} {end:?}");
         // The same range as a client filter is refused: the operator check holds for the client.
         let as_client = effective_filter(Some(&filter), &order, &WindowEnd::Until(end.clone())).unwrap();
@@ -719,11 +737,11 @@ fn a_window_query_checks_the_client_filter_the_order_and_the_end_value() {
     let db = open(dir.path());
     kinds(&db);
     let window = |field: &str, end: WindowEnd| Window { order: vec![asc_last(field)], end };
-    let bool_order = expr(json!({ "lte": [{ "field": "done" }, { "value": true }] }));
+    let bool_order = expr(json!({ "done": { "_lte": true } }));
     let open = window("done", WindowEnd::Open);
     let error = db.query_window(&alice(), &items(), Some(&bool_order), &open).unwrap_err();
     assert_eq!(error.code(), "invalid_expression", "a client filter keeps its operator check");
-    let one: Vec<ferrobase_data::RowId> = vec!["k1".into()];
+    let one: Vec<ferrobase_data::RowId> = vec![test_id("k1").into()];
     assert_eq!(db.query_window_ids(&alice(), &items(), Some(&bool_order), &open, &one).unwrap_err().code(), "invalid_expression");
     for (field, end) in [("done", Scalar::Int(1)), ("rank", Scalar::Text("1".into())), ("owner", Scalar::Null)] {
         let error = db.query_window(&alice(), &items(), None, &window(field, WindowEnd::Until(end.clone()))).unwrap_err();
@@ -762,14 +780,26 @@ fn a_window_query_on_a_hidden_first_term_reads_the_masked_value_for_each_user() 
 fn a_window_query_on_a_dependent_collection_follows_its_rule() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
-    let member =
-        Op::Insert { collection: name("members"), row: row(&[("id", text("m1")), ("project", text("p1")), ("user", text("alice"))]) };
+    let member = Op::Insert {
+        collection: name("members"),
+        row: row(&[("id", text(&test_id("m1"))), ("project", text(&test_id("p1"))), ("user", text(&test_id("alice")))]),
+    };
     let note = |id: &str, project: &str, title: &str| Op::Insert {
         collection: name("notes"),
         row: row(&[("id", text(id)), ("project", text(project)), ("title", text(title))]),
     };
-    db.write(&alice(), vec![member, note("n1", "p1", "a"), note("n2", "p2", "a"), note("n3", "p1", "c"), note("n4", "p1", "b")]).unwrap();
+    db.write(
+        &alice(),
+        vec![
+            member,
+            note(&test_id("n1"), &test_id("p1"), "a"),
+            note(&test_id("n2"), &test_id("p2"), "a"),
+            note(&test_id("n3"), &test_id("p1"), "c"),
+            note(&test_id("n4"), &test_id("p1"), "b"),
+        ],
+    )
+    .unwrap();
     let window = Window { order: vec![asc_last("title")], end: WindowEnd::Until(Scalar::Text("b".into())) };
-    assert_eq!(sorted_ids(&db.query_window(&alice(), &name("notes"), None, &window).unwrap().rows), ["n1", "n4"]);
+    assert_eq!(sorted_ids(&db.query_window(&alice(), &name("notes"), None, &window).unwrap().rows), [test_id("n1"), test_id("n4")]);
     assert!(db.query_window(&bob(), &name("notes"), None, &window).unwrap().rows.is_empty());
 }

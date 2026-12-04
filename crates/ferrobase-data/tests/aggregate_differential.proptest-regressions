@@ -1,9 +1,0 @@
-# Seeds for failure cases proptest has generated in the past. It is
-# automatically read and these particular cases re-run before any
-# novel cases are generated.
-#
-# It is recommended to check this file in to source control so that
-# everyone who runs the test benefits from these saved cases.
-cc 5572dbf2759f828687d4314955a85d1e212fcc83c7c2b965591778dac3e95190 # shrinks to Case { data: Data { rows: [("é", [Text("A"), Int(0), Real(-3.5), Bool(false), Int(-8640000000000000), Text("draft"), Text("p1"), Text("alice"), Int(0)])] }, filter: None, query: AggregateQuery { group_by: [], measures: [Measure { function: Count, field: None, name: "m0" }] } }
-cc c7a1e7661e14bbbfa026c4b7cb3d547d5e788a3cc06216a4db7bf0b665938c73 # shrinks to Case { data: Data { rows: [("r01", [Null, Int(9007199254740991), Real(-3.5), Bool(true), Int(-8640000000000000), Text("a"), Text("P1"), Text("alice"), Int(0)]), ("r03", [Text(""), Int(0), Real(-3.5), Bool(false), Int(-8640000000000000), Text("a"), Text("p1"), Text("alice"), Int(0)]), ("r07", [Null, Int(1), Real(-3.5), Bool(false), Int(-8640000000000000), Text("a"), Text("P1"), Text("alice"), Int(0)])] }, filter: None, query: AggregateQuery { group_by: [], measures: [Measure { function: Sum, field: Some("n"), name: "m0" }] } }
-cc d72a1e4d8fbdc97e1aeb2c76499af5189e240fa4e8a02a5fb946cb15d647da97 # shrinks to Case { data: Data { rows: [("r17", [Text(""), Int(0), Real(-3.5), Bool(false), Int(-8640000000000000), Null, Text("p1"), Text("alice"), Int(0)])] }, filter: None, query: AggregateQuery { group_by: [], measures: [Measure { function: Count, field: Some("e"), name: "m0" }] } }

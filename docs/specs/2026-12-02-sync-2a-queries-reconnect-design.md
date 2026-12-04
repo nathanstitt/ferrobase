@@ -47,6 +47,8 @@ A client and a server agree on a protocol version. A live query can be ordered a
 
 ## 5. Wire protocol
 
+> **Note.** This section shows `where` in the old tree form and the protocol version 2. Part A of [spec 2b revised](2026-12-04-sync-2b-keys-and-filter-spelling-design.md#5-the-format) changed both: `where` is now in the JSON form of its section 5, and the protocol version is 3. The rest of this section is unchanged.
+
 Client to server:
 
 | Message | Fields |

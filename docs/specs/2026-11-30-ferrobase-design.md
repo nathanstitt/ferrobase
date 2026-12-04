@@ -99,6 +99,16 @@ One data directory holds the databases, files, bundles, the dependency store, th
 - SQLite in WAL mode. One writer task and a pool of reader connections. All writes go through the writer, so the change feed has one order.
 - Logs and jobs are in a separate SQLite file, so they do not slow down data writes.
 
+### Row ids
+
+The spec is `docs/specs/2026-12-04-sync-2b-keys-and-filter-spelling-design.md`, sections 4a to 4e.
+
+- The `id` of every row, and so every user id, is a ULID: 26 characters of Crockford base 32 in upper case, the first one `0` to `7` (`^[0-7][0-9A-HJKMNP-TV-Z]{25}$`): 48 bits of time in milliseconds, then 80 random bits.
+- The client makes the id: `newId()` of `@ferrobase/client`. Inside one millisecond it raises the random part by one, so the ids of one client sort in the order of creation. The server makes no id.
+- The server refuses another text: an insert gets `invalid_row` ("the id must be a ULID (26 characters, upper case)"), a `hello` gets `invalid_message`. A lower-case ULID is refused. An update or a delete of a row that exists is not checked again; a literal in a filter or a rule and the SQL of a migration are not checked. A relation value needs no check: its foreign key needs a row whose id passed the check.
+- The storage does not change: `"id" TEXT PRIMARY KEY`, relation fields `TEXT`.
+- Ids sort by creation time. An id shows its creation time to each user who sees the id: a client that gets the id of a row that it cannot read (see "Reconnect") can learn when that row was made.
+
 ### Schema and migrations
 
 Part 1a built this section; its spec is `docs/specs/2026-11-30-data-core-1a-schema-migrations-design.md`.
@@ -184,8 +194,9 @@ Part 1b built this section; its spec is `docs/specs/2026-12-01-data-core-1b-rule
 
 - The client sends a structured query: one collection, a `where` expression tree, `orderBy`, `limit`, `offset`, and a cursor. This matches TanStack DB on-demand sync (`loadSubset`).
 - Ordered and limited queries are built (part 2a): `orderBy` on up to 3 fields and `limit` up to 1000. The server serves an ordered query as a window: every matching row from the start of the order up to a fixed end value of the first order field. The adapter folds a cursor and an `offset` into this form.
-- Related rows (`expand`) are built (part 2b-2), with the pbtsdb names `fetchRelations` and `alwaysFetchRelations`: forward relations and back-relations (`x_via_y`), to a depth of 3, at most 1000 children for each parent of a back-relation. The server computes the related rows under each collection's own read rule and field rules, sends them with the snapshot and keeps them live; the adapter files each row into its own TanStack DB collection, and a join or an include on those rows is served from the store. A subscription with `expand` takes a snapshot on each reconnect. The protocol version is 3.
-- Counts and aggregates are a separate live aggregate query (part 2b-1, built): count, sum, avg, min and max; one collection; a `where`; at most 2 `groupBy` fields. The read rule applies, and a field that has a read rule cannot be aggregated. The result is a small live collection. The server runs a dirty aggregate again at most once every 250 ms, so a count can lag a list for a moment. The protocol version is 2.
+- Related rows (`expand`) are built (part 2b-2), with the pbtsdb names `fetchRelations` and `alwaysFetchRelations`: forward relations and back-relations (`x_via_y`), to a depth of 3, at most 1000 children for each parent of a back-relation. The server computes the related rows under each collection's own read rule and field rules, sends them with the snapshot and keeps them live; the adapter files each row into its own TanStack DB collection, and a join or an include on those rows is served from the store. A subscription with `expand` takes a snapshot on each reconnect.
+- Counts and aggregates are a separate live aggregate query (part 2b-1, built): count, sum, avg, min and max; one collection; a `where`; at most 2 `groupBy` fields. The read rule applies, and a field that has a read rule cannot be aggregated. The result is a small live collection. The server runs a dirty aggregate again at most once every 250 ms, so a count can lag a list for a moment.
+- The protocol version is 3: a `where` and a rule are JSON in the spelling of Hasura (`{"owner": {"_eq": {"_user": "id"}}}`), see the 2b revised spec, section 5.
 - The server converts the tree to SQL with bound values and adds the access rules, also for expanded rows.
 
 ### Subscriptions
@@ -212,7 +223,7 @@ A rule can read other tables (for example, "the user is a member of this project
 
 ### Writes
 
-- The client sends a batch of operations, with ids that the client makes, in one transaction.
+- The client sends a batch of operations, with ids that the client makes (ULIDs, see "Row ids"), in one transaction.
 - Each batch carries a write key that the client makes. The server stores the key with the commit, in the same transaction, for 7 days by default. A batch that the client sends again with the same key is not applied again: the answer is the stored one (part 2a).
 - The TanStack DB adapter shows the change at once (optimistic).
 - The server reply carries the commit sequence number. The adapter drops the optimistic state when the stream reaches that number. A rejected write reverts.

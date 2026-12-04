@@ -3,18 +3,19 @@
 // on the live query's result and on the adapter's loads, never on a time. The test counts the `sub`
 // and `unsub` frames that the client sends through `webSocketFactory`.
 
-import { createCollection, createLiveQueryCollection } from '@tanstack/db'
+import { createCollection, createLiveQueryCollection, eq } from '@tanstack/db'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import schema from '../../example/packages/notes/schema.ts'
-import { type Connection, connect, type Expr, ferrobaseCollection, FerrobaseError, type Row } from '../src/index.ts'
+import { type Connection, connect, ferrobaseCollection, FerrobaseError, type Row } from '../src/index.ts'
+import type { Condition } from '../src/wire.ts'
 import rules from './fixtures/rules/schema.ts'
-import { waitFor } from './helpers.ts'
+import { testId, waitFor } from './helpers.ts'
 import { startServer, type TestServer } from './server.ts'
 
 interface SentFrame {
     t: string
     id?: string
-    where?: Expr | null
+    where?: Condition | null
     limit?: number
     until?: unknown
 }
@@ -34,13 +35,13 @@ function recording(frames: SentFrame[]): (url: string) => WebSocket {
     }
 }
 
-/** 20 notes `n00` to `n19` with the titles `t` down to `a`, owned by bob, all public. */
+/** 20 notes named `n00` to `n19` with the titles `t` down to `a`, owned by bob, all public. */
 function twentyNotes(): Row[] {
     return Array.from({ length: 20 }, (_, index) => ({
-        id: `n${String(index).padStart(2, '0')}`,
+        id: testId(`n${String(index).padStart(2, '0')}`),
         title: String.fromCharCode('t'.charCodeAt(0) - index),
         private: false,
-        owner: 'bob',
+        owner: testId('bob'),
     }))
 }
 
@@ -61,8 +62,9 @@ describe('ordered and limited live queries on the real server', () => {
         await server.stop()
     })
 
-    function open(userId: string, record = false): Connection {
-        const connection = connect({ url: server.wsUrl, userId, webSocketFactory: record ? recording(frames) : undefined })
+    // A connection of the user named `name`: its user id is `testId(name)`.
+    function open(name: string, record = false): Connection {
+        const connection = connect({ url: server.wsUrl, userId: testId(name), webSocketFactory: record ? recording(frames) : undefined })
         connections.push(connection)
         return connection
     }
@@ -71,8 +73,8 @@ describe('ordered and limited live queries on the real server', () => {
     const liveSubs = () => subFrames().length - frames.filter((frame) => frame.t === 'unsub').length
 
     /** Bob's connection, with the rows written: it makes every change of a test. */
-    async function writer(rows: Row[], userId = 'bob', collection = 'notes/notes'): Promise<Connection> {
-        const connection = open(userId)
+    async function writer(rows: Row[], user = 'bob', collection = 'notes/notes'): Promise<Connection> {
+        const connection = open(user)
         await connection.write(rows.map((row) => ({ op: 'insert' as const, collection, row })))
         return connection
     }
@@ -112,18 +114,18 @@ describe('ordered and limited live queries on the real server', () => {
         await view.preload()
         await shows('a b c d e')
 
-        await bob.write([{ op: 'insert', collection: 'notes/notes', row: { id: 'x1', title: 'bb', private: false, owner: 'bob' } }])
+        await bob.write([{ op: 'insert', collection: 'notes/notes', row: { id: testId('x1'), title: 'bb', private: false, owner: testId('bob') } }])
         await shows('a b bb c d')
-        await bob.write([{ op: 'insert', collection: 'notes/notes', row: { id: 'x2', title: 'zz', private: false, owner: 'bob' } }])
+        await bob.write([{ op: 'insert', collection: 'notes/notes', row: { id: testId('x2'), title: 'zz', private: false, owner: testId('bob') } }])
         // `a` (n19) moves past the end, then back before it.
-        await bob.write([{ op: 'update', collection: 'notes/notes', id: 'n19', set: { title: 'zz2' } }])
+        await bob.write([{ op: 'update', collection: 'notes/notes', id: testId('n19'), set: { title: 'zz2' } }])
         await shows('b bb c d e')
-        await bob.write([{ op: 'update', collection: 'notes/notes', id: 'n19', set: { title: 'a0' } }])
+        await bob.write([{ op: 'update', collection: 'notes/notes', id: testId('n19'), set: { title: 'a0' } }])
         await shows('a0 b bb c d')
-        await bob.write([{ op: 'delete', collection: 'notes/notes', id: 'n17' }])
+        await bob.write([{ op: 'delete', collection: 'notes/notes', id: testId('n17') }])
         await shows('a0 b bb d e')
         // The insert after the end reached no window of alice.
-        expect(notes.has('x2')).toBe(false)
+        expect(notes.has(testId('x2'))).toBe(false)
     })
 
     it('a delete of 2 rows in a window of 5: core repairs the window by itself, with one sub for each repair; a move to 10 rows sends one cursor sub', async () => {
@@ -133,9 +135,9 @@ describe('ordered and limited live queries on the real server', () => {
         await shows('a b c d e')
         const steady = { subs: subFrames().length, live: liveSubs() }
 
-        await bob.write([{ op: 'delete', collection: 'notes/notes', id: 'n17' }])
+        await bob.write([{ op: 'delete', collection: 'notes/notes', id: testId('n17') }])
         await shows('a b d e f')
-        await bob.write([{ op: 'delete', collection: 'notes/notes', id: 'n16' }])
+        await bob.write([{ op: 'delete', collection: 'notes/notes', id: testId('n16') }])
         await shows('a b e f g')
         const afterTwoDeletes = { subs: subFrames().length, live: liveSubs(), limits: subFrames().map((frame) => frame.limit) }
 
@@ -148,7 +150,7 @@ describe('ordered and limited live queries on the real server', () => {
         expect(steady).toEqual({ subs: 1, live: 1 })
         expect(afterTwoDeletes).toEqual({ subs: 3, live: 1, limits: [5, 5, 5] })
         expect(moved).toHaveLength(1)
-        expect(moved[0]?.where).toEqual({ gt: [{ field: 'title' }, { value: 'g' }] })
+        expect(moved[0]?.where).toEqual({ title: { _gt: 'g' } })
         expect(moved[0]?.limit).toBe(5)
         expect(afterMove).toEqual({ subs: 4, live: 2 })
     })
@@ -185,13 +187,13 @@ describe('ordered and limited live queries on the real server', () => {
         await shows('a b c d e')
         const second = window5()
         await second.preload()
+        await waitFor(() => titlesOf(second) === 'a b c d e', `the second query to show "a b c d e" (it shows "${titlesOf(second)}")`)
         await idle()
         // The second query joins the live window: no new sub.
         expect(subFrames()).toHaveLength(1)
-        expect(titlesOf(second)).toBe('a b c d e')
 
-        for (const [id, expected] of [['n17', 'a b d e f'], ['n16', 'a b e f g']] as const) {
-            await bob.write([{ op: 'delete', collection: 'notes/notes', id }])
+        for (const [name, expected] of [['n17', 'a b d e f'], ['n16', 'a b e f g']] as const) {
+            await bob.write([{ op: 'delete', collection: 'notes/notes', id: testId(name) }])
             await shows(expected)
             await waitFor(() => titlesOf(second) === expected, `the second query to show "${expected}" (it shows "${titlesOf(second)}")`)
             await idle()
@@ -209,28 +211,45 @@ describe('ordered and limited live queries on the real server', () => {
     })
 
     it('ties at the end: the window holds every row of the end value', async () => {
-        const rows: Row[] = ['a', 'b', 'c', 'd', 'e', 'e', 'e', 'f'].map((title, index) => ({ id: `t${index}`, title, private: false, owner: 'bob' }))
+        const rows: Row[] = ['a', 'b', 'c', 'd', 'e', 'e', 'e', 'f'].map((title, index) => ({ id: testId(`t${index}`), title, private: false, owner: testId('bob') }))
         const bob = await writer(rows)
         const { notes, view, shows } = firstNotes(5)
         await view.preload()
         await shows('a b c d e')
-        expect(['t4', 't5', 't6'].every((id) => notes.has(id))).toBe(true)
-        expect(notes.has('t7')).toBe(false)
-        await bob.write([{ op: 'delete', collection: 'notes/notes', id: 't0' }])
+        // The view can show "e" with one of the three rows; the tie load brings the others.
+        await waitFor(() => ['t4', 't5', 't6'].every((name) => notes.has(testId(name))), 'the store to hold t4, t5 and t6')
+        expect(notes.has(testId('t7'))).toBe(false)
+        await bob.write([{ op: 'delete', collection: 'notes/notes', id: testId('t0') }])
         await shows('b c d e e')
+    })
+
+    it('a tie load after the window\'s end in the server\'s text order loads its rows, though JavaScript\'s order puts its value before the end', async () => {
+        // The server orders by UTF-8 bytes, so its window of 5 ends at U+FF5E and holds no U+1F600 row.
+        // JavaScript puts U+1F600 first, so the view shows the row that the id query loaded as the fifth
+        // row, and core loads the tie of U+1F600. That load must reach the server for the second row.
+        const rows: Row[] = ['a', 'b', 'c', 'd', '\uFF5E', '\u{1F600}', '\u{1F600}'].map((title, index) => ({ id: testId(`u${index}`), title, private: false, owner: testId('bob') }))
+        await writer(rows)
+        const { notes, view, shows } = firstNotes(5)
+        const one = createLiveQueryCollection((q) => q.from({ note: notes }).where(({ note }) => eq(note.id, testId('u5'))))
+        await one.preload()
+        await waitFor(() => notes.has(testId('u5')), 'the id query to load u5')
+        await view.preload()
+        await shows('a b c d \u{1F600}')
+        // The view can show the fifth row with u5 alone; the tie load brings u6.
+        await waitFor(() => notes.has(testId('u6')), 'the tie load to bring u6')
     })
 
     it('a hidden field sorts as null: erin, who cannot read the salary of frank\'s rows, sees them first', async () => {
         const staff = [
-            { id: 's1', title: 'one', owner: 'erin', salary: 10 },
-            { id: 's2', title: 'two', owner: 'frank', salary: 5 },
-            { id: 's3', title: 'three', owner: 'frank', salary: 1 },
-            { id: 's4', title: 'four', owner: 'erin', salary: 20 },
-            { id: 's5', title: 'five', owner: 'frank', salary: null },
+            { id: testId('s1'), title: 'one', owner: testId('erin'), salary: 10 },
+            { id: testId('s2'), title: 'two', owner: testId('frank'), salary: 5 },
+            { id: testId('s3'), title: 'three', owner: testId('frank'), salary: 1 },
+            { id: testId('s4'), title: 'four', owner: testId('erin'), salary: 20 },
+            { id: testId('s5'), title: 'five', owner: testId('frank'), salary: null },
         ]
         await writer(staff, 'dave', 'rules/staff')
-        const bySalary = (userId: string) => {
-            const rows = createCollection(ferrobaseCollection({ connection: open(userId), package: 'rules', collection: rules.staff }))
+        const bySalary = (user: string) => {
+            const rows = createCollection(ferrobaseCollection({ connection: open(user), package: 'rules', collection: rules.staff }))
             return createLiveQueryCollection((q) =>
                 q
                     .from({ row: rows })
@@ -242,12 +261,16 @@ describe('ordered and limited live queries on the real server', () => {
         const daves = bySalary('dave')
         await erins.preload()
         await daves.preload()
-        await waitFor(() => erins.toArray.length === 4 && daves.toArray.length === 4, 'both windows')
-        // Frank's three rows are null for erin, so they come first; then erin's own lowest salary.
-        expect(new Set(erins.toArray.slice(0, 3).map((row) => row.id))).toEqual(new Set(['s2', 's3', 's5']))
-        expect(erins.toArray[3]?.id).toBe('s1')
+        const idsOf = (live: typeof erins) => live.toArray.map((row) => row.id)
+        // Frank's three rows are null for erin, so they come first (in any order); then erin's own lowest salary.
+        const franks = [testId('s2'), testId('s3'), testId('s5')].sort().join(' ')
+        await waitFor(
+            () => idsOf(erins).length === 4 && [...idsOf(erins).slice(0, 3)].sort().join(' ') === franks && idsOf(erins)[3] === testId('s1'),
+            `erin's window to hold frank's rows, then s1 (it holds ${idsOf(erins).join(' ')})`
+        )
         // Dave, an admin, reads every salary: null first, then by value.
-        expect(daves.toArray.map((row) => row.id)).toEqual(['s5', 's3', 's2', 's1'])
+        const daveOrder = [testId('s5'), testId('s3'), testId('s2'), testId('s1')].join(' ')
+        await waitFor(() => idsOf(daves).join(' ') === daveOrder, `dave's window to hold s5 s3 s2 s1 (it holds ${idsOf(daves).join(' ')})`)
     })
 
     it('a locale order fails with unsupported_order and sends no sub', async () => {

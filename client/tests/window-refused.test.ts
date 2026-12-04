@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import schema from '../../example/packages/notes/schema.ts'
 import { type Connection, connect, ferrobaseCollection } from '../src/index.ts'
 import { type FakeSocket, fakeSockets, ready } from './fake-socket.ts'
+import { testId } from './helpers.ts'
 
 const SESSION = 'd'.repeat(32)
 
@@ -16,7 +17,8 @@ interface SubFrame {
     since?: number
 }
 
-const note = (id: string, title: string, owner = 'bob') => ({ _version: 1, id, owner, private: false, title })
+// The note named `name` of the user named `owner`: its id is `testId(name)` and its owner `testId(owner)`.
+const note = (name: string, title: string, owner = 'bob') => ({ _version: 1, id: testId(name), owner: testId(owner), private: false, title })
 
 describe('a write answered after a reconnect, with a window and a full list', () => {
     const connections: Connection[] = []
@@ -29,7 +31,7 @@ describe('a write answered after a reconnect, with a window and a full list', ()
     async function start() {
         vi.useFakeTimers()
         const fakes = fakeSockets()
-        const connection = connect({ url: 'ws://fake/ws', userId: 'alice', webSocketFactory: fakes.factory, random: () => 0.5 })
+        const connection = connect({ url: 'ws://fake/ws', userId: testId('alice'), webSocketFactory: fakes.factory, random: () => 0.5 })
         connections.push(connection)
         const socket = (index: number) => fakes.sockets[index] as FakeSocket
         const subs = (index: number) => socket(index).frames().filter((frame) => frame.t === 'sub') as unknown as SubFrame[]
@@ -50,7 +52,7 @@ describe('a write answered after a reconnect, with a window and a full list', ()
         await vi.advanceTimersByTimeAsync(0)
         for (const sub of subs(0)) socket(0).receive({ t: 'snapshot', sub: sub.id, rows: [], seq: 0 })
         await vi.advanceTimersByTimeAsync(0)
-        notes.insert({ id: 'r5', title: 'R5 kept', private: false, owner: 'alice' })
+        notes.insert({ id: testId('r5'), title: 'R5 kept', private: false, owner: testId('alice') })
         await vi.advanceTimersByTimeAsync(0)
         const write = socket(0).frames().find((frame) => frame.t === 'write')
         socket(0).fireClose(1006)

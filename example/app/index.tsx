@@ -1,3 +1,4 @@
+import { newId } from '@ferrobase/client'
 import { eq, useLiveQuery } from '@tanstack/react-db'
 import { useMemo, useState, useSyncExternalStore } from 'react'
 import { Pressable, StyleSheet, Switch, Text, TextInput, View } from 'react-native'
@@ -61,7 +62,7 @@ function useNotes() {
     // A new note shows the user's name when the user has an author row.
     const addNote = async () => {
         const noteAuthor = author.hasAuthor ? userId : null
-        const transaction = notesCollection.insert({ id: crypto.randomUUID(), title, private: isPrivate, owner: userId, author: noteAuthor })
+        const transaction = notesCollection.insert({ id: newId(), title, private: isPrivate, owner: userId, author: noteAuthor })
         setTitle('')
         setIsPrivate(false)
         await settle(transaction)

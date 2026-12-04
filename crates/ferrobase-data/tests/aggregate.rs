@@ -10,7 +10,7 @@ use std::{
 use ferrobase_data::{
     AggregateError, AggregateFn, AggregateQuery, AggregateSnapshot, CollectionName, Database, Expr, Group, MAX_AGGREGATE_BYTES,
     MAX_GROUP_FIELDS, MAX_GROUPS, MAX_INT, MAX_MEASURE_NAME_BYTES, MAX_MEASURES, Measure, Op, Options, PackageName, QueryError, Row,
-    Scalar, Schema, User, Value,
+    Scalar, Schema, User, Value, test_id,
 };
 
 mod support;
@@ -19,12 +19,12 @@ mod support;
 /// user. A row is readable when `e` is not `draft`, or by its owner. `notes` is dependent: a note is
 /// readable by a member of its project.
 const SCHEMA: &str = r#"{
-    "formatVersion": 2,
+    "formatVersion": 3,
     "collections": {
         "parents": {
             "fields": {},
             "indexes": [],
-            "rules": { "read": { "and": [] }, "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] } }
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
         },
         "things": {
             "fields": {
@@ -37,19 +37,19 @@ const SCHEMA: &str = r#"{
                 "p": { "type": "relation", "target": "parents", "onDelete": "restrict", "required": false },
                 "j": { "type": "json", "required": false },
                 "owner": { "type": "text", "required": true },
-                "h": { "type": "int", "required": false, "read": { "eq": [{ "field": "owner" }, { "user": "id" }] } },
-                "open": { "type": "int", "required": false, "read": { "and": [] } }
+                "h": { "type": "int", "required": false, "read": { "owner": { "_eq": { "_user": "id" } } } },
+                "open": { "type": "int", "required": false, "read": {} }
             },
             "indexes": [],
             "rules": {
-                "read": { "or": [{ "ne": [{ "field": "e" }, { "value": "draft" }] }, { "eq": [{ "field": "owner" }, { "user": "id" }] }] },
-                "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] }
+                "read": { "_or": [{ "e": { "_neq": "draft" } }, { "owner": { "_eq": { "_user": "id" } } }] },
+                "create": {}, "update": {}, "delete": {}
             }
         },
         "projects": {
             "fields": {},
             "indexes": [],
-            "rules": { "read": { "and": [] }, "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] } }
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
         },
         "members": {
             "fields": {
@@ -58,8 +58,8 @@ const SCHEMA: &str = r#"{
             },
             "indexes": [],
             "rules": {
-                "read": { "eq": [{ "field": "user" }, { "user": "id" }] },
-                "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] }
+                "read": { "user": { "_eq": { "_user": "id" } } },
+                "create": {}, "update": {}, "delete": {}
             }
         },
         "notes": {
@@ -69,8 +69,8 @@ const SCHEMA: &str = r#"{
             },
             "indexes": [],
             "rules": {
-                "read": { "exists": { "collection": "members", "where": [[{ "other": "project" }, { "field": "project" }], [{ "other": "user" }, { "user": "id" }]] } },
-                "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] }
+                "read": { "_exists": { "_collection": "members", "_on": { "project": { "_field": "project" }, "user": { "_user": "id" } } } },
+                "create": {}, "update": {}, "delete": {}
             }
         }
     }
@@ -88,8 +88,9 @@ fn things() -> CollectionName {
     name("things")
 }
 
-fn user(id: &str) -> User {
-    User { id: id.into(), role: "member".into() }
+/// The user whose id is `test_id(name)`.
+fn user(name: &str) -> User {
+    User { id: test_id(name).into(), role: "member".into() }
 }
 
 fn alice() -> User {
@@ -101,14 +102,16 @@ fn open(dir: &Path) -> Database {
     let ddl = support::ddl(&schema());
     db.with_writer(move |conn| {
         conn.execute_batch(&ddl).unwrap();
-        conn.execute_batch("INSERT INTO app_parents (id) VALUES ('p1'), ('p2');").unwrap();
+        for parent in ["p1", "p2"] {
+            conn.execute("INSERT INTO app_parents (id) VALUES (?1)", [test_id(parent)]).unwrap();
+        }
     })
     .unwrap();
     db
 }
 
-/// Inserts rows into `things` with raw SQL on the writer (no commit, no seq): each row is its id and
-/// some cells; `owner` is `alice` unless a cell gives it.
+/// Inserts rows into `things` with raw SQL on the writer (no commit, no seq): each row is the name of
+/// its id (the id is `test_id` of it) and some cells; `owner` is alice's id unless a cell gives it.
 fn insert(db: &Database, rows: Vec<(&str, Vec<(&str, Scalar)>)>) {
     let rows: Vec<(String, Vec<(String, Scalar)>)> =
         rows.into_iter().map(|(id, cells)| (id.to_string(), cells.into_iter().map(|(c, v)| (c.to_string(), v)).collect())).collect();
@@ -116,9 +119,9 @@ fn insert(db: &Database, rows: Vec<(&str, Vec<(&str, Scalar)>)>) {
         let tx = conn.transaction().unwrap();
         for (id, mut cells) in rows {
             if !cells.iter().any(|(column, _)| column == "owner") {
-                cells.push(("owner".into(), text("alice")));
+                cells.push(("owner".into(), text(&test_id("alice"))));
             }
-            cells.push(("id".into(), Scalar::Text(id)));
+            cells.push(("id".into(), Scalar::Text(test_id(&id))));
             let columns: Vec<String> = cells.iter().map(|(column, _)| format!("\"{column}\"")).collect();
             let marks = vec!["?"; cells.len()].join(", ");
             let sql = format!("INSERT INTO app_things ({}) VALUES ({marks})", columns.join(", "));
@@ -318,7 +321,7 @@ fn an_unknown_collection_and_a_refused_filter_are_errors_of_the_query() {
     let db = open(dir.path());
     let unknown = db.query_aggregate(&alice(), &name("nope"), None, &query(&[], vec![count()])).unwrap_err();
     assert_eq!(unknown.code(), "unknown_collection");
-    let bad = aggregate(&db, &alice(), Some(&expr(r#"{"eq": [{"field": "zz"}, {"value": 1}]}"#)), &query(&[], vec![count()])).unwrap_err();
+    let bad = aggregate(&db, &alice(), Some(&expr(r#"{"zz": {"_eq": 1}}"#)), &query(&[], vec![count()])).unwrap_err();
     assert_eq!(bad.code(), "invalid_expression");
 }
 
@@ -403,8 +406,8 @@ fn min_and_max_of_text_and_text_groups_are_by_bytes() {
     insert(
         &db,
         vec![
-            ("x1", vec![("t", text("B")), ("e", text("B")), ("p", text("p2"))]),
-            ("x2", vec![("t", text("a")), ("e", text("a")), ("p", text("p1"))]),
+            ("x1", vec![("t", text("B")), ("e", text("B")), ("p", text(&test_id("p2")))]),
+            ("x2", vec![("t", text("a")), ("e", text("a")), ("p", text(&test_id("p1")))]),
             ("x3", vec![("t", text("é")), ("e", text("é"))]),
             ("x4", vec![("t", text("z"))]),
             ("x5", vec![("t", text(""))]),
@@ -428,8 +431,8 @@ fn min_and_max_of_text_and_text_groups_are_by_bytes() {
                 ("maxT", text("é")),
                 ("minE", text("B")),
                 ("maxE", text("é")),
-                ("minP", text("p1")),
-                ("maxId", text("x5")),
+                ("minP", text(&test_id("p1"))),
+                ("maxId", text(&test_id("x5"))),
             ]
         )]
     );
@@ -454,7 +457,7 @@ fn min_and_max_of_a_bool_are_bools_and_bool_groups_order_false_first() {
     let measures = vec![measure(AggregateFn::Min, Some("b"), "min"), measure(AggregateFn::Max, Some("b"), "max")];
     let all = aggregate(&db, &alice(), None, &query(&[], measures.clone())).unwrap();
     assert_eq!(all.groups, vec![group(vec![], vec![("min", Scalar::Bool(false)), ("max", Scalar::Bool(true))])]);
-    let only_true = aggregate(&db, &alice(), Some(&expr(r#"{"eq": [{"field": "b"}, {"value": true}]}"#)), &query(&[], measures)).unwrap();
+    let only_true = aggregate(&db, &alice(), Some(&expr(r#"{"b": {"_eq": true}}"#)), &query(&[], measures)).unwrap();
     assert_eq!(only_true.groups, vec![group(vec![], vec![("min", Scalar::Bool(true)), ("max", Scalar::Bool(true))])]);
     let grouped = aggregate(&db, &alice(), None, &query(&["b"], vec![count()])).unwrap();
     assert_eq!(
@@ -582,7 +585,8 @@ fn an_answer_over_the_byte_cap_is_refused() {
     assert_eq!(refused.code(), "too_many_groups");
     assert!(refused.to_string().contains("too large"), "{refused}");
     // Ten of them (about 600 000 bytes) are under the cap.
-    let fewer = aggregate(&db, &alice(), Some(&expr(r#"{"lt": [{"field": "id"}, {"value": "r10"}]}"#)), &request).unwrap();
+    let below_r10 = format!(r#"{{"id": {{"_lt": "{}"}}}}"#, test_id("r10"));
+    let fewer = aggregate(&db, &alice(), Some(&expr(&below_r10)), &request).unwrap();
     assert_eq!(fewer.groups.len(), 10);
 }
 
@@ -597,7 +601,7 @@ fn more_than_max_groups_is_too_many_groups() {
     let refused = aggregate(&db, &alice(), None, &request).unwrap_err();
     assert_eq!(refused, QueryError::TooManyGroups { limit: 1_000 });
     assert_eq!(refused.code(), "too_many_groups");
-    let fewer = aggregate(&db, &alice(), Some(&expr(r#"{"gt": [{"field": "n"}, {"value": 0}]}"#)), &request).unwrap();
+    let fewer = aggregate(&db, &alice(), Some(&expr(r#"{"n": {"_gt": 0}}"#)), &request).unwrap();
     assert_eq!(fewer.groups.len(), MAX_GROUPS);
     assert_eq!(fewer.groups[0].key, vec![Scalar::Int(1)]);
     assert_eq!(fewer.groups[MAX_GROUPS - 1].key, vec![Scalar::Int(1_000)]);
@@ -611,14 +615,14 @@ fn a_filter_on_a_field_with_a_read_rule_sees_null_where_it_is_hidden() {
         &db,
         vec![
             ("x1", vec![("h", Scalar::Int(5)), ("n", Scalar::Int(1))]),
-            ("x2", vec![("h", Scalar::Int(5)), ("n", Scalar::Int(10)), ("owner", text("bob"))]),
-            ("x3", vec![("n", Scalar::Int(100)), ("owner", text("bob"))]),
-            ("x4", vec![("h", Scalar::Int(7)), ("n", Scalar::Int(1_000)), ("owner", text("bob")), ("e", text("draft"))]),
+            ("x2", vec![("h", Scalar::Int(5)), ("n", Scalar::Int(10)), ("owner", text(&test_id("bob")))]),
+            ("x3", vec![("n", Scalar::Int(100)), ("owner", text(&test_id("bob")))]),
+            ("x4", vec![("h", Scalar::Int(7)), ("n", Scalar::Int(1_000)), ("owner", text(&test_id("bob"))), ("e", text("draft"))]),
         ],
     );
     let request = query(&[], vec![count(), measure(AggregateFn::Sum, Some("n"), "sum")]);
-    let is_five = expr(r#"{"eq": [{"field": "h"}, {"value": 5}]}"#);
-    let is_null = expr(r#"{"eq": [{"field": "h"}, {"value": null}]}"#);
+    let is_five = expr(r#"{"h": {"_eq": 5}}"#);
+    let is_null = expr(r#"{"h": {"_is_null": true}}"#);
     let values = |who: &User, filter: &Expr| aggregate(&db, who, Some(filter), &request).unwrap().groups[0].values.clone();
     let expect = |count: i64, sum: Option<i64>| -> BTreeMap<String, Scalar> {
         [("count".to_string(), Scalar::Int(count)), ("sum".to_string(), sum.map_or(Scalar::Null, Scalar::Int))].into()
@@ -643,8 +647,8 @@ fn two_users_aggregate_exactly_the_rows_that_each_may_read() {
         vec![
             ("x1", vec![("e", text("a")), ("n", Scalar::Int(1))]),
             ("x2", vec![("e", text("draft")), ("n", Scalar::Int(2))]),
-            ("x3", vec![("e", text("draft")), ("n", Scalar::Int(4)), ("owner", text("bob"))]),
-            ("x4", vec![("e", text("B")), ("n", Scalar::Int(8)), ("owner", text("bob"))]),
+            ("x3", vec![("e", text("draft")), ("n", Scalar::Int(4)), ("owner", text(&test_id("bob")))]),
+            ("x4", vec![("e", text("B")), ("n", Scalar::Int(8)), ("owner", text(&test_id("bob")))]),
         ],
     );
     let request = query(&["owner"], vec![count(), measure(AggregateFn::Sum, Some("n"), "sum")]);
@@ -652,16 +656,16 @@ fn two_users_aggregate_exactly_the_rows_that_each_may_read() {
     assert_eq!(
         alice_groups,
         vec![
-            group(vec![text("alice")], vec![("count", Scalar::Int(2)), ("sum", Scalar::Int(3))]),
-            group(vec![text("bob")], vec![("count", Scalar::Int(1)), ("sum", Scalar::Int(8))]),
+            group(vec![text(&test_id("alice"))], vec![("count", Scalar::Int(2)), ("sum", Scalar::Int(3))]),
+            group(vec![text(&test_id("bob"))], vec![("count", Scalar::Int(1)), ("sum", Scalar::Int(8))]),
         ]
     );
     let bob_groups = aggregate(&db, &user("bob"), None, &request).unwrap().groups;
     assert_eq!(
         bob_groups,
         vec![
-            group(vec![text("alice")], vec![("count", Scalar::Int(1)), ("sum", Scalar::Int(1))]),
-            group(vec![text("bob")], vec![("count", Scalar::Int(2)), ("sum", Scalar::Int(12))]),
+            group(vec![text(&test_id("alice"))], vec![("count", Scalar::Int(1)), ("sum", Scalar::Int(1))]),
+            group(vec![text(&test_id("bob"))], vec![("count", Scalar::Int(2)), ("sum", Scalar::Int(12))]),
         ]
     );
 }
@@ -688,14 +692,14 @@ fn tv(value: &str) -> Value {
 fn a_dependent_collection_aggregates_only_the_rows_that_its_rule_allows() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
-    let projects = ["pa", "pb", "pc"].map(|id| Op::Insert { collection: name("projects"), row: row(&[("id", tv(id))]) });
+    let projects = ["pa", "pb", "pc"].map(|id| Op::Insert { collection: name("projects"), row: row(&[("id", tv(&test_id(id)))]) });
     let member = |id: &str, project: &str, who: &str| Op::Insert {
         collection: members(),
-        row: row(&[("id", tv(id)), ("project", tv(project)), ("user", tv(who))]),
+        row: row(&[("id", tv(&test_id(id))), ("project", tv(&test_id(project))), ("user", tv(&test_id(who)))]),
     };
     let note = |id: &str, project: &str, size: i64| Op::Insert {
         collection: notes(),
-        row: row(&[("id", tv(id)), ("project", tv(project)), ("size", Value::Int(size))]),
+        row: row(&[("id", tv(&test_id(id))), ("project", tv(&test_id(project))), ("size", Value::Int(size))]),
     };
     let mut ops: Vec<Op> = projects.into();
     ops.extend([member("m1", "pa", "alice"), member("m2", "pb", "alice"), member("m3", "pb", "bob")]);
@@ -707,8 +711,8 @@ fn a_dependent_collection_aggregates_only_the_rows_that_its_rule_allows() {
         alice_result,
         AggregateSnapshot {
             groups: vec![
-                group(vec![text("pa")], vec![("count", Scalar::Int(2)), ("size", Scalar::Int(3))]),
-                group(vec![text("pb")], vec![("count", Scalar::Int(1)), ("size", Scalar::Int(4))]),
+                group(vec![text(&test_id("pa"))], vec![("count", Scalar::Int(2)), ("size", Scalar::Int(3))]),
+                group(vec![text(&test_id("pb"))], vec![("count", Scalar::Int(1)), ("size", Scalar::Int(4))]),
             ],
             seq,
         }
@@ -729,16 +733,19 @@ fn the_groups_are_the_state_at_their_seq_while_a_writer_commits() {
     db.write(
         &alice,
         vec![
-            Op::Insert { collection: name("projects"), row: row(&[("id", tv("pa"))]) },
-            Op::Insert { collection: name("projects"), row: row(&[("id", tv("pb"))]) },
-            Op::Insert { collection: members(), row: row(&[("id", tv("m")), ("project", tv("pb")), ("user", tv("alice"))]) },
+            Op::Insert { collection: name("projects"), row: row(&[("id", tv(&test_id("pa")))]) },
+            Op::Insert { collection: name("projects"), row: row(&[("id", tv(&test_id("pb")))]) },
+            Op::Insert {
+                collection: members(),
+                row: row(&[("id", tv(&test_id("m"))), ("project", tv(&test_id("pb"))), ("user", tv(&test_id("alice")))]),
+            },
         ],
     )
     .unwrap();
     let base = db.seq().unwrap();
     // Commit base + k adds note k to the project of its parity and moves alice's member row there, so at
     // seq base + s alice reads the notes k <= s of the parity of s: their count and the sum of their sizes (k).
-    let project = |k: u64| if k % 2 == 1 { "pa" } else { "pb" };
+    let project = |k: u64| test_id(if k % 2 == 1 { "pa" } else { "pb" });
     let stop = AtomicBool::new(false);
     let request = query(&[], vec![count(), measure(AggregateFn::Sum, Some("size"), "size")]);
     let by_project = query(&["project"], vec![count()]);
@@ -751,9 +758,9 @@ fn the_groups_are_the_state_at_their_seq_while_a_writer_commits() {
                 let ops = vec![
                     Op::Insert {
                         collection: notes(),
-                        row: row(&[("id", tv(&format!("n{k:05}"))), ("project", tv(project(k))), ("size", size)]),
+                        row: row(&[("id", tv(&test_id(&format!("n{k:05}")))), ("project", tv(&project(k))), ("size", size)]),
                     },
-                    Op::Update { collection: members(), id: "m".into(), set: row(&[("project", tv(project(k)))]) },
+                    Op::Update { collection: members(), id: test_id("m").into(), set: row(&[("project", tv(&project(k)))]) },
                 ];
                 assert_eq!(db.write(&alice, ops).unwrap(), base + k);
             }
@@ -773,7 +780,7 @@ fn the_groups_are_the_state_at_their_seq_while_a_writer_commits() {
             let s = grouped.seq - base;
             let n = (1..=s).filter(|k| k % 2 == s % 2).count();
             let expected: Vec<Group> =
-                if n == 0 { vec![] } else { vec![group(vec![text(project(s))], vec![("count", Scalar::Int(i64::try_from(n).unwrap()))])] };
+                if n == 0 { vec![] } else { vec![group(vec![text(&project(s))], vec![("count", Scalar::Int(i64::try_from(n).unwrap()))])] };
             assert_eq!(grouped.groups, expected, "seq {}", grouped.seq);
             seen.insert(snapshot.seq);
             seen.insert(grouped.seq);

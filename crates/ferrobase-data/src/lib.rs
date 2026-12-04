@@ -10,13 +10,14 @@ mod capture;
 pub mod database;
 pub mod expand;
 pub mod expr;
-mod names;
+pub mod names;
 pub mod order;
 pub mod rule;
 mod rule_sql;
 pub mod scalar;
 pub mod schema;
 mod stamp;
+mod wire;
 mod write_key;
 
 pub use aggregate::{
@@ -33,7 +34,9 @@ pub use expand::{
     MAX_EXPAND_PATHS, MAX_EXPANDED_BYTES, NodeRows,
 };
 pub use expr::{Expr, ExprError};
-pub use names::{CollectionName, NameError, PackageName, RowId, UserId};
+#[cfg(any(test, feature = "test-support"))]
+pub use names::test_id;
+pub use names::{CollectionName, NameError, PackageName, RowId, UserId, is_ulid};
 pub use order::{
     Direction, Extent, MAX_LIMIT, MAX_ORDER_TERMS, Nulls, OrderError, OrderTerm, OrderedSnapshot, Window, WindowEnd, compare_rows,
     effective_filter, window_range,
@@ -41,4 +44,5 @@ pub use order::{
 pub use rule::{Exists, Operand, ROW_ALIAS, RowRule, RuleTree, UserValue};
 pub use scalar::{MAX_DATE, MAX_INT, MAX_JSON_DEPTH, NotAScalar, Row, Scalar, StoredValueError, User, Value};
 pub use schema::{Collection, Field, FieldType, FilterSql, Index, OnDelete, Rules, Schema, SchemaError};
+pub use wire::{Json, condition_from_str, read_condition, write_condition};
 pub use write_key::{WriteKey, WriteKeyError};

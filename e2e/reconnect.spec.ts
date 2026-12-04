@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { type Browser, expect, type Page, test, type WebSocket } from '@playwright/test'
 import { type Proxy, startProxy } from './proxy'
+import { testId } from './test-id'
 
 // Reconnect in the browser (design 2a, section 15, "Browser"). Alice's page loads through a TCP proxy
 // (e2e/proxy.ts) that a test cuts; Bob's page and a fresh page of Alice connect to the server directly.
@@ -55,7 +56,7 @@ test.afterEach(async () => {
     for (const { page } of opened.splice(0)) await page.context().close()
 })
 
-/** Opens a page of `user` at `base` in its own context, and records its errors and its WebSocket frames. */
+/** Opens a page of the user named `user` (its id is `testId(user)`) at `base` in its own context, and records its errors and its WebSocket frames. */
 async function open(browser: Browser, base: string, user: string): Promise<Opened> {
     const page = await (await browser.newContext()).newPage()
     const errors: string[] = []
@@ -74,7 +75,7 @@ async function open(browser: Browser, base: string, user: string): Promise<Opene
         socket.on('framereceived', ({ payload }) => entry.received.push(JSON.parse(String(payload)) as Frame))
         sockets.push(entry)
     })
-    await page.goto(`${base}/?user=${user}`)
+    await page.goto(`${base}/?user=${testId(user)}`)
     await expect(page.getByTestId('notes-count')).toBeVisible()
     const result = { page, errors, sockets }
     opened.push(result)
@@ -312,7 +313,7 @@ test.describe('a sync problem after the first load', () => {
         work = mkdtempSync(join(tmpdir(), 'ferrobase-reconnect-'))
         const emptyPath = mkdtempSync(join(tmpdir(), 'ferrobase-path-'))
         const root = join(import.meta.dirname, '..')
-        const args = ['serve', '--app', join(root, 'example'), '--data', join(work, 'data'), '--port', String(ownPort), '--insecure-dev-auth', '--dev-user', 'alice', '--dev-user', 'bob']
+        const args = ['serve', '--app', join(root, 'example'), '--data', join(work, 'data'), '--port', String(ownPort), '--insecure-dev-auth', '--dev-user', testId('alice'), '--dev-user', testId('bob')]
         server = spawn(join(root, 'target/release/ferrobase'), args, { env: { HOME: process.env.HOME, PATH: emptyPath }, stdio: ['ignore', 'pipe', 'pipe'] })
         let log = ''
         server.stderr!.on('data', (chunk) => (log += chunk))
@@ -347,14 +348,14 @@ test.describe('a sync problem after the first load', () => {
             })
         socket.addEventListener('message', (event) => frames.push(JSON.parse(String(event.data))))
         await new Promise((resolve) => socket.addEventListener('open', resolve, { once: true }))
-        socket.send(JSON.stringify({ t: 'hello', protocol: 1, userId: 'bob' }))
+        socket.send(JSON.stringify({ t: 'hello', protocol: 3, userId: testId('bob') }))
         await next((frame) => frame.t === 'ready')
         for (let batch = 0; batch * 1000 < count; batch += 1) {
             const size = Math.min(1000, count - batch * 1000)
             const ops = Array.from({ length: size }, (_, index) => ({
                 op: 'insert',
                 collection: 'notes/notes',
-                row: { id: `bulk-${batch}-${index}`, title: `zz bulk ${batch} ${index}`, private: false, owner: 'bob' },
+                row: { id: testId(`bulk-${batch}-${index}`), title: `zz bulk ${batch} ${index}`, private: false, owner: testId('bob') },
             }))
             const id = `w${batch}`
             socket.send(JSON.stringify({ t: 'write', id, key: `bulk-key-${batch}-0000000000`, ops }))

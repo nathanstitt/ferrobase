@@ -71,8 +71,8 @@ enum Command {
         insecure_dev_auth: bool,
         /// Add this user to `users` at start when it is missing. With `:ROLE`, create it with that role
         /// or set the role of the existing user; without, a new user gets `member` and an existing one
-        /// keeps its role. A role matches [a-z][a-z0-9_]*, at most 32 characters; the id cannot contain
-        /// `:`. Any number of times; only with --insecure-dev-auth.
+        /// keeps its role. The id is a ULID (26 characters, upper case); a role matches [a-z][a-z0-9_]*,
+        /// at most 32 characters. Any number of times; only with --insecure-dev-auth.
         #[arg(long = "dev-user", value_name = "ID[:ROLE]", value_parser = DevUser::parse)]
         dev_user: Vec<DevUser>,
         /// Serve source maps at /assets/*.map. The maps hold the source text of every bundled client module:

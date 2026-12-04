@@ -835,6 +835,18 @@ fn check_types(name: &CollectionName, spec: &Collection, row: &Row, complete: bo
     Ok(())
 }
 
+/// Refuses a new row whose id is no ULID. Only an insert is checked: the merged row of an update keeps
+/// the stored id, and a row that exists is not checked again. The message does not hold the id. An id
+/// that is not text is refused before, by the type check.
+fn check_new_id(name: &CollectionName, row: &Row) -> Result<(), WriteError> {
+    match row.get("id") {
+        Some(Value::Text(id)) if !crate::names::is_ulid(id) => {
+            Err(WriteError::InvalidRow { collection: name.clone(), message: "the id must be a ULID (26 characters, upper case)".into() })
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Fills each field that an insert leaves out: with its default, else with null when the field can
 /// hold null. The server does this, not the column's `DEFAULT`, so that the create rule, the hook and
 /// the change feed see the row that is stored. A required field with no default stays missing, and the
@@ -1078,6 +1090,7 @@ fn apply(
             // value than the server fills; the hook's changes below are not checked.
             check_field_writes(&collection, spec, insert_changes(spec, &sent, &row), &row, user)?;
             check_types(&collection, spec, &row, true)?;
+            check_new_id(&collection, &row)?;
             let id = id_text(&row);
             let mut row = run_hook(|| hooks.before_create(&collection, row))?;
             normalize(spec, &mut row);
@@ -2865,7 +2878,7 @@ mod tests {
     #[test]
     fn after_open_the_writer_and_a_pooled_reader_enforce_foreign_keys() {
         let dir = tempfile::tempdir().unwrap();
-        let schema = Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), r#"{"formatVersion":2,"collections":{}}"#).unwrap();
+        let schema = Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), r#"{"formatVersion":3,"collections":{}}"#).unwrap();
         let db = Database::open(dir.path(), schema, Options::default()).unwrap();
         let read = |conn: &Connection| conn.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0));
         assert_eq!(db.with_writer(move |conn| read(conn).unwrap()).unwrap(), 1);
@@ -2878,7 +2891,7 @@ mod tests {
     fn after_a_burst_of_50_concurrent_reads_the_pool_keeps_at_most_the_bound() {
         const BURST: usize = 50;
         let dir = tempfile::tempdir().unwrap();
-        let schema = Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), r#"{"formatVersion":2,"collections":{}}"#).unwrap();
+        let schema = Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), r#"{"formatVersion":3,"collections":{}}"#).unwrap();
         let db = Database::open(dir.path(), schema, Options::default()).unwrap();
         // Every read waits until all 50 hold a reader, so 50 readers are open at once.
         let all_open = std::sync::Barrier::new(BURST);
@@ -2908,24 +2921,29 @@ mod tests {
              CREATE TABLE p (id TEXT PRIMARY KEY) STRICT;
              CREATE TABLE c (id TEXT PRIMARY KEY, p TEXT REFERENCES p(id) ON DELETE RESTRICT,
                  e TEXT CHECK (e IN ('a')), n INTEGER NOT NULL DEFAULT 0, j TEXT CHECK (json_valid(j))) STRICT;
-             INSERT INTO p VALUES ('p1'); INSERT INTO c (id, p) VALUES ('c1', 'p1');",
+",
         )
         .unwrap();
+        let (p1, c1, c2, nobody) = (crate::test_id("p1"), crate::test_id("c1"), crate::test_id("c2"), crate::test_id("nobody"));
+        conn.execute("INSERT INTO p VALUES (?1)", [&p1]).unwrap();
+        conn.execute("INSERT INTO c (id, p) VALUES (?1, ?2)", [&c1, &p1]).unwrap();
         let name = CollectionName::parse("app/c").unwrap();
-        let id = RowId::from("c2");
-        let failed = |sql: &str, statement: Statement| sqlite_error(&name, &id, statement, conn.execute(sql, []).unwrap_err());
-        let cases = [
-            ("INSERT INTO c (id, p) VALUES ('c2', 'nobody')", Statement::Insert, "invalid_row", "FOREIGN KEY"),
-            ("UPDATE c SET p = 'nobody'", Statement::Update, "invalid_row", "FOREIGN KEY"),
-            ("INSERT INTO c (id, e) VALUES ('c2', 'z')", Statement::Insert, "invalid_row", "e IN"),
-            ("INSERT INTO c (id, j) VALUES ('c2', '{')", Statement::Insert, "invalid_row", "json_valid"),
-            ("INSERT INTO c (id, n) VALUES ('c2', NULL)", Statement::Insert, "invalid_row", "c.n"),
-            ("INSERT INTO c (id, n) VALUES ('c2', 'text')", Statement::Insert, "invalid_row", "c.n"),
-            ("INSERT INTO c (id) VALUES ('c1')", Statement::Insert, "conflict", "exists already"),
-            ("DELETE FROM p WHERE id = 'p1'", Statement::Delete, "conflict", "onDelete restrict"),
+        let id = RowId::from(c2.as_str());
+        let failed = |sql: &str, params: &[&String], statement: Statement| {
+            sqlite_error(&name, &id, statement, conn.execute(sql, rusqlite::params_from_iter(params)).unwrap_err())
+        };
+        let cases: [(&str, Vec<&String>, Statement, &str, &str); 8] = [
+            ("INSERT INTO c (id, p) VALUES (?1, ?2)", vec![&c2, &nobody], Statement::Insert, "invalid_row", "FOREIGN KEY"),
+            ("UPDATE c SET p = ?1", vec![&nobody], Statement::Update, "invalid_row", "FOREIGN KEY"),
+            ("INSERT INTO c (id, e) VALUES (?1, 'z')", vec![&c2], Statement::Insert, "invalid_row", "e IN"),
+            ("INSERT INTO c (id, j) VALUES (?1, '{')", vec![&c2], Statement::Insert, "invalid_row", "json_valid"),
+            ("INSERT INTO c (id, n) VALUES (?1, NULL)", vec![&c2], Statement::Insert, "invalid_row", "c.n"),
+            ("INSERT INTO c (id, n) VALUES (?1, 'text')", vec![&c2], Statement::Insert, "invalid_row", "c.n"),
+            ("INSERT INTO c (id) VALUES (?1)", vec![&c1], Statement::Insert, "conflict", "exists already"),
+            ("DELETE FROM p WHERE id = ?1", vec![&p1], Statement::Delete, "conflict", "onDelete restrict"),
         ];
-        for (sql, statement, code, text) in cases {
-            let error = failed(sql, statement);
+        for (sql, params, statement, code, text) in cases {
+            let error = failed(sql, &params, statement);
             assert_eq!(error.code(), code, "{sql}: {error}");
             assert!(error.to_string().contains(text), "{sql}: {error}");
         }
@@ -2933,15 +2951,15 @@ mod tests {
 
     /// `items`: an indexed `title`, an unindexed `rank`, an enum `state`, and `secret`, readable by the
     /// row's owner. Its table in the canonical form of the migration generator, with the index on `title`.
-    const WINDOW_SCHEMA: &str = r#"{"formatVersion":2,"collections":{"items":{
+    const WINDOW_SCHEMA: &str = r#"{"formatVersion":3,"collections":{"items":{
         "fields":{
             "title":{"type":"text","required":false},
             "rank":{"type":"int","required":false},
             "state":{"type":"enum","values":["a","b"],"required":false},
             "owner":{"type":"text","required":true},
-            "secret":{"type":"int","required":false,"read":{"eq":[{"field":"owner"},{"user":"id"}]}}},
+            "secret":{"type":"int","required":false,"read":{"owner":{"_eq":{"_user":"id"}}}}},
         "indexes":[{"fields":["title"],"unique":false}],
-        "rules":{"read":{"and":[]},"create":{"and":[]},"update":{"and":[]},"delete":{"and":[]}}}}}"#;
+        "rules":{"read":{},"create":{},"update":{},"delete":{}}}}}"#;
 
     const WINDOW_DDL: &str = r#"CREATE TABLE "app_items" ("id" TEXT PRIMARY KEY, "owner" TEXT NOT NULL,
         "rank" INTEGER CHECK ("rank" BETWEEN -9007199254740991 AND 9007199254740991), "secret" INTEGER CHECK ("secret" BETWEEN -9007199254740991 AND 9007199254740991),
@@ -2958,7 +2976,7 @@ mod tests {
     }
 
     fn member() -> User {
-        User { id: "alice".into(), role: "member".into() }
+        User { id: crate::test_id("alice").into(), role: "member".into() }
     }
 
     #[test]
@@ -3180,7 +3198,7 @@ mod tests {
             })
             .unwrap()
         };
-        let masked: Expr = serde_json::from_value(serde_json::json!({"ne": [{"field": "secret"}, {"value": 1}]})).unwrap();
+        let masked: Expr = serde_json::from_str(r#"{"secret": {"_neq": 1}}"#).unwrap();
         let window = Window { order: vec![asc_last("title")], end: WindowEnd::Until(Scalar::Text("m".into())) };
         for (filter, window) in [(None, None), (Some(&masked), None), (None, Some(&window)), (Some(&masked), Some(&window))] {
             let condition = db.checked_condition(&member(), &name, filter, window).unwrap();

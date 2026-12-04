@@ -9,7 +9,7 @@ use ferrobase_migrate::{compare, read_shape, wanted_shape};
 use rusqlite::Connection;
 
 const TYPES: &str = r#"{
-    "formatVersion": 2,
+    "formatVersion": 3,
     "collections": {
         "people": {
             "fields": { "name": { "type": "text", "required": true } },

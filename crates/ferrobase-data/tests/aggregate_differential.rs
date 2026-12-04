@@ -25,7 +25,7 @@ use std::{
 
 use ferrobase_data::{
     AggregateFn, AggregateQuery, CollectionName, Database, Expr, MAX_AGGREGATE_BYTES, MAX_DATE, MAX_GROUP_FIELDS, MAX_INT, MAX_MEASURES,
-    Measure, Options, PackageName, QueryError, Row, Scalar, Schema, User, Value,
+    Measure, Options, PackageName, QueryError, Row, Scalar, Schema, User, Value, test_id,
 };
 use proptest::{
     prelude::*,
@@ -39,12 +39,12 @@ mod support;
 use aggregate_model::{model, same};
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 2,
+    "formatVersion": 3,
     "collections": {
         "parents": {
             "fields": {},
             "indexes": [],
-            "rules": { "read": { "and": [] }, "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] } }
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
         },
         "things": {
             "fields": {
@@ -56,12 +56,12 @@ const SCHEMA: &str = r#"{
                 "e": { "type": "enum", "values": ["a", "B", "draft", "é"], "required": false },
                 "p": { "type": "relation", "target": "parents", "onDelete": "restrict", "required": false },
                 "owner": { "type": "text", "required": true },
-                "h": { "type": "int", "required": false, "read": { "eq": [{ "field": "owner" }, { "user": "id" }] } }
+                "h": { "type": "int", "required": false, "read": { "owner": { "_eq": { "_user": "id" } } } }
             },
             "indexes": [],
             "rules": {
-                "read": { "or": [{ "ne": [{ "field": "e" }, { "value": "draft" }] }, { "eq": [{ "field": "owner" }, { "user": "id" }] }] },
-                "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] }
+                "read": { "_or": [{ "e": { "_neq": "draft" } }, { "owner": { "_eq": { "_user": "id" } } }] },
+                "create": {}, "update": {}, "delete": {}
             }
         }
     }
@@ -79,7 +79,8 @@ const ORDERED: [&str; 9] = ["id", "t", "n", "r", "b", "d", "e", "p", "owner"];
 /// The fields that `count` can name.
 const COUNTABLE: [&str; 9] = ["id", "t", "n", "r", "b", "d", "e", "p", "owner"];
 
-/// Ids: case, a composed and a decomposed é, a character below U+FFFF and one above it.
+/// The names of the ids (each id is `test_id` of its name, so the ids sort as the names do by bytes):
+/// case, a composed and a decomposed é, a character below U+FFFF and one above it.
 const IDS: [&str; 26] = [
     "a",
     "B",
@@ -114,8 +115,10 @@ const TEXTS: [&str; 10] = ["", "a", "A", "B", "b", "é", "e\u{301}", "\u{FFFD}",
 
 const ENUM_VALUES: [&str; 4] = ["a", "B", "draft", "é"];
 
+/// The names of the parent ids (each id is `test_id` of its name).
 const PARENTS: [&str; 3] = ["p1", "p2", "P1"];
 
+/// The names of the user ids (each id is `test_id` of its name).
 const USERS: [&str; 3] = ["alice", "bob", "carol"];
 
 fn things() -> CollectionName {
@@ -126,8 +129,9 @@ fn schema() -> Schema {
     Schema::from_compiled(&PackageName::parse("app").unwrap(), SCHEMA).unwrap()
 }
 
-fn user(id: &str) -> User {
-    User { id: id.into(), role: "member".into() }
+/// The user whose id is `test_id(name)`.
+fn user(name: &str) -> User {
+    User { id: test_id(name).into(), role: "member".into() }
 }
 
 /// A value of `column`, or null (30 %) where the column can hold it.
@@ -155,8 +159,8 @@ fn cell(column: &'static str) -> BoxedStrategy<Scalar> {
         "b" => any::<bool>().prop_map(Scalar::Bool).boxed(),
         "d" => prop_oneof![Just(-MAX_DATE), Just(MAX_DATE), Just(0i64), Just(1), Just(-1)].prop_map(Scalar::Int).boxed(),
         "e" => text(&ENUM_VALUES).boxed(),
-        "p" => text(&PARENTS).boxed(),
-        "owner" => return text(&USERS[..2]).boxed(),
+        "p" => proptest::sample::select(&PARENTS).prop_map(|name| Scalar::Text(test_id(name))).boxed(),
+        "owner" => return proptest::sample::select(&USERS[..2]).prop_map(|name| Scalar::Text(test_id(name))).boxed(),
         _ => prop_oneof![(-1i64..=1), Just(MAX_INT)].prop_map(Scalar::Int).boxed(),
     };
     (proptest::bool::weighted(0.3), value).prop_map(|(null, value)| if null { Scalar::Null } else { value }).boxed()
@@ -174,7 +178,7 @@ fn data() -> impl Strategy<Value = Data> {
             let row = COLUMNS.iter().map(|column| cell(column)).collect::<Vec<_>>();
             (proptest::sample::subsequence(IDS.to_vec(), count), proptest::collection::vec(row, count))
         })
-        .prop_map(|(ids, cells)| Data { rows: ids.into_iter().map(str::to_string).zip(cells).collect() })
+        .prop_map(|(ids, cells)| Data { rows: ids.into_iter().map(test_id).zip(cells).collect() })
 }
 
 /// A measure that the checks accept, without its name: a function and a field of a kind that it takes.
@@ -216,12 +220,12 @@ fn filter() -> impl Strategy<Value = Option<Expr>> {
     let json = |text: &str| -> Option<Expr> { Some(serde_json::from_str(text).unwrap()) };
     proptest::sample::select(vec![
         None,
-        json(r#"{"ne": [{"field": "t"}, {"value": "a"}]}"#),
-        json(r#"{"eq": [{"field": "h"}, {"value": null}]}"#),
-        json(r#"{"gte": [{"field": "h"}, {"value": 0}]}"#),
-        json(r#"{"gte": [{"field": "n"}, {"value": 0}]}"#),
-        json(r#"{"in": [{"field": "e"}, [{"value": "a"}, {"value": "B"}, {"value": null}]]}"#),
-        json(r#"{"or": [{"eq": [{"field": "b"}, {"value": true}]}, {"lt": [{"field": "h"}, {"value": 1}]}]}"#),
+        json(r#"{"t": {"_neq": "a"}}"#),
+        json(r#"{"h": {"_is_null": true}}"#),
+        json(r#"{"h": {"_gte": 0}}"#),
+        json(r#"{"n": {"_gte": 0}}"#),
+        json(r#"{"e": {"_in": ["a", "B", null]}}"#),
+        json(r#"{"_or": [{"b": {"_eq": true}}, {"h": {"_lt": 1}}]}"#),
     ])
 }
 
@@ -304,7 +308,7 @@ fn check(db: &Database, case: &Case, coverage: &Coverage) -> Result<(), TestCase
     let column = |name: &str| COLUMNS.iter().position(|column| *column == name).unwrap();
     let (h, owner) = (column("h"), column("owner"));
     for (_, cells) in &mut other.rows {
-        if cells[owner] != Scalar::Text("alice".into()) {
+        if cells[owner] != Scalar::Text(test_id("alice")) {
             cells[h] = if cells[h] == Scalar::Null { Scalar::Int(MAX_INT) } else { Scalar::Null };
         }
     }
@@ -319,7 +323,9 @@ fn open(dir: &Path) -> Database {
     let ddl = support::ddl(&schema());
     db.with_writer(move |conn| {
         conn.execute_batch(&ddl).unwrap();
-        conn.execute_batch("INSERT INTO app_parents (id) VALUES ('p1'), ('p2'), ('P1');").unwrap();
+        for parent in PARENTS {
+            conn.execute("INSERT INTO app_parents (id) VALUES (?1)", [test_id(parent)]).unwrap();
+        }
     })
     .unwrap();
     db
@@ -361,9 +367,9 @@ fn the_strategy_reaches_every_outcome_on_a_fixed_seed() {
 fn the_model_computes_section_8_4() {
     let row = |cells: &[(&str, Value)]| -> Row { cells.iter().map(|(k, v)| (k.to_string(), v.clone())).collect() };
     let rows = vec![
-        row(&[("id", Value::Text("a".into())), ("t", Value::Text("é".into())), ("n", Value::Int(MAX_INT)), ("b", Value::Bool(true))]),
-        row(&[("id", Value::Text("b".into())), ("t", Value::Text("z".into())), ("n", Value::Int(-1)), ("b", Value::Bool(false))]),
-        row(&[("id", Value::Text("c".into())), ("t", Value::Text("B".into()))]),
+        row(&[("id", Value::Text(test_id("a"))), ("t", Value::Text("é".into())), ("n", Value::Int(MAX_INT)), ("b", Value::Bool(true))]),
+        row(&[("id", Value::Text(test_id("b"))), ("t", Value::Text("z".into())), ("n", Value::Int(-1)), ("b", Value::Bool(false))]),
+        row(&[("id", Value::Text(test_id("c"))), ("t", Value::Text("B".into()))]),
     ];
     let measures = |list: &[(AggregateFn, Option<&str>)]| -> Vec<Measure> {
         list.iter()
@@ -428,14 +434,15 @@ fn when_two_refusals_apply_the_server_and_the_model_give_the_same_one() {
         let mut cells = vec![Scalar::Null; COLUMNS.len()];
         cells[COLUMNS.iter().position(|column| *column == "t").unwrap()] = Scalar::Text(t);
         cells[COLUMNS.iter().position(|column| *column == "n").unwrap()] = Scalar::Int(n);
-        cells[COLUMNS.iter().position(|column| *column == "owner").unwrap()] = Scalar::Text("alice".into());
+        cells[COLUMNS.iter().position(|column| *column == "owner").unwrap()] = Scalar::Text(test_id("alice"));
         cells
     };
     for (count, expected) in
         [(1030, QueryError::AggregateOverflow { measure: "m0".into() }), (2, QueryError::AggregateTooLarge { limit: MAX_AGGREGATE_BYTES })]
     {
-        let mut rows: Vec<(String, Vec<Scalar>)> = (0..count).map(|index| (format!("x{index:04}"), row("!".into(), MAX_INT))).collect();
-        rows.extend((0..12).map(|index| (format!("y{index:02}"), row(format!("{index:02}{}", "z".repeat(60_000)), 1))));
+        let mut rows: Vec<(String, Vec<Scalar>)> =
+            (0..count).map(|index| (test_id(&format!("x{index:04}")), row("!".into(), MAX_INT))).collect();
+        rows.extend((0..12).map(|index| (test_id(&format!("y{index:02}")), row(format!("{index:02}{}", "z".repeat(60_000)), 1))));
         store(&db, &Data { rows });
         let readable = db.query(&alice, &things(), None).unwrap();
         assert_eq!(db.query_aggregate(&alice, &things(), None, &query).unwrap_err(), expected, "the server, {count} rows of MAX_INT");

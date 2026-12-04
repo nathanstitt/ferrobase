@@ -4,7 +4,7 @@
 //! commit, so several commits made one after the other wait in each connection's channel before any
 //! connection task runs: the query of the first commit then reads the state after the last.
 use ferrobase_data::{Hooks, HooksFactory, NoHooks, User};
-use ferrobase_sync::test_support::{Client, Held, PROJECTS_SCHEMA, TestServer, start, start_with_feed_permits};
+use ferrobase_sync::test_support::{Client, Held, PROJECTS_SCHEMA, TestServer, start, start_with_feed_permits, test_id};
 use serde_json::{Value, json};
 
 fn no_hooks() -> HooksFactory {
@@ -16,15 +16,15 @@ fn user(id: &str, role: &str) -> User {
 }
 
 fn alice() -> User {
-    user("alice", "member")
+    user(&test_id("alice"), "member")
 }
 
 fn bob() -> User {
-    user("bob", "member")
+    user(&test_id("bob"), "member")
 }
 
 fn carol() -> User {
-    user("carol", "admin")
+    user(&test_id("carol"), "admin")
 }
 
 const NOTES: &str = "notes/notes";
@@ -39,7 +39,7 @@ fn member(id: &str, project: &str, user: &str) -> Value {
 }
 
 fn note(id: &str, project: &str, title: &str) -> Value {
-    json!({"op": "insert", "collection": NOTES, "row": {"id": id, "project": project, "title": title, "owner": "carol"}})
+    json!({"op": "insert", "collection": NOTES, "row": {"id": id, "project": project, "title": title, "owner": test_id("carol")}})
 }
 
 fn update(id: &str, set: Value) -> Value {
@@ -63,13 +63,27 @@ async fn serve() -> TestServer {
 
 /// Gives `server` the rows that `serve` describes.
 fn fill(server: TestServer) -> TestServer {
-    server.add_user_with_role("carol", "admin");
+    server.add_user_with_role(&test_id("carol"), "admin");
     commit(
         &server,
         &carol(),
-        json!([project("p1"), project("p2"), member("c1", "p1", "carol"), member("c2", "p2", "carol"), member("a1", "p1", "alice")]),
+        json!([
+            project(&test_id("p1")),
+            project(&test_id("p2")),
+            member(&test_id("c1"), &test_id("p1"), &test_id("carol")),
+            member(&test_id("c2"), &test_id("p2"), &test_id("carol")),
+            member(&test_id("a1"), &test_id("p1"), &test_id("alice"))
+        ]),
     );
-    commit(&server, &carol(), json!([note("n1", "p1", "one"), note("n2", "p1", "two"), note("n3", "p2", "three")]));
+    commit(
+        &server,
+        &carol(),
+        json!([
+            note(&test_id("n1"), &test_id("p1"), "one"),
+            note(&test_id("n2"), &test_id("p1"), "two"),
+            note(&test_id("n3"), &test_id("p2"), "three")
+        ]),
+    );
     server
 }
 
@@ -122,19 +136,19 @@ fn ids(rows: &Value) -> Vec<&str> {
 #[tokio::test]
 async fn a_new_member_gets_the_notes_of_the_project_as_inserts_and_a_removed_member_gets_deletes() {
     let server = serve().await;
-    let mut bob_client = Client::connect(server.port, "bob").await;
+    let mut bob_client = Client::connect(server.port, &test_id("bob")).await;
     let mut held = Held::default();
     let snapshot = subscribe(&mut bob_client, &mut held, "s", NOTES, &Value::Null).await;
     assert_eq!(snapshot["rows"], json!([]), "{snapshot}");
 
-    let joined = commit(&server, &carol(), json!([member("b1", "p1", "bob")]));
+    let joined = commit(&server, &carol(), json!([member(&test_id("b1"), &test_id("p1"), &test_id("bob"))]));
     let frames = bob_client.apply_until_commit(&mut held, joined).await;
-    assert_eq!(events(&frames, joined), [event("s", "insert", "n1"), event("s", "insert", "n2")]);
+    assert_eq!(events(&frames, joined), [event("s", "insert", &test_id("n1")), event("s", "insert", &test_id("n2"))]);
     assert_holds(&server, &held, "s", &bob(), NOTES, &Value::Null);
 
-    let left = commit(&server, &carol(), json!([delete(MEMBERS, "b1")]));
+    let left = commit(&server, &carol(), json!([delete(MEMBERS, &test_id("b1"))]));
     let frames = bob_client.apply_until_commit(&mut held, left).await;
-    assert_eq!(events(&frames, left), [event("s", "delete", "n1"), event("s", "delete", "n2")]);
+    assert_eq!(events(&frames, left), [event("s", "delete", &test_id("n1")), event("s", "delete", &test_id("n2"))]);
     assert!(frames.iter().filter(|frame| frame["t"] == "change").all(|frame| frame.get("row").is_none()), "a delete has no row");
     assert_eq!(held.subs["s"].len(), 0);
 }
@@ -144,15 +158,15 @@ async fn a_note_insert_update_and_delete_by_a_member_reach_the_members_and_no_on
     let server = serve().await;
     let mut clients = Vec::new();
     for name in ["alice", "bob", "carol"] {
-        let mut client = Client::connect(server.port, name).await;
+        let mut client = Client::connect(server.port, &test_id(name)).await;
         let mut held = Held::default();
         subscribe(&mut client, &mut held, name, NOTES, &Value::Null).await;
         clients.push((client, held));
     }
     let writes = [
-        (json!([note("n4", "p1", "four")]), "insert"),
-        (json!([update("n4", json!({"title": "FOUR"}))]), "update"),
-        (json!([delete(NOTES, "n4")]), "delete"),
+        (json!([note(&test_id("n4"), &test_id("p1"), "four")]), "insert"),
+        (json!([update(&test_id("n4"), json!({"title": "FOUR"}))]), "update"),
+        (json!([delete(NOTES, &test_id("n4"))]), "delete"),
     ];
     for (n, (ops, kind)) in writes.into_iter().enumerate() {
         // Alice writes through her own connection: the writeResult comes first, then the frames.
@@ -163,7 +177,7 @@ async fn a_note_insert_update_and_delete_by_a_member_reach_the_members_and_no_on
         let seq = result["seq"].as_u64().unwrap();
         for (name, (client, held)) in ["alice", "bob", "carol"].into_iter().zip(&mut clients) {
             let frames = client.apply_until_commit(held, seq).await;
-            let expected = if name == "bob" { vec![] } else { vec![event(name, kind, "n4")] };
+            let expected = if name == "bob" { vec![] } else { vec![event(name, kind, &test_id("n4"))] };
             assert_eq!(events(&frames, seq), expected, "{name}");
             let who = match name {
                 "alice" => alice(),
@@ -178,56 +192,70 @@ async fn a_note_insert_update_and_delete_by_a_member_reach_the_members_and_no_on
 #[tokio::test]
 async fn a_note_moved_to_another_project_leaves_one_group_and_enters_the_other() {
     let server = serve().await;
-    commit(&server, &carol(), json!([member("b2", "p2", "bob")]));
+    commit(&server, &carol(), json!([member(&test_id("b2"), &test_id("p2"), &test_id("bob"))]));
     let mut subscribers = Vec::new();
     for name in ["alice", "bob", "carol"] {
-        let mut client = Client::connect(server.port, name).await;
+        let mut client = Client::connect(server.port, &test_id(name)).await;
         let mut held = Held::default();
         subscribe(&mut client, &mut held, name, NOTES, &Value::Null).await;
         subscribers.push((name, client, held));
     }
-    let moved = commit(&server, &carol(), json!([update("n1", json!({"project": "p2"}))]));
+    let moved = commit(&server, &carol(), json!([update(&test_id("n1"), json!({"project": test_id("p2")}))]));
     let expected = [("alice", "delete"), ("bob", "insert"), ("carol", "update")];
     for ((name, client, held), (expected_name, kind)) in subscribers.iter_mut().zip(expected) {
         assert_eq!(*name, expected_name);
         let frames = client.apply_until_commit(held, moved).await;
-        assert_eq!(events(&frames, moved), [event(name, kind, "n1")], "{name}");
+        assert_eq!(events(&frames, moved), [event(name, kind, &test_id("n1"))], "{name}");
     }
-    assert_eq!(subscribers[1].2.subs["bob"]["n1"]["project"], "p2");
+    assert_eq!(subscribers[1].2.subs["bob"][&test_id("n1")]["project"], test_id("p2"));
 }
 
 #[tokio::test]
 async fn a_commit_that_changes_a_member_and_notes_gives_each_subscriber_the_new_rows() {
     let server = serve().await;
-    let mut bob_client = Client::connect(server.port, "bob").await;
+    let mut bob_client = Client::connect(server.port, &test_id("bob")).await;
     let mut bob_held = Held::default();
     subscribe(&mut bob_client, &mut bob_held, "b", NOTES, &Value::Null).await;
-    let mut carol_client = Client::connect(server.port, "carol").await;
+    let mut carol_client = Client::connect(server.port, &test_id("carol")).await;
     let mut carol_held = Held::default();
     subscribe(&mut carol_client, &mut carol_held, "c", NOTES, &Value::Null).await;
 
-    let seq =
-        commit(&server, &carol(), json!([member("b1", "p1", "bob"), update("n2", json!({"title": "changed"})), note("n4", "p2", "four")]));
+    let seq = commit(
+        &server,
+        &carol(),
+        json!([
+            member(&test_id("b1"), &test_id("p1"), &test_id("bob")),
+            update(&test_id("n2"), json!({"title": "changed"})),
+            note(&test_id("n4"), &test_id("p2"), "four")
+        ]),
+    );
     let frames = bob_client.apply_until_commit(&mut bob_held, seq).await;
-    assert_eq!(events(&frames, seq), [event("b", "insert", "n1"), event("b", "insert", "n2")]);
-    assert_eq!(bob_held.subs["b"]["n2"]["title"], "changed");
+    assert_eq!(events(&frames, seq), [event("b", "insert", &test_id("n1")), event("b", "insert", &test_id("n2"))]);
+    assert_eq!(bob_held.subs["b"][&test_id("n2")]["title"], "changed");
     assert_holds(&server, &bob_held, "b", &bob(), NOTES, &Value::Null);
     let frames = carol_client.apply_until_commit(&mut carol_held, seq).await;
-    assert_eq!(events(&frames, seq), [event("c", "insert", "n4"), event("c", "update", "n2")]);
+    assert_eq!(events(&frames, seq), [event("c", "insert", &test_id("n4")), event("c", "update", &test_id("n2"))]);
     assert_holds(&server, &carol_held, "c", &carol(), NOTES, &Value::Null);
 }
 
 #[tokio::test]
 async fn one_connection_with_a_dependent_and_a_plain_subscription_gets_both_before_the_commit() {
     let server = serve().await;
-    let mut client = Client::connect(server.port, "alice").await;
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
     let mut held = Held::default();
-    assert_eq!(ids(&subscribe(&mut client, &mut held, "notes", NOTES, &Value::Null).await["rows"]), ["n1", "n2"]);
-    assert_eq!(ids(&subscribe(&mut client, &mut held, "members", MEMBERS, &Value::Null).await["rows"]), ["a1"]);
+    assert_eq!(ids(&subscribe(&mut client, &mut held, "notes", NOTES, &Value::Null).await["rows"]), [test_id("n1"), test_id("n2")]);
+    assert_eq!(ids(&subscribe(&mut client, &mut held, "members", MEMBERS, &Value::Null).await["rows"]), [test_id("a1")]);
 
-    let seq = commit(&server, &carol(), json!([member("a2", "p2", "alice"), update("n1", json!({"title": "new"}))]));
+    let seq = commit(
+        &server,
+        &carol(),
+        json!([member(&test_id("a2"), &test_id("p2"), &test_id("alice")), update(&test_id("n1"), json!({"title": "new"}))]),
+    );
     let frames = client.apply_until_commit(&mut held, seq).await;
-    assert_eq!(events(&frames, seq), [event("members", "insert", "a2"), event("notes", "insert", "n3"), event("notes", "update", "n1")]);
+    assert_eq!(
+        events(&frames, seq),
+        [event("members", "insert", &test_id("a2")), event("notes", "insert", &test_id("n3")), event("notes", "update", &test_id("n1"))]
+    );
     assert_eq!(frames.last().unwrap(), &json!({"t": "commit", "seq": seq}));
     assert_holds(&server, &held, "notes", &alice(), NOTES, &Value::Null);
     assert_holds(&server, &held, "members", &alice(), MEMBERS, &Value::Null);
@@ -236,22 +264,22 @@ async fn one_connection_with_a_dependent_and_a_plain_subscription_gets_both_befo
 #[tokio::test]
 async fn a_filter_limits_a_dependent_subscription_on_a_member_change_and_on_a_note_change() {
     let server = serve().await;
-    let filter = json!({"eq": [{"field": "title"}, {"value": "x"}]});
-    let mut client = Client::connect(server.port, "bob").await;
+    let filter = json!({"title": {"_eq": "x"}});
+    let mut client = Client::connect(server.port, &test_id("bob")).await;
     let mut held = Held::default();
     subscribe(&mut client, &mut held, "x", NOTES, &filter).await;
-    let added = commit(&server, &carol(), json!([note("n4", "p1", "x")]));
+    let added = commit(&server, &carol(), json!([note(&test_id("n4"), &test_id("p1"), "x")]));
     assert_eq!(events(&client.apply_until_commit(&mut held, added).await, added), [], "bob is not a member yet");
-    let joined = commit(&server, &carol(), json!([member("b1", "p1", "bob")]));
+    let joined = commit(&server, &carol(), json!([member(&test_id("b1"), &test_id("p1"), &test_id("bob"))]));
     let frames = client.apply_until_commit(&mut held, joined).await;
-    assert_eq!(events(&frames, joined), [event("x", "insert", "n4")]);
+    assert_eq!(events(&frames, joined), [event("x", "insert", &test_id("n4"))]);
 
-    let enters = commit(&server, &carol(), json!([update("n1", json!({"title": "x"}))]));
+    let enters = commit(&server, &carol(), json!([update(&test_id("n1"), json!({"title": "x"}))]));
     let frames = client.apply_until_commit(&mut held, enters).await;
-    assert_eq!(events(&frames, enters), [event("x", "insert", "n1")]);
-    let leaves = commit(&server, &carol(), json!([update("n4", json!({"title": "y"}))]));
+    assert_eq!(events(&frames, enters), [event("x", "insert", &test_id("n1"))]);
+    let leaves = commit(&server, &carol(), json!([update(&test_id("n4"), json!({"title": "y"}))]));
     let frames = client.apply_until_commit(&mut held, leaves).await;
-    assert_eq!(events(&frames, leaves), [event("x", "delete", "n4")]);
+    assert_eq!(events(&frames, leaves), [event("x", "delete", &test_id("n4"))]);
     assert_holds(&server, &held, "x", &bob(), NOTES, &filter);
 }
 
@@ -260,14 +288,18 @@ async fn a_filter_limits_a_dependent_subscription_on_a_member_change_and_on_a_no
 #[tokio::test]
 async fn a_sub_sent_while_commits_are_in_flight_ends_with_the_rows_of_a_new_snapshot() {
     let server = serve().await;
-    let mut client = Client::connect(server.port, "bob").await;
+    let mut client = Client::connect(server.port, &test_id("bob")).await;
     let mut held = Held::default();
     let mut last = 0;
     for round in 0..20 {
         let sub = format!("s{round}");
         client.send(json!({"t": "sub", "id": sub, "collection": NOTES})).await;
-        let note_change = json!([note(&format!("r{round}"), "p1", "r")]);
-        let member_change = if round % 2 == 0 { json!([member("b1", "p1", "bob")]) } else { json!([delete(MEMBERS, "b1")]) };
+        let note_change = json!([note(&test_id(&format!("r{round}")), &test_id("p1"), "r")]);
+        let member_change = if round % 2 == 0 {
+            json!([member(&test_id("b1"), &test_id("p1"), &test_id("bob"))])
+        } else {
+            json!([delete(MEMBERS, &test_id("b1"))])
+        };
         if round % 4 < 2 {
             commit(&server, &carol(), note_change);
             last = commit(&server, &carol(), member_change);
@@ -291,17 +323,17 @@ async fn a_sub_sent_while_commits_are_in_flight_ends_with_the_rows_of_a_new_snap
 #[tokio::test]
 async fn a_sub_sent_while_fifty_commits_are_queued_ends_with_the_rows_of_a_new_snapshot() {
     let server = serve().await;
-    let mut client = Client::connect(server.port, "bob").await;
+    let mut client = Client::connect(server.port, &test_id("bob")).await;
     let mut held = Held::default();
     client.send(json!({"t": "sub", "id": "s", "collection": NOTES})).await;
     let mut last = 0;
     for n in 0..50 {
         let ops = match n % 5 {
-            0 => json!([member("b1", "p1", "bob")]),
-            1 => json!([note(&format!("q{n}"), "p1", "q")]),
-            2 => json!([update("n1", json!({"title": format!("t{n}")}))]),
-            3 => json!([delete(MEMBERS, "b1")]),
-            _ => json!([note(&format!("q{n}"), "p2", "q"), update("n2", json!({"title": format!("t{n}")}))]),
+            0 => json!([member(&test_id("b1"), &test_id("p1"), &test_id("bob"))]),
+            1 => json!([note(&test_id(&format!("q{n}")), &test_id("p1"), "q")]),
+            2 => json!([update(&test_id("n1"), json!({"title": format!("t{n}")}))]),
+            3 => json!([delete(MEMBERS, &test_id("b1"))]),
+            _ => json!([note(&test_id(&format!("q{n}")), &test_id("p2"), "q"), update(&test_id("n2"), json!({"title": format!("t{n}")}))]),
         };
         last = commit(&server, &carol(), ops);
     }
@@ -318,13 +350,13 @@ async fn a_sub_sent_while_fifty_commits_are_queued_ends_with_the_rows_of_a_new_s
 #[tokio::test]
 async fn a_row_changed_by_one_commit_and_deleted_by_the_next_is_deleted_once() {
     let server = serve().await;
-    let mut client = Client::connect(server.port, "alice").await;
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
     let mut held = Held::default();
     subscribe(&mut client, &mut held, "s", NOTES, &Value::Null).await;
-    let changed = commit(&server, &carol(), json!([update("n1", json!({"title": "new"}))]));
-    let deleted = commit(&server, &carol(), json!([delete(NOTES, "n1")]));
+    let changed = commit(&server, &carol(), json!([update(&test_id("n1"), json!({"title": "new"}))]));
+    let deleted = commit(&server, &carol(), json!([delete(NOTES, &test_id("n1"))]));
     let frames = client.apply_until_commit(&mut held, changed).await;
-    assert_eq!(events(&frames, changed), [event("s", "delete", "n1")]);
+    assert_eq!(events(&frames, changed), [event("s", "delete", &test_id("n1"))]);
     let frames = client.apply_until_commit(&mut held, deleted).await;
     assert_eq!(events(&frames, deleted), []);
     assert_holds(&server, &held, "s", &alice(), NOTES, &Value::Null);
@@ -335,16 +367,16 @@ async fn a_row_changed_by_one_commit_and_deleted_by_the_next_is_deleted_once() {
 #[tokio::test]
 async fn a_row_changed_by_one_commit_and_hidden_by_a_member_delete_in_the_next_is_deleted_once() {
     let server = serve().await;
-    commit(&server, &carol(), json!([member("b1", "p1", "bob")]));
-    let mut client = Client::connect(server.port, "bob").await;
+    commit(&server, &carol(), json!([member(&test_id("b1"), &test_id("p1"), &test_id("bob"))]));
+    let mut client = Client::connect(server.port, &test_id("bob")).await;
     let mut held = Held::default();
-    assert_eq!(ids(&subscribe(&mut client, &mut held, "s", NOTES, &Value::Null).await["rows"]), ["n1", "n2"]);
-    let changed = commit(&server, &carol(), json!([update("n1", json!({"title": "new"}))]));
-    let hidden = commit(&server, &carol(), json!([delete(MEMBERS, "b1")]));
+    assert_eq!(ids(&subscribe(&mut client, &mut held, "s", NOTES, &Value::Null).await["rows"]), [test_id("n1"), test_id("n2")]);
+    let changed = commit(&server, &carol(), json!([update(&test_id("n1"), json!({"title": "new"}))]));
+    let hidden = commit(&server, &carol(), json!([delete(MEMBERS, &test_id("b1"))]));
     let frames = client.apply_until_commit(&mut held, changed).await;
-    assert_eq!(events(&frames, changed), [event("s", "delete", "n1")]);
+    assert_eq!(events(&frames, changed), [event("s", "delete", &test_id("n1"))]);
     let frames = client.apply_until_commit(&mut held, hidden).await;
-    assert_eq!(events(&frames, hidden), [event("s", "delete", "n2")]);
+    assert_eq!(events(&frames, hidden), [event("s", "delete", &test_id("n2"))]);
     assert_holds(&server, &held, "s", &bob(), NOTES, &Value::Null);
 }
 
@@ -353,16 +385,16 @@ async fn a_row_changed_by_one_commit_and_hidden_by_a_member_delete_in_the_next_i
 #[tokio::test]
 async fn a_row_changed_while_hidden_and_shown_by_the_next_commit_is_inserted_once_with_its_new_content() {
     let server = serve().await;
-    let mut client = Client::connect(server.port, "bob").await;
+    let mut client = Client::connect(server.port, &test_id("bob")).await;
     let mut held = Held::default();
     subscribe(&mut client, &mut held, "s", NOTES, &Value::Null).await;
-    let changed = commit(&server, &carol(), json!([update("n1", json!({"title": "new"}))]));
-    let shown = commit(&server, &carol(), json!([member("b1", "p1", "bob")]));
+    let changed = commit(&server, &carol(), json!([update(&test_id("n1"), json!({"title": "new"}))]));
+    let shown = commit(&server, &carol(), json!([member(&test_id("b1"), &test_id("p1"), &test_id("bob"))]));
     let frames = client.apply_until_commit(&mut held, changed).await;
-    assert_eq!(events(&frames, changed), [event("s", "insert", "n1")]);
-    assert_eq!(held.subs["s"]["n1"]["title"], "new");
+    assert_eq!(events(&frames, changed), [event("s", "insert", &test_id("n1"))]);
+    assert_eq!(held.subs["s"][&test_id("n1")]["title"], "new");
     let frames = client.apply_until_commit(&mut held, shown).await;
-    assert_eq!(events(&frames, shown), [event("s", "insert", "n2")]);
+    assert_eq!(events(&frames, shown), [event("s", "insert", &test_id("n2"))]);
     assert_holds(&server, &held, "s", &bob(), NOTES, &Value::Null);
 }
 
@@ -371,14 +403,14 @@ async fn a_row_changed_while_hidden_and_shown_by_the_next_commit_is_inserted_onc
 #[tokio::test]
 async fn a_member_change_then_a_note_change_sends_the_newest_rows_at_the_member_change() {
     let server = serve().await;
-    let mut client = Client::connect(server.port, "bob").await;
+    let mut client = Client::connect(server.port, &test_id("bob")).await;
     let mut held = Held::default();
     subscribe(&mut client, &mut held, "s", NOTES, &Value::Null).await;
-    let joined = commit(&server, &carol(), json!([member("b1", "p1", "bob")]));
-    let changed = commit(&server, &carol(), json!([update("n1", json!({"title": "new"}))]));
+    let joined = commit(&server, &carol(), json!([member(&test_id("b1"), &test_id("p1"), &test_id("bob"))]));
+    let changed = commit(&server, &carol(), json!([update(&test_id("n1"), json!({"title": "new"}))]));
     let frames = client.apply_until_commit(&mut held, joined).await;
-    assert_eq!(events(&frames, joined), [event("s", "insert", "n1"), event("s", "insert", "n2")]);
-    assert_eq!(held.subs["s"]["n1"]["title"], "new");
+    assert_eq!(events(&frames, joined), [event("s", "insert", &test_id("n1")), event("s", "insert", &test_id("n2"))]);
+    assert_eq!(held.subs["s"][&test_id("n1")]["title"], "new");
     let frames = client.apply_until_commit(&mut held, changed).await;
     assert_eq!(events(&frames, changed), []);
     assert_holds(&server, &held, "s", &bob(), NOTES, &Value::Null);
@@ -389,17 +421,24 @@ async fn a_member_change_then_a_note_change_sends_the_newest_rows_at_the_member_
 #[tokio::test]
 async fn note_and_member_changes_back_to_back_end_with_the_rows_of_a_new_snapshot() {
     let server = serve().await;
-    let mut client = Client::connect(server.port, "bob").await;
+    let mut client = Client::connect(server.port, &test_id("bob")).await;
     let mut held = Held::default();
     subscribe(&mut client, &mut held, "s", NOTES, &Value::Null).await;
     subscribe(&mut client, &mut held, "m", MEMBERS, &Value::Null).await;
     for round in 0..40 {
         let note_ops = match round % 3 {
-            0 => json!([update("n1", json!({"title": format!("t{round}")}))]),
-            1 => json!([note(&format!("r{round}"), "p1", "r"), update("n2", json!({"project": if round % 2 == 0 { "p1" } else { "p2" }}))]),
-            _ => json!([delete(NOTES, &format!("r{}", round - 1))]),
+            0 => json!([update(&test_id("n1"), json!({"title": format!("t{round}")}))]),
+            1 => json!([
+                note(&test_id(&format!("r{round}")), &test_id("p1"), "r"),
+                update(&test_id("n2"), json!({"project": if round % 2 == 0 { test_id("p1") } else { test_id("p2") }}))
+            ]),
+            _ => json!([delete(NOTES, &test_id(&format!("r{}", round - 1)))]),
         };
-        let member_ops = if round % 2 == 0 { json!([member("b1", "p1", "bob")]) } else { json!([delete(MEMBERS, "b1")]) };
+        let member_ops = if round % 2 == 0 {
+            json!([member(&test_id("b1"), &test_id("p1"), &test_id("bob"))])
+        } else {
+            json!([delete(MEMBERS, &test_id("b1"))])
+        };
         let (first, second) = if round % 4 < 2 { (note_ops, member_ops) } else { (member_ops, note_ops) };
         commit(&server, &carol(), first);
         let last = commit(&server, &carol(), second);
@@ -410,17 +449,17 @@ async fn note_and_member_changes_back_to_back_end_with_the_rows_of_a_new_snapsho
     assert_eq!((held.unknown_updates, held.unknown_deletes), (0, 0));
 }
 
-/// Adds `count` notes to `project`, titled `big`, with raw SQL: no commit goes out.
+/// Adds `count` notes to the project named `project`, titled `big`, with raw SQL: no commit goes out.
 fn add_many_notes(server: &TestServer, project: &str, count: usize) {
-    let project = project.to_string();
+    let (name, project) = (project.to_string(), test_id(project));
     server
         .database
         .with_writer(move |conn| {
             let tx = conn.transaction().unwrap();
             {
-                let mut insert = tx.prepare("INSERT INTO notes_notes (id, project, title, owner) VALUES (?1, ?2, 'big', 'carol')").unwrap();
+                let mut insert = tx.prepare("INSERT INTO notes_notes (id, project, title, owner) VALUES (?1, ?2, 'big', ?3)").unwrap();
                 for n in 0..count {
-                    insert.execute([format!("big-{project}-{n:05}"), project.clone()]).unwrap();
+                    insert.execute([test_id(&format!("b{name}{n:05}")), project.clone(), test_id("carol")]).unwrap();
                 }
             }
             tx.commit().unwrap();
@@ -434,44 +473,44 @@ const TOO_MANY: usize = ferrobase_data::MAX_SNAPSHOT_ROWS + 1;
 async fn a_sub_with_more_rows_than_the_limit_gets_too_many_rows_and_is_not_created() {
     let server = serve().await;
     add_many_notes(&server, "p1", TOO_MANY);
-    let mut client = Client::connect(server.port, "alice").await;
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
     let mut held = Held::default();
     let refused = subscribe(&mut client, &mut held, "all", NOTES, &Value::Null).await;
     assert_eq!(
         (refused["t"].as_str(), refused["code"].as_str(), refused["id"].as_str()),
         (Some("error"), Some("too_many_rows"), Some("all"))
     );
-    let filter = json!({"eq": [{"field": "title"}, {"value": "one"}]});
-    assert_eq!(ids(&subscribe(&mut client, &mut held, "one", NOTES, &filter).await["rows"]), ["n1"]);
+    let filter = json!({"title": {"_eq": "one"}});
+    assert_eq!(ids(&subscribe(&mut client, &mut held, "one", NOTES, &filter).await["rows"]), [test_id("n1")]);
     // The refused subscription does not exist: a change of a note it would see sends nothing for it.
-    let seq = commit(&server, &carol(), json!([update("n2", json!({"title": "one"}))]));
+    let seq = commit(&server, &carol(), json!([update(&test_id("n2"), json!({"title": "one"}))]));
     let frames = client.apply_until_commit(&mut held, seq).await;
-    assert_eq!(events(&frames, seq), [event("one", "insert", "n2")]);
+    assert_eq!(events(&frames, seq), [event("one", "insert", &test_id("n2"))]);
 }
 
 #[tokio::test]
 async fn a_member_change_that_brings_a_subscription_over_the_limit_ends_it_with_too_many_rows() {
     let server = serve().await;
     add_many_notes(&server, "p1", TOO_MANY);
-    commit(&server, &carol(), json!([member("b2", "p2", "bob"), note("x1", "p1", "x")]));
-    let mut client = Client::connect(server.port, "bob").await;
+    commit(&server, &carol(), json!([member(&test_id("b2"), &test_id("p2"), &test_id("bob")), note(&test_id("x1"), &test_id("p1"), "x")]));
+    let mut client = Client::connect(server.port, &test_id("bob")).await;
     let mut held = Held::default();
-    assert_eq!(ids(&subscribe(&mut client, &mut held, "all", NOTES, &Value::Null).await["rows"]), ["n3"]);
-    let filter = json!({"eq": [{"field": "title"}, {"value": "x"}]});
+    assert_eq!(ids(&subscribe(&mut client, &mut held, "all", NOTES, &Value::Null).await["rows"]), [test_id("n3")]);
+    let filter = json!({"title": {"_eq": "x"}});
     subscribe(&mut client, &mut held, "x", NOTES, &filter).await;
     subscribe(&mut client, &mut held, "m", MEMBERS, &Value::Null).await;
 
-    let joined = commit(&server, &carol(), json!([member("b1", "p1", "bob")]));
+    let joined = commit(&server, &carol(), json!([member(&test_id("b1"), &test_id("p1"), &test_id("bob"))]));
     let frames = client.apply_until_commit(&mut held, joined).await;
     let error = frames.iter().find(|frame| frame["t"] == "error").unwrap_or_else(|| panic!("no error in {frames:?}"));
     assert_eq!((error["code"].as_str(), error["id"].as_str()), (Some("too_many_rows"), Some("all")), "{error}");
-    assert_eq!(events(&frames, joined), [event("m", "insert", "b1"), event("x", "insert", "x1")]);
+    assert_eq!(events(&frames, joined), [event("m", "insert", &test_id("b1")), event("x", "insert", &test_id("x1"))]);
     assert_eq!(held.ended.get("all").map(String::as_str), Some("too_many_rows"));
 
     // The ended subscription gets no more frames; the others still work.
-    let seq = commit(&server, &carol(), json!([update("n3", json!({"title": "x"}))]));
+    let seq = commit(&server, &carol(), json!([update(&test_id("n3"), json!({"title": "x"}))]));
     let frames = client.apply_until_commit(&mut held, seq).await;
-    assert_eq!(events(&frames, seq), [event("x", "insert", "n3")]);
+    assert_eq!(events(&frames, seq), [event("x", "insert", &test_id("n3"))]);
     assert_holds(&server, &held, "x", &bob(), NOTES, &filter);
     assert_holds(&server, &held, "m", &bob(), MEMBERS, &Value::Null);
 }
@@ -482,17 +521,17 @@ async fn a_member_change_that_brings_a_subscription_over_the_limit_ends_it_with_
 async fn a_note_insert_that_brings_a_subscription_over_the_limit_ends_it_with_too_many_rows() {
     let server = serve().await;
     add_many_notes(&server, "p2", ferrobase_data::MAX_SNAPSHOT_ROWS - 3);
-    let mut client = Client::connect(server.port, "carol").await;
+    let mut client = Client::connect(server.port, &test_id("carol")).await;
     let mut held = Held::default();
     let snapshot = subscribe(&mut client, &mut held, "all", NOTES, &Value::Null).await;
     assert_eq!(snapshot["rows"].as_array().unwrap().len(), ferrobase_data::MAX_SNAPSHOT_ROWS);
-    subscribe(&mut client, &mut held, "x", NOTES, &json!({"eq": [{"field": "title"}, {"value": "x"}]})).await;
+    subscribe(&mut client, &mut held, "x", NOTES, &json!({"title": {"_eq": "x"}})).await;
 
-    let seq = commit(&server, &carol(), json!([note("n4", "p1", "x")]));
+    let seq = commit(&server, &carol(), json!([note(&test_id("n4"), &test_id("p1"), "x")]));
     let frames = client.apply_until_commit(&mut held, seq).await;
     let error = frames.iter().find(|frame| frame["t"] == "error").unwrap_or_else(|| panic!("no error in {frames:?}"));
     assert_eq!((error["code"].as_str(), error["id"].as_str()), (Some("too_many_rows"), Some("all")), "{error}");
-    assert_eq!(events(&frames, seq), [event("x", "insert", "n4")]);
+    assert_eq!(events(&frames, seq), [event("x", "insert", &test_id("n4"))]);
 }
 
 /// A storage failure of a change-feed query closes the connection, with no frame of that commit: the
@@ -504,7 +543,7 @@ async fn a_storage_failure_of_a_feed_query_closes_the_connection() {
     use std::{collections::BTreeMap, sync::Arc};
 
     let server = serve().await;
-    let mut client = Client::connect(server.port, "alice").await;
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
     let mut held = Held::default();
     subscribe(&mut client, &mut held, "s", NOTES, &Value::Null).await;
     subscribe(&mut client, &mut held, "m", MEMBERS, &Value::Null).await;
@@ -524,20 +563,20 @@ async fn a_storage_failure_of_a_feed_query_closes_the_connection() {
 #[tokio::test]
 async fn a_visible_row_that_does_not_convert_closes_the_connection_and_the_next_sub_gets_storage() {
     let server = serve().await;
-    let mut client = Client::connect(server.port, "alice").await;
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
     let mut held = Held::default();
     subscribe(&mut client, &mut held, "s", NOTES, &Value::Null).await;
     // Text that is not UTF-8, written outside capture.
     server
         .database
-        .with_writer(|conn| conn.execute_batch("UPDATE notes_notes SET title = CAST(x'ff' AS TEXT) WHERE id = 'n1'"))
+        .with_writer(|conn| conn.execute("UPDATE notes_notes SET title = CAST(x'ff' AS TEXT) WHERE id = ?1", [test_id("n1")]))
         .unwrap()
         .unwrap();
     // A change of membership makes a full query, which reads n1.
-    commit(&server, &carol(), json!([member("a2", "p2", "alice")]));
+    commit(&server, &carol(), json!([member(&test_id("a2"), &test_id("p2"), &test_id("alice"))]));
     assert_eq!(client.read_until_closed().await, 0);
 
-    let mut again = Client::connect(server.port, "alice").await;
+    let mut again = Client::connect(server.port, &test_id("alice")).await;
     let refused = subscribe(&mut again, &mut Held::default(), "s", NOTES, &Value::Null).await;
     assert_eq!(
         (refused["t"].as_str(), refused["code"].as_str(), refused["id"].as_str()),
@@ -557,26 +596,43 @@ fn post(id: &str, thread: &str, user: &str) -> Value {
 #[tokio::test]
 async fn a_rule_with_exists_on_its_own_collection_shows_and_hides_the_other_rows_of_the_thread() {
     let server = serve().await;
-    commit(&server, &carol(), json!([post("t1", "x", "carol"), post("t2", "x", "carol"), post("t3", "y", "carol")]));
-    let mut client = Client::connect(server.port, "alice").await;
+    commit(
+        &server,
+        &carol(),
+        json!([
+            post(&test_id("t1"), "x", &test_id("carol")),
+            post(&test_id("t2"), "x", &test_id("carol")),
+            post(&test_id("t3"), "y", &test_id("carol"))
+        ]),
+    );
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
     let mut held = Held::default();
     let snapshot = subscribe(&mut client, &mut held, "s", THREADS, &Value::Null).await;
     assert_eq!(snapshot["rows"], json!([]));
 
-    let seq = commit(&server, &alice(), json!([post("a1", "x", "alice")]));
-    let frames = client.apply_until_commit(&mut held, seq).await;
-    assert_eq!(events(&frames, seq), [event("s", "insert", "a1"), event("s", "insert", "t1"), event("s", "insert", "t2")]);
-    assert_holds(&server, &held, "s", &alice(), THREADS, &Value::Null);
-
-    let seq = commit(&server, &carol(), json!([post("t4", "x", "carol"), post("t5", "y", "carol")]));
-    let frames = client.apply_until_commit(&mut held, seq).await;
-    assert_eq!(events(&frames, seq), [event("s", "insert", "t4")]);
-
-    let seq = commit(&server, &alice(), json!([delete(THREADS, "a1")]));
+    let seq = commit(&server, &alice(), json!([post(&test_id("a1"), "x", &test_id("alice"))]));
     let frames = client.apply_until_commit(&mut held, seq).await;
     assert_eq!(
         events(&frames, seq),
-        [event("s", "delete", "a1"), event("s", "delete", "t1"), event("s", "delete", "t2"), event("s", "delete", "t4")]
+        [event("s", "insert", &test_id("a1")), event("s", "insert", &test_id("t1")), event("s", "insert", &test_id("t2"))]
+    );
+    assert_holds(&server, &held, "s", &alice(), THREADS, &Value::Null);
+
+    let seq =
+        commit(&server, &carol(), json!([post(&test_id("t4"), "x", &test_id("carol")), post(&test_id("t5"), "y", &test_id("carol"))]));
+    let frames = client.apply_until_commit(&mut held, seq).await;
+    assert_eq!(events(&frames, seq), [event("s", "insert", &test_id("t4"))]);
+
+    let seq = commit(&server, &alice(), json!([delete(THREADS, &test_id("a1"))]));
+    let frames = client.apply_until_commit(&mut held, seq).await;
+    assert_eq!(
+        events(&frames, seq),
+        [
+            event("s", "delete", &test_id("a1")),
+            event("s", "delete", &test_id("t1")),
+            event("s", "delete", &test_id("t2")),
+            event("s", "delete", &test_id("t4"))
+        ]
     );
     assert_holds(&server, &held, "s", &alice(), THREADS, &Value::Null);
 }
@@ -587,20 +643,20 @@ async fn a_rule_with_exists_on_its_own_collection_shows_and_hides_the_other_rows
 #[tokio::test]
 async fn a_project_delete_cascades_to_members_and_notes_and_sets_origin_to_null_in_one_commit() {
     let server = serve().await;
-    commit(&server, &carol(), json!([member("b1", "p2", "bob")]));
-    let origin = json!({"op": "insert", "collection": NOTES, "row": {"id": "n4", "project": "p2", "title": "four", "owner": "carol", "origin": "p1"}});
+    commit(&server, &carol(), json!([member(&test_id("b1"), &test_id("p2"), &test_id("bob"))]));
+    let origin = json!({"op": "insert", "collection": NOTES, "row": {"id": test_id("n4"), "project": test_id("p2"), "title": "four", "owner": test_id("carol"), "origin": test_id("p1")}});
     commit(&server, &carol(), json!([origin]));
-    let mut alice_client = Client::connect(server.port, "alice").await;
-    let mut bob_client = Client::connect(server.port, "bob").await;
+    let mut alice_client = Client::connect(server.port, &test_id("alice")).await;
+    let mut bob_client = Client::connect(server.port, &test_id("bob")).await;
     let (mut alice_held, mut bob_held) = (Held::default(), Held::default());
     subscribe(&mut alice_client, &mut alice_held, "a", NOTES, &Value::Null).await;
     subscribe(&mut bob_client, &mut bob_held, "b", NOTES, &Value::Null).await;
 
-    let seq = commit(&server, &carol(), json!([delete("notes/projects", "p1")]));
+    let seq = commit(&server, &carol(), json!([delete("notes/projects", &test_id("p1"))]));
     let frames = alice_client.apply_until_commit(&mut alice_held, seq).await;
-    assert_eq!(events(&frames, seq), [event("a", "delete", "n1"), event("a", "delete", "n2")], "alice reads p1 only");
+    assert_eq!(events(&frames, seq), [event("a", "delete", &test_id("n1")), event("a", "delete", &test_id("n2"))], "alice reads p1 only");
     let frames = bob_client.apply_until_commit(&mut bob_held, seq).await;
-    assert_eq!(events(&frames, seq), [event("b", "update", "n4")], "bob reads p2 only");
+    assert_eq!(events(&frames, seq), [event("b", "update", &test_id("n4"))], "bob reads p2 only");
     let update = frames.iter().find(|frame| frame["t"] == "change").unwrap();
     assert_eq!(update["row"]["origin"], Value::Null, "{update}");
     assert_holds(&server, &alice_held, "a", &alice(), NOTES, &Value::Null);
@@ -611,17 +667,20 @@ async fn a_project_delete_cascades_to_members_and_notes_and_sets_origin_to_null_
 #[tokio::test]
 async fn commits_after_a_full_query_that_read_their_state_are_skipped() {
     let server = serve().await;
-    let mut client = Client::connect(server.port, "bob").await;
+    let mut client = Client::connect(server.port, &test_id("bob")).await;
     let mut held = Held::default();
     subscribe(&mut client, &mut held, "s", NOTES, &Value::Null).await;
     let before = server.hub.feed_counts();
     // Written back to back: the connection task runs only after the last, so the full query of the
     // first reads the state after the last.
-    let first = commit(&server, &carol(), json!([member("b1", "p1", "bob")]));
-    commit(&server, &carol(), json!([note("n5", "p1", "five")]));
-    let last = commit(&server, &carol(), json!([update("n1", json!({"title": "new"}))]));
+    let first = commit(&server, &carol(), json!([member(&test_id("b1"), &test_id("p1"), &test_id("bob"))]));
+    commit(&server, &carol(), json!([note(&test_id("n5"), &test_id("p1"), "five")]));
+    let last = commit(&server, &carol(), json!([update(&test_id("n1"), json!({"title": "new"}))]));
     let frames = client.apply_until_commit(&mut held, last).await;
-    assert_eq!(events(&frames, first), [event("s", "insert", "n1"), event("s", "insert", "n2"), event("s", "insert", "n5")]);
+    assert_eq!(
+        events(&frames, first),
+        [event("s", "insert", &test_id("n1")), event("s", "insert", &test_id("n2")), event("s", "insert", &test_id("n5"))]
+    );
     let after = server.hub.feed_counts();
     assert!(after.skipped_commits >= before.skipped_commits + 2, "{before:?} {after:?}");
     assert!(after.ahead_reads > before.ahead_reads, "{before:?} {after:?}");
@@ -633,19 +692,19 @@ async fn commits_after_a_full_query_that_read_their_state_are_skipped() {
 #[tokio::test]
 async fn writes_hellos_and_snapshots_go_on_while_the_feed_queries_wait_for_a_permit() {
     let server = fill(start_with_feed_permits(PROJECTS_SCHEMA, no_hooks(), 2).await);
-    let mut alice_client = Client::connect(server.port, "alice").await;
+    let mut alice_client = Client::connect(server.port, &test_id("alice")).await;
     let mut held = Held::default();
     subscribe(&mut alice_client, &mut held, "a", NOTES, &Value::Null).await;
-    let mut carol_client = Client::connect(server.port, "carol").await;
+    let mut carol_client = Client::connect(server.port, &test_id("carol")).await;
 
     let permits = server.hub.hold_feed_permits().await;
-    let written = carol_client.write("w1", json!([note("n4", "p1", "four")])).await;
+    let written = carol_client.write("w1", json!([note(&test_id("n4"), &test_id("p1"), "four")])).await;
     assert_eq!(written["ok"], true, "{written}");
     let seq = written["seq"].as_u64().unwrap();
     assert_eq!(carol_client.next().await, json!({"t": "commit", "seq": seq}));
-    let again = carol_client.write("w2", json!([update("n4", json!({"title": "four again"}))])).await;
+    let again = carol_client.write("w2", json!([update(&test_id("n4"), json!({"title": "four again"}))])).await;
     assert_eq!(again["ok"], true, "{again}");
-    let mut bob_client = Client::connect(server.port, "bob").await;
+    let mut bob_client = Client::connect(server.port, &test_id("bob")).await;
     let mut bob_held = Held::default();
     let snapshot = subscribe(&mut bob_client, &mut bob_held, "b", NOTES, &Value::Null).await;
     assert_eq!(snapshot["t"], "snapshot", "{snapshot}");
@@ -656,6 +715,6 @@ async fn writes_hellos_and_snapshots_go_on_while_the_feed_queries_wait_for_a_per
     let last = again["seq"].as_u64().unwrap();
     let frames = alice_client.apply_until_commit(&mut held, last).await;
     let first: Vec<Value> = frames.iter().filter(|frame| frame["t"] == "change" && frame["seq"] == seq).cloned().collect();
-    assert_eq!(events(&first, seq), [event("a", "insert", "n4")], "{frames:?}");
+    assert_eq!(events(&first, seq), [event("a", "insert", &test_id("n4"))], "{frames:?}");
     assert_holds(&server, &held, "a", &alice(), NOTES, &Value::Null);
 }

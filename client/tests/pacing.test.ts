@@ -4,8 +4,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { type Connection, connect, FerrobaseError, RATE_RETRY_MS, type Row } from '../src/index.ts'
 import { type FakeSocket, fakeSockets, LIMITS, ready } from './fake-socket.ts'
+import { testId } from './helpers.ts'
 
-const insertOps = (id: string) => [{ op: 'insert' as const, collection: 'notes/notes', row: { id, title: 'x' } as Row }]
+// An insert of the note named `name`: its id is `testId(name)`.
+const insertOps = (name: string) => [{ op: 'insert' as const, collection: 'notes/notes', row: { id: testId(name), title: 'x' } as Row }]
 
 // The frames that take a token of the server's bucket after `hello`: everything but `unsub` and `ping`.
 const costs = (frame: { t: string }) => frame.t !== 'unsub' && frame.t !== 'ping'
@@ -51,7 +53,7 @@ describe('pacing and rate_limited', () => {
         const fakes = fakeSockets()
         const connection = connect({
             url: 'ws://fake/ws',
-            userId: 'alice',
+            userId: testId('alice'),
             webSocketFactory: fakes.factory,
             random: () => 0.5,
             now: () => Date.now(),
@@ -94,7 +96,7 @@ describe('pacing and rate_limited', () => {
         expect(frames[0]?.t).toBe('hello')
         expect(frames.slice(1, 61).every((frame) => frame.t === 'sub')).toBe(true)
         const written = frames.slice(61).map((frame) => (frame as unknown as { ops: { row: Row }[] }).ops[0]?.row.id)
-        expect(written).toEqual(Array.from({ length: 150 }, (_, index) => `n${index}`))
+        expect(written).toEqual(Array.from({ length: 150 }, (_, index) => testId(`n${index}`)))
         // The server answers every write.
         frames.slice(61).forEach((frame, index) => socket(0).receive({ t: 'writeResult', id: frame.id, ok: true, seq: index + 1 }))
         socket(0).receive({ t: 'commit', seq: 150 })
@@ -143,8 +145,8 @@ describe('pacing and rate_limited', () => {
         const again = socket(0).frames().at(-1)
         expect(again?.t).toBe('sub')
         expect(again?.id).not.toBe(first?.id)
-        socket(0).receive({ t: 'snapshot', sub: again?.id, rows: [{ id: 'n1', title: 'x' }], seq: 0 })
-        expect(snapshots).toEqual([[{ id: 'n1', title: 'x' }]])
+        socket(0).receive({ t: 'snapshot', sub: again?.id, rows: [{ id: testId('n1'), title: 'x' }], seq: 0 })
+        expect(snapshots).toEqual([[{ id: testId('n1'), title: 'x' }]])
         expect(errors).toEqual([])
         expect(reports).toEqual([])
     })
@@ -165,7 +167,7 @@ describe('pacing and rate_limited', () => {
 
     it('a write that waits in the send queue while the socket is open until its wait limit passes rejects with rate_limited and is never sent', async () => {
         const fakes = fakeSockets()
-        const connection = connect({ url: 'ws://fake/ws', userId: 'alice', webSocketFactory: fakes.factory, maxWriteWaitMs: 5_000, now: () => Date.now() })
+        const connection = connect({ url: 'ws://fake/ws', userId: testId('alice'), webSocketFactory: fakes.factory, maxWriteWaitMs: 5_000, now: () => Date.now() })
         connections.push(connection)
         const socket = fakes.sockets[0] as FakeSocket
         socket.fireOpen()
@@ -187,7 +189,7 @@ describe('pacing and rate_limited', () => {
         const first = connection.write(insertOps('n1')).then(() => settled.push('first'))
         const refused = socket(0).frames().at(-1) as unknown as { id: string; key: string }
         socket(0).receive({ t: 'writeResult', id: refused.id, ok: false, error: { code: 'rate_limited', message: 'slow down' } })
-        const second = connection.write([{ op: 'update', collection: 'notes/notes', id: 'n1', set: { title: 'y' } }]).then(() => settled.push('second'))
+        const second = connection.write([{ op: 'update', collection: 'notes/notes', id: testId('n1'), set: { title: 'y' } }]).then(() => settled.push('second'))
         // The later write waits behind the refused one; a sub is not held back.
         connection.subscribe('notes/notes', { where: null }, NOOP)
         expect(socket(0).frames().filter((frame) => frame.t === 'write')).toHaveLength(1)
@@ -208,7 +210,7 @@ describe('pacing and rate_limited', () => {
         socket(0).fireOpen()
         socket(0).receive(ready())
         const first = connection.write(insertOps('n1'))
-        const second = connection.write([{ op: 'update', collection: 'notes/notes', id: 'n1', set: { title: 'y' } }])
+        const second = connection.write([{ op: 'update', collection: 'notes/notes', id: testId('n1'), set: { title: 'y' } }])
         const [one, two] = socket(0).frames().filter((frame) => frame.t === 'write') as unknown as { id: string; key: string }[]
         socket(0).receive({ t: 'writeResult', id: one?.id, ok: false, error: { code: 'rate_limited', message: 'slow down' } })
         socket(0).receive({ t: 'writeResult', id: two?.id, ok: true, seq: 1 })
@@ -239,7 +241,7 @@ describe('write order under rate_limited refusals', () => {
 
     function openReady(limits: object = LIMITS) {
         const fakes = fakeSockets()
-        const connection = connect({ url: 'ws://fake/ws', userId: 'alice', webSocketFactory: fakes.factory, random: () => 0.5, now: () => Date.now(), onProtocolError: () => {} })
+        const connection = connect({ url: 'ws://fake/ws', userId: testId('alice'), webSocketFactory: fakes.factory, random: () => 0.5, now: () => Date.now(), onProtocolError: () => {} })
         connections.push(connection)
         const socket = fakes.sockets[0] as FakeSocket
         socket.fireOpen()
@@ -247,7 +249,7 @@ describe('write order under rate_limited refusals', () => {
         return { connection, socket }
     }
 
-    const setTitle = (title: string) => [{ op: 'update' as const, collection: 'notes/notes', id: 'n1', set: { title } }]
+    const setTitle = (title: string) => [{ op: 'update' as const, collection: 'notes/notes', id: testId('n1'), set: { title } }]
     const writeFrames = (socket: FakeSocket) => socket.frames().filter((frame) => frame.t === 'write') as unknown as { id: string; key: string }[]
     const outcome = (promise: Promise<void>) => promise.then(() => 'ok', (error: FerrobaseError) => error.code)
 

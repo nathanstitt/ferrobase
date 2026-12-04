@@ -12,10 +12,11 @@ use crate::{
     order::{CheckedOrder, Direction, Nulls},
     rule::{ROW_ALIAS, RowRule, parse_field_rule, parse_row_rule},
     scalar::{Row, Scalar, User, Value, value_problem},
+    wire::{Json, shown_key},
 };
 
 /// The `formatVersion` of the compiled schema that this crate reads.
-pub const FORMAT_VERSION: u64 = 2;
+pub const FORMAT_VERSION: u64 = 3;
 
 /// The keywords of SQLite 3.50 (<https://www.sqlite.org/lang_keywords.html>), in upper case. A name
 /// of a collection, a field or a table must not be one of them. A test compares the list with what SQLite parses.
@@ -602,25 +603,73 @@ fn name_problem(name: &str) -> Option<&'static str> {
 struct CompiledSchema {
     #[serde(rename = "formatVersion")]
     _format_version: u64,
-    collections: BTreeMap<String, CompiledCollection>,
+    collections: Entries<CompiledCollection>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CompiledCollection {
-    fields: BTreeMap<String, CompiledField>,
+    fields: Entries<CompiledField>,
     indexes: Vec<Index>,
     rules: CompiledRules,
 }
 
-/// The rule trees, read by `rule::parse_row_rule` once the collection's name is known.
+/// The entries of a JSON object in their order, a key that appears twice included. A `BTreeMap` would
+/// keep only the last entry of a key, so a field given twice would lose the rules of the first without a
+/// word; `unique` refuses it where the collection's name is known for the message.
+struct Entries<T>(Vec<(String, T)>);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Entries<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visit<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Visit<T> {
+            type Value = Entries<T>;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("an object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut entries = Vec::new();
+                while let Some(entry) = map.next_entry()? {
+                    entries.push(entry);
+                }
+                Ok(Entries(entries))
+            }
+        }
+        deserializer.deserialize_map(Visit(std::marker::PhantomData))
+    }
+}
+
+impl<T> Entries<T> {
+    /// The entries as a map; a key that appears twice is refused with `the <what> "<key>" appears twice`.
+    fn unique(self, what: &str) -> Result<BTreeMap<String, T>, String> {
+        let mut map = BTreeMap::new();
+        for (key, value) in self.0 {
+            if map.contains_key(&key) {
+                return Err(format!("the {what} {} appears twice", shown_key(&key)));
+            }
+            map.insert(key, value);
+        }
+        Ok(map)
+    }
+}
+
+/// The `formatVersion` of a compiled schema, read before its shape; every other key is skipped.
+#[derive(Deserialize)]
+struct VersionProbe {
+    #[serde(rename = "formatVersion")]
+    format_version: Option<serde_json::Value>,
+}
+
+/// The rule trees, read by `rule::parse_row_rule` once the collection's name is known. They are `Json`,
+/// read in the one parse of the schema's text, so that a duplicate key in a rule is seen (a
+/// `serde_json::Value` would keep only its last entry) and refused with the collection and the rule.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CompiledRules {
-    read: Option<serde_json::Value>,
-    create: Option<serde_json::Value>,
-    update: Option<serde_json::Value>,
-    delete: Option<serde_json::Value>,
+    read: Option<Json>,
+    create: Option<Json>,
+    update: Option<Json>,
+    delete: Option<Json>,
 }
 
 #[derive(Deserialize)]
@@ -634,8 +683,8 @@ struct CompiledField {
     values: Option<Vec<String>>,
     target: Option<String>,
     on_delete: Option<String>,
-    read: Option<serde_json::Value>,
-    write: Option<serde_json::Value>,
+    read: Option<Json>,
+    write: Option<Json>,
 }
 
 /// A key that is present is `Some`, also with the value `null`, so that `"default": null` is refused.
@@ -673,7 +722,7 @@ fn default_value(field_type: &FieldType, json: serde_json::Value) -> Result<Valu
 /// An error of a field rule names the rule (`<field>.read`, `<field>.write`); `name` is the field's name.
 fn compile_field(package: &PackageName, local: &BTreeSet<String>, name: &str, compiled: CompiledField) -> Result<Field, String> {
     let CompiledField { field_type, required, default, values, target, on_delete, read, write } = compiled;
-    let field_rule = |kind: &str, json: Option<serde_json::Value>| {
+    let field_rule = |kind: &str, json: Option<Json>| {
         json.map(|json| parse_field_rule(&json).map_err(|e| format!("rule \"{name}.{kind}\": {e}"))).transpose()
     };
     let (read, write) = (field_rule("read", read)?, field_rule("write", write)?);
@@ -875,33 +924,45 @@ impl Schema {
     /// does not parse, or a collection that the checks of `validate` refuse (other than its relation
     /// targets and the core collections of its `exists`).
     pub fn from_compiled(package: &PackageName, json: &str) -> Result<Schema, SchemaError> {
-        let document: serde_json::Value = serde_json::from_str(json).map_err(SchemaError::Parse)?;
-        match document.get("formatVersion") {
+        // The version first, so that a schema of another format gets the version message, not an error of its shape.
+        let version: VersionProbe = serde_json::from_str(json).map_err(SchemaError::Parse)?;
+        match version.format_version {
             Some(version) if version.as_u64() == Some(FORMAT_VERSION) => {}
             other => {
                 return Err(SchemaError::FormatVersion {
                     package: package.to_string(),
-                    found: other.map_or_else(|| "null".into(), ToString::to_string),
+                    found: other.map_or_else(|| "null".into(), |version| version.to_string()),
                 });
             }
         }
-        let compiled: CompiledSchema = serde_json::from_value(document).map_err(SchemaError::Parse)?;
-        let local: BTreeSet<String> = compiled.collections.keys().cloned().collect();
+        // From the text, not from a `serde_json::Value`: the rules keep a duplicate key (see `CompiledRules`).
+        let compiled: CompiledSchema = serde_json::from_str(json).map_err(SchemaError::Parse)?;
+        let compiled_collections = compiled.collections.unique("collection").map_err(|message| SchemaError::Invalid {
+            collection: package.to_string(),
+            field: None,
+            message,
+        })?;
+        let local: BTreeSet<String> = compiled_collections.keys().cloned().collect();
         let resolve = |text: &str| -> Result<CollectionName, String> {
             let (owner, short) = match text.strip_prefix("core/") {
                 Some(short) => (PackageName::core(), short),
                 None => (package.clone(), text),
             };
-            CollectionName::new(&owner, short).map_err(|e| format!("exists names the collection \"{text}\": {e}"))
+            CollectionName::new(&owner, short).map_err(|e| format!("\"_exists\" names the collection {}: {e}", shown_key(text)))
         };
         let mut collections = BTreeMap::new();
-        for (short, CompiledCollection { fields: compiled_fields, indexes, rules }) in compiled.collections {
+        for (short, CompiledCollection { fields: compiled_fields, indexes, rules }) in compiled_collections {
             let name = CollectionName::new(package, &short).map_err(|source| SchemaError::Name {
                 collection: if package.is_core() { short.clone() } else { format!("{package}/{short}") },
                 source,
             })?;
             let invalid =
                 |field: &str, message: String| SchemaError::Invalid { collection: name.to_string(), field: Some(field.into()), message };
+            let compiled_fields = compiled_fields.unique("field").map_err(|message| SchemaError::Invalid {
+                collection: name.to_string(),
+                field: None,
+                message,
+            })?;
             let mut fields = BTreeMap::new();
             for (field_name, field) in compiled_fields {
                 if field_name == "id" {
@@ -911,7 +972,7 @@ impl Schema {
                 fields.insert(field_name, field);
             }
             fields.insert("id".into(), id_field());
-            let row_rule = |rule_name: &str, json: Option<serde_json::Value>| {
+            let row_rule = |rule_name: &str, json: Option<Json>| {
                 json.map(|json| {
                     parse_row_rule(&json, &resolve).map_err(|message| SchemaError::Invalid {
                         collection: name.to_string(),
@@ -978,7 +1039,7 @@ impl Schema {
                     return Err(SchemaError::Invalid {
                         collection: name.to_string(),
                         field: None,
-                        message: format!("rule \"{rule_name}\": exists names the collection \"{target}\" of another package"),
+                        message: format!("rule \"{rule_name}\": \"_exists\" names the collection \"{target}\" of another package"),
                     });
                 }
             }

@@ -9,6 +9,7 @@
 
 import { BasicIndex, createCollection, createLiveQueryCollection, eq, IR, type LoadSubsetOptions } from '@tanstack/db'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { testId } from './helpers.ts'
 
 interface Note {
     id: string
@@ -277,20 +278,21 @@ function recordingCollection<R extends { id: string }>(id: string, rows: readonl
     }
 }
 
+// The names of the owners; a user id is `testId(name)`.
 const OWNERS = ['alice', 'bob', 'carol']
 
-/** 20 notes: `n00` to `n19`, titles `a` to `t` in reverse id order, every third one private. */
+/** 20 notes named `n00` to `n19` (the id is `testId(name)`), titles `a` to `t` in reverse id order, every third one private. */
 function notes(): Note[] {
     return Array.from({ length: 20 }, (_, index) => ({
-        id: `n${String(index).padStart(2, '0')}`,
+        id: testId(`n${String(index).padStart(2, '0')}`),
         title: String.fromCharCode('t'.charCodeAt(0) - index),
         private: index % 3 === 0,
-        owner: OWNERS[index % 3] as string,
+        owner: testId(OWNERS[index % 3] as string),
     }))
 }
 
 function users(): User[] {
-    return OWNERS.map((id) => ({ id, name: id.toUpperCase() }))
+    return OWNERS.map((name) => ({ id: testId(name), name: name.toUpperCase() }))
 }
 
 let warnings: string[] = []
@@ -379,7 +381,7 @@ describe('fact B: what loadSubset receives', () => {
         `)
 
         // `c` (n17) leaves the window.
-        source.remove('n17')
+        source.remove(testId('n17'))
         await source.idle()
         expect(view.toArray.map((row) => row.title).join('')).toBe('abdef')
         expect(source.loads.slice(1)).toMatchInlineSnapshot(`
@@ -434,7 +436,7 @@ describe('fact B: what loadSubset receives', () => {
 
         // `bb` enters before the end.
         const loadsBefore = source.loads.length
-        source.add({ id: 'x1', title: 'bb', private: false, owner: 'alice' })
+        source.add({ id: testId('x1'), title: 'bb', private: false, owner: testId('alice') })
         await source.idle()
         expect(view.toArray.map((row) => row.title)).toEqual(['a', 'b', 'bb', 'd', 'e'])
         expect(source.loads.slice(loadsBefore)).toMatchInlineSnapshot(`[]`)
@@ -557,7 +559,7 @@ describe('fact B: what loadSubset receives', () => {
                   },
                   {
                     "val": [
-                      "alice",
+                      "0616C696365000000000000000",
                     ],
                   },
                 ],
@@ -607,8 +609,8 @@ async function windowOf5(name: string, settings: Settings) {
     const first = { loads: source.loads.map(short), window: titles() }
 
     let before = source.loads.length
-    source.remove('n17')
-    source.remove('n16')
+    source.remove(testId('n17'))
+    source.remove(testId('n16'))
     await source.idle()
     const afterDelete = { loads: source.loads.slice(before).map(short), window: titles() }
 
@@ -705,7 +707,7 @@ describe('the full loads that the adapter receives (lexical order, autoIndex eag
         )
         await view.preload()
         await source.idle()
-        source.remove('n17')
+        source.remove(testId('n17'))
         await source.idle()
         await view.utils.setWindow({ offset: 0, limit: 10 })
         await source.idle()

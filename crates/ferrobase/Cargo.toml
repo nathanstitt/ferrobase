@@ -33,6 +33,8 @@ rolldown.workspace = true
 ureq = "2"
 tempfile.workspace = true
 ferrobase-sync = { path = "../ferrobase-sync", features = ["test-support"] }
+# `test_id`: the fixed ULIDs of the test rows and users.
+ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
 
 [lints]
 workspace = true

@@ -8,19 +8,21 @@ This repository holds a thin slice of the design. It has one example app that ru
 
 The slice has NO authentication. The client sends a user id. The server accepts that id when the user is in the table `users`; it does not verify that the client is that user. The server starts only with the flag `--insecure-dev-auth`. Use it on a development machine only. Do not use it in production.
 
-`--dev-user <id>` adds the user `<id>` to `users` at start when it is not there. Give it once for each user. Without it, a fresh data directory has no users, and the server refuses each client with `unknown_user`.
+`--dev-user <id>` adds the user `<id>` to `users` at start when it is not there. The id is a ULID (see "Ids"); the server does not start with another text. Give it once for each user. Without it, a fresh data directory has no users, and the server refuses each client with `unknown_user`.
 
-Each user has a role. A rule reads it as `user.role`. `--dev-user <id>:<role>` creates the user with that role, or sets the role of an existing user (for example `--dev-user carol:admin`). `--dev-user <id>` gives a new user the role `member` and does not change the role of an existing user. A role matches `[a-z][a-z0-9_]*` and has at most 32 characters. With `--dev-user`, a user id cannot contain `:`. The server reads the role when a client connects; a client that is connected keeps that role until it connects again.
+Each user has a role. A rule reads it as `user.role`. `--dev-user <id>:<role>` creates the user with that role, or sets the role of an existing user (for example `--dev-user 06361726F6C000000000000000:admin`). `--dev-user <id>` gives a new user the role `member` and does not change the role of an existing user. A role matches `[a-z][a-z0-9_]*` and has at most 32 characters. The server reads the role when a client connects; a client that is connected keeps that role until it connects again.
 
 ## Quick start
 
 <!-- test: quick-start-serve -->
 ```bash
 (cd example && pnpm install)
-cargo run --release -p ferrobase -- serve --app example --data /tmp/ferrobase-data --port 4200 --insecure-dev-auth --dev-user alice --dev-user bob --dev-user carol:admin
+cargo run --release -p ferrobase -- serve --app example --data /tmp/ferrobase-data --port 4200 --insecure-dev-auth --dev-user 0616C696365000000000000000 --dev-user 0626F620000000000000000000 --dev-user 06361726F6C000000000000000:admin
 ```
 
 Run these commands in the root of the repository.
+
+The three ids are the fixed ids of the example's users Alice, Bob and Carol (`example/lib/users.ts`); an app makes a real id with `newId()`. The page maps `?user=alice` to Alice's id; with no `user` in the URL, the page is Alice's.
 
 Open three browser windows:
 
@@ -204,15 +206,15 @@ In these commands, `ferrobase` is `./target/release/ferrobase` or the binary on 
 The app imports a package's `schema.ts` for its types. There are no generated type files.
 
 ```ts
-import { connect, ferrobaseCollection, type FerrobaseRow } from '@ferrobase/client'
+import { connect, ferrobaseCollection, type FerrobaseRow, newId } from '@ferrobase/client'
 import { createCollection } from '@tanstack/react-db'
 import schema from '../packages/notes/schema'
 
-const connection = connect({ url: 'ws://127.0.0.1:4200/ws', userId: 'alice' })
+const connection = connect({ url: 'ws://127.0.0.1:4200/ws', userId: '0616C696365000000000000000' })
 export const notes = createCollection(ferrobaseCollection({ connection, package: 'notes', collection: schema.notes }))
 export type Note = FerrobaseRow<typeof schema.notes> // { id; title; private; owner; readonly _version }
 
-notes.insert({ id: crypto.randomUUID(), title: 'Milk', private: false, owner: 'alice' })
+notes.insert({ id: newId(), title: 'Milk', private: false, owner: '0616C696365000000000000000' })
 ```
 
 - The address on the wire is `<package>/<collection>`, here `notes/notes`. Leave out `package` for a core collection such as `users`.
@@ -233,6 +235,14 @@ export default defineHooks<typeof schema>({
 ```
 
 A row passes through a hook as JavaScript values. An `int` and a `date` are safe integers, so they stay exact. In a `json` value, the hook gets back normalized number text (`1.50` becomes `1.5`), and object keys that look like integers move first (`{"b": 1, "2": 2}` becomes `{"2": 2, "b": 1}`). A collection with no hook keeps the text and the key order that the client sent. The server refuses a `json` number that a JavaScript number cannot hold exactly: a number that is not finite, or an integer outside ±9007199254740991.
+
+## Ids
+
+- **The format.** The `id` of every row, and so every user id, is a ULID: 26 characters of Crockford base 32 in upper case, the first one `0` to `7` (`^[0-7][0-9A-HJKMNP-TV-Z]{25}$`). It holds 48 bits of time in milliseconds, then 80 random bits.
+- **Who makes it.** The client: `newId()` of `@ferrobase/client`. The server makes no id.
+- **The server refuses another text.** An insert with an id that is no ULID gets `invalid_row` ("the id must be a ULID (26 characters, upper case)"); a lower-case ULID is refused too. A `hello` whose user id is no ULID gets `invalid_message`, and the socket closes with 4002. An update or a delete of a row that exists is not checked again, and a text in a filter or a rule is not checked.
+- **Ids sort by creation time.** Inside one millisecond, the ids of one client still sort in the order that it made them.
+- **An id shows its creation time** to each user who sees the id. A client can get the id of a row that it cannot read (a delete, or a row that left its filter), so it can also learn when that row was made.
 
 ## Rules
 
@@ -314,6 +324,105 @@ When the server ends a live subscription after its first rows (`too_many_rows` w
 
 The adapter syncs on demand: a collection that no live query reads holds no rows, so an update or a delete through it finds no row. Write through a collection that a live query is reading, or call `preload()` on a live query of it first.
 
+## Filters and rules as JSON
+
+The builders write each rule, and each `where` of a live query, as JSON in the spelling of Hasura. You see this form in `ferrobase schema print`, in the compiled schema, and in the `where` of a `sub` or `agg` frame. The full grammar is in [spec 2b revised, section 5](docs/specs/2026-12-04-sync-2b-keys-and-filter-spelling-design.md#5-the-format).
+
+A condition is a JSON object. The object is true when ALL its entries are true. `{}` is true.
+
+| Key | Value | Meaning |
+|---|---|---|
+| `<field>` | an object of operators | each operator holds for the field |
+| `_and` | a list of conditions | all hold; `[]` is true |
+| `_or` | a list of conditions | at least one holds; `[]` is false |
+| `_not` | a condition | the condition does not hold |
+| `_user` | `{"id": {operators}}`, `{"role": {operators}}`, or both | the operators hold for that value of the user. Rules only. |
+| `_exists` | `{"_collection": ..., "_on": {...}}` | at least one row of the other collection matches. Row rules only. |
+
+| Operator | Value | Meaning |
+|---|---|---|
+| `_eq`, `_neq` | an operand | equal; not equal |
+| `_gt`, `_gte`, `_lt`, `_lte` | an operand | greater; greater or equal; less; less or equal |
+| `_in`, `_nin` | a list of at most 100 literals | in the list; not in the list |
+| `_is_null` | `true` or `false` | the field is null; the field is not null |
+
+A field with two or more operators means "all of them". An operand is a literal (text, a number or a boolean), `{"_field": "<name>"}` (another field of the same row), or `{"_user": "id"}` or `{"_user": "role"}` (a value of the user; rules only).
+
+Examples:
+
+```json
+{"private": {"_eq": false}}
+{"_or": [{"private": {"_eq": false}}, {"owner": {"_eq": {"_user": "id"}}}]}
+{"_or": [{"owner": {"_eq": {"_user": "id"}}}, {"_user": {"role": {"_eq": "admin"}}}]}
+{"state": {"_in": ["draft", "open"]}, "due": {"_gte": 20261201, "_lt": 20270101}}
+{"_not": {"author": {"_is_null": true}}}
+{"starts": {"_lt": {"_field": "ends"}}}
+```
+
+`_exists` in a row rule: the key of each entry of `_on` is a field of the other collection. The value is an operand; `null` is also permitted. Each entry is an equality, and all entries must hold. `_collection` is a collection of the same package, or `core/users`. `_on` has 1 to 8 entries. The read rule of the other collection does not apply.
+
+```json
+{"_exists": {"_collection": "members", "_on": {"project": {"_field": "project"}, "user": {"_user": "id"}}}}
+```
+
+A rule for all users, and a rule for no user:
+
+```json
+{}
+{"_or": []}
+```
+
+The builder writes `and()` as `{}` and `or()` as `{"_or": []}`. A missing rule also denies.
+
+The server refuses these forms. The message names the key:
+
+- A key that is two times in one object. So an `_exists` names a field of the other collection only one time in `_on`. For two conditions on one field, use two `_exists` in an `_and`.
+- `{"_eq": null}`, and each other comparison with `null`. Use `{"_is_null": true}`. A list of `_in` or `_nin` can hold `null`.
+- A field with no operator: `{"a": {}}`.
+- `_in` and `_nin` under `_user`.
+- A field name that does not match `^[a-z][a-z0-9_]*$`, and a key that starts with `_` and is not in the tables above.
+- These names of Hasura, as "not supported": `_like`, `_nlike`, `_ilike`, `_nilike`, `_similar`, `_nsimilar`, `_regex`, `_nregex`, `_iregex`, `_niregex`, `_contains`, `_contained_in`, `_has_key`, `_has_keys_any`, `_has_keys_all`, `_ceq`, `_cne`, `_cgt`, `_clt`, `_cgte`, `_clte`.
+
+A message shows a key of the input as JSON text, cut to 64 characters.
+
+A number that is not finite, such as `1e400`, fails before the server reads the keys, and the message names no key. In a frame, the whole frame fails with `invalid_message`. In a compiled schema, the whole parse of the schema fails.
+
+The JSON form has no comparison of two literals. A rule that compares two literals, such as `eq(1, 1)`, is refused when the schema is compiled ("compare a field or a value of the user"). In the `where` of a live query, the client computes such a comparison before it sends the filter: true becomes `{}`, and false becomes `{"_or": []}`.
+
+### Where Ferrobase differs from Hasura
+
+Hasura uses the three-valued logic of SQL. Ferrobase uses two values: a comparison with null is false, and `_not` of false is true.
+
+| Case | Ferrobase | Hasura |
+|---|---|---|
+| `_neq` on a field that is null | true | no match |
+| `_nin` on a field that is null (null is not in the list) | true | no match |
+| `_in` with `null` in the list, and the field is null | true | no match |
+| `_eq` of two fields that are both null | true | no match |
+| An ordering with null, or of values of two kinds | false | no match, or a cast |
+| `_eq: null` | refused | refused |
+| A field compared with a field | `{"_eq": {"_field": "b"}}` | `_ceq: "b"` |
+| A value of the user | `{"_user": "id"}` | the text `"X-Hasura-User-Id"` |
+
+**Known limit.** TanStack DB 1.0.0-rc.1.6 uses the three-valued logic of SQL: a comparison with null is unknown, and `not`, `and` and `or` of unknown can stay unknown. TanStack DB shows a row only when its `where` is true. The server uses two values (see the table above). So the general rule is: when the `where` of a live query is unknown for a row in TanStack DB and true on the server, the server sends that row and the query does not show it. The server sends more rows, never fewer. Examples, each on a field that is null:
+
+- `eq(f, null)`. This is also `eq(row.parent, selectedId)` when the variable `selectedId` is null at run time.
+- `not(eq(f, null))` and `not(eq(f, v))`.
+- `eq(f, g)` when both fields are null.
+- `inArray(f, [v, null])` and `not(inArray(f, [...]))`.
+- `not(gt(f, v))`, and `not` of each other ordering.
+- `not(and(...))` and `not(or(...))` when a part is unknown.
+
+The effects:
+
+- The result of the live query is the result of TanStack DB.
+- The collection can hold rows that the query does not show.
+- A query with a `limit` can show fewer rows than its limit.
+- A live aggregate counts by the rule of the server. Its count can be larger than the number of rows that the query shows.
+- The extra rows count toward the limit of 10 000 rows of a subscription (`too_many_rows`). So the server can refuse a query that shows few rows.
+
+To prevent these effects, test for null with `isNull(f)` and `not(isNull(f))`. Do not use `eq` with a variable that can be null. `client/tests/collection.test.ts` asserts each example above as a known limit. Which side changes, if any, is the decision of the owner. It is open.
+
 ## Ordered and limited queries
 
 A live query can have `orderBy` and `limit`. The server serves it as a window and keeps it live:
@@ -343,7 +452,7 @@ When the socket closes, the client connects again with a back-off: 250 ms, 500 m
 
 An aggregate is a live count, sum, average, minimum or maximum of one collection. The server computes it in SQL and sends a small collection: one row for each group. Use it for a number that a list cannot give, such as the count of all public notes when the list holds only some of them.
 
-Aggregates need protocol 2. Upgrade the server before the clients that use it: a client of protocol 2 stops with `unsupported_protocol` against a server that speaks only protocol 1.
+Aggregates need protocol 2 or later. This client and server speak protocol 3 (see "Sync protocol").
 
 ```ts
 import { connect, ferrobaseAggregate } from '@ferrobase/client'
@@ -377,7 +486,7 @@ const byOwner = createCollection(
         ],
     })
 )
-// a row: { key: '["alice"]', owner: 'alice', notes: 3, last: 'c' }
+// a row: { key: '["0616C696365000000000000000"]', owner: '0616C696365000000000000000', notes: 3, last: 'c' }
 ```
 
 - **Measures.** `count` (with no field: every row; with a field: the rows where it is not null), `sum` and `avg` (an `int` or `real` field), `min` and `max` (`id`, text, enum, relation, `int`, `real`, `date` or `bool`). Each measure has a name, `as`, that is unique. `count` is a number. `sum`, `avg`, `min` and `max` are `null` when no row has a value.
@@ -423,7 +532,7 @@ Each run reads every row that the user may read in the collection and that the f
 
 A list of notes often shows a value from another row: the name of each note's author, or the comments of each note. Expand gets these related rows with the list. The server finds them, checks each one against its own collection's rules, sends them with the list, and keeps them live. The client puts each related row into its own collection. A join or an include on those rows then reads them from the store and opens no subscription of its own.
 
-Expand needs protocol 3. Upgrade the server first: a client of protocol 3 stops with `unsupported_protocol` against a server of protocol 2. A server of protocol 3 still serves clients of protocol 1 and 2.
+Expand needs protocol 3, the only version that the server serves (see "Sync protocol").
 
 ### The schema side
 
@@ -566,16 +675,18 @@ const { data } = useLiveQuery((q) =>
 
 ## Sync protocol
 
-The client and the server speak JSON frames on one WebSocket at `/ws`. The full protocol is in [spec 2a, section 5](docs/specs/2026-12-02-sync-2a-queries-reconnect-design.md#5-wire-protocol).
+The client and the server speak JSON frames on one WebSocket at `/ws`. The full protocol is in [spec 2a, section 5](docs/specs/2026-12-02-sync-2a-queries-reconnect-design.md#5-wire-protocol). Spec 2a shows `where` in the old form; [spec 2b revised, section 5](docs/specs/2026-12-04-sync-2b-keys-and-filter-spelling-design.md#5-the-format) gives the form of version 3.
 
-The protocol version is 3. The server serves versions 1 to 3, and `ready.protocol` is the version of the `hello`. A client of version 1 cannot send `agg`, and a client below version 3 cannot send `expand`: the server answers `invalid_message`. The server never sends a field or a message of a version above the client's. The client of this repository always sends 3, so upgrade the server before the clients.
+The protocol version is 3. Version 3 writes each `where` in the JSON form of "Filters and rules as JSON", and has `expand` in `sub`. The server refuses a `hello` with protocol 1 or 2: it sends `unsupported_protocol` ("this server speaks protocol 3 to 3; the client sent protocol 2") and closes the socket with 4001. Upgrade the server and the clients together.
+
+The compiled schema has `formatVersion` 3. A server refuses a compiled schema of an older format ("... has formatVersion 2; this server reads formatVersion 3 ..."): build the app again with the current `@ferrobase/client`. A compiled schema that names a collection, or a field of one collection, two times is also refused.
 
 | Client to server | What it does |
 |---|---|
-| `hello` | Starts the connection: `protocol` (1 to 3), `userId`, and `resume` (the session of an earlier `ready`) |
-| `sub` | Subscribes: `id`, `collection`, `where`; for a window `orderBy` and `limit` or `until`; after a reconnect `since`; `expand`, the paths of the related rows (protocol 3) |
+| `hello` | Starts the connection: `protocol` (3), `userId`, and `resume` (the session of an earlier `ready`) |
+| `sub` | Subscribes: `id`, `collection`, `where` (a condition, or `null`); for a window `orderBy` and `limit` or `until`; after a reconnect `since`; `expand`, the paths of the related rows |
 | `unsub` | Ends a subscription or an aggregate |
-| `agg` | Asks for a live aggregate (protocol 2): `id`, `collection`, `where`, `groupBy`, `measures` |
+| `agg` | Asks for a live aggregate: `id`, `collection`, `where` (a condition, or `null`), `groupBy`, `measures` |
 | `write` | A batch of operations: `id`, `key` (the write key), `ops` |
 | `ping` | Asks for a `pong` |
 
@@ -613,7 +724,7 @@ The protocol version is 3. The server serves versions 1 to 3, and `ready.protoco
 | Slow client | 1024 commits that it did not read; while one of its `sub` frames waits for the server, 8192 | Close 1013 (`fell_behind`) |
 | Frames while a `sub` waits | 200 frames wait in order; a `ping` gets its `pong` at once | Past 200, the server stops reading the socket until the `sub` is answered |
 
-Close codes: 1009 frame too large; 1013 try again later (`too_many_connections` or `fell_behind`); 4000 idle or no `hello`; 4001 unsupported protocol; 4002 unknown user. The client connects again after every close except 4001 and 4002.
+Close codes: 1009 frame too large; 1013 try again later (`too_many_connections` or `fell_behind`); 4000 idle or no `hello`; 4001 unsupported protocol; 4002 unknown user, or a user id that is no ULID. The client connects again after every close except 4001 and 4002.
 
 Flags of `serve`:
 
@@ -689,4 +800,5 @@ spike/                        # the earlier spike and its answers
 - [Build part 5a: production web build](docs/specs/2026-12-01-build-5a-web-build-design.md)
 - [Sync part 2a: protocol version, ordered queries, reconnect, idempotent writes and limits](docs/specs/2026-12-02-sync-2a-queries-reconnect-design.md)
 - [Sync part 2b: aggregates and expand](docs/specs/2026-12-03-sync-2b-expand-aggregates-design.md)
+- [Sync part 2b revised: ids, filter spelling, key subscriptions and expand as a prefetch](docs/specs/2026-12-04-sync-2b-keys-and-filter-spelling-design.md)
 - [Spike summary](spike/answers/SUMMARY.md)

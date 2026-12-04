@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import schema from '../../example/packages/notes/schema.ts'
 import { type Connection, connect, FerrobaseError, ferrobaseCollection, MAX_WRITE_WAIT_MS, type ServerErrorCode } from '../src/index.ts'
 import { fakeSockets, ready } from './fake-socket.ts'
-import { note, waitFor } from './helpers.ts'
+import { note, testId, waitFor } from './helpers.ts'
 
 describe('connection events on a fake socket', () => {
     const connections: Connection[] = []
@@ -28,7 +28,7 @@ describe('connection events on a fake socket', () => {
 
     function openFake() {
         const fakes = fakeSockets()
-        const connection = connect({ url: 'ws://fake/ws', userId: 'alice', webSocketFactory: fakes.factory })
+        const connection = connect({ url: 'ws://fake/ws', userId: testId('alice'), webSocketFactory: fakes.factory })
         connections.push(connection)
         return { connection, sockets: fakes.sockets }
     }
@@ -99,7 +99,7 @@ describe('connection events on a fake socket', () => {
         const reports: unknown[] = []
         const connection = connect({
             url: 'ws://fake/ws',
-            userId: 'mallory',
+            userId: testId('mallory'),
             webSocketFactory: fakes.factory,
             onProtocolError: (error) => reports.push(error),
         })
@@ -139,7 +139,7 @@ describe('connection events on a fake socket', () => {
         vi.useFakeTimers()
         const fakes = fakeSockets()
         const reports: unknown[] = []
-        const connection = connect({ url: 'ws://fake/ws', userId: 'alice', webSocketFactory: fakes.factory, onProtocolError: (error) => reports.push(error) })
+        const connection = connect({ url: 'ws://fake/ws', userId: testId('alice'), webSocketFactory: fakes.factory, onProtocolError: (error) => reports.push(error) })
         connections.push(connection)
         const { sockets } = fakes
         const old = first(sockets)
@@ -167,14 +167,14 @@ describe('connection events on a fake socket', () => {
         const { sockets } = openFake()
         const old = first(sockets)
         old.fireOpen()
-        expect(old.frames()[0]).toEqual({ t: 'hello', protocol: 3, userId: 'alice' })
+        expect(old.frames()[0]).toEqual({ t: 'hello', protocol: 3, userId: testId('alice') })
         old.receive(ready(0, 'f'.repeat(32)))
         old.fireClose()
         vi.advanceTimersByTime(FIRST_BACKOFF_MS)
         const second = sockets[1]
         if (!second) throw new Error('no second socket')
         second.fireOpen()
-        expect(second.frames()[0]).toEqual({ t: 'hello', protocol: 3, userId: 'alice', resume: 'f'.repeat(32) })
+        expect(second.frames()[0]).toEqual({ t: 'hello', protocol: 3, userId: testId('alice'), resume: 'f'.repeat(32) })
         // The next ready brings a new session (another role, say): the third hello sends that one.
         second.receive(ready(0, 'e'.repeat(32)))
         second.fireClose()
@@ -182,7 +182,7 @@ describe('connection events on a fake socket', () => {
         const third = sockets[2]
         if (!third) throw new Error('no third socket')
         third.fireOpen()
-        expect(third.frames()[0]).toEqual({ t: 'hello', protocol: 3, userId: 'alice', resume: 'e'.repeat(32) })
+        expect(third.frames()[0]).toEqual({ t: 'hello', protocol: 3, userId: testId('alice'), resume: 'e'.repeat(32) })
     })
 
     it('a connection that never got a ready sends no resume', () => {
@@ -194,7 +194,7 @@ describe('connection events on a fake socket', () => {
         const second = sockets[1]
         if (!second) throw new Error('no second socket')
         second.fireOpen()
-        expect(second.frames()[0]).toEqual({ t: 'hello', protocol: 3, userId: 'alice' })
+        expect(second.frames()[0]).toEqual({ t: 'hello', protocol: 3, userId: testId('alice') })
     })
 
     it('an unsupported_protocol error closes the connection for good: no reconnect, one report, every pending call rejected', async () => {
@@ -203,7 +203,7 @@ describe('connection events on a fake socket', () => {
         const reports: unknown[] = []
         const connection = connect({
             url: 'ws://fake/ws',
-            userId: 'alice',
+            userId: testId('alice'),
             webSocketFactory: fakes.factory,
             onProtocolError: (error) => reports.push(error),
         })
@@ -226,8 +226,8 @@ describe('connection events on a fake socket', () => {
         socket.receive({
             t: 'error',
             code: 'unsupported_protocol',
-            message: 'this server speaks protocol 2 to 3; the client sent 1',
-            supported: { min: 2, max: 3 },
+            message: 'this server speaks protocol 4 to 4; the client sent 3',
+            supported: { min: 4, max: 4 },
         })
         await rejection
         expect(connection.status()).toBe('closed')
@@ -260,7 +260,7 @@ describe('connection events on a fake socket', () => {
     function openFakeReporting() {
         const fakes = fakeSockets()
         const reports: FerrobaseError[] = []
-        const connection = connect({ url: 'ws://fake/ws', userId: 'alice', webSocketFactory: fakes.factory, onProtocolError: (error) => reports.push(error) })
+        const connection = connect({ url: 'ws://fake/ws', userId: testId('alice'), webSocketFactory: fakes.factory, onProtocolError: (error) => reports.push(error) })
         connections.push(connection)
         return { connection, sockets: fakes.sockets, reports }
     }
@@ -351,7 +351,7 @@ describe('connection events on a fake socket', () => {
         const rows = [{ ...note('n1', 'alice'), _version: 1 }, { ...note('n2', 'bob'), _version: 1 }]
         socket.receive({ t: 'snapshot', sub: sub?.id, rows, seq: 0 })
         await loading
-        expect(view.toArray.map((row) => row.id).sort()).toEqual(['n1', 'n2'])
+        expect(view.toArray.map((row) => row.id).sort()).toEqual([testId('n1'), testId('n2')])
         return { sockets, socket, sub, notes, view, reports }
     }
 
@@ -369,13 +369,13 @@ describe('connection events on a fake socket', () => {
         expect(view.health.hasErrors).toBe(true)
         expect(view.health.sources.map((source) => source.failureReason?.cause)).toEqual([cause])
         // Not an empty list: the rows that the client had stay, labelled by the failure.
-        expect(notes.toArray.map((row) => row.id).sort()).toEqual(['n1', 'n2'])
-        expect(view.toArray.map((row) => row.id).sort()).toEqual(['n1', 'n2'])
+        expect(notes.toArray.map((row) => row.id).sort()).toEqual([testId('n1'), testId('n2')])
+        expect(view.toArray.map((row) => row.id).sort()).toEqual([testId('n1'), testId('n2')])
         expect(reports.map((error) => error.code)).toEqual(['too_many_rows'])
         // A late frame of the ended subscription changes nothing.
         socket.receive({ t: 'change', sub: sub?.id, seq: 1, event: 'insert', row: { ...note('n3', 'alice'), _version: 1 } })
         socket.receive({ t: 'commit', seq: 1 })
-        expect(notes.toArray.map((row) => row.id).sort()).toEqual(['n1', 'n2'])
+        expect(notes.toArray.map((row) => row.id).sort()).toEqual([testId('n1'), testId('n2')])
         // When the live query ends, its rows go and the failure leaves the collection's health.
         await view.cleanup()
         await waitFor(() => notes.health.failureReason === null, 'the collection to recover')
@@ -399,7 +399,7 @@ describe('connection events on a fake socket', () => {
         expect(notes.status).toBe('ready')
         const cause = notes.health.failureReason?.cause
         expect(cause instanceof FerrobaseError && cause.code === 'too_many_subscriptions').toBe(true)
-        expect(notes.toArray.map((row) => row.id).sort()).toEqual(['n1', 'n2'])
+        expect(notes.toArray.map((row) => row.id).sort()).toEqual([testId('n1'), testId('n2')])
         expect(reports.map((error) => error.code)).toEqual(['too_many_subscriptions'])
     })
 })
