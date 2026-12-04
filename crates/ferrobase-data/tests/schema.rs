@@ -1039,3 +1039,13 @@ fn a_key_of_a_struct_given_twice_is_refused() {
         assert!(error.contains("duplicate field"), "{json}: {error}");
     }
 }
+
+/// A number that is not finite in a rule fails the parse of the whole schema, with no collection, rule or key named
+/// (README, "Filters and rules as JSON").
+#[test]
+fn a_number_that_is_not_finite_in_a_rule_fails_the_whole_schema_parse() {
+    for number in ["1e400", "-1E+400"] {
+        let error = refused(&one(r#""title":{"type":"text","required":true}"#, "", &format!(r#"{{"title":{{"_eq":{number}}}}}"#)));
+        assert!(!error.contains("things") && !error.contains("title") && !error.contains("read"), "{number}: {error}");
+    }
+}

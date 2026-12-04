@@ -1241,6 +1241,23 @@ async fn eq_null_the_old_form_and_a_user_value_in_a_filter_are_invalid_expressio
     }
 }
 
+/// A number that is not finite fails as the frame is parsed: the whole frame is `invalid_message` (with the
+/// frame's id), and the message names no key of the filter (README, "Filters and rules as JSON").
+#[tokio::test]
+async fn a_number_that_is_not_finite_in_a_where_fails_the_whole_frame() {
+    let server = serve().await;
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    for number in ["1e400", "-1E+400"] {
+        client.send_text(format!(r#"{{"t":"sub","id":"s1","collection":"notes/notes","where":{{"title":{{"_eq":{number}}}}}}}"#)).await;
+        let error = client.next().await;
+        assert_eq!((error["t"].clone(), error["code"].clone()), (json!("error"), json!("invalid_message")), "{number}: {error}");
+        assert_eq!(error["id"], "s1", "{number}: {error}");
+        let message = error["message"].as_str().unwrap();
+        assert!(!message.contains("title") && !message.contains("_eq"), "{number}: {message}");
+    }
+    assert_eq!(subscribe(&mut client, "s2", Value::Null).await["t"], "snapshot");
+}
+
 #[tokio::test]
 async fn a_hello_with_protocol_1_or_2_gets_unsupported_protocol() {
     let server = serve().await;
@@ -1250,6 +1267,8 @@ async fn a_hello_with_protocol_1_or_2_gets_unsupported_protocol() {
         let error = client.next().await;
         assert_eq!(error["code"], "unsupported_protocol", "{error}");
         assert_eq!(error["supported"], json!({"min": 3, "max": 3}), "{error}");
+        // The README quotes this text.
+        assert_eq!(error["message"], format!("this server speaks protocol 3 to 3; the client sent protocol {protocol}"), "{error}");
     }
     let (_, ready) = Client::connect_with_protocol(server.port, &test_id("alice"), 3).await;
     assert_eq!((ready["t"].clone(), ready["protocol"].clone()), (json!("ready"), json!(3)), "{ready}");

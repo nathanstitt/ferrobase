@@ -380,10 +380,11 @@ The server refuses these forms. The message names the key:
 - A field with no operator: `{"a": {}}`.
 - `_in` and `_nin` under `_user`.
 - A field name that does not match `^[a-z][a-z0-9_]*$`, and a key that starts with `_` and is not in the tables above.
-- A number that is not finite.
 - These names of Hasura, as "not supported": `_like`, `_nlike`, `_ilike`, `_nilike`, `_similar`, `_regex`, `_iregex`, `_contains`, `_contained_in`, `_has_key`, `_has_keys_any`, `_has_keys_all`, `_ceq`, `_cne`, `_cgt`, `_clt`, `_cgte`, `_clte`.
 
 A message shows a key of the input as JSON text, cut to 64 characters.
+
+A number that is not finite, such as `1e400`, fails before the server reads the keys, and the message names no key. In a frame, the whole frame fails with `invalid_message`. In a compiled schema, the whole parse of the schema fails.
 
 The JSON form has no comparison of two literals. A rule that compares two literals, such as `eq(1, 1)`, is refused when the schema is compiled ("compare a field or a value of the user"). In the `where` of a live query, the client computes such a comparison before it sends the filter: true becomes `{}`, and false becomes `{"_or": []}`.
 
@@ -530,7 +531,7 @@ Each run reads every row that the user may read in the collection and that the f
 
 The client and the server speak JSON frames on one WebSocket at `/ws`. The full protocol is in [spec 2a, section 5](docs/specs/2026-12-02-sync-2a-queries-reconnect-design.md#5-wire-protocol). Spec 2a shows `where` in the old form; [spec 2b revised, section 5](docs/specs/2026-12-04-sync-2b-keys-and-filter-spelling-design.md#5-the-format) gives the form of version 3.
 
-The protocol version is 3. Version 3 writes each `where` in the JSON form of "Filters and rules as JSON". The server refuses a `hello` with protocol 1 or 2: it sends `unsupported_protocol` ("this server speaks protocol 3 to 3; the client sent 2") and closes the socket with 4001. Upgrade the server and the clients together.
+The protocol version is 3. Version 3 writes each `where` in the JSON form of "Filters and rules as JSON". The server refuses a `hello` with protocol 1 or 2: it sends `unsupported_protocol` ("this server speaks protocol 3 to 3; the client sent protocol 2") and closes the socket with 4001. Upgrade the server and the clients together.
 
 The compiled schema has `formatVersion` 3. A server refuses a compiled schema of an older format ("... has formatVersion 2; this server reads formatVersion 3 ..."): build the app again with the current `@ferrobase/client`. A compiled schema that names a collection, or a field of one collection, two times is also refused.
 

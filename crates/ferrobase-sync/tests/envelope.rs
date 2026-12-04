@@ -107,13 +107,13 @@ fn ready_and_the_refusal_serialize_to_the_json_of_the_spec() {
     assert_eq!(serde_json::to_string(&ServerMessage::Pong).unwrap(), r#"{"t":"pong"}"#);
     let refusal = ServerMessage::Error {
         code: "unsupported_protocol".into(),
-        message: "this server speaks protocol 3 to 3; the client sent 2".into(),
+        message: "this server speaks protocol 3 to 3; the client sent protocol 2".into(),
         id: None,
         supported: Some(Supported { min: 3, max: 3 }),
     };
     assert_eq!(
         serde_json::to_string(&refusal).unwrap(),
-        r#"{"t":"error","code":"unsupported_protocol","message":"this server speaks protocol 3 to 3; the client sent 2","supported":{"min":3,"max":3}}"#
+        r#"{"t":"error","code":"unsupported_protocol","message":"this server speaks protocol 3 to 3; the client sent protocol 2","supported":{"min":3,"max":3}}"#
     );
     let plain = ServerMessage::Error { code: "not_ready".into(), message: "m".into(), id: Some("s1".into()), supported: None };
     assert_eq!(serde_json::to_string(&plain).unwrap(), r#"{"t":"error","code":"not_ready","message":"m","id":"s1"}"#);
