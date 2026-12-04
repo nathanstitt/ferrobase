@@ -1,15 +1,19 @@
 //! The users that `--dev-user <id>[:<role>]` adds at start, for development with unverified user ids.
 //!
-//! `alice:admin` creates `alice` with the role `admin`, or sets the role of an existing `alice`.
-//! `alice` creates `alice` with the default role (`member`, the default of `users.role`) and never
-//! changes the role of an existing `alice`.
-use ferrobase_data::UserId;
+//! The id is a ULID, as every row id. `<id>:admin` creates the user with the role `admin`, or sets the
+//! role of an existing user. `<id>` creates the user with the default role (`member`, the default of
+//! `users.role`) and never changes the role of an existing user.
+use ferrobase_data::{UserId, is_ulid};
 
 /// The longest role, in characters.
 pub const ROLE_LIMIT: usize = 32;
 
 /// The rule of a role, as the argument errors state it.
 const ROLE_RULE: &str = "a role matches [a-z][a-z0-9_]* and has at most 32 characters";
+
+/// The rule of a user id, as the argument error states it. It does not hold the value.
+const ULID_RULE: &str =
+    "a user id must be a ULID: 26 characters of upper-case Crockford base 32 (0-9 and A-Z without I, L, O, U), the first one 0 to 7";
 
 /// True for a role: text of `[a-z][a-z0-9_]*`, at most [`ROLE_LIMIT`] characters. A role is not an
 /// enum of the schema: each app names its own roles.
@@ -24,7 +28,7 @@ pub fn is_valid_role(text: &str) -> bool {
 /// One `--dev-user` argument: a user id, and the role to give the user, if any.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DevUser {
-    /// The user id. It is not empty and has no `:`.
+    /// The user id, a ULID.
     pub id: UserId,
     /// The role to create the user with or to set; `None` creates the user with the default role and
     /// leaves the role of an existing user.
@@ -37,8 +41,8 @@ impl DevUser {
     ///
     /// # Errors
     ///
-    /// An empty id, an id with a `:` (the text after the first `:` has another `:`), or a role that is
-    /// not valid. The message names the rule; clap adds the flag and the argument.
+    /// An empty id, an id with a `:` (the text after the first `:` has another `:`), a role that is
+    /// not valid, or an id that is no ULID. The message names the rule; clap adds the flag and the argument.
     pub fn parse(text: &str) -> Result<DevUser, String> {
         let (id, role) = match text.split_once(':') {
             Some((id, role)) => (id, Some(role)),
@@ -52,6 +56,7 @@ impl DevUser {
                 Err("a user id given to --dev-user cannot contain ':'; the text after the first ':' is the role".into())
             }
             Some(role) if !is_valid_role(role) => Err(format!("the role {role:?} is not valid: {ROLE_RULE}")),
+            _ if !is_ulid(id) => Err(ULID_RULE.into()),
             _ => Ok(DevUser { id: UserId::from(id), role: role.map(str::to_string) }),
         }
     }
@@ -130,6 +135,16 @@ mod tests {
         assert!(DevUser::parse(":admin").unwrap_err().contains("cannot be empty"));
         assert!(DevUser::parse(&format!("team:{alice}:admin")).unwrap_err().contains("cannot contain ':'"));
         assert!(DevUser::parse(&format!("{alice}:")).unwrap_err().contains("[a-z][a-z0-9_]*"));
+    }
+
+    #[test]
+    fn an_id_that_is_no_ulid_is_refused_with_the_rule() {
+        let lower = test_id("alice").to_lowercase();
+        for text in ["alice", "alice:admin", lower.as_str()] {
+            let message = DevUser::parse(text).unwrap_err();
+            assert!(message.contains("ULID") && message.contains("26 characters"), "{message}");
+            assert!(!message.contains("alice") && !message.contains(&lower), "the message holds the value: {message}");
+        }
     }
 
     #[test]

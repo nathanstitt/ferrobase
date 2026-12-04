@@ -134,6 +134,21 @@ describe('ferrobaseCollection', () => {
         expect(view.toArray).toHaveLength(0)
     })
 
+    it('an insert with an id that is no ULID is refused by the server with invalid_row and leaves the collection', async () => {
+        const alice = notesFor('alice')
+        const view = everything(alice)
+        await view.preload()
+
+        const transaction = alice.insert({ ...newNote('n1', 'alice'), id: 'n1' })
+        expect(view.toArray).toHaveLength(1)
+        await expect(transaction.when('settled')).rejects.toSatisfy(
+            (error: unknown) =>
+                error instanceof FerrobaseError && error.code === 'invalid_row' && /the id must be a ULID \(26 characters, upper case\)/.test(error.message)
+        )
+        expect(written).toHaveLength(1)
+        expect(view.toArray).toHaveLength(0)
+    })
+
     it('a where filter reaches the server', async () => {
         const alice = notesFor('alice')
         const view = createLiveQueryCollection((q) =>

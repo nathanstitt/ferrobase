@@ -35,7 +35,7 @@ use axum::{
 };
 use ferrobase_data::{
     AggregateQuery, AggregateSnapshot, CollectionName, Commit, Database, Delta, Expr, Extent, MAX_SNAPSHOT_ROWS, Op, OrderTerm, QueryError,
-    Resume, Row, RowId, Snapshot, User, UserId, Value, Window, WindowEnd, WriteKey, effective_filter,
+    Resume, Row, RowId, Snapshot, User, UserId, Value, Window, WindowEnd, WriteKey, effective_filter, is_ulid,
 };
 use futures_util::{SinkExt, StreamExt};
 use hyper_util::rt::TokioIo;
@@ -82,8 +82,9 @@ pub const CLOSE_TRY_AGAIN: u16 = 1013;
 /// pre-hello time. A client reconnects.
 pub const CLOSE_IDLE: u16 = 4000;
 
-/// The close code after an `unknown_user` error: the server does not know the user of the `hello`. A client
-/// stops: it does not reconnect.
+/// The close code after an `unknown_user` error: the server does not know the user of the `hello`; also
+/// after the `invalid_message` error of a `hello` whose user id is no ULID. A client stops: it does not
+/// reconnect.
 pub const CLOSE_UNKNOWN_USER: u16 = 4002;
 
 /// The text that starts the input of the session fingerprint; a change of the fingerprint's input is a new tag.
@@ -1286,13 +1287,20 @@ impl Connection {
     /// rising order, because the commits with a number of S or lower are dropped.
     ///
     /// The protocol version is checked first, before the user: a client that this server cannot serve
-    /// learns that, and the server reads nothing for it. The socket closes after the refusal.
+    /// learns that, and the server reads nothing for it. Then the user id must be a ULID (`invalid_message`),
+    /// before the server looks the user up. The socket closes after each refusal.
     async fn hello(&mut self, protocol: u32, user_id: UserId, resume: Option<String>) -> Vec<ServerMessage> {
         if self.session.is_some() {
             return vec![error("invalid_message", "hello was sent already", None)];
         }
         if !(MIN_PROTOCOL_VERSION..=PROTOCOL_VERSION).contains(&protocol) {
             return self.refuse_protocol(format!("protocol {protocol}"));
+        }
+        if !is_ulid(user_id.as_str()) {
+            tracing::debug!(code = "invalid_message", "refused: the user id is no ULID");
+            // No such id names a user, so the client stops, as at `unknown_user`.
+            self.close_with = Some((CLOSE_UNKNOWN_USER, "invalid_message"));
+            return vec![error("invalid_message", "the user id must be a ULID", None)];
         }
         let database = match self.database() {
             Ok(database) => database,

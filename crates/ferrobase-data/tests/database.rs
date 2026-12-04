@@ -2197,3 +2197,33 @@ fn a_delete_rule_that_reads_its_own_collection_counts_the_row_itself() {
     assert_eq!(error, WriteError::RuleDenied { collection: slots(), op: "delete" });
     assert_eq!(slot_ids(&db), vec![text(&test_id("s1"))]);
 }
+
+#[test]
+fn an_insert_with_an_id_that_is_no_ulid_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    for bad in ["n1", "01aryz6s41tsv4rrffq69g5fav", "01ARYZ6S41TSV4RRFFQ69G5FA", "8ZZZZZZZZZZZZZZZZZZZZZZZZZ"] {
+        let error = db.write(&alice(), vec![insert(bad, "x", false, &test_id("alice"))]).unwrap_err();
+        let WriteError::InvalidRow { message, .. } = &error else { panic!("{error:?}") };
+        assert_eq!(message, "the id must be a ULID (26 characters, upper case)");
+        assert_eq!(error.code(), "invalid_row");
+        assert!(!error.to_string().contains(bad), "the message holds the value: {error}");
+    }
+    assert!(db.query(&alice(), &notes(), None).unwrap().rows.is_empty());
+}
+
+/// A row that an older build stored with another id can still be updated and deleted: the id is
+/// checked on an insert only.
+#[test]
+fn an_update_of_a_row_is_not_checked_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let conn = rusqlite::Connection::open(dir.path().join("data").join("data.sqlite")).unwrap();
+    conn.execute("INSERT INTO notes_notes (id, title, private, owner) VALUES ('legacy', 'Old', 0, ?1)", [test_id("alice")]).unwrap();
+    let set: Row = [("title".to_string(), Value::Text("New".into()))].into();
+    db.write(&alice(), vec![Op::Update { collection: notes(), id: "legacy".into(), set }]).unwrap();
+    let rows = db.query(&alice(), &notes(), None).unwrap().rows;
+    assert_eq!((rows.len(), &rows[0]["title"]), (1, &Value::Text("New".into())));
+    db.write(&alice(), vec![Op::Delete { collection: notes(), id: "legacy".into() }]).unwrap();
+    assert!(db.query(&alice(), &notes(), None).unwrap().rows.is_empty());
+}

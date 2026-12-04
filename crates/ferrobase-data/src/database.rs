@@ -817,6 +817,18 @@ fn check_types(name: &CollectionName, spec: &Collection, row: &Row, complete: bo
     Ok(())
 }
 
+/// Refuses a new row whose id is no ULID. Only an insert is checked: the merged row of an update keeps
+/// the stored id, and a row that exists is not checked again. The message does not hold the id. An id
+/// that is not text is refused before, by the type check.
+fn check_new_id(name: &CollectionName, row: &Row) -> Result<(), WriteError> {
+    match row.get("id") {
+        Some(Value::Text(id)) if !crate::names::is_ulid(id) => {
+            Err(WriteError::InvalidRow { collection: name.clone(), message: "the id must be a ULID (26 characters, upper case)".into() })
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Fills each field that an insert leaves out: with its default, else with null when the field can
 /// hold null. The server does this, not the column's `DEFAULT`, so that the create rule, the hook and
 /// the change feed see the row that is stored. A required field with no default stays missing, and the
@@ -1060,6 +1072,7 @@ fn apply(
             // value than the server fills; the hook's changes below are not checked.
             check_field_writes(&collection, spec, insert_changes(spec, &sent, &row), &row, user)?;
             check_types(&collection, spec, &row, true)?;
+            check_new_id(&collection, &row)?;
             let id = id_text(&row);
             let mut row = run_hook(|| hooks.before_create(&collection, row))?;
             normalize(spec, &mut row);

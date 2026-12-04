@@ -828,14 +828,32 @@ async fn a_hello_from_an_unknown_user_gets_unknown_user_and_the_socket_closes() 
 async fn the_unknown_user_message_is_short_and_has_no_control_characters() {
     let server = serve().await;
     let mut client = Client::connect_raw(server.port).await;
-    let id = format!("x\n\u{1b}[31m{}", "y".repeat(500));
+    let id = test_id("nobody");
     let error = hello_error(&mut client, &id).await;
     assert_eq!(error["code"], "unknown_user", "{error}");
     let message = error["message"].as_str().unwrap();
     assert!(!message.chars().any(char::is_control), "{message:?}");
-    assert!(message.contains('x'), "{message:?}");
+    assert!(message.contains(&id), "{message:?}");
     assert!(message.chars().count() < 120, "{message:?}");
-    assert!(!message.contains(&"y".repeat(100)), "{message:?}");
+}
+
+/// The format check comes before the look-up of the user, and its message holds none of the sent text.
+#[tokio::test]
+async fn a_hello_with_a_user_id_that_is_no_ulid_gets_invalid_message_and_the_socket_closes() {
+    let server = serve().await;
+    let lower = test_id("alice").to_lowercase();
+    let long = format!("x\n\u{1b}[31m{}", "y".repeat(500));
+    for id in ["alice", lower.as_str(), long.as_str()] {
+        let mut client = Client::connect_raw(server.port).await;
+        let error = hello_error(&mut client, id).await;
+        assert_eq!((error["t"].as_str(), error["code"].as_str()), (Some("error"), Some("invalid_message")), "{error}");
+        assert_eq!(error["message"], "the user id must be a ULID", "{error}");
+        assert_eq!(server.hub.connection_count(), 0);
+        assert_eq!(client.read_close().await.map(|(code, _)| code), Some(ferrobase_sync::server::CLOSE_UNKNOWN_USER));
+    }
+    let mut client = Client::connect_raw(server.port).await;
+    let ready = hello_error(&mut client, &test_id("alice")).await;
+    assert_eq!(ready["t"], "ready", "{ready}");
 }
 
 #[tokio::test]

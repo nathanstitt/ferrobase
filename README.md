@@ -8,19 +8,21 @@ This repository holds a thin slice of the design. It has one example app that ru
 
 The slice has NO authentication. The client sends a user id. The server accepts that id when the user is in the table `users`; it does not verify that the client is that user. The server starts only with the flag `--insecure-dev-auth`. Use it on a development machine only. Do not use it in production.
 
-`--dev-user <id>` adds the user `<id>` to `users` at start when it is not there. Give it once for each user. Without it, a fresh data directory has no users, and the server refuses each client with `unknown_user`.
+`--dev-user <id>` adds the user `<id>` to `users` at start when it is not there. The id is a ULID (see "Ids"); the server does not start with another text. Give it once for each user. Without it, a fresh data directory has no users, and the server refuses each client with `unknown_user`.
 
-Each user has a role. A rule reads it as `user.role`. `--dev-user <id>:<role>` creates the user with that role, or sets the role of an existing user (for example `--dev-user carol:admin`). `--dev-user <id>` gives a new user the role `member` and does not change the role of an existing user. A role matches `[a-z][a-z0-9_]*` and has at most 32 characters. With `--dev-user`, a user id cannot contain `:`. The server reads the role when a client connects; a client that is connected keeps that role until it connects again.
+Each user has a role. A rule reads it as `user.role`. `--dev-user <id>:<role>` creates the user with that role, or sets the role of an existing user (for example `--dev-user 06361726F6C000000000000000:admin`). `--dev-user <id>` gives a new user the role `member` and does not change the role of an existing user. A role matches `[a-z][a-z0-9_]*` and has at most 32 characters. The server reads the role when a client connects; a client that is connected keeps that role until it connects again.
 
 ## Quick start
 
 <!-- test: quick-start-serve -->
 ```bash
 (cd example && pnpm install)
-cargo run --release -p ferrobase -- serve --app example --data /tmp/ferrobase-data --port 4200 --insecure-dev-auth --dev-user alice --dev-user bob --dev-user carol:admin
+cargo run --release -p ferrobase -- serve --app example --data /tmp/ferrobase-data --port 4200 --insecure-dev-auth --dev-user 0616C696365000000000000000 --dev-user 0626F620000000000000000000 --dev-user 06361726F6C000000000000000:admin
 ```
 
 Run these commands in the root of the repository.
+
+The three ids are the fixed ids of the example's users Alice, Bob and Carol (`example/lib/users.ts`); an app makes a real id with `newId()`. The page maps `?user=alice` to Alice's id; with no `user` in the URL, the page is Alice's.
 
 Open three browser windows:
 
@@ -204,15 +206,15 @@ In these commands, `ferrobase` is `./target/release/ferrobase` or the binary on 
 The app imports a package's `schema.ts` for its types. There are no generated type files.
 
 ```ts
-import { connect, ferrobaseCollection, type FerrobaseRow } from '@ferrobase/client'
+import { connect, ferrobaseCollection, type FerrobaseRow, newId } from '@ferrobase/client'
 import { createCollection } from '@tanstack/react-db'
 import schema from '../packages/notes/schema'
 
-const connection = connect({ url: 'ws://127.0.0.1:4200/ws', userId: 'alice' })
+const connection = connect({ url: 'ws://127.0.0.1:4200/ws', userId: '0616C696365000000000000000' })
 export const notes = createCollection(ferrobaseCollection({ connection, package: 'notes', collection: schema.notes }))
 export type Note = FerrobaseRow<typeof schema.notes> // { id; title; private; owner; readonly _version }
 
-notes.insert({ id: crypto.randomUUID(), title: 'Milk', private: false, owner: 'alice' })
+notes.insert({ id: newId(), title: 'Milk', private: false, owner: '0616C696365000000000000000' })
 ```
 
 - The address on the wire is `<package>/<collection>`, here `notes/notes`. Leave out `package` for a core collection such as `users`.
@@ -232,6 +234,14 @@ export default defineHooks<typeof schema>({
 ```
 
 A row passes through a hook as JavaScript values. An `int` and a `date` are safe integers, so they stay exact. In a `json` value, the hook gets back normalized number text (`1.50` becomes `1.5`), and object keys that look like integers move first (`{"b": 1, "2": 2}` becomes `{"2": 2, "b": 1}`). A collection with no hook keeps the text and the key order that the client sent. The server refuses a `json` number that a JavaScript number cannot hold exactly: a number that is not finite, or an integer outside ±9007199254740991.
+
+## Ids
+
+- **The format.** The `id` of every row, and so every user id, is a ULID: 26 characters of Crockford base 32 in upper case, the first one `0` to `7` (`^[0-7][0-9A-HJKMNP-TV-Z]{25}$`). It holds 48 bits of time in milliseconds, then 80 random bits.
+- **Who makes it.** The client: `newId()` of `@ferrobase/client`. The server makes no id.
+- **The server refuses another text.** An insert with an id that is no ULID gets `invalid_row` ("the id must be a ULID (26 characters, upper case)"); a lower-case ULID is refused too. A `hello` whose user id is no ULID gets `invalid_message`, and the socket closes with 4002. An update or a delete of a row that exists is not checked again, and a text in a filter or a rule is not checked.
+- **Ids sort by creation time.** Inside one millisecond, the ids of one client still sort in the order that it made them.
+- **An id shows its creation time** to each user who sees the id. A client can get the id of a row that it cannot read (a delete, or a row that left its filter), so it can also learn when that row was made.
 
 ## Rules
 
@@ -376,7 +386,7 @@ const byOwner = createCollection(
         ],
     })
 )
-// a row: { key: '["alice"]', owner: 'alice', notes: 3, last: 'c' }
+// a row: { key: '["0616C696365000000000000000"]', owner: '0616C696365000000000000000', notes: 3, last: 'c' }
 ```
 
 - **Measures.** `count` (with no field: every row; with a field: the rows where it is not null), `sum` and `avg` (an `int` or `real` field), `min` and `max` (`id`, text, enum, relation, `int`, `real`, `date` or `bool`). Each measure has a name, `as`, that is unique. `count` is a number. `sum`, `avg`, `min` and `max` are `null` when no row has a value.
@@ -466,7 +476,7 @@ The protocol version is 2. A client that sends 1 still works, but it cannot send
 | Slow client | 1024 commits that it did not read; while one of its `sub` frames waits for the server, 8192 | Close 1013 (`fell_behind`) |
 | Frames while a `sub` waits | 200 frames wait in order; a `ping` gets its `pong` at once | Past 200, the server stops reading the socket until the `sub` is answered |
 
-Close codes: 1009 frame too large; 1013 try again later (`too_many_connections` or `fell_behind`); 4000 idle or no `hello`; 4001 unsupported protocol; 4002 unknown user. The client connects again after every close except 4001 and 4002.
+Close codes: 1009 frame too large; 1013 try again later (`too_many_connections` or `fell_behind`); 4000 idle or no `hello`; 4001 unsupported protocol; 4002 unknown user, or a user id that is no ULID. The client connects again after every close except 4001 and 4002.
 
 Flags of `serve`:
 
