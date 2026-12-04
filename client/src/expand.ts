@@ -1,8 +1,9 @@
 // Expand on the client (2b spec section 7): the nodes of an expand list, the mirror of the server's expansion
 // (section 7.3), and the filing of the expanded rows into their own collections under holders (section 7.2).
 
+import type { IR, LoadSubsetOptions } from '@tanstack/db'
 import type { ExpandedChange } from './connection.ts'
-import { type ExpandedNode, FerrobaseError, type Row } from './protocol.ts'
+import { type ExpandedNode, FerrobaseError, type Row, type Scalar } from './protocol.ts'
 import type { FiledTarget, Registry } from './registry.ts'
 import type { CollectionWrite, SubsetRows } from './subset-rows.ts'
 import { core, type CompiledCollection } from './schema.ts'
@@ -168,6 +169,85 @@ export function expandNodes(
     return nodes
 }
 
+/** The field and the values that a load asks for: `inArray(field, values)`, or `eq(field, value)` as one value. */
+export interface Cover {
+    field: string
+    values: Scalar[]
+}
+
+function isScalar(value: unknown): value is Scalar {
+    return value === null || typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean'
+}
+
+// `inArray(field, [literals])` or `eq(field, literal)` (either order of `eq`'s operands), else null.
+function coverOfTerm(node: IR.BasicExpression): Cover | null {
+    if (node.type !== 'func' || node.args.length !== 2) {
+        return null
+    }
+    const [first, second] = node.args
+    if (node.name === 'in') {
+        const values: unknown = second?.type === 'val' ? second.value : undefined
+        const field = first?.type === 'ref' && first.path.length === 1 ? first.path[0] : undefined
+        if (field === undefined || !Array.isArray(values) || !values.every(isScalar)) {
+            return null
+        }
+        return { field, values: [...values] }
+    }
+    if (node.name === 'eq') {
+        for (const [left, right] of [
+            [first, second],
+            [second, first],
+        ]) {
+            const field = left?.type === 'ref' && left.path.length === 1 ? left.path[0] : undefined
+            if (field !== undefined && right?.type === 'val' && isScalar(right.value)) {
+                return { field, values: [right.value] }
+            }
+        }
+    }
+    return null
+}
+
+/** The `inArray(field, values)` or `eq(field, value)` of a load's `where`, alone or as a conjunct of its top `and`; null for a load with a limit, an offset or a cursor, or with no such conjunct. */
+export function coverOf(options: LoadSubsetOptions): Cover | null {
+    const where = options.where
+    if (options.limit !== undefined || (options.offset !== undefined && options.offset !== 0) || options.cursor || where === undefined) {
+        return null
+    }
+    const terms = where.type === 'func' && where.name === 'and' ? where.args : [where]
+    for (const term of terms) {
+        const cover = coverOfTerm(term)
+        if (cover !== null) {
+            return cover
+        }
+    }
+    return null
+}
+
+/**
+ * True when the node holds every row that the server would select for the cover (2b spec section 7.4): the node is
+ * live, the cover has at least one value, and every value is a string that is, for a forward node on `id`, one of
+ * its keys, or for a back node on its link field, one of its parents that is not capped.
+ */
+export function nodeCovers(node: NodeMirror, cover: Cover): boolean {
+    if (!node.live || cover.values.length === 0) {
+        return false
+    }
+    if (node.link.kind === 'forward') {
+        return cover.field === 'id' && cover.values.every((value) => typeof value === 'string' && node.keys.has(value))
+    }
+    return cover.field === node.link.field && cover.values.every((value) => typeof value === 'string' && node.parents.has(value) && !node.capped.has(value))
+}
+
+/** The live node that covers the load: forward on `id` with every value a key, or back on its field with every value a parent that is not capped; null when none. */
+export function coveringNode(cover: Cover, nodes: ReadonlySet<NodeMirror>): NodeMirror | null {
+    for (const node of nodes) {
+        if (nodeCovers(node, cover)) {
+            return node
+        }
+    }
+    return null
+}
+
 function protocolError(message: string): FerrobaseError {
     return new FerrobaseError('invalid_message', message)
 }
@@ -231,12 +311,15 @@ export class Expansion {
     /**
      * `nodes` from `expandNodes`. Every node's collection must be registered. `root` files the subscription's own
      * rows. `onTargetCleanup` runs when the collection of a node is cleaned up while the expansion holds rows in it.
+     * `lend` takes one reference on the subscription for a covered load of a node's target, and returns the function
+     * that gives it back (2b spec section 7.4).
      */
     constructor(
         nodes: NodeMirror[],
         private readonly registry: Registry,
         onTargetCleanup: () => void,
-        private readonly root: RootFiler
+        private readonly root: RootFiler,
+        lend: () => () => void
     ) {
         this.mirror = { nodes, links: new Map(), members: new Map([['', new Set()]]) }
         this.byPath = new Map(nodes.map((node) => [node.path, node]))
@@ -283,7 +366,7 @@ export class Expansion {
                             hold = { target: current, end: current.hold() }
                         }
                         onTargetCleanup()
-                    })
+                    }, lend)
                 )
                 this.endings.push(() => hold.end())
             }
@@ -304,9 +387,13 @@ export class Expansion {
      * releases for each collection, the root's collection first (so that a parent row never points to a row that
      * left). A row that moves from one holder to another never leaves its store. Releases that a live commit kept
      * back are dropped: the snapshot replaces them. Returns the receipts. Throws `invalid_message` when `expanded`
-     * does not hold each node once, with its collection. The mirror changes only in `afterSnapshot`.
+     * does not hold each node once, with its collection.
+     *
+     * The mirror is rebuilt and the nodes are marked `live` BEFORE the first write: a join or an include of a new
+     * key asks its target for the rows inside the store commit of the parent rows (fact X5), and must find the key
+     * covered then.
      */
-    fileSnapshot(rows: Row[], expanded: ExpandedNode[] | undefined): Promise<void>[] {
+    fileSnapshot(rows: Row[], expanded: ExpandedNode[] | undefined, live: boolean): Promise<void>[] {
         const entries = new Map((expanded ?? []).map((entry) => [entry.path, entry]))
         if (expanded === undefined || entries.size !== expanded.length || entries.size !== this.mirror.nodes.length) {
             throw protocolError(`The server sent a snapshot whose expanded nodes are not the ${this.mirror.nodes.length} nodes of the subscription`)
@@ -318,6 +405,8 @@ export class Expansion {
             }
         }
         this.pending.clear()
+        this.rebuild(rows, expanded)
+        this.setLive(live)
         const rowsOf = (level: string) => (level === '' ? rows : (entries.get(level)?.rows ?? []))
         const receipts: Promise<void>[] = []
         for (const group of this.groups) {
@@ -359,8 +448,16 @@ export class Expansion {
         }
     }
 
-    /** The mirror after a snapshot whose rows are all in their stores: rebuilt from the root rows and the nodes. */
-    afterSnapshot(rows: Row[], expanded: ExpandedNode[]) {
+    /**
+     * Tells the covered loads of the nodes' targets to check their cover again (after each frame of the
+     * subscription): a load that lost its cover is promoted.
+     */
+    checkCovers() {
+        this.registry.checkCovers(this.mirror.nodes)
+    }
+
+    // The mirror of a snapshot: rebuilt from the root rows and the nodes.
+    private rebuild(rows: Row[], expanded: ExpandedNode[]) {
         for (const members of this.mirror.members.values()) {
             members.clear()
         }
@@ -390,7 +487,10 @@ export class Expansion {
         }
     }
 
-    /** A root row was inserted or updated (its store write is done): a release of it that waits for the commit is dropped. */
+    /**
+     * A root row is inserted or updated: a release of it that waits for the commit is dropped. Called BEFORE the row's
+     * store write, so that a join load of its new link value, which runs inside that write, finds it covered.
+     */
     rootUpsert(row: Row) {
         this.pending.get('')?.delete(String(row.id))
         this.setMember('', row)
@@ -431,9 +531,9 @@ export class Expansion {
             default: {
                 const row = change.row
                 this.pending.get(node.path)?.delete(String(row.id))
-                const receipt = this.targetOf(node).file((held) => (change.event === 'insert' ? held.applyInsert(node.holder, row) : held.applyUpdate(node.holder, row)))
+                // The mirror first: a join of the deeper node's new key runs inside the store write.
                 this.setMember(node.path, row)
-                return receipt
+                return this.targetOf(node).file((held) => (change.event === 'insert' ? held.applyInsert(node.holder, row) : held.applyUpdate(node.holder, row)))
             }
         }
     }
@@ -450,6 +550,8 @@ export class Expansion {
         this.released = true
         this.pending.clear()
         this.setLive(false)
+        // No node covers a load now: each covered load is promoted before the rows leave.
+        this.checkCovers()
         let failure: unknown = null
         for (const node of this.mirror.nodes) {
             try {

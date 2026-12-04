@@ -1,0 +1,119 @@
+// Covered loads (2b spec section 7.4): the loads of one collection that the expansions of the connection answer
+// from the store. A covered load sends no `sub`; it holds one reference on the covering subscription, so that the
+// rows cannot leave while the load needs them. When it loses its cover, another live node covers it, or it is
+// promoted to a server subscription of its own; its reference on the old subscription goes only after the new
+// subscription's answer, so that rows that the old one still holds do not leave before it.
+
+import type { LoadSubsetOptions } from '@tanstack/db'
+import { type Cover, coveringNode, coverOf } from './expand.ts'
+import { FerrobaseError } from './protocol.ts'
+import type { Registry } from './registry.ts'
+
+/** What the covered loads of a collection need from its adapter. */
+export interface CoverHooks {
+    /** The address of the collection. */
+    readonly address: string
+    readonly registry: Registry
+    /** Starts the load as if no node covered it (a server subscription); rejects when it cannot. */
+    promote(options: LoadSubsetOptions): Promise<void>
+    /** Puts an error in the collection's health (a promotion that failed: nothing else learns of it). */
+    reportError(error: FerrobaseError): void
+    /** Takes the error out of the collection's health again. */
+    reportHealthy(error: FerrobaseError): void
+}
+
+// One covered load. `giveBack` gives its reference on the covering subscription back (it runs once).
+interface Loan {
+    readonly options: LoadSubsetOptions
+    readonly cover: Cover
+    giveBack: () => void
+    // A promotion that failed: the old rows stay (stale) until the unload, with the error in the health.
+    failure: FerrobaseError | null
+}
+
+/** The covered loads of one collection, by the exact options object that core gives back to `unloadSubset`. */
+export class CoveredLoads {
+    private readonly loans = new Map<LoadSubsetOptions, Loan>()
+
+    constructor(private readonly hooks: CoverHooks) {}
+
+    /**
+     * Covers a load when a live node of the connection holds every row that it can select: takes one reference on
+     * the node's subscription and returns true. Returns false for a load that no node covers.
+     */
+    cover(options: LoadSubsetOptions): boolean {
+        const cover = coverOf(options)
+        return cover !== null && this.borrow(options, cover)
+    }
+
+    /** Gives back what the load of these options holds. A second call, and the options of another load, do nothing. */
+    unload(options: LoadSubsetOptions) {
+        const loan = this.loans.get(options)
+        if (loan === undefined) {
+            return
+        }
+        this.loans.delete(options)
+        loan.giveBack()
+        if (loan.failure !== null) {
+            this.hooks.reportHealthy(loan.failure)
+        }
+    }
+
+    /** The collection's sync ends: every reference goes back, and no load is promoted. */
+    clear() {
+        const loans = [...this.loans.values()]
+        this.loans.clear()
+        for (const loan of loans) {
+            loan.giveBack()
+        }
+    }
+
+    private borrow(options: LoadSubsetOptions, cover: Cover): boolean {
+        const node = coveringNode(cover, this.hooks.registry.nodesTargeting(this.hooks.address))
+        if (node === null) {
+            return false
+        }
+        const loan: Loan = { options, cover, giveBack: () => {}, failure: null }
+        const giveBack = this.hooks.registry.borrow(node, { cover, lost: () => this.lost(loan) })
+        if (giveBack === null) {
+            return false
+        }
+        loan.giveBack = giveBack
+        this.loans.set(options, loan)
+        return true
+    }
+
+    // The node does not cover the load any more. Another live node can; else the load gets its own subscription.
+    private lost(loan: Loan) {
+        if (this.loans.get(loan.options) !== loan) {
+            return
+        }
+        if (this.borrow(loan.options, loan.cover)) {
+            loan.giveBack()
+            return
+        }
+        let promoted: Promise<void>
+        try {
+            promoted = this.hooks.promote(loan.options)
+        } catch (error) {
+            promoted = Promise.reject(error)
+        }
+        promoted.then(
+            () => {
+                if (this.loans.get(loan.options) === loan) {
+                    this.loans.delete(loan.options)
+                }
+                loan.giveBack()
+            },
+            (error: unknown) => {
+                if (this.loans.get(loan.options) !== loan) {
+                    return
+                }
+                // Nothing waits for this load's promise any more (it returned `true`): the error goes to the
+                // health, and the old rows stay until the unload, as 2a keeps the rows of a failed subscription.
+                loan.failure = error instanceof FerrobaseError ? error : new FerrobaseError('handler_failed', String(error))
+                this.hooks.reportError(loan.failure)
+            }
+        )
+    }
+}

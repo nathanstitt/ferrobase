@@ -4,7 +4,7 @@
 // rows through it.
 
 import type { Connection } from './connection.ts'
-import type { NodeMirror } from './expand.ts'
+import { type Cover, type NodeMirror, nodeCovers } from './expand.ts'
 import type { CompiledCollection } from './schema.ts'
 import type { CollectionWrite, SubsetRows } from './subset-rows.ts'
 
@@ -30,6 +30,14 @@ export interface FiledTarget {
     retire?(): void
 }
 
+/** A covered load of a target collection: it borrows the rows of a node (2b spec section 7.4). */
+export interface Borrower {
+    /** The field and the values that the load asks for. */
+    readonly cover: Cover
+    /** The node does not cover the load any more (its values changed, or it is not live, or it ended). Runs once. */
+    lost(): void
+}
+
 /** The collections of one connection, by address, and the expanded nodes that file rows into each. */
 export interface Registry {
     /**
@@ -48,18 +56,44 @@ export interface Registry {
     /**
      * Adds a node to the nodes of its target collection. `onTargetCleanup` runs when that collection is cleaned
      * up, or replaced by another collection of its address, while the node is tracked (its filed rows are not in
-     * the registered collection's store). The result removes the node.
+     * the registered collection's store). `lend` takes one reference on the node's subscription for a covered load
+     * and returns the function that gives it back. The result removes the node; a load that still borrows from it
+     * loses its cover.
      */
-    track(node: NodeMirror, onTargetCleanup: () => void): () => void
+    track(node: NodeMirror, onTargetCleanup: () => void, lend?: () => () => void): () => void
+    /**
+     * A covered load borrows the rows of a tracked node: takes one reference on the node's subscription and returns
+     * the function that gives it back (and ends the loan; it runs once). Null for a node that is not tracked or has
+     * no lender.
+     */
+    borrow(node: NodeMirror, borrower: Borrower): (() => void) | null
+    /** Checks the loans of these nodes: each borrower that the node no longer covers loses its loan (`lost`). */
+    checkCovers(nodes: readonly NodeMirror[]): void
     /** Tells the tracked nodes of the collection of `address` that its store was cleaned up or replaced. */
     cleanedUp(address: string): void
 }
 
 const NO_NODES: ReadonlySet<NodeMirror> = new Set()
 
+// A tracked node: what runs when its target is cleaned up, its lender, and the covered loads that borrow from it.
+interface Tracked {
+    onTargetCleanup: () => void
+    lend: (() => () => void) | undefined
+    borrowers: Set<Borrower>
+}
+
+// Each borrower leaves the node before its `lost` runs, so that `lost` runs once, also when it borrows again.
+function loseAll(entry: Tracked, lost: Borrower[]) {
+    for (const borrower of lost) {
+        if (entry.borrowers.delete(borrower)) {
+            borrower.lost()
+        }
+    }
+}
+
 function newRegistry(): Registry {
     const targets = new Map<string, FiledTarget>()
-    const nodes = new Map<string, Map<NodeMirror, () => void>>()
+    const nodes = new Map<string, Map<NodeMirror, Tracked>>()
     const warned = new Set<string>()
     const registry: Registry = {
         register(address, target) {
@@ -83,24 +117,57 @@ function newRegistry(): Registry {
             const tracked = nodes.get(address)
             return tracked === undefined ? NO_NODES : new Set(tracked.keys())
         },
-        track(node, onTargetCleanup) {
+        track(node, onTargetCleanup, lend) {
             let tracked = nodes.get(node.collection)
             if (tracked === undefined) {
                 tracked = new Map()
                 nodes.set(node.collection, tracked)
             }
-            tracked.set(node, onTargetCleanup)
+            const entry: Tracked = { onTargetCleanup, lend, borrowers: new Set() }
+            tracked.set(node, entry)
             const own = tracked
             return () => {
+                if (own.get(node) !== entry) {
+                    return
+                }
                 own.delete(node)
                 if (own.size === 0 && nodes.get(node.collection) === own) {
                     nodes.delete(node.collection)
                 }
+                loseAll(entry, [...entry.borrowers])
+            }
+        },
+        borrow(node, borrower) {
+            const entry = nodes.get(node.collection)?.get(node)
+            if (entry?.lend === undefined) {
+                return null
+            }
+            const giveBack = entry.lend()
+            entry.borrowers.add(borrower)
+            let returned = false
+            return () => {
+                if (returned) {
+                    return
+                }
+                returned = true
+                entry.borrowers.delete(borrower)
+                giveBack()
+            }
+        },
+        checkCovers(checked) {
+            for (const node of checked) {
+                const entry = nodes.get(node.collection)?.get(node)
+                if (entry !== undefined) {
+                    loseAll(
+                        entry,
+                        [...entry.borrowers].filter((borrower) => !nodeCovers(node, borrower.cover))
+                    )
+                }
             }
         },
         cleanedUp(address) {
-            for (const onTargetCleanup of [...(nodes.get(address)?.values() ?? [])]) {
-                onTargetCleanup()
+            for (const entry of [...(nodes.get(address)?.values() ?? [])]) {
+                entry.onTargetCleanup()
             }
         },
     }

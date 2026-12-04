@@ -1,9 +1,9 @@
-// Expand on the client (2b spec section 7, without covered loads): the registry of collections, the views of
+// Expand on the client (2b spec section 7; covered loads on a fake socket are in tests/expand-cover.test.ts): the registry of collections, the views of
 // `fetchRelations`, and the filing of expanded rows into their own collections under holders. The first part
 // runs on a fake socket, so that every frame and its order is exact; the second part runs against the real
 // server, which computes real expansions.
 
-import { createLiveQueryCollection, eq, IR } from '@tanstack/db'
+import { createLiveQueryCollection, eq, IR, toArray } from '@tanstack/db'
 import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest'
 import { type Connection, connect, createFerrobaseCollection, type ExpandPath, type Expr, type FerrobaseCollection, FerrobaseError, type FerrobaseRow, type Row } from '../src/index.ts'
 // Internal parts of the client (not exported from the package): the tests read the registry and the mirror.
@@ -593,7 +593,7 @@ describe('expand on a fake socket', () => {
             const { query } = await liveAll(s, s.notes.fetchRelations('comments_via_note'), (sub) => ({ ...fullSnapshot(sub), expanded: fullSnapshot(sub).expanded.slice(1, 2) }))
             expect(s.comments.status).toBe('ready')
             expect(stored(s.comments)).toEqual(byId(comment('c1', 'n1', 'a2'), comment('c2', 'n1', 'a1')))
-            // A live query of the target sees the filed rows (its own load is a sub of its own: covered loads are later work).
+            // The filed rows are in the target's store; covered loads (tests/expand-cover.test.ts) read them.
             await query.cleanup()
             await waitFor(() => s.unsubs().length === 1, 'the unsub')
             expect(stored(s.comments)).toEqual({})
@@ -1158,6 +1158,67 @@ describe('expand against the real server', () => {
         expect(ids(alice.notes)).toEqual(['n1'])
         await second.cleanup()
         await waitFor(() => alice.authors.size === 0 && alice.notes.size === 0, 'every row to leave')
+    })
+
+    it('a join and an include read the expanded rows from the store: one sub for the notes, none for the authors or the comments', async () => {
+        const writer = open('bob')
+        await seed(writer)
+        const alice = open('alice')
+        const query = createLiveQueryCollection((q) =>
+            q
+                .from({ note: alice.notes.fetchRelations('author', 'comments_via_note') })
+                .join({ author: alice.authors }, ({ note, author }) => eq(note.author, author.id), 'left')
+                .select(({ note, author }) => ({
+                    id: note.id,
+                    name: author?.name,
+                    comments: toArray(q.from({ comment: alice.comments }).where(({ comment }) => eq(comment.note, note.id))),
+                }))
+        )
+        await query.preload()
+        const shown = () => Object.fromEntries([...query.toArray].map((row) => [row.id, [row.name ?? null, row.comments.map((c) => c.id).sort()]]))
+        await waitFor(() => shown().n1?.[0] === 'Ann' && shown().n2?.[0] === 'Bo', 'the joined names')
+        expect(shown()).toEqual({ n1: ['Ann', ['c1']], n2: ['Bo', []] })
+        // A new note with a new author and a comment: still no sub but the first.
+        await writer.connection.write([
+            { op: 'insert', collection: AUTHORS, row: { id: 'dee', name: 'Dee' } },
+            { op: 'insert', collection: NOTES, row: { id: 'n3', title: 'three', author: 'dee' } },
+            { op: 'insert', collection: COMMENTS, row: { id: 'c3', note: 'n3', body: 'new' } },
+        ])
+        await waitFor(() => shown().n3?.[0] === 'Dee' && shown().n3?.[1]?.length === 1, 'n3 with its author and comment')
+        expect(alice.sent).toEqual([{ collection: NOTES, expand: ['author', 'comments_via_note'] }])
+        await query.cleanup()
+    })
+
+    it('a join covered by another query\'s expansion stays correct when that expansion loses the parent: the load is promoted to its own sub', async () => {
+        const writer = open('bob')
+        await seed(writer)
+        const alice = open('alice')
+        const first = createLiveQueryCollection((q) => q.from({ note: alice.notes.fetchRelations('author') }).where(({ note }) => eq(note.title, 'one')))
+        await first.preload()
+        const second = createLiveQueryCollection((q) =>
+            q
+                .from({ note: alice.notes })
+                .where(({ note }) => eq(note.author, 'ann'))
+                .join({ author: alice.authors }, ({ note, author }) => eq(note.author, author.id), 'left')
+                .select(({ note, author }) => ({ id: note.id, name: author?.name }))
+        )
+        await second.preload()
+        await waitFor(() => second.toArray[0]?.name === 'Ann', 'n1 with Ann')
+        expect(alice.sent).toEqual([
+            { collection: NOTES, expand: ['author'] },
+            { collection: NOTES, expand: undefined },
+        ])
+        // n1 leaves the first query: the expansion lets ann go, and the second query's join gets its own sub.
+        await writer.connection.write([{ op: 'update', collection: NOTES, id: 'n1', set: { title: 'uno' } }])
+        await waitFor(() => first.size === 0, 'n1 to leave the first query')
+        await waitFor(() => alice.sent.length === 3 && second.toArray[0]?.name === 'Ann', 'the promoted sub and Ann again')
+        expect(alice.sent[2]).toEqual({ collection: AUTHORS, expand: undefined })
+        // The promoted sub follows the server.
+        await writer.connection.write([{ op: 'update', collection: AUTHORS, id: 'ann', set: { name: 'Ann C.' } }])
+        await waitFor(() => second.toArray[0]?.name === 'Ann C.', 'the new name through the promoted sub')
+        expect(second.toArray.map((row) => row.id)).toEqual(['n1'])
+        await first.cleanup()
+        await second.cleanup()
     })
 
     it('a server restart gives a fresh snapshot with its expanded nodes: the root list and the targets never lose a kept row', async () => {

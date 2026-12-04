@@ -73,6 +73,7 @@
 
 import { BasicIndex, type CollectionConfig, type IR, type LoadSubsetOptions } from '@tanstack/db'
 import type { Connection, ExpandedChange, SubscriptionHandlers, SubscriptionQuery, WindowEnd } from './connection.ts'
+import { CoveredLoads } from './cover.ts'
 import { Expansion, expandNodes } from './expand.ts'
 import { type ExpandedNode, type Expr, FerrobaseError, type OrderTerm, type Row, type Scalar, type UntilValue, type WriteOp } from './protocol.ts'
 import { registryOf } from './registry.ts'
@@ -133,7 +134,9 @@ function translateIn(args: Expression[]): Expr {
     }
     const values: readonly unknown[] = list
     if (values.length > MAX_IN_VALUES) {
-        throw unsupported(`inArray with ${values.length} values (at most ${MAX_IN_VALUES})`)
+        throw unsupported(
+            `inArray with ${values.length} values (at most ${MAX_IN_VALUES}); a join or an include over more keys works when an expansion covers it: add the relation to fetchRelations or alwaysFetchRelations of the parent collection`
+        )
     }
     const literals = values.map((value): Expr => {
         if (!isScalar(value)) {
@@ -694,7 +697,17 @@ export function adapterConfig<C extends CollectionHandle>(
                     return undefined
                 }
 
-                function loadSubset(loadOptions: LoadSubsetOptions): Promise<void> {
+                // A load that an expansion of the connection answers from the store (2b spec section 7.4): checked
+                // before `translateLoad`, so that a covered `inArray` of more than 100 values works. A load with its
+                // own expand paths is never covered: the rows it asks for need their own expansion.
+                function loadSubset(loadOptions: LoadSubsetOptions): true | Promise<void> {
+                    if (covered !== null && expandOf(loadOptions).length === 0 && covered.cover(loadOptions)) {
+                        return true
+                    }
+                    return uncoveredLoad(loadOptions)
+                }
+
+                function uncoveredLoad(loadOptions: LoadSubsetOptions): Promise<void> {
                     let query: SubscriptionQuery
                     const expand = expandOf(loadOptions)
                     try {
@@ -759,11 +772,13 @@ export function adapterConfig<C extends CollectionHandle>(
                     acquisitions.set(loadOptions, subset)
                     if (nodes !== null) {
                         try {
-                            subset.expansion = new Expansion(nodes, registry, () => refresh(subset, 'cleanup', null), {
-                                address,
-                                holder: owner,
-                                file: (compute) => apply(() => compute(held)),
-                            })
+                            subset.expansion = new Expansion(
+                                nodes,
+                                registry,
+                                () => refresh(subset, 'cleanup', null),
+                                { address, holder: owner, file: (compute) => apply(() => compute(held)) },
+                                () => lend(subset)
+                            )
                         } catch (error) {
                             subsets.delete(key)
                             acquisitions.delete(loadOptions)
@@ -777,8 +792,7 @@ export function adapterConfig<C extends CollectionHandle>(
                         try {
                             // With expand: the upserts of each collection, the targets first, then the releases (2b spec
                             // section 7.2, fact X5): a row that moves between holders never leaves its store.
-                            const receipts = subset.expansion ? subset.expansion.fileSnapshot(rows, expanded) : [apply(() => held.applySnapshot(owner, rows))]
-                            subset.expansion?.afterSnapshot(rows, expanded ?? [])
+                            const receipts = subset.expansion ? subset.expansion.fileSnapshot(rows, expanded, subset.failure === null) : [apply(() => held.applySnapshot(owner, rows))]
                             receipt = Promise.all(receipts).then(() => undefined)
                         } catch (cause) {
                             if (!subset.established) {
@@ -791,6 +805,7 @@ export function adapterConfig<C extends CollectionHandle>(
                             } else {
                                 afterFailure(subset, cause)
                             }
+                            subset.expansion?.checkCovers()
                             throw cause
                         }
                         if (!subset.established && query.orderBy) {
@@ -798,18 +813,21 @@ export function adapterConfig<C extends CollectionHandle>(
                         }
                         subset.established = true
                         subset.refreshing = false
-                        subset.expansion?.setLive(subset.failure === null)
                         resolveReady(receipt)
+                        subset.expansion?.checkCovers()
                     }
 
                     // A frame of the root or of a node after the snapshot. For a subset with expand, a frame that a
                     // store refused asks for a fresh snapshot (the holder tables went back with their stores).
+                    // After the frame, the covered loads of the nodes' targets check their cover.
                     function guarded(change: () => void) {
                         try {
                             change()
                         } catch (cause) {
                             afterFailure(subset, cause)
                             throw cause
+                        } finally {
+                            subset.expansion?.checkCovers()
                         }
                     }
 
@@ -827,15 +845,16 @@ export function adapterConfig<C extends CollectionHandle>(
                                 }
                                 void apply(() => held.applyDelta(owner, rows, deletes))
                             }),
+                        // The mirror first: a join of the row's new link value runs inside the store write (fact X5).
                         onInsert: (row) =>
                             guarded(() => {
-                                void apply(() => held.applyInsert(owner, row))
                                 subset.expansion?.rootUpsert(row)
+                                void apply(() => held.applyInsert(owner, row))
                             }),
                         onUpdate: (row) =>
                             guarded(() => {
-                                void apply(() => held.applyUpdate(owner, row))
                                 subset.expansion?.rootUpsert(row)
+                                void apply(() => held.applyUpdate(owner, row))
                             }),
                         onDelete: (id) =>
                             guarded(() => {
@@ -868,6 +887,7 @@ export function adapterConfig<C extends CollectionHandle>(
                             subset.refreshing = false
                             subset.expansion?.setLive(false)
                             reportError(error)
+                            subset.expansion?.checkCovers()
                         },
                     }
                     subsetHandlers.set(subset, handlers)
@@ -888,6 +908,7 @@ export function adapterConfig<C extends CollectionHandle>(
                         return
                     }
                     subset.expansion.setLive(false)
+                    subset.expansion.checkCovers()
                     if (subset.refreshing) {
                         if (reason === 'cleanup') {
                             return
@@ -947,6 +968,7 @@ export function adapterConfig<C extends CollectionHandle>(
                 // Gives back exactly the reference that the load of these options took. A second call,
                 // and the options of a load that failed before it held a subset, do nothing.
                 function unloadSubset(unloadOptions: LoadSubsetOptions) {
+                    covered?.unload(unloadOptions)
                     const subset = acquisitions.get(unloadOptions)
                     if (!subset) {
                         return
@@ -958,6 +980,28 @@ export function adapterConfig<C extends CollectionHandle>(
                     }
                 }
 
+                // A reference on a subset with expand for a covered load of one of its nodes' targets: the subset does
+                // not end while the load holds it, as a window does not end while its tie loads hold it.
+                function lend(subset: Subset): () => void {
+                    subset.refs += 1
+                    let returned = false
+                    return () => {
+                        if (returned) {
+                            return
+                        }
+                        returned = true
+                        subset.refs -= 1
+                        if (subset.refs <= 0) {
+                            end(subset)
+                        }
+                    }
+                }
+
+                // The loads of this collection that expansions cover; only a registered collection can be a target.
+                const covered = links
+                    ? new CoveredLoads({ address, registry, promote: uncoveredLoad, reportError, reportHealthy })
+                    : null
+
                 markReady()
                 return {
                     loadSubset,
@@ -967,6 +1011,8 @@ export function adapterConfig<C extends CollectionHandle>(
                             links.cleaning = true
                         }
                         try {
+                            // The references of the covered loads go back first: a load is not promoted in a cleanup.
+                            covered?.clear()
                             for (const subset of subsets.values()) {
                                 subset.ended = true
                                 subset.unsubscribe()
