@@ -229,35 +229,53 @@ export function ferrobaseAggregate<
                     return new FerrobaseError('handler_failed', `The collection did not take the groups of the aggregate: ${detail}`)
                 }
 
-                const unsubscribe = connection.aggregate(
-                    address,
-                    { where, groupBy, measures },
-                    {
-                        // The first snapshot, and the snapshot after each reconnect: they replace the groups.
-                        onSnapshot: (groups) => {
-                            if (failed) {
+                // The aggregate on the connection: `start` asks the server for it (a new `agg`), `stop` ends it (`unsub`).
+                let end: (() => void) | null = null
+                const query = { where, groupBy, measures }
+                function start() {
+                    end = connection.aggregate(address, query, handlers)
+                }
+                function stop() {
+                    const ending = end
+                    end = null
+                    ending?.()
+                }
+
+                // A frame of an established aggregate that the store did not take: the connection reports it.
+                function afterFailure(cause: unknown): never {
+                    throw cause
+                }
+
+                const handlers = {
+                    // The first snapshot, and the snapshot after each reconnect: they replace the groups.
+                    onSnapshot: (groups: AggregateGroup[]) => {
+                        if (failed) {
+                            return
+                        }
+                        try {
+                            replace(new Map(groups.map((group) => [keyOf(group.key), rowOf(group)])))
+                        } catch (cause) {
+                            if (isReady) {
+                                afterFailure(cause)
                                 return
                             }
-                            try {
-                                replace(new Map(groups.map((group) => [keyOf(group.key), rowOf(group)])))
-                            } catch (cause) {
-                                if (isReady) {
-                                    // The connection reports it; the groups stay as they were.
-                                    throw cause
-                                }
-                                failed = true
-                                fail(problem(cause))
-                                return
-                            }
-                            if (!isReady) {
-                                isReady = true
-                                markReady()
-                            }
-                        },
-                        onChange: (upserts, deletes) => {
-                            if (failed) {
-                                return
-                            }
+                            // The first snapshot does not fit: the collection fails, and the aggregate ends on the server
+                            // too, so that it holds no place there and is not sent again after a reconnect.
+                            failed = true
+                            stop()
+                            fail(problem(cause))
+                            return
+                        }
+                        if (!isReady) {
+                            isReady = true
+                            markReady()
+                        }
+                    },
+                    onChange: (upserts: AggregateGroup[], deletes: Scalar[][]) => {
+                        if (failed) {
+                            return
+                        }
+                        try {
                             const next = new Map(held)
                             for (const key of deletes) {
                                 next.delete(keyOf(key))
@@ -266,25 +284,29 @@ export function ferrobaseAggregate<
                                 next.set(keyOf(group.key), rowOf(group))
                             }
                             replace(next)
-                        },
-                        onError: (error) => {
-                            if (isReady) {
-                                // The server ended the aggregate after its snapshot: nothing updates the groups any more.
-                                // They stay (labelled stale numbers are better than none), and the collection's health
-                                // shows the error. The status stays `ready`.
-                                reportError(error)
-                            } else if (!failed) {
-                                // A refusal of the first `agg`: the collection has no groups and never will.
-                                failed = true
-                                fail(error)
-                            }
-                        },
-                    }
-                )
+                        } catch (cause) {
+                            afterFailure(cause)
+                        }
+                    },
+                    onError: (error: FerrobaseError) => {
+                        end = null
+                        if (isReady) {
+                            // The server ended the aggregate after its snapshot: nothing updates the groups any more.
+                            // They stay (labelled stale numbers are better than none), and the collection's health
+                            // shows the error. The status stays `ready`.
+                            reportError(error)
+                        } else if (!failed) {
+                            // A refusal of the first `agg`: the collection has no groups and never will.
+                            failed = true
+                            fail(error)
+                        }
+                    },
+                }
+                start()
 
                 return {
                     cleanup: () => {
-                        unsubscribe()
+                        stop()
                         held = new Map()
                     },
                 }

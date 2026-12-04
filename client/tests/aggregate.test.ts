@@ -436,10 +436,19 @@ describe('ferrobaseAggregate on a fake socket', () => {
         const rejected = expect(preloaded).rejects.toSatisfy((error: unknown) => error instanceof FerrobaseError && error.code === 'invalid_message')
         await flush()
         // A group whose key has no value for the group field is not a group of this aggregate.
-        socket(0).receive({ t: 'aggSnapshot', agg: aggs(socket(0))[0]?.id, seq: 1, groups: [group([], { notes: 1, last: null })] })
+        const id = aggs(socket(0))[0]?.id
+        socket(0).receive({ t: 'aggSnapshot', agg: id, seq: 1, groups: [group([], { notes: 1, last: null })] })
         await rejected
         expect(collection.status).toBe('error')
         expect(collection.size).toBe(0)
+        // The aggregate ends on the server too: it holds no place there, and it is not sent again after a reconnect.
+        expect(unsubs(socket(0))).toEqual([{ t: 'unsub', id }])
+        socket(0).fireClose()
+        await vi.advanceTimersByTimeAsync(RECONNECT_DELAYS_MS[0] ?? 0)
+        socket(1).fireOpen()
+        socket(1).receive(ready(3, SESSION, true))
+        await flush()
+        expect(aggs(socket(1))).toEqual([])
     })
 
     it('cleanup sends unsub, clears the groups, and a frame for the old id is dropped', async () => {
@@ -547,9 +556,11 @@ describe('ferrobaseAggregate store writes', () => {
     function start() {
         let handlers: Parameters<Connection['aggregate']>[2] | undefined
         let ended = 0
+        let started = 0
         const connection = {
             aggregate: (_collection: string, _query: unknown, given: Parameters<Connection['aggregate']>[2]) => {
                 handlers = given
+                started += 1
                 return () => {
                     ended += 1
                 }
@@ -564,11 +575,17 @@ describe('ferrobaseAggregate store writes', () => {
         })
         const calls: string[] = []
         let failure: unknown = null
+        let reported: unknown = null
         let thrown = false
+        let throwOnce = false
         const params = {
             begin: () => calls.push('begin'),
             write: (message: { type: string; key?: string; value?: { key: string } }) => {
                 if (thrown) throw new Error('store refused')
+                if (throwOnce) {
+                    throwOnce = false
+                    throw new Error('store refused once')
+                }
                 calls.push(`${message.type} ${message.key ?? message.value?.key}`)
             },
             commit: () => {
@@ -576,7 +593,10 @@ describe('ferrobaseAggregate store writes', () => {
                 return true
             },
             markReady: () => calls.push('ready'),
-            reportError: () => calls.push('reportError'),
+            reportError: (error: unknown) => {
+                reported = error
+                calls.push('reportError')
+            },
             reportHealthy: () => {},
             fail: (error: unknown) => {
                 failure = error
@@ -597,7 +617,17 @@ describe('ferrobaseAggregate store writes', () => {
             if (!handlers) throw new Error('the aggregate was not started')
             return handlers
         }
-        return { given, calls, cleanup, failure: () => failure, refuseWrites: () => (thrown = true), ended: () => ended }
+        return {
+            given,
+            calls,
+            cleanup,
+            failure: () => failure,
+            reported: () => reported,
+            refuseWrites: () => (thrown = true),
+            refuseOnce: () => (throwOnce = true),
+            ended: () => ended,
+            started: () => started,
+        }
     }
 
     const group = (owner: string, notes: number): AggregateGroup => ({ key: [owner], values: { notes } })
