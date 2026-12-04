@@ -1192,6 +1192,30 @@ async fn one_commit_that_changes_several_levels_sends_the_deepest_node_first() {
     assert_eq!(live.watchers[0].model.nodes["comments_via_note.author"].rows["bob"]["name"], "Bob B.");
 }
 
+/// The frames of a commit that a subscription with `expand` sends (its nodes, then its own rows) come before the
+/// frames of every plain subscription of the connection. A client files each frame at once into a store that all
+/// its live queries read; when a plain subscription of the same collection sent the new parent row first, a join
+/// would ask for the row that it points to before the expansion held it, and open a subscription of its own
+/// (found by the example's browser test: a plain window of the notes beside the list with `expand`).
+#[tokio::test]
+async fn a_subscription_with_expand_sends_the_frames_of_a_commit_before_the_plain_subscriptions_of_the_connection() {
+    let live = Live::start(MAX_BACK_RELATION_ROWS, live_rows()).await;
+    let mut client = Client::connect(live.server.port, "alice").await;
+    // "a" sorts before "z": the plain subscription is handled first.
+    assert_eq!(sub_of(&mut client, "a", NOTES, json!({})).await["t"], "snapshot");
+    assert_eq!(sub(&mut client, "z", json!(["author"])).await["t"], "snapshot");
+    let seq = live
+        .server
+        .write_as(&alice(), json!([author("dave", "Dave", "alice", false), live_note("n9", "d", "alice", false, Some("dave"))]))
+        .unwrap();
+    let frames = frames_until_commit(&mut client, seq).await;
+    let order: Vec<String> = frames
+        .iter()
+        .map(|frame| format!("{} {}", frame["sub"].as_str().unwrap_or("-"), summary(std::slice::from_ref(frame))[0]))
+        .collect();
+    assert_eq!(order, ["z author insert dave", "z root insert n9", "a root insert n9", "- commit"]);
+}
+
 /// Source 8: a row held by two nodes leaves each node on its own.
 #[tokio::test]
 async fn a_row_in_two_nodes_leaves_each_node_with_its_own_last_reference() {

@@ -1862,7 +1862,14 @@ impl Connection {
         for aggregate in aggregates.values_mut() {
             aggregate.follow_commit(commit.seq, &touched, &affected);
         }
+        // The order of the frames of one commit: the node frames of every subscription with `expand`, then the own
+        // frames of those subscriptions, then the own frames of the others. The client files each frame at once into
+        // a store that all its live queries read: when a plain subscription of the same collection sent a new parent
+        // row first, a join or an include on it would ask for related rows that no expansion holds yet, and open a
+        // subscription of its own.
         let mut out = Vec::new();
+        let mut expanded_own = Vec::new();
+        let mut plain_own = Vec::new();
         let mut ended = Vec::new();
         for (id, subscription) in subscriptions.iter_mut() {
             if commit.seq <= subscription.synced_seq {
@@ -1873,7 +1880,7 @@ impl Connection {
             }
             // The schema does not change while the server runs, and `subscribe` found the collection in it.
             let Some(definition) = database.schema().collections.get(&subscription.collection) else { continue };
-            // The subscription's own frames of this commit. A subscription with `expand` sends its node frames first.
+            // The subscription's own frames of this commit.
             let mut own = Vec::new();
             match &mut subscription.tracking {
                 Tracking::InMemory { masked_filter } => {
@@ -1954,9 +1961,13 @@ impl Connection {
                     continue;
                 }
                 out.extend(node_frames);
+                expanded_own.extend(own);
+            } else {
+                plain_own.extend(own);
             }
-            out.extend(own);
         }
+        out.extend(expanded_own);
+        out.extend(plain_own);
         for (id, Ended { code, message }) in ended {
             session.remove(&id);
             out.push(error(code, message, Some(id)));
