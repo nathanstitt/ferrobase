@@ -1,8 +1,8 @@
 import { eq, useLiveQuery } from '@tanstack/react-db'
 import { useMemo, useState, useSyncExternalStore } from 'react'
 import { Pressable, StyleSheet, Switch, Text, TextInput, View } from 'react-native'
-import { createSettle } from '../lib/settle'
-import { type Note, notesCollection, publicCountCollection, userId, usersCollection } from '../lib/db'
+import { createSettle, type Settleable } from '../lib/settle'
+import { authorsCollection, type Note, notesCollection, publicCountCollection, userId, usersCollection } from '../lib/db'
 
 // The user's own `users` row holds the role. Until it has loaded, the user is not an admin, so no extra delete buttons show.
 function useCurrentUser() {
@@ -11,20 +11,57 @@ function useCurrentUser() {
     return { isAdmin }
 }
 
+/** A note of the list, with the name of its author (undefined when the note has no author, or its author has no row). */
+type ListedNote = Note & { authorName: string | undefined }
+
+// The user's own author row (its id is the user id). The name form shows only after this query has loaded, so that a
+// save never inserts a second row for a user who has one.
+function useAuthor(settle: (transaction: Settleable) => Promise<void>) {
+    const { data: authors, isReady } = useLiveQuery((query) => query.from({ author: authorsCollection }).where(({ author }) => eq(author.id, userId)))
+    const hasAuthor = authors.length > 0
+    const [name, setName] = useState('')
+
+    const saveName = () => {
+        if (hasAuthor) {
+            return settle(
+                authorsCollection.update(userId, (draft) => {
+                    draft.name = name
+                })
+            )
+        }
+        return settle(authorsCollection.insert({ id: userId, name, user: userId }))
+    }
+
+    return { isReady, hasAuthor, name, setName, saveName }
+}
+
 function useNotes() {
     const { isAdmin } = useCurrentUser()
-    const { data: notes, isReady } = useLiveQuery((query) => query.from({ note: notesCollection }).orderBy(({ note }) => note.title))
-    const [title, setTitle] = useState('')
-    const [isPrivate, setIsPrivate] = useState(false)
     const [error, setError] = useState('')
     const hasError = error !== ''
 
     // Optimistic changes revert when the server rejects them; the rejection is the message to show. A late success of an
     // older write does not clear a newer rejection (see `createSettle`).
     const settle = useMemo(() => createSettle(setError), [])
+    const author = useAuthor(settle)
 
+    // The view asks the server for the author of each note with the notes (`expand`), so the join's loads of
+    // `authorsCollection` are answered from the store: no subscription of its own. A `left` join keeps a note with no
+    // author; an `inner` join could load every author row.
+    const { data: notes, isReady } = useLiveQuery((query) =>
+        query
+            .from({ note: notesCollection.fetchRelations('author') })
+            .join({ author: authorsCollection }, ({ note, author }) => eq(note.author, author.id), 'left')
+            .orderBy(({ note }) => note.title)
+            .select(({ note, author }) => ({ ...note, authorName: author?.name }))
+    )
+    const [title, setTitle] = useState('')
+    const [isPrivate, setIsPrivate] = useState(false)
+
+    // A new note shows the user's name when the user has an author row.
     const addNote = async () => {
-        const transaction = notesCollection.insert({ id: crypto.randomUUID(), title, private: isPrivate, owner: userId })
+        const noteAuthor = author.hasAuthor ? userId : null
+        const transaction = notesCollection.insert({ id: crypto.randomUUID(), title, private: isPrivate, owner: userId, author: noteAuthor })
         setTitle('')
         setIsPrivate(false)
         await settle(transaction)
@@ -36,8 +73,15 @@ function useNotes() {
                 draft.private = !note.private
             })
         )
+    // Sign a note with the user's own author row, or take the author away.
+    const toggleSigned = (note: Note) =>
+        settle(
+            notesCollection.update(note.id, (draft) => {
+                draft.author = note.author === userId ? null : userId
+            })
+        )
 
-    return { notes, isReady, isAdmin, title, setTitle, isPrivate, setIsPrivate, error, hasError, addNote, deleteNote, togglePrivate }
+    return { notes, isReady, isAdmin, author, title, setTitle, isPrivate, setIsPrivate, error, hasError, addNote, deleteNote, togglePrivate, toggleSigned }
 }
 
 // The first five notes by title: an ordered and limited live query, which the server serves as a window.
@@ -70,41 +114,57 @@ function FirstFive({ notes }: FirstFiveProps) {
 }
 
 interface NoteRowProps {
-    note: Note
+    note: ListedNote
     isAdmin: boolean
+    hasAuthor: boolean
     onDelete: (id: string) => void
     onTogglePrivate: (note: Note) => void
+    onToggleSigned: (note: Note) => void
 }
 
 // The buttons follow the rules of the notes schema: the owner changes a note; the owner or an admin deletes it.
-function NoteRow({ note, isAdmin, onDelete, onTogglePrivate }: NoteRowProps) {
+function NoteRow({ note, isAdmin, hasAuthor, onDelete, onTogglePrivate, onToggleSigned }: NoteRowProps) {
     const isMine = note.owner === userId
     const canDelete = isMine || isAdmin
     const toggleLabel = note.private ? 'Make public' : 'Make private'
+    const signLabel = note.author === userId ? 'Unsign' : 'Sign'
     return (
         <View style={styles.row} testID={`note-row-${note.id}`}>
             <Text style={styles.rowTitle} testID={`note-title-${note.id}`}>
                 {note.title}
             </Text>
+            <AuthorName id={note.id} name={note.authorName} />
             <View style={styles.actions}>
-                <ToggleButton isVisible={isMine} id={note.id} label={toggleLabel} onPress={() => onTogglePrivate(note)} />
+                <ToggleButton isVisible={isMine && hasAuthor} id={note.id} kind="sign" label={signLabel} onPress={() => onToggleSigned(note)} />
+                <ToggleButton isVisible={isMine} id={note.id} kind="private" label={toggleLabel} onPress={() => onTogglePrivate(note)} />
                 <DeleteButton isVisible={canDelete} id={note.id} onPress={() => onDelete(note.id)} />
             </View>
         </View>
     )
 }
 
+interface AuthorNameProps {
+    id: string
+    name: string | undefined
+}
+
+function AuthorName({ id, name }: AuthorNameProps) {
+    if (name === undefined) return null
+    return <Text testID={`note-author-${id}`}>by {name}</Text>
+}
+
 interface ToggleButtonProps {
     isVisible: boolean
     id: string
+    kind: 'private' | 'sign'
     label: string
     onPress: () => void
 }
 
-function ToggleButton({ isVisible, id, label, onPress }: ToggleButtonProps) {
+function ToggleButton({ isVisible, id, kind, label, onPress }: ToggleButtonProps) {
     if (!isVisible) return null
     return (
-        <Pressable style={styles.button} onPress={onPress} testID={`note-toggle-private-${id}`}>
+        <Pressable style={styles.button} onPress={onPress} testID={`note-toggle-${kind}-${id}`}>
             <Text>{label}</Text>
         </Pressable>
     )
@@ -122,6 +182,26 @@ function DeleteButton({ isVisible, id, onPress }: DeleteButtonProps) {
         <Pressable style={styles.button} onPress={onPress} testID={`note-delete-${id}`}>
             <Text>Delete</Text>
         </Pressable>
+    )
+}
+
+interface AuthorFormProps {
+    isVisible: boolean
+    name: string
+    onChangeName: (name: string) => void
+    onSave: () => void
+}
+
+// "Your name": saves the user's author row (an insert the first time, then an update).
+function AuthorForm({ isVisible, name, onChangeName, onSave }: AuthorFormProps) {
+    if (!isVisible) return null
+    return (
+        <View style={styles.form}>
+            <TextInput style={styles.input} value={name} onChangeText={onChangeName} placeholder="Your name" testID="author-name" />
+            <Pressable style={styles.button} onPress={onSave} testID="author-save">
+                <Text>Save name</Text>
+            </Pressable>
+        </View>
     )
 }
 
@@ -217,16 +297,27 @@ function PublicCount({ isVisible, total }: PublicCountProps) {
 }
 
 export default function NotesScreen() {
-    const { notes, isReady, isAdmin, title, setTitle, isPrivate, setIsPrivate, error, hasError, addNote, deleteNote, togglePrivate } = useNotes()
+    const { notes, isReady, isAdmin, author, title, setTitle, isPrivate, setIsPrivate, error, hasError, addNote, deleteNote, togglePrivate, toggleSigned } = useNotes()
     const firstFive = useFirstFive()
     const syncProblem = useSyncProblem()
     const publicCount = usePublicCount()
     const countProblem = useCountProblem()
-    const rows = notes.map((note) => <NoteRow key={note.id} note={note} isAdmin={isAdmin} onDelete={deleteNote} onTogglePrivate={togglePrivate} />)
+    const rows = notes.map((note) => (
+        <NoteRow
+            key={note.id}
+            note={note}
+            isAdmin={isAdmin}
+            hasAuthor={author.hasAuthor}
+            onDelete={deleteNote}
+            onTogglePrivate={togglePrivate}
+            onToggleSigned={toggleSigned}
+        />
+    ))
 
     return (
         <View style={styles.screen}>
             <Text style={styles.heading}>Notes</Text>
+            <AuthorForm isVisible={author.isReady} name={author.name} onChangeName={author.setName} onSave={author.saveName} />
             <View style={styles.form}>
                 <TextInput style={styles.input} value={title} onChangeText={setTitle} placeholder="Title" testID="note-title-input" />
                 <Text>Private</Text>

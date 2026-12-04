@@ -9,7 +9,8 @@ import { type Proxy, startProxy } from './proxy'
 // Reconnect in the browser (design 2a, section 15, "Browser"). Alice's page loads through a TCP proxy
 // (e2e/proxy.ts) that a test cuts; Bob's page and a fresh page of Alice connect to the server directly.
 // The tests read the page's WebSocket frames: after a reconnect, every resumed subscription gets a `delta`
-// and no `snapshot`. No test reloads Alice's page: a value on `window` that the test sets before the cut
+// and no `snapshot`. The notes list reads its authors through a `sub` with `expand`, which never resumes: after a
+// reconnect it goes out again with no `since` and gets a snapshot (2b spec section 6.6). No test reloads Alice's page: a value on `window` that the test sets before the cut
 // is still there after the reconnect. Each wait is on an event (a frame, a row), never on a time.
 
 const port = Number(process.env.FERROBASE_E2E_PORT ?? '4200')
@@ -23,6 +24,7 @@ interface Frame {
     where?: unknown
     limit?: number
     since?: number
+    expand?: string[]
     until?: unknown
     ok?: boolean
     event?: string
@@ -102,6 +104,16 @@ function resumedAnswers(socket: Socket): (string | undefined)[] {
         .map((sub) => socket.received.find((frame) => ['delta', 'snapshot', 'error'].includes(frame.t) && (frame.sub ?? frame.id) === sub.id)?.t)
 }
 
+/** The answer (`snapshot`, `delta` or `error`) to each `sub` with `expand` of a socket; undefined while it has none. */
+function expandAnswers(socket: Socket): (string | undefined)[] {
+    return socket.sent
+        .filter((frame) => frame.t === 'sub' && frame.expand !== undefined)
+        .map((sub) => socket.received.find((frame) => ['delta', 'snapshot', 'error'].includes(frame.t) && (frame.sub ?? frame.id) === sub.id)?.t)
+}
+
+/** The answers of the subscriptions that a reconnected socket sends again: those with `since`, and those with `expand`. */
+const againAnswers = (socket: Socket) => [...resumedAnswers(socket), ...expandAnswers(socket)]
+
 /** The snapshots of a socket that answer a `sub` with `since`: none, when every resumed subscription takes a delta. */
 function snapshotsOfResumed(socket: Socket): Frame[] {
     const resumed = new Set(socket.sent.filter((frame) => frame.t === 'sub' && frame.since !== undefined).map((frame) => frame.id))
@@ -157,9 +169,17 @@ async function cut(alice: Opened): Promise<void> {
 /** Lets Alice in again and waits until every resumed subscription of the new socket has its answer. */
 async function reconnect(alice: Opened, before: number): Promise<Socket> {
     proxy?.release()
-    // The reconnected socket is a socket after the first `before` whose `sub` frames carry numbers: the live
-    // subscriptions (the full list, the "First five" window and the user's row, at least) go out again with them.
-    const resumed = () => alice.sockets.slice(before).find((socket) => resumedAnswers(socket).length >= 3 && resumedAnswers(socket).every((answer) => answer !== undefined))
+    // The reconnected socket is a socket after the first `before` that sends the live subscriptions again: the
+    // "First five" window and the user's row (at least) with their numbers, and the full list with `expand`.
+    const resumed = () =>
+        alice.sockets
+            .slice(before)
+            .find(
+                (socket) =>
+                    resumedAnswers(socket).length >= 2 &&
+                    expandAnswers(socket).length === 1 &&
+                    againAnswers(socket).every((answer) => answer !== undefined)
+            )
     await expect.poll(() => resumed() !== undefined).toBe(true)
     const socket = resumed()
     if (!socket) throw new Error('no resumed socket')
@@ -200,6 +220,7 @@ test('a cut while Bob adds, edits and deletes notes: after the reconnect Alice s
     // repair of the window after the delete, with no number), never a resumed subscription.
     expect(resumedAnswers(second).filter((answer) => answer !== 'delta')).toEqual([])
     expect(snapshotsOfResumed(second)).toEqual([])
+    expect(expandAnswers(second)).toEqual(['snapshot'])
     await notReloaded(alice)
     for (const page of [alice, bob, fresh]) expect(page.errors).toEqual([])
 })
@@ -227,6 +248,7 @@ test('a write whose answer the cut drops is sent again and applied once: one row
     await expect(alice.page.getByTestId('note-error')).toHaveCount(0)
     expect(resumedAnswers(second).filter((answer) => answer !== 'delta')).toEqual([])
     expect(snapshotsOfResumed(second)).toEqual([])
+    expect(expandAnswers(second)).toEqual(['snapshot'])
     await notReloaded(alice)
     for (const page of [alice, bob]) expect(page.errors).toEqual([])
 })
@@ -274,6 +296,7 @@ test('the First five list is right after a cut while Bob adds a note that sorts 
     expect(resumed.filter((frame) => 'limit' in frame)).toEqual([])
     expect(resumedAnswers(second).filter((answer) => answer !== 'delta')).toEqual([])
     expect(snapshotsOfResumed(second)).toEqual([])
+    expect(expandAnswers(second)).toEqual(['snapshot'])
     await notReloaded(alice)
     for (const page of [alice, bob, fresh]) expect(page.errors).toEqual([])
 })
@@ -369,8 +392,10 @@ test.describe('a sync problem after the first load', () => {
         await expect(rowWithTitle(alice.page, 'R5 kept')).toBeVisible()
         const second = resumedSocket()
         await expect.poll(() => allAnswered(second)).toBe(true)
-        // The full list is refused; so is a window that was open (it takes every later row).
-        const refused = second ? resumedAnswers(second).filter((answer) => answer === 'error').length : 0
+        // The full list is refused (its `sub` with `expand` takes a snapshot, which is above the limit too); so is a
+        // window that was open (it takes every later row).
+        const refused = second ? againAnswers(second).filter((answer) => answer === 'error').length : 0
+        expect(second ? expandAnswers(second) : []).toEqual(['error'])
         expect(refused).toBeGreaterThan(0)
         // The connection reports each error that ends rows that the app shows (the example has no handler
         // of its own, so it goes to `reportError`): those errors, and no other.

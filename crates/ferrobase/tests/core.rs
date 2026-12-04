@@ -104,21 +104,24 @@ fn the_core_migrations_make_the_tables_that_the_core_schema_wants() {
     assert!(differences.is_empty(), "{differences:?}");
 }
 
-/// `0001_init.sql` of the example is released history; its last file, `0002_seq.sql`, is what the
-/// generator gives from the shape that core's files and `0001_init.sql` make.
+/// `0001_init.sql` and `0002_seq.sql` of the example are released history; its last file, `0003_authors.sql`,
+/// is what the generator gives from the shape that core's files and the files before it make.
 #[tokio::test]
 async fn the_last_example_migration_is_what_the_generator_gives_from_the_files_before_it() {
     let schema = ferrobase::load_schema(Path::new(EXAMPLE)).await.expect("schema");
     let package = PackageName::parse("notes").expect("package");
     let dir = Path::new(EXAMPLE).join("packages/notes/migrations");
     let notes = PackageMigrations::from_dir(package.clone(), &dir).expect("files");
-    assert_eq!(notes.files.iter().map(|file| file.name.as_str()).collect::<Vec<_>>(), ["0001_init.sql", "0002_seq.sql"]);
+    assert_eq!(
+        notes.files.iter().map(|file| file.name.as_str()).collect::<Vec<_>>(),
+        ["0001_init.sql", "0002_seq.sql", "0003_authors.sql"]
+    );
     let mut conn = rusqlite::Connection::open_in_memory().expect("database");
-    let before = PackageMigrations { package: package.clone(), files: notes.files[..1].to_vec() };
+    let before = PackageMigrations { package: package.clone(), files: notes.files[..2].to_vec() };
     up(&mut conn, &[ferrobase::core_package::migrations(), before]).expect("the migrations run");
     let text = generated_from(&read_shape(&conn).expect("shape"), &schema, &package);
     let refresh = "run the tests with FERROBASE_BLESS=1 to write it again (tests/migrate.rs checks that `ferrobase migrate generate` writes the same bytes)";
-    assert_file(&dir.join("0002_seq.sql"), &text, refresh);
+    assert_file(&dir.join("0003_authors.sql"), &text, refresh);
 }
 
 #[test]

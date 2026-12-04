@@ -12,6 +12,7 @@ interface Frame {
     id?: string
     sub?: string
     since?: number
+    expand?: string[]
 }
 
 /** Each frame of a socket, in order, as the page sent (`out`) or received (`in`) it. */
@@ -42,11 +43,13 @@ const allTitles = (page: Page) => page.locator('[data-testid^="note-row-"] [data
 
 /**
  * The page is done loading: the full list has loaded (`notes-count`), the count has its server answer
- * (`public-count`), and the "First five" window shows the first five titles of the full list (by bytes). Each of
- * these needs the answer of its query, so after it the page sends no `sub` of its first load.
+ * (`public-count`), the user's author row has loaded (the "Your name" field, `author-name`), and the "First five"
+ * window shows the first five titles of the full list (by bytes). Each of these needs the answer of its query, so
+ * after it the page sends no `sub` of its first load.
  */
 async function doneLoading(page: Page): Promise<boolean> {
-    if (!(await page.getByTestId('notes-count').isVisible()) || !(await page.getByTestId('public-count').isVisible())) return false
+    const loaded = ['notes-count', 'public-count', 'author-name'].map((testId) => page.getByTestId(testId).isVisible())
+    if (!(await Promise.all(loaded)).every(Boolean)) return false
     const expected = (await allTitles(page)).sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b))).slice(0, 5)
     return JSON.stringify(await firstFive(page)) === JSON.stringify(expected)
 }
@@ -101,15 +104,23 @@ test('a cut of the proxy closes the page\'s WebSocket, and after the release a n
     expect(sockets).toHaveLength(2)
     const again = sockets[1]
     if (!again) throw new Error('no second socket')
-    // The new socket says hello, gets ready, and, as the session resumes (spec section 8), each `sub` carries
-    // `since` and has exactly one answer, a delta, and no snapshot.
+    // The new socket says hello, gets ready, and each `sub` has exactly one answer. As the session resumes (2a spec
+    // section 8), a `sub` with no `expand` carries `since` and its answer is a delta. A `sub` with `expand` (the notes
+    // list reads its authors through one) carries no `since` and its answer is a snapshot (2b spec section 6.6).
     expect(again.frames.out[0]?.t).toBe('hello')
     expect(again.frames.in[0]?.t).toBe('ready')
     expectEachAnsweredOnce(again.frames)
     const { sent, answers } = subsOf(again.frames)
+    expect(sent.filter((sub) => sub.expand !== undefined)).toHaveLength(1)
     for (const sub of sent) {
-        expect(sub.since, `the sub ${sub.id} resumes`).toBeDefined()
-        expect(answers.filter((answer) => answer.sub === sub.id).map((answer) => answer.t)).toEqual(['delta'])
+        const answered = answers.filter((answer) => answer.sub === sub.id).map((answer) => answer.t)
+        if (sub.expand === undefined) {
+            expect(sub.since, `the sub ${sub.id} resumes`).toBeDefined()
+            expect(answered).toEqual(['delta'])
+        } else {
+            expect(sub.since, `the sub ${sub.id} with expand`).toBeUndefined()
+            expect(answered).toEqual(['snapshot'])
+        }
     }
     await expect(page.getByTestId('notes-count')).toBeVisible()
     expect(errors).toEqual([])
