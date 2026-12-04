@@ -187,10 +187,10 @@ describe('ordered and limited live queries on the real server', () => {
         await shows('a b c d e')
         const second = window5()
         await second.preload()
+        await waitFor(() => titlesOf(second) === 'a b c d e', `the second query to show "a b c d e" (it shows "${titlesOf(second)}")`)
         await idle()
         // The second query joins the live window: no new sub.
         expect(subFrames()).toHaveLength(1)
-        expect(titlesOf(second)).toBe('a b c d e')
 
         for (const [name, expected] of [['n17', 'a b d e f'], ['n16', 'a b e f g']] as const) {
             await bob.write([{ op: 'delete', collection: 'notes/notes', id: testId(name) }])
@@ -216,7 +216,8 @@ describe('ordered and limited live queries on the real server', () => {
         const { notes, view, shows } = firstNotes(5)
         await view.preload()
         await shows('a b c d e')
-        expect(['t4', 't5', 't6'].every((name) => notes.has(testId(name)))).toBe(true)
+        // The view can show "e" with one of the three rows; the tie load brings the others.
+        await waitFor(() => ['t4', 't5', 't6'].every((name) => notes.has(testId(name))), 'the store to hold t4, t5 and t6')
         expect(notes.has(testId('t7'))).toBe(false)
         await bob.write([{ op: 'delete', collection: 'notes/notes', id: testId('t0') }])
         await shows('b c d e e')
@@ -234,7 +235,8 @@ describe('ordered and limited live queries on the real server', () => {
         await waitFor(() => notes.has(testId('u5')), 'the id query to load u5')
         await view.preload()
         await shows('a b c d \u{1F600}')
-        expect(notes.has(testId('u6'))).toBe(true)
+        // The view can show the fifth row with u5 alone; the tie load brings u6.
+        await waitFor(() => notes.has(testId('u6')), 'the tie load to bring u6')
     })
 
     it('a hidden field sorts as null: erin, who cannot read the salary of frank\'s rows, sees them first', async () => {
@@ -259,12 +261,16 @@ describe('ordered and limited live queries on the real server', () => {
         const daves = bySalary('dave')
         await erins.preload()
         await daves.preload()
-        await waitFor(() => erins.toArray.length === 4 && daves.toArray.length === 4, 'both windows')
-        // Frank's three rows are null for erin, so they come first; then erin's own lowest salary.
-        expect(new Set(erins.toArray.slice(0, 3).map((row) => row.id))).toEqual(new Set([testId('s2'), testId('s3'), testId('s5')]))
-        expect(erins.toArray[3]?.id).toBe(testId('s1'))
+        const idsOf = (live: typeof erins) => live.toArray.map((row) => row.id)
+        // Frank's three rows are null for erin, so they come first (in any order); then erin's own lowest salary.
+        const franks = [testId('s2'), testId('s3'), testId('s5')].sort().join(' ')
+        await waitFor(
+            () => idsOf(erins).length === 4 && [...idsOf(erins).slice(0, 3)].sort().join(' ') === franks && idsOf(erins)[3] === testId('s1'),
+            `erin's window to hold frank's rows, then s1 (it holds ${idsOf(erins).join(' ')})`
+        )
         // Dave, an admin, reads every salary: null first, then by value.
-        expect(daves.toArray.map((row) => row.id)).toEqual([testId('s5'), testId('s3'), testId('s2'), testId('s1')])
+        const daveOrder = [testId('s5'), testId('s3'), testId('s2'), testId('s1')].join(' ')
+        await waitFor(() => idsOf(daves).join(' ') === daveOrder, `dave's window to hold s5 s3 s2 s1 (it holds ${idsOf(daves).join(' ')})`)
     })
 
     it('a locale order fails with unsupported_order and sends no sub', async () => {
