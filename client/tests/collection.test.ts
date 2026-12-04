@@ -348,12 +348,19 @@ describe('ferrobaseCollection', () => {
     // with null is unknown, and `not` of unknown is unknown). On a field that is null the server sends more rows than
     // TanStack DB keeps, never fewer, and the live query shows TanStack DB's set. Which side changes is the owner's
     // decision (spec section 20); this test changes no meaning.
-    it('known limit: not(eq), inArray with null and not(inArray) on a null field: the server sends the null rows too, and the query shows TanStack DB\'s set', async () => {
+    it('known limit: on a null field, a not, an inArray with null, an eq with null and an eq of two fields: the server sends more rows, and the query shows TanStack DB\'s set', async () => {
         const run = await wordsOnBoth()
         const wheres: [string, WordWhere, string[], string[]][] = [
             ['not(eq(f, v))', (word) => not(eq(word.value, 'x')), ['w5', 'w6'], ['w2', 'w4', 'w5', 'w6']],
             ['inArray(f, [v, null])', (word) => inArray(word.value, ['x', null]), ['w1', 'w3'], ['w1', 'w2', 'w3', 'w4']],
             ['not(inArray(f, [..]))', (word) => not(inArray(word.value, ['x', 'y'])), ['w6'], ['w2', 'w4', 'w6']],
+            // A variable that is null at run time (`eq(row.parent, selectedId)`) is this case too.
+            ['eq(f, null)', (word) => eq(word.value, null), [], ['w2', 'w4']],
+            ['not(eq(f, null))', (word) => not(eq(word.value, null)), [], ['w1', 'w3', 'w5', 'w6']],
+            ['eq(f, g), both null', (word) => eq(word.user, word.value), [], ['w4']],
+            ['not(gt(f, v))', (word) => not(gt(word.value, 'x')), ['w1', 'w3', 'w6'], ['w1', 'w2', 'w3', 'w4', 'w6']],
+            ['not(and(..)) with an unknown part', (word) => not(and(eq(word.user, 'ann'), eq(word.value, 'x'))), ['w5', 'w6'], ['w2', 'w3', 'w4', 'w5', 'w6']],
+            ['not(or(..)) with an unknown part', (word) => not(or(eq(word.user, 'bea'), eq(word.value, 'x'))), ['w6'], ['w2', 'w4', 'w6']],
         ]
         for (const [name, where, tanstack, server] of wheres) {
             const { kept, fromServer, shown } = await run(where)
