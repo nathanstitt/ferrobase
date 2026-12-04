@@ -642,24 +642,24 @@ describe('reconnect by sequence number on a fake socket', () => {
         const { connection, socket } = openFake()
         const { sub, snapshots, expandedChanges, own } = expandSub(connection, socket(0), ['comments_via_note.author'])
         const expanded = [
-            { path: 'comments_via_note', collection: 'notes/comments', rows: [{ id: 'c1', note: 'n1', _version: 1 }], capped: [] },
+            { path: 'comments_via_note', collection: 'notes/comments', rows: [{ id: testId('c1'), note: testId('n1'), _version: 1 }], capped: [] },
             { path: 'comments_via_note.author', collection: 'notes/authors', rows: [] },
         ]
         socket(0).receive({ t: 'snapshot', sub: sub.id, rows: [row('n1')], seq: 3, expanded })
-        socket(0).receive({ t: 'change', sub: sub.id, seq: 4, path: 'comments_via_note.author', event: 'insert', row: { id: 'bob', _version: 1 } })
-        socket(0).receive({ t: 'change', sub: sub.id, seq: 4, path: 'comments_via_note', event: 'update', row: { id: 'c1', note: 'n1', _version: 2 } })
-        socket(0).receive({ t: 'cap', sub: sub.id, seq: 4, path: 'comments_via_note', parent: 'n1', capped: true })
+        socket(0).receive({ t: 'change', sub: sub.id, seq: 4, path: 'comments_via_note.author', event: 'insert', row: { id: testId('bob'), _version: 1 } })
+        socket(0).receive({ t: 'change', sub: sub.id, seq: 4, path: 'comments_via_note', event: 'update', row: { id: testId('c1'), note: testId('n1'), _version: 2 } })
+        socket(0).receive({ t: 'cap', sub: sub.id, seq: 4, path: 'comments_via_note', parent: testId('n1'), capped: true })
         socket(0).receive({ t: 'change', sub: sub.id, seq: 4, event: 'insert', row: row('n2') })
-        socket(0).receive({ t: 'change', sub: sub.id, seq: 4, path: 'comments_via_note', event: 'delete', id: 'c1' })
+        socket(0).receive({ t: 'change', sub: sub.id, seq: 4, path: 'comments_via_note', event: 'delete', id: testId('c1') })
         socket(0).receive({ t: 'commit', seq: 4 })
         expect(snapshots).toEqual([{ rows: [row('n1')], expanded }])
         expect(expandedChanges).toEqual([
-            { path: 'comments_via_note.author', event: 'insert', row: { id: 'bob', _version: 1 } },
-            { path: 'comments_via_note', event: 'update', row: { id: 'c1', note: 'n1', _version: 2 } },
-            { path: 'comments_via_note', event: 'cap', parent: 'n1', capped: true },
-            { path: 'comments_via_note', event: 'delete', id: 'c1' },
+            { path: 'comments_via_note.author', event: 'insert', row: { id: testId('bob'), _version: 1 } },
+            { path: 'comments_via_note', event: 'update', row: { id: testId('c1'), note: testId('n1'), _version: 2 } },
+            { path: 'comments_via_note', event: 'cap', parent: testId('n1'), capped: true },
+            { path: 'comments_via_note', event: 'delete', id: testId('c1') },
         ])
-        expect(own).toEqual(['insert n2'])
+        expect(own).toEqual([`insert ${testId('n2')}`])
     })
 
     it('a change or a cap with a path that names no node of the subscription is a protocol error: reported, not applied', () => {
@@ -669,10 +669,10 @@ describe('reconnect by sequence number on a fake socket', () => {
         const plain = expandSub(connection, socket(0), [])
         socket(0).receive({ t: 'snapshot', sub: expanding.sub.id, rows: [], seq: 3, expanded: [] })
         socket(0).receive({ t: 'snapshot', sub: plain.sub.id, rows: [], seq: 3 })
-        socket(0).receive({ t: 'change', sub: expanding.sub.id, seq: 4, path: 'editor', event: 'insert', row: { id: 'x' } })
-        socket(0).receive({ t: 'cap', sub: expanding.sub.id, seq: 4, path: 'author.notes_via_author', parent: 'x', capped: true })
-        socket(0).receive({ t: 'change', sub: plain.sub.id, seq: 4, path: 'author', event: 'insert', row: { id: 'x' } })
-        socket(0).receive({ t: 'cap', sub: plain.sub.id, seq: 4, path: 'author', parent: 'x', capped: true })
+        socket(0).receive({ t: 'change', sub: expanding.sub.id, seq: 4, path: 'editor', event: 'insert', row: { id: testId('x') } })
+        socket(0).receive({ t: 'cap', sub: expanding.sub.id, seq: 4, path: 'author.notes_via_author', parent: testId('x'), capped: true })
+        socket(0).receive({ t: 'change', sub: plain.sub.id, seq: 4, path: 'author', event: 'insert', row: { id: testId('x') } })
+        socket(0).receive({ t: 'cap', sub: plain.sub.id, seq: 4, path: 'author', parent: testId('x'), capped: true })
         expect(expanding.expandedChanges).toEqual([])
         expect(plain.expandedChanges).toEqual([])
         expect(expanding.own).toEqual([])
@@ -702,8 +702,8 @@ describe('reconnect by sequence number on a fake socket', () => {
         socket(0).receive({ t: 'snapshot', sub: sub.id, rows: [], seq: 3, expanded: [] })
         const second = reconnect(socket, 0)
         // Frames of the sub of the old socket that come late: its id is forgotten.
-        second.receive({ t: 'change', sub: sub.id, seq: 4, path: 'author', event: 'insert', row: { id: 'x' } })
-        second.receive({ t: 'cap', sub: sub.id, seq: 4, path: 'author', parent: 'x', capped: true })
+        second.receive({ t: 'change', sub: sub.id, seq: 4, path: 'author', event: 'insert', row: { id: testId('x') } })
+        second.receive({ t: 'cap', sub: sub.id, seq: 4, path: 'author', parent: testId('x'), capped: true })
         expect(expandedChanges).toEqual([])
         expect(reported).toEqual([])
     })

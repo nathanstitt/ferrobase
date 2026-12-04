@@ -5,15 +5,16 @@
 
 import { createLiveQueryCollection, eq, IR, toArray } from '@tanstack/db'
 import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest'
-import { type Connection, connect, createFerrobaseCollection, type ExpandPath, type Expr, type FerrobaseCollection, FerrobaseError, type FerrobaseRow, type Row } from '../src/index.ts'
+import { type Connection, connect, createFerrobaseCollection, type ExpandPath, type FerrobaseCollection, FerrobaseError, type FerrobaseRow, type Row } from '../src/index.ts'
 // Internal parts of the client (not exported from the package): the tests read the registry and the mirror.
 import { expandNodes, type NodeMirror } from '../src/expand.ts'
 import { type FiledTarget, registryOf } from '../src/registry.ts'
 import { type CollectionWrite, SubsetRows } from '../src/subset-rows.ts'
+import type { Condition } from '../src/wire.ts'
 import { coreSchema } from '../src/schema.ts'
 import { type FakeSocket, fakeSockets, ready } from './fake-socket.ts'
 import schema from './fixtures/expand/schema.ts'
-import { waitFor } from './helpers.ts'
+import { nameOf, testId, waitFor } from './helpers.ts'
 import { Gate } from './sockets.ts'
 import { startServer, type TestServer } from './server.ts'
 
@@ -25,7 +26,7 @@ interface SubFrame {
     t: 'sub'
     id: string
     collection: string
-    where: Expr | null
+    where: Condition | null
     orderBy?: unknown
     limit?: number
     until?: unknown
@@ -33,9 +34,9 @@ interface SubFrame {
     expand?: string[]
 }
 
-const author = (id: string, name = id.toUpperCase(), version = 1): Row => ({ id, name, user: null, _version: version })
-const note = (id: string, authorId: string | null, extra: Partial<Row> = {}): Row => ({ id, title: `Note ${id}`, author: authorId, parent: null, _version: 1, ...extra })
-const comment = (id: string, noteId: string, authorId: string | null, version = 1): Row => ({ id, note: noteId, author: authorId, body: `body ${id}`, _version: version })
+const author = (id: string, name = nameOf(id).toUpperCase(), version = 1): Row => ({ id, name, user: null, _version: version })
+const note = (id: string, authorId: string | null, extra: Partial<Row> = {}): Row => ({ id, title: `Note ${nameOf(id)}`, author: authorId, parent: null, _version: 1, ...extra })
+const comment = (id: string, noteId: string, authorId: string | null, version = 1): Row => ({ id, note: noteId, author: authorId, body: `body ${nameOf(id)}`, _version: version })
 
 /** The rows that a collection's store holds, by id, without TanStack DB's virtual keys. */
 function stored(collection: { state: Map<string, object> }): Record<string, Row> {
@@ -68,11 +69,11 @@ function mirrorOf(node: NodeMirror | undefined) {
     }
 }
 
-/** Logs every change of a collection's store as `<name> <type> <key>`. A change subscription starts its sync. */
+/** Logs every change of a collection's store as `<name> <type> <key>`, with the key as the name of its test id. A change subscription starts its sync. */
 function logChanges(log: string[], name: string, collection: { subscribeChanges(callback: (changes: { type: string; key: string | number }[]) => void): unknown }) {
     collection.subscribeChanges((changes) => {
         for (const change of changes) {
-            log.push(`${name} ${change.type} ${String(change.key)}`)
+            log.push(`${name} ${change.type} ${nameOf(String(change.key))}`)
         }
     })
 }
@@ -97,7 +98,7 @@ describe('expand on a fake socket', () => {
     function setup(options: { alwaysFetchRelations?: ExpandPath<typeof schema.notes>[]; userId?: string } = {}) {
         const fakes = fakeSockets()
         const reported: FerrobaseError[] = []
-        const connection = connect({ url: 'ws://fake/ws', userId: options.userId ?? 'alice', webSocketFactory: fakes.factory, onProtocolError: (error) => reported.push(error) })
+        const connection = connect({ url: 'ws://fake/ws', userId: options.userId ?? testId('alice'), webSocketFactory: fakes.factory, onProtocolError: (error) => reported.push(error) })
         connections.push(connection)
         const socket = (index = 0): FakeSocket => {
             const found = fakes.sockets[index]
@@ -147,12 +148,12 @@ describe('expand on a fake socket', () => {
         return {
             t: 'snapshot',
             sub: sub.id,
-            rows: [note('n1', 'a1'), note('n2', 'a2')],
+            rows: [note(testId('n1'), testId('a1')), note(testId('n2'), testId('a2'))],
             seq,
             expanded: [
-                { path: 'author', collection: AUTHORS, rows: [author('a1'), author('a2')] },
-                { path: 'comments_via_note', collection: COMMENTS, rows: [comment('c1', 'n1', 'a2'), comment('c2', 'n1', 'a1')], capped: [] },
-                { path: 'comments_via_note.author', collection: AUTHORS, rows: [author('a1'), author('a2')] },
+                { path: 'author', collection: AUTHORS, rows: [author(testId('a1')), author(testId('a2'))] },
+                { path: 'comments_via_note', collection: COMMENTS, rows: [comment(testId('c1'), testId('n1'), testId('a2')), comment(testId('c2'), testId('n1'), testId('a1'))], capped: [] },
+                { path: 'comments_via_note.author', collection: AUTHORS, rows: [author(testId('a1')), author(testId('a2'))] },
             ],
         }
     }
@@ -217,7 +218,7 @@ describe('expand on a fake socket', () => {
     describe('the registry', () => {
         it('another connection registers the same address on its own registry', () => {
             const s = setup()
-            const other = connect({ url: 'ws://fake/ws', userId: 'alice', webSocketFactory: fakeSockets().factory })
+            const other = connect({ url: 'ws://fake/ws', userId: testId('alice'), webSocketFactory: fakeSockets().factory })
             connections.push(other)
             const theirs = createFerrobaseCollection({ connection: other, package: 'expand', collection: schema.authors })
             expect(theirs).not.toBe(s.authors)
@@ -231,7 +232,7 @@ describe('expand on a fake socket', () => {
             try {
                 const s = setup()
                 const { sub } = await liveAll(s, s.notes.fetchRelations('author'), (frame) => ({ ...fullSnapshot(frame), expanded: fullSnapshot(frame).expanded.slice(0, 1) }))
-                expect(Object.keys(stored(s.authors))).toEqual(['a1', 'a2'])
+                expect(Object.keys(stored(s.authors))).toEqual([testId('a1'), testId('a2')])
                 const fresh = createFerrobaseCollection({ connection: s.connection, package: 'expand', collection: schema.authors })
                 expect(warn).toHaveBeenCalledTimes(1)
                 expect(String(warn.mock.calls[0]?.[0])).toContain(`"${AUTHORS}"`)
@@ -242,13 +243,13 @@ describe('expand on a fake socket', () => {
                 expect(again).toMatchObject({ collection: NOTES, expand: ['author'] })
                 s.socket().receive({ ...fullSnapshot(again as SubFrame, 9), expanded: fullSnapshot(again as SubFrame).expanded.slice(0, 1) })
                 await waitFor(() => fresh.size === 2, 'the rows in the new collection')
-                expect(stored(fresh)).toEqual(byId(author('a1'), author('a2')))
+                expect(stored(fresh)).toEqual(byId(author(testId('a1')), author(testId('a2'))))
                 expect(fresh.status).toBe('ready')
-                s.socket().receive({ t: 'change', sub: again?.id, seq: 10, path: 'author', event: 'insert', row: author('a3') })
-                s.socket().receive({ t: 'change', sub: again?.id, seq: 10, event: 'insert', row: note('n3', 'a3') })
+                s.socket().receive({ t: 'change', sub: again?.id, seq: 10, path: 'author', event: 'insert', row: author(testId('a3')) })
+                s.socket().receive({ t: 'change', sub: again?.id, seq: 10, event: 'insert', row: note(testId('n3'), testId('a3')) })
                 s.socket().receive({ t: 'commit', seq: 10 })
-                expect(fresh.has('a3')).toBe(true)
-                expect(s.authors.has('a3')).toBe(false)
+                expect(fresh.has(testId('a3'))).toBe(true)
+                expect(s.authors.has(testId('a3'))).toBe(false)
                 // A cleanup of the old collection does not disturb the subscriptions of the new one.
                 await s.authors.cleanup()
                 expect(s.subs()).toHaveLength(2)
@@ -263,7 +264,7 @@ describe('expand on a fake socket', () => {
 
         it('a load whose expand names a collection that is not registered rejects with unregistered_collection and sends no sub', async () => {
             const fakes = fakeSockets()
-            const connection = connect({ url: 'ws://fake/ws', userId: 'alice', webSocketFactory: fakes.factory })
+            const connection = connect({ url: 'ws://fake/ws', userId: testId('alice'), webSocketFactory: fakes.factory })
             connections.push(connection)
             fakes.sockets[0]?.fireOpen()
             fakes.sockets[0]?.receive(ready())
@@ -331,14 +332,14 @@ describe('expand on a fake socket', () => {
             s.socket().receive({
                 t: 'snapshot',
                 sub: window?.id,
-                rows: [note('n1', 'a1', { title: 'a' }), note('n2', 'a1', { title: 'b' })],
+                rows: [note(testId('n1'), testId('a1'), { title: 'a' }), note(testId('n2'), testId('a1'), { title: 'b' })],
                 seq: 1,
                 until: { value: 'b' },
-                expanded: [{ path: 'author', collection: AUTHORS, rows: [author('a1')] }],
+                expanded: [{ path: 'author', collection: AUTHORS, rows: [author(testId('a1'))] }],
             })
             await loaded
             await waitFor(() => !s.notes.isLoadingSubset, 'the loads to settle')
-            expect(query.toArray.map((row) => row.id)).toEqual(['n1', 'n2'])
+            expect(query.toArray.map((row) => row.id)).toEqual([testId('n1'), testId('n2')])
             // Core's tie load of the page's end value went to the adapter with the view's paths: the window covers it.
             expect(s.subs()).toHaveLength(1)
         })
@@ -375,7 +376,7 @@ describe('expand on a fake socket', () => {
             const s = setup()
             const view = s.notes.fetchRelations('author', 'comments_via_note.author')
             expectTypeOf(view).toEqualTypeOf<FerrobaseCollection<typeof schema.notes>>()
-            expectTypeOf(view.get('n1')).toEqualTypeOf(s.notes.get('n1'))
+            expectTypeOf(view.get(testId('n1'))).toEqualTypeOf(s.notes.get(testId('n1')))
             expectTypeOf<FerrobaseRow<typeof schema.notes>>().toHaveProperty('author').toEqualTypeOf<string | null>()
             // @ts-expect-error: not a path of notes
             s.notes.fetchRelations('nothing')
@@ -392,9 +393,9 @@ describe('expand on a fake socket', () => {
             s.watch()
             const { sub } = await liveAll(s, s.notes.fetchRelations(...FULL), fullSnapshot)
             expect(sub.expand).toEqual([...FULL])
-            expect(stored(s.notes)).toEqual(byId(note('n1', 'a1'), note('n2', 'a2')))
-            expect(stored(s.authors)).toEqual(byId(author('a1'), author('a2')))
-            expect(stored(s.comments)).toEqual(byId(comment('c1', 'n1', 'a2'), comment('c2', 'n1', 'a1')))
+            expect(stored(s.notes)).toEqual(byId(note(testId('n1'), testId('a1')), note(testId('n2'), testId('a2'))))
+            expect(stored(s.authors)).toEqual(byId(author(testId('a1')), author(testId('a2'))))
+            expect(stored(s.comments)).toEqual(byId(comment(testId('c1'), testId('n1'), testId('a2')), comment(testId('c2'), testId('n1'), testId('a1'))))
             expect(s.log).toEqual([
                 'authors insert a1',
                 'authors insert a2',
@@ -404,9 +405,9 @@ describe('expand on a fake socket', () => {
                 'notes insert n2',
             ])
             const authorsNodes = nodesOf(s.connection, AUTHORS)
-            expect(mirrorOf(authorsNodes.author)).toEqual({ keys: { a1: 1, a2: 1 }, parents: [], capped: [], live: true })
-            expect(mirrorOf(authorsNodes['comments_via_note.author'])).toEqual({ keys: { a1: 1, a2: 1 }, parents: [], capped: [], live: true })
-            expect(mirrorOf(nodesOf(s.connection, COMMENTS).comments_via_note)).toEqual({ keys: {}, parents: ['n1', 'n2'], capped: [], live: true })
+            expect(mirrorOf(authorsNodes.author)).toEqual({ keys: { [testId('a1')]: 1, [testId('a2')]: 1 }, parents: [], capped: [], live: true })
+            expect(mirrorOf(authorsNodes['comments_via_note.author'])).toEqual({ keys: { [testId('a1')]: 1, [testId('a2')]: 1 }, parents: [], capped: [], live: true })
+            expect(mirrorOf(nodesOf(s.connection, COMMENTS).comments_via_note)).toEqual({ keys: {}, parents: [testId('n1'), testId('n2')], capped: [], live: true })
         })
 
         it('applies each frame of a commit: node frames to their targets, the root last, and keeps the mirror', async () => {
@@ -416,53 +417,53 @@ describe('expand on a fake socket', () => {
             s.log.length = 0
             const id = s.subs()[0]?.id
             // Commit 4: n2's author moves from a2 to a3, and a new note n3 (author a3) with a comment c3 (by a4).
-            s.socket().receive({ t: 'change', sub: id, seq: 4, path: 'comments_via_note.author', event: 'insert', row: author('a4') })
-            s.socket().receive({ t: 'change', sub: id, seq: 4, path: 'comments_via_note', event: 'insert', row: comment('c3', 'n3', 'a4') })
-            s.socket().receive({ t: 'change', sub: id, seq: 4, path: 'author', event: 'insert', row: author('a3') })
-            s.socket().receive({ t: 'change', sub: id, seq: 4, event: 'update', row: note('n2', 'a3', { _version: 2 }) })
-            s.socket().receive({ t: 'change', sub: id, seq: 4, event: 'insert', row: note('n3', 'a3') })
+            s.socket().receive({ t: 'change', sub: id, seq: 4, path: 'comments_via_note.author', event: 'insert', row: author(testId('a4')) })
+            s.socket().receive({ t: 'change', sub: id, seq: 4, path: 'comments_via_note', event: 'insert', row: comment(testId('c3'), testId('n3'), testId('a4')) })
+            s.socket().receive({ t: 'change', sub: id, seq: 4, path: 'author', event: 'insert', row: author(testId('a3')) })
+            s.socket().receive({ t: 'change', sub: id, seq: 4, event: 'update', row: note(testId('n2'), testId('a3'), { _version: 2 }) })
+            s.socket().receive({ t: 'change', sub: id, seq: 4, event: 'insert', row: note(testId('n3'), testId('a3')) })
             s.socket().receive({ t: 'commit', seq: 4 })
             expect(s.log).toEqual(['authors insert a4', 'comments insert c3', 'authors insert a3', 'notes update n2', 'notes insert n3'])
-            expect(stored(s.notes)).toEqual(byId(note('n1', 'a1'), note('n2', 'a3', { _version: 2 }), note('n3', 'a3')))
+            expect(stored(s.notes)).toEqual(byId(note(testId('n1'), testId('a1')), note(testId('n2'), testId('a3'), { _version: 2 }), note(testId('n3'), testId('a3'))))
             // a2 is still held by comments_via_note.author (c1 is by a2): the server sent no delete for the author node yet.
-            expect(stored(s.authors)).toEqual(byId(author('a1'), author('a2'), author('a3'), author('a4')))
-            expect(stored(s.comments)).toEqual(byId(comment('c1', 'n1', 'a2'), comment('c2', 'n1', 'a1'), comment('c3', 'n3', 'a4')))
+            expect(stored(s.authors)).toEqual(byId(author(testId('a1')), author(testId('a2')), author(testId('a3')), author(testId('a4'))))
+            expect(stored(s.comments)).toEqual(byId(comment(testId('c1'), testId('n1'), testId('a2')), comment(testId('c2'), testId('n1'), testId('a1')), comment(testId('c3'), testId('n3'), testId('a4'))))
             const nodes = nodesOf(s.connection, AUTHORS)
-            expect(mirrorOf(nodes.author)?.keys).toEqual({ a1: 1, a3: 2 })
-            expect(mirrorOf(nodes['comments_via_note.author'])?.keys).toEqual({ a1: 1, a2: 1, a4: 1 })
-            expect(mirrorOf(nodesOf(s.connection, COMMENTS).comments_via_note)?.parents).toEqual(['n1', 'n2', 'n3'])
+            expect(mirrorOf(nodes.author)?.keys).toEqual({ [testId('a1')]: 1, [testId('a3')]: 2 })
+            expect(mirrorOf(nodes['comments_via_note.author'])?.keys).toEqual({ [testId('a1')]: 1, [testId('a2')]: 1, [testId('a4')]: 1 })
+            expect(mirrorOf(nodesOf(s.connection, COMMENTS).comments_via_note)?.parents).toEqual([testId('n1'), testId('n2'), testId('n3')])
 
             // Commit 5: the author node lets a2 go: a2 stays, held by comments_via_note.author. Each node's update of a1
             // changes the one row of the store: the last frame wins (the server can send a row of one commit in two
             // nodes; when they differ, the later frame has the newer version).
             s.log.length = 0
-            s.socket().receive({ t: 'change', sub: id, seq: 5, path: 'comments_via_note.author', event: 'update', row: author('a1', 'Ann', 2) })
-            s.socket().receive({ t: 'change', sub: id, seq: 5, path: 'author', event: 'delete', id: 'a2' })
-            s.socket().receive({ t: 'change', sub: id, seq: 5, path: 'author', event: 'update', row: author('a1', 'Ann B.', 3) })
+            s.socket().receive({ t: 'change', sub: id, seq: 5, path: 'comments_via_note.author', event: 'update', row: author(testId('a1'), 'Ann', 2) })
+            s.socket().receive({ t: 'change', sub: id, seq: 5, path: 'author', event: 'delete', id: testId('a2') })
+            s.socket().receive({ t: 'change', sub: id, seq: 5, path: 'author', event: 'update', row: author(testId('a1'), 'Ann B.', 3) })
             s.socket().receive({ t: 'commit', seq: 5 })
             expect(s.log).toEqual(['authors update a1', 'authors update a1'])
-            expect(stored(s.authors).a1).toEqual(author('a1', 'Ann B.', 3))
-            expect(Object.keys(stored(s.authors))).toEqual(['a1', 'a2', 'a3', 'a4'])
+            expect(stored(s.authors)[testId('a1')]).toEqual(author(testId('a1'), 'Ann B.', 3))
+            expect(Object.keys(stored(s.authors))).toEqual([testId('a1'), testId('a2'), testId('a3'), testId('a4')])
 
             // Commit 6: c1 leaves (its note's comments), then its author a2 leaves the deeper node: a2 has no holder left.
             s.log.length = 0
-            s.socket().receive({ t: 'change', sub: id, seq: 6, path: 'comments_via_note.author', event: 'delete', id: 'a2' })
-            s.socket().receive({ t: 'change', sub: id, seq: 6, path: 'comments_via_note', event: 'delete', id: 'c1' })
+            s.socket().receive({ t: 'change', sub: id, seq: 6, path: 'comments_via_note.author', event: 'delete', id: testId('a2') })
+            s.socket().receive({ t: 'change', sub: id, seq: 6, path: 'comments_via_note', event: 'delete', id: testId('c1') })
             s.socket().receive({ t: 'commit', seq: 6 })
             // The releases wait for the commit frame, and go parents first.
             expect(s.log).toEqual(['comments delete c1', 'authors delete a2'])
-            expect(mirrorOf(nodesOf(s.connection, AUTHORS)['comments_via_note.author'])?.keys).toEqual({ a1: 1, a4: 1 })
+            expect(mirrorOf(nodesOf(s.connection, AUTHORS)['comments_via_note.author'])?.keys).toEqual({ [testId('a1')]: 1, [testId('a4')]: 1 })
 
             // Commit 7: n3 leaves the root: the server first sends the node deletes of its rows, then the root delete.
             s.log.length = 0
-            s.socket().receive({ t: 'change', sub: id, seq: 7, path: 'comments_via_note.author', event: 'delete', id: 'a4' })
-            s.socket().receive({ t: 'change', sub: id, seq: 7, path: 'comments_via_note', event: 'delete', id: 'c3' })
-            s.socket().receive({ t: 'change', sub: id, seq: 7, event: 'delete', id: 'n3' })
+            s.socket().receive({ t: 'change', sub: id, seq: 7, path: 'comments_via_note.author', event: 'delete', id: testId('a4') })
+            s.socket().receive({ t: 'change', sub: id, seq: 7, path: 'comments_via_note', event: 'delete', id: testId('c3') })
+            s.socket().receive({ t: 'change', sub: id, seq: 7, event: 'delete', id: testId('n3') })
             s.socket().receive({ t: 'commit', seq: 7 })
             expect(s.log).toEqual(['notes delete n3', 'comments delete c3', 'authors delete a4'])
-            expect(mirrorOf(nodesOf(s.connection, AUTHORS).author)?.keys).toEqual({ a1: 1, a3: 1 })
-            expect(mirrorOf(nodesOf(s.connection, COMMENTS).comments_via_note)?.parents).toEqual(['n1', 'n2'])
-            expect(stored(s.authors)).toEqual(byId(author('a1', 'Ann B.', 3), author('a3')))
+            expect(mirrorOf(nodesOf(s.connection, AUTHORS).author)?.keys).toEqual({ [testId('a1')]: 1, [testId('a3')]: 1 })
+            expect(mirrorOf(nodesOf(s.connection, COMMENTS).comments_via_note)?.parents).toEqual([testId('n1'), testId('n2')])
+            expect(stored(s.authors)).toEqual(byId(author(testId('a1'), 'Ann B.', 3), author(testId('a3'))))
             expect(s.reported).toEqual([])
         })
 
@@ -472,20 +473,20 @@ describe('expand on a fake socket', () => {
             const own = createLiveQueryCollection((q) => q.from({ author: s.authors }).where(({ author: row }) => eq(row.name, 'A1')))
             const ownLoaded = own.preload()
             await waitFor(() => s.subs().length === 1, 'the authors sub')
-            s.socket().receive({ t: 'snapshot', sub: s.subs()[0]?.id, rows: [author('a1')], seq: 2 })
+            s.socket().receive({ t: 'snapshot', sub: s.subs()[0]?.id, rows: [author(testId('a1'))], seq: 2 })
             await ownLoaded
             const { query } = await liveAll(s, s.notes.fetchRelations(...FULL), fullSnapshot)
             const id = s.subs()[1]?.id
             s.log.length = 0
-            s.socket().receive({ t: 'change', sub: id, seq: 4, path: 'comments_via_note.author', event: 'delete', id: 'a1' })
+            s.socket().receive({ t: 'change', sub: id, seq: 4, path: 'comments_via_note.author', event: 'delete', id: testId('a1') })
             s.socket().receive({ t: 'commit', seq: 4 })
-            s.socket().receive({ t: 'change', sub: id, seq: 5, path: 'author', event: 'delete', id: 'a1' })
+            s.socket().receive({ t: 'change', sub: id, seq: 5, path: 'author', event: 'delete', id: testId('a1') })
             s.socket().receive({ t: 'commit', seq: 5 })
             expect(s.log).toEqual([])
-            expect(Object.keys(stored(s.authors))).toEqual(['a1', 'a2'])
+            expect(Object.keys(stored(s.authors))).toEqual([testId('a1'), testId('a2')])
             await own.cleanup()
-            await waitFor(() => !s.authors.has('a1'), 'a1 to leave with its last holder')
-            expect(Object.keys(stored(s.authors))).toEqual(['a2'])
+            await waitFor(() => !s.authors.has(testId('a1')), 'a1 to leave with its last holder')
+            expect(Object.keys(stored(s.authors))).toEqual([testId('a2')])
             await query.cleanup()
         })
 
@@ -494,30 +495,30 @@ describe('expand on a fake socket', () => {
             const { sub } = await liveAll(s, s.notes.fetchRelations('comments_via_note'), (frame) => ({
                 t: 'snapshot',
                 sub: frame.id,
-                rows: [note('n1', null), note('n2', null)],
+                rows: [note(testId('n1'), null), note(testId('n2'), null)],
                 seq: 3,
-                expanded: [{ path: 'comments_via_note', collection: COMMENTS, rows: [comment('c1', 'n1', null)], capped: ['n1'] }],
+                expanded: [{ path: 'comments_via_note', collection: COMMENTS, rows: [comment(testId('c1'), testId('n1'), null)], capped: [testId('n1')] }],
             }))
             const node = () => mirrorOf(nodesOf(s.connection, COMMENTS).comments_via_note)
-            expect(node()).toEqual({ keys: {}, parents: ['n1', 'n2'], capped: ['n1'], live: true })
-            s.socket().receive({ t: 'cap', sub: sub.id, seq: 4, path: 'comments_via_note', parent: 'n1', capped: false })
-            s.socket().receive({ t: 'cap', sub: sub.id, seq: 4, path: 'comments_via_note', parent: 'n2', capped: true })
+            expect(node()).toEqual({ keys: {}, parents: [testId('n1'), testId('n2')], capped: [testId('n1')], live: true })
+            s.socket().receive({ t: 'cap', sub: sub.id, seq: 4, path: 'comments_via_note', parent: testId('n1'), capped: false })
+            s.socket().receive({ t: 'cap', sub: sub.id, seq: 4, path: 'comments_via_note', parent: testId('n2'), capped: true })
             s.socket().receive({ t: 'commit', seq: 4 })
-            expect(node()?.capped).toEqual(['n2'])
+            expect(node()?.capped).toEqual([testId('n2')])
             // A new parent: its cap frame comes before the root insert of the parent (node frames first).
-            s.socket().receive({ t: 'cap', sub: sub.id, seq: 5, path: 'comments_via_note', parent: 'n3', capped: true })
-            s.socket().receive({ t: 'change', sub: sub.id, seq: 5, event: 'insert', row: note('n3', null) })
+            s.socket().receive({ t: 'cap', sub: sub.id, seq: 5, path: 'comments_via_note', parent: testId('n3'), capped: true })
+            s.socket().receive({ t: 'change', sub: sub.id, seq: 5, event: 'insert', row: note(testId('n3'), null) })
             s.socket().receive({ t: 'commit', seq: 5 })
-            expect(node()).toEqual({ keys: {}, parents: ['n1', 'n2', 'n3'], capped: ['n2', 'n3'], live: true })
-            s.socket().receive({ t: 'change', sub: sub.id, seq: 6, event: 'delete', id: 'n2' })
+            expect(node()).toEqual({ keys: {}, parents: [testId('n1'), testId('n2'), testId('n3')], capped: [testId('n2'), testId('n3')], live: true })
+            s.socket().receive({ t: 'change', sub: sub.id, seq: 6, event: 'delete', id: testId('n2') })
             s.socket().receive({ t: 'commit', seq: 6 })
-            expect(node()).toEqual({ keys: {}, parents: ['n1', 'n3'], capped: ['n3'], live: true })
+            expect(node()).toEqual({ keys: {}, parents: [testId('n1'), testId('n3')], capped: [testId('n3')], live: true })
         })
 
         it('a cap frame for a forward node is a protocol error: the subscription asks for a fresh snapshot', async () => {
             const s = setup()
             const { sub } = await liveAll(s, s.notes.fetchRelations('author'), (frame) => ({ ...fullSnapshot(frame), expanded: fullSnapshot(frame).expanded.slice(0, 1) }))
-            s.socket().receive({ t: 'cap', sub: sub.id, seq: 4, path: 'author', parent: 'n1', capped: true })
+            s.socket().receive({ t: 'cap', sub: sub.id, seq: 4, path: 'author', parent: testId('n1'), capped: true })
             expect(s.reported.map((error) => error.code)).toEqual(['handler_failed'])
             expect(s.unsubs()).toEqual([sub.id])
             expect(s.subs().at(-1)).toMatchObject({ collection: NOTES, expand: ['author'] })
@@ -529,17 +530,17 @@ describe('expand on a fake socket', () => {
             const second = await liveAll(s, s.notes.fetchRelations('author').fetchRelations(), (sub) => ({
                 t: 'snapshot',
                 sub: sub.id,
-                rows: [note('n1', 'a1')],
+                rows: [note(testId('n1'), testId('a1'))],
                 seq: 3,
-                expanded: [{ path: 'author', collection: AUTHORS, rows: [author('a1')] }],
+                expanded: [{ path: 'author', collection: AUTHORS, rows: [author(testId('a1'))] }],
             }))
             expect(s.subs().map((sub) => sub.expand)).toEqual([[...FULL], ['author']])
             await first.query.cleanup()
             await waitFor(() => s.unsubs().length === 1, 'the unsub of the first query')
             expect(s.unsubs()).toEqual([first.sub.id])
-            expect(stored(s.authors)).toEqual(byId(author('a1')))
+            expect(stored(s.authors)).toEqual(byId(author(testId('a1'))))
             expect(stored(s.comments)).toEqual({})
-            expect(stored(s.notes)).toEqual(byId(note('n1', 'a1')))
+            expect(stored(s.notes)).toEqual(byId(note(testId('n1'), testId('a1'))))
             expect(Object.keys(nodesOf(s.connection, AUTHORS))).toEqual(['author'])
             await second.query.cleanup()
             await waitFor(() => s.unsubs().length === 2, 'the unsub of the second query')
@@ -568,21 +569,21 @@ describe('expand on a fake socket', () => {
             s.socket().receive({
                 t: 'snapshot',
                 sub: id,
-                rows: [note('n2', null, { title: 'child', parent: 'n1' }), note('n3', null, { title: 'child', parent: 'n2' })],
+                rows: [note(testId('n2'), null, { title: 'child', parent: testId('n1') }), note(testId('n3'), null, { title: 'child', parent: testId('n2') })],
                 seq: 3,
-                expanded: [{ path: 'parent', collection: NOTES, rows: [note('n1', null), note('n2', null, { title: 'child', parent: 'n1' })] }],
+                expanded: [{ path: 'parent', collection: NOTES, rows: [note(testId('n1'), null), note(testId('n2'), null, { title: 'child', parent: testId('n1') })] }],
             })
             await loaded
-            expect(Object.keys(stored(s.notes))).toEqual(['n1', 'n2', 'n3'])
-            expect(mirrorOf(nodesOf(s.connection, NOTES).parent)?.keys).toEqual({ n1: 1, n2: 1 })
+            expect(Object.keys(stored(s.notes))).toEqual([testId('n1'), testId('n2'), testId('n3')])
+            expect(mirrorOf(nodesOf(s.connection, NOTES).parent)?.keys).toEqual({ [testId('n1')]: 1, [testId('n2')]: 1 })
             // n2 leaves the root (its title changes) but stays as the parent of n3.
-            s.socket().receive({ t: 'change', sub: id, seq: 4, event: 'delete', id: 'n2' })
+            s.socket().receive({ t: 'change', sub: id, seq: 4, event: 'delete', id: testId('n2') })
             s.socket().receive({ t: 'commit', seq: 4 })
-            expect(Object.keys(stored(s.notes))).toEqual(['n1', 'n2', 'n3'])
-            expect(mirrorOf(nodesOf(s.connection, NOTES).parent)?.keys).toEqual({ n2: 1 })
-            s.socket().receive({ t: 'change', sub: id, seq: 5, path: 'parent', event: 'delete', id: 'n1' })
+            expect(Object.keys(stored(s.notes))).toEqual([testId('n1'), testId('n2'), testId('n3')])
+            expect(mirrorOf(nodesOf(s.connection, NOTES).parent)?.keys).toEqual({ [testId('n2')]: 1 })
+            s.socket().receive({ t: 'change', sub: id, seq: 5, path: 'parent', event: 'delete', id: testId('n1') })
             s.socket().receive({ t: 'commit', seq: 5 })
-            expect(Object.keys(stored(s.notes))).toEqual(['n2', 'n3'])
+            expect(Object.keys(stored(s.notes))).toEqual([testId('n2'), testId('n3')])
             await query.cleanup()
             await waitFor(() => s.notes.size === 0, 'every row to leave')
         })
@@ -592,7 +593,7 @@ describe('expand on a fake socket', () => {
             expect(s.comments.status).toBe('idle')
             const { query } = await liveAll(s, s.notes.fetchRelations('comments_via_note'), (sub) => ({ ...fullSnapshot(sub), expanded: fullSnapshot(sub).expanded.slice(1, 2) }))
             expect(s.comments.status).toBe('ready')
-            expect(stored(s.comments)).toEqual(byId(comment('c1', 'n1', 'a2'), comment('c2', 'n1', 'a1')))
+            expect(stored(s.comments)).toEqual(byId(comment(testId('c1'), testId('n1'), testId('a2')), comment(testId('c2'), testId('n1'), testId('a1'))))
             // The filed rows are in the target's store; covered loads (tests/expand-cover.test.ts) read them.
             await query.cleanup()
             await waitFor(() => s.unsubs().length === 1, 'the unsub')
@@ -610,8 +611,8 @@ describe('expand on a fake socket', () => {
             expect(mirrorOf(nodesOf(s.connection, COMMENTS).comments_via_note)?.live).toBe(false)
             s.socket().receive({ ...fullSnapshot(fresh as SubFrame, 9), expanded: fullSnapshot(fresh as SubFrame).expanded.slice(1, 2) })
             await waitFor(() => s.comments.size === 2, 'the comments to come back')
-            expect(stored(s.comments)).toEqual(byId(comment('c1', 'n1', 'a2'), comment('c2', 'n1', 'a1')))
-            expect(mirrorOf(nodesOf(s.connection, COMMENTS).comments_via_note)).toEqual({ keys: {}, parents: ['n1', 'n2'], capped: [], live: true })
+            expect(stored(s.comments)).toEqual(byId(comment(testId('c1'), testId('n1'), testId('a2')), comment(testId('c2'), testId('n1'), testId('a1'))))
+            expect(mirrorOf(nodesOf(s.connection, COMMENTS).comments_via_note)).toEqual({ keys: {}, parents: [testId('n1'), testId('n2')], capped: [], live: true })
         })
     })
 
@@ -634,11 +635,11 @@ describe('expand on a fake socket', () => {
             return {
                 t: 'snapshot',
                 sub: sub.id,
-                rows: [note('n1', null)],
+                rows: [note(testId('n1'), null)],
                 seq: 3,
                 expanded: [
                     { path: 'author', collection: AUTHORS, rows: [] },
-                    { path: 'comments_via_note', collection: COMMENTS, rows: [comment('c1', 'n1', 'A')], capped: [] },
+                    { path: 'comments_via_note', collection: COMMENTS, rows: [comment(testId('c1'), testId('n1'), 'A')], capped: [] },
                     { path: 'comments_via_note.author', collection: AUTHORS, rows: [author('A')] },
                 ],
             }
@@ -655,7 +656,7 @@ describe('expand on a fake socket', () => {
             next.receive({
                 t: 'snapshot',
                 sub: resent?.id,
-                rows: [note('n1', 'A', { _version: 2 })],
+                rows: [note(testId('n1'), 'A', { _version: 2 })],
                 seq: 60,
                 expanded: [
                     { path: 'author', collection: AUTHORS, rows: [author('A')] },
@@ -663,11 +664,11 @@ describe('expand on a fake socket', () => {
                     { path: 'comments_via_note.author', collection: AUTHORS, rows: [] },
                 ],
             })
-            await waitFor(() => !s.comments.has('c1'), 'c1 to leave')
+            await waitFor(() => !s.comments.has(testId('c1')), 'c1 to leave')
             // A is never deleted (an update to the same row emits no change).
             expect(s.log.filter((entry) => entry.startsWith('authors'))).toEqual([])
             expect(stored(s.authors)).toEqual(byId(author('A')))
-            expect(stored(s.notes)).toEqual(byId(note('n1', 'A', { _version: 2 })))
+            expect(stored(s.notes)).toEqual(byId(note(testId('n1'), 'A', { _version: 2 })))
         })
 
         it('a reconnect snapshot that moves a row from a self-link node to the root: no delete of the row', async () => {
@@ -679,9 +680,9 @@ describe('expand on a fake socket', () => {
             s.socket().receive({
                 t: 'snapshot',
                 sub: s.subs()[0]?.id,
-                rows: [note('n2', null, { title: 'child', parent: 'n1' })],
+                rows: [note(testId('n2'), null, { title: 'child', parent: testId('n1') })],
                 seq: 3,
-                expanded: [{ path: 'parent', collection: NOTES, rows: [note('n1', null)] }],
+                expanded: [{ path: 'parent', collection: NOTES, rows: [note(testId('n1'), null)] }],
             })
             await loaded
             s.log.length = 0
@@ -690,13 +691,13 @@ describe('expand on a fake socket', () => {
             next.receive({
                 t: 'snapshot',
                 sub: s.subs().at(-1)?.id,
-                rows: [note('n1', null, { title: 'child', _version: 2 })],
+                rows: [note(testId('n1'), null, { title: 'child', _version: 2 })],
                 seq: 60,
                 expanded: [{ path: 'parent', collection: NOTES, rows: [] }],
             })
-            await waitFor(() => !s.notes.has('n2'), 'n2 to leave')
+            await waitFor(() => !s.notes.has(testId('n2')), 'n2 to leave')
             expect(s.log).toEqual(['notes update n1', 'notes delete n2'])
-            expect(query.toArray.map((row) => row.id)).toEqual(['n1'])
+            expect(query.toArray.map((row) => row.id)).toEqual([testId('n1')])
             await query.cleanup()
         })
 
@@ -706,9 +707,9 @@ describe('expand on a fake socket', () => {
             const { sub } = await liveAll(s, s.notes.fetchRelations(...DEEP), deepOnly)
             s.log.length = 0
             s.socket().receive({ t: 'change', sub: sub.id, seq: 4, path: 'comments_via_note.author', event: 'delete', id: 'A' })
-            s.socket().receive({ t: 'change', sub: sub.id, seq: 4, path: 'comments_via_note', event: 'delete', id: 'c1' })
+            s.socket().receive({ t: 'change', sub: sub.id, seq: 4, path: 'comments_via_note', event: 'delete', id: testId('c1') })
             s.socket().receive({ t: 'change', sub: sub.id, seq: 4, path: 'author', event: 'insert', row: author('A') })
-            s.socket().receive({ t: 'change', sub: sub.id, seq: 4, event: 'update', row: note('n1', 'A', { _version: 2 }) })
+            s.socket().receive({ t: 'change', sub: sub.id, seq: 4, event: 'update', row: note(testId('n1'), 'A', { _version: 2 }) })
             expect(s.log).toEqual(['notes update n1'])
             s.socket().receive({ t: 'commit', seq: 4 })
             expect(s.log).toEqual(['notes update n1', 'comments delete c1'])
@@ -721,8 +722,8 @@ describe('expand on a fake socket', () => {
             const { sub } = await liveAll(s, s.notes.fetchRelations(...DEEP), deepOnly)
             s.log.length = 0
             s.socket().receive({ t: 'change', sub: sub.id, seq: 4, path: 'comments_via_note.author', event: 'delete', id: 'A' })
-            s.socket().receive({ t: 'change', sub: sub.id, seq: 4, path: 'comments_via_note', event: 'delete', id: 'c1' })
-            s.socket().receive({ t: 'change', sub: sub.id, seq: 4, event: 'delete', id: 'n1' })
+            s.socket().receive({ t: 'change', sub: sub.id, seq: 4, path: 'comments_via_note', event: 'delete', id: testId('c1') })
+            s.socket().receive({ t: 'change', sub: sub.id, seq: 4, event: 'delete', id: testId('n1') })
             expect(s.log).toEqual([])
             expect(Object.keys(stored(s.authors))).toEqual(['A'])
             s.socket().receive({ t: 'commit', seq: 4 })
@@ -736,7 +737,7 @@ describe('expand on a fake socket', () => {
             const { sub } = await liveAll(s, s.notes.fetchRelations(...DEEP), deepOnly)
             s.log.length = 0
             s.socket().receive({ t: 'change', sub: sub.id, seq: 4, path: 'comments_via_note.author', event: 'delete', id: 'A' })
-            s.socket().receive({ t: 'change', sub: sub.id, seq: 4, path: 'comments_via_note', event: 'delete', id: 'c1' })
+            s.socket().receive({ t: 'change', sub: sub.id, seq: 4, path: 'comments_via_note', event: 'delete', id: testId('c1') })
             const next = await reconnect(s)
             expect(s.log).toEqual([])
             expect(Object.keys(stored(s.authors))).toEqual(['A'])
@@ -746,7 +747,7 @@ describe('expand on a fake socket', () => {
             next.receive({
                 t: 'snapshot',
                 sub: s.subs().at(-1)?.id,
-                rows: [note('n1', null)],
+                rows: [note(testId('n1'), null)],
                 seq: 60,
                 expanded: [
                     { path: 'author', collection: AUTHORS, rows: [] },
@@ -780,29 +781,29 @@ describe('expand on a fake socket', () => {
                 s.log.length = 0
                 const next = await reconnect(s, resumed)
                 // While the socket was down the rows stayed.
-                expect(Object.keys(stored(s.authors))).toEqual(['a1', 'a2'])
+                expect(Object.keys(stored(s.authors))).toEqual([testId('a1'), testId('a2')])
                 const resent = s.subs()[0]
                 expect(resent).toEqual({ t: 'sub', id: resent?.id, collection: NOTES, where: null, expand: [...FULL] })
                 // n2 left; c1 changed its author to a1; a2 is in no node any more.
                 next.receive({
                     t: 'snapshot',
                     sub: resent?.id,
-                    rows: [note('n1', 'a1')],
+                    rows: [note(testId('n1'), testId('a1'))],
                     seq: 60,
                     expanded: [
-                        { path: 'author', collection: AUTHORS, rows: [author('a1')] },
-                        { path: 'comments_via_note', collection: COMMENTS, rows: [comment('c1', 'n1', 'a1', 2), comment('c2', 'n1', 'a1')], capped: [] },
-                        { path: 'comments_via_note.author', collection: AUTHORS, rows: [author('a1')] },
+                        { path: 'author', collection: AUTHORS, rows: [author(testId('a1'))] },
+                        { path: 'comments_via_note', collection: COMMENTS, rows: [comment(testId('c1'), testId('n1'), testId('a1'), 2), comment(testId('c2'), testId('n1'), testId('a1'))], capped: [] },
+                        { path: 'comments_via_note.author', collection: AUTHORS, rows: [author(testId('a1'))] },
                     ],
                 })
-                await waitFor(() => !s.authors.has('a2'), 'a2 to leave')
-                expect(stored(s.notes)).toEqual(byId(note('n1', 'a1')))
-                expect(stored(s.authors)).toEqual(byId(author('a1')))
-                expect(stored(s.comments)).toEqual(byId(comment('c1', 'n1', 'a1', 2), comment('c2', 'n1', 'a1')))
+                await waitFor(() => !s.authors.has(testId('a2')), 'a2 to leave')
+                expect(stored(s.notes)).toEqual(byId(note(testId('n1'), testId('a1'))))
+                expect(stored(s.authors)).toEqual(byId(author(testId('a1'))))
+                expect(stored(s.comments)).toEqual(byId(comment(testId('c1'), testId('n1'), testId('a1'), 2), comment(testId('c2'), testId('n1'), testId('a1'))))
                 // Only the rows that left were deleted: a kept row was never absent.
                 expect(s.log.filter((entry) => entry.includes('delete'))).toEqual(['notes delete n2', 'authors delete a2'])
-                expect(mirrorOf(nodesOf(s.connection, AUTHORS).author)?.keys).toEqual({ a1: 1 })
-                expect(mirrorOf(nodesOf(s.connection, COMMENTS).comments_via_note)?.parents).toEqual(['n1'])
+                expect(mirrorOf(nodesOf(s.connection, AUTHORS).author)?.keys).toEqual({ [testId('a1')]: 1 })
+                expect(mirrorOf(nodesOf(s.connection, COMMENTS).comments_via_note)?.parents).toEqual([testId('n1')])
             })
         }
 
@@ -825,10 +826,10 @@ describe('expand on a fake socket', () => {
             s.socket().receive({
                 t: 'snapshot',
                 sub: sub?.id,
-                rows: [note('n1', 'a1')],
+                rows: [note(testId('n1'), testId('a1'))],
                 seq: 3,
                 expanded: [
-                    { path: 'author', collection: AUTHORS, rows: [author('a1')] },
+                    { path: 'author', collection: AUTHORS, rows: [author(testId('a1'))] },
                     { path: 'parent', collection: NOTES, rows: [] },
                 ],
             })
@@ -844,10 +845,10 @@ describe('expand on a fake socket', () => {
             const strange = (id: string | undefined, seq: number) => ({
                 t: 'snapshot',
                 sub: id,
-                rows: [note('n1', 'a1')],
+                rows: [note(testId('n1'), testId('a1'))],
                 seq,
                 expanded: [
-                    { path: 'author', collection: AUTHORS, rows: [author('a1')] },
+                    { path: 'author', collection: AUTHORS, rows: [author(testId('a1'))] },
                     { path: 'parent', collection: NOTES, rows: [] },
                 ],
             })
@@ -872,7 +873,7 @@ describe('expand on a fake socket', () => {
             expect(s.unsubs()).toEqual([fourth?.id, fifth?.id])
             expect(sub.id).not.toBe(second?.id)
             // The rows stay (stale) until the demand ends, as after any error that ends an established subscription.
-            expect(Object.keys(stored(s.authors))).toEqual(['a1', 'a2'])
+            expect(Object.keys(stored(s.authors))).toEqual([testId('a1'), testId('a2')])
             expect(s.notes.health.failureReason).toMatchObject({ code: 'invalid_message' })
         })
 
@@ -881,7 +882,7 @@ describe('expand on a fake socket', () => {
             const { query, sub } = await liveAll(s, s.notes.fetchRelations(...FULL), fullSnapshot)
             s.socket().receive({ t: 'error', code: 'too_many_rows', message: 'a node passed 10000 rows', id: sub.id })
             expect(s.notes.health.failureReason).toMatchObject({ code: 'too_many_rows' })
-            expect(Object.keys(stored(s.authors))).toEqual(['a1', 'a2'])
+            expect(Object.keys(stored(s.authors))).toEqual([testId('a1'), testId('a2')])
             expect(mirrorOf(nodesOf(s.connection, AUTHORS).author)?.live).toBe(false)
             await query.cleanup()
             await waitFor(() => s.authors.size === 0 && s.comments.size === 0, 'the node rows to leave with the demand')
@@ -960,7 +961,7 @@ describe('a store that throws while the frames of a commit are applied', () => {
     function setup() {
         const fakes = fakeSockets()
         const reported: FerrobaseError[] = []
-        const connection = connect({ url: 'ws://fake/ws', userId: 'alice', webSocketFactory: fakes.factory, onProtocolError: (error) => reported.push(error) })
+        const connection = connect({ url: 'ws://fake/ws', userId: testId('alice'), webSocketFactory: fakes.factory, onProtocolError: (error) => reported.push(error) })
         connections.push(connection)
         const socket = () => {
             const found = fakes.sockets.at(-1)
@@ -1000,27 +1001,27 @@ describe('a store that throws while the frames of a commit are applied', () => {
         const loaded = query.preload()
         await waitFor(() => s.subs().length === 1, 'the sub')
         const first = s.subs()[0]
-        s.socket().receive({ t: 'snapshot', sub: first?.id, rows: [note('n1', 'a1')], seq: 3, expanded: [{ path: 'author', collection: AUTHORS, rows: [author('a1')] }] })
+        s.socket().receive({ t: 'snapshot', sub: first?.id, rows: [note(testId('n1'), testId('a1'))], seq: 3, expanded: [{ path: 'author', collection: AUTHORS, rows: [author(testId('a1'))] }] })
         await loaded
         expect(s.authors.holds()).toBe(1)
-        expect([...s.authors.store.keys()]).toEqual(['a1'])
+        expect([...s.authors.store.keys()]).toEqual([testId('a1')])
         s.authors.failNextWrites(1)
-        s.socket().receive({ t: 'change', sub: first?.id, seq: 4, path: 'author', event: 'insert', row: author('a2') })
-        s.socket().receive({ t: 'change', sub: first?.id, seq: 4, event: 'update', row: note('n1', 'a2') })
+        s.socket().receive({ t: 'change', sub: first?.id, seq: 4, path: 'author', event: 'insert', row: author(testId('a2')) })
+        s.socket().receive({ t: 'change', sub: first?.id, seq: 4, event: 'update', row: note(testId('n1'), testId('a2')) })
         s.socket().receive({ t: 'commit', seq: 4 })
         // The store kept its rows, and the holder table went back with it: a2 is in neither.
-        expect([...s.authors.store.keys()]).toEqual(['a1'])
-        expect([isHeld(s.authors.held, 'a1'), isHeld(s.authors.held, 'a2')]).toEqual([true, false])
+        expect([...s.authors.store.keys()]).toEqual([testId('a1')])
+        expect([isHeld(s.authors.held, testId('a1')), isHeld(s.authors.held, testId('a2'))]).toEqual([true, false])
         expect(s.reported.map((error) => error.code)).toEqual(['handler_failed'])
         // The subscription starts again: the old one ends, a new sub asks for a fresh snapshot, applied as a diff.
         expect(s.unsubs()).toEqual([first?.id])
         const fresh = s.subs()[1]
         expect(fresh).toMatchObject({ collection: NOTES, expand: ['author'] })
         expect(mirrorOf(nodesOf(s.connection, AUTHORS).author)?.live).toBe(false)
-        s.socket().receive({ t: 'snapshot', sub: fresh?.id, rows: [note('n1', 'a2')], seq: 4, expanded: [{ path: 'author', collection: AUTHORS, rows: [author('a2')] }] })
-        expect([...s.authors.store.keys()]).toEqual(['a2'])
-        expect(stored(s.notes)).toEqual(byId(note('n1', 'a2')))
-        expect(mirrorOf(nodesOf(s.connection, AUTHORS).author)).toEqual({ keys: { a2: 1 }, parents: [], capped: [], live: true })
+        s.socket().receive({ t: 'snapshot', sub: fresh?.id, rows: [note(testId('n1'), testId('a2'))], seq: 4, expanded: [{ path: 'author', collection: AUTHORS, rows: [author(testId('a2'))] }] })
+        expect([...s.authors.store.keys()]).toEqual([testId('a2')])
+        expect(stored(s.notes)).toEqual(byId(note(testId('n1'), testId('a2'))))
+        expect(mirrorOf(nodesOf(s.connection, AUTHORS).author)).toEqual({ keys: { [testId('a2')]: 1 }, parents: [], capped: [], live: true })
         expect(s.notes.health.failureReason).toBeNull()
         await query.cleanup()
         await waitFor(() => s.authors.holds() === 0, 'the hold to end')
@@ -1032,15 +1033,15 @@ describe('a store that throws while the frames of a commit are applied', () => {
         const query = createLiveQueryCollection((q) => q.from({ note: s.notes.fetchRelations('author') }))
         const loaded = query.preload()
         await waitFor(() => s.subs().length === 1, 'the sub')
-        s.socket().receive({ t: 'snapshot', sub: s.subs()[0]?.id, rows: [note('n1', 'a1')], seq: 3, expanded: [{ path: 'author', collection: AUTHORS, rows: [author('a1')] }] })
+        s.socket().receive({ t: 'snapshot', sub: s.subs()[0]?.id, rows: [note(testId('n1'), testId('a1'))], seq: 3, expanded: [{ path: 'author', collection: AUTHORS, rows: [author(testId('a1'))] }] })
         await loaded
         s.authors.failNextWrites(2)
-        s.socket().receive({ t: 'change', sub: s.subs()[0]?.id, seq: 4, path: 'author', event: 'update', row: author('a1', 'x', 2) })
-        s.socket().receive({ t: 'snapshot', sub: s.subs()[1]?.id, rows: [note('n1', 'a1')], seq: 4, expanded: [{ path: 'author', collection: AUTHORS, rows: [author('a1', 'x', 2)] }] })
+        s.socket().receive({ t: 'change', sub: s.subs()[0]?.id, seq: 4, path: 'author', event: 'update', row: author(testId('a1'), 'x', 2) })
+        s.socket().receive({ t: 'snapshot', sub: s.subs()[1]?.id, rows: [note(testId('n1'), testId('a1'))], seq: 4, expanded: [{ path: 'author', collection: AUTHORS, rows: [author(testId('a1'), 'x', 2)] }] })
         expect(s.subs()).toHaveLength(2)
         expect(s.unsubs()).toEqual([s.subs()[0]?.id, s.subs()[1]?.id])
         expect(s.notes.health.failureReason).toMatchObject({ code: 'handler_failed' })
-        expect(s.authors.store.get('a1')).toEqual(author('a1'))
+        expect(s.authors.store.get(testId('a1'))).toEqual(author(testId('a1')))
         expect(mirrorOf(nodesOf(s.connection, AUTHORS).author)?.live).toBe(false)
         await query.cleanup()
         await waitFor(() => s.authors.store.size === 0, 'the rows to leave with the demand')
@@ -1053,12 +1054,12 @@ describe('a store that throws while the frames of a commit are applied', () => {
         const query = createLiveQueryCollection((q) => q.from({ note: s.notes.fetchRelations('author') }))
         const loaded = query.preload()
         await waitFor(() => s.subs().length === 1, 'the sub')
-        s.socket().receive({ t: 'snapshot', sub: s.subs()[0]?.id, rows: [note('n1', 'a1')], seq: 3, expanded: [{ path: 'author', collection: AUTHORS, rows: [author('a1')] }] })
+        s.socket().receive({ t: 'snapshot', sub: s.subs()[0]?.id, rows: [note(testId('n1'), testId('a1'))], seq: 3, expanded: [{ path: 'author', collection: AUTHORS, rows: [author(testId('a1'))] }] })
         await expect(loaded).rejects.toMatchObject({ code: 'handler_failed' })
         expect(s.authors.store.size).toBe(0)
         expect(s.notes.size).toBe(0)
         expect(s.authors.holds()).toBe(0)
-        expect(isHeld(s.authors.held, 'a1')).toBe(false)
+        expect(isHeld(s.authors.held, testId('a1'))).toBe(false)
     })
 })
 
@@ -1077,9 +1078,9 @@ describe('expand against the real server', () => {
         await server.stop()
     })
 
-    /** A connection that records the collection and the expand of each `sub` that it sends. */
-    function open(userId: string, gate?: Gate) {
-        const real = connect({ url: server.wsUrl, userId, webSocketFactory: gate?.factory })
+    /** A connection of the user named `user` (its id is `testId(user)`) that records the collection and the expand of each `sub` that it sends. */
+    function open(user: string, gate?: Gate) {
+        const real = connect({ url: server.wsUrl, userId: testId(user), webSocketFactory: gate?.factory })
         connections.push(real)
         const sent: { collection: string; expand: string[] | undefined }[] = []
         const connection: Connection = {
@@ -1104,12 +1105,12 @@ describe('expand against the real server', () => {
 
     async function seed(writer: ReturnType<typeof open>) {
         await writer.connection.write([
-            { op: 'insert', collection: AUTHORS, row: { id: 'ann', name: 'Ann' } },
-            { op: 'insert', collection: AUTHORS, row: { id: 'bo', name: 'Bo' } },
-            { op: 'insert', collection: AUTHORS, row: { id: 'cy', name: 'Cy' } },
-            { op: 'insert', collection: NOTES, row: { id: 'n1', title: 'one', author: 'ann' } },
-            { op: 'insert', collection: NOTES, row: { id: 'n2', title: 'two', author: 'bo' } },
-            { op: 'insert', collection: COMMENTS, row: { id: 'c1', note: 'n1', author: 'bo', body: 'hi' } },
+            { op: 'insert', collection: AUTHORS, row: { id: testId('ann'), name: 'Ann' } },
+            { op: 'insert', collection: AUTHORS, row: { id: testId('bo'), name: 'Bo' } },
+            { op: 'insert', collection: AUTHORS, row: { id: testId('cy'), name: 'Cy' } },
+            { op: 'insert', collection: NOTES, row: { id: testId('n1'), title: 'one', author: testId('ann') } },
+            { op: 'insert', collection: NOTES, row: { id: testId('n2'), title: 'two', author: testId('bo') } },
+            { op: 'insert', collection: COMMENTS, row: { id: testId('c1'), note: testId('n1'), author: testId('bo'), body: 'hi' } },
         ])
     }
 
@@ -1119,26 +1120,26 @@ describe('expand against the real server', () => {
         const alice = open('alice')
         const query = createLiveQueryCollection((q) => q.from({ note: alice.notes.fetchRelations('author', 'comments_via_note', 'comments_via_note.author') }))
         await query.preload()
-        expect(ids(query)).toEqual(['n1', 'n2'])
-        expect(ids(alice.authors)).toEqual(['ann', 'bo'])
-        expect(ids(alice.comments)).toEqual(['c1'])
+        expect(ids(query)).toEqual([testId('n1'), testId('n2')])
+        expect(ids(alice.authors)).toEqual([testId('ann'), testId('bo')])
+        expect(ids(alice.comments)).toEqual([testId('c1')])
         expect(alice.sent).toEqual([{ collection: NOTES, expand: ['author', 'comments_via_note', 'comments_via_note.author'] }])
 
-        await writer.connection.write([{ op: 'update', collection: AUTHORS, id: 'ann', set: { name: 'Ann B.' } }])
-        await waitFor(() => alice.authors.get('ann')?.name === 'Ann B.', 'the new name of ann')
+        await writer.connection.write([{ op: 'update', collection: AUTHORS, id: testId('ann'), set: { name: 'Ann B.' } }])
+        await waitFor(() => alice.authors.get(testId('ann'))?.name === 'Ann B.', 'the new name of ann')
 
         // n2's author moves from bo to cy: bo stays (c1 is by bo), cy enters.
-        await writer.connection.write([{ op: 'update', collection: NOTES, id: 'n2', set: { author: 'cy' } }])
-        await waitFor(() => alice.authors.has('cy') && query.get('n2')?.author === 'cy', 'cy to enter')
-        expect(ids(alice.authors)).toEqual(['ann', 'bo', 'cy'])
+        await writer.connection.write([{ op: 'update', collection: NOTES, id: testId('n2'), set: { author: testId('cy') } }])
+        await waitFor(() => alice.authors.has(testId('cy')) && query.get(testId('n2'))?.author === testId('cy'), 'cy to enter')
+        expect(ids(alice.authors)).toEqual([testId('ann'), testId('bo'), testId('cy')])
 
         // c1 leaves: bo is in no node any more.
-        await writer.connection.write([{ op: 'delete', collection: COMMENTS, id: 'c1' }])
-        await waitFor(() => !alice.comments.has('c1') && !alice.authors.has('bo'), 'c1 and bo to leave')
+        await writer.connection.write([{ op: 'delete', collection: COMMENTS, id: testId('c1') }])
+        await waitFor(() => !alice.comments.has(testId('c1')) && !alice.authors.has(testId('bo')), 'c1 and bo to leave')
 
-        await writer.connection.write([{ op: 'insert', collection: COMMENTS, row: { id: 'c2', note: 'n2', author: 'bo', body: 'new' } }])
-        await waitFor(() => alice.comments.has('c2') && alice.authors.has('bo'), 'c2 and bo to enter')
-        expect(ids(alice.authors)).toEqual(['ann', 'bo', 'cy'])
+        await writer.connection.write([{ op: 'insert', collection: COMMENTS, row: { id: testId('c2'), note: testId('n2'), author: testId('bo'), body: 'new' } }])
+        await waitFor(() => alice.comments.has(testId('c2')) && alice.authors.has(testId('bo')), 'c2 and bo to enter')
+        expect(ids(alice.authors)).toEqual([testId('ann'), testId('bo'), testId('cy')])
         await query.cleanup()
     })
 
@@ -1151,11 +1152,11 @@ describe('expand against the real server', () => {
         await first.preload()
         await second.preload()
         expect(alice.sent.map((sub) => sub.expand)).toEqual([['author'], ['author']])
-        expect(ids(alice.authors)).toEqual(['ann', 'bo'])
+        expect(ids(alice.authors)).toEqual([testId('ann'), testId('bo')])
         await first.cleanup()
-        await waitFor(() => !alice.authors.has('bo'), 'bo to leave with the first subscription')
-        expect(ids(alice.authors)).toEqual(['ann'])
-        expect(ids(alice.notes)).toEqual(['n1'])
+        await waitFor(() => !alice.authors.has(testId('bo')), 'bo to leave with the first subscription')
+        expect(ids(alice.authors)).toEqual([testId('ann')])
+        expect(ids(alice.notes)).toEqual([testId('n1')])
         await second.cleanup()
         await waitFor(() => alice.authors.size === 0 && alice.notes.size === 0, 'every row to leave')
     })
@@ -1175,14 +1176,14 @@ describe('expand against the real server', () => {
                 }))
         )
         await query.preload()
-        const shown = () => Object.fromEntries([...query.toArray].map((row) => [row.id, [row.name ?? null, row.comments.map((c) => c.id).sort()]]))
+        const shown = () => Object.fromEntries([...query.toArray].map((row) => [nameOf(row.id), [row.name ?? null, row.comments.map((c) => nameOf(c.id)).sort()]]))
         await waitFor(() => shown().n1?.[0] === 'Ann' && shown().n2?.[0] === 'Bo', 'the joined names')
         expect(shown()).toEqual({ n1: ['Ann', ['c1']], n2: ['Bo', []] })
         // A new note with a new author and a comment: still no sub but the first.
         await writer.connection.write([
-            { op: 'insert', collection: AUTHORS, row: { id: 'dee', name: 'Dee' } },
-            { op: 'insert', collection: NOTES, row: { id: 'n3', title: 'three', author: 'dee' } },
-            { op: 'insert', collection: COMMENTS, row: { id: 'c3', note: 'n3', body: 'new' } },
+            { op: 'insert', collection: AUTHORS, row: { id: testId('dee'), name: 'Dee' } },
+            { op: 'insert', collection: NOTES, row: { id: testId('n3'), title: 'three', author: testId('dee') } },
+            { op: 'insert', collection: COMMENTS, row: { id: testId('c3'), note: testId('n3'), body: 'new' } },
         ])
         await waitFor(() => shown().n3?.[0] === 'Dee' && shown().n3?.[1]?.length === 1, 'n3 with its author and comment')
         expect(alice.sent).toEqual([{ collection: NOTES, expand: ['author', 'comments_via_note'] }])
@@ -1198,7 +1199,7 @@ describe('expand against the real server', () => {
         const second = createLiveQueryCollection((q) =>
             q
                 .from({ note: alice.notes })
-                .where(({ note }) => eq(note.author, 'ann'))
+                .where(({ note }) => eq(note.author, testId('ann')))
                 .join({ author: alice.authors }, ({ note, author }) => eq(note.author, author.id), 'left')
                 .select(({ note, author }) => ({ id: note.id, name: author?.name }))
         )
@@ -1209,14 +1210,14 @@ describe('expand against the real server', () => {
             { collection: NOTES, expand: undefined },
         ])
         // n1 leaves the first query: the expansion lets ann go, and the second query's join gets its own sub.
-        await writer.connection.write([{ op: 'update', collection: NOTES, id: 'n1', set: { title: 'uno' } }])
+        await writer.connection.write([{ op: 'update', collection: NOTES, id: testId('n1'), set: { title: 'uno' } }])
         await waitFor(() => first.size === 0, 'n1 to leave the first query')
         await waitFor(() => alice.sent.length === 3 && second.toArray[0]?.name === 'Ann', 'the promoted sub and Ann again')
         expect(alice.sent[2]).toEqual({ collection: AUTHORS, expand: undefined })
         // The promoted sub follows the server.
-        await writer.connection.write([{ op: 'update', collection: AUTHORS, id: 'ann', set: { name: 'Ann C.' } }])
+        await writer.connection.write([{ op: 'update', collection: AUTHORS, id: testId('ann'), set: { name: 'Ann C.' } }])
         await waitFor(() => second.toArray[0]?.name === 'Ann C.', 'the new name through the promoted sub')
-        expect(second.toArray.map((row) => row.id)).toEqual(['n1'])
+        expect(second.toArray.map((row) => row.id)).toEqual([testId('n1')])
         await first.cleanup()
         await second.cleanup()
     })
@@ -1237,12 +1238,12 @@ describe('expand against the real server', () => {
         const snapshotsBefore = gate.delivered.filter((frame) => frame === 'snapshot').length
         await server.restart()
         await waitFor(() => gate.delivered.filter((frame) => frame === 'snapshot').length > snapshotsBefore, 'the snapshot after the restart')
-        await writer.connection.write([{ op: 'update', collection: NOTES, id: 'n1', set: { title: 'one again' } }])
-        await waitFor(() => query.get('n1')?.title === 'one again', 'the write after the restart')
+        await writer.connection.write([{ op: 'update', collection: NOTES, id: testId('n1'), set: { title: 'one again' } }])
+        await waitFor(() => query.get(testId('n1'))?.title === 'one again', 'the write after the restart')
         expect(removed()).toEqual([])
-        expect(ids(query)).toEqual(['n1', 'n2'])
-        expect(ids(alice.authors)).toEqual(['ann', 'bo'])
-        expect(ids(alice.comments)).toEqual(['c1'])
+        expect(ids(query)).toEqual([testId('n1'), testId('n2')])
+        expect(ids(alice.authors)).toEqual([testId('ann'), testId('bo')])
+        expect(ids(alice.comments)).toEqual([testId('c1')])
         expect(alice.sent).toEqual([{ collection: NOTES, expand: ['author', 'comments_via_note'] }])
         await query.cleanup()
     })

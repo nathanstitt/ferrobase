@@ -213,17 +213,17 @@ describe('aggregate frames (protocol 2)', () => {
 })
 
 describe('expand frames (protocol 3)', () => {
-    const author = { id: 'alice', name: 'Alice', _version: 3 }
+    const author = { id: testId('alice'), name: 'Alice', _version: 3 }
 
     it('reads a snapshot with expanded nodes, a back node with its capped parents, and a node with no rows', () => {
         const snapshot = {
             t: 'snapshot',
             sub: 's4',
-            rows: [{ id: 'n1', author: 'alice', _version: 1 }],
+            rows: [{ id: testId('n1'), author: testId('alice'), _version: 1 }],
             seq: 57,
             expanded: [
                 { path: 'author', collection: 'notes/authors', rows: [author] },
-                { path: 'comments_via_note', collection: 'notes/comments', rows: [], capped: ['n1'] },
+                { path: 'comments_via_note', collection: 'notes/comments', rows: [], capped: [testId('n1')] },
                 { path: 'comments_via_note.author', collection: 'notes/authors', rows: [] },
             ],
         }
@@ -243,7 +243,7 @@ describe('expand frames (protocol 3)', () => {
             { ...base, expanded: [{ ...node, collection: null }] },
             { ...base, expanded: [{ path: 'author', collection: 'notes/authors' }] },
             { ...base, expanded: [{ ...node, rows: [1] }] },
-            { ...base, expanded: [{ ...node, capped: 'n1' }] },
+            { ...base, expanded: [{ ...node, capped: testId('n1') }] },
             { ...base, expanded: [{ ...node, capped: [1] }] },
             { ...base, expanded: [{ ...node, capped: null }] },
         ]
@@ -256,7 +256,7 @@ describe('expand frames (protocol 3)', () => {
         const frames = [
             { t: 'change', sub: 's4', seq: 58, path: 'author', event: 'insert', row: author },
             { t: 'change', sub: 's4', seq: 58, path: 'author', event: 'update', row: author },
-            { t: 'change', sub: 's4', seq: 59, path: 'comments_via_note', event: 'delete', id: 'c1' },
+            { t: 'change', sub: 's4', seq: 59, path: 'comments_via_note', event: 'delete', id: testId('c1') },
         ]
         for (const frame of frames) {
             expect(parseServerMessage(JSON.stringify(frame))).toEqual(frame)
@@ -272,7 +272,7 @@ describe('expand frames (protocol 3)', () => {
     })
 
     it('reads a cap frame and refuses one with a missing or wrong field', () => {
-        const cap = { t: 'cap', sub: 's4', seq: 60, path: 'comments_via_note', parent: 'n1', capped: true }
+        const cap = { t: 'cap', sub: 's4', seq: 60, path: 'comments_via_note', parent: testId('n1'), capped: true }
         expect(parseServerMessage(JSON.stringify(cap))).toEqual(cap)
         expect(parseServerMessage(JSON.stringify({ ...cap, capped: false }))).toEqual({ ...cap, capped: false })
         for (const key of ['sub', 'seq', 'path', 'parent', 'capped']) {

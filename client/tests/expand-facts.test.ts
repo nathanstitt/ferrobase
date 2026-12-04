@@ -18,6 +18,7 @@ import {
     toArray,
 } from '@tanstack/db'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { nameOf, testId } from './helpers.ts'
 
 interface Note {
     id: string
@@ -42,13 +43,24 @@ type CollectionSubscription = NonNullable<LoadSubsetOptions['subscription']>
 
 type Tree = { ref: string } | { val: unknown } | { [name: string]: Tree[] }
 
+/** A value with each test id in it (also in a list) given as its name, so that a recorded load reads as the fixture. */
+function named(value: unknown): unknown {
+    if (typeof value === 'string') return nameOf(value)
+    return Array.isArray(value) ? value.map(named) : value
+}
+
+/** A text with each test id in it given as its name. */
+function namedText(text: string): string {
+    return text.replace(/0[0-9A-F]{25}/g, nameOf)
+}
+
 /** An expression as a JSON tree: `{ref: 'author'}`, `{val: 'a1'}`, `{in: [..]}`. */
 function tree(expression: IR.BasicExpression): Tree {
     if (expression.type === 'ref') {
         return { ref: expression.path.join('.') }
     }
     if (expression.type === 'val') {
-        return { val: expression.value }
+        return { val: named(expression.value) }
     }
     return { [expression.name]: expression.args.map(tree) }
 }
@@ -194,28 +206,28 @@ function recordingCollection<R extends { id: string }>(id: string, rows: readonl
 }
 
 const AUTHORS: Author[] = [
-    { id: 'a1', name: 'Ann' },
-    { id: 'a2', name: 'Bo' },
-    { id: 'a3', name: 'Cy' },
+    { id: testId('a1'), name: 'Ann' },
+    { id: testId('a2'), name: 'Bo' },
+    { id: testId('a3'), name: 'Cy' },
 ]
 
 /** 4 notes: two by `a1`, one by `a2`, one with no author. */
 function notes(): Note[] {
     return [
-        { id: 'n1', title: 'one', author: 'a1' },
-        { id: 'n2', title: 'two', author: 'a2' },
-        { id: 'n3', title: 'three', author: 'a1' },
-        { id: 'n4', title: 'four', author: null },
+        { id: testId('n1'), title: 'one', author: testId('a1') },
+        { id: testId('n2'), title: 'two', author: testId('a2') },
+        { id: testId('n3'), title: 'three', author: testId('a1') },
+        { id: testId('n4'), title: 'four', author: null },
     ]
 }
 
 /** 3 comments on `n1`, 1 on `n2`, none on `n3` and `n4`. */
 function comments(): Comment[] {
     return [
-        { id: 'c1', note: 'n1', author: 'a2', body: 'x' },
-        { id: 'c2', note: 'n1', author: 'a3', body: 'y' },
-        { id: 'c3', note: 'n1', author: 'a1', body: 'z' },
-        { id: 'c4', note: 'n2', author: 'a1', body: 'w' },
+        { id: testId('c1'), note: testId('n1'), author: testId('a2'), body: 'x' },
+        { id: testId('c2'), note: testId('n1'), author: testId('a3'), body: 'y' },
+        { id: testId('c3'), note: testId('n1'), author: testId('a1'), body: 'z' },
+        { id: testId('c4'), note: testId('n2'), author: testId('a1'), body: 'w' },
     ]
 }
 
@@ -260,7 +272,7 @@ describe('fact X1: what loadSubset receives on the joined side', () => {
         await view.preload()
         await noteSource.idle()
         await authorSource.idle()
-        expect(Object.fromEntries(view.toArray.map((row) => [row.id, row.name ?? null]))).toEqual({ n1: 'Ann', n2: 'Bo', n3: 'Ann', n4: null })
+        expect(Object.fromEntries(view.toArray.map((row) => [nameOf(row.id), row.name ?? null]))).toEqual({ n1: 'Ann', n2: 'Bo', n3: 'Ann', n4: null })
         expect(noteSource.loads).toMatchInlineSnapshot(`
           [
             {
@@ -294,9 +306,9 @@ describe('fact X1: what loadSubset receives on the joined side', () => {
         `)
 
         // A new note with a new author: the demand grows by one key.
-        noteSource.send({ id: 'n5', title: 'five', author: 'a3' })
+        noteSource.send({ id: testId('n5'), title: 'five', author: testId('a3') })
         await authorSource.idle()
-        expect(view.toArray.find((row) => row.id === 'n5')?.name).toBe('Cy')
+        expect(view.toArray.find((row) => row.id === testId('n5'))?.name).toBe('Cy')
         expect(authorSource.loads.slice(1)).toMatchInlineSnapshot(`
           [
             {
@@ -333,7 +345,7 @@ describe('fact X1: what loadSubset receives on the joined side', () => {
         await view.preload()
         await noteSource.idle()
         await commentSource.idle()
-        expect(view.toArray.map((row) => `${row.note}:${row.comment ?? '-'}`).sort()).toEqual(['n1:c1', 'n1:c2', 'n1:c3', 'n2:c4', 'n3:-', 'n4:-'])
+        expect(view.toArray.map((row) => namedText(`${row.note}:${row.comment ?? '-'}`)).sort()).toEqual(['n1:c1', 'n1:c2', 'n1:c3', 'n2:c4', 'n3:-', 'n4:-'])
         expect(noteSource.loads).toMatchInlineSnapshot(`
           [
             {
@@ -384,7 +396,7 @@ describe('fact X1: what loadSubset receives on the joined side', () => {
         await view.preload()
         await noteSource.idle()
         await authorSource.idle()
-        expect(Object.fromEntries(view.toArray.map((row) => [row.id, row.name]))).toEqual({ n1: 'Ann', n2: 'Bo', n3: 'Ann' })
+        expect(Object.fromEntries(view.toArray.map((row) => [nameOf(row.id), row.name]))).toEqual({ n1: 'Ann', n2: 'Bo', n3: 'Ann' })
         expect({ notes: noteSource.loads, authors: authorSource.loads }).toMatchInlineSnapshot(`
           {
             "authors": [
@@ -432,9 +444,9 @@ describe('fact X1: what loadSubset receives on the joined side', () => {
         await view.preload()
         await noteSource.idle()
         await commentSource.idle()
-        expect(Object.fromEntries(view.toArray.map((row) => [row.id, row.comments.map((comment) => comment.id).sort()]))).toEqual({
-            n1: ['c1', 'c2', 'c3'],
-            n2: ['c4'],
+        expect(Object.fromEntries(view.toArray.map((row) => [nameOf(row.id), row.comments.map((comment) => comment.id).sort()]))).toEqual({
+            n1: [testId('c1'), testId('c2'), testId('c3')],
+            n2: [testId('c4')],
             n3: [],
             n4: [],
         })
@@ -491,7 +503,7 @@ describe('fact X1: what loadSubset receives on the joined side', () => {
         await view.preload()
         await noteSource.idle()
         await commentSource.idle()
-        expect(Object.fromEntries(view.toArray.map((row) => [row.id, row.comments.map((comment) => comment.body)]))).toEqual({
+        expect(Object.fromEntries(view.toArray.map((row) => [nameOf(row.id), row.comments.map((comment) => comment.body)]))).toEqual({
             n1: ['x', 'y', 'z'],
             n2: ['w'],
             n3: [],
@@ -541,7 +553,7 @@ describe('fact X1: what loadSubset receives on the joined side', () => {
         await view.preload()
         await noteSource.idle()
         await authorSource.idle()
-        expect(Object.fromEntries(view.toArray.map((row) => [row.id, row.author?.name ?? null]))).toEqual({ n1: 'Ann', n2: 'Bo', n3: 'Ann', n4: null })
+        expect(Object.fromEntries(view.toArray.map((row) => [nameOf(row.id), row.author?.name ?? null]))).toEqual({ n1: 'Ann', n2: 'Bo', n3: 'Ann', n4: null })
         expect(authorSource.loads).toMatchInlineSnapshot(`
           [
             {
@@ -590,7 +602,7 @@ describe('fact X2: a load whose rows are already in the store', () => {
         await view.preload()
         await noteSource.idle()
         await authorSource.idle()
-        expect(Object.fromEntries(view.toArray.map((row) => [row.id, row.name ?? null]))).toEqual({ n1: 'Ann', n2: 'Bo', n3: 'Ann', n4: null })
+        expect(Object.fromEntries(view.toArray.map((row) => [nameOf(row.id), row.name ?? null]))).toEqual({ n1: 'Ann', n2: 'Bo', n3: 'Ann', n4: null })
         expect(authorSource.loads).toMatchInlineSnapshot(`
           [
             {
@@ -680,10 +692,10 @@ describe('fact X3: a view Object.create(collection) in .from()', () => {
             "prototypeIsBase": true,
           }
         `)
-        const query = createLiveQueryCollection((q) => q.from({ note: view }).where(({ note }) => eq(note.author, 'a1')))
+        const query = createLiveQueryCollection((q) => q.from({ note: view }).where(({ note }) => eq(note.author, testId('a1'))))
         await query.preload()
         await source.idle()
-        expect(query.toArray.map((row) => row.id).sort()).toEqual(['n1', 'n3'])
+        expect(query.toArray.map((row) => row.id).sort()).toEqual([testId('n1'), testId('n3')])
         expect(subscriptions.length).toBe(1)
         expect(source.loads).toMatchInlineSnapshot(`
           [
@@ -788,13 +800,13 @@ describe('fact X3: a view Object.create(collection) in .from()', () => {
 
     it('the base collection and its view in two queries at once: each load carries its own subscription', async () => {
         const { source, view, subscriptions, loads } = viewOf('x3-two-notes', notes())
-        const plain = createLiveQueryCollection((q) => q.from({ note: source.collection }).where(({ note }) => eq(note.author, 'a2')))
-        const viewed = createLiveQueryCollection((q) => q.from({ note: view }).where(({ note }) => eq(note.author, 'a1')))
+        const plain = createLiveQueryCollection((q) => q.from({ note: source.collection }).where(({ note }) => eq(note.author, testId('a2'))))
+        const viewed = createLiveQueryCollection((q) => q.from({ note: view }).where(({ note }) => eq(note.author, testId('a1'))))
         await plain.preload()
         await viewed.preload()
         await source.idle()
-        expect(plain.toArray.map((row) => row.id)).toEqual(['n2'])
-        expect(viewed.toArray.map((row) => row.id).sort()).toEqual(['n1', 'n3'])
+        expect(plain.toArray.map((row) => row.id)).toEqual([testId('n2')])
+        expect(viewed.toArray.map((row) => row.id).sort()).toEqual([testId('n1'), testId('n3')])
         expect(subscriptions.length).toBe(1)
         expect(source.loads.map((load) => (load as { where: Tree }).where)).toMatchInlineSnapshot(`
           [
@@ -850,7 +862,7 @@ describe('fact X3: a view Object.create(collection) in .from()', () => {
         await query.preload()
         await noteSource.idle()
         await authorSource.idle()
-        expect(Object.fromEntries(query.toArray.map((row) => [row.id, row.name ?? null]))).toEqual({ n1: 'Ann', n2: 'Bo', n3: 'Ann', n4: null })
+        expect(Object.fromEntries(query.toArray.map((row) => [nameOf(row.id), row.name ?? null]))).toEqual({ n1: 'Ann', n2: 'Bo', n3: 'Ann', n4: null })
         expect(subscriptions.length).toBe(1)
         expect(authorSource.loads.map((load) => (load as { where: Tree }).where)).toMatchInlineSnapshot(`
           [
@@ -941,7 +953,7 @@ describe('fact X4: a collection that no live query uses, written from another co
         await vi.advanceTimersByTimeAsync(5_000)
         expect({ status: authorSource.collection.status, size: authorSource.collection.size }).toEqual({ status: 'ready', size: 3 })
 
-        const authorsQuery = createLiveQueryCollection((q) => q.from({ author: authorSource.collection }).where(({ author }) => eq(author.id, 'a2')))
+        const authorsQuery = createLiveQueryCollection((q) => q.from({ author: authorSource.collection }).where(({ author }) => eq(author.id, testId('a2'))))
         await authorsQuery.preload()
         expect(authorsQuery.toArray.map((row) => row.name)).toEqual(['Bo'])
         await authorsQuery.cleanup()
@@ -975,7 +987,7 @@ describe('fact X5: one handler writes into two collections, in two store transac
             answer: 'true',
             onLoad: (load) => {
                 const keys = load.where ? (inValues(recorded(load)) ?? []) : []
-                events.push(`authors.loadSubset(${JSON.stringify(keys)}): a9 in store ${authorSource.collection.has('a9')}`)
+                events.push(`authors.loadSubset(${JSON.stringify(named(keys))}): a9 in store ${authorSource.collection.has(testId('a9'))}`)
             },
         })
         const noteSource = recordingCollection<Note>(`${prefix}-notes`, [])
@@ -990,13 +1002,13 @@ describe('fact X5: one handler writes into two collections, in two store transac
         await noteSource.idle()
         query.subscribeChanges((changes) => {
             for (const change of changes) {
-                events.push(`query ${change.type} ${change.key}: name ${JSON.stringify(change.value.name ?? null)}`)
+                events.push(`query ${change.type} ${namedText(String(change.key))}: name ${JSON.stringify(change.value.name ?? null)}`)
             }
         })
         const writeAuthor = () => {
             const { begin, write, commit } = authorSource.handles()
             begin()
-            write({ type: 'insert', value: { id: 'a9', name: 'Ida' } })
+            write({ type: 'insert', value: { id: testId('a9'), name: 'Ida' } })
             events.push('authors commit')
             commit()
             events.push('authors committed')
@@ -1004,7 +1016,7 @@ describe('fact X5: one handler writes into two collections, in two store transac
         const writeNote = () => {
             const { begin, write, commit } = noteSource.handles()
             begin()
-            write({ type: 'insert', value: { id: 'n9', title: 'nine', author: 'a9' } })
+            write({ type: 'insert', value: { id: testId('n9'), title: 'nine', author: testId('a9') } })
             events.push('notes commit')
             commit()
             events.push('notes committed')
@@ -1018,7 +1030,7 @@ describe('fact X5: one handler writes into two collections, in two store transac
         }
         events.push('handler returned')
         await authorSource.idle()
-        events.push(`final: ${JSON.stringify(query.toArray.map((row) => ({ id: row.id, name: row.name ?? null })))}`)
+        events.push(`final: ${JSON.stringify(query.toArray.map((row) => ({ id: nameOf(row.id), name: row.name ?? null })))}`)
         await query.cleanup()
         return events
     }
@@ -1058,10 +1070,10 @@ describe('fact X5: one handler writes into two collections, in two store transac
 
 describe('fact X8: a join over 150 distinct keys', () => {
     it('the joined side gets one inArray of 150 values', async () => {
-        const many = Array.from({ length: 150 }, (_, index) => `a${String(index).padStart(3, '0')}`)
+        const many = Array.from({ length: 150 }, (_, index) => testId(`a${String(index).padStart(3, '0')}`))
         const noteSource = recordingCollection(
             'x8-notes',
-            many.map((author, index) => ({ id: `n${index}`, title: `t${index}`, author }))
+            many.map((author, index) => ({ id: testId(`n${index}`), title: `t${index}`, author }))
         )
         const authorSource = recordingCollection(
             'x8-authors',

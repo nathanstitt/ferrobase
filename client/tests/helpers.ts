@@ -19,6 +19,15 @@ export function testId(name: string): string {
     return `0${hex}`.padEnd(26, '0')
 }
 
+/** The name that `testId` made `id` of; an id that is not a test id comes back as it is. */
+export function nameOf(id: string): string {
+    const hex = /^0((?:[0-9A-F]{2})+?)(?:00)*0?$/.exec(id)?.[1]
+    if (id.length !== 26 || hex === undefined) return id
+    const bytes = Uint8Array.from(hex.match(/../g) ?? [], (pair) => Number.parseInt(pair, 16))
+    const name = new TextDecoder('utf-8', { fatal: false }).decode(bytes)
+    return testId(name) === id ? name : id
+}
+
 /** A public note named `name` of the user named `owner`: its id is `testId(name)` and its owner `testId(owner)`. */
 export function note(name: string, owner: string, extra: Partial<Row> = {}): Row {
     return { id: testId(name), title: `Note ${name}`, private: false, owner: testId(owner), ...extra }

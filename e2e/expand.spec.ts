@@ -1,5 +1,6 @@
 import { type Browser, expect, type Page, test, type WebSocket } from '@playwright/test'
 import { type Proxy, startProxy } from './proxy'
+import { testId } from './test-id'
 
 // Expand in the browser (docs/specs/2026-12-03-sync-2b-expand-aggregates-design.md, section 9). The notes list reads
 // through `notesCollection.fetchRelations('author')`: the server sends the author row of each note with the notes and
@@ -108,11 +109,12 @@ const subs = (socket: Socket) => socket.sent.filter((frame) => frame.t === 'sub'
 const listSubs = (socket: Socket) => subs(socket).filter((frame) => frame.collection === 'notes/notes' && frame.expand !== undefined)
 
 /**
- * The `sub` frames of the authors collection that the page did NOT send for its own author row (`id` equal to the user
- * id, the "Your name" field's query). A join on authors that the expansion did not cover would send one of these.
+ * The `sub` frames of the authors collection that the page of the user named `user` did NOT send for its own author row
+ * (`id` equal to the user id, `testId(user)`, the "Your name" field's query). A join on authors that the expansion did
+ * not cover would send one of these.
  */
 function joinSubsOfAuthors(socket: Socket, user: string): Frame[] {
-    const own = JSON.stringify({ eq: [{ field: 'id' }, { value: user }] })
+    const own = JSON.stringify({ id: { _eq: testId(user) } })
     return subs(socket).filter((frame) => frame.collection === 'notes/authors' && JSON.stringify(frame.where) !== own)
 }
 
@@ -147,7 +149,7 @@ test('each note shows its author\'s name, which follows a new note, a rename, a 
     const bobsList = bob.sockets[0] ? listSubs(bob.sockets[0])[0] : undefined
     const bobsSnapshot = bob.sockets[0]?.received.find((frame) => frame.t === 'snapshot' && frame.sub === bobsList?.id)
     expect(bobsSnapshot?.expanded?.map((node) => [node.path, node.collection])).toEqual([['author', 'notes/authors']])
-    expect(bobsSnapshot?.expanded?.[0]?.rows.find((row) => row.id === 'alice')?.name).toBe(aliceName)
+    expect(bobsSnapshot?.expanded?.[0]?.rows.find((row) => row.id === testId('alice'))?.name).toBe(aliceName)
 
     // Notes of a second user show that user's name on Alice's page.
     await saveName(bob, bobName)
@@ -200,7 +202,7 @@ test('each note shows its author\'s name, which follows a new note, a rename, a 
     expect(list?.since).toBeUndefined()
     const answer = list ? answerOf(second, list) : undefined
     expect(answer?.t).toBe('snapshot')
-    expect(answer?.expanded?.[0]?.rows.find((row) => row.id === 'bob')?.name).toBe(bobbyName)
+    expect(answer?.expanded?.[0]?.rows.find((row) => row.id === testId('bob'))?.name).toBe(bobbyName)
     expect(joinSubsOfAuthors(second, 'carol')).toEqual([])
     expect(await carol.page.evaluate(() => (window as unknown as { marker?: number }).marker)).toBe(7)
 

@@ -5,13 +5,14 @@
 
 import { createLiveQueryCollection, eq, IR, inArray, type LoadSubsetOptions, toArray } from '@tanstack/db'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { type Connection, connect, createFerrobaseCollection, type Expr, type FerrobaseCollection, type FerrobaseError, type Row } from '../src/index.ts'
+import { type Connection, connect, createFerrobaseCollection, type FerrobaseCollection, type FerrobaseError, type Row } from '../src/index.ts'
 import { coverOf, coveringNode, type NodeMirror } from '../src/expand.ts'
 import { registryOf } from '../src/registry.ts'
+import type { Condition } from '../src/wire.ts'
 import { coreSchema } from '../src/schema.ts'
 import { type FakeSocket, fakeSockets, ready } from './fake-socket.ts'
 import schema from './fixtures/expand/schema.ts'
-import { waitFor } from './helpers.ts'
+import { nameOf, testId, waitFor } from './helpers.ts'
 
 const NOTES = 'expand/notes'
 const AUTHORS = 'expand/authors'
@@ -21,13 +22,13 @@ interface SubFrame {
     t: 'sub'
     id: string
     collection: string
-    where: Expr | null
+    where: Condition | null
     expand?: string[]
 }
 
-const author = (id: string, name = id.toUpperCase(), version = 1): Row => ({ id, name, user: null, _version: version })
-const note = (id: string, authorId: string | null, extra: Partial<Row> = {}): Row => ({ id, title: `Note ${id}`, author: authorId, parent: null, _version: 1, ...extra })
-const comment = (id: string, noteId: string, authorId: string | null = null): Row => ({ id, note: noteId, author: authorId, body: `body ${id}`, _version: 1 })
+const author = (id: string, name = nameOf(id).toUpperCase(), version = 1): Row => ({ id, name, user: null, _version: version })
+const note = (id: string, authorId: string | null, extra: Partial<Row> = {}): Row => ({ id, title: `Note ${nameOf(id)}`, author: authorId, parent: null, _version: 1, ...extra })
+const comment = (id: string, noteId: string, authorId: string | null = null): Row => ({ id, note: noteId, author: authorId, body: `body ${nameOf(id)}`, _version: 1 })
 
 const ref = (field: string) => new IR.PropRef([field])
 const val = (value: unknown) => new IR.Value(value)
@@ -35,28 +36,28 @@ const func = (name: string, ...args: IR.BasicExpression[]) => new IR.Func(name, 
 
 describe('coverOf', () => {
     it('finds inArray(field, values) and eq(field, value), alone and as a conjunct of a top and; an orderBy alone is allowed', () => {
-        const inIds = func('in', ref('id'), val(['a1', 'a2']))
-        expect(coverOf({ where: inIds })).toEqual({ field: 'id', values: ['a1', 'a2'] })
-        expect(coverOf({ where: func('eq', ref('note'), val('n1')) })).toEqual({ field: 'note', values: ['n1'] })
+        const inIds = func('in', ref('id'), val([testId('a1'), testId('a2')]))
+        expect(coverOf({ where: inIds })).toEqual({ field: 'id', values: [testId('a1'), testId('a2')] })
+        expect(coverOf({ where: func('eq', ref('note'), val(testId('n1'))) })).toEqual({ field: 'note', values: [testId('n1')] })
         expect(coverOf({ where: func('and', func('eq', ref('title'), val('x')), inIds) })).toEqual({ field: 'title', values: ['x'] })
-        expect(coverOf({ where: func('and', func('gt', ref('title'), val('x')), inIds) })).toEqual({ field: 'id', values: ['a1', 'a2'] })
+        expect(coverOf({ where: func('and', func('gt', ref('title'), val('x')), inIds) })).toEqual({ field: 'id', values: [testId('a1'), testId('a2')] })
         const orderBy: IR.OrderBy = [{ expression: ref('name'), compareOptions: { direction: 'asc', nulls: 'first', stringSort: 'lexical' } }]
-        expect(coverOf({ where: inIds, orderBy })).toEqual({ field: 'id', values: ['a1', 'a2'] })
+        expect(coverOf({ where: inIds, orderBy })).toEqual({ field: 'id', values: [testId('a1'), testId('a2')] })
         // Core's lazy join loads carry `cursor: false` (fact X1).
-        expect(coverOf({ where: inIds, cursor: false } as unknown as LoadSubsetOptions)).toEqual({ field: 'id', values: ['a1', 'a2'] })
+        expect(coverOf({ where: inIds, cursor: false } as unknown as LoadSubsetOptions)).toEqual({ field: 'id', values: [testId('a1'), testId('a2')] })
     })
 
     it('is null for a limit, an offset, a cursor, no where, or a where with no such conjunct', () => {
-        const inIds = func('in', ref('id'), val(['a1']))
+        const inIds = func('in', ref('id'), val([testId('a1')]))
         expect(coverOf({ where: inIds, limit: 5 })).toBeNull()
         expect(coverOf({ where: inIds, offset: 2 })).toBeNull()
-        expect(coverOf({ where: inIds, cursor: { whereFrom: func('gt', ref('id'), val('a0')), whereCurrent: func('eq', ref('id'), val('a0')) } })).toBeNull()
+        expect(coverOf({ where: inIds, cursor: { whereFrom: func('gt', ref('id'), val(testId('a0'))), whereCurrent: func('eq', ref('id'), val(testId('a0'))) } })).toBeNull()
         expect(coverOf({})).toBeNull()
-        expect(coverOf({ where: func('or', inIds, func('eq', ref('id'), val('a2'))) })).toBeNull()
+        expect(coverOf({ where: func('or', inIds, func('eq', ref('id'), val(testId('a2')))) })).toBeNull()
         expect(coverOf({ where: func('not', inIds) })).toBeNull()
-        expect(coverOf({ where: func('in', ref('id'), val('a1')) })).toBeNull()
-        expect(coverOf({ where: func('eq', func('lower', ref('id')), val('a1')) })).toBeNull()
-        expect(coverOf({ where: func('eq', new IR.PropRef(['author', 'id']), val('a1')) })).toBeNull()
+        expect(coverOf({ where: func('in', ref('id'), val(testId('a1'))) })).toBeNull()
+        expect(coverOf({ where: func('eq', func('lower', ref('id')), val(testId('a1'))) })).toBeNull()
+        expect(coverOf({ where: func('eq', new IR.PropRef(['author', 'id']), val(testId('a1'))) })).toBeNull()
     })
 })
 
@@ -78,27 +79,27 @@ describe('coveringNode', () => {
     }
 
     it('forward: on id, every value a key of a live node; back: on its field, every value a parent that is not capped', () => {
-        const forward = node('forward', 'author', { keys: ['a1', 'a2'] })
-        const back = node('back', 'note', { parents: ['n1', 'n2'], capped: ['n2'] })
+        const forward = node('forward', 'author', { keys: [testId('a1'), testId('a2')] })
+        const back = node('back', 'note', { parents: [testId('n1'), testId('n2')], capped: [testId('n2')] })
         const nodes = new Set([back, forward])
-        expect(coveringNode({ field: 'id', values: ['a1', 'a2'] }, nodes)).toBe(forward)
-        expect(coveringNode({ field: 'id', values: ['a1', 'a3'] }, nodes)).toBeNull()
-        expect(coveringNode({ field: 'note', values: ['n1'] }, nodes)).toBe(back)
-        expect(coveringNode({ field: 'note', values: ['n1', 'n2'] }, nodes)).toBeNull()
-        expect(coveringNode({ field: 'note', values: ['n3'] }, nodes)).toBeNull()
-        expect(coveringNode({ field: 'author', values: ['a1'] }, nodes)).toBeNull()
+        expect(coveringNode({ field: 'id', values: [testId('a1'), testId('a2')] }, nodes)).toBe(forward)
+        expect(coveringNode({ field: 'id', values: [testId('a1'), testId('a3')] }, nodes)).toBeNull()
+        expect(coveringNode({ field: 'note', values: [testId('n1')] }, nodes)).toBe(back)
+        expect(coveringNode({ field: 'note', values: [testId('n1'), testId('n2')] }, nodes)).toBeNull()
+        expect(coveringNode({ field: 'note', values: [testId('n3')] }, nodes)).toBeNull()
+        expect(coveringNode({ field: 'author', values: [testId('a1')] }, nodes)).toBeNull()
         expect(coveringNode({ field: 'id', values: [] }, nodes)).toBeNull()
         expect(coveringNode({ field: 'id', values: [null] }, nodes)).toBeNull()
         expect(coveringNode({ field: 'id', values: [1] }, nodes)).toBeNull()
         // A member (a row that the node holds) covers its id too; a value that is neither a key nor a member does not.
-        const held = node('forward', 'author', { keys: ['a1'], members: ['a1', 'a5'] })
-        expect(coveringNode({ field: 'id', values: ['a1', 'a5'] }, new Set([held]))).toBe(held)
-        expect(coveringNode({ field: 'id', values: ['a5', 'a6'] }, new Set([held]))).toBeNull()
+        const held = node('forward', 'author', { keys: [testId('a1')], members: [testId('a1'), testId('a5')] })
+        expect(coveringNode({ field: 'id', values: [testId('a1'), testId('a5')] }, new Set([held]))).toBe(held)
+        expect(coveringNode({ field: 'id', values: [testId('a5'), testId('a6')] }, new Set([held]))).toBeNull()
     })
 
     it('a node that is not live covers nothing', () => {
-        const forward = node('forward', 'author', { keys: ['a1'] }, false)
-        expect(coveringNode({ field: 'id', values: ['a1'] }, new Set([forward]))).toBeNull()
+        const forward = node('forward', 'author', { keys: [testId('a1')] }, false)
+        expect(coveringNode({ field: 'id', values: [testId('a1')] }, new Set([forward]))).toBeNull()
     })
 })
 
@@ -114,7 +115,7 @@ describe('covered loads on a fake socket', () => {
     function setup() {
         const fakes = fakeSockets()
         const reported: FerrobaseError[] = []
-        const connection = connect({ url: 'ws://fake/ws', userId: 'alice', webSocketFactory: fakes.factory, onProtocolError: (error) => reported.push(error) })
+        const connection = connect({ url: 'ws://fake/ws', userId: testId('alice'), webSocketFactory: fakes.factory, onProtocolError: (error) => reported.push(error) })
         connections.push(connection)
         const socket = (): FakeSocket => {
             const found = fakes.sockets.at(-1)
@@ -155,10 +156,10 @@ describe('covered loads on a fake socket', () => {
     function snapshot(sub: SubFrame, options: { seq?: number; capped?: string[]; rows?: Row[]; authors?: Row[]; comments?: Row[] } = {}) {
         const expanded = []
         for (const path of sub.expand ?? []) {
-            if (path === 'author') expanded.push({ path, collection: AUTHORS, rows: options.authors ?? [author('a1'), author('a2')] })
-            if (path === 'comments_via_note') expanded.push({ path, collection: COMMENTS, rows: options.comments ?? [comment('c1', 'n1'), comment('c2', 'n1')], capped: options.capped ?? [] })
+            if (path === 'author') expanded.push({ path, collection: AUTHORS, rows: options.authors ?? [author(testId('a1')), author(testId('a2'))] })
+            if (path === 'comments_via_note') expanded.push({ path, collection: COMMENTS, rows: options.comments ?? [comment(testId('c1'), testId('n1')), comment(testId('c2'), testId('n1'))], capped: options.capped ?? [] })
         }
-        return { t: 'snapshot', sub: sub.id, rows: options.rows ?? [note('n1', 'a1'), note('n2', 'a2')], seq: options.seq ?? 3, expanded }
+        return { t: 'snapshot', sub: sub.id, rows: options.rows ?? [note(testId('n1'), testId('a1')), note(testId('n2'), testId('a2'))], seq: options.seq ?? 3, expanded }
     }
 
     /** A live query of the notes of `source` with each note's author name (a left join) and its comment ids (an include). */
@@ -175,9 +176,10 @@ describe('covered loads on a fake socket', () => {
         )
     }
 
+    /** The rows of a query by the name of their test id. */
     function shown(query: { toArray: { id: string; name?: string | undefined; comments: { id: string }[] }[] }) {
         return Object.fromEntries(
-            [...query.toArray].sort((a, b) => (a.id < b.id ? -1 : 1)).map((row) => [row.id, { name: row.name ?? null, comments: row.comments.map((c) => c.id).sort() }])
+            [...query.toArray].sort((a, b) => (a.id < b.id ? -1 : 1)).map((row) => [nameOf(row.id), { name: row.name ?? null, comments: row.comments.map((c) => c.id).sort() }])
         )
     }
 
@@ -203,14 +205,14 @@ describe('covered loads on a fake socket', () => {
         const { query, sub } = await expanded(s)
         expect(sub).toMatchObject({ collection: NOTES, expand: ['author', 'comments_via_note'] })
         expect(s.subs()).toHaveLength(1)
-        expect(shown(query)).toEqual({ n1: { name: 'A1', comments: ['c1', 'c2'] }, n2: { name: 'A2', comments: [] } })
+        expect(shown(query)).toEqual({ n1: { name: 'A1', comments: [testId('c1'), testId('c2')] }, n2: { name: 'A2', comments: [] } })
         // A new note with a new author and a comment: the node frames come first, so the new keys are covered.
-        s.socket().receive({ t: 'change', sub: sub.id, seq: 4, path: 'comments_via_note', event: 'insert', row: comment('c3', 'n3') })
-        s.socket().receive({ t: 'change', sub: sub.id, seq: 4, path: 'author', event: 'insert', row: author('a3') })
-        s.socket().receive({ t: 'change', sub: sub.id, seq: 4, event: 'insert', row: note('n3', 'a3') })
+        s.socket().receive({ t: 'change', sub: sub.id, seq: 4, path: 'comments_via_note', event: 'insert', row: comment(testId('c3'), testId('n3')) })
+        s.socket().receive({ t: 'change', sub: sub.id, seq: 4, path: 'author', event: 'insert', row: author(testId('a3')) })
+        s.socket().receive({ t: 'change', sub: sub.id, seq: 4, event: 'insert', row: note(testId('n3'), testId('a3')) })
         s.socket().receive({ t: 'commit', seq: 4 })
         await waitFor(() => shown(query).n3?.name === 'A3', 'n3 with its author')
-        expect(shown(query).n3).toEqual({ name: 'A3', comments: ['c3'] })
+        expect(shown(query).n3).toEqual({ name: 'A3', comments: [testId('c3')] })
         expect(s.subs()).toHaveLength(1)
         await query.cleanup()
         await waitFor(() => s.unsubs().length === 1, 'the unsub')
@@ -220,17 +222,17 @@ describe('covered loads on a fake socket', () => {
 
     it('measure: 50 notes with a left join and an include: 1 sub with expand; 3 subs without; a new note with a new author: 0 more with expand', async () => {
         const fifty = Array.from({ length: 50 }, (_, index) => `${index}`.padStart(2, '0'))
-        const rows = fifty.map((id) => note(`n${id}`, `a${id}`))
-        const authors = fifty.map((id) => author(`a${id}`))
-        const comments = fifty.map((id) => comment(`c${id}`, `n${id}`))
+        const rows = fifty.map((id) => note(testId(`n${id}`), testId(`a${id}`)))
+        const authors = fifty.map((id) => author(testId(`a${id}`)))
+        const comments = fifty.map((id) => comment(testId(`c${id}`), testId(`n${id}`)))
 
         const withExpand = setup()
         const covered = await expanded(withExpand, (sub) => snapshot(sub, { rows, authors, comments }))
         expect(Object.keys(shown(covered.query))).toHaveLength(50)
-        expect(shown(covered.query).n07).toEqual({ name: 'A07', comments: ['c07'] })
+        expect(shown(covered.query).n07).toEqual({ name: 'A07', comments: [testId('c07')] })
         expect(withExpand.subs().map((sub) => sub.collection)).toEqual([NOTES])
-        withExpand.socket().receive({ t: 'change', sub: covered.sub.id, seq: 4, path: 'author', event: 'insert', row: author('a99') })
-        withExpand.socket().receive({ t: 'change', sub: covered.sub.id, seq: 4, event: 'insert', row: note('n99', 'a99') })
+        withExpand.socket().receive({ t: 'change', sub: covered.sub.id, seq: 4, path: 'author', event: 'insert', row: author(testId('a99')) })
+        withExpand.socket().receive({ t: 'change', sub: covered.sub.id, seq: 4, event: 'insert', row: note(testId('n99'), testId('a99')) })
         withExpand.socket().receive({ t: 'commit', seq: 4 })
         await waitFor(() => shown(covered.query).n99?.name === 'A99', 'n99')
         expect(withExpand.subs()).toHaveLength(1)
@@ -249,13 +251,13 @@ describe('covered loads on a fake socket', () => {
         await loaded
         await waitFor(() => shown(query).n07?.name === 'A07', 'the joined rows')
         expect(without.subs().map((sub) => sub.collection).sort()).toEqual([AUTHORS, COMMENTS, NOTES])
-        without.socket().receive({ t: 'change', sub: root.id, seq: 4, event: 'insert', row: note('n99', 'a99') })
+        without.socket().receive({ t: 'change', sub: root.id, seq: 4, event: 'insert', row: note(testId('n99'), testId('a99')) })
         without.socket().receive({ t: 'commit', seq: 4 })
         await waitFor(() => without.subs().length === 5, 'the subs of the new keys')
         expect(without.subs().slice(3).map((sub) => [sub.collection, sub.where])).toEqual(
             expect.arrayContaining([
-                [AUTHORS, { in: [{ field: 'id' }, [{ value: 'a99' }]] }],
-                [COMMENTS, { in: [{ field: 'note' }, [{ value: 'n99' }]] }],
+                [AUTHORS, { id: { _in: [testId('a99')] } }],
+                [COMMENTS, { note: { _in: [testId('n99')] } }],
             ])
         )
     })
@@ -265,31 +267,31 @@ describe('covered loads on a fake socket', () => {
         const query = notesWithRelations(s, s.notes.fetchRelations('author', 'comments_via_note'))
         const loaded = query.preload()
         const root = await nextSub(s, 0)
-        s.socket().receive(snapshot(root, { capped: ['n1'] }))
+        s.socket().receive(snapshot(root, { capped: [testId('n1')] }))
         // The include's load was not covered (n1 is capped): its own sub. The join's load was covered.
         const capped = await nextSub(s, 1)
-        expect(capped).toMatchObject({ collection: COMMENTS, where: { in: [{ field: 'note' }, [{ value: 'n1' }, { value: 'n2' }]] } })
-        s.socket().receive({ t: 'snapshot', sub: capped.id, rows: [comment('c1', 'n1'), comment('c2', 'n1'), comment('c9', 'n1')], seq: 3 })
+        expect(capped).toMatchObject({ collection: COMMENTS, where: { note: { _in: [testId('n1'), testId('n2')] } } })
+        s.socket().receive({ t: 'snapshot', sub: capped.id, rows: [comment(testId('c1'), testId('n1')), comment(testId('c2'), testId('n1')), comment(testId('c9'), testId('n1'))], seq: 3 })
         await loaded
         await waitFor(() => shown(query).n1?.comments.length === 3, 'every comment of the capped parent')
         expect(s.subs()).toHaveLength(2)
         const before = s.subs().length
-        const other = authorsIn(s, ['a1', 'zz'])
+        const other = authorsIn(s, [testId('a1'), testId('zz')])
         void other.preload()
-        expect(await nextSub(s, before)).toMatchObject({ collection: AUTHORS, where: { in: [{ field: 'id' }, [{ value: 'a1' }, { value: 'zz' }]] } })
+        expect(await nextSub(s, before)).toMatchObject({ collection: AUTHORS, where: { id: { _in: [testId('a1'), testId('zz')] } } })
         await other.cleanup()
     })
 
     it('a covered inArray of 150 values does not fail; an uncovered one fails with unsupported_expression that names fetchRelations', async () => {
-        const ids = Array.from({ length: 150 }, (_, index) => `a${index}`)
+        const ids = Array.from({ length: 150 }, (_, index) => testId(`a${index}`))
         const s = setup()
-        await expanded(s, (sub) => snapshot(sub, { rows: ids.map((id, index) => note(`n${index}`, id)), authors: ids.map((id) => author(id)), comments: [] }))
+        await expanded(s, (sub) => snapshot(sub, { rows: ids.map((id, index) => note(testId(`n${index}`), id)), authors: ids.map((id) => author(id)), comments: [] }))
         expect(s.subs()).toHaveLength(1)
         const covered = authorsIn(s, ids)
         await covered.preload()
         expect(covered.size).toBe(150)
         expect(s.subs()).toHaveLength(1)
-        const uncovered = authorsIn(s, [...ids, 'zz'])
+        const uncovered = authorsIn(s, [...ids, testId('zz')])
         await expect(uncovered.preload()).rejects.toMatchObject({ code: 'unsupported_expression', message: expect.stringContaining('fetchRelations') })
         expect(s.subs()).toHaveLength(1)
     })
@@ -299,22 +301,22 @@ describe('covered loads on a fake socket', () => {
         const query = createLiveQueryCollection((q) => q.from({ note: s.notes.fetchRelations('author') }))
         const loaded = query.preload()
         const sub = await nextSub(s, 0)
-        const early = authorsIn(s, ['a1'])
+        const early = authorsIn(s, [testId('a1')])
         void early.preload()
         expect(await nextSub(s, 1)).toMatchObject({ collection: AUTHORS })
         s.socket().receive(snapshot(sub))
         await loaded
         s.socket().receive({ t: 'error', code: 'too_many_rows', message: 'a node passed 10000 rows', id: sub.id })
-        const late = authorsIn(s, ['a2'])
+        const late = authorsIn(s, [testId('a2')])
         void late.preload()
-        expect(await nextSub(s, 2)).toMatchObject({ collection: AUTHORS, where: { in: [{ field: 'id' }, [{ value: 'a2' }]] } })
+        expect(await nextSub(s, 2)).toMatchObject({ collection: AUTHORS, where: { id: { _in: [testId('a2')] } } })
     })
 
     it('a load through a view with expand paths is never covered: its rows need their own expansion', async () => {
         const s = setup()
         createFerrobaseCollection({ connection: s.connection, collection: coreSchema.users })
         await expanded(s)
-        const query = createLiveQueryCollection((q) => q.from({ author: s.authors.fetchRelations('user') }).where(({ author }) => inArray(author.id, ['a1'])))
+        const query = createLiveQueryCollection((q) => q.from({ author: s.authors.fetchRelations('user') }).where(({ author }) => inArray(author.id, [testId('a1')])))
         void query.preload()
         expect(await nextSub(s, 1)).toMatchObject({ collection: AUTHORS, expand: ['user'] })
     })
@@ -323,16 +325,16 @@ describe('covered loads on a fake socket', () => {
         for (const order of ['expansion first', 'covered first'] as const) {
             const s = setup()
             const { query, sub } = await expanded(s)
-            const covered = authorsIn(s, ['a1'])
+            const covered = authorsIn(s, [testId('a1')])
             await covered.preload()
-            expect(covered.toArray.map((row) => row.id)).toEqual(['a1'])
+            expect(covered.toArray.map((row) => row.id)).toEqual([testId('a1')])
             expect(s.subs()).toHaveLength(1)
             const [first, second] = order === 'expansion first' ? [query, covered] : [covered, query]
             await first.cleanup()
             if (order === 'expansion first') {
                 // The covered load keeps the expansion live: no unsub, the rows stay and follow the server.
                 expect(s.unsubs()).toEqual([])
-                s.socket().receive({ t: 'change', sub: sub.id, seq: 4, path: 'author', event: 'update', row: author('a1', 'Ann', 2) })
+                s.socket().receive({ t: 'change', sub: sub.id, seq: 4, path: 'author', event: 'update', row: author(testId('a1'), 'Ann', 2) })
                 s.socket().receive({ t: 'commit', seq: 4 })
                 expect(covered.toArray.map((row) => row.name)).toEqual(['Ann'])
             }
@@ -346,27 +348,27 @@ describe('covered loads on a fake socket', () => {
     it('a parent that leaves the expansion: the covered load is promoted to its own sub, and the old reference goes after its snapshot', async () => {
         const s = setup()
         const { query, sub } = await expanded(s)
-        const covered = authorsIn(s, ['a1'])
+        const covered = authorsIn(s, [testId('a1')])
         await covered.preload()
         await query.cleanup()
         expect(s.unsubs()).toEqual([])
         // n1 leaves; it was a1's only parent: the node deletes a1 first, then the root deletes n1.
-        s.socket().receive({ t: 'change', sub: sub.id, seq: 4, path: 'comments_via_note', event: 'delete', id: 'c1' })
-        s.socket().receive({ t: 'change', sub: sub.id, seq: 4, path: 'comments_via_note', event: 'delete', id: 'c2' })
-        s.socket().receive({ t: 'change', sub: sub.id, seq: 4, path: 'author', event: 'delete', id: 'a1' })
-        s.socket().receive({ t: 'change', sub: sub.id, seq: 4, event: 'delete', id: 'n1' })
+        s.socket().receive({ t: 'change', sub: sub.id, seq: 4, path: 'comments_via_note', event: 'delete', id: testId('c1') })
+        s.socket().receive({ t: 'change', sub: sub.id, seq: 4, path: 'comments_via_note', event: 'delete', id: testId('c2') })
+        s.socket().receive({ t: 'change', sub: sub.id, seq: 4, path: 'author', event: 'delete', id: testId('a1') })
+        s.socket().receive({ t: 'change', sub: sub.id, seq: 4, event: 'delete', id: testId('n1') })
         const promoted = s.subs().at(-1)
-        expect(promoted).toEqual({ t: 'sub', id: promoted?.id, collection: AUTHORS, where: { in: [{ field: 'id' }, [{ value: 'a1' }]] } })
+        expect(promoted).toEqual({ t: 'sub', id: promoted?.id, collection: AUTHORS, where: { id: { _in: [testId('a1')] } } })
         s.socket().receive({ t: 'commit', seq: 4 })
         // The release of a1 by the node: the known gap of a promotion, until the new snapshot applies.
-        expect(s.authors.has('a1')).toBe(false)
+        expect(s.authors.has(testId('a1'))).toBe(false)
         expect(s.unsubs()).toEqual([])
-        s.socket().receive({ t: 'snapshot', sub: promoted?.id, rows: [author('a1')], seq: 4 })
+        s.socket().receive({ t: 'snapshot', sub: promoted?.id, rows: [author(testId('a1'))], seq: 4 })
         await waitFor(() => covered.toArray.length === 1, 'a1 again')
         // The old reference was the last demand of the expansion: it ends now.
         await waitFor(() => s.unsubs().length === 1, 'the unsub of the expansion')
         expect(s.unsubs()).toEqual([sub.id])
-        expect(covered.toArray.map((row) => row.id)).toEqual(['a1'])
+        expect(covered.toArray.map((row) => row.id)).toEqual([testId('a1')])
         await covered.cleanup()
         await waitFor(() => s.unsubs().length === 2, 'the unsub of the promoted sub')
         expect(s.open()).toEqual([])
@@ -375,25 +377,25 @@ describe('covered loads on a fake socket', () => {
     it('a link change: the covered load of the old key is promoted; the join of the new key is covered', async () => {
         const s = setup()
         const { query, sub } = await expanded(s)
-        const covered = authorsIn(s, ['a2'])
+        const covered = authorsIn(s, [testId('a2')])
         await covered.preload()
-        s.socket().receive({ t: 'change', sub: sub.id, seq: 4, path: 'author', event: 'insert', row: author('a3') })
-        s.socket().receive({ t: 'change', sub: sub.id, seq: 4, path: 'author', event: 'delete', id: 'a2' })
-        s.socket().receive({ t: 'change', sub: sub.id, seq: 4, event: 'update', row: note('n2', 'a3', { _version: 2 }) })
+        s.socket().receive({ t: 'change', sub: sub.id, seq: 4, path: 'author', event: 'insert', row: author(testId('a3')) })
+        s.socket().receive({ t: 'change', sub: sub.id, seq: 4, path: 'author', event: 'delete', id: testId('a2') })
+        s.socket().receive({ t: 'change', sub: sub.id, seq: 4, event: 'update', row: note(testId('n2'), testId('a3'), { _version: 2 }) })
         s.socket().receive({ t: 'commit', seq: 4 })
         await waitFor(() => shown(query).n2?.name === 'A3', 'n2 with a3')
-        expect(s.subs().slice(1).map((one) => [one.collection, one.where])).toEqual([[AUTHORS, { in: [{ field: 'id' }, [{ value: 'a2' }]] }]])
+        expect(s.subs().slice(1).map((one) => [one.collection, one.where])).toEqual([[AUTHORS, { id: { _in: [testId('a2')] } }]])
     })
 
     it('a parent that becomes capped: a covered back load is promoted to its own sub', async () => {
         const s = setup()
         const { sub } = await expanded(s)
-        const covered = createLiveQueryCollection((q) => q.from({ comment: s.comments }).where(({ comment }) => inArray(comment.note, ['n1'])))
+        const covered = createLiveQueryCollection((q) => q.from({ comment: s.comments }).where(({ comment }) => inArray(comment.note, [testId('n1')])))
         await covered.preload()
         expect(s.subs()).toHaveLength(1)
         expect(covered.size).toBe(2)
-        s.socket().receive({ t: 'cap', sub: sub.id, seq: 4, path: 'comments_via_note', parent: 'n1', capped: true })
-        expect(s.subs().at(-1)).toMatchObject({ collection: COMMENTS, where: { in: [{ field: 'note' }, [{ value: 'n1' }]] } })
+        s.socket().receive({ t: 'cap', sub: sub.id, seq: 4, path: 'comments_via_note', parent: testId('n1'), capped: true })
+        expect(s.subs().at(-1)).toMatchObject({ collection: COMMENTS, where: { note: { _in: [testId('n1')] } } })
         s.socket().receive({ t: 'commit', seq: 4 })
         expect(covered.size).toBe(2)
     })
@@ -401,34 +403,34 @@ describe('covered loads on a fake socket', () => {
     it('the covering subscription ends with an error: the covered load is promoted, and the rows stay until its snapshot', async () => {
         const s = setup()
         const { query, sub } = await expanded(s)
-        const covered = authorsIn(s, ['a1'])
+        const covered = authorsIn(s, [testId('a1')])
         await covered.preload()
         await query.cleanup()
         s.socket().receive({ t: 'error', code: 'too_many_rows', message: 'a node passed 10000 rows', id: sub.id })
         const promoted = s.subs().at(-1)
         expect(promoted).toMatchObject({ collection: AUTHORS })
-        expect(covered.toArray.map((row) => row.id)).toEqual(['a1'])
-        s.socket().receive({ t: 'snapshot', sub: promoted?.id, rows: [author('a1', 'Ann', 2)], seq: 9 })
+        expect(covered.toArray.map((row) => row.id)).toEqual([testId('a1')])
+        s.socket().receive({ t: 'snapshot', sub: promoted?.id, rows: [author(testId('a1'), 'Ann', 2)], seq: 9 })
         await waitFor(() => covered.toArray[0]?.name === 'Ann', 'the fresh row')
         // The old reference was the expansion's last: it ends after the promoted snapshot, and its rows leave.
-        await waitFor(() => !s.authors.has('a2'), 'a2 to leave with the expansion')
-        expect(s.authors.has('a1')).toBe(true)
+        await waitFor(() => !s.authors.has(testId('a2')), 'a2 to leave with the expansion')
+        expect(s.authors.has(testId('a1'))).toBe(true)
         expect(s.notes.health.failureReason).toBeNull()
     })
 
     it('a promotion that the server refuses: the error goes to the target health, the old rows stay until the unload', async () => {
         const s = setup()
         const { sub } = await expanded(s)
-        const covered = authorsIn(s, ['a1'])
+        const covered = authorsIn(s, [testId('a1')])
         await covered.preload()
         s.socket().receive({ t: 'error', code: 'too_many_rows', message: 'too many', id: sub.id })
         // Every covered load of the expansion is promoted: the join's, the include's, and this one.
         expect(s.subs().slice(1).map((sub) => sub.collection).sort()).toEqual([AUTHORS, AUTHORS, COMMENTS])
-        const promoted = s.subs().find((sub) => JSON.stringify(sub.where) === JSON.stringify({ in: [{ field: 'id' }, [{ value: 'a1' }]] }))
+        const promoted = s.subs().find((sub) => JSON.stringify(sub.where) === JSON.stringify({ id: { _in: [testId('a1')] } }))
         s.socket().receive({ t: 'error', code: 'too_many_subscriptions', message: 'at most 100', id: promoted?.id })
         await waitFor(() => s.authors.health.failureReason !== null, 'the error in the health')
         expect(s.authors.health.failureReason).toMatchObject({ code: 'too_many_subscriptions' })
-        expect(covered.toArray.map((row) => row.id)).toEqual(['a1'])
+        expect(covered.toArray.map((row) => row.id)).toEqual([testId('a1')])
         await covered.cleanup()
         await waitFor(() => s.authors.health.failureReason === null, 'the error to clear')
     })
@@ -442,17 +444,17 @@ describe('covered loads on a fake socket', () => {
         s.socket().receive(snapshot(again as SubFrame, { seq: 60 }))
         await waitFor(() => !s.notes.isLoadingSubset, 'the snapshot')
         expect(s.subs().filter((sub) => sub.collection !== NOTES)).toEqual([])
-        expect(shown(query)).toEqual({ n1: { name: 'A1', comments: ['c1', 'c2'] }, n2: { name: 'A2', comments: [] } })
+        expect(shown(query)).toEqual({ n1: { name: 'A1', comments: [testId('c1'), testId('c2')] }, n2: { name: 'A2', comments: [] } })
     })
 
     it('a refetch load that a node covers takes its own reference, which its unload gives back', async () => {
         const s = setup()
         const { query, sub } = await expanded(s)
-        const covered = authorsIn(s, ['a1'])
+        const covered = authorsIn(s, [testId('a1')])
         await covered.preload()
         const subscription = covered.subscribeChanges(() => {})
         // A refetch of the same demand (core sends one to repair an ordered prefix): no sub, one more reference.
-        const loadOptions = { where: func('in', ref('id'), val(['a1'])), refetch: true }
+        const loadOptions = { where: func('in', ref('id'), val([testId('a1')])), refetch: true }
         const sync = (s.authors as unknown as { _sync: { loadSubset(o: LoadSubsetOptions): true | Promise<void>; unloadSubset(o: LoadSubsetOptions): void } })._sync
         expect(sync.loadSubset(loadOptions)).toBe(true)
         expect(s.subs()).toHaveLength(1)
@@ -479,11 +481,11 @@ describe('covered loads on a fake socket', () => {
             await waitFor(() => !s.notes.isLoadingSubset, 'the fresh snapshot')
             const before = s.subs().length
             // A live query compiled before the reload still reads the old collection: its load is not covered.
-            const old = authorsIn(s, ['a1'])
+            const old = authorsIn(s, [testId('a1')])
             const loaded = old.preload()
             const own = await nextSub(s, before)
-            expect(own).toEqual({ t: 'sub', id: own.id, collection: AUTHORS, where: { in: [{ field: 'id' }, [{ value: 'a1' }]] } })
-            s.socket().receive({ t: 'snapshot', sub: own.id, rows: [author('a1', 'Ann')], seq: 9 })
+            expect(own).toEqual({ t: 'sub', id: own.id, collection: AUTHORS, where: { id: { _in: [testId('a1')] } } })
+            s.socket().receive({ t: 'snapshot', sub: own.id, rows: [author(testId('a1'), 'Ann')], seq: 9 })
             await loaded
             expect(old.toArray.map((row) => row.name)).toEqual(['Ann'])
             expect(s.subs()).toHaveLength(before + 1)
@@ -497,7 +499,7 @@ describe('covered loads on a fake socket', () => {
         try {
             const s = setup()
             const { sub } = await expanded(s)
-            const covered = authorsIn(s, ['a1'])
+            const covered = authorsIn(s, [testId('a1')])
             await covered.preload()
             expect(s.subs()).toHaveLength(1)
             createFerrobaseCollection({ connection: s.connection, package: 'expand', collection: schema.authors })
@@ -505,8 +507,8 @@ describe('covered loads on a fake socket', () => {
             // expansion's own join) gets its own sub.
             expect(s.unsubs()).toEqual([sub.id])
             const ids = (frame: SubFrame) => JSON.stringify(frame.where)
-            const a1 = JSON.stringify({ in: [{ field: 'id' }, [{ value: 'a1' }]] })
-            const both = JSON.stringify({ in: [{ field: 'id' }, [{ value: 'a1' }, { value: 'a2' }]] })
+            const a1 = JSON.stringify({ id: { _in: [testId('a1')] } })
+            const both = JSON.stringify({ id: { _in: [testId('a1'), testId('a2')] } })
             const sent = s.subs().slice(1).map((one) => [one.collection, one.expand ?? null, ids(one)])
             expect(sent).toHaveLength(3)
             expect(sent).toEqual(
@@ -517,7 +519,7 @@ describe('covered loads on a fake socket', () => {
                 ])
             )
             const own = s.subs().find((one) => ids(one) === a1) as SubFrame
-            s.socket().receive({ t: 'snapshot', sub: own.id, rows: [author('a1', 'Ann')], seq: 9 })
+            s.socket().receive({ t: 'snapshot', sub: own.id, rows: [author(testId('a1'), 'Ann')], seq: 9 })
             await waitFor(() => covered.toArray[0]?.name === 'Ann', 'the row of its own sub')
             expect(s.subs()).toHaveLength(4)
         } finally {
@@ -528,7 +530,7 @@ describe('covered loads on a fake socket', () => {
     it('a covered load waits while its covering subscription asks for a fresh snapshot, and stays covered after it: no sub', async () => {
         const s = setup()
         const { sub } = await expanded(s)
-        const covered = authorsIn(s, ['a1'])
+        const covered = authorsIn(s, [testId('a1')])
         await covered.preload()
         // A cleanup of the comments collection: the expansion asks for a fresh snapshot (it refreshes).
         await s.comments.cleanup()
@@ -536,43 +538,43 @@ describe('covered loads on a fake socket', () => {
         expect(s.subs()).toHaveLength(2)
         const again = s.subs().at(-1) as SubFrame
         expect(again).toMatchObject({ collection: NOTES, expand: ['author', 'comments_via_note'] })
-        expect(covered.toArray.map((row) => row.id)).toEqual(['a1'])
-        s.socket().receive(snapshot(again, { seq: 9, authors: [author('a1', 'Ann'), author('a2')] }))
+        expect(covered.toArray.map((row) => row.id)).toEqual([testId('a1')])
+        s.socket().receive(snapshot(again, { seq: 9, authors: [author(testId('a1'), 'Ann'), author(testId('a2'))] }))
         await waitFor(() => covered.toArray[0]?.name === 'Ann', 'the fresh row')
         expect(s.subs()).toHaveLength(2)
         expect(s.unsubs()).toEqual([sub.id])
         expect(s.authors.health.failureReason).toBeNull()
         // The loan still holds the refreshed subscription: it gets the later changes.
-        s.socket().receive({ t: 'change', sub: again.id, seq: 10, path: 'author', event: 'update', row: author('a1', 'Anna', 3) })
+        s.socket().receive({ t: 'change', sub: again.id, seq: 10, path: 'author', event: 'update', row: author(testId('a1'), 'Anna', 3) })
         s.socket().receive({ t: 'commit', seq: 10 })
         expect(covered.toArray.map((row) => row.name)).toEqual(['Anna'])
     })
 
     it('a promotion that failed (more than 100 values) borrows again when a live node covers the load again, and the health clears', async () => {
-        const ids = Array.from({ length: 150 }, (_, index) => `a${index}`)
+        const ids = Array.from({ length: 150 }, (_, index) => testId(`a${index}`))
         const s = setup()
-        const { sub } = await expanded(s, (frame) => snapshot(frame, { rows: ids.map((id, index) => note(`n${index}`, id)), authors: ids.map((id) => author(id)), comments: [] }))
+        const { sub } = await expanded(s, (frame) => snapshot(frame, { rows: ids.map((id, index) => note(testId(`n${index}`), id)), authors: ids.map((id) => author(id)), comments: [] }))
         const covered = authorsIn(s, ids)
         await covered.preload()
         expect(covered.size).toBe(150)
         // n149 leaves, with a149: the load loses its cover, and its promotion fails before any sub (150 values).
-        s.socket().receive({ t: 'change', sub: sub.id, seq: 4, path: 'author', event: 'delete', id: 'a149' })
-        s.socket().receive({ t: 'change', sub: sub.id, seq: 4, event: 'delete', id: 'n149' })
+        s.socket().receive({ t: 'change', sub: sub.id, seq: 4, path: 'author', event: 'delete', id: testId('a149') })
+        s.socket().receive({ t: 'change', sub: sub.id, seq: 4, event: 'delete', id: testId('n149') })
         s.socket().receive({ t: 'commit', seq: 4 })
         await waitFor(() => s.authors.health.failureReason !== null, 'the failed promotion in the health')
         expect(s.authors.health.failureReason).toMatchObject({ code: 'unsupported_expression' })
         // n149 comes back with a149: the node covers the load again.
-        s.socket().receive({ t: 'change', sub: sub.id, seq: 5, path: 'author', event: 'insert', row: author('a149') })
-        s.socket().receive({ t: 'change', sub: sub.id, seq: 5, event: 'insert', row: note('n149', 'a149') })
+        s.socket().receive({ t: 'change', sub: sub.id, seq: 5, path: 'author', event: 'insert', row: author(testId('a149')) })
+        s.socket().receive({ t: 'change', sub: sub.id, seq: 5, event: 'insert', row: note(testId('n149'), testId('a149')) })
         s.socket().receive({ t: 'commit', seq: 5 })
         await waitFor(() => s.authors.health.failureReason === null, 'the health to clear')
         expect(covered.size).toBe(150)
         expect(s.subs()).toHaveLength(1)
         expect(s.unsubs()).toEqual([])
         // A later loss promotes again from the new loan.
-        s.socket().receive({ t: 'change', sub: sub.id, seq: 6, path: 'author', event: 'update', row: author('a0', 'Zero', 2) })
+        s.socket().receive({ t: 'change', sub: sub.id, seq: 6, path: 'author', event: 'update', row: author(testId('a0'), 'Zero', 2) })
         s.socket().receive({ t: 'commit', seq: 6 })
-        expect(covered.toArray.find((row) => row.id === 'a0')?.name).toBe('Zero')
+        expect(covered.toArray.find((row) => row.id === testId('a0'))?.name).toBe('Zero')
     })
 
     it('a forward load is covered when every value is a member of a live node, also before the parent row that names it', async () => {
@@ -581,7 +583,7 @@ describe('covered loads on a fake socket', () => {
         const x = createLiveQueryCollection((q) => q.from({ note: s.notes.fetchRelations('author') }))
         const xLoaded = x.preload()
         const xSub = await nextSub(s, 0)
-        s.socket().receive({ t: 'snapshot', sub: xSub.id, rows: [note('n1', 'a1')], seq: 3, expanded: [{ path: 'author', collection: AUTHORS, rows: [author('a1')] }] })
+        s.socket().receive({ t: 'snapshot', sub: xSub.id, rows: [note(testId('n1'), testId('a1'))], seq: 3, expanded: [{ path: 'author', collection: AUTHORS, rows: [author(testId('a1'))] }] })
         await xLoaded
         const y = createLiveQueryCollection((q) =>
             q
@@ -591,18 +593,18 @@ describe('covered loads on a fake socket', () => {
         )
         const yLoaded = y.preload()
         const ySub = await nextSub(s, 1)
-        s.socket().receive({ t: 'snapshot', sub: ySub.id, rows: [note('n1', 'a1')], seq: 3, expanded: [{ path: 'comments_via_note', collection: COMMENTS, rows: [], capped: [] }] })
+        s.socket().receive({ t: 'snapshot', sub: ySub.id, rows: [note(testId('n1'), testId('a1'))], seq: 3, expanded: [{ path: 'comments_via_note', collection: COMMENTS, rows: [], capped: [] }] })
         await yLoaded
         await waitFor(() => y.toArray[0]?.name === 'A1', 'the joined name')
         expect(s.subs()).toHaveLength(2)
         // A new note: X's node frame first, then Y's root frame (before X's), then X's root frame.
-        s.socket().receive({ t: 'change', sub: xSub.id, seq: 4, path: 'author', event: 'insert', row: author('a3') })
-        s.socket().receive({ t: 'change', sub: ySub.id, seq: 4, event: 'insert', row: note('n3', 'a3') })
-        s.socket().receive({ t: 'change', sub: xSub.id, seq: 4, event: 'insert', row: note('n3', 'a3') })
+        s.socket().receive({ t: 'change', sub: xSub.id, seq: 4, path: 'author', event: 'insert', row: author(testId('a3')) })
+        s.socket().receive({ t: 'change', sub: ySub.id, seq: 4, event: 'insert', row: note(testId('n3'), testId('a3')) })
+        s.socket().receive({ t: 'change', sub: xSub.id, seq: 4, event: 'insert', row: note(testId('n3'), testId('a3')) })
         s.socket().receive({ t: 'commit', seq: 4 })
-        await waitFor(() => y.toArray.find((row) => row.id === 'n3')?.name === 'A3', 'n3 with its author')
+        await waitFor(() => y.toArray.find((row) => row.id === testId('n3'))?.name === 'A3', 'n3 with its author')
         expect(s.subs()).toHaveLength(2)
-        expect(coveringNode({ field: 'id', values: ['a3'] }, registryOf(s.connection).nodesTargeting(AUTHORS))).not.toBeNull()
+        expect(coveringNode({ field: 'id', values: [testId('a3')] }, registryOf(s.connection).nodesTargeting(AUTHORS))).not.toBeNull()
     })
 
     it('a join sub opened for an optimistic write is demoted to a loan when the expansion brings the row: unsub, and the row never leaves', async () => {
@@ -615,7 +617,7 @@ describe('covered loads on a fake socket', () => {
         )
         const loaded = query.preload()
         const list = await nextSub(s, 0)
-        s.socket().receive({ t: 'snapshot', sub: list.id, rows: [note('n1', 'a1')], seq: 3, expanded: [{ path: 'author', collection: AUTHORS, rows: [author('a1')] }] })
+        s.socket().receive({ t: 'snapshot', sub: list.id, rows: [note(testId('n1'), testId('a1'))], seq: 3, expanded: [{ path: 'author', collection: AUTHORS, rows: [author(testId('a1'))] }] })
         await loaded
         await waitFor(() => query.toArray[0]?.name === 'A1', 'the joined name')
         const deletes: string[] = []
@@ -625,25 +627,25 @@ describe('covered loads on a fake socket', () => {
             }
         })
         // An optimistic note of a new author: the join asks for a9 before the expansion holds it.
-        s.notes.insert({ id: 'n9', title: 'Note n9', author: 'a9', parent: null })
+        s.notes.insert({ id: testId('n9'), title: 'Note n9', author: testId('a9'), parent: null })
         const join = await nextSub(s, 1)
-        expect(join).toEqual({ t: 'sub', id: join.id, collection: AUTHORS, where: { in: [{ field: 'id' }, [{ value: 'a9' }]] } })
-        s.socket().receive({ t: 'snapshot', sub: join.id, rows: [author('a9')], seq: 3 })
-        await waitFor(() => query.toArray.find((row) => row.id === 'n9')?.name === 'A9', 'n9 with a9')
+        expect(join).toEqual({ t: 'sub', id: join.id, collection: AUTHORS, where: { id: { _in: [testId('a9')] } } })
+        s.socket().receive({ t: 'snapshot', sub: join.id, rows: [author(testId('a9'))], seq: 3 })
+        await waitFor(() => query.toArray.find((row) => row.id === testId('n9'))?.name === 'A9', 'n9 with a9')
         const write = s.all().find((frame) => frame.t === 'write')
         s.socket().receive({ t: 'writeResult', id: write?.id, ok: true, seq: 4 })
         // The server's commit brings a9 through the list's expansion: the join's sub ends, its load is a loan.
-        s.socket().receive({ t: 'change', sub: list.id, seq: 4, path: 'author', event: 'insert', row: author('a9') })
-        s.socket().receive({ t: 'change', sub: list.id, seq: 4, event: 'insert', row: note('n9', 'a9') })
+        s.socket().receive({ t: 'change', sub: list.id, seq: 4, path: 'author', event: 'insert', row: author(testId('a9')) })
+        s.socket().receive({ t: 'change', sub: list.id, seq: 4, event: 'insert', row: note(testId('n9'), testId('a9')) })
         s.socket().receive({ t: 'commit', seq: 4 })
         await waitFor(() => s.unsubs().length === 1, 'the unsub of the join sub')
         expect(s.unsubs()).toEqual([join.id])
         expect(s.subs()).toHaveLength(2)
-        expect(s.authors.has('a9')).toBe(true)
+        expect(s.authors.has(testId('a9'))).toBe(true)
         // Later changes of a9 come through the node.
-        s.socket().receive({ t: 'change', sub: list.id, seq: 5, path: 'author', event: 'update', row: author('a9', 'Nine', 2) })
+        s.socket().receive({ t: 'change', sub: list.id, seq: 5, path: 'author', event: 'update', row: author(testId('a9'), 'Nine', 2) })
         s.socket().receive({ t: 'commit', seq: 5 })
-        await waitFor(() => query.toArray.find((row) => row.id === 'n9')?.name === 'Nine', 'the new name')
+        await waitFor(() => query.toArray.find((row) => row.id === testId('n9'))?.name === 'Nine', 'the new name')
         expect(deletes).toEqual([])
         watch.unsubscribe()
         await query.cleanup()
@@ -654,7 +656,7 @@ describe('covered loads on a fake socket', () => {
     it('the registry lends only nodes of a live subscription; a cleanup of the target gives every reference back', async () => {
         const s = setup()
         const { query, sub } = await expanded(s)
-        const covered = authorsIn(s, ['a1'])
+        const covered = authorsIn(s, [testId('a1')])
         await covered.preload()
         await query.cleanup()
         expect(s.unsubs()).toEqual([])
