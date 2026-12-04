@@ -147,7 +147,7 @@ An **operand** is one of:
 
 ### 5.5 Meaning, and where it differs from Hasura
 
-The engine does not change. The meaning of each operator is the one of part 1b. It equals what TanStack DB computes on the client for the same `where`, except in three cases on a field that is null (section 20). Hasura follows SQL's three-valued logic; Ferrobase does not.
+The engine does not change. The meaning of each operator is the one of part 1b. It equals what TanStack DB computes on the client for the same `where`, except where TanStack DB's three-valued result is unknown and the server's is true, which can happen only when a value is null (section 20). Hasura follows SQL's three-valued logic; Ferrobase does not.
 
 | Case | Ferrobase | Hasura |
 |---|---|---|
@@ -499,7 +499,14 @@ From the earlier parts, unchanged:
 - A related row of a dependent collection shows one round trip after its parent.
 - Under load, and above 100 inserted rows in one commit, a new related row shows one round trip after its parent.
 - A link field with a read rule cannot be expanded, and a back-relation needs an index, as before.
-- On a field that is null, three filters match on the server and not in TanStack DB: `not(eq(f, v))`, `inArray(f, [v, null])` and `not(inArray(f, [..]))`. The server uses two-valued logic; TanStack DB follows SQL (a comparison with null is unknown, and `not` of unknown is unknown). The server sends more rows, never fewer, and the live query shows TanStack DB's result. So the collection can hold rows that the query does not show, a query with a `limit` can show fewer rows than its limit, and a live aggregate counts by the server's rule. `client/tests/collection.test.ts` asserts this as a known limit. Which side changes, if any, is the owner's decision. It is open.
+- TanStack DB 1.0.0-rc.1.6 uses SQL's three-valued logic (a comparison with null is unknown; `not`, `and` and `or` of unknown can stay unknown; a row is kept only when its `where` is true). The server uses two values (section 5.5). The general rule: when a live query's `where` is unknown for a row in TanStack DB and true on the server, the server sends the row and the query does not show it. The server sends more rows, never fewer. Examples, each on a field that is null: `eq(f, null)` (also `eq(row.parent, selectedId)` when the variable is null at run time); `not(eq(f, null))` and `not(eq(f, v))`; `eq(f, g)` with both fields null; `inArray(f, [v, null])` and `not(inArray(f, [..]))`; `not(gt(f, v))` and `not` of each other ordering; `not(and(...))` and `not(or(...))` with an unknown part. The effects:
+  - the live query's result is TanStack DB's;
+  - the collection can hold rows that the query does not show;
+  - a query with a `limit` can show fewer rows than its limit;
+  - a live aggregate counts by the server's rule;
+  - the extra rows count toward a subscription's limit of 10 000 rows (`too_many_rows`), so the server can refuse a query that shows few rows.
+
+  Safe practice: test for null with `isNull(f)` and `not(isNull(f))`, and use no `eq` with a variable that can be null. `client/tests/collection.test.ts` asserts each example as a known limit, with the server's set and the shown set. Which side changes, if any, is the owner's decision. It is open.
 
 ## 21. Lessons from pbtsdb that bind the Part B plan
 

@@ -402,12 +402,24 @@ Hasura uses the three-valued logic of SQL. Ferrobase uses two values: a comparis
 | A field compared with a field | `{"_eq": {"_field": "b"}}` | `_ceq: "b"` |
 | A value of the user | `{"_user": "id"}` | the text `"X-Hasura-User-Id"` |
 
-**Known limit.** TanStack DB uses the logic of SQL for null. So on a field that is null, three filters of a live query match on the server and not in TanStack DB: `not(eq(f, v))`, `inArray(f, [v, null])` and `not(inArray(f, [...]))`. The server sends more rows than the query shows, never fewer. The effects:
+**Known limit.** TanStack DB 1.0.0-rc.1.6 uses the three-valued logic of SQL: a comparison with null is unknown, and `not`, `and` and `or` of unknown can stay unknown. TanStack DB shows a row only when its `where` is true. The server uses two values (see the table above). So the general rule is: when the `where` of a live query is unknown for a row in TanStack DB and true on the server, the server sends that row and the query does not show it. The server sends more rows, never fewer. Examples, each on a field that is null:
 
-- The result of the live query is correct: it shows the rows of TanStack DB.
+- `eq(f, null)`. This is also `eq(row.parent, selectedId)` when the variable `selectedId` is null at run time.
+- `not(eq(f, null))` and `not(eq(f, v))`.
+- `eq(f, g)` when both fields are null.
+- `inArray(f, [v, null])` and `not(inArray(f, [...]))`.
+- `not(gt(f, v))`, and `not` of each other ordering.
+- `not(and(...))` and `not(or(...))` when a part is unknown.
+
+The effects:
+
+- The result of the live query is the result of TanStack DB.
 - The collection can hold rows that the query does not show.
 - A query with a `limit` can show fewer rows than its limit.
 - A live aggregate counts by the rule of the server. Its count can be larger than the number of rows that the query shows.
+- The extra rows count toward the limit of 10 000 rows of a subscription (`too_many_rows`). So the server can refuse a query that shows few rows.
+
+To prevent these effects, test for null with `isNull(f)` and `not(isNull(f))`. Do not use `eq` with a variable that can be null. `client/tests/collection.test.ts` asserts each example above as a known limit. Which side changes, if any, is the decision of the owner. It is open.
 
 ## Ordered and limited queries
 
