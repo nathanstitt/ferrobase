@@ -619,6 +619,24 @@ describe('ferrobaseAggregate store writes', () => {
         expect(calls).toEqual(['begin', 'commit', 'fail'])
     })
 
+    it('a group field or a measure named key throws invalid_aggregate before anything is sent (a caller can defeat the types)', () => {
+        let started = 0
+        const connection = {
+            aggregate: () => {
+                started += 1
+                return () => {}
+            },
+        } as unknown as Connection
+        const isKeyRefusal = (error: unknown) => error instanceof FerrobaseError && error.code === 'invalid_aggregate' && /"key"/.test(error.message)
+        expect(() =>
+            ferrobaseAggregate({ connection, package: 'notes', collection: schema.notes, groupBy: ['key'] as unknown as ['owner'], measures: [{ fn: 'count', as: 'n' }] })
+        ).toThrow(expect.toSatisfy(isKeyRefusal))
+        expect(() =>
+            ferrobaseAggregate({ connection, package: 'notes', collection: schema.notes, measures: [{ fn: 'count', as: 'key' as string }] as never })
+        ).toThrow(expect.toSatisfy(isKeyRefusal))
+        expect(started).toBe(0)
+    })
+
     it('cleanup ends the aggregate once', () => {
         const { cleanup, ended } = start()
         cleanup()

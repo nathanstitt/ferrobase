@@ -26,6 +26,8 @@ const schema = defineSchema({
         },
         fieldRules: { secret: { read: (thing) => eq(thing.owner, user.id) } },
     }),
+    // A field named `key` (the server's schema refuses it: it is a SQLite keyword; the client's types do not know that).
+    keyed: collection({ fields: { key: text(), size: int() } }),
 })
 
 // The types are what these tests check. A connection that is never called is enough: no sync starts.
@@ -291,6 +293,27 @@ describe('what the types refuse', () => {
             })
             // A filter on that field is allowed: the server reads a hidden value as null.
             ferrobaseAggregate({ connection, collection: schema.things, where: (thing) => eq(thing.secret, 'x'), measures: [{ fn: 'count', as: 'n' }] })
+        })
+    })
+
+    it('a group field named key, and a measure named key: a row has a key of its own', () => {
+        typeOnly(() => {
+            expectTypeOf<GroupField<typeof schema.keyed>>().toEqualTypeOf<'id' | 'size'>()
+            ferrobaseAggregate({
+                connection,
+                collection: schema.keyed,
+                // @ts-expect-error: a group field cannot be named key
+                groupBy: ['key'],
+                measures: [{ fn: 'count', as: 'n' }],
+            })
+            ferrobaseAggregate({
+                connection,
+                collection: notes.notes,
+                // @ts-expect-error: a measure cannot be named key
+                measures: [{ fn: 'count', as: 'key' }],
+            })
+            // The field named key can be a measure's field.
+            ferrobaseAggregate({ connection, collection: schema.keyed, measures: [{ fn: 'max', field: 'key', as: 'last' }] })
         })
     })
 

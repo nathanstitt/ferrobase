@@ -363,6 +363,7 @@ A live query with `groupBy` and aggregates (`count`, `sum`, `avg`, `min`, `max` 
 
 - `as`: matches `^[a-z][A-Za-z0-9_]*$`, at most 64 bytes, unique among the measures, not a group field's name and not `key`.
 - **A2.** A field that has a read rule cannot be a measure's field or a group field: `invalid_aggregate` ("the field \"salary\" has a read rule: it cannot be aggregated"). This holds also when the rule is true for this user: the refusal does not depend on the user, so it tells nothing.
+- A group field named `key` is `invalid_aggregate` ("the field \"key\" cannot group rows: a row of an aggregate has a key of its own"): the client's row has a `key` property of its own (section 8.8), which a group field of that name would overwrite. (A schema cannot have a field `key` today: it is a SQLite keyword; the refusal does not depend on that rule.)
 - Every other problem (an unknown field, a kind that the table refuses, a measure without the `field` that its `fn` needs, a `"field": null`, no measures, too many, a bad or repeated `as`, a repeated group field) is `invalid_aggregate`, and the message names the field or the name.
 
 ### 8.3 SQL
@@ -455,6 +456,7 @@ const byOwner = createCollection(
 ```
 
 - `ferrobaseAggregate(options)` gives the options of a TanStack DB collection with `syncMode: 'eager'`: its sync sends `agg` at start, calls `markReady()` after the first `aggSnapshot`, and sends `unsub` at cleanup.
+- A group field or a measure named `key` is refused: the types leave `key` out of `GroupField` and refuse a measure whose `as` is `key`, and `ferrobaseAggregate` throws a `FerrobaseError` (`invalid_aggregate`) for either before it sends anything, for a caller that defeats the types.
 - `where` is written with the Ferrobase filter builder of `@ferrobase/client/schema` (`eq`, `ne`, `lt`, `lte`, `gt`, `gte`, `and`, `or`, `not`, `inList`, `isNull`), over a typed row of the collection, and compiled by `compileFilter(handle, where)`. `user` and `exists` are refused at once with `unsupported_expression` (a client filter reads only the rows' fields, part 1b).
 - A row is `{ key, <group fields>, <measures> }`. `key` is `JSON.stringify(<key array>)` and is the collection's key. `AggregateRow<C, G, M>` infers the types: a group field has its row type (`InferRow<C>[K]`, which already includes `null` for a nullable field); `count` is `number`; `sum` and `avg` are `number | null`; `min` and `max` are the field's type or `null`.
 - The collection has no `onInsert`, `onUpdate` or `onDelete`: TanStack DB refuses every write to it (fact A-b, section 13).

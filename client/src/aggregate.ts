@@ -44,10 +44,20 @@ type FieldsWhere<C extends CollectionHandle, Value> = {
 }[OpenField<C>]
 
 /**
- * A field that a group can use: `id`, or a field with no read rule that is not a json field. The server refuses a
- * `real` field here (`invalid_aggregate`); the types cannot tell a real field from an int field.
+ * A field that a group can use: `id`, or a field with no read rule that is not a json field, and not a field named
+ * `key` (a row of an aggregate has a `key` of its own; the server refuses it too). The server refuses a `real` field
+ * here (`invalid_aggregate`); the types cannot tell a real field from an int field.
  */
-export type GroupField<C extends CollectionHandle> = 'id' | FieldsWhere<C, unknown>
+export type GroupField<C extends CollectionHandle> = Exclude<'id' | FieldsWhere<C, unknown>, 'key'>
+
+/** A field that a measure can name: `id`, or a field with no read rule that is not a json field (also one named `key`). */
+type MeasureField<C extends CollectionHandle> = 'id' | FieldsWhere<C, unknown>
+
+/** True for a list of measures of which one has the name `key` exactly (a name of type `string` is not one). */
+type HasKeyName<M> = M extends readonly (infer X)[] ? (X extends { readonly as: infer A } ? (A extends 'key' ? true : never) : never) : never
+
+/** What the `measures` of the options also must be: nothing more, unless a measure is named `key`; then a type that no list fits. */
+type NoMeasureNamedKey<M> = [HasKeyName<M>] extends [never] ? unknown : { readonly 'a measure cannot be named key': never }
 
 /**
  * The `groupBy` of an aggregate: no field, one, or two (the server's `MAX_GROUP_FIELDS`). A tuple, so that a third
@@ -61,9 +71,9 @@ export type GroupFieldList<C extends CollectionHandle> = readonly [] | readonly 
  * int); `min` and `max` take `id` or any field that is not json. A field with a read rule is never allowed.
  */
 export type MeasureOf<C extends CollectionHandle> =
-    | { readonly fn: 'count'; readonly field?: GroupField<C>; readonly as: string }
+    | { readonly fn: 'count'; readonly field?: MeasureField<C>; readonly as: string }
     | { readonly fn: 'sum' | 'avg'; readonly field: FieldsWhere<C, number>; readonly as: string }
-    | { readonly fn: 'min' | 'max'; readonly field: GroupField<C>; readonly as: string }
+    | { readonly fn: 'min' | 'max'; readonly field: MeasureField<C>; readonly as: string }
 
 /** The value of one measure in a row: `count` is a number, `sum` and `avg` are number or null, `min` and `max` the type of the field or null. */
 type MeasureValue<C extends CollectionHandle, X> = X extends { readonly fn: 'count' }
@@ -98,7 +108,7 @@ export interface FerrobaseAggregateOptions<C extends CollectionHandle, G extends
     /** At most two fields. Left out: one group, with the key `[]`. */
     groupBy?: G
     /** One to eight measures, each with a name of its own (`as`) that is not `key` and not a group field. */
-    measures: M
+    measures: M & NoMeasureNamedKey<M>
 }
 
 /** The key of a group: the JSON text of its values, which keeps a text, a number, a bool and null apart (`["a,b"]`, `[1]`, `["1"]`, `[null]`). */
@@ -124,8 +134,9 @@ function sameRow(a: AggregateRowValue, b: AggregateRowValue): boolean {
  * the first `agg` makes the status `error`; an error for the live aggregate goes to `health.failureReason`, the groups
  * stay, and the aggregate is not asked for again until the collection is cleaned up and used again.
  *
- * Throws a `FerrobaseError` (`unsupported_expression`, `invalid_expression`) when `where` cannot be sent. The server checks
- * the rest (spec section 8.2) and refuses with `invalid_aggregate`.
+ * Throws a `FerrobaseError` (`unsupported_expression`, `invalid_expression`) when `where` cannot be sent, and
+ * (`invalid_aggregate`) when a group field or a measure is named `key`. The server checks the rest (spec section 8.2)
+ * and refuses with `invalid_aggregate`.
  */
 export function ferrobaseAggregate<
     C extends CollectionHandle,
@@ -136,6 +147,14 @@ export function ferrobaseAggregate<
     const address = options.package === undefined ? handle.name : `${options.package}/${handle.name}`
     const where = options.where === undefined ? null : compileFilter(handle, options.where)
     const groupBy: string[] = [...(options.groupBy ?? [])]
+    // A row of an aggregate has a `key` of its own, which a group field or a measure of that name would overwrite.
+    // The types refuse both; this refuses them for a caller that defeats the types, before anything is sent.
+    if (groupBy.includes('key')) {
+        throw new FerrobaseError('invalid_aggregate', 'The field "key" cannot group rows: a row of an aggregate has a key of its own')
+    }
+    if (options.measures.some((measure) => measure.as === 'key')) {
+        throw new FerrobaseError('invalid_aggregate', 'A measure cannot be named "key": a row of an aggregate has a key of its own')
+    }
     const measures: Measure[] = options.measures.map((measure) => (measure.field === undefined ? { fn: measure.fn, as: measure.as } : { fn: measure.fn, field: measure.field, as: measure.as }))
     type T = AggregateRow<C, G, M>
 

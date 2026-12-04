@@ -195,6 +195,10 @@ pub enum AggregateError {
         /// The field.
         field: String,
     },
+    /// A group field named `key`: a row of an aggregate has a `key` of its own (the text of its group values,
+    /// the client's collection key), which a group field of that name would overwrite.
+    #[error("the field \"key\" cannot group rows: a row of an aggregate has a key of its own")]
+    KeyGroupField,
 }
 
 /// True for a kind whose values compare as text (`text`, `enum`, `relation`; `id` is `text`).
@@ -244,6 +248,9 @@ impl Collection {
         for (index, name) in query.group_by.iter().enumerate() {
             if query.group_by[..index].contains(name) {
                 return Err(AggregateError::DuplicateGroupField { field: name.clone() });
+            }
+            if name == "key" {
+                return Err(AggregateError::KeyGroupField);
             }
             let field = self.aggregate_field(name)?;
             if matches!(field.field_type, FieldType::Real | FieldType::Json) {

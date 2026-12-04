@@ -287,6 +287,16 @@ fn a_group_field_given_twice_is_refused() {
     assert_eq!(check(&query(&["t", "t"], vec![count()])), Err(AggregateError::DuplicateGroupField { field: "t".into() }));
 }
 
+/// A row of an aggregate has the property `key` of its own (the client's collection key), so a group field
+/// named `key` is refused with its own message. (A schema has no field named `key` today: it is a SQLite
+/// keyword. The refusal does not depend on that rule.)
+#[test]
+fn a_group_field_named_key_is_refused() {
+    assert_eq!(check(&query(&["key"], vec![count()])), Err(AggregateError::KeyGroupField));
+    assert_eq!(check(&query(&["t", "key"], vec![count()])), Err(AggregateError::KeyGroupField));
+    assert!(AggregateError::KeyGroupField.to_string().contains("\"key\" cannot group rows"));
+}
+
 #[test]
 fn a_null_field_is_refused_when_a_measure_is_parsed() {
     let parse = |json: &str| serde_json::from_str::<Measure>(json);
