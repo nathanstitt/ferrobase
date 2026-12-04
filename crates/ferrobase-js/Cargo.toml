@@ -13,6 +13,8 @@ serde_json.workspace = true
 ferrobase-data = { path = "../ferrobase-data" }
 
 [dev-dependencies]
+# `test_id`: the fixed ULIDs of the test rows.
+ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
 tempfile.workspace = true
 
 [lints]

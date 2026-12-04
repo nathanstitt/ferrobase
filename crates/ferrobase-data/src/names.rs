@@ -341,6 +341,6 @@ mod tests {
     #[test]
     #[should_panic(expected = "at most 12 bytes")]
     fn a_test_id_refuses_a_long_name() {
-        test_id("abcdefghijklm");
+        let _id = test_id("abcdefghijklm");
     }
 }

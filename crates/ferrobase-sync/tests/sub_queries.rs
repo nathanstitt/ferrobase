@@ -6,7 +6,7 @@ use ferrobase_data::{Hooks, HooksFactory, NoHooks, User};
 use ferrobase_sync::{
     limits::{HubConfig, Limits},
     server::{CLOSE_TRY_AGAIN, SUB_QUERY_PERMITS},
-    test_support::{Client, Held, PROJECTS_SCHEMA, TestServer, start_with_config, start_with_sub_queries},
+    test_support::{Client, Held, PROJECTS_SCHEMA, TestServer, start_with_config, start_with_sub_queries, test_id},
 };
 use serde_json::{Value, json};
 
@@ -23,11 +23,11 @@ const NOTES_SCHEMA: &str = r#"{
 }"#;
 
 fn alice() -> User {
-    User { id: "alice".into(), role: "member".into() }
+    User { id: test_id("alice").into(), role: "member".into() }
 }
 
 fn insert(index: usize) -> Value {
-    json!([{"op": "insert", "collection": "notes/notes", "row": {"id": format!("n{index:05}"), "title": "t"}}])
+    json!([{"op": "insert", "collection": "notes/notes", "row": {"id": test_id(&format!("n{index:05}")), "title": "t"}}])
 }
 
 /// Waits (for an event, with a generous limit) until `done` is true.
@@ -75,7 +75,7 @@ async fn no_more_subscription_queries_run_than_the_limit_and_all_are_answered() 
     let server = start_with_sub_queries(PROJECTS_SCHEMA, no_hooks(), LIMIT).await;
     let mut clients = Vec::new();
     for _ in 0..CLIENTS {
-        clients.push(Client::connect(server.port, "alice").await);
+        clients.push(Client::connect(server.port, &test_id("alice")).await);
     }
     let held = server.hub.hold_sub_permits().await;
     for (index, client) in clients.iter_mut().enumerate() {
@@ -108,7 +108,7 @@ async fn a_connection_that_waits_for_a_permit_takes_its_commits_and_its_other_su
     const COMMITS: usize = 5000;
     let config = HubConfig { limits: Limits { sub_queries: 1, ..Limits::default() }, ..HubConfig::default() };
     let server = start_with_config(NOTES_SCHEMA, no_hooks(), config).await;
-    let mut client = Client::connect(server.port, "alice").await;
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
     let mut held = Held::default();
     client.send(json!({"t": "sub", "id": "a", "collection": "notes/notes", "where": null})).await;
     held.apply(&client.next().await);
@@ -143,7 +143,7 @@ async fn a_waiting_connection_whose_queue_passes_its_bound_is_closed_with_fell_b
     const BUFFER: usize = 2;
     let config = HubConfig { limits: Limits { sub_queries: 1, commit_buffer: BUFFER, ..Limits::default() }, ..HubConfig::default() };
     let server = start_with_config(NOTES_SCHEMA, no_hooks(), config).await;
-    let mut client = Client::connect(server.port, "alice").await;
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
     let _permits = server.hub.hold_sub_permits().await;
     client.send(json!({"t": "sub", "id": "b", "collection": "notes/notes", "where": null})).await;
     until("the sub waits", || server.hub.sub_queries().waiting == 1).await;
@@ -164,7 +164,7 @@ async fn a_waiting_connection_whose_queue_passes_its_bound_is_closed_with_fell_b
 async fn during_a_permit_wait_a_ping_gets_its_pong_and_other_frames_are_handled_in_order_after_the_answer() {
     let config = HubConfig { limits: Limits { sub_queries: 1, ..Limits::default() }, ..HubConfig::default() };
     let server = start_with_config(NOTES_SCHEMA, no_hooks(), config).await;
-    let mut client = Client::connect(server.port, "alice").await;
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
     client.send(json!({"t": "sub", "id": "a", "collection": "notes/notes", "where": null})).await;
     assert_eq!(client.next().await["t"], "snapshot");
     let permits = server.hub.hold_sub_permits().await;
@@ -201,7 +201,7 @@ async fn a_client_with_the_keepalive_rule_of_the_client_stays_through_a_long_per
     const PONG_TIMEOUT: Duration = Duration::from_millis(100);
     let config = HubConfig { limits: Limits { sub_queries: 1, ..Limits::default() }, ..HubConfig::default() };
     let server = start_with_config(NOTES_SCHEMA, no_hooks(), config).await;
-    let mut client = Client::connect(server.port, "alice").await;
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
     let permits = server.hub.hold_sub_permits().await;
     client.send(json!({"t": "sub", "id": "b", "collection": "notes/notes", "where": null})).await;
     let started = std::time::Instant::now();
@@ -228,7 +228,7 @@ async fn a_client_with_the_keepalive_rule_of_the_client_stays_through_a_long_per
 async fn a_binary_frame_during_a_permit_wait_is_refused_in_its_order() {
     let config = HubConfig { limits: Limits { sub_queries: 1, ..Limits::default() }, ..HubConfig::default() };
     let server = start_with_config(NOTES_SCHEMA, no_hooks(), config).await;
-    let mut client = Client::connect(server.port, "alice").await;
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
     let permits = server.hub.hold_sub_permits().await;
     client.send(json!({"t": "sub", "id": "b", "collection": "notes/notes", "where": null})).await;
     until("the sub waits", || server.hub.sub_queries().waiting == 1).await;

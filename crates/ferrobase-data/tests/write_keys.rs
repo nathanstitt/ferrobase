@@ -12,7 +12,7 @@ use std::{
 
 use ferrobase_data::{
     Clock, CollectionName, Commit, DEFAULT_WRITE_KEY_RETENTION, Database, HookError, Hooks, Op, Options, PackageName, Row, Schema, User,
-    Value, WriteError, WriteKey,
+    Value, WriteError, WriteKey, test_id,
 };
 
 const ALL: &str = r#"{ "read": { "and": [] }, "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] } }"#;
@@ -38,8 +38,9 @@ fn name(collection: &str) -> CollectionName {
     CollectionName::parse(&format!("app/{collection}")).unwrap()
 }
 
-fn user(id: &str) -> User {
-    User { id: id.into(), role: "member".into() }
+/// The user whose id is `test_id(name)`.
+fn user(name: &str) -> User {
+    User { id: test_id(name).into(), role: "member".into() }
 }
 
 fn text(value: &str) -> Value {
@@ -54,8 +55,9 @@ fn insert(collection: &str, fields: &[(&str, Value)]) -> Op {
     Op::Insert { collection: name(collection), row: row(fields) }
 }
 
-fn parent(id: &str, title: &str) -> Op {
-    insert("parents", &[("id", text(id)), ("title", text(title))])
+/// A parent whose id is `test_id(name)`.
+fn parent(name: &str, title: &str) -> Op {
+    insert("parents", &[("id", text(&test_id(name))), ("title", text(title))])
 }
 
 fn key(text: &str) -> WriteKey {
@@ -174,7 +176,7 @@ fn the_same_key_with_another_payload_is_key_reused_and_nothing_runs() {
     let error = f.db.write_keyed(&alice, &k, vec![parent("p3", "other")]).unwrap_err();
     assert_eq!(error, WriteError::KeyReused);
     assert_eq!(error.code(), "key_reused");
-    assert!(!error.to_string().contains("secret-title") && !error.to_string().contains("p1"), "{error}");
+    assert!(!error.to_string().contains("secret-title") && !error.to_string().contains(&test_id("p1")), "{error}");
     assert_eq!(f.behaviour.calls.load(Ordering::SeqCst), 1);
     assert_eq!(parents(&f.db), 1);
     assert_eq!(f.db.seq().unwrap(), 1);
@@ -187,11 +189,11 @@ fn a_decided_refusal_is_stored_and_returned_again_with_no_run() {
     let f = fixture();
     let alice = user("alice");
     f.db.write(&alice, vec![parent("taken", "t")]).unwrap();
-    let missing = Op::Update { collection: name("parents"), id: "nope".into(), set: row(&[("title", text("x"))]) };
-    let unknown = Op::Delete { collection: CollectionName::parse("app/nothing").unwrap(), id: "x".into() };
+    let missing = Op::Update { collection: name("parents"), id: test_id("nope").into(), set: row(&[("title", text("x"))]) };
+    let unknown = Op::Delete { collection: CollectionName::parse("app/nothing").unwrap(), id: test_id("x").into() };
     let cases: Vec<(&str, Vec<Op>)> = vec![
-        ("rule_denied", vec![insert("locked", &[("id", text("l1")), ("title", text("x"))])]),
-        ("invalid_row", vec![insert("parents", &[("id", text("p9"))])]),
+        ("rule_denied", vec![insert("locked", &[("id", text(&test_id("l1"))), ("title", text("x"))])]),
+        ("invalid_row", vec![insert("parents", &[("id", text(&test_id("p9")))])]),
         ("hook_rejected", vec![parent("p8", "reject")]),
         ("not_found", vec![missing]),
         ("conflict", vec![parent("taken", "again")]),
@@ -305,7 +307,8 @@ fn keys_are_scoped_to_the_user() {
     let (alice, bob) = (user("alice"), user("bob"));
     let k = key("0123456789abcdef");
     f.db.write(&alice, vec![parent("p1", "a")]).unwrap();
-    let rename = |title: &str| vec![Op::Update { collection: name("parents"), id: "p1".into(), set: row(&[("title", text(title))]) }];
+    let rename =
+        |title: &str| vec![Op::Update { collection: name("parents"), id: test_id("p1").into(), set: row(&[("title", text(title))]) }];
     assert_eq!(f.db.write_keyed(&alice, &k, rename("x")).unwrap(), 2);
     // Bob's write with the same key and the same payload runs as his own write: a new commit.
     assert_eq!(f.db.write_keyed(&bob, &k, rename("x")).unwrap(), 3);
@@ -328,7 +331,7 @@ fn the_hash_ignores_the_key_order_of_a_row_and_of_a_json_value_and_sees_another_
     let alice = user("alice");
     let k = key("0123456789abcdef");
     let json = |text: &str| Value::Json(serde_json::from_str(text).unwrap());
-    let doc = |data: Value| vec![insert("docs", &[("id", text("d1")), ("data", data)])];
+    let doc = |data: Value| vec![insert("docs", &[("id", text(&test_id("d1"))), ("data", data)])];
     let first = f.db.write_keyed(&alice, &k, doc(json(r#"{"a":1,"b":2}"#))).unwrap();
     // The same ops with the members in another order (serde_json keeps the order of the frame).
     let reordered = f.db.write_keyed(&alice, &k, doc(json(r#"{ "b": 2, "a": 1 }"#))).unwrap();
@@ -336,7 +339,7 @@ fn the_hash_ignores_the_key_order_of_a_row_and_of_a_json_value_and_sees_another_
     // A row whose fields are inserted in another order is the same row.
     let mut swapped = Row::new();
     swapped.insert("data".into(), json(r#"{"a":1,"b":2}"#));
-    swapped.insert("id".into(), text("d1"));
+    swapped.insert("id".into(), text(&test_id("d1")));
     let same = f.db.write_keyed(&alice, &k, vec![Op::Insert { collection: name("docs"), row: swapped }]).unwrap();
     assert_eq!(same, first);
     let other = f.db.write_keyed(&alice, &k, doc(json(r#"{"a":1,"b":3}"#))).unwrap_err();

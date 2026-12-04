@@ -2173,7 +2173,7 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, _slot: SocketSlot) {
 mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
-    use ferrobase_data::UserId;
+    use ferrobase_data::{UserId, test_id};
 
     use super::{Hub, origin_allowed};
     use crate::limits::{HubConfig, Limits};
@@ -2186,7 +2186,7 @@ mod tests {
             limits: Limits { max_connections: 2, max_connections_per_user: 2, ..Limits::default() },
             ..HubConfig::default()
         });
-        let alice = UserId::from("alice");
+        let alice = UserId::from(test_id("alice"));
         let (socket, user) = (hub.admit_socket().unwrap(), hub.admit_user(&alice).unwrap());
         assert_eq!((hub.open_sockets(), hub.user_connections(&alice)), (1, 1));
         drop((socket, user));
@@ -2208,7 +2208,7 @@ mod tests {
             limits: Limits { max_connections: 1, max_connections_per_user: 1, ..Limits::default() },
             ..HubConfig::default()
         });
-        let alice = UserId::from("alice");
+        let alice = UserId::from(test_id("alice"));
         let (_socket, _user) = (hub.admit_socket().unwrap(), hub.admit_user(&alice).unwrap());
         assert!(hub.admit_socket().is_none() && hub.admit_user(&alice).is_none());
         assert_eq!((hub.open_sockets(), hub.user_connections(&alice)), (1, 1));

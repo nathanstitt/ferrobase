@@ -7,7 +7,7 @@ license.workspace = true
 
 [features]
 # A WebSocket test client and a test server, for the tests of this crate and of the crates that serve it.
-test-support = ["dep:tempfile", "dep:ferrobase-migrate"]
+test-support = ["dep:tempfile", "dep:ferrobase-migrate", "ferrobase-data/test-support"]
 
 [dependencies]
 tracing.workspace = true

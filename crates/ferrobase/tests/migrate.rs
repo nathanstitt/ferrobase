@@ -6,7 +6,7 @@ mod common;
 use std::path::Path;
 
 use common::{EXAMPLE, example_copy, ferrobase, start_app};
-use ferrobase_sync::test_support::Client;
+use ferrobase_sync::test_support::{Client, test_id};
 use serde_json::{Value, json};
 
 /// The result of one run of the binary.
@@ -76,17 +76,17 @@ fn migration_files(app: &Path) -> Vec<String> {
     names
 }
 
-/// A note of alice through the WebSocket.
+/// A note of alice through the WebSocket, with the test id of `id`.
 async fn write_note(port: u16, id: &str, title: &str) {
-    let mut alice = Client::connect(port, "alice").await;
-    let row = json!({"id": id, "title": title, "private": false, "owner": "alice"});
+    let mut alice = Client::connect(port, &test_id("alice")).await;
+    let row = json!({"id": test_id(id), "title": title, "private": false, "owner": test_id("alice")});
     let ok = alice.write("w1", json!([{"op": "insert", "collection": "notes/notes", "row": row}])).await;
     assert_eq!(ok["ok"], true, "{ok}");
 }
 
 /// The rows of `notes/notes` that bob reads through the WebSocket.
 async fn read_notes(port: u16) -> Vec<Value> {
-    let mut bob = Client::connect(port, "bob").await;
+    let mut bob = Client::connect(port, &test_id("bob")).await;
     bob.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null})).await;
     loop {
         let message = bob.next().await;
@@ -429,7 +429,7 @@ async fn status_reads_beside_a_running_server_and_down_is_refused_while_it_runs(
     refused.assert_code(1);
     assert!(refused.stderr.contains(text(data.path())) && refused.stderr.contains("another ferrobase server"), "{}", refused.stderr);
     // The server still serves the note.
-    assert_eq!(read_notes(server.port()).await[0]["id"], "n1");
+    assert_eq!(read_notes(server.port()).await[0]["id"], test_id("n1"));
 }
 
 #[test]
@@ -496,7 +496,7 @@ async fn a_new_field_from_the_schema_to_a_running_server_and_back() {
     let server = start_app(app.path(), data.path());
     let notes = read_notes(server.port()).await;
     assert_eq!(notes.len(), 1);
-    assert_eq!(notes[0]["id"], "n1");
+    assert_eq!(notes[0]["id"], test_id("n1"));
     assert_eq!(notes[0]["pinned"], false);
     drop(server);
 
@@ -587,9 +587,9 @@ async fn an_int_that_becomes_a_date_is_a_cast_and_a_value_outside_the_date_range
     generate(app.path(), &["--name", "add_n"]).assert_code(0);
     let data = tempfile::tempdir().unwrap();
     let server = start_app(app.path(), data.path());
-    let mut alice = Client::connect(server.port(), "alice").await;
+    let mut alice = Client::connect(server.port(), &test_id("alice")).await;
     for (id, n) in [("n1", 1_000_000_000_000_000_i64), ("n2", 9_000_000_000_000_000)] {
-        let row = json!({"id": id, "title": id, "private": false, "owner": "alice", "n": n});
+        let row = json!({"id": test_id(id), "title": id, "private": false, "owner": test_id("alice"), "n": n});
         let ok = alice.write(id, json!([{"op": "insert", "collection": "notes/notes", "row": row}])).await;
         assert_eq!(ok["ok"], true, "{ok}");
     }
@@ -613,12 +613,12 @@ async fn an_int_that_becomes_a_date_is_a_cast_and_a_value_outside_the_date_range
     assert_eq!(status["packages"][1]["pending"], json!(["0004_n_date.sql"]));
 
     let conn = rusqlite::Connection::open(data.path().join("db/data.sqlite")).unwrap();
-    conn.execute("UPDATE notes_notes SET n = 0 WHERE id = 'n2'", []).unwrap();
+    conn.execute("UPDATE notes_notes SET n = 0 WHERE id = ?1", [test_id("n2")]).unwrap();
     drop(conn);
     let server = start_app(app.path(), data.path());
     let notes = read_notes(server.port()).await;
     let values: Vec<(&str, i64)> = notes.iter().map(|row| (row["id"].as_str().unwrap(), row["n"].as_i64().unwrap())).collect();
-    assert_eq!(values, [("n1", 1_000_000_000_000_000), ("n2", 0)]);
+    assert_eq!(values, [(test_id("n1").as_str(), 1_000_000_000_000_000), (test_id("n2").as_str(), 0)]);
 }
 
 // ---- schema print ----

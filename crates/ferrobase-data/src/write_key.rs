@@ -203,22 +203,25 @@ mod tests {
 
     #[test]
     fn the_hash_ignores_the_member_order_of_a_json_value_and_sees_any_other_change() {
-        let a = payload_hash(&[insert(&[("id", Value::Text("d1".into())), ("data", json(r#"{"a":1,"b":{"x":[1,2],"y":null}}"#))])]);
-        let reordered =
-            payload_hash(&[insert(&[("data", json(r#"{ "b" : {"y":null,"x":[1,2]}, "a" : 1 }"#)), ("id", Value::Text("d1".into()))])]);
+        let a =
+            payload_hash(&[insert(&[("id", Value::Text(crate::test_id("d1"))), ("data", json(r#"{"a":1,"b":{"x":[1,2],"y":null}}"#))])]);
+        let reordered = payload_hash(&[insert(&[
+            ("data", json(r#"{ "b" : {"y":null,"x":[1,2]}, "a" : 1 }"#)),
+            ("id", Value::Text(crate::test_id("d1"))),
+        ])]);
         assert_eq!(a, reordered);
         let other_value =
-            payload_hash(&[insert(&[("id", Value::Text("d1".into())), ("data", json(r#"{"a":2,"b":{"x":[1,2],"y":null}}"#))])]);
+            payload_hash(&[insert(&[("id", Value::Text(crate::test_id("d1"))), ("data", json(r#"{"a":2,"b":{"x":[1,2],"y":null}}"#))])]);
         let other_array_order =
-            payload_hash(&[insert(&[("id", Value::Text("d1".into())), ("data", json(r#"{"a":1,"b":{"x":[2,1],"y":null}}"#))])]);
+            payload_hash(&[insert(&[("id", Value::Text(crate::test_id("d1"))), ("data", json(r#"{"a":1,"b":{"x":[2,1],"y":null}}"#))])]);
         assert_ne!(a, other_value);
         assert_ne!(a, other_array_order);
     }
 
     #[test]
     fn the_hash_keeps_the_order_of_ops_and_the_borders_of_texts() {
-        let one = insert(&[("id", Value::Text("a".into()))]);
-        let two = insert(&[("id", Value::Text("b".into()))]);
+        let one = insert(&[("id", Value::Text(crate::test_id("a")))]);
+        let two = insert(&[("id", Value::Text(crate::test_id("b")))]);
         assert_ne!(payload_hash(&[one.clone(), two.clone()]), payload_hash(&[two, one.clone()]));
         assert_ne!(payload_hash(std::slice::from_ref(&one)), payload_hash(&[one.clone(), one]));
         let split_a = insert(&[("ab", Value::Text("c".into()))]);

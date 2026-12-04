@@ -7,8 +7,9 @@ use std::{
     process::Stdio,
 };
 
-use common::{DEV_USERS, EXAMPLE, Server, copy_dir, example_copy, ferrobase, serve_command, start_app, start_app_with};
-use ferrobase_sync::test_support::Client;
+use common::dev_users;
+use common::{EXAMPLE, Server, copy_dir, example_copy, ferrobase, serve_command, start_app, start_app_with};
+use ferrobase_sync::test_support::{Client, test_id};
 use serde_json::json;
 
 fn start() -> (Server, tempfile::TempDir) {
@@ -110,7 +111,7 @@ fn serve_fails(app: &Path, port: u16, needles: &[&str]) {
         &port,
         "--insecure-dev-auth",
     ])
-    .args(DEV_USERS)
+    .args(dev_users())
     .output()
     .unwrap();
     assert_eq!(output.status.code(), Some(1));
@@ -227,7 +228,8 @@ fn a_table_of_a_package_that_is_gone_is_named_with_its_package() {
 
 #[test]
 fn dev_user_without_the_insecure_flag_is_an_argument_error() {
-    let output = ferrobase(&["serve", "--app", EXAMPLE, "--data", "/tmp/unused", "--port", "0", "--dev-user", "alice"]).output().unwrap();
+    let output =
+        ferrobase(&["serve", "--app", EXAMPLE, "--data", "/tmp/unused", "--port", "0", "--dev-user", &test_id("alice")]).output().unwrap();
     assert_eq!(output.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("--dev-user needs --insecure-dev-auth"), "{stderr}");
@@ -242,26 +244,26 @@ fn dev_user_without_the_insecure_flag_is_an_argument_error() {
 async fn dev_users_are_added_once_and_a_hello_by_a_user_that_is_not_in_users_is_refused() {
     let data = tempfile::tempdir().unwrap();
     let server = start_on(data.path());
-    let mut alice = Client::connect(server.port(), "alice").await;
-    let note = |id: &str, owner: &str| json!([{"op": "insert", "collection": "notes/notes", "row": {"id": id, "title": "x", "private": false, "owner": owner}}]);
+    let mut alice = Client::connect(server.port(), &test_id("alice")).await;
+    let note = |id: &str, owner: &str| json!([{"op": "insert", "collection": "notes/notes", "row": {"id": test_id(id), "title": "x", "private": false, "owner": test_id(owner)}}]);
     let ok = alice.write("w1", note("n1", "alice")).await;
     assert_eq!(ok["ok"], true, "{ok}");
     // The create rule needs the owner to be the caller, so a note of a user that is not in `users` cannot
     // be written any more: the hello of that user is refused.
     let mut carol = Client::connect_raw(server.port()).await;
-    carol.send(json!({"t": "hello", "protocol": 1, "userId": "carol"})).await;
+    carol.send(json!({"t": "hello", "protocol": 1, "userId": test_id("carol")})).await;
     assert_eq!(carol.next().await["code"], "unknown_user");
     drop((alice, carol, server));
     // A second start with the same users adds none and keeps the note.
     let again = start_on(data.path());
-    let mut bob = Client::connect(again.port(), "bob").await;
+    let mut bob = Client::connect(again.port(), &test_id("bob")).await;
     bob.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null})).await;
-    assert_eq!(bob.next().await["rows"][0]["id"], "n1");
+    assert_eq!(bob.next().await["rows"][0]["id"], test_id("n1"));
     drop((bob, again));
     let conn = rusqlite::Connection::open(data.path().join("db/data.sqlite")).unwrap();
     let users: Vec<String> =
         conn.prepare("SELECT id FROM users ORDER BY id").unwrap().query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
-    assert_eq!(users, ["alice", "bob"]);
+    assert_eq!(users, [test_id("alice"), test_id("bob")]);
 }
 
 /// The id and role of each user, read from the database file of a server that has stopped.
@@ -275,8 +277,14 @@ fn roles(data: &Path) -> Vec<(String, String)> {
         .unwrap()
 }
 
+/// The pairs of the test id of each user name and its role.
 fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
-    list.iter().map(|(id, role)| ((*id).to_string(), (*role).to_string())).collect()
+    list.iter().map(|(name, role)| (test_id(name), (*role).to_string())).collect()
+}
+
+/// The `--dev-user` value that gives the user `name` (its test id) the role `role`.
+fn with_role(name: &str, role: &str) -> String {
+    format!("{}:{role}", test_id(name))
 }
 
 /// Starts the example on `data` with more `--dev-user` flags, then stops it.
@@ -289,34 +297,37 @@ fn start_and_stop(data: &Path, more: &[&str]) {
 #[tokio::test]
 async fn a_dev_user_with_a_role_creates_or_sets_it_and_a_bare_id_never_changes_a_role() {
     let data = tempfile::tempdir().unwrap();
-    let server = start_app_with(Path::new(EXAMPLE), data.path(), &["--dev-user", "carol:admin"]);
-    let mut carol = Client::connect(server.port(), "carol").await;
+    let server = start_app_with(Path::new(EXAMPLE), data.path(), &["--dev-user", &with_role("carol", "admin")]);
+    let mut carol = Client::connect(server.port(), &test_id("carol")).await;
     carol.send(json!({"t": "sub", "id": "s1", "collection": "users", "where": null})).await;
     let snapshot = carol.next().await;
-    assert_eq!(snapshot["rows"], json!([{"id": "carol", "role": "admin", "_version": 1}]), "{snapshot}");
+    assert_eq!(snapshot["rows"], json!([{"id": test_id("carol"), "role": "admin", "_version": 1}]), "{snapshot}");
     drop((carol, server));
     assert_eq!(roles(data.path()), pairs(&[("alice", "member"), ("bob", "member"), ("carol", "admin")]));
 
-    start_and_stop(data.path(), &["--dev-user", "carol"]);
+    start_and_stop(data.path(), &["--dev-user", &test_id("carol")]);
     assert_eq!(roles(data.path()), pairs(&[("alice", "member"), ("bob", "member"), ("carol", "admin")]), "a bare id keeps the role");
 
-    start_and_stop(data.path(), &["--dev-user", "carol:member", "--dev-user", "alice:admin"]);
+    start_and_stop(data.path(), &["--dev-user", &with_role("carol", "member"), "--dev-user", &with_role("alice", "admin")]);
     assert_eq!(roles(data.path()), pairs(&[("alice", "admin"), ("bob", "member"), ("carol", "member")]));
     let conn = rusqlite::Connection::open(data.path().join("db/data.sqlite")).unwrap();
-    let version: i64 = conn.query_row("SELECT _version FROM users WHERE id = 'carol'", [], |r| r.get(0)).unwrap();
+    let version: i64 = conn.query_row("SELECT _version FROM users WHERE id = ?1", [test_id("carol")], |r| r.get(0)).unwrap();
     assert_eq!(version, 2, "a changed role raises the version of the row");
 }
 
 #[test]
 fn a_dev_user_with_a_bad_role_or_two_roles_for_one_id_is_an_argument_error() {
-    let long = format!("alice:{}", "a".repeat(33));
+    let long = with_role("alice", &"a".repeat(33));
+    let (upper, empty, digit) = (with_role("alice", "Admin"), with_role("alice", ""), with_role("alice", "1st"));
+    let (two_colons, admin, member) =
+        (format!("team:{}", with_role("alice", "admin")), with_role("alice", "admin"), with_role("alice", "member"));
     let cases: [(&[&str], &str); 6] = [
-        (&["--dev-user", "alice:Admin"], "[a-z][a-z0-9_]*"),
-        (&["--dev-user", "alice:"], "[a-z][a-z0-9_]*"),
-        (&["--dev-user", "alice:1st"], "[a-z][a-z0-9_]*"),
-        (&["--dev-user", long.as_str()], "32"),
-        (&["--dev-user", "team:alice:admin"], "cannot contain"),
-        (&["--dev-user", "alice:admin", "--dev-user", "alice:member"], "two roles"),
+        (&["--dev-user", &upper], "[a-z][a-z0-9_]*"),
+        (&["--dev-user", &empty], "[a-z][a-z0-9_]*"),
+        (&["--dev-user", &digit], "[a-z][a-z0-9_]*"),
+        (&["--dev-user", &long], "32"),
+        (&["--dev-user", &two_colons], "cannot contain"),
+        (&["--dev-user", &admin, "--dev-user", &member], "two roles"),
     ];
     // A missing app: an argument that clap wrongly accepted ends in exit 1 at once, not in a server that runs.
     let data = tempfile::tempdir().unwrap();
@@ -339,8 +350,8 @@ fn a_dev_user_with_a_bad_role_or_two_roles_for_one_id_is_an_argument_error() {
         assert!(stderr.contains("--dev-user") && stderr.contains(needle), "{more:?}: {stderr}");
     }
     // The same id twice with the same role is not a conflict.
-    start_and_stop(data.path(), &["--dev-user", "carol:admin", "--dev-user", "carol:admin"]);
-    assert_eq!(roles(data.path())[2], ("carol".to_string(), "admin".to_string()));
+    start_and_stop(data.path(), &["--dev-user", &with_role("carol", "admin"), "--dev-user", &with_role("carol", "admin")]);
+    assert_eq!(roles(data.path())[2], (test_id("carol"), "admin".to_string()));
 }
 
 /// A data directory of a binary before roles: only core's `0001_users.sql` is applied, with users in it.
@@ -352,7 +363,9 @@ fn a_data_directory_with_the_first_core_migration_only_gets_the_role_at_start() 
     let core = ferrobase::core_package::migrations();
     let first = ferrobase_migrate::PackageMigrations { package: core.package, files: core.files[..1].to_vec() };
     ferrobase_migrate::up(&mut conn, &[first]).unwrap();
-    conn.execute_batch("INSERT INTO users (id) VALUES ('dave'), ('erin')").unwrap();
+    for name in ["dave", "erin"] {
+        conn.execute("INSERT INTO users (id) VALUES (?1)", [test_id(name)]).unwrap();
+    }
     drop(conn);
 
     start_and_stop(data.path(), &[]);
@@ -364,7 +377,7 @@ fn a_data_directory_with_the_first_core_migration_only_gets_the_role_at_start() 
     let applied: Vec<&str> = json["packages"][0]["applied"].as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap()).collect();
     assert_eq!(applied, ["0001_users.sql", "0002_role.sql", "0003_seq.sql"]);
 
-    start_and_stop(data.path(), &["--dev-user", "dave:admin"]);
+    start_and_stop(data.path(), &["--dev-user", &with_role("dave", "admin")]);
     assert_eq!(roles(data.path()), pairs(&[("alice", "member"), ("bob", "member"), ("dave", "admin"), ("erin", "member")]));
 }
 
@@ -383,8 +396,9 @@ fn note_seqs(data: &Path) -> Vec<(String, i64)> {
         .unwrap()
 }
 
+/// The insert of the note with the test id of `id`, owned by the user with the test id of `owner`.
 fn note(id: &str, owner: &str) -> serde_json::Value {
-    json!([{"op": "insert", "collection": "notes/notes", "row": {"id": id, "title": "x", "private": false, "owner": owner}}])
+    json!([{"op": "insert", "collection": "notes/notes", "row": {"id": test_id(id), "title": "x", "private": false, "owner": test_id(owner)}}])
 }
 
 /// A data directory of a binary of part 1b: the core and example migrations of that time, rows, and a
@@ -406,19 +420,27 @@ async fn a_data_directory_of_part_1b_starts_after_the_seq_migration_with_old_row
     ferrobase_migrate::up(&mut conn, &[core_1b, notes_1b]).unwrap();
     conn.execute_batch(
         "CREATE TABLE _meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
-         INSERT INTO _meta (key, value) VALUES ('seq', 5), ('database_id', 7);
-         INSERT INTO users (id) VALUES ('alice'), ('bob');
-         INSERT INTO notes_notes (id, title, private, owner) VALUES ('old1', 'a', 0, 'alice'), ('old2', 'b', 1, 'bob');",
+         INSERT INTO _meta (key, value) VALUES ('seq', 5), ('database_id', 7);",
     )
     .unwrap();
+    for user in [test_id("alice"), test_id("bob")] {
+        conn.execute("INSERT INTO users (id) VALUES (?1)", [user]).unwrap();
+    }
+    for (id, title, private, owner) in [(test_id("old1"), "a", 0, test_id("alice")), (test_id("old2"), "b", 1, test_id("bob"))] {
+        conn.execute(
+            "INSERT INTO notes_notes (id, title, private, owner) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![id, title, private, owner],
+        )
+        .unwrap();
+    }
     drop(conn);
 
     let server = start_on(data.path());
-    let mut alice = Client::connect(server.port(), "alice").await;
+    let mut alice = Client::connect(server.port(), &test_id("alice")).await;
     let written = alice.write("w1", note("new1", "alice")).await;
     assert_eq!((written["ok"].clone(), written["seq"].clone()), (json!(true), json!(6)), "{written}");
     drop((alice, server));
-    assert_eq!(note_seqs(data.path()), [("new1".to_string(), 6), ("old1".to_string(), 0), ("old2".to_string(), 0)]);
+    assert_eq!(note_seqs(data.path()), [(test_id("new1"), 6), (test_id("old1"), 0), (test_id("old2"), 0)]);
     assert_eq!(meta(data.path(), "horizon"), Some(5));
     assert_eq!(meta(data.path(), "database_id"), Some(7));
     let status = ferrobase(&["migrate", "status", "--app", EXAMPLE, "--data", data.path().to_str().unwrap(), "--json"]).output().unwrap();
@@ -436,19 +458,19 @@ async fn a_data_directory_of_part_1b_starts_after_the_seq_migration_with_old_row
 async fn dev_users_that_add_or_change_a_row_raise_the_horizon_and_others_do_not() {
     let data = tempfile::tempdir().unwrap();
     let server = start_on(data.path());
-    let mut alice = Client::connect(server.port(), "alice").await;
+    let mut alice = Client::connect(server.port(), &test_id("alice")).await;
     assert_eq!(alice.write("w1", note("n1", "alice")).await["seq"], 1);
     drop((alice, server));
     assert_eq!(meta(data.path(), "horizon"), Some(0));
     start_and_stop(data.path(), &[]);
     assert_eq!(meta(data.path(), "horizon"), Some(0), "the same users change no row");
-    start_and_stop(data.path(), &["--dev-user", "carol"]);
+    start_and_stop(data.path(), &["--dev-user", &test_id("carol")]);
     assert_eq!(meta(data.path(), "horizon"), Some(1), "a new user");
     let server = start_on(data.path());
-    let mut alice = Client::connect(server.port(), "alice").await;
+    let mut alice = Client::connect(server.port(), &test_id("alice")).await;
     assert_eq!(alice.write("w2", note("n2", "alice")).await["seq"], 2);
     drop((alice, server));
-    start_and_stop(data.path(), &["--dev-user", "alice:admin"]);
+    start_and_stop(data.path(), &["--dev-user", &with_role("alice", "admin")]);
     assert_eq!(meta(data.path(), "horizon"), Some(2), "a changed role");
 }
 
@@ -482,7 +504,7 @@ fn a_negative_or_text_aggregate_interval_is_a_usage_error() {
 /// writes a note, and returns the client after the write's `commit` frame.
 async fn live_count_after_a_write(data: &Path, interval: &str) -> (Server, Client) {
     let server = start_app_with(Path::new(EXAMPLE), data, &["--aggregate-interval-ms", interval]);
-    let mut alice = Client::connect(server.port(), "alice").await;
+    let mut alice = Client::connect(server.port(), &test_id("alice")).await;
     alice.send(json!({"t": "agg", "id": "a1", "collection": "notes/notes", "where": null, "measures": [{"fn": "count", "as": "n"}]})).await;
     let snapshot = alice.next().await;
     assert_eq!(snapshot["groups"], json!([{"key": [], "values": {"n": 0}}]), "{snapshot}");
@@ -675,9 +697,9 @@ fn the_index_page_is_no_cache_and_a_hashed_asset_is_immutable() {
 #[tokio::test]
 async fn a_write_through_the_websocket_runs_the_typescript_hook() {
     let (server, _data) = start();
-    let mut alice = Client::connect(server.port(), "alice").await;
+    let mut alice = Client::connect(server.port(), &test_id("alice")).await;
 
-    let note = |id: &str, title: &str| json!([{"op": "insert", "collection": "notes/notes", "row": {"id": id, "title": title, "private": false, "owner": "alice"}}]);
+    let note = |id: &str, title: &str| json!([{"op": "insert", "collection": "notes/notes", "row": {"id": test_id(id), "title": title, "private": false, "owner": test_id("alice")}}]);
 
     let ok = alice.write("w1", note("n1", "  padded  ")).await;
     assert_eq!(ok["ok"], true, "{ok}");
@@ -707,9 +729,9 @@ async fn a_hook_runs_only_for_the_collection_of_its_own_package() {
     rename_tables(&journal, "notes_notes", "journal_notes");
     let data = tempfile::tempdir().unwrap();
     let server = start_app(app.path(), data.path());
-    let mut alice = Client::connect(server.port(), "alice").await;
+    let mut alice = Client::connect(server.port(), &test_id("alice")).await;
     for collection in ["notes/notes", "journal/notes"] {
-        let row = json!({"id": "n1", "title": "  padded  ", "private": false, "owner": "alice"});
+        let row = json!({"id": test_id("n1"), "title": "  padded  ", "private": false, "owner": test_id("alice")});
         let ok = alice.write(collection, json!([{"op": "insert", "collection": collection, "row": row}])).await;
         assert_eq!(ok["ok"], true, "{ok}");
         alice.send(json!({"t": "sub", "id": collection, "collection": collection, "where": null})).await;
@@ -747,11 +769,11 @@ async fn a_second_server_on_the_same_data_directory_refuses_to_start() {
     assert!(index.contains("<script type=\"module\""));
     let script = index.split("src=\"").nth(1).unwrap().split('"').next().unwrap().to_string();
     assert!(ureq::get(&format!("{}{script}", first.url)).call().is_ok(), "the first server's assets are still there");
-    let mut alice = Client::connect(first.port(), "alice").await;
+    let mut alice = Client::connect(first.port(), &test_id("alice")).await;
     let ok = alice
         .write(
             "w1",
-            json!([{"op": "insert", "collection": "notes/notes", "row": {"id": "n1", "title": "x", "private": false, "owner": "alice"}}]),
+            json!([{"op": "insert", "collection": "notes/notes", "row": {"id": test_id("n1"), "title": "x", "private": false, "owner": test_id("alice")}}]),
         )
         .await;
     assert_eq!(ok["ok"], true, "{ok}");
@@ -760,9 +782,9 @@ async fn a_second_server_on_the_same_data_directory_refuses_to_start() {
     drop(alice);
     drop(first);
     let third = start_on(data.path());
-    let mut bob = Client::connect(third.port(), "bob").await;
+    let mut bob = Client::connect(third.port(), &test_id("bob")).await;
     bob.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null})).await;
-    assert_eq!(bob.next().await["rows"][0]["id"], "n1");
+    assert_eq!(bob.next().await["rows"][0]["id"], test_id("n1"));
 }
 
 fn build_fails(app: &Path, needles: &[&str]) {
@@ -880,7 +902,7 @@ fn serve_with_source_maps_serves_the_maps_with_the_source_text_of_the_client_mod
 /// The `ready` of a `hello` from alice.
 async fn ready_of_alice(server: &Server) -> serde_json::Value {
     let mut client = Client::connect_raw(server.port()).await;
-    client.send(json!({"t": "hello", "protocol": 1, "userId": "alice"})).await;
+    client.send(json!({"t": "hello", "protocol": 1, "userId": test_id("alice")})).await;
     let ready = client.next().await;
     assert_eq!(ready["t"], "ready", "{ready}");
     ready
@@ -971,16 +993,16 @@ async fn the_connection_limits_of_the_flags_are_in_force_and_ready_tells_the_fra
     let data = tempfile::tempdir().unwrap();
     let server = start_app_with(Path::new(EXAMPLE), data.path(), &["--max-connections", "3", "--max-connections-per-user", "2"]);
     let port = server.port();
-    let (_a1, ready) = Client::connect_resuming(port, "alice", None).await;
+    let (_a1, ready) = Client::connect_resuming(port, &test_id("alice"), None).await;
     assert_eq!(ready["limits"]["maxFrameBytes"], 1_048_576);
     assert_eq!(ready["limits"]["writeKeyRetentionSeconds"], 7 * 24 * 3600);
-    let _a2 = Client::connect(port, "alice").await;
+    let _a2 = Client::connect(port, &test_id("alice")).await;
     let mut a3 = Client::connect_raw(port).await;
-    a3.send(json!({"t": "hello", "protocol": 1, "userId": "alice"})).await;
+    a3.send(json!({"t": "hello", "protocol": 1, "userId": test_id("alice")})).await;
     assert_eq!(a3.next().await["code"], "too_many_connections");
     assert_eq!(a3.read_close().await.map(|(code, _)| code), Some(1013));
     drop(a3);
     // alice holds 2 sockets; with bob's, the total limit of 3 is reached: the next upgrade gets 503.
-    let _b1 = Client::connect(port, "bob").await;
+    let _b1 = Client::connect(port, &test_id("bob")).await;
     assert_eq!(Client::try_connect_raw(port, None).await.map(|_| ()), Err(503));
 }

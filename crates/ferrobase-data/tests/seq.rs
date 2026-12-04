@@ -13,7 +13,7 @@ use std::{
 
 use ferrobase_data::{
     Clock, CollectionName, Commit, DEFAULT_TOMBSTONE_RETENTION, DEFAULT_WRITE_KEY_RETENTION, Database, Expr, HookError, Hooks, Op, Options,
-    PackageName, Row, Schema, SchemaError, TRIM_INTERVAL, User, Value, WriteError,
+    PackageName, Row, Schema, SchemaError, TRIM_INTERVAL, User, Value, WriteError, test_id,
 };
 
 use rusqlite::OptionalExtension;
@@ -54,7 +54,7 @@ fn name(collection: &str) -> CollectionName {
 }
 
 fn alice() -> User {
-    User { id: "alice".into(), role: "member".into() }
+    User { id: test_id("alice").into(), role: "member".into() }
 }
 
 fn text(value: &str) -> Value {
@@ -100,7 +100,7 @@ fn timed(work: impl FnOnce()) -> f64 {
 #[ignore = "a measurement, not a check; run it by hand in a release build"]
 fn write_benchmark() {
     let user = alice();
-    let parent = |id: &str| insert("parents", &[("id", text(id)), ("title", text("p"))]);
+    let parent = |id: &str| insert("parents", &[("id", text(&test_id(id))), ("title", text("p"))]);
     let batch_1000_inserts = median_ms(|db| {
         let ops: Vec<Op> = (0..1000).map(|i| parent(&format!("p{i:05}"))).collect();
         timed(|| {
@@ -117,7 +117,7 @@ fn write_benchmark() {
                 let ops: Vec<Op> = (0..1000)
                     .map(|i| Op::Update {
                         collection: name("parents"),
-                        id: format!("p{batch}-{i:04}").as_str().into(),
+                        id: test_id(&format!("p{batch}-{i:04}")).into(),
                         set: row(&[("title", text("q"))]),
                     })
                     .collect();
@@ -127,12 +127,12 @@ fn write_benchmark() {
     });
     let cascade_1000 = median_ms(|db| {
         let mut ops = vec![parent("root")];
-        ops.extend(
-            (0..1000).map(|i| insert("children", &[("id", text(&format!("c{i:04}"))), ("title", text("c")), ("parent", text("root"))])),
-        );
+        ops.extend((0..1000).map(|i| {
+            insert("children", &[("id", text(&test_id(&format!("c{i:04}")))), ("title", text("c")), ("parent", text(&test_id("root")))])
+        }));
         db.write(&user, ops).unwrap();
         timed(|| {
-            db.write(&user, vec![Op::Delete { collection: name("parents"), id: "root".into() }]).unwrap();
+            db.write(&user, vec![Op::Delete { collection: name("parents"), id: test_id("root").into() }]).unwrap();
         })
     });
     println!("one batch of 1000 inserts: {batch_1000_inserts:.1} ms (median of 5)");
@@ -196,28 +196,30 @@ fn meta(db: &Database, key: &'static str) -> Option<i64> {
     db.with_writer(move |conn| conn.query_row("SELECT value FROM _meta WHERE key = ?1", [key], |r| r.get(0)).ok()).unwrap()
 }
 
+// The helpers below take the name of each id: the id is `test_id` of the name.
+
 fn key(collection: &str, id: &str) -> (String, String) {
-    (format!("app/{collection}"), id.to_string())
+    (format!("app/{collection}"), test_id(id))
 }
 
 fn parent(id: &str) -> Op {
-    insert("parents", &[("id", text(id)), ("title", text("p"))])
+    insert("parents", &[("id", text(&test_id(id))), ("title", text("p"))])
 }
 
 fn child(id: &str, parent: &str) -> Op {
-    insert("children", &[("id", text(id)), ("title", text("c")), ("parent", text(parent))])
+    insert("children", &[("id", text(&test_id(id))), ("title", text("c")), ("parent", text(&test_id(parent)))])
 }
 
 fn tag(id: &str, parent: &str) -> Op {
-    insert("tags", &[("id", text(id)), ("title", text("t")), ("parent", text(parent))])
+    insert("tags", &[("id", text(&test_id(id))), ("title", text("t")), ("parent", text(&test_id(parent)))])
 }
 
 fn update(collection: &str, id: &str, title: &str) -> Op {
-    Op::Update { collection: name(collection), id: id.into(), set: row(&[("title", text(title))]) }
+    Op::Update { collection: name(collection), id: test_id(id).into(), set: row(&[("title", text(title))]) }
 }
 
 fn delete(collection: &str, id: &str) -> Op {
-    Op::Delete { collection: name(collection), id: id.into() }
+    Op::Delete { collection: name(collection), id: test_id(id).into() }
 }
 
 #[test]
@@ -237,14 +239,14 @@ fn each_insert_update_cascade_and_set_null_row_gets_the_commit_number_and_each_d
     clock.set(2_000);
     let second = db.write(&user, vec![update("parents", "p2", "new")]).unwrap();
     assert_eq!(second, first + 1);
-    assert_eq!(seqs(&db, "parents"), BTreeMap::from([("p1".into(), 1), ("p2".into(), 2)]));
+    assert_eq!(seqs(&db, "parents"), BTreeMap::from([(test_id("p1"), 1), (test_id("p2"), 2)]));
     clock.set(3_000);
     // p1's delete cascades to c1 and nulls t1.
     let third = db.write(&user, vec![delete("parents", "p1")]).unwrap();
     assert_eq!(third, 3);
-    assert_eq!(seqs(&db, "parents"), BTreeMap::from([("p2".into(), 2)]));
-    assert_eq!(seqs(&db, "children"), BTreeMap::from([("c2".into(), 1)]));
-    assert_eq!(seqs(&db, "tags"), BTreeMap::from([("t1".into(), 3), ("t2".into(), 1)]), "the set-null row gets the commit's number");
+    assert_eq!(seqs(&db, "parents"), BTreeMap::from([(test_id("p2"), 2)]));
+    assert_eq!(seqs(&db, "children"), BTreeMap::from([(test_id("c2"), 1)]));
+    assert_eq!(seqs(&db, "tags"), BTreeMap::from([(test_id("t1"), 3), (test_id("t2"), 1)]), "the set-null row gets the commit's number");
     assert_eq!(tombstones(&db), BTreeMap::from([(key("parents", "p1"), (3, 3_000)), (key("children", "c1"), (3, 3_000))]));
     // The number that rows and tombstones get is the number that the commit publishes and stores.
     let published: Vec<u64> = commits.lock().unwrap().iter().map(|commit| commit.seq).collect();
@@ -262,14 +264,14 @@ fn a_failed_batch_leaves_no_seq_change_and_no_tombstone() {
     // The delete cascades and nulls, the update stamps, and then the insert of an id that exists fails.
     let failed = db.write(&user, vec![update("parents", "p2", "x"), delete("parents", "p1"), parent("p2")]).unwrap_err();
     assert_eq!(failed.code(), "conflict");
-    assert_eq!(seqs(&db, "parents"), BTreeMap::from([("p1".into(), 1), ("p2".into(), 1)]));
-    assert_eq!(seqs(&db, "children"), BTreeMap::from([("c1".into(), 1)]));
-    assert_eq!(seqs(&db, "tags"), BTreeMap::from([("t1".into(), 1)]));
+    assert_eq!(seqs(&db, "parents"), BTreeMap::from([(test_id("p1"), 1), (test_id("p2"), 1)]));
+    assert_eq!(seqs(&db, "children"), BTreeMap::from([(test_id("c1"), 1)]));
+    assert_eq!(seqs(&db, "tags"), BTreeMap::from([(test_id("t1"), 1)]));
     assert!(tombstones(&db).is_empty());
     assert_eq!(meta(&db, "seq"), Some(1));
     // The next commit gets the next number: the failed batch used none.
     assert_eq!(db.write(&user, vec![parent("p3")]).unwrap(), 2);
-    assert_eq!(seqs(&db, "parents")["p3"], 2);
+    assert_eq!(seqs(&db, "parents")[&test_id("p3")], 2);
     assert_eq!(commits.lock().unwrap().len(), 2);
 }
 
@@ -280,7 +282,7 @@ fn a_delete_then_an_insert_of_one_id_in_one_batch_leaves_the_row_and_a_tombstone
     let user = alice();
     db.write(&user, vec![parent("p1")]).unwrap();
     let seq = db.write(&user, vec![delete("parents", "p1"), parent("p1")]).unwrap();
-    assert_eq!(seqs(&db, "parents"), BTreeMap::from([("p1".into(), 2)]));
+    assert_eq!(seqs(&db, "parents"), BTreeMap::from([(test_id("p1"), 2)]));
     assert_eq!(tombstones(&db), BTreeMap::from([(key("parents", "p1"), (2, 1_000))]));
     assert_eq!(seq, 2);
 }
@@ -308,7 +310,7 @@ fn a_delete_and_a_later_insert_of_one_id_keep_the_tombstone_and_a_later_delete_r
     db.write(&user, vec![delete("parents", "p1")]).unwrap();
     clock.set(5_000);
     db.write(&user, vec![parent("p1")]).unwrap();
-    assert_eq!(seqs(&db, "parents"), BTreeMap::from([("p1".into(), 3)]));
+    assert_eq!(seqs(&db, "parents"), BTreeMap::from([(test_id("p1"), 3)]));
     assert_eq!(tombstones(&db), BTreeMap::from([(key("parents", "p1"), (2, 1_000))]));
     clock.set(9_000);
     db.write(&user, vec![delete("parents", "p1")]).unwrap();
@@ -366,13 +368,13 @@ fn a_client_cannot_write_or_filter_by_seq() {
     let (db, _clock, _commits) = open_clocked(dir.path(), 1_000);
     let user = alice();
     db.write(&user, vec![parent("p1")]).unwrap();
-    let with_seq = insert("parents", &[("id", text("p2")), ("title", text("p")), ("_seq", Value::Int(99))]);
+    let with_seq = insert("parents", &[("id", text(&test_id("p2"))), ("title", text("p")), ("_seq", Value::Int(99))]);
     let refused = db.write(&user, vec![with_seq]).unwrap_err();
     assert!(matches!(refused, WriteError::InvalidRow { .. }), "{refused}");
-    let set_seq = Op::Update { collection: name("parents"), id: "p1".into(), set: row(&[("_seq", Value::Int(99))]) };
+    let set_seq = Op::Update { collection: name("parents"), id: test_id("p1").into(), set: row(&[("_seq", Value::Int(99))]) };
     let refused = db.write(&user, vec![set_seq]).unwrap_err();
     assert!(matches!(refused, WriteError::InvalidRow { .. }), "{refused}");
-    assert_eq!(seqs(&db, "parents"), BTreeMap::from([("p1".into(), 1)]));
+    assert_eq!(seqs(&db, "parents"), BTreeMap::from([(test_id("p1"), 1)]));
     let filter: Expr = serde_json::from_str(r#"{ "gt": [{ "field": "_seq" }, { "value": 0 }] }"#).unwrap();
     let refused = db.query(&user, &name("parents"), Some(&filter)).unwrap_err();
     assert_eq!(refused.code(), "invalid_expression", "{refused}");
@@ -399,20 +401,25 @@ fn the_stamping_pass_covers_rows_that_raw_sql_writes_inside_a_batch() {
     let user = alice();
     db.write(&user, vec![parent("p1"), parent("old"), tag("t1", "p1")]).unwrap();
     db.with_writer(|conn| {
-        conn.execute_batch(
-            "CREATE TRIGGER make_tag AFTER INSERT ON app_parents WHEN NEW.id = 'p2' BEGIN
-                 INSERT INTO app_tags (id, title, parent) VALUES ('raw', 'r', NEW.id);
-                 UPDATE app_tags SET title = 'touched' WHERE id = 't1';
-                 DELETE FROM app_parents WHERE id = 'old';
+        // A trigger cannot bind values: the ids are in its text.
+        conn.execute_batch(&format!(
+            "CREATE TRIGGER make_tag AFTER INSERT ON app_parents WHEN NEW.id = '{p2}' BEGIN
+                 INSERT INTO app_tags (id, title, parent) VALUES ('{raw}', 'r', NEW.id);
+                 UPDATE app_tags SET title = 'touched' WHERE id = '{t1}';
+                 DELETE FROM app_parents WHERE id = '{old}';
              END;",
-        )
+            p2 = test_id("p2"),
+            raw = test_id("raw"),
+            t1 = test_id("t1"),
+            old = test_id("old"),
+        ))
     })
     .unwrap()
     .unwrap();
     let seq = db.write(&user, vec![parent("p2")]).unwrap();
     assert_eq!(seq, 2);
-    assert_eq!(seqs(&db, "tags"), BTreeMap::from([("raw".into(), 2), ("t1".into(), 2)]));
-    assert_eq!(seqs(&db, "parents"), BTreeMap::from([("p1".into(), 1), ("p2".into(), 2)]));
+    assert_eq!(seqs(&db, "tags"), BTreeMap::from([(test_id("raw"), 2), (test_id("t1"), 2)]));
+    assert_eq!(seqs(&db, "parents"), BTreeMap::from([(test_id("p1"), 1), (test_id("p2"), 2)]));
     assert_eq!(tombstones(&db), BTreeMap::from([(key("parents", "old"), (2, 1_000))]));
     // The stamping updates merge into the rows' changes: one change for each row, with no `_seq`.
     let commit = commits.lock().unwrap()[1].clone();
@@ -463,8 +470,11 @@ const DAY_MS: i64 = 24 * 3600 * 1000;
 fn add_write_key(db: &Database, key: &str, at: i64) {
     let key = key.to_string();
     db.with_writer(move |conn| {
-        conn.execute("INSERT INTO _writes (user, key, hash, seq, at) VALUES ('alice', ?1, x'00', 1, ?2)", rusqlite::params![key, at])
-            .unwrap()
+        conn.execute(
+            "INSERT INTO _writes (user, key, hash, seq, at) VALUES (?1, ?2, x'00', 1, ?3)",
+            rusqlite::params![test_id("alice"), key, at],
+        )
+        .unwrap()
     })
     .unwrap();
 }
@@ -590,18 +600,18 @@ fn with_writer_row_writes_get_no_seq_and_raise_the_horizon_themselves() {
     let (db, _clock, _commits) = open_clocked(dir.path(), 1_000);
     db.write(&alice(), vec![parent("p1")]).unwrap();
     assert_eq!(db.horizon().unwrap(), 0);
-    db.with_writer(|conn| conn.execute("INSERT INTO app_parents (id, title) VALUES ('dev', 'd')", []).unwrap()).unwrap();
-    assert_eq!(seqs(&db, "parents"), BTreeMap::from([("dev".into(), 0), ("p1".into(), 1)]));
+    db.with_writer(|conn| conn.execute("INSERT INTO app_parents (id, title) VALUES (?1, 'd')", [test_id("dev")]).unwrap()).unwrap();
+    assert_eq!(seqs(&db, "parents"), BTreeMap::from([(test_id("dev"), 0), (test_id("p1"), 1)]));
     assert_eq!(db.horizon().unwrap(), 1, "the closure changed a collection row: no delta may start below it");
 }
 
 #[test]
 fn a_with_writer_closure_that_updates_or_deletes_a_collection_row_raises_the_horizon() {
-    for sql in ["UPDATE app_parents SET title = 'x' WHERE id = 'p1'", "DELETE FROM app_parents WHERE id = 'p1'"] {
+    for sql in ["UPDATE app_parents SET title = 'x' WHERE id = ?1", "DELETE FROM app_parents WHERE id = ?1"] {
         let dir = tempfile::tempdir().unwrap();
         let (db, _clock, _commits) = open_clocked(dir.path(), 1_000);
         db.write(&alice(), vec![parent("p1")]).unwrap();
-        db.with_writer(move |conn| conn.execute(sql, []).unwrap()).unwrap();
+        db.with_writer(move |conn| conn.execute(sql, [test_id("p1")]).unwrap()).unwrap();
         assert_eq!(db.horizon().unwrap(), 1, "{sql}");
     }
 }
@@ -614,7 +624,7 @@ fn a_core_table_such_as_users_counts_as_a_collection() {
     // The test database has only the tables of the test schema: this one stands for core's `users`.
     db.with_writer(|conn| conn.execute("CREATE TABLE users (id TEXT PRIMARY KEY)", []).unwrap()).unwrap();
     assert_eq!(db.horizon().unwrap(), 0, "a new table is no row change");
-    db.with_writer(|conn| conn.execute("INSERT INTO users (id) VALUES ('u1')", []).unwrap()).unwrap();
+    db.with_writer(|conn| conn.execute("INSERT INTO users (id) VALUES (?1)", [test_id("u1")]).unwrap()).unwrap();
     assert_eq!(db.horizon().unwrap(), 1);
 }
 
@@ -635,7 +645,7 @@ fn a_failed_with_writer_closure_that_changed_rows_still_raises_the_horizon() {
     let (db, _clock, _commits) = open_clocked(dir.path(), 1_000);
     db.write(&alice(), vec![parent("p1")]).unwrap();
     let panicked = db.with_writer(|conn| {
-        conn.execute("INSERT INTO app_parents (id, title) VALUES ('dev', 'd')", []).unwrap();
+        conn.execute("INSERT INTO app_parents (id, title) VALUES (?1, 'd')", [test_id("dev")]).unwrap();
         panic!("the closure broke");
     });
     assert!(panicked.is_err());
@@ -661,10 +671,8 @@ fn an_open_that_finds_the_marker_of_an_unfinished_closure_raises_the_horizon_to_
     }
     // The crash, by hand: the marker is set, a row changes, and the horizon is not raised.
     let conn = rusqlite::Connection::open(dir.path().join("data").join("data.sqlite")).unwrap();
-    conn.execute_batch(
-        "INSERT OR REPLACE INTO _meta (key, value) VALUES ('dirty', 1); UPDATE app_parents SET title = 'x' WHERE id = 'p1';",
-    )
-    .unwrap();
+    conn.execute_batch("INSERT OR REPLACE INTO _meta (key, value) VALUES ('dirty', 1);").unwrap();
+    conn.execute("UPDATE app_parents SET title = 'x' WHERE id = ?1", [test_id("p1")]).unwrap();
     drop(conn);
     let reopen = || Database::open(&dir.path().join("data"), schema(), Options::default()).unwrap();
     let db = reopen();
@@ -689,7 +697,7 @@ fn a_with_writer_closure_sets_the_marker_while_it_runs_and_leaves_none() {
     assert_eq!(inside, Some(1), "the marker is set before the closure runs");
     assert_eq!(dirty_marker(dir.path()), None, "a read-only closure leaves no marker");
     assert_eq!(db.horizon().unwrap(), 0, "a read-only closure does not raise the horizon");
-    db.with_writer(|conn| conn.execute("UPDATE app_parents SET title = 'x' WHERE id = 'p1'", []).unwrap()).unwrap();
+    db.with_writer(|conn| conn.execute("UPDATE app_parents SET title = 'x' WHERE id = ?1", [test_id("p1")]).unwrap()).unwrap();
     assert_eq!((dirty_marker(dir.path()), db.horizon().unwrap()), (None, 1));
     assert!(db.with_writer(|_| panic!("the closure broke")).is_err());
     assert_eq!(dirty_marker(dir.path()), None, "a panicked closure leaves no marker");
@@ -704,29 +712,35 @@ fn raw_sql_that_changes_an_id_in_a_batch_gives_a_tombstone_to_the_old_id_and_the
     let user = alice();
     db.write(&user, vec![parent("p1"), tag("t1", "p1")]).unwrap();
     db.with_writer(|conn| {
-        conn.execute_batch(
-            "CREATE TRIGGER move_tag AFTER INSERT ON app_parents WHEN NEW.id = 'p2' BEGIN
-                 UPDATE app_tags SET id = 'moved' WHERE id = 't1';
+        // A trigger cannot bind values: the ids are in its text.
+        conn.execute_batch(&format!(
+            "CREATE TRIGGER move_tag AFTER INSERT ON app_parents WHEN NEW.id = '{p2}' BEGIN
+                 UPDATE app_tags SET id = '{moved}' WHERE id = '{t1}';
              END;",
-        )
+            p2 = test_id("p2"),
+            moved = test_id("moved"),
+            t1 = test_id("t1"),
+        ))
     })
     .unwrap()
     .unwrap();
     let seq = db.write(&user, vec![parent("p2")]).unwrap();
     assert_eq!(seq, 2);
-    assert_eq!(seqs(&db, "tags"), BTreeMap::from([("moved".into(), 2)]));
+    assert_eq!(seqs(&db, "tags"), BTreeMap::from([(test_id("moved"), 2)]));
     assert_eq!(tombstones(&db), BTreeMap::from([(key("tags", "t1"), (2, 1_000))]));
     let commit = commits.lock().unwrap()[1].clone();
     let tags: Vec<_> = commit.changes.iter().filter(|change| change.collection == name("tags")).collect();
     assert_eq!(tags.len(), 2, "{tags:?}");
     let ids = |row: &Row| row.get("id").cloned();
     assert!(
-        tags.iter()
-            .any(|change| change.new.is_none() && matches!(&change.old, ferrobase_data::OldRow::Row(old) if ids(old) == Some(text("t1")))),
+        tags.iter().any(|change| change.new.is_none()
+            && matches!(&change.old, ferrobase_data::OldRow::Row(old) if ids(old) == Some(text(&test_id("t1"))))),
         "a delete of the old id: {tags:?}"
     );
     assert!(
-        tags.iter().any(|change| change.old == ferrobase_data::OldRow::Absent && change.new.as_ref().and_then(ids) == Some(text("moved"))),
+        tags.iter().any(
+            |change| change.old == ferrobase_data::OldRow::Absent && change.new.as_ref().and_then(ids) == Some(text(&test_id("moved")))
+        ),
         "an insert of the new id: {tags:?}"
     );
 }

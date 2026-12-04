@@ -8,7 +8,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use ferrobase_data::{PackageName, Schema};
+use ferrobase_data::{PackageName, Schema, test_id};
 use ferrobase_migrate::{
     Decisions, MigrationFile, PackageMigrations, RunError, Shape, ShapeCheckError, check_shape, checksum, down, generate, read_shape,
     render, run_statements, status, up,
@@ -22,6 +22,21 @@ fn notes_package() -> PackageName {
 }
 
 /// A migration file with this up text and, when given, this down text.
+/// `sql` with each `'@name'` in it replaced by the quoted test id of the name: the ids of the rows of
+/// these tests are test ids, and their SQL names them by their names.
+fn ids(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let mut rest = sql;
+    while let Some(at) = rest.find("'@") {
+        out.push_str(&rest[..=at]);
+        let end = rest[at + 2..].find('\'').expect("a closing quote") + at + 2;
+        out.push_str(&test_id(&rest[at + 2..end]));
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 fn file(name: &str, up_sql: &str, down_sql: Option<&str>) -> MigrationFile {
     let down_part = down_sql.map(|sql| format!("-- down\n{sql}\n")).unwrap_or_default();
     MigrationFile::new(name, format!("{HEADER}-- up\n{up_sql}\n{down_part}"))
@@ -348,12 +363,14 @@ fn nothing_persists(failing: &str, needles: &[&str]) {
     let mut conn = open();
     // A database with rows: core and notes 0001 applied, two users, one note.
     up(&mut conn, &[core(vec![users_file()]), notes(vec![notes_file()])]).expect("setup");
-    conn.execute_batch("INSERT INTO users (id) VALUES ('alice'), ('bob'); INSERT INTO notes_notes (id, owner) VALUES ('n1', 'alice');")
-        .expect("rows");
+    conn.execute_batch(&ids(
+        "INSERT INTO users (id) VALUES ('@alice'), ('@bob'); INSERT INTO notes_notes (id, owner) VALUES ('@n1', '@alice');",
+    ))
+    .expect("rows");
     let before = content(&conn);
     let core_second = file("0002_tags.sql", "CREATE TABLE tags (id TEXT PRIMARY KEY) STRICT; INSERT INTO tags VALUES ('t');", None);
     let first = file("0002_title.sql", "ALTER TABLE notes_notes ADD COLUMN title TEXT; UPDATE notes_notes SET title = 'x';", None);
-    let second = file("0003_bad.sql", failing, None);
+    let second = file("0003_bad.sql", &ids(failing), None);
     let error = up(&mut conn, &[core(vec![users_file(), core_second]), notes(vec![notes_file(), first, second])]).expect_err("fails");
     let text = chain(&error);
     for needle in needles {
@@ -372,12 +389,12 @@ fn a_sql_error_in_the_second_file_leaves_the_database_as_it_was() {
 
 #[test]
 fn a_foreign_key_violation_found_before_the_commit_leaves_the_database_as_it_was() {
-    nothing_persists("INSERT INTO notes_notes (id, owner) VALUES ('n2', 'nobody');", &["foreign_key_check", "notes_notes", "users"]);
+    nothing_persists("INSERT INTO notes_notes (id, owner) VALUES ('@n2', '@nobody');", &["foreign_key_check", "notes_notes", "users"]);
 }
 
 #[test]
 fn a_unique_conflict_leaves_the_database_as_it_was() {
-    nothing_persists("INSERT INTO users (id) VALUES ('alice');", &["notes", "0003_bad.sql", "UNIQUE constraint failed"]);
+    nothing_persists("INSERT INTO users (id) VALUES ('@alice');", &["notes", "0003_bad.sql", "UNIQUE constraint failed"]);
 }
 
 #[test]
@@ -413,14 +430,14 @@ const SPY: &str = "SELECT spy((SELECT foreign_keys FROM pragma_foreign_keys));";
 #[test]
 fn foreign_keys_are_off_during_the_transaction_and_on_after_it_on_success_and_on_each_failure() {
     let cases: [(&str, &[&str], bool); 4] = [
-        ("success", &[SPY, "INSERT INTO p VALUES ('a');"], true),
+        ("success", &[SPY, "INSERT INTO p VALUES ('@a');"], true),
         ("a sql error", &[SPY, "INSERT INTO nowhere VALUES (1);"], false),
-        ("a foreign key violation", &[SPY, "INSERT INTO c VALUES ('c1', 'missing');"], false),
-        ("a constraint error", &[SPY, "INSERT INTO p VALUES ('x'), ('x');"], false),
+        ("a foreign key violation", &[SPY, "INSERT INTO c VALUES ('@c1', '@missing');"], false),
+        ("a constraint error", &[SPY, "INSERT INTO p VALUES ('@x'), ('@x');"], false),
     ];
     for (case, statements, ok) in cases {
         let (conn, seen) = spied();
-        let statements: Vec<String> = statements.iter().map(ToString::to_string).collect();
+        let statements: Vec<String> = statements.iter().map(|statement| ids(statement)).collect();
         let result = run_statements(&conn, &statements);
         assert_eq!(result.is_ok(), ok, "{case}: {result:?}");
         assert_eq!(*seen.lock().expect("lock"), [0], "{case}: off during the transaction");
@@ -437,7 +454,7 @@ fn foreign_keys_are_off_during_the_transaction_and_on_after_it_on_success_and_on
 #[test]
 fn a_foreign_key_violation_names_the_table_and_rowid_of_each_row_up_to_ten() {
     let (conn, _) = spied();
-    let inserts: Vec<String> = (1..=12).map(|n| format!("INSERT INTO c VALUES ('c{n}', 'missing');")).collect();
+    let inserts: Vec<String> = (1..=12).map(|n| ids(&format!("INSERT INTO c VALUES ('@c{n}', '@missing');"))).collect();
     let error = run_statements(&conn, &inserts).expect_err("violations");
     let RunError::ForeignKeys { violations, total, files } = &error else { panic!("{error:?}") };
     assert_eq!(*total, 12);
@@ -465,12 +482,10 @@ CREATE TABLE notes_nulls (id TEXT PRIMARY KEY, parent TEXT REFERENCES notes_pare
         None,
     );
     up(&mut conn, &[notes(vec![setup.clone()])]).expect("setup");
-    conn.execute_batch(
-        "INSERT INTO notes_parents VALUES ('p1', 'a'), ('p2', 'b');
-         INSERT INTO notes_cascades VALUES ('c1', 'p1'), ('c2', 'p2');
-         INSERT INTO notes_nulls VALUES ('n1', 'p1'), ('n2', 'p2');",
-    )
-    .expect("rows");
+    conn.execute_batch(&ids("INSERT INTO notes_parents VALUES ('@p1', 'a'), ('@p2', 'b');
+         INSERT INTO notes_cascades VALUES ('@c1', '@p1'), ('@c2', '@p2');
+         INSERT INTO notes_nulls VALUES ('@n1', '@p1'), ('@n2', '@p2');"))
+        .expect("rows");
     let rebuild = file(
         "0002_rebuild.sql",
         "CREATE TABLE _new_notes_parents (id TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '') STRICT;
@@ -488,13 +503,13 @@ ALTER TABLE _new_notes_parents RENAME TO notes_parents;",
             .collect::<Result<_, _>>()
             .expect("rows")
     };
-    let some = |id: &str, parent: &str| (id.to_string(), Some(parent.to_string()));
+    let some = |id: &str, parent: &str| (test_id(id), Some(test_id(parent)));
     assert_eq!(pairs("SELECT id, parent FROM notes_cascades ORDER BY id"), [some("c1", "p1"), some("c2", "p2")], "CASCADE children");
     assert_eq!(pairs("SELECT id, parent FROM notes_nulls ORDER BY id"), [some("n1", "p1"), some("n2", "p2")], "SET NULL children");
     // The keys are enforced again, on the rebuilt table.
-    conn.execute("DELETE FROM notes_parents WHERE id = 'p1'", []).expect("delete");
+    conn.execute("DELETE FROM notes_parents WHERE id = ?1", [test_id("p1")]).expect("delete");
     assert_eq!(pairs("SELECT id, parent FROM notes_cascades ORDER BY id"), [some("c2", "p2")]);
-    assert_eq!(pairs("SELECT id, parent FROM notes_nulls ORDER BY id"), [("n1".to_string(), None), some("n2", "p2")]);
+    assert_eq!(pairs("SELECT id, parent FROM notes_nulls ORDER BY id"), [(test_id("n1"), None), some("n2", "p2")]);
 }
 
 // ---- down ----
@@ -533,7 +548,7 @@ fn down_reverses_in_order_to_the_named_file_and_removes_the_ledger_rows() {
 fn down_to_none_removes_every_table_of_the_package_and_keeps_core() {
     let mut conn = open();
     up(&mut conn, &[core(vec![users_file()]), notes(three_files())]).expect("up");
-    conn.execute_batch("INSERT INTO users (id) VALUES ('alice');").expect("user");
+    conn.execute("INSERT INTO users (id) VALUES (?1)", [test_id("alice")]).expect("user");
     let reversed = down(&mut conn, &notes(three_files()), None).expect("down");
     assert_eq!(reversed.len(), 3);
     let shape = read_shape(&conn).expect("shape");
@@ -703,7 +718,9 @@ fn a_foreign_key_violation_of_up_lists_the_pending_files_that_ran() {
     let mut conn = open();
     let bad = file(
         "0001_init.sql",
-        "CREATE TABLE notes_notes (id TEXT PRIMARY KEY, owner TEXT NOT NULL REFERENCES users (id), _version INTEGER NOT NULL DEFAULT 1) STRICT; INSERT INTO notes_notes (id, owner) VALUES ('n1', 'nobody');",
+        &ids(
+            "CREATE TABLE notes_notes (id TEXT PRIMARY KEY, owner TEXT NOT NULL REFERENCES users (id), _version INTEGER NOT NULL DEFAULT 1) STRICT; INSERT INTO notes_notes (id, owner) VALUES ('@n1', '@nobody');",
+        ),
         None,
     );
     let error = up(&mut conn, &[core(vec![users_file()]), notes(vec![bad])]).expect_err("violation");
@@ -754,8 +771,9 @@ fn after_up_through_the_writer_foreign_keys_are_on_and_a_delete_cascades() {
     db.with_writer(move |conn| up(conn, &migrations)).expect("writer").expect("up");
     assert_eq!(db.with_writer(|conn| foreign_keys(conn)).expect("writer"), 1);
 
-    let user = User { id: "alice".into(), role: "member".into() };
-    let row = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), Value::Text(v.to_string()))).collect();
+    let user = User { id: test_id("alice").into(), role: "member".into() };
+    // Each value here is the name of an id: the row holds its test id.
+    let row = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), Value::Text(test_id(v)))).collect();
     let parents = ferrobase_data::CollectionName::parse("notes/parents").expect("name");
     let kids = ferrobase_data::CollectionName::parse("notes/kids").expect("name");
     db.write(
@@ -766,6 +784,6 @@ fn after_up_through_the_writer_foreign_keys_are_on_and_a_delete_cascades() {
         ],
     )
     .expect("insert");
-    db.write(&user, vec![Op::Delete { collection: parents, id: "p1".into() }]).expect("delete");
+    db.write(&user, vec![Op::Delete { collection: parents, id: test_id("p1").into() }]).expect("delete");
     assert!(db.query(&user, &kids, None).expect("query").rows.is_empty(), "the kid is deleted by the cascade");
 }

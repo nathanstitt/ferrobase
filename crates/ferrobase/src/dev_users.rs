@@ -107,6 +107,8 @@ pub(crate) fn apply(conn: &mut rusqlite::Connection, users: &[DevUser]) -> rusql
 
 #[cfg(test)]
 mod tests {
+    use ferrobase_data::test_id;
+
     use super::*;
 
     #[test]
@@ -121,19 +123,22 @@ mod tests {
 
     #[test]
     fn parse_splits_at_the_first_colon() {
-        assert_eq!(DevUser::parse("alice"), Ok(DevUser { id: "alice".into(), role: None }));
-        assert_eq!(DevUser::parse("alice:admin"), Ok(DevUser { id: "alice".into(), role: Some("admin".into()) }));
+        let alice = test_id("alice");
+        assert_eq!(DevUser::parse(&alice), Ok(DevUser { id: alice.clone().into(), role: None }));
+        assert_eq!(DevUser::parse(&format!("{alice}:admin")), Ok(DevUser { id: alice.clone().into(), role: Some("admin".into()) }));
         assert!(DevUser::parse("").unwrap_err().contains("cannot be empty"));
         assert!(DevUser::parse(":admin").unwrap_err().contains("cannot be empty"));
-        assert!(DevUser::parse("team:alice:admin").unwrap_err().contains("cannot contain ':'"));
-        assert!(DevUser::parse("alice:").unwrap_err().contains("[a-z][a-z0-9_]*"));
+        assert!(DevUser::parse(&format!("team:{alice}:admin")).unwrap_err().contains("cannot contain ':'"));
+        assert!(DevUser::parse(&format!("{alice}:")).unwrap_err().contains("[a-z][a-z0-9_]*"));
     }
 
     #[test]
     fn two_different_roles_for_one_id_conflict_and_a_bare_id_does_not() {
-        let users = |args: &[&str]| args.iter().map(|arg| DevUser::parse(arg).unwrap()).collect::<Vec<_>>();
-        assert_eq!(conflicting_roles(&users(&["alice:admin", "bob", "alice:admin", "alice"])), None);
-        let message = conflicting_roles(&users(&["alice:admin", "bob:x", "alice:member"])).unwrap();
-        assert!(message.contains("\"alice\"") && message.contains("two roles"), "{message}");
+        let (alice, bob) = (test_id("alice"), test_id("bob"));
+        let users = |args: &[String]| args.iter().map(|arg| DevUser::parse(arg).unwrap()).collect::<Vec<_>>();
+        let same = [format!("{alice}:admin"), bob.clone(), format!("{alice}:admin"), alice.clone()];
+        assert_eq!(conflicting_roles(&users(&same)), None);
+        let message = conflicting_roles(&users(&[format!("{alice}:admin"), format!("{bob}:x"), format!("{alice}:member")])).unwrap();
+        assert!(message.contains(&format!("{alice:?}")) && message.contains("two roles"), "{message}");
     }
 }

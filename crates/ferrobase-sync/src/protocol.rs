@@ -600,12 +600,15 @@ pub struct Supported {
 
 #[cfg(test)]
 mod tests {
+    use ferrobase_data::test_id;
+
     use super::*;
 
     #[test]
     fn client_messages_parse_from_the_documented_json() {
-        let hello: ClientMessage = serde_json::from_str(r#"{"t":"hello","protocol":1,"userId":"alice"}"#).unwrap();
-        assert!(matches!(hello, ClientMessage::Hello { protocol: 1, user_id, .. } if user_id == "alice"));
+        let alice = test_id("alice");
+        let hello: ClientMessage = serde_json::from_str(&format!(r#"{{"t":"hello","protocol":1,"userId":"{alice}"}}"#)).unwrap();
+        assert!(matches!(hello, ClientMessage::Hello { protocol: 1, user_id, .. } if user_id == alice.as_str()));
         let sub: ClientMessage = serde_json::from_str(r#"{"t":"sub","id":"s1","collection":"notes/notes","where":null}"#).unwrap();
         assert!(matches!(sub, ClientMessage::Sub { r#where: None, order_by: None, limit: None, until: None, .. }));
         let ordered: ClientMessage = serde_json::from_str(
@@ -624,9 +627,10 @@ mod tests {
         }
         assert!(matches!(serde_json::from_str::<ClientMessage>(r#"{"t":"ping"}"#).unwrap(), ClientMessage::Ping {}));
         assert!(serde_json::from_str::<ClientMessage>(r#"{"t":"ping","id":"x"}"#).is_err(), "a ping has no key");
-        let write: ClientMessage = serde_json::from_str(
-            r#"{"t":"write","id":"w1","key":"0123456789abcdef","ops":[{"op":"insert","collection":"notes/notes","row":{"id":"n1"}},{"op":"update","collection":"notes/notes","id":"n1","set":{"title":"x"}},{"op":"delete","collection":"notes/notes","id":"n1"}]}"#,
-        )
+        let n1 = test_id("n1");
+        let write: ClientMessage = serde_json::from_str(&format!(
+            r#"{{"t":"write","id":"w1","key":"0123456789abcdef","ops":[{{"op":"insert","collection":"notes/notes","row":{{"id":"{n1}"}}}},{{"op":"update","collection":"notes/notes","id":"{n1}","set":{{"title":"x"}}}},{{"op":"delete","collection":"notes/notes","id":"{n1}"}}]}}"#,
+        ))
         .unwrap();
         assert!(matches!(write, ClientMessage::Write { ops, .. } if ops.len() == 3));
     }
@@ -657,8 +661,9 @@ mod tests {
             serde_json::to_string(&failed).unwrap(),
             r#"{"t":"writeResult","id":"w1","ok":false,"error":{"code":"rule_denied","message":"no"}}"#
         );
-        let delete = ServerMessage::Change { sub: "s1".into(), seq: 3, event: Event::Delete, row: None, id: Some("n1".into()) };
-        assert_eq!(serde_json::to_string(&delete).unwrap(), r#"{"t":"change","sub":"s1","seq":3,"event":"delete","id":"n1"}"#);
+        let n1 = test_id("n1");
+        let delete = ServerMessage::Change { sub: "s1".into(), seq: 3, event: Event::Delete, row: None, id: Some(n1.clone().into()) };
+        assert_eq!(serde_json::to_string(&delete).unwrap(), format!(r#"{{"t":"change","sub":"s1","seq":3,"event":"delete","id":"{n1}"}}"#));
     }
 
     #[test]
@@ -720,8 +725,9 @@ mod tests {
     #[test]
     fn a_write_frame_too_deep_to_parse_gets_a_write_result_with_its_id() {
         let deep = format!("{}1{}", "[".repeat(200), "]".repeat(200));
+        let d1 = test_id("d1");
         let text =
-            format!(r#"{{"t":"write","id":"w1","ops":[{{"op":"insert","collection":"notes/docs","row":{{"id":"d1","data":{deep}}}}}]}}"#);
+            format!(r#"{{"t":"write","id":"w1","ops":[{{"op":"insert","collection":"notes/docs","row":{{"id":"{d1}","data":{deep}}}}}]}}"#);
         let error = serde_json::from_str::<ClientMessage>(&text).unwrap_err();
         let answer = serde_json::to_value(parse_failure(&text, &error)).unwrap();
         assert_eq!(answer["t"], "writeResult");

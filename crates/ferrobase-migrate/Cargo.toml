@@ -14,6 +14,8 @@ thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+# `test_id`: the fixed ULIDs of the test rows.
+ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
 proptest.workspace = true
 # The spy of the foreign-key tests is a SQL function.
 rusqlite = { workspace = true, features = ["functions"] }

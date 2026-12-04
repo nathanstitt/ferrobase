@@ -2,7 +2,9 @@
 //! without the fields that the user may not read, and a filter sees such a field as null.
 use std::{collections::BTreeSet, path::Path};
 
-use ferrobase_data::{CollectionName, Database, Expr, ExprError, Op, Options, PackageName, QueryError, Row, RowId, Schema, User, Value};
+use ferrobase_data::{
+    CollectionName, Database, Expr, ExprError, Op, Options, PackageName, QueryError, Row, RowId, Schema, User, Value, test_id,
+};
 
 mod support;
 
@@ -47,7 +49,7 @@ fn user(id: &str, role: &str) -> User {
 }
 
 fn alice() -> User {
-    user("alice", "member")
+    user(&test_id("alice"), "member")
 }
 
 fn open(dir: &Path) -> Database {
@@ -102,7 +104,15 @@ fn ids(db: &Database, user: &User, filter: &Expr) -> Vec<String> {
 
 /// Alice owns `a1` (salary 100); bob owns `b1` (salary 10) and `b2` (salary 100).
 fn sample(db: &Database) {
-    db.write(&alice(), vec![person("a1", "alice", 100), person("b1", "bob", 10), person("b2", "bob", 100)]).unwrap();
+    db.write(
+        &alice(),
+        vec![
+            person(&test_id("a1"), &test_id("alice"), 100),
+            person(&test_id("b1"), &test_id("bob"), 10),
+            person(&test_id("b2"), &test_id("bob"), 100),
+        ],
+    )
+    .unwrap();
 }
 
 #[test]
@@ -114,7 +124,7 @@ fn a_snapshot_lacks_the_hidden_keys_for_each_user_and_each_row() {
     assert_eq!(keys(&rows[0]), set(&["id", "name", "owner", "salary", "_version"]), "a1: own salary, no own bonus");
     assert_eq!(keys(&rows[1]), set(&["id", "name", "owner", "bonus", "_version"]), "b1: no salary, another's bonus");
     assert_eq!(keys(&rows[2]), set(&["id", "name", "owner", "bonus", "_version"]), "b2: as b1");
-    let admin = db.query(&user("carol", "admin"), &people(), None).unwrap().rows;
+    let admin = db.query(&user(&test_id("carol"), "admin"), &people(), None).unwrap().rows;
     assert_eq!(keys(&admin[0]), set(&["id", "name", "owner", "grade", "bonus", "_version"]));
     assert_eq!(keys(&admin[1]), set(&["id", "name", "owner", "grade", "bonus", "_version"]));
 }
@@ -124,7 +134,7 @@ fn query_ids_projects_the_rows_as_query_does() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
     sample(&db);
-    let ids: Vec<RowId> = vec!["a1".into(), "b1".into()];
+    let ids: Vec<RowId> = vec![test_id("a1").into(), test_id("b1").into()];
     let rows = db.query_ids(&alice(), &people(), None, &ids).unwrap().rows;
     assert_eq!(rows, db.query(&alice(), &people(), None).unwrap().rows[..2]);
     assert!(!rows[1].contains_key("salary"));
@@ -143,7 +153,7 @@ fn probes() -> Vec<Expr> {
         serde_json::json!({ "eq": [salary(), { "value": null }] }),
         serde_json::json!({ "ne": [salary(), { "value": null }] }),
         serde_json::json!({ "ne": [salary(), { "field": "owner" }] }),
-        serde_json::json!({ "and": [{ "ne": [salary(), { "value": 10 }] }, { "ne": [{ "field": "owner" }, { "value": "alice" }] }] }),
+        serde_json::json!({ "and": [{ "ne": [salary(), { "value": 10 }] }, { "ne": [{ "field": "owner" }, { "value": test_id("alice") }] }] }),
     ]
     .into_iter()
     .map(expr)
@@ -157,13 +167,13 @@ fn a_filter_on_a_hidden_field_does_not_select_by_its_real_value() {
     sample(&db);
     for probe in probes() {
         let found = ids(&db, &alice(), &probe);
-        assert_eq!(found.contains(&"b1".to_string()), found.contains(&"b2".to_string()), "{probe:?}: {found:?}");
+        assert_eq!(found.contains(&test_id("b1")), found.contains(&test_id("b2")), "{probe:?}: {found:?}");
     }
     // The hidden salary reads as null; the own salary is the real one.
-    assert_eq!(ids(&db, &alice(), &probes()[6]), ["b1", "b2"]);
-    assert_eq!(ids(&db, &alice(), &probes()[2]), ["a1"]);
+    assert_eq!(ids(&db, &alice(), &probes()[6]), [test_id("b1"), test_id("b2")]);
+    assert_eq!(ids(&db, &alice(), &probes()[2]), [test_id("a1")]);
     // Bob sees his own salaries.
-    assert_eq!(ids(&db, &user("bob", "member"), &probes()[2]), ["b2"]);
+    assert_eq!(ids(&db, &user(&test_id("bob"), "member"), &probes()[2]), [test_id("b2")]);
 }
 
 #[test]
@@ -172,11 +182,11 @@ fn the_rows_that_a_filter_gives_do_not_depend_on_hidden_values() {
     let db = open(dir.path());
     sample(&db);
     let before: Vec<Vec<String>> = probes().iter().map(|probe| ids(&db, &alice(), probe)).collect();
-    db.write(&alice(), vec![set_salary("b1", 100), set_salary("b2", 7)]).unwrap();
+    db.write(&alice(), vec![set_salary(&test_id("b1"), 100), set_salary(&test_id("b2"), 7)]).unwrap();
     let after: Vec<Vec<String>> = probes().iter().map(|probe| ids(&db, &alice(), probe)).collect();
     assert_eq!(before, after);
     // Bob's answers do change: the values are his.
-    assert_eq!(ids(&db, &user("bob", "member"), &probes()[2]), ["b1"]);
+    assert_eq!(ids(&db, &user(&test_id("bob"), "member"), &probes()[2]), [test_id("b1")]);
 }
 
 #[test]
@@ -192,9 +202,9 @@ fn a_filter_on_a_statically_hidden_field_is_invalid_expression_and_names_the_fie
     assert_eq!(refused.code(), "invalid_expression");
     let message = refused.to_string();
     assert!(message.contains("\"grade\"") && !message.contains('3'), "{message}");
-    assert_eq!(db.query_ids(&alice(), &people(), Some(&filter), &["a1".into()]).unwrap_err(), refused);
+    assert_eq!(db.query_ids(&alice(), &people(), Some(&filter), &[test_id("a1").into()]).unwrap_err(), refused);
     // An admin can read the field, so the filter is fine.
-    assert_eq!(db.query(&user("carol", "admin"), &people(), Some(&filter)).unwrap().rows.len(), 3);
+    assert_eq!(db.query(&user(&test_id("carol"), "admin"), &people(), Some(&filter)).unwrap().rows.len(), 3);
 }
 
 #[test]
@@ -206,11 +216,11 @@ fn the_read_rule_of_the_row_sees_the_real_value_of_a_hidden_field() {
         collection: pay.clone(),
         row: [("id".to_string(), Value::Text(id.into())), ("amount".to_string(), Value::Int(amount))].into(),
     };
-    db.write(&alice(), vec![insert("low", 1), insert("high", 9)]).unwrap();
+    db.write(&alice(), vec![insert(&test_id("low"), 1), insert(&test_id("high"), 9)]).unwrap();
     let rows = db.query(&alice(), &pay, None).unwrap().rows;
     assert_eq!(rows.len(), 1);
     assert_eq!(keys(&rows[0]), set(&["id", "_version"]));
-    assert_eq!(rows[0]["id"], Value::Text("high".into()));
+    assert_eq!(rows[0]["id"], Value::Text(test_id("high")));
 }
 
 #[test]

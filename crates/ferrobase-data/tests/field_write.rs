@@ -2,7 +2,7 @@
 //! row for an update and on the new row for an insert, after the row rule and before the type check.
 use std::path::Path;
 
-use ferrobase_data::{CollectionName, Database, HookError, Hooks, Op, Options, PackageName, Row, Schema, User, Value, WriteError};
+use ferrobase_data::{CollectionName, Database, HookError, Hooks, Op, Options, PackageName, Row, Schema, User, Value, WriteError, test_id};
 use serde_json::json;
 
 mod support;
@@ -47,15 +47,15 @@ fn pay() -> CollectionName {
 }
 
 fn alice() -> User {
-    User { id: "alice".into(), role: "member".into() }
+    User { id: test_id("alice").into(), role: "member".into() }
 }
 
 fn bob() -> User {
-    User { id: "bob".into(), role: "member".into() }
+    User { id: test_id("bob").into(), role: "member".into() }
 }
 
 fn carol() -> User {
-    User { id: "carol".into(), role: "admin".into() }
+    User { id: test_id("carol").into(), role: "admin".into() }
 }
 
 fn open_with(dir: &Path, hooks: ferrobase_data::HooksFactory) -> Database {
@@ -101,8 +101,8 @@ fn stored(db: &Database, id: &str) -> Option<Row> {
 /// `p1`: alice's row, salary 100, rate 2.0, meta {"a": 1, "b": [1, 2]}, written by an admin.
 fn sample(db: &Database) {
     let p1 = insert(&[
-        ("id", text("p1")),
-        ("owner", text("alice")),
+        ("id", text(&test_id("p1"))),
+        ("owner", text(&test_id("alice"))),
         ("title", text("a")),
         ("salary", Value::Int(100)),
         ("rate", Value::Real(2.0)),
@@ -116,13 +116,13 @@ fn an_update_with_a_new_value_of_a_write_protected_field_is_denied_and_names_the
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
     sample(&db);
-    let error = db.write(&alice(), vec![update("p1", &[("salary", Value::Int(200))])]).unwrap_err();
+    let error = db.write(&alice(), vec![update(&test_id("p1"), &[("salary", Value::Int(200))])]).unwrap_err();
     assert_eq!(error, denied("salary"));
     assert_eq!(error.code(), "rule_denied");
     let message = error.to_string();
     assert!(message.contains("\"salary\"") && message.contains("app/pay"), "{message}");
     assert!(!message.contains("100") && !message.contains("200"), "{message}");
-    assert_eq!(stored(&db, "p1").unwrap()["salary"], Value::Int(100));
+    assert_eq!(stored(&db, &test_id("p1")).unwrap()["salary"], Value::Int(100));
 }
 
 #[test]
@@ -130,9 +130,9 @@ fn an_update_with_the_stored_value_or_without_the_field_passes() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
     sample(&db);
-    db.write(&alice(), vec![update("p1", &[("salary", Value::Int(100))])]).unwrap();
-    db.write(&alice(), vec![update("p1", &[("title", text("b"))])]).unwrap();
-    let row = stored(&db, "p1").unwrap();
+    db.write(&alice(), vec![update(&test_id("p1"), &[("salary", Value::Int(100))])]).unwrap();
+    db.write(&alice(), vec![update(&test_id("p1"), &[("title", text("b"))])]).unwrap();
+    let row = stored(&db, &test_id("p1")).unwrap();
     assert_eq!((row["title"].clone(), row["salary"].clone(), row["_version"].clone()), (text("b"), Value::Int(100), Value::Int(3)));
 }
 
@@ -144,12 +144,12 @@ fn a_client_can_send_back_the_row_that_it_read_with_one_changed_title() {
     // alice sees salary (her row); bob does not. Each sends back all that he or she read.
     for (user, title) in [(alice(), "from alice"), (bob(), "from bob")] {
         let mut read = db.query(&user, &pay(), None).unwrap().rows.remove(0);
-        assert_eq!(read.contains_key("salary"), user.id.as_str() == "alice");
+        assert_eq!(read.contains_key("salary"), user.id.as_str() == test_id("alice"));
         read.remove("id");
         read.remove("_version");
         read.insert("title".into(), text(title));
-        db.write(&user, vec![Op::Update { collection: pay(), id: "p1".into(), set: read }]).unwrap();
-        assert_eq!(stored(&db, "p1").unwrap()["title"], text(title));
+        db.write(&user, vec![Op::Update { collection: pay(), id: test_id("p1").into(), set: read }]).unwrap();
+        assert_eq!(stored(&db, &test_id("p1")).unwrap()["title"], text(title));
     }
 }
 
@@ -159,14 +159,14 @@ fn a_user_who_cannot_read_the_field_is_denied_whatever_the_value_so_the_answer_t
     let db = open(dir.path());
     sample(&db);
     // bob cannot read salary in p1: the true stored value and another value get the same answer
-    let same = db.write(&bob(), vec![update("p1", &[("salary", Value::Int(100))])]).unwrap_err();
-    let other = db.write(&bob(), vec![update("p1", &[("salary", Value::Int(5))])]).unwrap_err();
+    let same = db.write(&bob(), vec![update(&test_id("p1"), &[("salary", Value::Int(100))])]).unwrap_err();
+    let other = db.write(&bob(), vec![update(&test_id("p1"), &[("salary", Value::Int(5))])]).unwrap_err();
     assert_eq!(same, denied("salary"));
     assert_eq!(same.to_string(), other.to_string());
     // without the field the update passes; an admin, who passes the rule, writes it
-    db.write(&bob(), vec![update("p1", &[("title", text("b"))])]).unwrap();
-    db.write(&carol(), vec![update("p1", &[("salary", Value::Int(5))])]).unwrap();
-    assert_eq!(stored(&db, "p1").unwrap()["salary"], Value::Int(5));
+    db.write(&bob(), vec![update(&test_id("p1"), &[("title", text("b"))])]).unwrap();
+    db.write(&carol(), vec![update(&test_id("p1"), &[("salary", Value::Int(5))])]).unwrap();
+    assert_eq!(stored(&db, &test_id("p1")).unwrap()["salary"], Value::Int(5));
 }
 
 #[test]
@@ -175,36 +175,36 @@ fn on_update_the_rule_sees_the_stored_row() {
     let db = open(dir.path());
     sample(&db);
     // only the owner may change locked; bob sends the stored value: unchanged, so it passes
-    db.write(&bob(), vec![update("p1", &[("locked", Value::Bool(false))])]).unwrap();
-    assert_eq!(db.write(&bob(), vec![update("p1", &[("locked", Value::Bool(true))])]).unwrap_err(), denied("locked"));
+    db.write(&bob(), vec![update(&test_id("p1"), &[("locked", Value::Bool(false))])]).unwrap();
+    assert_eq!(db.write(&bob(), vec![update(&test_id("p1"), &[("locked", Value::Bool(true))])]).unwrap_err(), denied("locked"));
     // bob makes himself the owner in the same set: the rule is judged on the stored row, owned by alice
-    let takeover = update("p1", &[("owner", text("bob")), ("locked", Value::Bool(true))]);
+    let takeover = update(&test_id("p1"), &[("owner", text(&test_id("bob"))), ("locked", Value::Bool(true))]);
     assert_eq!(db.write(&bob(), vec![takeover]).unwrap_err(), denied("locked"));
-    db.write(&alice(), vec![update("p1", &[("locked", Value::Bool(true))])]).unwrap();
-    let row = stored(&db, "p1").unwrap();
-    assert_eq!((row["owner"].clone(), row["locked"].clone()), (text("alice"), Value::Bool(true)));
+    db.write(&alice(), vec![update(&test_id("p1"), &[("locked", Value::Bool(true))])]).unwrap();
+    let row = stored(&db, &test_id("p1")).unwrap();
+    assert_eq!((row["owner"].clone(), row["locked"].clone()), (text(&test_id("alice")), Value::Bool(true)));
 }
 
 #[test]
 fn an_insert_is_checked_only_for_a_field_that_it_sends_with_another_value_than_the_server_fills() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
-    let base = |id: &str| vec![("id", text(id)), ("owner", text("alice")), ("title", text("t"))];
+    let base = |id: &str| vec![("id", text(id)), ("owner", text(&test_id("alice"))), ("title", text("t"))];
     let with = |id: &str, field: &'static str, value: Value| {
         let mut pairs = base(id);
         pairs.push((field, value));
         insert(&pairs)
     };
     // absent: the server fills null (salary) and the default false (locked)
-    db.write(&alice(), vec![insert(&base("i1"))]).unwrap();
+    db.write(&alice(), vec![insert(&base(&test_id("i1")))]).unwrap();
     // present with the value that the server fills
-    db.write(&alice(), vec![with("i2", "salary", Value::Null)]).unwrap();
-    db.write(&bob(), vec![with("i3", "locked", Value::Bool(false))]).unwrap();
+    db.write(&alice(), vec![with(&test_id("i2"), "salary", Value::Null)]).unwrap();
+    db.write(&bob(), vec![with(&test_id("i3"), "locked", Value::Bool(false))]).unwrap();
     // present with another value
-    assert_eq!(db.write(&alice(), vec![with("i4", "salary", Value::Int(5))]).unwrap_err(), denied("salary"));
-    db.write(&carol(), vec![with("i5", "salary", Value::Int(5))]).unwrap();
+    assert_eq!(db.write(&alice(), vec![with(&test_id("i4"), "salary", Value::Int(5))]).unwrap_err(), denied("salary"));
+    db.write(&carol(), vec![with(&test_id("i5"), "salary", Value::Int(5))]).unwrap();
     let ids: Vec<Value> = db.query(&carol(), &pay(), None).unwrap().rows.into_iter().map(|row| row["id"].clone()).collect();
-    assert_eq!(ids, vec![text("i1"), text("i2"), text("i3"), text("i5")]);
+    assert_eq!(ids, vec![text(&test_id("i1")), text(&test_id("i2")), text(&test_id("i3")), text(&test_id("i5"))]);
 }
 
 #[test]
@@ -214,10 +214,10 @@ fn on_insert_the_rule_sees_the_new_row() {
     let locked =
         |id: &str, owner: &str| insert(&[("id", text(id)), ("owner", text(owner)), ("title", text("t")), ("locked", Value::Bool(true))]);
     // bob may lock a new row that he owns, and not one that alice owns
-    db.write(&bob(), vec![locked("l1", "bob")]).unwrap();
-    assert_eq!(db.write(&bob(), vec![locked("l2", "alice")]).unwrap_err(), denied("locked"));
-    assert_eq!(stored(&db, "l1").unwrap()["locked"], Value::Bool(true));
-    assert!(stored(&db, "l2").is_none());
+    db.write(&bob(), vec![locked(&test_id("l1"), &test_id("bob"))]).unwrap();
+    assert_eq!(db.write(&bob(), vec![locked(&test_id("l2"), &test_id("alice"))]).unwrap_err(), denied("locked"));
+    assert_eq!(stored(&db, &test_id("l1")).unwrap()["locked"], Value::Bool(true));
+    assert!(stored(&db, &test_id("l2")).is_none());
 }
 
 #[test]
@@ -226,12 +226,12 @@ fn a_value_is_compared_after_normalization() {
     let db = open(dir.path());
     sample(&db);
     // a real field: the integer 2 is the stored 2.0, unchanged; 2.5 is a change
-    db.write(&alice(), vec![update("p1", &[("rate", Value::Int(2))])]).unwrap();
-    assert_eq!(db.write(&alice(), vec![update("p1", &[("rate", Value::Real(2.5))])]).unwrap_err(), denied("rate"));
+    db.write(&alice(), vec![update(&test_id("p1"), &[("rate", Value::Int(2))])]).unwrap();
+    assert_eq!(db.write(&alice(), vec![update(&test_id("p1"), &[("rate", Value::Real(2.5))])]).unwrap_err(), denied("rate"));
     // an int field sent as 100.0 is not normalized: it differs from the stored 100, so the rule decides;
     // for a user who passes the rule, the type check then refuses it
-    assert_eq!(db.write(&alice(), vec![update("p1", &[("salary", Value::Real(100.0))])]).unwrap_err(), denied("salary"));
-    let error = db.write(&carol(), vec![update("p1", &[("salary", Value::Real(100.0))])]).unwrap_err();
+    assert_eq!(db.write(&alice(), vec![update(&test_id("p1"), &[("salary", Value::Real(100.0))])]).unwrap_err(), denied("salary"));
+    let error = db.write(&carol(), vec![update(&test_id("p1"), &[("salary", Value::Real(100.0))])]).unwrap_err();
     assert_eq!(error.code(), "invalid_row", "{error}");
 }
 
@@ -241,10 +241,10 @@ fn a_json_value_is_compared_by_value_key_order_and_number_text_do_not_count() {
     let db = open(dir.path());
     sample(&db);
     let reordered: serde_json::Value = serde_json::from_str(r#"{"b": [1, 2], "a": 1}"#).unwrap();
-    db.write(&alice(), vec![update("p1", &[("meta", Value::Json(reordered))])]).unwrap();
+    db.write(&alice(), vec![update(&test_id("p1"), &[("meta", Value::Json(reordered))])]).unwrap();
     let other_number: serde_json::Value = serde_json::from_str(r#"{"a": 1.0, "b": [1, 2]}"#).unwrap();
-    db.write(&alice(), vec![update("p1", &[("meta", Value::Json(other_number))])]).unwrap();
-    assert_eq!(db.write(&alice(), vec![update("p1", &[("meta", Value::Json(json!({"a": 2})))])]).unwrap_err(), denied("meta"));
+    db.write(&alice(), vec![update(&test_id("p1"), &[("meta", Value::Json(other_number))])]).unwrap();
+    assert_eq!(db.write(&alice(), vec![update(&test_id("p1"), &[("meta", Value::Json(json!({"a": 2})))])]).unwrap_err(), denied("meta"));
 }
 
 #[test]
@@ -253,25 +253,26 @@ fn the_row_rule_is_checked_first_then_the_field_rules_then_the_types() {
     let db = open(dir.path());
     sample(&db);
     // insert: the create rule denies a frozen title before the field rule of salary
-    let frozen = insert(&[("id", text("f1")), ("owner", text("bob")), ("title", text("frozen")), ("salary", Value::Int(5))]);
+    let frozen =
+        insert(&[("id", text(&test_id("f1"))), ("owner", text(&test_id("bob"))), ("title", text("frozen")), ("salary", Value::Int(5))]);
     assert_eq!(db.write(&bob(), vec![frozen]).unwrap_err(), row_denied("create"));
     // insert: the field rule comes before the type check of the same field
     let bad_type = |user: &User| {
-        let op = insert(&[("id", text("f2")), ("owner", text("bob")), ("title", text("t")), ("salary", text("x"))]);
+        let op = insert(&[("id", text(&test_id("f2"))), ("owner", text(&test_id("bob"))), ("title", text("t")), ("salary", text("x"))]);
         db.write(user, vec![op]).unwrap_err()
     };
     assert_eq!(bad_type(&bob()), denied("salary"));
     assert_eq!(bad_type(&carol()).code(), "invalid_row");
     // update: the merged row fails the update rule; the field rule would deny too, but the row rule answers
-    let error = db.write(&bob(), vec![update("p1", &[("title", text("frozen")), ("salary", Value::Int(5))])]).unwrap_err();
+    let error = db.write(&bob(), vec![update(&test_id("p1"), &[("title", text("frozen")), ("salary", Value::Int(5))])]).unwrap_err();
     assert_eq!(error, row_denied("update"));
     // update: a stored row that fails the update rule gives the row rule's denial, with no field named
-    db.write(&carol(), vec![insert(&[("id", text("p2")), ("owner", text("bob")), ("title", text("t"))])]).unwrap();
-    db.with_writer(|conn| conn.execute("UPDATE app_pay SET title = 'frozen' WHERE id = 'p2'", [])).unwrap().unwrap();
-    assert_eq!(db.write(&bob(), vec![update("p2", &[("salary", Value::Int(5))])]).unwrap_err(), row_denied("update"));
+    db.write(&carol(), vec![insert(&[("id", text(&test_id("p2"))), ("owner", text(&test_id("bob"))), ("title", text("t"))])]).unwrap();
+    db.with_writer(|conn| conn.execute("UPDATE app_pay SET title = 'frozen' WHERE id = ?1", [test_id("p2")])).unwrap().unwrap();
+    assert_eq!(db.write(&bob(), vec![update(&test_id("p2"), &[("salary", Value::Int(5))])]).unwrap_err(), row_denied("update"));
     // update: the field rule comes before the type check
-    assert_eq!(db.write(&alice(), vec![update("p1", &[("salary", text("x"))])]).unwrap_err(), denied("salary"));
-    assert_eq!(db.write(&carol(), vec![update("p1", &[("salary", text("x"))])]).unwrap_err().code(), "invalid_row");
+    assert_eq!(db.write(&alice(), vec![update(&test_id("p1"), &[("salary", text("x"))])]).unwrap_err(), denied("salary"));
+    assert_eq!(db.write(&carol(), vec![update(&test_id("p1"), &[("salary", text("x"))])]).unwrap_err().code(), "invalid_row");
 }
 
 #[test]
@@ -279,7 +280,7 @@ fn several_denied_fields_name_the_first_in_name_order() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
     sample(&db);
-    let set = update("p1", &[("salary", Value::Int(1)), ("rate", Value::Real(9.0)), ("meta", Value::Json(json!(1)))]);
+    let set = update(&test_id("p1"), &[("salary", Value::Int(1)), ("rate", Value::Real(9.0)), ("meta", Value::Json(json!(1)))]);
     assert_eq!(db.write(&alice(), vec![set]).unwrap_err(), denied("meta"));
 }
 
@@ -298,10 +299,10 @@ fn a_hook_may_set_a_write_protected_field() {
     }
     let dir = tempfile::tempdir().unwrap();
     let db = open_with(dir.path(), Box::new(|| Box::new(Raise)));
-    db.write(&alice(), vec![insert(&[("id", text("h1")), ("owner", text("alice")), ("title", text("t"))])]).unwrap();
-    assert_eq!(stored(&db, "h1").unwrap()["salary"], Value::Int(999));
-    db.write(&alice(), vec![update("h1", &[("title", text("u"))])]).unwrap();
-    assert_eq!(stored(&db, "h1").unwrap()["salary"], Value::Int(777));
+    db.write(&alice(), vec![insert(&[("id", text(&test_id("h1"))), ("owner", text(&test_id("alice"))), ("title", text("t"))])]).unwrap();
+    assert_eq!(stored(&db, &test_id("h1")).unwrap()["salary"], Value::Int(999));
+    db.write(&alice(), vec![update(&test_id("h1"), &[("title", text("u"))])]).unwrap();
+    assert_eq!(stored(&db, &test_id("h1")).unwrap()["salary"], Value::Int(777));
 }
 
 #[test]
@@ -311,14 +312,14 @@ fn a_batch_with_one_denied_field_stores_nothing() {
     sample(&db);
     let seq = db.seq().unwrap();
     let ops = vec![
-        update("p1", &[("title", text("changed"))]),
-        insert(&[("id", text("p9")), ("owner", text("alice")), ("title", text("t"))]),
-        update("p1", &[("salary", Value::Int(1))]),
+        update(&test_id("p1"), &[("title", text("changed"))]),
+        insert(&[("id", text(&test_id("p9"))), ("owner", text(&test_id("alice"))), ("title", text("t"))]),
+        update(&test_id("p1"), &[("salary", Value::Int(1))]),
     ];
     assert_eq!(db.write(&alice(), ops).unwrap_err(), denied("salary"));
     assert_eq!(db.seq().unwrap(), seq);
-    assert_eq!(stored(&db, "p1").unwrap()["title"], text("a"));
-    assert!(stored(&db, "p9").is_none());
+    assert_eq!(stored(&db, &test_id("p1")).unwrap()["title"], text("a"));
+    assert!(stored(&db, &test_id("p9")).is_none());
 }
 
 /// `tasks`: only the owner reads a task; a worker updates every task; only an admin changes `status`
@@ -385,8 +386,8 @@ fn worker(id: &str) -> User {
 /// value: else "same value passes, another value is denied" tells the user the stored value of a field of
 /// a row that the user cannot read, even when the field has no read rule of its own.
 fn assert_no_leak(db: &Database, collection: &str, id: &str) {
-    let same = db.write(&worker("bob"), vec![set_status(collection, id, "done")]).unwrap_err();
-    let other = db.write(&worker("bob"), vec![set_status(collection, id, "open")]).unwrap_err();
+    let same = db.write(&worker(&test_id("bob")), vec![set_status(collection, id, "done")]).unwrap_err();
+    let other = db.write(&worker(&test_id("bob")), vec![set_status(collection, id, "open")]).unwrap_err();
     let expected = WriteError::FieldDenied { collection: in_app(collection), field: "status".into() };
     assert_eq!((&same, &other), (&expected, &expected));
     assert_eq!(same.to_string(), other.to_string());
@@ -398,29 +399,37 @@ fn assert_no_leak(db: &Database, collection: &str, id: &str) {
 fn a_user_who_cannot_read_the_row_gets_the_same_denial_for_the_stored_value_and_another_value() {
     let dir = tempfile::tempdir().unwrap();
     let db = unreadable_db(dir.path());
-    let t1 =
-        Op::Insert { collection: in_app("tasks"), row: row(&[("id", text("t1")), ("owner", text("alice")), ("status", text("done"))]) };
+    let t1 = Op::Insert {
+        collection: in_app("tasks"),
+        row: row(&[("id", text(&test_id("t1"))), ("owner", text(&test_id("alice"))), ("status", text("done"))]),
+    };
     db.write(&carol(), vec![t1]).unwrap();
-    assert_no_leak(&db, "tasks", "t1");
+    assert_no_leak(&db, "tasks", &test_id("t1"));
 }
 
 #[test]
 fn a_user_who_cannot_read_the_row_by_an_exists_read_rule_gets_the_same_denial_for_each_value() {
     let dir = tempfile::tempdir().unwrap();
     let db = unreadable_db(dir.path());
-    let s1 =
-        Op::Insert { collection: in_app("shared"), row: row(&[("id", text("s1")), ("project", text("p1")), ("status", text("done"))]) };
+    let s1 = Op::Insert {
+        collection: in_app("shared"),
+        row: row(&[("id", text(&test_id("s1"))), ("project", text(&test_id("p1"))), ("status", text("done"))]),
+    };
     // alice is a member of p1; bob is a member of p2 only
-    let alice_in_p1 =
-        Op::Insert { collection: in_app("members"), row: row(&[("id", text("m1")), ("project", text("p1")), ("user", text("alice"))]) };
-    let bob_in_p2 =
-        Op::Insert { collection: in_app("members"), row: row(&[("id", text("m2")), ("project", text("p2")), ("user", text("bob"))]) };
+    let alice_in_p1 = Op::Insert {
+        collection: in_app("members"),
+        row: row(&[("id", text(&test_id("m1"))), ("project", text(&test_id("p1"))), ("user", text(&test_id("alice")))]),
+    };
+    let bob_in_p2 = Op::Insert {
+        collection: in_app("members"),
+        row: row(&[("id", text(&test_id("m2"))), ("project", text(&test_id("p2"))), ("user", text(&test_id("bob")))]),
+    };
     db.write(&carol(), vec![s1, alice_in_p1, bob_in_p2]).unwrap();
-    assert_no_leak(&db, "shared", "s1");
+    assert_no_leak(&db, "shared", &test_id("s1"));
     // a worker who can read the row keeps the write-back: the stored value passes, another is denied
-    let back = Op::Update { collection: in_app("shared"), id: "s1".into(), set: row(&[("status", text("open"))]) };
-    db.write(&worker("alice"), vec![back]).unwrap();
-    let error = db.write(&worker("alice"), vec![set_status("shared", "s1", "closed")]).unwrap_err();
+    let back = Op::Update { collection: in_app("shared"), id: test_id("s1").into(), set: row(&[("status", text("open"))]) };
+    db.write(&worker(&test_id("alice")), vec![back]).unwrap();
+    let error = db.write(&worker(&test_id("alice")), vec![set_status("shared", &test_id("s1"), "closed")]).unwrap_err();
     assert_eq!(error, WriteError::FieldDenied { collection: in_app("shared"), field: "status".into() });
 }
 
@@ -428,10 +437,13 @@ fn a_user_who_cannot_read_the_row_by_an_exists_read_rule_gets_the_same_denial_fo
 fn a_user_who_can_read_the_row_writes_back_the_stored_value_of_a_field_without_a_read_rule() {
     let dir = tempfile::tempdir().unwrap();
     let db = unreadable_db(dir.path());
-    let t1 = Op::Insert { collection: in_app("tasks"), row: row(&[("id", text("t1")), ("owner", text("bob")), ("status", text("done"))]) };
+    let t1 = Op::Insert {
+        collection: in_app("tasks"),
+        row: row(&[("id", text(&test_id("t1"))), ("owner", text(&test_id("bob"))), ("status", text("done"))]),
+    };
     db.write(&carol(), vec![t1]).unwrap();
-    db.write(&worker("bob"), vec![set_status("tasks", "t1", "done")]).unwrap();
-    let error = db.write(&worker("bob"), vec![set_status("tasks", "t1", "open")]).unwrap_err();
+    db.write(&worker(&test_id("bob")), vec![set_status("tasks", &test_id("t1"), "done")]).unwrap();
+    let error = db.write(&worker(&test_id("bob")), vec![set_status("tasks", &test_id("t1"), "open")]).unwrap_err();
     assert_eq!(error, WriteError::FieldDenied { collection: in_app("tasks"), field: "status".into() });
 }
 
@@ -440,13 +452,18 @@ fn a_json_value_written_back_with_other_number_text_is_unchanged() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
     let stored_meta: serde_json::Value = serde_json::from_str(r#"{"a": 1.50, "b": [1.0, 2]}"#).unwrap();
-    let p1 = insert(&[("id", text("p1")), ("owner", text("alice")), ("title", text("a")), ("meta", Value::Json(stored_meta))]);
+    let p1 = insert(&[
+        ("id", text(&test_id("p1"))),
+        ("owner", text(&test_id("alice"))),
+        ("title", text("a")),
+        ("meta", Value::Json(stored_meta)),
+    ]);
     db.write(&carol(), vec![p1]).unwrap();
     // what a JavaScript client sends back for the row that it read
     let sent_back: serde_json::Value = serde_json::from_str(r#"{"a": 1.5, "b": [1, 2.0]}"#).unwrap();
-    db.write(&alice(), vec![update("p1", &[("meta", Value::Json(sent_back))])]).unwrap();
+    db.write(&alice(), vec![update(&test_id("p1"), &[("meta", Value::Json(sent_back))])]).unwrap();
     let changed: serde_json::Value = serde_json::from_str(r#"{"a": 1.6, "b": [1, 2]}"#).unwrap();
-    assert_eq!(db.write(&alice(), vec![update("p1", &[("meta", Value::Json(changed))])]).unwrap_err(), denied("meta"));
+    assert_eq!(db.write(&alice(), vec![update(&test_id("p1"), &[("meta", Value::Json(changed))])]).unwrap_err(), denied("meta"));
     let fewer: serde_json::Value = serde_json::from_str(r#"{"a": 1.5}"#).unwrap();
-    assert_eq!(db.write(&alice(), vec![update("p1", &[("meta", Value::Json(fewer))])]).unwrap_err(), denied("meta"));
+    assert_eq!(db.write(&alice(), vec![update(&test_id("p1"), &[("meta", Value::Json(fewer))])]).unwrap_err(), denied("meta"));
 }

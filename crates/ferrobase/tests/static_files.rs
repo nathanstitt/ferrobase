@@ -11,7 +11,7 @@ use std::{
 };
 
 use common::{EXAMPLE, Server, copy_dir, example_copy, ferrobase, serve_command, start_app};
-use ferrobase_sync::test_support::Client;
+use ferrobase_sync::test_support::{Client, test_id};
 
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
 const WASM: &[u8] = b"\0asm\x01\0\0\0";
@@ -321,7 +321,7 @@ fn ones_preload_requests_get_stubs_and_the_websocket_still_works() {
     assert!(plain.status >= 400, "{}", plain.status);
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     rt.block_on(async {
-        let _alice = Client::connect(started.server.port(), "alice").await;
+        let _alice = Client::connect(started.server.port(), &test_id("alice")).await;
     });
 }
 

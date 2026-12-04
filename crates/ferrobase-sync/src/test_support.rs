@@ -10,6 +10,8 @@ use std::{
     time::Duration,
 };
 
+/// A fixed ULID for a short name: the id of a row or a user in a test.
+pub use ferrobase_data::test_id;
 use ferrobase_data::{
     Clock, CollectionName, Database, Expr, Extent, Group, HooksFactory, Op, Options, OrderTerm, PackageName, QueryError, Scalar, Schema,
     SystemClock, User, WriteError,
@@ -546,7 +548,8 @@ pub const PACKAGE: &str = "notes";
 /// a test of the `ferrobase` crate compares them.
 pub const CORE_SCHEMA: &str = r#"{"formatVersion":2,"collections":{"users":{"fields":{"role":{"type":"text","required":true,"default":"member"}},"indexes":[],"rules":{"read":{"eq":[{"field":"id"},{"user":"id"}]},"create":null,"update":null,"delete":null}}}}"#;
 
-/// The users that the test server has in `users`, as `--dev-user` gives them to the real server.
+/// The names of the users that the test server has in `users`, as `--dev-user` gives them to the real
+/// server. The id of each is [`test_id`] of its name.
 pub const USERS: [&str; 2] = ["alice", "bob"];
 
 /// Serves a new database on a free port. `schema_json` is the compiled schema of the package `notes`;
@@ -640,7 +643,7 @@ async fn start_with_options(
         .with_writer(move |conn| {
             run_statements(conn, &statements).unwrap();
             for user in USERS {
-                conn.execute("INSERT INTO users (id) VALUES (?1)", [user]).unwrap();
+                conn.execute("INSERT INTO users (id) VALUES (?1)", [test_id(user)]).unwrap();
             }
         })
         .unwrap();

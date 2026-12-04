@@ -17,7 +17,7 @@ use std::{
 
 use ferrobase_data::{
     Clock, CollectionName, Database, Delta, Direction, Expr, MAX_DELTA_ENTRIES, Nulls, Op, Options, OrderTerm, PackageName, QueryError,
-    Resume, ResumeRefusal, Row, RowId, Scalar, Schema, User, Value, Window, WindowEnd,
+    Resume, ResumeRefusal, Row, RowId, Scalar, Schema, User, Value, Window, WindowEnd, test_id,
 };
 use proptest::{
     prelude::*,
@@ -171,22 +171,37 @@ fn the_constant_is_10000() {
 fn a_delta_holds_the_changed_rows_that_match_and_deletes_for_the_changed_rows_that_do_not_and_for_tombstones() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
-    let alice = user("alice");
+    let alice = user(&test_id("alice"));
     db.write(
         &alice,
-        vec![item("a", Some("x"), "alice", false, Some(1)), item("b", Some("y"), "bob", false, None), item("c", None, "bob", false, None)],
+        vec![
+            item(&test_id("a"), Some("x"), &test_id("alice"), false, Some(1)),
+            item(&test_id("b"), Some("y"), &test_id("bob"), false, None),
+            item(&test_id("c"), None, &test_id("bob"), false, None),
+        ],
     )
     .unwrap();
     let n = db.seq().unwrap();
     // After N: a changes, b becomes private (alice cannot read it now), c is deleted, d is new, e is new and private to bob.
-    db.write(&alice, vec![set("a", &[("title", text("x2"))]), set("b", &[("private", Value::Bool(true))]), delete("c")]).unwrap();
-    db.write(&alice, vec![item("d", Some("z"), "alice", false, None), item("e", Some("hidden"), "bob", true, Some(9))]).unwrap();
+    db.write(
+        &alice,
+        vec![set(&test_id("a"), &[("title", text("x2"))]), set(&test_id("b"), &[("private", Value::Bool(true))]), delete(&test_id("c"))],
+    )
+    .unwrap();
+    db.write(
+        &alice,
+        vec![
+            item(&test_id("d"), Some("z"), &test_id("alice"), false, None),
+            item(&test_id("e"), Some("hidden"), &test_id("bob"), true, Some(9)),
+        ],
+    )
+    .unwrap();
     let delta = delta(db.query_delta(&alice, &items(), None, n).unwrap());
     assert_eq!(delta.seq, db.seq().unwrap());
-    assert_eq!(ids(&delta.rows), ["a", "d"], "the changed rows that match, in id order");
-    assert_eq!(deleted(&delta), ["b", "c", "e"], "the changed rows that do not match now, and the tombstone");
+    assert_eq!(ids(&delta.rows), [test_id("a"), test_id("d")], "the changed rows that match, in id order");
+    assert_eq!(deleted(&delta), [test_id("b"), test_id("c"), test_id("e")], "the changed rows that do not match now, and the tombstone");
     let snapshot = db.query(&alice, &items(), None).unwrap();
-    let expected: Vec<Row> = snapshot.rows.into_iter().filter(|row| ["a", "d"].contains(&id_of(row).as_str())).collect();
+    let expected: Vec<Row> = snapshot.rows.into_iter().filter(|row| [test_id("a"), test_id("d")].contains(&id_of(row))).collect();
     assert_eq!(delta.rows, expected, "each row is projected as in a snapshot");
 }
 
@@ -194,13 +209,17 @@ fn a_delta_holds_the_changed_rows_that_match_and_deletes_for_the_changed_rows_th
 fn a_row_that_the_user_cannot_read_is_a_delete_with_its_id_only_and_a_hidden_field_is_absent() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
-    let (alice, bob) = (user("alice"), user("bob"));
-    db.write(&bob, vec![item("b1", Some("public"), "bob", false, Some(42))]).unwrap();
+    let (alice, bob) = (user(&test_id("alice")), user(&test_id("bob")));
+    db.write(&bob, vec![item(&test_id("b1"), Some("public"), &test_id("bob"), false, Some(42))]).unwrap();
     let n = db.seq().unwrap();
-    db.write(&bob, vec![item("b2", Some("private"), "bob", true, Some(7)), set("b1", &[("secret", Value::Int(43))])]).unwrap();
+    db.write(
+        &bob,
+        vec![item(&test_id("b2"), Some("private"), &test_id("bob"), true, Some(7)), set(&test_id("b1"), &[("secret", Value::Int(43))])],
+    )
+    .unwrap();
     let delta = delta(db.query_delta(&alice, &items(), None, n).unwrap());
-    assert_eq!(deleted(&delta), ["b2"]);
-    assert_eq!(ids(&delta.rows), ["b1"], "a write of a hidden field sends the row again");
+    assert_eq!(deleted(&delta), [test_id("b2")]);
+    assert_eq!(ids(&delta.rows), [test_id("b1")], "a write of a hidden field sends the row again");
     assert!(!delta.rows[0].contains_key("secret"), "the hidden field is absent: {:?}", delta.rows[0]);
     let own = delta_of(&db, &bob, n);
     assert_eq!(own.rows[0]["secret"], Value::Int(43), "the owner reads it");
@@ -215,83 +234,96 @@ fn delta_of(db: &Database, who: &User, since: u64) -> Delta {
 fn a_deleted_and_made_again_id_is_in_rows_and_not_in_deletes() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
-    let alice = user("alice");
-    db.write(&alice, vec![item("x", Some("1"), "alice", false, None)]).unwrap();
+    let alice = user(&test_id("alice"));
+    db.write(&alice, vec![item(&test_id("x"), Some("1"), &test_id("alice"), false, None)]).unwrap();
     let n = db.seq().unwrap();
-    db.write(&alice, vec![delete("x")]).unwrap();
-    db.write(&alice, vec![item("x", Some("2"), "alice", false, None)]).unwrap();
+    db.write(&alice, vec![delete(&test_id("x"))]).unwrap();
+    db.write(&alice, vec![item(&test_id("x"), Some("2"), &test_id("alice"), false, None)]).unwrap();
     // And a delete then an insert of one id in one batch.
-    db.write(&alice, vec![item("y", Some("1"), "alice", false, None)]).unwrap();
+    db.write(&alice, vec![item(&test_id("y"), Some("1"), &test_id("alice"), false, None)]).unwrap();
     let m = db.seq().unwrap();
-    db.write(&alice, vec![delete("y"), item("y", Some("2"), "alice", false, None)]).unwrap();
+    db.write(&alice, vec![delete(&test_id("y")), item(&test_id("y"), Some("2"), &test_id("alice"), false, None)]).unwrap();
     let from_n = delta_of(&db, &alice, n);
-    assert_eq!(ids(&from_n.rows), ["x", "y"]);
+    assert_eq!(ids(&from_n.rows), [test_id("x"), test_id("y")]);
     assert!(from_n.deletes.is_empty(), "{:?}", from_n.deletes);
     assert_eq!(from_n.rows[0]["title"], text("2"));
     let from_m = delta_of(&db, &alice, m);
-    assert_eq!((ids(&from_m.rows), deleted(&from_m)), (vec!["y".to_string()], Vec::<String>::new()));
+    assert_eq!((ids(&from_m.rows), deleted(&from_m)), (vec![test_id("y")], Vec::<String>::new()));
 }
 
 #[test]
 fn a_filter_and_a_window_make_a_row_that_leaves_them_a_delete_and_a_row_that_enters_them_a_row() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
-    let alice = user("alice");
+    let alice = user(&test_id("alice"));
     db.write(
         &alice,
         vec![
-            item("a", Some("a"), "alice", false, None),
-            item("b", Some("b"), "alice", false, None),
-            item("d", Some("d"), "alice", false, None),
+            item(&test_id("a"), Some("a"), &test_id("alice"), false, None),
+            item(&test_id("b"), Some("b"), &test_id("alice"), false, None),
+            item(&test_id("d"), Some("d"), &test_id("alice"), false, None),
         ],
     )
     .unwrap();
     let n = db.seq().unwrap();
     // a moves out of the window (to "e"), d moves in (to "c"), b changes inside.
-    db.write(&alice, vec![set("a", &[("title", text("e"))]), set("d", &[("title", text("c"))]), set("b", &[("rank", Value::Int(1))])])
-        .unwrap();
+    db.write(
+        &alice,
+        vec![
+            set(&test_id("a"), &[("title", text("e"))]),
+            set(&test_id("d"), &[("title", text("c"))]),
+            set(&test_id("b"), &[("rank", Value::Int(1))]),
+        ],
+    )
+    .unwrap();
     let window = Window { order: vec![asc_last("title")], end: WindowEnd::Until(Scalar::Text("c".into())) };
     let windowed = delta(db.query_window_delta(&alice, &items(), None, &window, n).unwrap());
-    assert_eq!((ids(&windowed.rows), deleted(&windowed)), (vec!["b".to_string(), "d".to_string()], vec!["a".to_string()]));
+    assert_eq!((ids(&windowed.rows), deleted(&windowed)), (vec![test_id("b"), test_id("d")], vec![test_id("a")]));
     // A filter: title is not "e".
     let filter: Expr = serde_json::from_value(serde_json::json!({"ne": [{"field": "title"}, {"value": "e"}]})).unwrap();
     let filtered = delta(db.query_delta(&alice, &items(), Some(&filter), n).unwrap());
-    assert_eq!((ids(&filtered.rows), deleted(&filtered)), (vec!["b".to_string(), "d".to_string()], vec!["a".to_string()]));
+    assert_eq!((ids(&filtered.rows), deleted(&filtered)), (vec![test_id("b"), test_id("d")], vec![test_id("a")]));
     // An open window is the filter alone.
     let open = Window { order: vec![asc_last("title")], end: WindowEnd::Open };
     let all = delta(db.query_window_delta(&alice, &items(), None, &open, n).unwrap());
-    assert_eq!((ids(&all.rows), deleted(&all)), (vec!["a".to_string(), "b".to_string(), "d".to_string()], Vec::<String>::new()));
+    assert_eq!((ids(&all.rows), deleted(&all)), (vec![test_id("a"), test_id("b"), test_id("d")], Vec::<String>::new()));
 }
 
 #[test]
 fn a_window_on_a_bool_first_term_takes_a_delta_with_its_range() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
-    let alice = user("alice");
-    db.write(&alice, vec![item("a", None, "alice", false, None), item("b", None, "alice", true, None)]).unwrap();
+    let alice = user(&test_id("alice"));
+    db.write(
+        &alice,
+        vec![item(&test_id("a"), None, &test_id("alice"), false, None), item(&test_id("b"), None, &test_id("alice"), true, None)],
+    )
+    .unwrap();
     let n = db.seq().unwrap();
-    db.write(&alice, vec![set("a", &[("private", Value::Bool(true))]), set("b", &[("private", Value::Bool(false))])]).unwrap();
+    db.write(&alice, vec![set(&test_id("a"), &[("private", Value::Bool(true))]), set(&test_id("b"), &[("private", Value::Bool(false))])])
+        .unwrap();
     let window = Window { order: vec![asc_last("private")], end: WindowEnd::Until(Scalar::Bool(false)) };
     let windowed = delta(db.query_window_delta(&alice, &items(), None, &window, n).unwrap());
-    assert_eq!((ids(&windowed.rows), deleted(&windowed)), (vec!["b".to_string()], vec!["a".to_string()]));
+    assert_eq!((ids(&windowed.rows), deleted(&windowed)), (vec![test_id("b")], vec![test_id("a")]));
 }
 
 #[test]
 fn a_collection_without_a_read_rule_gives_only_deletes() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
-    let alice = user("alice");
-    db.write(&alice, vec![Op::Insert { collection: name("closed"), row: [("id".to_string(), text("k"))].into_iter().collect() }]).unwrap();
+    let alice = user(&test_id("alice"));
+    db.write(&alice, vec![Op::Insert { collection: name("closed"), row: [("id".to_string(), text(&test_id("k")))].into_iter().collect() }])
+        .unwrap();
     let delta = delta(db.query_delta(&alice, &name("closed"), None, 0).unwrap());
-    assert_eq!((delta.rows.len(), deleted(&delta)), (0, vec!["k".to_string()]));
+    assert_eq!((delta.rows.len(), deleted(&delta)), (0, vec![test_id("k")]));
 }
 
 #[test]
 fn a_since_equal_to_the_current_number_gives_an_empty_delta_at_that_number() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
-    let alice = user("alice");
-    db.write(&alice, vec![item("a", None, "alice", false, None), delete("a")]).unwrap();
+    let alice = user(&test_id("alice"));
+    db.write(&alice, vec![item(&test_id("a"), None, &test_id("alice"), false, None), delete(&test_id("a"))]).unwrap();
     let delta = delta_of(&db, &alice, 1);
     assert_eq!((delta.rows.len(), delta.deletes.len(), delta.seq), (0, 0, 1));
 }
@@ -300,7 +332,7 @@ fn a_since_equal_to_the_current_number_gives_an_empty_delta_at_that_number() {
 fn a_filter_or_a_window_that_the_checks_refuse_is_an_error_and_not_a_refusal() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
-    let alice = user("alice");
+    let alice = user(&test_id("alice"));
     let bad: Expr = serde_json::from_value(serde_json::json!({"eq": [{"field": "nope"}, {"value": 1}]})).unwrap();
     assert!(matches!(db.query_delta(&alice, &items(), Some(&bad), 0), Err(QueryError::InvalidExpression(_))));
     let wrong = Window { order: vec![asc_last("title")], end: WindowEnd::Until(Scalar::Int(3)) };
@@ -316,9 +348,13 @@ const DAY_MS: i64 = 24 * 3600 * 1000;
 fn a_since_below_the_horizon_after_a_trim_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let (db, time) = open_clocked(dir.path(), 10 * DAY_MS);
-    let alice = user("alice");
-    db.write(&alice, vec![item("a", None, "alice", false, None), item("b", None, "alice", false, None)]).unwrap();
-    db.write(&alice, vec![delete("a")]).unwrap(); // seq 2: a tombstone at day 10
+    let alice = user(&test_id("alice"));
+    db.write(
+        &alice,
+        vec![item(&test_id("a"), None, &test_id("alice"), false, None), item(&test_id("b"), None, &test_id("alice"), false, None)],
+    )
+    .unwrap();
+    db.write(&alice, vec![delete(&test_id("a"))]).unwrap(); // seq 2: a tombstone at day 10
     time.store(20 * DAY_MS, Ordering::SeqCst);
     assert_eq!(db.trim_now().unwrap().horizon, 2);
     assert_eq!(db.query_delta(&alice, &items(), None, 1).unwrap(), Resume::Refused(ResumeRefusal::BelowHorizon));
@@ -331,8 +367,8 @@ fn a_since_below_the_horizon_after_a_trim_is_refused() {
 fn a_since_above_the_current_number_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
-    let alice = user("alice");
-    db.write(&alice, vec![item("a", None, "alice", false, None)]).unwrap();
+    let alice = user(&test_id("alice"));
+    db.write(&alice, vec![item(&test_id("a"), None, &test_id("alice"), false, None)]).unwrap();
     assert_eq!(db.query_delta(&alice, &items(), None, 2).unwrap(), Resume::Refused(ResumeRefusal::AboveSeq));
     assert_eq!(db.query_delta(&alice, &items(), None, u64::MAX).unwrap(), Resume::Refused(ResumeRefusal::AboveSeq));
     assert!(matches!(db.query_delta(&alice, &items(), None, 1).unwrap(), Resume::Delta(_)));
@@ -342,23 +378,26 @@ fn a_since_above_the_current_number_is_refused() {
 fn a_collection_whose_read_rule_has_exists_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
-    assert_eq!(db.query_delta(&user("alice"), &name("deps"), None, 0).unwrap(), Resume::Refused(ResumeRefusal::Dependent));
+    assert_eq!(db.query_delta(&user(&test_id("alice")), &name("deps"), None, 0).unwrap(), Resume::Refused(ResumeRefusal::Dependent));
     let window = Window { order: vec![asc_last("item")], end: WindowEnd::Open };
-    assert_eq!(db.query_window_delta(&user("alice"), &name("deps"), None, &window, 0).unwrap(), Resume::Refused(ResumeRefusal::Dependent));
+    assert_eq!(
+        db.query_window_delta(&user(&test_id("alice")), &name("deps"), None, &window, 0).unwrap(),
+        Resume::Refused(ResumeRefusal::Dependent)
+    );
 }
 
 fn many(from: usize, count: usize) -> Vec<Op> {
-    (from..from + count).map(|i| item(&format!("m{i:05}"), None, "alice", false, None)).collect()
+    (from..from + count).map(|i| item(&test_id(&format!("m{i:05}")), None, &test_id("alice"), false, None)).collect()
 }
 
 #[test]
 fn a_delta_of_more_than_10000_entries_is_refused_and_10000_is_not() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
-    let alice = user("alice");
+    let alice = user(&test_id("alice"));
     db.write(&alice, many(0, MAX_DELTA_ENTRIES)).unwrap(); // seq 1
     assert_eq!(delta_of(&db, &alice, 0).rows.len(), MAX_DELTA_ENTRIES);
-    db.write(&alice, vec![delete("m00000")]).unwrap(); // seq 2: 9 999 rows and 1 tombstone
+    db.write(&alice, vec![delete(&test_id("m00000"))]).unwrap(); // seq 2: 9 999 rows and 1 tombstone
     let full = delta_of(&db, &alice, 0);
     assert_eq!((full.rows.len(), full.deletes.len()), (MAX_DELTA_ENTRIES - 1, 1));
     db.write(&alice, many(MAX_DELTA_ENTRIES, 1)).unwrap(); // seq 3: 10 000 rows and 1 tombstone
@@ -366,17 +405,17 @@ fn a_delta_of_more_than_10000_entries_is_refused_and_10000_is_not() {
     let recent = delta_of(&db, &alice, 1);
     assert_eq!((recent.rows.len(), recent.deletes.len()), (1, 1));
     // Tombstones alone: 10 001 of them.
-    db.write(&alice, (1..MAX_DELTA_ENTRIES + 1).map(|i| delete(&format!("m{i:05}"))).collect()).unwrap(); // seq 4
+    db.write(&alice, (1..MAX_DELTA_ENTRIES + 1).map(|i| delete(&test_id(&format!("m{i:05}")))).collect()).unwrap(); // seq 4
     assert_eq!(
         db.query_delta(&alice, &items(), None, 3).unwrap(),
         Resume::Delta(Delta { rows: Vec::new(), deletes: deletes_of(1, MAX_DELTA_ENTRIES), seq: 4 })
     );
-    db.write(&alice, vec![item("z", None, "alice", false, None), delete("z")]).unwrap(); // seq 5: one more tombstone
+    db.write(&alice, vec![item(&test_id("z"), None, &test_id("alice"), false, None), delete(&test_id("z"))]).unwrap(); // seq 5: one more tombstone
     assert_eq!(db.query_delta(&alice, &items(), None, 3).unwrap(), Resume::Refused(ResumeRefusal::TooLarge));
 }
 
 fn deletes_of(from: usize, count: usize) -> Vec<RowId> {
-    (from..from + count).map(|i| RowId::from(format!("m{i:05}").as_str())).collect()
+    (from..from + count).map(|i| RowId::from(test_id(&format!("m{i:05}")))).collect()
 }
 
 // ---- One read transaction ----
@@ -387,15 +426,15 @@ fn deletes_of(from: usize, count: usize) -> Vec<RowId> {
 fn the_rows_the_deletes_and_the_seq_of_a_delta_come_from_one_read_transaction_while_a_writer_commits() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
-    let alice = user("alice");
-    let key = |k: u64| format!("n{k:05}");
+    let alice = user(&test_id("alice"));
+    let key = |k: u64| test_id(&format!("n{k:05}"));
     let stop = AtomicBool::new(false);
     std::thread::scope(|scope| {
         let writer = scope.spawn(|| {
             let mut k = 0;
             while !stop.load(Ordering::Relaxed) && k < 3_000 {
                 k += 1;
-                let mut ops = vec![item(&key(k), Some(&k.to_string()), "alice", false, None)];
+                let mut ops = vec![item(&key(k), Some(&k.to_string()), &test_id("alice"), false, None)];
                 if k > 1 {
                     ops.push(delete(&key(k - 1)));
                 }
@@ -428,6 +467,7 @@ fn the_rows_the_deletes_and_the_seq_of_a_delta_come_from_one_read_transaction_wh
 // ---- The property ----
 
 const TITLES: [&str; 4] = ["a", "b", "c", "d"];
+/// The names of the owners; their ids are `test_id` of the names.
 const OWNERS: [&str; 2] = ["alice", "bob"];
 const IDS: usize = 8;
 
@@ -456,13 +496,15 @@ fn change() -> impl Strategy<Value = Change> {
 }
 
 fn op(change: &Change) -> Op {
-    let id = |id: &usize| format!("p{id}");
+    let id = |id: &usize| test_id(&format!("p{id}"));
     let title = |title: &Option<usize>| title.map_or(Value::Null, |t| text(TITLES[t]));
     match change {
-        Change::Insert { id: i, title: t, owner, private, secret } => item(&id(i), t.map(|t| TITLES[t]), OWNERS[*owner], *private, *secret),
+        Change::Insert { id: i, title: t, owner, private, secret } => {
+            item(&id(i), t.map(|t| TITLES[t]), &test_id(OWNERS[*owner]), *private, *secret)
+        }
         Change::Title { id: i, title: t } => set(&id(i), &[("title", title(t))]),
         Change::Private { id: i, private } => set(&id(i), &[("private", Value::Bool(*private))]),
-        Change::Owner { id: i, owner } => set(&id(i), &[("owner", text(OWNERS[*owner]))]),
+        Change::Owner { id: i, owner } => set(&id(i), &[("owner", text(&test_id(OWNERS[*owner])))]),
         Change::Secret { id: i, secret } => set(&id(i), &[("secret", secret.map_or(Value::Null, Value::Int))]),
         Change::Delete { id: i } => delete(&id(i)),
     }
@@ -540,12 +582,12 @@ fn resume(db: &Database, who: &User, subscription: &Subscription, since: u64) ->
 fn run(case: &Case) -> Result<(), TestCaseError> {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
-    let writer = user("alice");
+    let writer = user(&test_id("alice"));
     for batch in &case.before {
         // A batch that fails (an update of a missing row, an insert of a held id) changes nothing.
         let _ = db.write(&writer, batch.iter().map(op).collect());
     }
-    let users = [user("alice"), user("bob")];
+    let users = [user(&test_id("alice")), user(&test_id("bob"))];
     let mut held = Vec::new();
     for who in &users {
         for subscription in &case.subscriptions {
@@ -632,20 +674,20 @@ fn every_bound_value_of_the_delta_statement_is_in_its_place() {
     let db = Database::open(&dir.path().join("data"), shelf_schema(), Options::default()).unwrap();
     let ddl = support::ddl(&shelf_schema());
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
-    let editor = User { id: "eve".into(), role: "editor".into() };
+    let editor = User { id: test_id("eve").into(), role: "editor".into() };
     // Three commits before `since` (seq 1 to 3): they must not be in the delta.
-    for id in ["old1", "old2", "old3"] {
-        db.write(&editor, vec![shelf_row(id, "north", "book", 10, "vellum")]).unwrap();
+    for name in ["old1", "old2", "old3"] {
+        db.write(&editor, vec![shelf_row(&test_id(name), "north", "book", 10, "vellum")]).unwrap();
     }
     let since = db.seq().unwrap();
     assert_eq!(since, 3);
     let rows = [
-        shelf_row("a", "north", "book", 10, "vellum"), // matches everything
-        shelf_row("b", "south", "book", 10, "vellum"), // the row rule fails
-        shelf_row("c", "north", "map", 10, "vellum"),  // the filter's first part fails
-        shelf_row("d", "north", "book", 50, "vellum"), // the window's range fails
-        shelf_row("e", "north", "book", 10, "paper"),  // the filter's second part (on the field with a read rule) fails
-        shelf_row("f", "north", "book", 20, "vellum"), // matches everything
+        shelf_row(&test_id("a"), "north", "book", 10, "vellum"), // matches everything
+        shelf_row(&test_id("b"), "south", "book", 10, "vellum"), // the row rule fails
+        shelf_row(&test_id("c"), "north", "map", 10, "vellum"),  // the filter's first part fails
+        shelf_row(&test_id("d"), "north", "book", 50, "vellum"), // the window's range fails
+        shelf_row(&test_id("e"), "north", "book", 10, "paper"),  // the filter's second part (on the field with a read rule) fails
+        shelf_row(&test_id("f"), "north", "book", 20, "vellum"), // matches everything
     ];
     for row in rows {
         db.write(&editor, vec![row]).unwrap();
@@ -658,22 +700,22 @@ fn every_bound_value_of_the_delta_statement_is_in_its_place() {
     let window = Window { order: vec![asc_last("rank")], end: WindowEnd::Until(Scalar::Int(30)) };
     let collection = name("shelf");
     let windowed = delta(db.query_window_delta(&editor, &collection, Some(&filter), &window, since).unwrap());
-    assert_eq!(ids(&windowed.rows), ["a", "f"]);
-    assert_eq!(deleted(&windowed), ["b", "c", "d", "e"]);
+    assert_eq!(ids(&windowed.rows), [test_id("a"), test_id("f")]);
+    assert_eq!(deleted(&windowed), [test_id("b"), test_id("c"), test_id("d"), test_id("e")]);
     assert_eq!(windowed.rows[0]["note"], text("vellum"), "the editor reads the note");
     // Without the window: the range no longer cuts `d`. Without the filter: `c` and `e` come back.
     let unwindowed = delta(db.query_delta(&editor, &collection, Some(&filter), since).unwrap());
     assert_eq!(
         (ids(&unwindowed.rows), deleted(&unwindowed)),
-        (vec!["a".into(), "d".into(), "f".into()], vec!["b".into(), "c".into(), "e".into()])
+        (vec![test_id("a"), test_id("d"), test_id("f")], vec![test_id("b"), test_id("c"), test_id("e")])
     );
     let unfiltered = delta(db.query_window_delta(&editor, &collection, None, &window, since).unwrap());
     assert_eq!(
         (ids(&unfiltered.rows), deleted(&unfiltered)),
-        (vec!["a".into(), "c".into(), "e".into(), "f".into()], vec!["b".into(), "d".into()])
+        (vec![test_id("a"), test_id("c"), test_id("e"), test_id("f")], vec![test_id("b"), test_id("d")])
     );
     // Another role cannot read the note: a filter that names it is refused, not answered.
-    let reader = User { id: "ray".into(), role: "reader".into() };
+    let reader = User { id: test_id("ray").into(), role: "reader".into() };
     assert!(matches!(db.query_window_delta(&reader, &collection, Some(&filter), &window, since), Err(QueryError::InvalidExpression(_))));
 }
 
@@ -714,35 +756,35 @@ fn a_delete_that_cascades_gives_tombstones_and_a_set_null_gives_changed_rows() {
     let db = Database::open(&dir.path().join("data"), family_schema(), Options::default()).unwrap();
     let ddl = support::ddl(&family_schema());
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
-    let alice = user("alice");
+    let alice = user(&test_id("alice"));
     db.write(
         &alice,
         vec![
-            family_op("parents", "p", &[]),
-            family_op("parents", "q", &[]),
-            family_op("kids", "k1", &[("parent", text("p"))]),
-            family_op("kids", "k2", &[("parent", text("p"))]),
-            family_op("kids", "k3", &[("parent", text("q"))]),
-            family_op("links", "l1", &[("parent", text("p"))]),
-            family_op("links", "l2", &[("parent", text("q"))]),
+            family_op("parents", &test_id("p"), &[]),
+            family_op("parents", &test_id("q"), &[]),
+            family_op("kids", &test_id("k1"), &[("parent", text(&test_id("p")))]),
+            family_op("kids", &test_id("k2"), &[("parent", text(&test_id("p")))]),
+            family_op("kids", &test_id("k3"), &[("parent", text(&test_id("q")))]),
+            family_op("links", &test_id("l1"), &[("parent", text(&test_id("p")))]),
+            family_op("links", &test_id("l2"), &[("parent", text(&test_id("q")))]),
         ],
     )
     .unwrap();
     let n = db.seq().unwrap();
-    db.write(&alice, vec![Op::Delete { collection: name("parents"), id: "p".into() }]).unwrap();
+    db.write(&alice, vec![Op::Delete { collection: name("parents"), id: test_id("p").into() }]).unwrap();
     let of = |collection: &str| delta(db.query_delta(&alice, &name(collection), None, n).unwrap());
     let kids = of("kids");
     assert_eq!(
         (ids(&kids.rows), deleted(&kids)),
-        (Vec::<String>::new(), vec!["k1".to_string(), "k2".to_string()]),
+        (Vec::<String>::new(), vec![test_id("k1"), test_id("k2")]),
         "the cascade gives tombstones"
     );
     let links = of("links");
-    assert_eq!(ids(&links.rows), ["l1"], "the set-null row is a changed row");
+    assert_eq!(ids(&links.rows), [test_id("l1")], "the set-null row is a changed row");
     assert_eq!(links.rows[0]["parent"], Value::Null);
     assert!(links.deletes.is_empty(), "{:?}", links.deletes);
     let parents = of("parents");
-    assert_eq!((ids(&parents.rows), deleted(&parents)), (Vec::<String>::new(), vec!["p".to_string()]));
+    assert_eq!((ids(&parents.rows), deleted(&parents)), (Vec::<String>::new(), vec![test_id("p")]));
     // The rows of the other parent did not change.
-    assert!(!ids(&of("kids").rows).contains(&"k3".to_string()));
+    assert!(!ids(&of("kids").rows).contains(&test_id("k3")));
 }

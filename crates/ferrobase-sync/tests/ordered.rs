@@ -7,7 +7,7 @@ use std::time::Duration;
 use ferrobase_data::{Hooks, HooksFactory, MAX_SNAPSHOT_ROWS, NoHooks, User};
 use ferrobase_sync::{
     server::MAX_CONNECTION_ROWS,
-    test_support::{Client, TestServer, start},
+    test_support::{Client, TestServer, start, test_id},
 };
 use proptest::{
     prelude::*,
@@ -95,12 +95,12 @@ fn user(id: &str) -> User {
 }
 
 fn alice() -> User {
-    user("alice")
+    user(&test_id("alice"))
 }
 
 /// A public note of alice's with a title and a rank.
 fn note(id: &str, title: Value, rank: i64) -> Value {
-    json!({"op": "insert", "collection": NOTES, "row": {"id": id, "title": title, "rank": rank, "owner": "alice", "private": false}})
+    json!({"op": "insert", "collection": NOTES, "row": {"id": id, "title": title, "rank": rank, "owner": test_id("alice"), "private": false}})
 }
 
 fn task(id: &str, project: &str, title: &str) -> Value {
@@ -152,7 +152,7 @@ fn row(server: &TestServer, who: &User, address: &str, id: &str) -> Value {
     server.rows_of(who, address, &Value::Null).unwrap().remove(id).unwrap_or_else(|| panic!("{who:?} cannot read {id}"))
 }
 
-fn rows(server: &TestServer, who: &User, address: &str, ids: &[&str]) -> Value {
+fn rows(server: &TestServer, who: &User, address: &str, ids: &[String]) -> Value {
     Value::Array(ids.iter().map(|id| row(server, who, address, id)).collect())
 }
 
@@ -180,42 +180,42 @@ async fn a_window_of_limit_3_follows_inserts_moves_updates_deletes_and_ties_and_
     write(
         &server,
         json!([
-            note("n1", json!("a"), 1),
-            note("n2", json!("b"), 2),
-            note("n3", json!("c"), 3),
-            note("n4", json!("d"), 4),
-            note("n5", json!("e"), 5)
+            note(&test_id("n1"), json!("a"), 1),
+            note(&test_id("n2"), json!("b"), 2),
+            note(&test_id("n3"), json!("c"), 3),
+            note(&test_id("n4"), json!("d"), 4),
+            note(&test_id("n5"), json!("e"), 5)
         ]),
     );
-    let mut client = Client::connect(server.port, "alice").await;
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
     let snapshot = sub(&mut client, "w", NOTES, json!({"orderBy": asc_last("title"), "limit": 3})).await;
     assert_eq!(
         snapshot,
-        json!({"t": "snapshot", "sub": "w", "rows": rows(&server, &alice(), NOTES, &["n1", "n2", "n3"]), "seq": 1, "until": {"value": "c"}})
+        json!({"t": "snapshot", "sub": "w", "rows": rows(&server, &alice(), NOTES, &[test_id("n1"), test_id("n2"), test_id("n3")]), "seq": 1, "until": {"value": "c"}})
     );
     let a = alice();
     // An insert before the end.
-    let seq = write(&server, json!([note("n6", json!("bb"), 6)]));
-    assert_eq!(changes_until_commit(&mut client, seq).await, [insert(&server, &a, NOTES, "w", seq, "n6")]);
+    let seq = write(&server, json!([note(&test_id("n6"), json!("bb"), 6)]));
+    assert_eq!(changes_until_commit(&mut client, seq).await, [insert(&server, &a, NOTES, "w", seq, &test_id("n6"))]);
     // An insert after the end, and one with a null title (nulls last): nothing.
-    let seq = write(&server, json!([note("n7", json!("z"), 7), note("n8", Value::Null, 8)]));
+    let seq = write(&server, json!([note(&test_id("n7"), json!("z"), 7), note(&test_id("n8"), Value::Null, 8)]));
     assert_eq!(changes_until_commit(&mut client, seq).await, Vec::<Value>::new());
     // A move into the window, and a move out of it.
-    let seq = write(&server, update(NOTES, "n4", json!({"title": "a2"})));
-    assert_eq!(changes_until_commit(&mut client, seq).await, [insert(&server, &a, NOTES, "w", seq, "n4")]);
-    let seq = write(&server, update(NOTES, "n1", json!({"title": "x"})));
-    assert_eq!(changes_until_commit(&mut client, seq).await, [deleted("w", seq, "n1")]);
+    let seq = write(&server, update(NOTES, &test_id("n4"), json!({"title": "a2"})));
+    assert_eq!(changes_until_commit(&mut client, seq).await, [insert(&server, &a, NOTES, "w", seq, &test_id("n4"))]);
+    let seq = write(&server, update(NOTES, &test_id("n1"), json!({"title": "x"})));
+    assert_eq!(changes_until_commit(&mut client, seq).await, [deleted("w", seq, &test_id("n1"))]);
     // An update inside, and one of a row outside.
-    let seq = write(&server, update(NOTES, "n2", json!({"rank": 20})));
-    assert_eq!(changes_until_commit(&mut client, seq).await, [changed(&server, &a, NOTES, "w", seq, "n2")]);
-    let seq = write(&server, update(NOTES, "n5", json!({"rank": 50})));
+    let seq = write(&server, update(NOTES, &test_id("n2"), json!({"rank": 20})));
+    assert_eq!(changes_until_commit(&mut client, seq).await, [changed(&server, &a, NOTES, "w", seq, &test_id("n2"))]);
+    let seq = write(&server, update(NOTES, &test_id("n5"), json!({"rank": 50})));
     assert_eq!(changes_until_commit(&mut client, seq).await, Vec::<Value>::new());
     // A delete inside: a delete, and no fill row.
-    let seq = write(&server, delete(NOTES, "n3"));
-    assert_eq!(changes_until_commit(&mut client, seq).await, [deleted("w", seq, "n3")]);
+    let seq = write(&server, delete(NOTES, &test_id("n3")));
+    assert_eq!(changes_until_commit(&mut client, seq).await, [deleted("w", seq, &test_id("n3"))]);
     // An insert of a tie of the end value.
-    let seq = write(&server, json!([note("n9", json!("c"), 9)]));
-    assert_eq!(changes_until_commit(&mut client, seq).await, [insert(&server, &a, NOTES, "w", seq, "n9")]);
+    let seq = write(&server, json!([note(&test_id("n9"), json!("c"), 9)]));
+    assert_eq!(changes_until_commit(&mut client, seq).await, [insert(&server, &a, NOTES, "w", seq, &test_id("n9"))]);
     // The window is the range up to "c": it grew past its limit.
     let expected = server.window_rows_of(&a, NOTES, &Value::Null, &asc_last("title"), Some(&json!("c"))).unwrap();
     assert_eq!(expected.len(), 4);
@@ -224,87 +224,109 @@ async fn a_window_of_limit_3_follows_inserts_moves_updates_deletes_and_ties_and_
 #[tokio::test]
 async fn a_row_leaves_the_window_when_it_stops_matching_the_filter_or_the_read_rule() {
     let server = serve().await;
-    write(&server, json!([note("n1", json!("a"), 1), note("n2", json!("b"), 2), note("n3", json!("c"), 3)]));
-    let bob = user("bob");
-    let mut client = Client::connect(server.port, "bob").await;
+    write(&server, json!([note(&test_id("n1"), json!("a"), 1), note(&test_id("n2"), json!("b"), 2), note(&test_id("n3"), json!("c"), 3)]));
+    let bob = user(&test_id("bob"));
+    let mut client = Client::connect(server.port, &test_id("bob")).await;
     let filter = json!({"ne": [{"field": "rank"}, {"value": 99}]});
     let snapshot = sub(&mut client, "w", NOTES, json!({"where": filter, "orderBy": asc_last("title"), "limit": 2})).await;
     assert_eq!(
         snapshot,
-        json!({"t": "snapshot", "sub": "w", "rows": rows(&server, &bob, NOTES, &["n1", "n2"]), "seq": 1, "until": {"value": "b"}})
+        json!({"t": "snapshot", "sub": "w", "rows": rows(&server, &bob, NOTES, &[test_id("n1"), test_id("n2")]), "seq": 1, "until": {"value": "b"}})
     );
-    let seq = write(&server, update(NOTES, "n2", json!({"private": true})));
-    assert_eq!(changes_until_commit(&mut client, seq).await, [deleted("w", seq, "n2")], "the read rule");
-    let seq = write(&server, update(NOTES, "n2", json!({"private": false})));
-    assert_eq!(changes_until_commit(&mut client, seq).await, [insert(&server, &bob, NOTES, "w", seq, "n2")]);
-    let seq = write(&server, update(NOTES, "n1", json!({"rank": 99})));
-    assert_eq!(changes_until_commit(&mut client, seq).await, [deleted("w", seq, "n1")], "the filter");
+    let seq = write(&server, update(NOTES, &test_id("n2"), json!({"private": true})));
+    assert_eq!(changes_until_commit(&mut client, seq).await, [deleted("w", seq, &test_id("n2"))], "the read rule");
+    let seq = write(&server, update(NOTES, &test_id("n2"), json!({"private": false})));
+    assert_eq!(changes_until_commit(&mut client, seq).await, [insert(&server, &bob, NOTES, "w", seq, &test_id("n2"))]);
+    let seq = write(&server, update(NOTES, &test_id("n1"), json!({"rank": 99})));
+    assert_eq!(changes_until_commit(&mut client, seq).await, [deleted("w", seq, &test_id("n1"))], "the filter");
 }
 
 #[tokio::test]
 async fn a_window_with_fewer_rows_than_its_limit_has_no_until_and_takes_every_later_row() {
     let server = serve().await;
-    write(&server, json!([note("n1", json!("a"), 1), note("n2", json!("b"), 2)]));
-    let mut client = Client::connect(server.port, "alice").await;
+    write(&server, json!([note(&test_id("n1"), json!("a"), 1), note(&test_id("n2"), json!("b"), 2)]));
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
     let snapshot = sub(&mut client, "w", NOTES, json!({"orderBy": asc_last("title"), "limit": 3})).await;
-    assert_eq!(snapshot, json!({"t": "snapshot", "sub": "w", "rows": rows(&server, &alice(), NOTES, &["n1", "n2"]), "seq": 1}));
-    for (id, title) in [("n3", json!("zzz")), ("n4", Value::Null), ("n5", json!("0"))] {
-        let seq = write(&server, json!([note(id, title, 0)]));
-        assert_eq!(changes_until_commit(&mut client, seq).await, [insert(&server, &alice(), NOTES, "w", seq, id)]);
+    assert_eq!(
+        snapshot,
+        json!({"t": "snapshot", "sub": "w", "rows": rows(&server, &alice(), NOTES, &[test_id("n1"), test_id("n2")]), "seq": 1})
+    );
+    for (id, title) in [(test_id("n3"), json!("zzz")), (test_id("n4"), Value::Null), (test_id("n5"), json!("0"))] {
+        let seq = write(&server, json!([note(&id, title, 0)]));
+        assert_eq!(changes_until_commit(&mut client, seq).await, [insert(&server, &alice(), NOTES, "w", seq, &id)]);
     }
 }
 
 #[tokio::test]
 async fn an_until_given_gives_the_window_of_the_limit_that_made_it() {
     let server = serve().await;
-    write(&server, json!([note("n1", json!("a"), 1), note("n2", json!("b"), 2), note("n3", json!("c"), 3), note("n4", json!("d"), 4)]));
-    let mut client = Client::connect(server.port, "alice").await;
+    write(
+        &server,
+        json!([
+            note(&test_id("n1"), json!("a"), 1),
+            note(&test_id("n2"), json!("b"), 2),
+            note(&test_id("n3"), json!("c"), 3),
+            note(&test_id("n4"), json!("d"), 4)
+        ]),
+    );
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
     let order = json!([{"field": "rank", "direction": "desc", "nulls": "first"}]);
     let by_limit = sub(&mut client, "l", NOTES, json!({"orderBy": order, "limit": 2})).await;
     assert_eq!(
         by_limit,
-        json!({"t": "snapshot", "sub": "l", "rows": rows(&server, &alice(), NOTES, &["n4", "n3"]), "seq": 1, "until": {"value": 3}})
+        json!({"t": "snapshot", "sub": "l", "rows": rows(&server, &alice(), NOTES, &[test_id("n4"), test_id("n3")]), "seq": 1, "until": {"value": 3}})
     );
     let by_until = sub(&mut client, "u", NOTES, json!({"orderBy": order, "until": {"value": 3}})).await;
     assert_eq!(by_until, json!({"t": "snapshot", "sub": "u", "rows": by_limit["rows"], "seq": 1, "until": {"value": 3}}));
     // A null rank sorts first in this order: it enters both windows; a rank below the end enters none.
-    let seq = write(&server, json!([note("n5", json!("e"), 0)]));
+    let seq = write(&server, json!([note(&test_id("n5"), json!("e"), 0)]));
     assert_eq!(changes_until_commit(&mut client, seq).await, Vec::<Value>::new());
-    let seq = write(&server, update(NOTES, "n5", json!({"rank": null})));
+    let seq = write(&server, update(NOTES, &test_id("n5"), json!({"rank": null})));
     let mut frames = changes_until_commit(&mut client, seq).await;
     frames.sort_by_key(|frame| frame["sub"].as_str().map(str::to_string));
-    assert_eq!(frames, [insert(&server, &alice(), NOTES, "l", seq, "n5"), insert(&server, &alice(), NOTES, "u", seq, "n5")]);
+    assert_eq!(
+        frames,
+        [insert(&server, &alice(), NOTES, "l", seq, &test_id("n5")), insert(&server, &alice(), NOTES, "u", seq, &test_id("n5"))]
+    );
 }
 
 #[tokio::test]
 async fn a_window_on_a_bool_first_term_follows_commits_in_memory() {
     let server = serve().await;
-    let flagged = |id: &str, done: Value| json!({"op": "insert", "collection": NOTES, "row": {"id": id, "done": done, "owner": "alice", "private": false}});
+    let flagged = |id: &str, done: Value| json!({"op": "insert", "collection": NOTES, "row": {"id": id, "done": done, "owner": test_id("alice"), "private": false}});
     write(
         &server,
-        json!([flagged("n1", json!(false)), flagged("n2", json!(true)), flagged("n3", Value::Null), flagged("n4", json!(false))]),
+        json!([
+            flagged(&test_id("n1"), json!(false)),
+            flagged(&test_id("n2"), json!(true)),
+            flagged(&test_id("n3"), Value::Null),
+            flagged(&test_id("n4"), json!(false))
+        ]),
     );
-    let mut client = Client::connect(server.port, "alice").await;
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
     let snapshot = sub(&mut client, "w", NOTES, json!({"orderBy": asc_last("done"), "limit": 1})).await;
     assert_eq!(
         snapshot,
-        json!({"t": "snapshot", "sub": "w", "rows": rows(&server, &alice(), NOTES, &["n1", "n4"]), "seq": 1, "until": {"value": false}})
+        json!({"t": "snapshot", "sub": "w", "rows": rows(&server, &alice(), NOTES, &[test_id("n1"), test_id("n4")]), "seq": 1, "until": {"value": false}})
     );
-    let seq = write(&server, update(NOTES, "n2", json!({"done": false})));
-    assert_eq!(changes_until_commit(&mut client, seq).await, [insert(&server, &alice(), NOTES, "w", seq, "n2")]);
-    let seq = write(&server, update(NOTES, "n1", json!({"done": null})));
-    assert_eq!(changes_until_commit(&mut client, seq).await, [deleted("w", seq, "n1")]);
+    let seq = write(&server, update(NOTES, &test_id("n2"), json!({"done": false})));
+    assert_eq!(changes_until_commit(&mut client, seq).await, [insert(&server, &alice(), NOTES, "w", seq, &test_id("n2"))]);
+    let seq = write(&server, update(NOTES, &test_id("n1"), json!({"done": null})));
+    assert_eq!(changes_until_commit(&mut client, seq).await, [deleted("w", seq, &test_id("n1"))]);
 }
 
 #[tokio::test]
 async fn a_sub_with_no_order_works_as_before_and_its_snapshot_has_no_until() {
     let server = serve().await;
-    write(&server, json!([note("n2", json!("a"), 1), note("n1", json!("b"), 2)]));
-    let mut client = Client::connect(server.port, "alice").await;
+    write(&server, json!([note(&test_id("n2"), json!("a"), 1), note(&test_id("n1"), json!("b"), 2)]));
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
     let snapshot = sub(&mut client, "s", NOTES, json!({})).await;
-    assert_eq!(snapshot, json!({"t": "snapshot", "sub": "s", "rows": rows(&server, &alice(), NOTES, &["n1", "n2"]), "seq": 1}));
-    let seq = write(&server, json!([note("n3", json!("z"), 3)]));
-    assert_eq!(changes_until_commit(&mut client, seq).await, [insert(&server, &alice(), NOTES, "s", seq, "n3")]);
+    assert_eq!(
+        snapshot,
+        json!({"t": "snapshot", "sub": "s", "rows": rows(&server, &alice(), NOTES, &[test_id("n1"), test_id("n2")]), "seq": 1})
+    );
+    let seq = write(&server, json!([note(&test_id("n3"), json!("z"), 3)]));
+    assert_eq!(changes_until_commit(&mut client, seq).await, [insert(&server, &alice(), NOTES, "s", seq, &test_id("n3"))]);
 }
 
 // ---- Hidden fields ----
@@ -313,34 +335,51 @@ async fn a_sub_with_no_order_works_as_before_and_its_snapshot_has_no_until() {
 async fn a_hidden_field_sorts_as_null_for_one_user_and_by_value_for_another() {
     let server = serve().await;
     let secret = |id: &str, owner: &str, value: i64| json!({"op": "insert", "collection": NOTES, "row": {"id": id, "owner": owner, "private": false, "secret": value}});
-    write(&server, json!([secret("n1", "alice", 10), secret("n2", "bob", 20), secret("n3", "alice", 30), secret("n4", "bob", 40)]));
-    let (a, b) = (alice(), user("bob"));
-    let mut alice_client = Client::connect(server.port, "alice").await;
-    let mut bob_client = Client::connect(server.port, "bob").await;
+    write(
+        &server,
+        json!([
+            secret(&test_id("n1"), &test_id("alice"), 10),
+            secret(&test_id("n2"), &test_id("bob"), 20),
+            secret(&test_id("n3"), &test_id("alice"), 30),
+            secret(&test_id("n4"), &test_id("bob"), 40)
+        ]),
+    );
+    let (a, b) = (alice(), user(&test_id("bob")));
+    let mut alice_client = Client::connect(server.port, &test_id("alice")).await;
+    let mut bob_client = Client::connect(server.port, &test_id("bob")).await;
     let all = sub(&mut alice_client, "all", NOTES, json!({"orderBy": asc_last("secret")})).await;
-    assert_eq!(all, json!({"t": "snapshot", "sub": "all", "rows": rows(&server, &a, NOTES, &["n1", "n3", "n2", "n4"]), "seq": 1}));
+    assert_eq!(
+        all,
+        json!({"t": "snapshot", "sub": "all", "rows": rows(&server, &a, NOTES, &[test_id("n1"), test_id("n3"), test_id("n2"), test_id("n4")]), "seq": 1})
+    );
     let all = sub(&mut bob_client, "all", NOTES, json!({"orderBy": asc_last("secret")})).await;
-    assert_eq!(all, json!({"t": "snapshot", "sub": "all", "rows": rows(&server, &b, NOTES, &["n2", "n4", "n1", "n3"]), "seq": 1}));
+    assert_eq!(
+        all,
+        json!({"t": "snapshot", "sub": "all", "rows": rows(&server, &b, NOTES, &[test_id("n2"), test_id("n4"), test_id("n1"), test_id("n3")]), "seq": 1})
+    );
     let first = json!([{"field": "secret", "direction": "asc", "nulls": "first"}]);
     let w = sub(&mut alice_client, "w", NOTES, json!({"orderBy": asc_last("secret"), "limit": 2})).await;
-    assert_eq!(w, json!({"t": "snapshot", "sub": "w", "rows": rows(&server, &a, NOTES, &["n1", "n3"]), "seq": 1, "until": {"value": 30}}));
+    assert_eq!(
+        w,
+        json!({"t": "snapshot", "sub": "w", "rows": rows(&server, &a, NOTES, &[test_id("n1"), test_id("n3")]), "seq": 1, "until": {"value": 30}})
+    );
     // For bob, alice's secrets are null: the end value is null, never a hidden value.
     let w = sub(&mut bob_client, "w", NOTES, json!({"orderBy": first, "limit": 1})).await;
     assert_eq!(
         w,
-        json!({"t": "snapshot", "sub": "w", "rows": rows(&server, &b, NOTES, &["n1", "n3"]), "seq": 1, "until": {"value": null}})
+        json!({"t": "snapshot", "sub": "w", "rows": rows(&server, &b, NOTES, &[test_id("n1"), test_id("n3")]), "seq": 1, "until": {"value": null}})
     );
     // A change of a value hidden from bob sends bob nothing, also where it moves the row in alice's order.
-    let seq = write(&server, update(NOTES, "n1", json!({"secret": 50})));
+    let seq = write(&server, update(NOTES, &test_id("n1"), json!({"secret": 50})));
     assert_eq!(changes_until_commit(&mut bob_client, seq).await, Vec::<Value>::new());
     let mut frames = changes_until_commit(&mut alice_client, seq).await;
     frames.sort_by_key(|frame| frame["sub"].as_str().map(str::to_string));
-    assert_eq!(frames, [changed(&server, &a, NOTES, "all", seq, "n1"), deleted("w", seq, "n1")]);
+    assert_eq!(frames, [changed(&server, &a, NOTES, "all", seq, &test_id("n1")), deleted("w", seq, &test_id("n1"))]);
     // The row becomes bob's: its secret is visible to bob, not null, and leaves bob's window of nulls.
-    let seq = write(&server, update(NOTES, "n1", json!({"owner": "bob"})));
+    let seq = write(&server, update(NOTES, &test_id("n1"), json!({"owner": test_id("bob")})));
     let mut frames = changes_until_commit(&mut bob_client, seq).await;
     frames.sort_by_key(|frame| frame["sub"].as_str().map(str::to_string));
-    assert_eq!(frames, [changed(&server, &b, NOTES, "all", seq, "n1"), deleted("w", seq, "n1")]);
+    assert_eq!(frames, [changed(&server, &b, NOTES, "all", seq, &test_id("n1")), deleted("w", seq, &test_id("n1"))]);
 }
 
 // ---- The window feed of a dependent collection ----
@@ -351,63 +390,73 @@ async fn a_dependent_window_follows_the_same_rules_through_its_re_query() {
     write(
         &server,
         json!([
-            member("m1", "p1", "alice"),
-            task("t1", "p1", "a"),
-            task("t2", "p1", "b"),
-            task("t3", "p1", "c"),
-            task("t4", "p1", "d"),
-            task("t5", "p2", "a")
+            member(&test_id("m1"), &test_id("p1"), &test_id("alice")),
+            task(&test_id("t1"), &test_id("p1"), "a"),
+            task(&test_id("t2"), &test_id("p1"), "b"),
+            task(&test_id("t3"), &test_id("p1"), "c"),
+            task(&test_id("t4"), &test_id("p1"), "d"),
+            task(&test_id("t5"), &test_id("p2"), "a")
         ]),
     );
     let a = alice();
-    let mut client = Client::connect(server.port, "alice").await;
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
     let snapshot = sub(&mut client, "w", TASKS, json!({"orderBy": asc_last("title"), "limit": 3})).await;
     assert_eq!(
         snapshot,
-        json!({"t": "snapshot", "sub": "w", "rows": rows(&server, &a, TASKS, &["t1", "t2", "t3"]), "seq": 1, "until": {"value": "c"}})
+        json!({"t": "snapshot", "sub": "w", "rows": rows(&server, &a, TASKS, &[test_id("t1"), test_id("t2"), test_id("t3")]), "seq": 1, "until": {"value": "c"}})
     );
-    let seq = write(&server, json!([task("t6", "p1", "bb")]));
-    assert_eq!(changes_until_commit(&mut client, seq).await, [insert(&server, &a, TASKS, "w", seq, "t6")], "insert before the end");
-    let seq = write(&server, json!([task("t7", "p1", "z")]));
+    let seq = write(&server, json!([task(&test_id("t6"), &test_id("p1"), "bb")]));
+    assert_eq!(
+        changes_until_commit(&mut client, seq).await,
+        [insert(&server, &a, TASKS, "w", seq, &test_id("t6"))],
+        "insert before the end"
+    );
+    let seq = write(&server, json!([task(&test_id("t7"), &test_id("p1"), "z")]));
     assert_eq!(changes_until_commit(&mut client, seq).await, Vec::<Value>::new(), "insert after the end");
-    let seq = write(&server, update(TASKS, "t4", json!({"title": "a"})));
-    assert_eq!(changes_until_commit(&mut client, seq).await, [insert(&server, &a, TASKS, "w", seq, "t4")], "move in");
-    let seq = write(&server, update(TASKS, "t1", json!({"title": "y"})));
-    assert_eq!(changes_until_commit(&mut client, seq).await, [deleted("w", seq, "t1")], "move out");
-    let seq = write(&server, update(TASKS, "t2", json!({"rank": 5})));
-    assert_eq!(changes_until_commit(&mut client, seq).await, [changed(&server, &a, TASKS, "w", seq, "t2")], "update inside");
-    let seq = write(&server, delete(TASKS, "t3"));
-    assert_eq!(changes_until_commit(&mut client, seq).await, [deleted("w", seq, "t3")], "delete inside, no fill");
-    let seq = write(&server, json!([task("t8", "p1", "c")]));
-    assert_eq!(changes_until_commit(&mut client, seq).await, [insert(&server, &a, TASKS, "w", seq, "t8")], "a tie of the end");
+    let seq = write(&server, update(TASKS, &test_id("t4"), json!({"title": "a"})));
+    assert_eq!(changes_until_commit(&mut client, seq).await, [insert(&server, &a, TASKS, "w", seq, &test_id("t4"))], "move in");
+    let seq = write(&server, update(TASKS, &test_id("t1"), json!({"title": "y"})));
+    assert_eq!(changes_until_commit(&mut client, seq).await, [deleted("w", seq, &test_id("t1"))], "move out");
+    let seq = write(&server, update(TASKS, &test_id("t2"), json!({"rank": 5})));
+    assert_eq!(changes_until_commit(&mut client, seq).await, [changed(&server, &a, TASKS, "w", seq, &test_id("t2"))], "update inside");
+    let seq = write(&server, delete(TASKS, &test_id("t3")));
+    assert_eq!(changes_until_commit(&mut client, seq).await, [deleted("w", seq, &test_id("t3"))], "delete inside, no fill");
+    let seq = write(&server, json!([task(&test_id("t8"), &test_id("p1"), "c")]));
+    assert_eq!(changes_until_commit(&mut client, seq).await, [insert(&server, &a, TASKS, "w", seq, &test_id("t8"))], "a tie of the end");
     // A change of the rule's dependency: the full re-query keeps the range.
-    let seq = write(&server, json!([member("m2", "p2", "alice")]));
-    assert_eq!(changes_until_commit(&mut client, seq).await, [insert(&server, &a, TASKS, "w", seq, "t5")], "the rule lets t5 in");
-    let seq = write(&server, delete("notes/members", "m2"));
-    assert_eq!(changes_until_commit(&mut client, seq).await, [deleted("w", seq, "t5")], "the rule takes t5 out");
+    let seq = write(&server, json!([member(&test_id("m2"), &test_id("p2"), &test_id("alice"))]));
+    assert_eq!(changes_until_commit(&mut client, seq).await, [insert(&server, &a, TASKS, "w", seq, &test_id("t5"))], "the rule lets t5 in");
+    let seq = write(&server, delete("notes/members", &test_id("m2")));
+    assert_eq!(changes_until_commit(&mut client, seq).await, [deleted("w", seq, &test_id("t5"))], "the rule takes t5 out");
 }
 
 #[tokio::test]
 async fn a_dependent_window_on_a_bool_first_term_is_re_queried_without_an_error() {
     let server = serve().await;
-    let flagged = |id: &str, done: Value| json!({"op": "insert", "collection": TASKS, "row": {"id": id, "project": "p1", "done": done}});
+    let flagged =
+        |id: &str, done: Value| json!({"op": "insert", "collection": TASKS, "row": {"id": id, "project": test_id("p1"), "done": done}});
     write(
         &server,
-        json!([member("m1", "p1", "alice"), flagged("t1", json!(false)), flagged("t2", json!(true)), flagged("t3", Value::Null)]),
+        json!([
+            member(&test_id("m1"), &test_id("p1"), &test_id("alice")),
+            flagged(&test_id("t1"), json!(false)),
+            flagged(&test_id("t2"), json!(true)),
+            flagged(&test_id("t3"), Value::Null)
+        ]),
     );
-    let mut client = Client::connect(server.port, "alice").await;
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
     let order = json!([{"field": "done", "direction": "desc", "nulls": "last"}]);
     let snapshot = sub(&mut client, "w", TASKS, json!({"orderBy": order, "limit": 1})).await;
     assert_eq!(
         snapshot,
-        json!({"t": "snapshot", "sub": "w", "rows": rows(&server, &alice(), TASKS, &["t2"]), "seq": 1, "until": {"value": true}})
+        json!({"t": "snapshot", "sub": "w", "rows": rows(&server, &alice(), TASKS, &[test_id("t2")]), "seq": 1, "until": {"value": true}})
     );
-    let seq = write(&server, update(TASKS, "t1", json!({"done": true})));
-    assert_eq!(changes_until_commit(&mut client, seq).await, [insert(&server, &alice(), TASKS, "w", seq, "t1")]);
-    let seq = write(&server, json!([member("m2", "p9", "alice")]));
+    let seq = write(&server, update(TASKS, &test_id("t1"), json!({"done": true})));
+    assert_eq!(changes_until_commit(&mut client, seq).await, [insert(&server, &alice(), TASKS, "w", seq, &test_id("t1"))]);
+    let seq = write(&server, json!([member(&test_id("m2"), &test_id("p9"), &test_id("alice"))]));
     assert_eq!(changes_until_commit(&mut client, seq).await, Vec::<Value>::new(), "a full re-query");
-    let seq = write(&server, update(TASKS, "t2", json!({"done": false})));
-    assert_eq!(changes_until_commit(&mut client, seq).await, [deleted("w", seq, "t2")]);
+    let seq = write(&server, update(TASKS, &test_id("t2"), json!({"done": false})));
+    assert_eq!(changes_until_commit(&mut client, seq).await, [deleted("w", seq, &test_id("t2"))]);
 }
 
 // ---- Limits of queries ----
@@ -419,8 +468,8 @@ fn refused(id: &str, code: &str, message: &str) -> Value {
 #[tokio::test]
 async fn each_cause_of_invalid_order_is_refused_with_the_sub_id_and_nothing_is_kept() {
     let server = serve().await;
-    write(&server, json!([note("n1", json!("a"), 1)]));
-    let mut client = Client::connect(server.port, "alice").await;
+    write(&server, json!([note(&test_id("n1"), json!("a"), 1)]));
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
     let term = |field: &str| json!({"field": field, "direction": "asc", "nulls": "last"});
     let cases = [
         (json!({"limit": 3}), "limit needs orderBy"),
@@ -446,7 +495,7 @@ async fn each_cause_of_invalid_order_is_refused_with_the_sub_id_and_nothing_is_k
         assert_eq!(answer, refused("s", "invalid_order", message), "{extra}");
     }
     // Nothing was kept: the id is free, and a commit sends only its marker.
-    let seq = write(&server, json!([note("n2", json!("b"), 2)]));
+    let seq = write(&server, json!([note(&test_id("n2"), json!("b"), 2)]));
     assert_eq!(client.next().await, json!({"t": "commit", "seq": seq}));
     let snapshot = sub(&mut client, "s", NOTES, json!({"orderBy": asc_last("title"), "limit": 1})).await;
     assert_eq!(snapshot["t"], "snapshot", "{snapshot}");
@@ -455,7 +504,7 @@ async fn each_cause_of_invalid_order_is_refused_with_the_sub_id_and_nothing_is_k
 #[tokio::test]
 async fn a_sub_that_does_not_fit_the_message_shape_is_invalid_message() {
     let server = serve().await;
-    let mut client = Client::connect(server.port, "alice").await;
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
     for extra in [
         json!({"orderBy": asc_last("title"), "limit": -1}),
         json!({"orderBy": asc_last("title"), "limit": 2.5}),
@@ -479,7 +528,7 @@ async fn a_sub_that_does_not_fit_the_message_shape_is_invalid_message() {
 }
 
 fn many(server: &TestServer, from: usize, count: usize, title: &str) {
-    let ops: Vec<Value> = (from..from + count).map(|i| note(&format!("m{i:05}"), json!(title), 0)).collect();
+    let ops: Vec<Value> = (from..from + count).map(|i| note(&test_id(&format!("m{i:05}")), json!(title), 0)).collect();
     write(server, Value::Array(ops));
 }
 
@@ -487,8 +536,8 @@ fn many(server: &TestServer, from: usize, count: usize, title: &str) {
 async fn a_snapshot_above_the_row_limit_and_a_tie_that_passes_it_are_too_many_rows() {
     let server = serve().await;
     many(&server, 0, MAX_SNAPSHOT_ROWS, "t");
-    write(&server, json!([note("a1", json!("a"), 0)]));
-    let mut client = Client::connect(server.port, "alice").await;
+    write(&server, json!([note(&test_id("a1"), json!("a"), 0)]));
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
     let message = "the result has more than 10000 rows; a filter or a limit must narrow it";
     assert_eq!(sub(&mut client, "plain", NOTES, json!({})).await, refused("plain", "too_many_rows", message));
     let one = sub(&mut client, "one", NOTES, json!({"orderBy": asc_last("title"), "limit": 1})).await;
@@ -507,10 +556,11 @@ async fn the_subscriptions_of_a_connection_hold_at_most_the_connection_rows_and_
     assert_eq!(MAX_CONNECTION_ROWS, 100_000);
     let server = serve().await;
     many(&server, 0, MAX_SNAPSHOT_ROWS, "t");
-    let tasks: Vec<Value> =
-        std::iter::once(member("m1", "p1", "alice")).chain((0..MAX_SNAPSHOT_ROWS).map(|i| task(&format!("t{i:05}"), "p1", "t"))).collect();
+    let tasks: Vec<Value> = std::iter::once(member(&test_id("m1"), &test_id("p1"), &test_id("alice")))
+        .chain((0..MAX_SNAPSHOT_ROWS).map(|i| task(&test_id(&format!("t{i:05}")), &test_id("p1"), "t")))
+        .collect();
     write(&server, Value::Array(tasks));
-    let mut client = Client::connect(server.port, "alice").await;
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
     // Nine subscriptions of the same 10 000 notes: overlapping rows count for each subscription.
     for i in 0..9 {
         let snapshot = sub(&mut client, &format!("s{i}"), NOTES, json!({})).await;
@@ -520,13 +570,13 @@ async fn the_subscriptions_of_a_connection_hold_at_most_the_connection_rows_and_
     assert_eq!(dependent["rows"].as_array().map(Vec::len), Some(MAX_SNAPSHOT_ROWS));
     // 100 000 rows are held: one row more is refused, and nothing is kept.
     let message = "the subscriptions of a connection hold at most 100000 snapshot rows; send unsub for one first";
-    let small = json!({"orderBy": asc_last("title"), "limit": 1, "where": {"eq": [{"field": "id"}, {"value": "m00000"}]}});
+    let small = json!({"orderBy": asc_last("title"), "limit": 1, "where": {"eq": [{"field": "id"}, {"value": test_id("m00000")}]}});
     assert_eq!(sub(&mut client, "x", NOTES, small.clone()).await, refused("x", "too_many_rows", message));
     // At the limit, a sub is refused before its query runs: also one whose snapshot has no row.
-    let none = json!({"where": {"eq": [{"field": "id"}, {"value": "nothing"}]}});
+    let none = json!({"where": {"eq": [{"field": "id"}, {"value": test_id("nothing")}]}});
     assert_eq!(sub(&mut client, "empty", NOTES, none).await, refused("empty", "too_many_rows", message));
     // A dependent subscription that grows past the snapshot limit ends, and frees its count.
-    let seq = write(&server, json!([task("t99999", "p1", "t")]));
+    let seq = write(&server, json!([task(&test_id("t99999"), &test_id("p1"), "t")]));
     let mut ended = None;
     loop {
         let frame = client.next().await;
@@ -566,6 +616,7 @@ enum Change {
 }
 
 const TITLES: [&str; 4] = ["a", "b", "c", "d"];
+/// The names of the owners; their ids are `test_id` of the names.
 const OWNERS: [&str; 2] = ["alice", "bob"];
 const IDS: usize = 8;
 const TWINS: &str = "notes/twins";
@@ -587,20 +638,22 @@ fn change() -> impl Strategy<Value = Change> {
 
 /// The op of a change of the rows of `collection` (`notes` or `twins`).
 fn op(collection: &str, change: &Change) -> Value {
-    let id = |id: &usize| format!("p{id}");
+    let id = |id: &usize| test_id(&format!("p{id}"));
     let title = |title: &Option<usize>| title.map_or(Value::Null, |t| json!(TITLES[t]));
     match change {
         Change::Insert { id: i, title: t, owner, private, secret } => json!({"op": "insert", "collection": collection,
-            "row": {"id": id(i), "title": title(t), "owner": OWNERS[*owner], "private": private, "secret": secret}}),
+            "row": {"id": id(i), "title": title(t), "owner": test_id(OWNERS[*owner]), "private": private, "secret": secret}}),
         Change::Title { id: i, title: t } => json!({"op": "update", "collection": collection, "id": id(i), "set": {"title": title(t)}}),
         Change::Private { id: i, private } => json!({"op": "update", "collection": collection, "id": id(i), "set": {"private": private}}),
-        Change::Owner { id: i, owner } => json!({"op": "update", "collection": collection, "id": id(i), "set": {"owner": OWNERS[*owner]}}),
+        Change::Owner { id: i, owner } => {
+            json!({"op": "update", "collection": collection, "id": id(i), "set": {"owner": test_id(OWNERS[*owner])}})
+        }
         Change::Secret { id: i, secret } => json!({"op": "update", "collection": collection, "id": id(i), "set": {"secret": secret}}),
         Change::Delete { id: i } => json!({"op": "delete", "collection": collection, "id": id(i)}),
         Change::Share { owner, reader, on: true } => json!({"op": "insert", "collection": "notes/members",
-            "row": {"id": format!("m{owner}{reader}"), "project": OWNERS[*owner], "user": OWNERS[*reader]}}),
+            "row": {"id": test_id(&format!("m{owner}{reader}")), "project": test_id(OWNERS[*owner]), "user": test_id(OWNERS[*reader])}}),
         Change::Share { owner, reader, on: false } => {
-            json!({"op": "delete", "collection": "notes/members", "id": format!("m{owner}{reader}")})
+            json!({"op": "delete", "collection": "notes/members", "id": test_id(&format!("m{owner}{reader}"))})
         }
     }
 }
@@ -645,7 +698,7 @@ fn case() -> impl Strategy<Value = Case> {
     let filter = prop_oneof![
         Just(Value::Null),
         Just(json!({"eq": [{"field": "private"}, {"value": false}]})),
-        Just(json!({"ne": [{"field": "owner"}, {"value": "bob"}]})),
+        Just(json!({"ne": [{"field": "owner"}, {"value": test_id("bob")}]})),
         Just(json!({"ne": [{"field": "title"}, {"value": "b"}]})),
     ];
     (
@@ -691,14 +744,14 @@ async fn run(case: Case) {
     };
     let mut clients = Vec::new();
     for name in OWNERS {
-        let mut client = Client::connect(server.port, name).await;
+        let mut client = Client::connect(server.port, &test_id(name)).await;
         let snapshot = sub(&mut client, "w", collection, extent.clone()).await;
         assert_eq!(snapshot["t"], "snapshot", "{snapshot}");
         let until = snapshot.get("until").map(|until| until["value"].clone());
         if let End::Until(index) = &case.end {
             assert_eq!(until, Some(until_value(case.field, *index)), "the snapshot carries the until that the sub gave");
         }
-        let expected = server.window_rows_of(&user(name), collection, &case.filter, &order, until.as_ref()).unwrap();
+        let expected = server.window_rows_of(&user(&test_id(name)), collection, &case.filter, &order, until.as_ref()).unwrap();
         assert_eq!(snapshot["rows"], Value::Array(expected), "the snapshot's rows are the window, in order");
         let held = by_id(snapshot["rows"].as_array().unwrap());
         clients.push((name, client, until, held));
@@ -718,7 +771,7 @@ async fn run(case: Case) {
                     _ => panic!("{frame}"),
                 }
             }
-            let expected = by_id(&server.window_rows_of(&user(name), collection, &case.filter, &order, until.as_ref()).unwrap());
+            let expected = by_id(&server.window_rows_of(&user(&test_id(name)), collection, &case.filter, &order, until.as_ref()).unwrap());
             let strip = |rows: &std::collections::BTreeMap<String, Value>| -> std::collections::BTreeMap<String, Value> {
                 rows.iter()
                     .map(|(id, row)| {

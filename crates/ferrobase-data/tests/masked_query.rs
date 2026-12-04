@@ -4,7 +4,9 @@
 //! refused with `invalid_expression` before it runs.
 use std::path::Path;
 
-use ferrobase_data::{CollectionName, Database, Expr, ExprError, Op, Options, PackageName, QueryError, Row, RowId, Schema, User, Value};
+use ferrobase_data::{
+    CollectionName, Database, Expr, ExprError, Op, Options, PackageName, QueryError, Row, RowId, Schema, User, Value, test_id,
+};
 use serde_json::json;
 
 mod support;
@@ -36,7 +38,7 @@ fn items() -> CollectionName {
 }
 
 fn alice() -> User {
-    User { id: "alice".into(), role: "member".into() }
+    User { id: test_id("alice").into(), role: "member".into() }
 }
 
 fn open(dir: &Path, wide: usize) -> Database {
@@ -69,11 +71,15 @@ fn ids_of(rows: &[Row]) -> Vec<String> {
 
 /// `i1`: f 5, visible; `i2`: f 5, hidden; `i3`: f 200, visible; `i4`: f 7, hidden.
 fn sample(db: &Database) {
-    db.write(&alice(), vec![item("i1", "s0", 5), item("i2", "zz", 5), item("i3", "s1", 200), item("i4", "zz", 7)]).unwrap();
+    db.write(
+        &alice(),
+        vec![item(&test_id("i1"), "s0", 5), item(&test_id("i2"), "zz", 5), item(&test_id("i3"), "s1", 200), item(&test_id("i4"), "zz", 7)],
+    )
+    .unwrap();
 }
 
 fn all_ids() -> Vec<RowId> {
-    ["i1", "i2", "i3", "i4"].into_iter().map(RowId::from).collect()
+    ["i1", "i2", "i3", "i4"].into_iter().map(|name| RowId::from(test_id(name))).collect()
 }
 
 /// The concrete case of the review: inline, each of the 100 literals repeated the 40-literal rule about
@@ -87,9 +93,9 @@ fn a_filter_with_100_literals_on_a_field_whose_rule_has_40_literals_runs_in_quer
     let filter = expr(json!({ "in": [{ "field": "f" }, literals] }));
     // the model: f is visible (status s0..s39) and is one of 0..99
     let rows = db.query(&alice(), &items(), Some(&filter)).unwrap().rows;
-    assert_eq!(ids_of(&rows), ["i1"]);
+    assert_eq!(ids_of(&rows), [test_id("i1")]);
     let rows = db.query_ids(&alice(), &items(), Some(&filter), &all_ids()).unwrap().rows;
-    assert_eq!(ids_of(&rows), ["i1"]);
+    assert_eq!(ids_of(&rows), [test_id("i1")]);
 }
 
 /// The review found no test of this combination: `query_ids` with a filter on a field whose rule reads
@@ -109,7 +115,11 @@ fn query_ids_with_a_filter_on_a_row_dependent_hidden_field_is_query_restricted_t
     for filter in filters {
         let filter = expr(filter);
         let full = db.query(&alice(), &items(), Some(&filter)).unwrap().rows;
-        for subset in [all_ids(), vec!["i2".into(), "i3".into()], vec!["i4".into(), "i1".into(), "i4".into()]] {
+        for subset in [
+            all_ids(),
+            vec![test_id("i2").into(), test_id("i3").into()],
+            vec![test_id("i4").into(), test_id("i1").into(), test_id("i4").into()],
+        ] {
             let expected: Vec<Row> =
                 full.iter().filter(|row| subset.iter().any(|id| row["id"] == Value::Text(id.to_string()))).cloned().collect();
             assert_eq!(db.query_ids(&alice(), &items(), Some(&filter), &subset).unwrap().rows, expected, "{filter:?} {subset:?}");
@@ -117,7 +127,7 @@ fn query_ids_with_a_filter_on_a_row_dependent_hidden_field_is_query_restricted_t
     }
     // the hidden values read as null: i2 and i4 match the null test, not their real values
     let null = expr(json!({ "eq": [{ "field": "f" }, { "value": null }] }));
-    assert_eq!(ids_of(&db.query(&alice(), &items(), Some(&null)).unwrap().rows), ["i2", "i4"]);
+    assert_eq!(ids_of(&db.query(&alice(), &items(), Some(&null)).unwrap().rows), [test_id("i2"), test_id("i4")]);
 }
 
 /// Each of 70 fields has a rule of 100 literals (about 300 bound values), so a filter that names all of
@@ -136,7 +146,10 @@ fn a_filter_whose_sql_would_bind_too_many_values_is_invalid_expression() {
     assert!(refused.to_string().contains("the filter is too large for this collection"), "{refused}");
     assert_eq!(db.query_ids(&alice(), &items(), Some(&filter(70)), &all_ids()).unwrap_err(), refused);
     // the g fields are null in every row
-    assert_eq!(ids_of(&db.query(&alice(), &items(), Some(&filter(60))).unwrap().rows), ["i1", "i2", "i3", "i4"]);
+    assert_eq!(
+        ids_of(&db.query(&alice(), &items(), Some(&filter(60))).unwrap().rows),
+        [test_id("i1"), test_id("i2"), test_id("i3"), test_id("i4")]
+    );
     assert_eq!(db.query_ids(&alice(), &items(), Some(&filter(60)), &all_ids()).unwrap().rows.len(), 4);
 }
 
