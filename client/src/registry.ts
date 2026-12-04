@@ -1,0 +1,102 @@
+// The registry of collections for each connection (2b spec section 7.1). One collection can write into another
+// only through the other's own sync callbacks, so a collection that `createFerrobaseCollection` makes registers
+// a `FiledTarget` here, under its address; the expansions of every subscription of the connection file their
+// rows through it.
+
+import type { Connection } from './connection.ts'
+import type { NodeMirror } from './expand.ts'
+import { FerrobaseError } from './protocol.ts'
+import type { CompiledCollection } from './schema.ts'
+import type { CollectionWrite, SubsetRows } from './subset-rows.ts'
+
+/** A collection that expanded rows can be filed into: a registered collection of the connection. */
+export interface FiledTarget {
+    /** The collection's address on the wire: `<package>/<name>`, or `<name>` for a core collection. */
+    readonly address: string
+    /** The compiled definition of the collection: the links that the paths of an expand follow. */
+    readonly definition: CompiledCollection
+    /**
+     * Runs `compute` on the target's holder table and writes its result to the target's store in one
+     * transaction; returns the store's receipt. Starts and holds the target's sync first when needed.
+     * When the store throws, the holder table goes back to what it was, and the error is thrown again
+     * (synchronously): no holder is ahead of the store, and no transaction stays open.
+     */
+    file(compute: (rows: SubsetRows) => CollectionWrite[]): Promise<void>
+    /** Holds the target live (startSyncImmediate when idle, and a subscribeChanges hold); the result ends the hold. */
+    hold(): () => void
+}
+
+/** The collections of one connection, by address, and the expanded nodes that file rows into each. */
+export interface Registry {
+    /** Registers a collection. A second registration of one address throws a `FerrobaseError` (`duplicate_collection`). */
+    register(address: string, target: FiledTarget): void
+    /** The registered collection of an address, or undefined. */
+    target(address: string): FiledTarget | undefined
+    /**
+     * The nodes (of every subscription of the connection, from its load to its end) whose rows go into the
+     * collection of `address`. A node's `live` says whether its rows are known to be complete now.
+     */
+    nodesTargeting(address: string): ReadonlySet<NodeMirror>
+    /**
+     * Adds a node to the nodes of its target collection. `onTargetCleanup` runs when that collection is cleaned
+     * up while the node is tracked (its filed rows left with the store). The result removes the node.
+     */
+    track(node: NodeMirror, onTargetCleanup: () => void): () => void
+    /** Tells the tracked nodes of the collection of `address` that its store was cleaned up. */
+    cleanedUp(address: string): void
+}
+
+const NO_NODES: ReadonlySet<NodeMirror> = new Set()
+
+function newRegistry(): Registry {
+    const targets = new Map<string, FiledTarget>()
+    const nodes = new Map<string, Map<NodeMirror, () => void>>()
+    return {
+        register(address, target) {
+            if (targets.has(address)) {
+                throw new FerrobaseError(
+                    'duplicate_collection',
+                    `The collection "${address}" is registered on this connection already: make one createFerrobaseCollection for each collection and connection`
+                )
+            }
+            targets.set(address, target)
+        },
+        target: (address) => targets.get(address),
+        nodesTargeting(address) {
+            const tracked = nodes.get(address)
+            return tracked === undefined ? NO_NODES : new Set(tracked.keys())
+        },
+        track(node, onTargetCleanup) {
+            let tracked = nodes.get(node.collection)
+            if (tracked === undefined) {
+                tracked = new Map()
+                nodes.set(node.collection, tracked)
+            }
+            tracked.set(node, onTargetCleanup)
+            const own = tracked
+            return () => {
+                own.delete(node)
+                if (own.size === 0 && nodes.get(node.collection) === own) {
+                    nodes.delete(node.collection)
+                }
+            }
+        },
+        cleanedUp(address) {
+            for (const onTargetCleanup of [...(nodes.get(address)?.values() ?? [])]) {
+                onTargetCleanup()
+            }
+        },
+    }
+}
+
+const registries = new WeakMap<Connection, Registry>()
+
+/** The registry of a connection; it is made at the first call. */
+export function registryOf(connection: Connection): Registry {
+    let registry = registries.get(connection)
+    if (registry === undefined) {
+        registry = newRegistry()
+        registries.set(connection, registry)
+    }
+    return registry
+}

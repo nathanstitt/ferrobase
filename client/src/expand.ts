@@ -1,0 +1,425 @@
+// Expand on the client (2b spec section 7): the nodes of an expand list, the mirror of the server's expansion
+// (section 7.3), and the filing of the expanded rows into their own collections under holders (section 7.2).
+
+import type { ExpandedChange } from './connection.ts'
+import { type ExpandedNode, FerrobaseError, type Row } from './protocol.ts'
+import type { FiledTarget, Registry } from './registry.ts'
+import { core, type CompiledCollection } from './schema.ts'
+
+/**
+ * One node of the expansion of a subscription: the related rows of one path, which the adapter files into the
+ * node's own collection under the holder `holder`. The sets are the client's mirror of the server's node,
+ * kept from the frames alone (2b spec section 7.3).
+ */
+export interface NodeMirror {
+    /** The path of the node, for example `comments_via_note.author`. */
+    readonly path: string
+    /** The address of the collection that holds the node's rows. */
+    readonly collection: string
+    /** The node of the path's prefix; null for a node of depth 1, whose parent is the subscription's root. */
+    readonly parent: NodeMirror | null
+    /** `forward`: `field` is a relation field of the parent's collection. `back`: `field` is the relation field of this node's collection that points to the parent. */
+    readonly link: { kind: 'forward' | 'back'; field: string }
+    /** The holder name of the node's rows in its collection: `x:<root address>:<owner>:<path>`. */
+    readonly holder: string
+    /** Forward: each link value of the parent's rows, with the count of parent rows that hold it. Empty for a back node. */
+    keys: Map<string, number>
+    /** Back: the ids of the parent's rows. Empty for a forward node. */
+    parents: Set<string>
+    /** Back: the parents with more children than the node holds (the server's cap). */
+    capped: Set<string>
+    /** The node's subscription has applied its newest snapshot and has no failure: its rows are complete. */
+    live: boolean
+}
+
+/**
+ * The mirror of the expansion of one subscription. `links` holds, for each forward node (by its path), the link
+ * value of each row of the node's parent level (by id; null for a null link). `members` holds the ids of the rows
+ * of each level: `''` for the root (the subscription's own rows), else the node's path.
+ */
+export interface ExpandMirror {
+    readonly nodes: NodeMirror[]
+    links: Map<string, Map<string, string | null>>
+    members: Map<string, Set<string>>
+}
+
+function invalidExpand(message: string): FerrobaseError {
+    return new FerrobaseError('invalid_expand', message)
+}
+
+/** The package of an address (`notes` of `notes/notes`); null for a core collection. */
+function packageOf(address: string): string | null {
+    const slash = address.indexOf('/')
+    return slash < 0 ? null : address.slice(0, slash)
+}
+
+const CORE_NAMES: ReadonlySet<string> = new Set(Object.keys(core))
+
+/**
+ * The address of the target of a relation of the collection at `from`: a collection of the same package, or a
+ * core collection (`users`) when the package has no registered collection of that name.
+ */
+function targetAddress(from: string, target: string, schemaOf: (address: string) => CompiledCollection | undefined): string {
+    const own = packageOf(from)
+    if (own === null) {
+        return target
+    }
+    const candidate = `${own}/${target}`
+    return schemaOf(candidate) === undefined && CORE_NAMES.has(target) ? target : candidate
+}
+
+interface Step {
+    collection: string
+    link: { kind: 'forward' | 'back'; field: string }
+}
+
+/** Reads one segment against the collection `from`: a forward relation field, or `<child>_via_<field>`. */
+function readSegment(segment: string, path: string, from: string, definition: CompiledCollection, schemaOf: (address: string) => CompiledCollection | undefined): Step {
+    const field = definition.fields[segment]
+    if (field?.type === 'relation') {
+        return { collection: targetAddress(from, field.target, schemaOf), link: { kind: 'forward', field: segment } }
+    }
+    const split = segment.lastIndexOf('_via_')
+    const child = split > 0 ? segment.slice(0, split) : ''
+    const childField = split > 0 ? segment.slice(split + '_via_'.length) : ''
+    if (child === '' || childField === '') {
+        throw invalidExpand(`The segment "${segment}" of the expand path "${path}" is no relation field of "${from}" and no <collection>_via_<field>`)
+    }
+    const own = packageOf(from)
+    const address = own === null ? child : `${own}/${child}`
+    const childDefinition = schemaOf(address)
+    if (childDefinition === undefined) {
+        throw unregistered(address, path)
+    }
+    const link = childDefinition.fields[childField]
+    if (link?.type !== 'relation' || targetAddress(address, link.target, schemaOf) !== from) {
+        throw invalidExpand(`The segment "${segment}" of the expand path "${path}": "${childField}" is no relation field of "${address}" that points to "${from}"`)
+    }
+    return { collection: address, link: { kind: 'back', field: childField } }
+}
+
+function unregistered(address: string, path: string): FerrobaseError {
+    return new FerrobaseError(
+        'unregistered_collection',
+        `The expand path "${path}" needs the collection "${address}", which is not registered on this connection: make it with createFerrobaseCollection`
+    )
+}
+
+/**
+ * The client's copy of the server's plan of an expand list (2b spec section 6.2): one node for each distinct
+ * prefix of each path, breadth-first (by depth, then in the order of first appearance), as the server sends
+ * them. `schemaOf` gives the definition of a registered collection by its address. `owner` names the root's
+ * subset in each node's holder (`x:<root address>:<owner>:<path>`). Throws a `FerrobaseError`:
+ * `unregistered_collection` when a path goes through a collection that `schemaOf` does not know (the message
+ * names the address and the path), `invalid_expand` for a segment that names no relation.
+ */
+export function expandNodes(
+    paths: readonly string[],
+    root: CompiledCollection & { address: string },
+    schemaOf: (address: string) => CompiledCollection | undefined,
+    owner = ''
+): NodeMirror[] {
+    const prefixes: string[][] = []
+    for (const path of paths) {
+        const segments = path.split('.')
+        if (segments.some((segment) => segment === '')) {
+            throw invalidExpand(`The expand path "${path}" has an empty segment`)
+        }
+        segments.forEach((_, index) => {
+            const depthList = prefixes[index] ?? []
+            prefixes[index] = depthList
+            const prefix = segments.slice(0, index + 1).join('.')
+            if (!depthList.includes(prefix)) {
+                depthList.push(prefix)
+            }
+        })
+    }
+    const byPath = new Map<string, NodeMirror>()
+    const nodes: NodeMirror[] = []
+    for (const level of prefixes) {
+        for (const path of level) {
+            const dot = path.lastIndexOf('.')
+            const parent = dot < 0 ? null : (byPath.get(path.slice(0, dot)) ?? null)
+            const from = parent === null ? root.address : parent.collection
+            const definition = parent === null ? root : schemaOf(from)
+            if (definition === undefined) {
+                throw unregistered(from, path)
+            }
+            const step = readSegment(path.slice(dot + 1), path, from, definition, schemaOf)
+            if (schemaOf(step.collection) === undefined) {
+                throw unregistered(step.collection, path)
+            }
+            const node: NodeMirror = {
+                path,
+                collection: step.collection,
+                parent,
+                link: step.link,
+                holder: `x:${root.address}:${owner}:${path}`,
+                keys: new Map(),
+                parents: new Set(),
+                capped: new Set(),
+                live: false,
+            }
+            byPath.set(path, node)
+            nodes.push(node)
+        }
+    }
+    return nodes
+}
+
+function protocolError(message: string): FerrobaseError {
+    return new FerrobaseError('invalid_message', message)
+}
+
+function linkValue(row: Row, field: string): string | null {
+    const value = row[field]
+    return typeof value === 'string' ? value : null
+}
+
+function count(keys: Map<string, number>, key: string, by: 1 | -1) {
+    const next = (keys.get(key) ?? 0) + by
+    if (next > 0) {
+        keys.set(key, next)
+    } else {
+        keys.delete(key)
+    }
+}
+
+/**
+ * The expansion of one subset with `expand`: its nodes and their mirror, the holds on the target collections,
+ * and the filing of each node's rows into its target under the node's holder (2b spec section 7.2). Each method
+ * that writes does so synchronously, through the target's own sync; a store that throws makes the method throw
+ * after the target's holder table went back.
+ */
+export class Expansion {
+    readonly mirror: ExpandMirror
+    private readonly byPath: Map<string, NodeMirror>
+    // The nodes whose parent is each level ('' for the root).
+    private readonly children = new Map<string, NodeMirror[]>()
+    private readonly targets = new Map<NodeMirror, FiledTarget>()
+    private readonly endings: (() => void)[] = []
+    private released = false
+
+    /**
+     * `nodes` from `expandNodes`. Every node's collection must be registered. `onTargetCleanup` runs when the
+     * collection of a node is cleaned up while the expansion holds rows in it.
+     */
+    constructor(
+        nodes: NodeMirror[],
+        private readonly registry: Registry,
+        onTargetCleanup: () => void
+    ) {
+        this.mirror = { nodes, links: new Map(), members: new Map([['', new Set()]]) }
+        this.byPath = new Map(nodes.map((node) => [node.path, node]))
+        for (const node of nodes) {
+            const target = registry.target(node.collection)
+            if (target === undefined) {
+                throw unregistered(node.collection, node.path)
+            }
+            this.targets.set(node, target)
+            const level = node.parent?.path ?? ''
+            this.children.set(level, [...(this.children.get(level) ?? []), node])
+            this.mirror.members.set(node.path, new Set())
+            if (node.link.kind === 'forward') {
+                this.mirror.links.set(node.path, new Map())
+            }
+        }
+        for (const node of nodes) {
+            const target = this.targets.get(node)
+            if (target) {
+                this.endings.push(registry.track(node, onTargetCleanup))
+                this.endings.push(target.hold())
+            }
+        }
+    }
+
+    /** Marks every node live (its rows complete) or not. */
+    setLive(live: boolean) {
+        for (const node of this.mirror.nodes) {
+            node.live = live && !this.released
+        }
+    }
+
+    /**
+     * Files the nodes of a snapshot into their targets, each as `applySnapshot` of its holder, from the deepest
+     * node to the first (so that a parent row never reaches a store before the rows that it points to). Returns
+     * the receipts. Throws `invalid_message` when `expanded` does not hold each node once, with its collection.
+     * The mirror changes only in `afterSnapshot`, once the root rows are in their store too.
+     */
+    fileSnapshot(expanded: ExpandedNode[] | undefined): Promise<void>[] {
+        const entries = new Map((expanded ?? []).map((entry) => [entry.path, entry]))
+        if (expanded === undefined || entries.size !== expanded.length || entries.size !== this.mirror.nodes.length) {
+            throw protocolError(`The server sent a snapshot whose expanded nodes are not the ${this.mirror.nodes.length} nodes of the subscription`)
+        }
+        for (const node of this.mirror.nodes) {
+            const entry = entries.get(node.path)
+            if (entry === undefined || entry.collection !== node.collection) {
+                throw protocolError(`The server sent a snapshot whose expanded node "${node.path}" is missing or not of "${node.collection}"`)
+            }
+        }
+        const receipts: Promise<void>[] = []
+        for (const node of [...this.mirror.nodes].reverse()) {
+            const rows = entries.get(node.path)?.rows ?? []
+            receipts.push(this.targetOf(node).file((held) => held.applySnapshot(node.holder, rows)))
+        }
+        return receipts
+    }
+
+    /** The mirror after a snapshot whose rows are all in their stores: rebuilt from the root rows and the nodes. */
+    afterSnapshot(rows: Row[], expanded: ExpandedNode[]) {
+        for (const members of this.mirror.members.values()) {
+            members.clear()
+        }
+        for (const links of this.mirror.links.values()) {
+            links.clear()
+        }
+        for (const node of this.mirror.nodes) {
+            node.keys.clear()
+            node.parents.clear()
+            node.capped.clear()
+        }
+        for (const row of rows) {
+            this.setMember('', row)
+        }
+        const entries = new Map(expanded.map((entry) => [entry.path, entry]))
+        for (const node of this.mirror.nodes) {
+            for (const row of entries.get(node.path)?.rows ?? []) {
+                this.setMember(node.path, row)
+            }
+        }
+        for (const node of this.mirror.nodes) {
+            if (node.link.kind === 'back') {
+                for (const parent of entries.get(node.path)?.capped ?? []) {
+                    node.capped.add(parent)
+                }
+            }
+        }
+    }
+
+    /** A root row was inserted or updated (its store write is done). */
+    rootUpsert(row: Row) {
+        this.setMember('', row)
+    }
+
+    /** A root row left the subscription (its store write is done). */
+    rootDelete(id: string) {
+        this.removeMember('', id)
+    }
+
+    /**
+     * Applies a change of a node: an `insert`, `update` or `delete` for the node's holder in its target, then the
+     * mirror; a `cap` changes the node's capped set (a `cap` for a forward node is `invalid_message`). Returns the
+     * store's receipt. The node exists: the connection drops a frame whose path is not a node.
+     */
+    applyChange(change: ExpandedChange): Promise<void> {
+        const node = this.byPath.get(change.path)
+        if (node === undefined) {
+            throw protocolError(`The server sent a change of the path "${change.path}", which is not a node of the subscription`)
+        }
+        switch (change.event) {
+            case 'cap':
+                if (node.link.kind !== 'back') {
+                    throw protocolError(`The server sent a cap frame for the forward node "${node.path}"`)
+                }
+                if (change.capped) {
+                    node.capped.add(change.parent)
+                } else {
+                    node.capped.delete(change.parent)
+                }
+                return Promise.resolve()
+            case 'delete': {
+                const id = change.id
+                const receipt = this.targetOf(node).file((held) => held.applyDelete(node.holder, id))
+                this.removeMember(node.path, id)
+                return receipt
+            }
+            default: {
+                const row = change.row
+                const receipt = this.targetOf(node).file((held) => (change.event === 'insert' ? held.applyInsert(node.holder, row) : held.applyUpdate(node.holder, row)))
+                this.setMember(node.path, row)
+                return receipt
+            }
+        }
+    }
+
+    /**
+     * The demand is over: each node lets its rows go (a row leaves a target when no holder of that target holds
+     * it), the holds end, and the nodes leave the registry. Runs once. When a store throws, the other nodes are
+     * still released, and the first error is thrown at the end.
+     */
+    release() {
+        if (this.released) {
+            return
+        }
+        this.released = true
+        this.setLive(false)
+        let failure: unknown = null
+        for (const node of this.mirror.nodes) {
+            try {
+                void this.targetOf(node).file((held) => held.release(node.holder))
+            } catch (error) {
+                failure ??= error
+            }
+        }
+        for (const end of this.endings.splice(0)) {
+            end()
+        }
+        if (failure !== null) {
+            throw failure
+        }
+    }
+
+    private targetOf(node: NodeMirror): FiledTarget {
+        const target = this.targets.get(node)
+        if (target === undefined) {
+            throw unregistered(node.collection, node.path)
+        }
+        return target
+    }
+
+    // A row of a level is set: the keys of the forward children follow its link values, and it is a parent
+    // of each back child.
+    private setMember(level: string, row: Row) {
+        const id = String(row.id)
+        this.mirror.members.get(level)?.add(id)
+        for (const child of this.children.get(level) ?? []) {
+            if (child.link.kind === 'back') {
+                child.parents.add(id)
+                continue
+            }
+            const links = this.mirror.links.get(child.path)
+            if (links === undefined) {
+                continue
+            }
+            const value = linkValue(row, child.link.field)
+            const old = links.get(id)
+            if (!links.has(id) || old !== value) {
+                if (old !== undefined && old !== null) {
+                    count(child.keys, old, -1)
+                }
+                if (value !== null) {
+                    count(child.keys, value, 1)
+                }
+                links.set(id, value)
+            }
+        }
+    }
+
+    // A row left its level: its keys go, it is no parent any more, and its capped mark goes with it.
+    private removeMember(level: string, id: string) {
+        this.mirror.members.get(level)?.delete(id)
+        for (const child of this.children.get(level) ?? []) {
+            if (child.link.kind === 'back') {
+                child.parents.delete(id)
+                child.capped.delete(id)
+                continue
+            }
+            const links = this.mirror.links.get(child.path)
+            const old = links?.get(id)
+            if (old !== undefined && old !== null) {
+                count(child.keys, old, -1)
+            }
+            links?.delete(id)
+        }
+    }
+}

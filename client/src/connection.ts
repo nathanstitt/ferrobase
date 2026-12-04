@@ -2,6 +2,7 @@ import {
     type AggregateGroup,
     checkWriteOps,
     type ClientMessage,
+    type ExpandedNode,
     type Expr,
     FerrobaseError,
     type Measure,
@@ -18,12 +19,40 @@ import {
 /**
  * What a subscription asks the server for. `orderBy` makes it an ordered subscription, a window
  * (spec section 6). `limit` (1 to 1000) is sent only with `orderBy`; the server sets the window's end
- * from it at the first snapshot.
+ * from it at the first snapshot. `expand` (protocol 3, 1 to 16 paths) asks for the related rows of each
+ * path (2b spec section 6): a subscription with `expand` never sends `since`, so after every reconnect it
+ * gets a full snapshot with its `expanded` nodes. Leave `expand` out for none.
  */
 export interface SubscriptionQuery {
     where: Expr | null
     orderBy?: OrderTerm[]
     limit?: number
+    expand?: string[]
+}
+
+/**
+ * A live change of an expanded node (protocol 3): a `change` frame with a `path` (`insert`, `update` or
+ * `delete` of a row that the node holds), or a `cap` frame (a parent of a back-relation node became capped,
+ * or complete again).
+ */
+export type ExpandedChange =
+    | { path: string; event: 'insert' | 'update'; row: Row }
+    | { path: string; event: 'delete'; id: string }
+    | { path: string; event: 'cap'; parent: string; capped: boolean }
+
+/** The nodes of an expand list: every prefix of every path (`a.b` gives `a` and `a.b`). */
+function nodePaths(expand: readonly string[] | undefined): ReadonlySet<string> | null {
+    if (expand === undefined || expand.length === 0) {
+        return null
+    }
+    const nodes = new Set<string>()
+    for (const path of expand) {
+        const segments = path.split('.')
+        for (let depth = 1; depth <= segments.length; depth += 1) {
+            nodes.add(segments.slice(0, depth).join('.'))
+        }
+    }
+    return nodes
 }
 
 /**
@@ -45,9 +74,10 @@ export type WindowEnd = UntilValue | 'open'
 export interface SubscriptionHandlers {
     /**
      * The rows of the subscription, in full. `until` is the end of the window of an ordered
-     * subscription (spec section 6), when it has one.
+     * subscription (spec section 6), when it has one. `expanded` holds the nodes of a subscription with
+     * `expand`, in breadth-first order; every path in it is a node of the subscription.
      */
-    onSnapshot(rows: Row[], until?: UntilValue): void
+    onSnapshot(rows: Row[], until?: UntilValue, expanded?: ExpandedNode[]): void
     /**
      * After a reconnect, what changed since the last sequence number that the subscription applied
      * (spec section 8): upsert each row of `rows`, and remove each id of `deletes` that the subscription
@@ -57,6 +87,13 @@ export interface SubscriptionHandlers {
     onInsert(row: Row): void
     onUpdate(row: Row): void
     onDelete(id: string): void
+    /**
+     * A change of an expanded node of a subscription with `expand`: its `path` is always a node of the
+     * subscription (a frame with another path is reported as `invalid_message` and not given). It writes
+     * synchronously, as the other row handlers do. A subscription with `expand` and no `onExpanded` drops
+     * these changes.
+     */
+    onExpanded?(change: ExpandedChange): void
     /**
      * The server refused the `sub` (for example an unknown collection or a bad filter), or ended it later
      * (`too_many_rows` when the rows pass the server's limit, `storage` when its query failed). The
@@ -184,6 +221,8 @@ export interface ConnectOptions {
 interface Subscription {
     collection: string
     query: SubscriptionQuery
+    // The node paths of `query.expand` (every prefix of every path); null for a subscription with no expand.
+    nodes: ReadonlySet<string> | null
     // The end of the window from its first snapshot; null before it, and for a sub with no order.
     end: WindowEnd | null
     handlers: SubscriptionHandlers
@@ -523,7 +562,7 @@ export function connect(options: ConnectOptions): Connection {
     // On a resumed socket, a subscription with a known number adds `since` (spec section 8). An absent
     // field is left out: the server refuses an explicit null.
     function subMessage(wireId: string, sub: Subscription): ClientMessage {
-        const { where, orderBy, limit } = sub.query
+        const { where, orderBy, limit, expand } = sub.query
         const message: ClientMessage & { t: 'sub' } = { t: 'sub', id: wireId, collection: sub.collection, where }
         if (orderBy !== undefined) {
             message.orderBy = orderBy
@@ -535,9 +574,13 @@ export function connect(options: ConnectOptions): Connection {
                 message.until = sub.end
             }
         }
+        if (sub.nodes !== null && expand !== undefined) {
+            message.expand = expand
+        }
         // A window whose end is not known yet sends its `limit`; the server answers a `limit` with
-        // `since` by a snapshot, so it gets no `since`. Such a window has no number either.
-        if (resumed && sub.appliedSeq !== null && message.limit === undefined) {
+        // `since` by a snapshot, so it gets no `since`. Such a window has no number either. A sub with
+        // `expand` always gets a snapshot (its nodes depend on other rows): it never sends `since`.
+        if (resumed && sub.appliedSeq !== null && message.limit === undefined && sub.nodes === null) {
             message.since = sub.appliedSeq
         }
         return message
@@ -980,6 +1023,13 @@ export function connect(options: ConnectOptions): Connection {
             case 'snapshot':
             {
                 const sub = subByWireId.get(message.sub)
+                const strange = sub === undefined ? undefined : message.expanded?.find((node) => sub.nodes === null || !sub.nodes.has(node.path))
+                if (sub && strange) {
+                    // A node that the subscription did not ask for: the snapshot is not applied. The load waits
+                    // for a valid answer (after a reconnect).
+                    report(new FerrobaseError('invalid_message', `The server sent a snapshot for subscription ${message.sub} with the expanded path "${strange.path}", which is not a node of its expand; the snapshot was dropped`))
+                    break
+                }
                 if (sub) {
                     if (!sub.established && sub.query.orderBy !== undefined) {
                         sub.end = message.until ?? 'open'
@@ -988,7 +1038,12 @@ export function connect(options: ConnectOptions): Connection {
                     sub.answered = true
                     unanswered.delete(message.sub)
                     // The rows replace the subscription's rows: the number is the snapshot's.
-                    sub.appliedSeq = callHandler(() => sub.handlers.onSnapshot(message.rows, message.until)) ? message.seq : null
+                    const expanded = message.expanded
+                    sub.appliedSeq = callHandler(() =>
+                        expanded === undefined ? sub.handlers.onSnapshot(message.rows, message.until) : sub.handlers.onSnapshot(message.rows, message.until, expanded)
+                    )
+                        ? message.seq
+                        : null
                     snapshotNoLongerAwaited(message.sub)
                 }
                 break
@@ -1008,6 +1063,16 @@ export function connect(options: ConnectOptions): Connection {
                 if (!sub) {
                     break
                 }
+                if (message.path !== undefined) {
+                    const path = message.path
+                    if (!isNode(sub, message.sub, path, 'change')) {
+                        break
+                    }
+                    const change: ExpandedChange =
+                        message.event === 'delete' ? { path, event: 'delete', id: message.id } : { path, event: message.event, row: message.row }
+                    callRowHandler(sub, () => sub.handlers.onExpanded?.(change))
+                    break
+                }
                 if (message.event === 'insert') {
                     callRowHandler(sub, () => sub.handlers.onInsert(message.row))
                 } else if (message.event === 'update') {
@@ -1015,6 +1080,15 @@ export function connect(options: ConnectOptions): Connection {
                 } else {
                     callRowHandler(sub, () => sub.handlers.onDelete(message.id))
                 }
+                break
+            }
+            case 'cap': {
+                const sub = subByWireId.get(message.sub)
+                if (!sub || !isNode(sub, message.sub, message.path, 'cap')) {
+                    break
+                }
+                const change: ExpandedChange = { path: message.path, event: 'cap', parent: message.parent, capped: message.capped }
+                callRowHandler(sub, () => sub.handlers.onExpanded?.(change))
                 break
             }
             case 'commit':
@@ -1097,6 +1171,17 @@ export function connect(options: ConnectOptions): Connection {
                 handleError(message)
                 break
         }
+    }
+
+    // True when `path` is a node of the subscription's expand. Else the frame is a protocol error: it is
+    // reported and not applied, and the store may now lack a change, so the subscription has no number.
+    function isNode(sub: Subscription, wireId: string, path: string, frame: 'change' | 'cap'): boolean {
+        if (sub.nodes?.has(path)) {
+            return true
+        }
+        sub.appliedSeq = null
+        report(new FerrobaseError('invalid_message', `The server sent a ${frame} for subscription ${wireId} with the path "${path}", which is not a node of its expand; the frame was dropped`))
+        return false
     }
 
     // The server does not know the user, or does not serve this protocol version: no later attempt can
@@ -1233,7 +1318,7 @@ export function connect(options: ConnectOptions): Connection {
                 return () => {}
             }
             const key = nextId++
-            const sub: Subscription = { collection, query, end: null, handlers, wireId: null, established: false, appliedSeq: null, answered: false }
+            const sub: Subscription = { collection, query, nodes: nodePaths(query.expand), end: null, handlers, wireId: null, established: false, appliedSeq: null, answered: false }
             subs.set(key, sub)
             if (isReady) {
                 sendSub(sub)

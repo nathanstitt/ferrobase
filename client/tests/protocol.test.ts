@@ -166,10 +166,6 @@ describe('parseServerMessage', () => {
 describe('aggregate frames (protocol 2)', () => {
     const group = { key: ['alice'], values: { notes: 3, last: 'c', none: null, flag: true } }
 
-    it('speaks protocol 2', () => {
-        expect(PROTOCOL_VERSION).toBe(2)
-    })
-
     it('reads an aggSnapshot and an aggChange, with a key of any scalar kind and an empty key', () => {
         const snapshot = { t: 'aggSnapshot', agg: 'a1', seq: 57, groups: [group, { key: [], values: { all: 5 } }, { key: [null, 1, 'x', false], values: {} }] }
         expect(parseServerMessage(JSON.stringify(snapshot))).toEqual(snapshot)
@@ -202,6 +198,83 @@ describe('aggregate frames (protocol 2)', () => {
         ]
         for (const frame of bad) {
             expect(parseServerMessage(JSON.stringify(frame)), JSON.stringify(frame)).toBeNull()
+        }
+    })
+})
+
+describe('expand frames (protocol 3)', () => {
+    const author = { id: 'alice', name: 'Alice', _version: 3 }
+
+    it('speaks protocol 3', () => {
+        expect(PROTOCOL_VERSION).toBe(3)
+    })
+
+    it('reads a snapshot with expanded nodes, a back node with its capped parents, and a node with no rows', () => {
+        const snapshot = {
+            t: 'snapshot',
+            sub: 's4',
+            rows: [{ id: 'n1', author: 'alice', _version: 1 }],
+            seq: 57,
+            expanded: [
+                { path: 'author', collection: 'notes/authors', rows: [author] },
+                { path: 'comments_via_note', collection: 'notes/comments', rows: [], capped: ['n1'] },
+                { path: 'comments_via_note.author', collection: 'notes/authors', rows: [] },
+            ],
+        }
+        expect(parseServerMessage(JSON.stringify(snapshot))).toEqual(snapshot)
+        const window = { ...snapshot, until: { value: 'x' } }
+        expect(parseServerMessage(JSON.stringify(window))).toEqual(window)
+    })
+
+    it('refuses a snapshot whose expanded is not a list of nodes', () => {
+        const node = { path: 'author', collection: 'notes/authors', rows: [author] }
+        const base = { t: 'snapshot', sub: 's4', rows: [], seq: 57 }
+        const bad: unknown[] = [
+            { ...base, expanded: null },
+            { ...base, expanded: node },
+            { ...base, expanded: [{ ...node, path: 1 }] },
+            { ...base, expanded: [{ collection: 'notes/authors', rows: [] }] },
+            { ...base, expanded: [{ ...node, collection: null }] },
+            { ...base, expanded: [{ path: 'author', collection: 'notes/authors' }] },
+            { ...base, expanded: [{ ...node, rows: [1] }] },
+            { ...base, expanded: [{ ...node, capped: 'n1' }] },
+            { ...base, expanded: [{ ...node, capped: [1] }] },
+            { ...base, expanded: [{ ...node, capped: null }] },
+        ]
+        for (const frame of bad) {
+            expect(parseServerMessage(JSON.stringify(frame)), JSON.stringify(frame)).toBeNull()
+        }
+    })
+
+    it('reads a change of a node row by its path, for each event', () => {
+        const frames = [
+            { t: 'change', sub: 's4', seq: 58, path: 'author', event: 'insert', row: author },
+            { t: 'change', sub: 's4', seq: 58, path: 'author', event: 'update', row: author },
+            { t: 'change', sub: 's4', seq: 59, path: 'comments_via_note', event: 'delete', id: 'c1' },
+        ]
+        for (const frame of frames) {
+            expect(parseServerMessage(JSON.stringify(frame))).toEqual(frame)
+        }
+        expect(parseServerMessage(JSON.stringify({ t: 'change', sub: 's4', seq: 58, event: 'insert', row: author }))).not.toHaveProperty('path')
+    })
+
+    it('refuses a change whose path is not a string', () => {
+        for (const path of [null, 1, ['author'], {}]) {
+            const frame = { t: 'change', sub: 's4', seq: 58, path, event: 'insert', row: author }
+            expect(parseServerMessage(JSON.stringify(frame)), JSON.stringify(path)).toBeNull()
+        }
+    })
+
+    it('reads a cap frame and refuses one with a missing or wrong field', () => {
+        const cap = { t: 'cap', sub: 's4', seq: 60, path: 'comments_via_note', parent: 'n1', capped: true }
+        expect(parseServerMessage(JSON.stringify(cap))).toEqual(cap)
+        expect(parseServerMessage(JSON.stringify({ ...cap, capped: false }))).toEqual({ ...cap, capped: false })
+        for (const key of ['sub', 'seq', 'path', 'parent', 'capped']) {
+            const { [key]: _removed, ...without } = cap as Record<string, unknown>
+            expect(parseServerMessage(JSON.stringify(without)), key).toBeNull()
+        }
+        for (const wrong of [{ capped: 'true' }, { capped: null }, { parent: 1 }, { path: null }, { seq: '60' }, { sub: 4 }]) {
+            expect(parseServerMessage(JSON.stringify({ ...cap, ...wrong })), JSON.stringify(wrong)).toBeNull()
         }
     })
 })

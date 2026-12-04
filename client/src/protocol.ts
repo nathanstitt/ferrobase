@@ -3,10 +3,12 @@
 /**
  * The protocol version that this client speaks. The client sends exactly this one and never tries a
  * lower one: a server that does not serve it answers `unsupported_protocol`. Version 2 adds aggregates
- * (`agg`, `aggSnapshot`, `aggChange`). Because the client always sends 2, every session that the server
- * accepts for this client can carry an `agg`; a server that speaks only version 1 refuses the `hello`.
+ * (`agg`, `aggSnapshot`, `aggChange`). Version 3 adds expand (the `expand` of `sub`, the `expanded` of
+ * `snapshot`, the `path` of `change`, and `cap`). Because the client always sends 3, every session that
+ * the server accepts for this client can carry an `agg` and an `expand`; a server that speaks only an
+ * older version refuses the `hello`.
  */
-export const PROTOCOL_VERSION = 2
+export const PROTOCOL_VERSION = 3
 
 export type Scalar = string | number | boolean | null
 /** The value of a `json` field: any value that JSON can carry. */
@@ -70,6 +72,19 @@ export interface AggregateGroup {
     values: Record<string, Scalar>
 }
 
+/**
+ * One expanded node of a `snapshot` (protocol 3): the related rows of one path of the `sub`'s `expand`.
+ * `collection` is the address of the collection that the rows belong to. `capped` (only for a
+ * back-relation node) lists the parents that have more children than the server sends (1000); an
+ * empty list when there are none.
+ */
+export interface ExpandedNode {
+    path: string
+    collection: string
+    rows: Row[]
+    capped?: string[]
+}
+
 export type WriteOp =
     | { op: 'insert'; collection: string; row: Row }
     | { op: 'update'; collection: string; id: string; set: Row }
@@ -92,8 +107,10 @@ export type ClientMessage =
      * sub is an open window: every matching row. `since` (only after a `ready` with `resumed: true`) is
      * the last sequence number that the client applied for the subscription: the server answers with a
      * `delta` from it, or with a `snapshot`. A sub with `since` sends `until` (or neither), never `limit`.
+     * `expand` (protocol 3, 1 to 16 paths) asks for the related rows of each path; such a sub never sends
+     * `since`, because the server answers it with a `snapshot` always.
      */
-    | { t: 'sub'; id: string; collection: string; where: Expr | null; orderBy?: OrderTerm[]; limit?: number; until?: UntilValue; since?: number }
+    | { t: 'sub'; id: string; collection: string; where: Expr | null; orderBy?: OrderTerm[]; limit?: number; until?: UntilValue; since?: number; expand?: string[] }
     | { t: 'unsub'; id: string }
     /**
      * A live aggregate (protocol 2, spec section 8). `where` is required and may be null. `groupBy` (0 to 2
@@ -130,17 +147,23 @@ export type ServerMessage =
     | { t: 'ready'; protocol: number; seq: number; schemaVersion: string; session: string; resumed: boolean; limits: WireLimits }
     /** The answer to `ping`. */
     | { t: 'pong' }
-    /** `until`: the end of the window of an ordered sub, when it has one; absent for an open window and for a sub with no order. */
-    | { t: 'snapshot'; sub: string; rows: Row[]; seq: number; until?: UntilValue }
+    /**
+     * `until`: the end of the window of an ordered sub, when it has one; absent for an open window and for a sub with no order.
+     * `expanded`: only for a sub with `expand`, one entry for each node, in breadth-first order.
+     */
+    | { t: 'snapshot'; sub: string; rows: Row[]; seq: number; until?: UntilValue; expanded?: ExpandedNode[] }
     /**
      * The answer to a `sub` with `since`: what changed for the subscription after `since`, up to `seq`.
      * The client upserts `rows` and removes each id of `deletes` that the subscription holds (an id that
      * it does not hold is nothing). Both are in `id` order, and no id is in both.
      */
     | { t: 'delta'; sub: string; since: number; seq: number; rows: Row[]; deletes: string[] }
-    | { t: 'change'; sub: string; seq: number; event: 'insert'; row: Row }
-    | { t: 'change'; sub: string; seq: number; event: 'update'; row: Row }
-    | { t: 'change'; sub: string; seq: number; event: 'delete'; id: string }
+    /** `path`: only for a row of an expanded node (protocol 3), the node's path; absent for a row of the sub itself. */
+    | { t: 'change'; sub: string; seq: number; path?: string; event: 'insert'; row: Row }
+    | { t: 'change'; sub: string; seq: number; path?: string; event: 'update'; row: Row }
+    | { t: 'change'; sub: string; seq: number; path?: string; event: 'delete'; id: string }
+    /** A parent of the back-relation node `path` became capped (`capped: true`) or complete again (protocol 3). */
+    | { t: 'cap'; sub: string; seq: number; path: string; parent: string; capped: boolean }
     | { t: 'commit'; seq: number }
     /** The groups of an aggregate, in full; also the answer to an `agg` that the client sends again after a reconnect. */
     | { t: 'aggSnapshot'; agg: string; seq: number; groups: AggregateGroup[] }
@@ -171,6 +194,8 @@ export type ServerMessage =
  * `too_many_aggregates`: a connection holds at most 16 aggregates. An `unsub` frees one.
  * `unsupported_protocol`: the server does not serve the protocol version of this client. The connection
  * stops and does not reconnect: the app must be reloaded or updated.
+ * `invalid_expand`: the server refuses a path of a `sub`'s `expand` (an unknown or ambiguous segment, a link
+ * field with a read rule, a back-relation over a field with no index, a path that is too deep or too long).
  */
 export type ServerErrorCode =
     | 'invalid_message'
@@ -193,6 +218,7 @@ export type ServerErrorCode =
     | 'aggregate_overflow'
     | 'too_many_aggregates'
     | 'invalid_aggregate'
+    | 'invalid_expand'
     | 'rate_limited'
     | 'unsupported_protocol'
 
@@ -202,7 +228,11 @@ export class FerrobaseError extends Error {
      * or a `where` whose frame is larger than the server takes, which `ready.limits.maxFrameBytes` tells),
      * `unsupported_expression`
      * (a `where` that the adapter cannot send), `unsupported_order` (an order that the adapter cannot
-     * send: a term that is not one field, a `locale` or `custom` text order, or more than 1000 rows).
+     * send: a term that is not one field, a `locale` or `custom` text order, or more than 1000 rows),
+     * `unregistered_collection` (an expand path names a collection that is not registered with
+     * `createFerrobaseCollection` on the connection), `duplicate_collection` (a second
+     * `createFerrobaseCollection` of one address on one connection), `invalid_expand` also from the client (a
+     * path that the registered collections cannot follow).
      */
     readonly code: string
 
@@ -323,6 +353,16 @@ function isKeys(value: unknown): value is Scalar[][] {
     return Array.isArray(value) && value.every(isScalars)
 }
 
+function isExpandedNode(value: unknown): value is ExpandedNode {
+    return (
+        isObj(value) &&
+        typeof value.path === 'string' &&
+        typeof value.collection === 'string' &&
+        isRows(value.rows) &&
+        (value.capped === undefined || isStrings(value.capped))
+    )
+}
+
 function isGroup(value: unknown): value is AggregateGroup {
     return isObj(value) && isScalars(value.key) && isObj(value.values) && Object.values(value.values).every(isScalarValue)
 }
@@ -385,6 +425,14 @@ export function parseServerMessage(text: string): ServerMessage | null {
                 : null
         case 'change':
             return parseChange(json)
+        case 'cap':
+            return typeof json.sub === 'string' &&
+                typeof json.seq === 'number' &&
+                typeof json.path === 'string' &&
+                typeof json.parent === 'string' &&
+                typeof json.capped === 'boolean'
+                ? { t: 'cap', sub: json.sub, seq: json.seq, path: json.path, parent: json.parent, capped: json.capped }
+                : null
         case 'aggSnapshot':
             return typeof json.agg === 'string' && typeof json.seq === 'number' && isGroups(json.groups)
                 ? { t: 'aggSnapshot', agg: json.agg, seq: json.seq, groups: json.groups }
@@ -425,14 +473,23 @@ function parseSnapshot(json: Obj): ServerMessage | null {
     if (typeof json.sub !== 'string' || typeof json.seq !== 'number' || !isRows(json.rows)) {
         return null
     }
-    if (json.until === undefined) {
-        return { t: 'snapshot', sub: json.sub, rows: json.rows, seq: json.seq }
+    const snapshot: ServerMessage & { t: 'snapshot' } = { t: 'snapshot', sub: json.sub, rows: json.rows, seq: json.seq }
+    if (json.until !== undefined) {
+        const until = json.until
+        if (!isObj(until) || !('value' in until) || !isScalarValue(until.value)) {
+            return null
+        }
+        snapshot.until = { value: until.value }
     }
-    const until = json.until
-    if (!isObj(until) || !('value' in until) || !isScalarValue(until.value)) {
-        return null
+    if (json.expanded !== undefined) {
+        if (!Array.isArray(json.expanded) || !json.expanded.every(isExpandedNode)) {
+            return null
+        }
+        snapshot.expanded = json.expanded.map((node: ExpandedNode) =>
+            node.capped === undefined ? { path: node.path, collection: node.collection, rows: node.rows } : { path: node.path, collection: node.collection, rows: node.rows, capped: node.capped }
+        )
     }
-    return { t: 'snapshot', sub: json.sub, rows: json.rows, seq: json.seq, until: { value: until.value } }
+    return snapshot
 }
 
 function parseError(json: Obj, code: string, message: string): ServerMessage | null {
@@ -454,16 +511,20 @@ function parseChange(json: Obj): ServerMessage | null {
     if (typeof json.sub !== 'string' || typeof json.seq !== 'number') {
         return null
     }
+    if (json.path !== undefined && typeof json.path !== 'string') {
+        return null
+    }
+    const path = json.path === undefined ? {} : { path: json.path }
     if (json.event === 'delete') {
         return typeof json.id === 'string'
-            ? { t: 'change', sub: json.sub, seq: json.seq, event: 'delete', id: json.id }
+            ? { t: 'change', sub: json.sub, seq: json.seq, ...path, event: 'delete', id: json.id }
             : null
     }
     if (json.event === 'insert' && isRow(json.row)) {
-        return { t: 'change', sub: json.sub, seq: json.seq, event: 'insert', row: json.row }
+        return { t: 'change', sub: json.sub, seq: json.seq, ...path, event: 'insert', row: json.row }
     }
     if (json.event === 'update' && isRow(json.row)) {
-        return { t: 'change', sub: json.sub, seq: json.seq, event: 'update', row: json.row }
+        return { t: 'change', sub: json.sub, seq: json.seq, ...path, event: 'update', row: json.row }
     }
     return null
 }

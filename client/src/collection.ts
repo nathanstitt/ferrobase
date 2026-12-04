@@ -71,10 +71,12 @@
 //    `sub` (`tieOf`). Core calls `unloadSubset` with the exact options object of the load
 //    (`subscription.ts`, `releaseAcquisition`), also after a load that failed.
 
-import { BasicIndex, type CollectionConfig, type IR, type LoadSubsetOptions } from '@tanstack/db'
-import type { Connection, SubscriptionQuery, WindowEnd } from './connection.ts'
-import { type Expr, FerrobaseError, type OrderTerm, type Row, type Scalar, type WriteOp } from './protocol.ts'
-import type { CollectionHandle, CompiledCollection, InferInsert, InferRow } from './schema.ts'
+import { BasicIndex, type Collection, type CollectionConfig, createCollection, type IR, type LoadSubsetOptions, type NonSingleResult, type UtilsRecord } from '@tanstack/db'
+import type { Connection, ExpandedChange, SubscriptionHandlers, SubscriptionQuery, WindowEnd } from './connection.ts'
+import { Expansion, expandNodes } from './expand.ts'
+import { type ExpandedNode, type Expr, FerrobaseError, type OrderTerm, type Row, type Scalar, type UntilValue, type WriteOp } from './protocol.ts'
+import { registryOf } from './registry.ts'
+import type { CollectionHandle, CompiledCollection, ExpandPath, InferInsert, InferRow } from './schema.ts'
 import { type CollectionWrite, SubsetRows } from './subset-rows.ts'
 
 type Expression = IR.BasicExpression
@@ -514,6 +516,11 @@ interface Subset {
     // The server ended the subscription after its first snapshot with this error; its rows stay until
     // the demand ends.
     failure: FerrobaseError | null
+    // The expansion of a subset with `expand` (its nodes, their mirror and holders); null without expand.
+    expansion: Expansion | null
+    // A subset with `expand` asked for a fresh snapshot (after a frame that a store refused, or after the
+    // cleanup of a target); cleared when a snapshot applies.
+    refreshing: boolean
 }
 
 export interface FerrobaseCollectionOptions<C extends CollectionHandle> {
@@ -522,6 +529,34 @@ export interface FerrobaseCollectionOptions<C extends CollectionHandle> {
     package?: string
     /** A collection of the result of `defineSchema`, for example `schema.notes`. */
     collection: C
+    /**
+     * Expand paths that every load of the collection sends (2b spec section 7.6), for example `['author']`. The
+     * related rows go into their own collections, which `createFerrobaseCollection` must have registered on the
+     * same connection; else a load rejects with `unregistered_collection`.
+     */
+    alwaysFetchRelations?: readonly ExpandPath<C>[]
+}
+
+/**
+ * What the adapter's sync shares with `createFerrobaseCollection`: the expand paths of the views (by the
+ * subscription that a view's `subscribeChanges` returned, and of the view whose `subscribeChanges` runs now),
+ * and the holder table and the store of the sync that runs now, so that other collections can file rows here.
+ */
+interface AdapterLinks {
+    readonly tags: WeakMap<object, readonly string[]>
+    subscribing: readonly string[] | undefined
+    running: { held: SubsetRows; apply(compute: () => CollectionWrite[]): Promise<void> } | null
+    // True while the sync's cleanup runs: the store and the holder table are being dropped.
+    cleaning: boolean
+}
+
+/** The sorted list of distinct paths. */
+function normalizePaths(paths: readonly string[]): string[] {
+    return [...new Set(paths)].sort()
+}
+
+function addressOf(options: { package?: string; collection: CollectionHandle }): string {
+    return options.package === undefined ? options.collection.name : `${options.package}/${options.collection.name}`
 }
 
 /**
@@ -533,9 +568,26 @@ export interface FerrobaseCollectionOptions<C extends CollectionHandle> {
 export function ferrobaseCollection<C extends CollectionHandle>(
     options: FerrobaseCollectionOptions<C>
 ): CollectionConfig<FerrobaseRow<C>, string, RowSchema<C>> & { schema: RowSchema<C> } {
+    return adapterConfig(options, null)
+}
+
+function adapterConfig<C extends CollectionHandle>(
+    options: FerrobaseCollectionOptions<C>,
+    links: AdapterLinks | null
+): CollectionConfig<FerrobaseRow<C>, string, RowSchema<C>> & { schema: RowSchema<C> } {
     const { connection, collection: handle } = options
-    const address = options.package === undefined ? handle.name : `${options.package}/${handle.name}`
+    const address = addressOf(options)
     const definition = handle.compiled
+    const registry = registryOf(connection)
+    const alwaysFetch: readonly string[] = options.alwaysFetchRelations ?? []
+
+    // The expand paths of a load: the collection's `alwaysFetchRelations`, and the paths of the view that the
+    // load's subscription came from. The first load of an unordered query runs inside the view's
+    // `subscribeChanges`, before its subscription is in `tags` (fact X3): it takes the view that subscribes now.
+    function expandOf(load: LoadSubsetOptions): string[] {
+        const tagged = load.subscription === undefined ? undefined : links?.tags.get(load.subscription)
+        return normalizePaths([...alwaysFetch, ...(tagged ?? links?.subscribing ?? [])])
+    }
     const jsonFields: ReadonlySet<string> = new Set(Object.keys(definition.fields).filter((name) => definition.fields[name]?.type === 'json'))
     type T = FerrobaseRow<C>
 
@@ -602,6 +654,10 @@ export function ferrobaseCollection<C extends CollectionHandle>(
                 function apply(compute: () => CollectionWrite[]): Promise<void> {
                     return held.change(compute, store)
                 }
+                if (links) {
+                    links.running = { held, apply }
+                    links.cleaning = false
+                }
 
                 // Each load that holds a subset, by the exact options object that core gives back to `unloadSubset`.
                 const acquisitions = new Map<LoadSubsetOptions, Subset>()
@@ -610,12 +666,16 @@ export function ferrobaseCollection<C extends CollectionHandle>(
                 // A live window of this collection that holds the whole tie: the same `where`, the first
                 // order term on the tie's field, and the value in its range (after its cursor, at or
                 // before its end). Its end is known only from its first snapshot. The newest one wins.
-                function coveringWindow(tie: { where: Expr | null; field: string; value: Scalar }): Subset | undefined {
+                function coveringWindow(tie: { where: Expr | null; field: string; value: Scalar; expand: string[] }): Subset | undefined {
                     const where = JSON.stringify(tie.where)
                     const row = { [tie.field]: tie.value }
                     for (const subset of [...subsets.values()].reverse()) {
                         const first = subset.query.orderBy?.[0]
                         if (!first || first.field !== tie.field || subset.end === null || subset.failure || JSON.stringify(subset.base) !== where) {
+                            continue
+                        }
+                        // A window covers a tie load only when their expand lists are equal (2b spec section 7.5).
+                        if (JSON.stringify(subset.query.expand ?? []) !== JSON.stringify(tie.expand)) {
                             continue
                         }
                         const inRange = subset.end === 'open' || holds(windowRange(first, subset.end.value), row)
@@ -628,20 +688,25 @@ export function ferrobaseCollection<C extends CollectionHandle>(
 
                 function loadSubset(loadOptions: LoadSubsetOptions): Promise<void> {
                     let query: SubscriptionQuery
+                    const expand = expandOf(loadOptions)
                     try {
                         query = translateLoad(loadOptions)
                     } catch (error) {
                         return Promise.reject(error)
                     }
+                    if (expand.length > 0) {
+                        query = { ...query, expand }
+                    }
                     const tie = tieOf(loadOptions)
-                    const covering = tie ? coveringWindow(tie) : undefined
+                    const covering = tie ? coveringWindow({ ...tie, expand }) : undefined
                     if (covering) {
                         covering.refs += 1
                         acquisitions.set(loadOptions, covering)
                         return covering.ready
                     }
                     const owner = String(nextOwner++)
-                    // A refetch asks again: a new server subscription that no other load shares (fact E).
+                    // A refetch asks again: a new server subscription that no other load shares (fact E). The key
+                    // holds the expand list: two loads with other expands are two subscriptions.
                     const key = loadOptions.refetch ? `${JSON.stringify(query)}#${owner}` : JSON.stringify(query)
                     // A failed subset gets no more updates from the server: a new load does not join it.
                     const existing = subsets.get(key)
@@ -649,6 +714,15 @@ export function ferrobaseCollection<C extends CollectionHandle>(
                         existing.refs += 1
                         acquisitions.set(loadOptions, existing)
                         return existing.ready
+                    }
+                    // A load with expand: every node's collection must be registered. It fails before any `sub`.
+                    let nodes: ReturnType<typeof expandNodes> | null = null
+                    if (expand.length > 0) {
+                        try {
+                            nodes = expandNodes(expand, { ...definition, address }, (target) => registry.target(target)?.definition, owner)
+                        } catch (error) {
+                            return Promise.reject(error)
+                        }
                     }
                     let resolveReady: (receipt: Promise<void>) => void = () => {}
                     let rejectReady: (error: FerrobaseError) => void = () => {}
@@ -670,37 +744,96 @@ export function ferrobaseCollection<C extends CollectionHandle>(
                         abandon: () => resolveReady(Promise.resolve()),
                         established: false,
                         failure: null,
+                        expansion: null,
+                        refreshing: false,
                     }
                     subsets.set(key, subset)
                     acquisitions.set(loadOptions, subset)
-                    subset.unsubscribe = connection.subscribe(address, query, {
+                    if (nodes !== null) {
+                        try {
+                            subset.expansion = new Expansion(nodes, registry, () => refresh(subset, 'cleanup', null))
+                        } catch (error) {
+                            subsets.delete(key)
+                            acquisitions.delete(loadOptions)
+                            return Promise.reject(error)
+                        }
+                    }
+
+                    // The root's own frames; for a subset with expand, the mirror follows each one.
+                    function onSnapshot(rows: Row[], until?: UntilValue, expanded?: ExpandedNode[]) {
+                        let receipt: Promise<void>
+                        try {
+                            // The nodes first, deepest first, then the root rows (2b spec section 7.2, fact X5).
+                            const receipts = subset.expansion ? subset.expansion.fileSnapshot(expanded) : []
+                            receipts.push(apply(() => held.applySnapshot(owner, rows)))
+                            subset.expansion?.afterSnapshot(rows, expanded ?? [])
+                            receipt = Promise.all(receipts).then(() => undefined)
+                        } catch (cause) {
+                            if (!subset.established) {
+                                // The store refused the first rows: the load fails, as a refused `sub` does.
+                                const detail = cause instanceof Error ? cause.message : String(cause)
+                                rejectReady(
+                                    cause instanceof FerrobaseError ? cause : new FerrobaseError('handler_failed', `The collection did not take the rows of the snapshot: ${detail}`)
+                                )
+                                end(subset)
+                            } else {
+                                afterFailure(subset, cause)
+                            }
+                            throw cause
+                        }
+                        if (!subset.established && query.orderBy) {
+                            subset.end = until ?? 'open'
+                        }
+                        subset.established = true
+                        subset.refreshing = false
+                        subset.expansion?.setLive(subset.failure === null)
+                        resolveReady(receipt)
+                    }
+
+                    // A frame of the root or of a node after the snapshot. For a subset with expand, a frame that a
+                    // store refused asks for a fresh snapshot (the holder tables went back with their stores).
+                    function guarded(change: () => void) {
+                        try {
+                            change()
+                        } catch (cause) {
+                            afterFailure(subset, cause)
+                            throw cause
+                        }
+                    }
+
+                    const handlers: SubscriptionHandlers = {
                         // Also runs after a reconnect: a diff, so the list does not flash.
-                        onSnapshot: (rows, until) => {
-                            let receipt: Promise<void>
-                            try {
-                                receipt = apply(() => held.applySnapshot(owner, rows))
-                            } catch (cause) {
-                                if (!subset.established) {
-                                    // The store refused the first rows: the load fails, as a refused `sub` does.
-                                    const detail = cause instanceof Error ? cause.message : String(cause)
-                                    rejectReady(new FerrobaseError('handler_failed', `The collection did not take the rows of the snapshot: ${detail}`))
-                                    end(subset)
-                                }
-                                throw cause
-                            }
-                            if (!subset.established && query.orderBy) {
-                                subset.end = until ?? 'open'
-                            }
-                            subset.established = true
-                            resolveReady(receipt)
-                        },
+                        onSnapshot,
                         // After a reconnect from the last number of the subscription: one commit with the
                         // upserts and the deletes of the ids that this subset holds. A served prefix stays
                         // whole (its window keeps its end), so core needs no `invalidateLoadedSubsets()`.
-                        onDelta: (rows, deletes) => void apply(() => held.applyDelta(owner, rows, deletes)),
-                        onInsert: (row) => void apply(() => held.applyInsert(owner, row)),
-                        onUpdate: (row) => void apply(() => held.applyUpdate(owner, row)),
-                        onDelete: (id) => void apply(() => held.applyDelete(owner, id)),
+                        // A subscription with expand never resumes, so it never gets a delta.
+                        onDelta: (rows, deletes) =>
+                            guarded(() => {
+                                if (subset.expansion) {
+                                    throw new FerrobaseError('invalid_message', 'The server sent a delta for a subscription with expand')
+                                }
+                                void apply(() => held.applyDelta(owner, rows, deletes))
+                            }),
+                        onInsert: (row) =>
+                            guarded(() => {
+                                void apply(() => held.applyInsert(owner, row))
+                                subset.expansion?.rootUpsert(row)
+                            }),
+                        onUpdate: (row) =>
+                            guarded(() => {
+                                void apply(() => held.applyUpdate(owner, row))
+                                subset.expansion?.rootUpsert(row)
+                            }),
+                        onDelete: (id) =>
+                            guarded(() => {
+                                void apply(() => held.applyDelete(owner, id))
+                                subset.expansion?.rootDelete(id)
+                            }),
+                        onExpanded: (change: ExpandedChange) =>
+                            guarded(() => {
+                                void subset.expansion?.applyChange(change)
+                            }),
                         onError: (error) => {
                             if (!subset.established) {
                                 // A refusal of the first `sub`: the load rejects, and there are no rows.
@@ -711,13 +844,56 @@ export function ferrobaseCollection<C extends CollectionHandle>(
                             }
                             // The server ended a subscription whose rows the app shows: nothing updates them
                             // any more. They stay (stale rows that are labelled are better than a false
-                            // empty list), and the collection's health shows the error as a
-                            // `failureReason`, which its live queries share. The status stays `ready`.
+                            // empty list), also the rows that its nodes filed into other collections, until
+                            // the demand ends. The collection's health shows the error as a `failureReason`,
+                            // which its live queries share. The status stays `ready`.
                             subset.failure = error
+                            subset.refreshing = false
+                            subset.expansion?.setLive(false)
                             reportError(error)
                         },
-                    })
+                    }
+                    subsetHandlers.set(subset, handlers)
+                    subset.unsubscribe = connection.subscribe(address, query, handlers)
                     return ready
+                }
+
+                // The handlers of each subset, to subscribe again for a fresh snapshot.
+                const subsetHandlers = new WeakMap<Subset, SubscriptionHandlers>()
+
+                // A subset with expand asks the server for a fresh snapshot: its subscription ends and a new one
+                // starts; the snapshot replaces the root's rows and every node's rows as a diff (no flash).
+                // `failure`: a frame that a store refused; `cleanup`: a target collection was cleaned up and its
+                // filed rows left with its store.
+                function refresh(subset: Subset, reason: 'failure' | 'cleanup', cause: unknown) {
+                    const handlers = subsetHandlers.get(subset)
+                    if (subset.ended || subset.failure || !subset.expansion || !handlers) {
+                        return
+                    }
+                    subset.expansion.setLive(false)
+                    if (subset.refreshing) {
+                        if (reason === 'cleanup') {
+                            return
+                        }
+                        // A second failure before the fresh snapshot applied: the subscription stops. Its rows stay
+                        // (stale) until the demand ends, and the collection's health shows the error.
+                        const detail = cause instanceof Error ? cause.message : String(cause)
+                        subset.unsubscribe()
+                        subset.unsubscribe = () => {}
+                        subset.refreshing = false
+                        subset.failure = new FerrobaseError('handler_failed', `The collections did not take the rows of a subscription with expand again, after a fresh snapshot: ${detail}`)
+                        reportError(subset.failure)
+                        return
+                    }
+                    subset.refreshing = true
+                    subset.unsubscribe()
+                    subset.unsubscribe = connection.subscribe(address, subset.query, handlers)
+                }
+
+                function afterFailure(subset: Subset, cause: unknown) {
+                    if (subset.expansion && subset.established) {
+                        refresh(subset, 'failure', cause)
+                    }
                 }
 
                 // The subset's demand is over: its server subscription ends and its rows leave unless
@@ -737,7 +913,13 @@ export function ferrobaseCollection<C extends CollectionHandle>(
                     if (!subset.established) {
                         subset.abandon()
                     }
-                    void apply(() => held.release(subset.owner))
+                    // The root's rows leave first, then the rows that its nodes filed, so that no parent row
+                    // points for a moment to a related row that has left.
+                    try {
+                        void apply(() => held.release(subset.owner))
+                    } finally {
+                        subset.expansion?.release()
+                    }
                     // The demand for an ended subscription is gone: its failure leaves the collection's
                     // health. When no failure is left, the `failureReason` clears.
                     if (subset.failure) {
@@ -764,15 +946,164 @@ export function ferrobaseCollection<C extends CollectionHandle>(
                     loadSubset,
                     unloadSubset,
                     cleanup: () => {
-                        for (const subset of subsets.values()) {
-                            subset.unsubscribe()
+                        if (links) {
+                            links.cleaning = true
                         }
-                        subsets.clear()
-                        acquisitions.clear()
-                        held.clear()
+                        try {
+                            for (const subset of subsets.values()) {
+                                subset.ended = true
+                                subset.unsubscribe()
+                                // The rows that its nodes filed into other collections leave there (a node that files
+                                // into this collection finds it cleaning: its rows go with this store).
+                                subset.expansion?.release()
+                            }
+                        } finally {
+                            subsets.clear()
+                            acquisitions.clear()
+                            held.clear()
+                            if (links) {
+                                links.running = null
+                                // The nodes of other collections' subscriptions that filed rows here lost them:
+                                // each such subscription asks for a fresh snapshot.
+                                registry.cleanedUp(address)
+                                links.cleaning = false
+                            }
+                        }
                     },
                 }
             },
         },
     }
+}
+
+/**
+ * A collection that `createFerrobaseCollection` makes: a TanStack DB collection of the rows of one Ferrobase
+ * collection, registered on its connection, so that the expansions of other collections can file rows into it.
+ */
+export type FerrobaseCollection<C extends CollectionHandle> = Collection<FerrobaseRow<C>, string, UtilsRecord, RowSchema<C>, InferInsert<C>> &
+    NonSingleResult & {
+        /**
+         * A view of the collection whose loads also send these expand paths (2b spec section 7.6). It shares the
+         * collection's store, subsets and writes; a live query that reads from it (`q.from({ note: view })`)
+         * asks the server for the related rows of each path, which go into their own registered collections.
+         * The same set of paths gives the same view; a view of no new path is the collection itself.
+         */
+        fetchRelations<const P extends readonly ExpandPath<C>[]>(...paths: P): FerrobaseCollection<C>
+    }
+
+/**
+ * Makes the TanStack DB collection of one Ferrobase collection (`createCollection(ferrobaseCollection(options))`)
+ * and registers it on its connection under its address, so that it can receive the expanded rows of other
+ * collections' subscriptions; it gets `fetchRelations`. Throws a `FerrobaseError` (`duplicate_collection`) when
+ * the connection has a collection of that address already.
+ *
+ * @example
+ * export const authors = createFerrobaseCollection({ connection, package: 'notes', collection: schema.authors })
+ * export const notes = createFerrobaseCollection({ connection, package: 'notes', collection: schema.notes, alwaysFetchRelations: ['author'] })
+ */
+export function createFerrobaseCollection<C extends CollectionHandle>(options: FerrobaseCollectionOptions<C>): FerrobaseCollection<C> {
+    const address = addressOf(options)
+    const links: AdapterLinks = { tags: new WeakMap(), subscribing: undefined, running: null, cleaning: false }
+    // Set below, before any expansion can file a row here (a load runs only after this function returns).
+    let made: FerrobaseCollection<C> | null = null
+    const made$ = (): FerrobaseCollection<C> => {
+        if (made === null) {
+            throw new FerrobaseError('handler_failed', `The collection "${address}" is not made yet`)
+        }
+        return made
+    }
+    let holds = 0
+    let hold: { unsubscribe(): void } | null = null
+    // Registered first: a second collection of the address throws before anything is made.
+    registryOf(options.connection).register(address, {
+        address,
+        definition: options.collection.compiled,
+        file(compute) {
+            // The store and the holder table are being dropped: the rows go with them.
+            if (links.cleaning) {
+                return Promise.resolve()
+            }
+            if (links.running === null) {
+                made$().startSyncImmediate()
+            }
+            const running = links.running
+            if (running === null) {
+                throw new FerrobaseError('handler_failed', `The collection "${address}" did not start its sync, so it cannot take expanded rows`)
+            }
+            return running.apply(() => compute(running.held))
+        },
+        hold() {
+            holds += 1
+            if (holds === 1) {
+                const collection = made$()
+                collection.startSyncImmediate()
+                hold = collection.subscribeChanges(() => {}, { includeInitialState: false })
+            }
+            let ended = false
+            return () => {
+                if (ended) {
+                    return
+                }
+                ended = true
+                holds -= 1
+                if (holds === 0) {
+                    hold?.unsubscribe()
+                    hold = null
+                }
+            }
+        },
+    })
+
+    // For a concrete handle, `createCollection` of these options gives exactly this type (the tests check it); for
+    // the generic `C` TypeScript cannot reduce `InferSchemaOutput<RowSchema<C>>`, so the overload is named here.
+    const create = createCollection as unknown as (
+        config: ReturnType<typeof adapterConfig<C>>
+    ) => Collection<FerrobaseRow<C>, string, UtilsRecord, RowSchema<C>, InferInsert<C>> & NonSingleResult
+    const base = create(adapterConfig(options, links))
+    const alwaysFetch = normalizePaths(options.alwaysFetchRelations ?? [])
+
+    // A subscription of a view is tagged with the view's paths; one of the collection itself with none. The tag
+    // of the view whose `subscribeChanges` runs now is the fallback of a load that runs inside it (fact X3).
+    const ownSubscribe = base.subscribeChanges.bind(base)
+    function subscribeTagged(paths: readonly string[] | undefined, args: Parameters<typeof ownSubscribe>) {
+        const outer = links.subscribing
+        links.subscribing = paths
+        try {
+            const subscription = ownSubscribe(...args)
+            if (paths !== undefined) {
+                links.tags.set(subscription, paths)
+            }
+            return subscription
+        } finally {
+            links.subscribing = outer
+        }
+    }
+
+    const views = new Map<string, FerrobaseCollection<C>>()
+    function viewFor(paths: readonly string[]): FerrobaseCollection<C> {
+        const collection = made$()
+        const all = normalizePaths([...alwaysFetch, ...paths])
+        if (all.every((path) => alwaysFetch.includes(path))) {
+            return collection
+        }
+        const key = all.join(',')
+        const cached = views.get(key)
+        if (cached) {
+            return cached
+        }
+        const view: FerrobaseCollection<C> = Object.create(collection)
+        Object.defineProperties(view, {
+            id: { value: `${collection.id}?expand=${key}` },
+            subscribeChanges: { value: (...args: Parameters<typeof ownSubscribe>) => subscribeTagged(all, args) },
+            fetchRelations: { value: (...more: readonly string[]) => viewFor([...all, ...more]) },
+        })
+        views.set(key, view)
+        return view
+    }
+    Object.defineProperties(base, {
+        subscribeChanges: { value: (...args: Parameters<typeof ownSubscribe>) => subscribeTagged(undefined, args) },
+        fetchRelations: { value: (...paths: readonly string[]) => viewFor(paths) },
+    })
+    made = base as FerrobaseCollection<C>
+    return made
 }
