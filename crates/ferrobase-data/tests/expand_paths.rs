@@ -1,6 +1,9 @@
 //! Expand paths and the expand plan (spec sections 6.2 and 12): the nodes in breadth-first order, the
 //! refusals with their reasons, the split of a back-relation segment at the last `_via_`, the package scope.
-use ferrobase_data::{CollectionName, ExpandError, ExpandPlan, Link, MAX_EXPAND_DEPTH, MAX_EXPAND_PATHS, PackageName, QueryError, Schema};
+use ferrobase_data::{
+    CollectionName, ExpandError, ExpandPlan, Link, MAX_EXPAND_DEPTH, MAX_EXPAND_PATH_BYTES, MAX_EXPAND_PATHS, PackageName, QueryError,
+    Schema,
+};
 use serde_json::{Value, json};
 
 /// A relation field to `target`.
@@ -30,7 +33,7 @@ fn collection(fields: Value, indexes: &[&[&str]]) -> Value {
 /// Package `notes`. `authors` and `teams` point at each other; `comments` has a back field with a plain
 /// index (`note`), with a multi-column index where it is the first column (`author`) and where it is the
 /// second column (`second`), and with no index (`unindexed`); `uniques` has a unique index; `nodes` is a
-/// tree; `things`, `a`, `a_via_b` and `p` have names with `_via_`.
+/// tree, with a self relation `sibling` that has no index; `things`, `a`, `a_via_b` and `p` have names with `_via_`.
 fn notes_package() -> Value {
     let mut uniques = collection(json!({ "unique_note": rel("notes"), "owner": text() }), &[]);
     uniques["indexes"] = json!([{ "fields": ["unique_note", "owner"], "unique": true }]);
@@ -51,7 +54,7 @@ fn notes_package() -> Value {
                 "reply_to": rel("comments"), "owner": text(), "hidden_note": hidden_rel("notes"),
             }), &[&["note"], &["author", "note"], &["note", "second"], &["reply_to"], &["hidden_note"]]),
             "uniques": uniques,
-            "nodes": collection(json!({ "parent": rel("nodes"), "label": text() }), &[&["parent"]]),
+            "nodes": collection(json!({ "parent": rel("nodes"), "sibling": rel("nodes"), "label": text() }), &[&["parent"]]),
             "things": collection(json!({ "a_via_b": rel("authors"), "owner": text() }), &[]),
             "a": collection(json!({ "b": rel("things"), "b_via_c": rel("things") }), &[&["b"], &["b_via_c"]]),
             "a_via_b": collection(json!({ "c": rel("things") }), &[&["c"]]),
@@ -371,6 +374,15 @@ fn refusals() -> Vec<(&'static str, Vec<&'static str>, &'static str, String)> {
             "notes/notes",
             "the path \"comments_via_unindexed\" reads \"notes/comments\" by the field \"unindexed\", which has no index: declare an index on the field".into(),
         ),
+        ("two underscores around via", vec!["a__via__b"], "notes/notes", unknown("a__via__b", "a__via__b")),
+        ("a segment with a space", vec!["author "], "notes/notes", unknown("author ", "author ")),
+        ("a segment with an upper-case letter", vec!["Author"], "notes/notes", unknown("Author", "Author")),
+        (
+            "a self back link over a field with no index",
+            vec!["nodes_via_sibling"],
+            "notes/nodes",
+            "the path \"nodes_via_sibling\" reads \"notes/nodes\" by the field \"sibling\", which has no index: declare an index on the field".into(),
+        ),
         (
             "a back field that is the second column of an index",
             vec!["comments_via_second"],
@@ -402,6 +414,27 @@ fn every_refusal_is_its_own_kind() {
     assert!(matches!(kind("notes/things", &["a_via_b"]), ExpandError::AmbiguousSegment { .. }));
     assert!(matches!(kind("notes/notes", &["secret_author"]), ExpandError::HiddenLink { .. }));
     assert!(matches!(kind("notes/notes", &["comments_via_unindexed"]), ExpandError::UnindexedLink { .. }));
+    assert!(matches!(kind("notes/notes", &[&"a".repeat(MAX_EXPAND_PATH_BYTES + 1)]), ExpandError::PathTooLong { .. }));
+}
+
+/// A path of more than 256 bytes is refused before it is parsed, with a message that does not hold the
+/// path: an error text never echoes a large input. A path of 256 bytes is parsed (and refused here for
+/// what it names, with the path in the message).
+#[test]
+fn a_path_over_256_bytes_is_refused_before_it_is_parsed_and_its_text_is_not_echoed() {
+    assert_eq!(MAX_EXPAND_PATH_BYTES, 256);
+    let long = "x".repeat(MAX_EXPAND_PATH_BYTES + 1);
+    // Also a path that the parse would refuse for its segments: the length decides first.
+    let deep = "a.".repeat(129);
+    for (path, root) in [(long.as_str(), "notes/notes"), (deep.as_str(), "notes/notes"), (long.as_str(), "notes/missing")] {
+        let error = expand(root, &["author", path]).unwrap_err();
+        assert_eq!(error, ExpandError::PathTooLong { limit: MAX_EXPAND_PATH_BYTES }, "{root}");
+        assert_eq!(error.to_string(), "a path of expand has more than 256 bytes");
+        assert!(!error.to_string().contains("xxx") && !error.to_string().contains("a.a."), "{error}");
+    }
+    let most = "x".repeat(MAX_EXPAND_PATH_BYTES);
+    let error = expand("notes/notes", &[most.as_str()]).unwrap_err();
+    assert_eq!(error.to_string(), unknown(&most, &most));
 }
 
 #[test]

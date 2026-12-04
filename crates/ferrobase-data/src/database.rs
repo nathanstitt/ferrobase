@@ -3014,7 +3014,9 @@ mod tests {
         assert!(text.starts_with(prefix) && text.ends_with(suffix), "{text}");
         assert!(params.ends_with(&ids), "{params:?}");
         let forward = explain(&text, &params);
-        assert_eq!(forward, ["SEARCH r USING INDEX sqlite_autoindex_app_authors_1 (id=?)"], "{forward:?}");
+        // A search of the primary key for each key, and no scan of the target table.
+        assert!(forward.iter().any(|step| step.starts_with("SEARCH r USING") && step.ends_with("(id=?)")), "{forward:?}");
+        assert!(!forward.iter().any(|step| step == "SCAN r" || step.starts_with("SCAN r ")), "{forward:?}");
 
         let (text, params) = children_statement(&condition("comments"), "note", &keys, 2).unwrap();
         let prefix = concat!(
@@ -3027,20 +3029,9 @@ mod tests {
         tail.push(Scalar::Int(3));
         assert!(params.ends_with(&tail), "the parents, then the cap + 1: {params:?}");
         let back = explain(&text, &params);
-        // The plan of fact X7: the window's source searches the index; it never scans the table.
-        assert_eq!(
-            back,
-            [
-                "CO-ROUTINE (subquery-1)",
-                "CO-ROUTINE (subquery-3)",
-                "SEARCH r USING INDEX ix_app_comments:note (note=?)",
-                "USE TEMP B-TREE FOR LAST TERM OF ORDER BY",
-                "SCAN (subquery-3)",
-                "SCAN (subquery-1)",
-                "USE TEMP B-TREE FOR ORDER BY"
-            ],
-            "{back:?}"
-        );
+        // Fact X7: the window's source searches the index on the child's field; it never scans the table.
+        assert!(back.iter().any(|step| step.starts_with("SEARCH r USING INDEX") && step.ends_with("(note=?)")), "{back:?}");
+        assert!(!back.iter().any(|step| step == "SCAN r" || step.starts_with("SCAN r ")), "{back:?}");
 
         let (text, params) = children_statement(&condition("loose"), "note", &keys, 2).unwrap();
         let unindexed = explain(&text, &params);

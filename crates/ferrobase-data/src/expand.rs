@@ -23,10 +23,15 @@ pub const MAX_EXPAND_PATHS: usize = 16;
 /// The most children that one parent keeps in a back-relation node.
 pub const MAX_BACK_RELATION_ROWS: usize = 1_000;
 
+/// The most bytes of one path. A longer path is refused before it is parsed, with a message that does not
+/// hold the path, so that an error text never echoes a large input.
+pub const MAX_EXPAND_PATH_BYTES: usize = 256;
+
 /// The most bytes of the rows of one expanded answer (`Database::query_expanded`): the root rows and
 /// the rows of every node, each counted as its JSON and a comma, while they are read. A larger answer is
-/// refused with `QueryError::ExpandTooLarge` (code `too_many_rows`).
-pub const MAX_EXPANDED_BYTES: usize = 64 * 1_048_576;
+/// refused with `QueryError::ExpandTooLarge` (code `too_many_rows`). The answer is built in memory and
+/// sent as one frame, so this bounds the memory of one answer.
+pub const MAX_EXPANDED_BYTES: usize = 16 * 1_048_576;
 
 /// The rows of one node of an expansion.
 #[derive(Debug, Clone, PartialEq)]
@@ -101,6 +106,7 @@ pub struct ExpandPlan {
 
 impl ExpandPlan {
     /// The nodes whose parent is `parent` (`None`: the root), with their indexes, in node order.
+    #[must_use = "the nodes are found only when the iterator is read"]
     pub fn children(&self, parent: Option<usize>) -> impl Iterator<Item = (usize, &ExpandNode)> {
         self.nodes.iter().enumerate().filter(move |(_, node)| node.parent == parent)
     }
@@ -131,6 +137,12 @@ pub enum ExpandError {
     #[error("expand has more than {limit} paths")]
     TooManyPaths {
         /// The most paths ([`MAX_EXPAND_PATHS`]).
+        limit: usize,
+    },
+    /// A path has more than `limit` bytes. The message does not hold the path.
+    #[error("a path of expand has more than {limit} bytes")]
+    PathTooLong {
+        /// The most bytes of a path ([`MAX_EXPAND_PATH_BYTES`]).
         limit: usize,
     },
     /// The path is empty or has an empty segment.
@@ -331,6 +343,9 @@ pub(crate) fn plan(schema: &Schema, root: &CollectionName, paths: &[String]) -> 
     }
     if paths.len() > MAX_EXPAND_PATHS {
         return Err(ExpandError::TooManyPaths { limit: MAX_EXPAND_PATHS });
+    }
+    if paths.iter().any(|path| path.len() > MAX_EXPAND_PATH_BYTES) {
+        return Err(ExpandError::PathTooLong { limit: MAX_EXPAND_PATH_BYTES });
     }
     if !schema.collections.contains_key(root) {
         return Err(ExpandError::UnknownRoot { collection: root.clone() });

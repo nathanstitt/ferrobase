@@ -29,8 +29,8 @@ pub use database::{
     Snapshot, SystemClock, TRIM_INTERVAL, TrimReport, WriteError, WriterError, replace_database_id,
 };
 pub use expand::{
-    Children, ExpandError, ExpandNode, ExpandPlan, ExpandedSnapshot, Link, MAX_BACK_RELATION_ROWS, MAX_EXPAND_DEPTH, MAX_EXPAND_PATHS,
-    MAX_EXPANDED_BYTES, NodeRows,
+    Children, ExpandError, ExpandNode, ExpandPlan, ExpandedSnapshot, Link, MAX_BACK_RELATION_ROWS, MAX_EXPAND_DEPTH, MAX_EXPAND_PATH_BYTES,
+    MAX_EXPAND_PATHS, MAX_EXPANDED_BYTES, NodeRows,
 };
 pub use expr::{Expr, ExprError};
 pub use names::{CollectionName, NameError, PackageName, RowId, UserId};

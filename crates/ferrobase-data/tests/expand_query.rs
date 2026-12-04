@@ -374,12 +374,18 @@ fn a_root_of_max_snapshot_rows_with_distinct_links_reads_its_nodes_in_chunks() {
     assert_eq!((children.rows, children.capped), (answer.nodes[1].rows.clone(), capped));
 }
 
+/// An expanded answer is built in memory and sent as one frame: 16 MiB is the most for one answer.
+#[test]
+fn the_byte_cap_of_an_expanded_answer_is_16_mib() {
+    assert_eq!(MAX_EXPANDED_BYTES, 16 * 1_048_576);
+}
+
 #[test]
 fn an_answer_of_more_than_max_expanded_bytes_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
     put(&db, "notes", vec![vec![("id", text(Some("n1"))), ("owner", text(Some("alice"))), ("private", Scalar::Bool(false))]]);
-    // Bodies of 4 KiB less than 4 MiB: 16 children and the root fit in the cap, 17 pass it.
+    // Bodies of 4 KiB less than 4 MiB: `MAX_EXPANDED_BYTES / 4 MiB` children and the root fit in the cap, one more passes it.
     let body = "x".repeat(4 * 1_048_576 - 4096);
     let children = MAX_EXPANDED_BYTES / (4 * 1_048_576) + 1;
     let comment = |index: usize| {

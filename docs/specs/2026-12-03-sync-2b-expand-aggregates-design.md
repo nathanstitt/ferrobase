@@ -120,14 +120,14 @@ Task 1 of plan 2b-2 proves each of these with a test (section 13).
 
 ### 6.2 Paths and names
 
-- A path is 1 to `MAX_EXPAND_DEPTH` (3) segments joined with `.`. A `sub` has 1 to `MAX_EXPAND_PATHS` (16) paths. The server expands every prefix of every path once: `["comments_via_note.author"]` expands `comments_via_note` and `comments_via_note.author`. A path given twice, or given as a prefix of another, is not an error. The **nodes** of a `sub` are its distinct prefixes, in breadth-first order (by depth, then in the order of first appearance); the root is the subscription itself.
+- A path is 1 to `MAX_EXPAND_DEPTH` (3) segments joined with `.`, and has at most `MAX_EXPAND_PATH_BYTES` (256) bytes. A `sub` has 1 to `MAX_EXPAND_PATHS` (16) paths. A longer path is `invalid_expand` before it is parsed, with a constant message that names the limit and not the path ("a path of expand has more than 256 bytes"), so that an error text never echoes a large input. The server expands every prefix of every path once: `["comments_via_note.author"]` expands `comments_via_note` and `comments_via_note.author`. A path given twice, or given as a prefix of another, is not an error. The **nodes** of a `sub` are its distinct prefixes, in breadth-first order (by depth, then in the order of first appearance); the root is the subscription itself.
 - A segment, read against the collection of the node before it (the root's collection for the first segment):
   - **Forward**: the name of a field of type `relation`. The node's collection is the field's target.
-  - **Back-relation**: `<child>_via_<field>`, where `<child>` is the short name of a collection (`comments`, not `notes/comments`) and `<field>` is a field of type `relation` of `<child>` whose target is the current collection. The node's collection is `<child>`. The split is at the LAST `_via_` (a collection name can hold `_via_`; a field name that holds `_via_` cannot be the target of a back-relation segment and the schema check does not refuse it: such a segment is `invalid_expand` with a message that names it).
+  - **Back-relation**: `<child>_via_<field>`, where `<child>` is the short name of a collection (`comments`, not `notes/comments`) and `<field>` is a field of type `relation` of `<child>` whose target is the current collection. The node's collection is `<child>`. The split is at the last `_via_` with text on both sides (a collection name can hold `_via_`; a field name that holds `_via_` cannot be the target of a back-relation segment and the schema check does not refuse it: such a segment is `invalid_expand` with a message that names it).
 - **Package scope.** A forward segment follows any relation (a relation already targets the same package or core, part 1a). A back-relation's `<child>` is a collection of the same package as the current collection; from a core collection, only a core collection. So `users` has no back-relation into a package: two packages could each have a `notes`. (When pbtsdb code is ported, `boards_comments_via_card` becomes `comments_via_card`.)
 - **Field read rules.** The field of a segment (the forward field, or the child's field of a back-relation) must have no field read rule: an expand through a hidden value would tell the value (which row is related). Such a path is `invalid_expand` ("the field \"owner\" has a read rule"). The rows of a node still lose their own hidden fields (section 6.3).
 - **An index on the back field.** A back-relation segment reads the child table by the child's relation field, for each chunk of parents, on every snapshot and every follow. The DDL makes no index for a relation field by itself (fact X7), so the field must be the FIRST column of an index that the child collection declares (a unique index and a multi-column index count: SQLite seeks on the leftmost column of an index). A back-relation over a field that is the first column of no index is `invalid_expand` ("declare an index on the field \"note\" of \"comments\""). A forward segment needs no index: it reads the target by its primary key.
-- **A segment that names more than one thing.** The split of a back-relation segment is at the LAST `_via_`. A segment is ambiguous when more than one reading of it names a relation of the current collection: a forward field of that name, or a split at another `_via_` (for example `a_via_b_via_c` as collection `a_via_b` and field `c`, or as collection `a` and field `b_via_c`). An ambiguous segment is `invalid_expand` ("the segment \"a_via_b_via_c\" names more than one relation"); a schema can avoid it by a name that has no `_via_`.
+- **A segment that names more than one thing.** The split of a back-relation segment is at the last `_via_` with text on both sides. A segment is ambiguous when more than one reading of it names a relation of the current collection: a forward field of that name, or a split at another `_via_` (for example `a_via_b_via_c` as collection `a_via_b` and field `c`, or as collection `a` and field `b_via_c`). An ambiguous segment is `invalid_expand` ("the segment \"a_via_b_via_c\" names more than one relation"); a schema can avoid it by a name that has no `_via_`.
 - Every other segment (an unknown field, a field that is not a relation, an unknown child, a child field that does not target the current collection, more than 3 segments, more than 16 paths, an empty path or an empty segment) is `invalid_expand`. The message names the path and the segment.
 
 ### 6.3 Rules (E4)
@@ -217,9 +217,11 @@ What a later part can improve: a delta on reconnect for the root plus a snapshot
 |---|---|---|
 | Depth of a path | `MAX_EXPAND_DEPTH` 3 | `invalid_expand` |
 | Paths of a `sub` | `MAX_EXPAND_PATHS` 16 | `invalid_expand` |
+| Bytes of a path | `MAX_EXPAND_PATH_BYTES` 256 | `invalid_expand`, before the path is parsed; the message does not hold the path |
 | A back-relation over a field with no index | the field is the first column of no index of the child collection | `invalid_expand` |
 | Children of one parent in a back node | `MAX_BACK_RELATION_ROWS` 1000 | The parent is capped (not an error) |
 | Rows of one node | `MAX_SNAPSHOT_ROWS` 10 000 | `too_many_rows` (refused at the snapshot; the subscription ends when the live node passes it) |
+| Bytes of an expanded snapshot | `MAX_EXPANDED_BYTES` 16 MiB: the root rows and the rows of every node, as JSON | `too_many_rows` (refused at the snapshot) |
 | Rows of a connection | `MAX_CONNECTION_ROWS` 100 000, counted over the root and the node rows of each snapshot | `too_many_rows` |
 | Subscriptions | `MAX_SUBSCRIPTIONS` 100; a `sub` with `expand` is one subscription | `too_many_subscriptions` |
 
@@ -485,6 +487,8 @@ const byOwner = createCollection(
 | `AGGREGATE_PROTOCOL`, `EXPAND_PROTOCOL` | 2, 3: the first version of each feature | `ferrobase-sync` `protocol.rs` |
 | `MAX_EXPAND_DEPTH` | 3 | `ferrobase-data` `expand.rs` |
 | `MAX_EXPAND_PATHS` | 16 | `ferrobase-data` `expand.rs` |
+| `MAX_EXPAND_PATH_BYTES` | 256 | `ferrobase-data` `expand.rs` |
+| `MAX_EXPANDED_BYTES` | 16 777 216 (16 MiB): the bytes of the rows of one expanded snapshot as JSON | `ferrobase-data` `expand.rs` |
 | `MAX_BACK_RELATION_ROWS` | 1000 (`Limits::back_relation_rows`) | `ferrobase-data` `expand.rs`; `ferrobase-sync` `Limits` |
 | `MAX_GROUP_FIELDS` | 2 | `ferrobase-data` `aggregate.rs` |
 | `MAX_MEASURES` | 8 | `ferrobase-data` `aggregate.rs` |
@@ -509,7 +513,7 @@ New server codes:
 
 An `invalid_aggregate` message names the field or the name. Its causes, all of them: no measure; more than 8 measures; more than 2 group fields; an unknown field; a field with a read rule (also for a user who may read it); a group field of the kind `real` or `json`; a measure whose function does not take the field's kind (`sum` or `avg` of text, bool, enum, relation, date or json; `min` or `max` of json); a function other than `count` with no field; a bad measure name (not `^[a-z][A-Za-z0-9_]*$`, over 64 bytes, or `key`); a name used twice (two measures, or a measure and a group field); a repeated group field; a group field named `key`; a bad filter (the refusals of a `sub`'s filter). The client adds two causes before it sends anything: a group field or a measure named `key`.
 
-`invalid_message` gains: `agg` below protocol 2; `expand` below protocol 3; an explicit `"expand": null`, `"groupBy": null` or `"measures": null`; an `agg` id that names a live `sub` or `agg`. `too_many_rows` gains: a node of more than 10 000 rows. New client code: `unregistered_collection` (an expand names a collection that is not registered with `createFerrobaseCollection` on this connection).
+`invalid_message` gains: `agg` below protocol 2; `expand` below protocol 3; an explicit `"expand": null`, `"groupBy": null` or `"measures": null`; an `agg` id that names a live `sub` or `agg`. `too_many_rows` gains: a node of more than 10 000 rows; an expanded snapshot whose rows are more than 16 MiB as JSON. New client code: `unregistered_collection` (an expand names a collection that is not registered with `createFerrobaseCollection` on this connection).
 
 ## 12. Proof
 
@@ -648,3 +652,8 @@ The build of plan 2b-1 (aggregates) changed these points of the design. Each one
 - **Aggregate memory is bounded by bytes.** The final review found that the server kept every group's values (a `max` of a long text for each row could hold megabytes for each group) and that an `aggSnapshot` had no size bound. The server now keeps a 128-bit fingerprint of each group's values, and an answer over `MAX_AGGREGATE_BYTES` (1 MiB) is refused, or ends a live aggregate, with `too_many_groups` (sections 8.3, 8.6, 10).
 - **Zero signs.** `min` and `max` of a real send `0.0`, never `-0.0`.
 - **Tests.** The property tests of the project assert their coverage counters on a fixed seed and the property itself on a random seed. A count of zero on a random seed would fail a run by chance; on a fixed seed it is a defect of the strategy. The browser test of the example deletes its notes at the end, because another spec counts the first snapshots of a page (section 9).
+
+## 18. Changes made during the build (2b-2)
+
+- **A byte cap for an expanded snapshot.** The design had no byte bound for the answer of a `sub` with `expand`. The server builds the answer in memory and sends it as one frame, so the rows of the root and of every node, as JSON, are now at most `MAX_EXPANDED_BYTES` (16 MiB); a larger answer is refused with `too_many_rows`. Task 3 first chose 64 MiB; the build lowered it to 16 MiB, because 64 MiB for each answer is too much for each connection. A large expansion must use a `limit` or fewer paths. A plain snapshot has its row cap (10 000) and no byte cap.
+- **A byte limit for a path.** A path of more than `MAX_EXPAND_PATH_BYTES` (256) bytes is `invalid_expand` before it is parsed, with a constant message: the messages of the other refusals name the path, and must not echo a large input.

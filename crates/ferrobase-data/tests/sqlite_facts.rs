@@ -647,8 +647,6 @@ fn children(conn: &Connection, user: &str, cap: i64) -> Vec<(String, String, i64
 #[test]
 fn expand_x7_children_query_caps_each_parent_and_marks_a_capped_parent() {
     let (_dir, conn) = conn_children();
-    let version: String = conn.query_row("SELECT sqlite_version()", [], |r| r.get(0)).expect("version");
-    assert_eq!(version, "3.50.2");
     let row = |id: &str, note: &str, n: i64| (id.to_string(), note.to_string(), n);
     // Cap 2: `p1` has 3 readable children for ann (c1, c2, c3; c5 is hidden), so its first 2 by id come with
     // `__n` 1 and 2, and a row with `__n = 3` marks it capped. `p2` has 1 child; `p3` has none and gives no row.
@@ -675,20 +673,12 @@ fn expand_x7_children_query_plan_uses_the_index_on_the_child_field() {
             .collect::<Result<_, _>>()
             .expect("rows")
     };
-    // The window's partitions come from the index search (one search for each value of the `IN`); the sort
-    // by `id` within a partition is a temporary B-tree, and so is the outer `ORDER BY`.
-    assert_eq!(
-        plan(&conn),
-        [
-            "CO-ROUTINE (subquery-1)",
-            "CO-ROUTINE (subquery-3)",
-            "SEARCH r USING INDEX idx_comments_note (note=?)",
-            "USE TEMP B-TREE FOR LAST TERM OF ORDER BY",
-            "SCAN (subquery-3)",
-            "SCAN (subquery-1)",
-            "USE TEMP B-TREE FOR ORDER BY",
-        ]
-    );
+    // The window's partitions come from a search of the index on the child field (one search for each value
+    // of the `IN`), never from a scan of the child table. The rest of the plan's text (the co-routines and the
+    // temporary B-trees of the sorts) is SQLite's to choose and is not part of the fact.
+    let with = plan(&conn);
+    assert!(with.iter().any(|line| line.starts_with("SEARCH r USING INDEX") && line.ends_with("(note=?)")), "{with:?}");
+    assert!(!with.iter().any(|line| line == "SCAN r" || line.starts_with("SCAN r ")), "{with:?}");
     // With no index on the child field, the query reads the whole child table.
     conn.execute_batch("DROP INDEX idx_comments_note;").expect("drop index");
     let without = plan(&conn);
