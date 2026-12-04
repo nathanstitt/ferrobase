@@ -56,9 +56,10 @@ describe('reconnect by sequence number on the real server', () => {
             connection.close()
         }
         await proxy.close()
-        // Only the test that expects a refusal leaves a report; it empties the list.
-        expect(reports).toEqual([])
+        // Stopped before the check below: a failed check must not leave the server running.
         await server.stop()
+        // Only the test that expects a refusal leaves a report; it empties the list.
+        expect(reports, JSON.stringify(reports.map((error) => ({ code: error.code, message: error.message })))).toEqual([])
     })
 
     /** A socket factory that records each frame of each socket in `sockets`. */
@@ -314,12 +315,22 @@ describe('reconnect by sequence number on the real server', () => {
 
         await waitFor(() => notes.health.failureReason !== null, 'the failure in the health of the collection')
         const cause = notes.health.failureReason?.cause
-        expect(cause instanceof FerrobaseError && cause.code === 'too_many_rows').toBe(true)
-        expect(notes.status).toBe('ready')
-        expect(all.toArray).toHaveLength(20)
+        // Each assertion prints what the test saw, so that a failure explains itself.
+        const seen = () =>
+            JSON.stringify({
+                cause: cause instanceof FerrobaseError ? { code: cause.code, message: cause.message } : String(cause),
+                status: notes.status,
+                rows: all.toArray.length,
+                reports: reports.map((error) => ({ code: error.code, message: error.message })),
+                sockets: sockets.map((socket) => ({ sent: socket.sent, received: socket.received })),
+            })
+        expect(cause instanceof FerrobaseError && cause.code === 'too_many_rows', seen()).toBe(true)
+        expect(notes.status, seen()).toBe('ready')
+        expect(all.toArray, seen()).toHaveLength(20)
         const last = sockets.at(-1)
-        expect(last && resumedAnswers(last).map(({ answer }) => answer)).toEqual(['error'])
+        expect(last && resumedAnswers(last).map(({ answer }) => answer), seen()).toEqual(['error'])
         // An error that ends rows that the app shows is also reported to the connection.
-        expect(reports.splice(0).map((error) => error.code)).toEqual(['too_many_rows'])
+        const reported = seen()
+        expect(reports.splice(0).map((error) => error.code), reported).toEqual(['too_many_rows'])
     })
 })
