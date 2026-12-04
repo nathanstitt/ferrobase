@@ -1,0 +1,442 @@
+# Sync 2b, revised: filter spelling, key subscriptions and expand as a prefetch
+
+Date: 2026-12-04. Status: draft for the owner's review.
+
+Parent: `docs/specs/2026-11-30-ferrobase-design.md`, section 5 ("Queries"). Builds on part 2a (`docs/specs/2026-12-02-sync-2a-queries-reconnect-design.md`) and on part 2b-1 (aggregates, sections 8 and 17 of `docs/specs/2026-12-03-sync-2b-expand-aggregates-design.md`).
+
+**This spec replaces sections 6, 7, 16 (the expand items) and 18 of the 2b spec.** The expand of pull request 7 (the server owns the membership of related rows) is not merged. Sections 13 and 14 say what of its code stays.
+
+## 1. Goal
+
+1. **Part A.** The filter tree gets Hasura's spelling. It becomes the one public filter format: sync, aggregates, access rules in the compiled schema, and the later HTTP API.
+2. **Part B.** Related rows are live through subscriptions that the CLIENT owns, one for each target collection (the model of pbtsdb). The server keeps no membership of related rows. `expand` stays, as a prefetch only.
+
+## 2. Why Part B replaces pull request 7
+
+Pull request 7 kept, for each connection and each expansion, the member rows of each relation in server memory. That one choice caused:
+
+- queries inside the commit step of the connection (up to 97 for one subscription and one commit);
+- memory for each connection (an estimate: about 35 MB at `MAX_CONNECTION_ROWS`);
+- a full snapshot at every reconnect, because the membership is lost with the connection;
+- client code that lends rows of an expansion to joins and takes them back (loans, promotion, demotion).
+
+In the new model the membership is derived on the client from rows that it holds: a forward relation's target is the value of the link field; a back-relation's children are the rows whose link field is the parent's id. A relation is then a plain subscription on the target collection, "the rows whose `<field>` is one of these values". Part 2a's delta applies to it with no special case.
+
+What the new model gives up: an exact cap of children for each parent (section 9.3), and one subscription for the whole tree (there is now one for each target collection and field).
+
+## 3. Parts, order, branches
+
+| Part | Content | Protocol version | Branch |
+|---|---|---|---|
+| A | Filter spelling | 3 | from `sync-2b` (or from `main`, when pull request 6 is merged) |
+| B | Key subscriptions, expand prefetch, client | 4 | from `sync-2b-expand`, rebased onto Part A |
+
+- Part A goes first: Part B's frames carry filters, and a rename after Part B would touch its tests twice.
+- Version 3 was the number of pull request 7. It was never merged, so the number is used again.
+- A server serves exactly one version (2b spec, section 4). There is no reader of the old spelling.
+
+## 4. Not in this spec
+
+| Item | Where |
+|---|---|
+| New operators (`_like`, `_ilike`, `_regex`, JSON containment) | Later; the spelling reserves the names (section 5.6) |
+| A filter through a relation (`author: {name: {_eq: ...}}`), order by a related field | A later design |
+| The HTTP API and the Rust client | Their own sub-project; they use the format of Part A |
+| A GraphQL endpoint | Not planned |
+| An exact cap of children for each parent | Dropped |
+| A replay queue for a detached connection | Not needed: every subscription reconnects by delta |
+
+---
+
+# Part A: filter spelling
+
+## 5. The format
+
+### 5.1 Grammar
+
+A **condition** is a JSON object. Each entry is one condition, and the object is true when ALL its entries are true. `{}` is true.
+
+| Key | Value | Meaning |
+|---|---|---|
+| `<field>` | an object of operators (5.2) | every operator holds for the field |
+| `_and` | a list of conditions | all hold; `[]` is true |
+| `_or` | a list of conditions | at least one holds; `[]` is false |
+| `_not` | a condition | the condition does not hold |
+| `_user` | `{"id": {operators}}` or `{"role": {operators}}`, or both | the operators hold for that value of the calling user. Rules only. |
+| `_exists` | section 5.4 | Row rules only. |
+
+A field name matches `^[a-z][a-z0-9_]*$`, so it never starts with `_`. Every key that starts with `_` and is not in this table is refused with a message that names it.
+
+### 5.2 Operators
+
+| Operator | Value | Meaning |
+|---|---|---|
+| `_eq`, `_neq` | an operand | equal; not equal |
+| `_gt`, `_gte`, `_lt`, `_lte` | an operand | ordering |
+| `_in`, `_nin` | a list of at most `MAX_LITERALS` (100) literals | in the list; not in the list |
+| `_is_null` | `true` or `false` | the field is null; the field is not null |
+
+An **operand** is one of:
+
+- a literal: text, a number or a boolean;
+- `{"_field": "<name>"}`: another field of the same row;
+- `{"_user": "id"}` or `{"_user": "role"}`: a value of the calling user. Rules only.
+
+`null` is not an operand: `{"_eq": null}` is refused with "use _is_null". A list of `_in` or `_nin` may hold `null`.
+
+### 5.3 Examples
+
+```json
+{"private": {"_eq": false}}
+{"_or": [{"private": {"_eq": false}}, {"owner": {"_eq": {"_user": "id"}}}]}
+{"_or": [{"owner": {"_eq": {"_user": "id"}}}, {"_user": {"role": {"_eq": "admin"}}}]}
+{"state": {"_in": ["draft", "open"]}, "due": {"_gte": 20261201, "_lt": 20270101}}
+{"_not": {"author": {"_is_null": true}}}
+{"starts": {"_lt": {"_field": "ends"}}}
+```
+
+### 5.4 `_exists` (row rules)
+
+```json
+{"_exists": {"_collection": "members", "_on": {"project": {"_field": "project"}, "user": {"_user": "id"}}}}
+```
+
+- `_collection`: the other collection (a short name of the same package, or `core/users`).
+- `_on`: 1 to `MAX_PAIRS` (8) entries. The key is a field of the OTHER collection. The value is an operand: a literal, `{"_field": ...}` (a field of the row that the rule is evaluated on) or `{"_user": ...}`. Each pair is an equality by the rule of `_eq`; `null` is allowed here as a literal, as today.
+- Limits and meaning as today (`MAX_EXISTS` 4; the other collection's read rule is not applied).
+
+### 5.5 Meaning, and where it differs from Hasura
+
+The engine does not change. The meaning of each operator is the one of part 1b, which equals what TanStack DB computes on the client for the same `where`. Hasura follows SQL's three-valued logic; Ferrobase does not.
+
+| Case | Ferrobase | Hasura |
+|---|---|---|
+| `_neq` on a field that is null | true | no match |
+| `_nin` on a field that is null (null not in the list) | true | no match |
+| `_in` with `null` in the list, field is null | true | no match |
+| `_eq` of two fields that are both null | true | no match |
+| An ordering with null, or of values of two kinds | false | no match, or a cast |
+| `_eq: null` | refused | refused |
+| A field compared with a field | `{"_eq": {"_field": "b"}}` | `_ceq: "b"` |
+| A value of the user | `{"_user": "id"}` | the text `"X-Hasura-User-Id"` |
+
+The README gets this table.
+
+### 5.6 Reserved names
+
+`_like`, `_nlike`, `_ilike`, `_nilike`, `_similar`, `_regex`, `_iregex`, `_contains`, `_contained_in`, `_has_key`, `_has_keys_any`, `_has_keys_all`, `_ceq`, `_cne`, `_cgt`, `_clt`, `_cgte`, `_clte`. Today each is refused as "not supported". A later part can add them with Hasura's meaning where the three evaluators (SQLite, the server's in-memory check, TanStack DB) can agree.
+
+## 6. The tree in the code
+
+- `Expr`, `RuleTree`, `check`, `eval` and `to_sql` do not change. Only the JSON form changes: `Serialize` and `Deserialize` of `Expr`, `Exists`, `Operand`, `RuleTree` and `RowRule`.
+- Reading, from the JSON form to the tree:
+
+| JSON | Tree |
+|---|---|
+| an object with n entries | n = 1: the entry; else `And` of the entries, in the order of the keys as sorted text |
+| `{"f": {"_eq": x}}` | `Eq(Field(f), x)`; an object with n operators is `And` of n comparisons |
+| `_neq`, `_gt`, `_gte`, `_lt`, `_lte` | `Ne`, `Gt`, `Gte`, `Lt`, `Lte` |
+| `_in: [...]` | `In(Field(f), [...])` |
+| `_nin: [...]` | `Not(In(Field(f), [...]))` |
+| `_is_null: true` / `false` | `Eq(Field(f), Value(Null))` / `Ne(Field(f), Value(Null))` |
+| `_user: {"id": {"_eq": x}}` | `Eq(User("id"), x)` |
+
+- Writing, from the tree to the JSON form (the **canonical form**: what the builders send and what `ferrobase schema print` shows):
+  - a comparison is one object with one field and one operator;
+  - `And` is `{"_and": [...]}`; `And([])` is `{}`; `Or` is `{"_or": [...]}`; `Not(In)` is `_nin`; any other `Not` is `_not`;
+  - a comparison with a field on one side only puts the field on the left (an ordering turns round: `Lt(Value(3), Field(a))` is `{"a": {"_gt": 3}}`); with a user value and no field, the user value is on the left under `_user`;
+  - a comparison of two literals has no JSON form. The TypeScript builder refuses it ("compare a field or a value of the user"). No compiled schema holds one after this part.
+- Reading the canonical form gives the same tree back. A test proves it on random trees (section 16).
+- A duplicate key in one object is refused (the reader takes the entries one by one; it does not go through a map that keeps the last one).
+- The limits stay: `MAX_NODES` (256) counts the nodes of the tree after reading, `MAX_LITERALS` (100), and the byte limit of a filter.
+- `Masked` has no JSON form, as today.
+
+## 7. What Part A touches
+
+| Place | Change |
+|---|---|
+| `ferrobase-data`: `expr.rs`, `rule.rs` | The JSON form (section 6) |
+| Compiled schemas (the core schema inside the binary, `schema print`, every fixture) | The new form. The schema version changes, so every session is new once. |
+| `client/src/schema.ts` (the rule builder) | Writes the canonical form. The functions and their types do not change, so no `schema.ts` of an app changes. |
+| `client/src/collection.ts` (`compileFilter`), `aggregate.ts`, `protocol.ts` | Write the canonical form; `isNull` and `isUndefined` become `_is_null: true`; `not(eq(f, null))` becomes `_is_null: false` |
+| `sub.where`, `agg.where` | The new form; protocol version 3 |
+| README, the design spec section 5, the 2b spec's examples | The new form and the table of section 5.5 |
+
+No migration, no change of a table, no change of SQL text.
+
+---
+
+# Part B: key subscriptions and expand as a prefetch
+
+## 8. Wire protocol (version 4)
+
+Client to server:
+
+| Message | Fields |
+|---|---|
+| `sub` | as 2a, with EXACTLY ONE of `where` (a condition or null; with the optional `orderBy`, `limit`, `until`) and `keys` (`{field, values}`). Optional with both: `expand` (1 to 16 paths) and `since`. |
+| `keys` | `sub`, and at least one of `add` (a list of values) and `remove` (a list of values); optional `since` (applies to `add`) |
+
+Server to client:
+
+| Message | Fields |
+|---|---|
+| `snapshot`, `delta` | as 2a, and `expanded` when the `sub` has `expand` (section 10) |
+| `change` | as 2a, and `expanded` on an `insert` or `update` when the server computed one (section 10.3). No `path`. |
+| `keyed` | `sub`, `seq`, `values` (the added values), `rows`, `deletes` (only when the `keys` had `since`), `full` (boolean), and `expanded` |
+
+The frames `cap` and `change.path` of pull request 7 do not exist.
+
+```json
+{"t":"sub","id":"s4","collection":"notes/notes","where":{"private":{"_eq":false}},"expand":["author","comments_via_note"]}
+{"t":"snapshot","sub":"s4","seq":57,"rows":[{"id":"n1","title":"a","private":false,"owner":"u1","author":"a1","_version":1}],"expanded":[{"path":"author","collection":"notes/authors","rows":[{"id":"a1","name":"Alice","user":"u1","_version":3}]},{"path":"comments_via_note","collection":"notes/comments","rows":[{"id":"c1","note":"n1","body":"hi","_version":1}],"capped":[]}]}
+{"t":"sub","id":"k1","collection":"notes/authors","keys":{"field":"id","values":["a1"]},"since":57}
+{"t":"delta","sub":"k1","seq":57,"rows":[],"deletes":[]}
+{"t":"sub","id":"k2","collection":"notes/comments","keys":{"field":"note","values":["n1"]},"since":57}
+{"t":"delta","sub":"k2","seq":57,"rows":[],"deletes":[]}
+{"t":"change","sub":"s4","seq":58,"event":"insert","row":{"id":"n2","title":"b","private":false,"owner":"u2","author":"a2","_version":1},"expanded":[{"path":"author","collection":"notes/authors","rows":[{"id":"a2","name":"Bob","user":"u2","_version":1}]},{"path":"comments_via_note","collection":"notes/comments","rows":[],"capped":[]}]}
+{"t":"commit","seq":58}
+{"t":"keys","sub":"k1","add":["a2"],"since":58}
+{"t":"keyed","sub":"k1","seq":58,"values":["a2"],"rows":[],"deletes":[],"full":false}
+{"t":"change","sub":"k1","seq":59,"event":"update","row":{"id":"a2","name":"Bob B.","user":"u2","_version":2}}
+{"t":"commit","seq":59}
+```
+
+## 9. Key subscriptions on the server
+
+### 9.1 What one is
+
+A key subscription is a subscription whose filter is "`<field>` is one of `<values>`". It has no order and no window. Everything of part 2a holds for it: the read rule and the field rules of the session's user, the snapshot, the live changes, `delete` for a row that leaves (its field value changed to one outside the set, or the user may no longer read it), dependent collections, the delta, and every limit.
+
+It differs from `{"f": {"_in": [...]}}` in three ways:
+
+1. The set can be large: up to `MAX_KEY_VALUES` (10 000) values and `MAX_KEY_SET_BYTES` (1 MiB) of text for one subscription.
+2. The client can change the set while the subscription lives (`keys`).
+3. The server matches a changed row by one lookup in a hash set, and reads by one bound value: `r."<f>" IN (SELECT value FROM json_each(?))`.
+
+### 9.2 The field and the values
+
+- `field` is `id`, or a field of type `relation` that has no field read rule and is the first column of an index that the collection declares (the rule of pull request 7 for a back-relation; a read by an unindexed field would scan the table at every answer).
+- Each value is text. A value that is not text, an empty `values` in `sub`, more than `MAX_KEY_VALUES`, more than `MAX_KEY_SET_BYTES`, or a field that is not allowed is `invalid_keys`. The message names the field or the limit, never a value.
+- A value given twice counts once.
+
+### 9.3 Answers and limits
+
+- A `sub` with `keys` gets a `snapshot`, or a `delta` when it has `since` and the conditions of section 12 hold.
+- An answer (a `snapshot` or a `keyed`) holds at most `MAX_SNAPSHOT_ROWS` (10 000) rows; more is `too_many_rows`. There is NO cap for each value: a parent with many children gets them all, up to that limit. The client keeps answers small by sending values in chunks (section 11.4).
+- The rows of every answer count against `MAX_CONNECTION_ROWS`, as today.
+- A key subscription counts as one of the `MAX_SUBSCRIPTIONS` (100) of the connection.
+
+### 9.4 `keys`
+
+- `remove` is applied first: the values leave the set at once. The server sends nothing. From then on a change of a row with such a value gives this subscription nothing.
+- `add`: the values that are not in the set (the **new** values). The server reads the rows of the new values in one read transaction and sends `keyed`:
+  - without `since`, or when the conditions of section 12 do not hold: `full: true`, and `rows` are all the rows of the new values that the user may read. The client replaces what it held for those values.
+  - with `since: N` and the conditions hold: `full: false`, and `rows` and `deletes` are the delta after N for the new values (2a's two statements, with the set of new values as the filter).
+- The new values join the set with the `seq` of their `keyed`: a commit at or below it gives nothing for them; every later commit does.
+- A `keys` takes the connection's one pending query slot and one of the `SUB_QUERY_PERMITS`, exactly as a `sub` (2a section 10): the connection keeps reading while it waits. It takes one token of the message bucket. The client paces it as a `sub`.
+- `keys` for an unknown subscription or for one with `where` is `invalid_message`. An `add` that would pass a limit of 9.2 is `invalid_keys`; the set does not change.
+- An error for a `keys` (`invalid_keys`, `too_many_rows`) carries the subscription's id. The subscription stays live with the set it had. (This differs from a refused `sub`: the other values must not lose their feed.)
+
+### 9.5 State and cost
+
+- State for one key subscription: its set of values. At most 1 MiB. No row, no fingerprint, no count.
+- A commit costs, for each changed row of the collection and each key subscription on it, one hash lookup and, for a pure read rule, the in-memory rule check of part 1b. A dependent collection costs what it costs today.
+
+## 10. Expand as a prefetch
+
+### 10.1 What it is
+
+`expand` on a `sub` asks the server to send, with the rows of an answer, the rows related to THOSE rows. The server computes it at that moment and keeps nothing. No later frame depends on it. The client must reach the same state with no `expanded` at all, one round trip later (section 11): a test proves this.
+
+### 10.2 Paths and rules
+
+Paths, names, package scope and their errors are those of the 2b spec, section 6.2 (`Schema::expand_plan` stays): forward `author`, back `<child>_via_<field>`, depth at most 3, at most 16 paths, at most 256 bytes; a link field with a read rule and a back field with no index are `invalid_expand`. Each related row passes the read rule of its own collection and loses its hidden fields.
+
+### 10.3 Where `expanded` appears
+
+| Frame | Related rows of |
+|---|---|
+| `snapshot`, `delta` (the rows in `rows`), `keyed` | the rows of the frame, read in the frame's own read transaction (`query_expanded` stays) |
+| `change` with `insert` | the inserted row |
+| `change` with `update` | the row, only when a forward link field of a path changed its value. Only the nodes under that field. |
+
+For a `change`:
+
+- The read runs under one of the change-feed permits. It NEVER waits: when no permit is free at once, the `change` goes out with no `expanded`.
+- At most `MAX_PREFETCH_ROWS` (100) rows of one subscription get an `expanded` in one commit; the others go out without.
+- An `update` that changes no link, and every `delete`, cost no query.
+
+### 10.4 The content
+
+`expanded` is a list of `{path, collection, rows, capped?}` in breadth-first order, as in pull request 7.
+
+- A **forward** node: the rows with `id` in the link values of the parent rows. It is always complete: a value with no row in the node has no row that the user may read.
+- A **back** node: for each parent, its first `MAX_BACK_RELATION_ROWS` (1000) readable children by `id`. `capped` lists the parents that have more. For a capped parent the prefetch is not complete.
+- **Left out.** The server leaves out a node, and every node under it, when:
+  - the node's collection is dependent (its read rule has `exists`): its key subscription cannot take a delta, so a prefetch would send the rows twice;
+  - the node would hold more than `MAX_SNAPSHOT_ROWS` rows, or `expanded` would pass `MAX_EXPANDED_BYTES` (16 MiB).
+
+  A node that is left out has no entry. It is never an error.
+
+## 11. The client
+
+### 11.1 What stays from pull request 7
+
+The registry of collections for each connection and `createFerrobaseCollection`; `alwaysFetchRelations`; the `fetchRelations` views; the typed paths (`ExpandPath<C>`); row holders in `SubsetRows`; the example's `authors` collection and its browser test.
+
+### 11.2 The key set
+
+For each (target collection, field, set of expand paths) the connection has one **key set**: the values that something needs, each with a count. Things that need a value:
+
+- a **filing** (section 11.3);
+- a **load**: a `loadSubset` whose `where` is exactly `inArray(field, values)`, with `field` allowed by section 9.2. TanStack DB loads the lazy side of a join or an include this way. Such a load has no limit of 100 values. Every other `where` goes as a plain `sub`, as today.
+
+The key set owns one key subscription (a second one when it passes `MAX_KEY_VALUES`).
+
+- A value whose count goes from 0 to 1 is added; a value whose count goes to 0 is removed. Changes of one tick go in one `keys` frame, `add` in chunks of `KEY_ADD_CHUNK` (500).
+- A value is **live** when its `snapshot`, `delta` or `keyed` arrived. A load resolves when all its values are live; when they are live already, it resolves at once with no frame.
+- A row that arrives for the key subscription is held under the holder (key set, the row's value of the field). When a value is removed, its holder ends, and a row with no other holder leaves the store.
+- An `error` for a `keys`: the loads that asked for those values reject with it, and the collection's health shows it. The other values stay live.
+
+### 11.3 Filings
+
+A subset has expand paths when its collection has `alwaysFetchRelations`, or when the query reads through a `fetchRelations` view. For each row that the subset holds and each path's first segment:
+
+- **forward** `f`: the row needs the value `row[f]` (when not null) in the key set (target, `id`, the rest of the paths under `f`);
+- **back** `<child>_via_<f>`: the row needs the value `row.id` in the key set (`<child>`, `f`, the rest of the paths).
+
+A key subscription whose key set has expand paths files its own rows the same way. So a nested path is the same mechanism one level down, and the depth limit of the path bounds it.
+
+- When a row is upserted and a link value changed, the new value is added BEFORE the old one is released.
+- When a row leaves the subset, its filings end.
+- The client reads the link value from the row. It needs nothing from the server to know the membership.
+
+### 11.4 Applying a frame with `expanded`
+
+In this order, in one step for each collection (the two-phase rule of pull request 7 stays, so that a joined row never shows without its relation):
+
+1. The rows of `expanded`, into their target collections, each under the holder of the key set and value that a filing of step 3 will need.
+2. The frame's own rows.
+3. The filings of those rows. A value is **prefetched** when its node has an entry and, for a back node, its parent is not in `capped`.
+   - A prefetched value is added with `since` = the frame's `seq`. The answer is then a small delta, most often empty.
+   - Every other value is added without `since`. The answer has its rows.
+4. The releases (old link values, rows that left).
+
+A row never goes back in time: a row whose `_version` is lower than the stored one does not replace it; its holder is still added. (Task 1 of the plan checks what the client does today.)
+
+### 11.5 What is removed
+
+`cover.ts` (loans, promotion, demotion), the node state of `expand.ts`, the deferral of releases to the `commit` frame, and the limit of 100 keys for a join. On the server: `Expansion::follow` and its state, the capped flags, the count query, `cap` frames.
+
+## 12. Reconnect
+
+A `since: N` (on a `sub` or a `keys`) gets a delta when the conditions of 2a section 8 hold, with two changes:
+
+1. Condition 1 becomes: the connection is resumed, OR N is at or above the sequence number that the server had at this connection's `ready`. (The client got such an N on this connection: from a frame with `expanded`.)
+2. The condition of pull request 7 "the `sub` has no `expand`" is gone. A `delta` of a `sub` with `expand` carries `expanded` for its `rows`.
+
+After a reconnect with `resumed: true`:
+
+- each plain subscription sends `sub` with its `since`, as today;
+- each key subscription sends `sub` with all its live values and its `since`. The values that were not live yet go in a `keys` after it.
+
+So nothing takes a snapshot only because it has related rows. With `resumed: false` every subscription takes a snapshot; the client sends the subscriptions with `expand` first and adds the prefetched values with `since`, so that related rows are not sent twice.
+
+**The cost.** A key subscription sends its values at each reconnect: about 30 bytes for each value, at most 1 MiB. For a page of 50 rows that is nothing. For a list of 10 000 rows with `alwaysFetchRelations` it is about 300 KB for each relation, against a snapshot of every related row in pull request 7.
+
+## 13. What happens to pull request 7
+
+It is closed, not merged. Part B's branch starts from its last commit (`d8d61fa`), so that the code that stays keeps its history and its tests:
+
+| Stays | Goes |
+|---|---|
+| `Schema::expand_plan`, its errors, its tests | `Expansion::follow`, members, fingerprints, capped flags |
+| `query_expanded`, `query_children` (the prefetch) and the differential test | `Database::has_child_after` |
+| The client items of section 11.1 | `cover.ts`, node frames, `cap` |
+| The example and `e2e/expand.spec.ts` (the expected socket log changes) | The frame-order rule for node frames |
+| The harness of the expand property test | Its model of server-side membership |
+
+## 14. Constants and errors
+
+| Constant | Value | Where |
+|---|---|---|
+| `MAX_KEY_VALUES` | 10 000 | server, for one key subscription |
+| `MAX_KEY_SET_BYTES` | 1 MiB | server, for one key subscription |
+| `KEY_ADD_CHUNK` | 500 | client |
+| `MAX_PREFETCH_ROWS` | 100 | server, rows with `expanded` for one subscription and one commit |
+| `MAX_BACK_RELATION_ROWS` | 1000 | server, the prefetch only |
+| `MAX_EXPANDED_BYTES` | 16 MiB | server, one `expanded` |
+
+| Error | When |
+|---|---|
+| `invalid_keys` | section 9.2 and 9.4 |
+| `invalid_expand` | as today |
+| `too_many_rows` | an answer of a key subscription above `MAX_SNAPSHOT_ROWS` |
+
+## 15. Rules that bind the plans
+
+From the earlier parts, unchanged:
+
+- A query that waits for a permit never stops its connection from reading.
+- Memory for each connection is bounded in bytes.
+- Every read goes through the rules of the session's user.
+- No test asserts an upper bound on elapsed time, or a count of events that depends on timing.
+
+## 16. Proof
+
+**Part A**
+
+- Random trees: write, read, same tree. Random JSON in the non-canonical forms (several entries, several operators): the tree is the `And` that section 6 names.
+- Every refusal of sections 5.1 and 5.2 has a test, with the message.
+- The differential test of part 1b (SQL against the in-memory check) runs unchanged: the engine did not change.
+- The compiled schema of the example and of core, as printed, in the new form.
+- Every protocol and browser test passes with the new spelling.
+
+**Part B**
+
+- Key subscriptions (Rust, protocol): the frames asserted exactly for `sub` with `keys`, `keys` add and remove, add with `since`, a row whose value moves into and out of the set, a row that the user loses, each limit, each error, and an error that leaves the subscription live.
+- The query plan of the key read uses the index (asserted, as for `has_child_after`).
+- **Property test (the core proof).** Random schemas of the test kind, random users, random commits (also link changes, children added and removed, visibility changes, a dependent target), random disconnects, with the real client's key logic driven over the wire. After each step: every key subscription holds exactly the rows of a fresh read of its set; the client's stores hold exactly the rows that a fresh read of each query and its relations gives.
+- The same test with the prefetch turned off on the server (no `expanded` in any frame): the same final state. This proves section 10.1.
+- The same test with no change-feed permit free: a `change` has no `expanded`, and the state is the same.
+- Client (vitest, real server): the two queries of the 2b spec's section 7.6; a join over 300 keys (above the old limit); a link change shows the new related row and never a row without its relation; a reconnect sends `since` for every subscription and gets no snapshot (asserted on the frames).
+- Browser: `e2e/expand.spec.ts` with the new socket log.
+
+## 17. What each plan's Task 1 must find out first
+
+1. (A) Whether any fixture, test or compiled schema compares two literals (section 6).
+2. (A) How `serde` can refuse a duplicate key without a second pass.
+3. (B) The plan of `IN (SELECT value FROM json_each(?))` with the read rule in the same `WHERE`, on `id` and on an indexed relation field, with 1, 500 and 10 000 values.
+4. (B) What the client does today with a row whose `_version` is lower than the stored one.
+5. (B) Whether the adapter keeps an unloaded subset for a grace time. If yes, a value whose count goes to 0 uses the same time, so that a remount sends nothing.
+6. (B) How TanStack DB rc.1.6 asks for the lazy side of a join and of an include (the exact `where`), so that section 11.2 catches it.
+7. (B) How the pending query slot takes a `keys` behind a `sub` with no change of the client's strict write order.
+
+## 18. Decisions made in this spec
+
+| Decision | Why |
+|---|---|
+| Hasura's spelling, Ferrobase's meaning | The meaning is bound to TanStack DB (section 5.5) |
+| An operand object (`{"_field": ...}`, `{"_user": ...}`) and not `_ceq` and a magic text | One rule for every operand, also inside `_exists`; a text literal can never be read as a user value |
+| `_eq: null` is refused | One spelling for null (`_is_null`), as in Hasura |
+| A key subscription is its own kind of `sub`, not a large `_in` | A set that changes, a hash lookup, and its own limits |
+| An error of `keys` does not end the subscription | The other values keep their feed |
+| The prefetch is never needed for a correct result | The server can leave it out under load; the proof is one switch |
+| No prefetch for a dependent target | It would send the rows twice |
+| No cap for each parent | The membership is the client's; a cap needs server state |
+
+## 19. Open decisions for the owner
+
+1. **Operand objects, or Hasura's `_ceq` family** for a field against a field. This spec: operand objects.
+2. **The prefetch in `change` frames** (section 10.3). This spec: yes, bounded and never waiting. The alternative is none: simpler on the server, and a new related row then shows one round trip after its parent.
+3. **`since` on a connection that is not resumed** (section 12, change 1). This spec: yes, for a number that this connection gave.
+4. **Pull request 7**: close it when Part B's branch exists. This spec: yes.
+
+## 20. Known limits
+
+- A key subscription sends its values at each reconnect (section 12).
+- A parent with more than 10 000 readable children in one answer ends in `too_many_rows` for those values. The page then shows the error of the related collection.
+- A related row of a dependent collection shows one round trip after its parent.
+- Under load, and above 100 inserted rows in one commit, a new related row shows one round trip after its parent.
+- A link field with a read rule cannot be expanded, and a back-relation needs an index, as before.
