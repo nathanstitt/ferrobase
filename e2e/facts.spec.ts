@@ -7,13 +7,33 @@ import { type Proxy, startProxy } from './proxy'
 
 const port = Number(process.env.FERROBASE_E2E_PORT ?? '4200')
 
-/** The `t` of each frame of a socket, in order, as the page sent (`>`) or received (`<`) it. */
-function recordFrames(socket: WebSocket): string[] {
-    const frames: string[] = []
-    const kind = (payload: string | Buffer) => (JSON.parse(String(payload)) as { t: string }).t
-    socket.on('framesent', ({ payload }) => frames.push(`> ${kind(payload)}`))
-    socket.on('framereceived', ({ payload }) => frames.push(`< ${kind(payload)}`))
+interface Frame {
+    t: string
+    id?: string
+    sub?: string
+    since?: number
+}
+
+/** Each frame of a socket, in order, as the page sent (`out`) or received (`in`) it. */
+function recordFrames(socket: WebSocket): { out: Frame[]; in: Frame[] } {
+    const frames = { out: [] as Frame[], in: [] as Frame[] }
+    socket.on('framesent', ({ payload }) => frames.out.push(JSON.parse(String(payload)) as Frame))
+    socket.on('framereceived', ({ payload }) => frames.in.push(JSON.parse(String(payload)) as Frame))
     return frames
+}
+
+/** The `sub` frames that the page sent on a socket, and the answers (`snapshot` or `delta`) by sub id. */
+function subsOf(frames: { out: Frame[]; in: Frame[] }) {
+    const sent = frames.out.filter((frame) => frame.t === 'sub')
+    const answers = frames.in.filter((frame) => frame.t === 'snapshot' || frame.t === 'delta')
+    const answered = sent.length > 0 && sent.every((sub) => answers.some((answer) => answer.sub === sub.id))
+    return { sent, answers, answered }
+}
+
+/** Each sent `sub` id is answered exactly once, and every answer is for a sent id. */
+function expectEachAnsweredOnce(frames: { out: Frame[]; in: Frame[] }) {
+    const { sent, answers } = subsOf(frames)
+    expect(answers.map((answer) => answer.sub).sort()).toEqual(sent.map((sub) => sub.id).sort())
 }
 
 let proxy: Proxy | undefined
@@ -30,19 +50,21 @@ test('a cut of the proxy closes the page\'s WebSocket, and after the release a n
     page.on('console', (message) => {
         if (message.type() === 'error') errors.push(message.text())
     })
-    const sockets: { socket: WebSocket; frames: string[]; closed: Promise<unknown> }[] = []
+    const sockets: { socket: WebSocket; frames: { out: Frame[]; in: Frame[] }; closed: Promise<unknown> }[] = []
     page.on('websocket', (socket) => {
         sockets.push({ socket, frames: recordFrames(socket), closed: socket.waitForEvent('close') })
     })
 
     await page.goto(`http://127.0.0.1:${proxy.port}/?user=alice`)
     await expect(page.getByTestId('notes-count')).toBeVisible()
-    // Three subscriptions: the full notes list, the "First five" window (whose tie load a live window
-    // covers, so it sends no sub) and the user's own `users` row.
-    await expect.poll(() => sockets[0]?.frames.filter((frame) => frame.startsWith('< snapshot')).length).toBe(3)
+    // What the fact is, whatever the data: on the first socket every `sub` that the page sent is answered
+    // by a snapshot, once.
+    await expect.poll(() => sockets[0] !== undefined && subsOf(sockets[0].frames).answered).toBe(true)
     const first = sockets[0]
     if (!first) throw new Error('no first socket')
     expect(new URL(first.socket.url()).port).toBe(String(proxy.port))
+    expectEachAnsweredOnce(first.frames)
+    expect(subsOf(first.frames).answers.every((answer) => answer.t === 'snapshot')).toBe(true)
 
     proxy.hold()
     const second = page.waitForEvent('websocket')
@@ -52,13 +74,22 @@ test('a cut of the proxy closes the page\'s WebSocket, and after the release a n
 
     proxy.release()
     await second
-    await expect.poll(() => sockets[1]?.frames.filter((frame) => frame.startsWith('< delta')).length).toBe(3)
+    await expect.poll(() => sockets[1] !== undefined && subsOf(sockets[1].frames).answered).toBe(true)
     expect(sockets).toHaveLength(2)
-    // The new socket says hello, gets ready, subscribes again (the two notes queries and users) and,
-    // as the session resumes (spec section 8), gets a delta for each and no snapshot.
-    expect(sockets[1]?.frames.slice(0, 2)).toEqual(['> hello', '< ready'])
-    expect(sockets[1]?.frames.filter((frame) => frame === '> sub')).toHaveLength(3)
-    expect(sockets[1]?.frames.filter((frame) => frame === '< snapshot')).toEqual([])
+    const again = sockets[1]
+    if (!again) throw new Error('no second socket')
+    // The new socket says hello, gets ready, subscribes again to the same queries and, as the session
+    // resumes (spec section 8), every `sub` with `since` is answered by a delta and none by a snapshot.
+    expect(again.frames.out[0]?.t).toBe('hello')
+    expect(again.frames.in[0]?.t).toBe('ready')
+    expectEachAnsweredOnce(again.frames)
+    const { sent, answers } = subsOf(again.frames)
+    expect(sent.length).toBe(subsOf(first.frames).sent.length)
+    const resumed = sent.filter((sub) => sub.since !== undefined)
+    expect(resumed.length).toBeGreaterThan(0)
+    for (const sub of resumed) {
+        expect(answers.filter((answer) => answer.sub === sub.id).map((answer) => answer.t)).toEqual(['delta'])
+    }
     await expect(page.getByTestId('notes-count')).toBeVisible()
     expect(errors).toEqual([])
 })

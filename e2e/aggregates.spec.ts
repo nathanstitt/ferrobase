@@ -81,8 +81,9 @@ const publicNotesInList = (page: Page) =>
 
 /**
  * Waits until the server answered every write that the page sent. A test ends with the deletes of its own notes, and
- * its context closes after this: the later specs of the run see the database as the earlier specs found it (the
- * "facts" spec counts the first snapshots of a page, which a note in the list changes).
+ * its context closes after this. The reason: the tests find a note by its title (`rowWithTitle`, strict), and the two
+ * tests of this file reuse no title, but a note left behind by an attempt that failed half way would make such a
+ * locator match two rows. (No spec of the suite depends on an empty list any more.)
  */
 async function writesAnswered(page: Opened): Promise<void> {
     const count = (frames: string[][], type: string) => frames.flat().filter((frame) => frame === type).length

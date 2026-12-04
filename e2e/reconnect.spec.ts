@@ -248,7 +248,8 @@ test('a note that Alice adds while she is away is sent once after the reconnect,
     for (const page of [alice, bob]) expect(page.errors).toEqual([])
 })
 
-// "! a" sorts before every title of the other tests (by bytes: the space after "!" is below every letter).
+// "! a" sorts before the titles of the other tests (by bytes: the space after "!" is below every letter); the
+// expected window is computed from the window before the cut, so a note that sorts before it does not matter.
 test('the First five list is right after a cut while Bob adds a note that sorts first', async ({ browser }) => {
     const bob = await open(browser, direct, 'bob')
     const alice = await aliceThroughProxy(browser)
@@ -261,9 +262,12 @@ test('the First five list is right after a cut while Bob adds a note that sorts 
     await add(bob.page, '! a cut first')
     await expect(rowWithTitle(bob.page, '! a cut first')).toBeVisible()
     const second = await reconnect(alice, 1)
-    await expect.poll(async () => (await firstFive(alice.page))[0]).toBe('! a cut first')
+    // The window that the server must give now: the new note among the five before the cut, by bytes (notes that
+    // other tests left can sort before it, so it need not be first).
+    const expected = [...before, '! a cut first'].sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b))).slice(0, 5)
+    await expect.poll(() => firstFive(alice.page)).toEqual(expected)
     const fresh = await open(browser, direct, 'alice')
-    await expect.poll(() => firstFive(fresh.page)).toEqual(['! a cut first', ...before].slice(0, 5))
+    await expect.poll(() => firstFive(fresh.page)).toEqual(expected)
     await expect.poll(() => firstFive(alice.page)).toEqual(await firstFive(fresh.page))
     // The window was sent again with its end (or as an open window), never with its limit, and got a delta.
     const resumed = second.sent.filter((frame) => frame.t === 'sub' && frame.since !== undefined)
