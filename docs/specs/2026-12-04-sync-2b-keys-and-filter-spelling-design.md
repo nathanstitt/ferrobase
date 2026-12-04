@@ -1,4 +1,4 @@
-# Sync 2b, revised: filter spelling, key subscriptions and expand as a prefetch
+# Sync 2b, revised: ids, filter spelling, key subscriptions and expand as a prefetch
 
 Date: 2026-12-04. Status: draft for the owner's review.
 
@@ -8,6 +8,7 @@ Parent: `docs/specs/2026-11-30-ferrobase-design.md`, section 5 ("Queries"). Buil
 
 ## 1. Goal
 
+0. **Part 0.** Every row id is a ULID, and the server checks it.
 1. **Part A.** The filter tree gets Hasura's spelling. It becomes the one public filter format: sync, aggregates, access rules in the compiled schema, and the later HTTP API.
 2. **Part B.** Related rows are live through subscriptions that the CLIENT owns, one for each target collection (the model of pbtsdb). The server keeps no membership of related rows. `expand` stays, as a prefetch only.
 
@@ -28,10 +29,12 @@ What the new model gives up: an exact cap of children for each parent (section 9
 
 | Part | Content | Protocol version | Branch |
 |---|---|---|---|
-| A | Filter spelling | 3 | from `sync-2b` (or from `main`, when pull request 6 is merged) |
+| 0 | Ids are ULIDs | 2 (no frame changes) | from `main`, after pull request 6 is merged |
+| A | Filter spelling | 3 | from Part 0 |
 | B | Key subscriptions, expand prefetch, client | 4 | from `sync-2b-expand`, rebased onto Part A |
 
-- Part A goes first: Part B's frames carry filters, and a rename after Part B would touch its tests twice.
+- Part 0 goes first: it changes the ids in every test, and Parts A and B then write their tests once with the final ids.
+- Part A goes before Part B: Part B's frames carry filters, and a rename after Part B would touch its tests twice.
 - Version 3 was the number of pull request 7. It was never merged, so the number is used again.
 - A server serves exactly one version (2b spec, section 4). There is no reader of the old spelling.
 
@@ -45,6 +48,43 @@ What the new model gives up: an exact cap of children for each parent (section 9
 | A GraphQL endpoint | Not planned |
 | An exact cap of children for each parent | Dropped |
 | A replay queue for a detached connection | Not needed: every subscription reconnects by delta |
+
+---
+
+# Part 0: ids
+
+## 4a. The rule
+
+- The `id` of every row is a **ULID**: 26 characters of Crockford base 32, upper case, the first character `0` to `7` (the value has 128 bits: 48 bits of time in milliseconds, then 80 random bits). The check is `^[0-7][0-9A-HJKMNP-TV-Z]{25}$`.
+- A lower-case ULID is refused: one id has one text. The server does not check the time part.
+- The storage does not change: `"id" TEXT PRIMARY KEY`, relation fields `TEXT`, ordinary rowid tables. (Measured on SQLite 3.53 with 300 000 parents and 900 000 children: ids in time order insert about 10 times faster than random ids when the database is larger than the cache; `WITHOUT ROWID` makes the delta read 4 times slower; a 16-byte blob saves 21% of the file against ULID text and is not taken, by the owner's decision.)
+
+## 4b. Where the server checks
+
+| Place | Refusal |
+|---|---|
+| An insert (`check_types`, for the complete row) | `invalid_row`: "the id must be a ULID (26 characters, upper case)" |
+| `hello.user_id` (a user id is the id of a `core/users` row) | `invalid_message` |
+| The values of a key subscription (Part B, section 9.2) | `invalid_keys` |
+
+- A relation value needs no check of its own: its foreign key needs a row, and that row's id passed the check.
+- A literal in a filter or a rule is not checked: a text that is no ULID equals no id.
+- The server makes no id in this part. The HTTP API can add that later.
+- There is no path for old data: no deployment is live. A development data directory with other ids is deleted by hand; rows that exist are not checked again.
+
+## 4c. The client
+
+- `@ferrobase/client` exports `newId(): string`. Inside one millisecond it raises the random part by one (the ULID spec's monotonic rule), so that the ids of one client sort in the order of creation. It uses `crypto.getRandomValues`.
+- The README, the example and every doc use `newId()` where they use `crypto.randomUUID()` today.
+
+## 4d. Tests
+
+- The tests get one helper for each language that gives a fixed ULID for a short name, and one that gives ULIDs in a stated order. A test that depends on the order of ids (a window's tie-break, the first 1000 children) says so through the second helper.
+- No test keeps a readable id (`alice`, `n1`) in a row. About 440 literals in Rust and TypeScript change.
+
+## 4e. Known limit
+
+A ULID holds its creation time. Part 2a sends the ids of deleted rows, and of changed rows that no longer match, to a client that cannot read those rows (2a, "The accepted cost"). Such a client can now also read when each of those rows was made.
 
 ---
 
@@ -217,7 +257,7 @@ It differs from `{"f": {"_in": [...]}}` in three ways:
 ### 9.2 The field and the values
 
 - `field` is `id`, or a field of type `relation` that has no field read rule and is the first column of an index that the collection declares (the rule of pull request 7 for a back-relation; a read by an unindexed field would scan the table at every answer).
-- Each value is text. A value that is not text, an empty `values` in `sub`, more than `MAX_KEY_VALUES`, more than `MAX_KEY_SET_BYTES`, or a field that is not allowed is `invalid_keys`. The message names the field or the limit, never a value.
+- Each value is a ULID (Part 0). A value that is not one, an empty `values` in `sub`, more than `MAX_KEY_VALUES`, more than `MAX_KEY_SET_BYTES`, or a field that is not allowed is `invalid_keys`. The message names the field or the limit, never a value.
 - A value given twice counts once.
 
 ### 9.3 Answers and limits
@@ -435,12 +475,17 @@ From the earlier parts, unchanged:
 | No prefetch for a dependent target | It would send the rows twice |
 | No cap for each parent | The membership is the client's; a cap needs server state |
 
-## 19. Open decisions for the owner
+## 19. Decisions of the owner (2026-12-04)
 
-1. **Operand objects, or Hasura's `_ceq` family** for a field against a field. This spec: operand objects.
-2. **The prefetch in `change` frames** (section 10.3). This spec: yes, bounded and never waiting. The alternative is none: simpler on the server, and a new related row then shows one round trip after its parent.
-3. **`since` on a connection that is not resumed** (section 12, change 1). This spec: yes, for a number that this connection gave.
-4. **Pull request 7**: close it when Part B's branch exists. This spec: yes.
+| Decision | Answer |
+|---|---|
+| The id format | ULID, as text. No blob storage. |
+| The prefetch in `change` frames (section 10.3) | Yes, bounded and never waiting |
+| `since` on a connection that is not resumed (section 12) | Yes, for a number that this connection gave |
+| Pull request 7 | Close it when Part B's branch exists |
+| The order | Pull request 6, Part 0, Part A, Part B |
+
+Open: operand objects, or Hasura's `_ceq` family, for a field against a field. This spec has operand objects.
 
 ## 20. Known limits
 
