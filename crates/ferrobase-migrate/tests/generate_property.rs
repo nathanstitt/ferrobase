@@ -88,21 +88,35 @@ const ARMS: [&str; 9] = [
     "arm (iii) down fails a CHECK (after probe rows)",
 ];
 
-fn run(name: &str, cases: u32, hand: bool, regressions: &'static str) {
+/// Runs the cases with the given runner; returns the counters.
+fn run_with(name: &str, mut runner: TestRunner, hand: bool) -> Stats {
     let stats = Stats::default();
-    let config = Config { cases, failure_persistence: Some(Box::new(FileFailurePersistence::Direct(regressions))), ..Config::default() };
-    let mut runner = TestRunner::new(config);
     let result = runner.run(&case(), |input| {
         stats.add("cases run (with shrinking)");
         one_case(&input, hand, &stats).map_err(TestCaseError::fail)
     });
+    if let Err(error) = result {
+        panic!("{name}: {error}");
+    }
+    stats
+}
+
+/// A random seed: asserts the property only.
+fn run(name: &str, cases: u32, hand: bool, regressions: &'static str) {
+    let config = Config { cases, failure_persistence: Some(Box::new(FileFailurePersistence::Direct(regressions))), ..Config::default() };
+    run_with(name, TestRunner::new(config), hand);
+}
+
+/// A fixed seed, so that a strategy that is too weak at an arm fails every run and never by chance.
+fn run_fixed(name: &str, cases: u32, hand: bool) {
+    let config = Config { cases, failure_persistence: None, max_shrink_iters: 0, ..Config::default() };
+    let runner =
+        TestRunner::new_with_rng(config, proptest::test_runner::TestRng::deterministic_rng(proptest::test_runner::RngAlgorithm::ChaCha));
+    let stats = run_with(name, runner, hand);
     let counts = stats.0.borrow().clone();
     println!("{name}: {cases} cases");
     for (counter, count) in &counts {
         println!("  {counter}: {count}");
-    }
-    if let Err(error) = result {
-        panic!("{name}: {error}");
     }
     for arm in ARMS {
         let count = stats.get(arm);
@@ -121,6 +135,16 @@ fn a_generated_migration_reaches_the_new_schema_keeps_the_values_and_reverses() 
 #[test]
 fn a_migration_from_hand_written_tables_behaves_as_from_canonical_tables() {
     run("hand-written A", 200, true, concat!(env!("CARGO_MANIFEST_DIR"), "/tests/generate_property_hand.proptest-regressions"));
+}
+
+#[test]
+fn the_strategy_reaches_every_arm_of_the_canonical_property_on_a_fixed_seed() {
+    run_fixed("canonical A", 500, false);
+}
+
+#[test]
+fn the_strategy_reaches_every_arm_of_the_hand_written_property_on_a_fixed_seed() {
+    run_fixed("hand-written A", 200, true);
 }
 
 /// The table of a collection's short name.

@@ -1030,7 +1030,6 @@ fn run_case(case: Case, counts: &Counts, since_skew: u64) {
 
 #[test]
 fn after_every_reconnect_each_client_holds_a_new_snapshot_and_no_frame_holds_what_its_user_may_not_read() {
-    let started = std::time::Instant::now();
     let counts = Counts::default();
     // A failing case is saved beside this file, in `reconnect_property.proptest-regressions`, and runs first next time.
     let config = Config {
@@ -1039,7 +1038,25 @@ fn after_every_reconnect_each_client_holds_a_new_snapshot_and_no_frame_holds_wha
         failure_persistence: Some(Box::new(FileFailurePersistence::WithSource("proptest-regressions"))),
         ..Config::default()
     };
+    // A random seed: the test asserts the property only. Coverage is asserted on the fixed seed below.
     TestRunner::new(config)
+        .run(&case(), |case| {
+            run_case(case, &counts, 0);
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// The strategy reaches each shape (deltas, window deltas, restarts, restores, ...). A fixed seed, so that a
+/// count of zero is a defect of the strategy and never a chance of one run.
+#[test]
+fn the_strategy_reaches_every_shape_of_the_reconnect_property_on_a_fixed_seed() {
+    let started = std::time::Instant::now();
+    let counts = Counts::default();
+    let config = Config { cases: CASES, failure_persistence: None, max_shrink_iters: 0, ..Config::default() };
+    let mut runner =
+        TestRunner::new_with_rng(config, proptest::test_runner::TestRng::deterministic_rng(proptest::test_runner::RngAlgorithm::ChaCha));
+    runner
         .run(&case(), |case| {
             run_case(case, &counts, 0);
             Ok(())

@@ -631,17 +631,9 @@ async fn run(case: Case, coverage: &Coverage) {
     }
 }
 
-#[test]
-fn every_client_holds_the_rows_of_a_new_snapshot_after_each_commit() {
+/// Runs the cases with the given runner and returns what they covered.
+fn run_cases(mut runner: TestRunner) -> Coverage {
     let coverage = Coverage::default();
-    // A failing case is saved beside this file, in `dependent_property.proptest-regressions`, and runs first next time.
-    let config = Config {
-        cases: 500,
-        source_file: Some(file!()),
-        failure_persistence: Some(Box::new(FileFailurePersistence::WithSource("proptest-regressions"))),
-        ..Config::default()
-    };
-    let mut runner = TestRunner::new(config);
     runner
         .run(&case(), |case| {
             let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
@@ -649,6 +641,32 @@ fn every_client_holds_the_rows_of_a_new_snapshot_after_each_commit() {
             Ok(())
         })
         .unwrap();
+    coverage
+}
+
+const CASES: u32 = 500;
+
+#[test]
+fn every_client_holds_the_rows_of_a_new_snapshot_after_each_commit() {
+    // A failing case is saved beside this file, in `dependent_property.proptest-regressions`, and runs first next time.
+    let config = Config {
+        cases: CASES,
+        source_file: Some(file!()),
+        failure_persistence: Some(Box::new(FileFailurePersistence::WithSource("proptest-regressions"))),
+        ..Config::default()
+    };
+    // A random seed: the test asserts the property only. Coverage is asserted on the fixed seed below.
+    run_cases(TestRunner::new(config));
+}
+
+/// The strategy reaches enough of each shape. A fixed seed, so that a low count is a defect of the strategy
+/// and never a chance of one run.
+#[test]
+fn the_strategy_reaches_enough_of_each_shape_on_a_fixed_seed() {
+    let config = Config { cases: CASES, failure_persistence: None, max_shrink_iters: 0, ..Config::default() };
+    let runner =
+        TestRunner::new_with_rng(config, proptest::test_runner::TestRng::deterministic_rng(proptest::test_runner::RngAlgorithm::ChaCha));
+    let coverage = run_cases(runner);
     let count = |counter: &AtomicUsize| counter.load(Ordering::Relaxed);
     let (commits, member_commits, thread_commits, groups, frames, deletes) = (
         count(&coverage.commits),

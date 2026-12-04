@@ -325,14 +325,31 @@ fn open(dir: &Path) -> Database {
     db
 }
 
-#[test]
-fn the_sql_aggregate_equals_the_in_memory_model() {
+/// Runs the 2000 cases with the given runner and returns what they covered.
+fn run_cases(mut runner: TestRunner) -> Coverage {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
-    let config = Config { cases: 2000, source_file: Some(file!()), ..Config::default() };
-    let mut runner = TestRunner::new(config);
     let coverage = Coverage::default();
     runner.run(&case(), |case| check(&db, &case, &coverage)).unwrap();
+    coverage
+}
+
+const CASES: u32 = 2000;
+
+#[test]
+fn the_sql_aggregate_equals_the_in_memory_model() {
+    // A random seed: the test asserts the property only. Coverage is asserted on the fixed seed below.
+    run_cases(TestRunner::new(Config { cases: CASES, source_file: Some(file!()), ..Config::default() }));
+}
+
+/// Each outcome (two groups, real sums, overflow, users that differ) occurs. A fixed seed, so that a count
+/// of zero is a defect of the strategy and never a chance of one run.
+#[test]
+fn the_strategy_reaches_every_outcome_on_a_fixed_seed() {
+    let config = Config { cases: CASES, failure_persistence: None, max_shrink_iters: 0, ..Config::default() };
+    let runner =
+        TestRunner::new_with_rng(config, proptest::test_runner::TestRng::deterministic_rng(proptest::test_runner::RngAlgorithm::ChaCha));
+    let coverage = run_cases(runner);
     let counts =
         [&coverage.grouped, &coverage.reals, &coverage.overflows, &coverage.differing_users].map(|count| count.load(Atomic::Relaxed));
     println!("coverage: grouped {}, reals {}, overflows {}, differing users {}", counts[0], counts[1], counts[2], counts[3]);

@@ -1129,7 +1129,6 @@ fn run_case(case: Case, counts: &Counts, defect: Defect) {
 
 #[test]
 fn live_aggregates_equal_a_fresh_query_and_the_model_over_random_histories_disconnects_and_restarts() {
-    let started = std::time::Instant::now();
     let counts = Counts::default();
     // A failing case is saved beside this file, in `aggregates_property.proptest-regressions`, and runs first next time.
     let config = Config {
@@ -1138,7 +1137,25 @@ fn live_aggregates_equal_a_fresh_query_and_the_model_over_random_histories_disco
         failure_persistence: Some(Box::new(FileFailurePersistence::WithSource("proptest-regressions"))),
         ..Config::default()
     };
+    // A random seed: the test asserts the property only. Coverage is asserted on the fixed seed below.
     TestRunner::new(config)
+        .run(&case(), |case| {
+            run_case(case, &counts, Defect::None);
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// The strategy reaches each shape (a reconnect snapshot, a live `aggChange` with deletes, an overflow, ...).
+/// A fixed seed, so that a count of zero is a defect of the strategy and never a chance of one run.
+#[test]
+fn the_strategy_reaches_every_shape_of_the_aggregate_property_on_a_fixed_seed() {
+    let started = std::time::Instant::now();
+    let counts = Counts::default();
+    let config = Config { cases: CASES, failure_persistence: None, max_shrink_iters: 0, ..Config::default() };
+    let mut runner =
+        TestRunner::new_with_rng(config, proptest::test_runner::TestRng::deterministic_rng(proptest::test_runner::RngAlgorithm::ChaCha));
+    runner
         .run(&case(), |case| {
             run_case(case, &counts, Defect::None);
             Ok(())
