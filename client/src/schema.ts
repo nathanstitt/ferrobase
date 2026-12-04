@@ -6,6 +6,7 @@
 // So this module is pure ES2023: it imports no Node module and reads no clock or random number.
 
 import { type Expr, FerrobaseError, type Scalar } from './protocol.ts'
+import { type ComparisonOperator, foldComparison } from './fold.ts'
 import { type Condition, ruleToWire, toWire } from './wire.ts'
 
 // ---- The compiled schema (the JSON) ----
@@ -156,14 +157,12 @@ function made(expr: RuleExpr): RuleExpr {
     return expr
 }
 
-/** The two operands of a comparison. Two literals are refused: the JSON form has no such comparison, and it needs no row. */
+/**
+ * The two operands of a comparison. Two literals are allowed here: a filter folds them (fold.ts), and a rule
+ * refuses them in `finishRule`.
+ */
 function sides(helper: string, a: Operand | OrderedOperand, b: Operand | OrderedOperand): [RuleExpr, RuleExpr] {
-    const left = operand(helper, a)
-    const right = operand(helper, b)
-    if ('value' in left && 'value' in right) {
-        throw new Error(`${inRule(helper)}both operands are literals; compare a field or a value of the user`)
-    }
-    return [left, right]
+    return [operand(helper, a), operand(helper, b)]
 }
 
 export function eq(a: Operand, b: Operand): RuleExpr {
@@ -593,6 +592,10 @@ function finishRule(walk: RuleWalk, expr: RuleExpr): RuleExpr {
     for (const item of sides) {
         checkField(item, operator)
     }
+    // The JSON form has no comparison of two literals; in a rule it is a mistake (the rule would not read the row).
+    if (sides.every((item) => 'value' in item)) {
+        fail('compares two literals; compare a field or a value of the user')
+    }
     return { [operator]: sides.map((item) => finishRule(walk, item)) } as RuleExpr
 }
 
@@ -904,7 +907,16 @@ function filterCondition(handle: CollectionHandle, expr: RuleExpr): Expr {
         throw invalidFilter(`collection "${handle.name}": a filter must be a comparison, inList, and, or or not`)
     }
     const [operator, operands] = Object.entries(expr)[0] as [string, [RuleExpr, RuleExpr]]
-    return { [operator]: Array.from(operands, (item) => filterOperand(handle, operator, item)) } as Expr
+    const [a, b] = Array.from(operands, (item) => filterOperand(handle, operator, item))
+    if (a === undefined || b === undefined) {
+        throw invalidFilter(`collection "${handle.name}": the filter has a part that is not an expression`)
+    }
+    // A comparison of two literals needs no row: it folds by the rules of the server, to an `and` of none (true) or
+    // an `or` of none (false). The JSON form has no such comparison.
+    if ('value' in a && 'value' in b) {
+        return foldComparison(operator as ComparisonOperator, a.value, b.value) ? { and: [] } : { or: [] }
+    }
+    return { [operator]: [a, b] } as Expr
 }
 
 /**

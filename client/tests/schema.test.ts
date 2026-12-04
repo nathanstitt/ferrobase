@@ -910,9 +910,14 @@ describe('the JSON form of the compiled schema (format 3)', () => {
         )
     })
 
-    it('eq, ne, lt, lte, gt and gte refuse two literals', () => {
-        for (const make of [() => eq(1, 1), () => ne('a', null), () => lt(1, 2), () => lte(1, 2), () => gt('a', 'b'), () => gte(true, false), () => isNull(null)]) {
-            expect(make).toThrow(/compare a field or a value of the user/)
+    it('a rule refuses a comparison of two literals, naming the collection and the rule; the builders only build', () => {
+        const rules = [() => eq(1, 1), () => ne('a', null), () => lt(1, 2), () => lte(1, 2), () => gt('a', 'b'), () => gte(true, false), () => isNull(null), () => or(eq(user.role, 'a'), not(eq(1, 2)))]
+        for (const read of rules) {
+            expect(() => defineSchema({ n: collection({ fields: {}, rules: { read } }) })).toThrow(/^collection "n": the read rule compares two literals; compare a field or a value of the user$/)
         }
+        expect(() => defineSchema({ n: collection({ fields: { a: text() }, fieldRules: { a: { write: () => eq(1, 1) } } }) })).toThrow(
+            /^collection "n": the a.write rule compares two literals; compare a field or a value of the user$/
+        )
+        expect(eq(1, 1)).toEqual({ eq: [{ value: 1 }, { value: 1 }] })
     })
 })

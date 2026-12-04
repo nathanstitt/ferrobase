@@ -20,8 +20,16 @@
 import type { Expr, Scalar } from './protocol.ts'
 import type { RuleExpr } from './schema.ts'
 
-/** A condition in its JSON form (spec section 5). */
-export type Condition = { readonly [key: string]: unknown }
+declare const conditionBrand: unique symbol
+
+/**
+ * A condition in its JSON form (spec section 5). The brand is a type only (no property at run time): only `toWire` and
+ * `ruleToWire` make a `Condition`, so a tree (`Expr`) or a hand-written object cannot be sent as one by mistake.
+ */
+export type Condition = Json & { readonly [conditionBrand]: true }
+
+/** A condition of the JSON form while this module builds it, before the brand. */
+type Json = { readonly [key: string]: unknown }
 
 const NOT_VALID = 'the tree is not valid'
 const TWO_LITERALS = 'a comparison of two literals has no JSON form'
@@ -45,12 +53,12 @@ type Side = { kind: 'field'; name: string } | { kind: 'user'; key: string } | { 
 
 /** The canonical form of a filter. Throws an Error for a tree that has no JSON form. */
 export function toWire(expr: Expr): Condition {
-    return writeCondition(expr, false)
+    return writeCondition(expr, false) as Condition
 }
 
 /** The canonical form of a rule: `toWire`, and `exists` with its `{ other }` pairs as `_exists`. */
 export function ruleToWire(rule: RuleExpr): Condition {
-    return writeCondition(rule, true)
+    return writeCondition(rule, true) as Condition
 }
 
 /** The most parts of one `_and` or `_or`, literals of one `_in`, and pairs of one `_exists` (`MAX_NODES`, `MAX_LITERALS`, `MAX_PAIRS` of the server). */
@@ -94,7 +102,7 @@ function nodeOf(node: unknown): [string, unknown] {
     return [key, (node as Record<string, unknown>)[key]]
 }
 
-function writeCondition(node: unknown, rule: boolean): Condition {
+function writeCondition(node: unknown, rule: boolean): Json {
     const [key, body] = nodeOf(node)
     switch (key) {
         case 'and':
@@ -120,7 +128,7 @@ function writeCondition(node: unknown, rule: boolean): Condition {
     }
 }
 
-function writeList(body: unknown, rule: boolean, operator: '_and' | '_or'): Condition {
+function writeList(body: unknown, rule: boolean, operator: '_and' | '_or'): Json {
     const parts = listOf(body, MAX_NODES, `an ${operator} takes at most ${MAX_NODES} parts`).map((part) => writeCondition(part, rule))
     if (operator === '_and' && parts.length === 0) {
         return {}
@@ -128,7 +136,7 @@ function writeList(body: unknown, rule: boolean, operator: '_and' | '_or'): Cond
     return { [operator]: parts }
 }
 
-function writeNot(body: unknown, rule: boolean): Condition {
+function writeNot(body: unknown, rule: boolean): Json {
     const [key, inner] = nodeOf(body)
     if (key === 'in') {
         return writeIn(inner, '_nin')
@@ -136,7 +144,7 @@ function writeNot(body: unknown, rule: boolean): Condition {
     return { _not: writeCondition(body, rule) }
 }
 
-function writeIn(body: unknown, operator: '_in' | '_nin'): Condition {
+function writeIn(body: unknown, operator: '_in' | '_nin'): Json {
     const [left, list] = twoOf(body)
     const side = sideOf(left)
     if (side.kind !== 'field') {
@@ -153,7 +161,7 @@ function writeIn(body: unknown, operator: '_in' | '_nin'): Condition {
 }
 
 /** A comparison: the field goes left, else the user value; `turned` is the operator when the sides swap. */
-function writeComparison(body: unknown, operator: string, turned: string): Condition {
+function writeComparison(body: unknown, operator: string, turned: string): Json {
     const [first, second] = twoOf(body)
     const a = sideOf(first)
     const b = sideOf(second)
@@ -172,7 +180,7 @@ function writeComparison(body: unknown, operator: string, turned: string): Condi
 }
 
 /** `{left: {operator: value}}` for a field, `{"_user": {key: {operator: value}}}` for a user value. */
-function entry(left: Side, operator: string, value: unknown): Condition {
+function entry(left: Side, operator: string, value: unknown): Json {
     const operators = { [operator]: value }
     switch (left.kind) {
         case 'field':
@@ -224,7 +232,7 @@ function isLiteral(value: unknown): value is Scalar {
 }
 
 /** `{"_exists": {"_collection": name, "_on": {other field: operand}}}`, the pairs in the order of the rule. */
-function writeExists(body: unknown): Condition {
+function writeExists(body: unknown): Json {
     const { collection, where } = existsParts(body)
     const on: Record<string, unknown> = {}
     for (const item of where) {

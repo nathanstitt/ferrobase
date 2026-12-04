@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import type { Expr, Scalar } from '../src/protocol.ts'
+import type { ClientMessage, Expr, Scalar } from '../src/protocol.ts'
 import type { RuleExpr } from '../src/schema.ts'
 import { type Condition, ruleToWire, toWire } from '../src/wire.ts'
 
@@ -322,7 +322,7 @@ describe('the limits of exists', () => {
     it('takes 1 to 8 pairs', () => {
         expect(() => ruleToWire({ exists: { collection: 'members', where: pairs(0) } })).toThrow(new Error('an exists takes 1 to 8 pairs'))
         expect(() => ruleToWire({ exists: { collection: 'members', where: pairs(9) } })).toThrow(new Error('an exists takes 1 to 8 pairs'))
-        expect(Object.keys((ruleToWire({ exists: { collection: 'members', where: pairs(8) } }) as { _exists: { _on: object } })._exists._on)).toHaveLength(8)
+        expect(Object.keys((ruleToWire({ exists: { collection: 'members', where: pairs(8) } }) as unknown as { _exists: { _on: object } })._exists._on)).toHaveLength(8)
         expect(ruleToWire({ exists: { collection: 'members', where: pairs(1) } })).toEqual({ _exists: { _collection: 'members', _on: { f0: 0 } } })
     })
 
@@ -363,8 +363,25 @@ describe('the length of a list', () => {
         const literals = (count: number) => Array.from({ length: count }, (_, i) => value(i))
         expect(toWire({ in: [field('a'), literals(100)] })).toEqual({ a: { _in: Array.from({ length: 100 }, (_, i) => i) } })
         expect(() => toWire({ in: [field('a'), literals(101)] })).toThrow(new Error('an _in list takes at most 100 literals'))
-        expect((toWire({ and: Array.from({ length: 256 }, () => cond) }) as { _and: unknown[] })._and).toHaveLength(256)
+        expect((toWire({ and: Array.from({ length: 256 }, () => cond) }) as unknown as { _and: unknown[] })._and).toHaveLength(256)
         expect(() => toWire({ and: Array.from({ length: 257 }, () => cond) })).toThrow(new Error('an _and takes at most 256 parts'))
+    })
+})
+
+describe('the type Condition', () => {
+    it('is made only by toWire and ruleToWire: a tree or a plain object is not one', () => {
+        const tree: Expr = { eq: [field('a'), value(1)] }
+        // @ts-expect-error a tree is not the JSON form
+        const mixed: Condition = tree
+        expect(mixed).toBe(tree)
+        // @ts-expect-error a hand-written object is not the JSON form either
+        const written: Condition = { a: { _eq: 1 } }
+        expect(written).toEqual({ a: { _eq: 1 } })
+        // @ts-expect-error the where of a sub frame takes only the JSON form
+        const wrong: ClientMessage = { t: 'sub', id: 's1', collection: 'app/notes', where: tree }
+        expect(wrong.t).toBe('sub')
+        const frame: ClientMessage = { t: 'sub', id: 's1', collection: 'app/notes', where: toWire(tree) }
+        expect(frame).toMatchObject({ where: { a: { _eq: 1 } } })
     })
 })
 

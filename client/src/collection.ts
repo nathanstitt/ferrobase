@@ -53,10 +53,10 @@
 //    an `eq` with null becomes `ne` (`{ f: { _is_null: false } }` in the frame). Every other
 //    function, a comparison operand that is not a field or a literal, a nested path, a field name
 //    that is not `[a-z][a-z0-9_]*`, a literal that is not a string, a finite number, a boolean or
-//    null, a comparison of two literals, an ordering with null, and an `inArray` with more than 100
-//    values or with a list that is not a literal array fail with a FerrobaseError (code
-//    `unsupported_expression`) that names it: the JSON form of a filter (spec section 5) has none of
-//    them. A dropped part would show wrong rows, because the filter narrows what the server sends.
+//    null, and an `inArray` with more than 100 values or with a list that is not a literal array fail
+//    with a FerrobaseError (code `unsupported_expression`) that names it: the JSON form of a filter
+//    (spec section 5) has none of them. A comparison of two literals and an ordering with null need no
+//    row: they fold by the rules of the server (fold.ts) to `and` of none (true) or `or` of none (false). A dropped part would show wrong rows, because the filter narrows what the server sends.
 //
 // 6. How does an ordered and limited load become a window? (spec section 6, "The adapter"; the real
 //    loads are recorded in tests/facts.test.ts, facts B to E.)
@@ -78,6 +78,7 @@ import { BasicIndex, type CollectionConfig, type IR, type LoadSubsetOptions } fr
 import type { Connection, SubscriptionQuery, WindowEnd } from './connection.ts'
 import { type Expr, FerrobaseError, type OrderTerm, type Row, type Scalar, type WriteOp } from './protocol.ts'
 import type { CollectionHandle, CompiledCollection, InferInsert, InferRow } from './schema.ts'
+import { foldComparison } from './fold.ts'
 import { type CollectionWrite, SubsetRows } from './subset-rows.ts'
 
 type Expression = IR.BasicExpression
@@ -173,12 +174,13 @@ function translateNode(node: Expression): Expr {
         }
         const a = translateOperand(first, node.name)
         const b = translateOperand(second, node.name)
-        // The JSON form has no comparison of two literals and no ordering with null; neither needs the server.
+        // The JSON form has no comparison of two literals and no ordering with null. Neither needs a row, so each folds
+        // by the rules of the server: true is an `and` of none, false an `or` of none (an ordering with null is false).
         if ('value' in a && 'value' in b) {
-            throw unsupported(`${node.name} of two literals`)
+            return foldComparison(node.name, a.value, b.value) ? { and: [] } : { or: [] }
         }
         if (ORDERINGS.includes(node.name) && (('value' in a && a.value === null) || ('value' in b && b.value === null))) {
-            throw unsupported(`${node.name} with null (use isNull)`)
+            return { or: [] }
         }
         return { [node.name]: [a, b] } as Expr
     }
@@ -324,6 +326,13 @@ function compareScalars(a: Scalar | undefined, b: Scalar | undefined): number | 
     return a === b ? 0 : a < b ? -1 : 1
 }
 
+// `eq` of two operands for `holds`: null equals null, and a comparison with one null is false.
+function equalOperands(left: Expr, right: Expr, row: Readonly<Record<string, Scalar>>): boolean {
+    const a = operandValue(left, row)
+    const b = operandValue(right, row)
+    return a === null || b === null ? a === b : compareScalars(a, b) === 0
+}
+
 const ORDER_TESTS = {
     lt: (order: number) => order < 0,
     lte: (order: number) => order <= 0,
@@ -333,17 +342,17 @@ const ORDER_TESTS = {
 
 /**
  * Evaluates a translated filter for a row of a few fields, as the server does: a comparison with null
- * is false, and `eq` with null is "is null". It is only for the window ranges and the cursors that the
- * adapter makes (comparisons of one field with literals); any other node is false.
+ * is false, `eq` with null is "is null", `ne` is not `eq`, and `in` is `eq` with one of its literals. It is
+ * for the window ranges and the cursors that the adapter makes, and it takes each node that `translateWhere`
+ * makes. A node of another kind (`user`, which a filter never has) is false.
  */
-function holds(node: Expr, row: Readonly<Record<string, Scalar>>): boolean {
+export function holds(node: Expr, row: Readonly<Record<string, Scalar>>): boolean {
     if ('and' in node) return node.and.every((part) => holds(part, row))
     if ('or' in node) return node.or.some((part) => holds(part, row))
     if ('not' in node) return !holds(node.not, row)
-    if ('eq' in node) {
-        const [a, b] = node.eq.map((operand) => operandValue(operand, row))
-        return a === null || b === null ? a === b : compareScalars(a, b) === 0
-    }
+    if ('eq' in node) return equalOperands(node.eq[0], node.eq[1], row)
+    if ('ne' in node) return !equalOperands(node.ne[0], node.ne[1], row)
+    if ('in' in node) return node.in[1].some((literal) => equalOperands(node.in[0], literal, row))
     for (const name of ['lt', 'lte', 'gt', 'gte'] as const) {
         if (name in node) {
             const operands = (node as Record<typeof name, [Expr, Expr]>)[name]

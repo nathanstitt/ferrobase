@@ -71,12 +71,13 @@ describe('compileFilter', () => {
         expect(() => compile((n) => exists(core.users, (u) => eq(u.id, n.owner)))).toThrow(/exists/)
     })
 
-    it('refuses a tree with no JSON form with unsupported_expression, and two literals at the builder', () => {
+    it('refuses a tree with no JSON form with unsupported_expression, and folds two literals', () => {
         // The builder does not check field names; the JSON form of a filter has none that is not [a-z][a-z0-9_]*.
         const odd = defineSchema({ odd: collection({ fields: { Title: text() } }) })
         expect(() => compileFilter(odd.odd, (row) => eq(row.Title, 'x'))).toThrow(expect.toSatisfy(isUnsupported))
         expect(() => compileFilter(odd.odd, (row) => eq(row.Title, 'x'))).toThrow(/no JSON form \(the tree is not valid\)/)
-        expect(() => compile(() => eq(1, 1))).toThrow(/compare a field or a value of the user/)
+        // A comparison of two literals folds, by the server's rules: true is an empty and, false an empty or.
+        expect(compile((n) => and(eq(n.private, false), eq(1, 1), gt(1, 2)))).toEqual({ and: [{ eq: [{ field: 'private' }, { value: false }] }, { and: [] }, { or: [] }] })
     })
 
     it('refuses what the server refuses, with invalid_expression', () => {
@@ -872,6 +873,19 @@ describe('ferrobaseAggregate against the real server', () => {
         await bob.write([{ op: 'delete', collection: 'notes/notes', id: testId('n3') }])
         await waitFor(() => notes() === 0, 'the count to go back to 0')
         expect(publicCount.size).toBe(1)
+    })
+
+    it('a where with a comparison of two literals folds: true counts the rows of the other condition, false counts none', async () => {
+        const alice = open('alice')
+        await alice.write([...insertNote('n1', 'alice'), ...insertNote('n2', 'alice', { private: true }), ...insertNote('n3', 'alice')])
+        const counted = (where: Parameters<typeof compileFilter<typeof schema.notes>>[1]) =>
+            createCollection(ferrobaseAggregate({ connection: alice, package: 'notes', collection: schema.notes, where, measures: [{ fn: 'count', as: 'notes' }] }))
+        const withTrue = counted((n) => and(eq(n.private, false), eq(true, true)))
+        const withFalse = counted((n) => and(eq(n.private, false), eq(true, false)))
+        await withTrue.preload()
+        await withFalse.preload()
+        expect(withTrue.toArray.map(plain)).toEqual([{ key: '[]', notes: 2 }])
+        expect(withFalse.toArray.map(plain)).toEqual([{ key: '[]', notes: 0 }])
     })
 
     it('groups by owner with a count and the last title: a group appears, changes, and leaves with its last row', async () => {

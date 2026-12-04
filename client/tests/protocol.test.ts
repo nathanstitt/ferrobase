@@ -1,8 +1,8 @@
 import { and, createCollection, createLiveQueryCollection, eq, inArray, isNull, isUndefined, not, or } from '@tanstack/db'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { type Connection, connect, ferrobaseAggregate, ferrobaseCollection, type RowRefs } from '../src/index.ts'
+import { compileFilter, type Connection, connect, ferrobaseAggregate, ferrobaseCollection, type RowRefs } from '../src/index.ts'
 import { checkWriteOps, type Expr, FerrobaseError, parseServerMessage, PROTOCOL_VERSION, type WriteOp } from '../src/protocol.ts'
-import { bool, collection, defineSchema, and as ruleAnd, eq as ruleEq, isNull as ruleIsNull, ne as ruleNe, not as ruleNot, inList, type RuleExpr, text } from '../src/schema.ts'
+import { bool, collection, defineSchema, and as ruleAnd, eq as ruleEq, isNull as ruleIsNull, lt as ruleLt, ne as ruleNe, not as ruleNot, or as ruleOr, inList, type RuleExpr, text } from '../src/schema.ts'
 import { type FakeSocket, fakeSockets, ready } from './fake-socket.ts'
 import { testId } from './helpers.ts'
 
@@ -364,30 +364,52 @@ describe('the filter of each frame that leaves the client', () => {
         expect(frames(0, 'sub').map((frame) => frame.where)).toEqual([{ private: { _eq: true } }])
     })
 
-    it('a live query that compares two literals fails its load with unsupported_expression and sends no sub', async () => {
-        const { socket, frames, notes } = openFake()
+    it('a live query folds a comparison of two literals: true is {}, false is { _or: [] }', async () => {
+        const { connection, socket, frames, notes } = openFake()
+        const isAdmin = true
+        const other = createCollection(ferrobaseCollection({ connection, package: 'app', collection: fakeApp.notes }))
+        const third = createCollection(ferrobaseCollection({ connection, package: 'app', collection: fakeApp.notes }))
+        // TanStack DB evaluates a where that reads no field itself, and splits a top-level and: such a part never
+        // reaches the adapter. Inside an `or` with a field, the comparison of two literals does.
+        const views = [
+            createLiveQueryCollection((q) => q.from({ note: notes }).where(({ note }) => or(eq(note.title, 'x'), eq(1, 1)))),
+            createLiveQueryCollection((q) => q.from({ note: other }).where(({ note }) => or(eq(note.title, 'x'), eq(true, false)))),
+            createLiveQueryCollection((q) => q.from({ note: third }).where(({ note }) => and(eq(note.private, false), eq(isAdmin, true)))),
+        ]
+        for (const view of views) view.subscribeChanges(() => {}, { includeInitialState: true })
         socket(0).fireOpen()
         socket(0).receive(ready(0, FILTER_SESSION))
         await flush()
-        // TanStack DB evaluates a where that reads no field itself; one inside an `or` with a field reaches the adapter.
-        const view = createLiveQueryCollection((q) => q.from({ note: notes }).where(({ note }) => or(eq(note.title, 'x'), eq(1, 1))))
-        const loaded = view.preload()
-        const outcome = expect(loaded).rejects.toSatisfy((error: unknown) => error instanceof FerrobaseError && error.code === 'unsupported_expression')
+        expect(frames(0, 'sub').map((frame) => frame.where)).toEqual([
+            { _or: [{ title: { _eq: 'x' } }, {}] },
+            { _or: [{ title: { _eq: 'x' } }, { _or: [] }] },
+            { private: { _eq: false } },
+        ])
+        for (const sub of frames(0, 'sub')) socket(0).receive({ t: 'snapshot', sub: sub.id, rows: [], seq: 1 })
         await flush()
-        await outcome
-        expect(frames(0, 'sub')).toEqual([])
+        expect(views.map((view) => view.status)).toEqual(['ready', 'ready', 'ready'])
     })
 
-    it('ferrobaseAggregate refuses two literals at the builder and sends no agg', async () => {
+    it('an aggregate filter folds a comparison of two literals: and(eq(f, false), eq(true, true)) sends {} as its second part, eq(true, false) { _or: [] }', async () => {
         const { connection, socket, frames } = openFake()
+        const wheres: ((n: RowRefs<typeof fakeApp.notes>) => RuleExpr)[] = [
+            (n) => ruleAnd(ruleEq(n.private, false), ruleEq(true, true)),
+            (n) => ruleAnd(ruleEq(n.private, false), ruleEq(true, false)),
+        ]
+        for (const where of wheres) {
+            createCollection(ferrobaseAggregate({ connection, package: 'app', collection: fakeApp.notes, where, measures: [{ fn: 'count', as: 'notes' }] })).subscribeChanges(() => {}, {
+                includeInitialState: true,
+            })
+        }
         socket(0).fireOpen()
         socket(0).receive(ready(0, FILTER_SESSION))
         await flush()
-        const make = () =>
-            ferrobaseAggregate({ connection, package: 'app', collection: fakeApp.notes, where: () => ruleEq(1, 1), measures: [{ fn: 'count', as: 'notes' }] })
-        expect(make).toThrow(/compare a field or a value of the user/)
-        await flush()
-        expect(frames(0, 'agg')).toEqual([])
+        expect(frames(0, 'agg').map((frame) => frame.where)).toEqual([
+            { _and: [{ private: { _eq: false } }, {}] },
+            { _and: [{ private: { _eq: false } }, { _or: [] }] },
+        ])
+        // The tree of compileFilter holds the folded parts: an empty and is true, an empty or is false.
+        expect(compileFilter(fakeApp.notes, () => ruleOr(ruleEq(1, 1), ruleLt('b', 'a')))).toEqual({ or: [{ and: [] }, { or: [] }] })
     })
 
     it('an aggregate filter sends _in, _nin, _not and _is_null', async () => {
