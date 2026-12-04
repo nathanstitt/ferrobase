@@ -593,3 +593,105 @@ fn aggregates_a_c_min_of_zeros_keeps_the_first_and_a_real_column_stores_no_negat
     assert!(first("SELECT r FROM t WHERE id = 1").is_sign_positive());
     assert!(first("SELECT MIN(r) FROM t").is_sign_positive());
 }
+
+// ---- Fact X7 (plan 2b-2): the children query of a back-relation expand (spec section 6.4) ----
+
+/// Parents `p1` (3 children), `p2` (1 child) and `p3` (no child) in STRICT tables, with an index on the
+/// child field `note`. Child `c5` of `p1` is private to `bob`, so the read rule hides it from `ann`.
+fn conn_children() -> (tempfile::TempDir, Connection) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let conn = Connection::open(dir.path().join("children.db")).expect("open");
+    conn.execute_batch(
+        "CREATE TABLE notes(id TEXT PRIMARY KEY, title TEXT, \"_version\" INTEGER NOT NULL) STRICT;
+         CREATE TABLE comments(
+             id TEXT PRIMARY KEY,
+             note TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+             body TEXT,
+             owner TEXT,
+             private INTEGER NOT NULL CHECK (private IN (0, 1)),
+             \"_version\" INTEGER NOT NULL
+         ) STRICT;
+         CREATE INDEX idx_comments_note ON comments(note);
+         INSERT INTO notes VALUES ('p1', 'one', 1), ('p2', 'two', 1), ('p3', 'three', 1);
+         INSERT INTO comments VALUES
+             ('c3', 'p1', 'z', 'ann', 0, 1),
+             ('c1', 'p1', 'x', 'ann', 0, 1),
+             ('c2', 'p1', 'y', 'bob', 0, 1),
+             ('c4', 'p2', 'w', 'bob', 0, 1),
+             ('c5', 'p1', 'v', 'bob', 1, 1);",
+    )
+    .expect("tables");
+    (dir, conn)
+}
+
+/// The children query of section 6.4 for child field `note`, a read rule (`private = 0 OR owner = ?1`) and the
+/// parents `?3`, `?4`, `?5`; `?2` is the cap + 1.
+const CHILDREN_SQL: &str = "SELECT \"id\", \"note\", \"body\", \"_version\", \"__n\" FROM (
+        SELECT r.\"id\", r.\"note\", r.\"body\", r.\"_version\",
+               ROW_NUMBER() OVER (PARTITION BY r.\"note\" ORDER BY r.\"id\" COLLATE BINARY) AS \"__n\"
+        FROM \"comments\" AS r
+        WHERE (r.\"private\" = 0 OR r.\"owner\" = ?1) AND r.\"note\" IN (?3, ?4, ?5)
+    )
+    WHERE \"__n\" <= ?2
+    ORDER BY \"note\" COLLATE BINARY, \"id\" COLLATE BINARY";
+
+fn children(conn: &Connection, user: &str, cap: i64) -> Vec<(String, String, i64)> {
+    let mut statement = conn.prepare(CHILDREN_SQL).expect("prepare");
+    statement
+        .query_map(rusqlite::params![user, cap + 1, "p1", "p2", "p3"], |r| Ok((r.get(0)?, r.get(1)?, r.get(4)?)))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("rows")
+}
+
+#[test]
+fn expand_x7_children_query_caps_each_parent_and_marks_a_capped_parent() {
+    let (_dir, conn) = conn_children();
+    let version: String = conn.query_row("SELECT sqlite_version()", [], |r| r.get(0)).expect("version");
+    assert_eq!(version, "3.50.2");
+    let row = |id: &str, note: &str, n: i64| (id.to_string(), note.to_string(), n);
+    // Cap 2: `p1` has 3 readable children for ann (c1, c2, c3; c5 is hidden), so its first 2 by id come with
+    // `__n` 1 and 2, and a row with `__n = 3` marks it capped. `p2` has 1 child; `p3` has none and gives no row.
+    assert_eq!(children(&conn, "ann", 2), vec![row("c1", "p1", 1), row("c2", "p1", 2), row("c3", "p1", 3), row("c4", "p2", 1)]);
+    // For bob, c5 passes the rule: p1 has 4 children; still 2 + the marker.
+    assert_eq!(children(&conn, "bob", 2), vec![row("c1", "p1", 1), row("c2", "p1", 2), row("c3", "p1", 3), row("c4", "p2", 1)]);
+    // Cap 3: p1 has exactly 3 for ann, so no row has `__n = 4`: p1 is complete.
+    assert_eq!(children(&conn, "ann", 3), vec![row("c1", "p1", 1), row("c2", "p1", 2), row("c3", "p1", 3), row("c4", "p2", 1)]);
+    // Cap 3 for bob: c5 is the 4th child, so `__n = 4` marks p1 capped.
+    assert_eq!(
+        children(&conn, "bob", 3),
+        vec![row("c1", "p1", 1), row("c2", "p1", 2), row("c3", "p1", 3), row("c5", "p1", 4), row("c4", "p2", 1)]
+    );
+}
+
+#[test]
+fn expand_x7_children_query_plan_uses_the_index_on_the_child_field() {
+    let (_dir, conn) = conn_children();
+    let plan = |conn: &Connection| -> Vec<String> {
+        let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {CHILDREN_SQL}")).expect("prepare");
+        statement
+            .query_map(rusqlite::params!["ann", 3, "p1", "p2", "p3"], |r| r.get::<_, String>(3))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("rows")
+    };
+    // The window's partitions come from the index search (one search for each value of the `IN`); the sort
+    // by `id` within a partition is a temporary B-tree, and so is the outer `ORDER BY`.
+    assert_eq!(
+        plan(&conn),
+        [
+            "CO-ROUTINE (subquery-1)",
+            "CO-ROUTINE (subquery-3)",
+            "SEARCH r USING INDEX idx_comments_note (note=?)",
+            "USE TEMP B-TREE FOR LAST TERM OF ORDER BY",
+            "SCAN (subquery-3)",
+            "SCAN (subquery-1)",
+            "USE TEMP B-TREE FOR ORDER BY",
+        ]
+    );
+    // With no index on the child field, the query reads the whole child table.
+    conn.execute_batch("DROP INDEX idx_comments_note;").expect("drop index");
+    let without = plan(&conn);
+    assert!(without.contains(&"SCAN r".to_string()), "{without:?}");
+    assert!(!without.iter().any(|line| line.contains("USING INDEX")), "{without:?}");
+}
