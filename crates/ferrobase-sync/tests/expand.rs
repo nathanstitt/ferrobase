@@ -383,6 +383,8 @@ async fn the_collection_and_the_filter_are_checked_before_the_paths() {
     let mut client = Client::connect(server.port, "alice").await;
     let unknown = sub_of(&mut client, "u", "notes/ghosts", json!({"expand": ["nope"]})).await;
     assert_eq!(unknown["code"], "unknown_collection", "{unknown}");
+    let filter = sub_of(&mut client, "f", NOTES, json!({"where": {"bogus": 1}, "expand": ["nope"]})).await;
+    assert_eq!((filter["code"].clone(), filter["id"].clone()), (json!("invalid_expression"), json!("f")), "{filter}");
     let order = sub_of(&mut client, "o", NOTES, json!({"expand": ["nope"], "limit": 2})).await;
     assert_eq!(order["code"], "invalid_order", "{order}");
 }

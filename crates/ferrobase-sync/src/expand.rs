@@ -523,6 +523,8 @@ impl Expansion {
     /// with the node's rows from `nodes` (one entry for each node, in the same order). A back node has its
     /// capped parents (an empty list when none); a forward node has no `capped`.
     pub(crate) fn snapshot_nodes(&self, nodes: Vec<NodeRows>) -> Vec<ExpandedNode> {
+        // `query_expanded` gives one answer for each node of the plan, in the plan's order.
+        debug_assert_eq!(self.plan.nodes().len(), nodes.len(), "one answer for each node of the plan");
         self.plan
             .nodes()
             .iter()
