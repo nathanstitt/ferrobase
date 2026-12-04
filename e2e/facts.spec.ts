@@ -1,4 +1,4 @@
-import { expect, test, type WebSocket } from '@playwright/test'
+import { expect, type Page, test, type WebSocket } from '@playwright/test'
 import { type Proxy, startProxy } from './proxy'
 
 // Fact G of the sync 2a spec (docs/specs/2026-12-02-sync-2a-queries-reconnect-design.md, section 16):
@@ -36,6 +36,21 @@ function expectEachAnsweredOnce(frames: { out: Frame[]; in: Frame[] }) {
     expect(answers.map((answer) => answer.sub).sort()).toEqual(sent.map((sub) => sub.id).sort())
 }
 
+// The titles of the "First five" list and of the full list of the page.
+const firstFive = (page: Page) => page.locator('[data-testid^="first-five-row-"]').evaluateAll((elements) => elements.map((element) => element.textContent ?? ''))
+const allTitles = (page: Page) => page.locator('[data-testid^="note-row-"] [data-testid^="note-title-"]').evaluateAll((elements) => elements.map((element) => element.textContent ?? ''))
+
+/**
+ * The page is done loading: the full list has loaded (`notes-count`), the count has its server answer
+ * (`public-count`), and the "First five" window shows the first five titles of the full list (by bytes). Each of
+ * these needs the answer of its query, so after it the page sends no `sub` of its first load.
+ */
+async function doneLoading(page: Page): Promise<boolean> {
+    if (!(await page.getByTestId('notes-count').isVisible()) || !(await page.getByTestId('public-count').isVisible())) return false
+    const expected = (await allTitles(page)).sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b))).slice(0, 5)
+    return JSON.stringify(await firstFive(page)) === JSON.stringify(expected)
+}
+
 let proxy: Proxy | undefined
 
 test.afterEach(async () => {
@@ -56,15 +71,15 @@ test('a cut of the proxy closes the page\'s WebSocket, and after the release a n
     })
 
     await page.goto(`http://127.0.0.1:${proxy.port}/?user=alice`)
-    await expect(page.getByTestId('notes-count')).toBeVisible()
-    // What the fact is, whatever the data: on the first socket every `sub` that the page sent is answered
-    // by a snapshot, once.
-    await expect.poll(() => sockets[0] !== undefined && subsOf(sockets[0].frames).answered).toBe(true)
+    // What the fact is, whatever the data: once the page is done loading, every `sub` that it sent on the first
+    // socket has exactly one answer, a snapshot.
+    await expect.poll(async () => (await doneLoading(page)) && sockets[0] !== undefined && subsOf(sockets[0].frames).answered).toBe(true)
     const first = sockets[0]
     if (!first) throw new Error('no first socket')
     expect(new URL(first.socket.url()).port).toBe(String(proxy.port))
     expectEachAnsweredOnce(first.frames)
     expect(subsOf(first.frames).answers.every((answer) => answer.t === 'snapshot')).toBe(true)
+    const subscriptions = subsOf(first.frames).sent.length
 
     proxy.hold()
     const second = page.waitForEvent('websocket')
@@ -74,20 +89,26 @@ test('a cut of the proxy closes the page\'s WebSocket, and after the release a n
 
     proxy.release()
     await second
-    await expect.poll(() => sockets[1] !== undefined && subsOf(sockets[1].frames).answered).toBe(true)
+    // The new socket sends a `sub` again for each live subscription of the page: the wait is for as many answered
+    // subscriptions as the page holds (the rows stay on the page, so its markers do not tell this socket's state).
+    const answeredAgain = () => {
+        const frames = sockets[1]?.frames
+        if (!frames) return 0
+        const { sent, answers } = subsOf(frames)
+        return sent.filter((sub) => answers.some((answer) => answer.sub === sub.id)).length
+    }
+    await expect.poll(answeredAgain).toBe(subscriptions)
     expect(sockets).toHaveLength(2)
     const again = sockets[1]
     if (!again) throw new Error('no second socket')
-    // The new socket says hello, gets ready, subscribes again to the same queries and, as the session
-    // resumes (spec section 8), every `sub` with `since` is answered by a delta and none by a snapshot.
+    // The new socket says hello, gets ready, and, as the session resumes (spec section 8), each `sub` carries
+    // `since` and has exactly one answer, a delta, and no snapshot.
     expect(again.frames.out[0]?.t).toBe('hello')
     expect(again.frames.in[0]?.t).toBe('ready')
     expectEachAnsweredOnce(again.frames)
     const { sent, answers } = subsOf(again.frames)
-    expect(sent.length).toBe(subsOf(first.frames).sent.length)
-    const resumed = sent.filter((sub) => sub.since !== undefined)
-    expect(resumed.length).toBeGreaterThan(0)
-    for (const sub of resumed) {
+    for (const sub of sent) {
+        expect(sub.since, `the sub ${sub.id} resumes`).toBeDefined()
         expect(answers.filter((answer) => answer.sub === sub.id).map((answer) => answer.t)).toEqual(['delta'])
     }
     await expect(page.getByTestId('notes-count')).toBeVisible()
