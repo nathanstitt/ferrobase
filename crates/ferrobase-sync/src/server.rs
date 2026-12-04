@@ -1058,6 +1058,17 @@ enum PendingQuery {
     Rerun(Box<PendingRerun>),
 }
 
+impl PendingQuery {
+    /// The kind of the query, for the log.
+    fn kind(&self) -> &'static str {
+        match self {
+            PendingQuery::Sub(_) => "sub",
+            PendingQuery::Agg(_) => "agg",
+            PendingQuery::Rerun(_) => "rerun",
+        }
+    }
+}
+
 /// The re-run of a dirty live aggregate, with what `Connection::finish_rerun` needs: the aggregate's id.
 struct PendingRerun {
     id: String,
@@ -1943,17 +1954,35 @@ impl Connection {
     fn start_rerun(&mut self) {
         let now = tokio::time::Instant::now();
         let interval = self.hub.limits.aggregate_interval;
-        let Some(database) = self.hub.database.get().cloned() else { return };
-        let Some(session) = self.session.as_ref() else { return };
-        let Some((id, aggregate)) = session
-            .aggregates
-            .iter()
-            .filter_map(|(id, aggregate)| aggregate.due(interval).filter(|due| *due <= now).map(|due| (due, id, aggregate)))
-            .min_by_key(|(due, ..)| *due)
-            .map(|(_, id, aggregate)| (id.clone(), aggregate))
-        else {
+        let Some(session) = self.session.as_ref() else {
+            // No session holds no aggregate, so the timer never fires for one.
+            tracing::error!("an aggregate re-run is due on a connection with no session");
             return;
         };
+        let Some(database) = self.hub.database.get().cloned() else {
+            // A session exists only after `hello` found the database: this does not occur. The connection
+            // closes, so that the timer does not fire again at once for the same aggregate.
+            tracing::error!("an aggregate re-run is due on a hub with no database; the connection closes");
+            self.closing = true;
+            return;
+        };
+        let Some((due, id, aggregate)) = session
+            .aggregates
+            .iter()
+            .filter_map(|(id, aggregate)| aggregate.due(interval).map(|due| (due, id, aggregate)))
+            .min_by_key(|(due, ..)| *due)
+        else {
+            tracing::debug!("the timer fired, but no aggregate is dirty");
+            return;
+        };
+        if due > now {
+            // The timer fired before the time of the earliest dirty aggregate (tokio's timer does not do
+            // this). The aggregate is skipped now; the loop's timer waits for `due` again, which is in the
+            // future, so the timer does not fire again at once for it.
+            tracing::warn!(id = %id, "an aggregate re-run is not due yet; it waits for its time");
+            return;
+        }
+        let id = id.clone();
         let span = tracing::debug_span!("aggregate", id = %id, collection = %aggregate.collection, seq = Empty, code = Empty);
         let (user, collection, filter, query) =
             (session.user.clone(), aggregate.collection.clone(), aggregate.filter.clone(), aggregate.query.clone());
@@ -2281,8 +2310,13 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, _slot: SocketSlot) {
                     (Some(PendingQuery::Sub(pending)), QueryResult::Sub(result)) => connection.finish_sub(*pending, result),
                     (Some(PendingQuery::Agg(pending)), QueryResult::Agg(result)) => connection.finish_agg(*pending, result),
                     (Some(PendingQuery::Rerun(pending)), QueryResult::Rerun(result)) => connection.finish_rerun(*pending, result),
-                    // The result is of the kind of the slot that made it: no other pair occurs.
-                    _ => Vec::new(),
+                    // The result is of the kind of the slot that made it: no other pair occurs. Should one
+                    // occur, the pending query is dropped: say so loudly, as its client never gets an answer.
+                    (pending, _) => {
+                        tracing::error!(slot = pending.as_ref().map(PendingQuery::kind), "a pending query's result does not fit its slot; it is dropped");
+                        debug_assert!(pending.is_none(), "a pending query's result does not fit its slot");
+                        Vec::new()
+                    }
                 }
             }
             // Before the socket and the commits: a stream of commits or frames that is always ready must not
