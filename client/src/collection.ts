@@ -78,7 +78,7 @@ import { BasicIndex, type CollectionConfig, type IR, type LoadSubsetOptions } fr
 import type { Connection, SubscriptionQuery, WindowEnd } from './connection.ts'
 import { type Expr, FerrobaseError, type OrderTerm, type Row, type Scalar, type WriteOp } from './protocol.ts'
 import type { CollectionHandle, CompiledCollection, InferInsert, InferRow } from './schema.ts'
-import { foldComparison } from './fold.ts'
+import { compareAsServer, equalAsServer, foldComparison } from './fold.ts'
 import { type CollectionWrite, SubsetRows } from './subset-rows.ts'
 
 type Expression = IR.BasicExpression
@@ -318,19 +318,18 @@ function operandValue(node: Expr, row: Readonly<Record<string, Scalar>>): Scalar
     return undefined
 }
 
-// The order of two values of one kind; null when either is null or the kinds differ.
-function compareScalars(a: Scalar | undefined, b: Scalar | undefined): number | null {
-    if (a === null || a === undefined || b === null || b === undefined || typeof a !== typeof b) {
-        return null
-    }
-    return a === b ? 0 : a < b ? -1 : 1
-}
-
-// `eq` of two operands for `holds`: null equals null, and a comparison with one null is false.
+// `eq` of two operands for `holds`, by the server's `equal`: null equals null, and a comparison with one null is false.
 function equalOperands(left: Expr, right: Expr, row: Readonly<Record<string, Scalar>>): boolean {
     const a = operandValue(left, row)
     const b = operandValue(right, row)
-    return a === null || b === null ? a === b : compareScalars(a, b) === 0
+    return a !== undefined && b !== undefined && equalAsServer(a, b)
+}
+
+// The order of two operands for `holds`, by the server's `compare`: null when either is null or the kinds differ.
+function compareOperands(left: Expr, right: Expr, row: Readonly<Record<string, Scalar>>): number | null {
+    const a = operandValue(left, row)
+    const b = operandValue(right, row)
+    return a === undefined || b === undefined ? null : compareAsServer(a, b)
 }
 
 const ORDER_TESTS = {
@@ -344,7 +343,8 @@ const ORDER_TESTS = {
  * Evaluates a translated filter for a row of a few fields, as the server does: a comparison with null
  * is false, `eq` with null is "is null", `ne` is not `eq`, and `in` is `eq` with one of its literals. It is
  * for the window ranges and the cursors that the adapter makes, and it takes each node that `translateWhere`
- * makes. A node of another kind (`user`, which a filter never has) is false.
+ * makes. It orders and compares with the server's rules (fold.ts): text by the bytes of UTF-8, and a boolean as
+ * the number 0 or 1. A node of another kind (`user`, which a filter never has) is false.
  */
 export function holds(node: Expr, row: Readonly<Record<string, Scalar>>): boolean {
     if ('and' in node) return node.and.every((part) => holds(part, row))
@@ -356,7 +356,7 @@ export function holds(node: Expr, row: Readonly<Record<string, Scalar>>): boolea
     for (const name of ['lt', 'lte', 'gt', 'gte'] as const) {
         if (name in node) {
             const operands = (node as Record<typeof name, [Expr, Expr]>)[name]
-            const order = compareScalars(operandValue(operands[0], row), operandValue(operands[1], row))
+            const order = compareOperands(operands[0], operands[1], row)
             return order !== null && ORDER_TESTS[name](order)
         }
     }

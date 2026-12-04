@@ -762,6 +762,21 @@ describe('holds', () => {
         expect(holds({ or: [] }, title('a'))).toBe(false)
         expect(holds({ not: { in: [field, [{ value: 'a' }]] } }, title('b'))).toBe(true)
     })
+
+    it('orders text as the server does, by the bytes of UTF-8, not by the UTF-16 units of JavaScript', () => {
+        // U+1F600 is after U+FF5E by code point; its first UTF-16 unit (U+D83D) is before it.
+        const throughTilde: Expr = { lte: [field, { value: '\uFF5E' }] }
+        expect(holds(throughTilde, title('\u{1F600}'))).toBe(false)
+        expect(holds({ gt: [field, { value: '\uFF5E' }] }, title('\u{1F600}'))).toBe(true)
+        expect(holds(throughTilde, title('\uFF5E'))).toBe(true)
+    })
+
+    it('compares a boolean with a number as the server does: a boolean is the number 0 or 1', () => {
+        const flag: Expr = { field: 'flag' }
+        expect(holds({ eq: [flag, { value: 1 }] }, { flag: true })).toBe(true)
+        expect(holds({ lt: [flag, { value: 1 }] }, { flag: false })).toBe(true)
+        expect(holds({ in: [flag, [{ value: 0 }]] }, { flag: false })).toBe(true)
+    })
 })
 
 // Builders of the IR that core gives `loadSubset` (tests/facts.test.ts records the real loads).
@@ -1013,6 +1028,14 @@ describe('ordered loads on a fake socket', () => {
         expect(b.subs()).toHaveLength(1)
         void b.load(tie('o'))
         expect(b.subs()).toHaveLength(2)
+    })
+
+    it('a tie load after the end of the window in the server\'s text order sends its own sub, though JavaScript\'s order puts it before the end', async () => {
+        const a = adapter()
+        await liveWindow(a, window5(), '\uFF5E')
+        void a.load(tie('\u{1F600}'))
+        expect(a.subs().at(-1)?.where).toEqual({ title: { _eq: '\u{1F600}' } })
+        expect(a.subs()).toHaveLength(2)
     })
 
     it('a tie load resolves when the window\'s first snapshot has applied, not before', async () => {

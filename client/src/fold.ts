@@ -1,6 +1,7 @@
-// The value of a comparison of two literals, by the rules of the server's `eval`
-// (crates/ferrobase-data/src/expr.rs: `kind`, `compare`, `equal`). A filter folds such a comparison before it is
-// sent, because the JSON form of a filter has none (spec section 6).
+// The order and the equality of two values, by the rules of the server's `eval`
+// (crates/ferrobase-data/src/expr.rs: `kind`, `compare`, `equal`). This is the one place in the client that
+// orders as the server does. A filter folds a comparison of two literals with it before it is sent, because the
+// JSON form of a filter has none (spec section 6), and `holds` evaluates the adapter's window ranges with it.
 //
 // The schema is compiled in QuickJS, so this module is pure ES2023, with only type imports.
 
@@ -37,7 +38,7 @@ function compareText(a: string, b: string): number {
 }
 
 /** The order of two values of one kind; null when either is null or the kinds differ (the server's `compare`). */
-function compare(a: Scalar, b: Scalar): number | null {
+export function compareAsServer(a: Scalar, b: Scalar): number | null {
     const x = kindOf(a)
     const y = kindOf(b)
     if (x.kind === 'number' && y.kind === 'number') {
@@ -50,19 +51,19 @@ function compare(a: Scalar, b: Scalar): number | null {
 }
 
 /** The server's `equal`: null equals null; else the two values are of one kind and compare equal. */
-function equal(a: Scalar, b: Scalar): boolean {
-    return (a === null && b === null) || compare(a, b) === 0
+export function equalAsServer(a: Scalar, b: Scalar): boolean {
+    return (a === null && b === null) || compareAsServer(a, b) === 0
 }
 
 /** The value of `operator(a, b)` for two literals: `ne` is not `eq`; an ordering is false with null or with two kinds. */
 export function foldComparison(operator: ComparisonOperator, a: Scalar, b: Scalar): boolean {
     switch (operator) {
         case 'eq':
-            return equal(a, b)
+            return equalAsServer(a, b)
         case 'ne':
-            return !equal(a, b)
+            return !equalAsServer(a, b)
     }
-    const order = compare(a, b)
+    const order = compareAsServer(a, b)
     if (order === null) {
         return false
     }

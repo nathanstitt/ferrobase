@@ -3,7 +3,7 @@
 // on the live query's result and on the adapter's loads, never on a time. The test counts the `sub`
 // and `unsub` frames that the client sends through `webSocketFactory`.
 
-import { createCollection, createLiveQueryCollection } from '@tanstack/db'
+import { createCollection, createLiveQueryCollection, eq } from '@tanstack/db'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import schema from '../../example/packages/notes/schema.ts'
 import { type Connection, connect, ferrobaseCollection, FerrobaseError, type Row } from '../src/index.ts'
@@ -220,6 +220,21 @@ describe('ordered and limited live queries on the real server', () => {
         expect(notes.has(testId('t7'))).toBe(false)
         await bob.write([{ op: 'delete', collection: 'notes/notes', id: testId('t0') }])
         await shows('b c d e e')
+    })
+
+    it('a tie load after the window\'s end in the server\'s text order loads its rows, though JavaScript\'s order puts its value before the end', async () => {
+        // The server orders by UTF-8 bytes, so its window of 5 ends at U+FF5E and holds no U+1F600 row.
+        // JavaScript puts U+1F600 first, so the view shows the row that the id query loaded as the fifth
+        // row, and core loads the tie of U+1F600. That load must reach the server for the second row.
+        const rows: Row[] = ['a', 'b', 'c', 'd', '\uFF5E', '\u{1F600}', '\u{1F600}'].map((title, index) => ({ id: testId(`u${index}`), title, private: false, owner: testId('bob') }))
+        await writer(rows)
+        const { notes, view, shows } = firstNotes(5)
+        const one = createLiveQueryCollection((q) => q.from({ note: notes }).where(({ note }) => eq(note.id, testId('u5'))))
+        await one.preload()
+        await waitFor(() => notes.has(testId('u5')), 'the id query to load u5')
+        await view.preload()
+        await shows('a b c d \u{1F600}')
+        expect(notes.has(testId('u6'))).toBe(true)
     })
 
     it('a hidden field sorts as null: erin, who cannot read the salary of frank\'s rows, sees them first', async () => {
