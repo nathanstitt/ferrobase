@@ -102,7 +102,7 @@ pub struct ExpandNode {
 /// Only `Schema::expand_plan` makes one, so every plan passed the checks of spec section 6.2 (depth, path
 /// count, no hidden link, an index on each back field) for its root; a plan cannot be built by hand:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0451
 /// let plan = ferrobase_data::ExpandPlan { nodes: Vec::new() };
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
