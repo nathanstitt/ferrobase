@@ -172,14 +172,19 @@ impl RowRule {
         }
         let nodes = tree.exists_nodes();
         if nodes.len() > MAX_EXISTS {
-            return Err(format!("the rule has {} exists; at most {MAX_EXISTS}", nodes.len()));
+            return Err(format!("the rule has {} \"_exists\"; at most {MAX_EXISTS}", nodes.len()));
         }
         for condition in tree.conditions() {
             condition.check(fields, true).map_err(|e| e.to_string())?;
         }
         for exists in nodes {
+            // The reader of the JSON form refuses such an `_on` first; this is the guard for a tree built in code.
             if exists.pairs.is_empty() || exists.pairs.len() > MAX_PAIRS {
-                return Err(format!("an exists on \"{}\" has {} pairs; it needs 1 to {MAX_PAIRS}", exists.collection, exists.pairs.len()));
+                return Err(format!(
+                    "an \"_exists\" on \"{}\" has {} pairs in \"_on\"; it needs 1 to {MAX_PAIRS}",
+                    exists.collection,
+                    exists.pairs.len()
+                ));
             }
             for (_, operand) in &exists.pairs {
                 if let Operand::Field(name) = operand {
@@ -202,7 +207,7 @@ impl RowRule {
                 continue;
             }
             let Some(fields) = collection_fields(&exists.collection) else {
-                return Err(format!("exists names the collection \"{}\", which does not exist", exists.collection));
+                return Err(format!("\"_exists\" names the collection \"{}\", which does not exist", exists.collection));
             };
             for (name, _) in &exists.pairs {
                 check_field(fields, name, Some(&exists.collection))?;
@@ -217,9 +222,9 @@ impl RowRule {
 fn check_field(fields: &BTreeMap<String, Field>, name: &str, other: Option<&CollectionName>) -> Result<(), String> {
     let whose = other.map(|collection| format!(" of collection \"{collection}\"")).unwrap_or_default();
     match fields.get(name) {
-        None => Err(format!("exists names the field \"{name}\"{whose}, which does not exist")),
+        None => Err(format!("\"_exists\" names the field \"{name}\"{whose}, which does not exist")),
         Some(Field { field_type: FieldType::Json, .. }) => {
-            Err(format!("exists compares the field \"{name}\"{whose}, a json field; a rule cannot compare it"))
+            Err(format!("\"_exists\" compares the field \"{name}\"{whose}, a json field; a rule cannot compare it"))
         }
         Some(_) => Ok(()),
     }
@@ -280,4 +285,48 @@ pub(crate) fn parse_row_rule(
 pub(crate) fn parse_field_rule(json: &serde_json::Value) -> Result<Expr, String> {
     let tree = parse_tree(json, None)?;
     tree.to_expr().ok_or_else(|| "a field rule cannot use exists".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn members() -> CollectionName {
+        CollectionName::parse("app/members").unwrap()
+    }
+
+    fn exists(pairs: Vec<(&str, Operand)>) -> RuleTree {
+        RuleTree::Exists(Exists {
+            collection: members(),
+            pairs: pairs.into_iter().map(|(name, operand)| (name.to_string(), operand)).collect(),
+        })
+    }
+
+    fn literals(count: usize) -> RuleTree {
+        let names = ["f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8"];
+        exists(names[..count].iter().map(|name| (*name, Operand::Value(Scalar::Int(1)))).collect())
+    }
+
+    /// A message of `check` and `check_targets` names `_exists` and `_on` as the JSON form spells them.
+    #[test]
+    fn check_messages_use_the_names_of_the_json_form() {
+        let fields = BTreeMap::new();
+        let message = |tree: RuleTree| RowRule::new(tree).check(&fields).unwrap_err();
+        assert_eq!(message(RuleTree::Or(vec![literals(1); 5])), r#"the rule has 5 "_exists"; at most 4"#);
+        assert_eq!(message(literals(9)), r#"an "_exists" on "app/members" has 9 pairs in "_on"; it needs 1 to 8"#);
+        assert_eq!(message(literals(0)), r#"an "_exists" on "app/members" has 0 pairs in "_on"; it needs 1 to 8"#);
+        let own = exists(vec![("user", Operand::Field("nope".into()))]);
+        assert_eq!(message(own), r#""_exists" names the field "nope", which does not exist"#);
+        let rule = RowRule::new(literals(1));
+        assert_eq!(
+            rule.check_targets(|_| None, |_| true).unwrap_err(),
+            r#""_exists" names the collection "app/members", which does not exist"#
+        );
+        let json = Field { field_type: FieldType::Json, required: false, default: None, read: None, write: None };
+        let json_fields = BTreeMap::from([("f0".to_string(), json)]);
+        assert_eq!(
+            rule.check_targets(|_| Some(&json_fields), |_| true).unwrap_err(),
+            r#""_exists" compares the field "f0" of collection "app/members", a json field; a rule cannot compare it"#
+        );
+    }
 }

@@ -891,7 +891,8 @@ impl Schema {
                 Some(short) => (PackageName::core(), short),
                 None => (package.clone(), text),
             };
-            CollectionName::new(&owner, short).map_err(|e| format!("exists names the collection \"{text}\": {e}"))
+            CollectionName::new(&owner, short)
+                .map_err(|e| format!("\"_exists\" names the collection {}: {e}", crate::wire::shown_key(text)))
         };
         let mut collections = BTreeMap::new();
         for (short, CompiledCollection { fields: compiled_fields, indexes, rules }) in compiled.collections {
@@ -977,7 +978,7 @@ impl Schema {
                     return Err(SchemaError::Invalid {
                         collection: name.to_string(),
                         field: None,
-                        message: format!("rule \"{rule_name}\": exists names the collection \"{target}\" of another package"),
+                        message: format!("rule \"{rule_name}\": \"_exists\" names the collection \"{target}\" of another package"),
                     });
                 }
             }

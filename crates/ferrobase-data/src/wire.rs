@@ -35,6 +35,20 @@ pub(crate) enum Json {
     Object(Vec<(String, Json)>),
 }
 
+/// The most characters of an input key that a message shows.
+const KEY_SHOWN: usize = 64;
+
+/// A key of the input as a message shows it: JSON text (quoted and escaped, so a newline or a NUL is never
+/// raw), with at most `KEY_SHOWN` characters of the key and `…` when it is cut. Every message that names a
+/// key of the input goes through this, so a refusal is short whatever the input holds.
+pub(crate) fn shown_key(key: &str) -> String {
+    let mut shown: String = key.chars().take(KEY_SHOWN).collect();
+    if shown.len() < key.len() {
+        shown.push('…');
+    }
+    serde_json::Value::String(shown).to_string()
+}
+
 /// The key under which serde_json's `arbitrary_precision` feature hands a number to `visit_map`.
 const NUMBER_TOKEN: &str = "$serde_json::private::Number";
 
@@ -101,7 +115,7 @@ impl<'de> Visitor<'de> for JsonVisitor {
                 return Self::number(number);
             }
             if !keys.insert(key.clone()) {
-                return Err(de::Error::custom(format!("the key \"{key}\" appears twice")));
+                return Err(de::Error::custom(format!("the key {} appears twice", shown_key(&key))));
             }
             let value = map.next_value()?;
             entries.push((key, value));
@@ -201,7 +215,7 @@ fn read_tree(json: &Json, resolve: Resolve<'_>) -> Result<RuleTree, String> {
 fn read_entry(key: &str, value: &Json, resolve: Resolve<'_>) -> Result<RuleTree, String> {
     let list = |value: &Json| match value {
         Json::List(items) => items.iter().map(|item| read_tree(item, resolve)).collect::<Result<Vec<_>, _>>(),
-        _ => Err(format!("\"{key}\" takes a list of conditions")),
+        _ => Err(format!("{} takes a list of conditions", shown_key(key))),
     };
     match key {
         "_and" => list(value).map(RuleTree::And),
@@ -215,10 +229,10 @@ fn read_entry(key: &str, value: &Json, resolve: Resolve<'_>) -> Result<RuleTree,
             Some(resolve) => read_exists(value, resolve).map(RuleTree::Exists),
             None => Err(r#"a filter or a field rule cannot use "_exists""#.into()),
         },
-        _ if NOT_SUPPORTED.contains(&key) => Err(format!("\"{key}\" is not supported")),
-        _ if key.starts_with('_') => Err(format!("\"{key}\" is not a key of a condition")),
-        _ if !short_name_ok(key) => Err(format!("\"{key}\" is not a field name")),
-        _ => read_operators(&Expr::Field(key.to_owned()), &format!("the field \"{key}\""), value).map(RuleTree::Condition),
+        _ if NOT_SUPPORTED.contains(&key) => Err(format!("{} is not supported", shown_key(key))),
+        _ if key.starts_with('_') => Err(format!("{} is not a key of a condition", shown_key(key))),
+        _ if !short_name_ok(key) => Err(format!("{} is not a field name", shown_key(key))),
+        _ => read_operators(&Expr::Field(key.to_owned()), &format!("the field {}", shown_key(key)), value).map(RuleTree::Condition),
     }
 }
 
@@ -233,7 +247,7 @@ fn read_user(value: &Json) -> Result<Expr, String> {
         if !USER_KEYS.contains(&key.as_str()) {
             return Err(USER_KEYS_MESSAGE.into());
         }
-        parts.push(read_operators(&Expr::User(key.clone()), &format!("the user value \"{key}\""), operators)?);
+        parts.push(read_operators(&Expr::User(key.clone()), &format!("the user value {}", shown_key(key)), operators)?);
     }
     Ok(if parts.len() == 1 { parts.remove(0) } else { Expr::And(parts) })
 }
@@ -254,14 +268,14 @@ fn read_operator(left: &Expr, operator: &str, value: &Json) -> Result<Expr, Stri
     let left_box = || Box::new(left.clone());
     if let Some((_, node)) = COMPARISONS.iter().find(|(name, _)| *name == operator) {
         if *value == Json::Literal(Scalar::Null) {
-            return Err(format!("\"{operator}\" cannot take null; use \"_is_null\""));
+            return Err(format!("{} cannot take null; use \"_is_null\"", shown_key(operator)));
         }
         return Ok(node(left_box(), Box::new(read_operand(value)?)));
     }
     match operator {
         "_in" | "_nin" => {
             if !matches!(left, Expr::Field(_)) {
-                return Err(format!("\"{operator}\" needs a field"));
+                return Err(format!("{} needs a field", shown_key(operator)));
             }
             let in_list = Expr::In(left_box(), read_literals(operator, value)?);
             Ok(if operator == "_in" { in_list } else { Expr::Not(Box::new(in_list)) })
@@ -271,17 +285,17 @@ fn read_operator(left: &Expr, operator: &str, value: &Json) -> Result<Expr, Stri
             Json::Literal(Scalar::Bool(false)) => Ok(Expr::Ne(left_box(), Box::new(Expr::Value(Scalar::Null)))),
             _ => Err(r#""_is_null" takes true or false"#.into()),
         },
-        _ if NOT_SUPPORTED.contains(&operator) => Err(format!("\"{operator}\" is not supported")),
-        _ => Err(format!("\"{operator}\" is not an operator")),
+        _ if NOT_SUPPORTED.contains(&operator) => Err(format!("{} is not supported", shown_key(operator))),
+        _ => Err(format!("{} is not an operator", shown_key(operator))),
     }
 }
 
 /// The list of `_in` or `_nin`: literals, `null` among them, at most `MAX_LITERALS`.
 fn read_literals(operator: &str, value: &Json) -> Result<Vec<Scalar>, String> {
-    let message = || format!("\"{operator}\" takes a list of literals");
+    let message = || format!("{} takes a list of literals", shown_key(operator));
     let Json::List(items) = value else { return Err(message()) };
     if items.len() > MAX_LITERALS {
-        return Err(format!("\"{operator}\" takes at most {MAX_LITERALS} literals"));
+        return Err(format!("{} takes at most {MAX_LITERALS} literals", shown_key(operator)));
     }
     items.iter().map(|item| if let Json::Literal(literal) = item { Ok(literal.clone()) } else { Err(message()) }).collect()
 }
@@ -311,7 +325,7 @@ fn read_operand(value: &Json) -> Result<Expr, String> {
 fn read_exists(value: &Json, resolve: &dyn Fn(&str) -> Result<CollectionName, String>) -> Result<Exists, String> {
     let Json::Object(entries) = value else { return Err(r#""_exists" takes an object with "_collection" and "_on""#.into()) };
     if let Some((key, _)) = entries.iter().find(|(key, _)| key != "_collection" && key != "_on") {
-        return Err(format!("\"{key}\" is not a key of \"_exists\""));
+        return Err(format!("{} is not a key of \"_exists\"", shown_key(key)));
     }
     let find = |name: &str| entries.iter().find(|(key, _)| key == name).map(|(_, value)| value);
     let (Some(collection), Some(on)) = (find("_collection"), find("_on")) else {
@@ -325,7 +339,7 @@ fn read_exists(value: &Json, resolve: &dyn Fn(&str) -> Result<CollectionName, St
     let mut pairs = Vec::new();
     for (key, operand) in sorted(on) {
         if !short_name_ok(key) {
-            return Err(format!("\"{key}\" is not a field name"));
+            return Err(format!("{} is not a field name", shown_key(key)));
         }
         let operand = match read_operand(operand)? {
             Expr::Field(name) => Operand::Field(name),
@@ -343,7 +357,8 @@ fn read_exists(value: &Json, resolve: &dyn Fn(&str) -> Result<CollectionName, St
 ///
 /// # Errors
 ///
-/// A comparison of two literals, an ordering with a null literal, a masked operand, or a tree that
+/// A comparison of two literals, an ordering with a null literal, a masked operand, a real that is not
+/// finite, or a tree that
 /// `Expr::check_shape` would refuse (an operand that is a condition, a condition that is an operand,
 /// an `In` whose first part is not a field, a user value other than `id` and `role`, a field name that
 /// does not match `^[a-z][a-z0-9_]*$`).
@@ -372,6 +387,16 @@ const NOT_VALID: &str = "the tree is not valid";
 
 const MASKED: &str = "a masked operand has no JSON form";
 
+const NOT_FINITE: &str = "a number that is not finite has no JSON form";
+
+/// The JSON of a literal; an error for a real that is not finite, which JSON cannot hold.
+fn write_literal(literal: &Scalar) -> Result<serde_json::Value, String> {
+    match literal {
+        Scalar::Real(real) if !real.is_finite() => Err(NOT_FINITE.into()),
+        _ => serde_json::to_value(literal).map_err(|_| NOT_VALID.to_string()),
+    }
+}
+
 /// `{left: {operator: value}}` for a field, `{"_user": {key: {operator: value}}}` for a user value.
 fn write_entry(left: &Expr, operator: &str, value: serde_json::Value) -> Result<serde_json::Value, String> {
     let operators = serde_json::json!({ operator: value });
@@ -386,7 +411,7 @@ fn write_in(left: &Expr, literals: &[Scalar], operator: &str) -> Result<serde_js
     match left {
         Expr::Masked { .. } => Err(MASKED.into()),
         Expr::Field(name) if short_name_ok(name) => {
-            write_entry(left, operator, serde_json::to_value(literals).map_err(|_| NOT_VALID.to_string())?)
+            write_entry(left, operator, serde_json::Value::Array(literals.iter().map(write_literal).collect::<Result<_, _>>()?))
         }
         _ => Err(NOT_VALID.into()),
     }
@@ -397,7 +422,7 @@ fn write_operand(operand: &Expr) -> Result<serde_json::Value, String> {
     match operand {
         Expr::Field(name) => Ok(serde_json::json!({ "_field": name })),
         Expr::User(key) => Ok(serde_json::json!({ "_user": key })),
-        Expr::Value(literal) => serde_json::to_value(literal).map_err(|_| NOT_VALID.to_string()),
+        Expr::Value(literal) => write_literal(literal),
         _ => Err(NOT_VALID.into()),
     }
 }
@@ -520,6 +545,19 @@ mod tests {
         refused(r#"{"_exists":{"_collection":"nope","_on":{"a":1}}}"#, r#"no collection "nope""#);
         let error = serde_json::from_str::<Json>(r#"{"_exists":{"_collection":"members","_on":{"a":1,"a":2}}}"#).unwrap_err().to_string();
         assert!(error.contains(r#"the key "a" appears twice"#), "{error}");
+    }
+
+    #[test]
+    fn exists_echoes_a_key_escaped_and_cut() {
+        let long = "x".repeat(10_000);
+        let beside = format!(r#"{{"_exists":{{"_collection":"members","_on":{{"a":1}},"_{long}":1}}}}"#);
+        let pair = format!(r#"{{"_exists":{{"_collection":"members","_on":{{"A{long}":1}}}}}}"#);
+        for text in [beside, pair] {
+            let error = rule(&text).unwrap_err();
+            assert!(error.len() < 200 && error.contains("xxx…\""), "{} bytes: {error}", error.len());
+        }
+        let error = rule(r#"{"_exists":{"_collection":"members","_on":{"a\nb":1}}}"#).unwrap_err();
+        assert!(!error.contains('\n') && error.contains(r#""a\nb" is not a field name"#), "{error:?}");
     }
 
     #[test]

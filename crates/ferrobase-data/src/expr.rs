@@ -116,7 +116,7 @@ pub enum ExprError {
     #[error("a comparison can only compare a field, a user value or a literal")]
     NotAnOperand,
     /// A field, user value or literal where a condition must be.
-    #[error("a filter or rule must be a comparison, or and/or/not of comparisons")]
+    #[error("a filter or rule must be a comparison, or \"_and\", \"_or\" or \"_not\" of comparisons")]
     NotACondition,
     /// A `json` field as an operand: a rule or a filter cannot compare a JSON value.
     #[error("field \"{field}\" is a json field; a rule or a filter cannot compare it")]
@@ -124,9 +124,9 @@ pub enum ExprError {
         /// The field.
         field: String,
     },
-    /// An ordering operator (`lt`, `lte`, `gt`, `gte`) on a `bool`, `enum` or `relation` field: these
-    /// fields have `eq` and `ne` only.
-    #[error("field \"{field}\" cannot be compared with \"{operator}\"; a bool, enum or relation field has eq and ne only")]
+    /// An ordering operator (`_lt`, `_lte`, `_gt`, `_gte`) on a `bool`, `enum` or `relation` field: these
+    /// fields have `_eq` and `_neq` only.
+    #[error("field \"{field}\" cannot be compared with \"{operator}\"; a bool, enum or relation field has \"_eq\" and \"_neq\" only")]
     OperatorNotAllowed {
         /// The field.
         field: String,
@@ -134,7 +134,7 @@ pub enum ExprError {
         operator: String,
     },
     /// A literal `null` with an ordering operator: an ordering with null is always false, so it is refused.
-    #[error("a null literal cannot be compared with \"{operator}\"; use eq or ne")]
+    #[error("a null literal cannot be compared with \"{operator}\"; use \"_is_null\"")]
     NullOrdering {
         /// The operator.
         operator: String,
@@ -142,11 +142,12 @@ pub enum ExprError {
     /// More than 256 nodes.
     #[error("the expression has more than 256 nodes")]
     TooLarge,
-    /// An `in` whose first part is not a field.
-    #[error("the first part of \"in\" must be a field")]
+    /// An `In` whose first part is not a field.
+    #[error("\"_in\" needs a field")]
     InNeedsAField,
-    /// An `in` with more than `MAX_LITERALS` literals.
-    #[error("\"in\" has {0} literals; at most {MAX_LITERALS}")]
+    /// An `In` with more than `MAX_LITERALS` literals. The reader of the JSON form refuses such a list
+    /// first; this is the guard for a tree built in code.
+    #[error("\"_in\" has {0} literals; at most {MAX_LITERALS}")]
     TooManyLiterals(usize),
     /// A masked operand, which only the server builds.
     #[error("a filter or rule cannot hold a masked operand")]
@@ -468,13 +469,13 @@ impl Expr {
     /// The name of a comparison's operator in the JSON form; empty for another node.
     fn operator(&self) -> &'static str {
         match self {
-            Expr::Eq(..) => "eq",
-            Expr::Ne(..) => "ne",
-            Expr::Lt(..) => "lt",
-            Expr::Lte(..) => "lte",
-            Expr::Gt(..) => "gt",
-            Expr::Gte(..) => "gte",
-            Expr::In(..) => "in",
+            Expr::Eq(..) => "_eq",
+            Expr::Ne(..) => "_neq",
+            Expr::Lt(..) => "_lt",
+            Expr::Lte(..) => "_lte",
+            Expr::Gt(..) => "_gt",
+            Expr::Gte(..) => "_gte",
+            Expr::In(..) => "_in",
             _ => "",
         }
     }
@@ -793,7 +794,7 @@ mod tests {
 
     type Op = fn(Box<Expr>, Box<Expr>) -> Expr;
 
-    const ORDERING: [(Op, &str); 4] = [(Expr::Lt, "lt"), (Expr::Lte, "lte"), (Expr::Gt, "gt"), (Expr::Gte, "gte")];
+    const ORDERING: [(Op, &str); 4] = [(Expr::Lt, "_lt"), (Expr::Lte, "_lte"), (Expr::Gt, "_gt"), (Expr::Gte, "_gte")];
     const EQUALITY: [Op; 2] = [Expr::Eq, Expr::Ne];
 
     fn compare(op: Op, a: Expr, b: Expr) -> Expr {
@@ -967,6 +968,23 @@ mod tests {
             assert!(!bad.eval(&row(&[("n", Scalar::Int(500))]), &user()));
             assert_eq!(bad.to_sql(&user()), ("(0)".to_string(), vec![]));
         }
+    }
+
+    /// A message of `check` names an operator or a key as the JSON form spells it.
+    #[test]
+    fn check_messages_use_the_names_of_the_json_form() {
+        let message = |expr: Expr| expr.check(&typed_fields(), true).unwrap_err().to_string();
+        assert_eq!(
+            message(compare(Expr::Lte, field("b"), Expr::Value(Scalar::Int(1)))),
+            r#"field "b" cannot be compared with "_lte"; a bool, enum or relation field has "_eq" and "_neq" only"#
+        );
+        assert_eq!(
+            message(compare(Expr::Gt, field("n"), Expr::Value(Scalar::Null))),
+            r#"a null literal cannot be compared with "_gt"; use "_is_null""#
+        );
+        assert_eq!(message(Expr::In(Box::new(Expr::Value(Scalar::Int(1))), vec![])), r#""_in" needs a field"#);
+        assert_eq!(message(is_in("n", (0..101).map(Scalar::Int).collect())), r#""_in" has 101 literals; at most 100"#);
+        assert_eq!(message(Expr::Field("n".into())), r#"a filter or rule must be a comparison, or "_and", "_or" or "_not" of comparisons"#);
     }
 
     #[test]

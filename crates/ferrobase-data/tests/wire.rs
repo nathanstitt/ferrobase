@@ -205,6 +205,38 @@ fn each_refusal_has_its_message() {
     assert_refused(&format!(r#"{{"_or":[{exists}]}}"#), r#"cannot use "_exists""#);
 }
 
+/// Each place that names a key of the input: a duplicate key, a key of a condition, a field name, an operator.
+fn key_messages(key: &str) -> Vec<String> {
+    let key = serde_json::to_string(key).unwrap();
+    [
+        format!(r#"{{{key}:{{"_eq":1}},{key}:{{"_eq":2}}}}"#),
+        format!(r#"{{"a":{{{key}:1,{key}:2}}}}"#),
+        format!(r#"{{{key}:1}}"#),
+        format!(r#"{{"_{}:{{}}}}"#, &key[1..]),
+        format!(r#"{{"a":{{{key}:1}}}}"#),
+        format!(r#"{{"a":{{"_{}:1}}}}"#, &key[1..]),
+    ]
+    .iter()
+    .map(|json| condition_from_str(json).expect_err(json))
+    .collect()
+}
+
+#[test]
+fn an_echoed_key_is_escaped_and_cut() {
+    for message in key_messages(&"a".repeat(10_000)) {
+        assert!(message.len() < 200, "{} bytes: {message}", message.len());
+        assert!(message.contains(&format!("{}…\"", "a".repeat(63))), "{message}");
+    }
+    for message in key_messages("a\nb\0c") {
+        assert!(!message.contains('\n') && !message.contains('\0'), "{message:?}");
+        assert!(message.contains(r"\n") && message.contains(r"\u0000"), "{message:?}");
+    }
+    let wide = "é".repeat(100);
+    for message in key_messages(&wide) {
+        assert!(message.contains(&format!("{}…\"", "é".repeat(63))), "{message}");
+    }
+}
+
 #[test]
 fn a_deep_tree_is_an_error_and_no_panic() {
     let deep = format!("{}{{}}{}", r#"{"_not":"#.repeat(200), "}".repeat(200));
@@ -234,6 +266,15 @@ fn write_refuses_what_has_no_form() {
     assert_eq!(write_condition(&Expr::Eq(masked(), int(1))), masked_error);
     assert_eq!(write_condition(&Expr::Or(vec![Expr::Ne(field("b"), masked())])), masked_error);
     assert_eq!(write_condition(&Expr::In(masked(), vec![])), masked_error);
+    let not_finite = Err("a number that is not finite has no JSON form".to_string());
+    for number in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let real = || bx(Expr::Value(Scalar::Real(number)));
+        assert_eq!(write_condition(&Expr::In(field("a"), vec![Scalar::Int(1), Scalar::Real(number)])), not_finite);
+        assert_eq!(write_condition(&Expr::Not(bx(Expr::In(field("a"), vec![Scalar::Real(number)])))), not_finite);
+        assert_eq!(write_condition(&Expr::Eq(field("a"), real())), not_finite);
+        assert_eq!(write_condition(&Expr::Lt(real(), field("a"))), not_finite);
+        assert_eq!(write_condition(&Expr::Ne(user("id"), real())), not_finite);
+    }
     let not_valid = Err("the tree is not valid".to_string());
     let condition = || bx(Expr::Eq(field("a"), int(1)));
     for bad in [
@@ -261,7 +302,9 @@ fn literal() -> impl Strategy<Value = Scalar> {
         any::<i64>().prop_map(Scalar::Int),
         (-9_007_199_254_740_993i64..=9_007_199_254_740_993).prop_map(Scalar::Int),
         any::<f64>().prop_filter("a finite real", |real| real.is_finite()).prop_map(Scalar::Real),
-        proptest::sample::select(vec!["", "x", "_user", "_field", "id", "A b", "é"]).prop_map(|s| Scalar::Text(s.into())),
+        proptest::sample::select(vec!["", "x", "_user", "_field", "id", "A b", "é", "a\"b", "a\\b", "a\nb", "\u{1}\u{1f}", "\u{1F600}"])
+            .prop_map(|s| Scalar::Text(s.into())),
+        any::<String>().prop_map(Scalar::Text),
     ]
 }
 
