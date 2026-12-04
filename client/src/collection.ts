@@ -815,6 +815,10 @@ export function adapterConfig<C extends CollectionHandle>(
                         subset.refreshing = false
                         resolveReady(receipt)
                         subset.expansion?.checkCovers()
+                        // A plain subscription whose rows a live node already covers is given back at its first answer.
+                        if (!subset.expansion) {
+                            demote()
+                        }
                     }
 
                     // A frame of the root or of a node after the snapshot. For a subset with expand, a frame that a
@@ -985,6 +989,31 @@ export function adapterConfig<C extends CollectionHandle>(
                     }
                 }
 
+                // Demotion: a load that holds a plain server subscription of its own because no node covered it when it
+                // came (for example a join's load after an optimistic write that points to a row that no expansion held
+                // yet) becomes a covered loan once a live node covers all its values. The loan takes its reference
+                // first; then the load's own reference goes, so the rows never lose their last holder (the node's
+                // holder holds them already). A window, a subset with expand, and a subset before its first answer
+                // are never demoted.
+                function demote() {
+                    if (covered === null) {
+                        return
+                    }
+                    for (const [loadOptions, subset] of [...acquisitions]) {
+                        if (subset.expansion || subset.query.orderBy || !subset.established || subset.ended) {
+                            continue
+                        }
+                        if (expandOf(loadOptions).length > 0 || !covered.adopt(loadOptions)) {
+                            continue
+                        }
+                        acquisitions.delete(loadOptions)
+                        subset.refs -= 1
+                        if (subset.refs <= 0) {
+                            end(subset)
+                        }
+                    }
+                }
+
                 // A reference on a subset with expand for a covered load of one of its nodes' targets: the subset does
                 // not end while the load holds it, as a window does not end while its tie loads hold it.
                 function lend(subset: Subset): () => void {
@@ -1004,7 +1033,7 @@ export function adapterConfig<C extends CollectionHandle>(
 
                 // The loads of this collection that expansions cover; only a registered collection can be a target.
                 const covered = links
-                    ? new CoveredLoads({ address, registry, retired: () => links.retired, promote: uncoveredLoad, reportError, reportHealthy })
+                    ? new CoveredLoads({ address, registry, retired: () => links.retired, promote: uncoveredLoad, reportError, reportHealthy, demote })
                     : null
 
                 markReady()

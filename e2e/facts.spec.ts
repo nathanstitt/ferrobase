@@ -82,7 +82,10 @@ test('a cut of the proxy closes the page\'s WebSocket, and after the release a n
     expect(new URL(first.socket.url()).port).toBe(String(proxy.port))
     expectEachAnsweredOnce(first.frames)
     expect(subsOf(first.frames).answers.every((answer) => answer.t === 'snapshot')).toBe(true)
-    const subscriptions = subsOf(first.frames).sent.length
+    // The live subscriptions: a `sub` that the page ended itself (`unsub`: for example a load that an expansion
+    // covers since its first answer) does not go out again.
+    const ended = new Set(first.frames.out.filter((frame) => frame.t === 'unsub').map((frame) => frame.id))
+    const subscriptions = subsOf(first.frames).sent.filter((sub) => !ended.has(sub.id)).length
 
     proxy.hold()
     const second = page.waitForEvent('websocket')

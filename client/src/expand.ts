@@ -26,6 +26,8 @@ export interface NodeMirror {
     readonly holder: string
     /** Forward: each link value of the parent's rows, with the count of parent rows that hold it. Empty for a back node. */
     keys: Map<string, number>
+    /** The ids of the node's own rows (its members), which the node's holder holds in the target's store. */
+    readonly members: Set<string>
     /** Back: the ids of the parent's rows. Empty for a forward node. */
     parents: Set<string>
     /** Back: the parents with more children than the node holds (the server's cap). */
@@ -163,6 +165,7 @@ export function expandNodes(
                 link: step.link,
                 holder: `x:${root.address}:${owner}:${path}`,
                 keys: new Map(),
+                members: new Set(),
                 parents: new Set(),
                 capped: new Set(),
                 live: false,
@@ -239,7 +242,9 @@ export function nodeCovers(node: NodeMirror, cover: Cover): boolean {
         return false
     }
     if (node.link.kind === 'forward') {
-        return cover.field === 'id' && cover.values.every((value) => typeof value === 'string' && node.keys.has(value))
+        // A key: the node holds its row when the user may read one. A member: the node holds the row, and keeps it
+        // current while it is a member (its parent row can come later in the same commit, or from another subscription).
+        return cover.field === 'id' && cover.values.every((value) => typeof value === 'string' && (node.keys.has(value) || node.members.has(value)))
     }
     return cover.field === node.link.field && cover.values.every((value) => typeof value === 'string' && node.parents.has(value) && !node.capped.has(value))
 }
@@ -337,7 +342,7 @@ export class Expansion {
             this.targets.set(node, target)
             const level = node.parent?.path ?? ''
             this.children.set(level, [...(this.children.get(level) ?? []), node])
-            this.mirror.members.set(node.path, new Set())
+            this.mirror.members.set(node.path, node.members)
             if (node.link.kind === 'forward') {
                 this.mirror.links.set(node.path, new Map())
             }

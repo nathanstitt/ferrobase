@@ -25,6 +25,11 @@ export interface CoverHooks {
     reportError(error: FerrobaseError): void
     /** Takes the error out of the collection's health again. */
     reportHealthy(error: FerrobaseError): void
+    /**
+     * Turns the server subscriptions of loads that a live node now covers into loans (`adopt`), after the covers of
+     * the collection changed.
+     */
+    demote(): void
 }
 
 // One covered load. `giveBack` gives its reference on the covering subscription back (it runs once).
@@ -44,7 +49,23 @@ export class CoveredLoads {
     private readonly unwatch: () => void
 
     constructor(private readonly hooks: CoverHooks) {
-        this.unwatch = hooks.registry.watchCovers(hooks.address, () => this.retry())
+        this.unwatch = hooks.registry.watchCovers(hooks.address, () => {
+            this.retry()
+            this.hooks.demote()
+        })
+    }
+
+    /**
+     * Covers a load that holds a server subscription of its own (it was not covered when it came), when a live node
+     * now holds every row that it can select: takes one reference on the node's subscription and returns true. The
+     * caller then gives back the load's own subscription; the node's holder keeps the rows in the store meanwhile.
+     */
+    adopt(options: LoadSubsetOptions): boolean {
+        if (this.loans.has(options)) {
+            return false
+        }
+        const cover = coverOf(options)
+        return cover !== null && this.borrow(options, cover)
     }
 
     /**

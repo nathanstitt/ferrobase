@@ -61,7 +61,7 @@ describe('coverOf', () => {
 })
 
 describe('coveringNode', () => {
-    function node(kind: 'forward' | 'back', field: string, sets: { keys?: string[]; parents?: string[]; capped?: string[] }, live = true): NodeMirror {
+    function node(kind: 'forward' | 'back', field: string, sets: { keys?: string[]; members?: string[]; parents?: string[]; capped?: string[] }, live = true): NodeMirror {
         return {
             path: kind === 'forward' ? field : `x_via_${field}`,
             collection: AUTHORS,
@@ -69,6 +69,7 @@ describe('coveringNode', () => {
             link: { kind, field },
             holder: 'h',
             keys: new Map((sets.keys ?? []).map((key) => [key, 1])),
+            members: new Set(sets.members),
             parents: new Set(sets.parents),
             capped: new Set(sets.capped),
             live,
@@ -88,7 +89,10 @@ describe('coveringNode', () => {
         expect(coveringNode({ field: 'author', values: ['a1'] }, nodes)).toBeNull()
         expect(coveringNode({ field: 'id', values: [] }, nodes)).toBeNull()
         expect(coveringNode({ field: 'id', values: [null] }, nodes)).toBeNull()
-        expect(coveringNode({ field: 'id', values: [1] }, nodes)).toBeNull()
+        expect(coveringNode({ field: 'id', values: [1] }, nodes)).toBeNull()        // A member (a row that the node holds) covers its id too; a value that is neither a key nor a member does not.
+        const held = node('forward', 'author', { keys: ['a1'], members: ['a1', 'a5'] })
+        expect(coveringNode({ field: 'id', values: ['a1', 'a5'] }, new Set([held]))).toBe(held)
+        expect(coveringNode({ field: 'id', values: ['a5', 'a6'] }, new Set([held]))).toBeNull()
     })
 
     it('a node that is not live covers nothing', () => {
@@ -133,7 +137,7 @@ describe('covered loads on a fake socket', () => {
             socket().fireOpen()
             socket().receive(ready(50, 'a'.repeat(32), resumed))
         }
-        return { connection, socket, authors, comments, notes, subs, unsubs, open, reported, reconnect }
+        return { connection, socket, authors, comments, notes, all, subs, unsubs, open, reported, reconnect }
     }
 
     type Setup = ReturnType<typeof setup>
@@ -568,6 +572,82 @@ describe('covered loads on a fake socket', () => {
         s.socket().receive({ t: 'change', sub: sub.id, seq: 6, path: 'author', event: 'update', row: author('a0', 'Zero', 2) })
         s.socket().receive({ t: 'commit', seq: 6 })
         expect(covered.toArray.find((row) => row.id === 'a0')?.name).toBe('Zero')
+    })
+
+    it('a forward load is covered when every value is a member of a live node, also before the parent row that names it', async () => {
+        const s = setup()
+        // X expands `author` over every note; Y expands only the comments and joins the authors.
+        const x = createLiveQueryCollection((q) => q.from({ note: s.notes.fetchRelations('author') }))
+        const xLoaded = x.preload()
+        const xSub = await nextSub(s, 0)
+        s.socket().receive({ t: 'snapshot', sub: xSub.id, rows: [note('n1', 'a1')], seq: 3, expanded: [{ path: 'author', collection: AUTHORS, rows: [author('a1')] }] })
+        await xLoaded
+        const y = createLiveQueryCollection((q) =>
+            q
+                .from({ note: s.notes.fetchRelations('comments_via_note') })
+                .join({ author: s.authors }, ({ note, author }) => eq(note.author, author.id), 'left')
+                .select(({ note, author }) => ({ id: note.id, name: author?.name }))
+        )
+        const yLoaded = y.preload()
+        const ySub = await nextSub(s, 1)
+        s.socket().receive({ t: 'snapshot', sub: ySub.id, rows: [note('n1', 'a1')], seq: 3, expanded: [{ path: 'comments_via_note', collection: COMMENTS, rows: [], capped: [] }] })
+        await yLoaded
+        await waitFor(() => y.toArray[0]?.name === 'A1', 'the joined name')
+        expect(s.subs()).toHaveLength(2)
+        // A new note: X's node frame first, then Y's root frame (before X's), then X's root frame.
+        s.socket().receive({ t: 'change', sub: xSub.id, seq: 4, path: 'author', event: 'insert', row: author('a3') })
+        s.socket().receive({ t: 'change', sub: ySub.id, seq: 4, event: 'insert', row: note('n3', 'a3') })
+        s.socket().receive({ t: 'change', sub: xSub.id, seq: 4, event: 'insert', row: note('n3', 'a3') })
+        s.socket().receive({ t: 'commit', seq: 4 })
+        await waitFor(() => y.toArray.find((row) => row.id === 'n3')?.name === 'A3', 'n3 with its author')
+        expect(s.subs()).toHaveLength(2)
+        expect(coveringNode({ field: 'id', values: ['a3'] }, registryOf(s.connection).nodesTargeting(AUTHORS))).not.toBeNull()
+    })
+
+    it('a join sub opened for an optimistic write is demoted to a loan when the expansion brings the row: unsub, and the row never leaves', async () => {
+        const s = setup()
+        const query = createLiveQueryCollection((q) =>
+            q
+                .from({ note: s.notes.fetchRelations('author') })
+                .join({ author: s.authors }, ({ note, author }) => eq(note.author, author.id), 'left')
+                .select(({ note, author }) => ({ id: note.id, name: author?.name }))
+        )
+        const loaded = query.preload()
+        const list = await nextSub(s, 0)
+        s.socket().receive({ t: 'snapshot', sub: list.id, rows: [note('n1', 'a1')], seq: 3, expanded: [{ path: 'author', collection: AUTHORS, rows: [author('a1')] }] })
+        await loaded
+        await waitFor(() => query.toArray[0]?.name === 'A1', 'the joined name')
+        const deletes: string[] = []
+        const watch = s.authors.subscribeChanges((changes) => {
+            for (const change of changes) {
+                if (change.type === 'delete') deletes.push(String(change.key))
+            }
+        })
+        // An optimistic note of a new author: the join asks for a9 before the expansion holds it.
+        s.notes.insert({ id: 'n9', title: 'Note n9', author: 'a9', parent: null })
+        const join = await nextSub(s, 1)
+        expect(join).toEqual({ t: 'sub', id: join.id, collection: AUTHORS, where: { in: [{ field: 'id' }, [{ value: 'a9' }]] } })
+        s.socket().receive({ t: 'snapshot', sub: join.id, rows: [author('a9')], seq: 3 })
+        await waitFor(() => query.toArray.find((row) => row.id === 'n9')?.name === 'A9', 'n9 with a9')
+        const write = s.all().find((frame) => frame.t === 'write')
+        s.socket().receive({ t: 'writeResult', id: write?.id, ok: true, seq: 4 })
+        // The server's commit brings a9 through the list's expansion: the join's sub ends, its load is a loan.
+        s.socket().receive({ t: 'change', sub: list.id, seq: 4, path: 'author', event: 'insert', row: author('a9') })
+        s.socket().receive({ t: 'change', sub: list.id, seq: 4, event: 'insert', row: note('n9', 'a9') })
+        s.socket().receive({ t: 'commit', seq: 4 })
+        await waitFor(() => s.unsubs().length === 1, 'the unsub of the join sub')
+        expect(s.unsubs()).toEqual([join.id])
+        expect(s.subs()).toHaveLength(2)
+        expect(s.authors.has('a9')).toBe(true)
+        // Later changes of a9 come through the node.
+        s.socket().receive({ t: 'change', sub: list.id, seq: 5, path: 'author', event: 'update', row: author('a9', 'Nine', 2) })
+        s.socket().receive({ t: 'commit', seq: 5 })
+        await waitFor(() => query.toArray.find((row) => row.id === 'n9')?.name === 'Nine', 'the new name')
+        expect(deletes).toEqual([])
+        watch.unsubscribe()
+        await query.cleanup()
+        await waitFor(() => s.unsubs().length === 2, 'the unsub of the list')
+        expect(s.open()).toEqual([])
     })
 
     it('the registry lends only nodes of a live subscription; a cleanup of the target gives every reference back', async () => {
