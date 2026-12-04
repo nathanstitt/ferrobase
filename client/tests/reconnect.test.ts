@@ -35,6 +35,20 @@ function twentyNotes(): Row[] {
     return Array.from({ length: 20 }, (_, index) => note(`n${String(index).padStart(2, '0')}`, 'bob', { title: String.fromCharCode('t'.charCodeAt(0) - index) }))
 }
 
+/** One frame in a few words, for a failure message: the direction, the type, the ids, an error's code and message, and the
+ * number of rows (never the rows). */
+function summary(direction: '>' | '<', frame: Frame): string {
+    const full = frame as Frame & { code?: string; message?: string; seq?: number; agg?: string; rows?: unknown[]; ops?: unknown[]; deletes?: unknown[] }
+    const parts = [direction, full.t]
+    for (const [name, value] of [['id', full.id], ['sub', full.sub], ['agg', full.agg], ['seq', full.seq], ['since', full.since], ['code', full.code], ['message', full.message]] as const) {
+        if (value !== undefined) parts.push(`${name}=${String(value)}`)
+    }
+    for (const [name, list] of [['rows', full.rows], ['ops', full.ops], ['deletes', full.deletes]] as const) {
+        if (Array.isArray(list)) parts.push(`${name}=${list.length}`)
+    }
+    return parts.join(' ')
+}
+
 const insertOps = (rows: Row[]): WriteOp[] => rows.map((row) => ({ op: 'insert', collection: 'notes/notes', row }))
 
 describe('reconnect by sequence number on the real server', () => {
@@ -315,22 +329,21 @@ describe('reconnect by sequence number on the real server', () => {
 
         await waitFor(() => notes.health.failureReason !== null, 'the failure in the health of the collection')
         const cause = notes.health.failureReason?.cause
-        // Each assertion prints what the test saw, so that a failure explains itself.
-        const seen = () =>
-            JSON.stringify({
-                cause: cause instanceof FerrobaseError ? { code: cause.code, message: cause.message } : String(cause),
-                status: notes.status,
-                rows: all.toArray.length,
-                reports: reports.map((error) => ({ code: error.code, message: error.message })),
-                sockets: sockets.map((socket) => ({ sent: socket.sent, received: socket.received })),
-            })
-        expect(cause instanceof FerrobaseError && cause.code === 'too_many_rows', seen()).toBe(true)
-        expect(notes.status, seen()).toBe('ready')
-        expect(all.toArray, seen()).toHaveLength(20)
+        // Each assertion prints what the test saw, so that a failure explains itself: built once, and each frame only as
+        // a short summary (never its rows).
+        const seen = JSON.stringify({
+            cause: cause instanceof FerrobaseError ? { code: cause.code, message: cause.message } : String(cause),
+            status: notes.status,
+            rows: all.toArray.length,
+            reports: reports.map((error) => ({ code: error.code, message: error.message })),
+            sockets: sockets.map((socket) => [...socket.sent.map((frame) => summary('>', frame)), ...socket.received.map((frame) => summary('<', frame))]),
+        })
+        expect(cause instanceof FerrobaseError && cause.code === 'too_many_rows', seen).toBe(true)
+        expect(notes.status, seen).toBe('ready')
+        expect(all.toArray, seen).toHaveLength(20)
         const last = sockets.at(-1)
-        expect(last && resumedAnswers(last).map(({ answer }) => answer), seen()).toEqual(['error'])
+        expect(last && resumedAnswers(last).map(({ answer }) => answer), seen).toEqual(['error'])
         // An error that ends rows that the app shows is also reported to the connection.
-        const reported = seen()
-        expect(reports.splice(0).map((error) => error.code), reported).toEqual(['too_many_rows'])
+        expect(reports.splice(0).map((error) => error.code), seen).toEqual(['too_many_rows'])
     })
 })
