@@ -240,9 +240,31 @@ fn apply(state: &mut NodeState, step: &Step<'_>, target: Target, out: &mut Vec<S
     changes
 }
 
+/// The position of the forward field `field` among `fields`, the link fields of its parent level.
+///
+/// # Errors
+///
+/// `QueryError::Internal` (code `storage`) when `fields` does not hold it: the plan names every forward field
+/// of a node among its parent's link fields, so this is a fault of the server.
+fn link_position(fields: &[&str], field: &str) -> Result<usize, QueryError> {
+    fields
+        .iter()
+        .position(|name| *name == field)
+        .ok_or_else(|| QueryError::Internal(format!("the forward field \"{field}\" is not a link field of its parent level")))
+}
+
 /// The key changes of a forward node from its parent's member changes: updates the counts and returns the
 /// keys that came from 0 and the keys that went to 0. `index` is the node's field in the parent's links.
-fn count_keys(keys: &mut BTreeMap<RowId, usize>, parent_changes: &Changes, index: usize) -> (BTreeSet<RowId>, BTreeSet<RowId>) {
+///
+/// # Errors
+///
+/// `QueryError::Internal` (code `storage`) when a parent member named a key before the commit that the node
+/// does not count: the counts and the members differ, a fault of the server's state.
+fn count_keys(
+    keys: &mut BTreeMap<RowId, usize>,
+    parent_changes: &Changes,
+    index: usize,
+) -> Result<(BTreeSet<RowId>, BTreeSet<RowId>), QueryError> {
     let (mut added, mut removed) = (BTreeSet::new(), BTreeSet::new());
     let key = |links: &Option<Links>| links.as_ref().and_then(|links| links.get(index).cloned().flatten());
     for (old, new) in parent_changes.values() {
@@ -250,9 +272,10 @@ fn count_keys(keys: &mut BTreeMap<RowId, usize>, parent_changes: &Changes, index
         if before == after {
             continue;
         }
-        if let Some(before) = before
-            && let Some(count) = keys.get_mut(&before)
-        {
+        if let Some(before) = before {
+            let Some(count) = keys.get_mut(&before) else {
+                return Err(QueryError::Internal("a parent member named a key that its forward node does not count".to_string()));
+            };
             *count -= 1;
             if *count == 0 {
                 keys.remove(&before);
@@ -269,7 +292,7 @@ fn count_keys(keys: &mut BTreeMap<RowId, usize>, parent_changes: &Changes, index
             }
         }
     }
-    (added, removed)
+    Ok((added, removed))
 }
 
 /// The step of a forward node (spec section 6.5, step 2, forward). `index` is the node's field in the
@@ -282,7 +305,8 @@ async fn follow_forward(
     index: usize,
     out: &mut Vec<ServerMessage>,
 ) -> Result<Changes, Ended> {
-    let (added, removed) = count_keys(&mut state.keys, parent_changes, index);
+    let (added, removed) = count_keys(&mut state.keys, parent_changes, index)
+        .map_err(|failure| end_with(step.collection, "expand", failure.code(), failure.to_string()))?;
     let mut target: Target = removed.into_iter().map(|key| (key, None)).collect();
     let ask: BTreeSet<RowId> = if step.refresh {
         state.keys.keys().cloned().collect()
@@ -642,7 +666,8 @@ impl Expansion {
             let mut node_frames = Vec::new();
             let changes = match &node.link {
                 Link::Forward { field } => {
-                    let position = plan.link_fields(node.parent).iter().position(|name| name == field).unwrap_or(usize::MAX);
+                    let position = link_position(&plan.link_fields(node.parent), field)
+                        .map_err(|failure| end_with(&node.collection, "expand", failure.code(), failure.to_string()))?;
                     follow_forward(state, &query, &step, parent_changes, position, &mut node_frames).await?
                 }
                 Link::Back { field } => follow_back(state, &query, &step, parents, parent_changes, field, &mut node_frames).await?,
@@ -706,21 +731,42 @@ mod tests {
         // One of the two parents of `a` leaves; `b`'s only parent moves to `c`.
         let changes: Changes =
             [("n1".into(), (links(&[Some("a")]), None)), ("n2".into(), (links(&[Some("b")]), links(&[Some("c")])))].into();
-        let (added, removed) = count_keys(&mut keys, &changes, 0);
+        let (added, removed) = count_keys(&mut keys, &changes, 0).unwrap();
         assert_eq!((ids(added), ids(removed)), (vec!["c".to_string()], vec!["b".to_string()]));
         assert_eq!(keys, [("a".into(), 1), ("c".into(), 1)].into());
         // `a` goes to 0 by one parent and back to 1 by another: it stays held, so it is neither.
         let changes: Changes = [("n1".into(), (links(&[Some("a")]), links(&[None]))), ("n3".into(), (None, links(&[Some("a")])))].into();
-        let (added, removed) = count_keys(&mut keys, &changes, 0);
+        let (added, removed) = count_keys(&mut keys, &changes, 0).unwrap();
         assert!(added.is_empty() && removed.is_empty(), "{added:?} {removed:?}");
         // A key that comes and goes in one commit is neither too.
         let changes: Changes =
             [("n4".into(), (None, links(&[Some("d")]))), ("n5".into(), (links(&[Some("c")]), links(&[Some("c")])))].into();
-        let (added, _) = count_keys(&mut keys, &changes, 0);
+        let (added, _) = count_keys(&mut keys, &changes, 0).unwrap();
         assert_eq!(ids(added), ["d"]);
         let changes: Changes = [("n4".into(), (links(&[Some("d")]), None))].into();
-        let (added, removed) = count_keys(&mut keys, &changes, 0);
+        let (added, removed) = count_keys(&mut keys, &changes, 0).unwrap();
         assert_eq!((ids(added), ids(removed)), (vec![], vec!["d".to_string()]));
+    }
+
+    /// A key that a parent member names before the commit but that the node does not count is a fault of the
+    /// server's state: `storage`, never a silent skip.
+    #[test]
+    fn a_key_that_the_node_does_not_count_is_an_internal_error() {
+        let mut keys: BTreeMap<RowId, usize> = [("a".into(), 1)].into();
+        let changes: Changes = [("n1".into(), (links(&[Some("b")]), links(&[Some("a")])))].into();
+        let failure = count_keys(&mut keys, &changes, 0).unwrap_err();
+        assert!(matches!(failure, QueryError::Internal(_)), "{failure:?}");
+        assert_eq!(failure.code(), "storage");
+    }
+
+    /// A forward field that is not among the link fields of its parent level is a fault of the plan: `storage`,
+    /// never a position that reads no link.
+    #[test]
+    fn a_forward_field_that_its_parent_does_not_keep_is_an_internal_error() {
+        assert_eq!(link_position(&["author", "label"], "label").unwrap(), 1);
+        let failure = link_position(&["author"], "label").unwrap_err();
+        assert!(matches!(failure, QueryError::Internal(_)), "{failure:?}");
+        assert_eq!(failure.code(), "storage");
     }
 
     #[test]
