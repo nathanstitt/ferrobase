@@ -147,7 +147,7 @@ An **operand** is one of:
 
 ### 5.5 Meaning, and where it differs from Hasura
 
-The engine does not change. The meaning of each operator is the one of part 1b, which equals what TanStack DB computes on the client for the same `where`. Hasura follows SQL's three-valued logic; Ferrobase does not.
+The engine does not change. The meaning of each operator is the one of part 1b. It equals what TanStack DB computes on the client for the same `where`, except in three cases on a field that is null (section 20). Hasura follows SQL's three-valued logic; Ferrobase does not.
 
 | Case | Ferrobase | Hasura |
 |---|---|---|
@@ -185,11 +185,16 @@ The README gets this table.
   - a comparison is one object with one field and one operator;
   - `And` is `{"_and": [...]}`; `And([])` is `{}`; `Or` is `{"_or": [...]}`; `Not(In)` is `_nin`; any other `Not` is `_not`;
   - a comparison with a field on one side only puts the field on the left (an ordering turns round: `Lt(Value(3), Field(a))` is `{"a": {"_gt": 3}}`); with a user value and no field, the user value is on the left under `_user`;
-  - a comparison of two literals has no JSON form. The TypeScript builder refuses it ("compare a field or a value of the user"). No compiled schema holds one after this part.
+  - a comparison of two literals has no JSON form. In a rule, the TypeScript builder refuses it when the schema is compiled ("compare a field or a value of the user"), so no compiled schema holds one. In the `where` of a live query, the client folds it by the server's rules before it sends the filter: true is `{}`, false is `{"_or": []}`.
 - Reading the canonical form gives the same tree back. A test proves it on random trees (section 16).
 - A duplicate key in one object is refused (the reader takes the entries one by one; it does not go through a map that keeps the last one).
 - The limits stay: `MAX_NODES` (256) counts the nodes of the tree after reading, `MAX_LITERALS` (100), and the byte limit of a filter.
 - `Masked` has no JSON form, as today.
+- Added in the build, beyond the first text of this spec:
+  - A compiled schema that names a collection two times, or a field of one collection two times, is refused (`the collection "t" appears twice`, `the field "s" appears twice`).
+  - A field with no operator, `{"a": {}}`, is refused (`has no operator`).
+  - `_in` and `_nin` under `_user` are refused (`"_in" needs a field`).
+  - A message that names a key of the input shows it as JSON text (escaped), cut to 64 characters.
 
 ## 7. What Part A touches
 
@@ -494,6 +499,7 @@ From the earlier parts, unchanged:
 - A related row of a dependent collection shows one round trip after its parent.
 - Under load, and above 100 inserted rows in one commit, a new related row shows one round trip after its parent.
 - A link field with a read rule cannot be expanded, and a back-relation needs an index, as before.
+- On a field that is null, three filters match on the server and not in TanStack DB: `not(eq(f, v))`, `inArray(f, [v, null])` and `not(inArray(f, [..]))`. The server uses two-valued logic; TanStack DB follows SQL (a comparison with null is unknown, and `not` of unknown is unknown). The server sends more rows, never fewer, and the live query shows TanStack DB's result. So the collection can hold rows that the query does not show, a query with a `limit` can show fewer rows than its limit, and a live aggregate counts by the server's rule. `client/tests/collection.test.ts` asserts this as a known limit. Which side changes, if any, is the owner's decision. It is open.
 
 ## 21. Lessons from pbtsdb that bind the Part B plan
 

@@ -323,6 +323,92 @@ When the server ends a live subscription after its first rows (`too_many_rows` w
 
 The adapter syncs on demand: a collection that no live query reads holds no rows, so an update or a delete through it finds no row. Write through a collection that a live query is reading, or call `preload()` on a live query of it first.
 
+## Filters and rules as JSON
+
+The builders write each rule, and each `where` of a live query, as JSON in the spelling of Hasura. You see this form in `ferrobase schema print`, in the compiled schema, and in the `where` of a `sub` or `agg` frame. The full grammar is in [spec 2b revised, section 5](docs/specs/2026-12-04-sync-2b-keys-and-filter-spelling-design.md#5-the-format).
+
+A condition is a JSON object. The object is true when ALL its entries are true. `{}` is true.
+
+| Key | Value | Meaning |
+|---|---|---|
+| `<field>` | an object of operators | each operator holds for the field |
+| `_and` | a list of conditions | all hold; `[]` is true |
+| `_or` | a list of conditions | at least one holds; `[]` is false |
+| `_not` | a condition | the condition does not hold |
+| `_user` | `{"id": {operators}}`, `{"role": {operators}}`, or both | the operators hold for that value of the user. Rules only. |
+| `_exists` | `{"_collection": ..., "_on": {...}}` | at least one row of the other collection matches. Row rules only. |
+
+| Operator | Value | Meaning |
+|---|---|---|
+| `_eq`, `_neq` | an operand | equal; not equal |
+| `_gt`, `_gte`, `_lt`, `_lte` | an operand | greater; greater or equal; less; less or equal |
+| `_in`, `_nin` | a list of at most 100 literals | in the list; not in the list |
+| `_is_null` | `true` or `false` | the field is null; the field is not null |
+
+A field with two or more operators means "all of them". An operand is a literal (text, a number or a boolean), `{"_field": "<name>"}` (another field of the same row), or `{"_user": "id"}` or `{"_user": "role"}` (a value of the user; rules only).
+
+Examples:
+
+```json
+{"private": {"_eq": false}}
+{"_or": [{"private": {"_eq": false}}, {"owner": {"_eq": {"_user": "id"}}}]}
+{"_or": [{"owner": {"_eq": {"_user": "id"}}}, {"_user": {"role": {"_eq": "admin"}}}]}
+{"state": {"_in": ["draft", "open"]}, "due": {"_gte": 20261201, "_lt": 20270101}}
+{"_not": {"author": {"_is_null": true}}}
+{"starts": {"_lt": {"_field": "ends"}}}
+```
+
+`_exists` in a row rule: the key of each entry of `_on` is a field of the other collection. The value is an operand; `null` is also permitted. Each entry is an equality, and all entries must hold. `_collection` is a collection of the same package, or `core/users`. `_on` has 1 to 8 entries. The read rule of the other collection does not apply.
+
+```json
+{"_exists": {"_collection": "members", "_on": {"project": {"_field": "project"}, "user": {"_user": "id"}}}}
+```
+
+A rule for all users, and a rule for no user:
+
+```json
+{}
+{"_or": []}
+```
+
+The builder writes `and()` as `{}` and `or()` as `{"_or": []}`. A missing rule also denies.
+
+The server refuses these forms. The message names the key:
+
+- A key that is two times in one object. So an `_exists` names a field of the other collection only one time in `_on`. For two conditions on one field, use two `_exists` in an `_and`.
+- `{"_eq": null}`, and each other comparison with `null`. Use `{"_is_null": true}`. A list of `_in` or `_nin` can hold `null`.
+- A field with no operator: `{"a": {}}`.
+- `_in` and `_nin` under `_user`.
+- A field name that does not match `^[a-z][a-z0-9_]*$`, and a key that starts with `_` and is not in the tables above.
+- A number that is not finite.
+- These names of Hasura, as "not supported": `_like`, `_nlike`, `_ilike`, `_nilike`, `_similar`, `_regex`, `_iregex`, `_contains`, `_contained_in`, `_has_key`, `_has_keys_any`, `_has_keys_all`, `_ceq`, `_cne`, `_cgt`, `_clt`, `_cgte`, `_clte`.
+
+A message shows a key of the input as JSON text, cut to 64 characters.
+
+The JSON form has no comparison of two literals. A rule that compares two literals, such as `eq(1, 1)`, is refused when the schema is compiled ("compare a field or a value of the user"). In the `where` of a live query, the client computes such a comparison before it sends the filter: true becomes `{}`, and false becomes `{"_or": []}`.
+
+### Where Ferrobase differs from Hasura
+
+Hasura uses the three-valued logic of SQL. Ferrobase uses two values: a comparison with null is false, and `_not` of false is true.
+
+| Case | Ferrobase | Hasura |
+|---|---|---|
+| `_neq` on a field that is null | true | no match |
+| `_nin` on a field that is null (null is not in the list) | true | no match |
+| `_in` with `null` in the list, and the field is null | true | no match |
+| `_eq` of two fields that are both null | true | no match |
+| An ordering with null, or of values of two kinds | false | no match, or a cast |
+| `_eq: null` | refused | refused |
+| A field compared with a field | `{"_eq": {"_field": "b"}}` | `_ceq: "b"` |
+| A value of the user | `{"_user": "id"}` | the text `"X-Hasura-User-Id"` |
+
+**Known limit.** TanStack DB uses the logic of SQL for null. So on a field that is null, three filters of a live query match on the server and not in TanStack DB: `not(eq(f, v))`, `inArray(f, [v, null])` and `not(inArray(f, [...]))`. The server sends more rows than the query shows, never fewer. The effects:
+
+- The result of the live query is correct: it shows the rows of TanStack DB.
+- The collection can hold rows that the query does not show.
+- A query with a `limit` can show fewer rows than its limit.
+- A live aggregate counts by the rule of the server. Its count can be larger than the number of rows that the query shows.
+
 ## Ordered and limited queries
 
 A live query can have `orderBy` and `limit`. The server serves it as a window and keeps it live:
@@ -352,7 +438,7 @@ When the socket closes, the client connects again with a back-off: 250 ms, 500 m
 
 An aggregate is a live count, sum, average, minimum or maximum of one collection. The server computes it in SQL and sends a small collection: one row for each group. Use it for a number that a list cannot give, such as the count of all public notes when the list holds only some of them.
 
-Aggregates need protocol 2. Upgrade the server before the clients that use it: a client of protocol 2 stops with `unsupported_protocol` against a server that speaks only protocol 1.
+Aggregates need protocol 2 or later. This client and server speak protocol 3 (see "Sync protocol").
 
 ```ts
 import { connect, ferrobaseAggregate } from '@ferrobase/client'
@@ -430,16 +516,18 @@ Each run reads every row that the user may read in the collection and that the f
 
 ## Sync protocol
 
-The client and the server speak JSON frames on one WebSocket at `/ws`. The full protocol is in [spec 2a, section 5](docs/specs/2026-12-02-sync-2a-queries-reconnect-design.md#5-wire-protocol).
+The client and the server speak JSON frames on one WebSocket at `/ws`. The full protocol is in [spec 2a, section 5](docs/specs/2026-12-02-sync-2a-queries-reconnect-design.md#5-wire-protocol). Spec 2a shows `where` in the old form; [spec 2b revised, section 5](docs/specs/2026-12-04-sync-2b-keys-and-filter-spelling-design.md#5-the-format) gives the form of version 3.
 
-The protocol version is 2. A client that sends 1 still works, but it cannot send `agg` (the server answers `invalid_message`); `ready.protocol` is the version of the `hello`. The client of this repository always sends 2.
+The protocol version is 3. Version 3 writes each `where` in the JSON form of "Filters and rules as JSON". The server refuses a `hello` with protocol 1 or 2: it sends `unsupported_protocol` ("this server speaks protocol 3 to 3; the client sent 2") and closes the socket with 4001. Upgrade the server and the clients together.
+
+The compiled schema has `formatVersion` 3. A server refuses a compiled schema of an older format ("... has formatVersion 2; this server reads formatVersion 3 ..."): build the app again with the current `@ferrobase/client`. A compiled schema that names a collection, or a field of one collection, two times is also refused.
 
 | Client to server | What it does |
 |---|---|
-| `hello` | Starts the connection: `protocol` (1 or 2), `userId`, and `resume` (the session of an earlier `ready`) |
-| `sub` | Subscribes: `id`, `collection`, `where`; for a window `orderBy` and `limit` or `until`; after a reconnect `since` |
+| `hello` | Starts the connection: `protocol` (3), `userId`, and `resume` (the session of an earlier `ready`) |
+| `sub` | Subscribes: `id`, `collection`, `where` (a condition, or `null`); for a window `orderBy` and `limit` or `until`; after a reconnect `since` |
 | `unsub` | Ends a subscription or an aggregate |
-| `agg` | Asks for a live aggregate (protocol 2): `id`, `collection`, `where`, `groupBy`, `measures` |
+| `agg` | Asks for a live aggregate: `id`, `collection`, `where` (a condition, or `null`), `groupBy`, `measures` |
 | `write` | A batch of operations: `id`, `key` (the write key), `ops` |
 | `ping` | Asks for a `pong` |
 
@@ -552,4 +640,5 @@ spike/                        # the earlier spike and its answers
 - [Build part 5a: production web build](docs/specs/2026-12-01-build-5a-web-build-design.md)
 - [Sync part 2a: protocol version, ordered queries, reconnect, idempotent writes and limits](docs/specs/2026-12-02-sync-2a-queries-reconnect-design.md)
 - [Sync part 2b: aggregates (built) and expand (planned)](docs/specs/2026-12-03-sync-2b-expand-aggregates-design.md)
+- [Sync part 2b revised: ids, filter spelling, key subscriptions and expand as a prefetch](docs/specs/2026-12-04-sync-2b-keys-and-filter-spelling-design.md)
 - [Spike summary](spike/answers/SUMMARY.md)

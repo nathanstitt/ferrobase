@@ -1,12 +1,14 @@
 //! The quick start of README.md must work: its `serve` command line runs, with this test's port and
 //! data directory, its `--dev-user` ids are the fixed users of the example, and a `hello` as the first
-//! of them gets `ready`.
+//! of them gets `ready`. Each JSON condition of the part "Filters and rules as JSON" must be read by the
+//! server, so the README cannot show a form that the server refuses.
 use std::{
     io::{BufRead, BufReader},
     path::Path,
     process::{Child, Command, Stdio},
 };
 
+use ferrobase_data::{CollectionName, PackageName, Schema, condition_from_str};
 use ferrobase_sync::test_support::Client;
 use serde_json::json;
 
@@ -83,4 +85,67 @@ async fn the_quick_start_serve_line_of_the_readme_lets_its_first_dev_user_connec
     client.send(json!({"t": "hello", "protocol": 3, "userId": users[0]})).await;
     let answer = client.next().await;
     assert_eq!(answer["t"], "ready", "{answer}");
+}
+
+/// The heading of the README part with the JSON conditions.
+const JSON_PART: &str = "\n## Filters and rules as JSON\n";
+
+/// Each line of each fenced `json` block of the README part "Filters and rules as JSON": one condition a line.
+fn json_conditions() -> Vec<String> {
+    let readme = std::fs::read_to_string(Path::new(ROOT).join("README.md")).unwrap();
+    let (_, part) = readme.split_once(JSON_PART).unwrap_or_else(|| panic!("README.md has no part {JSON_PART:?}"));
+    let part = part.split("\n## ").next().unwrap();
+    let mut conditions = Vec::new();
+    for block in part.split("```json\n").skip(1) {
+        let (block, _) = block.split_once("```").expect("the block ends");
+        conditions.extend(block.lines().filter(|line| !line.trim().is_empty()).map(str::to_string));
+    }
+    conditions
+}
+
+/// A compiled schema of the package `notes` whose collection `tasks` has `read` as its read rule, with every
+/// field that the examples name, and a collection `members` for `_exists`.
+fn schema_with_read_rule(read: &str) -> String {
+    let text = |name: &str| format!(r#""{name}":{{"type":"text","required":false}}"#);
+    let int = |name: &str| format!(r#""{name}":{{"type":"int","required":false}}"#);
+    let task_fields = [
+        text("owner"),
+        text("author"),
+        text("project"),
+        text("state"),
+        text("title"),
+        r#""private":{"type":"bool","required":false}"#.to_string(),
+        int("due"),
+        int("starts"),
+        int("ends"),
+    ]
+    .join(",");
+    let member_fields = [text("project"), text("user"), text("role")].join(",");
+    let rules = |read: &str| format!(r#"{{"read":{read},"create":null,"update":null,"delete":null}}"#);
+    format!(
+        r#"{{"formatVersion":3,"collections":{{"members":{{"fields":{{{member_fields}}},"indexes":[],"rules":{}}},"tasks":{{"fields":{{{task_fields}}},"indexes":[],"rules":{}}}}}}}"#,
+        rules("null"),
+        rules(read)
+    )
+}
+
+#[test]
+fn each_json_condition_of_the_readme_is_read_by_the_server() {
+    let conditions = json_conditions();
+    assert!(conditions.len() >= 8, "the part shows the examples of the grammar: {conditions:?}");
+    let package = PackageName::parse("notes").unwrap();
+    for condition in &conditions {
+        // As a row rule: read, then checked against the fields of the collection.
+        let schema = Schema::from_compiled(&package, &schema_with_read_rule(condition))
+            .unwrap_or_else(|error| panic!("the rule {condition} is refused: {error}"));
+        if condition.contains("\"_exists\"") {
+            continue;
+        }
+        // As a filter or a field rule: no `_exists`; a filter also has no `_user`.
+        let expr = condition_from_str(condition).unwrap_or_else(|error| panic!("the condition {condition} is refused: {error}"));
+        if !condition.contains("\"_user\"") {
+            let tasks = &schema.collections[&CollectionName::parse("notes/tasks").unwrap()];
+            expr.check(&tasks.fields, false).unwrap_or_else(|error| panic!("the filter {condition} is refused: {error}"));
+        }
+    }
 }
