@@ -106,11 +106,42 @@ pub fn model(rows: &[Row], query: &AggregateQuery) -> Result<Vec<ModelGroup>, Qu
         }
     }
     grouped.sort_by(|(a, _), (b, _)| a.iter().zip(b).map(|(x, y)| compare_values(x, y)).find(|o| o.is_ne()).unwrap_or(Ordering::Equal));
-    // The server reads at most `MAX_GROUPS + 1` groups and counts their bytes as it reads; then it checks the
-    // count of groups; then an overflow.
+    // Which error wins when several apply, in the server's order (spec section 8.3):
+    // 1. SQLite's "integer overflow" (a running int `SUM` leaves i64), at the group where it happens, as the server
+    //    reads the groups in order: `aggregate_overflow`, naming the first `sum` or `avg` of an int field;
+    // 2. the byte cap, counted after each group as it is read: `too_many_groups` ("the answer ... is too large");
+    // 3. after the read of at most `MAX_GROUPS + 1` groups, more than `MAX_GROUPS` groups: `too_many_groups`;
+    // 4. last, the `MAX_INT` check of an int `sum`: `aggregate_overflow`, naming the first measure in group order,
+    //    then measure order.
+    // The model takes a group's running total to leave i64 when its exact sum is outside i64 (a running total
+    // can leave it while the exact sum fits, in an order of the rows that the model does not know; the tests
+    // keep their sums far from that). It takes a field to be an int field when a row holds an int in it.
+    let int_sum_measure = query
+        .measures
+        .iter()
+        .find(|measure| {
+            matches!(measure.function, AggregateFn::Sum | AggregateFn::Avg)
+                && measure.field.as_ref().is_some_and(|field| rows.iter().any(|row| matches!(value(row, field), Scalar::Int(_))))
+        })
+        .map(|measure| measure.name.clone());
     let mut out = Vec::new();
     let mut overflow = None;
+    let mut bytes = 0_usize;
     for (key, members) in grouped.iter().take(MAX_GROUPS + 1) {
+        if let Some(name) = &int_sum_measure {
+            let leaves_i64 =
+                query.measures.iter().filter(|measure| matches!(measure.function, AggregateFn::Sum | AggregateFn::Avg)).any(|measure| {
+                    let Some(field) = &measure.field else { return false };
+                    let sum: i128 = members
+                        .iter()
+                        .filter_map(|row| if let Scalar::Int(x) = value(row, field) { Some(i128::from(x)) } else { None })
+                        .sum();
+                    i64::try_from(sum).is_err()
+                });
+            if leaves_i64 {
+                return Err(QueryError::AggregateOverflow { measure: name.clone() });
+            }
+        }
         let mut values = BTreeMap::new();
         for measure in &query.measures {
             let value = model_measure(measure, members).unwrap_or_else(|()| {
@@ -119,15 +150,12 @@ pub fn model(rows: &[Row], query: &AggregateQuery) -> Result<Vec<ModelGroup>, Qu
             });
             values.insert(measure.name.clone(), value);
         }
-        out.push((key.clone(), values));
-    }
-    let mut bytes = 0_usize;
-    for (key, values) in &out {
         let group = Group { key: key.clone(), values: values.iter().map(|(name, (value, _))| (name.clone(), value.clone())).collect() };
         let Some(size) = group_bytes(&group, MAX_AGGREGATE_BYTES.saturating_sub(bytes)) else {
             return Err(QueryError::AggregateTooLarge { limit: MAX_AGGREGATE_BYTES });
         };
         bytes = bytes.saturating_add(size).saturating_add(1);
+        out.push((key.clone(), values));
     }
     if grouped.len() > MAX_GROUPS {
         return Err(QueryError::TooManyGroups { limit: MAX_GROUPS });

@@ -24,8 +24,8 @@ use std::{
 };
 
 use ferrobase_data::{
-    AggregateFn, AggregateQuery, CollectionName, Database, Expr, MAX_DATE, MAX_GROUP_FIELDS, MAX_INT, MAX_MEASURES, Measure, Options,
-    PackageName, QueryError, Row, Scalar, Schema, User, Value,
+    AggregateFn, AggregateQuery, CollectionName, Database, Expr, MAX_AGGREGATE_BYTES, MAX_DATE, MAX_GROUP_FIELDS, MAX_INT, MAX_MEASURES,
+    Measure, Options, PackageName, QueryError, Row, Scalar, Schema, User, Value,
 };
 use proptest::{
     prelude::*,
@@ -403,4 +403,42 @@ fn the_model_computes_section_8_4() {
     assert_eq!(keys, vec![vec![Scalar::Text("B".into())], vec![Scalar::Text("z".into())], vec![Scalar::Text("é".into())]]);
     assert_eq!(model(&[], &grouped).unwrap(), vec![]);
     assert_eq!(model(&[], &query).unwrap().len(), 1);
+}
+
+/// Two refusals apply to one request; the server and the model give the same one, in the order of spec section
+/// 8.3. The groups by `t` sort the group "!" first, then 12 groups of a 60 000-byte text (over the byte cap with
+/// the `max` of `t`).
+/// - 1030 rows of "!" hold `MAX_INT` (a column holds at most `MAX_INT`), so their sum leaves i64: SQLite's "integer
+///   overflow" comes at the first group, before the bytes of the later groups are counted: `aggregate_overflow`.
+/// - 2 rows of "!" hold `MAX_INT` (a sum inside i64, outside ±`MAX_INT`): the byte cap comes first, during the
+///   read; the `MAX_INT` check comes after it: `too_many_groups` (the answer is too large).
+#[test]
+fn when_two_refusals_apply_the_server_and_the_model_give_the_same_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let alice = user("alice");
+    let query = AggregateQuery {
+        group_by: vec!["t".into()],
+        measures: vec![
+            Measure { function: AggregateFn::Sum, field: Some("n".into()), name: "m0".into() },
+            Measure { function: AggregateFn::Max, field: Some("t".into()), name: "m1".into() },
+        ],
+    };
+    let row = |t: String, n: i64| {
+        let mut cells = vec![Scalar::Null; COLUMNS.len()];
+        cells[COLUMNS.iter().position(|column| *column == "t").unwrap()] = Scalar::Text(t);
+        cells[COLUMNS.iter().position(|column| *column == "n").unwrap()] = Scalar::Int(n);
+        cells[COLUMNS.iter().position(|column| *column == "owner").unwrap()] = Scalar::Text("alice".into());
+        cells
+    };
+    for (count, expected) in
+        [(1030, QueryError::AggregateOverflow { measure: "m0".into() }), (2, QueryError::AggregateTooLarge { limit: MAX_AGGREGATE_BYTES })]
+    {
+        let mut rows: Vec<(String, Vec<Scalar>)> = (0..count).map(|index| (format!("x{index:04}"), row("!".into(), MAX_INT))).collect();
+        rows.extend((0..12).map(|index| (format!("y{index:02}"), row(format!("{index:02}{}", "z".repeat(60_000)), 1))));
+        store(&db, &Data { rows });
+        let readable = db.query(&alice, &things(), None).unwrap();
+        assert_eq!(db.query_aggregate(&alice, &things(), None, &query).unwrap_err(), expected, "the server, {count} rows of MAX_INT");
+        assert_eq!(model(&readable.rows, &query).unwrap_err(), expected, "the model, {count} rows of MAX_INT");
+    }
 }
