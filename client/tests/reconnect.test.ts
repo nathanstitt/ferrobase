@@ -49,6 +49,22 @@ function summary(direction: '>' | '<', frame: Frame): string {
     return parts.join(' ')
 }
 
+/** True when a `where` holds, at any depth, an equality on the field `title` (`{ title: { _eq: ... } }`): the
+ * form of a tie load of the title window. */
+function testsTitleEquality(where: unknown): boolean {
+    if (Array.isArray(where)) {
+        return where.some(testsTitleEquality)
+    }
+    if (where === null || typeof where !== 'object') {
+        return false
+    }
+    const title = (where as Record<string, unknown>).title
+    if (title !== null && typeof title === 'object' && '_eq' in title) {
+        return true
+    }
+    return Object.values(where).some(testsTitleEquality)
+}
+
 const insertOps = (rows: Row[]): WriteOp[] => rows.map((row) => ({ op: 'insert', collection: 'notes/notes', row }))
 
 describe('reconnect by sequence number on the real server', () => {
@@ -202,7 +218,7 @@ describe('reconnect by sequence number on the real server', () => {
         const window = resumed.find(({ sub }) => sub.until !== undefined)?.sub
         expect(window).toMatchObject({ until: { value: 'e' } })
         expect(window).not.toHaveProperty('limit')
-        expect(second.sent.filter((frame) => frame.t === 'sub' && JSON.stringify(frame.where).includes('"eq":[{"field":"title"}'))).toEqual([])
+        expect(second.sent.filter((frame) => frame.t === 'sub' && testsTitleEquality(frame.where))).toEqual([])
 
         expect(mine.shown()).toEqual(await freshShown())
         const after = new Set(mine.notes.toArray.map((row) => row.id))
