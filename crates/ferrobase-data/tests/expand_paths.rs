@@ -14,7 +14,7 @@ fn rel(target: &str) -> Value {
 /// A relation field whose value only its row's owner reads.
 fn hidden_rel(target: &str) -> Value {
     json!({ "type": "relation", "target": target, "onDelete": "cascade", "required": false,
-            "read": { "eq": [{ "field": "owner" }, { "user": "id" }] } })
+            "read": { "owner": { "_eq": { "_user": "id" } } } })
 }
 
 fn text() -> Value {
@@ -26,7 +26,7 @@ fn collection(fields: Value, indexes: &[&[&str]]) -> Value {
     json!({
         "fields": fields,
         "indexes": indexes,
-        "rules": { "read": { "and": [] }, "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] } }
+        "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
     })
 }
 
@@ -38,7 +38,7 @@ fn notes_package() -> Value {
     let mut uniques = collection(json!({ "unique_note": rel("notes"), "owner": text() }), &[]);
     uniques["indexes"] = json!([{ "fields": ["unique_note", "owner"], "unique": true }]);
     json!({
-        "formatVersion": 2,
+        "formatVersion": 3,
         "collections": {
             "authors": collection(json!({
                 "name": text(), "owner": text(), "team": rel("teams"), "last_note": rel("notes"),
@@ -66,13 +66,13 @@ fn notes_package() -> Value {
 /// Package `blog`, which has a `reviews` collection that no collection of `notes` may reach.
 fn blog_package() -> Value {
     json!({
-        "formatVersion": 2,
+        "formatVersion": 3,
         "collections": { "reviews": collection(json!({ "note": text(), "who": rel("users") }), &[&["who"]]) }
     })
 }
 
 fn core_package() -> Value {
-    json!({ "formatVersion": 2, "collections": { "users": collection(json!({ "name": text() }), &[]) } })
+    json!({ "formatVersion": 3, "collections": { "users": collection(json!({ "name": text() }), &[]) } })
 }
 
 fn schema_of(notes: &Value) -> Schema {

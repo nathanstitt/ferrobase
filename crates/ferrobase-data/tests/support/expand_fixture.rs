@@ -12,17 +12,17 @@
 //!   `notes.parent`, `comments.note`.
 use std::path::Path;
 
-use ferrobase_data::{CollectionName, Database, Options, PackageName, Scalar, Schema, User};
+use ferrobase_data::{CollectionName, Database, Options, PackageName, Scalar, Schema, User, test_id};
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 2,
+    "formatVersion": 3,
     "collections": {
         "teams": {
             "fields": { "name": { "type": "text", "required": false } },
             "indexes": [],
             "rules": {
-                "read": { "exists": { "collection": "members", "where": [[{ "other": "team" }, { "field": "id" }], [{ "other": "user" }, { "user": "id" }]] } },
-                "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] }
+                "read": { "_exists": { "_collection": "members", "_on": { "team": { "_field": "id" }, "user": { "_user": "id" } } } },
+                "create": {}, "update": {}, "delete": {}
             }
         },
         "members": {
@@ -31,20 +31,20 @@ const SCHEMA: &str = r#"{
                 "user": { "type": "text", "required": true }
             },
             "indexes": [{ "fields": ["team"], "unique": false }],
-            "rules": { "read": { "eq": [{ "field": "user" }, { "user": "id" }] }, "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] } }
+            "rules": { "read": { "user": { "_eq": { "_user": "id" } } }, "create": {}, "update": {}, "delete": {} }
         },
         "authors": {
             "fields": {
                 "name": { "type": "text", "required": false },
                 "owner": { "type": "text", "required": true },
                 "private": { "type": "bool", "required": true },
-                "secret": { "type": "text", "required": false, "read": { "eq": [{ "field": "owner" }, { "user": "id" }] } },
+                "secret": { "type": "text", "required": false, "read": { "owner": { "_eq": { "_user": "id" } } } },
                 "team": { "type": "relation", "target": "teams", "onDelete": "setNull", "required": false }
             },
             "indexes": [{ "fields": ["team"], "unique": false }],
             "rules": {
-                "read": { "or": [{ "eq": [{ "field": "private" }, { "value": false }] }, { "eq": [{ "field": "owner" }, { "user": "id" }] }] },
-                "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] }
+                "read": { "_or": [{ "private": { "_eq": false } }, { "owner": { "_eq": { "_user": "id" } } }] },
+                "create": {}, "update": {}, "delete": {}
             }
         },
         "notes": {
@@ -52,16 +52,16 @@ const SCHEMA: &str = r#"{
                 "title": { "type": "text", "required": false },
                 "owner": { "type": "text", "required": true },
                 "private": { "type": "bool", "required": true },
-                "secret": { "type": "text", "required": false, "read": { "eq": [{ "field": "owner" }, { "user": "id" }] } },
+                "secret": { "type": "text", "required": false, "read": { "owner": { "_eq": { "_user": "id" } } } },
                 "author": { "type": "relation", "target": "authors", "onDelete": "setNull", "required": false },
                 "parent": { "type": "relation", "target": "notes", "onDelete": "setNull", "required": false },
                 "secret_author": { "type": "relation", "target": "authors", "onDelete": "setNull", "required": false,
-                                   "read": { "eq": [{ "field": "owner" }, { "user": "id" }] } }
+                                   "read": { "owner": { "_eq": { "_user": "id" } } } }
             },
             "indexes": [{ "fields": ["author"], "unique": false }, { "fields": ["parent"], "unique": false }],
             "rules": {
-                "read": { "or": [{ "eq": [{ "field": "private" }, { "value": false }] }, { "eq": [{ "field": "owner" }, { "user": "id" }] }] },
-                "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] }
+                "read": { "_or": [{ "private": { "_eq": false } }, { "owner": { "_eq": { "_user": "id" } } }] },
+                "create": {}, "update": {}, "delete": {}
             }
         },
         "comments": {
@@ -71,12 +71,12 @@ const SCHEMA: &str = r#"{
                 "owner": { "type": "text", "required": true },
                 "private": { "type": "bool", "required": true },
                 "body": { "type": "text", "required": false },
-                "secret": { "type": "text", "required": false, "read": { "eq": [{ "field": "owner" }, { "user": "id" }] } }
+                "secret": { "type": "text", "required": false, "read": { "owner": { "_eq": { "_user": "id" } } } }
             },
             "indexes": [{ "fields": ["note"], "unique": false }],
             "rules": {
-                "read": { "or": [{ "eq": [{ "field": "private" }, { "value": false }] }, { "eq": [{ "field": "owner" }, { "user": "id" }] }] },
-                "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] }
+                "read": { "_or": [{ "private": { "_eq": false } }, { "owner": { "_eq": { "_user": "id" } } }] },
+                "create": {}, "update": {}, "delete": {}
             }
         }
     }
@@ -101,8 +101,21 @@ pub fn name(short: &str) -> CollectionName {
     CollectionName::parse(&format!("notes/{short}")).unwrap()
 }
 
-pub fn user(id: &str) -> User {
-    User { id: id.into(), role: "member".into() }
+/// The user of a short name: its id is `test_id` of the name.
+pub fn user(name: &str) -> User {
+    User { id: test_id(name).as_str().into(), role: "member".into() }
+}
+
+/// The id of a short name (`test_id`) as text, or null for `None`.
+pub fn id(name: Option<&str>) -> Scalar {
+    name.map_or(Scalar::Null, |name| Scalar::Text(test_id(name)))
+}
+
+/// The name that `test_id` made `id` of: the bytes of the hex digits after the first `0`, up to the padding.
+pub fn name_of(id: &str) -> String {
+    let bytes: Vec<u8> =
+        (1..id.len() - 1).step_by(2).map(|at| u8::from_str_radix(&id[at..at + 2], 16).unwrap()).take_while(|byte| *byte != 0).collect();
+    String::from_utf8(bytes).unwrap()
 }
 
 /// A database in `dir` with the tables and the indexes of the schema.

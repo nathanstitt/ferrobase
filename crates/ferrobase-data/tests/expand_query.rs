@@ -13,7 +13,8 @@ use ferrobase_data::{
 mod expand_fixture;
 mod support;
 
-use expand_fixture::{name, open, put, text, user};
+use expand_fixture::{id, name, name_of, open, put, text, user};
+use ferrobase_data::test_id;
 
 /// Teams `t1` and `t2`; alice is a member of `t1`, nobody of `t2`.
 /// Authors: `a1` (alice's, public, team `t1`), `a2` (bob's, private, team `t2`), `a3` (bob's, public, no team).
@@ -22,16 +23,16 @@ use expand_fixture::{name, open, put, text, user};
 /// Comments: on `n1` the private `c0` of bob and the public `c1`, `c2`, `c3`; on `n2` `c4` and `c5`;
 /// on `n4` `c6` (author `a2`); `c7` has no note.
 fn fixture(db: &Database) {
-    put(db, "teams", vec![vec![("id", text(Some("t1")))], vec![("id", text(Some("t2")))]]);
-    put(db, "members", vec![vec![("id", text(Some("m1"))), ("team", text(Some("t1"))), ("user", text(Some("alice")))]]);
-    let author = |id: &str, owner: &str, private: bool, team: Option<&str>| {
+    put(db, "teams", vec![vec![("id", id(Some("t1")))], vec![("id", id(Some("t2")))]]);
+    put(db, "members", vec![vec![("id", id(Some("m1"))), ("team", id(Some("t1"))), ("user", id(Some("alice")))]]);
+    let author = |key: &str, owner: &str, private: bool, team: Option<&str>| {
         vec![
-            ("id", text(Some(id))),
-            ("name", text(Some(&format!("name of {id}")))),
-            ("owner", text(Some(owner))),
+            ("id", id(Some(key))),
+            ("name", text(Some(&format!("name of {key}")))),
+            ("owner", id(Some(owner))),
             ("private", Scalar::Bool(private)),
-            ("secret", text(Some(&format!("secret of {id}")))),
-            ("team", text(team)),
+            ("secret", text(Some(&format!("secret of {key}")))),
+            ("team", id(team)),
         ]
     };
     put(
@@ -39,16 +40,16 @@ fn fixture(db: &Database) {
         "authors",
         vec![author("a1", "alice", false, Some("t1")), author("a2", "bob", true, Some("t2")), author("a3", "bob", false, None)],
     );
-    let note = |id: &str, title: &str, owner: &str, private: bool, author: Option<&str>, parent: Option<&str>| {
+    let note = |key: &str, title: &str, owner: &str, private: bool, author: Option<&str>, parent: Option<&str>| {
         vec![
-            ("id", text(Some(id))),
+            ("id", id(Some(key))),
             ("title", text(Some(title))),
-            ("owner", text(Some(owner))),
+            ("owner", id(Some(owner))),
             ("private", Scalar::Bool(private)),
-            ("secret", text(Some(&format!("secret of {id}")))),
-            ("author", text(author)),
-            ("parent", text(parent)),
-            ("secret_author", text(author)),
+            ("secret", text(Some(&format!("secret of {key}")))),
+            ("author", id(author)),
+            ("parent", id(parent)),
+            ("secret_author", id(author)),
         ]
     };
     // One call for each note: a parent is in the table before its children.
@@ -61,15 +62,15 @@ fn fixture(db: &Database) {
     ] {
         put(db, "notes", vec![row]);
     }
-    let comment = |id: &str, note: Option<&str>, private: bool, author: Option<&str>| {
+    let comment = |key: &str, note: Option<&str>, private: bool, author: Option<&str>| {
         vec![
-            ("id", text(Some(id))),
-            ("note", text(note)),
-            ("author", text(author)),
-            ("owner", text(Some("bob"))),
+            ("id", id(Some(key))),
+            ("note", id(note)),
+            ("author", id(author)),
+            ("owner", id(Some("bob"))),
             ("private", Scalar::Bool(private)),
-            ("body", text(Some(id))),
-            ("secret", text(Some(&format!("secret of {id}")))),
+            ("body", text(Some(key))),
+            ("secret", text(Some(&format!("secret of {key}")))),
         ]
     };
     put(
@@ -96,14 +97,14 @@ fn plan(paths: &[&str]) -> ExpandPlan {
 fn ids(rows: &[Row]) -> Vec<String> {
     rows.iter()
         .map(|row| match row.get("id") {
-            Some(Value::Text(id)) => id.clone(),
+            Some(Value::Text(id)) => name_of(id),
             other => panic!("a row without a text id: {other:?}"),
         })
         .collect()
 }
 
 fn row_ids(list: &[&str]) -> Vec<RowId> {
-    list.iter().map(|id| RowId::from(*id)).collect()
+    list.iter().map(|name| RowId::from(test_id(name).as_str())).collect()
 }
 
 /// The readable rows of `short` for `who`, as `Database::query` gives them, whose id is in `wanted`.
@@ -117,7 +118,7 @@ fn expand(db: &Database, who: &str, paths: &[&str], cap: usize) -> ExpandedSnaps
 }
 
 fn id_filter(id: &str) -> Expr {
-    serde_json::from_value(serde_json::json!({ "eq": [{ "field": "id" }, { "value": id }] })).unwrap()
+    ferrobase_data::condition_from_str(&serde_json::json!({ "id": { "_eq": test_id(id) } }).to_string()).unwrap()
 }
 
 #[test]
@@ -292,8 +293,8 @@ fn a_node_of_more_than_max_snapshot_rows_is_too_many_rows() {
     let notes = 11;
     let note = |index: usize| {
         vec![
-            ("id", Scalar::Text(format!("n{index:02}"))),
-            ("owner", text(Some("alice"))),
+            ("id", Scalar::Text(test_id(&format!("n{index:02}")))),
+            ("owner", id(Some("alice"))),
             ("private", Scalar::Bool(false)),
             ("author", Scalar::Null),
             ("parent", Scalar::Null),
@@ -302,9 +303,9 @@ fn a_node_of_more_than_max_snapshot_rows_is_too_many_rows() {
     put(&db, "notes", (0..notes).map(note).collect());
     let comment = |index: usize| {
         vec![
-            ("id", Scalar::Text(format!("c{index:05}"))),
-            ("note", Scalar::Text(format!("n{:02}", index % notes))),
-            ("owner", text(Some("alice"))),
+            ("id", Scalar::Text(test_id(&format!("c{index:05}")))),
+            ("note", Scalar::Text(test_id(&format!("n{:02}", index % notes)))),
+            ("owner", id(Some("alice"))),
             ("private", Scalar::Bool(false)),
         ]
     };
@@ -313,7 +314,7 @@ fn a_node_of_more_than_max_snapshot_rows_is_too_many_rows() {
     let refused = db.query_expanded(&user("alice"), &name("notes"), None, None, &plan(&["comments_via_note"]), MAX_BACK_RELATION_ROWS);
     assert_eq!(refused.unwrap_err(), QueryError::TooManyRows { limit: MAX_SNAPSHOT_ROWS });
     // The first 10 notes give exactly 10 000 rows: not refused.
-    let ten: Expr = serde_json::from_value(serde_json::json!({ "ne": [{ "field": "id" }, { "value": "n10" }] })).unwrap();
+    let ten = ferrobase_data::condition_from_str(&serde_json::json!({ "id": { "_neq": test_id("n10") } }).to_string()).unwrap();
     let answer =
         db.query_expanded(&user("alice"), &name("notes"), Some(&ten), None, &plan(&["comments_via_note"]), MAX_BACK_RELATION_ROWS).unwrap();
     assert_eq!(answer.nodes[0].rows.len(), MAX_SNAPSHOT_ROWS);
@@ -326,13 +327,13 @@ fn a_node_of_more_than_max_snapshot_rows_is_too_many_rows() {
 fn at_the_real_cap_1000_children_are_complete_and_1001_are_capped() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
-    let note = |id: &str| vec![("id", text(Some(id))), ("owner", text(Some("alice"))), ("private", Scalar::Bool(false))];
+    let note = |key: &str| vec![("id", id(Some(key))), ("owner", id(Some("alice"))), ("private", Scalar::Bool(false))];
     put(&db, "notes", vec![note("full"), note("over")]);
     let comment = |note: &str, index: usize| {
         vec![
-            ("id", Scalar::Text(format!("{note}{index:04}"))),
-            ("note", text(Some(note))),
-            ("owner", text(Some("alice"))),
+            ("id", Scalar::Text(test_id(&format!("{note}{index:04}")))),
+            ("note", id(Some(note))),
+            ("owner", id(Some("alice"))),
             ("private", Scalar::Bool(false)),
         ]
     };
@@ -357,19 +358,20 @@ fn query_children_refuses_more_than_max_snapshot_rows_or_max_expanded_bytes() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
     let notes = 11;
-    let note =
-        |index: usize| vec![("id", Scalar::Text(format!("n{index:02}"))), ("owner", text(Some("alice"))), ("private", Scalar::Bool(false))];
+    let note = |index: usize| {
+        vec![("id", Scalar::Text(test_id(&format!("n{index:02}")))), ("owner", id(Some("alice"))), ("private", Scalar::Bool(false))]
+    };
     put(&db, "notes", (0..notes).map(note).collect());
     let comment = |index: usize| {
         vec![
-            ("id", Scalar::Text(format!("c{index:05}"))),
-            ("note", Scalar::Text(format!("n{:02}", index % notes))),
-            ("owner", text(Some("alice"))),
+            ("id", Scalar::Text(test_id(&format!("c{index:05}")))),
+            ("note", Scalar::Text(test_id(&format!("n{:02}", index % notes)))),
+            ("owner", id(Some("alice"))),
             ("private", Scalar::Bool(false)),
         ]
     };
     put(&db, "comments", (0..notes * MAX_BACK_RELATION_ROWS).map(comment).collect());
-    let all: Vec<RowId> = (0..notes).map(|index| RowId::from(format!("n{index:02}").as_str())).collect();
+    let all: Vec<RowId> = (0..notes).map(|index| RowId::from(test_id(&format!("n{index:02}")).as_str())).collect();
     let refused = db.query_children(&user("alice"), &name("comments"), "note", &all, MAX_BACK_RELATION_ROWS).unwrap_err();
     assert_eq!(refused, QueryError::TooManyRows { limit: MAX_SNAPSHOT_ROWS });
     let ten = db.query_children(&user("alice"), &name("comments"), "note", &all[..10], MAX_BACK_RELATION_ROWS).unwrap();
@@ -382,9 +384,9 @@ fn query_children_refuses_more_than_max_snapshot_rows_or_max_expanded_bytes() {
     let children = MAX_EXPANDED_BYTES / (4 * 1_048_576) + 1;
     let large = |index: usize| {
         vec![
-            ("id", Scalar::Text(format!("c{index:02}"))),
-            ("note", text(Some("n00"))),
-            ("owner", text(Some("alice"))),
+            ("id", Scalar::Text(test_id(&format!("c{index:02}")))),
+            ("note", id(Some("n00"))),
+            ("owner", id(Some("alice"))),
             ("private", Scalar::Bool(false)),
             ("body", Scalar::Text(body.clone())),
         ]
@@ -405,24 +407,28 @@ fn a_root_of_max_snapshot_rows_with_distinct_links_reads_its_nodes_in_chunks() {
     let count = MAX_SNAPSHOT_ROWS;
     // Every 7th author is bob's and private: alice does not read it.
     let author = |index: usize| {
-        vec![("id", Scalar::Text(format!("a{index:05}"))), ("owner", text(Some("bob"))), ("private", Scalar::Bool(index.is_multiple_of(7)))]
+        vec![
+            ("id", Scalar::Text(test_id(&format!("a{index:05}")))),
+            ("owner", id(Some("bob"))),
+            ("private", Scalar::Bool(index.is_multiple_of(7))),
+        ]
     };
     put(&db, "authors", (0..count).map(author).collect());
     let note = |index: usize| {
         vec![
-            ("id", Scalar::Text(format!("n{index:05}"))),
-            ("owner", text(Some("alice"))),
+            ("id", Scalar::Text(test_id(&format!("n{index:05}")))),
+            ("owner", id(Some("alice"))),
             ("private", Scalar::Bool(false)),
-            ("author", Scalar::Text(format!("a{index:05}"))),
+            ("author", Scalar::Text(test_id(&format!("a{index:05}")))),
         ]
     };
     put(&db, "notes", (0..count).map(note).collect());
     // Every 3rd note has 2 comments; with a cap of 1 it is capped.
     let comment = |index: usize| {
         vec![
-            ("id", Scalar::Text(format!("c{index:05}"))),
-            ("note", Scalar::Text(format!("n{:05}", (index / 2) * 3))),
-            ("owner", text(Some("alice"))),
+            ("id", Scalar::Text(test_id(&format!("c{index:05}")))),
+            ("note", Scalar::Text(test_id(&format!("n{:05}", (index / 2) * 3)))),
+            ("owner", id(Some("alice"))),
             ("private", Scalar::Bool(false)),
         ]
     };
@@ -434,9 +440,9 @@ fn a_root_of_max_snapshot_rows_with_distinct_links_reads_its_nodes_in_chunks() {
     assert_eq!(ids(&answer.nodes[0].rows), authors);
     let first: Vec<String> = (0..comments).step_by(2).map(|index| format!("c{index:05}")).collect();
     assert_eq!(ids(&answer.nodes[1].rows), first);
-    let capped: Vec<RowId> = (0..count).step_by(3).map(|index| RowId::from(format!("n{index:05}").as_str())).collect();
+    let capped: Vec<RowId> = (0..count).step_by(3).map(|index| RowId::from(test_id(&format!("n{index:05}")).as_str())).collect();
     assert_eq!(answer.nodes[1].capped, capped);
-    let parents: Vec<RowId> = (0..count).map(|index| RowId::from(format!("n{index:05}").as_str())).collect();
+    let parents: Vec<RowId> = (0..count).map(|index| RowId::from(test_id(&format!("n{index:05}")).as_str())).collect();
     let children = db.query_children(&user("alice"), &name("comments"), "note", &parents, 1).unwrap();
     assert_eq!((children.rows, children.capped), (answer.nodes[1].rows.clone(), capped));
 }
@@ -451,15 +457,15 @@ fn the_byte_cap_of_an_expanded_answer_is_16_mib() {
 fn an_answer_of_more_than_max_expanded_bytes_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
-    put(&db, "notes", vec![vec![("id", text(Some("n1"))), ("owner", text(Some("alice"))), ("private", Scalar::Bool(false))]]);
+    put(&db, "notes", vec![vec![("id", id(Some("n1"))), ("owner", id(Some("alice"))), ("private", Scalar::Bool(false))]]);
     // Bodies of 4 KiB less than 4 MiB: `MAX_EXPANDED_BYTES / 4 MiB` children and the root fit in the cap, one more passes it.
     let body = "x".repeat(4 * 1_048_576 - 4096);
     let children = MAX_EXPANDED_BYTES / (4 * 1_048_576) + 1;
     let comment = |index: usize| {
         vec![
-            ("id", Scalar::Text(format!("c{index:02}"))),
-            ("note", text(Some("n1"))),
-            ("owner", text(Some("alice"))),
+            ("id", Scalar::Text(test_id(&format!("c{index:02}")))),
+            ("note", id(Some("n1"))),
+            ("owner", id(Some("alice"))),
             ("private", Scalar::Bool(false)),
             ("body", Scalar::Text(body.clone())),
         ]
@@ -474,8 +480,9 @@ fn an_answer_of_more_than_max_expanded_bytes_is_refused() {
     assert_eq!(fits.nodes[0].capped, row_ids(&["n1"]));
 }
 
-fn tv(value: &str) -> Value {
-    Value::Text(value.into())
+/// The id of a short name (`test_id`), as a value.
+fn tv(name: &str) -> Value {
+    Value::Text(test_id(name))
 }
 
 fn row(cells: &[(&str, Value)]) -> Row {
@@ -513,7 +520,7 @@ fn the_root_and_every_node_are_the_state_at_their_seq_while_a_writer_commits() {
                 let id = format!("a{k:05}");
                 let ops = vec![
                     Op::Insert { collection: name("authors"), row: author(&id) },
-                    Op::Update { collection: name("notes"), id: "w".into(), set: row(&[("author", tv(&id))]) },
+                    Op::Update { collection: name("notes"), id: test_id("w").as_str().into(), set: row(&[("author", tv(&id))]) },
                     Op::Insert {
                         collection: name("comments"),
                         row: row(&[

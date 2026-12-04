@@ -3045,25 +3045,25 @@ mod tests {
 
     /// `authors`, readable when public or own, with a field that only its owner reads; `comments`, with
     /// the same rules and an index on `note`; `loose`, with no index on `note`.
-    const EXPAND_SCHEMA: &str = r#"{"formatVersion":2,"collections":{
-        "notes":{"fields":{},"indexes":[],"rules":{"read":{"and":[]}}},
+    const EXPAND_SCHEMA: &str = r#"{"formatVersion":3,"collections":{
+        "notes":{"fields":{},"indexes":[],"rules":{"read":{}}},
         "authors":{"fields":{
             "owner":{"type":"text","required":true},
             "private":{"type":"bool","required":true},
-            "secret":{"type":"text","required":false,"read":{"eq":[{"field":"owner"},{"user":"id"}]}}},
+            "secret":{"type":"text","required":false,"read":{"owner":{"_eq":{"_user":"id"}}}}},
             "indexes":[],
-            "rules":{"read":{"or":[{"eq":[{"field":"private"},{"value":false}]},{"eq":[{"field":"owner"},{"user":"id"}]}]}}},
+            "rules":{"read":{"_or":[{"private":{"_eq":false}},{"owner":{"_eq":{"_user":"id"}}}]}}},
         "comments":{"fields":{
             "note":{"type":"relation","target":"notes","onDelete":"cascade","required":false},
             "owner":{"type":"text","required":true},
             "private":{"type":"bool","required":true},
-            "secret":{"type":"text","required":false,"read":{"eq":[{"field":"owner"},{"user":"id"}]}}},
+            "secret":{"type":"text","required":false,"read":{"owner":{"_eq":{"_user":"id"}}}}},
             "indexes":[{"fields":["note"],"unique":false}],
-            "rules":{"read":{"or":[{"eq":[{"field":"private"},{"value":false}]},{"eq":[{"field":"owner"},{"user":"id"}]}]}}},
+            "rules":{"read":{"_or":[{"private":{"_eq":false}},{"owner":{"_eq":{"_user":"id"}}}]}}},
         "loose":{"fields":{
             "note":{"type":"relation","target":"notes","onDelete":"cascade","required":false}},
             "indexes":[],
-            "rules":{"read":{"and":[]}}}}}"#;
+            "rules":{"read":{}}}}}"#;
 
     const EXPAND_DDL: &str = r#"CREATE TABLE "app_notes" ("id" TEXT PRIMARY KEY, "_version" INTEGER NOT NULL DEFAULT 1, "_seq" INTEGER NOT NULL DEFAULT 0) STRICT;
         CREATE TABLE "app_authors" ("id" TEXT PRIMARY KEY, "owner" TEXT NOT NULL, "private" INTEGER NOT NULL CHECK ("private" IN (0, 1)), "secret" TEXT,
@@ -3098,7 +3098,7 @@ mod tests {
             let definition = db.definition(&name).unwrap();
             db.condition(definition, &member(), &name, None, CheckedOrder::ID).unwrap()
         };
-        let keys = [RowId::from("a1"), RowId::from("a2"), RowId::from("a3")];
+        let keys = [crate::test_id("a1"), crate::test_id("a2"), crate::test_id("a3")].map(|id| RowId::from(id.as_str()));
         let keys: Vec<&RowId> = keys.iter().collect();
 
         let ids: Vec<Scalar> = keys.iter().map(|id| Scalar::Text(id.to_string())).collect();
@@ -3140,23 +3140,28 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let schema = Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), EXPAND_SCHEMA).unwrap();
         let db = Database::open(dir.path(), schema, Options::default()).unwrap();
+        let id = |name: &str| RowId::from(crate::test_id(name).as_str());
         db.with_writer(|conn| {
             conn.execute_batch(EXPAND_DDL)?;
-            conn.execute_batch(
-                r#"INSERT INTO "app_notes" ("id") VALUES ('n1'), ('n2');
-                INSERT INTO "app_comments" ("id", "note", "owner", "private") VALUES
-                    ('c1', 'n1', 'bob', 0), ('c5', 'n1', 'bob', 1), ('c7', 'n2', 'bob', 0);"#,
-            )
+            let mut note = conn.prepare(r#"INSERT INTO "app_notes" ("id") VALUES (?)"#)?;
+            for name in ["n1", "n2"] {
+                note.execute([crate::test_id(name)])?;
+            }
+            let mut comment = conn.prepare(r#"INSERT INTO "app_comments" ("id", "note", "owner", "private") VALUES (?, ?, ?, ?)"#)?;
+            for (name, parent, private) in [("c1", "n1", false), ("c5", "n1", true), ("c7", "n2", false)] {
+                comment.execute(rusqlite::params![crate::test_id(name), crate::test_id(parent), crate::test_id("bob"), private])?;
+            }
+            Ok::<_, rusqlite::Error>(())
         })
         .unwrap()
         .unwrap();
         let name = CollectionName::parse("app/comments").unwrap();
         let definition = db.definition(&name).unwrap();
         let condition = db.condition(definition, &member(), &name, None, CheckedOrder::ID).unwrap();
-        let (text, params) = child_after_statement(&condition, "note", &RowId::from("n1"), &RowId::from("c2"));
+        let (text, params) = child_after_statement(&condition, "note", &id("n1"), &id("c2"));
         assert!(text.starts_with(r#"SELECT 1 FROM "app_comments" AS r WHERE (("#), "{text}");
         assert!(text.ends_with(r#")) AND r."note" = ? AND r."id" COLLATE BINARY > ? LIMIT 1"#), "{text}");
-        assert!(params.ends_with(&[Scalar::Text("n1".into()), Scalar::Text("c2".into())]), "{params:?}");
+        assert!(params.ends_with(&[Scalar::Text(crate::test_id("n1")), Scalar::Text(crate::test_id("c2"))]), "{params:?}");
         let plan = db
             .with_reader(|conn| {
                 let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {text}")).map_err(storage)?;
@@ -3166,18 +3171,15 @@ mod tests {
             .unwrap();
         assert_eq!(plan, [r#"SEARCH r USING INDEX ix_app_comments:note (note=?)"#], "{plan:?}");
         // c5 is after c2 but private and bob's: alice may not read it. c7 is of another parent.
-        let after = |parent: &str, id: &str| db.has_child_after(&member(), &name, "note", &RowId::from(parent), &RowId::from(id)).unwrap();
+        let after = |parent: &str, child: &str| db.has_child_after(&member(), &name, "note", &id(parent), &id(child)).unwrap();
         assert!(!after("n1", "c2"));
         assert!(after("n1", "c0"));
         assert!(after("n2", "c6"));
         assert!(!after("n2", "c7"));
-        let bob = User { id: "bob".into(), role: "member".into() };
-        assert!(db.has_child_after(&bob, &name, "note", &RowId::from("n1"), &RowId::from("c2")).unwrap());
+        let bob = User { id: crate::test_id("bob").into(), role: "member".into() };
+        assert!(db.has_child_after(&bob, &name, "note", &id("n1"), &id("c2")).unwrap());
         let loose = CollectionName::parse("app/loose").unwrap();
-        assert!(matches!(
-            db.has_child_after(&member(), &loose, "note", &RowId::from("n1"), &RowId::from("c2")),
-            Err(QueryError::InvalidExpand(_))
-        ));
+        assert!(matches!(db.has_child_after(&member(), &loose, "note", &id("n1"), &id("c2")), Err(QueryError::InvalidExpand(_))));
     }
 
     /// The plans of the statements of a delta (`delta_statement` over the conditions that

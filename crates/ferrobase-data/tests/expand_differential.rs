@@ -36,7 +36,8 @@ use proptest::{
 mod expand_fixture;
 mod support;
 
-use expand_fixture::{name, open, put, text, user};
+use expand_fixture::{id, name, name_of, open, put, text, user};
+use ferrobase_data::test_id;
 
 /// The cap of the back nodes: small, so that parents with 0, 1, cap - 1, cap and cap + 1 readable
 /// children are common.
@@ -51,8 +52,8 @@ const OWNERS: [&str; 2] = ["alice", "bob"];
 
 const TEAMS: [&str; 3] = ["t1", "t2", "T"];
 
-/// Ids with case, a composed and a decomposed é, and a character above U+FFFF, so that id order is
-/// byte order.
+/// Names with case, a composed and a decomposed é, and a character above U+FFFF. A row's id is `test_id` of
+/// its name, and test ids sort as the bytes of their names do, so id order is byte order of the names.
 const AUTHOR_IDS: [&str; 6] = ["a", "B", "b", "é", "e\u{301}", "\u{1F600}"];
 
 const NOTE_IDS: [&str; 8] = ["n0", "N1", "n2", "é", "e\u{301}", "\u{1F600}", "z", "n9"];
@@ -173,13 +174,13 @@ struct Root {
 }
 
 fn root() -> impl Strategy<Value = Root> {
-    let json = |text: &str| -> Option<Expr> { Some(serde_json::from_str(text).unwrap()) };
+    let json = |text: &str| -> Option<Expr> { Some(ferrobase_data::condition_from_str(text).unwrap()) };
     let filter = proptest::sample::select(vec![
         None,
-        json(r#"{"ne": [{"field": "title"}, {"value": "a"}]}"#),
-        json(r#"{"eq": [{"field": "private"}, {"value": false}]}"#),
-        json(r#"{"eq": [{"field": "secret"}, {"value": null}]}"#),
-        json(r#"{"in": [{"field": "title"}, [{"value": "B"}, {"value": "é"}, {"value": null}]]}"#),
+        json(r#"{"title": {"_neq": "a"}}"#),
+        json(r#"{"private": {"_eq": false}}"#),
+        json(r#"{"secret": {"_is_null": true}}"#),
+        json(r#"{"title": {"_in": ["B", "é", null]}}"#),
     ]);
     let term = |field: &str, direction: Direction, nulls: Nulls| OrderTerm { field: field.into(), direction, nulls };
     let order = proptest::option::weighted(
@@ -219,14 +220,14 @@ fn store(db: &Database, data: &Data) {
     })
     .unwrap()
     .unwrap();
-    put(db, "teams", TEAMS.iter().map(|id| vec![("id", text(Some(id)))]).collect());
+    put(db, "teams", TEAMS.iter().map(|team| vec![("id", id(Some(team)))]).collect());
     let members = data.members.iter().enumerate();
     put(
         db,
         "members",
         members
             .map(|(index, (team, user))| {
-                vec![("id", Scalar::Text(format!("m{index}"))), ("team", text(Some(TEAMS[*team]))), ("user", text(Some(USERS[*user])))]
+                vec![("id", id(Some(&format!("m{index}")))), ("team", id(Some(TEAMS[*team]))), ("user", id(Some(USERS[*user])))]
             })
             .collect(),
     );
@@ -236,19 +237,18 @@ fn store(db: &Database, data: &Data) {
         "authors",
         authors
             .map(|(index, author)| {
-                let id = AUTHOR_IDS[index];
                 vec![
-                    ("id", text(Some(id))),
+                    ("id", id(Some(AUTHOR_IDS[index]))),
                     ("name", Scalar::Text(format!("name {index}"))),
-                    ("owner", text(Some(OWNERS[author.owner]))),
+                    ("owner", id(Some(OWNERS[author.owner]))),
                     ("private", Scalar::Bool(author.private)),
                     ("secret", Scalar::Text(format!("secret {index}"))),
-                    ("team", text(author.team.map(|team| TEAMS[team]))),
+                    ("team", id(author.team.map(|team| TEAMS[team]))),
                 ]
             })
             .collect(),
     );
-    let author_of = |link: Option<usize>| text(link.filter(|_| !data.authors.is_empty()).map(|link| AUTHOR_IDS[link % data.authors.len()]));
+    let author_of = |link: Option<usize>| id(link.filter(|_| !data.authors.is_empty()).map(|link| AUTHOR_IDS[link % data.authors.len()]));
     let notes = data.notes.iter().enumerate();
     // In index order: a parent is always an earlier note, so it is in the table first.
     put(
@@ -258,13 +258,13 @@ fn store(db: &Database, data: &Data) {
             .map(|(index, note)| {
                 let parent = note.parent.filter(|_| index > 0).map(|link| NOTE_IDS[link % index]);
                 vec![
-                    ("id", text(Some(NOTE_IDS[index]))),
+                    ("id", id(Some(NOTE_IDS[index]))),
                     ("title", text(note.title.map(|title| TITLES[title]))),
-                    ("owner", text(Some(OWNERS[note.owner]))),
+                    ("owner", id(Some(OWNERS[note.owner]))),
                     ("private", Scalar::Bool(note.private)),
                     ("secret", Scalar::Text(format!("secret {index}"))),
                     ("author", author_of(note.author)),
-                    ("parent", text(parent)),
+                    ("parent", id(parent)),
                 ]
             })
             .collect(),
@@ -277,10 +277,10 @@ fn store(db: &Database, data: &Data) {
             .map(|(index, comment)| {
                 let note = comment.note.filter(|_| !data.notes.is_empty()).map(|link| NOTE_IDS[link % data.notes.len()]);
                 vec![
-                    ("id", text(Some(data.comment_ids[index]))),
-                    ("note", text(note)),
+                    ("id", id(Some(data.comment_ids[index]))),
+                    ("note", id(note)),
                     ("author", author_of(comment.author)),
-                    ("owner", text(Some(OWNERS[comment.owner]))),
+                    ("owner", id(Some(OWNERS[comment.owner]))),
                     ("private", Scalar::Bool(comment.private)),
                     ("body", Scalar::Text(format!("body {index}"))),
                     ("secret", Scalar::Text(format!("secret {index}"))),
@@ -557,11 +557,11 @@ fn the_model_walks_the_plan_of_section_6_4() {
     let plan = expand_fixture::schema().expand_plan(&name("notes"), &["author.team".into(), "comments_via_note".into()]).unwrap();
     let root = db.query(&alice, &name("notes"), None).unwrap().rows;
     let nodes = model(&db, &alice, &root, &plan, CAP, &mut Seen::default());
-    let ids = |node: &NodeRows| node.rows.iter().map(|row| row_id(row).unwrap().to_string()).collect::<Vec<_>>();
+    let ids = |node: &NodeRows| node.rows.iter().map(|row| name_of(row_id(row).unwrap())).collect::<Vec<_>>();
     // n0's author "a" is alice's; N1's "B" is bob's and private. "a" is in team t1, where alice is a member.
     assert_eq!(ids(&nodes[0]), ["a"]);
     // n0 has the comments c00 (private, bob's) and c01 to c04: alice reads 4, the cap keeps 3.
     assert_eq!(ids(&nodes[1]), ["c01", "c02", "c03"]);
-    assert_eq!(nodes[1].capped, vec![RowId::from("n0")]);
+    assert_eq!(nodes[1].capped, vec![RowId::from(test_id("n0").as_str())]);
     assert_eq!(ids(&nodes[2]), ["t1"]);
 }
