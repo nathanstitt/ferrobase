@@ -214,7 +214,7 @@ function normalized(log: readonly { direction: string; held: { socket: number; f
     const rank = new Map([...numbers].sort((a, b) => a - b).map((value, index): [number, number] => [value, index]))
     const form = (value: unknown, key: string): unknown => {
         if ((key === 'seq' || key === 'since') && typeof value === 'number') return `#${rank.get(value)}`
-        if (typeof value === 'string') return value === tag ? 'TAG' : nameOf(value).replace(tag, '')
+        if (typeof value === 'string') return value === tag ? 'TAG' : value.replace(/0[0-9A-F]{25}/g, (id) => nameOf(id).replace(tag, ''))
         if (Array.isArray(value)) return value.map((item) => form(item, ''))
         if (typeof value === 'object' && value !== null) {
             return Object.fromEntries(Object.entries(value).filter(([inner]) => !RUN_FIELDS.has(inner)).map(([inner, item]) => [inner, form(item, inner)]))
@@ -254,7 +254,8 @@ describe('key subscriptions: the property against the real server', () => {
         const id = (name: string) => testId(`${tag}${name}`)
 
         // Alice's connection, through the gate; the jitter of a back-off is 1, and the keepalive never runs.
-        const gate = new FrameGate()
+        // Alice's writes wait in the gate until `quiet` sends them, one at a time (see `FrameGate.flushUplink`).
+        const gate = new FrameGate({ holdWrites: true })
         const trace = (text: string) => {
             if (DEBUG) process.stderr.write(`[${tag}]     ${text}\n`)
         }
@@ -415,8 +416,7 @@ describe('key subscriptions: the property against the real server', () => {
         // order in which the gate releases them, and not on the scheduling of the server.
         async function write(ops: WriteOp[], what: string) {
             steps.push(what)
-            await macrotask()
-            await gate.drain(PEOPLE, { run: { _eq: BARRIER } })
+            await quiet()
             const before = writerGate.delivered.length
             try {
                 await writer.write(ops)
@@ -560,11 +560,12 @@ describe('key subscriptions: the property against the real server', () => {
         async function quiet() {
             for (;;) {
                 await macrotask()
+                await gate.flushUplink()
                 const mark = gate.sent.length
                 await drainAlice()
                 await commitsOfWrites()
                 await macrotask()
-                if (gate.sent.length === mark) {
+                if (gate.sent.length === mark && gate.uplinkCount() === 0) {
                     return
                 }
             }
@@ -581,7 +582,7 @@ describe('key subscriptions: the property against the real server', () => {
             for (;;) {
                 await macrotask()
                 trace(`settle ${label}: seen ${seen()}, last ${last()}, held ${gate.held().length}, pending ${pending.size}, mounted ${[...mounted.entries()].map(([name, entry]) => `${name}${entry.settled ? '' : ' (loading)'}`).join(', ')}`)
-                if (gate.held().length > 0) {
+                if (gate.held().length > 0 || gate.uplinkCount() > 0) {
                     await quiet()
                     release(gate.held().length)
                     stalls = 0
@@ -937,6 +938,8 @@ describe('key subscriptions: the property against the real server', () => {
         steps.push(`mount ${[...mounted.keys()].join(', ')}`)
         for (let step = 0; step < STEPS; step += 1) {
             const roll = pick()
+            // Every decision of the step (what to drop, the frames held at an unmount) reads a complete held list.
+            await quiet()
             if (step === restartAt) {
                 steps.push('the server restarts')
                 forgetSession = true
@@ -1205,12 +1208,13 @@ describe('key subscriptions: the property against the real server', () => {
     })
 
     // One seed gives one history: two runs of a seed (with ids of their own) send and get the same frames in the same
-    // order and run the oracle at the same settled points. Seeds 1 and 13 restart the server; 494 failed once in an
-    // earlier version of this test (task-10-report.md, fix round 1).
+    // order and run the oracle at the same settled points. Seeds 1 and 13 restart the server; 15, 31, 69, 87 and 96 gave
+    // two histories before Alice's writes went one at a time (`holdWrites`) and each step began with `quiet`; 494
+    // failed once in an earlier version of this test (task-10-report.md, fix round 1).
     it(
         'one seed gives one history: two runs of a seed have the same steps, the same frames in the same order and the same number of settled checks',
         async () => {
-            for (const seed of [1, 2, 3, 13, 494]) {
+            for (const seed of [1, 2, 3, 13, 15, 31, 69, 87, 96, 494]) {
                 const first = await run(seed, 'no change prefetch', null, 'D')
                 const second = await run(seed, 'no change prefetch', null, 'E')
                 expect(first.failures).toEqual([])

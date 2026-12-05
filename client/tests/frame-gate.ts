@@ -21,6 +21,11 @@ export interface FrameGateOptions {
      * example `pong`). Else they wait as every other frame does, so that the order of a socket never changes.
      */
     pass?: FrameMatch
+    /**
+     * The client's `write` frames, and every frame that the client sends after one on the same socket, wait in the
+     * gate (as on a slow uplink: the order of the socket stays) until `flushUplink`. See `flushUplink`.
+     */
+    holdWrites?: boolean
 }
 
 // A test that waits: `check` runs after each held frame, and its result (when not undefined) resolves the wait.
@@ -76,7 +81,7 @@ export class FrameGate {
     // The waits of `drain`: the id of the barrier `sub`, its socket, and the wait.
     private readonly drains = new Map<string, { socket: GatedSocket; resolve: (answered: boolean) => void }>()
     private drainCount = 0
-    // Waits that run at the next frame that the client sends and at the next close of the server.
+    // Waits that run at the next frame that the client sends, the next frame that comes, and the next close.
     private changeWaiters: (() => void)[] = []
     private readonly options: FrameGateOptions
 
@@ -156,7 +161,8 @@ export class FrameGate {
      * sends a barrier `sub` (of `collection` with `where`, a filter that matches no row) on that socket, out of the
      * client's sight, and waits for its answer. The server handles the frames of a connection in order, so the answer
      * comes after the answers of every earlier frame, and nothing that the client sent waits in the server. The answer
-     * and the barrier's `unsub` never reach the client or the logs. Resolves with false, at once, when the socket is
+     * and the barrier's `unsub` never reach the client or the logs. Frames that wait in the gate (`holdWrites`) are not
+     * sent yet: `flushUplink` sends them. Resolves with false, at once, when the socket is
      * dropped or closed by the server (no connection holds anything), or when the server closes it during the wait.
      */
     async drain(collection: string, where: unknown): Promise<boolean> {
@@ -180,6 +186,81 @@ export class FrameGate {
             socket.sendRaw(JSON.stringify({ t: 'unsub', id }))
         }
         return done
+    }
+
+    /** The frames of the client that wait in the gate (`holdWrites`). */
+    uplinkCount(): number {
+        return this.sockets.at(-1)?.uplink.length ?? 0
+    }
+
+    /**
+     * Sends the frames of the client that wait (`holdWrites`) on the current socket, in order. After each `write` it
+     * waits until the server's `writeResult` for it came to the gate and, for a write that the server committed after
+     * this socket's `ready`, the `commit` of that commit, before it sends the next frame. So the server handles each
+     * write with no other frame of the client in flight, and only the hub's frames of the commit (each `change` and the
+     * `commit`) can come before or after the `writeResult`: the server gives them to the connection at a time of its
+     * own. The gate puts the `writeResult` right after that `commit` (an order that the server also gives), so that
+     * the order of the frames does not depend on that timing. On a socket that closes, the frames that wait are lost,
+     * as on a network that fails.
+     */
+    async flushUplink(): Promise<void> {
+        const socket = this.sockets.at(-1)
+        if (socket === undefined) {
+            return
+        }
+        while (socket.uplink.length > 0 && this.alive(socket)) {
+            const text = socket.uplink.shift() as string
+            socket.sendRaw(text)
+            const frame = parse(text)
+            if (frame.t !== 'write') {
+                continue
+            }
+            const arrived = () => [...this.delivered, ...this.held()].filter((held) => held.socket === socket.index)
+            const resultOf = () => arrived().find((held) => held.frame.t === 'writeResult' && held.frame.id === frame.id)
+            await this.until(() => resultOf() !== undefined || !this.alive(socket))
+            const result = resultOf()
+            const readySeq = Math.max(0, ...arrived().filter((held) => held.frame.t === 'ready').map((held) => Number(held.frame.seq)))
+            if (result === undefined || typeof result.frame.seq !== 'number' || result.frame.seq <= readySeq) {
+                continue
+            }
+            const seq = result.frame.seq
+            const commitOf = () => this.queue.findIndex((entry) => entry.socket === socket && entry.held.frame.t === 'commit' && entry.held.frame.seq === seq)
+            await this.until(() => commitOf() >= 0 || arrived().some((held) => held.frame.t === 'commit' && held.frame.seq === seq) || !this.alive(socket))
+            const at = this.queue.findIndex((entry) => entry.held === result)
+            if (at >= 0 && commitOf() >= 0) {
+                const [entry] = this.queue.splice(at, 1)
+                if (entry) {
+                    this.queue.splice(commitOf() + 1, 0, entry)
+                }
+            }
+        }
+        if (!this.alive(socket)) {
+            socket.uplink.length = 0
+        }
+    }
+
+    /** Called by a socket for each frame that the client sends: true when it waits in the gate (`holdWrites`). */
+    holdsUplink(socket: GatedSocket, data: unknown): boolean {
+        if (this.options.holdWrites !== true || typeof data !== 'string') {
+            return false
+        }
+        if (socket.uplink.length > 0 || parse(data).t === 'write') {
+            socket.uplink.push(data)
+            return true
+        }
+        return false
+    }
+
+    private alive(socket: GatedSocket): boolean {
+        return !socket.dropped && !socket.serverClosed
+    }
+
+    // Waits until `check` is true; it runs again at each frame that the client sends, each frame that comes, and each
+    // close.
+    private async until(check: () => boolean): Promise<void> {
+        while (!check()) {
+            await new Promise<void>((resolve) => this.changeWaiters.push(resolve))
+        }
     }
 
     /**
@@ -231,6 +312,7 @@ export class FrameGate {
             }
         }
         socket.dropped = true
+        socket.uplink.length = 0
         this.changed()
         const held: HeldFrame = { socket: socket.index, frame: { t: 'close', code: 1006, reason: '' } }
         this.give(held)
@@ -330,6 +412,7 @@ export class FrameGate {
 
     private hold(entry: { held: HeldFrame; socket: GatedSocket; close?: CloseEvent }) {
         this.queue.push(entry)
+        this.changed()
         for (const waiter of [...this.waiters]) {
             const found = waiter.check()
             if (found) {
@@ -373,6 +456,8 @@ class GatedSocket extends WebSocket {
     opened = false
     // The `error` event of the real socket: the client gets it with the close.
     errorEvent: Event | null = null
+    // The frames of the client that wait in the gate (`holdWrites`), in order.
+    readonly uplink: string[] = []
     private readonly gate: FrameGate
     // The client's listeners of the events that the gate holds.
     private readonly clientListeners: { type: 'message' | 'close' | 'error'; listener: Listener; once: boolean }[] = []
@@ -402,7 +487,9 @@ class GatedSocket extends WebSocket {
 
     override send(data: Parameters<WebSocket['send']>[0]): void {
         this.gate.record(this, data)
-        super.send(data)
+        if (!this.gate.holdsUplink(this, data)) {
+            super.send(data)
+        }
     }
 
     /** Sends a frame of the gate itself: the gate does not record it in `sent`. */
