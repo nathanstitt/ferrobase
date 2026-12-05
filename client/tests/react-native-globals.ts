@@ -6,6 +6,11 @@
 //   installed before it had its own: no `AbortSignal.any`, no `AbortSignal.timeout`, no `reason`, no `throwIfAborted`.
 //   (React Native 0.88 has its own AbortSignal with `any` and `timeout`; the older polyfill is the lower bound.)
 // - No `reportError` and no `structuredClone`: React Native has neither.
+//
+// Not covered: the other globals stay those of Node. The client tests run on Node's `WebSocket` (React Native has its
+// own), Node's `crypto.getRandomValues` (React Native needs a polyfill such as react-native-get-random-values),
+// `TextEncoder`, `queueMicrotask`, `setImmediate` and Node's timers. This run shows only that the client needs no
+// `AbortSignal.any`, `AbortSignal.timeout`, `reason`, `throwIfAborted`, `reportError` or `structuredClone`.
 import { AbortController as PolyfillController, AbortSignal as PolyfillSignal } from 'abort-controller'
 
 Object.defineProperty(globalThis, 'AbortController', { value: PolyfillController, configurable: true, writable: true })
