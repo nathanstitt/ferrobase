@@ -28,7 +28,7 @@ import { type Connection, connect, createFerrobaseCollection, type FerrobaseErro
 import { SubsetRows } from '../src/subset-rows.ts'
 import { type FakeSocket, fakeSockets, LIMITS, ready } from './fake-socket.ts'
 import schema from './fixtures/expand/schema.ts'
-import { nameOf, testId, waitFor } from './helpers.ts'
+import { nameOf, testId, untilChanged } from './helpers.ts'
 
 interface Note {
     id: string
@@ -143,6 +143,8 @@ function recordingCollection<R extends { id: string }>(id: string, rows: readonl
     const events: string[] = []
     const options: LoadSubsetOptions[] = []
     const held: Held[] = []
+    // The waits of `heldCount`: each resolves when `held` has its count.
+    const heldWaiters = new Set<{ count: number; resolve: () => void }>()
     const pending = new Set<Promise<void>>()
     // The loads that wait for the test (`hold`).
     const waiting = new Set<Promise<void>>()
@@ -191,6 +193,12 @@ function recordingCollection<R extends { id: string }>(id: string, rows: readonl
                                     },
                                     reject,
                                 })
+                                for (const waiter of [...heldWaiters]) {
+                                    if (held.length >= waiter.count) {
+                                        heldWaiters.delete(waiter)
+                                        waiter.resolve()
+                                    }
+                                }
                             })
                             waiting.add(done)
                         } else {
@@ -220,6 +228,9 @@ function recordingCollection<R extends { id: string }>(id: string, rows: readonl
         events,
         options,
         held,
+        /** Resolves when `count` loads are held: at once, or at the load that makes the count. */
+        heldCount: (count: number) =>
+            held.length >= count ? Promise.resolve() : new Promise<void>((resolve) => heldWaiters.add({ count, resolve })),
         table,
         syncCalls: () => syncCalls,
         setAnswer(next: Settings['answer']) {
@@ -734,7 +745,7 @@ describe('item 9: the paths on which rc.1.6 ends a load, and if unloadSubset run
         const authorSource = recordingCollection('k9-unmount-authors', AUTHORS, { answer: 'hold' })
         const view = joinOf(noteSource, authorSource)
         const { subscription } = watched(view)
-        await waitFor(() => authorSource.held.length === 1, 'the lazy load')
+        await authorSource.heldCount(1)
         subscription.unsubscribe()
         await view.cleanup()
         authorSource.events.push(`after cleanup: ${authorSource.collection.size} authors in the store`)
@@ -838,12 +849,12 @@ describe('item 9: the paths on which rc.1.6 ends a load, and if unloadSubset run
         const authorSource = recordingCollection('k9-truncate-authors', AUTHORS, { answer: 'hold' })
         const view = joinOf(noteSource, authorSource)
         const { subscription } = watched(view)
-        await waitFor(() => authorSource.held.length === 1, 'the lazy load')
+        await authorSource.heldCount(1)
         const { begin, truncate, commit } = authorSource.handles()
         begin()
         truncate()
         await commit()
-        await waitFor(() => authorSource.held.length === 2, 'the load after the truncate')
+        await authorSource.heldCount(2)
         await authorSource.held[1]?.release()
         await authorSource.idle()
         authorSource.events.push(`shown: ${view.toArray.map((row) => `${nameOf(row.id)}:${row.name ?? '-'}`).sort().join(' ')}`)
@@ -930,9 +941,9 @@ describe('item 9: the paths on which rc.1.6 ends a load, and if unloadSubset run
         const authorSource = recordingCollection('k9-reloadwait-authors', AUTHORS, { answer: 'hold' })
         const view = joinOf(noteSource, authorSource)
         const { subscription } = watched(view)
-        await waitFor(() => authorSource.held.length === 1, 'the lazy load')
+        await authorSource.heldCount(1)
         const reloaded = authorSource.collection.reload()
-        await waitFor(() => authorSource.held.length === 2, 'the load of the new run')
+        await authorSource.heldCount(2)
         await authorSource.held[1]?.release()
         await reloaded
         await authorSource.held[0]?.release()
@@ -1188,24 +1199,25 @@ describe('today\'s adapter on a fake socket', () => {
         socket().receive(ready())
         const authors = createFerrobaseCollection({ connection, package: 'expand', collection: schema.authors })
         const subs = () => socket().frames().filter((frame) => frame.t === 'sub') as unknown as SubFrame[]
+        /** The next `sub` that the client sends after the frames that it sent so far. */
+        const nextSub = () => socket().sentFrame((frame) => frame.t === 'sub', socket().sent.length) as unknown as Promise<SubFrame>
         const sent = () => socket().frames().map((frame) => `${frame.t} ${frame.id ?? ''}`.trim())
         // Every change of the store, in order.
         const log: string[] = []
         authors.subscribeChanges((changes) => {
             for (const change of changes) log.push(`store ${change.type} ${nameOf(String(change.key))}`)
         })
-        return { connection, socket, authors, subs, sent, reported, log }
+        return { connection, socket, authors, subs, nextSub, sent, reported, log }
     }
 
     type Setup = ReturnType<typeof setup>
 
     /** A live query of every author; it answers its `sub` with `rows` and returns the query and its sub. */
     async function allAuthors(s: Setup, rows: Row[], seq = 1, gcTime?: number) {
-        const before = s.subs().length
+        const subSent = s.nextSub()
         const query = createLiveQueryCollection({ query: (q) => q.from({ author: s.authors }), ...(gcTime === undefined ? {} : { gcTime }) })
         const loaded = query.preload()
-        await waitFor(() => s.subs().length > before, 'the sub of the live query')
-        const sub = s.subs().at(-1) as SubFrame
+        const sub = await subSent
         s.socket().receive({ t: 'snapshot', sub: sub.id, rows, seq })
         await loaded
         return { query, sub }
@@ -1219,7 +1231,7 @@ describe('today\'s adapter on a fake socket', () => {
         // Frames apply in order: when the insert of a2 is in the store, the update of a1 was applied before it.
         s.socket().receive({ t: 'change', sub: sub.id, seq: 3, event: 'insert', row: authorRow('a2', 1, 'Bob v1') })
         s.socket().receive({ t: 'commit', seq: 3 })
-        await waitFor(() => storeOf(s.authors).length === 2, 'the insert of a2 applied')
+        await untilChanged([s.authors], () => storeOf(s.authors).length === 2)
         expect(storeOf(s.authors)).toEqual(['a1:Ann v3:v3', 'a2:Bob v1:v1'])
         expect(s.reported).toEqual([])
         await query.cleanup()
@@ -1228,11 +1240,10 @@ describe('today\'s adapter on a fake socket', () => {
     it('item 4, the version rule: a second snapshot with a lower _version does not replace the stored row', async () => {
         const s = setup()
         const first = await allAuthors(s, [authorRow('a1', 3, 'Ann v3')])
-        const before = s.subs().length
+        const subSent = s.nextSub()
         const other = createLiveQueryCollection((q) => q.from({ author: s.authors }).where(({ author }) => eq(author.id, testId('a1'))))
         const loaded = other.preload()
-        await waitFor(() => s.subs().length > before, 'the second sub')
-        s.socket().receive({ t: 'snapshot', sub: (s.subs().at(-1) as SubFrame).id, rows: [authorRow('a1', 1, 'Ann v1')], seq: 1 })
+        s.socket().receive({ t: 'snapshot', sub: (await subSent).id, rows: [authorRow('a1', 1, 'Ann v1')], seq: 1 })
         await loaded
         expect(storeOf(s.authors)).toEqual(['a1:Ann v3:v3'])
         await other.cleanup()
@@ -1296,9 +1307,11 @@ describe('today\'s adapter on a fake socket', () => {
         const s = setup()
         const first = await allAuthors(s, [authorRow('a1', 1)], 1, 1)
         await first.query.cleanup()
+        const subSent = s.nextSub()
         const second = createLiveQueryCollection({ query: (q) => q.from({ author: s.authors }), gcTime: 1 })
         const { log } = watched(second)
-        await waitFor(() => s.subs().length === 2, 'the sub of the remount')
+        await subSent
+        expect(s.subs().length).toBe(2)
         log.push(`before the snapshot: ${second.size} rows`)
         s.socket().receive({ t: 'snapshot', sub: (s.subs().at(-1) as SubFrame).id, rows: [authorRow('a1', 1)], seq: 1 })
         await second.preload()
@@ -1327,8 +1340,10 @@ describe('today\'s adapter on a fake socket', () => {
         const s = setup()
         const { query, sub } = await allAuthors(s, [authorRow('a1', 1)])
         const watch = query.subscribeChanges(() => {})
+        const subSent = s.nextSub()
         const reloaded = s.authors.reload()
-        await waitFor(() => s.subs().length === 2, 'the sub of the new run')
+        await subSent
+        expect(s.subs().length).toBe(2)
         const steps: string[] = [`after reload(): sent ${s.sent().filter((frame) => !frame.startsWith('hello')).join(', ').replaceAll(sub.id, 'first').replaceAll((s.subs().at(-1) as SubFrame).id, 'second')}`]
         s.socket().receive({ t: 'snapshot', sub: (s.subs().at(-1) as SubFrame).id, rows: [authorRow('a1', 2, 'Ann v2')], seq: 2 })
         const outcome = await reloaded.then(
@@ -1361,15 +1376,14 @@ describe('today\'s adapter on a fake socket', () => {
         const s = setup()
         const { query, sub } = await allAuthors(s, [])
         const tx = s.authors.insert({ id: testId('a9'), name: 'Ida', user: null })
-        await waitFor(() => s.socket().frames().some((frame) => frame.t === 'write'), 'the write frame')
-        const write = s.socket().frames().find((frame) => frame.t === 'write') as { id: string }
+        const write = (await s.socket().sentFrame((frame) => frame.t === 'write')) as { id: string }
         s.socket().receive({ t: 'writeResult', id: write.id, ok: true, seq: 2 })
         s.socket().receive({ t: 'commit', seq: 2 })
         await tx.when('settled')
         s.log.push(`settled: ${s.authors.size} rows`)
         s.socket().receive({ t: 'change', sub: sub.id, seq: 3, event: 'insert', row: { id: testId('a9'), name: 'Ida', user: null, _version: 1 } })
         s.socket().receive({ t: 'commit', seq: 3 })
-        await waitFor(() => s.authors.size === 1, 'the row of the change')
+        await untilChanged([s.authors], () => s.authors.size === 1)
         expect(s.log).toMatchInlineSnapshot(`
           [
             "store insert a9",

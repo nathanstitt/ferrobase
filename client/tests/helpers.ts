@@ -50,3 +50,31 @@ export function keyLoadOf(where: unknown): { field: string; values: readonly unk
     }
     return { field: String(ref.path.at(-1)), values: list.value }
 }
+
+/** A collection whose changes can be watched (a TanStack DB collection or a live query). */
+interface Changing {
+    subscribeChanges(callback: () => void, options: { includeInitialState: boolean }): { unsubscribe(): void }
+}
+
+/** Resolves when `check` is true: at once, or at the change of one of `collections` after which it is true. */
+export function untilChanged(collections: readonly Changing[], check: () => boolean): Promise<void> {
+    if (check()) {
+        return Promise.resolve()
+    }
+    return new Promise((resolve) => {
+        const subscriptions: { unsubscribe(): void }[] = []
+        const done = () => {
+            if (!check()) {
+                return
+            }
+            for (const subscription of subscriptions.splice(0)) {
+                subscription.unsubscribe()
+            }
+            resolve()
+        }
+        for (const collection of collections) {
+            // With the initial state, so that the subscription has seen each row and gets its delete.
+            subscriptions.push(collection.subscribeChanges(done, { includeInitialState: true }))
+        }
+    })
+}
