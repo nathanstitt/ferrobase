@@ -32,8 +32,10 @@ function useAuthor(settle: (transaction: Settleable) => Promise<void>) {
         }
         return settle(authorsCollection.insert({ id: userId, name, user: userId }))
     }
+    // Deleting the author row takes the name off every note that showed it: the server sets their `author` to null.
+    const deleteName = () => settle(authorsCollection.delete(userId))
 
-    return { isReady, hasAuthor, name, setName, saveName }
+    return { isReady, hasAuthor, name, setName, saveName, deleteName }
 }
 
 function useNotes() {
@@ -46,9 +48,10 @@ function useNotes() {
     const settle = useMemo(() => createSettle(setError), [])
     const author = useAuthor(settle)
 
-    // The view asks the server for the author of each note with the notes (`expand`), so the join's loads of
-    // `authorsCollection` are answered from the store: no subscription of its own. A `left` join keeps a note with no
-    // author; an `inner` join could load every author row.
+    // The view asks the server for the author of each note with the notes (`expand`, a prefetch). The client keeps the
+    // author rows live through a key subscription of `authorsCollection` (the `author` values of the notes), and the
+    // join's loads of `authorsCollection` go to the same key subscription: no subscription of their own. A `left` join
+    // keeps a note with no author; an `inner` join could load every author row.
     const { data: notes, isReady } = useLiveQuery((query) =>
         query
             .from({ note: notesCollection.fetchRelations('author') })
@@ -188,13 +191,15 @@ function DeleteButton({ isVisible, id, onPress }: DeleteButtonProps) {
 
 interface AuthorFormProps {
     isVisible: boolean
+    hasAuthor: boolean
     name: string
     onChangeName: (name: string) => void
     onSave: () => void
+    onDelete: () => void
 }
 
-// "Your name": saves the user's author row (an insert the first time, then an update).
-function AuthorForm({ isVisible, name, onChangeName, onSave }: AuthorFormProps) {
+// "Your name": saves the user's author row (an insert the first time, then an update), or deletes it.
+function AuthorForm({ isVisible, hasAuthor, name, onChangeName, onSave, onDelete }: AuthorFormProps) {
     if (!isVisible) return null
     return (
         <View style={styles.form}>
@@ -202,7 +207,22 @@ function AuthorForm({ isVisible, name, onChangeName, onSave }: AuthorFormProps) 
             <Pressable style={styles.button} onPress={onSave} testID="author-save">
                 <Text>Save name</Text>
             </Pressable>
+            <DeleteNameButton isVisible={hasAuthor} onPress={onDelete} />
         </View>
+    )
+}
+
+interface DeleteNameButtonProps {
+    isVisible: boolean
+    onPress: () => void
+}
+
+function DeleteNameButton({ isVisible, onPress }: DeleteNameButtonProps) {
+    if (!isVisible) return null
+    return (
+        <Pressable style={styles.button} onPress={onPress} testID="author-delete">
+            <Text>Delete name</Text>
+        </Pressable>
     )
 }
 
@@ -318,7 +338,14 @@ export default function NotesScreen() {
     return (
         <View style={styles.screen}>
             <Text style={styles.heading}>Notes</Text>
-            <AuthorForm isVisible={author.isReady} name={author.name} onChangeName={author.setName} onSave={author.saveName} />
+            <AuthorForm
+                isVisible={author.isReady}
+                hasAuthor={author.hasAuthor}
+                name={author.name}
+                onChangeName={author.setName}
+                onSave={author.saveName}
+                onDelete={author.deleteName}
+            />
             <View style={styles.form}>
                 <TextInput style={styles.input} value={title} onChangeText={setTitle} placeholder="Title" testID="note-title-input" />
                 <Text>Private</Text>

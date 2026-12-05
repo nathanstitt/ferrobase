@@ -23,9 +23,10 @@ const wsUrl = `${scheme}://${location?.host ?? '127.0.0.1:4200'}/ws`
 
 export const connection = connect({ url: wsUrl, userId })
 
-// Each collection is registered with the connection, so that a subscription with `expand` can file the related rows
-// into it. The page reads the notes through `notesCollection.fetchRelations('author')`: the server sends the author row
-// of each note with the notes, and the join on `authorsCollection` reads it from the store.
+// Each collection is registered with the connection, so that the client can put related rows into it and keep them
+// live. The page reads the notes through `notesCollection.fetchRelations('author')`: the server sends the author row of
+// each note with the notes (a prefetch), and the client keeps the author rows live through one key subscription of
+// `notes/authors` (the ids that the notes point to). The join on `authorsCollection` reads the rows from the store.
 export const notesCollection = createFerrobaseCollection({ connection, package: 'notes', collection: schema.notes })
 export const authorsCollection = createFerrobaseCollection({ connection, package: 'notes', collection: schema.authors })
 
