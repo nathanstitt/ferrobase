@@ -103,8 +103,8 @@ export interface KeyHandlers {
     onKeysError(error: FerrobaseError, values: string[]): void
     /**
      * A new socket is ready (also the first one, when the key subscription was made before it); it runs before the
-     * connection sends the subscription again. `resumed`: the `ready`
-     * had `resumed: true`. The caller calls `ledger.reset()`, then returns `ledger.flush().add`: every value that
+     * connection sends the subscription again. `resumed`: the `ready` had `resumed: true`. When it throws, the key
+     * subscription ends (`onError` with `handler_failed`). The caller calls `ledger.reset()`, then returns `ledger.flush().add`: every value that
      * it needs now. The connection then sends `sub` with the values that were live on the old socket and the
      * subscription's `since` (resumed), or with every value and no `since` (not resumed), and `keys` for the rest.
      * The prefetch numbers (`since`) that the caller got before a ready that is not resumed are of another
@@ -124,11 +124,13 @@ export interface KeyHandlers {
  */
 export interface KeySubscription {
     /**
-     * Changes the set: `change` is the result of the caller's `ledger.flush()`. The changes of one tick (one
-     * microtask turn) go out together: one `keys` frame for each chunk of {@link KEY_ADD_CHUNK} added values, with
-     * the removed values in the first frame. `since` gives, for an added value, the `seq` of the frame that
-     * prefetched it: values with the same `since` share a frame. The connection sends a `since` only when the socket
-     * is resumed or the number came from a frame of the current socket.
+     * Changes the set: `change` is the result of the caller's `ledger.flush()`. A removed value leaves the set at
+     * once: no frame that is written after this call adds it. The changes of one tick (one microtask turn) go out
+     * together: one `keys` frame for each chunk of {@link KEY_ADD_CHUNK} added values, and each frame removes up to
+     * {@link KEY_ADD_CHUNK} values. A value that is removed and added again while the server may still hold it goes
+     * in the `remove` and the `add` of one frame, so that it gets a new answer. `since` gives, for an added value,
+     * the `seq` of the frame that prefetched it: values with the same `since` share a frame. The connection sends a
+     * `since` only when the socket is resumed or the number came from a frame of the current socket.
      */
     change(change: KeyChange, since?: (value: string) => number | undefined): void
     /** Ends the key subscription: the server's subscriptions end (`unsub`), and no frame of it is sent any more. */
