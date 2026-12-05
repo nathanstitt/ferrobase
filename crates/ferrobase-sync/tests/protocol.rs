@@ -61,10 +61,10 @@ async fn subscribe(client: &mut Client, id: &str, filter: Value) -> Value {
 async fn a_message_before_hello_gets_not_ready() {
     let server = serve().await;
     let mut client = Client::connect_raw(server.port).await;
-    client.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes"})).await;
+    client.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null})).await;
     let error = client.next().await;
     assert_eq!((error["t"].as_str(), error["code"].as_str()), (Some("error"), Some("not_ready")), "{error}");
-    client.send(json!({"t": "hello", "protocol": 3, "userId": test_id("alice")})).await;
+    client.send(json!({"t": "hello", "protocol": 4, "userId": test_id("alice")})).await;
     assert_eq!(client.next().await["t"], "ready");
 }
 
@@ -163,10 +163,10 @@ async fn bad_messages_get_an_error_and_the_connection_stays_open() {
     assert_eq!(client.next().await["code"], "invalid_message");
     client.send(json!({"t": "nonsense"})).await;
     assert_eq!(client.next().await["code"], "invalid_message");
-    client.send(json!({"t": "sub", "id": "s1", "collection": "nope"})).await;
+    client.send(json!({"t": "sub", "id": "s1", "collection": "nope", "where": null})).await;
     let unknown = client.next().await;
     assert_eq!((unknown["code"].clone(), unknown["id"].clone()), (json!("unknown_collection"), json!("s1")), "{unknown}");
-    client.send(json!({"t": "sub", "id": "s1b", "collection": "Not/An/Address"})).await;
+    client.send(json!({"t": "sub", "id": "s1b", "collection": "Not/An/Address", "where": null})).await;
     let unparsed = client.next().await;
     assert_eq!((unparsed["code"].clone(), unparsed["id"].clone()), (json!("unknown_collection"), json!("s1b")), "{unparsed}");
     client.send(json!({"t": "sub", "id": "s2", "collection": "notes/notes", "where": {"owner": {"_eq": {"_user": "id"}}}})).await;
@@ -174,7 +174,7 @@ async fn bad_messages_get_an_error_and_the_connection_stays_open() {
     assert_eq!((with_user["code"].clone(), with_user["id"].clone()), (json!("invalid_expression"), json!("s2")), "{with_user}");
     client.send(json!({"t": "sub", "id": "s3", "collection": "notes/notes", "where": {"nope": {"_eq": 1}}})).await;
     assert_eq!(client.next().await["code"], "invalid_expression");
-    client.send(json!({"t": "hello", "protocol": 3, "userId": test_id("alice")})).await;
+    client.send(json!({"t": "hello", "protocol": 4, "userId": test_id("alice")})).await;
     assert_eq!(client.next().await["code"], "invalid_message");
     assert_eq!(subscribe(&mut client, "s4", Value::Null).await["t"], "snapshot");
 }
@@ -214,10 +214,10 @@ async fn a_write_with_a_bad_row_value_or_a_bad_shape_gets_a_write_result_with_it
 async fn a_frame_with_an_unknown_key_gets_invalid_message_with_its_id() {
     let server = serve().await;
     let mut client = Client::connect_raw(server.port).await;
-    client.send(json!({"t": "hello", "protocol": 3, "userId": test_id("alice"), "token": "x"})).await;
+    client.send(json!({"t": "hello", "protocol": 4, "userId": test_id("alice"), "token": "x"})).await;
     let error = client.next().await;
     assert_eq!((error["t"].as_str(), error["code"].as_str(), error.get("id")), (Some("error"), Some("invalid_message"), None), "{error}");
-    client.send(json!({"t": "hello", "protocol": 3, "userId": test_id("alice")})).await;
+    client.send(json!({"t": "hello", "protocol": 4, "userId": test_id("alice")})).await;
     assert_eq!(client.next().await["t"], "ready");
 
     client.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null, "offset": 5})).await;
@@ -293,7 +293,7 @@ async fn a_snapshot_and_later_changes_do_not_overlap() {
     });
     tokio::time::sleep(Duration::from_millis(5)).await;
     // Bob has said hello, so commit markers of the running writes come before the snapshot.
-    bob.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes"})).await;
+    bob.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null})).await;
     let snapshot = loop {
         let message = bob.next().await;
         if message["t"] == "snapshot" {
@@ -345,7 +345,7 @@ async fn commits_that_wait_behind_a_slow_snapshot_are_not_sent_twice() {
                 (alice, last)
             }
         });
-        bob.send(json!({"t": "sub", "id": "a", "collection": "notes/notes"})).await;
+        bob.send(json!({"t": "sub", "id": "a", "collection": "notes/notes", "where": null})).await;
         bob.send(json!({"t": "sub", "id": "b", "collection": "notes/notes", "where": {"title": {"_eq": title}}})).await;
         let (returned, last) = writes.await.unwrap();
         alice = returned;
@@ -385,7 +385,7 @@ async fn a_rule_on_the_role_gives_rows_to_an_admin_and_none_to_a_member() {
     assert_eq!(first["ok"], true, "{first}");
     assert_eq!(alice.next().await, json!({"t": "commit", "seq": 1}));
     assert_eq!(carol.next().await, json!({"t": "commit", "seq": 1}));
-    let snapshot = |client: &'static str| json!({"t": "sub", "id": client, "collection": "notes/secrets"});
+    let snapshot = |client: &'static str| json!({"t": "sub", "id": client, "collection": "notes/secrets", "where": null});
     carol.send(snapshot("c")).await;
     let carols = carol.next().await;
     assert_eq!(carols["rows"].as_array().unwrap().len(), 1, "{carols}");
@@ -800,7 +800,7 @@ async fn a_cascaded_row_that_does_not_convert_is_deleted_for_every_subscriber_of
 }
 
 async fn hello_error(client: &mut Client, user: &str) -> Value {
-    client.send(json!({"t": "hello", "protocol": 3, "userId": user})).await;
+    client.send(json!({"t": "hello", "protocol": 4, "userId": user})).await;
     client.next().await
 }
 
@@ -814,7 +814,7 @@ async fn a_hello_from_an_unknown_user_gets_unknown_user_and_the_socket_closes() 
     assert_eq!(client.read_close().await.map(|(code, _)| code), Some(ferrobase_sync::server::CLOSE_UNKNOWN_USER));
     // Before a hello, the other messages are not_ready.
     let mut client = Client::connect_raw(server.port).await;
-    client.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes"})).await;
+    client.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null})).await;
     let error = client.next().await;
     assert_eq!((error["code"].as_str(), error["id"].as_str()), (Some("not_ready"), Some("s1")), "{error}");
     client
@@ -878,7 +878,7 @@ async fn a_second_hello_on_a_ready_connection_is_refused_and_keeps_the_first_use
     let error = hello_error(&mut alice, &test_id("bob")).await;
     assert_eq!((error["code"].as_str(), error.get("id")), (Some("invalid_message"), None), "{error}");
     // The connection still acts as alice: `users` gives her row, not bob's.
-    alice.send(json!({"t": "sub", "id": "s1", "collection": "users"})).await;
+    alice.send(json!({"t": "sub", "id": "s1", "collection": "users", "where": null})).await;
     let snapshot = alice.next().await;
     let ids: Vec<&Value> = snapshot["rows"].as_array().unwrap().iter().map(|row| &row["id"]).collect();
     assert_eq!(ids, vec![&json!(test_id("alice"))], "{snapshot}");
@@ -894,7 +894,7 @@ async fn a_sub_to_users_gives_the_row_of_the_caller_only_with_the_role() {
     server.add_user_with_role(&test_id("carol"), "admin");
     for (user, role) in [(test_id("alice"), "member"), (test_id("carol"), "admin")] {
         let mut client = Client::connect(server.port, &user).await;
-        client.send(json!({"t": "sub", "id": "s1", "collection": "users"})).await;
+        client.send(json!({"t": "sub", "id": "s1", "collection": "users", "where": null})).await;
         let snapshot = client.next().await;
         assert_eq!(snapshot["t"], "snapshot", "{snapshot}");
         assert_eq!(snapshot["rows"], json!([{"id": user, "role": role, "_version": 1}]), "{snapshot}");
@@ -928,7 +928,7 @@ async fn a_client_cannot_insert_update_or_delete_a_user() {
         let result = alice.write(&format!("w{n}"), ops).await;
         assert_eq!((result["ok"].clone(), result["error"]["code"].clone()), (json!(false), json!("rule_denied")), "{n}: {result}");
     }
-    alice.send(json!({"t": "sub", "id": "s1", "collection": "users"})).await;
+    alice.send(json!({"t": "sub", "id": "s1", "collection": "users", "where": null})).await;
     let snapshot = alice.next().await;
     assert_eq!(snapshot["rows"], json!([{"id": test_id("alice"), "role": "member", "_version": 1}]), "the role is unchanged: {snapshot}");
 }
@@ -940,7 +940,7 @@ async fn a_change_to_another_users_row_does_not_reach_a_subscription_to_users() 
 
     let server = serve().await;
     let mut alice = Client::connect(server.port, &test_id("alice")).await;
-    alice.send(json!({"t": "sub", "id": "s1", "collection": "users"})).await;
+    alice.send(json!({"t": "sub", "id": "s1", "collection": "users", "where": null})).await;
     assert_eq!(alice.next().await["t"], "snapshot");
     let row = |id: &str, version: i64| -> BTreeMap<String, Data> {
         BTreeMap::from([("id".to_string(), Data::Text(id.to_string())), ("_version".to_string(), Data::Int(version))])
@@ -1033,7 +1033,7 @@ async fn a_write_under_a_rule_with_exists_is_checked_and_a_sub_whose_read_rule_h
     assert_eq!(joined["ok"], true, "{joined}");
     assert_eq!(alice.next().await, json!({"t": "commit", "seq": 1}));
     // the read rule has exists: the subscription is served by the queried change feed
-    alice.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes"})).await;
+    alice.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null})).await;
     let snapshot = alice.next().await;
     assert_eq!((snapshot["t"].clone(), snapshot["rows"].clone()), (json!("snapshot"), json!([])), "{snapshot}");
     // the create rule has exists: alice is a member, so her note is stored, and it reaches her subscription
@@ -1259,19 +1259,19 @@ async fn a_number_that_is_not_finite_in_a_where_fails_the_whole_frame() {
 }
 
 #[tokio::test]
-async fn a_hello_with_protocol_1_or_2_gets_unsupported_protocol() {
+async fn a_hello_with_protocol_1_2_or_3_gets_unsupported_protocol() {
     let server = serve().await;
-    for protocol in [1, 2] {
+    for protocol in [1, 2, 3] {
         let mut client = Client::connect_raw(server.port).await;
         client.send(json!({"t": "hello", "protocol": protocol, "userId": test_id("alice")})).await;
         let error = client.next().await;
         assert_eq!(error["code"], "unsupported_protocol", "{error}");
-        assert_eq!(error["supported"], json!({"min": 3, "max": 3}), "{error}");
+        assert_eq!(error["supported"], json!({"min": 4, "max": 4}), "{error}");
         // The README quotes this text.
-        assert_eq!(error["message"], format!("this server speaks protocol 3 to 3; the client sent protocol {protocol}"), "{error}");
+        assert_eq!(error["message"], format!("this server speaks protocol 4 to 4; the client sent protocol {protocol}"), "{error}");
     }
-    let (_, ready) = Client::connect_with_protocol(server.port, &test_id("alice"), 3).await;
-    assert_eq!((ready["t"].clone(), ready["protocol"].clone()), (json!("ready"), json!(3)), "{ready}");
+    let (_, ready) = Client::connect_with_protocol(server.port, &test_id("alice"), 4).await;
+    assert_eq!((ready["t"].clone(), ready["protocol"].clone()), (json!("ready"), json!(4)), "{ready}");
 }
 
 #[tokio::test]

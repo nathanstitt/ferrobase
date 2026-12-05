@@ -223,7 +223,7 @@ async fn the_connection_of_a_user_over_the_limit_gets_an_error_and_1013_and_anot
     let alice_id = UserId::from(test_id("alice"));
     assert_eq!(server.hub.user_connections(&alice_id), 3);
     let mut fourth = Client::connect_raw(server.port).await;
-    fourth.send(json!({"t": "hello", "protocol": 3, "userId": test_id("alice")})).await;
+    fourth.send(json!({"t": "hello", "protocol": 4, "userId": test_id("alice")})).await;
     let refusal = fourth.next().await;
     assert_eq!((refusal["t"].as_str(), refusal["code"].as_str()), (Some("error"), Some("too_many_connections")), "{refusal}");
     assert_eq!(fourth.read_close().await.map(|(code, _)| code), Some(CLOSE_TRY_AGAIN));
@@ -401,7 +401,7 @@ async fn an_unknown_user_gets_the_error_and_then_close_4002_at_once() {
     // The pre-hello time and the idle time are long: the close comes from the refusal.
     let server = serve(Limits::default()).await;
     let mut refused = Client::connect_raw(server.port).await;
-    refused.send(json!({"t": "hello", "protocol": 3, "userId": test_id("nobody")})).await;
+    refused.send(json!({"t": "hello", "protocol": 4, "userId": test_id("nobody")})).await;
     assert_eq!(refused.next().await["code"], "unknown_user");
     assert_eq!(refused.read_close().await, Some((CLOSE_UNKNOWN_USER, "unknown_user".to_string())));
     until("the socket is gone", || server.hub.open_sockets() == 0).await;
@@ -420,7 +420,7 @@ async fn before_hello_every_message_takes_a_token_also_ping_and_unsub() {
     }
     client.send(json!({"t": "ping"})).await;
     client.send(json!({"t": "unsub", "id": "s3"})).await;
-    client.send(json!({"t": "hello", "protocol": 3, "userId": test_id("alice")})).await;
+    client.send(json!({"t": "hello", "protocol": 4, "userId": test_id("alice")})).await;
     for _ in 0..3 {
         assert_eq!(client.next().await["code"], "rate_limited");
     }

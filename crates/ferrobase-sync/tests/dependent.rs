@@ -293,7 +293,7 @@ async fn a_sub_sent_while_commits_are_in_flight_ends_with_the_rows_of_a_new_snap
     let mut last = 0;
     for round in 0..20 {
         let sub = format!("s{round}");
-        client.send(json!({"t": "sub", "id": sub, "collection": NOTES})).await;
+        client.send(json!({"t": "sub", "id": sub, "collection": NOTES, "where": null})).await;
         let note_change = json!([note(&test_id(&format!("r{round}")), &test_id("p1"), "r")]);
         let member_change = if round % 2 == 0 {
             json!([member(&test_id("b1"), &test_id("p1"), &test_id("bob"))])
@@ -325,7 +325,7 @@ async fn a_sub_sent_while_fifty_commits_are_queued_ends_with_the_rows_of_a_new_s
     let server = serve().await;
     let mut client = Client::connect(server.port, &test_id("bob")).await;
     let mut held = Held::default();
-    client.send(json!({"t": "sub", "id": "s", "collection": NOTES})).await;
+    client.send(json!({"t": "sub", "id": "s", "collection": NOTES, "where": null})).await;
     let mut last = 0;
     for n in 0..50 {
         let ops = match n % 5 {
