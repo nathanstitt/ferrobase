@@ -8,37 +8,59 @@
 // - `boards`: the boards of the run through `fetchRelations('lead', 'cards_via_board', 'cards_via_board.assignee')`;
 // - `cards`: the cards of the run, with a left join to their assignee (TanStack DB loads the people lazily);
 // - `cardBoards`: the cards of the run through `fetchRelations('board', 'board.lead')` (a nested forward path).
+// - `boardCards`: the boards of the run with an include of their cards (`toArray`, a lazy load of the back relation).
 //
 // Every frame of the server to Alice waits in the frame gate (tests/frame-gate.ts). After each step the test releases a
 // random number of the frames that wait, in order: answers arrive late relative to Alice's own actions. The socket
 // drops now and then (a resumed reconnect), and for some seeds the server restarts (a reconnect that is not resumed: the
-// server resumes a session across a restart, so the gate gives that `ready` as not resumed, see `forgetSession`).
+// server resumes a session across a restart, so the gate gives that `ready` as not resumed, see `forgetSession`; the
+// reconnect after that one is not resumed by the server itself). At the end of a history every `sub` must have its
+// `unsub` and every added key value its remove (`endOfHistory`).
 //
 // The oracle, at each settled point: the stores hold exactly the rows that a fresh read gives for the mounted queries:
 // the root rows of each mounted query and the related rows reachable from them through its paths, each at its newest
 // version, and no other row. The fresh read is a new connection of Alice that subscribes from nothing, with a plain
 // `sub` for the rows of the run of each collection; the test follows the paths itself. One documented exception, as in
-// tests/filing.test.ts: TanStack DB keeps the lazy loads of the join for the keys of the parent rows that it saw, until
-// it asks for new ones, so the people of the join's open loads are expected too (the test records the loads where
-// TanStack DB gives them to the client). The join's result must also equal the fresh read.
+// tests/filing.test.ts: TanStack DB keeps the key loads of the join (`cards`) and of the include (`boardCards`) for the
+// values that it saw, until it asks for new ones, so the rows of those open loads are expected too. The test records the
+// open loads at TanStack DB's boundary (`_sync.loadSubset` without its `_sync.unloadSubset`, in the current sync run),
+// not in the client under test. The results of the join and of the include must also equal the fresh read.
 //
-// Settled is an event: Alice got the `commit` (or a `ready`) of the last write, a barrier `sub` that she sends after
-// it got its answer (the server answers the frames of a connection in order, so every earlier `sub` and `keys` frame
-// has its answer), every frame that waits in the gate is released, no frame went out after the barrier, every load
-// and every mutation settled. A `ping` is not a barrier: the server answers it at once, before a pending query.
+// The oracle runs after about 8% of the steps, at the end, and after every query ended. A check settles the client
+// first: every held frame goes to the client, so a check at every step would leave no answer held across steps, and
+// the orders in which late answers meet later actions are what the test is for. 8% gives about three checks in a
+// history of 40 steps, at points that the seed chooses.
 //
-// The property runs three times: with the server's frames as they are, with no `expanded` in any frame ("prefetch
-// off"), and with no `expanded` in `change` frames ("no change prefetch"). The same oracle holds in each (spec section
-// 10.1). The meta-tests plant defects on the wire and show that the oracle sees them.
+// Settled is an event (see `settle`): nothing waits in the gate, the connection's send queue is empty with no timer
+// armed (`sendStateOf`), every load and mutation settled, Alice got the commit of every write, and after that a drain
+// round trip of the gate (a barrier `sub` that the gate itself sends on Alice's socket; the server handles the frames
+// of a connection in order) brings nothing new. A `ping` is not a barrier: the server answers it at once, before a
+// pending query.
 //
+// One seed gives one history (asserted for some seeds by "one seed gives one history"). The client is a function of
+// the frames that the gate gives it, and the gate gives frames only when the test releases them. What the server sends
+// is fixed by these rules: before each write of Bob, the gate's drain makes sure that the server handled every frame
+// that Alice sent (no query of Alice runs during the commit), and after it the test waits until the commit's `commit`
+// frame came to Alice's socket (the server gave the commit to Alice's connection before her next frame); before the
+// test chooses how many frames to release, `quiet` waits until every frame that the server owes for what Alice sent is
+// in the gate, so the held list is complete. Alice's own writes are sent before that point, so the next step finds
+// them handled. The choices of a step depend only on the random numbers of the seed and on the test's model, not on
+// the store. What the seed does not fix: the server's numbers (`seq` goes on across seeds; the history compares their
+// ranks), random write keys and session texts, and the times. If the server handled one of Alice's queries and a
+// commit in the other order, the client would get another legal order of frames (a snapshot with the commit in it, or
+// a snapshot before it and then the `change`); the rules above remove that case, and the oracle does not depend on it:
+// it compares settled stores with a fresh read, which is the same for every legal order.
+
 // To run one seed: FERROBASE_KEYS_SEED=<seed> pnpm exec vitest run tests/keys-property.test.ts. To run more seeds:
 // FERROBASE_KEYS_SEEDS=<count>. With FERROBASE_KEYS_DEBUG=1 the test writes each step and each frame to stderr.
 
-import { createLiveQueryCollection, eq } from '@tanstack/db'
+import { createLiveQueryCollection, eq, toArray } from '@tanstack/db'
+import { mkdirSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { connect, createFerrobaseCollection, type Expr, type Row, type WriteOp } from '../src/index.ts'
-import { registryOf } from '../src/registry.ts'
+import { sendStateOf } from '../src/connection.ts'
 import schema from './fixtures/keyprop/schema.ts'
 import { FrameGate } from './frame-gate.ts'
 import { nameOf, testId } from './helpers.ts'
@@ -58,10 +80,12 @@ const META_SEEDS = Array.from({ length: 6 }, (_, index) => index + 1)
 // The test runs many seeds against a real server: this is a guard against a hang, not a measure.
 const RUN_TIMEOUT_MS = 600_000
 const DEBUG = process.env.FERROBASE_KEYS_DEBUG === '1'
+const FAILURE_DIR = join(import.meta.dirname, '..', '.vitest')
 
 type Mode = 'normal' | 'prefetch off' | 'no change prefetch'
 type Plant = 'drop keyed rows' | 'drop change delete' | 'replay old version'
-type QueryName = 'boards' | 'cards' | 'cardBoards'
+type QueryName = 'boards' | 'cards' | 'cardBoards' | 'boardCards'
+const QUERY_NAMES: QueryName[] = ['boards', 'cards', 'cardBoards', 'boardCards']
 
 function random(seed: number): () => number {
     let state = seed >>> 0
@@ -82,7 +106,11 @@ function newCoverage() {
         unmountWhileHeld: 0,
         readdBeforeAnswer: 0,
         resumed: 0,
+        // Not resumed: the `ready` after a restart that the gate gives as not resumed, and a `ready` that the server
+        // itself gives as not resumed (the reconnect after that one: its `hello` names the session of the gate).
         notResumed: 0,
+        trueNotResumed: 0,
+        includeMounts: 0,
         nestedPath: 0,
         unreadable: 0,
         readableAgain: 0,
@@ -139,10 +167,59 @@ function strip(mode: Mode, frame: Record<string, unknown>): Record<string, unkno
     return frame
 }
 
+/** The field and values of a key load: a `where` that is `in(field, values)` or ends in it (an `and`). */
+function keyLoadOf(where: unknown): { field: string; values: readonly unknown[] } | null {
+    if (typeof where !== 'object' || where === null || !('type' in where) || where.type !== 'func' || !('name' in where) || !('args' in where) || !Array.isArray(where.args)) {
+        return null
+    }
+    if (where.name === 'and') {
+        return keyLoadOf(where.args.at(-1))
+    }
+    const [ref, list] = where.args as unknown[]
+    if (where.name !== 'in' || typeof ref !== 'object' || ref === null || !('path' in ref) || !Array.isArray(ref.path)) {
+        return null
+    }
+    if (typeof list !== 'object' || list === null || !('value' in list) || !Array.isArray(list.value)) {
+        return null
+    }
+    return { field: String(ref.path.at(-1)), values: list.value }
+}
+
 /** One random history and its checks. */
 interface Outcome {
     failures: string[]
     coverage: Coverage
+    // The history with what depends on the run left out (see `normalized`): the steps, and every frame in order.
+    history: string[]
+}
+
+// Fields that differ between two runs of one history: random keys, the session, the server's settings.
+const RUN_FIELDS = new Set(['key', 'session', 'resume', 'schemaVersion', 'limits'])
+
+/**
+ * The frames of a history in a form that two runs of the same seed share: the ids are their names without the run's
+ * tag, the commit numbers (`seq`, `since`) are their ranks in the history (the server's count goes on across seeds),
+ * and the fields of RUN_FIELDS are left out.
+ */
+function normalized(log: readonly { direction: string; held: { socket: number; frame: Record<string, unknown> } }[], tag: string): string[] {
+    const numbers = new Set<number>()
+    const collect = (value: unknown, key: string) => {
+        if ((key === 'seq' || key === 'since') && typeof value === 'number') numbers.add(value)
+        if (Array.isArray(value)) for (const item of value) collect(item, '')
+        else if (typeof value === 'object' && value !== null) for (const [inner, item] of Object.entries(value)) collect(item, inner)
+    }
+    for (const entry of log) collect(entry.held.frame, '')
+    const rank = new Map([...numbers].sort((a, b) => a - b).map((value, index): [number, number] => [value, index]))
+    const form = (value: unknown, key: string): unknown => {
+        if ((key === 'seq' || key === 'since') && typeof value === 'number') return `#${rank.get(value)}`
+        if (typeof value === 'string') return value === tag ? 'TAG' : nameOf(value).replace(tag, '')
+        if (Array.isArray(value)) return value.map((item) => form(item, ''))
+        if (typeof value === 'object' && value !== null) {
+            return Object.fromEntries(Object.entries(value).filter(([inner]) => !RUN_FIELDS.has(inner)).map(([inner, item]) => [inner, form(item, inner)]))
+        }
+        return value
+    }
+    return log.map((entry) => `${entry.direction === 'sent' ? '->' : '<-'} ${entry.held.socket} ${JSON.stringify(form(entry.held.frame, ''))}`)
 }
 
 describe('key subscriptions: the property against the real server', () => {
@@ -186,15 +263,41 @@ describe('key subscriptions: the property against the real server', () => {
                 return push(...entries)
             }
         }
+        // A failure: its text with the step list, and a file under client/.vitest/ with the steps and the whole ordered
+        // log of the gate (every frame that Alice sent and got), named in the text.
+        let failureFiles = 0
+        function fail(text: string) {
+            failureFiles += 1
+            const file = join(FAILURE_DIR, `keys-property-${tag}-${mode.replaceAll(' ', '-')}-${failureFiles}.txt`)
+            mkdirSync(FAILURE_DIR, { recursive: true })
+            const log = gate.log.map((entry) => `${entry.direction === 'sent' ? '->' : '<-'} ${entry.held.socket} ${JSON.stringify(entry.held.frame)}`)
+            writeFileSync(file, `${text}\n\nsteps:\n  ${steps.join('\n  ')}\n\nframes:\n${log.join('\n')}\n`)
+            failures.push(`seed ${seed} (${mode}${plant === null ? '' : `, planted: ${plant}`}) ${text}\nlog: ${file}\nsteps:\n  ${steps.join('\n  ')}`)
+        }
         const lastRows = new Map<string, Row>()
         // The server resumes a session across a restart (the session is a fingerprint of the database, the schema and
         // the user). After a restart the gate gives the next `ready` as not resumed, with another session text: the
         // client takes the path of a new session, and its next `hello` is not resumed on the server either.
         let forgetSession = false
         gate.transform = (frame, socket) => {
-            if (frame.t === 'ready' && forgetSession) {
-                forgetSession = false
-                return { ...frame, resumed: false, session: 'f'.repeat(32) }
+            // A refusal for the message rate or for storage makes the client send again after a timer, which the settle
+            // does not see: the run must not have one (the server's burst is far above the frames of one socket).
+            const refusal = frame.t === 'error' ? frame.code : frame.t === 'writeResult' && frame.ok === false ? (frame.error as { code?: unknown } | undefined)?.code : undefined
+            if (refusal === 'rate_limited' || refusal === 'storage') {
+                fail(`: the server refused a frame of Alice with ${refusal}: the client waits on a timer that the settle does not see`)
+            }
+            if (frame.t === 'ready' && socket > 0) {
+                if (forgetSession) {
+                    forgetSession = false
+                    coverage.notResumed += 1
+                    return { ...frame, resumed: false, session: 'f'.repeat(32) }
+                }
+                if (frame.resumed === false) {
+                    coverage.notResumed += 1
+                    coverage.trueNotResumed += 1
+                } else {
+                    coverage.resumed += 1
+                }
             }
             const given = strip(mode, frame)
             if (Array.isArray(given.expanded) && given.expanded.length > 0) {
@@ -235,20 +338,29 @@ describe('key subscriptions: the property against the real server', () => {
         const people = createFerrobaseCollection({ connection: alice, package: 'keyprop', collection: schema.people })
         const boards = createFerrobaseCollection({ connection: alice, package: 'keyprop', collection: schema.boards })
         const cards = createFerrobaseCollection({ connection: alice, package: 'keyprop', collection: schema.cards })
-        // The open lazy loads of the join, as TanStack DB gives them to the client.
-        const filing = registryOf(alice).filing
-        const load = filing.load.bind(filing)
-        const openLoads = new Map<object, { address: string; field: string; values: readonly string[] }>()
-        filing.load = (spec, values, signal) => {
-            const made = load(spec, values, signal)
-            const token = {}
-            openLoads.set(token, { address: spec.address, field: spec.field, values })
-            return {
-                ready: made.ready,
-                release: () => {
-                    openLoads.delete(token)
-                    made.release()
-                },
+        // The open key loads of the join and of the include (a `where` that ends in `in(field, values)`), recorded at
+        // TanStack DB's boundary: what core asked the collection to load (`_sync.loadSubset`) and has not unloaded
+        // (`_sync.unloadSubset`) in the current sync run of the collection. The client under test does not write this
+        // record, so a client that never lets a key load go is not excused by it.
+        const openLoads = new Map<object, { collection: string; field: string; values: readonly unknown[]; owner: { _sync: { getSyncRunGeneration(): number } }; generation: number }>()
+        for (const [collection, made] of [
+            [PEOPLE, people],
+            [BOARDS, boards],
+            [CARDS, cards],
+        ] as const) {
+            const sync = made._sync
+            const load = sync.loadSubset.bind(sync)
+            const unload = sync.unloadSubset.bind(sync)
+            sync.loadSubset = (options) => {
+                const key = keyLoadOf(options.where)
+                if (key !== null) {
+                    openLoads.set(options, { collection, ...key, owner: made, generation: sync.getSyncRunGeneration() })
+                }
+                return load(options)
+            }
+            sync.unloadSubset = (options) => {
+                openLoads.delete(options)
+                unload(options)
             }
         }
 
@@ -294,15 +406,25 @@ describe('key subscriptions: the property against the real server', () => {
             }
         }
 
+        // A write of Bob at a point that the history fixes: the server has handled every frame that Alice sent (the
+        // gate's drain), so no query of Alice runs on the server during the commit; and after the commit the test waits
+        // until the commit's `commit` frame came to Alice's socket, so that the server has given the commit to Alice's
+        // connection before Alice sends her next frame. So the frames that Alice gets depend on the seed and on the
+        // order in which the gate releases them, and not on the scheduling of the server.
         async function write(ops: WriteOp[], what: string) {
             steps.push(what)
+            await macrotask()
+            await gate.drain(PEOPLE, { run: { _eq: BARRIER } })
+            const before = writerGate.delivered.length
             try {
                 await writer.write(ops)
             } catch (error) {
-                failures.push(`seed ${seed} (${mode}): a write of Bob failed (${what}): ${error instanceof Error ? error.message : String(error)}`)
+                fail(`: a write of Bob failed (${what}): ${error instanceof Error ? error.message : String(error)}`)
                 return false
             }
-            lastWrite = Math.max(lastWrite, ...writeSeqs(writerGate.delivered))
+            const seq = Math.max(0, ...writeSeqs(writerGate.delivered.slice(before)))
+            lastWrite = Math.max(lastWrite, seq)
+            await gate.nextOnSocket((frame) => frame.t === 'commit' && Number(frame.seq) >= seq)
             return true
         }
 
@@ -315,7 +437,7 @@ describe('key subscriptions: the property against the real server', () => {
         }
         const mounted = new Map<QueryName, Mounted>()
         const pending = new Set<Promise<unknown>>()
-        const track = (promise: Promise<unknown>, what: string, onError: (error: unknown) => void = (error) => failures.push(`seed ${seed} (${mode}): ${what} failed: ${String(error)}`)) => {
+        const track = (promise: Promise<unknown>, what: string, onError: (error: unknown) => void = (error) => fail(`: ${what} failed: ${String(error)}`)) => {
             const tracked = promise.then(
                 () => undefined,
                 (error: unknown) => onError(error)
@@ -340,9 +462,19 @@ describe('key subscriptions: the property against the real server', () => {
                         .select(({ card, person }) => ({ id: card.id, assignee: card.assignee, name: person?.name }))
                 )
                 made = { query, settled: false, shown: () => query.toArray.map((row) => [row.id, row.assignee, row.name ?? null]).sort() }
-            } else {
+            } else if (name === 'cardBoards') {
                 const query = createLiveQueryCollection((q) => q.from({ card: cards.fetchRelations('board', 'board.lead') }).where(({ card }) => eq(card.run, tag)))
                 made = { query, settled: false }
+            } else {
+                // An include: the cards of each board, a lazy load of the back relation (`in(board, [...])`).
+                const query = createLiveQueryCollection((q) =>
+                    q
+                        .from({ board: boards })
+                        .where(({ board }) => eq(board.run, tag))
+                        .select(({ board }) => ({ id: board.id, cards: toArray(q.from({ card: cards }).where(({ card }) => eq(card.board, board.id))) }))
+                )
+                coverage.includeMounts += 1
+                made = { query, settled: false, shown: () => query.toArray.map((row) => [row.id, row.cards.map((item) => item.id).sort()]).sort() }
             }
             mounted.set(name, made)
             track(
@@ -353,7 +485,7 @@ describe('key subscriptions: the property against the real server', () => {
                 (error) => {
                     // An unmount before the load ends abandons the load: TanStack DB rejects it with an AbortError.
                     if (!(made.ended === true && error instanceof Error && error.name === 'AbortError')) {
-                        failures.push(`seed ${seed} (${mode}): the load of ${name} failed: ${String(error)}`)
+                        fail(`: the load of ${name} failed: ${String(error)}`)
                     }
                 }
             )
@@ -401,59 +533,60 @@ describe('key subscriptions: the property against the real server', () => {
         // The highest commit that Alice got: a `commit`, or the `seq` of a `ready`.
         const seen = () => Math.max(0, ...gate.delivered.filter((held) => held.frame.t === 'commit' || held.frame.t === 'ready').map((held) => Number(held.frame.seq)))
         const last = () => Math.max(lastWrite, ...writeSeqs(gate.delivered))
-        const isBarrier = (frame: Record<string, unknown>, barrierIds: Set<string>) =>
-            (frame.t === 'sub' && JSON.stringify(frame.where ?? null).includes(BARRIER)) || (frame.t === 'unsub' && barrierIds.has(String(frame.id)))
+        const drainAlice = () => gate.drain(PEOPLE, { run: { _eq: BARRIER } })
 
-        async function settle(label: string) {
-            let idle = 0
+        // Every frame that the server owes Alice for what she sent is in the gate: the client's reactions to the frames
+        // released so far went out (a macrotask), and a drain round trip came back with no new frame sent meanwhile.
+        // Only then does the test decide what to release, so the held list is the same in every run of the seed.
+        async function quiet() {
             for (;;) {
-                trace(`settle ${label}: seen ${seen()}, last ${last()}, held ${gate.held().length}, pending ${pending.size}, mounted ${[...mounted.entries()].map(([name, entry]) => `${name}${entry.settled ? '' : ' (loading)'}`).join(', ')}`)
-                while (seen() < last()) {
-                    await gate.next()
-                    release(gate.held().length)
-                    await macrotask()
-                }
+                await macrotask()
                 const mark = gate.sent.length
-                let answered = false
-                const answer = new Promise<void>((resolve) => {
-                    const done = () => {
-                        answered = true
-                        resolve()
-                    }
-                    const end = alice.subscribe(PEOPLE, { where: runIs(BARRIER) }, {
-                        onSnapshot: () => {
-                            done()
-                            end()
-                        },
-                        onDelta: () => {
-                            done()
-                            end()
-                        },
-                        onInsert: () => {},
-                        onUpdate: () => {},
-                        onDelete: () => {},
-                        onError: (error) => {
-                            failures.push(`seed ${seed} (${mode}) at ${label}: the barrier failed: ${error.code}`)
-                            done()
-                        },
-                    })
-                })
-                while (!answered) {
-                    await Promise.race([answer, gate.next()])
-                    release(gate.held().length)
-                }
+                await drainAlice()
                 await macrotask()
-                release(gate.held().length)
-                await macrotask()
-                const barrierIds = new Set(gate.sent.filter((held) => held.frame.t === 'sub' && JSON.stringify(held.frame.where ?? null).includes(BARRIER)).map((held) => String(held.frame.id)))
-                const extra = gate.sent.slice(mark).filter((held) => !isBarrier(held.frame, barrierIds))
-                const loading = [...mounted.values()].some((entry) => !entry.settled)
-                if (extra.length === 0 && gate.held().length === 0 && pending.size === 0 && !loading && seen() >= last()) {
+                if (gate.sent.length === mark) {
                     return
                 }
-                idle = extra.length === 0 ? idle + 1 : 0
-                if (idle > 5) {
-                    throw new Error(`seed ${seed} (${mode}) at ${label}: the client does not settle: ${gate.held().length} frames held, ${pending.size} pending, loading ${loading}`)
+            }
+        }
+
+        // Settled is an event. Each condition below is checked, and then a drain round trip (a barrier `sub` of the
+        // gate on Alice's socket, sent after the conditions hold) is answered with nothing new: the server owes Alice
+        // nothing, no frame waits in the gate, the connection's send queue is empty and has no timer armed (frames that
+        // wait for a token or for a retry after `rate_limited` are not on the wire yet), every load and every mutation
+        // settled, and Alice got the commit of every write. A round trip that brings no change and finds a load still
+        // waiting is a stall; many stalls in a row are a failure ("does not settle"), never a settled end.
+        async function settle(label: string) {
+            let stalls = 0
+            for (;;) {
+                await macrotask()
+                trace(`settle ${label}: seen ${seen()}, last ${last()}, held ${gate.held().length}, pending ${pending.size}, mounted ${[...mounted.entries()].map(([name, entry]) => `${name}${entry.settled ? '' : ' (loading)'}`).join(', ')}`)
+                if (gate.held().length > 0) {
+                    await quiet()
+                    release(gate.held().length)
+                    stalls = 0
+                    continue
+                }
+                const send = sendStateOf(alice)
+                if (send.timers > 0) {
+                    throw new Error(`at ${label}: the connection has ${send.timers} timer(s) armed to send later (the message rate, or a reconnect): the settle cannot see what they will send`)
+                }
+                const loading = [...mounted.values()].some((entry) => !entry.settled)
+                const mark = gate.sent.length
+                const owed = send.queued > 0 || pending.size > 0 || loading || seen() < last()
+                // The barrier round trip, after the conditions; a frame that comes meanwhile is a change.
+                const changed = await Promise.race([drainAlice().then(() => false), gate.next().then(() => true)])
+                await macrotask()
+                if (changed || gate.held().length > 0 || gate.sent.length !== mark) {
+                    stalls = 0
+                    continue
+                }
+                if (!owed && sendStateOf(alice).queued === 0 && pending.size === 0) {
+                    return
+                }
+                stalls += 1
+                if (stalls > 20) {
+                    throw new Error(`at ${label}: the client does not settle: ${send.queued} frames queued, ${pending.size} pending, loading ${loading}, seen ${seen()} of ${last()}`)
                 }
             }
         }
@@ -488,7 +621,7 @@ describe('key subscriptions: the property against the real server', () => {
             try {
                 await settle(label)
             } catch (error) {
-                failures.push(error instanceof Error ? error.message : String(error))
+                fail(error instanceof Error ? error.message : String(error))
                 return
             }
             coverage.checks += 1
@@ -519,12 +652,29 @@ describe('key subscriptions: the property against the real server', () => {
                     want.cards.add(String(card.id))
                     add(want.people, P, card.assignee)
                 }
-                // The documented exception: the people of the join's open lazy loads.
-                for (const open of openLoads.values()) {
-                    if (open.address === PEOPLE && open.field === 'id') {
-                        for (const value of open.values) {
-                            add(want.people, P, value)
-                        }
+            }
+            if (mounted.has('boardCards')) {
+                for (const board of B.values()) {
+                    want.boards.add(String(board.id))
+                }
+                for (const card of C.values()) {
+                    if (typeof card.board === 'string' && B.has(card.board)) {
+                        want.cards.add(String(card.id))
+                    }
+                }
+            }
+            // The documented exception (as in tests/filing.test.ts): TanStack DB keeps the key loads of the join and of
+            // the include for the values that it saw, until it asks for new ones. The rows of those loads (TanStack DB's
+            // record, not the client's) are expected too.
+            for (const open of openLoads.values()) {
+                if (open.generation !== open.owner._sync.getSyncRunGeneration()) {
+                    continue
+                }
+                const into = open.collection === PEOPLE ? want.people : open.collection === CARDS ? want.cards : want.boards
+                const from = rows[open.collection] as Map<string, Row>
+                for (const row of from.values()) {
+                    if (open.values.includes(row[open.field])) {
+                        into.add(String(row.id))
                     }
                 }
             }
@@ -545,6 +695,13 @@ describe('key subscriptions: the property against the real server', () => {
                 cards: byId([...cards.state.values()].map(plain)),
             }
             const lines = [...difference('people', actual.people, expected.people), ...difference('boards', actual.boards, expected.boards), ...difference('cards', actual.cards, expected.cards)]
+            const included = mounted.get('boardCards')?.shown?.()
+            if (included !== undefined) {
+                const truthIncluded = [...B.values()].map((board) => [board.id, [...C.values()].filter((card) => card.board === board.id).map((card) => card.id).sort()]).sort()
+                if (!isDeepStrictEqual(included, truthIncluded)) {
+                    lines.push(`the include shows ${JSON.stringify(included)}, the truth is ${JSON.stringify(truthIncluded)}`)
+                }
+            }
             const shown = mounted.get('cards')?.shown?.()
             if (shown !== undefined) {
                 const truthShown = [...C.values()].map((card) => [card.id, card.assignee, (typeof card.assignee === 'string' ? P.get(card.assignee)?.name : undefined) ?? null]).sort()
@@ -556,7 +713,7 @@ describe('key subscriptions: the property against the real server', () => {
                 lines.push(`protocol errors: ${protocolErrors.join('; ')}`)
             }
             if (lines.length > 0) {
-                failures.push(`seed ${seed} (${mode}${plant === null ? '' : `, planted: ${plant}`}) at ${label} (mounted: ${[...mounted.keys()].join(', ') || 'none'}):\n  ${lines.join('\n  ')}\nsteps:\n  ${steps.join('\n  ')}`)
+                fail(`at ${label} (mounted: ${[...mounted.keys()].join(', ') || 'none'}):\n  ${lines.join('\n  ')}`)
             }
         }
 
@@ -670,9 +827,19 @@ describe('key subscriptions: the property against the real server', () => {
         // assignee of a card changes, changes back and changes again in three ticks: the join of `cards` asks for the
         // value, lets it go and asks for it again, while the answer of the first ask can still wait in the gate.
         async function aliceStep() {
-            if (!mounted.has('cards') && !mounted.has('cardBoards')) return
-            const mine = aliceCards.filter((candidate) => table(CARDS).has(candidate) && cards.has(candidate))
+            if (!mounted.has('cards') && !mounted.has('cardBoards') && !mounted.has('boardCards')) return
+            // Alice's cards in the model. A card that her store does not hold now (no mounted query holds it) cannot be
+            // changed through the collection: that step is left out after its choices are made, so the random numbers
+            // that a step takes do not depend on the store.
+            const mine = aliceCards.filter((candidate) => table(CARDS).has(candidate))
             const roll = pick()
+            const inStore = (rowId: string, what: string) => {
+                if (cards.has(rowId)) {
+                    return true
+                }
+                steps.push(`${what}: left out (not in Alice's store)`)
+                return false
+            }
             const visibleLink = (collection: string) => linkOf(collection, (row) => readable(row))
             const settleOf = (transaction: { when(state: 'settled'): Promise<unknown> }, what: string) => {
                 coverage.mutations += 1
@@ -687,9 +854,9 @@ describe('key subscriptions: the property against the real server', () => {
                 const next = visibleLink(PEOPLE)
                 if (next === before) return
                 for (const value of [next, before, next]) {
+                    if (!inStore(rowId, `alice: ${nameOf(rowId)}.assignee = ${value === null ? 'null' : nameOf(value)}`)) return
                     modelRow.assignee = value
                     coverage.linkChange += 1
-                    if (!cards.has(rowId)) return
                     settleOf(
                         cards.update(rowId, (draft) => {
                             draft.assignee = value
@@ -717,6 +884,7 @@ describe('key subscriptions: the property against the real server', () => {
                 const modelRow = table(CARDS).get(rowId) as Row
                 if (pick() < 0.5) {
                     const next = visibleLink(PEOPLE)
+                    if (!inStore(rowId, `alice: ${nameOf(rowId)}.assignee = ${next === null ? 'null' : nameOf(next)}`)) return
                     modelRow.assignee = next
                     coverage.linkChange += 1
                     settleOf(
@@ -727,6 +895,7 @@ describe('key subscriptions: the property against the real server', () => {
                     )
                 } else {
                     const next = visibleLink(BOARDS)
+                    if (!inStore(rowId, `alice: ${nameOf(rowId)}.board = ${next === null ? 'null' : nameOf(next)}`)) return
                     modelRow.board = next
                     coverage.childMove += 1
                     settleOf(
@@ -738,12 +907,13 @@ describe('key subscriptions: the property against the real server', () => {
                 }
             } else {
                 const rowId = pickOf(mine) as string
+                if (!inStore(rowId, `alice: delete ${nameOf(rowId)}`)) return
                 removeFromModel(CARDS, rowId)
                 settleOf(cards.delete(rowId), `alice: delete ${nameOf(rowId)}`)
             }
         }
 
-        mount(pickOf<QueryName>(['boards', 'cards', 'cardBoards']) as QueryName)
+        mount(pickOf(QUERY_NAMES) as QueryName)
         steps.push(`mount ${[...mounted.keys()].join(', ')}`)
         for (let step = 0; step < STEPS; step += 1) {
             const roll = pick()
@@ -759,7 +929,7 @@ describe('key subscriptions: the property against the real server', () => {
             } else if (roll < 0.55) {
                 await aliceStep()
             } else if (roll < 0.7) {
-                const name = pickOf<QueryName>(['boards', 'cards', 'cardBoards']) as QueryName
+                const name = pickOf(QUERY_NAMES) as QueryName
                 if (mounted.has(name)) {
                     steps.push(`unmount ${name} (${gate.held().length} frames held)`)
                     unmount(name)
@@ -779,8 +949,9 @@ describe('key subscriptions: the property against the real server', () => {
                     vi.useRealTimers()
                 }
             }
-            // Some of the frames that wait reach the client now; the others wait for a later step.
-            await macrotask()
+            // Some of the frames that wait reach the client now; the others wait for a later step. The count is chosen
+            // when the held list is complete (`quiet`), so it is the same in every run of the seed.
+            await quiet()
             const count = pick() < 0.4 ? 0 : Math.floor(pick() * (gate.held().length + 1))
             if (count > 0) {
                 steps.push(`  release ${count} of ${gate.held().length}: ${gate.held().slice(0, count).map((held) => String(held.frame.t)).join(' ')}`)
@@ -797,6 +968,47 @@ describe('key subscriptions: the property against the real server', () => {
         }
         steps.push('unmount all')
         await check('after every query ended')
+        endOfHistory()
+
+        // After every query ended, on the socket that is open: every `sub` has its `unsub` (or the server refused it),
+        // and every value that a key subscription added was removed, or its subscription ended. A `keys` remove that
+        // is never sent leaves no row behind to show it, so the frames are read.
+        // Also on every socket whose `ready` was not resumed (spec section 12): a `sub` or `keys` with `since` carries a
+        // number at or above that `ready`'s `seq` (the client got it on this connection, from a frame with
+        // `expanded`); a lower number is from the old session, and the server would not take it as a claim.
+        function endOfHistory() {
+            const socket = Math.max(...gate.sent.map((held) => held.socket))
+            const sent = gate.sent.filter((held) => held.socket === socket).map((held) => held.frame)
+            const refused = new Set(gate.delivered.filter((held) => held.socket === socket && held.frame.t === 'error' && typeof held.frame.id === 'string').map((held) => String(held.frame.id)))
+            const ended = new Set(sent.filter((frame) => frame.t === 'unsub').map((frame) => String(frame.id)))
+            const open = sent.filter((frame) => frame.t === 'sub' && !ended.has(String(frame.id)) && !refused.has(String(frame.id))).map((frame) => String(frame.id))
+            const values = new Map<string, Set<string>>()
+            for (const frame of sent) {
+                if (frame.t === 'sub' && typeof frame.keys === 'object' && frame.keys !== null && 'values' in frame.keys && Array.isArray(frame.keys.values)) {
+                    values.set(String(frame.id), new Set(frame.keys.values.map(String)))
+                }
+                if (frame.t === 'keys') {
+                    const set = values.get(String(frame.sub)) ?? new Set<string>()
+                    for (const value of (frame.add as string[] | undefined) ?? []) set.add(value)
+                    for (const value of (frame.remove as string[] | undefined) ?? []) set.delete(value)
+                    values.set(String(frame.sub), set)
+                }
+            }
+            const kept = [...values.entries()].filter(([wireId, set]) => set.size > 0 && !ended.has(wireId) && !refused.has(wireId)).map(([wireId, set]) => `${wireId}: ${[...set].map(nameOf).join(' ')}`)
+            const lines: string[] = []
+            if (open.length > 0) lines.push(`subscriptions with no unsub: ${open.join(', ')}`)
+            if (kept.length > 0) lines.push(`key values never removed: ${kept.join('; ')}`)
+            for (const ready of gate.delivered.filter((held) => held.frame.t === 'ready' && held.frame.resumed === false)) {
+                const after = gate.sent.filter((held) => held.socket === ready.socket && (held.frame.t === 'sub' || held.frame.t === 'keys') && typeof held.frame.since === 'number')
+                const low = after.filter((held) => Number(held.frame.since) < Number(ready.frame.seq))
+                if (low.length > 0) {
+                    lines.push(`after a ready that is not resumed (socket ${ready.socket}, seq ${String(ready.frame.seq)}): since below it in ${low.map((held) => JSON.stringify(held.frame).slice(0, 160)).join('; ')}`)
+                }
+            }
+            if (lines.length > 0) {
+                fail(`at the end of the history:\n  ${lines.join('\n  ')}`)
+            }
+        }
 
         // Coverage from the frames: resumed and not resumed reconnects, a nested path (a key subscription with its own
         // paths), a value added, removed and added again before the answer of its first add, a prefetched value that
@@ -806,9 +1018,6 @@ describe('key subscriptions: the property against the real server', () => {
         const sinceKeys = new Set<string>()
         for (const { direction, held } of gate.log) {
             const frame = held.frame
-            if (direction === 'delivered' && frame.t === 'ready' && held.socket > 0) {
-                coverage[frame.resumed === true ? 'resumed' : 'notResumed'] += 1
-            }
             if (direction === 'sent' && frame.t === 'sub' && frame.keys !== undefined && Array.isArray(frame.expand) && frame.expand.length > 0) {
                 coverage.nestedPath += 1
             }
@@ -844,15 +1053,18 @@ describe('key subscriptions: the property against the real server', () => {
                 }
             }
         }
+        const history = [...steps.map((step) => step.replaceAll(tag, '')), ...normalized(gate.log, tag)]
         alice.close()
         writer.close()
-        return { failures, coverage }
+        return { failures, coverage, history }
     }
 
     const only = process.env.FERROBASE_KEYS_SEED
     // FERROBASE_KEYS_SEEDS=<count> runs that many seeds (a longer search); the coverage is asserted on any full list.
+    // FERROBASE_KEYS_FROM=<first> starts that list at another seed.
     const count = process.env.FERROBASE_KEYS_SEEDS
-    const seeds = only !== undefined ? [Number(only)] : count !== undefined ? Array.from({ length: Number(count) }, (_, index) => index + 1) : SEEDS
+    const from = Number(process.env.FERROBASE_KEYS_FROM ?? '1')
+    const seeds = only !== undefined ? [Number(only)] : count !== undefined ? Array.from({ length: Number(count) }, (_, index) => index + from) : SEEDS
 
     async function property(mode: Mode) {
         const total = newCoverage()
@@ -882,7 +1094,7 @@ describe('key subscriptions: the property against the real server', () => {
     }
 
     // The cases that each mode must reach in its seeds.
-    const CASES: (keyof Coverage)[] = ['linkChange', 'childMove', 'unmountWhileHeld', 'readdBeforeAnswer', 'resumed', 'notResumed', 'nestedPath', 'unreadable', 'readableAgain', 'rootDelete', 'relatedDelete', 'reinsert', 'mutations', 'checks']
+    const CASES: (keyof Coverage)[] = ['linkChange', 'childMove', 'unmountWhileHeld', 'readdBeforeAnswer', 'resumed', 'notResumed', 'trueNotResumed', 'includeMounts', 'nestedPath', 'unreadable', 'readableAgain', 'rootDelete', 'relatedDelete', 'reinsert', 'mutations', 'checks']
 
     it(
         'normal: the stores equal a fresh read of the mounted queries at every settled point; the prefetch ran, and a prefetched value went with since and got a delta',
@@ -972,30 +1184,53 @@ describe('key subscriptions: the property against the real server', () => {
         })
     })
 
+    // One seed gives one history: two runs of a seed (with ids of their own) send and get the same frames in the same
+    // order and run the oracle at the same settled points. Seeds 1 and 13 restart the server; 494 failed once in an
+    // earlier version of this test (task-10-report.md, fix round 1).
+    it(
+        'one seed gives one history: two runs of a seed have the same steps, the same frames in the same order and the same number of settled checks',
+        async () => {
+            for (const seed of [1, 2, 3, 13, 494]) {
+                const first = await run(seed, 'no change prefetch', null, 'D')
+                const second = await run(seed, 'no change prefetch', null, 'E')
+                expect(first.failures).toEqual([])
+                expect(second.failures).toEqual([])
+                expect(second.coverage.checks).toBe(first.coverage.checks)
+                expect(second.history).toEqual(first.history)
+            }
+        },
+        RUN_TIMEOUT_MS
+    )
+
     describe('the oracle sees defects planted on the wire', () => {
         async function planted(plant: Plant, mode: Mode) {
             const failing: number[] = []
             const failures: string[] = []
+            // For each failing seed, its failures in one text: the test asserts the reason in each.
+            const bySeed: string[] = []
             const total = newCoverage()
             for (const seed of META_SEEDS) {
                 const outcome = await run(seed, mode, plant)
                 if (outcome.failures.length > 0) {
                     failing.push(seed)
                     failures.push(...outcome.failures)
+                    bySeed.push(outcome.failures.join('\n'))
                 }
                 for (const [name, count] of Object.entries(outcome.coverage)) {
                     total[name as keyof Coverage] += count
                 }
             }
             console.info(`keys property, planted ${plant}: ${failing.length} of ${META_SEEDS.length} seeds fail; first: ${failures[0]?.split('\n').slice(0, 3).join(' | ') ?? 'none'}`)
-            return { failing, failures, total }
+            return { failing, failures, total, bySeed }
         }
 
         it(
             'the rows of every keyed frame dropped (prefetch off, so that the keyed frames carry the rows): the oracle fails',
             async () => {
-                const { failing } = await planted('drop keyed rows', 'prefetch off')
+                const { failing, bySeed } = await planted('drop keyed rows', 'prefetch off')
                 expect(failing.length).toBeGreaterThan(0)
+                // The reason: rows of a live value are missing from the store.
+                expect(bySeed.filter((text) => !/: missing /.test(text))).toEqual([])
             },
             RUN_TIMEOUT_MS
         )
@@ -1003,8 +1238,10 @@ describe('key subscriptions: the property against the real server', () => {
         it(
             'every change frame with a delete dropped: the oracle fails',
             async () => {
-                const { failing } = await planted('drop change delete', 'normal')
+                const { failing, bySeed } = await planted('drop change delete', 'normal')
                 expect(failing.length).toBeGreaterThan(0)
+                // The reason: a row that the server deleted stays in the store.
+                expect(bySeed.filter((text) => !/ is beyond the truth/.test(text))).toEqual([])
             },
             RUN_TIMEOUT_MS
         )
