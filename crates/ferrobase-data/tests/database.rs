@@ -165,8 +165,20 @@ fn open_refuses_a_data_directory_whose_tombstone_table_has_the_old_shape() {
     )
     .unwrap();
     drop(conn);
+    let files = |data: &std::path::Path| -> BTreeMap<String, Vec<u8>> {
+        std::fs::read_dir(data)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (entry.file_name().to_string_lossy().into_owned(), std::fs::read(entry.path()).unwrap())
+            })
+            .collect()
+    };
+    let before = files(&data);
     let error = Database::open(&data, schema(), Options::default()).err().expect("the open must fail");
     assert!(matches!(error, ferrobase_data::OpenError::OldDataDirectory { .. }), "{error:?}");
+    // The refused directory is not changed: the check runs before any write.
+    assert!(files(&data) == before, "the open changed the refused directory: {:?}", files(&data).keys().collect::<Vec<_>>());
     let message = error.to_string();
     assert!(message.contains("_tombstones"), "{message}");
     assert!(message.contains("version"), "{message}");

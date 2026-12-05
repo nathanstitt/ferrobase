@@ -1420,6 +1420,21 @@ fn open_writer_connection(dir: &Path) -> Result<Connection, OpenError> {
     std::fs::create_dir_all(dir).map_err(|source| OpenError::CreateDir { path: dir.to_path_buf(), source })?;
     let path = db_path(dir);
     let mut conn = Connection::open(&path).map_err(|source| OpenError::Open { path: path.clone(), source })?;
+    // `CREATE TABLE IF NOT EXISTS` keeps a table of an older binary as it is. A table of the server whose shape
+    // changed is checked first, before any write, so that an old data directory fails at open (and is left as
+    // it was) and not at its first delete. A new file has no such table.
+    let (table, column) = ("_tombstones", "version");
+    let old: bool = conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)
+                AND NOT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+            [table, column],
+            |r| r.get(0),
+        )
+        .map_err(|source| OpenError::Setup { path: path.clone(), source })?;
+    if old {
+        return Err(OpenError::OldDataDirectory { path, table, column });
+    }
     conn.execute_batch(
         "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;
          CREATE TABLE IF NOT EXISTS _meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
@@ -1442,15 +1457,6 @@ fn open_writer_connection(dir: &Path) -> Result<Connection, OpenError> {
          INSERT OR IGNORE INTO _meta (key, value) VALUES ('horizon', (SELECT value FROM _meta WHERE key = 'seq'));",
     )
     .map_err(|source| OpenError::Setup { path: path.clone(), source })?;
-    // `CREATE TABLE IF NOT EXISTS` keeps a table of an older binary as it is. A table of the server whose shape
-    // changed is checked here, so that an old data directory fails at open and not at its first delete.
-    let (table, column) = ("_tombstones", "version");
-    let present: bool = conn
-        .query_row("SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)", [table, column], |r| r.get(0))
-        .map_err(|source| OpenError::Setup { path: path.clone(), source })?;
-    if !present {
-        return Err(OpenError::OldDataDirectory { path, table, column });
-    }
     // The id is made once, at creation: the OS gives random bytes only when the row is missing. The 8
     // random bytes are stored as the bits of an i64, as `_meta.value` is an INTEGER.
     let stored: Option<i64> = conn
