@@ -1,0 +1,3 @@
+Dec  5 10:49:30.211219 Fixture(React)[8640] <Error>: [spike-upd] start label=v1 updateId=328a5ba6-8a47-4ca6-afda-700fea91e3c2 embedded=true createdAt=2026-12-05T16:00:13.601Z runtimeVersion=8890d8c248c7a62e336b hbc=99 bundleId=
+Dec  5 10:49:30.676754 Fixture(React)[8640] <Error>: [spike-upd] check-start url=http://10.20.50.120:4443/hbc-99
+Dec  5 10:49:30.769884 Fixture(React)[8640] <Error>: [spike-upd] update-app status=426 error=update-app message=This server has no bundle for this app binary. Install the current version of the app.

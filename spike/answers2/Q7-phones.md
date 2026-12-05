@@ -1,9 +1,27 @@
-partly: dev HTTP proved on the simulator, the emulator and (first fetch only) a real iPhone; dev TLS proved on a real iPhone on the server side; the full runs on real phones are not done
+partly: iPhone answered: over plain HTTP on the LAN the update flow, the refusal and the start time pass on a real iPhone (one assertion failed from a restart artifact, not from the app); dev TLS works on the iPhone once the CA's full-trust switch is on. Android real phone: NOT done (emulator only); the owner runs `scripts/t8-phone.sh android` later.
 
 # Q7: Real phones, dev HTTP and dev TLS
 
 ## Question
 Does everything that passed on the simulators pass on real phones? What does the development transport (the app talks to an update server on the developer's Mac) need on each platform?
+
+## Real iPhone, plain HTTP (2026-12-05, `evidence/q7-ios-device-http/`)
+- Phone: RedBaron, iPhone 17 Pro, iOS 27.2.1. Binary: `Fixture-phone.app` (signed 2026-12-05, fingerprint `8890d8c248c7a62e336b`). Server: `http://10.20.50.120:4443` and `:4444`, no certificate.
+- The session ran as two commands. The first (all parts, 16:49:17Z) was ended by the tool that started it, right after `prime`. That is a defect of how it was started, not of the script or the app. Its `install` and `prime` passed (3 of 3). Before it ended, the app also downloaded bundle A (`assets/Q7nlV… 200` at 16:49:52Z in `srv1.log`; `bundles.txt` maps the hash to A).
+- The second command (16:50:58Z) ran `updates,refusal,starttime` with no clean install: 27 assertions, 26 ok, 1 failed.
+- **The failed assertion is an artifact of the restart:** "1-A: A's bundle downloaded from server 1 over HTTP". A was already on the phone from 16:49:52Z. The app runs A (`start label=A`, `check none`) and correctly did not download it again. With a clean install before step 1 the assertion would see the download. It is not counted as a failure of the product.
+- All other steps pass, each from the app's log and the server's log: B newer; roll back to A with no download; C from server 2, older than A; back to A with manifest requests only; same bundle with `check none`; server 1 down: A keeps running, an error line, no crash.
+- Refusal: the server answers 426, no asset is asked, the app logs `update-app status=426 error=update-app`, A keeps running, no crash. The person saw the "Update the app" screen (answered `y`).
+- Cold start (process start to the bundle's first marker, from the device log), 5 each:
+
+| | starts (ms) | median |
+|---|---|---|
+| bytecode A | 244, 229, 177, 218, 176 | **218 ms** |
+| plain JS J | 528, 510, 523, 562, 518 | **523 ms** |
+
+  So bytecode starts in about 40 % of the plain JS time on this phone. (Simulator: 97 / 481 ms; emulator: 139 / 478 ms.)
+- The local network prompt: the person was asked to tap Allow if it showed. Whether it showed after this clean install: not recorded.
+- The new log capture (see "Defect found") delivered every step's app lines on the phone.
 
 ## Decision (2026-12-05): development uses plain HTTP on the local network
 - In development the app talks to the update server on the local network over **plain HTTP**, as Expo does with Metro. A phone needs no CA profile and no trust setting.
@@ -18,7 +36,7 @@ Does everything that passed on the simulators pass on real phones? What does the
 - The server URL is not baked in for this: the app takes it from the deep link `fixture:///?server=<url>` (Task 5), and the script sends `http://<LAN address>:<port>`. The build-time URL `https://charlie-brown.local:4443/hbc-99` is only the default before the first deep link.
 - **What `NSAllowsLocalNetworking` permits over HTTP.** From Apple's documentation (NSAllowsLocalNetworking page): it "controls whether App Transport Security (ATS) allows your app to connect to unqualified domains, `.local` domains, and IP addresses"; since iOS 17 ATS "no longer allows connections to IP addresses by default", and this key enables them. The documentation does not name private ranges.
 - **Seen:**
-  - private IPv4 `10.20.50.120` over HTTP: allowed on the simulator (iOS 26.5, full run below) and on the real iPhone (iOS 27.2.1, the `prime` step: the server got `GET …/manifest.json 426` over HTTP, `evidence/q7-http-ios-device-prime/`);
+  - private IPv4 `10.20.50.120` over HTTP: allowed on the simulator (iOS 26.5, full run below) and on the real iPhone (iOS 27.2.1: the full session above, `evidence/q7-ios-device-http/`; first probe `evidence/q7-http-ios-device-prime/`);
   - a public name (`http://example.com`) and a **public IP** (`http://93.184.215.14`): refused by ATS before any connection, `-1022 The resource could not be loaded because the App Transport Security policy requires the use of a secure connection` (simulator, `evidence/q7-http-ios-sim-ats/`). So in practice "IP addresses" means local addresses, not every IP literal; the exact ranges (172.16/12, 192.168/16, IPv6 link-local) were NOT tested;
   - a `.local` name (`charlie-brown.local`) passes ATS on the simulator (the error was "Could not connect", not -1022). NOT verified on a device; unqualified names NOT tested.
 - The script uses the Mac's LAN IP address (verified on device), not the `.local` name.
@@ -51,7 +69,7 @@ Does everything that passed on the simulators pass on real phones? What does the
 
 ## Real iPhone, dev TLS (2026-12-05, before the decision)
 - **First run: the CA was not trusted** (`evidence/q7-ios-device-tls-untrusted/`). The app's `fetch`: `-1202 The certificate for this server is invalid`; the device log: `Root certificate is not trusted.`, `HTTP load failed … (error code: -1202 [3:-9813])`; the server: `TLS-FAIL … SSLV3_ALERT_CERTIFICATE_UNKNOWN`. The CA profile was installed, but the full-trust switch (Settings > General > About > Certificate Trust Settings) was off.
-- **Second run, with the switch on: TLS works** (`evidence/q7-ios-device-tls/`). The server log after 16:14Z has no `TLS-FAIL` and 50 answers `200` in server 1's log (manifests and asset downloads). So the cause of the first failure is confirmed: the trust switch. Every assertion that reads the server log passed. The 17 failed assertions are all the ones that read the app's log, which was empty (next section). So the app side of the update steps is NOT proved on the phone by this run.
+- **Second run, with the switch on: TLS works** (`evidence/q7-ios-device-tls/`). The server log after 16:14Z has no `TLS-FAIL` and 50 answers `200` in server 1's log (manifests and asset downloads). So the cause of the first failure is confirmed: the trust switch. Every assertion that reads the server log passed. The 17 failed assertions are all the ones that read the app's log, which was empty (next section). So this run does not prove the app side over TLS. The app side is proved on the phone over HTTP (above); the transport is the only difference.
 
 ## Defect found: the iPhone log capture lost every app line (fixed)
 - Seen: in the second run `device-syslog.txt` had only `[connected:…]` for the whole run; in the first run the same command wrote 2.8 MB.
@@ -78,9 +96,10 @@ Does everything that passed on the simulators pass on real phones? What does the
 - iOS: profile install AND the separate full-trust switch (the real-phone failure above). Android: a CA install in Settings (screen lock PIN needed) AND an APK whose network config trusts user CAs.
 
 ## What stays to prove on real phones
-- The full HTTP run on the iPhone (`scripts/t8-phone.sh ios`): the update steps and the refusal from the app's log, and the start time on a phone.
-- Everything on an Android phone (no Android phone run yet).
-- The iOS local network prompt with a clean install (not seen: permission was given before).
+- Everything on an Android phone: the HTTP flow with `fixture-phone.apk`, the refusal, the start time. Only the emulator has run it. The owner runs `scripts/t8-phone.sh android` later.
+- On the iPhone: step 1-A's download from a clean install in one uninterrupted run (the run of 2026-12-05 restarted after `prime`).
+- On the iPhone with dev TLS: the app-log assertions (the TLS run had the capture defect; its server side passed).
+- The iOS local network prompt after a clean install (not recorded).
 - `.local` names and other private ranges from a phone; client isolation on the person's Wi-Fi.
 - The debug/release build type mapping of the Android network config in a real Gradle build (the spike selects the file at prebuild).
 

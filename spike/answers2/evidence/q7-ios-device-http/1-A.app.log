@@ -1,0 +1,3 @@
+Dec  5 10:51:02.217841 Fixture(React)[8642] <Error>: [spike-upd] start label=A updateId=109319fc439d0946da04 embedded=false createdAt=2026-12-05T16:05:58.000Z runtimeVersion=8890d8c248c7a62e336b hbc=99 bundleId=109319fc439d0946da04
+Dec  5 10:51:02.235660 Fixture(React)[8642] <Error>: [spike-upd] check-start url=http://10.20.50.120:4443/hbc-99
+Dec  5 10:51:02.311834 Fixture(React)[8642] <Error>: [spike-upd] check none
