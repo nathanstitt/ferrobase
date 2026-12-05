@@ -1,7 +1,7 @@
 # Sync, part 2b: expand and aggregates: design
 
 Date: 2026-12-03
-Status: built (2b-1 aggregates; 2b-2 expand)
+Status: built for aggregates (2b-1); superseded for expand (2b-2): see the keys spec (`docs/specs/2026-12-04-sync-2b-keys-and-filter-spelling-design.md`)
 
 > **Superseded for expand by the keys spec (2026-12-04): expand is a prefetch; the client owns membership.** See `docs/specs/2026-12-04-sync-2b-keys-and-filter-spelling-design.md`, sections 8 to 13. The text below that describes live node frames, `change.path`, `cap`, covered loads, server-side membership or a snapshot for each reconnect of a `sub` with `expand` is history. A server now serves exactly one protocol version (4), so the version gates of sections 4, 11 and 12 no longer exist.
 Parent: `docs/specs/2026-11-30-ferrobase-design.md`, section 5 ("Queries"). Builds on part 2a (`docs/specs/2026-12-02-sync-2a-queries-reconnect-design.md`: the wire protocol, windows, reconnect, limits) and on part 1b (`docs/specs/2026-12-01-data-core-1b-rules-design.md`: rules, field read rules, the queried feed of dependent collections).
