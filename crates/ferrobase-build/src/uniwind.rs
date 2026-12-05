@@ -51,6 +51,11 @@ use rolldown::plugin::{
 };
 use rquickjs::{Function, Promise};
 
+mod npm_form;
+
+use npm_form::NpmFormError;
+pub(crate) use npm_form::parse_css_npm_form;
+
 use crate::{
     error::{BuildError, io},
     native::Platform,
@@ -186,8 +191,9 @@ impl Uniwind {
     ///
     /// # Errors
     ///
-    /// `BuildError::PackageMissing` when uniwind has no `@tailwindcss/node`, `BuildError::UnsupportedVersion`
-    /// when it depends on a range, or on a version that the Tailwind compiler cannot compile as.
+    /// `BuildError::PackageMissing` when uniwind has no `@tailwindcss/node`; `BuildError::Uniwind` when it depends on
+    /// a range, or on a version that the Tailwind compiler cannot compile as. The cause is then uniwind's own package,
+    /// not the app's `tailwindcss`, so the error says so.
     pub(crate) fn tailwind_version_for_native(&self) -> Result<tailwind::Version, BuildError> {
         const NODE: &str = "@tailwindcss/node";
         let manifest = [Some(self.package.join("node_modules").join(NODE)), self.package.parent().map(|dir| dir.join(NODE))]
@@ -204,10 +210,12 @@ impl Uniwind {
         let (oldest, newest) = (tailwind::Version::OLDEST, tailwind::Version::NATIVE);
         match tailwind::Version::parse(&dependency) {
             Some(version) if (oldest..=newest).contains(&version) => Ok(version),
-            _ => Err(BuildError::UnsupportedVersion {
-                package: "tailwindcss".into(),
-                installed: format!("{dependency:?} (the dependency of uniwind's {NODE})"),
-                supported: format!("{oldest} to {newest}, an exact version,"),
+            _ => Err(BuildError::Uniwind {
+                reason: format!(
+                    "uniwind's own {NODE} depends on tailwindcss {dependency:?}, which is not an exact version from {oldest} to \
+                     {newest}; uniwind's native styles compile with that dependency, not with the app's tailwindcss, so this \
+                     uniwind package is not one that the build supports (uniwind {UNIWIND_VERSION} is)"
+                ),
             }),
         }
     }
@@ -235,7 +243,7 @@ impl Uniwind {
         minify: bool,
         marks: &crate::css::UrlMarks,
     ) -> Result<UniwindCss, BuildError> {
-        let run = UniwindRun::start(self, app, WEB_ENTRY, TailwindSettings::web()).await?;
+        let run = UniwindRun::start(self, app, WEB_ENTRY, TailwindSettings::web(), CssAstForm::Crate).await?;
         run.artifact(entry, None)?;
         let compiled = run.tailwind(entry, marks)?;
         let fail = |reason: String| BuildError::Tailwind { file: display(app, entry), reason };
@@ -257,6 +265,16 @@ impl Uniwind {
     }
 }
 
+/// The form of the CSS AST that `__parseCss` gives uniwind's build code in a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CssAstForm {
+    /// The Lightning CSS crate's own serde form: the web run, whose output was checked with it.
+    Crate,
+    /// The form of uniwind's `lightningcss` npm package (`npm_form`), which uniwind's native style compiler reads.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the native style module's run (part 5b, task 11) is the first user"))]
+    Npm,
+}
+
 /// One run of uniwind's build code in the QuickJS sandbox: the bundle of an entry script with uniwind's source
 /// and the shims, the host functions, and the files that the run wrote to memory. The web path and the native
 /// path each start one for a CSS entry.
@@ -274,13 +292,14 @@ pub(crate) struct UniwindRun {
 impl UniwindRun {
     /// Bundles `entry_script` (the code of the entry module: it imports `virtual:uniwind-artifact`, which
     /// defines `__uniwindArtifact`, and defines the run's later functions) with uniwind's source, and loads it in
-    /// a new sandbox with the host functions. `settings` is how the run compiles Tailwind.
+    /// a new sandbox with the host functions. `settings` is how the run compiles Tailwind; `css_ast` is the form of the
+    /// CSS AST that the build code gets (the crate's for the web, the npm package's for uniwind's native compiler).
     ///
     /// The host functions that uniwind's build code gets in QuickJS, each a Rust function:
     /// `__readFile` (a file written in this run, else a read under `crate::sources::check_build_read`:
     /// the app, not its hidden files, and its `node_modules` packages; a refused read is a build error),
     /// `__writeFile`, `__renameFile` and `__removeFile` (in memory only, at most 16 MiB in all),
-    /// `__parseCss` (the Lightning CSS crate's AST as JSON), `__tailwindDependencies` (the stylesheets
+    /// `__parseCss` (the Lightning CSS AST as JSON, in the form `css_ast`), `__tailwindDependencies` (the stylesheets
     /// that Tailwind's compile of a CSS text loads) and `__log` (console lines, which become warnings).
     /// `process.cwd()` is the app directory, `process.pid` is 1, `crypto.randomBytes` gives zeros (uniwind
     /// names a temporary file with them, in memory). There is no network, no clock and no random source.
@@ -294,9 +313,10 @@ impl UniwindRun {
         app: &Path,
         entry_script: &'static str,
         settings: TailwindSettings,
+        css_ast: CssAstForm,
     ) -> Result<Self, BuildError> {
         let script = bundle(app, &uniwind.package, entry_script).await?;
-        let host = Host::new(app, settings.version);
+        let host = Host::new(app, settings.version, css_ast);
         let sandbox = Sandbox::new(SCRIPT_LIMIT).map_err(|source| BuildError::BuildScript { step: "start", source })?;
         let loaded = sandbox.with(|ctx| {
             host.install(ctx)?;
@@ -348,18 +368,15 @@ impl UniwindRun {
     ///
     /// # Errors
     ///
-    /// The script fails (`BuildError::BuildScript` with `step`), or a read is refused or a host function failed
-    /// (`BuildError::Uniwind`).
+    /// A read is refused or a host function failed (`BuildError::Uniwind`: the cause, also when the script then
+    /// threw), or the script fails (`BuildError::BuildScript` with `step`).
     pub(crate) fn call(&self, step: &'static str, function: &str, argument: String) -> Result<String, BuildError> {
-        let result = self
-            .sandbox
-            .with(|ctx| {
-                let function: Function = ctx.globals().get(function)?;
-                function.call((argument,))
-            })
-            .map_err(|source| BuildError::BuildScript { step, source })?;
+        let result = self.sandbox.with(|ctx| {
+            let function: Function = ctx.globals().get(function)?;
+            function.call((argument,))
+        });
         self.host.check()?;
-        Ok(result)
+        result.map_err(|source| BuildError::BuildScript { step, source })
     }
 
     /// The console lines of the run so far, each as a warning.
@@ -554,6 +571,8 @@ struct Host {
     app: PathBuf,
     /// The Tailwind version that `__tailwindDependencies` compiles as.
     tailwind: tailwind::Version,
+    /// The form of the AST that `__parseCss` gives.
+    css_ast: CssAstForm,
     /// Files written in this run (path → text), never on disk.
     written: Rc<RefCell<BTreeMap<PathBuf, String>>>,
     /// Reads that the rule refused.
@@ -576,10 +595,11 @@ const PRELUDE: &str = r"
 ";
 
 impl Host {
-    fn new(app: &Path, tailwind: tailwind::Version) -> Self {
+    fn new(app: &Path, tailwind: tailwind::Version, css_ast: CssAstForm) -> Self {
         Self {
             app: app.to_path_buf(),
             tailwind,
+            css_ast,
             written: Rc::default(),
             refused: Rc::default(),
             failure: Rc::default(),
@@ -671,7 +691,8 @@ impl Host {
                 written.borrow_mut().remove(&Self::path(&app, &path));
             })?,
         )?;
-        globals.set("__parseCss", Function::new(ctx.clone(), |code: String| parse_css(&code))?)?;
+        let (form, failure) = (self.css_ast, self.failure.clone());
+        globals.set("__parseCss", Function::new(ctx.clone(), move |code: String| parse_css(form, &code, &failure))?)?;
         let (app, written, failure, version) = (self.app.clone(), self.written.clone(), self.failure.clone(), self.tailwind);
         globals.set(
             "__tailwindDependencies",
@@ -728,11 +749,23 @@ fn strip_ansi(text: &str) -> String {
     out
 }
 
-/// The Lightning CSS AST of `code` as JSON, or `{"error": ...}`.
-fn parse_css(code: &str) -> String {
-    match StyleSheet::parse(code, ParserOptions { filename: "uniwind.css".into(), ..ParserOptions::default() }) {
-        Ok(stylesheet) => serde_json::to_string(&stylesheet).unwrap_or_else(|e| serde_json::json!({ "error": e.to_string() }).to_string()),
-        Err(error) => serde_json::json!({ "error": error.to_string() }).to_string(),
+/// The Lightning CSS AST of `code` as JSON in the run's `form`, or `{"error": ...}`. A node that the npm form does
+/// not know is also the run's failure, so that the build fails even when the script catches the error.
+fn parse_css(form: CssAstForm, code: &str, failure: &RefCell<Option<String>>) -> String {
+    let error = |message: String| serde_json::json!({ "error": message }).to_string();
+    match form {
+        CssAstForm::Crate => match StyleSheet::parse(code, ParserOptions { filename: "uniwind.css".into(), ..ParserOptions::default() }) {
+            Ok(stylesheet) => serde_json::to_string(&stylesheet).unwrap_or_else(|e| error(e.to_string())),
+            Err(e) => error(e.to_string()),
+        },
+        CssAstForm::Npm => match npm_form::npm_form(code) {
+            Ok(json) => json,
+            Err(e @ NpmFormError::Parse(_)) => error(e.to_string()),
+            Err(e @ NpmFormError::Unknown(_)) => {
+                failure.borrow_mut().get_or_insert_with(|| e.to_string());
+                error(e.to_string())
+            }
+        },
     }
 }
 
@@ -865,14 +898,17 @@ mod tests {
             let settings = uniwind.native_tailwind_settings().unwrap();
             assert_eq!(settings, TailwindSettings { version: tailwind::Version(4, 3, 3), sources: ScanSources::EntryDirectory });
         }
-        // A range, a version that the compiler cannot compile as, and no version are each refused.
+        // A range, a version that the compiler cannot compile as, and no version are each refused. The cause is
+        // uniwind's own dependency, so the error names it and gives no advice to install a tailwindcss in the app.
         for dependency in ["^4.3.3", "4.3.x", "5.0.0", "3.4.1", ""] {
             let (_dir, uniwind) = uniwind_with_tailwind_node("own", Some(dependency));
             let error = uniwind.tailwind_version_for_native().unwrap_err();
-            assert!(
-                matches!(&error, BuildError::UnsupportedVersion { package, installed, .. } if package == "tailwindcss" && installed.contains(&format!("{dependency:?}"))),
-                "{dependency}: {error}"
-            );
+            assert!(matches!(&error, BuildError::Uniwind { .. }), "{dependency}: {error:?}");
+            let text = error.to_string();
+            for part in ["uniwind's own @tailwindcss/node", "tailwindcss", &format!("{dependency:?}"), "4.0.0 to 4.3.5", "uniwind 1.14.0"] {
+                assert!(text.contains(part), "{dependency}: {part:?} is not in: {text}");
+            }
+            assert!(!text.contains("install"), "{dependency}: {text}");
         }
         let (_dir, uniwind) = uniwind_with_tailwind_node("own", None);
         let error = uniwind.tailwind_version_for_native().unwrap_err();
@@ -893,16 +929,51 @@ mod tests {
         let (app, uniwind) = fixture();
         let entry = app.join("global.css");
         for platform in [None, Some(Platform::Ios), Some(Platform::Android)] {
-            let run = UniwindRun::start(&uniwind, &app, WEB_ENTRY, TailwindSettings::web()).await.unwrap();
+            let run = UniwindRun::start(&uniwind, &app, WEB_ENTRY, TailwindSettings::web(), CssAstForm::Crate).await.unwrap();
             run.artifact(&entry, platform).unwrap_or_else(|e| panic!("{platform:?}: {e}"));
             assert!(run.tailwind(&entry, &crate::css::UrlMarks::new().unwrap()).unwrap().contains(".ocean"), "{platform:?}");
         }
         // An entry script whose config ignores the platform is caught.
         let ignores = "globalThis.__uniwindArtifact = async () => 'web'\n";
-        let run = UniwindRun::start(&uniwind, &app, ignores, TailwindSettings::web()).await.unwrap();
+        let run = UniwindRun::start(&uniwind, &app, ignores, TailwindSettings::web(), CssAstForm::Crate).await.unwrap();
         run.artifact(&entry, None).unwrap();
         let error = run.artifact(&entry, Some(Platform::Ios)).unwrap_err();
         assert!(matches!(&error, BuildError::Uniwind { reason } if reason.contains("\"web\", not \"ios\"")), "{error}");
+    }
+
+    /// An entry script that parses a stylesheet through the `lightningcss` shim, as uniwind's native compiler does,
+    /// and gives what the visitor read: the item count of a token list, an f32, an infinite and a NaN number.
+    const PROBE: &str = r"
+import { transform } from 'lightningcss'
+globalThis.__probe = (css) => {
+    let sheet
+    transform({ filename: 'tailwind.css', code: css, visitor: { StyleSheet: (s) => { sheet = s } } })
+    const d = sheet.rules[0].value.declarations.declarations
+    return [d[0].value.value[0].value.arguments.length, d[1].value.value[0].value.value, d[2].value.topLeft[0].value.value, d[3].value.h]
+        .map(String)
+        .join(' ')
+}
+";
+    const PROBE_CSS: &str = ".a { --x: calc(1 / 0.75); --t: -0.025em; border-radius: calc(infinity * 1px); color: oklch(50% 0.1 none) }";
+
+    #[tokio::test]
+    async fn the_css_ast_form_of_a_run_is_the_crates_or_the_npm_packages() {
+        let (app, uniwind) = fixture();
+        let probe = |form| {
+            let (app, uniwind) = (app.clone(), uniwind.clone());
+            async move {
+                let run = UniwindRun::start(&uniwind, &app, PROBE, TailwindSettings::web(), form).await.unwrap();
+                run.call("probe", "__probe", PROBE_CSS.into()).unwrap()
+            }
+        };
+        // The web run keeps the crate's form (its output was checked in that form).
+        assert_eq!(probe(CssAstForm::Crate).await, "5 -0.025 null null");
+        // uniwind's npm package: no white space around `/`, the f32 as a double, Infinity and NaN.
+        assert_eq!(probe(CssAstForm::Npm).await, "3 -0.02500000037252903 Infinity NaN");
+        // A stylesheet that the npm package rejects fails the script with Lightning CSS's message.
+        let run = UniwindRun::start(&uniwind, &app, PROBE, TailwindSettings::web(), CssAstForm::Npm).await.unwrap();
+        let error = run.call("probe", "__probe", ".a { color: red }\n@import 'b.css';".into()).unwrap_err();
+        assert!(matches!(&error, BuildError::BuildScript { step: "probe", source } if source.to_string().contains("@import")), "{error:?}");
     }
 
     /// An app in `<tmp>/app` (canonical) with a hidden `.env` and a stylesheet; a file beside the app.

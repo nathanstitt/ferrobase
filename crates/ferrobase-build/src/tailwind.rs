@@ -422,6 +422,34 @@ mod tests {
     }
 
     #[test]
+    fn the_entry_directory_scan_of_an_entry_at_the_app_root_skips_node_modules_and_gitignored_files() {
+        // uniwind's native scan is `<entry dir>/**/*`: with the entry at the app root that is the whole app, as
+        // Tailwind's scanner walks it (no node_modules, nothing that .gitignore names).
+        let (_dir, app) = app_with_entry_in_a_directory("@import 'tailwindcss';\n");
+        std::fs::rename(app.join("styles/global.css"), app.join("global.css")).unwrap();
+        for (file, text) in [
+            (".gitignore", "generated/\nsecret.tsx\n"),
+            ("generated/d.tsx", "export const d = 'tracking-widest'\n"),
+            ("secret.tsx", "export const e = 'line-through'\n"),
+            ("node_modules/some-package/index.js", "export const f = 'font-extralight'\n"),
+            ("node_modules/some-package/package.json", "{\"name\": \"some-package\"}\n"),
+        ] {
+            std::fs::create_dir_all(app.join(file).parent().unwrap()).unwrap();
+            std::fs::write(app.join(file), text).unwrap();
+        }
+        let settings = TailwindSettings { version: WEB_VERSION, sources: ScanSources::EntryDirectory };
+        let native =
+            compile_entry(&app, &app.join("global.css"), &BTreeMap::new(), &crate::css::UrlMarks::new().unwrap(), &settings).unwrap();
+        // The scan ran: the app's own files are read, in every directory.
+        for class in ["italic", "underline", "font-bold"] {
+            assert!(native.contains(&format!(".{class}")), "{class} is missing:\n{native}");
+        }
+        for class in ["tracking-widest", "line-through", "font-extralight"] {
+            assert!(!native.contains(&format!(".{class}")), "{class} was scanned:\n{native}");
+        }
+    }
+
+    #[test]
     fn the_web_version_is_the_checked_tailwind_version() {
         assert_eq!(WEB_VERSION.to_string(), TAILWIND_VERSION);
         assert_eq!(TailwindSettings::web().version, WEB_VERSION);

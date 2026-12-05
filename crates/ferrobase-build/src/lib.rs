@@ -51,6 +51,18 @@ pub fn uniwind_native_tailwind_version_for_tests(app: &std::path::Path) -> Resul
     Ok(Some(uniwind.native_tailwind_settings()?.version.to_string()))
 }
 
+/// The Lightning CSS AST of `code` as JSON in the form of uniwind's `lightningcss` npm package, as uniwind's native
+/// style compiler gets it from `__parseCss`, for the tests of the crate.
+///
+/// # Errors
+///
+/// The text of Lightning CSS's error when `code` does not parse, or the kind of an AST node that the conversion
+/// does not know.
+#[doc(hidden)]
+pub fn css_ast_npm_form_for_tests(code: &str) -> Result<String, String> {
+    uniwind::parse_css_npm_form(code)
+}
+
 /// One's dependency patches as the build applies them to the module `id` (an absolute path), for the
 /// tests of the crate: of the native build when `native`, else of the web build. `None` when no patch
 /// changes the module.
