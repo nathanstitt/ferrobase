@@ -836,15 +836,15 @@ describe('filings against a seeded fake server', () => {
         await drain()
         // The end of the query lets go of everything: no row and no server subscription stays, and no internal record
         // of the client holds anything.
-        const { queued: _queued, timers: _timers, ...sendState } = sendStateOf(connection)
+        // Also no frame waits in the send queue and no timer of the connection is armed (fix pass 2, F9).
         const records = {
             ...filing.leftovers(),
-            ...sendState,
+            ...sendStateOf(connection),
             written: writtenSizeOf(notes) + writtenSizeOf(comments) + writtenSizeOf(authors),
         }
         const after = { notes: notes.size, comments: comments.size, authors: authors.size, subs: server.subs.size, records }
         const errors = protocolErrors.filter((code) => code !== 'handler_failed')
-        const emptyRecords = { sets: 0, total: 0, loads: 0, valueOf: 0, rowsOf: 0, waiters: 0, skipped: 0, refused: 0, filedAt: 0, ledger: 0, waiting: 0, deferred: 0, keyParts: 0, written: 0 }
+        const emptyRecords = { queued: 0, timers: 0, sets: 0, total: 0, loads: 0, valueOf: 0, rowsOf: 0, waiters: 0, skipped: 0, refused: 0, filedAt: 0, ledger: 0, waiting: 0, deferred: 0, keyParts: 0, written: 0 }
         return { expected: { ...expected, after: { notes: 0, comments: 0, authors: 0, subs: 0, records: emptyRecords }, errors: [] }, actual: { ...actual, after, errors }, seen: server.seen }
     }
 

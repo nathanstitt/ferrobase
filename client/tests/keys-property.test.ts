@@ -1120,8 +1120,8 @@ describe('key subscriptions: the property against the real server', () => {
             if (kept.length > 0) lines.push(`key values never removed: ${kept.join('; ')}`)
             if (gate.waiting() > 0) lines.push(`${gate.waiting()} waits on held frames are still registered in the gate`)
             // No internal record of the client holds anything.
-            const { queued: _queued, timers: _timers, ...sendState } = sendStateOf(alice)
-            const records = { ...registryOf(alice).filing.leftovers(), ...sendState, written: writtenSizeOf(people) + writtenSizeOf(boards) + writtenSizeOf(cards) }
+            // Also no frame waits in the send queue and no timer of the connection is armed (fix pass 2, F9).
+            const records = { ...registryOf(alice).filing.leftovers(), ...sendStateOf(alice), written: writtenSizeOf(people) + writtenSizeOf(boards) + writtenSizeOf(cards) }
             const full = Object.entries(records).filter(([, size]) => size > 0)
             if (full.length > 0) lines.push(`internal records that are not empty: ${full.map(([name, size]) => `${name} ${size}`).join(', ')}`)
             for (const ready of gate.delivered.filter((held) => held.frame.t === 'ready' && held.frame.resumed === false)) {
