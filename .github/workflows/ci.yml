@@ -59,6 +59,9 @@ jobs:
               working-directory: example
             - run: pnpm exec vitest run
               working-directory: client
+            # The client suite again with the globals of React Native (client/tests/react-native-globals.ts).
+            - run: pnpm run test:react-native
+              working-directory: client
             # The download hung once for the 90 minutes of the job limit. A hang now fails after 10 minutes.
             - run: pnpm exec playwright install --with-deps chromium
               working-directory: e2e
