@@ -87,9 +87,16 @@ enum Command {
         /// A fingerprint of the app's native code: written to native.json and part of the bundle id.
         #[arg(long, value_name = "TEXT")]
         fingerprint: Option<String>,
+        /// Stop the whole build after this many seconds (a decimal is allowed; 0 is no limit) with the code
+        /// time_limit; the output is as it was, and a running Hermes compiler is killed. As for `build`.
+        #[arg(long, value_name = "SECONDS", default_value_t = ferrobase::build_command::DEFAULT_TIME_LIMIT_SECONDS, value_parser = parse_seconds)]
+        time_limit: f64,
         /// Print the result, or the error, as one JSON object on stdout.
         #[arg(long)]
         json: bool,
+        /// A test setting: run this Hermes compiler, not the embedded one.
+        #[arg(long, value_name = "PATH", hide = true, conflicts_with = "plain_js")]
+        hermesc: Option<PathBuf>,
     },
     /// Build, migrate and serve the app.
     Serve {
@@ -410,9 +417,18 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
             };
             Ok(ferrobase::build_command::run(&args).await)
         }
-        Command::BuildNative { app, platform, out, no_minify, plain_js, fingerprint, json } => {
-            let args =
-                ferrobase::build_native_command::BuildNativeArgs { app, out, platform, minify: !no_minify, plain_js, fingerprint, json };
+        Command::BuildNative { app, platform, out, no_minify, plain_js, fingerprint, time_limit, json, hermesc } => {
+            let args = ferrobase::build_native_command::BuildNativeArgs {
+                app,
+                out,
+                platform,
+                minify: !no_minify,
+                plain_js,
+                fingerprint,
+                json,
+                time_limit_seconds: Some(time_limit),
+                hermesc,
+            };
             Ok(ferrobase::build_native_command::run(&args).await)
         }
         Command::Serve {

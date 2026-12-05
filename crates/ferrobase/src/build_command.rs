@@ -84,7 +84,7 @@ pub async fn run(args: &BuildArgs) -> Outcome {
 }
 
 /// The step that the build is in, for the message of a limit.
-type Step = Arc<Mutex<&'static str>>;
+pub(crate) type Step = Arc<Mutex<&'static str>>;
 
 fn set_step(step: &Step, name: &'static str) {
     *step.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = name;
@@ -94,25 +94,65 @@ fn current_step(step: &Step) -> &'static str {
     *step.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// The time limit of `--time-limit`: none for none or 0, and none for a number of seconds that a
+/// `Duration` cannot hold (an infinite or a huge number is no limit that can pass).
+pub(crate) fn time_limit(seconds: Option<f64>) -> Option<Duration> {
+    seconds.filter(|s| *s > 0.0).and_then(|s| Duration::try_from_secs_f64(s).ok())
+}
+
+/// The limits of a build command.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Limits {
+    /// The time limit of the whole command.
+    pub time: Option<Duration>,
+    /// The soft memory limit in MB.
+    pub memory_mb: Option<u64>,
+}
+
 /// How long a build task that a limit has stopped may take to finish its current synchronous section and
 /// delete its staging directory, before the command reports the limit.
 const UNWIND_GRACE: Duration = Duration::from_secs(1);
 
 /// Runs the steps of the build, with the time and memory limits.
 ///
-/// The steps run in their own task, so that a long step that does not wait (QuickJS, Tailwind, Lightning CSS,
-/// hashing) never keeps the limits from being checked: this function waits on the task's handle and on the
-/// limits. When a limit wins, it cancels the build's [`Cancel`] token and aborts the task. The build asks the
-/// token right before it replaces the output, in the same synchronous section, so the output is never changed
-/// after a limit was reported: either the cancel wins and the build ends with `Cancelled` (the staging
-/// directory is deleted), or the swap had begun, and the build's own result is the result of the command.
-///
 /// # Errors
 ///
 /// Any error of the steps, or a limit that was passed.
 pub async fn build(args: &BuildArgs) -> Result<BuildReport, BuildFailure> {
     let started = std::time::Instant::now();
-    let limit_bytes = match args.max_memory_mb {
+    let limits = Limits { time: time_limit(args.time_limit_seconds), memory_mb: args.max_memory_mb };
+    let step: Step = Arc::new(Mutex::new("loading the app"));
+    let cancel = Cancel::new();
+    let output = run_limited(limits, &step, &cancel, steps(args.clone(), step.clone(), cancel.clone())).await?;
+    Ok(BuildReport {
+        out: args.out.clone(),
+        manifest: output.manifest,
+        duration: started.elapsed(),
+        peak_memory_bytes: memory::peak_resident_bytes(),
+        warnings: output.warnings,
+    })
+}
+
+/// Runs `task`, the steps of a build command, with `limits`; `step` and `cancel` are the task's.
+///
+/// The steps run in their own task, so that a long step that does not wait (QuickJS, Tailwind, Lightning CSS,
+/// hashing) never keeps the limits from being checked: this function waits on the task's handle and on the
+/// limits. When a limit wins, it cancels the build's [`Cancel`] token and aborts the task. The build asks the
+/// token right before it replaces the output, in the same synchronous section, so the output is never changed
+/// after a limit was reported: either the cancel wins and the build ends with `Cancelled` (the staging
+/// directory is deleted), or the swap had begun, and the build's own result is the result of the command. A
+/// step that waits on a child process (the Hermes compiler) also waits on the token, and kills the child.
+///
+/// # Errors
+///
+/// Any error of the steps, or a limit that was passed.
+pub(crate) async fn run_limited<T: Send + 'static>(
+    limits: Limits,
+    step: &Step,
+    cancel: &Cancel,
+    task: impl Future<Output = Result<T, BuildFailure>> + Send + 'static,
+) -> Result<T, BuildFailure> {
+    let limit_bytes = match limits.memory_mb {
         Some(mb) if memory::peak_resident_bytes().is_none() => {
             return Err(BuildFailure::one(Diagnostic::new(
                 "memory_limit_unsupported",
@@ -122,11 +162,8 @@ pub async fn build(args: &BuildArgs) -> Result<BuildReport, BuildFailure> {
         Some(mb) => Some(mb.saturating_mul(1024 * 1024)),
         None => None,
     };
-    // A limit that a `Duration` cannot hold (an infinite or a huge number of seconds) is no limit that can pass.
-    let time_limit = args.time_limit_seconds.filter(|s| *s > 0.0).and_then(|s| Duration::try_from_secs_f64(s).ok());
-    let step: Step = Arc::new(Mutex::new("loading the app"));
-    let cancel = Cancel::new();
-    let mut task = tokio::spawn(steps(args.clone(), step.clone(), cancel.clone()));
+    let time_limit = limits.time;
+    let mut task = tokio::spawn(task);
     enum Stopped {
         Time,
         Memory,
@@ -164,27 +201,20 @@ pub async fn build(args: &BuildArgs) -> Result<BuildReport, BuildFailure> {
         Err(stopped) => (None, Some(stopped)),
     };
     if let Some(joined) = finished {
-        let result =
-            joined.map_err(|error| BuildFailure::one(Diagnostic::new("build_task_failed", format!("the build task stopped: {error}"))))?;
-        return result.map(|output| BuildReport {
-            out: args.out.clone(),
-            manifest: output.manifest,
-            duration: started.elapsed(),
-            peak_memory_bytes: memory::peak_resident_bytes(),
-            warnings: output.warnings,
-        });
+        return joined
+            .map_err(|error| BuildFailure::one(Diagnostic::new("build_task_failed", format!("the build task stopped: {error}"))))?;
     }
     // The cancel won: the task ends at its next wait or at its swap, and deletes its staging directory. A short
     // grace lets it do that before the command reports (a step that is still in a long section is left to end alone).
     task.abort();
     let _ = tokio::time::timeout(UNWIND_GRACE, &mut task).await;
-    let step_name = current_step(&step);
+    let step_name = current_step(step);
     Err(match stopped {
         Some(Stopped::Memory) => BuildFailure::one(Diagnostic::new(
             "memory_limit",
             format!(
                 "the build was stopped while {step_name}: the process used more than the memory limit of {} MB (--max-memory, a soft limit checked every {} ms); the output is as it was",
-                args.max_memory_mb.unwrap_or(0),
+                limits.memory_mb.unwrap_or(0),
                 MEMORY_SAMPLE.as_millis()
             ),
         )),

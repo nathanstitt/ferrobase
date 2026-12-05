@@ -93,8 +93,18 @@ pub enum SourceMaps {
 /// first, in the same section of code ([`Cancel::commit`]). Either the caller wins ([`Cancel::cancel`] returns
 /// `true`: the swap never happens and the build ends with `BuildError::Cancelled`), or the build wins (`cancel`
 /// returns `false`: the output is in place and the build is done). Nothing is both.
+///
+/// A step that waits on something outside the process (the Hermes compiler) also waits on
+/// [`Cancel::cancelled`], so a cancel stops it at once.
 #[derive(Debug, Clone, Default)]
-pub struct Cancel(Arc<AtomicU8>);
+pub struct Cancel(Arc<CancelState>);
+
+#[derive(Debug, Default)]
+struct CancelState {
+    state: AtomicU8,
+    /// Wakes the steps that wait in [`Cancel::cancelled`].
+    wake: tokio::sync::Notify,
+}
 
 const RUNNING: u8 = 0;
 const CANCELLED: u8 = 1;
@@ -111,8 +121,11 @@ impl Cancel {
     /// `false` when the build had already begun to swap the output in: it is done, and the caller should take its result.
     #[must_use]
     pub fn cancel(&self) -> bool {
-        match self.0.compare_exchange(RUNNING, CANCELLED, Ordering::SeqCst, Ordering::SeqCst) {
-            Ok(_) => true,
+        match self.0.state.compare_exchange(RUNNING, CANCELLED, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => {
+                self.0.wake.notify_waiters();
+                true
+            }
             Err(state) => state == CANCELLED,
         }
     }
@@ -120,13 +133,27 @@ impl Cancel {
     /// Whether the token was cancelled.
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::SeqCst) == CANCELLED
+        self.0.state.load(Ordering::SeqCst) == CANCELLED
+    }
+
+    /// Ends when the token is cancelled (at once when it already is); never for a token that is not.
+    pub(crate) async fn cancelled(&self) {
+        loop {
+            let woken = self.0.wake.notified();
+            let mut woken = std::pin::pin!(woken);
+            // Registered before the check, so a cancel between the check and the wait still wakes this.
+            woken.as_mut().enable();
+            if self.is_cancelled() {
+                return;
+            }
+            woken.await;
+        }
     }
 
     /// Called by the build right before the swap: `false` when the caller has cancelled. A token that was
     /// committed already (a second build with the same token) is committed again.
     pub(crate) fn commit(&self) -> bool {
-        match self.0.compare_exchange(RUNNING, COMMITTED, Ordering::SeqCst, Ordering::SeqCst) {
+        match self.0.state.compare_exchange(RUNNING, COMMITTED, Ordering::SeqCst, Ordering::SeqCst) {
             Ok(_) => true,
             Err(state) => state == COMMITTED,
         }

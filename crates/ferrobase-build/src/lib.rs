@@ -32,8 +32,8 @@ pub use server_bundle::build_server_bundle;
 pub use web::{EntryCss, WebOutput, build_web, one_artifact_stub, tailwind_entry_css};
 
 pub use native::{
-    BYTECODE_VERSION, Bytecode, HERMES_TAG, HermesCompiler, NATIVE_FORMAT_VERSION, NativeManifest, NativeOptions, NativeOutput, Platform,
-    build_native, bytecode_version, read_native_manifest,
+    BYTECODE_VERSION, Bytecode, HERMES_COMMIT, HERMES_TAG, HermesCompiler, NATIVE_FORMAT_VERSION, NativeManifest, NativeOptions,
+    NativeOutput, Platform, build_native, bytecode_version, read_native_manifest,
 };
 
 /// One's dependency patches as the build applies them to the module `id` (an absolute path), for the

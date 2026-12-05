@@ -5,13 +5,17 @@
 //! The output contract is that of `ferrobase build` (`crate::build_command`): stdout holds only the
 //! result, the output path or with `--json` one object `{"bundleId", "platform", "bytecodeVersion",
 //! "files"}`; a failure is `{"error": {code, message, ...}}` with `--json` and an `error:` line on stderr.
-//! Exit 0: built. Exit 1: failed. Exit 2: a usage error, and a binary with no Hermes compiler that is
-//! asked for bytecode.
-use std::path::PathBuf;
+//! Exit 0: built. Exit 1: failed, also at the time limit (`--time-limit`, as `ferrobase build`: the code
+//! `time_limit`, the output as it was, and a running compiler is killed). Exit 2: a usage error, and a
+//! binary with no Hermes compiler that is asked for bytecode.
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 
 use ferrobase_build::{Bytecode, Cancel, Diagnostic, HermesCompiler, NativeOptions, NativeOutput, Platform};
 
-use crate::build_command::{BuildFailure, render_failure};
+use crate::build_command::{BuildFailure, Limits, Step, render_failure, run_limited, time_limit};
 use crate::{hermesc, migrate::Outcome};
 
 /// The arguments of `ferrobase build-native`.
@@ -31,6 +35,10 @@ pub struct BuildNativeArgs {
     pub fingerprint: Option<String>,
     /// Print the result as one JSON object.
     pub json: bool,
+    /// The time limit in seconds for the whole command; none, or 0, means no limit.
+    pub time_limit_seconds: Option<f64>,
+    /// A test setting: run this compiler, not the embedded one.
+    pub hermesc: Option<PathBuf>,
 }
 
 /// Runs the build and gives the text for stdout and stderr and the exit code.
@@ -40,6 +48,9 @@ pub struct BuildNativeArgs {
 pub async fn run(args: &BuildNativeArgs) -> Outcome {
     if args.plain_js {
         return run_with(args, None).await;
+    }
+    if let Some(path) = &args.hermesc {
+        return run_with(args, Some(HermesCompiler { path: path.clone() })).await;
     }
     let dir = match tempfile::tempdir() {
         Ok(dir) => dir,
@@ -66,17 +77,25 @@ async fn run_with(args: &BuildNativeArgs, compiler: Option<HermesCompiler>) -> O
             return Outcome { code: 2, ..render_failure(args.json, &failure) };
         }
     };
+    let cancel = Cancel::new();
     let options = NativeOptions {
         platform: args.platform,
         minify: args.minify,
         bytecode,
         fingerprint: args.fingerprint.clone(),
         env: ferrobase_build::process_environment(),
-        cancel: Cancel::new(),
+        cancel: cancel.clone(),
     };
-    match ferrobase_build::build_native(&args.app, &args.out, &options).await {
+    let (app, out) = (args.app.clone(), args.out.clone());
+    let task = async move {
+        ferrobase_build::build_native(&app, &out, &options).await.map_err(|error| BuildFailure { errors: error.diagnostics() })
+    };
+    // The build crate reports no finer step, so a limit names this one.
+    let step: Step = Arc::new(Mutex::new("building the native bundle"));
+    let limits = Limits { time: time_limit(args.time_limit_seconds), memory_mb: None };
+    match run_limited(limits, &step, &cancel, task).await {
         Ok(output) => render_output(args, &output),
-        Err(error) => render_failure(args.json, &BuildFailure { errors: error.diagnostics() }),
+        Err(failure) => render_failure(args.json, &failure),
     }
 }
 
@@ -110,6 +129,8 @@ mod tests {
             plain_js,
             fingerprint: None,
             json,
+            time_limit_seconds: None,
+            hermesc: None,
         }
     }
 

@@ -72,26 +72,26 @@ impl Bytecode {
 }
 
 /// Writes the launch file to `path`: the plain JavaScript, or its bytecode. The compiler reads the plain
-/// JavaScript from `bundle.js` in a new temporary directory outside the output (deleted after the step),
-/// and only the bytecode goes to `path`.
-fn write_launch(bytecode: &Bytecode, code: &str, path: &Path) -> Result<(), BuildError> {
-    match bytecode {
+/// JavaScript from `bundle.js` in a second directory beside the output (`destination.stage()`, deleted
+/// after the step, and removed by the next build's leftover cleanup if the process dies), and only the
+/// bytecode goes to `path`.
+async fn write_launch(destination: &Destination, options: &NativeOptions, code: &str, path: &Path) -> Result<(), BuildError> {
+    match &options.bytecode {
         Bytecode::PlainJs => std::fs::write(path, code).map_err(io("write", path)),
         Bytecode::Hermes(compiler) => {
-            let dir = tempfile::tempdir().map_err(io("create", std::env::temp_dir()))?;
-            let js = dir.path().join("bundle.js");
+            let work = destination.stage()?;
+            let js = work.path().join("bundle.js");
             std::fs::write(&js, code).map_err(io("write", &js))?;
-            compile_timed(compiler, &js, path)
+            compile_timed(compiler, &js, path, options).await
         }
     }
 }
 
 /// The Hermes step, in a span that records its time.
-fn compile_timed(compiler: &HermesCompiler, js: &Path, out: &Path) -> Result<(), BuildError> {
+async fn compile_timed(compiler: &HermesCompiler, js: &Path, out: &Path, options: &NativeOptions) -> Result<(), BuildError> {
     let span = tracing::info_span!("hermes_compile", duration_ms = tracing::field::Empty);
-    let _entered = span.enter();
     let started = std::time::Instant::now();
-    let result = hermes::compile(compiler, js, out);
+    let result = hermes::compile(compiler, js, out, &options.cancel).instrument(span.clone()).await;
     span.record("duration_ms", u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
     result
 }
@@ -181,11 +181,12 @@ async fn build_native_in_span(app: &Path, out: &Path, options: &NativeOptions) -
     let bundle = bundle_native(&app, options).await?;
     let launch = options.bytecode.launch();
     let copies = asset_copies(&bundle.assets, options.platform)?;
-    // From here on there is no await: the build is not dropped between the staging and the swap. A failed
-    // step deletes the stage, so the output stays as it was.
+    // A failed step deletes the stage, so the output stays as it was. The one await from here on is the
+    // Hermes step: when the build future is dropped there, the guards delete the stage and the plain
+    // JavaScript, and the compiler is killed. The swap itself is in one synchronous section.
     let stage = destination.stage()?;
     let dir = stage.path();
-    write_launch(&options.bytecode, &bundle.code, &dir.join(launch))?;
+    write_launch(&destination, options, &bundle.code, &dir.join(launch)).await?;
     for (path, source) in &copies {
         let target = dir.join(path);
         if let Some(parent) = target.parent() {

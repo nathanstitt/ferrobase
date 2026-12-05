@@ -9,6 +9,9 @@ license.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
+# The Hermes step runs the compiler as a child process that a cancel kills (`process`), and a cancel wakes
+# the step that waits on it (`sync`).
+tokio.workspace = true
 rolldown.workspace = true
 rolldown_common.workspace = true
 rolldown_error.workspace = true
@@ -49,7 +52,6 @@ swc_ecma_visit.workspace = true
 rolldown = { workspace = true, features = ["experimental"] }
 oxc = { workspace = true, features = ["semantic", "transformer", "codegen"] }
 oxc_sourcemap.workspace = true
-tokio.workspace = true
 # `test_id`: the fixed ULIDs of the test rows.
 ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
 ferrobase-js = { path = "../ferrobase-js" }

@@ -7,8 +7,8 @@ mod generate_app;
 use std::path::{Path, PathBuf};
 
 use ferrobase_build::{
-    BYTECODE_VERSION, BuildError, Bytecode, Cancel, HERMES_TAG, HermesCompiler, NativeOptions, NativeOutput, Platform, build_native,
-    bytecode_version, read_native_manifest,
+    BYTECODE_VERSION, BuildError, Bytecode, Cancel, HERMES_COMMIT, HERMES_TAG, HermesCompiler, NativeOptions, NativeOutput, Platform,
+    build_native, bytecode_version, read_native_manifest,
 };
 use generate_app::{KIND_ROUTES, Spec, generate_app as write_app, link_node_modules};
 
@@ -228,7 +228,97 @@ fn script_tag_equals_the_constant() {
         line[prefix.len()..].trim_matches('"').to_string()
     };
     assert_eq!(value("TAG"), HERMES_TAG);
+    assert_eq!(value("COMMIT"), HERMES_COMMIT);
+    assert_eq!(HERMES_COMMIT.len(), 40, "{HERMES_COMMIT}");
     assert_eq!(value("BYTECODE_VERSION"), BYTECODE_VERSION.to_string());
     // The last three digits of the release number are the bytecode version.
     assert!(HERMES_TAG.split('.').next().unwrap().ends_with(&format!("{BYTECODE_VERSION:03}")), "{HERMES_TAG}");
+}
+
+/// A named pipe at `path` (`mkfifo`).
+fn fifo(path: &Path) {
+    let status = std::process::Command::new("mkfifo").arg(path).status().unwrap();
+    assert!(status.success(), "mkfifo {} failed", path.display());
+}
+
+/// Whether a process with this pid exists (`kill -0`).
+fn process_exists(pid: &str) -> bool {
+    std::process::Command::new("kill").args(["-0", pid]).stderr(std::process::Stdio::null()).status().unwrap().success()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_during_compile_kills_the_compiler_and_keeps_the_last_output() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(work.path());
+    let parent = work.path().join("site");
+    std::fs::create_dir(&parent).unwrap();
+    let out = parent.join("native");
+    build(&app, &out, Bytecode::PlainJs).await.unwrap();
+    let before = read_tree(&out);
+
+    // The compiler writes its pid to a pipe (the event that it has started) and then never ends.
+    let started = work.path().join("started");
+    fifo(&started);
+    let hanging = script(work.path(), "hanging-hermesc", &format!("#!/bin/sh\necho $$ > \"{}\"\nexec sleep 100000\n", started.display()));
+    let cancel = Cancel::new();
+    let options = NativeOptions { cancel: cancel.clone(), ..options(Bytecode::Hermes(hanging)) };
+    let (app_dir, out_dir) = (app.clone(), out.clone());
+    let task = tokio::spawn(async move { build_native(&app_dir, &out_dir, &options).await });
+
+    // Opening the pipe for reading waits until the compiler opens it for writing.
+    let pid = tokio::task::spawn_blocking(move || std::fs::read_to_string(started).unwrap()).await.unwrap();
+    let pid = pid.trim().to_string();
+    assert!(process_exists(&pid), "the compiler {pid} is not running");
+    assert!(cancel.cancel());
+
+    let error = task.await.unwrap().unwrap_err();
+    assert!(matches!(error, BuildError::Cancelled), "{error}");
+    assert!(!process_exists(&pid), "the compiler {pid} still runs after the cancel");
+    assert_eq!(read_tree(&out), before);
+    assert_eq!(names(&parent), ["native"], "a cancelled build left a directory beside the output");
+}
+
+#[tokio::test]
+async fn compiler_stderr_is_cut_and_drained() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(work.path());
+    let out = work.path().join("native");
+    // 4 MB on stderr: more than a pipe holds, so a compiler whose stderr is not read to the end blocks.
+    let noisy =
+        script(work.path(), "noisy-hermesc", "#!/bin/sh\necho MARKER_FIRST_LINE >&2\nhead -c 4000000 /dev/zero | tr '\\0' x >&2\nexit 1\n");
+    let error = build(&app, &out, Bytecode::Hermes(noisy)).await.unwrap_err();
+    let BuildError::Hermes { reason } = &error else { panic!("{error}") };
+    assert!(reason.contains("MARKER_FIRST_LINE"), "{}", &reason[..reason.len().min(300)]);
+    assert!(reason.len() < 10_000, "the reason has {} bytes", reason.len());
+    assert!(reason.contains("stderr cut"), "the reason does not say that stderr was cut: {}", &reason[reason.len().saturating_sub(300)..]);
+}
+
+#[tokio::test]
+async fn plain_js_work_file_is_beside_the_output_and_gone_after_the_build() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(work.path());
+    let parent = work.path().join("site");
+    std::fs::create_dir(&parent).unwrap();
+    let out = parent.join("native");
+    // A compiler that records its working directory (the place of the plain JavaScript) and then compiles.
+    let place = work.path().join("place");
+    let recording = script(
+        work.path(),
+        "recording-hermesc",
+        &format!("#!/bin/sh\npwd -P > \"{}\"\nexec \"{}\" \"$@\"\n", place.display(), hermesc().path.display()),
+    );
+    build(&app, &out, Bytecode::Hermes(recording.clone())).await.unwrap();
+    let dir = PathBuf::from(std::fs::read_to_string(&place).unwrap().trim());
+    assert_eq!(dir.parent().unwrap(), parent.canonicalize().unwrap(), "the plain JavaScript was not beside the output");
+    assert!(!dir.exists(), "the plain JavaScript is left at {}", dir.display());
+    assert_eq!(names(&parent), ["native"]);
+    assert!(!out.join("bundle.js").exists());
+
+    // A failed compile leaves no plain JavaScript either.
+    std::fs::remove_file(&place).unwrap();
+    let failing = script(work.path(), "failing-hermesc", &format!("#!/bin/sh\npwd -P > \"{}\"\nexit 1\n", place.display()));
+    build(&app, &out, Bytecode::Hermes(failing)).await.unwrap_err();
+    let dir = PathBuf::from(std::fs::read_to_string(&place).unwrap().trim());
+    assert!(!dir.exists(), "the plain JavaScript is left at {}", dir.display());
+    assert_eq!(names(&parent), ["native"]);
 }

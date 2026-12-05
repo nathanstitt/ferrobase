@@ -1,22 +1,30 @@
 //! Embeds the Hermes compiler in the `ferrobase` binary when one is present: the file that
-//! `FERROBASE_HERMESC` names, else `<workspace>/target/hermesc/hermesc` (built by
-//! `tools/build-hermesc.sh`). The file is copied to `OUT_DIR/hermesc`, and `cfg(hermesc_embedded)` is
-//! set; `src/hermesc.rs` includes it. With no compiler the binary builds too, and `build-native` then
-//! needs `--plain-js`.
+//! `FERROBASE_HERMESC` names (a relative path is relative to the workspace root), else
+//! `<workspace>/target/hermesc/hermesc` (built by `tools/build-hermesc.sh`). The file is copied to
+//! `OUT_DIR/hermesc`, and `cfg(hermesc_embedded)` is set; `src/hermesc.rs` includes it. With no compiler
+//! the binary builds too, and `build-native` then needs `--plain-js`. A `FERROBASE_HERMESC` that names
+//! no file stops the build with a message.
 use std::path::{Path, PathBuf};
 
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(hermesc_embedded)");
     println!("cargo::rerun-if-env-changed=FERROBASE_HERMESC");
     let manifest_dir = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"));
-    let default = manifest_dir.join("../../target/hermesc/hermesc");
+    let workspace = manifest_dir.join("../..");
+    let workspace = workspace.canonicalize().unwrap_or(workspace);
     let source = match std::env::var_os("FERROBASE_HERMESC") {
         Some(named) => {
-            let named = PathBuf::from(named);
-            assert!(named.is_file(), "FERROBASE_HERMESC names {}, which is not a file", named.display());
+            let named = workspace.join(named);
+            if !named.is_file() {
+                fail(&format!(
+                    "FERROBASE_HERMESC names {}, which is not a file (a relative path is relative to the workspace root, {}). Build the compiler with tools/build-hermesc.sh, or unset FERROBASE_HERMESC",
+                    named.display(),
+                    workspace.display()
+                ));
+            }
             named
         }
-        None => default,
+        None => workspace.join("target/hermesc/hermesc"),
     };
     // Cargo runs this script again when the file changes or goes away. A watch on a missing file makes
     // Cargo run the script, and build the binary again, on every build; so a missing compiler has no
@@ -29,10 +37,17 @@ fn main() {
     }
 }
 
+/// Stops the build with `message` on stderr, which Cargo shows, and no panic text around it.
+fn fail(message: &str) -> ! {
+    eprintln!("error: {message}");
+    std::process::exit(1);
+}
+
 fn embed(source: &Path) {
     let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
     let target = out_dir.join("hermesc");
-    std::fs::copy(source, &target)
-        .unwrap_or_else(|e| panic!("cannot copy the Hermes compiler {} to {}: {e}", source.display(), target.display()));
+    if let Err(error) = std::fs::copy(source, &target) {
+        fail(&format!("cannot copy the Hermes compiler {} to {}: {error}", source.display(), target.display()));
+    }
     println!("cargo::rustc-cfg=hermesc_embedded");
 }

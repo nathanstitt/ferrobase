@@ -144,3 +144,38 @@ fn json_error_has_the_code() {
     assert_eq!(output.status.code(), Some(1));
     assert!(stdout(&output).is_empty());
 }
+
+#[test]
+fn time_limit_stops_a_compiler_that_never_ends_as_build_does() {
+    use std::os::unix::fs::PermissionsExt;
+    let work = tempfile::tempdir().unwrap();
+    let app = app(work.path());
+
+    // The error code and the exit code of `ferrobase build` at its time limit.
+    let web = Command::new(env!("CARGO_BIN_EXE_ferrobase"))
+        .args(["build", "--time-limit", "0.001", "--json", "--app"])
+        .arg(&app)
+        .arg("--out")
+        .arg(work.path().join("web"))
+        .env_clear()
+        .env("PATH", empty_path_dir())
+        .output()
+        .unwrap();
+    let web_error = json(&web);
+    assert_eq!(web_error["error"]["code"], "time_limit", "{web_error}");
+
+    // A compiler that writes its pid and never ends. The limit is long enough for the bundle step, so the
+    // limit fires while the compiler runs.
+    let started = work.path().join("started");
+    let compiler = work.path().join("hanging-hermesc");
+    std::fs::write(&compiler, format!("#!/bin/sh\necho $$ > \"{}\"\nexec /bin/sleep 100000\n", started.display())).unwrap();
+    std::fs::set_permissions(&compiler, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let parent = work.path().join("site");
+    let out = parent.join("native");
+    let output = build_native(&app, &out, &["--platform", "ios", "--json", "--time-limit", "10", "--hermesc", compiler.to_str().unwrap()]);
+    let value = json(&output);
+    assert_eq!(value["error"]["code"], web_error["error"]["code"], "{value}");
+    assert_eq!(output.status.code(), web.status.code(), "{}", stderr(&output));
+    assert!(started.is_file(), "the limit fired before the compiler started: {value}");
+    assert!(!out.exists());
+}

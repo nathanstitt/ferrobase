@@ -1,6 +1,6 @@
 //! The Hermes compiler that the binary embeds (see `build.rs`), and its installation as an executable file
 //! that the native build runs.
-use std::path::Path;
+use std::{io::Write, path::Path};
 
 use anyhow::Context;
 use ferrobase_build::HermesCompiler;
@@ -38,11 +38,12 @@ fn install_bytes(data_dir: &Path, bytes: &[u8]) -> anyhow::Result<HermesCompiler
     let path = dir.join("hermesc");
     let current = std::fs::read(&path).is_ok_and(|existing| existing == bytes);
     if !current {
-        // A new name, then a rename: a compiler that runs never sees a half-written file.
-        let partial = dir.join("hermesc.partial");
-        std::fs::write(&partial, bytes).with_context(|| format!("cannot write {}", partial.display()))?;
-        set_executable(&partial)?;
-        std::fs::rename(&partial, &path).with_context(|| format!("cannot write {}", path.display()))?;
+        // Each write has its own new file, then a rename: a run never starts a half-written file, and two
+        // installs into one directory never write into one file.
+        let mut partial = tempfile::NamedTempFile::new_in(&dir).with_context(|| format!("cannot create a file in {}", dir.display()))?;
+        partial.write_all(bytes).with_context(|| format!("cannot write {}", partial.path().display()))?;
+        set_executable(partial.path())?;
+        partial.persist(&path).with_context(|| format!("cannot write {}", path.display()))?;
     }
     set_executable(&path)?;
     Ok(HermesCompiler { path })
@@ -94,12 +95,31 @@ mod tests {
     }
 
     #[test]
-    fn install_gives_the_embedded_compiler() {
+    fn two_installs_into_one_directory_never_mix_their_bytes() {
         let data = tempfile::tempdir().unwrap();
-        let installed = install(data.path()).unwrap();
-        assert_eq!(installed.is_some(), embedded().is_some());
-        if let (Some(compiler), Some(bytes)) = (installed, embedded()) {
-            assert_eq!(std::fs::read(compiler.path).unwrap(), bytes);
-        }
+        let inputs = [vec![b'a'; 1 << 20], vec![b'b'; 1 << 20]];
+        std::thread::scope(|scope| {
+            for bytes in &inputs {
+                let (dir, inputs) = (data.path(), &inputs);
+                scope.spawn(move || {
+                    for _ in 0..100 {
+                        let compiler = install_bytes(dir, bytes).unwrap();
+                        let found = std::fs::read(&compiler.path).unwrap();
+                        assert!(inputs.contains(&found), "the installed file mixes the two inputs");
+                    }
+                });
+            }
+        });
+        let found = std::fs::read(data.path().join("hermes/hermesc")).unwrap();
+        assert!(inputs.contains(&found), "the installed file mixes the two inputs");
+        assert_eq!(std::fs::read_dir(data.path().join("hermes")).unwrap().count(), 1, "a partial file is left");
+    }
+
+    #[test]
+    fn install_gives_the_embedded_compiler() {
+        let bytes = embedded().expect("this binary has no Hermes compiler; run tools/build-hermesc.sh and build ferrobase again");
+        let data = tempfile::tempdir().unwrap();
+        let compiler = install(data.path()).unwrap().expect("install gave no compiler, but one is embedded");
+        assert_eq!(std::fs::read(compiler.path).unwrap(), bytes);
     }
 }

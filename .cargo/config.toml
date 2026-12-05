@@ -9,8 +9,9 @@
 #
 # What it changes: unwind information is exact at each call, not at each instruction. A panic, a
 # backtrace, `catch_unwind`, lldb and sampling profilers (which follow the frame pointers that Apple
-# targets always keep) work as before. Code and build time do not change; `__eh_frame` gets smaller.
-# The standard library keeps its own (prebuilt) tables.
+# targets always keep) work as before. `__eh_frame` gets smaller. Measured cost: the release `__text`
+# section grew 1.3 %, and the first build after this setting is a full rebuild (the flag is part of every
+# crate's fingerprint). The standard library keeps its own (prebuilt) tables.
 #
 # A `RUSTFLAGS` environment variable replaces this setting; then add the flag to it.
 [target.aarch64-apple-darwin]
