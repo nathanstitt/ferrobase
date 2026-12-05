@@ -24,6 +24,8 @@ interface Frame {
     since?: number
     seq?: number
     n?: number
+    code?: string
+    event?: string
     add?: string[]
     remove?: string[]
     resumed?: boolean
@@ -138,11 +140,21 @@ async function remove(page: Opened, title: string): Promise<void> {
 
 const subs = (socket: Socket) => socket.sent.filter((frame) => frame.t === 'sub')
 
-/** The `sub` frames of the notes list: the subscriptions of `notes/notes` with `expand`. */
-const listSubs = (socket: Socket) => subs(socket).filter((frame) => frame.collection === 'notes/notes' && frame.expand !== undefined)
+/**
+ * The `sub` frames of the socket that the server took: a `sub` that it refused with `rate_limited` goes out again with
+ * a new id, so only the subs whose answer is not that error count.
+ */
+const takenSubs = (socket: Socket) =>
+    subs(socket).filter((sub) => {
+        const answer = answerOf(socket, sub)
+        return answer === undefined || answer.t !== 'error' || answer.code !== 'rate_limited'
+    })
 
-/** The key subscriptions of `notes/authors`: its `sub` frames with `keys`. */
-const authorKeySubs = (socket: Socket) => subs(socket).filter((frame) => frame.collection === 'notes/authors' && frame.keys !== undefined)
+/** The `sub` frames of the notes list that the server took: the subscriptions of `notes/notes` with `expand`. */
+const listSubs = (socket: Socket) => takenSubs(socket).filter((frame) => frame.collection === 'notes/notes' && frame.expand !== undefined)
+
+/** The key subscriptions of `notes/authors` that the server took: its `sub` frames with `keys`. */
+const authorKeySubs = (socket: Socket) => takenSubs(socket).filter((frame) => frame.collection === 'notes/authors' && frame.keys !== undefined)
 
 /**
  * The `sub` frames with `where` of the authors collection that the page of `user` did NOT send for its own author row
@@ -184,8 +196,8 @@ test('related rows show with the list and stay live: a new note, a rename by ano
 
     // A page that loads now shows the name with its first answer. Its socket log: one `sub` of the list with `expand`,
     // whose snapshot holds the author rows; then one key subscription of the authors with the values that the notes
-    // point to and `since` = the snapshot's `seq` (the values are prefetched), whose answer is an empty delta. The join
-    // sends no subscription of its own.
+    // point to and `since` = the snapshot's `seq` (the values are prefetched), whose answer is a delta from that number:
+    // a row that it holds is newer than the prefetch, never the same. The join sends no subscription of its own.
     const bob = await open(browser, direct, 'bob')
     await expect(authorOf(bob.page, mine)).toHaveText(`by ${aliceName}`)
     await expect.poll(() => allAnswered(bob.sockets[0])).toBe(true)
@@ -203,7 +215,10 @@ test('related rows show with the list and stay live: a new note, a rename by ano
     expect(keySub?.keys?.values).toContain(testId('alice'))
     expect(keySub?.since).toBe(snapshot?.seq)
     expect(keySub?.expand).toBeUndefined()
-    expect(keySub ? answerOf(bobs, keySub) : undefined).toMatchObject({ t: 'delta', since: snapshot?.seq, rows: [], deletes: [] })
+    const keyAnswer = keySub ? answerOf(bobs, keySub) : undefined
+    expect(keyAnswer).toMatchObject({ t: 'delta', since: snapshot?.seq })
+    const prefetched = new Map((snapshot?.expanded?.[0]?.rows ?? []).map((row) => [row.id, JSON.stringify(row)]))
+    for (const row of keyAnswer?.rows ?? []) expect(prefetched.get(row.id), `the delta row ${row.id}`).not.toBe(JSON.stringify(row))
     expect(whereSubsOfAuthors(bobs, 'bob')).toEqual([])
 
     // Notes of a second user show that user's name on every page.
@@ -227,9 +242,10 @@ test('related rows show with the list and stay live: a new note, a rename by ano
     await toggleSign(alice, mine, 'Sign')
     for (const page of [alice, bob, carol]) await expect(authorOf(page.page, mine)).toHaveText(`by ${aliceName}`)
 
-    // A delete of the related row: Bob deletes his author row. The server sets `author` to null on every note that
-    // pointed to it, so no note shows his name, and no page needs his value any more: Carol's page removes it from its
-    // key set.
+    // The name leaves when the author row is deleted. Bob deletes his author row; in the same commit the server sets
+    // `author` to null on every note that pointed to it. Bob's value is still in the set of Carol's key subscription at
+    // that commit, so the key subscription itself gets the live delete of the author row; then no note needs the value,
+    // and Carol's page removes it from its key set.
     const carols = carol.sockets[0]
     if (!carols) throw new Error('no socket of carol')
     await bob.page.getByTestId('author-delete').click()
@@ -238,6 +254,9 @@ test('related rows show with the list and stay live: a new note, a rename by ano
         for (const title of [his, hisToo]) await expect(authorOf(page.page, title)).toHaveCount(0)
         await expect(authorOf(page.page, mine)).toHaveText(`by ${aliceName}`)
     }
+    const authorKeySubIds = new Set(authorKeySubs(carols).map((sub) => sub.id))
+    const deleted = () => carols.received.some((frame) => frame.t === 'change' && frame.event === 'delete' && frame.id === testId('bob') && authorKeySubIds.has(frame.sub))
+    await expect.poll(deleted).toBe(true)
     await expect.poll(() => keysWith(carols, 'remove', testId('bob')).length).toBeGreaterThan(0)
 
     // Bob makes his author row again (the same id) and signs one note: the name shows again on every page. Carol's page
