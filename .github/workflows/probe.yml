@@ -4,7 +4,7 @@ on:
     push:
         branches: [ci-time]
 jobs:
-    nodelay-client:
+    tests:
         strategy:
             fail-fast: false
             matrix:
@@ -14,46 +14,45 @@ jobs:
             - uses: actions/checkout@v4
             - run: rustup show
             - uses: Swatinem/rust-cache@v2
-            - run: cargo build --release -p ferrobase
             - uses: pnpm/action-setup@v4
               with:
                   version: 12
             - uses: actions/setup-node@v4
               with:
                   node-version: 22
-            - run: pnpm install --frozen-lockfile
-              working-directory: client
-            - run: pnpm install --frozen-lockfile
-              working-directory: example
-            - name: A property normal 40 seeds, server as on main
-              working-directory: client
-              env: { FERROBASE_KEYS_SEEDS: '40' }
-              run: pnpm exec vitest run tests/keys-property.test.ts -t 'normal' --reporter=verbose 2>&1 | grep -E 'normal|Duration' || true
-            - name: A2 connection, collection, expand, server as on main
-              working-directory: client
-              run: pnpm exec vitest run tests/connection.test.ts tests/collection.test.ts tests/expand.test.ts tests/reconnect.test.ts 2>&1 | grep -E '✓ tests|× tests|Duration' || true
-            - run: git apply .github/probe/nodelay.patch && cargo build --release -p ferrobase
-            - name: G property normal 40 seeds, server with TCP_NODELAY
-              working-directory: client
-              env: { FERROBASE_KEYS_SEEDS: '40' }
-              run: pnpm exec vitest run tests/keys-property.test.ts -t 'normal' --reporter=verbose 2>&1 | grep -E 'normal|Duration' || true
-            - name: G2 connection, collection, expand, server with TCP_NODELAY
-              working-directory: client
-              run: pnpm exec vitest run tests/connection.test.ts tests/collection.test.ts tests/expand.test.ts tests/reconnect.test.ts 2>&1 | grep -E '✓ tests|× tests|Duration' || true
-    nodelay-rust:
+            - run: |
+                  for d in client example crates/ferrobase-build/tests/fixture-uniwind; do (cd $d && pnpm install --frozen-lockfile); done
+            - uses: taiki-e/install-action@nextest
+            - name: compile tests
+              run: cargo test --workspace --no-run 2>&1 | tail -1
+            - name: cargo test --workspace
+              run: |
+                  start=$(date +%s); cargo test --workspace 2>&1 | grep -E 'test result: FAILED|^test .* FAILED' || true; echo "cargo test: $(( $(date +%s) - start )) s"
+            - name: cargo nextest run --workspace, then the doc tests
+              run: |
+                  start=$(date +%s); cargo nextest run --workspace --no-fail-fast --hide-progress-bar 2>&1 | grep -E 'SLOW|FAIL|Summary|LEAK' | tail -40; cargo test --workspace --doc -q 2>&1 | tail -1; echo "nextest + doc: $(( $(date +%s) - start )) s"
+    compile:
+        strategy:
+            fail-fast: false
+            matrix:
+                variant: [default, line-tables-only, mold, both]
         runs-on: ubuntu-24.04
         steps:
             - uses: actions/checkout@v4
             - run: rustup show
-            - uses: Swatinem/rust-cache@v2
-            - name: A as on main
+            - uses: rui314/setup-mold@v1
+              if: matrix.variant == 'mold' || matrix.variant == 'both'
+            - name: settings
               run: |
-                  cargo test -p ferrobase-sync --test keys_property --test reconnect_property --no-run 2>&1 | tail -1
-                  /usr/bin/time -f '%e s keys_property' cargo test -q -p ferrobase-sync --test keys_property 2>&1 | tail -2
-                  /usr/bin/time -f '%e s reconnect_property' cargo test -q -p ferrobase-sync --test reconnect_property 2>&1 | tail -2
-            - name: G test server with TCP_NODELAY
+                  if [ "${{ matrix.variant }}" = line-tables-only ] || [ "${{ matrix.variant }}" = both ]; then
+                      echo CARGO_PROFILE_DEV_DEBUG=line-tables-only >> "$GITHUB_ENV"; echo CARGO_PROFILE_TEST_DEBUG=line-tables-only >> "$GITHUB_ENV"
+                  fi
+                  echo CARGO_INCREMENTAL=0 >> "$GITHUB_ENV"
+            - name: cold build (all dependencies), timed
+              run: start=$(date +%s); cargo test --workspace --no-run 2>&1 | tail -1; echo "cold: $(( $(date +%s) - start )) s"; du -sh target
+            - name: rebuild of the workspace crates (what a cache hit leaves), timed
               run: |
-                  git apply .github/probe/nodelay.patch
-                  cargo test -p ferrobase-sync --test keys_property --test reconnect_property --no-run 2>&1 | tail -1
-                  /usr/bin/time -f '%e s keys_property' cargo test -q -p ferrobase-sync --test keys_property 2>&1 | tail -2
-                  /usr/bin/time -f '%e s reconnect_property' cargo test -q -p ferrobase-sync --test reconnect_property 2>&1 | tail -2
+                  touch crates/*/src/lib.rs crates/ferrobase/src/main.rs
+                  start=$(date +%s); cargo test --workspace --no-run 2>&1 | tail -1; echo "warm: $(( $(date +%s) - start )) s"
+                  touch crates/*/src/lib.rs crates/ferrobase/src/main.rs
+                  start=$(date +%s); cargo clippy --workspace --all-targets 2>&1 | tail -1; echo "clippy warm: $(( $(date +%s) - start )) s"
