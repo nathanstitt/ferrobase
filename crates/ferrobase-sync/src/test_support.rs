@@ -918,6 +918,25 @@ pub struct Client {
     backlog: VecDeque<Value>,
 }
 
+/// A client that goes away ends its side of the TCP connection with a FIN before the socket closes.
+///
+/// A socket that closes with unread bytes ends with a reset (RST) and no FIN. A reset is sent once and is never
+/// sent again, and the server's kernel can refuse it: on macOS, a reset that follows a frame of the client
+/// that the server has not acknowledged yet, after the client's kernel acknowledged the last server frame
+/// with a delay, is refused. Then the server sees the close only when it writes again (its ping, 30 seconds
+/// later), and `TestServer::restart` finds a connection that still holds the database. The FIN goes in
+/// order after the client's last frame, and TCP sends it again until the server acknowledges it.
+impl Drop for Client {
+    fn drop(&mut self) {
+        if let MaybeTlsStream::Plain(stream) = self.socket.get_ref()
+            && let Ok(socket) = std::os::fd::AsFd::as_fd(stream).try_clone_to_owned()
+        {
+            // A failed shutdown means the connection has ended already.
+            let _ = std::net::TcpStream::from(socket).shutdown(std::net::Shutdown::Write);
+        }
+    }
+}
+
 impl Client {
     /// Opens the socket and sends nothing.
     pub async fn connect_raw(port: u16) -> Client {
@@ -1044,6 +1063,18 @@ impl Client {
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
                 other => panic!("expected a close frame, got {other:?}"),
             }
+        }
+    }
+
+    /// Waits until bytes from the server are in the socket, and reads none of them.
+    ///
+    /// # Panics
+    ///
+    /// When the socket fails.
+    pub async fn wait_unread(&self) {
+        match self.socket.get_ref() {
+            MaybeTlsStream::Plain(stream) => stream.readable().await.unwrap(),
+            _ => panic!("a test client has a plain socket"),
         }
     }
 
