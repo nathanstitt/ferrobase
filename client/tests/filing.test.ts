@@ -716,6 +716,9 @@ describe('filings against a seeded fake server', () => {
                 .join({ author: authors }, ({ note, author }) => eq(note.author, author.id), 'left')
                 .select(({ note, author }) => ({ id: note.id, author: note.author, name: author?.name }))
         )
+        // The subscriber of a mounted component: with none, TanStack DB cleans the query up after its gcTime (5000 ms),
+        // at a time that only the clock fixes.
+        const subscription = query.subscribeChanges(() => {})
         const loaded = query.preload()
         // No row of a store points to a related row that the store does not have, when the server had the related
         // row at the last commit that the client got, and a key set of the client has the answer for its value. It
@@ -832,6 +835,7 @@ describe('filings against a seeded fake server', () => {
             shown: query.toArray.map((row) => [row.id, row.author === null ? null : (row.name ?? 'no author')]).sort(),
         }
         const expected = server.truth(joinKeys())
+        subscription.unsubscribe()
         await query.cleanup()
         await drain()
         // The end of the query lets go of everything: no row and no server subscription stays, and no internal record

@@ -53,7 +53,9 @@
 // fraction of Alice's steps drops the socket while a `writeResult` waits in the gate: the server answered, the client
 // never gets the answer, sends the write again and gets the stored answer (`answerLostByDrop`). The choices of a step
 // depend only on the random numbers of the seed and on the test's model, not on the store. What the seed does not fix: the server's numbers (`seq` goes on across seeds; the history compares their
-// ranks), random write keys and session texts, and the times. If the server handled one of Alice's queries and a
+// ranks), random write keys and session texts, and the times. No result may depend on the times: each mounted query
+// holds a subscriber until its unmount, as a mounted component does, so TanStack DB does not clean it up when its
+// gcTime passes (see "one seed gives one history"). If the server handled one of Alice's queries and a
 // commit in the other order, the client would get another legal order of frames (a snapshot with the commit in it, or
 // a snapshot before it and then the `change`); the rules above remove that case, and the oracle does not depend on it:
 // it compares settled stores with a fresh read, which is the same for every legal order.
@@ -237,7 +239,8 @@ describe('key subscriptions: the property against the real server', () => {
     })
 
     // `label` starts the tag of the run: a named regression case runs a seed with ids of its own.
-    async function run(seed: number, mode: Mode, plant: Plant | null, label = ''): Promise<Outcome> {
+    // `liveQueryGcTime`: the gcTime of the mounted queries (TanStack DB's default for a live query is 5000 ms).
+    async function run(seed: number, mode: Mode, plant: Plant | null, label = '', liveQueryGcTime?: number): Promise<Outcome> {
         const pick = random(seed)
         const letter = { normal: 'N', 'prefetch off': 'P', 'no change prefetch': 'C' }[mode]
         const tag = `${label}${plant === null ? '' : `X${['drop keyed rows', 'drop change delete', 'replay old version'].indexOf(plant)}`}${letter}${seed}`
@@ -435,7 +438,10 @@ describe('key subscriptions: the property against the real server', () => {
 
         // The queries that are mounted, and what each waits for.
         interface Mounted {
-            query: { preload(): Promise<void>; cleanup(): Promise<void> }
+            query: { preload(): Promise<void>; cleanup(): Promise<void>; readonly status: string; subscribeChanges(callback: () => void): { unsubscribe(): void } }
+            // The subscriber of the mounted component (as `useLiveQuery` holds one): with no subscriber, TanStack DB
+            // cleans the query up after its gcTime, at a time that only the clock fixes.
+            subscription?: { unsubscribe(): void }
             settled: boolean
             ended?: boolean
             shown?: () => unknown[]
@@ -454,33 +460,42 @@ describe('key subscriptions: the property against the real server', () => {
         function mount(name: QueryName) {
             let made: Mounted
             if (name === 'boards') {
-                const query = createLiveQueryCollection((q) =>
-                    q.from({ board: boards.fetchRelations('lead', 'cards_via_board', 'cards_via_board.assignee') }).where(({ board }) => eq(board.run, tag))
-                )
+                const query = createLiveQueryCollection({
+                    gcTime: liveQueryGcTime,
+                    query: (q) => q.from({ board: boards.fetchRelations('lead', 'cards_via_board', 'cards_via_board.assignee') }).where(({ board }) => eq(board.run, tag)),
+                })
                 made = { query, settled: false }
             } else if (name === 'cards') {
-                const query = createLiveQueryCollection((q) =>
-                    q
-                        .from({ card: cards })
-                        .where(({ card }) => eq(card.run, tag))
-                        .join({ person: people }, ({ card, person }) => eq(card.assignee, person.id), 'left')
-                        .select(({ card, person }) => ({ id: card.id, assignee: card.assignee, name: person?.name }))
-                )
+                const query = createLiveQueryCollection({
+                    gcTime: liveQueryGcTime,
+                    query: (q) =>
+                        q
+                            .from({ card: cards })
+                            .where(({ card }) => eq(card.run, tag))
+                            .join({ person: people }, ({ card, person }) => eq(card.assignee, person.id), 'left')
+                            .select(({ card, person }) => ({ id: card.id, assignee: card.assignee, name: person?.name })),
+                })
                 made = { query, settled: false, shown: () => query.toArray.map((row) => [row.id, row.assignee, row.name ?? null]).sort() }
             } else if (name === 'cardBoards') {
-                const query = createLiveQueryCollection((q) => q.from({ card: cards.fetchRelations('board', 'board.lead') }).where(({ card }) => eq(card.run, tag)))
+                const query = createLiveQueryCollection({
+                    gcTime: liveQueryGcTime,
+                    query: (q) => q.from({ card: cards.fetchRelations('board', 'board.lead') }).where(({ card }) => eq(card.run, tag)),
+                })
                 made = { query, settled: false }
             } else {
                 // An include: the cards of each board, a lazy load of the back relation (`in(board, [...])`).
-                const query = createLiveQueryCollection((q) =>
-                    q
-                        .from({ board: boards })
-                        .where(({ board }) => eq(board.run, tag))
-                        .select(({ board }) => ({ id: board.id, cards: toArray(q.from({ card: cards }).where(({ card }) => eq(card.board, board.id))) }))
-                )
+                const query = createLiveQueryCollection({
+                    gcTime: liveQueryGcTime,
+                    query: (q) =>
+                        q
+                            .from({ board: boards })
+                            .where(({ board }) => eq(board.run, tag))
+                            .select(({ board }) => ({ id: board.id, cards: toArray(q.from({ card: cards }).where(({ card }) => eq(card.board, board.id))) })),
+                })
                 coverage.includeMounts += 1
                 made = { query, settled: false, shown: () => query.toArray.map((row) => [row.id, row.cards.map((item) => item.id).sort()]).sort() }
             }
+            made.subscription = made.query.subscribeChanges(() => {})
             mounted.set(name, made)
             track(
                 made.query.preload().then(() => {
@@ -506,6 +521,7 @@ describe('key subscriptions: the property against the real server', () => {
             }
             mounted.delete(name)
             found.ended = true
+            found.subscription?.unsubscribe()
             track(found.query.cleanup(), `the end of ${name}`)
         }
 
@@ -729,6 +745,13 @@ describe('key subscriptions: the property against the real server', () => {
                 cards: byId([...cards.state.values()].map(plain)),
             }
             const lines = [...difference('people', actual.people, expected.people), ...difference('boards', actual.boards, expected.boards), ...difference('cards', actual.cards, expected.cards)]
+            // A mounted query lives until its unmount, as a query of a mounted component does: TanStack DB's garbage
+            // collection (a live query with no subscriber, after its gcTime) must not end it.
+            for (const [name, entry] of mounted) {
+                if (entry.query.status === 'cleaned-up') {
+                    lines.push(`the query ${name} is mounted, but TanStack DB cleaned it up`)
+                }
+            }
             const included = mounted.get('boardCards')?.shown?.()
             if (included !== undefined) {
                 const truthIncluded = [...B.values()].map((board) => [board.id, [...C.values()].filter((card) => card.board === board.id).map((card) => card.id).sort()]).sort()
@@ -1265,6 +1288,16 @@ describe('key subscriptions: the property against the real server', () => {
             RUN_TIMEOUT_MS
         )
 
+        // Seed 245 failed once on CI (the ARM runner): at the end the join showed no row, and the card that only the
+        // join's own load held was gone. The history was the same as in a local run; only the time was longer. The
+        // mounted queries had no subscriber, so TanStack DB cleaned the join up when its gcTime (5000 ms by default for
+        // a live query) passed during the seed. Here the gcTime is 1 ms, so every mounted query is past its gcTime at
+        // every check.
+        it('seed 245, normal, with a gcTime of 1 ms for each mounted query: a mounted query lives until its unmount', async () => {
+            const outcome = await run(245, 'normal', null, 'G', 1)
+            expect(outcome.failures[0]).toBeUndefined()
+        }, RUN_TIMEOUT_MS)
+
         // The minimized sequence of seed 143. Before 1199318 the resumed delta of the board subscription carried the new
         // row at _version 1 and no delete; the client held the old row at _version 2 and kept it (the higher version
         // wins). The new row must start above the last version of its id (the tombstone).
@@ -1400,12 +1433,17 @@ describe('key subscriptions: the property against the real server', () => {
     // the history of a seed changes too. Seeds 1, 13 and 69 restart the server (`seed % 4 === 1`). The history in which
     // seed 494 failed once (an earlier version of this test) is not the history of seed 494 here: it is the named
     // regression "a card cascade-deleted while the socket is down ..." above.
+    // Two runs on one machine take about the same time, so a part of the history that only the clock decides would be
+    // the same in both, and this test would not see it (seed 245 failed on a slow CI runner for that reason: TanStack DB
+    // cleaned up a mounted query when its gcTime passed). The client's own timers are not such a part: `settle` fails
+    // when one is armed. TanStack DB's garbage collection of a live query is: so the second run gives each mounted query
+    // a gcTime of 1 ms, as if each check came long after the mount. The two histories must still be the same.
     it(
-        'one seed gives one history: two runs of a seed have the same steps, the same frames in the same order and the same number of settled checks',
+        'one seed gives one history: two runs of a seed have the same steps, the same frames in the same order and the same number of settled checks, also when the gcTime of each mounted query is 1 ms',
         async () => {
             for (const seed of [1, 2, 3, 13, 15, 31, 69, 87, 96, 494]) {
                 const first = await run(seed, 'no change prefetch', null, 'D')
-                const second = await run(seed, 'no change prefetch', null, 'E')
+                const second = await run(seed, 'no change prefetch', null, 'E', 1)
                 expect(first.failures).toEqual([])
                 expect(second.failures).toEqual([])
                 expect(second.coverage.checks).toBe(first.coverage.checks)
