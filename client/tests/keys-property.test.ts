@@ -198,6 +198,8 @@ interface Outcome {
     coverage: Coverage
     // The history with what depends on the run left out (see `normalized`): the steps, and every frame in order.
     history: string[]
+    // The steps alone, with the tag of the run left out.
+    steps: string[]
 }
 
 // Fields that differ between two runs of one history: random keys, the session, the server's settings.
@@ -245,7 +247,8 @@ describe('key subscriptions: the property against the real server', () => {
 
     // `label` starts the tag of the run: a named regression case runs a seed with ids of its own.
     // `liveQueryGcTime`: the gcTime of the mounted queries (TanStack DB's default for a live query is 5000 ms).
-    async function run(seed: number, mode: Mode, plant: Plant | null, label = '', liveQueryGcTime?: number): Promise<Outcome> {
+    // `arming`: a mount or unmount step may be armed (see `arm`); the named regressions run with it off.
+    async function run(seed: number, mode: Mode, plant: Plant | null, label = '', liveQueryGcTime?: number, arming = true): Promise<Outcome> {
         const pick = random(seed)
         const letter = { normal: 'N', 'prefetch off': 'P', 'no change prefetch': 'C' }[mode]
         const tag = `${label}${plant === null ? '' : `X${['drop keyed rows', 'drop change delete', 'replay old version'].indexOf(plant)}`}${letter}${seed}`
@@ -517,9 +520,12 @@ describe('key subscriptions: the property against the real server', () => {
         }
 
         // A step can arm an unmount or a mount instead of making it at once: it runs in the next change callback of the
-        // query's root collection that comes while the step releases frames (a store write of a frame). The choice to
-        // arm comes from its own random stream, so that the other choices of a seed are the same as without it.
+        // query's root collection that runs inside a store write of the client while the step releases frames. The
+        // choice to arm has its own random stream, but an armed step changes the mounted queries and the held frames,
+        // and so the later choices of the seed: a seed's history is not the one it had before arming. The named
+        // regressions run with `arming` off, so that they keep their histories.
         const armPick = random(seed ^ 0x9e3779b9)
+        const aliceFiling = registryOf(alice).filing
         const armed = new Set<{ unsubscribe(): void }>()
         let releasing = false
         function arm(name: QueryName, action: 'mount' | 'unmount') {
@@ -527,7 +533,7 @@ describe('key subscriptions: the property against the real server', () => {
             steps.push(`arm: ${action} ${name} in the next change of ${root}`)
             let subscription: { unsubscribe(): void } | null = null
             const fire = () => {
-                if (!releasing || subscription === null) {
+                if (!releasing || !aliceFiling.writing || subscription === null) {
                     return
                 }
                 subscription.unsubscribe()
@@ -1112,7 +1118,7 @@ describe('key subscriptions: the property against the real server', () => {
                 await aliceStep()
             } else if (roll < 0.7) {
                 const name = pickOf(QUERY_NAMES) as QueryName
-                if (armPick() < 0.3) {
+                if (arming && armPick() < 0.3) {
                     arm(name, mounted.has(name) ? 'unmount' : 'mount')
                 } else if (mounted.has(name)) {
                     steps.push(`unmount ${name} (${gate.held().length} frames held)`)
@@ -1253,7 +1259,7 @@ describe('key subscriptions: the property against the real server', () => {
         const history = [...steps.map((step) => step.replaceAll(tag, '')), ...normalized(gate.log, tag)]
         alice.close()
         writer.close()
-        return { failures, coverage, history }
+        return { failures, coverage, history, steps: steps.map((step) => step.replaceAll(tag, '')) }
     }
 
     const only = process.env.FERROBASE_KEYS_SEED
@@ -1325,13 +1331,84 @@ describe('key subscriptions: the property against the real server', () => {
         RUN_TIMEOUT_MS
     )
 
+    // The boards that a history deletes and then inserts again with a drop of the socket between the two.
+    function deletedAndInsertedAcrossADrop(steps: readonly string[]): string[] {
+        const found: string[] = []
+        const deleted = new Map<string, boolean>()
+        for (const step of steps) {
+            if (step.startsWith('the socket drops')) {
+                for (const board of deleted.keys()) deleted.set(board, true)
+            }
+            const gone = /^bob: delete (b\d+)\b/.exec(step)?.[1]
+            const back = /^bob: insert (b\d+) /.exec(step)?.[1]
+            if (gone !== undefined) deleted.set(gone, false)
+            if (back !== undefined && deleted.get(back) === true) found.push(back)
+        }
+        return found
+    }
+
+    // The steps of seed 245 as they failed on CI (.superpowers/sdd/2026-12-04-key-subscriptions/final-ci4-fail.txt,
+    // with the tag left out), then the end of the history.
+    const SEED_245_STEPS = [
+        'start: p0..p3, b0..b1, c0..c3',
+        'mount cards',
+        '  release 2 of 2: ready commit',
+        'bob: c3.assignee = p3',
+        '  release 1 of 2: snapshot',
+        'bob: insert b2 {"private":false,"title":"board 5","lead":"p0"}',
+        '  release 3 of 3: commit snapshot commit',
+        'bob: c1.assignee = null',
+        'the socket drops',
+        '  release 1 of 1: ready',
+        'bob: c1.assignee = p3',
+        'mount boards',
+        'alice: insert a0 on b0 for p0',
+        "the socket drops (an answer of Alice's write waits)",
+        'the server restarts',
+        '  release 2 of 2: ready close',
+        'bob: rename p1',
+        '  release 2 of 2: ready commit',
+        'bob: c1.assignee = p2',
+        'bob: insert p4 {"private":false,"name":"person 19"}',
+        'bob: c3.board = null',
+        '  release 5 of 5: change change commit commit commit',
+        'bob: p1.private = true',
+        '  release 2 of 2: change commit',
+        'bob: b1.lead = p0',
+        '  release 2 of 2: change commit',
+        'the socket drops',
+        'alice: insert a1 on no board for nobody',
+        'bob: insert c5 {"private":false,"title":"card 28","board":"b1","assignee":"p4"}',
+        'bob: rename c1',
+        '  release 2 of 3: ready commit',
+        'bob: c3.assignee = p2',
+        '  release 8 of 9: commit delta delta delta delta writeResult change commit',
+        'bob: insert c4 {"private":false,"title":"card 33","board":"b2","assignee":null}',
+        '  release 5 of 5: commit keyed change change commit',
+        'bob: c5.assignee = p2',
+        '  release 2 of 3: change change',
+        'bob: rename c4',
+        'bob: rename c3',
+        'bob: c2.board = b2',
+        '  release 4 of 7: change change commit commit',
+        '  release 1 of 3: change',
+        'bob: p1.private = false',
+        'bob: c3.assignee = p1',
+        '  release 1 of 5: change',
+        'bob: b0.lead = p0',
+        '  release 4 of 6: commit change commit commit',
+        '  release 1 of 2: change',
+        'unmount all',
+    ]
+
     // Seeds that failed in the search, kept as named cases.
     describe('regressions', () => {
         it(
             'seed 143, normal: a board deleted and inserted again while the socket is down (a server defect, fixed in 1199318: the new row started at _version 1, below the version that the client held)',
             async () => {
-                const outcome = await run(143, 'normal', null, 'R')
+                const outcome = await run(143, 'normal', null, 'R', undefined, false)
                 expect(outcome.failures[0]).toBeUndefined()
+                expect(deletedAndInsertedAcrossADrop(outcome.steps)).toEqual(['b0'])
             },
             RUN_TIMEOUT_MS
         )
@@ -1342,8 +1419,9 @@ describe('key subscriptions: the property against the real server', () => {
         // a live query) passed during the seed. Here the gcTime is 1 ms, so every mounted query is past its gcTime at
         // every check.
         it('seed 245, normal, with a gcTime of 1 ms for each mounted query: a mounted query lives until its unmount', async () => {
-            const outcome = await run(245, 'normal', null, 'G', 1)
+            const outcome = await run(245, 'normal', null, 'G', 1, false)
             expect(outcome.failures[0]).toBeUndefined()
+            expect(outcome.steps).toEqual(SEED_245_STEPS)
         }, RUN_TIMEOUT_MS)
 
         // The minimized sequence of seed 143. Before 1199318 the resumed delta of the board subscription carried the new
