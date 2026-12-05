@@ -14,6 +14,7 @@ import { coreSchema } from '../src/schema.ts'
 import { type FakeSocket, fakeSockets, ready } from './fake-socket.ts'
 import schema from './fixtures/expand/schema.ts'
 import { nameOf, testId, waitFor } from './helpers.ts'
+import { FrameGate } from './frame-gate.ts'
 import { Gate } from './sockets.ts'
 import { startServer, type TestServer } from './server.ts'
 
@@ -694,7 +695,7 @@ describe('expand against the real server', () => {
     })
 
     /** A connection of the user named `user` (its id is `testId(user)`) that records the collection, the expand and the key field of each subscription that it makes. */
-    function open(user: string, gate?: Gate) {
+    function open(user: string, gate?: { factory: (url: string) => WebSocket }) {
         const real = connect({ url: server.wsUrl, userId: testId(user), webSocketFactory: gate?.factory })
         connections.push(real)
         const sent: { collection: string; expand: string[] | undefined; keys?: string }[] = []
@@ -854,6 +855,54 @@ describe('expand against the real server', () => {
         expect(second.toArray.map((row) => row.id)).toEqual([testId('n1')])
         await first.cleanup()
         await second.cleanup()
+    })
+
+    it('with the frame gate: a new note with a new author shows its author from the prefetch while the answer of its keys frame waits; that answer changes nothing', async () => {
+        const writer = open('bob')
+        await seed(writer)
+        const gate = new FrameGate({ pass: (frame) => frame.t === 'pong' })
+        const alice = open('alice', gate)
+        const query = createLiveQueryCollection((q) =>
+            q
+                .from({ note: alice.notes.fetchRelations('author') })
+                .join({ author: alice.authors }, ({ note, author }) => eq(note.author, author.id), 'left')
+                .select(({ note, author }) => ({ id: note.id, name: author?.name }))
+        )
+        const shown: string[] = []
+        query.subscribeChanges((changes) => {
+            for (const change of changes) {
+                shown.push(`${change.type} ${nameOf(change.value.id)} ${change.value.name ?? 'no author'}`)
+            }
+        })
+        const set = registryOf(alice.connection).filing.keySet({ address: AUTHORS, field: 'id', paths: [] })
+        // Every frame goes through until the notes and the values of their authors are live.
+        const live = () => query.size === 2 && set.ledger.isLive(testId('ann')) && set.ledger.isLive(testId('bo'))
+        while (!live()) {
+            await gate.next()
+            gate.releaseAll()
+            await new Promise((resolve) => setImmediate(resolve))
+        }
+        await writer.connection.write([
+            { op: 'insert', collection: AUTHORS, row: { id: testId('dee'), name: 'Dee' } },
+            { op: 'insert', collection: NOTES, row: { id: testId('n3'), title: 'three', author: testId('dee') } },
+        ])
+        // The change of n3 carries dee as a prefetch; the client adds dee with the change's number as since.
+        await gate.next((frame) => frame.t === 'commit')
+        gate.releaseUntil((frame) => frame.t === 'commit')
+        const n3 = () => query.toArray.find((row) => row.id === testId('n3'))
+        await waitFor(() => n3() !== undefined, 'n3 in the query')
+        expect(n3()?.name).toBe('Dee')
+        expect(set.ledger.count(testId('dee'))).toBeGreaterThan(0)
+        expect(set.ledger.isLive(testId('dee'))).toBe(false)
+        const authorChanges: string[] = []
+        logChanges(authorChanges, 'authors', alice.authors)
+        const answer = await gate.next((frame) => frame.t === 'keyed')
+        expect(answer.frame).toMatchObject({ values: [testId('dee')], full: false, rows: [] })
+        gate.releaseAll()
+        await waitFor(() => set.ledger.isLive(testId('dee')), 'dee to be live')
+        expect(authorChanges).toEqual([])
+        expect(shown.filter((entry) => entry.endsWith('no author'))).toEqual([])
+        await query.cleanup()
     })
 
     it('a server restart gives a fresh snapshot with its expanded nodes: the root list and the targets never lose a kept row', async () => {
