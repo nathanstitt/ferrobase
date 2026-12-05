@@ -31,17 +31,9 @@ pub use schema_bundle::{build_schema_bundle, build_schema_bundle_at};
 pub use server_bundle::build_server_bundle;
 pub use web::{EntryCss, WebOutput, build_web, one_artifact_stub, tailwind_entry_css};
 
-pub use native::{NativeOptions, Platform};
-
-/// The code of the native bundle of `app`, for the tests of the crate: the build writes no file yet.
-///
-/// # Errors
-///
-/// As the native build.
-#[doc(hidden)]
-pub async fn bundle_native_for_tests(app: &std::path::Path, options: &NativeOptions) -> Result<String, BuildError> {
-    native::bundle_native(app, options).await.map(|bundle| bundle.code)
-}
+pub use native::{
+    Bytecode, NATIVE_FORMAT_VERSION, NativeManifest, NativeOptions, NativeOutput, Platform, build_native, read_native_manifest,
+};
 
 /// One's dependency patches as the build applies them to the module `id` (an absolute path), for the
 /// tests of the crate: of the native build when `native`, else of the web build. `None` when no patch

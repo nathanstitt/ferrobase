@@ -38,11 +38,15 @@ use crate::routes::scan_routes_for;
 use crate::sources::{Refusal, check_read, check_script, display, is_hidden_without_extension, path_from};
 use crate::web::{SERVER_MODULE, app_name, is_app_code, is_dependency_missing_export, is_script, split_query};
 
+pub(crate) mod assets;
 pub(crate) mod entry;
+pub(crate) mod output;
 pub(crate) mod resolve;
 pub(crate) mod swc;
 
+use assets::NativeAsset;
 use entry::{ENTRY, ENTRY_RESOLVED, entry_module};
+pub use output::{Bytecode, NATIVE_FORMAT_VERSION, NativeManifest, NativeOutput, build_native, read_native_manifest};
 
 /// One's native prelude (vxrn's `native-prelude.ts`, MIT), with `__PLATFORM__` in place of the platform.
 const PRELUDE: &str = include_str!("prelude.js");
@@ -93,6 +97,10 @@ pub struct NativeOptions {
     pub platform: Platform,
     /// Minify the bundle.
     pub minify: bool,
+    /// The launch file: plain JavaScript (`bundle.js`).
+    pub bytecode: Bytecode,
+    /// A fingerprint of the app's native code, written to the manifest and part of the bundle id.
+    pub fingerprint: Option<String>,
     /// The environment of the build (see [`crate::BuildOptions::env`]): only the names that start with
     /// `FERROBASE_PUBLIC_` reach the bundle.
     pub env: BuildEnv,
@@ -100,19 +108,14 @@ pub struct NativeOptions {
     pub cancel: Cancel,
 }
 
-/// An asset of a native bundle. Empty in this version: a later step fills it.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct NativeAsset {}
-
 /// The result of a native bundle.
 #[derive(Debug)]
-#[expect(dead_code, reason = "the native build command that writes the bundle and its assets reads the warnings and the assets")]
 pub(crate) struct NativeBundle {
     /// The code of the one chunk: the prelude, then the modules, with block scoping lowered.
     pub code: String,
     /// The warnings that do not stop the build, with a stable code each.
     pub warnings: Vec<Diagnostic>,
-    /// The assets that code imports.
+    /// The assets that code imports, sorted, each once.
     pub assets: Vec<NativeAsset>,
 }
 
@@ -124,7 +127,10 @@ fn take<T: Default>(lock: &Mutex<T>) -> T {
 #[derive(Debug)]
 struct NativePlugin {
     app: PathBuf,
+    platform: Platform,
     minify: bool,
+    /// The assets that the build loaded (`assets::asset_module`).
+    assets: Arc<Mutex<Vec<NativeAsset>>>,
     /// The canonical directories of the app's packages: a file in one of them with the stem `server` is server code.
     package_roots: BTreeSet<PathBuf>,
     /// The source of `virtual:one-entry-native`.
@@ -220,8 +226,26 @@ impl Plugin for NativePlugin {
         if args.specifier == SERVER_MODULE {
             return Err(self.refuse(importer, args.specifier));
         }
+        if is_one_scale_import(args.specifier) {
+            let file = display(&self.app, Path::new(split_query(importer).0));
+            let reason = format!(
+                "imports {}, one scale of an asset; import the name without @<scale>x, and React Native picks the scale (Metro does not resolve this import either)",
+                args.specifier
+            );
+            return Err(self.fail(format!("{file}\0{}", args.specifier), BuildError::NativeAsset { file, reason }));
+        }
         let options = PluginContextResolveOptions { import_kind: args.kind, skip_self: true, ..Default::default() };
-        let resolution = ctx.resolve(args.specifier, Some(importer), Some(options)).await?;
+        let resolution = match ctx.resolve(args.specifier, Some(importer), Some(options)).await? {
+            // As Metro: an asset with no plain file resolves to its first scaled file.
+            Err(error) => match scaled_asset(importer, args.specifier) {
+                Some(found) => {
+                    self.check_target(importer, args.specifier, &found)?;
+                    return Ok(Some(HookResolveIdOutput::from_id(found)));
+                }
+                None => Err(error),
+            },
+            resolved => resolved,
+        };
         match resolution {
             Ok(resolved) if self.is_server_file(resolved.id.as_str()) => Err(self.refuse(importer, args.specifier)),
             Ok(resolved) => {
@@ -271,13 +295,15 @@ impl Plugin for NativePlugin {
         if ext == "css" {
             return Ok(Some(HookLoadOutput { code: String::new().into(), module_type: Some(ModuleType::Js), ..Default::default() }));
         }
-        // An asset is `null` until the native build registers assets with React Native's asset registry.
+        // An asset registers itself with React Native's asset registry, as Metro's asset module does.
         if is_asset_extension(&ext) {
-            return Ok(Some(HookLoadOutput {
-                code: "export default null".into(),
-                module_type: Some(ModuleType::Js),
-                ..Default::default()
-            }));
+            return match assets::asset_module(&self.app, Path::new(file), self.platform) {
+                Ok((code, asset)) => {
+                    self.assets.lock().unwrap_or_else(PoisonError::into_inner).push(asset);
+                    Ok(Some(HookLoadOutput { code: code.into(), module_type: Some(ModuleType::Js), ..Default::default() }))
+                }
+                Err(error) => Err(self.fail(display(&self.app, Path::new(file)), error)),
+            };
         }
         Ok(None)
     }
@@ -316,6 +342,33 @@ impl Plugin for NativePlugin {
     fn register_hook_usage(&self) -> HookUsage {
         HookUsage::ResolveId | HookUsage::Load | HookUsage::Transform | HookUsage::RenderChunk
     }
+}
+
+/// The file name of an import by path, when it names an asset type: the last part of `specifier` with
+/// no query.
+fn asset_file_name(specifier: &str) -> Option<&str> {
+    let name = Path::new(split_query(specifier).0).file_name()?.to_str()?;
+    is_asset_extension(&extension(name)).then_some(name)
+}
+
+/// Whether `specifier` imports one scale of an asset (`./logo@2x.png`), which Metro does not resolve.
+fn is_one_scale_import(specifier: &str) -> bool {
+    asset_file_name(specifier).is_some_and(assets::is_one_scale)
+}
+
+/// For an import by a relative or absolute path of an asset that does not exist: the first scaled file
+/// beside it, as Metro's `resolveAsset` finds it.
+fn scaled_asset(importer: &str, specifier: &str) -> Option<String> {
+    asset_file_name(specifier)?;
+    let path = split_query(specifier).0;
+    let target = if Path::new(path).is_absolute() {
+        PathBuf::from(path)
+    } else if path.starts_with("./") || path.starts_with("../") {
+        Path::new(split_query(importer).0).parent()?.join(path)
+    } else {
+        return None;
+    };
+    assets::scaled_file(&crate::sources::normalize(&target)).map(|found| found.display().to_string())
 }
 
 /// What one native build reads, the same for both bundle runs (with and without shimmed exports).
@@ -424,6 +477,7 @@ fn bundler_options(inputs: &NativeInputs<'_>, shim: bool) -> BundlerOptions {
 struct Bundled {
     output: rolldown::BundleOutput,
     env_warnings: Vec<Diagnostic>,
+    assets: Vec<NativeAsset>,
 }
 
 async fn run(inputs: &NativeInputs<'_>, shim: bool) -> Result<Result<Bundled, Vec<BuildDiagnostic>>, BuildError> {
@@ -432,9 +486,12 @@ async fn run(inputs: &NativeInputs<'_>, shim: bool) -> Result<Result<Bundled, Ve
     let refused = Arc::new(Mutex::new(Vec::new()));
     let unresolved = Arc::new(Mutex::new(Vec::new()));
     let env_report = Arc::new(Mutex::new(EnvReport::default()));
+    let assets = Arc::new(Mutex::new(Vec::new()));
     let plugin = Pluginable::new(NativePlugin {
         app: app.to_path_buf(),
+        platform: inputs.options.platform,
         minify: inputs.options.minify,
+        assets: assets.clone(),
         package_roots: crate::server_bundle::package_roots(app)?,
         entry_code: inputs.entry_code.to_string(),
         tsconfig: inputs.tsconfig.cloned(),
@@ -467,8 +524,11 @@ async fn run(inputs: &NativeInputs<'_>, shim: bool) -> Result<Result<Bundled, Ve
         unresolved.dedup();
         return Err(BuildError::Native(unresolved));
     }
+    let mut assets: Vec<NativeAsset> = take(&assets);
+    assets.sort_by(|a, b| (&a.dir, &a.name, &a.kind, &a.files).cmp(&(&b.dir, &b.name, &b.kind, &b.files)));
+    assets.dedup();
     Ok(match result {
-        Ok(output) => Ok(Bundled { output, env_warnings: env_report.warnings() }),
+        Ok(output) => Ok(Bundled { output, env_warnings: env_report.warnings(), assets }),
         Err(errors) => Err(errors.into_vec()),
     })
 }
@@ -541,7 +601,7 @@ pub(crate) async fn bundle_native(app: &Path, options: &NativeOptions) -> Result
     if options.cancel.is_cancelled() {
         return Err(BuildError::Cancelled);
     }
-    Ok(NativeBundle { code, warnings, assets: Vec::new() })
+    Ok(NativeBundle { code, warnings, assets: bundled.assets })
 }
 
 #[cfg(test)]

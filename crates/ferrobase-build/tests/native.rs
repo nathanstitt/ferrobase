@@ -4,7 +4,7 @@ mod generate_app;
 
 use std::path::{Path, PathBuf};
 
-use ferrobase_build::{BuildError, Cancel, NativeOptions, Platform, bundle_native_for_tests};
+use ferrobase_build::{BuildError, Bytecode, Cancel, NativeOptions, Platform, build_native};
 use generate_app::{KIND_ROUTES, Spec, generate_app as write_app, link_node_modules};
 
 /// The first line of the prelude (`src/native/prelude.js`).
@@ -26,7 +26,22 @@ fn app() -> (tempfile::TempDir, PathBuf) {
 }
 
 fn options(platform: Platform) -> NativeOptions {
-    NativeOptions { platform, minify: false, env: ferrobase_build::BuildEnv::new(), cancel: Cancel::new() }
+    NativeOptions {
+        platform,
+        minify: false,
+        bytecode: Bytecode::PlainJs,
+        fingerprint: None,
+        env: ferrobase_build::BuildEnv::new(),
+        cancel: Cancel::new(),
+    }
+}
+
+/// The plain JavaScript of the native bundle of `app`: `bundle.js` of a build into a new directory.
+async fn bundle(app: &Path, options: &NativeOptions) -> Result<String, BuildError> {
+    let out = tempfile::tempdir().unwrap();
+    let dir = out.path().join("native");
+    build_native(app, &dir, options).await?;
+    Ok(std::fs::read_to_string(dir.join("bundle.js")).unwrap())
 }
 
 /// A package in the app's `node_modules`, as a real directory: `files` are `(path in the package, text)`.
@@ -70,7 +85,7 @@ async fn native_bundle_builds_for_each_platform() {
     .unwrap();
     let first_line = PRELUDE_FIRST_LINE.lines().next().unwrap();
     for platform in [Platform::Ios, Platform::Android] {
-        let code = bundle_native_for_tests(&app, &options(platform)).await.unwrap();
+        let code = bundle(&app, &options(platform)).await.unwrap();
         let name = platform.as_str();
         assert!(code.starts_with(first_line), "{name}: the bundle starts with {:?}", &code[..code.len().min(200)]);
         // The prelude runs before any module of the app.
@@ -88,7 +103,7 @@ async fn native_bundle_builds_for_each_platform() {
 #[tokio::test]
 async fn native_bundle_has_no_block_scoped_loop() {
     let (_work, app) = app();
-    let code = bundle_native_for_tests(&app, &options(Platform::Ios)).await.unwrap();
+    let code = bundle(&app, &options(Platform::Ios)).await.unwrap();
     // The check ran on a real bundle: React Native and One are in it.
     assert!(code.len() > 100_000, "the bundle has {} bytes", code.len());
     assert!(!has_block_scoped_loop(&code));
@@ -97,7 +112,7 @@ async fn native_bundle_has_no_block_scoped_loop() {
 #[tokio::test]
 async fn native_bundle_has_the_view_configs_of_react_natives_components() {
     let (_work, app) = app();
-    let code = bundle_native_for_tests(&app, &options(Platform::Ios)).await.unwrap();
+    let code = bundle(&app, &options(Platform::Ios)).await.unwrap();
     // The codegen ran: the specs of `Switch` and `Modal` have their static view configs. Without it,
     // the call `codegenNativeComponent('RCTSwitch')` stays and the render fails on iOS (`View config not
     // found for component`).
@@ -111,9 +126,9 @@ async fn native_bundle_has_the_view_configs_of_react_natives_components() {
 async fn native_bundle_is_the_same_twice_and_in_another_directory() {
     let (_first_work, first) = app();
     let (_second_work, second) = app();
-    let a = bundle_native_for_tests(&first, &options(Platform::Android)).await.unwrap();
-    let again = bundle_native_for_tests(&first, &options(Platform::Android)).await.unwrap();
-    let b = bundle_native_for_tests(&second, &options(Platform::Android)).await.unwrap();
+    let a = bundle(&first, &options(Platform::Android)).await.unwrap();
+    let again = bundle(&first, &options(Platform::Android)).await.unwrap();
+    let b = bundle(&second, &options(Platform::Android)).await.unwrap();
     assert!(a == again, "two builds of one app differ");
     assert!(a == b, "two apps with the same source in two directories differ");
     for part in [
@@ -138,7 +153,7 @@ async fn flow_file_outside_react_native_without_flow_comment_fails_with_its_name
     );
     std::fs::write(app.join("app/typed.tsx"), "import { a } from 'typed'\n\nexport default function Typed() { return String(a) }\n")
         .unwrap();
-    let error = bundle_native_for_tests(&app, &options(Platform::Ios)).await.unwrap_err();
+    let error = bundle(&app, &options(Platform::Ios)).await.unwrap_err();
     let text = error.to_string();
     assert!(text.contains("node_modules/typed/index.js"), "{text}");
     assert_eq!(error.code(), "native_build_failed", "{error:?}");
@@ -157,7 +172,7 @@ async fn flow_file_that_does_not_parse_fails_in_the_flow_strip_with_its_name() {
     );
     std::fs::write(app.join("app/broken.tsx"), "import { a } from 'broken'\n\nexport default function Broken() { return String(a) }\n")
         .unwrap();
-    let error = bundle_native_for_tests(&app, &options(Platform::Android)).await.unwrap_err();
+    let error = bundle(&app, &options(Platform::Android)).await.unwrap_err();
     match &error {
         BuildError::NativeTransform { step, file, reason } => {
             assert_eq!(*step, "flow-strip");
@@ -199,7 +214,7 @@ async fn app_without_reanimated_builds_with_no_worklets_pass() {
         "the generated app has no Reanimated"
     );
     add_worklet_code(&app);
-    let code = bundle_native_for_tests(&app, &options(Platform::Ios)).await.unwrap();
+    let code = bundle(&app, &options(Platform::Ios)).await.unwrap();
     // The worklet is in the bundle, as written.
     assert!(code.contains("function appWorklet("), "the route with the worklet is not in the bundle");
     assert!(!code.contains("__workletHash"));
@@ -211,7 +226,7 @@ async fn app_with_worklets_gets_the_worklets_pass_for_app_code_only() {
     let (_work, app) = app();
     add_worklet_code(&app);
     add_worklets_package(&app, "0.5.1");
-    let code = bundle_native_for_tests(&app, &options(Platform::Android)).await.unwrap();
+    let code = bundle(&app, &options(Platform::Android)).await.unwrap();
     assert_eq!(code.matches("__workletHash").count(), 1, "only the app's worklet is workletized");
     // The worklet's code is in its init data; the package's worklet stays as written.
     assert!(code.contains("function otherWorklet()"));
@@ -222,7 +237,7 @@ async fn worklets_package_without_a_version_fails_with_its_name() {
     let (_work, app) = app();
     add_worklet_code(&app);
     add_package(&app, "react-native-worklets", &[("package.json", "{\"name\": \"react-native-worklets\"}")]);
-    let error = bundle_native_for_tests(&app, &options(Platform::Ios)).await.unwrap_err();
+    let error = bundle(&app, &options(Platform::Ios)).await.unwrap_err();
     match &error {
         BuildError::NativeTransform { step, file, .. } => {
             assert_eq!(*step, "worklets");
@@ -245,7 +260,7 @@ async fn the_installed_worklets_version_reaches_the_transform() {
             "const WorkletsError = function (m: string) { return new Error(m) }\n\nfunction boundWorklet() {\n  'worklet'\n  throw WorkletsError('MARKER_BOUND')\n}\n\nexport default function Bound() { return String(boundWorklet) }\n",
         )
         .unwrap();
-        let code = bundle_native_for_tests(&app, &options(Platform::Ios)).await.unwrap();
+        let code = bundle(&app, &options(Platform::Ios)).await.unwrap();
         assert_eq!(code.matches("__workletHash").count(), 1, "{version}: the worklet is workletized");
         assert_eq!(code.contains("__closure"), has_closure, "{version}");
     }
@@ -256,7 +271,7 @@ async fn malformed_worklets_package_file_fails_with_its_name() {
     let (_work, app) = app();
     add_worklet_code(&app);
     add_package(&app, "react-native-worklets", &[("package.json", "{")]);
-    let error = bundle_native_for_tests(&app, &options(Platform::Android)).await.unwrap_err();
+    let error = bundle(&app, &options(Platform::Android)).await.unwrap_err();
     match &error {
         BuildError::NativeTransform { step, file, .. } => {
             assert_eq!(*step, "worklets");
@@ -283,7 +298,7 @@ async fn flow_file_gets_no_worklets_pass() {
         "import { flowWorklet } from '../lib/flow-worklet'\n\nexport default function Flow() { return flowWorklet(1) }\n",
     )
     .unwrap();
-    let code = bundle_native_for_tests(&app, &options(Platform::Ios)).await.unwrap();
+    let code = bundle(&app, &options(Platform::Ios)).await.unwrap();
     // The Flow file is in the bundle with its types removed and as written; only the app's TypeScript
     // worklet (`add_worklet_code`) is workletized, so the worklets pass did run in this build.
     assert!(code.contains("function flowWorklet(x)"), "the Flow file is not in the bundle as written");
@@ -312,7 +327,7 @@ fn add_unmarked_flow_spec(app: &Path) {
 async fn typed_js_spec_without_flow_comment_gets_its_view_config() {
     let (_work, app) = app();
     add_unmarked_flow_spec(&app);
-    let code = bundle_native_for_tests(&app, &options(Platform::Ios)).await.unwrap();
+    let code = bundle(&app, &options(Platform::Ios)).await.unwrap();
     assert!(code.contains("uiViewClassName: \"FooSwitch\""), "no view config for FooSwitch");
     assert!(!code.contains("(\"FooSwitch\")"), "the spec kept its call");
 }
@@ -323,7 +338,7 @@ async fn typed_js_spec_without_flow_comment_builds_in_an_app_with_worklets() {
     add_unmarked_flow_spec(&app);
     add_worklet_code(&app);
     add_worklets_package(&app, "0.5.1");
-    let code = bundle_native_for_tests(&app, &options(Platform::Android)).await.unwrap();
+    let code = bundle(&app, &options(Platform::Android)).await.unwrap();
     assert!(code.contains("uiViewClassName: \"FooSwitch\""), "no view config for FooSwitch");
     // The worklets pass ran in this build.
     assert_eq!(code.matches("__workletHash").count(), 1);
@@ -345,7 +360,7 @@ async fn web_only_condition_is_not_used() {
         ],
     );
     std::fs::write(app.join("app/cond.tsx"), "import { where } from 'cond'\n\nexport default function Cond() { return where }\n").unwrap();
-    let code = bundle_native_for_tests(&app, &options(Platform::Ios)).await.unwrap();
+    let code = bundle(&app, &options(Platform::Ios)).await.unwrap();
     assert!(code.contains("MARKER_COND_NATIVE"));
     assert!(!code.contains("MARKER_COND_WEB"));
 }

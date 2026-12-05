@@ -932,13 +932,13 @@ async fn read_manifest_refuses_a_missing_file_an_extra_file_and_a_file_that_is_n
     let bytes = std::fs::read(dir.join(&entry)).unwrap();
     std::fs::remove_file(dir.join(&entry)).unwrap();
     let error = read_manifest(&dir).unwrap_err();
-    assert!(matches!(&error, ManifestError::Missing { file } if *file == entry), "{error}");
+    assert!(matches!(&error, ManifestError::Missing { file, manifest: "build.json" } if *file == entry), "{error}");
     std::fs::write(dir.join(&entry), &bytes).unwrap();
     // A file under assets/ that the manifest does not list; and one beside index.html.
     for extra in ["assets/extra.js", "assets/deep/er/extra.js", "extra.html"] {
         write(&dir, extra, "x");
         let error = read_manifest(&dir).unwrap_err();
-        assert!(matches!(&error, ManifestError::Unlisted { file } if file == extra), "{extra}: {error}");
+        assert!(matches!(&error, ManifestError::Unlisted { file, manifest: "build.json" } if file == extra), "{extra}: {error}");
         std::fs::remove_file(dir.join(extra)).unwrap();
     }
     // A symlink in place of a listed file.
@@ -964,7 +964,7 @@ async fn read_manifest_refuses_an_unknown_key_and_an_unknown_format_version() {
     let (_root, dir, _) = built_copy().await;
     rewrite_manifest(&dir, |m| m["extra"] = serde_json::json!(1));
     let error = read_manifest(&dir).unwrap_err();
-    assert!(matches!(&error, ManifestError::Invalid { reason } if reason.contains("extra")), "{error}");
+    assert!(matches!(&error, ManifestError::Invalid { reason, .. } if reason.contains("extra")), "{error}");
     for version in [serde_json::json!(2), serde_json::json!(0), serde_json::json!("1"), serde_json::json!(null)] {
         let (_root, dir, _) = built_copy().await;
         rewrite_manifest(&dir, |m| m["formatVersion"] = version.clone());
@@ -1042,19 +1042,19 @@ async fn read_manifest_refuses_a_manifest_over_the_size_limit_a_duplicate_key_an
     text.push_str(&" ".repeat(16 * 1024 * 1024 + 1));
     std::fs::write(dir.join("build.json"), text).unwrap();
     let error = read_manifest(&dir).unwrap_err();
-    assert!(matches!(&error, ManifestError::Invalid { reason } if reason.contains("16 MiB")), "{error}");
+    assert!(matches!(&error, ManifestError::Invalid { reason, .. } if reason.contains("16 MiB")), "{error}");
     // A key twice: serde_json keeps the last, which would hide the first from a reader that keeps the first.
     let (_root, dir, _) = built_copy().await;
     let text = std::fs::read_to_string(dir.join("build.json")).unwrap();
     let doubled = text.replacen("\"entry\":", "\"entry\": \"assets/other.js\",\n  \"entry\":", 1);
     std::fs::write(dir.join("build.json"), doubled).unwrap();
     let error = read_manifest(&dir).unwrap_err();
-    assert!(matches!(&error, ManifestError::Invalid { reason } if reason.contains("duplicate") && reason.contains("entry")), "{error}");
+    assert!(matches!(&error, ManifestError::Invalid { reason, .. } if reason.contains("duplicate") && reason.contains("entry")), "{error}");
     let (_root, dir, _) = built_copy().await;
     let text = std::fs::read_to_string(dir.join("build.json")).unwrap();
     let doubled = text.replacen("\"files\": {", "\"files\": {\n    \"assets/x.js\": {\"bytes\": 1, \"sha256\": \"0000000000000000000000000000000000000000000000000000000000000000\"},\n    \"assets/x.js\": {\"bytes\": 1, \"sha256\": \"0000000000000000000000000000000000000000000000000000000000000000\"},", 1);
     std::fs::write(dir.join("build.json"), doubled).unwrap();
-    assert!(matches!(read_manifest(&dir).unwrap_err(), ManifestError::Invalid { reason } if reason.contains("duplicate")));
+    assert!(matches!(read_manifest(&dir).unwrap_err(), ManifestError::Invalid { reason, .. } if reason.contains("duplicate")));
     // Two paths that differ only by ASCII case.
     let (_root, dir, _) = built_copy().await;
     rewrite_manifest(&dir, |m| {

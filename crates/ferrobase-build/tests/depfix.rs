@@ -5,7 +5,7 @@ mod generate_app;
 
 use std::path::{Path, PathBuf};
 
-use ferrobase_build::{BuildError, Cancel, NativeOptions, Platform, bundle_native_for_tests, depfix_for_tests, one_patch_drift};
+use ferrobase_build::{BuildError, Bytecode, Cancel, NativeOptions, Platform, build_native, depfix_for_tests, one_patch_drift};
 use generate_app::{KIND_ROUTES, Spec, generate_app as write_app, link_node_modules};
 
 /// The reviewed list of One's patches.
@@ -281,7 +281,22 @@ fn app() -> (tempfile::TempDir, PathBuf) {
 }
 
 fn options() -> NativeOptions {
-    NativeOptions { platform: Platform::Ios, minify: false, env: ferrobase_build::BuildEnv::new(), cancel: Cancel::new() }
+    NativeOptions {
+        platform: Platform::Ios,
+        minify: false,
+        bytecode: Bytecode::PlainJs,
+        fingerprint: None,
+        env: ferrobase_build::BuildEnv::new(),
+        cancel: Cancel::new(),
+    }
+}
+
+/// The plain JavaScript of the native bundle of `app`: `bundle.js` of a build into a new directory.
+async fn bundle(app: &Path, options: &NativeOptions) -> Result<String, BuildError> {
+    let out = tempfile::tempdir().unwrap();
+    let dir = out.path().join("native");
+    build_native(app, &dir, options).await?;
+    Ok(std::fs::read_to_string(dir.join("bundle.js")).unwrap())
 }
 
 /// A stand-in react-native-gesture-handler of `version` whose `src/getShadowNodeFromRef.ts` is
@@ -309,7 +324,7 @@ fn add_gesture_handler(app: &Path, version: &str, source: &str) {
 async fn bundle_with_gesture_handler_has_the_null_guard() {
     let (_work, app) = app();
     add_gesture_handler(&app, "3.5.0", RNGH_SRC_ANCHOR);
-    let code = bundle_native_for_tests(&app, &options()).await.unwrap();
+    let code = bundle(&app, &options()).await.unwrap();
     assert!(code.contains("function getShadowNodeFromRef("), "the function is not in the bundle");
     assert!(code.contains("internalHandle === null"), "the guard is not in the bundle");
 }
@@ -318,7 +333,7 @@ async fn bundle_with_gesture_handler_has_the_null_guard() {
 async fn bundle_with_gesture_handler_2_and_other_text_builds_unpatched() {
     let (_work, app) = app();
     add_gesture_handler(&app, "2.28.0", "export function getShadowNodeFromRef(ref: any) {\n  return 'MARKER_RNGH_2:' + ref;\n}\n");
-    let code = bundle_native_for_tests(&app, &options()).await.unwrap();
+    let code = bundle(&app, &options()).await.unwrap();
     assert!(code.contains("MARKER_RNGH_2:"), "the function is not in the bundle");
     assert!(!code.contains("internalHandle"));
 }
@@ -327,7 +342,7 @@ async fn bundle_with_gesture_handler_2_and_other_text_builds_unpatched() {
 async fn bundle_with_a_stale_gesture_handler_fails_with_the_file() {
     let (_work, app) = app();
     add_gesture_handler(&app, "3.5.0", "export function getShadowNodeFromRef(ref: any) {\n  return ref;\n}\n");
-    let error = bundle_native_for_tests(&app, &options()).await.unwrap_err();
+    let error = bundle(&app, &options()).await.unwrap_err();
     match &error {
         BuildError::StalePatch { patch, file } => {
             assert_eq!(*patch, "react-native-gesture-handler");
@@ -394,7 +409,7 @@ async fn bundle_with_maps_has_no_field_that_hides_the_method() {
         "import MapView from 'react-native-maps'\n\nexport default function Maps() { return <MapView /> }\n",
     )
     .unwrap();
-    let code = bundle_native_for_tests(&app, &options()).await.unwrap();
+    let code = bundle(&app, &options()).await.unwrap();
     assert!(code.contains("MARKER_MAP_VIEW"), "the map component is not in the bundle");
     // The field that the patch does not name proves that the build gives a `!:` field an instance property.
     assert!(code.contains("_defineProperty(this, \"notPatched\""), "the build does not define fields; the check proves nothing");
