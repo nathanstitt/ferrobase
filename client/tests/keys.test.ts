@@ -1,0 +1,464 @@
+// Key subscriptions in the connection (2b spec sections 8, 9, 11.2 and 12), on a fake socket: the test writes
+// every server frame itself, so each order is exact. The caller of `subscribeKeys` (tests/key-caller.ts) owns a
+// KeyLedger, as the collection of Task 9 will.
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { type Connection, connect, type FerrobaseError, KEY_ADD_CHUNK, type KeyQuery, RATE_RETRY_MS, type Row } from '../src/index.ts'
+import { keyCaller } from './key-caller.ts'
+import { type FakeSocket, fakeSockets, LIMITS, ready } from './fake-socket.ts'
+import { testId } from './helpers.ts'
+
+const SESSION = 'c'.repeat(32)
+
+// One frame that the client sent, with the fields of `sub` and `keys`.
+interface Sent {
+    t: string
+    id?: string
+    sub?: string
+    collection?: string
+    keys?: { field: string; values: string[] }
+    n?: number
+    add?: string[]
+    remove?: string[]
+    since?: number
+    expand?: string[]
+    where?: unknown
+}
+
+// The microtask turn of `change` ends: the changes of the tick go into frames.
+const tick = () => Promise.resolve()
+
+const ids = (...names: string[]) => names.map(testId)
+const row = (name: string, extra: Row = {}): Row => ({ id: testId(name), name, _version: 1, ...extra })
+
+describe('key subscriptions on a fake socket', () => {
+    const connections: Connection[] = []
+
+    afterEach(() => {
+        for (const connection of connections.splice(0)) {
+            connection.close()
+        }
+        vi.useRealTimers()
+    })
+
+    function openFake(options: { limits?: object; keyLimits?: { values?: number; bytes?: number }; seq?: number } = {}) {
+        vi.useFakeTimers()
+        const fakes = fakeSockets()
+        const reports: FerrobaseError[] = []
+        const connection = connect({
+            url: 'ws://fake/ws',
+            userId: testId('alice'),
+            webSocketFactory: fakes.factory,
+            random: () => 0.5,
+            onProtocolError: (error) => reports.push(error),
+            keyLimits: options.keyLimits,
+        })
+        connections.push(connection)
+        const socket = (index: number): FakeSocket => {
+            const found = fakes.sockets[index]
+            if (!found) throw new Error(`no socket ${index}`)
+            return found
+        }
+        socket(0).fireOpen()
+        socket(0).receive(ready(options.seq ?? 10, SESSION, false, options.limits ?? LIMITS))
+        return { connection, socket, reports }
+    }
+
+    // The frames after `hello`, from index `from` of the socket's frames after it.
+    const sent = (socket: FakeSocket, from = 0) => (socket.frames() as Sent[]).filter((frame) => frame.t !== 'hello' && frame.t !== 'ping').slice(from)
+
+    function reconnect(socket: (index: number) => FakeSocket, from: number, resumed: boolean, seq = 100) {
+        socket(from).fireClose()
+        vi.advanceTimersByTime(250)
+        const next = socket(from + 1)
+        next.fireOpen()
+        next.receive(ready(seq, SESSION, resumed))
+        return next
+    }
+
+    // A key subscription of `names`, answered by a snapshot at `seq`. Gives its wire id.
+    async function answered(connection: Connection, socket: FakeSocket, names: string[], seq = 10, query?: KeyQuery) {
+        const caller = keyCaller(connection, 'notes/authors', query)
+        caller.need(names)
+        await tick()
+        const id = sent(socket).at(-1)?.id
+        if (id === undefined) throw new Error('no sub')
+        socket.receive({ t: 'snapshot', sub: id, rows: names.map((name) => row(name)), seq })
+        return { ...caller, id }
+    }
+
+    it('the first change goes out as a sub with keys and no where; its snapshot gives onRows with its values and n, which the ledger makes live', async () => {
+        const { connection, socket, reports } = openFake()
+        const caller = keyCaller(connection)
+        caller.need(['a'])
+        caller.need(['b'])
+        expect(sent(socket(0))).toEqual([])
+        await tick()
+        const [sub] = sent(socket(0))
+        expect(sent(socket(0))).toEqual([{ t: 'sub', id: sub?.id, collection: 'notes/authors', keys: { field: 'id', values: ids('a', 'b') } }])
+        expect(caller.seen.sent).toEqual([{ values: ids('a', 'b'), n: 1 }])
+        socket(0).receive({ t: 'snapshot', sub: sub?.id, rows: [row('a')], seq: 12 })
+        expect(caller.seen.rows).toEqual([{ values: ids('a', 'b'), rows: [row('a')], full: true, seq: 12, n: 1 }])
+        expect(caller.seen.answered).toEqual([ids('a', 'b')])
+        expect([caller.ledger.isLive(testId('a')), caller.ledger.isLive(testId('b'))]).toEqual([true, true])
+        expect(reports).toEqual([])
+    })
+
+    it('a sub with expand sends its paths; a sub carries at most KEY_ADD_CHUNK values and the rest follow in keys frames after it', async () => {
+        const { connection, socket, reports } = openFake()
+        const caller = keyCaller(connection, 'notes/comments', { field: 'note', expand: ['author'] })
+        const names = Array.from({ length: 1201 }, (_, index) => `v${index}`)
+        caller.need(names)
+        await tick()
+        const [sub, first, second, ...rest] = sent(socket(0))
+        expect(KEY_ADD_CHUNK).toBe(500)
+        expect(rest).toEqual([])
+        expect(sub).toEqual({ t: 'sub', id: sub?.id, collection: 'notes/comments', keys: { field: 'note', values: ids(...names.slice(0, 500)) }, expand: ['author'] })
+        expect(first).toEqual({ t: 'keys', sub: sub?.id, n: 2, add: ids(...names.slice(500, 1000)) })
+        expect(second).toEqual({ t: 'keys', sub: sub?.id, n: 3, add: ids(...names.slice(1000)) })
+        expect(caller.seen.sent.map((write) => [write.n, write.values.length])).toEqual([[1, 500], [2, 500], [3, 201]])
+        expect(reports).toEqual([])
+    })
+
+    it('the changes of one tick go out together: one keys frame for each chunk of 500 added values, with the removed values in the first frame', async () => {
+        const { connection, socket, reports } = openFake()
+        const caller = await answered(connection, socket(0), ['a', 'b'])
+        const names = Array.from({ length: 1001 }, (_, index) => `v${index}`)
+        caller.need(names.slice(0, 600))
+        caller.release(['a'])
+        caller.need(names.slice(600))
+        await tick()
+        expect(sent(socket(0), 1)).toEqual([
+            { t: 'keys', sub: caller.id, n: 2, add: ids(...names.slice(0, 500)), remove: ids('a') },
+            { t: 'keys', sub: caller.id, n: 3, add: ids(...names.slice(500, 1000)) },
+            { t: 'keys', sub: caller.id, n: 4, add: ids(...names.slice(1000)) },
+        ])
+        // A tick with only a removal: one frame with no add.
+        caller.release(['b'])
+        await tick()
+        expect(sent(socket(0), 4)).toEqual([{ t: 'keys', sub: caller.id, n: 5, remove: ids('b') }])
+        expect(reports).toEqual([])
+    })
+
+    it('a keys frame is never written before its sub: with no token both wait, and they leave in order as tokens come', async () => {
+        // A burst of 2 gives a capacity of 1 token, and `hello` took it: each frame waits 25 ms for a token.
+        const { connection, socket, reports } = openFake({ limits: { ...LIMITS, rateBurst: 2 } })
+        const caller = keyCaller(connection)
+        caller.need(['a'])
+        await tick()
+        caller.need(['b'])
+        await tick()
+        caller.need(['c'])
+        await tick()
+        expect(sent(socket(0))).toEqual([])
+        vi.advanceTimersByTime(25)
+        expect(sent(socket(0)).map((frame) => frame.t)).toEqual(['sub'])
+        vi.advanceTimersByTime(25)
+        vi.advanceTimersByTime(25)
+        const [sub, b, c] = sent(socket(0))
+        expect([b, c]).toEqual([
+            { t: 'keys', sub: sub?.id, n: 2, add: ids('b') },
+            { t: 'keys', sub: sub?.id, n: 3, add: ids('c') },
+        ])
+        expect(reports).toEqual([])
+    })
+
+    it('a value that a later tick takes out before its frame is written leaves that frame; a sub that loses every value is not sent', async () => {
+        const { connection, socket, reports } = openFake({ limits: { ...LIMITS, rateBurst: 2 } })
+        const caller = keyCaller(connection)
+        caller.need(['a', 'b'])
+        await tick()
+        caller.release(['a'])
+        await tick()
+        vi.advanceTimersByTime(25)
+        const [sub] = sent(socket(0))
+        expect(sub).toEqual({ t: 'sub', id: sub?.id, collection: 'notes/authors', keys: { field: 'id', values: ids('b') } })
+        // A second key subscription whose only value goes before its sub is written: nothing is sent, also no unsub.
+        const other = keyCaller(connection, 'notes/notes')
+        other.need(['c'])
+        await tick()
+        other.release(['c'])
+        await tick()
+        vi.advanceTimersByTime(100)
+        expect(sent(socket(0))).toEqual([sub])
+        expect(reports).toEqual([])
+    })
+
+    it('a sub refused with rate_limited goes again after RATE_RETRY_MS with a new id and every value; the keys frames behind the old sub are void, and their errors are nothing', async () => {
+        const { connection, socket, reports } = openFake()
+        const caller = keyCaller(connection)
+        caller.need(['a'])
+        await tick()
+        caller.need(['b'])
+        await tick()
+        const [old, keys] = sent(socket(0))
+        expect(keys).toEqual({ t: 'keys', sub: old?.id, n: 2, add: ids('b') })
+        socket(0).receive({ t: 'error', code: 'rate_limited', message: 'm', id: old?.id })
+        // The server answers the keys of a sub that it did not take.
+        socket(0).receive({ t: 'error', code: 'invalid_message', message: 'no key subscription', id: old?.id, n: 2 })
+        caller.need(['c'])
+        await tick()
+        expect(sent(socket(0), 2)).toEqual([])
+        vi.advanceTimersByTime(RATE_RETRY_MS)
+        const [again, ...rest] = sent(socket(0), 2)
+        expect(rest).toEqual([])
+        expect(again).toEqual({ t: 'sub', id: again?.id, collection: 'notes/authors', keys: { field: 'id', values: ids('a', 'b', 'c') } })
+        expect(again?.id).not.toBe(old?.id)
+        socket(0).receive({ t: 'snapshot', sub: again?.id, rows: [], seq: 11 })
+        expect(caller.seen.rows.map((frame) => [frame.n, frame.values])).toEqual([[3, ids('a', 'b', 'c')]])
+        expect(['a', 'b', 'c'].map((name) => caller.ledger.isLive(testId(name)))).toEqual([true, true, true])
+        expect([caller.seen.keysErrors, caller.seen.errors, reports]).toEqual([[], [], []])
+    })
+
+    it('a keyed gives onRows its values, rows, deletes, full, seq, n and expanded', async () => {
+        const { connection, socket } = openFake()
+        const caller = await answered(connection, socket(0), ['x'])
+        caller.need(['a'], () => 10)
+        await tick()
+        const expanded = [{ path: 'user', collection: 'core/users', rows: [{ id: testId('u'), _version: 1 }] }]
+        socket(0).receive({ t: 'keyed', sub: caller.id, n: 2, seq: 10, values: ids('a'), rows: [row('a')], deletes: ids('d'), full: false, expanded })
+        expect(caller.seen.rows.at(-1)).toEqual({ values: ids('a'), rows: [row('a')], deletes: ids('d'), full: false, seq: 10, n: 2, expanded })
+        expect(caller.ledger.isLive(testId('a'))).toBe(true)
+    })
+
+    it('add, remove and add again before the first answer: the old keyed is given with its old n and the ledger drops it; the last one makes the value live', async () => {
+        const { connection, socket, reports } = openFake()
+        const caller = await answered(connection, socket(0), ['x'])
+        caller.need(['a'])
+        await tick()
+        caller.release(['a'])
+        await tick()
+        caller.need(['a'])
+        await tick()
+        expect(sent(socket(0), 1)).toEqual([
+            { t: 'keys', sub: caller.id, n: 2, add: ids('a') },
+            { t: 'keys', sub: caller.id, n: 3, remove: ids('a') },
+            { t: 'keys', sub: caller.id, n: 4, add: ids('a') },
+        ])
+        socket(0).receive({ t: 'keyed', sub: caller.id, n: 2, seq: 10, values: ids('a'), rows: [row('a')], full: true })
+        expect(caller.seen.answered.at(-1)).toEqual([])
+        expect(caller.ledger.isLive(testId('a'))).toBe(false)
+        socket(0).receive({ t: 'keyed', sub: caller.id, n: 4, seq: 10, values: ids('a'), rows: [row('a')], full: true })
+        expect(caller.seen.answered.at(-1)).toEqual(ids('a'))
+        expect(caller.ledger.isLive(testId('a'))).toBe(true)
+        // A keyed with an n that no frame had is given too: the caller decides.
+        socket(0).receive({ t: 'keyed', sub: caller.id, n: 99, seq: 10, values: ids('a'), rows: [], full: true })
+        expect(caller.seen.rows.at(-1)?.n).toBe(99)
+        expect(caller.seen.answered.at(-1)).toEqual([])
+        expect(reports).toEqual([])
+    })
+
+    it('since: values with one since share a frame, values with no since have their own; only a number of a frame of this socket is sent', async () => {
+        const { connection, socket, reports } = openFake({ seq: 10 })
+        const caller = await answered(connection, socket(0), ['x'], 10)
+        socket(0).receive({ t: 'commit', seq: 12 })
+        const since: Record<string, number> = { [testId('a')]: 12, [testId('b')]: 12, [testId('c')]: 11, [testId('e')]: 5, [testId('f')]: 13 }
+        caller.need(['a', 'c', 'd', 'b', 'e', 'f'], (value) => since[value])
+        await tick()
+        // 5 is older than this socket's ready (10) and 13 is newer than any of its frames: neither is sent.
+        expect(sent(socket(0), 1)).toEqual([
+            { t: 'keys', sub: caller.id, n: 2, add: ids('a', 'b'), since: 12 },
+            { t: 'keys', sub: caller.id, n: 3, add: ids('c'), since: 11 },
+            { t: 'keys', sub: caller.id, n: 4, add: ids('d', 'e', 'f') },
+        ])
+        // The first values of a new key subscription: its sub carries their since.
+        const fresh = keyCaller(connection, 'notes/notes')
+        fresh.need(['g'], () => 12)
+        await tick()
+        expect(sent(socket(0)).at(-1)).toMatchObject({ t: 'sub', keys: { field: 'id', values: ids('g') }, since: 12 })
+        expect(reports).toEqual([])
+    })
+
+    it('since on a resumed socket: a number of an earlier socket is sent', async () => {
+        const { connection, socket } = openFake({ seq: 10 })
+        const caller = await answered(connection, socket(0), ['x'], 10)
+        const second = reconnect(socket, 0, true, 50)
+        second.receive({ t: 'delta', sub: sent(second)[0]?.id, since: 10, seq: 50, rows: [], deletes: [] })
+        caller.need(['a'], () => 10)
+        await tick()
+        expect(sent(second).at(-1)).toMatchObject({ t: 'keys', add: ids('a'), since: 10 })
+    })
+
+    it('an error of a keys frame (invalid_keys, too_many_rows, forbidden) gives onKeysError the values of that frame; the subscription stays and later frames go', async () => {
+        const { connection, socket, reports } = openFake()
+        const caller = await answered(connection, socket(0), ['x'])
+        for (const name of ['a', 'b', 'c']) {
+            caller.need([name])
+            await tick()
+        }
+        socket(0).receive({ t: 'error', code: 'invalid_keys', message: 'm', id: caller.id, n: 2 })
+        socket(0).receive({ t: 'error', code: 'too_many_rows', message: 'm', id: caller.id, n: 3 })
+        socket(0).receive({ t: 'error', code: 'forbidden', message: 'm', id: caller.id, n: 4 })
+        expect(caller.seen.keysErrors).toEqual([
+            { code: 'invalid_keys', values: ids('a') },
+            { code: 'too_many_rows', values: ids('b') },
+            { code: 'forbidden', values: ids('c') },
+        ])
+        expect(caller.seen.errors).toEqual([])
+        caller.need(['d'])
+        await tick()
+        expect(sent(socket(0)).at(-1)).toEqual({ t: 'keys', sub: caller.id, n: 5, add: ids('d') })
+        expect(sent(socket(0)).filter((frame) => frame.t === 'unsub')).toEqual([])
+        expect(reports).toEqual([])
+    })
+
+    it('the removed values of a refused frame are sent again, unless they were taken back', async () => {
+        const { connection, socket } = openFake()
+        const caller = await answered(connection, socket(0), ['x', 'y', 'z'])
+        caller.need(['a'])
+        caller.release(['y', 'z'])
+        await tick()
+        caller.need(['z'])
+        await tick()
+        socket(0).receive({ t: 'error', code: 'invalid_keys', message: 'm', id: caller.id, n: 2 })
+        expect(caller.seen.keysErrors).toEqual([{ code: 'invalid_keys', values: ids('a') }])
+        expect(sent(socket(0)).at(-1)).toEqual({ t: 'keys', sub: caller.id, n: 4, remove: ids('y') })
+    })
+
+    it('rate_limited and storage of a keys frame send its values again after RATE_RETRY_MS with a new n; a value released meanwhile is not sent, the removed values are', async () => {
+        const { connection, socket, reports } = openFake()
+        const caller = await answered(connection, socket(0), ['x', 'y'])
+        caller.need(['a', 'b'])
+        caller.release(['y'])
+        await tick()
+        expect(sent(socket(0)).at(-1)).toEqual({ t: 'keys', sub: caller.id, n: 2, add: ids('a', 'b'), remove: ids('y') })
+        socket(0).receive({ t: 'error', code: 'rate_limited', message: 'm', id: caller.id, n: 2 })
+        caller.release(['b'])
+        await tick()
+        expect(sent(socket(0)).at(-1)).toEqual({ t: 'keys', sub: caller.id, n: 3, remove: ids('b') })
+        vi.advanceTimersByTime(RATE_RETRY_MS - 1)
+        expect(sent(socket(0))).toHaveLength(3)
+        vi.advanceTimersByTime(1)
+        expect(sent(socket(0)).at(-1)).toEqual({ t: 'keys', sub: caller.id, n: 4, add: ids('a'), remove: ids('y') })
+        socket(0).receive({ t: 'error', code: 'storage', message: 'm', id: caller.id, n: 4 })
+        vi.advanceTimersByTime(RATE_RETRY_MS)
+        expect(sent(socket(0)).at(-1)).toEqual({ t: 'keys', sub: caller.id, n: 5, add: ids('a'), remove: ids('y') })
+        socket(0).receive({ t: 'keyed', sub: caller.id, n: 5, seq: 10, values: ids('a'), rows: [row('a')], full: true })
+        expect(caller.ledger.isLive(testId('a'))).toBe(true)
+        expect([caller.seen.keysErrors, caller.seen.errors, reports]).toEqual([[], [], []])
+    })
+
+    it('an error with the id of the key subscription and no n is about its sub: the subscription ends, onError, and no frame of it goes any more', async () => {
+        const { connection, socket, reports } = openFake()
+        const caller = await answered(connection, socket(0), ['x'])
+        socket(0).receive({ t: 'error', code: 'too_many_rows', message: 'm', id: caller.id })
+        expect(caller.seen.errors).toEqual(['too_many_rows'])
+        // An established subscription that ends is also reported.
+        expect(reports.map((error) => error.code)).toEqual(['too_many_rows'])
+        caller.need(['a'])
+        await tick()
+        expect(sent(socket(0))).toHaveLength(1)
+        expect(reconnect(socket, 0, true).frames().filter((frame) => frame.t === 'sub')).toEqual([])
+    })
+
+    it('a refused first sub ends the key subscription with onError, and is not reported', async () => {
+        const { connection, socket, reports } = openFake()
+        const caller = keyCaller(connection)
+        caller.need(['a'])
+        await tick()
+        socket(0).receive({ t: 'error', code: 'invalid_keys', message: 'm', id: sent(socket(0))[0]?.id })
+        expect(caller.seen.errors).toEqual(['invalid_keys'])
+        expect(reports).toEqual([])
+    })
+
+    it('change frames reach onInsert, onUpdate (with expanded) and onDelete; a frame for a key subscription that the client no longer holds is nothing', async () => {
+        const { connection, socket, reports } = openFake()
+        const caller = await answered(connection, socket(0), ['x'])
+        const expanded = [{ path: 'user', collection: 'core/users', rows: [] }]
+        socket(0).receive({ t: 'change', sub: caller.id, seq: 11, event: 'insert', row: row('y'), expanded })
+        socket(0).receive({ t: 'change', sub: caller.id, seq: 11, event: 'update', row: row('x') })
+        socket(0).receive({ t: 'change', sub: caller.id, seq: 11, event: 'delete', id: testId('y') })
+        socket(0).receive({ t: 'commit', seq: 11 })
+        expect(caller.seen.changes).toEqual([`insert ${testId('y')}`, `update ${testId('x')}`, `delete ${testId('y')}`])
+        expect(caller.seen.expanded).toEqual([expanded, undefined])
+        caller.sub.end()
+        expect(sent(socket(0)).at(-1)).toEqual({ t: 'unsub', id: caller.id })
+        socket(0).receive({ t: 'change', sub: caller.id, seq: 12, event: 'delete', id: testId('x') })
+        socket(0).receive({ t: 'keyed', sub: caller.id, n: 2, seq: 12, values: [], rows: [], full: true })
+        socket(0).receive({ t: 'error', code: 'invalid_keys', message: 'm', id: caller.id, n: 2 })
+        expect(caller.seen.changes).toHaveLength(3)
+        expect(caller.seen.rows).toHaveLength(1)
+        expect(caller.seen.keysErrors).toEqual([])
+        expect(reports).toEqual([])
+        caller.need(['z'])
+        await tick()
+        expect(sent(socket(0)).at(-1)).toEqual({ t: 'unsub', id: caller.id })
+    })
+
+    it('after a resumed ready: onReset(true) runs first; the sub carries the live values with since, and the values that were not live go in a keys after it', async () => {
+        const { connection, socket, reports } = openFake()
+        const caller = await answered(connection, socket(0), ['a', 'b'], 10)
+        caller.need(['c'])
+        await tick()
+        socket(0).receive({ t: 'commit', seq: 12 })
+        const second = reconnect(socket, 0, true)
+        expect(caller.seen.resets).toEqual([true])
+        const [sub, keys, ...rest] = sent(second)
+        expect(rest).toEqual([])
+        expect(sub).toEqual({ t: 'sub', id: sub?.id, collection: 'notes/authors', keys: { field: 'id', values: ids('a', 'b') }, since: 12 })
+        expect(keys).toEqual({ t: 'keys', sub: sub?.id, n: 4, add: ids('c') })
+        second.receive({ t: 'delta', sub: sub?.id, since: 12, seq: 100, rows: [], deletes: ids('q') })
+        expect(caller.seen.rows.at(-1)).toEqual({ values: ids('a', 'b'), rows: [], deletes: ids('q'), full: false, seq: 100, n: 3 })
+        expect(['a', 'b', 'c'].map((name) => caller.ledger.isLive(testId(name)))).toEqual([true, true, false])
+        expect(reports).toEqual([])
+    })
+
+    it('after a ready that is not resumed: every value goes in the sub with no since; the subscriptions with expand go first', async () => {
+        const { connection, socket, reports } = openFake()
+        connection.subscribe('notes/notes', { where: null }, { onSnapshot: () => {}, onDelta: () => {}, onInsert: () => {}, onUpdate: () => {}, onDelete: () => {} })
+        const plainKeys = await answered(connection, socket(0), ['a', 'b'], 10)
+        const expandingKeys = await answered(connection, socket(0), ['c'], 10, { field: 'id', expand: ['user'] })
+        connection.subscribe('notes/notes', { where: null, expand: ['author'] }, { onSnapshot: () => {}, onDelta: () => {}, onInsert: () => {}, onUpdate: () => {}, onDelete: () => {} })
+        socket(0).receive({ t: 'commit', seq: 12 })
+        const second = reconnect(socket, 0, false)
+        expect(plainKeys.seen.resets).toEqual([false])
+        expect(sent(second).map((frame) => [frame.keys?.values ?? null, frame.expand ?? null, frame.since ?? null])).toEqual([
+            [null, ['author'], null],
+            [ids('c'), ['user'], null],
+            [null, null, null],
+            [ids('a', 'b'), null, null],
+        ])
+        expect(expandingKeys.seen.resets).toEqual([false])
+        expect(reports).toEqual([])
+    })
+
+    it('a set that passes the value limit gets a second key subscription; a part with no value left ends; end() ends the others', async () => {
+        const { connection, socket, reports } = openFake({ keyLimits: { values: 3 } })
+        const caller = keyCaller(connection)
+        caller.need(['a', 'b', 'c', 'd', 'e'])
+        await tick()
+        const [first, second] = sent(socket(0))
+        expect([first?.keys?.values, second?.keys?.values]).toEqual([ids('a', 'b', 'c'), ids('d', 'e')])
+        expect(first?.id).not.toBe(second?.id)
+        socket(0).receive({ t: 'snapshot', sub: first?.id, rows: [], seq: 10 })
+        socket(0).receive({ t: 'snapshot', sub: second?.id, rows: [], seq: 10 })
+        expect(caller.seen.rows.map((frame) => [frame.n, frame.values])).toEqual([[1, ids('a', 'b', 'c')], [2, ids('d', 'e')]])
+        caller.need(['f'])
+        await tick()
+        expect(sent(socket(0)).at(-1)).toEqual({ t: 'keys', sub: second?.id, n: 3, add: ids('f') })
+        caller.release(['a', 'b', 'c'])
+        await tick()
+        expect(sent(socket(0)).at(-1)).toEqual({ t: 'unsub', id: first?.id })
+        caller.sub.end()
+        expect(sent(socket(0)).at(-1)).toEqual({ t: 'unsub', id: second?.id })
+        expect(reports).toEqual([])
+    })
+
+    it('the byte limit of a set opens a second key subscription too', async () => {
+        // A test id is 26 bytes: 60 bytes hold two of them.
+        const { connection, socket } = openFake({ keyLimits: { bytes: 60 } })
+        const caller = keyCaller(connection)
+        caller.need(['a', 'b', 'c'])
+        await tick()
+        expect(sent(socket(0)).map((frame) => frame.keys?.values)).toEqual([ids('a', 'b'), ids('c')])
+    })
+
+    it('a key subscription on a connection closed for good fails at once with onError, and sends nothing', async () => {
+        const { connection, socket } = openFake()
+        connection.close()
+        const caller = keyCaller(connection)
+        caller.need(['a'])
+        await tick()
+        expect(caller.seen.errors).toEqual(['offline'])
+        expect(sent(socket(0))).toEqual([])
+    })
+})

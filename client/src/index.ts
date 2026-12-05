@@ -7,6 +7,9 @@ export type { FerrobaseCollection } from './registered.ts'
 export {
     connect,
     DEFAULT_MAX_FRAME_BYTES,
+    KEY_ADD_CHUNK,
+    MAX_KEY_SET_BYTES,
+    MAX_KEY_VALUES,
     MAX_WRITE_WAIT_MS,
     newWriteKey,
     PING_AFTER_MS,
@@ -16,7 +19,7 @@ export {
     RECONNECT_DELAYS_MS,
     RECONNECT_JITTER,
 } from './connection.ts'
-export type { AggregateHandlers, AggregateQuery, Connection, ConnectionStatus, ConnectOptions, ExpandedChange, SubscriptionHandlers, SubscriptionQuery, WindowEnd, WriteOptions } from './connection.ts'
+export type { AggregateHandlers, AggregateQuery, Connection, ConnectionStatus, ConnectOptions, KeyHandlers, KeyQuery, KeyRows, KeySubscription, SubscriptionHandlers, SubscriptionQuery, WindowEnd, WriteOptions } from './connection.ts'
 export { FerrobaseError } from './protocol.ts'
 export { newId } from './id.ts'
 export { compileFilter } from './schema.ts'

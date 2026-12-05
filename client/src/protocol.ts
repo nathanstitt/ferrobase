@@ -7,9 +7,11 @@ import type { Condition } from './wire.ts'
  * lower one: a server that does not serve it answers `unsupported_protocol`. Version 2 added aggregates
  * (`agg`, `aggSnapshot`, `aggChange`). Version 3 writes the `where` of `sub` and `agg` in the JSON form of
  * spec section 5 (`{"owner": {"_eq": "x"}}`); the server reads no other form. Version 3 also has expand
- * (the `expand` of `sub`, the `expanded` of `snapshot`, the `path` of `change`, and `cap`).
+ * (the `expand` of `sub`). Version 4 adds key subscriptions (a `sub` with `keys`, the `keys` message and its
+ * `keyed` answer, the `n` of an error that answers a `keys`), puts `expanded` on `delta`, `change` and `keyed`,
+ * and removes `cap` and the `path` of `change` (2b spec section 8).
  */
-export const PROTOCOL_VERSION = 3
+export const PROTOCOL_VERSION = 4
 
 export type Scalar = string | number | boolean | null
 /** The value of a `json` field: any value that JSON can carry. */
@@ -78,9 +80,9 @@ export interface AggregateGroup {
 }
 
 /**
- * One expanded node of a `snapshot` (protocol 3): the related rows of one path of the `sub`'s `expand`.
- * `collection` is the address of the collection that the rows belong to. `capped` (only for a
- * back-relation node) lists the parents that have more children than the server sends (1000); an
+ * One expanded node of a frame (2b spec sections 8 and 10): the related rows of one path of the `sub`'s `expand`,
+ * for the rows of that frame. `collection` is the address of the collection that the rows belong to. `capped`
+ * (only for a back-relation node) lists the parents that have more children than the server sends (1000); an
  * empty list when there are none.
  */
 export interface ExpandedNode {
@@ -112,10 +114,28 @@ export type ClientMessage =
      * sub is an open window: every matching row. `since` (only after a `ready` with `resumed: true`) is
      * the last sequence number that the client applied for the subscription: the server answers with a
      * `delta` from it, or with a `snapshot`. A sub with `since` sends `until` (or neither), never `limit`.
-     * `expand` (protocol 3, 1 to 16 paths) asks for the related rows of each path; such a sub never sends
-     * `since`, because the server answers it with a `snapshot` always.
+     * `expand` (1 to 16 paths) asks for the related rows of each path: the answers carry `expanded`.
+     * A sub has exactly one of `where` and `keys`. With `keys` it is a key subscription (2b spec section 9): the
+     * rows whose `field` is one of `values`; it has no order and no window.
      */
-    | { t: 'sub'; id: string; collection: string; where: Condition | null; orderBy?: OrderTerm[]; limit?: number; until?: UntilValue; since?: number; expand?: string[] }
+    | {
+          t: 'sub'
+          id: string
+          collection: string
+          where?: Condition | null
+          keys?: { field: string; values: string[] }
+          orderBy?: OrderTerm[]
+          limit?: number
+          until?: UntilValue
+          since?: number
+          expand?: string[]
+      }
+    /**
+     * Changes the set of the key subscription `sub` (2b spec section 9.4). `n` is larger for each `keys` of the
+     * subscription. `remove` leaves the set at once and has no answer; `add` gets `keyed` (or an `error` with
+     * this `n`). `since` applies to `add`.
+     */
+    | { t: 'keys'; sub: string; n: number; add?: string[]; remove?: string[]; since?: number }
     | { t: 'unsub'; id: string }
     /**
      * A live aggregate (added in protocol 2; spec section 8). `where` is required, in the JSON form of protocol 3,
@@ -160,15 +180,20 @@ export type ServerMessage =
     /**
      * The answer to a `sub` with `since`: what changed for the subscription after `since`, up to `seq`.
      * The client upserts `rows` and removes each id of `deletes` that the subscription holds (an id that
-     * it does not hold is nothing). Both are in `id` order, and no id is in both.
+     * it does not hold is nothing). Both are in `id` order, and no id is in both. `expanded`: the related rows
+     * of `rows`, for a sub with `expand`.
      */
-    | { t: 'delta'; sub: string; since: number; seq: number; rows: Row[]; deletes: string[] }
-    /** `path`: only for a row of an expanded node (protocol 3), the node's path; absent for a row of the sub itself. */
-    | { t: 'change'; sub: string; seq: number; path?: string; event: 'insert'; row: Row }
-    | { t: 'change'; sub: string; seq: number; path?: string; event: 'update'; row: Row }
-    | { t: 'change'; sub: string; seq: number; path?: string; event: 'delete'; id: string }
-    /** A parent of the back-relation node `path` became capped (`capped: true`) or complete again (protocol 3). */
-    | { t: 'cap'; sub: string; seq: number; path: string; parent: string; capped: boolean }
+    | { t: 'delta'; sub: string; since: number; seq: number; rows: Row[]; deletes: string[]; expanded?: ExpandedNode[] }
+    /** `expanded`: on an `insert` or `update` of a sub with `expand`, when the server computed one (2b spec section 10.3). */
+    | { t: 'change'; sub: string; seq: number; event: 'insert'; row: Row; expanded?: ExpandedNode[] }
+    | { t: 'change'; sub: string; seq: number; event: 'update'; row: Row; expanded?: ExpandedNode[] }
+    | { t: 'change'; sub: string; seq: number; event: 'delete'; id: string }
+    /**
+     * The answer to a `keys` with `add` (2b spec section 9.4). `values`: the added values that were not in the set.
+     * `full`: `rows` are all the rows of those values, and the client replaces what it held for them. Else `rows`
+     * and `deletes` are the delta after the `keys`'s `since`; `deletes` can name rows of other values of the set.
+     */
+    | { t: 'keyed'; sub: string; n: number; seq: number; values: string[]; rows: Row[]; deletes?: string[]; full: boolean; expanded?: ExpandedNode[] }
     | { t: 'commit'; seq: number }
     /** The groups of an aggregate, in full; also the answer to an `agg` that the client sends again after a reconnect. */
     | { t: 'aggSnapshot'; agg: string; seq: number; groups: AggregateGroup[] }
@@ -176,7 +201,11 @@ export type ServerMessage =
     | { t: 'aggChange'; agg: string; seq: number; upserts: AggregateGroup[]; deletes: Scalar[][] }
     | { t: 'writeResult'; id: string; ok: true; seq: number }
     | { t: 'writeResult'; id: string; ok: false; error: ErrorBody }
-    | { t: 'error'; code: string; message: string; id?: string; supported?: { min: number; max: number } }
+    /**
+     * `id`: the id of the message that failed. For a `keys` it is the subscription's id, and `n` is the `n` of
+     * that `keys`; an error with a key subscription's id and no `n` is about the `sub` (it ended).
+     */
+    | { t: 'error'; code: string; message: string; id?: string; n?: number; supported?: { min: number; max: number } }
 
 /**
  * The error codes that the server sends, in an `error` frame or in a failed `writeResult`.
@@ -201,6 +230,9 @@ export type ServerMessage =
  * stops and does not reconnect: the app must be reloaded or updated.
  * `invalid_expand`: the server refuses a path of a `sub`'s `expand` (an unknown or ambiguous segment, a link
  * field with a read rule, a back-relation over a field with no index, a path that is too deep or too long).
+ * `invalid_keys`: the server refuses the field or the values of a key subscription (a value that is not a ULID,
+ * an empty `values` in `sub`, more than 10 000 values or 1 MiB of value text, a field that is not allowed).
+ * `forbidden`: the user may not read what a `keys` asks for.
  */
 export type ServerErrorCode =
     | 'invalid_message'
@@ -224,6 +256,8 @@ export type ServerErrorCode =
     | 'too_many_aggregates'
     | 'invalid_aggregate'
     | 'invalid_expand'
+    | 'invalid_keys'
+    | 'forbidden'
     | 'rate_limited'
     | 'unsupported_protocol'
 
@@ -419,24 +453,21 @@ export function parseServerMessage(text: string): ServerMessage | null {
             return typeof json.seq === 'number' ? { t: 'commit', seq: json.seq } : null
         case 'snapshot':
             return parseSnapshot(json)
-        case 'delta':
+        case 'delta': {
+            const expanded = parseExpanded(json.expanded)
             return typeof json.sub === 'string' &&
                 typeof json.since === 'number' &&
                 typeof json.seq === 'number' &&
                 isRows(json.rows) &&
-                isStrings(json.deletes)
-                ? { t: 'delta', sub: json.sub, since: json.since, seq: json.seq, rows: json.rows, deletes: json.deletes }
+                isStrings(json.deletes) &&
+                expanded !== null
+                ? { t: 'delta', sub: json.sub, since: json.since, seq: json.seq, rows: json.rows, deletes: json.deletes, ...expanded }
                 : null
+        }
         case 'change':
             return parseChange(json)
-        case 'cap':
-            return typeof json.sub === 'string' &&
-                typeof json.seq === 'number' &&
-                typeof json.path === 'string' &&
-                typeof json.parent === 'string' &&
-                typeof json.capped === 'boolean'
-                ? { t: 'cap', sub: json.sub, seq: json.seq, path: json.path, parent: json.parent, capped: json.capped }
-                : null
+        case 'keyed':
+            return parseKeyed(json)
         case 'aggSnapshot':
             return typeof json.agg === 'string' && typeof json.seq === 'number' && isGroups(json.groups)
                 ? { t: 'aggSnapshot', agg: json.agg, seq: json.seq, groups: json.groups }
@@ -485,21 +516,59 @@ function parseSnapshot(json: Obj): ServerMessage | null {
         }
         snapshot.until = { value: until.value }
     }
-    if (json.expanded !== undefined) {
-        if (!Array.isArray(json.expanded) || !json.expanded.every(isExpandedNode)) {
-            return null
-        }
-        snapshot.expanded = json.expanded.map((node: ExpandedNode) =>
-            node.capped === undefined ? { path: node.path, collection: node.collection, rows: node.rows } : { path: node.path, collection: node.collection, rows: node.rows, capped: node.capped }
-        )
+    const expanded = parseExpanded(json.expanded)
+    return expanded === null ? null : { ...snapshot, ...expanded }
+}
+
+/**
+ * The field `expanded` of a frame: `{}` when it is absent, `{ expanded }` when it is a list of nodes (copied with
+ * their known fields only), and null when it is not valid.
+ */
+function parseExpanded(value: unknown): { expanded?: ExpandedNode[] } | null {
+    if (value === undefined) {
+        return {}
     }
-    return snapshot
+    if (!Array.isArray(value) || !value.every(isExpandedNode)) {
+        return null
+    }
+    return {
+        expanded: value.map((node: ExpandedNode) =>
+            node.capped === undefined ? { path: node.path, collection: node.collection, rows: node.rows } : { path: node.path, collection: node.collection, rows: node.rows, capped: node.capped }
+        ),
+    }
+}
+
+// A `keyed`: `deletes` is there exactly when `full` is false.
+function parseKeyed(json: Obj): ServerMessage | null {
+    const expanded = parseExpanded(json.expanded)
+    if (
+        typeof json.sub !== 'string' ||
+        typeof json.n !== 'number' ||
+        typeof json.seq !== 'number' ||
+        !isStrings(json.values) ||
+        !isRows(json.rows) ||
+        typeof json.full !== 'boolean' ||
+        expanded === null
+    ) {
+        return null
+    }
+    const base = { t: 'keyed' as const, sub: json.sub, n: json.n, seq: json.seq, values: json.values, rows: json.rows, full: json.full }
+    if (json.full) {
+        return json.deletes === undefined ? { ...base, ...expanded } : null
+    }
+    return isStrings(json.deletes) ? { ...base, deletes: json.deletes, ...expanded } : null
 }
 
 function parseError(json: Obj, code: string, message: string): ServerMessage | null {
     const error: ServerMessage & { t: 'error' } = { t: 'error', code, message }
     if (typeof json.id === 'string') {
         error.id = json.id
+    }
+    if (json.n !== undefined) {
+        if (typeof json.n !== 'number') {
+            return null
+        }
+        error.n = json.n
     }
     if (json.supported !== undefined) {
         const supported = json.supported
@@ -515,20 +584,18 @@ function parseChange(json: Obj): ServerMessage | null {
     if (typeof json.sub !== 'string' || typeof json.seq !== 'number') {
         return null
     }
-    if (json.path !== undefined && typeof json.path !== 'string') {
+    if (json.event === 'delete') {
+        return typeof json.id === 'string' ? { t: 'change', sub: json.sub, seq: json.seq, event: 'delete', id: json.id } : null
+    }
+    const expanded = parseExpanded(json.expanded)
+    if (expanded === null || !isRow(json.row)) {
         return null
     }
-    const path = json.path === undefined ? {} : { path: json.path }
-    if (json.event === 'delete') {
-        return typeof json.id === 'string'
-            ? { t: 'change', sub: json.sub, seq: json.seq, ...path, event: 'delete', id: json.id }
-            : null
+    if (json.event === 'insert') {
+        return { t: 'change', sub: json.sub, seq: json.seq, event: 'insert', row: json.row, ...expanded }
     }
-    if (json.event === 'insert' && isRow(json.row)) {
-        return { t: 'change', sub: json.sub, seq: json.seq, ...path, event: 'insert', row: json.row }
-    }
-    if (json.event === 'update' && isRow(json.row)) {
-        return { t: 'change', sub: json.sub, seq: json.seq, ...path, event: 'update', row: json.row }
+    if (json.event === 'update') {
+        return { t: 'change', sub: json.sub, seq: json.seq, event: 'update', row: json.row, ...expanded }
     }
     return null
 }

@@ -2,8 +2,16 @@
 // (section 7.3), and the filing of the expanded rows into their own collections under holders (section 7.2).
 
 import type { IR, LoadSubsetOptions } from '@tanstack/db'
-import type { ExpandedChange } from './connection.ts'
 import { type ExpandedNode, FerrobaseError, type Row, type Scalar } from './protocol.ts'
+
+/**
+ * A live change of an expanded node, in the form of the old node frames of pull request 7. Protocol 4 has no
+ * node frames, so nothing makes one now; the mirror that reads it goes in Task 9.
+ */
+export type ExpandedChange =
+    | { path: string; event: 'insert' | 'update'; row: Row }
+    | { path: string; event: 'delete'; id: string }
+    | { path: string; event: 'cap'; parent: string; capped: boolean }
 import type { FiledTarget, Registry } from './registry.ts'
 import type { CollectionWrite, SubsetRows } from './subset-rows.ts'
 import { core, type CompiledCollection } from './schema.ts'

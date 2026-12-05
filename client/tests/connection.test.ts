@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, type MockInstance, vi } from 'vitest'
-import { type AggregateGroup, type Connection, connect, type ExpandedChange, type ExpandedNode, FerrobaseError, RATE_RETRY_MS, RECONNECT_DELAYS_MS, type Row } from '../src/index.ts'
+import { type AggregateGroup, type Connection, connect, type ExpandedNode, FerrobaseError, RATE_RETRY_MS, RECONNECT_DELAYS_MS, type Row } from '../src/index.ts'
 import { type FakeSocket, fakeSockets, LIMITS, ready } from './fake-socket.ts'
 import { note, testId, waitFor } from './helpers.ts'
 import { Gate } from './sockets.ts'
@@ -464,6 +464,7 @@ describe('reconnect by sequence number on a fake socket', () => {
         limit?: number
         until?: unknown
         since?: number
+        expand?: string[]
     }
 
     // `random` is the jitter source; 0.5 gives each back-off its exact list value.
@@ -598,22 +599,21 @@ describe('reconnect by sequence number on a fake socket', () => {
 
     // A subscription with expand that records what reaches its handlers.
     function expandSub(connection: Connection, socket: FakeSocket, expand: string[]) {
-        const snapshots: { rows: Row[]; expanded: ExpandedNode[] | undefined }[] = []
-        const expandedChanges: ExpandedChange[] = []
-        const own: string[] = []
+        const seen: { frame: string; rows: Row[]; expanded: ExpandedNode[] | undefined }[] = []
         const query = expand.length > 0 ? { where: null, expand } : { where: null }
         connection.subscribe('notes/notes', query, {
             ...collector().handlers,
-            onSnapshot: (rows, _until, expanded) => snapshots.push({ rows, expanded }),
-            onInsert: (inserted) => own.push(`insert ${String(inserted.id)}`),
-            onExpanded: (change) => expandedChanges.push(change),
+            onSnapshot: (rows, _until, expanded) => seen.push({ frame: 'snapshot', rows, expanded }),
+            onDelta: (rows, _deletes, expanded) => seen.push({ frame: 'delta', rows, expanded }),
+            onInsert: (inserted, expanded) => seen.push({ frame: 'insert', rows: [inserted], expanded }),
+            onUpdate: (updated, expanded) => seen.push({ frame: 'update', rows: [updated], expanded }),
         })
         const sub = subs(socket).at(-1)
         if (!sub) throw new Error('no sub')
-        return { sub, snapshots, expandedChanges, own }
+        return { sub, seen }
     }
 
-    it('a sub with expand sends its paths and never since: after a resumed ready it asks for a snapshot again; a plain sub still resumes', () => {
+    it('a sub with expand sends its paths, and since after a resumed ready as a plain sub does (protocol 4)', () => {
         const { connection, socket } = openFake()
         const plain = plainSub(connection, socket(0))
         const { sub } = expandSub(connection, socket(0), ['author', 'comments_via_note.author'])
@@ -621,91 +621,42 @@ describe('reconnect by sequence number on a fake socket', () => {
         socket(0).receive({ t: 'snapshot', sub: plain.sub.id, rows: [], seq: 3 })
         socket(0).receive({ t: 'snapshot', sub: sub.id, rows: [], seq: 3, expanded: [] })
         socket(0).receive({ t: 'commit', seq: 4 })
-        const [resentPlain, resentExpand] = subs(reconnect(socket, 0))
-        expect(resentPlain?.since).toBe(4)
-        expect(resentExpand).toEqual({ t: 'sub', id: resentExpand?.id, collection: 'notes/notes', where: null, expand: ['author', 'comments_via_note.author'] })
-        const [, notResumed] = subs(reconnect(socket, 1, false))
-        expect(notResumed).not.toHaveProperty('since')
+        const resent = subs(reconnect(socket, 0))
+        const resentExpand = resent.find((frame) => frame.expand !== undefined)
+        expect(resent.find((frame) => frame.expand === undefined)?.since).toBe(4)
+        expect(resentExpand).toEqual({ t: 'sub', id: resentExpand?.id, collection: 'notes/notes', where: null, expand: ['author', 'comments_via_note.author'], since: 4 })
+        expect(subs(reconnect(socket, 1, false)).every((frame) => frame.since === undefined)).toBe(true)
     })
 
-    it('an ordered sub with expand sends its stored until after a reconnect, and no since', () => {
+    it('an ordered sub with expand sends its stored until and since after a reconnect', () => {
         const { connection, socket } = openFake()
         connection.subscribe('notes/notes', { where: null, orderBy: [...ORDER], limit: 5, expand: ['author'] }, collector().handlers)
         const first = subs(socket(0))[0]
         expect(first).toEqual({ t: 'sub', id: first?.id, collection: 'notes/notes', where: null, orderBy: ORDER, limit: 5, expand: ['author'] })
         socket(0).receive({ t: 'snapshot', sub: first?.id, rows: [], seq: 4, until: { value: 'e' }, expanded: [] })
         const resent = subs(reconnect(socket, 0))[0]
-        expect(resent).toEqual({ t: 'sub', id: resent?.id, collection: 'notes/notes', where: null, orderBy: ORDER, until: { value: 'e' }, expand: ['author'] })
+        expect(resent).toEqual({ t: 'sub', id: resent?.id, collection: 'notes/notes', where: null, orderBy: ORDER, until: { value: 'e' }, expand: ['author'], since: 4 })
     })
 
-    it('gives the expanded nodes of a snapshot, a change with a path and a cap to the subscription; a root change has no path', () => {
+    it('gives the expanded of a snapshot, a delta, an insert and an update to the handlers (2b spec section 8)', () => {
         const { connection, socket } = openFake()
-        const { sub, snapshots, expandedChanges, own } = expandSub(connection, socket(0), ['comments_via_note.author'])
-        const expanded = [
-            { path: 'comments_via_note', collection: 'notes/comments', rows: [{ id: testId('c1'), note: testId('n1'), _version: 1 }], capped: [] },
-            { path: 'comments_via_note.author', collection: 'notes/authors', rows: [] },
-        ]
+        const { sub, seen } = expandSub(connection, socket(0), ['author'])
+        const expanded = [{ path: 'author', collection: 'notes/authors', rows: [{ id: testId('bob'), name: 'Bob', _version: 1 }] }]
         socket(0).receive({ t: 'snapshot', sub: sub.id, rows: [row('n1')], seq: 3, expanded })
-        socket(0).receive({ t: 'change', sub: sub.id, seq: 4, path: 'comments_via_note.author', event: 'insert', row: { id: testId('bob'), _version: 1 } })
-        socket(0).receive({ t: 'change', sub: sub.id, seq: 4, path: 'comments_via_note', event: 'update', row: { id: testId('c1'), note: testId('n1'), _version: 2 } })
-        socket(0).receive({ t: 'cap', sub: sub.id, seq: 4, path: 'comments_via_note', parent: testId('n1'), capped: true })
-        socket(0).receive({ t: 'change', sub: sub.id, seq: 4, event: 'insert', row: row('n2') })
-        socket(0).receive({ t: 'change', sub: sub.id, seq: 4, path: 'comments_via_note', event: 'delete', id: testId('c1') })
+        socket(0).receive({ t: 'change', sub: sub.id, seq: 4, event: 'insert', row: row('n2'), expanded })
+        socket(0).receive({ t: 'change', sub: sub.id, seq: 4, event: 'update', row: row('n1'), expanded: [] })
+        socket(0).receive({ t: 'change', sub: sub.id, seq: 4, event: 'update', row: row('n2') })
         socket(0).receive({ t: 'commit', seq: 4 })
-        expect(snapshots).toEqual([{ rows: [row('n1')], expanded }])
-        expect(expandedChanges).toEqual([
-            { path: 'comments_via_note.author', event: 'insert', row: { id: testId('bob'), _version: 1 } },
-            { path: 'comments_via_note', event: 'update', row: { id: testId('c1'), note: testId('n1'), _version: 2 } },
-            { path: 'comments_via_note', event: 'cap', parent: testId('n1'), capped: true },
-            { path: 'comments_via_note', event: 'delete', id: testId('c1') },
-        ])
-        expect(own).toEqual([`insert ${testId('n2')}`])
-    })
-
-    it('a change or a cap with a path that names no node of the subscription is a protocol error: reported, not applied', () => {
-        const reported: FerrobaseError[] = []
-        const { connection, socket } = openFake(() => 0.5, (error) => reported.push(error))
-        const expanding = expandSub(connection, socket(0), ['author'])
-        const plain = expandSub(connection, socket(0), [])
-        socket(0).receive({ t: 'snapshot', sub: expanding.sub.id, rows: [], seq: 3, expanded: [] })
-        socket(0).receive({ t: 'snapshot', sub: plain.sub.id, rows: [], seq: 3 })
-        socket(0).receive({ t: 'change', sub: expanding.sub.id, seq: 4, path: 'editor', event: 'insert', row: { id: testId('x') } })
-        socket(0).receive({ t: 'cap', sub: expanding.sub.id, seq: 4, path: 'author.notes_via_author', parent: testId('x'), capped: true })
-        socket(0).receive({ t: 'change', sub: plain.sub.id, seq: 4, path: 'author', event: 'insert', row: { id: testId('x') } })
-        socket(0).receive({ t: 'cap', sub: plain.sub.id, seq: 4, path: 'author', parent: testId('x'), capped: true })
-        expect(expanding.expandedChanges).toEqual([])
-        expect(plain.expandedChanges).toEqual([])
-        expect(expanding.own).toEqual([])
-        expect(plain.own).toEqual([])
-        expect(reported.map((error) => error.code)).toEqual(['invalid_message', 'invalid_message', 'invalid_message', 'invalid_message'])
-        expect(reported[0]?.message).toContain('editor')
-    })
-
-    it('a snapshot whose expanded names a path that is no node of the subscription, or that a sub with no expand gets, is a protocol error: reported, not applied, and the sub ends', () => {
-        const reported: FerrobaseError[] = []
-        const { connection, socket } = openFake(() => 0.5, (error) => reported.push(error))
-        const expanding = expandSub(connection, socket(0), ['author'])
-        const plain = expandSub(connection, socket(0), [])
-        socket(0).receive({ t: 'snapshot', sub: expanding.sub.id, rows: [], seq: 3, expanded: [{ path: 'editor', collection: 'notes/authors', rows: [] }] })
-        socket(0).receive({ t: 'snapshot', sub: plain.sub.id, rows: [], seq: 3, expanded: [{ path: 'author', collection: 'notes/authors', rows: [] }] })
-        expect(expanding.snapshots).toEqual([])
-        expect(plain.snapshots).toEqual([])
-        expect(reported.map((error) => error.code)).toEqual(['invalid_message', 'invalid_message'])
-        // A first answer that cannot apply ends the subscription: the server's subscription is ended too.
-        expect(socket(0).frames().filter((frame) => frame.t === 'unsub').map((frame) => frame.id)).toEqual([expanding.sub.id, plain.sub.id])
-    })
-
-    it('drops a change with a path and a cap for a subscription that it no longer holds', () => {
-        const reported: FerrobaseError[] = []
-        const { connection, socket } = openFake(() => 0.5, (error) => reported.push(error))
-        const { sub, expandedChanges } = expandSub(connection, socket(0), ['author'])
-        socket(0).receive({ t: 'snapshot', sub: sub.id, rows: [], seq: 3, expanded: [] })
         const second = reconnect(socket, 0)
-        // Frames of the sub of the old socket that come late: its id is forgotten.
-        second.receive({ t: 'change', sub: sub.id, seq: 4, path: 'author', event: 'insert', row: { id: testId('x') } })
-        second.receive({ t: 'cap', sub: sub.id, seq: 4, path: 'author', parent: testId('x'), capped: true })
-        expect(expandedChanges).toEqual([])
-        expect(reported).toEqual([])
+        const resent = subs(second)[0]
+        second.receive({ t: 'delta', sub: resent?.id, since: 4, seq: 6, rows: [row('n3')], deletes: [], expanded })
+        expect(seen).toEqual([
+            { frame: 'snapshot', rows: [row('n1')], expanded },
+            { frame: 'insert', rows: [row('n2')], expanded },
+            { frame: 'update', rows: [row('n1')], expanded: [] },
+            { frame: 'update', rows: [row('n2')], expanded: undefined },
+            { frame: 'delta', rows: [row('n3')], expanded },
+        ])
     })
 
     it('the back-off is 250, 500, 1000, 2000, 5000, then 10 000 ms, each within ±20 %, and the last repeats', () => {

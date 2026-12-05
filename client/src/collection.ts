@@ -75,7 +75,7 @@
 //    (`subscription.ts`, `releaseAcquisition`), also after a load that failed.
 
 import { BasicIndex, type CollectionConfig, type IR, type LoadSubsetOptions } from '@tanstack/db'
-import type { Connection, ExpandedChange, SubscriptionHandlers, SubscriptionQuery, WindowEnd } from './connection.ts'
+import type { Connection, SubscriptionHandlers, SubscriptionQuery, WindowEnd } from './connection.ts'
 import { CoveredLoads } from './cover.ts'
 import { Expansion, expandNodes } from './expand.ts'
 import { compareAsServer, equalAsServer, foldComparison } from './fold.ts'
@@ -912,17 +912,14 @@ export function adapterConfig<C extends CollectionHandle>(
                             }),
                         onDelete: (id) =>
                             guarded(() => {
-                                // With expand, the release waits for the commit's `commit` frame.
+                                // With expand: protocol 4 has no node frames and the connection no `onCommit`, so the
+                                // release that waited for the commit runs here (the old mirror; Task 9 replaces it).
                                 if (subset.expansion) {
                                     subset.expansion.rootDelete(id)
+                                    subset.expansion.flushReleases()
                                 } else {
                                     void apply(() => held.applyDelete(owner, id))
                                 }
-                            }),
-                        onCommit: () => guarded(() => subset.expansion?.flushReleases()),
-                        onExpanded: (change: ExpandedChange) =>
-                            guarded(() => {
-                                void subset.expansion?.applyChange(change)
                             }),
                         onError: (error) => {
                             if (!subset.established) {

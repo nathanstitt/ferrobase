@@ -118,6 +118,7 @@ function recordingConnection() {
             return () => {}
         },
         aggregate: () => () => {},
+        subscribeKeys: () => ({ change: () => {}, end: () => {} }),
         write: () => Promise.resolve(),
         status: () => 'open',
         close: () => {},
