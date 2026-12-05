@@ -471,6 +471,15 @@ describe('ferrobaseAggregate on a fake socket', () => {
         expect(collection.status).toBe('error')
     })
 
+    it('close() fails an aggregate that waits for its first aggSnapshot with offline (fix pass 2, F6)', async () => {
+        const { connection, collection, preloaded } = byOwner()
+        const rejected = expect(preloaded).rejects.toSatisfy((error: unknown) => error instanceof FerrobaseError && error.code === 'offline')
+        await flush()
+        connection.close()
+        await rejected
+        expect(collection.status).toBe('error')
+    })
+
     it('a group that does not fit the aggregate fails the collection before it is ready', async () => {
         const { socket, collection, preloaded } = byOwner()
         const rejected = expect(preloaded).rejects.toSatisfy((error: unknown) => error instanceof FerrobaseError && error.code === 'invalid_message')

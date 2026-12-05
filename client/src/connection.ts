@@ -1692,12 +1692,14 @@ export function connect(options: ConnectOptions): Connection {
             return state
         },
 
-        close() {
+        // The app can call close() inside a callback of TanStack DB (a store commit): every handler that it calls runs
+        // in a later microtask (the rule of `entered`), so that no handler writes to a store inside that write.
+        close: entered(() => {
             stopped = true
             stopKeepalive()
-            // A subscription that has no answer yet, and every key subscription, can never be answered now: they end
-            // with `offline`, so that their loads do not wait for ever. A subscription that has its snapshot keeps its
-            // rows and gets no error.
+            // A subscription or an aggregate that has no answer yet, and every key subscription, can never be answered
+            // now: they end with `offline`, so that their loads do not wait for ever. A subscription or an aggregate
+            // that has its snapshot keeps its rows and gets no error.
             const offline = new FerrobaseError('offline', 'The connection is closed')
             for (const [id, sub] of [...subs]) {
                 if (sub.established) {
@@ -1709,6 +1711,20 @@ export function connect(options: ConnectOptions): Connection {
                     sub.wireId = null
                 }
                 const onError = sub.handlers.onError
+                if (onError) {
+                    callHandler(() => onError(offline))
+                }
+            }
+            for (const [id, agg] of [...aggs]) {
+                if (agg.established) {
+                    continue
+                }
+                aggs.delete(id)
+                if (agg.wireId !== null) {
+                    aggByWireId.delete(agg.wireId)
+                    agg.wireId = null
+                }
+                const onError = agg.handlers.onError
                 if (onError) {
                     callHandler(() => onError(offline))
                 }
@@ -1730,7 +1746,7 @@ export function connect(options: ConnectOptions): Connection {
             } else {
                 resolveWritesOnClose()
             }
-        },
+        }),
     }
     sendStates.set(made, () => ({
         queued: outbox.length,

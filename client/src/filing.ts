@@ -1024,9 +1024,9 @@ export class Filing {
 
     // The key subscription of a set is over: the set subscribes again at the next `ready` or a new sync run of its
     // target. A final cause (every code that is not transient) fails its loads; a transient one lets them wait.
-    // `connection.close()` can call this inside a callback of TanStack DB (a load, a cleanup, a write): the close fails
-    // every key subscription at once. That is safe only while this path makes no store write. It rejects waiters and
-    // changes health; keep any store write out of it.
+    // The connection calls it from a handler (`onError`), which never runs inside a call of the caller: also when
+    // `connection.close()` runs inside a callback of TanStack DB (a load, a cleanup, a store commit), the handler runs
+    // in a later microtask. So this path may start passes and their store writes.
     private endSet(set: KeySet, error: FerrobaseError) {
         set.sub?.end()
         set.sub = null

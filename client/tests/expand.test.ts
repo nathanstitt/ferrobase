@@ -1170,6 +1170,56 @@ describe('expand on a fake socket', () => {
             expect(s.reported).toEqual([])
         })
 
+        it('close() inside a store commit (a change callback of TanStack DB) runs no filing pass and makes no store write there: the waiting load rejects in a later microtask (fix pass 2, F6)', async () => {
+            const s = setup()
+            const answered = createLiveQueryCollection((q) => q.from({ note: s.notes }))
+            const { sub } = await liveOf(s, answered, (frame) => ({ t: 'snapshot', sub: frame.id, seq: 3, rows: [note(testId('n1'), testId('a1'))] }))
+            const waiting = createLiveQueryCollection((q) => q.from({ author: s.authors }))
+            let outcome = 'pending'
+            const loaded = waiting.preload().then(
+                () => {
+                    outcome = 'resolved'
+                },
+                (error: FerrobaseError) => {
+                    outcome = error.code
+                }
+            )
+            await nextSub(s, (frame) => frame.collection === AUTHORS)
+            // Every store write of the three collections, and where it ran.
+            let inClose = false
+            const nested: string[] = []
+            for (const [name, collection] of [['notes', s.notes], ['authors', s.authors], ['comments', s.comments]] as const) {
+                const state = (collection as unknown as { _state: { acceptSyncTransaction(transaction: unknown): void } })._state
+                const accept = state.acceptSyncTransaction.bind(state)
+                state.acceptSyncTransaction = (transaction) => {
+                    if (inClose) nested.push(name)
+                    accept(transaction)
+                }
+            }
+            // Every pass of the filing (a pass runs the sweeps, which write to the store) that runs inside close().
+            const filing = registryOf(s.connection).filing
+            const pass = filing.pass.bind(filing)
+            filing.pass = ((body, owner) => {
+                if (inClose) nested.push('pass')
+                return pass(body, owner)
+            }) as typeof filing.pass
+            let atClose = ''
+            const watch = s.notes.subscribeChanges(() => {
+                inClose = true
+                try {
+                    s.connection.close()
+                } finally {
+                    inClose = false
+                }
+                atClose = outcome
+            })
+            s.socket().receive({ t: 'change', sub: sub?.id, seq: 4, event: 'insert', row: note(testId('n2'), testId('a1')) })
+            s.socket().receive({ t: 'commit', seq: 4 })
+            await loaded
+            watch.unsubscribe()
+            expect({ nested, atClose, outcome }).toEqual({ nested: [], atClose: 'pending', outcome: 'offline' })
+        })
+
         it('close() ends the key sets: a load that waits rejects with offline', async () => {
             const s = setup()
             s.authors.startSyncImmediate()
