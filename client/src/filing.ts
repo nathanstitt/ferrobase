@@ -13,14 +13,17 @@
 // row that wins, never an older incoming row.
 //
 // A pass that throws is not undone. What throws in practice: a row with no numeric `_version` (a server defect), a
-// store that refuses a write (TanStack DB), or a defect of this client. The pass reports `handler_failed` and starts
-// a new sync run of the whole connection's filing (`recover`), as after a `ready` that is not resumed: every key set
-// lets go of the needs of its rows and of its rows (the needs of the loads stay), every holder table is cleared (the
-// stores keep their rows), every subscription asks for a snapshot again, and every key set asks again for each value
-// that it still needs. The answers file everything again; a kept row that no holder takes leaves (the ghost sweep of
-// each collection). Wire facts (`sent`, `answered`) are never undone. When the pass of a subscription throws again
-// before its recovery is complete, that subscription ends with `handler_failed` (its collection shows the error;
-// `reload()` can cure it), and the others recover.
+// store that refuses a write (TanStack DB), or a defect of this client. The pass reports `handler_failed` and the
+// filing recovers (`recover`), as after a `ready` that is not resumed, with one difference: during a recovery no row
+// leaves a store and no count goes down, except by a server answer or by demand that really ends. Every need (of rows
+// and of loads) and every held row stays. Each live subset of each collection subscribes again with no `since`; each
+// key set sends every counted value again (with a `remove` first for each value that the server may still hold). A
+// snapshot and a full `keyed` replace what is held under them, and their passes file the rows again. When every
+// subscription and key set that the recovery asked again has answered (or ended), the filings are computed again
+// from the rows that are held (`rederive`), each count that a half-done pass left wrong is corrected through the
+// normal need and release, and each collection runs its ghost sweep. Wire facts (`sent`, `answered`) are never
+// undone. When the pass of a subscription throws again before its recovery is complete, that subscription ends with
+// `handler_failed` (its collection shows the error; `reload()` can cure it), and the others recover.
 
 import type { Connection, KeySubscription } from './connection.ts'
 import { expandNodes, type PlanNode, restPaths } from './expand.ts'
@@ -48,15 +51,19 @@ export interface FilingTarget {
     report(error: FerrobaseError, failing: boolean): void
 }
 
-/** A sync run of a collection, as the filing restarts it after a pass that threw. */
+/** A sync run of a collection, as the filing recovers it after a pass that threw. */
 export interface FilingRun {
     /**
-     * Clears the run's holder table (the store keeps its rows), forgets the needs of its subsets, asks for a snapshot
-     * of each subset again, and sweeps the kept rows that no holder takes after the answers.
+     * Keeps every held row and every need; each live subset subscribes again with no `since`, and `wait` gets it. The
+     * subset calls `Filing.recovered` with itself at its next answer, at its error, or at its end.
      */
-    restart(error: FerrobaseError): void
-    /** Runs after each pass: a sweep that waits for answers looks again. */
-    afterPass(): void
+    restart(error: FerrobaseError, wait: (owner: object) => void): void
+    /** The filer and the held rows of each subset of the run (also a failed one): the recovery files them again. */
+    holders(): { filer: Filer; rows: Row[] }[]
+    /** At the end of a recovery: a holder of the run's table that no live subset or key value has lets go of its rows. */
+    prune(): void
+    /** The ghost sweep: runs after each pass and at the end of a recovery. */
+    sweep(): void
 }
 
 /** The thing whose frame a pass applies: a subset of a collection, or a key set. */
@@ -154,6 +161,11 @@ export class KeySet implements PassOwner {
     // The value that holds each row of the set in the target: the row's field, as the row that won gave it.
     readonly valueOf = new Map<string, string>()
     readonly rowsOf = new Map<string, Set<string>>()
+    // The ids of the live deletes that came for rows under a pending value (spec section 11.2): a delta answer of the
+    // value applies them first; a full answer, a later filing of the row, or the release of the value drops them.
+    readonly skipped = new Map<string, Set<string>>()
+    // The commit number of the frame that last filed each row of the set.
+    readonly filedAt = new Map<string, number>()
     // Values that the server refused for good, while something needs them.
     readonly refused = new Map<string, FerrobaseError>()
     readonly waiters = new Set<Waiter>()
@@ -223,6 +235,9 @@ export class Filing {
     private readonly sets = new Map<string, KeySet>()
     private readonly runs = new Set<FilingRun>()
     private current: Pass | null = null
+    // While a recovery runs: the subscriptions and key sets that it asked again and that have not answered.
+    private readonly waiting = new Set<object>()
+    private recovery = false
 
     constructor(
         private readonly connection: Connection,
@@ -239,6 +254,18 @@ export class Filing {
     /** A pass is open now. */
     get active(): boolean {
         return this.current !== null
+    }
+
+    /** A recovery runs: some subscription or key set that it asked again has not answered. The sweeps wait. */
+    get recovering(): boolean {
+        return this.recovery
+    }
+
+    /** A subscription or key set that a recovery asked again has answered, failed or ended. */
+    recovered(owner: object): void {
+        if (this.waiting.delete(owner) && this.waiting.size === 0) {
+            queueMicrotask(() => this.finish())
+        }
     }
 
     /** Adds a sync run; the result removes it. */
@@ -284,7 +311,11 @@ export class Filing {
             if (owner !== undefined) {
                 throw cause
             }
-            this.connection.reportError?.(error)
+            if (this.connection.reportError !== undefined) {
+                this.connection.reportError(error)
+            } else if (typeof globalThis.reportError === 'function') {
+                globalThis.reportError(error)
+            }
             return undefined
         }
         this.current = null
@@ -307,10 +338,7 @@ export class Filing {
             // Step 1: the new needs first, so that a link change adds its new value before it lets go of the old one.
             for (const row of upserts) {
                 const id = String(row.id)
-                const next = filer.children.flatMap(({ node, spec }) => {
-                    const value = needValue(row, node)
-                    return value === null ? [] : [{ set: this.keySet(spec), value }]
-                })
+                const next = this.needsOf(filer, row)
                 for (const need of next) {
                     this.need(need)
                 }
@@ -350,6 +378,25 @@ export class Filing {
         level.write()
     }
 
+    /** The name is the holder of a value that a key set counts now. */
+    isHolder(name: string): boolean {
+        for (const set of this.sets.values()) {
+            const prefix = `k:${set.key}:`
+            if (name.startsWith(prefix)) {
+                return !set.disposed && set.counted.has(name.slice(prefix.length))
+            }
+        }
+        return false
+    }
+
+    /** The needs of a row through the paths of its filer: one for each child node whose link has a value. */
+    needsOf(filer: Filer, row: Row): Need[] {
+        return filer.children.flatMap(({ node, spec }) => {
+            const value = needValue(row, node)
+            return value === null ? [] : [{ set: this.keySet(spec), value }]
+        })
+    }
+
     /** The rows that win the version rule in the target of a key set. */
     winners(set: KeySet, rows: readonly Row[]): Row[] {
         const target = this.targetOf(set.spec.address)
@@ -370,6 +417,10 @@ export class Filing {
             const id = String(row.id)
             const old = set.valueOf.get(id)
             this.moveRow(set, id, value)
+            set.skipped.get(value)?.delete(id)
+            if (seq !== undefined) {
+                set.filedAt.set(id, seq)
+            }
             moves.push({ row, value, old })
         }
         const gone: { id: string; old: string }[] = []
@@ -533,7 +584,7 @@ export class Filing {
             }
         })
         for (const set of sets) {
-            this.askAgain(set, [])
+            this.resend(set)
             this.retry(set)
         }
     }
@@ -570,6 +621,7 @@ export class Filing {
 
     private dropValue(pass: Pass, set: KeySet, value: string) {
         set.ledger.takePrefetched(value)
+        set.skipped.delete(value)
         set.refused.delete(value)
         const ids = [...(set.rowsOf.get(value) ?? [])]
         if (ids.length === 0) {
@@ -610,6 +662,7 @@ export class Filing {
         }
         if (value === undefined) {
             set.valueOf.delete(id)
+            set.filedAt.delete(id)
         } else {
             set.valueOf.set(id, value)
             const rows = set.rowsOf.get(value) ?? new Set()
@@ -655,7 +708,7 @@ export class Filing {
             this.reconcile(set)
         }
         for (const run of [...this.runs]) {
-            run.afterPass()
+            run.sweep()
         }
     }
 
@@ -673,16 +726,26 @@ export class Filing {
         set.sub.change(change, (value) => since.get(value))
     }
 
-    // Each counted value goes in the remove and the add of one frame (with the `removes` before it): the server
-    // answers it again in full. The key subscription stays, so that the numbers of its frames keep rising.
-    private askAgain(set: KeySet, removes: readonly string[]) {
-        if (set.sub === null || set.disposed || set.failure !== null) {
+    // Every counted value goes again as an `add`, and every value that the server may still hold goes in the `remove`
+    // of the same frame, before it: the server answers each value again in full. A pending change of the ledger (of a
+    // pass that threw before it sent) goes in the same frame. A set with no key subscription yet makes one. The key
+    // subscription stays, so that the numbers of its frames keep rising.
+    private resend(set: KeySet) {
+        if (set.disposed || set.failure !== null) {
             return
         }
+        const held = set.ledger.serverValues()
         set.ledger.reset()
         const again = set.ledger.flush().add
-        if (again.length > 0 || removes.length > 0) {
-            set.sub.change({ add: again, remove: [...removes, ...again] })
+        if (set.sub === null) {
+            if (again.length > 0) {
+                set.sub = this.subscribe(set)
+                set.sub.change({ add: again, remove: [] })
+            }
+            return
+        }
+        if (again.length > 0 || held.length > 0) {
+            set.sub.change({ add: again, remove: held })
         }
     }
 
@@ -712,14 +775,29 @@ export class Filing {
                     const upserts: Row[] = []
                     const leaves: string[] = []
                     const inRows = new Set<string>()
+                    // A row of the answer under a value that the set counts goes under it, also when the answer is
+                    // of an older frame and the value waits for a later one: as a live upsert (spec section 11.2).
                     for (const row of this.winners(set, frame.rows)) {
                         const id = String(row.id)
                         const value = rowValue(row, field)
-                        if (value !== null && (current.has(value) || set.ledger.isLive(value))) {
+                        if (value !== null && (current.has(value) || set.ledger.count(value) > 0)) {
                             upserts.push(row)
                             inRows.add(id)
                         } else if (set.valueOf.has(id)) {
                             leaves.push(id)
+                        }
+                    }
+                    // The live deletes that a pending value skipped: a delta does not carry a delete at or before its
+                    // `since`, so they apply first; a full answer replaces the rows of the value anyway.
+                    for (const value of current) {
+                        const ids = set.skipped.get(value)
+                        set.skipped.delete(value)
+                        if (!frame.full) {
+                            for (const id of ids ?? []) {
+                                if (set.valueOf.get(id) === value && !inRows.has(id)) {
+                                    leaves.push(id)
+                                }
+                            }
                         }
                     }
                     if (frame.full) {
@@ -746,13 +824,22 @@ export class Filing {
             onInsert: (row, expanded, seq) => this.pass(() => this.changeRow(set, row, expanded, seq), set),
             onUpdate: (row, expanded, seq) => this.pass(() => this.changeRow(set, row, expanded, seq), set),
             // A live delete covers the live values only (spec section 11.2): a row under a value whose add waits for
-            // its answer (put there by a prefetch) stays, and that answer decides it.
-            onDelete: (id) =>
+            // its answer stays. The delete is kept for that answer when a frame before the delete's commit filed the
+            // row (a live upsert of the server's old set); a frame of the same commit or later (the prefetch that
+            // added the value) shows the row under the value after the delete, and the delete is nothing.
+            onDelete: (id, seq) =>
                 this.pass(() => {
                     this.open().dirty.add(set)
                     const value = set.valueOf.get(id)
-                    if (value !== undefined && set.ledger.isLive(value)) {
+                    if (value === undefined) {
+                        return
+                    }
+                    if (set.ledger.isLive(value)) {
                         this.fileLevel(this.setLevel(set, [], [id], undefined, undefined))
+                    } else if (set.counted.has(value) && (set.filedAt.get(id) ?? -1) < seq) {
+                        const ids = set.skipped.get(value) ?? new Set<string>()
+                        ids.add(id)
+                        set.skipped.set(value, ids)
                     }
                 }, set),
             onKeysError: (error, values) =>
@@ -794,6 +881,8 @@ export class Filing {
             }
         }
         this.targetOf(set.spec.address)?.report(error, true)
+        set.recoveryError = null
+        this.recovered(set)
     }
 
     // A live insert or update of a key set (spec section 11.2): the row that wins the version rule goes under its
@@ -822,39 +911,96 @@ export class Filing {
         }
         if (set.recoveryError !== null && [...set.counted].every((value) => set.ledger.isLive(value) || set.refused.has(value))) {
             set.recoveryError = null
+            this.recovered(set)
         }
     }
 
-    // A new sync run of the connection's filing after a pass that threw (see the top of this file).
+    // The recovery after a pass that threw (see the top of this file): every need and every held row stays, and
+    // everything is asked again.
     private recover(error: FerrobaseError, owner: PassOwner | undefined) {
-        for (const set of this.sets.values()) {
-            for (const value of [...set.counted]) {
-                const keep = set.loads.get(value) ?? 0
-                for (let count = set.ledger.count(value); count > keep; count -= 1) {
-                    set.ledger.release(value)
-                    set.total -= 1
-                }
-                if (keep === 0) {
-                    set.counted.delete(value)
-                    set.refused.delete(value)
-                    set.ledger.takePrefetched(value)
-                }
-            }
-            set.valueOf.clear()
-            set.rowsOf.clear()
-            set.filer.filings.clear()
+        this.recovery = true
+        const wait = (asked: object) => {
+            this.waiting.add(asked)
         }
         for (const run of [...this.runs]) {
-            run.restart(error)
+            run.restart(error, wait)
         }
         for (const set of [...this.sets.values()]) {
             if (set.failure === null && (set.counted.size > 0 || set === owner)) {
                 set.recoveryError = error
+                wait(set)
             }
-            const removes = set.ledger.flush().remove
-            this.askAgain(set, removes)
+            this.resend(set)
             this.reconcile(set)
         }
+        if (this.waiting.size === 0) {
+            queueMicrotask(() => this.finish())
+        }
+    }
+
+    // The answers of a recovery are all in: the filings are computed again from the held rows, then the sweeps run.
+    private finish() {
+        if (!this.recovery || this.waiting.size > 0) {
+            return
+        }
+        this.recovery = false
+        for (const run of [...this.runs]) {
+            run.prune()
+        }
+        this.rederive()
+        for (const run of [...this.runs]) {
+            run.sweep()
+        }
+    }
+
+    // Computes the filings of every holder again from the rows that it holds, and corrects each count to the needs of
+    // those filings and of the loads: a count above them is released, a count below them is needed. A pass that threw
+    // can leave both: a release that it queued and never ran, a need of a row that it never wrote.
+    private rederive() {
+        const holders = [...this.runs].flatMap((run) => run.holders())
+        this.pass(() => {
+            for (const set of [...this.sets.values()]) {
+                const target = this.targetOf(set.spec.address)
+                const rows = [...set.valueOf.keys()].flatMap((id) => {
+                    const row = target?.stored(id)
+                    return row === undefined ? [] : [row]
+                })
+                holders.push({ filer: set.filer, rows })
+            }
+            const expected = new Map<KeySet, Map<string, number>>()
+            const add = (set: KeySet, value: string, count: number) => {
+                const counts = expected.get(set) ?? new Map<string, number>()
+                counts.set(value, (counts.get(value) ?? 0) + count)
+                expected.set(set, counts)
+            }
+            for (const { filer, rows } of holders) {
+                filer.filings.clear()
+                for (const row of rows) {
+                    const needs = this.needsOf(filer, row)
+                    filer.filings.set(String(row.id), needs)
+                    for (const need of needs) {
+                        add(need.set, need.value, 1)
+                    }
+                }
+            }
+            const pass = this.open()
+            for (const set of [...this.sets.values()]) {
+                for (const [value, count] of set.loads) {
+                    add(set, value, count)
+                }
+                const counts = expected.get(set) ?? new Map<string, number>()
+                for (const value of new Set([...set.counted, ...counts.keys()])) {
+                    const difference = (counts.get(value) ?? 0) - set.ledger.count(value)
+                    for (let index = 0; index < difference; index += 1) {
+                        this.need({ set, value })
+                    }
+                    for (let index = 0; index < -difference; index += 1) {
+                        pass.releases.push({ set, value })
+                    }
+                }
+                pass.dirty.add(set)
+            }
+        })
     }
 
     // A set holds its target while something needs it, and ends when nothing does. The hold starts and ends in a
@@ -874,6 +1020,8 @@ export class Filing {
             return
         }
         set.disposed = true
+        set.recoveryError = null
+        this.recovered(set)
         for (const waiter of [...set.waiters]) {
             waiter.resolve(Promise.resolve())
         }

@@ -4,8 +4,7 @@ export interface KeyChange {
     remove: string[]
 }
 
-// The state of one value. An entry is never changed in place: a change puts a new entry, so that the journal can
-// put the old one back.
+// The state of one value. An entry is never changed in place: a change puts a new entry.
 interface Entry {
     // How many things need the value now.
     readonly count: number
@@ -33,8 +32,6 @@ export class KeyLedger {
     private readonly seqs = new Map<string, number>()
     // The highest number given to `sent`.
     private lastSent = 0
-    // While `journal` runs: the inverse of each change, in order.
-    private log: (() => void)[] | null = null
 
     /** Something needs the value: its count goes up by 1. */
     need(value: string): void {
@@ -93,11 +90,7 @@ export class KeyLedger {
         for (const { value, entry } of checked) {
             this.put(value, { ...entry, n, live: false })
         }
-        const before = this.lastSent
         this.lastSent = n
-        this.undo(() => {
-            this.lastSent = before
-        })
     }
 
     /**
@@ -164,11 +157,12 @@ export class KeyLedger {
      */
     restart(): void {
         this.reset()
-        const before = this.lastSent
         this.lastSent = 0
-        this.undo(() => {
-            this.lastSent = before
-        })
+    }
+
+    /** The values that the server has (or may have: a frame that removes them is not answered yet). */
+    serverValues(): string[] {
+        return [...this.entries].filter(([, entry]) => entry.server).map(([value]) => value)
     }
 
     /** A `ready` that is not resumed: the prefetched numbers are of another session, and go. */
@@ -196,62 +190,20 @@ export class KeyLedger {
         return { add: [], remove }
     }
 
-    /**
-     * Runs `run`. When `run` throws, every change that it made to the ledger (counts, sent, live, prefetched) is
-     * undone and the error is thrown again. A nested call joins the outer journal: its changes are undone also
-     * when the outer run throws later.
-     */
-    journal<T>(run: () => T): T {
-        const outer = this.log
-        const log = outer ?? []
-        const mark = log.length
-        this.log = log
-        try {
-            return run()
-        } catch (error) {
-            for (const undo of log.splice(mark).reverse()) {
-                undo()
-            }
-            throw error
-        } finally {
-            this.log = outer
-        }
-    }
-
-    private undo(inverse: () => void) {
-        this.log?.push(inverse)
-    }
-
     // Puts the entry; an entry that nothing needs and that the server does not have goes.
     private put(value: string, entry: Entry | undefined) {
-        const old = this.entries.get(value)
         if (entry === undefined || (entry.count === 0 && !entry.server)) {
             this.entries.delete(value)
         } else {
             this.entries.set(value, entry)
         }
-        this.undo(() => {
-            if (old === undefined) {
-                this.entries.delete(value)
-            } else {
-                this.entries.set(value, old)
-            }
-        })
     }
 
     private putSeq(value: string, seq: number | undefined) {
-        const old = this.seqs.get(value)
         if (seq === undefined) {
             this.seqs.delete(value)
         } else {
             this.seqs.set(value, seq)
         }
-        this.undo(() => {
-            if (old === undefined) {
-                this.seqs.delete(value)
-            } else {
-                this.seqs.set(value, old)
-            }
-        })
     }
 }

@@ -34,6 +34,11 @@ export class SubsetRows {
         return this.owners.has(id)
     }
 
+    /** The holders that hold rows now. */
+    holders(): string[] {
+        return [...this.rowIds].filter(([, ids]) => ids.size > 0).map(([owner]) => owner)
+    }
+
     /** The ids that a subset holds. */
     heldBy(subset: string): string[] {
         return [...(this.rowIds.get(subset) ?? [])]

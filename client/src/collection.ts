@@ -557,10 +557,8 @@ interface Subset {
     // The needs of the subset's rows for its expand paths (none without expand).
     filer: Filer
     handlers: SubscriptionHandlers
-    // After a pass that threw: the subset subscribed again, and its first answer has not come. `recovered` settles
-    // the ghost sweep's wait for it.
+    // After a pass that threw: the subset subscribed again, and its first answer has not come.
     recovering: FerrobaseError | null
-    recovered: () => void
 }
 
 export interface FerrobaseCollectionOptions<C extends CollectionHandle> {
@@ -893,7 +891,8 @@ export function adapterConfig<C extends CollectionHandle>(
                 // in the store. A kept row that no holder takes leaves: it is a row that no query asks for now. The
                 // sweep runs after each pass while rows are kept, and decides for each row:
                 // - a row that a holder takes stays, and is no longer kept;
-                // - while a subscription of the run has not answered, every row waits (any subscription can take any row);
+                // - while a subscription of the run has not answered, or a recovery of the connection runs, every row
+                //   waits (any subscription can take any row);
                 // - a row whose value a key set of this collection needs, and has no answer for yet, waits. A value
                 //   that never gets an answer holds back only the rows with that value;
                 // - a row with an optimistic change that has not persisted is not deleted, and is no longer kept: a
@@ -916,7 +915,7 @@ export function adapterConfig<C extends CollectionHandle>(
                     return collection._state.optimisticUpserts.has(id) || collection._state.optimisticDeletes.has(id)
                 }
                 function sweep() {
-                    if (!running || kept.length === 0 || pending.size > 0 || filing.active) {
+                    if (!running || kept.length === 0 || pending.size > 0 || filing.active || filing.recovering) {
                         return
                     }
                     const waiting: string[] = []
@@ -1031,7 +1030,6 @@ export function adapterConfig<C extends CollectionHandle>(
                             onError: () => {},
                         },
                         recovering: null,
-                        recovered: () => {},
                         key,
                         owner,
                         query,
@@ -1094,8 +1092,10 @@ export function adapterConfig<C extends CollectionHandle>(
                                 subset.end = until ?? 'open'
                             }
                             subset.established = true
-                            subset.recovering = null
-                            subset.recovered()
+                            if (subset.recovering !== null) {
+                                subset.recovering = null
+                                filing.recovered(subset)
+                            }
                             resolveReady(receipt)
                         },
                         // After a reconnect from the last number of the subscription: one commit with the
@@ -1121,7 +1121,7 @@ export function adapterConfig<C extends CollectionHandle>(
                             frame([], [id], undefined, undefined, () => held.applyDelete(owner, id))
                         },
                         onError: (error) => {
-                            subset.recovered()
+                            filing.recovered(subset)
                             if (!subset.established) {
                                 // A refusal of the first `sub`: the load rejects, and there are no rows.
                                 // The rejection comes first, so that `end` cannot resolve the load.
@@ -1152,42 +1152,39 @@ export function adapterConfig<C extends CollectionHandle>(
                     subset.handlers.onError?.(error)
                 }
 
-                // A new sync run of this collection after a pass that threw (filing.ts): the holder table is cleared
-                // (the store keeps its rows; a failed subset keeps holding its rows), every live subset subscribes
-                // again with no number, and the sweep removes the rows that no holder takes after the answers.
+                // The recovery after a pass that threw (filing.ts): every held row and every need stays, and every live
+                // subset subscribes again with no number. At the end of the recovery, the holders that no live owner
+                // has any more let go of their rows (a pass that threw while a subset ended), then the sweep runs.
                 const detach = filing.attach({
-                    restart(error) {
-                        const stale = [...subsets.values()].filter((subset) => subset.failure !== null).map((subset) => ({
-                            owner: subset.owner,
+                    restart(error, wait) {
+                        kept = [...new Set([...kept, ...storedIds()])]
+                        for (const subset of [...subsets.values()]) {
+                            if (subset.failure !== null || subset.ended) {
+                                continue
+                            }
+                            subset.recovering = error
+                            wait(subset)
+                            subset.unsubscribe()
+                            subset.unsubscribe = connection.subscribe(address, subset.query, subset.handlers)
+                        }
+                    },
+                    holders() {
+                        return [...subsets.values()].map((subset) => ({
+                            filer: subset.filer,
                             rows: held.heldBy(subset.owner).flatMap((id) => {
                                 const row = storedRow(id)
                                 return row === undefined ? [] : [row]
                             }),
                         }))
-                        held.clear()
-                        if (stale.length > 0) {
-                            void apply(() => stale.flatMap(({ owner, rows }) => held.upsertRows(owner, rows)))
-                        }
-                        kept = storedIds()
-                        for (const subset of [...subsets.values()]) {
-                            subset.filer.filings.clear()
-                            if (subset.failure !== null || subset.ended) {
-                                continue
-                            }
-                            subset.recovering = error
-                            subset.recovered()
-                            track(
-                                new Promise<void>((resolve) => {
-                                    subset.recovered = resolve
-                                })
-                            )
-                            subset.unsubscribe()
-                            subset.unsubscribe = connection.subscribe(address, subset.query, subset.handlers)
-                        }
-                        // With no subscription to wait for, the kept rows that no holder takes leave now.
-                        queueMicrotask(sweep)
                     },
-                    afterPass: sweep,
+                    prune() {
+                        const owners = new Set([...subsets.values()].map((subset) => subset.owner))
+                        const dead = held.holders().filter((owner) => !owners.has(owner) && !filing.isHolder(owner))
+                        if (dead.length > 0) {
+                            void apply(() => dead.flatMap((owner) => held.release(owner)))
+                        }
+                    },
+                    sweep,
                 })
 
                 // The subset's demand is over: its server subscription ends and its rows leave unless
@@ -1207,6 +1204,8 @@ export function adapterConfig<C extends CollectionHandle>(
                     if (!subset.established) {
                         subset.abandon()
                     }
+                    subset.recovering = null
+                    filing.recovered(subset)
                     // The subset's rows leave first, then the related rows that they needed (at the end of the pass),
                     // so that no row points for a moment to a related row that has left.
                     filing.pass(() => {

@@ -33,10 +33,6 @@ function emptyModel(): Model {
     return { counts: new Map(), server: new Set(), nOf: new Map(), live: new Set(), seqs: new Map() }
 }
 
-function copyModel(model: Model): Model {
-    return { counts: new Map(model.counts), server: new Set(model.server), nOf: new Map(model.nOf), live: new Set(model.live), seqs: new Map(model.seqs) }
-}
-
 const countOf = (model: Model, value: string) => model.counts.get(value) ?? 0
 const sortedChange = (change: KeyChange): KeyChange => ({ add: [...change.add].sort(), remove: [...change.remove].sort() })
 
@@ -82,30 +78,26 @@ function runSeed(seed: number) {
         }
     }
 
-    // A flush, and the `sent` of its added values. With `record` false (inside a journal that throws), the
-    // frames do not go out: the wire and the list of frames do not change.
-    function flushAndSend(record: boolean) {
+    // A flush, and the `sent` of its added values.
+    function flushAndSend() {
         const expected = modelFlush(model)
         const change = ledger.flush()
         expect(sortedChange(change), `flush: ${where()}`).toEqual(expected)
-        if (record) {
-            for (const value of change.add) wire.add(value)
-            for (const value of change.remove) wire.delete(value)
-            const needed = VALUES.filter((value) => countOf(model, value) > 0)
-            expect([...wire].sort(), `the union of the flushes: ${where()}`).toEqual(needed)
-        }
+        for (const value of change.add) wire.add(value)
+        for (const value of change.remove) wire.delete(value)
+        const needed = VALUES.filter((value) => countOf(model, value) > 0)
+        expect([...wire].sort(), `the union of the flushes: ${where()}`).toEqual(needed)
         if (change.add.length > 0) {
             lastN += 1 + Math.floor(random() * 2)
             ledger.sent(change.add, lastN)
             for (const value of change.add) model.nOf.set(value, lastN)
-            if (record) frames.push({ n: lastN, values: change.add })
+            frames.push({ n: lastN, values: change.add })
             trace.push(`sent ${change.add.join(',')} n${lastN}`)
         }
     }
 
-    // One operation on the ledger and on the model. Inside a journal that throws, `record` is false: the model is
-    // a copy that the test drops after the throw, and the frames do not go out.
-    function operate(record: boolean) {
+    // One operation on the ledger and on the model.
+    function operate() {
         const roll = random()
         const value = pick(VALUES)
         if (roll < 0.3) {
@@ -122,7 +114,7 @@ function runSeed(seed: number) {
             }
         } else if (roll < 0.7) {
             trace.push('flush')
-            flushAndSend(record)
+            flushAndSend()
         } else if (roll < 0.85) {
             if (frames.length === 0) return
             const frame = pick(frames)
@@ -147,42 +139,18 @@ function runSeed(seed: number) {
             model.server.clear()
             model.nOf.clear()
             model.live.clear()
-            if (record) wire = new Set()
+            wire = new Set()
         } else {
             trace.push('clear')
             const expected = [...model.server].sort()
             expect(sortedChange(ledger.clear()), `clear: ${where()}`).toEqual({ add: [], remove: expected })
             model = emptyModel()
-            if (record) wire = new Set()
+            wire = new Set()
         }
     }
 
     for (let step = 0; step < STEPS; step++) {
-        if (random() < 0.1) {
-            // A throw inside a journal, after 1 to 5 operations, some of them in a nested journal: nothing changes.
-            const before = model
-            model = copyModel(before)
-            // Only this error may come out of the journal: a failed assertion inside it has another message.
-            const failure = new Error('a step of the frame failed')
-            const count = 1 + Math.floor(random() * 5)
-            trace.push(`journal of ${count} that throws`)
-            expect(() =>
-                ledger.journal(() => {
-                    for (let index = 0; index < count; index++) {
-                        if (random() < 0.3) {
-                            ledger.journal(() => operate(false))
-                        } else {
-                            operate(false)
-                        }
-                    }
-                    throw failure
-                })
-            ).toThrow(failure)
-            model = before
-            trace.push('journal undone')
-        } else {
-            operate(true)
-        }
+        operate()
         check()
     }
     // At the end every count goes to 0, and the flushes agree with the model.
@@ -191,7 +159,7 @@ function runSeed(seed: number) {
         model.counts.delete(value)
     }
     trace.push('release all')
-    flushAndSend(true)
+    flushAndSend()
     expect(wire.size, `the server has no value at the end: ${where()}`).toBe(0)
 }
 

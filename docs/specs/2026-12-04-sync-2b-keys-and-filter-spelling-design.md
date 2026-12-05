@@ -352,7 +352,8 @@ The key set owns one key subscription (a second one when it passes `MAX_KEY_VALU
 - **An old answer.** A value can be added, removed and added again before the first answer arrives. The client keeps, for each value, the `n` of the `keys` that last added it. A `keyed` applies only to the values whose stored `n` equals its `n`; for every other value its rows are dropped.
 - **A row that moves inside the set.** When a row's field changes from one value of the set to another, its holder moves to the new value in the same step.
 - **A live delete.** A live `delete` of a key subscription removes the row only from a holder under a LIVE value; a row under a value whose add is not answered yet (put there by a prefetch) stays, and that value's own answer decides it (a full answer replaces its rows; a delta carries the delete when it came after its `since`).
-- **A live upsert.** A live `insert` or `update` puts the row that wins the version rule under its current value when the set counts that value, live or pending, and takes it out of its other value of the set; a row whose value the set does not count leaves the set.
+- **A skipped delete.** A live `delete` that is skipped for a pending value is kept with that value when a frame of an earlier commit filed the row there (a live upsert while the server still had the value); when the value's answer is a delta, the kept deletes apply first, then the delta's rows; a full answer, a later filing of the row, and the release of the value drop them.
+- **A live upsert.** A live `insert` or `update` puts the row that wins the version rule under its current value when the set counts that value, live or pending, and takes it out of its other value of the set; a row whose value the set does not count leaves the set. A row of a `keyed`, snapshot or delta answer follows the same rule, also when the answer is of an older frame and the value waits for a later one.
 - The client never sends an empty text or null as a value.
 
 ### 11.3 Filings
@@ -379,7 +380,7 @@ In this order, in one step for each collection (the two-phase rule of pull reque
 5. The releases: old link values, rows that left, and every holder of step 2 whose value has a count of 0 (a prefetched row that no filing claimed).
 
 - All five steps of one frame run with no `await` between them, and frames are applied one at a time in the order of arrival. A step that must wait blocks every later frame.
-- When a step throws, the steps before it are undone (counts and holders), so that the counts and the stores never disagree.
+- **A step that throws.** Nothing is undone. The connection reports `handler_failed`, and the client recovers as after a `ready` that is not resumed, but no row leaves a store and no count goes down except by a server answer or by demand that ends: every live subscription subscribes again with no `since`, and every key set sends each counted value again. When all of those answers are in, the client computes the filings again from the rows that it holds, corrects the counts to them, and removes the rows that no holder takes. When a subscription throws again before its recovery is complete, it ends with `handler_failed`.
 - **The version rule.** A row whose `_version` is lower than the stored one does not replace it; its holder is still added. Filings are computed from the row that the store holds after this rule, not from the incoming row. The rule is in ONE function that every frame type uses. (Today `SubsetRows.upsert` has no such check.)
 
 ### 11.5 What is removed

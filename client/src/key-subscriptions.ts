@@ -61,8 +61,8 @@ export interface KeyHandlers {
     onInsert(row: Row, expanded?: ExpandedNode[], seq?: number): void
     /** A row of the set's rows that changed (also one whose key value moved to another value of the set). */
     onUpdate(row: Row, expanded?: ExpandedNode[], seq?: number): void
-    /** A row that left the set's rows. */
-    onDelete(id: string): void
+    /** A row that left the set's rows; `seq` is the number of its commit. */
+    onDelete(id: string, seq: number): void
     /**
      * A `sub` or `keys` frame that adds `values` was written to the socket with the number `n`. The numbers of one
      * key subscription rise. The caller calls `ledger.sent(values, n)` here.

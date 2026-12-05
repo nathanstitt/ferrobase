@@ -1208,7 +1208,7 @@ export function connect(options: ConnectOptions): Connection {
                     }
                 }
                 if (message.event === 'delete') {
-                    call(() => handlers.onDelete(message.id))
+                    call(() => handlers.onDelete(message.id, message.seq))
                 } else {
                     const { row, expanded } = message
                     const handler = message.event === 'insert' ? handlers.onInsert : handlers.onUpdate
@@ -1586,6 +1586,8 @@ export function connect(options: ConnectOptions): Connection {
         close() {
             stopped = true
             stopKeepalive()
+            // A key subscription can never be answered now: it ends, so that its loads do not wait for ever.
+            keys.fail(new FerrobaseError('offline', 'The connection is closed'))
             state = 'closed'
             if (reconnectTimer !== null) {
                 clearTimeout(reconnectTimer)
