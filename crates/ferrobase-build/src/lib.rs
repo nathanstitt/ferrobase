@@ -6,6 +6,8 @@ mod depfix;
 mod diagnostic;
 mod env;
 mod error;
+#[doc(hidden)]
+pub mod module_order;
 mod native;
 mod output;
 mod public;

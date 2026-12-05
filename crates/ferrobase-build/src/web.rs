@@ -15,7 +15,7 @@ use rolldown::{
         PluginContext, PluginContextResolveOptions, SharedLoadPluginContext, SharedTransformPluginContext,
     },
 };
-use rolldown_common::{Output, RollupPreRenderedChunk, TsConfig};
+use rolldown_common::{Output, ResolvedId, RollupPreRenderedChunk, TsConfig};
 use rolldown_error::{BuildDiagnostic, DiagnosticOptions};
 
 use tracing::Instrument;
@@ -195,31 +195,35 @@ impl OneEntryPlugin {
     /// `react-native` is uniwind's web components, except from uniwind's own `dist`, where it is
     /// `react-native-web`; react-native-web's own `./createOrderedCSSStyleSheet` import is uniwind's
     /// version of the file. `None` when the rule does not apply (no uniwind, or another import).
+    ///
+    /// Rolldown's resolver resolves each file that the rule gives, and the output keeps the facts of that
+    /// resolution (`with_facts`): another importer can get the same file with a plain import.
     async fn uniwind_rule(
         &self,
         ctx: &PluginContext,
         importer: &str,
         args: &HookResolveIdArgs<'_>,
-    ) -> Result<Option<String>, anyhow::Error> {
+    ) -> Result<Option<HookResolveIdOutput>, anyhow::Error> {
         let Some(uniwind) = &self.uniwind else { return Ok(None) };
         let importer_path = importer.replace('\\', "/");
         let stylesheet = args.specifier == "./createOrderedCSSStyleSheet"
             || args.specifier.replace('\\', "/").ends_with("react-native-web/dist/exports/StyleSheet/dom/createOrderedCSSStyleSheet.js");
-        if stylesheet && importer_path.contains("react-native-web/dist/exports/StyleSheet") {
-            return Ok(Some(uniwind.ordered_stylesheet().display().to_string()));
-        }
-        if args.specifier != "react-native" {
+        let target = if stylesheet && importer_path.contains("react-native-web/dist/exports/StyleSheet") {
+            uniwind.ordered_stylesheet().display().to_string()
+        } else if args.specifier != "react-native" {
             return Ok(None);
-        }
-        if !uniwind.is_own_dist(importer) {
-            return Ok(Some(uniwind.components().display().to_string()));
-        }
+        } else if uniwind.is_own_dist(importer) {
+            "react-native-web".to_string()
+        } else {
+            uniwind.components().display().to_string()
+        };
         let options = PluginContextResolveOptions { import_kind: args.kind, skip_self: true, ..Default::default() };
-        match ctx.resolve("react-native-web", Some(importer), Some(options)).await? {
-            Ok(resolved) => Ok(Some(resolved.id.to_string())),
+        match ctx.resolve(&target, Some(importer), Some(options)).await? {
+            Ok(resolved) => Ok(Some(with_facts(&resolved, resolved.id.to_string()))),
             Err(_) => Err(anyhow::anyhow!(
-                "{}: cannot resolve react-native-web, which uniwind's web components need",
-                display(&self.app, Path::new(importer))
+                "{}: cannot resolve {}, which uniwind's web components need",
+                display(&self.app, Path::new(importer)),
+                display(&self.app, Path::new(&target))
             )),
         }
     }
@@ -284,6 +288,22 @@ pub(crate) fn split_query(id: &str) -> (&str, &str) {
     id.split_once('?').unwrap_or((id, ""))
 }
 
+/// The output of `resolve_id` for the id `id` of the file that Rolldown's resolver gave as `resolved`,
+/// with the facts of that resolution: its `sideEffects` and its `package.json`.
+///
+/// Rolldown loads modules in parallel, and the first resolution of an id that gets to its module loader
+/// makes the module (`rolldown` 1.3.2, `module_loader.rs`, `try_spawn_new_task`). An output with no
+/// `package.json` makes a module that has lost its package's `"sideEffects": false`, and a plain import
+/// of the same file keeps it. If two resolutions of one file had different facts, the output would
+/// depend on the importer that the loader saw first.
+fn with_facts(resolved: &ResolvedId, id: String) -> HookResolveIdOutput {
+    HookResolveIdOutput {
+        side_effects: resolved.side_effects,
+        package_json_path: resolved.package_json.as_ref().map(|p| p.realpath().to_string_lossy().into_owned()),
+        ..HookResolveIdOutput::from_id(id)
+    }
+}
+
 /// A path relative to the app, with `/`, as errors name files.
 fn relative(app: &Path, file: &Path) -> String {
     file.strip_prefix(app).unwrap_or(file).to_string_lossy().replace('\\', "/")
@@ -329,8 +349,8 @@ impl Plugin for OneEntryPlugin {
         if args.specifier == SERVER_MODULE {
             return Err(self.refuse(importer, args.specifier));
         }
-        if let Some(id) = self.uniwind_rule(ctx, importer, args).await? {
-            return Ok(Some(HookResolveIdOutput::from_id(id)));
+        if let Some(output) = self.uniwind_rule(ctx, importer, args).await? {
+            return Ok(Some(output));
         }
         let app_code = is_app_code(&self.app, importer);
         self.check_specifier(importer, args.specifier)?;
@@ -358,9 +378,9 @@ impl Plugin for OneEntryPlugin {
             Ok(resolved) if self.is_server_file(resolved.id.as_str()) => Err(self.refuse(importer, args.specifier)),
             Ok(resolved) if !importer.starts_with('\0') && !resolved.id.starts_with('\0') && !is_script(resolved.id.as_str()) => {
                 let id = self.checked_file(importer, args.specifier, resolved.id.as_str())?;
-                Ok(Some(HookResolveIdOutput::from_id(if url_form { format!("{}?url", split_query(&id).0) } else { id })))
+                Ok(Some(with_facts(&resolved, if url_form { format!("{}?url", split_query(&id).0) } else { id })))
             }
-            Ok(resolved) if url_form => Ok(Some(HookResolveIdOutput::from_id(format!("{}?url", resolved.id)))),
+            Ok(resolved) if url_form => Ok(Some(with_facts(&resolved, format!("{}?url", resolved.id)))),
             Ok(resolved) if app_code => {
                 let ext = extension(resolved.id.as_str());
                 if !ext.is_empty() && ext != "css" && !is_asset_extension(&ext) && !CODE_EXTENSIONS.contains(&ext.as_str()) {
@@ -710,8 +730,8 @@ async fn bundle(inputs: &BuildInputs<'_>, shim: bool) -> Result<Result<Bundled, 
         env_report: env_report.clone(),
     });
     let route_chunks = Arc::new(route_chunk_names(app, scan));
-    let mut bundler =
-        Bundler::with_plugins(options(inputs, shim, route_chunks, defines), vec![Arc::new(plugin)]).map_err(BuildError::Bundler)?;
+    let plugins = std::iter::once(Arc::new(plugin)).chain(crate::module_order::plugin()).collect();
+    let mut bundler = Bundler::with_plugins(options(inputs, shim, route_chunks, defines), plugins).map_err(BuildError::Bundler)?;
     let result = bundler.write().await;
     let mut refused = refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
     refused.sort();
