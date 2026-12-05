@@ -43,11 +43,16 @@
 // that Alice sent (no query of Alice runs during the commit), and after it the test waits until the commit's `commit`
 // frame came to Alice's socket (the server gave the commit to Alice's connection before her next frame); before the
 // test chooses how many frames to release, `quiet` waits until every frame that the server owes for what Alice sent is
-// in the gate, so the held list is complete. Alice's own writes are sent before that point, so the next step finds
-// them handled. The choices of a step depend only on the random numbers of the seed and on the test's model, not on
-// the store. The server gives a commit to a connection from its hub, apart from the connection's own frames, so the
-// test also waits for the `commit` of each write of Alice that the server answered (`commitsOfWrites`), as it does for
-// Bob's writes. What the seed does not fix: the server's numbers (`seq` goes on across seeds; the history compares their
+// in the gate, so the held list is complete; each step begins with `quiet` too. Alice's writes wait in the gate
+// (`holdWrites`) and `quiet` sends them, one at a time or, for a seeded fraction of steps, two at a time: the gate
+// sends the frames up to that many writes and waits for their `writeResult` frames and the `commit` of each commit
+// (the server gives a commit to a connection from its hub, apart from the connection's own frames). On this server a
+// `writeResult` comes before the frames of its own commit, and with two writes in flight both `writeResult` frames come
+// before the first commit's frames (FrameGate.flushUplink, beforeEarlierCommit); the seed chooses where the releases cut that order, so
+// a `writeResult` can reach the client while its commit's frames still wait (`writeResultBeforeChange`). A seeded
+// fraction of Alice's steps drops the socket while a `writeResult` waits in the gate: the server answered, the client
+// never gets the answer, sends the write again and gets the stored answer (`answerLostByDrop`). The choices of a step
+// depend only on the random numbers of the seed and on the test's model, not on the store. What the seed does not fix: the server's numbers (`seq` goes on across seeds; the history compares their
 // ranks), random write keys and session texts, and the times. If the server handled one of Alice's queries and a
 // commit in the other order, the client would get another legal order of frames (a snapshot with the commit in it, or
 // a snapshot before it and then the `change`); the rules above remove that case, and the oracle does not depend on it:
@@ -113,6 +118,15 @@ function newCoverage() {
         notResumed: 0,
         trueNotResumed: 0,
         includeMounts: 0,
+        unloads: 0,
+        // Alice's writes: a `writeResult` that reached the client while the frames of its commit still waited; two
+        // writes on the wire at once; a write that the server answered, with the answer lost by a drop; an insert of an
+        // id that Alice deleted; Alice's delete refused while her insert of the same id waits for its answer.
+        writeResultBeforeChange: 0,
+        twoWritesInFlight: 0,
+        answerLostByDrop: 0,
+        aliceReinsert: 0,
+        refusedDeleteWithPendingInsert: 0,
         nestedPath: 0,
         unreadable: 0,
         readableAgain: 0,
@@ -196,6 +210,9 @@ interface Outcome {
 }
 
 // Fields that differ between two runs of one history: random keys, the session, the server's settings.
+// One task of the event loop: what the client does with a frame that it got runs before the next one.
+const macrotaskOf = () => new Promise<void>((resolve) => setImmediate(resolve))
+
 const RUN_FIELDS = new Set(['key', 'session', 'resume', 'schemaVersion', 'limits'])
 
 /**
@@ -362,6 +379,8 @@ describe('key subscriptions: the property against the real server', () => {
                 return load(options)
             }
             sync.unloadSubset = (options) => {
+                // Asserted above zero over the seeds: a TanStack DB that unloads by another path must not pass silently.
+                coverage.unloads += 1
                 openLoads.delete(options)
                 unload(options)
             }
@@ -557,10 +576,13 @@ describe('key subscriptions: the property against the real server', () => {
             }
         }
 
-        async function quiet() {
+        // `inFlight`: how many of Alice's writes the gate lets go to the server at once (see `FrameGate.flushUplink`).
+        async function quiet(inFlight = 1) {
             for (;;) {
                 await macrotask()
-                await gate.flushUplink()
+                if ((await gate.flushUplink(inFlight)) > 1) {
+                    coverage.twoWritesInFlight += 1
+                }
                 const mark = gate.sent.length
                 await drainAlice()
                 await commitsOfWrites()
@@ -596,7 +618,9 @@ describe('key subscriptions: the property against the real server', () => {
                 const mark = gate.sent.length
                 const owed = send.queued > 0 || pending.size > 0 || loading || seen() < last()
                 // The barrier round trip, after the conditions; a frame that comes meanwhile is a change.
-                const changed = await Promise.race([drainAlice().then(() => false), gate.next().then(() => true)])
+                const lost = new AbortController()
+                const changed = await Promise.race([drainAlice().then(() => false), gate.next(() => true, lost.signal).then(() => true)])
+                lost.abort()
                 await macrotask()
                 if (changed || gate.held().length > 0 || gate.sent.length !== mark) {
                     stalls = 0
@@ -844,11 +868,108 @@ describe('key subscriptions: the property against the real server', () => {
             }
         }
 
+        // The socket drops as a lost network does: the frames that wait in the gate are lost (a `writeResult` among them is
+        // an answer that the server gave and the client never gets: it sends the write again, and the server gives the
+        // stored answer).
+        function dropSocket(what: string) {
+            if (gate.held().some((held) => held.frame.t === 'writeResult')) {
+                coverage.answerLostByDrop += 1
+            }
+            steps.push(what)
+            vi.useFakeTimers({ toFake: ['setTimeout'] })
+            try {
+                gate.drop()
+                // The back-off timer of the reconnect (its delay grows with each failed attempt).
+                vi.runOnlyPendingTimers()
+            } finally {
+                vi.useRealTimers()
+            }
+        }
+
+        // Alice's ids that she deleted (for `aliceReinsert`), and her inserts that wait for their answer.
+        const aliceDeleted = new Set<string>()
+        const pendingInserts = new Set<string>()
+
         // One mutation of Alice on her own cards, through the collection (optimistic, then persisted). Now and then the
         // assignee of a card changes, changes back and changes again in three ticks: the join of `cards` asks for the
         // value, lets it go and asks for it again, while the answer of the first ask can still wait in the gate.
+        // A step of Alice: one mutation; for some steps a second one with both writes on the wire at once; for some, a
+        // drop while the answer of her write waits in the gate; for some, the history of seed 494 (`cascadeThenReinsert`).
         async function aliceStep() {
             if (!mounted.has('cards') && !mounted.has('cardBoards') && !mounted.has('boardCards')) return
+            const pair = pick() < 0.25
+            const loseAnswer = pick() < 0.15
+            if (pick() < 0.12) {
+                await cascadeThenReinsert()
+                return
+            }
+            await aliceMutation()
+            if (pair) {
+                await aliceMutation()
+                await quiet(2)
+            }
+            if (loseAnswer) {
+                await quiet()
+                if (gate.held().some((held) => held.frame.t === 'writeResult')) {
+                    dropSocket("the socket drops (an answer of Alice's write waits)")
+                }
+            }
+        }
+
+        // The history of seed 494 (task-10-report.md, fix round 2): the socket is down; Bob deletes the board of a card
+        // of Alice (the card goes with it); Alice, who has not seen it, deletes the card (the server refuses it: the row
+        // is gone) and inserts the same id again while that delete waits for its answer.
+        async function cascadeThenReinsert() {
+            const rowId = pickOf(aliceCards.filter((candidate) => typeof table(CARDS).get(candidate)?.board === 'string'))
+            if (rowId === undefined || !cards.has(rowId)) return
+            const board = String(table(CARDS).get(rowId)?.board)
+            dropSocket('the socket drops')
+            removeFromModel(BOARDS, board)
+            coverage.rootDelete += 1
+            await write([{ op: 'delete', collection: BOARDS, id: board }], `bob: delete ${nameOf(board)} (with ${nameOf(rowId)})`)
+            aliceDelete(rowId)
+            aliceInsert(rowId)
+        }
+
+        function aliceDelete(rowId: string) {
+            removeFromModel(CARDS, rowId)
+            aliceDeleted.add(rowId)
+            const what = `alice: delete ${nameOf(rowId)}`
+            coverage.mutations += 1
+            steps.push(what)
+            track(cards.delete(rowId).when('settled'), what, () => {
+                steps.push(`  (refused: ${what})`)
+                if (pendingInserts.has(rowId)) {
+                    coverage.refusedDeleteWithPendingInsert += 1
+                }
+            })
+        }
+
+        function aliceInsert(rowId: string) {
+            const row = { id: rowId, run: tag, private: false, owner: ALICE, title: `alice ${steps.length}`, board: linkOf(BOARDS, (candidate) => readable(candidate)), assignee: linkOf(PEOPLE, (candidate) => readable(candidate)) }
+            const what = `alice: insert ${nameOf(rowId)} on ${row.board === null ? 'no board' : nameOf(row.board)} for ${row.assignee === null ? 'nobody' : nameOf(row.assignee)}`
+            try {
+                // TanStack DB refuses at once an insert of an id that its synced state still holds (Alice's delete of
+                // that id waits for the server): not a mutation that the app can make now.
+                const transaction = cards.insert(row)
+                table(CARDS).set(rowId, row)
+                if (aliceDeleted.has(rowId)) {
+                    coverage.aliceReinsert += 1
+                }
+                pendingInserts.add(rowId)
+                coverage.mutations += 1
+                steps.push(what)
+                track(
+                    transaction.when('settled').finally(() => pendingInserts.delete(rowId)),
+                    what,
+                    () => steps.push(`  (refused: ${what})`)
+                )
+            } catch (error) {
+                steps.push(`${what}: refused at once (${error instanceof Error ? error.name : String(error)})`)
+            }
+        }
+
+        async function aliceMutation() {
             // Alice's cards in the model. A card that her store does not hold now (no mounted query holds it) cannot be
             // changed through the collection: that step is left out after its choices are made, so the random numbers
             // that a step takes do not depend on the store.
@@ -889,17 +1010,7 @@ describe('key subscriptions: the property against the real server', () => {
             } else if (roll < 0.4 || mine.length === 0) {
                 const rowId = pickOf(aliceCards.filter((candidate) => !table(CARDS).has(candidate)))
                 if (rowId === undefined) return
-                const row = { id: rowId, run: tag, private: false, owner: ALICE, title: `alice ${steps.length}`, board: visibleLink(BOARDS), assignee: visibleLink(PEOPLE) }
-                const what = `alice: insert ${nameOf(rowId)} on ${row.board === null ? 'no board' : nameOf(row.board)} for ${row.assignee === null ? 'nobody' : nameOf(row.assignee)}`
-                try {
-                    // TanStack DB refuses at once an insert of an id that its synced state still holds (Alice's delete of
-                    // that id waits for the server): not a mutation that the app can make now.
-                    const transaction = cards.insert(row)
-                    table(CARDS).set(rowId, row)
-                    settleOf(transaction, what)
-                } catch (error) {
-                    steps.push(`${what}: refused at once (${error instanceof Error ? error.name : String(error)})`)
-                }
+                aliceInsert(rowId)
             } else if (roll < 0.85) {
                 const rowId = pickOf(mine) as string
                 const modelRow = table(CARDS).get(rowId) as Row
@@ -929,8 +1040,7 @@ describe('key subscriptions: the property against the real server', () => {
             } else {
                 const rowId = pickOf(mine) as string
                 if (!inStore(rowId, `alice: delete ${nameOf(rowId)}`)) return
-                removeFromModel(CARDS, rowId)
-                settleOf(cards.delete(rowId), `alice: delete ${nameOf(rowId)}`)
+                aliceDelete(rowId)
             }
         }
 
@@ -962,15 +1072,7 @@ describe('key subscriptions: the property against the real server', () => {
                 }
             } else if (roll < 0.75 && drops < 2) {
                 drops += 1
-                steps.push('the socket drops')
-                vi.useFakeTimers({ toFake: ['setTimeout'] })
-                try {
-                    gate.drop()
-                    // The back-off timer of the reconnect (its delay grows with each failed attempt).
-                    vi.runOnlyPendingTimers()
-                } finally {
-                    vi.useRealTimers()
-                }
+                dropSocket('the socket drops')
             }
             // Some of the frames that wait reach the client now; the others wait for a later step. The count is chosen
             // when the held list is complete (`quiet`), so it is the same in every run of the seed.
@@ -979,6 +1081,12 @@ describe('key subscriptions: the property against the real server', () => {
             if (count > 0) {
                 steps.push(`  release ${count} of ${gate.held().length}: ${gate.held().slice(0, count).map((held) => String(held.frame.t)).join(' ')}`)
                 release(count)
+                // A `writeResult` now with the client, while the `commit` of its commit still waits in the gate.
+                const waiting = new Set(gate.held().filter((held) => held.frame.t === 'commit').map((held) => `${held.socket}|${String(held.frame.seq)}`))
+                const early = gate.delivered.filter((held) => held.frame.t === 'writeResult' && typeof held.frame.seq === 'number' && waiting.has(`${held.socket}|${String(held.frame.seq)}`))
+                if (early.length > 0) {
+                    coverage.writeResultBeforeChange += 1
+                }
             }
             await macrotask()
             if (pick() < 0.08) {
@@ -1021,6 +1129,7 @@ describe('key subscriptions: the property against the real server', () => {
             const lines: string[] = []
             if (open.length > 0) lines.push(`subscriptions with no unsub: ${open.join(', ')}`)
             if (kept.length > 0) lines.push(`key values never removed: ${kept.join('; ')}`)
+            if (gate.waiting() > 0) lines.push(`${gate.waiting()} waits on held frames are still registered in the gate`)
             for (const ready of gate.delivered.filter((held) => held.frame.t === 'ready' && held.frame.resumed === false)) {
                 const after = gate.sent.filter((held) => held.socket === ready.socket && (held.frame.t === 'sub' || held.frame.t === 'keys') && typeof held.frame.since === 'number')
                 const low = after.filter((held) => Number(held.frame.since) < Number(ready.frame.seq))
@@ -1117,7 +1226,7 @@ describe('key subscriptions: the property against the real server', () => {
     }
 
     // The cases that each mode must reach in its seeds.
-    const CASES: (keyof Coverage)[] = ['linkChange', 'childMove', 'unmountWhileHeld', 'readdBeforeAnswer', 'resumed', 'notResumed', 'trueNotResumed', 'includeMounts', 'nestedPath', 'unreadable', 'readableAgain', 'rootDelete', 'relatedDelete', 'reinsert', 'mutations', 'checks']
+    const CASES: (keyof Coverage)[] = ['linkChange', 'childMove', 'unmountWhileHeld', 'readdBeforeAnswer', 'resumed', 'notResumed', 'trueNotResumed', 'includeMounts', 'unloads', 'writeResultBeforeChange', 'twoWritesInFlight', 'answerLostByDrop', 'aliceReinsert', 'refusedDeleteWithPendingInsert', 'nestedPath', 'unreadable', 'readableAgain', 'rootDelete', 'relatedDelete', 'reinsert', 'mutations', 'checks']
 
     it(
         'normal: the stores equal a fresh read of the mounted queries at every settled point; the prefetch ran, and a prefetched value went with since and got a delta',
@@ -1205,12 +1314,98 @@ describe('key subscriptions: the property against the real server', () => {
                 writer.close()
             }
         })
+
+        // The history of seed 494 in "no change prefetch" mode of the first version of this test (task-10-report.md,
+        // fix round 2), as frames: the socket is down; Bob deletes a board, and its cascade deletes Alice's card; Alice,
+        // who has not seen it, deletes the card (the server refuses: the row is gone) and inserts the same id again while
+        // that delete waits for its answer. On the next socket the gate gives each frame of the server in order, and the
+        // test checks that both `writeResult` frames come before the frames of the insert's commit.
+        it('a card cascade-deleted while the socket is down, deleted by Alice (refused) and inserted again before that answer: the stores equal the truth', async () => {
+            const tag = 'M494'
+            const boardId = testId('M494board')
+            const cardId = testId('M494card')
+            const gate = new FrameGate({ pass: (_frame, socket) => socket === 0 })
+            const alice = connect({ url: server.wsUrl, userId: ALICE, webSocketFactory: gate.factory, random: () => 0.5, pingAfterMs: 1e9 })
+            const cards = createFerrobaseCollection({ connection: alice, package: 'keyprop', collection: schema.cards })
+            const writer = connect({ url: server.wsUrl, userId: BOB })
+            const reader = connect({ url: server.wsUrl, userId: ALICE })
+            try {
+                await writer.write([{ op: 'insert', collection: BOARDS, row: { id: boardId, run: tag, private: false, owner: BOB, title: 'board', lead: null } }])
+                const query = createLiveQueryCollection((q) => q.from({ card: cards }).where(({ card }) => eq(card.run, tag)))
+                await query.preload()
+                await cards.insert({ id: cardId, run: tag, private: false, owner: ALICE, title: 'first', board: boardId, assignee: null }).when('settled')
+                expect(plain(cards.get(cardId) as object)).toMatchObject({ title: 'first', board: boardId })
+
+                vi.useFakeTimers({ toFake: ['setTimeout'] })
+                try {
+                    gate.drop()
+                    vi.runOnlyPendingTimers()
+                } finally {
+                    vi.useRealTimers()
+                }
+                await gate.next((frame) => frame.t === 'ready')
+                // The board goes, and the card with it (`onDelete: 'cascade'`).
+                await writer.write([{ op: 'delete', collection: BOARDS, id: boardId }])
+                const removed = cards.delete(cardId)
+                const inserted = cards.insert({ id: cardId, run: tag, private: false, owner: ALICE, title: 'again', board: null, assignee: null })
+                const outcomes = Promise.all([removed.when('settled').then(() => 'persisted', () => 'refused'), inserted.when('settled').then(() => 'persisted', () => 'refused')])
+
+                // The gate gives the frames of the next socket one at a time, in the order of the server: the `ready`,
+                // the answer of the `sub` that the client sends again, then both writes (the client sends a write that
+                // waited only after that answer), their `writeResult` frames, and the frames of the insert's commit.
+                let settled = false
+                void outcomes.then(() => {
+                    settled = true
+                })
+                const insertCommitted = () => {
+                    const seq = gate.delivered.find((held) => held.socket === 1 && held.frame.t === 'writeResult' && held.frame.ok === true)?.frame.seq
+                    return seq !== undefined && gate.delivered.some((held) => held.socket === 1 && held.frame.t === 'commit' && Number(held.frame.seq) >= Number(seq))
+                }
+                while (!settled || !insertCommitted()) {
+                    if (gate.held().length === 0) {
+                        await Promise.race([gate.next(), outcomes])
+                        continue
+                    }
+                    gate.releaseNext()
+                    await macrotaskOf()
+                }
+                const order = gate.delivered.filter((held) => held.socket === 1).map((held) => `${String(held.frame.t)}${held.frame.t === 'writeResult' ? `:${String(held.frame.ok)}` : ''}`)
+                // The refused delete is answered first, then the insert, and its commit's frames come after both answers.
+                expect(order.indexOf('writeResult:false')).toBeGreaterThanOrEqual(0)
+                expect(order.indexOf('writeResult:false')).toBeLessThan(order.indexOf('writeResult:true'))
+                expect(order.indexOf('writeResult:true')).toBeLessThan(order.lastIndexOf('commit'))
+                expect(await outcomes).toEqual(['refused', 'persisted'])
+
+                // The truth: a fresh read of the run's cards.
+                const truth = await new Promise<Row[]>((resolve, reject) => {
+                    const end = reader.subscribe(CARDS, { where: { eq: [{ field: 'run' }, { value: tag }] } }, {
+                        onSnapshot: (rows) => {
+                            end()
+                            resolve(rows)
+                        },
+                        onDelta: () => {},
+                        onInsert: () => {},
+                        onUpdate: () => {},
+                        onDelete: () => {},
+                        onError: reject,
+                    })
+                })
+                expect(truth.map((row) => [row.id, row.title, row.board])).toEqual([[cardId, 'again', null]])
+                expect(query.toArray.map((row) => [row.id, row.title, row.board, row._version])).toEqual(truth.map((row) => [row.id, row.title, row.board, row._version]))
+                await query.cleanup()
+            } finally {
+                alice.close()
+                writer.close()
+                reader.close()
+            }
+        })
     })
 
     // One seed gives one history: two runs of a seed (with ids of their own) send and get the same frames in the same
-    // order and run the oracle at the same settled points. Seeds 1 and 13 restart the server; 15, 31, 69, 87 and 96 gave
-    // two histories before Alice's writes went one at a time (`holdWrites`) and each step began with `quiet`; 494
-    // failed once in an earlier version of this test (task-10-report.md, fix round 1).
+    // order and run the oracle at the same settled points. A seed is only a number: when the draws of the test change,
+    // the history of a seed changes too. Seeds 1, 13 and 69 restart the server (`seed % 4 === 1`). The history in which
+    // seed 494 failed once (an earlier version of this test) is not the history of seed 494 here: it is the named
+    // regression "a card cascade-deleted while the socket is down ..." above.
     it(
         'one seed gives one history: two runs of a seed have the same steps, the same frames in the same order and the same number of settled checks',
         async () => {

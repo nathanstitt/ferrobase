@@ -137,8 +137,8 @@ export class FrameGate {
      * Resolves with the first held frame (also one that waits already) for which `match` is true. It waits for the
      * frame to come, never for a time.
      */
-    next(match: FrameMatch = () => true): Promise<HeldFrame> {
-        return this.wait(() => this.queue.find((entry) => match(entry.held.frame, entry.held.socket))?.held)
+    next(match: FrameMatch = () => true, signal?: AbortSignal): Promise<HeldFrame> {
+        return this.wait(() => this.queue.find((entry) => match(entry.held.frame, entry.held.socket))?.held, signal)
     }
 
     /**
@@ -194,49 +194,87 @@ export class FrameGate {
     }
 
     /**
-     * Sends the frames of the client that wait (`holdWrites`) on the current socket, in order. After each `write` it
-     * waits until the server's `writeResult` for it came to the gate and, for a write that the server committed after
-     * this socket's `ready`, the `commit` of that commit, before it sends the next frame. So the server handles each
-     * write with no other frame of the client in flight, and only the hub's frames of the commit (each `change` and the
-     * `commit`) can come before or after the `writeResult`: the server gives them to the connection at a time of its
-     * own. The gate puts the `writeResult` right after that `commit` (an order that the server also gives), so that
-     * the order of the frames does not depend on that timing. On a socket that closes, the frames that wait are lost,
-     * as on a network that fails.
+     * Sends the frames of the client that wait (`holdWrites`) on the current socket, in order, at most `inFlight` writes
+     * at a time (a second write only when it comes right after the first): after the frames up to that many writes, it waits until the server's `writeResult` of each came to the
+     * gate and, for a write that the server committed after this socket's `ready`, the `commit` of that commit. So the
+     * frames that the server sends do not depend on its timing. On this server (crates/ferrobase-sync/src/server.rs)
+     * the connection task runs a write and sends its `writeResult` before it takes the commit from the hub, and it sends
+     * a commit's `change` frames and its `commit` frame in one batch. So a `writeResult` always comes before the frames of
+     * its own commit, and the gate never changes that. With two writes in flight the second `writeResult` comes before
+     * or after the first commit's frames (see `beforeEarlierCommit`). Resolves with the largest number of writes that were in flight. On a
+     * socket that closes, the frames that wait are lost, as on a network that fails.
      */
-    async flushUplink(): Promise<void> {
+    async flushUplink(inFlight = 1): Promise<number> {
         const socket = this.sockets.at(-1)
+        let most = 0
         if (socket === undefined) {
-            return
+            return most
         }
         while (socket.uplink.length > 0 && this.alive(socket)) {
-            const text = socket.uplink.shift() as string
-            socket.sendRaw(text)
-            const frame = parse(text)
-            if (frame.t !== 'write') {
-                continue
-            }
-            const arrived = () => [...this.delivered, ...this.held()].filter((held) => held.socket === socket.index)
-            const resultOf = () => arrived().find((held) => held.frame.t === 'writeResult' && held.frame.id === frame.id)
-            await this.until(() => resultOf() !== undefined || !this.alive(socket))
-            const result = resultOf()
-            const readySeq = Math.max(0, ...arrived().filter((held) => held.frame.t === 'ready').map((held) => Number(held.frame.seq)))
-            if (result === undefined || typeof result.frame.seq !== 'number' || result.frame.seq <= readySeq) {
-                continue
-            }
-            const seq = result.frame.seq
-            const commitOf = () => this.queue.findIndex((entry) => entry.socket === socket && entry.held.frame.t === 'commit' && entry.held.frame.seq === seq)
-            await this.until(() => commitOf() >= 0 || arrived().some((held) => held.frame.t === 'commit' && held.frame.seq === seq) || !this.alive(socket))
-            const at = this.queue.findIndex((entry) => entry.held === result)
-            if (at >= 0 && commitOf() >= 0) {
-                const [entry] = this.queue.splice(at, 1)
-                if (entry) {
-                    this.queue.splice(commitOf() + 1, 0, entry)
+            const writes: Record<string, unknown>[] = []
+            while (socket.uplink.length > 0 && writes.length < inFlight) {
+                // A second write goes only right after the first: a frame between them would reach the server before
+                // or after the first commit, as the server's timing decides.
+                if (writes.length > 0 && parse(socket.uplink[0] as string).t !== 'write') {
+                    break
                 }
+                const text = socket.uplink.shift() as string
+                socket.sendRaw(text)
+                const frame = parse(text)
+                if (frame.t === 'write') {
+                    writes.push(frame)
+                }
+            }
+            most = Math.max(most, writes.length)
+            for (const frame of writes) {
+                await this.answered(socket, frame.id)
+            }
+            for (let index = 1; index < writes.length; index += 1) {
+                this.beforeEarlierCommit(socket, writes[index - 1]?.id, writes[index]?.id)
             }
         }
         if (!this.alive(socket)) {
             socket.uplink.length = 0
         }
+        return most
+    }
+
+    // With two writes in flight, the server sends the second `writeResult` before or after the frames of the first
+    // write's commit, as the second write reaches its loop before or after it takes that commit from the hub: both
+    // orders are the server's. So that the order does not depend on that timing, the gate puts the second `writeResult`
+    // before the first commit's frames (`change` and `commit` with that `seq`), when only those frames lie between.
+    private beforeEarlierCommit(socket: GatedSocket, firstId: unknown, secondId: unknown) {
+        const mine = (entry: { socket: GatedSocket }) => entry.socket === socket
+        const first = this.queue.find((entry) => mine(entry) && entry.held.frame.t === 'writeResult' && entry.held.frame.id === firstId)
+        const at = this.queue.findIndex((entry) => mine(entry) && entry.held.frame.t === 'writeResult' && entry.held.frame.id === secondId)
+        const seq = first?.held.frame.seq
+        if (first === undefined || at < 0 || typeof seq !== 'number') {
+            return
+        }
+        const ofCommit = (entry: { held: HeldFrame; socket: GatedSocket }) => mine(entry) && (entry.held.frame.t === 'change' || entry.held.frame.t === 'commit') && entry.held.frame.seq === seq
+        const start = this.queue.findIndex(ofCommit)
+        if (start < 0 || start > at || !this.queue.slice(start, at).every((entry) => ofCommit(entry) || !mine(entry))) {
+            return
+        }
+        const [entry] = this.queue.splice(at, 1)
+        if (entry) {
+            this.queue.splice(start, 0, entry)
+        }
+    }
+
+    // Waits until the `writeResult` of the write `id` came on `socket` and, when the server committed it after the
+    // socket's `ready`, the `commit` of that commit (or the socket closed).
+    private async answered(socket: GatedSocket, id: unknown) {
+        const arrived = () => [...this.delivered, ...this.held()].filter((held) => held.socket === socket.index)
+        const resultOf = () => arrived().find((held) => held.frame.t === 'writeResult' && held.frame.id === id)
+        await this.until(() => resultOf() !== undefined || !this.alive(socket))
+        const result = resultOf()
+        const readySeq = Math.max(0, ...arrived().filter((held) => held.frame.t === 'ready').map((held) => Number(held.frame.seq)))
+        if (result === undefined || typeof result.frame.seq !== 'number' || result.frame.seq <= readySeq) {
+            return
+        }
+        const seq = result.frame.seq
+        await this.until(() => arrived().some((held) => held.frame.t === 'commit' && Number(held.frame.seq) >= seq) || !this.alive(socket))
     }
 
     /** Called by a socket for each frame that the client sends: true when it waits in the gate (`holdWrites`). */
@@ -272,13 +310,17 @@ export class FrameGate {
         if (socket === undefined) {
             return null
         }
+        const lost = new AbortController()
+        // The wait for the close ends at the next change after the frame came.
         const closed = (async () => {
-            while (!socket.dropped && !socket.serverClosed) {
+            while (!lost.signal.aborted && !socket.dropped && !socket.serverClosed) {
                 await new Promise<void>((resolve) => this.changeWaiters.push(resolve))
             }
             return null
         })()
-        return Promise.race([this.next((frame, index) => index === socket.index && match(frame, index)), closed])
+        const found = await Promise.race([this.next((frame, index) => index === socket.index && match(frame, index), lost.signal), closed])
+        lost.abort()
+        return found
     }
 
     /** Resolves with the last held frame when at least `count` frames wait. */
@@ -286,14 +328,28 @@ export class FrameGate {
         return this.wait(() => (this.queue.length >= count ? this.queue.at(-1)?.held : undefined))
     }
 
-    private wait(check: () => HeldFrame | undefined): Promise<HeldFrame> {
+    // A wait that `signal` ends is taken off the list (its promise then never settles): a wait that lost a race
+    // must not stay registered.
+    private wait(check: () => HeldFrame | undefined, signal?: AbortSignal): Promise<HeldFrame> {
         const found = check()
         if (found) {
             return Promise.resolve(found)
         }
         return new Promise((resolve) => {
-            this.waiters.push({ check, resolve })
+            const waiter = { check, resolve }
+            this.waiters.push(waiter)
+            signal?.addEventListener('abort', () => {
+                const index = this.waiters.indexOf(waiter)
+                if (index >= 0) {
+                    this.waiters.splice(index, 1)
+                }
+            })
         })
+    }
+
+    /** The number of waits on held frames that are registered now (a test of the tests). */
+    waiting(): number {
+        return this.waiters.length
     }
 
     /**
