@@ -424,6 +424,88 @@ fn op_sqlite_tokenizers_add_the_c_sources_of_the_app() {
 }
 
 #[test]
+fn generated_tokenizers_header_is_not_an_input() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    set_key(&app, "op-sqlite", Some(serde_json::json!({ "tokenizers": ["my_tokenizer"] })));
+    write(&app, "c_sources/my_tokenizer.cpp", "// tokenizer\n");
+    let before = both(&app);
+    // What op-sqlite's podspec writes on `pod install` (generate_tokenizers_header_file.rb).
+    write(
+        &app,
+        "c_sources/tokenizers.h",
+        "#ifndef TOKENIZERS_H\n#define TOKENIZERS_H\n\n#define TOKENIZER_LIST opsqlite_my_tokenizer_init(db,&errMsg,nullptr);\n",
+    );
+    let after = both(&app);
+    assert_eq!(after, before);
+    assert!(lines(&after.0, "app-c-source c_sources/tokenizers.h").is_empty(), "{:?}", after.0.inputs);
+    // Only that one generated file: a header of the same name deeper down is an input.
+    write(&app, "c_sources/sub/tokenizers.h", "// own header\n");
+    assert_ne!(both(&app).0.value, before.0.value);
+}
+
+/// A workspace root above the app: `pnpm-workspace.yaml` with `yaml`, and the app in `apps/app`.
+fn workspace(root: &Path, yaml: &str) -> PathBuf {
+    write(root, "pnpm-workspace.yaml", yaml);
+    write(root, "package.json", r#"{"name":"monorepo","private":true}"#);
+    app(&root.join("apps/app"))
+}
+
+#[test]
+fn patch_listed_in_a_workspace_root_above_the_app_changes_both_fingerprints() {
+    let work = tempfile::tempdir().unwrap();
+    let plain = workspace(&work.path().join("plain"), "packages:\n  - apps/*\n");
+    let patched = workspace(
+        &work.path().join("patched"),
+        "packages:\n  - apps/*\npatchedDependencies:\n  react-native@0.88.0: patches/react-native.patch\n",
+    );
+    write(&work.path().join("patched"), "patches/react-native.patch", "--- a/ReactCommon/x.cpp\n");
+    let (ios, android) = both(&plain);
+    let (ios2, android2) = both(&patched);
+    assert_ne!(ios.value, ios2.value);
+    assert_ne!(android.value, android2.value);
+    assert_eq!(lines(&ios2, "patch react-native ").len(), 1, "{:?}", ios2.inputs);
+    let root = work.path().to_string_lossy().into_owned();
+    assert!(!ios2.inputs.iter().any(|l| l.contains(&root) || l.contains("patches/")), "{:?}", ios2.inputs);
+
+    // The root's package.json counts too.
+    write(&work.path().join("plain"), "patches/rn.patch", "--- a/React/y.mm\n");
+    write(
+        &work.path().join("plain"),
+        "package.json",
+        r#"{"name":"monorepo","pnpm":{"patchedDependencies":{"react-native":"patches/rn.patch"}}}"#,
+    );
+    let (ios3, android3) = both(&plain);
+    assert_ne!(ios.value, ios3.value);
+    assert_ne!(android.value, android3.value);
+}
+
+#[test]
+fn workspace_root_is_not_looked_for_above_a_git_repository() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("outer/repo/app"));
+    let before = both(&app);
+    write(work.path(), "outer/pnpm-workspace.yaml", "patchedDependencies:\n  react-native: patches/rn.patch\n");
+    write(work.path(), "outer/patches/rn.patch", "--- a/React/y.mm\n");
+    std::fs::create_dir_all(work.path().join("outer/repo/.git")).unwrap();
+    assert_eq!(both(&app), before);
+    // Without the repository boundary the root above is used.
+    std::fs::remove_dir_all(work.path().join("outer/repo/.git")).unwrap();
+    assert_ne!(both(&app).0.value, before.0.value);
+}
+
+#[test]
+fn workspace_patch_path_out_of_the_workspace_root_is_an_error() {
+    let work = tempfile::tempdir().unwrap();
+    let app = workspace(&work.path().join("ws"), "patchedDependencies:\n  react-native: ../outside.patch\n");
+    write(work.path(), "outside.patch", "--- a/React/y.mm\n");
+    let error = fingerprint(&app, Platform::Ios, BYTECODE_VERSION).unwrap_err();
+    assert_eq!(error.code(), "fingerprint", "{error}");
+    assert!(error.to_string().contains("../outside.patch"), "{error}");
+    assert!(!error.to_string().contains(&*work.path().to_string_lossy()), "{error}");
+}
+
+#[test]
 fn patch_of_react_native_changes_both_fingerprints() {
     let work = tempfile::tempdir().unwrap();
     let app = app(&work.path().join("app"));

@@ -16,10 +16,12 @@
 //!   `ferrobase.nativeFiles.<platform>` (a listed directory: each file below it);
 //! - `app-package-config op-sqlite <sha256>` of the app's `package.json` key `op-sqlite` as canonical JSON
 //!   (op-sqlite's podspec and Gradle file read it), and, when it sets `tokenizers`, `app-c-source <path in
-//!   the app> <sha256>` for each file below the app's `c_sources/` (both builds compile them);
-//! - `patch <name> <sha256>` for each pnpm patch (`pnpm.patchedDependencies` of `package.json`,
-//!   `patchedDependencies` of `pnpm-workspace.yaml`) of `react-native` or of a package with native code
-//!   for the platform;
+//!   the app> <sha256>` for each file below the app's `c_sources/` (both builds compile them), except the
+//!   `c_sources/tokenizers.h` that op-sqlite generates from the tokenizer names;
+//! - `patch <name> <sha256>` for each pnpm patch of `react-native` or of a package with native code for
+//!   the platform: from `pnpm.patchedDependencies` of the app's `package.json` and `patchedDependencies` of
+//!   its `pnpm-workspace.yaml`, and from the same two files of the workspace root above the app (see
+//!   [`workspace_root`]); a patch path resolves against the directory of the file that lists it;
 //! - `native <name> <version> <hash>` for each package that React Native autolinks for the platform.
 //!
 //! No line holds an absolute path, a time or a fact of the machine.
@@ -128,7 +130,12 @@ pub fn fingerprint(app: &Path, platform: Platform, bytecode_version: u32) -> Res
                 ));
             }
             for (name, bytes) in app_tree(app, "c_sources", &dir)? {
-                inputs.insert(format!("app-c-source {name} {}", sha(&bytes)));
+                // op-sqlite's podspec writes this file on `pod install` (`generate_tokenizers_header_file`), from
+                // the tokenizer names alone, which the `op-sqlite` line already covers. Hashing it would make the
+                // value depend on whether `pod install` ran on this machine.
+                if name != "c_sources/tokenizers.h" {
+                    inputs.insert(format!("app-c-source {name} {}", sha(&bytes)));
+                }
             }
         }
     }
@@ -144,13 +151,29 @@ pub fn fingerprint(app: &Path, platform: Platform, bytecode_version: u32) -> Res
         packages.push(NativePackage { name, version, native_files });
     }
 
-    for (name, file) in patches(app, &package)? {
-        let path = relative_path(app, &file, "patchedDependencies")?;
+    for Patch { name, file, root } in patches(app, &package)? {
+        let path = relative_path(root.as_deref().unwrap_or(app), &file, "patchedDependencies")?;
         if !path.exists() {
             return Err(fail(format!("patchedDependencies lists {file} for {name}, which does not exist")));
         }
-        if name == "react-native" || packages.iter().any(|p| p.name == name) {
-            let (_, bytes) = read_app_file(app, &file, &path)?;
+        let wanted = name == "react-native" || packages.iter().any(|p| p.name == name);
+        let bytes = match &root {
+            // A patch that the workspace root above the app lists: the one read outside the app, and only
+            // inside that root.
+            Some(root) => {
+                let canonical = path.canonicalize().map_err(|error| fail(format!("cannot read the patch {file}: {error}")))?;
+                if !canonical.starts_with(root) {
+                    return Err(fail(format!(
+                        "patchedDependencies of the workspace root {} lists {file}, which is outside the workspace root",
+                        sources::path_from(app, root)
+                    )));
+                }
+                if wanted { Some(read(app, &canonical)?) } else { None }
+            }
+            None if wanted => Some(read_app_file(app, &file, &path)?.1),
+            None => None,
+        };
+        if let Some(bytes) = bytes {
             inputs.insert(format!("patch {name} {}", sha(&bytes)));
         }
     }
@@ -300,12 +323,12 @@ fn native_files(package: &serde_json::Value, platform: Platform) -> Result<Vec<S
     list.as_array().ok_or_else(wrong)?.iter().map(|item| item.as_str().map(String::from).ok_or_else(wrong)).collect()
 }
 
-/// `listed` as a path below the app, or an error when it is no relative path.
-fn relative_path(app: &Path, listed: &str, field: &str) -> Result<PathBuf, BuildError> {
+/// `listed` as a path below `base` (the app, or the workspace root), or an error when it is no relative path.
+fn relative_path(base: &Path, listed: &str, field: &str) -> Result<PathBuf, BuildError> {
     if listed.is_empty() || Path::new(listed).is_absolute() || listed.chars().any(char::is_control) {
         return Err(fail(format!("{field}: {listed:?} is not a path in the app")));
     }
-    Ok(app.join(listed))
+    Ok(base.join(listed))
 }
 
 /// The files of one listed native path (a file, or each file below a directory): the name in the input
@@ -331,27 +354,71 @@ fn listed_files(app: &Path, platform: Platform, listed: &str) -> Result<Vec<(Str
 
 /// The pnpm patches of the app: (patched package name, patch file as listed), from `pnpm.patchedDependencies`
 /// of `package.json` and `patchedDependencies` of `pnpm-workspace.yaml`.
-fn patches(app: &Path, package: &serde_json::Value) -> Result<Vec<(String, String)>, BuildError> {
-    let mut found = vec![];
-    if let Some(map) = package.get("pnpm").and_then(|pnpm| pnpm.get("patchedDependencies")) {
-        let wrong = || fail("package.json: pnpm.patchedDependencies must map package names to patch files");
-        for (key, file) in map.as_object().ok_or_else(wrong)? {
-            found.push((key.clone(), file.as_str().ok_or_else(wrong)?.to_string()));
-        }
+fn patches(app: &Path, package: &serde_json::Value) -> Result<Vec<Patch>, BuildError> {
+    let mut found: Vec<(String, String, Option<PathBuf>)> = vec![];
+    for (key, file) in package_patches(package)? {
+        found.push((key, file, None));
     }
     let workspace = app.join("pnpm-workspace.yaml");
     if entry_exists(app, &workspace)? {
         let (_, bytes) = read_app_file(app, "pnpm-workspace.yaml", &workspace)?;
         let text = String::from_utf8(bytes).map_err(|_| fail("pnpm-workspace.yaml is not UTF-8"))?;
-        found.extend(workspace_patches(&text)?);
+        found.extend(workspace_patches(&text)?.into_iter().map(|(key, file)| (key, file, None)));
+    } else if let Some(root) = workspace_root(app)? {
+        // Exactly these two files of the root are read; nothing else outside the app.
+        let yaml = root.join("pnpm-workspace.yaml");
+        let shown = sources::display(app, &yaml);
+        let text = String::from_utf8(read(app, &yaml)?).map_err(|_| fail(format!("{shown} is not UTF-8")))?;
+        found.extend(workspace_patches(&text)?.into_iter().map(|(key, file)| (key, file, Some(root.clone()))));
+        let manifest = root.join("package.json");
+        if entry_exists(app, &manifest)? {
+            for (key, file) in package_patches(&read_json(app, &manifest)?)? {
+                found.push((key, file, Some(root.clone())));
+            }
+        }
     }
     found
         .into_iter()
-        .map(|(key, file)| {
+        .map(|(key, file, root)| {
             let name = patched_name(&key).ok_or_else(|| fail(format!("patchedDependencies: {key:?} names no package")))?;
-            Ok((name.to_string(), file))
+            Ok(Patch { name: name.to_string(), file, root })
         })
         .collect()
+}
+
+/// One pnpm patch: the patched package's name, the patch file as listed, and the workspace root that
+/// lists it (`None`: the app lists it, and the path is in the app).
+struct Patch {
+    name: String,
+    file: String,
+    root: Option<PathBuf>,
+}
+
+/// The entries of `pnpm.patchedDependencies` of a `package.json`.
+fn package_patches(package: &serde_json::Value) -> Result<Vec<(String, String)>, BuildError> {
+    let Some(map) = package.get("pnpm").and_then(|pnpm| pnpm.get("patchedDependencies")) else { return Ok(vec![]) };
+    let wrong = || fail("package.json: pnpm.patchedDependencies must map package names to patch files");
+    map.as_object().ok_or_else(wrong)?.iter().map(|(key, file)| Ok((key.clone(), file.as_str().ok_or_else(wrong)?.to_string()))).collect()
+}
+
+/// The canonical pnpm workspace root above the app (canonical) whose `pnpm-workspace.yaml` holds the
+/// workspace's `patchedDependencies`: the nearest parent directory with a `pnpm-workspace.yaml`. The search
+/// stops at the file system root, and at the first directory that holds `.git` (the top of the app's
+/// repository; that directory itself is still checked). `None` when there is none, or when the app is its
+/// own root.
+fn workspace_root(app: &Path) -> Result<Option<PathBuf>, BuildError> {
+    if entry_exists(app, &app.join(".git"))? {
+        return Ok(None);
+    }
+    for dir in app.ancestors().skip(1) {
+        if entry_exists(app, &dir.join("pnpm-workspace.yaml"))? {
+            return Ok(Some(dir.to_path_buf()));
+        }
+        if entry_exists(app, &dir.join(".git"))? {
+            return Ok(None);
+        }
+    }
+    Ok(None)
 }
 
 /// The package name of a `patchedDependencies` key: `name`, `name@version`, `@scope/name@version`.
