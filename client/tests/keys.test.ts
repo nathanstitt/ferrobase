@@ -608,6 +608,23 @@ describe('key subscriptions on a fake socket', () => {
         expect(caller.seen.errors).toEqual([])
     })
 
+    it('a keys frame that the send queue finds too large inside a write of the app reaches onKeysError after the write returns', async () => {
+        const { connection, socket, reports } = openFake({ limits: { ...LIMITS, rateBurst: 3, maxFrameBytes: 600 } })
+        const caller = await answered(connection, socket(0), ['x'])
+        // The bucket is empty now: the next keys frame waits in the send queue.
+        const names = Array.from({ length: 30 }, (_, index) => `k${index}`)
+        caller.need(names)
+        await tick()
+        expect(sent(socket(0)).filter((frame) => frame.t === 'keys')).toEqual([])
+        // A token comes back with the clock (no timer runs), and the app's write sends the queue: the keys frame is
+        // prepared inside the write, and it is too large.
+        vi.setSystemTime(Date.now() + 10_000)
+        void connection.write([{ op: 'insert', collection: 'notes/notes', row: { id: testId('n1'), title: 'x' } }]).catch(() => undefined)
+        expect([caller.seen.keysErrors, caller.seen.errors, reports]).toEqual([[], [], []])
+        await tick()
+        expect(caller.seen.keysErrors.map((error) => error.code)).toEqual(['frame_too_large'])
+    })
+
     describe('the items of the review of Task 8', () => {
         it('M1: a value that is not a ULID never goes in a frame: onKeysError gets it at the end of the tick with a local invalid_keys; the other values go', async () => {
             const { connection, socket, reports } = openFake()

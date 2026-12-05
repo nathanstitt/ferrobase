@@ -105,10 +105,23 @@ describe('ferrobaseCollection', () => {
         const all = createLiveQueryCollection((q) => q.from({ note: notes }).orderBy(({ note }) => note.id))
         const first = createLiveQueryCollection((q) => q.from({ note: notes }).orderBy(({ note }) => note.title).limit(2))
         await Promise.all([all.preload(), first.preload()])
-        await waitFor(() => all.toArray.length === 6 && first.toArray.length === 2 && !notes.isLoadingSubset, 'the notes')
+        expect([all.toArray.length, first.toArray.length]).toEqual([6, 2])
         real.close()
+        // The loads that TanStack DB starts from now on: the window of `first` loads more when rows of `all` leave.
+        const late: Promise<unknown>[] = []
+        const load = notes._sync.loadSubset.bind(notes._sync)
+        notes._sync.loadSubset = (options) => {
+            const result = load(options)
+            if (result instanceof Promise) {
+                late.push(result.then(() => 'loaded', (error: unknown) => error))
+            }
+            return result
+        }
         await all.cleanup()
-        await waitFor(() => notes.size === 2, 'the rows of the first two only')
+        expect(late.length).toBeGreaterThan(0)
+        const outcomes = await Promise.all(late)
+        expect(outcomes.map((outcome) => (outcome instanceof FerrobaseError ? outcome.code : outcome))).toEqual(late.map(() => 'offline'))
+        expect(notes.size).toBe(2)
         expect(errors.map((error) => [error.code, error.message])).toEqual([])
     })
 

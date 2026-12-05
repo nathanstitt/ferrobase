@@ -815,6 +815,10 @@ export function connect(options: ConnectOptions): Connection {
     // Reports a problem that has no caller to throw to. It never throws: a failing reporter falls
     // back to the default one, and a failing default does nothing more.
     function report(error: FerrobaseError) {
+        if (callDepth > 0) {
+            later(() => report(error))
+            return
+        }
         try {
             if (options.onProtocolError) {
                 options.onProtocolError(error)
@@ -954,13 +958,44 @@ export function connect(options: ConnectOptions): Connection {
         }
     }
 
-    // A failure that is known when the caller starts a subscription or an aggregate: its handler runs in a microtask,
-    // after the call returns, and not at all when the caller ends it first. A handler never runs inside the caller's
-    // own call: the caller can be in a store write (TanStack DB starts a load while the collection writes), and a
-    // handler that writes to the store there would write inside that write. Returns the end function of the call.
+    // RULE: the connection never calls a handler (or `onProtocolError`) inside a call that the app or a collection
+    // made into it (`subscribe`, `subscribeKeys` with its `change` and `end`, `aggregate`, `write`, and the end
+    // functions that they return). The caller can be in a store write (TanStack DB starts and ends loads while a
+    // collection writes), and a handler that writes to the store there would write inside that write. Each such call
+    // runs in `entered`; a handler or a report inside it waits in `deferred` and runs in a microtask after the call, in
+    // order. Only `onSent` of a key subscription runs at once (see its doc comment).
+    let callDepth = 0
+    const deferred: (() => void)[] = []
+
+    function runDeferred() {
+        for (let call = deferred.shift(); call !== undefined; call = deferred.shift()) {
+            call()
+        }
+    }
+
+    function later(call: () => void) {
+        deferred.push(call)
+        if (deferred.length === 1) {
+            queueMicrotask(runDeferred)
+        }
+    }
+
+    function entered<A extends unknown[], R>(call: (...args: A) => R): (...args: A) => R {
+        return (...args) => {
+            callDepth += 1
+            try {
+                return call(...args)
+            } finally {
+                callDepth -= 1
+            }
+        }
+    }
+
+    // A failure that is known when the caller starts a subscription or an aggregate: its handler runs after the call
+    // returns (see the rule above), and not at all when the caller ends it first. Returns the end function of the call.
     function failLater(onError: ((error: FerrobaseError) => void) | undefined, failure: FerrobaseError): () => void {
         let ended = false
-        queueMicrotask(() => {
+        later(() => {
             if (!ended && onError) {
                 callHandler(() => onError(failure))
             }
@@ -971,8 +1006,13 @@ export function connect(options: ConnectOptions): Connection {
     }
 
     // A handler is the caller's code: its failure must not stop the message loop or the bookkeeping.
-    // Returns false when it threw.
-    function callHandler(call: () => void): boolean {
+    // Returns false when it threw. Inside a call of the caller it runs later (see the rule above) and returns true,
+    // unless `now`.
+    function callHandler(call: () => void, now = false): boolean {
+        if (callDepth > 0 && !now) {
+            later(() => callHandler(call))
+            return true
+        }
         try {
             call()
             return true
@@ -1498,7 +1538,7 @@ export function connect(options: ConnectOptions): Connection {
                 closeListeners.delete(listener)
             }
         },
-        subscribe(collection, query, handlers) {
+        subscribe: entered((collection, query, handlers) => {
             // Closed for good (by the server's refusal, or by the app): no socket will ever carry it. It fails at
             // once (after the call returns, see `failLater`), as a write does, so that a load does not wait for ever.
             const written = writeWhere(query.where)
@@ -1512,7 +1552,7 @@ export function connect(options: ConnectOptions): Connection {
             if (isReady) {
                 sendSub(sub)
             }
-            return () => {
+            return entered(() => {
                 if (!subs.delete(key)) {
                     return
                 }
@@ -1527,19 +1567,20 @@ export function connect(options: ConnectOptions): Connection {
                     }
                     sub.wireId = null
                 }
-            }
-        },
+            })
+        }),
 
-        subscribeKeys(collection, query, handlers) {
+        subscribeKeys: entered((collection, query, handlers) => {
             const failure = permanentFailure ?? (stopped ? new FerrobaseError('offline', 'The connection is closed') : null)
             if (failure) {
                 const end = failLater((error) => handlers.onError(error), failure)
                 return { change: () => {}, end }
             }
-            return keys.subscribe(collection, query, handlers)
-        },
+            const made = keys.subscribe(collection, query, handlers)
+            return { change: entered(made.change), end: entered(made.end) }
+        }),
 
-        aggregate(collection, query, handlers) {
+        aggregate: entered((collection, query, handlers) => {
             // Closed for good (by the server's refusal, or by the app): no socket will ever carry it. It fails at
             // once (after the call returns, see `failLater`), as a write does, so that a load does not wait for ever.
             const written = writeWhere(query.where)
@@ -1553,7 +1594,7 @@ export function connect(options: ConnectOptions): Connection {
             if (isReady) {
                 sendAgg(agg)
             }
-            return () => {
+            return entered(() => {
                 if (!aggs.delete(key)) {
                     return
                 }
@@ -1568,10 +1609,10 @@ export function connect(options: ConnectOptions): Connection {
                         send({ t: 'unsub', id: wireId })
                     }
                 }
-            }
-        },
+            })
+        }),
 
-        write(ops, options) {
+        write: entered((ops, options) => {
             if (ops.length === 0) {
                 return Promise.resolve()
             }
@@ -1620,7 +1661,7 @@ export function connect(options: ConnectOptions): Connection {
                     sendWrite(wireId, write)
                 }
             })
-        },
+        }),
 
         status() {
             return state

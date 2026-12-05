@@ -777,7 +777,7 @@ describe('ferrobaseAggregate store writes', () => {
         expect(calls).toEqual(['begin', 'commit', 'reportError'])
     })
 
-    it('a refresh on a connection that is closed for good is reported once, not twice', () => {
+    it('a refresh on a connection that is closed for good is reported once, not twice', async () => {
         const reports: unknown[] = []
         let handlers: Parameters<Connection['aggregate']>[2] | undefined
         let calls = 0
@@ -785,8 +785,9 @@ describe('ferrobaseAggregate store writes', () => {
             aggregate: (_collection: string, _query: unknown, given: Parameters<Connection['aggregate']>[2]) => {
                 calls += 1
                 handlers = given
-                // The refresh: the connection is closed for good and fails the new aggregate at once.
-                if (calls > 1) given.onError?.(new FerrobaseError('offline', 'The connection is closed'))
+                // The refresh: the connection is closed for good and fails the new aggregate at once, after the call
+                // returns (as the real connection does: it never calls a handler inside a call of the caller).
+                if (calls > 1) queueMicrotask(() => given.onError?.(new FerrobaseError('offline', 'The connection is closed')))
                 return () => {}
             },
         } as unknown as Connection
@@ -814,9 +815,12 @@ describe('ferrobaseAggregate store writes', () => {
         } catch (error) {
             reports.push(error)
         }
+        await Promise.resolve()
         expect(calls).toBe(2)
+        // The store's refusal is the one report (the connection reports what the handler threw); the refused refresh
+        // only ends the aggregate.
         expect(reports).toHaveLength(1)
-        expect(reports[0]).toMatchObject({ code: 'offline' })
+        expect(reports[0]).toMatchObject({ message: 'store refused' })
     })
 
     it('cleanup ends the aggregate once', () => {

@@ -66,6 +66,10 @@ export interface KeyHandlers {
     /**
      * A `sub` or `keys` frame that adds `values` was written to the socket with the number `n`. The numbers of one
      * key subscription rise. The caller calls `ledger.sent(values, n)` here.
+     *
+     * The one handler that runs at once, also inside a call of the caller into the connection (`change`, `subscribe`,
+     * `write`, ...): the number must be in the ledger before any answer of the frame can come, and an answer comes only
+     * in a later task. It must only record the number: it must not write to a store or call into the connection.
      */
     onSent(values: string[], n: number): void
     /**
@@ -245,7 +249,11 @@ export interface KeyContext {
     /** Settles the carried writes when no answer is awaited. */
     settleCarriedWrites(): void
     /** Runs a handler of the caller; false when it threw (the failure is reported). */
-    callHandler(call: () => void): boolean
+    /**
+     * Calls a handler of the caller; a handler that throws is reported. Inside a call of the caller into the connection
+     * the handler runs later (see `callHandler` in connection.ts), unless `now`: only `onSent` runs at once.
+     */
+    callHandler(call: () => void, now?: boolean): boolean
     /** Reports an error to the app. */
     report(error: FerrobaseError): void
     /** True when the frame is larger than the server takes. */
@@ -519,7 +527,7 @@ export function createKeySubscriptions(context: KeyContext): KeySubscriptions {
         part.subN = n
         part.subAdded = values
         context.unanswered.set(wireId, { keyPart: part })
-        context.callHandler(() => owner.handlers.onSent(values, n))
+        context.callHandler(() => owner.handlers.onSent(values, n), true)
         return text
     }
 
@@ -627,7 +635,7 @@ export function createKeySubscriptions(context: KeyContext): KeySubscriptions {
         }
         context.unanswered.set(`${wireId}#${n}`, { keyFrame: frame, part })
         if (added.length > 0) {
-            context.callHandler(() => owner.handlers.onSent(added, n))
+            context.callHandler(() => owner.handlers.onSent(added, n), true)
         }
         if ([...part.removes.values()].includes('send')) {
             scheduleKeyFlush(owner, part)

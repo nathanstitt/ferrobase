@@ -236,15 +236,10 @@ export function ferrobaseAggregate<
                 // A fresh snapshot was asked for after a handler failure; cleared when a snapshot applies.
                 let refreshing = false
                 const query = { where, groupBy, measures }
-                // Set by `onError`: the aggregate on the connection ended. A connection that is closed for good calls
-                // `onError` inside `connection.aggregate`, before `start` gets its handle.
-                let ended = false
-                // Starts the aggregate; false when the connection ended it at once (its `onError` reported why).
-                function start(): boolean {
-                    ended = false
-                    const handle = connection.aggregate(address, query, handlers)
-                    end = ended ? null : handle
-                    return !ended
+                // The connection calls `onError` only after `connection.aggregate` returns (never inside a call of the
+                // caller), so `start` always gets its handle first.
+                function start() {
+                    end = connection.aggregate(address, query, handlers)
                 }
                 function stop() {
                     const ending = end
@@ -267,12 +262,7 @@ export function ferrobaseAggregate<
                         return
                     }
                     refreshing = true
-                    if (!start()) {
-                        // The refresh was refused at once (a connection closed for good): its `onError` reported that
-                        // error, and the aggregate is over. One report is enough.
-                        failed = true
-                        return
-                    }
+                    start()
                     throw cause
                 }
 
@@ -320,8 +310,14 @@ export function ferrobaseAggregate<
                         }
                     },
                     onError: (error: FerrobaseError) => {
-                        ended = true
                         end = null
+                        if (refreshing) {
+                            // The refresh after a failure was refused (for example, the connection is closed for
+                            // good): the aggregate is over. The failure that started the refresh was reported already
+                            // (the connection reports what the handler threw); one report is enough.
+                            failed = true
+                            return
+                        }
                         if (isReady) {
                             // The server ended the aggregate after its snapshot: nothing updates the groups any more.
                             // They stay (labelled stale numbers are better than none), and the collection's health

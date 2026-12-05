@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, type MockInstance, vi } from 'vitest'
-import { type AggregateGroup, type Connection, connect, type ExpandedNode, FerrobaseError, RATE_RETRY_MS, RECONNECT_DELAYS_MS, type Row } from '../src/index.ts'
+import { type AggregateGroup, type Connection, connect, type ExpandedNode, type Expr, FerrobaseError, RATE_RETRY_MS, RECONNECT_DELAYS_MS, type Row } from '../src/index.ts'
 import { type FakeSocket, fakeSockets, LIMITS, ready } from './fake-socket.ts'
 import { note, testId, waitFor } from './helpers.ts'
 import { Gate } from './sockets.ts'
@@ -1102,14 +1102,37 @@ describe('aggregate on a fake socket', () => {
         expect(waiting.socket(0).frames().map((item) => item.t)).toEqual(['hello'])
     })
 
-    it('an aggregate that is too large for the server fails with frame_too_large and is not sent', () => {
+    it('an aggregate that is too large for the server fails with frame_too_large after the call returns, and is not sent', async () => {
         const { connection, socket } = openFake()
         const { handlers, seen } = record()
         socket(0).fireOpen()
         socket(0).receive(ready(0, SESSION, false, { ...LIMITS, maxFrameBytes: 100 }))
         connection.aggregate('notes/notes', { where: null, groupBy: [], measures: [{ fn: 'count', as: 'x'.repeat(200) }] }, handlers)
+        // Not inside the call: the caller can be in a store write.
+        expect(seen.errors).toEqual([])
+        await Promise.resolve()
         expect(seen.errors.map((error) => error.code)).toEqual(['frame_too_large'])
         expect(aggs(socket(0))).toEqual([])
+    })
+
+    it('a subscription that is too large for the server fails with frame_too_large after the call returns, once, and is not sent', async () => {
+        const { connection, socket } = openFake()
+        socket(0).fireOpen()
+        socket(0).receive(ready(0, SESSION, false, { ...LIMITS, maxFrameBytes: 300 }))
+        const errors: string[] = []
+        const where: Expr = { in: [{ field: 'id' }, Array.from({ length: 30 }, (_, index) => ({ value: testId(`n${index}`) }))] }
+        connection.subscribe('notes/notes', { where }, {
+            onSnapshot: () => {},
+            onDelta: () => {},
+            onInsert: () => {},
+            onUpdate: () => {},
+            onDelete: () => {},
+            onError: (error) => errors.push(error.code),
+        })
+        expect(errors).toEqual([])
+        await Promise.resolve()
+        expect(errors).toEqual(['frame_too_large'])
+        expect(socket(0).frames().filter((frame) => frame.t === 'sub')).toEqual([])
     })
 
     it('a close 1009 ends the first agg that the server did not answer with frame_too_large', () => {
