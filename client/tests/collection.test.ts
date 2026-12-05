@@ -1003,6 +1003,13 @@ describe('ordered loads on a fake socket', () => {
         const load = (load: LoadSubsetOptions) => {
             const outcome = loadSubset(load)
             if (outcome === true) throw new Error('loadSubset returned true')
+            // As TanStack DB's core does (`trackLoadPromise`): it observes every load that `loadSubset` returns, so
+            // that a load which the test does not wait for (the close of the connection rejects it with `offline`)
+            // is not an unhandled rejection. A test that waits for the load still gets its outcome.
+            outcome.then(
+                () => undefined,
+                () => undefined
+            )
             return outcome
         }
         return { socket, load, unload: unloadSubset, subs, unsubs, receipts, written }
