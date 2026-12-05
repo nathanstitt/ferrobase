@@ -170,8 +170,9 @@ describe('key subscriptions on the real server', () => {
         caller.need(['v9999'])
         await tick()
         const error = await releaseThrough(gate, isType('error'))
-        expect([error.code, error.n]).toEqual(['invalid_keys', 22])
-        expect(caller.seen.keysErrors.at(-1)).toEqual({ code: 'invalid_keys', values: ids('v9999') })
+        // The server names the limit of the set (2b spec section 8), and the client keeps it on the error.
+        expect([error.code, error.n, error.limit]).toEqual(['invalid_keys', 22, 'set'])
+        expect(caller.seen.keysErrors.at(-1)).toEqual({ code: 'invalid_keys', limit: 'set', values: ids('v9999') })
         expect(caller.seen.rows.map((frame) => frame.n)).toEqual([1, ...Array.from({ length: 20 }, (_, index) => index + 2)])
         expect(caller.seen.errors).toEqual([])
         caller.release(['v0'])
