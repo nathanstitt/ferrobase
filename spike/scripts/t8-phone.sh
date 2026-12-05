@@ -1,13 +1,19 @@
 #!/bin/bash
-# t8-phone.sh <ios|android> [part] — Task 8 of spike 2: the update flow of Tasks 5 and 6 on a REAL phone, against an
-# HTTPS update server on this Mac's LAN address with the dev CA (scripts/t8-dev-tls.sh), and the app's start time.
+# t8-phone.sh <ios|android> [--tls] [part] — Task 8 of spike 2: the update flow of Tasks 5 and 6 on a REAL phone,
+# against update servers on this Mac's LAN address, and the app's start time.
+#
+# Transport (decision of 2026-12-05: development uses plain HTTP on the local network, as Expo does with Metro):
+#   (default)  http://<LAN address>:port. No certificate, no CA step on the phone. iOS: ATS permits it because the
+#              binary has NSAllowsLocalNetworking and the destination is an IP address. Android: the development
+#              APK (fixture-phone.apk) permits clear text in its network security config.
+#   --tls      https://<LAN address>:port with the dev CA (scripts/t8-dev-tls.sh): the phone must trust the CA.
 #
 # Parts (default: all, in this order; a comma list such as install,prime,updates runs those, in this order):
 #   preflight  tools, binary, fingerprint, certificate, exactly one connected and unlocked device
-#   trust      put the dev CA on the device (a person taps; see spike/answers2/Q7-phone-checklist.md)
+#   trust      --tls only: put the dev CA on the device (a person taps; see spike/answers2/Q7-phone-checklist.md)
 #   install    clean install of the phone binary
 #   prime      first start with the deep link: iOS asks for local-network access (a person taps Allow); proves that
-#              the app's fetch reaches the HTTPS server (426 from an empty server)
+#              the app's fetch reaches the server (426 from an empty server)
 #   updates    Task 5: 1 A, 2 B newer, 3 roll back to A, 4 server 2 with older C, 5 back to A with no download,
 #              6 same (check none), 7 server 1 down
 #   refusal    Task 6: the server has no bundle for (99, fingerprint): 426, "Update the app", A keeps running
@@ -15,28 +21,37 @@
 #
 # Environment:
 #   TARGET=device (default) | sim  — sim: the dry run on the iOS simulator / Android emulator (no pauses)
-#   APP_BIN   the binary (default: reference/bin/Fixture-phone.app, fixture-phone.apk; sim: Fixture-phone-sim.app)
+#   APP_BIN   the binary (default: reference/bin/Fixture-phone.app; Android fixture-phone.apk, with --tls
+#             fixture-phone-tls.apk; sim: Fixture-phone-sim.app)
+#   PORT1 PORT2 PORT_CA  the ports of server 1, server 2 and the page (default 4443 4444 8080)
 #   IP        the Mac's LAN address for the phone (default: the address of the default-route interface)
 #   WAIT      seconds that each step lets the app run (default 20 on a device, 14 on sim)
 #   LOGMODE   iOS only: syslog (default on a device: idevicesyslog) | file (Documents/spike-log.txt of the app)
-#   OUT       output directory (default /tmp/spike2-t8-<platform>-<target>)
+#   OUT       output directory (default /tmp/spike2-t8-<platform>-<target>, with --tls ...-<target>-tls)
 # Asserts every step from the app's log AND the server's request log; exits non-zero when one assertion fails.
 # Must run outside the agent sandbox.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-P="${1:?usage: t8-phone.sh <ios|android> [part]}"; PART="${2:-all}"
+P="${1:?usage: t8-phone.sh <ios|android> [--tls] [part]}"; shift
+TRANSPORT=http
+if [ "${1:-}" = --tls ]; then TRANSPORT=tls; shift; fi
+PART="${1:-all}"
+case "$P" in ios|android) ;; *) echo "usage: t8-phone.sh <ios|android> [--tls] [part]" >&2; exit 2 ;; esac
 TARGET="${TARGET:-device}"
-OUT="${OUT:-/tmp/spike2-t8-$P-$TARGET}"
+if [ "$TRANSPORT" = tls ]; then OUT="${OUT:-/tmp/spike2-t8-$P-$TARGET-tls}"; SCHEME=https; PROTO=HTTPS
+else OUT="${OUT:-/tmp/spike2-t8-$P-$TARGET}"; SCHEME=http; PROTO=HTTP; fi
 APP=org.ferrobase.spike.fixture
 SIM_U=0093DC8B-A6DC-4CCF-90E3-DB6FDB777FEB
 export JAVA_HOME="${JAVA_HOME:-/Library/Java/JavaVirtualMachines/zulu-17.jdk/Contents/Home}"
-PORT1=4443; PORT2=4444; PORT_CA=8080
+PORT1="${PORT1:-4443}"; PORT2="${PORT2:-4444}"; PORT_CA="${PORT_CA:-8080}"
 if [ "$TARGET" = sim ]; then WAIT="${WAIT:-14}"; else WAIT="${WAIT:-20}"; fi
 if [ "$P" = ios ]; then
     if [ "$TARGET" = sim ]; then APP_BIN="${APP_BIN:-$ROOT/reference/bin/Fixture-phone-sim.app}"; LOGMODE="${LOGMODE:-sim}"
     else APP_BIN="${APP_BIN:-$ROOT/reference/bin/Fixture-phone.app}"; LOGMODE="${LOGMODE:-syslog}"; fi
 else
-    APP_BIN="${APP_BIN:-$ROOT/reference/bin/fixture-phone.apk}"; LOGMODE=logcat
+    if [ "$TRANSPORT" = tls ]; then APP_BIN="${APP_BIN:-$ROOT/reference/bin/fixture-phone-tls.apk}"
+    else APP_BIN="${APP_BIN:-$ROOT/reference/bin/fixture-phone.apk}"; fi
+    LOGMODE=logcat
 fi
 mkdir -p "$OUT"
 FAILS=0
@@ -59,35 +74,62 @@ fi
 [ -n "$IP" ] || die "no LAN address (set IP=...)"
 HOSTNAME_LOCAL="$(scutil --get LocalHostName).local"
 TLS="$ROOT/dev-tls"
-RV=$("$ROOT/target/release/fingerprint" --app "$ROOT/fixture" --bytecode-version 99 \
-    --native-file "$ROOT/scripts/t8-native/network_security_config.xml" 2>/dev/null)
-S1="https://$IP:$PORT1"; S2="https://$IP:$PORT2"
+# the binary's fingerprint (see t8-native-config.sh): the iOS binary was built with the tls Android file; the
+# Android APK of each transport with its own file
+NSC="$ROOT/scripts/t8-native/network_security_config.xml"
+[ "$P" = android ] && [ "$TRANSPORT" = http ] && NSC="$ROOT/scripts/t8-native/network_security_config-dev.xml"
+RV=$("$ROOT/target/release/fingerprint" --app "$ROOT/fixture" --bytecode-version 99 --native-file "$NSC" 2>/dev/null)
+S1="$SCHEME://$IP:$PORT1"; S2="$SCHEME://$IP:$PORT2"
 
 servers_pids=""
 stop_servers() { for p in $servers_pids; do kill "$p" 2>/dev/null; done; servers_pids=""; }
 LOGPID=""
-cleanup() { stop_servers; [ -n "$LOGPID" ] && kill "$LOGPID" 2>/dev/null; }
+cleanup() {
+    stop_servers
+    if [ -n "$LOGPID" ]; then
+        kill "$LOGPID" 2> /dev/null
+        for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$LOGPID" 2> /dev/null || break; sleep 0.2; done
+        kill -9 "$LOGPID" 2> /dev/null
+        LOGPID=""
+    fi
+}
 trap cleanup EXIT
+# a background job of a script ignores SIGINT: Ctrl-C must end the script so that the EXIT trap stops the capture
+trap 'exit 130' INT TERM
 start_srv() { # start_srv <root> <port> <log>
-    python3 -I "$ROOT/scripts/update-server.py" --root "$1" --port "$2" --log "$3" --host "$IP" \
-        --tls-cert "$TLS/server.pem" --tls-key "$TLS/server.key" 2>> "$OUT/servers.err" &
+    if [ "$TRANSPORT" = tls ]; then
+        python3 -I "$ROOT/scripts/update-server.py" --root "$1" --port "$2" --log "$3" --host "$IP" \
+            --tls-cert "$TLS/server.pem" --tls-key "$TLS/server.key" 2>> "$OUT/servers.err" &
+    else
+        python3 -I "$ROOT/scripts/update-server.py" --root "$1" --port "$2" --log "$3" --host "$IP" 2>> "$OUT/servers.err" &
+    fi
     servers_pids="$servers_pids $!"
     eval "SRVPID_$2=$!"
     for _ in 1 2 3 4 5 6 7 8 9 10; do
-        curl -s -o /dev/null --cacert "$TLS/ca.pem" "https://$IP:$2/" && return 0
+        if [ "$TRANSPORT" = tls ]; then curl -s -o /dev/null --cacert "$TLS/ca.pem" "https://$IP:$2/" && return 0
+        else curl -s -o /dev/null "http://$IP:$2/" && return 0; fi
         sleep 0.3
     done
-    die "the HTTPS server on $IP:$2 does not answer (see $OUT/servers.err)"
+    die "the $PROTO server on $IP:$2 does not answer (see $OUT/servers.err)"
 }
-start_ca_page() { # plain HTTP: the CA file and a page with the deep links, for the phone's browser
-    mkdir -p "$TLS/public"
-    cat > "$TLS/public/index.html" <<EOF
+PAGE="$TLS/public"
+[ "$TRANSPORT" = http ] && PAGE="$OUT/page"
+start_ca_page() { # plain HTTP: a page with the deep links (with --tls also the CA file), for the phone's browser
+    mkdir -p "$PAGE"
+    if [ "$TRANSPORT" = tls ]; then
+        CA_LINK='<p><a href="ferrobase-dev-ca.cer">1. The dev CA (ferrobase-dev-ca.cer)</a></p>'
+        TEST_TEXT="4. Test the HTTPS server in the browser (must open with no warning once the CA is trusted):"
+    else
+        CA_LINK='<p>1. Plain HTTP: no CA is needed.</p>'
+        TEST_TEXT="4. Test that the phone reaches the update server (a short JSON text or update-app):"
+    fi
+    cat > "$PAGE/index.html" <<EOF
 <!doctype html><meta name="viewport" content="width=device-width"><title>Ferrobase spike</title>
 <h1>Ferrobase spike: phone set-up</h1>
-<p><a href="ferrobase-dev-ca.cer">1. The dev CA (ferrobase-dev-ca.cer)</a></p>
+$CA_LINK
 <p>2. Open the app with server 1: <a href="fixture:///?server=$S1">fixture:///?server=$S1</a></p>
 <p>3. Open the app with server 2: <a href="fixture:///?server=$S2">fixture:///?server=$S2</a></p>
-<p>4. Test the HTTPS server in the browser (must open with no warning once the CA is trusted):
+<p>$TEST_TEXT
 <a href="$S1/hbc-99/$P/$RV/manifest.json">$S1/hbc-99/$P/$RV/manifest.json</a></p>
 EOF
     # .cer as application/x-x509-ca-cert: iOS Safari then offers to install it as a profile
@@ -97,7 +139,7 @@ H = http.server.SimpleHTTPRequestHandler
 H.extensions_map[".cer"] = "application/x-x509-ca-cert"
 H.extensions_map[".pem"] = "application/x-pem-file"
 http.server.ThreadingHTTPServer((sys.argv[1], int(sys.argv[2])), functools.partial(H, directory=sys.argv[3])).serve_forever()
-' "$IP" "$PORT_CA" "$TLS/public" > "$OUT/ca-page.log" 2>&1 &
+' "$IP" "$PORT_CA" "$PAGE" > "$OUT/ca-page.log" 2>&1 &
     servers_pids="$servers_pids $!"
     sleep 0.5
 }
@@ -136,7 +178,12 @@ DEVLOG="$OUT/device-syslog.txt"
 start_device_log() { # iOS device: the system log over USB, the whole session
     [ "$P" = ios ] && [ "$TARGET" = device ] && [ "$LOGMODE" = syslog ] || return 0
     : > "$DEVLOG"
-    idevicesyslog -u "$DEV" --no-colors -p Fixture >> "$DEVLOG" 2> "$OUT/idevicesyslog.err" &
+    # NOT `idevicesyslog -p Fixture`: when a process of that name runs at the start (the app of a previous run),
+    # idevicesyslog 1.4.0 resolves the name to that one pid and asks the device for that pid only, so every later
+    # start of the app (a new pid) is lost (Q7, 2026-12-05). `--syslog-relay -p` has no sub-second times, which the
+    # start time needs. So: the whole log, the app's lines kept by grep, line by line (no buffer between them).
+    idevicesyslog -u "$DEV" --no-colors -K 2> "$OUT/idevicesyslog.err" \
+        > >(grep --line-buffered -F ' Fixture(' >> "$DEVLOG") &
     LOGPID=$!
 }
 install_clean() {
@@ -153,7 +200,7 @@ ios_pids() { # the pids of the app on the iPhone
     python3 -I -c '
 import json, sys
 for p in json.load(open(sys.argv[1]))["result"]["runningProcesses"]:
-    if "/Fixture.app/Fixture" in p.get("executable", ""):
+    if p.get("executable", "").endswith(".app/Fixture"):  # the bundle keeps its file name: Fixture-phone.app
         print(p["processIdentifier"])' "$OUT/procs.json" 2>/dev/null
 }
 stop_app() {
@@ -244,16 +291,18 @@ serve1() { ln -sfn "$OUT/pub-$1/hbc-99" "$OUT/srv1/hbc-99"; }
 
 # ---------- parts ----------
 if true; then # preflight: always
-    say "t8-phone $P target=$TARGET part=$PART $(date -u +%Y-%m-%dT%H:%M:%SZ) IP=$IP fingerprint=$RV binary=$APP_BIN"
+    say "t8-phone $P target=$TARGET transport=$TRANSPORT part=$PART $(date -u +%Y-%m-%dT%H:%M:%SZ) IP=$IP fingerprint=$RV binary=$APP_BIN"
     [ -n "$RV" ] || die "no fingerprint (cargo build --release -p fingerprint)"
     [ -e "$APP_BIN" ] || die "no binary $APP_BIN"
     if [ "$P" = ios ]; then EMB=$(cat "$APP_BIN/one-updates-embedded.json")
     else EMB=$(unzip -p "$APP_BIN" assets/one-updates-embedded.json); fi
     echo "$EMB" | grep -q "\"runtimeVersion\":\"$RV\"" || die "the binary's runtimeVersion is not the fingerprint $RV: $EMB"
-    [ -f "$TLS/ca.pem" ] || die "no dev CA: run scripts/t8-dev-tls.sh"
-    if ! grep -qx "$IP" "$TLS/server.sans" 2>/dev/null; then
-        echo "   the server certificate does not name $IP: a new one is made (the CA stays)"
-        "$ROOT/scripts/t8-dev-tls.sh" > /dev/null || die "t8-dev-tls.sh failed"
+    if [ "$TRANSPORT" = tls ]; then
+        [ -f "$TLS/ca.pem" ] || die "no dev CA: run scripts/t8-dev-tls.sh"
+        if ! grep -qx "$IP" "$TLS/server.sans" 2>/dev/null; then
+            echo "   the server certificate does not name $IP: a new one is made (the CA stays)"
+            "$ROOT/scripts/t8-dev-tls.sh" > /dev/null || die "t8-dev-tls.sh failed"
+        fi
     fi
     for port in $PORT1 $PORT2 $PORT_CA; do
         if nc -z "$IP" "$port" 2> /dev/null; then die "port $port on $IP is in use"; fi
@@ -284,9 +333,11 @@ serve1 none; ln -sfn "$OUT/pub-C/hbc-99" "$OUT/srv2/hbc-99"
 start_srv "$OUT/srv1" $PORT1 "$OUT/srv1.log"
 start_srv "$OUT/srv2" $PORT2 "$OUT/srv2.log"
 start_ca_page
-say "servers: $S1 (server 1), $S2 (server 2), CA page http://$IP:$PORT_CA/"
+say "servers: $S1 (server 1), $S2 (server 2), page http://$IP:$PORT_CA/"
 
-if want trust; then
+if want trust && [ "$TRANSPORT" = http ]; then
+    echo "   trust: nothing to do (plain HTTP, no certificate)"
+elif want trust; then
     NAME=trust
     case "$P-$TARGET" in
         ios-sim) xcrun simctl keychain "$DEV" add-root-cert "$TLS/ca.pem" && echo "  ok   trust: CA added to the simulator's keychain" ;;
@@ -309,16 +360,28 @@ if want prime; then
         pause "iPhone: the app asks 'Fixture would like to find and connect to devices on your local network'. Tap Allow."
     fi
     step prime "fixture:///?server=$S1"
+    if ! grep -q "start label=" "$RD/$NAME.app.log"; then
+        # without the app's log every later assertion fails for the wrong reason: stop here
+        echo "  FAIL prime: the app's log has no start marker (log mode $LOGMODE)" | tee -a "$OUT/result.txt"
+        case "$LOGMODE" in
+            syslog) echo "   idevicesyslog gave $(wc -l < "$DEVLOG" | tr -d ' ') app line(s) ($(head -c 300 "$OUT/idevicesyslog.err"))." ;;
+        esac
+        die "the app's log is not captured, or the app did not start: see $RD/$NAME.app.log.full. Stopped before the update steps."
+    fi
     expect "the app's log has the start marker (log mode $LOGMODE)" grep -q "start label=v1" "$RD/$NAME.app.log"
-    expect "the HTTPS server got the app's report: GET /hbc-99/$P/$RV/manifest.json 426" grep -q "GET /hbc-99/$P/$RV/manifest.json 426" "$RD/$NAME.srv1.log"
-    expect "no TLS failure in the server log (the device trusts the dev CA)" no_tls_fail
+    expect "the server got the app's request over $PROTO: GET /hbc-99/$P/$RV/manifest.json 426" grep -q "GET /hbc-99/$P/$RV/manifest.json 426" "$RD/$NAME.srv1.log"
+    if [ "$TRANSPORT" = tls ]; then
+        expect "no TLS failure in the server log (the device trusts the dev CA)" no_tls_fail
+    fi
     expect "app log: update-app status=426" grep -q "update-app status=426" "$RD/$NAME.app.log"
+    if [ ! -s "$RD/$NAME.srv1.log" ]; then
+        echo "   The server got no request: the phone cannot reach $IP:$PORT1, or the app refused the URL."
+        echo "   App log: $(grep -E 'spike-upd\] error|Network request failed|[Cc]leartext|App Transport' "$RD/$NAME.app.log.full" | tail -2)"
+        echo "   Open http://$IP:$PORT_CA/ in the phone's browser. If it does not open, the network blocks device-to-device traffic."
+    fi
     if grep -q TLS-FAIL "$RD/$NAME.srv1.log"; then
         echo "   The device did not trust the server certificate: $(grep TLS-FAIL "$RD/$NAME.srv1.log" | tail -1)"
         echo "   Do the 'trust' part again, then: scripts/t8-phone.sh $P prime"
-    fi
-    if [ "$P" = ios ] && [ "$TARGET" = device ] && [ "$LOGMODE" = syslog ] && ! grep -q "start label=" "$RD/$NAME.app.log"; then
-        echo "   idevicesyslog shows no app line ($(head -c 300 "$OUT/idevicesyslog.err")). Run again with LOGMODE=file."
     fi
 fi
 
@@ -326,8 +389,8 @@ if want updates; then
     serve1 A
     step 1-A "fixture:///?server=$S1"
     expect "runs A (labels: $(labels))" is "$(last_label)" A
-    expect "A's bundle downloaded from server 1 over HTTPS" [ "$(count "assets/$H_A 200" "$RD/$NAME.srv1.log")" -ge 1 ]
-    expect "no TLS failure" no_tls_fail
+    expect "A's bundle downloaded from server 1 over $PROTO" [ "$(count "assets/$H_A 200" "$RD/$NAME.srv1.log")" -ge 1 ]
+    if [ "$TRANSPORT" = tls ]; then expect "no TLS failure" no_tls_fail; fi
 
     serve1 B
     step 2-B ""
@@ -353,7 +416,7 @@ if want updates; then
     expect "check none, no fetch, no reload" sh -c "grep -q 'check none' '$RD/$NAME.app.log' && ! grep -qE 'fetch |reload' '$RD/$NAME.app.log'"
     expect "no asset downloaded" is "$(count "/assets/" "$RD/$NAME.srv1.log")" 0
 
-    kill "$SRVPID_4443" 2> /dev/null; wait "$SRVPID_4443" 2> /dev/null
+    eval "SP=\$SRVPID_$PORT1"; kill "$SP" 2> /dev/null; wait "$SP" 2> /dev/null
     step 7-down ""
     expect "runs A with server 1 down (labels: $(labels))" is "$(labels)" "A "
     expect "an error line" grep -q "spike-upd\] error" "$RD/$NAME.app.log"
@@ -403,5 +466,5 @@ if want starttime; then
 fi
 
 stop_app
-say "$P ($TARGET): $FAILS failed assertion(s); results in $OUT/result.txt"
+say "$P ($TARGET, $PROTO): $FAILS failed assertion(s); results in $OUT/result.txt"
 [ "$FAILS" = 0 ]

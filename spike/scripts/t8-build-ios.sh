@@ -9,7 +9,8 @@ set -e
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 KIND="${1:-device}"
 TEAM="${TEAM:-YSNF4RS6C2}"
-RV=$("$ROOT/scripts/t8-native-config.sh" | tail -1)
+RV=$("$ROOT/scripts/t8-native-config.sh" | sed -n 's/^ios //p')
+[ -n "$RV" ] || { echo "t8-native-config.sh failed" >&2; exit 1; }
 echo "fingerprint (runtimeVersion): $RV"
 df -h "$HOME" | tail -1
 cd "$ROOT/fixture/ios"

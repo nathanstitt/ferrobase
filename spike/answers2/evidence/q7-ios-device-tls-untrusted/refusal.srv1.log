@@ -1,0 +1,1 @@
+2026-12-05T16:11:12.577Z TLS-FAIL 10.20.50.231 SSLEOFError: [SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1082)

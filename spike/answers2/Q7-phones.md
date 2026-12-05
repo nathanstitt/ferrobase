@@ -1,89 +1,94 @@
-partly: prepared, the phone run is not done
+partly: dev HTTP proved on the simulator, the emulator and (first fetch only) a real iPhone; dev TLS proved on a real iPhone on the server side; the full runs on real phones are not done
 
-# Q7: Real phones and dev TLS
+# Q7: Real phones, dev HTTP and dev TLS
 
 ## Question
-Does everything that passed on the simulators pass on real phones? What does dev TLS (a certificate that the phones trust) need on each platform?
+Does everything that passed on the simulators pass on real phones? What does the development transport (the app talks to an update server on the developer's Mac) need on each platform?
 
-## State on 2026-12-01
-- Prepared: the dev CA and the HTTPS update server, the Android phone binary, the iPhone binary up to signing, the session script, the person's checklist (`Q7-phone-checklist.md`).
-- Proved without a phone: the HTTPS server from the Mac with `curl --cacert`; the full session script on the iOS simulator and on the Android emulator, with HTTPS on the Mac's LAN address and the dev CA installed in the simulator and the emulator; and what fails when the trust is missing.
-- NOT done: a run on a real phone. The iPhone binary is NOT signed: Xcode's Apple account session is no longer valid (see "Binaries").
+## Decision (2026-12-05): development uses plain HTTP on the local network
+- In development the app talks to the update server on the local network over **plain HTTP**, as Expo does with Metro. A phone needs no CA profile and no trust setting.
+- Dev TLS with a private CA stays as an opt-in (`t8-phone.sh <platform> --tls`).
+- Production is always public HTTPS.
+- **Accepted cost:** the asset hashes in the manifest still protect each asset against a change on the way. Nothing protects the manifest itself on a hostile network in development: a device on the same network can send another manifest (with its own assets and their hashes). This is accepted for development only.
 
-## Dev TLS
+## What dev HTTP needs on each platform
 
-### What was made
-- `scripts/t8-dev-tls.sh` (openssl): a CA (RSA 3072, `basicConstraints critical CA:TRUE, pathlen:0`, `keyUsage keyCertSign, cRLSign`, 10 years) and a server certificate (RSA 2048, SHA-256, `extendedKeyUsage serverAuth`, 397 days, subjectAltName `charlie-brown.local`, `localhost`, `127.0.0.1` and each LAN address of the Mac). Apple's rules for a TLS server certificate (iOS 13 and later: SAN, serverAuth, at most 825 days, RSA 2048 or more, SHA-256) are met.
-- The files are in `spike/dev-tls/` (git-ignored; the CA key is not committed). The CA is kept across runs, so a phone trusts it once. The server certificate is made again when the Mac's address changes (`t8-phone.sh` does this itself).
-- Nothing was added to this Mac's trust store. `mkcert` is installed but was not used: its normal use (`mkcert -install`) changes the system trust store.
-- A real `ferrobase` would do this in Rust: `rcgen` makes the CA and the certificate, `rustls` serves them. The iOS profile is the CA in DER form (or a small plist `.mobileconfig`); both need no extra tool.
-- `scripts/update-server.py` now takes `--host <LAN address>` and `--tls-cert`/`--tls-key`. A failed handshake goes into its request log as `TLS-FAIL <peer> <reason>`. `t8-phone.sh` also serves the CA file and a page with the deep links over plain HTTP on port 8080, for the phone's browser.
+### iOS: no rebuild, no setting on the phone
+- The signed phone binary (`reference/bin/Fixture-phone.app`, team `YSNF4RS6C2`, built 2026-12-05) has `NSAppTransportSecurity = {NSAllowsArbitraryLoads: false, NSAllowsLocalNetworking: true}` in its `Info.plist` (One's prebuild writes it). The person does not need Xcode again.
+- The server URL is not baked in for this: the app takes it from the deep link `fixture:///?server=<url>` (Task 5), and the script sends `http://<LAN address>:<port>`. The build-time URL `https://charlie-brown.local:4443/hbc-99` is only the default before the first deep link.
+- **What `NSAllowsLocalNetworking` permits over HTTP.** From Apple's documentation (NSAllowsLocalNetworking page): it "controls whether App Transport Security (ATS) allows your app to connect to unqualified domains, `.local` domains, and IP addresses"; since iOS 17 ATS "no longer allows connections to IP addresses by default", and this key enables them. The documentation does not name private ranges.
+- **Seen:**
+  - private IPv4 `10.20.50.120` over HTTP: allowed on the simulator (iOS 26.5, full run below) and on the real iPhone (iOS 27.2.1, the `prime` step: the server got `GET …/manifest.json 426` over HTTP, `evidence/q7-http-ios-device-prime/`);
+  - a public name (`http://example.com`) and a **public IP** (`http://93.184.215.14`): refused by ATS before any connection, `-1022 The resource could not be loaded because the App Transport Security policy requires the use of a secure connection` (simulator, `evidence/q7-http-ios-sim-ats/`). So in practice "IP addresses" means local addresses, not every IP literal; the exact ranges (172.16/12, 192.168/16, IPv6 link-local) were NOT tested;
+  - a `.local` name (`charlie-brown.local`) passes ATS on the simulator (the error was "Could not connect", not -1022). NOT verified on a device; unqualified names NOT tested.
+- The script uses the Mac's LAN IP address (verified on device), not the `.local` name.
+- The local network prompt is still needed (iOS 14 and later); the binary has `NSLocalNetworkUsageDescription`. On the real iPhone the permission was already given in the TLS runs, so the prompt was not seen again.
 
-### Proof from the Mac (`evidence/q7-tls-mac.txt`)
-- `openssl verify -CAfile dev-tls/ca.pem dev-tls/server.pem` → `OK`.
-- `curl --cacert dev-tls/ca.pem https://10.10.50.158:4443/…/manifest.json` → 200, TLS 1.3, `subjectAltName: host "10.10.50.158" matched cert's IP address`.
-- `curl` with no `--cacert` → `SSL certificate problem: unable to get local issuer certificate`; the server log has `TLS-FAIL … TLSV1_ALERT_UNKNOWN_CA`.
+### Android: a development APK that permits clear text
+- The release config (`scripts/t8-native/network_security_config.xml`, `cleartextTrafficPermitted="false"`) refuses HTTP. Proof on the emulator with `fixture-phone-tls.apk` (`evidence/q7-http-android-emu-release-config-refuses/`): `Network request failed: CLEARTEXT communication to 10.20.50.120 not permitted by network security policy`; the server got no request.
+- The development config (`scripts/t8-native/network_security_config-dev.xml`): `<base-config cleartextTrafficPermitted="true">`, trust anchors `system` and `user` (so `--tls` also works with this APK). This is the narrowest honest form: a `<domain-config>` names hosts, it cannot name an IP range, and the Mac's address changes. So clear text is permitted for every destination, and the protection is that **only a development binary carries this file**.
+- Input for the design: **debug (development) build type: clear text allowed; release build type: clear text not allowed.** In Gradle this is the resource overlay `src/debug/res/xml/network_security_config.xml` over `src/main/…`. NOT built in the spike: the spike's phone APKs are both of the Release build type (the bundle must be embedded), and `scripts/t8-native-config.sh` selects the file with `TRANSPORT=http|tls` at prebuild time.
+- APKs (not in git, `reference/bin/`):
 
-### iOS: what the phone and the app need
-- The phone: install the CA as a profile (Safari from `http://<Mac>:8080/`, or AirDrop), Settings > General > VPN & Device Management > Install, then Settings > General > About > Certificate Trust Settings > full trust ON. The second switch is separate; without it the CA is installed but not trusted for TLS.
-- App Transport Security: nothing more. One's prebuild already writes `NSAllowsLocalNetworking = true` (and `NSAllowsArbitraryLoads = false`) into the fixture's `Info.plist`. ATS does not replace the trust check: a certificate from an untrusted CA fails in all cases (simulator run below).
-- Local network: iOS 14 and later asks the person once before the app connects to a LAN address. The binary now has `NSLocalNetworkUsageDescription` (set in `vite.config.ts` as `ios.infoPlist`, which One's prebuild supports; written into the generated `Info.plist` by `scripts/t8-native-config.sh`). The simulator has no such prompt; this is NOT checked yet.
-- Simulator proof (`evidence/q7-dryrun-ios-sim-noca/`): with the CA removed from the simulator's trust store, the app's first `fetch` fails with `Network request failed: The certificate for this server is invalid. You might be connecting to a server that is pretending to be "10.10.50.159"…`; the server log has `TLS-FAIL`; the script exits non-zero. With `xcrun simctl keychain <udid> add-root-cert dev-tls/ca.pem`, all steps pass (below).
-- Found: `xcrun simctl keychain <udid> reset` does NOT remove a root added with `add-root-cert` (it stays in the simulator's `TrustStore.sqlite3`). The negative run removed it from that file with the simulator shut down.
+| File | Config | Manifest `usesCleartextTraffic` | Fingerprint | Built by |
+|---|---|---|---|---|
+| `fixture-phone.apk` | dev (clear text on) | `true` | `7dace758eb92feee7cf6` | `scripts/t8-build-android.sh http` (2026-12-05, 1.5 min incremental) |
+| `fixture-phone-tls.apk` | release (clear text off) | `false` | `8890d8c248c7a62e336b` | `scripts/t8-build-android.sh tls` (the APK of 2026-12-01, renamed) |
 
-### Android: what the phone and the app need
-- The phone: a screen lock PIN; then Settings > Security & privacy > More security & privacy > Encryption & credentials > Install a certificate > CA certificate > INSTALL ANYWAY > PIN > the file (Android 17 emulator; the menu path was seen, not assumed). Since Android 11 an app cannot install a CA itself; only Settings can.
-- The app: since Android 7 an app trusts only the system CAs. The release APK has `res/xml/network_security_config.xml` with `<base-config cleartextTrafficPermitted="false">` and trust anchors `system` and `user`, and `android:networkSecurityConfig` in the manifest (`scripts/t8-native/network_security_config.xml`; seen in the APK with `aapt2 dump`). `<debug-overrides>` would not work here: it applies only to a debuggable build, and the phone APK is a release build.
-- Emulator proof (`evidence/q7-dryrun-android-emu-negative/`):
-  - The Q4 APK (no network security config) with the dev CA installed as a user CA: `CertPathValidatorException: Trust anchor for certification path not found`, server `TLS-FAIL … CERTIFICATE_UNKNOWN`.
-  - The phone APK with the dev CA removed: the same error.
-  - The phone APK with the dev CA installed: all steps pass (below).
-- Consequence for the product: dev TLS on Android needs a build variant for development that trusts user CAs (or that contains the project's dev CA as `@raw/…` in its trust anchors, which needs no step on the phone; NOT tried). A store build must not trust user CAs; production uses a certificate from a public CA. So the dev-TLS trust is a property of the development binary, and it is a native change: it changes the fingerprint.
+  Both: Release build type, `arm64-v8a`, signed with the fixture's debug keystore; config seen in the APK with `aapt2 dump` (the release build shortens resource paths: `res/8G.xml`).
+- Found: the fingerprint tool has no platform, so the Android-only config file is an input of the iOS fingerprint too. The spike keeps the iOS fingerprint on the release file (`8890d8c…`), so the iOS binary needs no rebuild. **A product fingerprint must be per platform.** And a change of the Android network config is a native change: it changes the Android fingerprint.
 
-## Binaries (not in git; `spike/reference/bin/`)
+## Dry run of the new default (HTTP on the Mac's LAN address `10.20.50.120`, no CA)
+- iOS simulator (iPhone 17 Pro Max, iOS 26.5): `TARGET=sim PORT1=5443 PORT2=5444 PORT_CA=5080 scripts/t8-phone.sh ios` → `== ios (sim, HTTP): 0 failed assertion(s)`, 30 assertions (the HTTPS run had 32: the two "no TLS failure" lines are gone). `evidence/q7-http-dryrun-ios-sim/`.
+- Android emulator (Medium_Phone, Android 17, arm64): `TARGET=sim PORT1=6443 PORT2=6444 PORT_CA=6080 scripts/t8-phone.sh android` → `== android (sim, HTTP): 0 failed assertion(s)`, 30 assertions. `evidence/q7-http-dryrun-android-emu/`.
+- `--tls` still runs: `TARGET=sim scripts/t8-phone.sh android --tls install,prime` installs `fixture-phone-tls.apk` and reports `TLS-FAIL … CERTIFICATE_UNKNOWN`, because the emulator no longer has the dev CA (removed for the negative proof of 2026-12-01). That is the expected result; the CA was not installed again.
+- Start time on these virtual devices (not the answer for phones; the Mac's CPU), median of 5:
 
-| File | What | State |
+| | bytecode A | plain JS J |
 |---|---|---|
-| `fixture-phone.apk` | Release, `arm64-v8a` only, 70 MB, signed with the fixture's debug keystore (`CN=Android Debug`), network security config above, clear text off | built, `adb install` and all steps pass on the emulator (arm64) |
-| `Fixture-phone-unsigned.app` | Release, `iphoneos` arm64 (`generic/platform=iOS`), 65 MB, `CODE_SIGNING_ALLOWED=NO` | built; cannot be installed |
-| `Fixture-phone.app` | the same, signed for team `YSNF4RS6C2` | NOT built: `scripts/t8-build-ios.sh device` stops with `Unable to log in with account '…'. The login details … were rejected.` and `No profiles for 'org.ferrobase.spike.fixture' were found`. Xcode's account session must be renewed first (checklist step 1). The derived data for the device build (`fixture/ios/build/dd`, 5.9 GB) is kept so that the signed build is incremental. |
-| `Fixture-phone-sim.app` | the same project, Release for the simulator | the dry run |
+| iOS simulator | 97 ms | 481 ms |
+| Android emulator | 139 ms | 478 ms |
 
-All carry:
-- both launcher patches (`one-2.24.0-updates-runtime-url.patch`, `…-server-wins.patch`; `patch -R --dry-run` passes on `node_modules/one`; the fingerprint line `native one 2.24.0 18d28de1…` equals Q5's patched One);
-- `runtimeVersion` = fingerprint **`8890d8c248c7a62e336b`** (Q5's was `5e9a21c0075632d98638`). It changed because the native config changed: `vite.config.ts` (update URL, `NSLocalNetworkUsageDescription`) and the new Android file. `spike/crates/fingerprint` has a new option `--native-file <file>` for a native file that One's config cannot express; the network security config is passed with it. Seen in `one-updates-embedded.json` of each binary and in `Info.plist` / the APK manifest;
-- the build-time update URL `https://charlie-brown.local:4443/hbc-99` (the HTTPS server on the Mac's `.local` name);
-- the JS bundle that One's own build embeds (bytecode 99, `c6 1f bc 03 … 63`), label `v1`.
+## Real iPhone, dev TLS (2026-12-05, before the decision)
+- **First run: the CA was not trusted** (`evidence/q7-ios-device-tls-untrusted/`). The app's `fetch`: `-1202 The certificate for this server is invalid`; the device log: `Root certificate is not trusted.`, `HTTP load failed … (error code: -1202 [3:-9813])`; the server: `TLS-FAIL … SSLV3_ALERT_CERTIFICATE_UNKNOWN`. The CA profile was installed, but the full-trust switch (Settings > General > About > Certificate Trust Settings) was off.
+- **Second run, with the switch on: TLS works** (`evidence/q7-ios-device-tls/`). The server log after 16:14Z has no `TLS-FAIL` and 50 answers `200` in server 1's log (manifests and asset downloads). So the cause of the first failure is confirmed: the trust switch. Every assertion that reads the server log passed. The 17 failed assertions are all the ones that read the app's log, which was empty (next section). So the app side of the update steps is NOT proved on the phone by this run.
 
-How the phone gets the server's URL: the deep link `fixture:///?server=https://<LAN address>:4443` that the app already reads (Task 5). The script sends it (`xcrun devicectl device process launch --payload-url`, `adb shell am start -d`). The CA page also has the two deep links as a fallback for a tap in the phone's browser. The address is used, not the `.local` name, because Android's `.local` resolution is not certain; the certificate names both.
+## Defect found: the iPhone log capture lost every app line (fixed)
+- Seen: in the second run `device-syslog.txt` had only `[connected:…]` for the whole run; in the first run the same command wrote 2.8 MB.
+- Not the cause: buffering. Stopping the capture did not add lines (38 bytes before, 79 after: only `[disconnected:…]`).
+- **Cause (proved on the iPhone):** `idevicesyslog -p Fixture` (libimobiledevice 1.4.0) uses the device's os_trace service. When ONE process of that name runs at the start, it resolves the name to that pid and asks the device for that pid only (`pid_for_proc` in `tools/idevicesyslog.c`). The app of the previous run was still running, so the capture followed a pid that the next launch ended; every later start of the app has a new pid and was not delivered. In the first run no Fixture process ran at the start, so the name was matched on each line and it worked. Probes: app running at the start → 0 lines; app ended first → 6 lines from two pids.
+- Second defect, found on the way: the script's `ios_pids` looked for `/Fixture.app/Fixture`, but the installed bundle keeps its file name (`…/Fixture-phone.app/Fixture`), so `stop_app` on the iPhone ended nothing. Every launch uses `--terminate-existing`, so the starts were still cold starts.
+- Fix in `t8-phone.sh`:
+  - the capture reads the whole log (`idevicesyslog --no-colors -K`) and keeps the app's lines with `grep --line-buffered -F ' Fixture('`. It does not depend on the pid, and it keeps sub-second times (`--syslog-relay -p Fixture` also follows new pids, but its times have no fraction of a second, which the start time needs);
+  - `ios_pids` matches an executable that ends with `.app/Fixture`;
+  - the `prime` step stops the script with `the app's log is not captured, or the app did not start` when the app's start marker is missing, in place of about 30 failed assertions;
+  - Ctrl-C: `trap 'exit 130' INT TERM`, and the EXIT trap ends the capture (a background job of a script ignores SIGINT) and waits until it is gone.
+- Proof on the iPhone (HTTP, `prime` only, the installed binary; `evidence/q7-http-ios-device-prime/`): the app ran at the start; the capture got the lines of both launches (pids 8534 and 8535), with `update-app status=426`. The one failed assertion there is `start label=v1`: the app ran the update J of the TLS run, because `install` was skipped on purpose.
 
-## The session script `scripts/t8-phone.sh <ios|android> [parts]`
-- Parts: `preflight` (tools, the binary's runtimeVersion = the fingerprint, the certificate names the current address, ports free, exactly one connected and unlocked device), `trust`, `install`, `prime` (first start; iOS: the local-network tap; the app's `fetch` must reach the HTTPS server: 426 from an empty server), `updates` (Task 5 steps 1 to 7), `refusal` (Task 6: 426, "Update the app", A keeps running; iOS phone: the person answers y/n, elsewhere Maestro), `starttime`.
-- Every step is asserted from the app's log AND the server's request log, as `t5-server-wins.sh`. A missing log is a failure, not a pass. Exit non-zero on a failed assertion.
-- App log: Android `adb logcat` (phone and emulator alike). iOS phone: `idevicesyslog` (libimobiledevice 1.4.0, installed) over USB, the whole session. Fallback `LOGMODE=file`: each marker line also goes to the app's `Documents/spike-log.txt` (a change in `fixture/lib/spike-updates.ts`), read with `xcrun devicectl device copy from --domain-type appDataContainer`; "no crash" then compares the app's crash reports before and after (`devicectl device info files --domain-type systemCrashLogs`). The file mode passed on the simulator (`evidence/q7-dryrun-ios-sim-filelog/`).
-- Start time: from the start of the app's process to the bundle's first marker (`[spike-upd] start label=`), both from the device's own log, 5 cold starts, median. Process start: Android `ActivityManager: Start proc <pid>:<package>`; iOS the first log line of the marker's pid. Two bundles, both as updates (no re-signing needed): A = `spike-build` bytecode 99, J = the same build as plain JS (`HBC=js scripts/publish-update.sh`). Not possible in `LOGMODE=file`.
+## The session script `scripts/t8-phone.sh <ios|android> [--tls] [parts]`
+- Default transport HTTP: the servers run without a certificate, no `trust` step, the page on port 8080 has the deep links and a reachability link. `--tls`: the behaviour of 2026-12-01 (CA page, trust step, "no TLS failure" assertions). Output folders: `/tmp/spike2-t8-<platform>-<target>` (HTTP), `…-tls` (TLS).
+- `PORT1`, `PORT2`, `PORT_CA` can be set (the dry runs above used other ports while a phone run used the defaults).
+- Assertions name the transport: "the server got the app's request over HTTP", "A's bundle downloaded from server 1 over HTTP".
+- Parts, the log modes (`syslog`, `file`, `logcat`), the start-time method: as before (`install`, `prime`, `updates`, `refusal`, `starttime`; every step asserted from the app's log AND the server's log).
+- Build scripts: `scripts/t8-build-ios.sh device|sim` (no change needed for HTTP), `scripts/t8-build-android.sh http|tls`, both through `scripts/t8-native-config.sh`.
 
-## Dry run (simulator and emulator, HTTPS on `10.10.50.159`, the dev CA installed)
-- iOS simulator (iPhone 17 Pro Max, iOS 26.5): `TARGET=sim scripts/t8-phone.sh ios` → `0 failed assertion(s)`, 32 assertions, about 6 minutes (`evidence/q7-dryrun-ios-sim/`).
-- Android emulator (Medium_Phone, Android 17, arm64): `TARGET=sim scripts/t8-phone.sh android` → `0 failed assertion(s)`, 32 assertions, about 6 minutes (`evidence/q7-dryrun-android-emu/`). The CA was installed through the Settings screens (driven with `adb` and `uiautomator`), as the person will do it.
-- Start time on these virtual devices (not the answer for phones; the Mac's CPU):
+## Dev TLS (opt-in): what was made and proved (2026-12-01)
+- `scripts/t8-dev-tls.sh`: a CA (RSA 3072, `CA:TRUE, pathlen:0`, 10 years) and a server certificate (RSA 2048, SHA-256, `serverAuth`, 397 days, SANs: `charlie-brown.local`, `localhost`, `127.0.0.1`, the Mac's LAN addresses), in `spike/dev-tls/` (git-ignored). Apple's TLS server certificate rules are met. A product does this with `rcgen` and `rustls`.
+- Mac proof: `evidence/q7-tls-mac.txt`. Simulator without the CA: `evidence/q7-dryrun-ios-sim-noca/`. Emulator negative proofs: `evidence/q7-dryrun-android-emu-negative/`. Full HTTPS dry runs: `evidence/q7-dryrun-ios-sim/`, `evidence/q7-dryrun-android-emu/` (32 assertions each, 0 failed).
+- iOS: profile install AND the separate full-trust switch (the real-phone failure above). Android: a CA install in Settings (screen lock PIN needed) AND an APK whose network config trusts user CAs.
 
-| | bytecode A, median of 5 | plain JS J, median of 5 |
-|---|---|---|
-| iOS simulator | 88 ms (82 to 98) | 425 ms (386 to 454) |
-| Android emulator | 200 ms (192 to 214) | 572 ms (539 to 644) |
+## What stays to prove on real phones
+- The full HTTP run on the iPhone (`scripts/t8-phone.sh ios`): the update steps and the refusal from the app's log, and the start time on a phone.
+- Everything on an Android phone (no Android phone run yet).
+- The iOS local network prompt with a clean install (not seen: permission was given before).
+- `.local` names and other private ranges from a phone; client isolation on the person's Wi-Fi.
+- The debug/release build type mapping of the Android network config in a real Gradle build (the spike selects the file at prebuild).
 
-## What could not be prepared without a phone
-- The signed iPhone binary (the Apple account session; the device's registration is in the team: the profile `com.argosity.lovestatue` lists its UDID).
-- The parts of the script that only a phone runs: `devicectl` launch with `--payload-url`, `devicectl device info processes` and `lockState` (their JSON field names are from the help text, not seen), `idevicesyslog` on iOS 27.2.1, its time format (the parser needs sub-second times; it says `NA` and the check fails if they are missing), `devicectl device copy from`. Where a call can fail silently, a later step still catches it: each launch uses `--terminate-existing`, so a failed stop still gives a cold start.
-- The iOS local-network prompt, the CA profile and full-trust screens on iOS 27, and the CA screens of the person's Android phone.
-- Wi-Fi: whether the network lets the phones reach the Mac (client isolation). The checklist has a test and a way around.
+## Changes to the design's section 8 (text for the owner to apply)
+In "### OTA", replace the line "No manifest signing. Trust is TLS to the server, plus the asset hashes." with:
 
-## Not checked
-- Everything on a real phone (the question itself).
-- The `.local` name from a phone (the script uses the address).
-- A dev CA embedded in the Android APK (`@raw` trust anchor).
-
-## Consequence for 5b and 5c (so far)
-- 5c's dev server needs a dev CA: make it once per developer (rcgen), serve with rustls, and serve the CA file for the phone. iOS needs two manual trust steps on the phone; Android needs a CA install in Settings with a screen lock AND a development build that trusts it.
-- The development binary is not the store binary on Android (network security config), and a dev-TLS change is a native change (new fingerprint).
+> - No manifest signing. In production, trust is public HTTPS to the server, plus the asset hashes.
+> - **Development transport: plain HTTP on the local network** (as Expo does with Metro). The app gets `http://<LAN address of the dev machine>:<port>` (an IP address, not a name), so the phone needs no certificate and no setting. Accepted cost: on a hostile network a device can send another manifest in development; the asset hashes protect only each asset against its manifest (spike Q7).
+> - iOS: App Transport Security permits this with `NSAllowsLocalNetworking = true` (One's prebuild writes it; `NSAllowsArbitraryLoads` stays false). It permits local IP addresses and `.local` names; a public name or a public IP over HTTP is refused (spike Q7). The binary also needs `NSLocalNetworkUsageDescription`, and the user allows local network access once.
+> - Android: the debug build type carries a network security config with `cleartextTrafficPermitted="true"` (Android cannot limit clear text to an address range); the release build type has clear text off. So the development binary is not the store binary on Android, and the network config is an input of the Android fingerprint only. **The fingerprint is per platform.**
+> - Dev TLS with a private CA is an opt-in for testing HTTPS: it needs a CA profile plus the full-trust switch on iOS, and a user-CA install plus a binary that trusts user CAs on Android.

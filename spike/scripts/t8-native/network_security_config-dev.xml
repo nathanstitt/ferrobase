@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Spike 2, Task 8, the DEVELOPMENT config (decision of 2026-12-05): in development the app talks to the update server
+     on the local network over plain HTTP, as Expo does with Metro. Android cannot limit clear text to a range of
+     addresses (a <domain-config> names hosts, not IP ranges, and the Mac's address changes), so clear text is
+     permitted for every destination. This file goes ONLY into a development binary; a store binary uses
+     network_security_config.xml (clear text off). The user CAs stay trusted so that the opt-in dev TLS (the tls option of t8-phone.sh)
+     works with the same binary. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+            <certificates src="user" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

@@ -1,0 +1,3 @@
+2026-12-05 10:22:30.971 E  Fixture[6365:e708cf] [com.facebook.react.log:javascript] [spike-upd] start label=J updateId=6d5052ba89cd57313c91-js embedded=false createdAt=2026-12-05T16:17:27.000Z runtimeVersion=8890d8c248c7a62e336b hbc=99 bundleId=6d5052ba89cd57313c91-js
+2026-12-05 10:22:31.089 E  Fixture[6365:e708cf] [com.facebook.react.log:javascript] [spike-upd] check-start url=http://10.20.50.120:5443/hbc-99
+2026-12-05 10:22:31.112 E  Fixture[6365:e708cf] [com.facebook.react.log:javascript] [spike-upd] check none
