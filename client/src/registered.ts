@@ -143,6 +143,9 @@ export function createFerrobaseCollection<C extends CollectionHandle>(options: F
                 }
             }
         },
+        stored(id) {
+            return links.running?.stored(id)
+        },
         report(error, failing) {
             links.running?.report(error, failing)
         },

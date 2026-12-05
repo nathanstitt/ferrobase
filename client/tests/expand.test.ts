@@ -3,11 +3,13 @@
 // runs on a fake socket, so that every frame and its order is exact; the second part runs against the real
 // server, which computes real expansions.
 
-import { createLiveQueryCollection, eq, IR, toArray } from '@tanstack/db'
+import { createLiveQueryCollection, createTransaction, eq, IR, toArray } from '@tanstack/db'
 import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest'
 import { type Connection, connect, createFerrobaseCollection, type ExpandPath, type FerrobaseCollection, FerrobaseError, type FerrobaseRow, type Row } from '../src/index.ts'
 // Internal parts of the client (not exported from the package): the tests read the registry and the key sets.
+import { writtenSizeOf } from '../src/collection.ts'
 import { expandNodes } from '../src/expand.ts'
+import { SubsetRows } from '../src/subset-rows.ts'
 import { registryOf } from '../src/registry.ts'
 import type { Condition } from '../src/wire.ts'
 import { coreSchema } from '../src/schema.ts'
@@ -81,7 +83,8 @@ describe('expand on a fake socket', () => {
     function setup(options: { alwaysFetchRelations?: ExpandPath<typeof schema.notes>[]; userId?: string } = {}) {
         const fakes = fakeSockets()
         const reported: FerrobaseError[] = []
-        const connection = connect({ url: 'ws://fake/ws', userId: options.userId ?? testId('alice'), webSocketFactory: fakes.factory, onProtocolError: (error) => reported.push(error) })
+        // `random` gives the back-off no jitter: a reconnect comes after exactly RECONNECT_DELAYS_MS[0].
+        const connection = connect({ url: 'ws://fake/ws', userId: options.userId ?? testId('alice'), webSocketFactory: fakes.factory, onProtocolError: (error) => reported.push(error), random: () => 0.5 })
         connections.push(connection)
         const socket = (index = 0): FakeSocket => {
             const found = fakes.sockets[index]
@@ -504,26 +507,6 @@ describe('expand on a fake socket', () => {
             await query.cleanup()
         })
 
-        it('a throw in the step of the own rows leaves the counts and the stores as they were before the frame', async () => {
-            const s = setup()
-            s.watch()
-            const { sub } = await liveAll(s, s.notes.fetchRelations('author'), (frame) => ({ ...fullSnapshot(frame), expanded: fullSnapshot(frame).expanded.slice(0, 1) }))
-            await tick()
-            const filing = registryOf(s.connection).filing
-            const set = filing.keySet({ address: AUTHORS, field: 'id', paths: [] })
-            const counts = () => [testId('a1'), testId('a2'), testId('a3')].map((value) => set.ledger.count(value))
-            const before = { counts: counts(), authors: stored(s.authors), notes: stored(s.notes), frames: s.socket().frames().length }
-            s.log.length = 0
-            // A row with no `_version` makes the notes' holder table throw in step 3, after step 2 wrote a3.
-            const broken = Object.fromEntries(Object.entries(note(testId('n3'), testId('a3'))).filter(([field]) => field !== '_version'))
-            s.socket().receive({ t: 'change', sub: sub.id, seq: 4, event: 'insert', row: broken, expanded: [{ path: 'author', collection: AUTHORS, rows: [author(testId('a3'))] }] })
-            await tick()
-            expect({ counts: counts(), authors: stored(s.authors), notes: stored(s.notes), frames: s.socket().frames().length }).toEqual(before)
-            // The inverse write took a3 out again.
-            expect(s.log).toEqual(['authors insert a3', 'authors delete a3'])
-            expect(s.reported.map((error) => error.code)).toEqual(['handler_failed'])
-        })
-
         it('a key set follows the server: a change of a live value updates the row, a row that moves to a value that is not live leaves', async () => {
             const s = setup()
             await liveAll(s, s.notes.fetchRelations('comments_via_note'), (frame) => ({ ...fullSnapshot(frame), expanded: [fullSnapshot(frame).expanded[1] as SnapshotFrame['expanded'][number]] }))
@@ -627,6 +610,506 @@ describe('expand on a fake socket', () => {
             expect(s.log.slice(0, 2)).toEqual(['notes delete n1', 'notes delete n2'])
             expect(s.log.slice(2).sort()).toEqual(['authors delete a1', 'authors delete a2', 'comments delete c1', 'comments delete c2'])
             expect(s.notes.size + s.authors.size + s.comments.size).toBe(0)
+        })
+    })
+
+
+    /** A live query of the rows of `source` whose title is `title`; its load is the last `sub`. */
+    async function liveTitled(s: Setup, source: FerrobaseCollection<typeof schema.notes>, title: string, answer: (sub: SubFrame) => object) {
+        const before = s.subs().length
+        const query = createLiveQueryCollection((q) => q.from({ note: source }).where(({ note }) => eq(note.title, title)))
+        const loaded = query.preload()
+        await waitFor(() => s.subs().length > before, 'the sub of the live query')
+        const sub = s.subs().at(-1)
+        if (!sub) throw new Error('no sub')
+        s.socket(s.sockets.length - 1).receive(answer(sub))
+        await loaded
+        return { query, sub }
+    }
+
+    /** A note row with no `_version`: the holder table throws on it (a server defect). */
+    function noVersion(row: Row): Row {
+        return Object.fromEntries(Object.entries(row).filter(([field]) => field !== '_version'))
+    }
+
+    /** n1 (author a1) and n2 (author a2) through `author`, and the authors' key subscription answered with since 3. */
+    async function authorsLive(s: Setup) {
+        const { query, sub } = await liveAll(s, s.notes.fetchRelations('author'), (frame) => ({ ...fullSnapshot(frame), expanded: fullSnapshot(frame).expanded.slice(0, 1) }))
+        await tick()
+        const authorsSub = keySubs(s, AUTHORS)[0]
+        s.socket().receive({ t: 'delta', sub: authorsSub?.id, since: 3, seq: 3, rows: [], deletes: [] })
+        s.socket().receive({ t: 'commit', seq: 3 })
+        return { query, sub, authorsSub }
+    }
+
+    describe('the version rule before the filing', () => {
+        it('the filings follow the row that wins: an older root row of another subset does not move the need to its old author', async () => {
+            const s = setup()
+            const view = s.notes.fetchRelations('author')
+            const a = await liveAll(s, view, (sub) => ({
+                t: 'snapshot',
+                sub: sub.id,
+                seq: 3,
+                rows: [note(testId('n1'), testId('a2'), { _version: 2 })],
+                expanded: [{ path: 'author', collection: AUTHORS, rows: [author(testId('a2'))] }],
+            }))
+            // Subset B gets the older row of n1 (version 1, author a1).
+            const b = await liveTitled(s, view, 'Note n1', (sub) => ({
+                t: 'snapshot',
+                sub: sub.id,
+                seq: 3,
+                rows: [note(testId('n1'), testId('a1'))],
+                expanded: [{ path: 'author', collection: AUTHORS, rows: [author(testId('a1'))] }],
+            }))
+            await a.query.cleanup()
+            await tick()
+            expect(stored(s.notes)).toEqual(byId(note(testId('n1'), testId('a2'), { _version: 2 })))
+            expect(stored(s.authors)).toEqual(byId(author(testId('a2'))))
+            await b.query.cleanup()
+        })
+
+        it('a key set files the row that wins: an older child row does not move its holder to an old parent value', async () => {
+            const s = setup()
+            const { sub } = await liveAll(s, s.notes.fetchRelations('comments_via_note'), (frame) => ({
+                t: 'snapshot',
+                sub: frame.id,
+                seq: 3,
+                rows: [note(testId('n1'), null), note(testId('n2'), null)],
+                expanded: [{ path: 'comments_via_note', collection: COMMENTS, rows: [comment(testId('c1'), testId('n2'), null, 2)], capped: [] }],
+            }))
+            await tick()
+            const commentsSub = keySubs(s, COMMENTS)[0]
+            s.socket().receive({ t: 'delta', sub: commentsSub?.id, since: 3, seq: 3, rows: [], deletes: [] })
+            s.socket().receive({ t: 'change', sub: commentsSub?.id, seq: 4, event: 'update', row: comment(testId('c1'), testId('n1'), null, 1) })
+            s.socket().receive({ t: 'commit', seq: 4 })
+            expect(s.comments.get(testId('c1'))?.note).toBe(testId('n2'))
+            // n2 leaves the notes: c1 (of n2) leaves with it.
+            s.socket().receive({ t: 'change', sub: sub.id, seq: 5, event: 'delete', id: testId('n2') })
+            s.socket().receive({ t: 'commit', seq: 5 })
+            await tick()
+            expect(stored(s.comments)).toEqual({})
+        })
+    })
+
+    describe('live frames of a key subscription and pending values', () => {
+        // One commit moves c1 from n1 (live) to a new note n2: the notes' change carries n2 with c1 as a prefetch, and
+        // the comments' key subscription gets a live delete of c1, because c1 left the live value n1.
+        async function moved(s: Setup) {
+            const { sub } = await liveAll(s, s.notes.fetchRelations('comments_via_note'), (frame) => ({
+                t: 'snapshot',
+                sub: frame.id,
+                seq: 3,
+                rows: [note(testId('n1'), null)],
+                expanded: [{ path: 'comments_via_note', collection: COMMENTS, rows: [comment(testId('c1'), testId('n1'), null)], capped: [] }],
+            }))
+            await tick()
+            const commentsSub = keySubs(s, COMMENTS)[0]
+            s.socket().receive({ t: 'delta', sub: commentsSub?.id, since: 3, seq: 3, rows: [], deletes: [] })
+            return { sub, commentsSub }
+        }
+
+        it('a live delete leaves a row under a pending value: the answer of that value decides it', async () => {
+            const s = setup()
+            const { sub, commentsSub } = await moved(s)
+            s.socket().receive({
+                t: 'change',
+                sub: sub.id,
+                seq: 4,
+                event: 'insert',
+                row: note(testId('n2'), null),
+                expanded: [{ path: 'comments_via_note', collection: COMMENTS, rows: [comment(testId('c1'), testId('n2'), null, 2)], capped: [] }],
+            })
+            s.socket().receive({ t: 'change', sub: commentsSub?.id, seq: 4, event: 'delete', id: testId('c1') })
+            s.socket().receive({ t: 'commit', seq: 4 })
+            await tick()
+            expect(keysFrames(s, commentsSub?.id).at(-1)).toEqual({ t: 'keys', sub: commentsSub?.id, n: 2, add: [testId('n2')], since: 4 })
+            expect(stored(s.comments)).toEqual(byId(comment(testId('c1'), testId('n2'), null, 2)))
+            s.socket().receive({ t: 'keyed', sub: commentsSub?.id, n: 2, seq: 5, values: [testId('n2')], rows: [], deletes: [], full: false })
+            expect(stored(s.comments)).toEqual(byId(comment(testId('c1'), testId('n2'), null, 2)))
+        })
+
+        it('a live upsert puts the row under its value when the set counts it, also a pending value; the row never leaves the store', async () => {
+            const s = setup()
+            s.watch()
+            const { sub, commentsSub } = await moved(s)
+            s.socket().receive({ t: 'change', sub: sub.id, seq: 4, event: 'insert', row: note(testId('n2'), null), expanded: [{ path: 'comments_via_note', collection: COMMENTS, rows: [], capped: [] }] })
+            s.socket().receive({ t: 'commit', seq: 4 })
+            await tick()
+            s.log.length = 0
+            s.socket().receive({ t: 'change', sub: commentsSub?.id, seq: 5, event: 'update', row: comment(testId('c1'), testId('n2'), null, 2) })
+            s.socket().receive({ t: 'commit', seq: 5 })
+            expect(stored(s.comments)).toEqual(byId(comment(testId('c1'), testId('n2'), null, 2)))
+            s.socket().receive({ t: 'keyed', sub: commentsSub?.id, n: 2, seq: 6, values: [testId('n2')], rows: [comment(testId('c1'), testId('n2'), null, 2)], deletes: [], full: false })
+            expect(stored(s.comments)).toEqual(byId(comment(testId('c1'), testId('n2'), null, 2)))
+            // n1 lets go of its value: c1 is under n2 now, and stays.
+            s.socket().receive({ t: 'change', sub: sub.id, seq: 7, event: 'delete', id: testId('n1') })
+            s.socket().receive({ t: 'commit', seq: 7 })
+            await tick()
+            expect(stored(s.comments)).toEqual(byId(comment(testId('c1'), testId('n2'), null, 2)))
+            expect(s.log.filter((entry) => entry.startsWith('comments delete'))).toEqual([])
+        })
+    })
+
+    describe('a pass that throws starts a new sync run', () => {
+        it('a row with no _version in step 3: handler_failed is reported once, everything asks again, and the stores end as a fresh client\'s', async () => {
+            const s = setup()
+            const { sub, authorsSub } = await authorsLive(s)
+            const subsBefore = s.subs().length
+            s.socket().receive({
+                t: 'change',
+                sub: sub.id,
+                seq: 4,
+                event: 'insert',
+                row: noVersion(note(testId('n3'), testId('a3'))),
+                expanded: [{ path: 'author', collection: AUTHORS, rows: [author(testId('a3'))] }],
+            })
+            s.socket().receive({ t: 'commit', seq: 4 })
+            await tick()
+            expect(s.reported.map((error) => error.code)).toEqual(['handler_failed'])
+            // The notes subscribe again from nothing (no since); the old sub ends.
+            expect(s.unsubs()).toContain(sub.id)
+            const again = s.subs().slice(subsBefore).filter((frame) => frame.collection === NOTES)
+            expect(again).toEqual([{ t: 'sub', id: expect.any(String), collection: NOTES, where: null, expand: ['author'] }])
+            // The authors' key set has no need left until the answer: it ends.
+            expect(s.unsubs()).toContain(authorsSub?.id)
+            const fresh = again[0] as SubFrame
+            s.socket().receive({
+                t: 'snapshot',
+                sub: fresh.id,
+                seq: 5,
+                rows: [note(testId('n1'), testId('a1')), note(testId('n2'), testId('a2')), note(testId('n3'), testId('a3'))],
+                expanded: [{ path: 'author', collection: AUTHORS, rows: [author(testId('a1')), author(testId('a2')), author(testId('a3'))] }],
+            })
+            await tick()
+            const authorsAgain = keySubs(s, AUTHORS).at(-1)
+            expect(authorsAgain).toEqual({ t: 'sub', id: expect.any(String), collection: AUTHORS, keys: { field: 'id', values: [testId('a1'), testId('a2'), testId('a3')] }, since: 5 })
+            s.socket().receive({ t: 'delta', sub: authorsAgain?.id, since: 5, seq: 5, rows: [], deletes: [] })
+            s.socket().receive({ t: 'commit', seq: 5 })
+            await waitFor(() => Object.keys(stored(s.notes)).length === 3, 'the new snapshot')
+            expect(stored(s.notes)).toEqual(byId(note(testId('n1'), testId('a1')), note(testId('n2'), testId('a2')), note(testId('n3'), testId('a3'))))
+            expect(stored(s.authors)).toEqual(byId(author(testId('a1')), author(testId('a2')), author(testId('a3'))))
+            const set = registryOf(s.connection).filing.keySet({ address: AUTHORS, field: 'id', paths: [] })
+            expect([testId('a1'), testId('a2'), testId('a3')].map((value) => [set.ledger.count(value), set.ledger.isLive(value)])).toEqual([
+                [1, true],
+                [1, true],
+                [1, true],
+            ])
+            expect(s.reported.map((error) => error.code)).toEqual(['handler_failed'])
+        })
+
+        it('a key set made inside the pass that threw is no orphan: the first snapshot that throws, then the snapshot of the recovery, give the right rows and live values, and the load resolves', async () => {
+            const s = setup()
+            const query = createLiveQueryCollection((q) => q.from({ note: s.notes.fetchRelations('comments_via_note') }))
+            const loaded = query.preload()
+            await waitFor(() => s.subs().length === 1, 'the sub')
+            const first = s.subs()[0] as SubFrame
+            s.socket().receive({
+                t: 'snapshot',
+                sub: first.id,
+                seq: 3,
+                rows: [note(testId('n1'), null), noVersion(note(testId('n2'), null))],
+                expanded: [{ path: 'comments_via_note', collection: COMMENTS, rows: [comment(testId('c1'), testId('n1'), null)], capped: [] }],
+            })
+            await tick()
+            const second = s.subs().filter((frame) => frame.collection === NOTES).at(-1) as SubFrame
+            expect(second.id).not.toBe(first.id)
+            s.socket().receive({
+                t: 'snapshot',
+                sub: second.id,
+                seq: 4,
+                rows: [note(testId('n1'), null), note(testId('n2'), null)],
+                expanded: [{ path: 'comments_via_note', collection: COMMENTS, rows: [comment(testId('c1'), testId('n1'), null)], capped: [] }],
+            })
+            await loaded
+            await tick()
+            const commentsSub = keySubs(s, COMMENTS).at(-1)
+            expect(commentsSub?.keys?.values).toEqual([testId('n1'), testId('n2')])
+            s.socket().receive({ t: 'delta', sub: commentsSub?.id, since: 4, seq: 4, rows: [], deletes: [] })
+            expect(stored(s.comments)).toEqual(byId(comment(testId('c1'), testId('n1'), null)))
+            const set = registryOf(s.connection).filing.keySet({ address: COMMENTS, field: 'note', paths: [] })
+            expect([testId('n1'), testId('n2')].map((value) => [set.ledger.count(value), set.ledger.isLive(value)])).toEqual([
+                [1, true],
+                [1, true],
+            ])
+            // n1 leaves: c1 leaves with it, with no other holder of the same name left behind.
+            s.socket().receive({ t: 'change', sub: second.id, seq: 5, event: 'delete', id: testId('n1') })
+            s.socket().receive({ t: 'commit', seq: 5 })
+            await tick()
+            expect(stored(s.comments)).toEqual({})
+            await query.cleanup()
+        })
+
+        it('an answer whose pass throws stays answered on the wire: the key set asks again with a higher n, and the load resolves; a second throw during the recovery fails the load', async () => {
+            const s = setup()
+            s.authors.startSyncImmediate()
+            const filing = registryOf(s.connection).filing
+            const load = filing.load({ address: AUTHORS, field: 'id', paths: [] }, [testId('a1')])
+            if (load.ready === true) throw new Error('the load is not ready at once')
+            await tick()
+            const authorsSub = keySubs(s, AUTHORS)[0]
+            s.socket().receive({ t: 'snapshot', sub: authorsSub?.id, seq: 2, rows: [noVersion(author(testId('a1')))] })
+            await tick()
+            expect(keysFrames(s, authorsSub?.id)).toEqual([{ t: 'keys', sub: authorsSub?.id, n: 2, add: [testId('a1')], remove: [testId('a1')] }])
+            s.socket().receive({ t: 'keyed', sub: authorsSub?.id, n: 2, seq: 3, values: [testId('a1')], rows: [author(testId('a1'))], full: true })
+            await load.ready
+            expect(stored(s.authors)).toEqual(byId(author(testId('a1'))))
+            load.release()
+
+            const other = filing.load({ address: AUTHORS, field: 'id', paths: [] }, [testId('a2')])
+            if (other.ready === true) throw new Error('the load is not ready at once')
+            const outcome = other.ready.then(
+                () => 'resolved',
+                (error: FerrobaseError) => error.code
+            )
+            // The set ended with its last need; a2 makes a new key subscription.
+            await waitFor(() => keySubs(s, AUTHORS).length === 2, 'the sub of a2')
+            const second = keySubs(s, AUTHORS)[1]
+            expect(second?.keys).toEqual({ field: 'id', values: [testId('a2')] })
+            s.socket().receive({ t: 'snapshot', sub: second?.id, seq: 4, rows: [noVersion(author(testId('a2')))] })
+            await waitFor(() => keysFrames(s, second?.id).length === 1, 'the keys frame that asks again')
+            expect(keysFrames(s, second?.id)).toEqual([{ t: 'keys', sub: second?.id, n: 2, add: [testId('a2')], remove: [testId('a2')] }])
+            // The answer of the recovery throws again: the loop guard ends the key set, and its load fails.
+            s.socket().receive({ t: 'keyed', sub: second?.id, n: 2, seq: 5, values: [testId('a2')], rows: [noVersion(author(testId('a2')))], full: true })
+            expect(await outcome).toBe('handler_failed')
+            other.release()
+        })
+
+        it('the end of a subset inside a pass that throws leaves no counts and no rows of the dead owner; a new load works', async () => {
+            const s = setup()
+            const { query } = await authorsLive(s)
+            const release = vi.spyOn(SubsetRows.prototype, 'release').mockImplementationOnce(() => {
+                throw new Error('the store refuses once')
+            })
+            await query.cleanup().catch(() => undefined)
+            release.mockRestore()
+            await tick()
+            await waitFor(() => Object.keys(stored(s.authors)).length === 0, 'the authors to leave')
+            const set = registryOf(s.connection).filing.keySet({ address: AUTHORS, field: 'id', paths: [] })
+            expect(set.total).toBe(0)
+            const again = await liveAll(s, s.notes.fetchRelations('author'), (frame) => ({ ...fullSnapshot(frame, 6), expanded: fullSnapshot(frame, 6).expanded.slice(0, 1) }))
+            expect(stored(s.authors)).toEqual(byId(author(testId('a1')), author(testId('a2'))))
+            await again.query.cleanup()
+        })
+    })
+
+    describe('transient failures of a key set', () => {
+        it('a key set that the server ends for a cause that can go away keeps its load waiting, and subscribes again at the next ready with its counted values', async () => {
+            const s = setup()
+            s.authors.startSyncImmediate()
+            const load = registryOf(s.connection).filing.load({ address: AUTHORS, field: 'id', paths: [] }, [testId('a1')])
+            if (load.ready === true) throw new Error('the load is not ready at once')
+            let outcome = 'pending'
+            void load.ready.then(
+                () => {
+                    outcome = 'resolved'
+                },
+                (error: FerrobaseError) => {
+                    outcome = error.code
+                }
+            )
+            await tick()
+            const first = keySubs(s, AUTHORS)[0]
+            s.socket().receive({ t: 'error', id: first?.id, code: 'too_many_subscriptions', message: 'too many' })
+            await tick()
+            expect(outcome).toBe('pending')
+            vi.useFakeTimers()
+            s.socket().fireClose()
+            vi.advanceTimersByTime(250)
+            vi.useRealTimers()
+            s.socket(1).fireOpen()
+            s.socket(1).receive(ready(0, 'a'.repeat(32), true))
+            await tick()
+            const again = keySubs(s, AUTHORS)
+            expect(again).toEqual([{ t: 'sub', id: expect.any(String), collection: AUTHORS, keys: { field: 'id', values: [testId('a1')] } }])
+            s.socket(1).receive({ t: 'snapshot', sub: again[0]?.id, seq: 2, rows: [author(testId('a1'))] })
+            await load.ready
+            expect(outcome).toBe('resolved')
+            load.release()
+        })
+
+        it('a key set that the server ends subscribes again at a new sync run of its collection', async () => {
+            const s = setup()
+            s.authors.startSyncImmediate()
+            const load = registryOf(s.connection).filing.load({ address: AUTHORS, field: 'id', paths: [] }, [testId('a1')])
+            if (load.ready === true) throw new Error('the load is not ready at once')
+            await tick()
+            const first = keySubs(s, AUTHORS)[0]
+            s.socket().receive({ t: 'error', id: first?.id, code: 'too_many_subscriptions', message: 'too many' })
+            await tick()
+            const reloaded = s.authors.reload()
+            await tick()
+            const again = keySubs(s, AUTHORS)
+            expect(again.length).toBe(2)
+            expect(again[1]?.keys).toEqual({ field: 'id', values: [testId('a1')] })
+            s.socket().receive({ t: 'snapshot', sub: again[1]?.id, seq: 2, rows: [author(testId('a1'))] })
+            await load.ready
+            await reloaded
+            expect(stored(s.authors)).toEqual(byId(author(testId('a1'))))
+            load.release()
+        })
+
+        it('a load rejects for a final cause: forbidden', async () => {
+            const s = setup()
+            s.authors.startSyncImmediate()
+            const load = registryOf(s.connection).filing.load({ address: AUTHORS, field: 'id', paths: [] }, [testId('a1')])
+            await tick()
+            const first = keySubs(s, AUTHORS)[0]
+            s.socket().receive({ t: 'error', id: first?.id, code: 'forbidden', message: 'no' })
+            await expect(load.ready).rejects.toMatchObject({ code: 'forbidden' })
+            load.release()
+        })
+
+        it('a load of null values only makes no key set and sends nothing', async () => {
+            const s = setup()
+            const watch = s.authors.subscribeChanges(() => {}, { includeInitialState: false })
+            watch.requestSnapshot({ where: new IR.Func('in', [new IR.PropRef(['id']), new IR.Value([null])]) })
+            await tick()
+            expect(s.authors.isLoadingSubset).toBe(false)
+            expect(s.subs()).toEqual([])
+            // No key set was made (the filing's key sets are private: the test reads them through a cast).
+            expect((registryOf(s.connection).filing as unknown as { sets: Map<string, unknown> }).sets.size).toBe(0)
+            watch.unsubscribe()
+        })
+    })
+
+    describe('reconnects of the key sets', () => {
+        it('a resumed ready: the key set sends a sub with its live values and since; a keyed delta touches only its values; a row deleted while away leaves', async () => {
+            const s = setup()
+            const { sub, authorsSub } = await authorsLive(s)
+            vi.useFakeTimers()
+            s.socket().fireClose()
+            vi.advanceTimersByTime(250)
+            vi.useRealTimers()
+            s.socket(1).fireOpen()
+            s.socket(1).receive(ready(6, 'a'.repeat(32), true))
+            await tick()
+            const keyed = keySubs(s, AUTHORS)
+            expect(keyed).toEqual([{ t: 'sub', id: expect.any(String), collection: AUTHORS, keys: { field: 'id', values: [testId('a1'), testId('a2')] }, since: 3 }])
+            const notesAgain = s.subs().find((frame) => frame.collection === NOTES) as SubFrame
+            expect(notesAgain.since).toBe(3)
+            // a2 was deleted on the server while the socket was down.
+            s.socket(1).receive({ t: 'delta', sub: notesAgain.id, since: 3, seq: 6, rows: [], deletes: [] })
+            s.socket(1).receive({ t: 'delta', sub: keyed[0]?.id, since: 3, seq: 6, rows: [], deletes: [testId('a2')] })
+            s.socket(1).receive({ t: 'commit', seq: 6 })
+            expect(stored(s.authors)).toEqual(byId(author(testId('a1'))))
+            // A new value a3: its keyed delta names a1, a row of another value; a1 stays.
+            s.socket(1).receive({ t: 'change', sub: notesAgain.id, seq: 7, event: 'insert', row: note(testId('n3'), testId('a3')) })
+            s.socket(1).receive({ t: 'commit', seq: 7 })
+            await tick()
+            const add = keysFrames(s, keyed[0]?.id).at(-1)
+            expect(add).toEqual({ t: 'keys', sub: keyed[0]?.id, n: expect.any(Number), add: [testId('a3')] })
+            s.socket(1).receive({ t: 'keyed', sub: keyed[0]?.id, n: add?.n, seq: 8, values: [testId('a3')], rows: [author(testId('a3'))], deletes: [testId('a1')], full: false })
+            expect(stored(s.authors)).toEqual(byId(author(testId('a1')), author(testId('a3'))))
+            expect([sub.id, authorsSub?.id].every((id) => typeof id === 'string')).toBe(true)
+        })
+
+        it('a ready that is not resumed: the prefetch numbers of the old session are dropped; rows deleted while away leave; the stores end as a fresh client\'s', async () => {
+            const s = setup()
+            const { sub, authorsSub } = await authorsLive(s)
+            // n3 with a3 as a prefetch: a3 goes in a keys frame with since 4, and its answer never comes.
+            s.socket().receive({ t: 'change', sub: sub.id, seq: 4, event: 'insert', row: note(testId('n3'), testId('a3')), expanded: [{ path: 'author', collection: AUTHORS, rows: [author(testId('a3'))] }] })
+            s.socket().receive({ t: 'commit', seq: 4 })
+            await tick()
+            expect(keysFrames(s, authorsSub?.id).at(-1)).toEqual({ t: 'keys', sub: authorsSub?.id, n: 2, add: [testId('a3')], since: 4 })
+            vi.useFakeTimers()
+            s.socket().fireClose()
+            vi.advanceTimersByTime(250)
+            vi.useRealTimers()
+            s.socket(1).fireOpen()
+            s.socket(1).receive(ready(2, 'c'.repeat(32), false))
+            await tick()
+            const notesAgain = s.subs().find((frame) => frame.collection === NOTES) as SubFrame
+            expect(notesAgain.since).toBeUndefined()
+            const keyed = keySubs(s, AUTHORS)
+            expect(keyed).toEqual([{ t: 'sub', id: expect.any(String), collection: AUTHORS, keys: { field: 'id', values: [testId('a1'), testId('a2'), testId('a3')] } }])
+            // n2 and a2 were deleted on the server while away.
+            s.socket(1).receive({
+                t: 'snapshot',
+                sub: notesAgain.id,
+                seq: 2,
+                rows: [note(testId('n1'), testId('a1')), note(testId('n3'), testId('a3'))],
+                expanded: [{ path: 'author', collection: AUTHORS, rows: [author(testId('a1')), author(testId('a3'))] }],
+            })
+            s.socket(1).receive({ t: 'snapshot', sub: keyed[0]?.id, seq: 2, rows: [author(testId('a1')), author(testId('a3'))] })
+            await tick()
+            expect(stored(s.notes)).toEqual(byId(note(testId('n1'), testId('a1')), note(testId('n3'), testId('a3'))))
+            expect(stored(s.authors)).toEqual(byId(author(testId('a1')), author(testId('a3'))))
+        })
+    })
+
+    describe('the ghost sweep and the written rows', () => {
+        /** n1 (a1), n2 (a2) and n3 (a3) through `author`, with the authors' key subscription answered with since 3. */
+        async function threeAuthors(s: Setup) {
+            const { sub } = await liveAll(s, s.notes.fetchRelations('author'), (frame) => ({
+                t: 'snapshot',
+                sub: frame.id,
+                seq: 3,
+                rows: [note(testId('n1'), testId('a1')), note(testId('n2'), testId('a2')), note(testId('n3'), testId('a3'))],
+                expanded: [{ path: 'author', collection: AUTHORS, rows: [author(testId('a1')), author(testId('a2')), author(testId('a3'))] }],
+            }))
+            await tick()
+            const authorsSub = keySubs(s, AUTHORS)[0]
+            s.socket().receive({ t: 'delta', sub: authorsSub?.id, since: 3, seq: 3, rows: [], deletes: [] })
+            s.socket().receive({ t: 'commit', seq: 3 })
+            return { sub, authorsSub }
+        }
+
+        // A new sync run of the authors (reload) while n2 and n3 leave the notes: a2 and a3 are kept rows that no
+        // holder takes.
+        async function reloadAndDrop(s: Setup, sub: SubFrame) {
+            void s.authors.reload()
+            await tick()
+            s.socket().receive({ t: 'change', sub: sub.id, seq: 4, event: 'delete', id: testId('n2') })
+            s.socket().receive({ t: 'change', sub: sub.id, seq: 4, event: 'delete', id: testId('n3') })
+            s.socket().receive({ t: 'commit', seq: 4 })
+            await tick()
+        }
+
+        it('a kept row that no holder takes leaves although the answer of another value never comes', async () => {
+            const s = setup()
+            const { sub } = await threeAuthors(s)
+            await reloadAndDrop(s, sub)
+            // The answer for a1 never comes: a2 and a3 leave all the same; a1 waits for its answer.
+            await waitFor(() => !s.authors.has(testId('a2')) && !s.authors.has(testId('a3')), 'a2 and a3 to leave')
+            expect(stored(s.authors)).toEqual(byId(author(testId('a1'))))
+        })
+
+        it('a kept row with an optimistic change that has not persisted is not deleted by the sweep', async () => {
+            const s = setup()
+            const { sub, authorsSub } = await threeAuthors(s)
+            // An optimistic change of a3 in a transaction that is not committed yet: it does not persist, so TanStack DB
+            // does not hold the sync writes back.
+            const tx = createTransaction({ autoCommit: false, mutationFn: async () => {} })
+            tx.mutate(() => {
+                s.authors.update(testId('a3'), (draft) => {
+                    draft.name = 'Cy'
+                })
+            })
+            await reloadAndDrop(s, sub)
+            const asked = keysFrames(s, authorsSub?.id).find((frame) => Array.isArray(frame.remove) && frame.remove.includes(testId('a1')))
+            expect(asked?.add).toEqual([testId('a1'), testId('a2'), testId('a3')])
+            s.socket().receive({ t: 'keyed', sub: authorsSub?.id, n: asked?.n, seq: 5, values: [testId('a1'), testId('a2'), testId('a3')], rows: [author(testId('a1'))], full: true })
+            await waitFor(() => !s.authors.has(testId('a2')), 'a2 to leave')
+            expect(s.authors.get(testId('a3'))?.name).toBe('Cy')
+            // The synced row is still in the store: without the optimistic change it shows again.
+            tx.rollback()
+            expect(stored(s.authors)).toEqual(byId(author(testId('a1')), author(testId('a3'))))
+        })
+
+        it('the map of written rows does not grow: after many inserts and deletes of related rows it is empty when no mutation persists', async () => {
+            const s = setup()
+            const { sub } = await authorsLive(s)
+            for (let index = 0; index < 30; index += 1) {
+                const seq = 10 + index * 2
+                s.socket().receive({ t: 'change', sub: sub.id, seq, event: 'insert', row: note(testId(`m${index}`), testId(`b${index}`)), expanded: [{ path: 'author', collection: AUTHORS, rows: [author(testId(`b${index}`))] }] })
+                s.socket().receive({ t: 'commit', seq })
+                s.socket().receive({ t: 'change', sub: sub.id, seq: seq + 1, event: 'delete', id: testId(`m${index}`) })
+                s.socket().receive({ t: 'commit', seq: seq + 1 })
+            }
+            await tick()
+            expect(stored(s.authors)).toEqual(byId(author(testId('a1')), author(testId('a2'))))
+            expect(writtenSizeOf(s.authors)).toBe(0)
+            expect(writtenSizeOf(s.notes)).toBe(0)
         })
     })
 
@@ -961,6 +1444,32 @@ describe('expand against the real server', () => {
         await waitFor(() => set.ledger.isLive(testId('dee')), 'dee to be live')
         expect(authorChanges).toEqual([])
         expect(shown.filter((entry) => entry.endsWith('no author'))).toEqual([])
+        await query.cleanup()
+    })
+
+    it('a reconnect after rows changed on the server while the socket was down: the deleted rows leave the key sets and the stores, the rest stays', async () => {
+        const writer = open('bob')
+        await seed(writer)
+        const gate = new Gate()
+        const alice = open('alice', gate)
+        const query = createLiveQueryCollection((q) => q.from({ note: alice.notes.fetchRelations('author', 'comments_via_note', 'comments_via_note.author') }))
+        await query.preload()
+        await waitFor(() => alice.comments.has(testId('c1')) && alice.authors.has(testId('bo')), 'the related rows')
+        const readies = gate.delivered.filter((frame) => frame === 'ready').length
+        gate.offline = true
+        gate.current?.close()
+        await waitFor(() => alice.connection.status() !== 'open', 'the socket to close')
+        // c1 leaves and n2 moves to cy: nothing needs bo any more.
+        await writer.connection.write([
+            { op: 'delete', collection: COMMENTS, id: testId('c1') },
+            { op: 'update', collection: NOTES, id: testId('n2'), set: { author: testId('cy') } },
+        ])
+        gate.offline = false
+        await waitFor(() => gate.delivered.filter((frame) => frame === 'ready').length > readies, 'the ready of the new socket')
+        await waitFor(() => !alice.comments.has(testId('c1')) && !alice.authors.has(testId('bo')) && alice.authors.has(testId('cy')), 'the changes made while away')
+        expect(ids(query)).toEqual([testId('n1'), testId('n2')])
+        expect(ids(alice.authors)).toEqual([testId('ann'), testId('cy')])
+        expect(ids(alice.comments)).toEqual([])
         await query.cleanup()
     })
 

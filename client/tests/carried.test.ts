@@ -70,7 +70,7 @@ function strictStore() {
     type Message = { type: 'insert' | 'update'; value: Row } | { type: 'delete'; key: string }
     const params = {
         // The adapter reads the rows that the store holds (`base`): a row that it holds is written as an update.
-        collection: { base: rows },
+        collection: { base: rows, _state: { pendingSyncedTransactions: [], optimisticUpserts: new Map(), optimisticDeletes: new Set() } },
         begin: () => {
             if (next !== null) throw new Error('a transaction is open already')
             next = new Map(rows)
@@ -139,10 +139,23 @@ describe('a store that throws inside a handler', () => {
             loadSubset(options: LoadSubsetOptions): Promise<void>
         }
         const handler = (index: number) => handlers[index] as SubscriptionHandlers
-        return { sync, store, handler }
+        return { sync, store, handler, subscribed: () => handlers.length }
     }
 
-    it('a first snapshot that the store refuses rejects the load, leaves no open transaction and no rows, and a new load works', async () => {
+    it('a first snapshot that the store refuses once starts a new sync run: the subset subscribes again, and its next snapshot resolves the load', async () => {
+        const { sync, store, handler, subscribed } = start()
+        const load = sync.loadSubset({} as LoadSubsetOptions)
+        expect(() => handler(0).onSnapshot([row('a'), row('bad')])).toThrow()
+        expect(store.isOpen()).toBe(false)
+        expect(store.ids()).toEqual([])
+        // The recovery: the same query subscribes again from nothing.
+        expect(subscribed()).toBe(2)
+        handler(1).onSnapshot([row('a')])
+        await load
+        expect(store.ids()).toEqual([testId('a')])
+    })
+
+    it('a first snapshot that the store refuses again during the recovery rejects the load (the loop guard), and a new load works', async () => {
         const { sync, store, handler } = start()
         const load = sync.loadSubset({} as LoadSubsetOptions)
         const outcome = load.then(
@@ -150,36 +163,45 @@ describe('a store that throws inside a handler', () => {
             (error: FerrobaseError) => error.code
         )
         expect(() => handler(0).onSnapshot([row('a'), row('bad')])).toThrow()
+        expect(() => handler(1).onSnapshot([row('a'), row('bad')])).toThrow()
         expect(await outcome).toBe('handler_failed')
         expect(store.isOpen()).toBe(false)
         expect(store.ids()).toEqual([])
         // The holder state did not keep `a`: the new load's snapshot inserts it (an update would throw).
         const again = sync.loadSubset({} as LoadSubsetOptions)
-        handler(1).onSnapshot([row('a')])
+        const last = handler(2)
+        last.onSnapshot([row('a')])
         await again
         expect(store.ids()).toEqual([testId('a')])
     })
 
-    it('a change that the store refuses leaves no open transaction, and the holder state stays equal to the store', () => {
+    it('a change that the store refuses leaves no open transaction, and the new sync run takes the rows of its snapshot', async () => {
         const { sync, store, handler } = start()
         void sync.loadSubset({} as LoadSubsetOptions)
         handler(0).onSnapshot([row('a')])
         expect(() => handler(0).onInsert(row('bad'))).toThrow()
         expect(store.isOpen()).toBe(false)
         expect(store.ids()).toEqual([testId('a')])
-        // A snapshot after a reconnect: if the holder state held `bad`, it would delete it, and the store would throw.
-        handler(0).onSnapshot([row('a'), row('b')])
+        // The kept row `a` is written as an update (an insert would throw).
+        handler(1).onSnapshot([row('a'), row('b')])
+        await settle()
         expect(store.ids()).toEqual([testId('a'), testId('b')])
     })
 
-    it('a delta that the store refuses changes nothing, and the same delta without the refused row applies', () => {
+    it('a delta that the store refuses changes nothing; after the new snapshot a row that no holder takes leaves', async () => {
         const { sync, store, handler } = start()
         void sync.loadSubset({} as LoadSubsetOptions)
         handler(0).onSnapshot([row('a')])
         expect(() => handler(0).onDelta([row('b'), row('bad')], [testId('a')])).toThrow()
         expect(store.isOpen()).toBe(false)
         expect(store.ids()).toEqual([testId('a')])
-        handler(0).onDelta([row('b')], [testId('a')])
+        handler(1).onSnapshot([row('b')])
+        await settle()
         expect(store.ids()).toEqual([testId('b')])
     })
 })
+
+// Lets the store's receipts and the ghost sweep run.
+function settle(): Promise<void> {
+    return new Promise((resolve) => setImmediate(resolve))
+}

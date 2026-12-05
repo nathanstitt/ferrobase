@@ -947,11 +947,15 @@ describe('ordered loads on a fake socket', () => {
         socket.receive(ready())
         const receipts: Deferred[] = []
         const written: unknown[] = []
+        const storeBase = new Map<string, unknown>()
         const params = {
-            // The adapter reads the rows that the store kept (`base`): none here.
-            collection: { base: new Map() },
+            // The adapter reads the rows that the store holds (`base`); this store applies each write at once.
+            collection: { base: storeBase, _state: { pendingSyncedTransactions: [], optimisticUpserts: new Map(), optimisticDeletes: new Set() } },
             begin: () => {},
-            write: (message: unknown) => written.push(message),
+            write: (message: unknown) => {
+                written.push(message)
+                applyToBase(storeBase, message)
+            },
             commit: () => {
                 if (!options.holdCommits) return true
                 const receipt = deferred()
@@ -1222,11 +1226,15 @@ describe('ordered loads on a fake socket', () => {
             socket(0).fireOpen()
             socket(0).receive(ready(0, SESSION))
             const log: unknown[] = []
+            const storeBase = new Map<string, unknown>()
             const errors: { reported: unknown[]; healthy: unknown[] } = { reported: [], healthy: [] }
             const params = {
-                collection: { base: new Map() },
+                collection: { base: storeBase, _state: { pendingSyncedTransactions: [], optimisticUpserts: new Map(), optimisticDeletes: new Set() } },
                 begin: () => log.push('begin'),
-                write: (message: { type: string; key?: string; value?: { id: string } }) => log.push(`${message.type} ${message.key ?? message.value?.id}`),
+                write: (message: { type: string; key?: string; value?: { id: string } }) => {
+                    log.push(`${message.type} ${message.key ?? message.value?.id}`)
+                    applyToBase(storeBase, message)
+                },
                 commit: () => {
                     log.push('commit')
                     return true
@@ -1369,3 +1377,13 @@ describe('ordered loads on a fake socket', () => {
         expect(options.defaultIndexType).toBe(BasicIndex)
     })
 })
+
+// Applies one sync write to the rows of a fake store, as TanStack DB does at its commit when no mutation persists.
+function applyToBase(base: Map<string, unknown>, message: unknown) {
+    const change = message as { type: string; key?: string; value?: { id: string } }
+    if (change.type === 'delete' && change.key !== undefined) {
+        base.delete(change.key)
+    } else if (change.value !== undefined) {
+        base.set(change.value.id, change.value)
+    }
+}

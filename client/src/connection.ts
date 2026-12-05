@@ -147,6 +147,16 @@ export interface Connection {
      */
     subscribeKeys(collection: string, query: KeyQuery, handlers: KeyHandlers): KeySubscription
     /**
+     * Calls `listener` at each `ready` of a socket (`resumed` as the frame gave it), after the subscriptions are sent
+     * again; the result ends the listening. Optional, so that a wrapper of a connection can leave it out.
+     */
+    onReady?(listener: (resumed: boolean) => void): () => void
+    /**
+     * Reports an error as the connection reports a protocol error (`onProtocolError`, else `globalThis.reportError`).
+     * Optional, so that a wrapper of a connection can leave it out.
+     */
+    reportError?(error: FerrobaseError): void
+    /**
      * Starts a live aggregate of a collection (added in protocol 2); the result ends it and tells the server (`unsub`). The `agg`
      * frame goes through the paced send queue as a `sub` does, and after every reconnect the connection sends it again with
      * a new id. A server that does not serve protocol 3 refuses the connection (`unsupported_protocol`): `onError` gets that.
@@ -344,6 +354,7 @@ function writeWhere(where: Expr | null): { where: Condition | null; error: Ferro
 export function connect(options: ConnectOptions): Connection {
     let socket: WebSocket | null = null
     let state: ConnectionStatus = 'connecting'
+    const readyListeners = new Set<(resumed: boolean) => void>()
     let isReady = false
     // The `ready` of the current socket had `resumed: true`: its `sub` frames can carry `since`.
     let resumed = false
@@ -1123,6 +1134,9 @@ export function connect(options: ConnectOptions): Connection {
                     }
                     keys.ready(expanding)
                 }
+                for (const listener of [...readyListeners]) {
+                    callHandler(() => listener(resumed))
+                }
                 // An aggregate has no number to resume from, resumed or not: it is asked for again, and the
                 // answer replaces its groups.
                 for (const agg of aggs.values()) {
@@ -1424,6 +1438,15 @@ export function connect(options: ConnectOptions): Connection {
     open()
 
     return {
+        reportError(error) {
+            report(error)
+        },
+        onReady(listener) {
+            readyListeners.add(listener)
+            return () => {
+                readyListeners.delete(listener)
+            }
+        },
         subscribe(collection, query, handlers) {
             // Closed for good (by the server's refusal, or by the app): no socket will ever carry it. It fails at
             // once, as a write does, so that a load does not wait for ever.

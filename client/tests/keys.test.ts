@@ -209,6 +209,24 @@ describe('key subscriptions on a fake socket', () => {
         expect([caller.seen.keysErrors, caller.seen.errors, reports]).toEqual([[], [], []])
     })
 
+    it('a sub refused with storage goes again after RATE_RETRY_MS with a new id and every value, as rate_limited does', async () => {
+        const { connection, socket, reports } = openFake()
+        const caller = keyCaller(connection)
+        caller.need(['a'])
+        await tick()
+        const [old] = sent(socket(0))
+        socket(0).receive({ t: 'error', code: 'storage', message: 'm', id: old?.id })
+        expect(sent(socket(0), 1)).toEqual([])
+        vi.advanceTimersByTime(RATE_RETRY_MS)
+        const [again, ...rest] = sent(socket(0), 1)
+        expect(rest).toEqual([])
+        expect(again).toEqual({ t: 'sub', id: again?.id, collection: 'notes/authors', keys: { field: 'id', values: ids('a') } })
+        expect(again?.id).not.toBe(old?.id)
+        socket(0).receive({ t: 'snapshot', sub: again?.id, rows: [], seq: 11 })
+        expect(caller.ledger.isLive(testId('a'))).toBe(true)
+        expect([caller.seen.keysErrors, caller.seen.errors, reports]).toEqual([[], [], []])
+    })
+
     it('a keyed gives onRows its values, rows, deletes, full, seq, n and expanded', async () => {
         const { connection, socket } = openFake()
         const caller = await answered(connection, socket(0), ['x'])

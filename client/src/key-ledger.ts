@@ -29,12 +29,6 @@ function checkValue(value: string) {
  * runs. It sends nothing itself: the caller writes the frames that `flush` and `clear` ask for.
  */
 export class KeyLedger {
-    /**
-     * `outer` gives the undo log of a pass that is open now, or null. While there is one, each change also puts its
-     * inverse in that log, so that the pass can undo it after `journal` returned (see `Filing.pass`).
-     */
-    constructor(private readonly outer: () => (() => void)[] | null = () => null) {}
-
     private readonly entries = new Map<string, Entry>()
     private readonly seqs = new Map<string, number>()
     // The highest number given to `sent`.
@@ -164,6 +158,19 @@ export class KeyLedger {
         }
     }
 
+    /**
+     * A new key subscription takes the place of one that the server ended: as `reset`, and its frame numbers start
+     * again, so `sent` takes any number above 0.
+     */
+    restart(): void {
+        this.reset()
+        const before = this.lastSent
+        this.lastSent = 0
+        this.undo(() => {
+            this.lastSent = before
+        })
+    }
+
     /** A `ready` that is not resumed: the prefetched numbers are of another session, and go. */
     forgetPrefetched(): void {
         for (const value of [...this.seqs.keys()]) {
@@ -213,7 +220,6 @@ export class KeyLedger {
 
     private undo(inverse: () => void) {
         this.log?.push(inverse)
-        this.outer()?.push(inverse)
     }
 
     // Puts the entry; an entry that nothing needs and that the server does not have goes.

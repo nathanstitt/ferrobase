@@ -703,11 +703,11 @@ export function createKeySubscriptions(context: KeyContext): KeySubscriptions {
     }
 
     // An `error` with the wire id of a key part. With `n` it answers that `keys` frame, and the subscription stays.
-    // With no `n` it is about the `sub`: `rate_limited` sends the `sub` again after a wait, any other code ends the
-    // key subscription.
+    // With no `n` it is about the `sub`: `rate_limited` and `storage` send the `sub` again after a wait, any other
+    // code ends the key subscription.
     function keyPartError(part: KeyPart, wireId: string, n: number | undefined, error: FerrobaseError) {
         if (n === undefined) {
-            if (error.code !== 'rate_limited') {
+            if (!KEYS_RETRY_CODES.has(error.code)) {
                 // The server has ended this server subscription: it needs no `unsub`; the other parts get one.
                 part.subN = null
                 endKeyed(part.owner, error)

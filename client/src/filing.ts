@@ -8,9 +8,19 @@
 //
 // Every frame is applied in one pass with no `await` (`Filing.pass`), in five steps: 1. the counts (and the
 // prefetched values, with the frame's `seq`); 2. the expanded rows, under their holders, the deepest first;
-// 3. the frame's own rows; 4. and 5. the releases, then one `keys` change for each key set that changed. A pass
-// that throws undoes every step: the ledgers, the holder tables, this file's own maps, and the stores (with the
-// inverse writes).
+// 3. the frame's own rows; 4. and 5. the releases, then one `keys` change for each key set that changed. Each row is
+// first put through the version rule against the row that its store holds: the filing and the holder follow the
+// row that wins, never an older incoming row.
+//
+// A pass that throws is not undone. What throws in practice: a row with no numeric `_version` (a server defect), a
+// store that refuses a write (TanStack DB), or a defect of this client. The pass reports `handler_failed` and starts
+// a new sync run of the whole connection's filing (`recover`), as after a `ready` that is not resumed: every key set
+// lets go of the needs of its rows and of its rows (the needs of the loads stay), every holder table is cleared (the
+// stores keep their rows), every subscription asks for a snapshot again, and every key set asks again for each value
+// that it still needs. The answers file everything again; a kept row that no holder takes leaves (the ghost sweep of
+// each collection). Wire facts (`sent`, `answered`) are never undone. When the pass of a subscription throws again
+// before its recovery is complete, that subscription ends with `handler_failed` (its collection shows the error;
+// `reload()` can cure it), and the others recover.
 
 import type { Connection, KeySubscription } from './connection.ts'
 import { expandNodes, type PlanNode, restPaths } from './expand.ts'
@@ -18,18 +28,43 @@ import { KeyLedger } from './key-ledger.ts'
 import { type ExpandedNode, FerrobaseError, type Row } from './protocol.ts'
 import type { CompiledCollection } from './schema.ts'
 import type { CollectionWrite, SubsetRows } from './subset-rows.ts'
+import { applyVersionRule } from './version.ts'
 
 /** Runs `compute` on a collection's holder table and writes its result to the collection's store in one transaction. */
 export type FileRows = (compute: (rows: SubsetRows) => CollectionWrite[]) => Promise<void>
+
+/** The row that a store holds for an id (the stored row of the version rule), or undefined. */
+export type StoredOf = (id: string) => Row | undefined
 
 /** What the filing needs of a registered collection. */
 export interface FilingTarget {
     readonly definition: CompiledCollection
     file: FileRows
+    /** The row that the collection's store holds for an id, as the version rule reads it. */
+    stored: StoredOf
     /** Holds the collection live; the result ends the hold. */
     hold(): () => void
     /** Adds (`failing`) or removes an error of the collection's health. */
     report(error: FerrobaseError, failing: boolean): void
+}
+
+/** A sync run of a collection, as the filing restarts it after a pass that threw. */
+export interface FilingRun {
+    /**
+     * Clears the run's holder table (the store keeps its rows), forgets the needs of its subsets, asks for a snapshot
+     * of each subset again, and sweeps the kept rows that no holder takes after the answers.
+     */
+    restart(error: FerrobaseError): void
+    /** Runs after each pass: a sweep that waits for answers looks again. */
+    afterPass(): void
+}
+
+/** The thing whose frame a pass applies: a subset of a collection, or a key set. */
+export interface PassOwner {
+    /** Its recovery after a pass that threw is not complete yet. */
+    readonly recovering: boolean
+    /** Ends it with an error (its pass threw again during its recovery). */
+    fail(error: FerrobaseError): void
 }
 
 /** The key set that a node of a plan needs values in. */
@@ -67,6 +102,21 @@ function specKey(spec: KeySpec): string {
     return `${spec.address}|${spec.field}|${spec.paths.join(',')}`
 }
 
+/** The row that wins the version rule against the stored row: the filing and the holder follow it. */
+export function winnerOf(stored: StoredOf, row: Row): Row {
+    const current = stored(String(row.id))
+    if (current === undefined || typeof current._version !== 'number' || typeof row._version !== 'number') {
+        return row
+    }
+    return applyVersionRule(current as Row & { _version: number }, row as Row & { _version: number })
+}
+
+/**
+ * The causes for which a load of a key set fails: no retry inside the client can cure them (`offline`: the
+ * connection is closed for good).
+ */
+const FINAL_CODES: ReadonlySet<string> = new Set(['invalid_keys', 'too_many_rows', 'forbidden', 'handler_failed', 'offline'])
+
 /**
  * A holder of rows with expand paths: the needs of each row that it holds. A filer with no paths needs nothing.
  */
@@ -93,13 +143,15 @@ interface Waiter {
 }
 
 /** One key set of the connection: its ledger, its key subscription, and which value holds each of its rows. */
-export class KeySet {
-    readonly ledger: KeyLedger
+export class KeySet implements PassOwner {
+    readonly ledger = new KeyLedger()
     readonly filer: Filer
     sub: KeySubscription | null = null
     // How many needs the set has (the sum of the counts of its ledger).
     total = 0
-    // The value that holds each row of the set in the target: the row's field, as the last row of it gave it.
+    // The needs of the loads, by value: a recovery keeps them.
+    readonly loads = new Map<string, number>()
+    // The value that holds each row of the set in the target: the row's field, as the row that won gave it.
     readonly valueOf = new Map<string, string>()
     readonly rowsOf = new Map<string, Set<string>>()
     // Values that the server refused for good, while something needs them.
@@ -107,8 +159,12 @@ export class KeySet {
     readonly waiters = new Set<Waiter>()
     // The values whose count is above 0.
     readonly counted = new Set<string>()
-    // The server ended the key subscription: loads of the set fail with this error until nothing needs the set.
+    // The server ended the key subscription. A final cause fails the loads; any cause is cleared at the next
+    // `ready` and at a new sync run of the target, when the set subscribes again.
     failure: FerrobaseError | null = null
+    // The error of a pass that threw, until the set has its answers again; null otherwise. It is not shown in the
+    // health of the target: the connection reports the throw, and the recovery cures it.
+    recoveryError: FerrobaseError | null = null
     // The hold on the target, while something needs a value.
     hold: (() => void) | null = null
     disposed = false
@@ -117,10 +173,17 @@ export class KeySet {
         readonly key: string,
         readonly spec: KeySpec,
         filer: Filer,
-        log: () => (() => void)[] | null
+        private readonly onFail: (set: KeySet, error: FerrobaseError) => void
     ) {
         this.filer = filer
-        this.ledger = new KeyLedger(log)
+    }
+
+    get recovering(): boolean {
+        return this.recoveryError !== null
+    }
+
+    fail(error: FerrobaseError): void {
+        this.onFail(this, error)
     }
 
     /** The name of the holder of the rows of one value in the target's holder table. */
@@ -132,6 +195,7 @@ export class KeySet {
 /** One level of a frame: the rows that a filer holds after the frame, those that leave it, and its own store write. */
 interface Level {
     readonly filer: Filer
+    /** The rows that won the version rule in their store. */
     readonly upserts: readonly Row[]
     readonly leaves: readonly string[]
     readonly expanded: readonly ExpandedNode[] | undefined
@@ -140,13 +204,10 @@ interface Level {
 }
 
 interface Pass {
-    readonly log: (() => void)[]
-    readonly compensations: (() => void)[]
     readonly releases: Need[]
     readonly dirty: Set<KeySet>
     readonly prefetched: Need[]
     readonly receipts: Promise<void>[]
-    readonly redo: (() => void)[]
 }
 
 /** A lazy load that a key set serves. */
@@ -160,24 +221,32 @@ export interface KeyLoad {
 /** The key sets and the passes of one connection. */
 export class Filing {
     private readonly sets = new Map<string, KeySet>()
+    private readonly runs = new Set<FilingRun>()
     private current: Pass | null = null
 
     constructor(
         private readonly connection: Connection,
         private readonly targetOf: (address: string) => FilingTarget | undefined
-    ) {}
-
-    /** The undo log of the pass that runs now, or null. */
-    readonly log = (): (() => void)[] | null => this.current?.log ?? null
+    ) {
+        // A key set that the server ended subscribes again at the next `ready`.
+        connection.onReady?.(() => {
+            for (const set of [...this.sets.values()]) {
+                this.retry(set)
+            }
+        })
+    }
 
     /** A pass is open now. */
     get active(): boolean {
         return this.current !== null
     }
 
-    /** Puts an inverse store write in the pass that runs now (the store wrote and committed). */
-    compensate(inverse: () => void): void {
-        this.current?.compensations.push(inverse)
+    /** Adds a sync run; the result removes it. */
+    attach(run: FilingRun): () => void {
+        this.runs.add(run)
+        return () => {
+            this.runs.delete(run)
+        }
     }
 
     /** Puts a store receipt in the pass that runs now: the loads that the pass makes ready wait for it. */
@@ -188,30 +257,35 @@ export class Filing {
     /**
      * Runs `body` in a pass. In a pass that is open already, `body` runs in it. At the end of the outermost pass the
      * releases run (a value whose count goes to 0 lets go of its rows at once), then each key set that changed sends
-     * its change. When the pass throws, all its changes are undone and the error is thrown again.
+     * its change. When the pass throws, the filing recovers (see the top of this file). The pass of a frame (with its
+     * `owner`) then throws the error again, and the connection reports it as `handler_failed`. A pass with no owner
+     * (an unload, a release or a cleanup that TanStack DB calls) reports it through the connection and returns
+     * undefined: TanStack DB must not get the throw.
      */
-    pass<T>(body: () => T): T {
+    pass<T>(body: () => T, owner?: PassOwner): T | undefined {
         if (this.current !== null) {
             return body()
         }
-        const pass: Pass = { log: [], compensations: [], releases: [], dirty: new Set(), prefetched: [], receipts: [], redo: [] }
+        const pass: Pass = { releases: [], dirty: new Set(), prefetched: [], receipts: [] }
         this.current = pass
         let result: T
         try {
             result = body()
             this.runReleases(pass)
-        } catch (error) {
+        } catch (cause) {
             this.current = null
-            for (const undo of pass.log.reverse()) {
-                undo()
+            const detail = cause instanceof Error ? cause.message : String(cause)
+            const error = new FerrobaseError('handler_failed', `A frame could not be applied, so the collections sync again: ${detail}`)
+            // The loop guard: the owner's frame threw again before its recovery was complete.
+            if (owner?.recovering) {
+                owner.fail(error)
             }
-            for (const inverse of pass.compensations.reverse()) {
-                inverse()
+            this.recover(error, owner)
+            if (owner !== undefined) {
+                throw cause
             }
-            for (const again of pass.redo) {
-                again()
-            }
-            throw error
+            this.connection.reportError?.(error)
+            return undefined
         }
         this.current = null
         this.settle(pass)
@@ -222,6 +296,13 @@ export class Filing {
     fileLevel(level: Level): void {
         const pass = this.open()
         const { filer, upserts, expanded, seq } = level
+        for (const id of level.leaves) {
+            const old = filer.filings.get(id)
+            if (old) {
+                filer.filings.delete(id)
+                pass.releases.push(...old)
+            }
+        }
         if (filer.children.length > 0) {
             // Step 1: the new needs first, so that a link change adds its new value before it lets go of the old one.
             for (const row of upserts) {
@@ -234,15 +315,8 @@ export class Filing {
                     this.need(need)
                 }
                 const old = filer.filings.get(id)
-                this.setIn(filer.filings, id, next)
+                filer.filings.set(id, next)
                 if (old) {
-                    pass.releases.push(...old)
-                }
-            }
-            for (const id of level.leaves) {
-                const old = filer.filings.get(id)
-                if (old) {
-                    this.setIn(filer.filings, id, undefined)
                     pass.releases.push(...old)
                 }
             }
@@ -266,27 +340,25 @@ export class Filing {
                 const prefix = `${node.path}.`
                 const below = (expanded ?? []).filter((candidate) => candidate.path.startsWith(prefix)).map((candidate) => ({ ...candidate, path: candidate.path.slice(prefix.length) }))
                 // A prefetched row that no need claims does not go in.
-                const rows = entry.rows.filter((row) => {
+                const rows = this.winners(set, entry.rows).filter((row) => {
                     const value = rowValue(row, set.spec.field)
                     return value !== null && set.ledger.count(value) > 0
                 })
                 this.fileLevel(this.setLevel(set, rows, [], below, seq))
             }
-        } else {
-            for (const id of level.leaves) {
-                const old = filer.filings.get(id)
-                if (old) {
-                    this.setIn(filer.filings, id, undefined)
-                    pass.releases.push(...old)
-                }
-            }
         }
         level.write()
     }
 
+    /** The rows that win the version rule in the target of a key set. */
+    winners(set: KeySet, rows: readonly Row[]): Row[] {
+        const target = this.targetOf(set.spec.address)
+        return target === undefined ? [...rows] : rows.map((row) => winnerOf(target.stored, row))
+    }
+
     /**
-     * The level of rows of a key set: each row of `upserts` goes under the holder of its current value (and leaves
-     * the holder of its old value); each id of `leaves` leaves the set.
+     * The level of rows of a key set: each row of `upserts` (rows that won the version rule) goes under the holder of
+     * its current value (and leaves the holder of its old value); each id of `leaves` leaves the set.
      */
     setLevel(set: KeySet, upserts: readonly Row[], leaves: readonly string[], expanded: readonly ExpandedNode[] | undefined, seq: number | undefined): Level {
         const moves: { row: Row; value: string; old: string | undefined }[] = []
@@ -329,7 +401,7 @@ export class Filing {
         }
     }
 
-    /** The key set of a spec; it is made at the first call (in a pass, the pass's undo removes a new one). */
+    /** The key set of a spec; it is made at the first call. */
     keySet(spec: KeySpec): KeySet {
         const key = specKey(spec)
         const found = this.sets.get(key)
@@ -344,49 +416,47 @@ export class Filing {
             )
         }
         const filer = new Filer(spec.paths, { ...target.definition, address: spec.address }, (address) => this.targetOf(address)?.definition)
-        const set = new KeySet(key, spec, filer, this.log)
+        const set = new KeySet(key, spec, filer, (failed, error) => this.endSet(failed, error))
         this.sets.set(key, set)
-        this.current?.log.push(() => {
-            if (this.sets.get(key) === set) {
-                this.sets.delete(key)
-            }
-        })
         return set
     }
 
     /**
      * A lazy load of `values` in a key set. It needs each value; it is ready when every value is live. It fails when
-     * the server refuses one of its values or ends the key subscription.
+     * the server refuses one of its values or ends the key subscription for a final cause. A load of no value makes no
+     * key set.
      */
     load(spec: KeySpec, values: readonly string[], signal?: AbortSignal): KeyLoad {
-        const distinct = [...new Set(values)]
-        const set = this.pass(() => {
-            const made = this.keySet(spec)
+        const distinct = [...new Set(values)].filter((value) => value !== '')
+        // A load of null values only (no value): no row can match, and no key set is made.
+        if (distinct.length === 0) {
+            return { ready: true, release: () => {} }
+        }
+        // Outside the pass: a spec whose collection is not registered rejects the load, with nothing to recover.
+        const set = this.keySet(spec)
+        this.pass(() => {
             for (const value of distinct) {
-                this.need({ set: made, value })
+                this.need({ set, value })
+                set.loads.set(value, (set.loads.get(value) ?? 0) + 1)
             }
-            return made
         })
-        // In the pass of a frame that throws later, the needs go with the pass's undo: they are made again after it.
-        this.current?.redo.push(() =>
-            this.pass(() => {
-                for (const value of distinct) {
-                    this.need({ set, value })
-                }
-            })
-        )
         let released = false
         const release = () => {
             if (released) {
                 return
             }
             released = true
-            const give = () =>
-                this.pass(() => {
-                    this.open().releases.push(...distinct.map((value) => ({ set, value })))
-                })
-            give()
-            this.current?.redo.push(give)
+            this.pass(() => {
+                for (const value of distinct) {
+                    const left = (set.loads.get(value) ?? 1) - 1
+                    if (left > 0) {
+                        set.loads.set(value, left)
+                    } else {
+                        set.loads.delete(value)
+                    }
+                }
+                this.open().releases.push(...distinct.map((value) => ({ set, value })))
+            })
         }
         const failure = this.failureOf(set, distinct)
         if (failure !== null) {
@@ -414,36 +484,6 @@ export class Filing {
         return { ready, release }
     }
 
-    /**
-     * Resolves when every value that the key sets of `address` need is live, or refused, or its set failed: after a
-     * new sync run of that collection, its key sets have filed their rows again.
-     */
-    settled(address: string): Promise<void> {
-        const waits = [...this.sets.values()]
-            .filter((set) => set.spec.address === address && set.failure === null)
-            .map((set) => {
-                const values = [...set.counted].filter((value) => !set.refused.has(value))
-                if (values.every((value) => set.ledger.isLive(value))) {
-                    return Promise.resolve()
-                }
-                return new Promise<void>((resolve) => {
-                    const waiter: Waiter = {
-                        values,
-                        resolve: () => {
-                            set.waiters.delete(waiter)
-                            resolve()
-                        },
-                        reject: () => {
-                            set.waiters.delete(waiter)
-                            resolve()
-                        },
-                    }
-                    set.waiters.add(waiter)
-                })
-            })
-        return Promise.all(waits).then(() => undefined)
-    }
-
     /** Lets go of needs (a filer that ends, or the cleanup of its collection). */
     release(needs: readonly Need[]): void {
         this.pass(() => {
@@ -452,8 +492,26 @@ export class Filing {
     }
 
     /**
-     * The collection of `address` was cleaned up or replaced: the rows of its key sets left its store. Each such key
-     * set lets go of its rows (and of their needs), and asks the server again for every value that it needs.
+     * True while a key set of `address` waits for the answer of the value that the row has in it: the row may be
+     * filed when the answer comes. A value that the server refused, or a set that failed, does not wait.
+     */
+    waitsFor(address: string, row: Row): boolean {
+        for (const set of this.sets.values()) {
+            if (set.spec.address !== address || set.failure !== null) {
+                continue
+            }
+            const value = rowValue(row, set.spec.field)
+            if (value !== null && set.counted.has(value) && !set.refused.has(value) && !set.ledger.isLive(value)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /**
+     * The collection of `address` was cleaned up, replaced, or starts a new sync run: the rows of its key sets left
+     * its holder table. Each such key set lets go of its rows (and of their needs), and asks the server again for
+     * every value that it needs. A key set that the server ended subscribes again.
      */
     targetCleanedUp(address: string): void {
         const sets = [...this.sets.values()].filter((set) => set.spec.address === address)
@@ -467,23 +525,16 @@ export class Filing {
                     this.moveRow(set, id, undefined)
                     const old = set.filer.filings.get(id)
                     if (old) {
-                        this.setIn(set.filer.filings, id, undefined)
+                        set.filer.filings.delete(id)
                         pass.releases.push(...old)
                     }
                 }
                 pass.dirty.add(set)
             }
         })
-        // Each value goes in the remove and the add of one frame: the server answers it again in full. The key
-        // subscription stays, so that the numbers of its frames keep rising for the ledger.
         for (const set of sets) {
-            if (set.sub !== null && !set.disposed && set.failure === null) {
-                set.ledger.reset()
-                const again = set.ledger.flush().add
-                if (again.length > 0) {
-                    set.sub.change({ add: again, remove: again })
-                }
-            }
+            this.askAgain(set, [])
+            this.retry(set)
         }
     }
 
@@ -498,19 +549,9 @@ export class Filing {
     private need(need: Need) {
         const pass = this.open()
         need.set.ledger.need(need.value)
-        this.bump(need.set, 1)
-        if (!need.set.counted.has(need.value)) {
-            need.set.counted.add(need.value)
-            pass.log.push(() => need.set.counted.delete(need.value))
-        }
+        need.set.total += 1
+        need.set.counted.add(need.value)
         pass.dirty.add(need.set)
-    }
-
-    private bump(set: KeySet, by: 1 | -1) {
-        set.total += by
-        this.open().log.push(() => {
-            set.total -= by
-        })
     }
 
     // Step 5: each released need counts down; a value at 0 lets go of its rows at once, and their needs follow.
@@ -518,11 +559,10 @@ export class Filing {
         for (let need = pass.releases.shift(); need !== undefined; need = pass.releases.shift()) {
             const { set, value } = need
             set.ledger.release(value)
-            this.bump(set, -1)
+            set.total -= 1
             pass.dirty.add(set)
             if (set.ledger.count(value) === 0) {
                 set.counted.delete(value)
-                pass.log.push(() => set.counted.add(value))
                 this.dropValue(pass, set, value)
             }
         }
@@ -530,15 +570,7 @@ export class Filing {
 
     private dropValue(pass: Pass, set: KeySet, value: string) {
         set.ledger.takePrefetched(value)
-        if (set.refused.has(value)) {
-            const error = set.refused.get(value)
-            set.refused.delete(value)
-            pass.log.push(() => {
-                if (error !== undefined) {
-                    set.refused.set(value, error)
-                }
-            })
-        }
+        set.refused.delete(value)
         const ids = [...(set.rowsOf.get(value) ?? [])]
         if (ids.length === 0) {
             return
@@ -549,7 +581,7 @@ export class Filing {
             this.moveRow(set, id, undefined)
             const old = set.filer.filings.get(id)
             if (old) {
-                this.setIn(set.filer.filings, id, undefined)
+                set.filer.filings.delete(id)
                 pass.releases.push(...old)
             }
         }
@@ -563,7 +595,7 @@ export class Filing {
         this.receipt(target.file(compute))
     }
 
-    // Puts the row of a key set under a value (undefined: the row leaves the set), with its undo.
+    // Puts the row of a key set under a value (undefined: the row leaves the set).
     private moveRow(set: KeySet, id: string, value: string | undefined) {
         const old = set.valueOf.get(id)
         if (old === value) {
@@ -584,46 +616,10 @@ export class Filing {
             rows.add(id)
             set.rowsOf.set(value, rows)
         }
-        this.open().log.push(() => this.moveRowBack(set, id, value, old))
-    }
-
-    private moveRowBack(set: KeySet, id: string, value: string | undefined, old: string | undefined) {
-        if (value !== undefined) {
-            const rows = set.rowsOf.get(value)
-            rows?.delete(id)
-            if (rows?.size === 0) {
-                set.rowsOf.delete(value)
-            }
-        }
-        if (old === undefined) {
-            set.valueOf.delete(id)
-        } else {
-            set.valueOf.set(id, old)
-            const rows = set.rowsOf.get(old) ?? new Set()
-            rows.add(id)
-            set.rowsOf.set(old, rows)
-        }
-    }
-
-    private setIn<V>(map: Map<string, V>, key: string, value: V | undefined) {
-        const had = map.has(key)
-        const old = map.get(key)
-        if (value === undefined) {
-            map.delete(key)
-        } else {
-            map.set(key, value)
-        }
-        this.open().log.push(() => {
-            if (had) {
-                map.set(key, old as V)
-            } else {
-                map.delete(key)
-            }
-        })
     }
 
     private failureOf(set: KeySet, values: readonly string[]): FerrobaseError | null {
-        if (set.failure !== null) {
+        if (set.failure !== null && FINAL_CODES.has(set.failure.code)) {
             return set.failure
         }
         for (const value of values) {
@@ -658,6 +654,9 @@ export class Filing {
             this.settleWaiters(set, receipt)
             this.reconcile(set)
         }
+        for (const run of [...this.runs]) {
+            run.afterPass()
+        }
     }
 
     private send(set: KeySet, since: ReadonlyMap<string, number>) {
@@ -674,20 +673,46 @@ export class Filing {
         set.sub.change(change, (value) => since.get(value))
     }
 
+    // Each counted value goes in the remove and the add of one frame (with the `removes` before it): the server
+    // answers it again in full. The key subscription stays, so that the numbers of its frames keep rising.
+    private askAgain(set: KeySet, removes: readonly string[]) {
+        if (set.sub === null || set.disposed || set.failure !== null) {
+            return
+        }
+        set.ledger.reset()
+        const again = set.ledger.flush().add
+        if (again.length > 0 || removes.length > 0) {
+            set.sub.change({ add: again, remove: [...removes, ...again] })
+        }
+    }
+
+    // A key set that the server ended subscribes again with every counted value.
+    private retry(set: KeySet) {
+        if (set.failure === null || set.disposed) {
+            return
+        }
+        const failure = set.failure
+        set.failure = null
+        this.targetOf(set.spec.address)?.report(failure, false)
+        set.ledger.restart()
+        this.send(set, new Map())
+    }
+
     private subscribe(set: KeySet): KeySubscription {
         const { address, field, paths } = set.spec
         const query = paths.length === 0 ? { field } : { field, expand: paths }
         return this.connection.subscribeKeys(address, query, {
             onSent: (values, n) => set.ledger.sent(values, n),
-            onRows: (frame) =>
+            onRows: (frame) => {
+                // The answer is a fact of the wire: it is never undone.
+                const current = new Set(set.ledger.answered(frame.values, frame.n))
                 this.pass(() => {
                     const pass = this.open()
-                    const current = new Set(set.ledger.answered(frame.values, frame.n))
                     pass.dirty.add(set)
                     const upserts: Row[] = []
                     const leaves: string[] = []
                     const inRows = new Set<string>()
-                    for (const row of frame.rows) {
+                    for (const row of this.winners(set, frame.rows)) {
                         const id = String(row.id)
                         const value = rowValue(row, field)
                         if (value !== null && (current.has(value) || set.ledger.isLive(value))) {
@@ -716,25 +741,29 @@ export class Filing {
                         }
                     }
                     this.fileLevel(this.setLevel(set, upserts, leaves, frame.expanded, frame.seq))
-                }),
-            onInsert: (row, expanded, seq) => this.pass(() => this.changeRow(set, row, expanded, seq)),
-            onUpdate: (row, expanded, seq) => this.pass(() => this.changeRow(set, row, expanded, seq)),
+                }, set)
+            },
+            onInsert: (row, expanded, seq) => this.pass(() => this.changeRow(set, row, expanded, seq), set),
+            onUpdate: (row, expanded, seq) => this.pass(() => this.changeRow(set, row, expanded, seq), set),
+            // A live delete covers the live values only (spec section 11.2): a row under a value whose add waits for
+            // its answer (put there by a prefetch) stays, and that answer decides it.
             onDelete: (id) =>
                 this.pass(() => {
                     this.open().dirty.add(set)
-                    this.fileLevel(this.setLevel(set, [], [id], undefined, undefined))
-                }),
+                    const value = set.valueOf.get(id)
+                    if (value !== undefined && set.ledger.isLive(value)) {
+                        this.fileLevel(this.setLevel(set, [], [id], undefined, undefined))
+                    }
+                }, set),
             onKeysError: (error, values) =>
                 this.pass(() => {
-                    const pass = this.open()
-                    pass.dirty.add(set)
+                    this.open().dirty.add(set)
                     for (const value of values) {
-                        if (set.ledger.count(value) > 0 && !set.refused.has(value)) {
+                        if (set.ledger.count(value) > 0) {
                             set.refused.set(value, error)
-                            pass.log.push(() => set.refused.delete(value))
                         }
                     }
-                }),
+                }, set),
             onReset: (resumed) => {
                 set.ledger.reset()
                 // A number of another session must never be sent as `since`.
@@ -744,24 +773,41 @@ export class Filing {
                 return set.ledger.flush().add
             },
             onError: (error) => {
-                set.failure = error
                 set.sub = null
-                for (const waiter of [...set.waiters]) {
-                    waiter.reject(error)
-                }
-                this.targetOf(address)?.report(error, true)
+                this.endSet(set, error)
             },
         })
     }
 
-    // A change frame of a key set: the row goes under its current value when that value is live, else it leaves.
-    private changeRow(set: KeySet, row: Row, expanded: readonly ExpandedNode[] | undefined, seq: number | undefined) {
+    // The key subscription of a set is over: the set waits for the next `ready` or a new sync run of its target. A
+    // final cause fails its loads; another cause lets them wait.
+    private endSet(set: KeySet, error: FerrobaseError) {
+        set.sub?.end()
+        set.sub = null
+        if (set.failure !== null) {
+            this.targetOf(set.spec.address)?.report(set.failure, false)
+        }
+        set.failure = error
+        if (FINAL_CODES.has(error.code)) {
+            for (const waiter of [...set.waiters]) {
+                waiter.reject(error)
+            }
+        }
+        this.targetOf(set.spec.address)?.report(error, true)
+    }
+
+    // A live insert or update of a key set (spec section 11.2): the row that wins the version rule goes under its
+    // current value when the set counts that value, live or pending, and leaves its other value. A row whose value
+    // the set does not count leaves the set. A pending value takes the row because the row has that value at this
+    // commit: the value's answer (a snapshot, or a delta from a later `since`) then confirms it or carries its change.
+    private changeRow(set: KeySet, incoming: Row, expanded: readonly ExpandedNode[] | undefined, seq: number | undefined) {
         this.open().dirty.add(set)
-        const value = rowValue(row, set.spec.field)
-        if (value !== null && set.ledger.isLive(value)) {
+        const [row] = this.winners(set, [incoming])
+        const value = row === undefined ? null : rowValue(row, set.spec.field)
+        if (row !== undefined && value !== null && set.ledger.count(value) > 0) {
             this.fileLevel(this.setLevel(set, [row], [], expanded, seq))
         } else {
-            this.fileLevel(this.setLevel(set, [], [String(row.id)], undefined, undefined))
+            this.fileLevel(this.setLevel(set, [], [String(incoming.id)], undefined, undefined))
         }
     }
 
@@ -773,6 +819,41 @@ export class Filing {
             } else if (waiter.values.every((value) => set.ledger.isLive(value) || !set.counted.has(value))) {
                 waiter.resolve(receipt)
             }
+        }
+        if (set.recoveryError !== null && [...set.counted].every((value) => set.ledger.isLive(value) || set.refused.has(value))) {
+            set.recoveryError = null
+        }
+    }
+
+    // A new sync run of the connection's filing after a pass that threw (see the top of this file).
+    private recover(error: FerrobaseError, owner: PassOwner | undefined) {
+        for (const set of this.sets.values()) {
+            for (const value of [...set.counted]) {
+                const keep = set.loads.get(value) ?? 0
+                for (let count = set.ledger.count(value); count > keep; count -= 1) {
+                    set.ledger.release(value)
+                    set.total -= 1
+                }
+                if (keep === 0) {
+                    set.counted.delete(value)
+                    set.refused.delete(value)
+                    set.ledger.takePrefetched(value)
+                }
+            }
+            set.valueOf.clear()
+            set.rowsOf.clear()
+            set.filer.filings.clear()
+        }
+        for (const run of [...this.runs]) {
+            run.restart(error)
+        }
+        for (const set of [...this.sets.values()]) {
+            if (set.failure === null && (set.counted.size > 0 || set === owner)) {
+                set.recoveryError = error
+            }
+            const removes = set.ledger.flush().remove
+            this.askAgain(set, removes)
+            this.reconcile(set)
         }
     }
 

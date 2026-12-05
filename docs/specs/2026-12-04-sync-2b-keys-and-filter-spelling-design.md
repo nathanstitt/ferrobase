@@ -351,6 +351,8 @@ The key set owns one key subscription (a second one when it passes `MAX_KEY_VALU
 - An `error` for a `keys`: the collection's health shows it, and the other values stay live. A load that asked for those values REJECTS only for an error that cannot go away by itself (`invalid_keys`, `too_many_rows`, `forbidden`). For every other error (`storage`, `rate_limited`, a closed socket) the load stays pending and the client sends the values again. Why: a live query whose first load rejects stays in the error state for its whole sync run (lesson 6 of section 21).
 - **An old answer.** A value can be added, removed and added again before the first answer arrives. The client keeps, for each value, the `n` of the `keys` that last added it. A `keyed` applies only to the values whose stored `n` equals its `n`; for every other value its rows are dropped.
 - **A row that moves inside the set.** When a row's field changes from one value of the set to another, its holder moves to the new value in the same step.
+- **A live delete.** A live `delete` of a key subscription removes the row only from a holder under a LIVE value; a row under a value whose add is not answered yet (put there by a prefetch) stays, and that value's own answer decides it (a full answer replaces its rows; a delta carries the delete when it came after its `since`).
+- **A live upsert.** A live `insert` or `update` puts the row that wins the version rule under its current value when the set counts that value, live or pending, and takes it out of its other value of the set; a row whose value the set does not count leaves the set.
 - The client never sends an empty text or null as a value.
 
 ### 11.3 Filings

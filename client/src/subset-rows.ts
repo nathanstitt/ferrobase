@@ -26,14 +26,8 @@ export class SubsetRows {
     // does not have yet.
     private batch: Map<string, Row | null> | null = null
 
-    /**
-     * `stored` gives the row that the store holds now for an id. `outer` gives the undo log of a pass that is open
-     * now, or null: a `change` that succeeds puts its inverse there, so that the pass can undo it later.
-     */
-    constructor(
-        private readonly stored: StoredRow,
-        private readonly outer: () => (() => void)[] | null = () => null
-    ) {}
+    /** `stored` gives the row that the store holds now for an id. */
+    constructor(private readonly stored: StoredRow) {}
 
     /** Some subset holds the row. */
     holds(id: string): boolean {
@@ -57,16 +51,7 @@ export class SubsetRows {
         this.journal = journal
         this.batch = new Map()
         try {
-            const result = store(compute())
-            const log = this.outer()
-            if (log !== null && journal.length > 0) {
-                log.push(() => {
-                    for (const undo of [...journal].reverse()) {
-                        undo()
-                    }
-                })
-            }
-            return result
+            return store(compute())
         } catch (error) {
             this.journal = null
             for (const undo of journal.reverse()) {
