@@ -123,6 +123,9 @@ function sameRow(a: AggregateRowValue, b: AggregateRowValue): boolean {
     return names.length === Object.keys(b).length && names.every((name) => Object.hasOwn(b, name) && a[name] === b[name])
 }
 
+// The codes of a connection that is closed by the app (`offline`) or stopped for good: the connection reports these.
+const CLOSED_CODES: ReadonlySet<string> = new Set(['offline', 'unsupported_protocol', 'unknown_user'])
+
 /**
  * The options of a read-only TanStack DB collection with one row for each group of a live aggregate:
  * `createCollection(ferrobaseAggregate({ connection, package: 'notes', collection: schema.notes, groupBy: ['owner'], measures: [{ fn: 'count', as: 'notes' }] }))`.
@@ -312,10 +315,13 @@ export function ferrobaseAggregate<
                     onError: (error: FerrobaseError) => {
                         end = null
                         if (refreshing) {
-                            // The refresh after a failure was refused (for example, the connection is closed for
-                            // good): the aggregate is over. The failure that started the refresh was reported already
-                            // (the connection reports what the handler threw); one report is enough.
+                            // The refresh after a failure was refused: the aggregate is over, with stale numbers, and
+                            // its health shows why. A connection that is closed (`offline`) or stopped for good
+                            // reports its own error: one report of that is enough.
                             failed = true
+                            if (!CLOSED_CODES.has(error.code)) {
+                                reportError(error)
+                            }
                             return
                         }
                         if (isReady) {

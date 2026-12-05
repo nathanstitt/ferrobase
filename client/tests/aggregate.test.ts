@@ -823,6 +823,22 @@ describe('ferrobaseAggregate store writes', () => {
         expect(reports[0]).toMatchObject({ message: 'store refused' })
     })
 
+    it('a refresh that the server refuses (too_many_subscriptions) stops the aggregate with the error in its health: one report (final review M1)', () => {
+        const { given, refuseOnce, ended, started, reported, calls } = start()
+        given().onSnapshot([group('alice', 1)])
+        refuseOnce()
+        expect(() => given().onChange([group('bob', 1)], [])).toThrow('store refused once')
+        expect([ended(), started()]).toEqual([1, 2])
+        given().onError?.(new FerrobaseError('too_many_subscriptions', 'too many'))
+        expect(reported()).toMatchObject({ code: 'too_many_subscriptions' })
+        expect(calls.filter((call) => call === 'reportError')).toEqual(['reportError'])
+        // The aggregate is over: a later frame writes nothing, and nothing is asked again.
+        calls.length = 0
+        given().onChange([group('carol', 1)], [])
+        expect(calls).toEqual([])
+        expect(started()).toBe(2)
+    })
+
     it('cleanup ends the aggregate once', () => {
         const { cleanup, ended } = start()
         cleanup()
