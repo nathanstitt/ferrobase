@@ -1855,7 +1855,7 @@ describe('expand on a fake socket', () => {
             expect(stored(s.authors)).toEqual(byId(author(testId('a1'))))
         })
 
-        it('a kept row with an optimistic change that has not persisted is not deleted by the sweep', async () => {
+        it('a kept row with an optimistic change that has not persisted is not deleted by the sweep; when the change settles, the sweep deletes it (final review M10)', async () => {
             const s = setup()
             const { sub, authorsSub } = await threeAuthors(s)
             // An optimistic change of a3 in a transaction that is not committed yet: it does not persist, so TanStack DB
@@ -1872,9 +1872,36 @@ describe('expand on a fake socket', () => {
             s.socket().receive({ t: 'keyed', sub: authorsSub?.id, n: asked?.n, seq: 5, values: [testId('a1'), testId('a2'), testId('a3')], rows: [author(testId('a1'))], full: true })
             await until([s.authors], () => !s.authors.has(testId('a2')))
             expect(s.authors.get(testId('a3'))?.name).toBe('Cy')
-            // The synced row is still in the store: without the optimistic change it shows again.
+            // When the optimistic change settles (here a rollback), the sweep looks at the row again: no holder takes it,
+            // so it leaves, and does not stay as a ghost.
+            // (No `until` here: its subscription with the initial state loads every author, and that load holds a3.)
             tx.rollback()
-            expect(stored(s.authors)).toEqual(byId(author(testId('a1')), author(testId('a3'))))
+            await tx.when('settled').catch(() => undefined)
+            await tick()
+            expect(stored(s.authors)).toEqual(byId(author(testId('a1'))))
+        })
+
+        it('a kept row whose optimistic change persists leaves when the change settles and no holder takes it (final review M10)', async () => {
+            const s = setup()
+            const { sub, authorsSub } = await threeAuthors(s)
+            let persist: () => void = () => {}
+            const tx = createTransaction({ mutationFn: () => new Promise<void>((resolve) => (persist = resolve)) })
+            tx.mutate(() => {
+                s.authors.update(testId('a3'), (draft) => {
+                    draft.name = 'Cy'
+                })
+            })
+            await reloadAndDrop(s, sub)
+            const asked = keysFrames(s, authorsSub?.id).find((frame) => Array.isArray(frame.remove) && frame.remove.includes(testId('a1')))
+            s.socket().receive({ t: 'keyed', sub: authorsSub?.id, n: asked?.n, seq: 5, values: [testId('a1'), testId('a2'), testId('a3')], rows: [author(testId('a1'))], full: true })
+            // TanStack DB holds the sync writes back while the transaction persists; the sweep found a3 with its
+            // optimistic change, and keeps it.
+            await tick()
+            expect(s.authors.get(testId('a3'))?.name).toBe('Cy')
+            persist()
+            await tx.when('settled')
+            await tick()
+            expect(stored(s.authors)).toEqual(byId(author(testId('a1'))))
         })
 
         it('the map of written rows does not grow: after many inserts and deletes of related rows it is empty when no mutation persists', async () => {

@@ -895,8 +895,8 @@ export function adapterConfig<C extends CollectionHandle>(
                 //   waits (any subscription can take any row);
                 // - a row whose value a key set of this collection needs, and has no answer for yet, waits. A value
                 //   that never gets an answer holds back only the rows with that value;
-                // - a row with an optimistic change that has not persisted is not deleted, and is no longer kept: a
-                //   later sync run looks at it again;
+                // - a row with an optimistic change that has not settled is not deleted, and stays kept: the settle of
+                //   the change runs the sweep again;
                 // - every other row leaves.
                 let kept: string[] = storedIds()
                 const pending = new Set<Promise<unknown>>()
@@ -914,6 +914,20 @@ export function adapterConfig<C extends CollectionHandle>(
                 function hasOptimisticChange(id: string): boolean {
                     return collection._state.optimisticUpserts.has(id) || collection._state.optimisticDeletes.has(id)
                 }
+                // The transactions whose settle runs the sweep again (each one once).
+                const watched = new WeakSet<object>()
+                // A kept row with an optimistic change stays kept: when each transaction that changes it settles
+                // (it persists, fails, or is rolled back), the sweep looks at the row again.
+                function sweepAfterSettle(id: string) {
+                    for (const transaction of collection._state.transactions.values()) {
+                        if (watched.has(transaction) || !transaction.mutations.some((mutation) => mutation.collection === collection && String(mutation.key) === id)) {
+                            continue
+                        }
+                        watched.add(transaction)
+                        const again = () => queueMicrotask(sweep)
+                        transaction.when('settled').then(again, again)
+                    }
+                }
                 // True while the sweep writes: a sweep that its own store write calls does nothing.
                 let sweeping = false
                 function sweep() {
@@ -924,7 +938,12 @@ export function adapterConfig<C extends CollectionHandle>(
                     const ghosts: string[] = []
                     for (const id of kept) {
                         const row = storedRow(id)
-                        if (row === undefined || held.holds(id) || hasOptimisticChange(id)) {
+                        if (row === undefined || held.holds(id)) {
+                            continue
+                        }
+                        if (hasOptimisticChange(id)) {
+                            waiting.push(id)
+                            sweepAfterSettle(id)
                             continue
                         }
                         if (filing.waitsFor(address, row)) {
