@@ -677,14 +677,15 @@ const { data } = useLiveQuery((q) =>
 
 The client and the server speak JSON frames on one WebSocket at `/ws`. The full protocol is in [spec 2a, section 5](docs/specs/2026-12-02-sync-2a-queries-reconnect-design.md#5-wire-protocol). Spec 2a shows `where` in the old form; [spec 2b revised, section 5](docs/specs/2026-12-04-sync-2b-keys-and-filter-spelling-design.md#5-the-format) gives the form of version 3.
 
-The protocol version is 3. Version 3 writes each `where` in the JSON form of "Filters and rules as JSON", and has `expand` in `sub`. The server refuses a `hello` with protocol 1 or 2: it sends `unsupported_protocol` ("this server speaks protocol 3 to 3; the client sent protocol 2") and closes the socket with 4001. Upgrade the server and the clients together.
+The protocol version is 4. Version 3 writes each `where` in the JSON form of "Filters and rules as JSON", and has `expand` in `sub`. Version 4 adds key subscriptions (a `sub` with `keys`, the `keys` message and its `keyed` answer, [spec 2b revised, sections 8 and 9](docs/specs/2026-12-04-sync-2b-keys-and-filter-spelling-design.md#8-wire-protocol-version-4)), and a `sub` has exactly one of `where` and `keys`. The server refuses a `hello` with protocol 1, 2 or 3: it sends `unsupported_protocol` ("this server speaks protocol 4 to 4; the client sent protocol 3") and closes the socket with 4001. Upgrade the server and the clients together.
 
 The compiled schema has `formatVersion` 3. A server refuses a compiled schema of an older format ("... has formatVersion 2; this server reads formatVersion 3 ..."): build the app again with the current `@ferrobase/client`. A compiled schema that names a collection, or a field of one collection, two times is also refused.
 
 | Client to server | What it does |
 |---|---|
-| `hello` | Starts the connection: `protocol` (3), `userId`, and `resume` (the session of an earlier `ready`) |
-| `sub` | Subscribes: `id`, `collection`, `where` (a condition, or `null`); for a window `orderBy` and `limit` or `until`; after a reconnect `since`; `expand`, the paths of the related rows |
+| `hello` | Starts the connection: `protocol` (4), `userId`, and `resume` (the session of an earlier `ready`) |
+| `sub` | Subscribes: `id`, `collection`, `where` (a condition, or `null`) or `keys` (`field` and `values`: the rows whose field is one of the values); for a window `orderBy` and `limit` or `until`; after a reconnect `since`; `expand`, the paths of the related rows |
+| `keys` | Changes the set of a key subscription: `sub`, `n` (larger for each `keys`), `add` and `remove` (values), `since` (for `add`) |
 | `unsub` | Ends a subscription or an aggregate |
 | `agg` | Asks for a live aggregate: `id`, `collection`, `where` (a condition, or `null`), `groupBy`, `measures` |
 | `write` | A batch of operations: `id`, `key` (the write key), `ops` |
@@ -695,6 +696,7 @@ The compiled schema has `formatVersion` 3. A server refuses a compiled schema of
 | `ready` | `protocol`, `seq`, `schemaVersion`, `session`, `resumed`, `limits` |
 | `snapshot` | The rows of a subscription at `seq`; `until` for a window with an end; for a `sub` with `expand`, `expanded`: for each path, its collection, its rows and (for a back-relation) the capped parents |
 | `delta` | What changed after `since`: `rows` and `deletes` |
+| `keyed` | The answer to a `keys` with `add`: `sub`, `n`, `seq`, the new `values`, their `rows`, `full`, and `deletes` when it is a delta |
 | `change`, `commit` | A live change of a subscription (with `path` for a related row), and the end of each commit |
 | `cap` | A parent of a back-relation became capped or complete (protocol 3) |
 | `aggSnapshot`, `aggChange` | The groups of an aggregate at `seq`; then the groups that changed (`upserts`) and the keys that left (`deletes`) |

@@ -4,13 +4,15 @@ use serde::{Deserialize, Serialize};
 
 /// The newest protocol version that this server serves. A new message, a new field or a new meaning of a
 /// field is a new version. A connection is answered in the version of its `hello`: `ready` names it.
-/// Version 3 spells a filter in Hasura's form (`{"owner": {"_eq": "x"}}`).
-pub const PROTOCOL_VERSION: u32 = 3;
+/// Version 3 spells a filter in Hasura's form (`{"owner": {"_eq": "x"}}`). Version 4 adds key
+/// subscriptions (a `sub` with `keys`, the `keys` message and its `keyed` answer), and a `sub` must have
+/// exactly one of `where` and `keys`.
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// The lowest protocol version that this server still serves. A `hello` below it, or above
 /// `PROTOCOL_VERSION`, gets `unsupported_protocol`. Versions 1 and 2 spelled a filter in the old form,
-/// which this server does not read.
-pub const MIN_PROTOCOL_VERSION: u32 = 3;
+/// which this server does not read; in version 3 a `sub` could leave out `where`.
+pub const MIN_PROTOCOL_VERSION: u32 = 4;
 
 /// A frame from a client. A key that a message does not have makes the frame fail to parse (`invalid_message`):
 /// a misspelt key must not pass as a missing one.
@@ -47,12 +49,17 @@ pub enum ClientMessage {
         /// The collection's address, such as `notes/notes`. It is parsed by the server, so that an
         /// address that does not parse gets `unknown_collection`, not `invalid_message`.
         collection: String,
-        /// A filter on the rows in its JSON form (`{"title": {"_eq": "a"}}`), or none for all that the
+        /// A filter on the rows in its JSON form (`{"title": {"_eq": "a"}}`), or null for all that the
         /// read rule allows. The frame keeps it as `Json` (a duplicate key too) and the server reads it with
         /// `read_condition`, so that a filter that cannot be read (a duplicate key, `_exists`, an unknown
-        /// operator) gets `invalid_expression`, as one that `Expr::check` refuses does.
-        #[serde(default)]
-        r#where: Option<Json>,
+        /// operator) gets `invalid_expression`, as one that `Expr::check` refuses does. The outer `Option`
+        /// tells whether the key is there: a `sub` has exactly one of `where` and `keys`.
+        #[serde(default, deserialize_with = "present_nullable")]
+        r#where: Option<Option<Json>>,
+        /// The set of a key subscription (protocol 4, spec section 9): the rows whose `field` is one of
+        /// `values`. It cannot come with `where`, `orderBy`, `limit` or `until`. An explicit null is refused.
+        #[serde(default, deserialize_with = "present")]
+        keys: Option<KeySpec>,
         /// The order: 1 to 3 terms. Without it the subscription is not ordered.
         #[serde(default)]
         order_by: Option<Vec<OrderTerm>>,
@@ -66,8 +73,9 @@ pub enum ClientMessage {
         until: Option<UntilValue>,
         /// The last sequence number that the client applied for this subscription, sent after a
         /// reconnect whose `ready` had `resumed: true`. The server answers with a `delta` from it when it
-        /// can, else with a `snapshot` (spec section 8); a connection that is not resumed ignores it. An
-        /// explicit null is refused: leave the key out.
+        /// can, else with a `snapshot` (spec section 8). A connection that is not resumed ignores it, unless it
+        /// is at or above the `seq` of the connection's `ready` (spec 2b section 12). An explicit null is
+        /// refused: leave the key out.
         #[serde(default, deserialize_with = "present")]
         since: Option<u64>,
         /// The relation paths whose related rows come with the subscription (protocol 3): 1 to 16 paths,
@@ -75,6 +83,25 @@ pub enum ClientMessage {
         /// `expanded`, and the server ignores `since`. An explicit null is refused: leave the key out.
         #[serde(default, deserialize_with = "present")]
         expand: Option<Vec<String>>,
+    },
+    /// Changes the set of a key subscription (protocol 4, spec section 9.4). `remove` takes effect at
+    /// once and has no answer; `add` is answered with `keyed`.
+    #[serde(rename_all = "camelCase")]
+    Keys {
+        /// The id of the key subscription.
+        sub: String,
+        /// A number that the client chooses, larger for each `keys` of the subscription; `keyed` names it.
+        n: u64,
+        /// The values to add. An explicit null is refused: leave the key out.
+        #[serde(default, deserialize_with = "present")]
+        add: Option<Vec<String>>,
+        /// The values to remove. An explicit null is refused: leave the key out.
+        #[serde(default, deserialize_with = "present")]
+        remove: Option<Vec<String>>,
+        /// The last sequence number that the client applied for the values of `add`: the `keyed` is then a
+        /// delta when the conditions of spec section 12 hold. It needs `add`.
+        #[serde(default, deserialize_with = "present")]
+        since: Option<u64>,
     },
     /// Starts a live aggregate of one collection. The server answers with an `aggSnapshot`,
     /// or an `error` with the `id`. It shares the id space of `sub`.
@@ -119,6 +146,22 @@ pub enum ClientMessage {
 /// refuse it. With `#[serde(default)]`, a missing key is `None`.
 fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<Option<T>, D::Error> {
     T::deserialize(deserializer).map(Some)
+}
+
+/// An optional key whose value may be null: `None` when the key is missing, `Some(None)` for null. With
+/// `#[serde(default)]`.
+fn present_nullable<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<Option<Option<T>>, D::Error> {
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+/// The set of a key subscription in a `sub`: the key field and its values.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeySpec {
+    /// The key field: `id`, or an indexed `relation` field with no field read rule (spec section 9.2).
+    pub field: String,
+    /// The values: ULIDs, at least one. A value given twice counts once.
+    pub values: Vec<String>,
 }
 
 /// A key that must be there, whose value may be null (`None`). Without `#[serde(default)]`, a missing key
@@ -166,7 +209,7 @@ pub enum WriteOp {
     },
 }
 
-/// The longest `id` of a `sub`, `agg`, `unsub` or `write`, in bytes. A frame with a longer id is `invalid_message`,
+/// The longest `id` of a `sub`, `agg`, `unsub` or `write`, and `sub` of a `keys`, in bytes. A frame with a longer id is `invalid_message`,
 /// and no answer of the server echoes such an id: a refused frame must not make the server send back
 /// what the client sent.
 pub const MAX_ID_BYTES: usize = 128;
@@ -176,7 +219,7 @@ pub const MAX_ID_BYTES: usize = 128;
 /// gets an `error`, which carries the frame's `id` when it has a string one. The `t` and the `id` are
 /// read by `frame_head`, which finds them in any frame, also one that is too deep or cut short.
 pub fn parse_failure(text: &str, parse_error: &serde_json::Error) -> ServerMessage {
-    let FrameHead { t, id, .. } = frame_head(text);
+    let (t, id) = frame_head(text).t_and_id();
     let message = parse_error.to_string();
     match (t.as_deref(), id) {
         (Some("write"), Some(id)) => {
@@ -190,7 +233,7 @@ pub fn parse_failure(text: &str, parse_error: &serde_json::Error) -> ServerMessa
 /// `rate_limited` for a `write` with a string `id`, else an `error` with the frame's `id` when it has a
 /// string one. The `t` and the `id` come from `frame_head`, so it also answers a frame that does not parse.
 pub fn rate_limited(text: &str) -> ServerMessage {
-    let FrameHead { t, id, .. } = frame_head(text);
+    let (t, id) = frame_head(text).t_and_id();
     let message = "the connection sent more messages than its rate allows; send fewer".to_string();
     match (t.as_deref(), id) {
         (Some("write"), Some(id)) => {
@@ -238,12 +281,23 @@ enum ProtocolValue {
     Other,
 }
 
-/// The string values of the top-level keys `t` and `id` of a frame, and its `protocol`.
+/// The string values of the top-level keys `t`, `id` and `sub` of a frame, and its `protocol`. An `id` or
+/// a `sub` longer than `MAX_ID_BYTES` is not kept.
 #[derive(Debug, Default)]
 struct FrameHead {
     t: Option<String>,
     id: Option<String>,
+    sub: Option<String>,
     protocol: ProtocolValue,
+}
+
+impl FrameHead {
+    /// The `t`, and the id that an answer to the frame carries: the `sub` of a `keys` frame (the id of its
+    /// subscription), else the `id`.
+    fn t_and_id(self) -> (Option<String>, Option<String>) {
+        let id = if self.t.as_deref() == Some("keys") { self.sub } else { self.id };
+        (self.t, id)
+    }
 }
 
 /// Reads the top-level keys of a JSON object in order and keeps what it found before an error, so a
@@ -279,6 +333,7 @@ impl<'de> serde::de::Visitor<'de> for HeadSeed<'_> {
             match key.as_str() {
                 "t" => self.0.t = map.next_value::<TextOrSkipped>()?.0,
                 "id" => self.0.id = map.next_value::<TextOrSkipped>()?.0.filter(|id| id.len() <= MAX_ID_BYTES),
+                "sub" => self.0.sub = map.next_value::<TextOrSkipped>()?.0.filter(|sub| sub.len() <= MAX_ID_BYTES),
                 "protocol" => self.0.protocol = map.next_value::<ProtocolOrSkipped>()?.0,
                 _ => {
                     map.next_value::<serde::de::IgnoredAny>()?;
@@ -577,6 +632,29 @@ pub enum ServerMessage {
         /// True when the parent became capped, false when it became complete.
         capped: bool,
     },
+    /// The answer to a `keys` with `add` (protocol 4, spec section 9.4).
+    Keyed {
+        /// The id of the key subscription.
+        sub: String,
+        /// The `n` of the `keys`.
+        n: u64,
+        /// The sequence number that the rows include: the new values are live for every later commit.
+        seq: u64,
+        /// The values of the `add` that were not in the set, in the order of the `add`.
+        values: Vec<RowId>,
+        /// With `full`, every row of the new values that the user may read; else the rows of the new values
+        /// that changed after `since` and that the user may read. Projected for the user, in id order.
+        rows: Vec<Row>,
+        /// When `full` is false: the ids of the rows of the collection that changed after `since` and are not
+        /// in `rows`, and of the rows deleted after `since`. Absent when `full` is true.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        deletes: Option<Vec<RowId>>,
+        /// True when `rows` are all the rows of the new values: the client replaces what it held for them.
+        full: bool,
+        /// The related rows of `rows`, for a key subscription with `expand` (not in this version).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        expanded: Option<Vec<ExpandedNode>>,
+    },
     /// The end of one commit, sent to each connection, also one with no change from it.
     Commit {
         /// The sequence number of the commit.
@@ -649,10 +727,10 @@ mod tests {
     #[test]
     fn client_messages_parse_from_the_documented_json() {
         let alice = test_id("alice");
-        let hello: ClientMessage = serde_json::from_str(&format!(r#"{{"t":"hello","protocol":3,"userId":"{alice}"}}"#)).unwrap();
-        assert!(matches!(hello, ClientMessage::Hello { protocol: 3, user_id, .. } if user_id == alice.as_str()));
+        let hello: ClientMessage = serde_json::from_str(&format!(r#"{{"t":"hello","protocol":4,"userId":"{alice}"}}"#)).unwrap();
+        assert!(matches!(hello, ClientMessage::Hello { protocol: 4, user_id, .. } if user_id == alice.as_str()));
         let sub: ClientMessage = serde_json::from_str(r#"{"t":"sub","id":"s1","collection":"notes/notes","where":null}"#).unwrap();
-        assert!(matches!(sub, ClientMessage::Sub { r#where: None, order_by: None, limit: None, until: None, .. }));
+        assert!(matches!(sub, ClientMessage::Sub { r#where: Some(None), keys: None, order_by: None, limit: None, until: None, .. }));
         let ordered: ClientMessage = serde_json::from_str(
             r#"{"t":"sub","id":"s3","collection":"notes/notes","where":null,"orderBy":[{"field":"title","direction":"asc","nulls":"first"}],"limit":5}"#,
         )
@@ -745,6 +823,14 @@ mod tests {
         assert_eq!(head(r#"{"t":5,"id":{"a":[1]}}"#), (None, None));
         assert_eq!(head("[1, 2]"), (None, None));
         assert_eq!(head("not json"), (None, None));
+    }
+
+    #[test]
+    fn the_head_of_a_keys_frame_gives_its_sub_as_the_id_of_the_answer() {
+        assert_eq!(frame_head(r#"{"sub":"k1","t":"keys","id":"x"}"#).t_and_id(), found("keys", "k1"));
+        assert_eq!(frame_head(r#"{"t":"sub","id":"s1","sub":"k1"}"#).t_and_id(), found("sub", "s1"));
+        let long = "k".repeat(MAX_ID_BYTES + 1);
+        assert_eq!(frame_head(&format!(r#"{{"t":"keys","sub":"{long}"}}"#)).t_and_id(), (Some("keys".into()), None));
     }
 
     #[test]

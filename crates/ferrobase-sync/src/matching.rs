@@ -16,11 +16,6 @@ use ferrobase_data::{Change, Collection, CollectionName, Commit, Expr, OldRow, R
 
 use crate::protocol::{Event, ServerMessage};
 
-fn visible(read_rule: Option<&Expr>, filter: Option<&Expr>, user: &User, row: &Row) -> bool {
-    // no read rule denies; a filter has no user values, so the user is passed for the rule only
-    read_rule.is_some_and(|rule| rule.eval(row, user)) && filter.is_none_or(|f| f.eval(row, user))
-}
-
 /// The `id` of a row; an empty id for a row without a text `id`, which a stored row always has.
 pub(crate) fn id_of(row: &Row) -> RowId {
     match row.get("id") {
@@ -37,12 +32,39 @@ pub(crate) fn id_of(row: &Row) -> RowId {
 /// read rule sees the real values.
 #[must_use]
 pub fn event_for(collection: &Collection, filter: Option<&Expr>, user: &User, change: &Change) -> Option<(Event, Option<Row>, RowId)> {
+    let member = |row: &Row| if filter.is_none_or(|f| f.eval(row, user)) { Membership::In } else { Membership::Out };
+    event_with(collection, user, change, member)
+}
+
+/// Where a row stands for a subscription, apart from its read rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Membership {
+    /// The row matches.
+    In,
+    /// The row has a value of a key subscription whose answer was read at or after this commit: that
+    /// answer holds the row as it was then, so the commit gives no insert or update for it. A row that
+    /// leaves such a value still gets its delete.
+    Pending,
+    /// The row does not match.
+    Out,
+}
+
+/// `event_for` with the subscription's own test of a row (`member`), which is not asked for a row that
+/// the user may not read.
+pub(crate) fn event_with(
+    collection: &Collection,
+    user: &User,
+    change: &Change,
+    member: impl Fn(&Row) -> Membership,
+) -> Option<(Event, Option<Row>, RowId)> {
     let read_rule = collection.rules.read.as_ref().and_then(RowRule::pure);
+    // No read rule denies.
+    let state = |row: &Row| if read_rule.is_some_and(|rule| rule.eval(row, user)) { member(row) } else { Membership::Out };
     let sent = |row: &Row| Some(row_as_sent(collection, user, row));
-    let after = change.new.as_ref().filter(|row| visible(read_rule, filter, user, row));
+    let after = change.new.as_ref().map_or(Membership::Out, state);
     let before = match &change.old {
         OldRow::Absent => false,
-        OldRow::Row(old) => visible(read_rule, filter, user, old),
+        OldRow::Row(old) => state(old) != Membership::Out,
         OldRow::Unreadable { id } => {
             // The old row has a stored value that does not convert, so no rule can say who held it. A
             // collection with no read rule gives no rows, so nobody did. Otherwise each subscription gets
@@ -50,15 +72,18 @@ pub fn event_for(collection: &Collection, filter: Option<&Expr>, user: &User, ch
             // insert), else a delete (a client ignores a delete of a row it does not hold). This tells a
             // subscriber that cannot read the row only that a row with this id existed and is gone.
             read_rule?;
-            return Some(match after {
-                Some(row) => (Event::Update, sent(row), id_of(row)),
-                None => (Event::Delete, None, id.clone()),
-            });
+            return match (after, change.new.as_ref()) {
+                (Membership::In, Some(row)) => Some((Event::Update, sent(row), id_of(row))),
+                (Membership::Pending, _) => None,
+                _ => Some((Event::Delete, None, id.clone())),
+            };
         }
     };
-    match (before, after) {
-        (false, Some(row)) => Some((Event::Insert, sent(row), id_of(row))),
-        (true, Some(row)) => {
+    let row = change.new.as_ref();
+    match (before, after, row) {
+        (_, Membership::Pending, _) | (false, Membership::Out, _) => None,
+        (false, Membership::In, Some(row)) => Some((Event::Insert, sent(row), id_of(row))),
+        (true, Membership::In, Some(row)) => {
             if !collection.has_field_read_rules() {
                 return Some((Event::Update, Some(row.clone()), id_of(row)));
             }
@@ -69,8 +94,9 @@ pub fn event_for(collection: &Collection, filter: Option<&Expr>, user: &User, ch
             }
             Some((Event::Update, Some(new), id_of(row)))
         }
-        (true, None) => change.old.row().map(|row| (Event::Delete, None, id_of(row))),
-        (false, None) => None,
+        (true, Membership::Out, _) => change.old.row().map(|row| (Event::Delete, None, id_of(row))),
+        // `after` is `In` only for a row.
+        (_, Membership::In, None) => None,
     }
 }
 

@@ -319,8 +319,9 @@ fn is_snapshot_of_now(server: &TestServer, answer: &Value, address: &str) {
     assert_eq!(answer["seq"], server.database.seq().unwrap());
 }
 
+/// A connection that is not resumed ignores a `since` below the `seq` of its `ready`.
 #[tokio::test]
-async fn a_connection_that_is_not_resumed_ignores_every_since() {
+async fn a_connection_that_is_not_resumed_ignores_every_since_below_its_ready() {
     let server = serve().await;
     let (session, n) = history(&server).await;
     for resume in [None, Some("00000000000000000000000000000000"), Some(&session[..31])] {
@@ -335,6 +336,34 @@ async fn a_connection_that_is_not_resumed_ignores_every_since() {
     let (mut client, ready) = Client::connect_resuming(server.port, &test_id("bob"), Some(&session)).await;
     assert_eq!(ready["resumed"], false);
     assert_eq!(sub(&mut client, "s", NOTES, json!({"since": n})).await["t"], "snapshot");
+}
+
+/// Spec section 12: on a connection that is not resumed, a `since` at or above the `seq` of its `ready` came
+/// from a frame of this connection, so it gets a delta; a `since` below it gets a snapshot.
+#[tokio::test]
+async fn a_connection_that_is_not_resumed_gives_a_delta_from_a_since_at_or_above_the_seq_of_its_ready() {
+    let server = serve().await;
+    let (_, n) = history(&server).await;
+    let (mut client, ready) = Client::connect_resuming(server.port, &test_id("alice"), None).await;
+    let ready_seq = ready["seq"].as_u64().unwrap();
+    assert_eq!((ready["resumed"].as_bool(), ready_seq), (Some(false), n + 1));
+    let below = sub(&mut client, "below", NOTES, json!({"since": ready_seq - 1})).await;
+    is_snapshot_of_now(&server, &below, NOTES);
+    let at = sub(&mut client, "at", NOTES, json!({"since": ready_seq})).await;
+    assert_eq!(at, json!({"t": "delta", "sub": "at", "since": ready_seq, "seq": ready_seq, "rows": [], "deletes": []}));
+    let seq = write(&server, json!([note(&test_id("n7"), "g", &test_id("alice"), false)]));
+    let change = json!({"t": "change", "sub": "at", "seq": seq, "event": "insert", "row": row(&server, &alice(), &test_id("n7"))});
+    let below_change = json!({"t": "change", "sub": "below", "seq": seq, "event": "insert", "row": row(&server, &alice(), &test_id("n7"))});
+    assert_eq!(client.next().await, change);
+    assert_eq!(client.next().await, below_change);
+    assert_eq!(client.next().await, json!({"t": "commit", "seq": seq}));
+    let above = sub(&mut client, "above", NOTES, json!({"since": seq})).await;
+    assert_eq!(above, json!({"t": "delta", "sub": "above", "since": seq, "seq": seq, "rows": [], "deletes": []}));
+    let between = sub(&mut client, "between", NOTES, json!({"since": ready_seq})).await;
+    assert_eq!(
+        between,
+        json!({"t": "delta", "sub": "between", "since": ready_seq, "seq": seq, "rows": [row(&server, &alice(), &test_id("n7"))], "deletes": []})
+    );
 }
 
 #[tokio::test]
