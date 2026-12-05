@@ -358,12 +358,15 @@ export class Filing {
         return result
     }
 
-    // Reports an error with no owner to show it: through the connection, else through the host, so that none is silent.
+    // Reports an error with no owner to show it: through the connection, else through the host (React Native has no
+    // `reportError`: the console), so that none is silent.
     private report(error: FerrobaseError) {
         if (this.connection.reportError !== undefined) {
             this.connection.reportError(error)
         } else if (typeof globalThis.reportError === 'function') {
             globalThis.reportError(error)
+        } else {
+            console.error(error)
         }
     }
 

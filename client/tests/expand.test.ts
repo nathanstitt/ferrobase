@@ -1117,6 +1117,25 @@ describe('expand on a fake socket', () => {
             expect(reported).toEqual([expect.objectContaining({ code: 'handler_failed' })])
         })
 
+        it('a pass with no owner that throws, with no reportError on the connection or on globalThis (React Native), reports through console.error', () => {
+            const s = setup()
+            const reported: unknown[] = []
+            vi.stubGlobal('reportError', undefined)
+            const spy = vi.spyOn(console, 'error').mockImplementation((error: unknown) => {
+                reported.push(error)
+            })
+            try {
+                const filing = new Filing({ ...s.connection, reportError: undefined }, () => undefined)
+                filing.pass(() => {
+                    throw new Error('a defect')
+                })
+            } finally {
+                spy.mockRestore()
+                vi.unstubAllGlobals()
+            }
+            expect(reported).toEqual([expect.objectContaining({ code: 'handler_failed' })])
+        })
+
         it('close() ends the key sets: a load that waits rejects with offline', async () => {
             const s = setup()
             s.authors.startSyncImmediate()
