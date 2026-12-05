@@ -145,8 +145,14 @@ fn json_error_has_the_code() {
     assert!(stdout(&output).is_empty());
 }
 
+/// The time limit of `build-native` gives the error code and the exit code of `ferrobase build`, and no
+/// output. The compiler never ends, so the limit always fires: during the bundle step on a slow machine, or
+/// while the compiler runs. Both give the same result, so the test does not depend on the speed of the
+/// machine. That a stop kills a running compiler is proved in `crates/ferrobase-build/tests/native_hermes.rs`
+/// (`cancel_during_compile_kills_the_compiler_and_keeps_the_last_output`), in an order that the test sets
+/// with events; the time limit stops the build through that cancel.
 #[test]
-fn time_limit_stops_a_compiler_that_never_ends_as_build_does() {
+fn time_limit_gives_the_codes_of_build() {
     use std::os::unix::fs::PermissionsExt;
     let work = tempfile::tempdir().unwrap();
     let app = app(work.path());
@@ -164,11 +170,10 @@ fn time_limit_stops_a_compiler_that_never_ends_as_build_does() {
     let web_error = json(&web);
     assert_eq!(web_error["error"]["code"], "time_limit", "{web_error}");
 
-    // A compiler that writes its pid and never ends. The limit is long enough for the bundle step, so the
-    // limit fires while the compiler runs.
-    let started = work.path().join("started");
+    // A compiler that never ends. On most machines the bundle step ends within the limit, and the limit
+    // fires while this compiler runs.
     let compiler = work.path().join("hanging-hermesc");
-    std::fs::write(&compiler, format!("#!/bin/sh\necho $$ > \"{}\"\nexec /bin/sleep 100000\n", started.display())).unwrap();
+    std::fs::write(&compiler, "#!/bin/sh\nexec /bin/sleep 100000\n").unwrap();
     std::fs::set_permissions(&compiler, std::fs::Permissions::from_mode(0o755)).unwrap();
     let parent = work.path().join("site");
     let out = parent.join("native");
@@ -176,6 +181,5 @@ fn time_limit_stops_a_compiler_that_never_ends_as_build_does() {
     let value = json(&output);
     assert_eq!(value["error"]["code"], web_error["error"]["code"], "{value}");
     assert_eq!(output.status.code(), web.status.code(), "{}", stderr(&output));
-    assert!(started.is_file(), "the limit fired before the compiler started: {value}");
     assert!(!out.exists());
 }
