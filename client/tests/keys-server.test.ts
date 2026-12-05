@@ -191,4 +191,22 @@ describe('key subscriptions on the real server', () => {
         expect(keyed.values).toEqual(ids('kn3'))
         expect([caller.ledger.isLive(testId('kn2')), caller.ledger.isLive(testId('kn3'))]).toEqual([true, true])
     })
+
+    it('a live value released and needed again in one tick goes in the remove and the add of one keys frame: the server lists it as new, and it is live again with its rows', async () => {
+        const { gate, connection } = await open()
+        const caller = keyCaller(connection, COMMENTS, { field: 'note' })
+        caller.need(['kn1'])
+        await tick()
+        await releaseThrough(gate, isType('snapshot'))
+        expect(caller.ledger.isLive(testId('kn1'))).toBe(true)
+        caller.release(['kn1'])
+        caller.need(['kn1'])
+        caller.need(['kn2'])
+        await tick()
+        const keyed = await releaseThrough(gate, isType('keyed'))
+        expect([...(keyed.values as string[])].sort()).toEqual(ids('kn1', 'kn2').sort())
+        // The rows of kn1 come back (an earlier test may have added rows of kn2).
+        expect(rowIds(keyed.rows as Row[])).toEqual(expect.arrayContaining(ids('kc1', 'kc2', 'kc3')))
+        expect([caller.ledger.isLive(testId('kn1')), caller.ledger.isLive(testId('kn2'))]).toEqual([true, true])
+    })
 })
