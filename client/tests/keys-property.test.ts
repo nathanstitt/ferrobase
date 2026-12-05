@@ -45,7 +45,9 @@
 // test chooses how many frames to release, `quiet` waits until every frame that the server owes for what Alice sent is
 // in the gate, so the held list is complete. Alice's own writes are sent before that point, so the next step finds
 // them handled. The choices of a step depend only on the random numbers of the seed and on the test's model, not on
-// the store. What the seed does not fix: the server's numbers (`seq` goes on across seeds; the history compares their
+// the store. The server gives a commit to a connection from its hub, apart from the connection's own frames, so the
+// test also waits for the `commit` of each write of Alice that the server answered (`commitsOfWrites`), as it does for
+// Bob's writes. What the seed does not fix: the server's numbers (`seq` goes on across seeds; the history compares their
 // ranks), random write keys and session texts, and the times. If the server handled one of Alice's queries and a
 // commit in the other order, the client would get another legal order of frames (a snapshot with the commit in it, or
 // a snapshot before it and then the `change`); the rules above remove that case, and the oracle does not depend on it:
@@ -538,11 +540,29 @@ describe('key subscriptions: the property against the real server', () => {
         // Every frame that the server owes Alice for what she sent is in the gate: the client's reactions to the frames
         // released so far went out (a macrotask), and a drain round trip came back with no new frame sent meanwhile.
         // Only then does the test decide what to release, so the held list is the same in every run of the seed.
+        // The server answers a `write` on the connection, but gives the `commit` (and each `change`) of that commit to
+        // the connection from its hub, at a time of its own: so after a drain, the test also waits for the `commit` of
+        // each write that the server answered on the current socket (it comes, or the socket closes).
+        async function commitsOfWrites() {
+            const socket = Math.max(0, ...gate.log.map((entry) => entry.held.socket))
+            const arrived = [...gate.delivered, ...gate.held()].filter((held) => held.socket === socket)
+            const answered = arrived.filter((held) => held.frame.t === 'writeResult' && typeof held.frame.seq === 'number').map((held) => Number(held.frame.seq))
+            // A write whose commit came before this socket's `ready` (a stored answer, given again after a reconnect)
+            // has no `commit` on this socket.
+            const readySeq = Math.max(0, ...arrived.filter((held) => held.frame.t === 'ready').map((held) => Number(held.frame.seq)))
+            const owed = Math.max(0, ...answered.filter((seq) => seq > readySeq))
+            const has = (frame: Record<string, unknown>) => frame.t === 'commit' && Number(frame.seq) >= owed
+            if (owed > 0 && !arrived.some((held) => has(held.frame))) {
+                await gate.nextOnSocket((frame) => has(frame))
+            }
+        }
+
         async function quiet() {
             for (;;) {
                 await macrotask()
                 const mark = gate.sent.length
                 await drainAlice()
+                await commitsOfWrites()
                 await macrotask()
                 if (gate.sent.length === mark) {
                     return
