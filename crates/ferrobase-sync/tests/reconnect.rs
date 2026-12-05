@@ -237,6 +237,49 @@ async fn a_resumed_sub_with_since_gets_a_delta_and_then_the_feed_continues_with_
     client.expect_none(Duration::from_millis(50)).await;
 }
 
+/// An id that is deleted and inserted again keeps a rising `_version` (spec section 11.4): a client that
+/// applies "the higher `_version` wins" takes the new row. A live subscription sees the delete and then the
+/// insert with a higher version; a delta over the delete and the insert gives the new row with that version.
+#[tokio::test]
+async fn an_id_that_is_deleted_and_inserted_again_comes_with_a_higher_version_live_and_in_a_delta() {
+    let server = serve().await;
+    let n1 = test_id("n1");
+    let alice_id = test_id("alice");
+    write(&server, json!([note(&n1, "a", &alice_id, false)]));
+    write(&server, json!([update(&n1, json!({"title": "a2"}))]));
+    let session = session_of(&server, &alice_id).await;
+    let mut client = Client::connect(server.port, &alice_id).await;
+    let snapshot = sub(&mut client, "s", NOTES, json!({})).await;
+    assert_eq!(snapshot["rows"][0]["_version"], 2, "{snapshot}");
+    let n = snapshot["seq"].as_u64().unwrap();
+    let mut held = Held::default();
+    held.apply(&snapshot);
+    let deleted = write(&server, json!([delete(&n1)]));
+    let inserted = write(&server, json!([note(&n1, "b", &alice_id, false)]));
+    let row_now = row(&server, &alice(), &n1);
+    assert_eq!(row_now["_version"], 3, "{row_now}");
+    let frames = client.apply_until_commit(&mut held, inserted).await;
+    assert_eq!(
+        frames,
+        [
+            json!({"t": "change", "sub": "s", "seq": deleted, "event": "delete", "id": n1}),
+            json!({"t": "commit", "seq": deleted}),
+            json!({"t": "change", "sub": "s", "seq": inserted, "event": "insert", "row": row_now}),
+            json!({"t": "commit", "seq": inserted}),
+        ]
+    );
+    assert_eq!(held.subs["s"], rows_now(&server, &alice(), NOTES));
+    drop(client);
+    // A delete and an insert in one commit: the row goes on from 3.
+    let both = write(&server, json!([delete(&n1), note(&n1, "c", &alice_id, false)]));
+    let row_now = row(&server, &alice(), &n1);
+    assert_eq!(row_now["_version"], 4, "{row_now}");
+    // A client that held the row at version 2 resumes from `n`: the delta has the new row.
+    let mut client = resumed(&server, &alice_id, &session).await;
+    let delta = sub(&mut client, "s", NOTES, json!({"since": n})).await;
+    assert_eq!(delta, json!({"t": "delta", "sub": "s", "since": n, "seq": both, "rows": [row_now], "deletes": []}));
+}
+
 #[tokio::test]
 async fn a_delta_row_is_projected_and_a_row_the_user_cannot_read_is_an_id_in_deletes() {
     let server = serve().await;

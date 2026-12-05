@@ -1667,7 +1667,7 @@ fn a_row_with_several_changes_in_one_commit_has_one_change() {
         ("update then update", Some("a"), vec![rename("b"), rename("c")], Some((Some("a"), Some(("c", 3))))),
         ("update then delete", Some("a"), vec![rename("b"), remove("parents", &test_id("p1"))], Some((Some("a"), None))),
         ("insert then delete", None, vec![put("a"), remove("parents", &test_id("p1"))], None),
-        ("delete then insert", Some("a"), vec![remove("parents", &test_id("p1")), put("b")], Some((Some("a"), Some(("b", 1))))),
+        ("delete then insert", Some("a"), vec![remove("parents", &test_id("p1")), put("b")], Some((Some("a"), Some(("b", 2))))),
     ];
     for (case, before, batch, expected) in cases {
         let dir = tempfile::tempdir().unwrap();

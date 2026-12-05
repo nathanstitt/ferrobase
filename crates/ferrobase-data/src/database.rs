@@ -1,6 +1,6 @@
 //! The SQLite database: one writer thread and a few reader connections.
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     panic::AssertUnwindSafe,
     path::{Path, PathBuf},
     sync::{
@@ -15,7 +15,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 use crate::{
     aggregate::{AggregateError, AggregateQuery, AggregateSnapshot, MAX_AGGREGATE_BYTES, MAX_GROUPS, group_bytes, json_bytes},
-    capture::{Capture, load_columns, raw_id, table_names, to_changes},
+    capture::{Capture, Stored, id_in, load_columns, raw_id, table_names, to_changes},
     expand::{Children, ExpandError, ExpandLimits, ExpandPlan, ExpandedSnapshot, Link, MAX_EXPANDED_BYTES, NodeRows},
     expr::{Expr, ExprError, MAX_NODES},
     keys::{KeyError, KeyField},
@@ -985,15 +985,16 @@ fn sqlite_error(name: &CollectionName, id: &RowId, statement: Statement, error: 
 }
 
 /// Inserts the row with `_seq` set to the commit's number `seq`.
-fn insert_row(conn: &Connection, name: &CollectionName, spec: &Collection, row: &Row, seq: i64) -> Result<(), WriteError> {
+fn insert_row(conn: &Connection, name: &CollectionName, spec: &Collection, row: &Row, seq: i64, version: i64) -> Result<(), WriteError> {
     let fields: Vec<&String> = spec.fields.keys().collect();
     let mut columns: Vec<String> = fields.iter().map(|f| format!("\"{f}\"")).collect();
     columns.push(format!("\"{SEQ}\""));
+    columns.push("\"_version\"".into());
     let marks = vec!["?"; columns.len()].join(", ");
     let text = format!("INSERT INTO \"{}\" ({}) VALUES ({marks})", name.table(), columns.join(", "));
     let id = id_text(row);
-    let seq_value = Value::Int(seq);
-    let params = fields.iter().map(|f| &row[*f]).chain(std::iter::once(&seq_value));
+    let (seq_value, version_value) = (Value::Int(seq), Value::Int(version));
+    let params = fields.iter().map(|f| &row[*f]).chain([&seq_value, &version_value]);
     conn.execute(&text, rusqlite::params_from_iter(params)).map_err(|e| sqlite_error(name, &id, Statement::Insert, e))?;
     Ok(())
 }
@@ -1078,14 +1079,65 @@ fn version_set_null_rows(conn: &Connection, feed: &Feed<'_>, start: usize, seq: 
     Ok(())
 }
 
-/// Applies one op of the commit `seq`.
+/// What the ops of one batch share: the commit's number, and the versions of the rows that it deleted.
+struct Batch {
+    seq: i64,
+    deleted: Deleted,
+}
+
+/// The highest `_version` of each row that the batch so far deleted, by collection and id, read from the
+/// capture. An insert of such an id starts above it, as above the version that a tombstone of an earlier
+/// commit keeps: a client applies "the higher `_version` wins", so the version of an id never goes down
+/// while the server remembers the id.
+#[derive(Default)]
+struct Deleted {
+    /// The capture's changes up to here are read.
+    read: usize,
+    versions: HashMap<(CollectionName, String), i64>,
+}
+
+impl Deleted {
+    /// The `_version` that a new row `id` of `collection` gets: 1 above the last version of the id that the
+    /// server knows (a delete of this batch, or a tombstone), else 1.
+    fn version_after(&mut self, conn: &Connection, feed: &Feed<'_>, collection: &CollectionName, id: &RowId) -> Result<i64, WriteError> {
+        let recorded = feed.capture.recorded();
+        feed.capture.visit_since(self.read, |change| {
+            let (Some(name), Some(old)) = (feed.tables.get(&change.table), change.old.as_deref()) else { return };
+            let Some(columns) = feed.columns.get(name) else { return };
+            let Some(old_id) = id_in(old, columns) else { return };
+            if change.new.as_deref().and_then(|new| id_in(new, columns)) == Some(old_id) {
+                return;
+            }
+            let version = deleted_version(old, columns);
+            let entry = self.versions.entry((name.clone(), old_id.to_string())).or_insert(version);
+            *entry = (*entry).max(version);
+        });
+        self.read = recorded;
+        let stored: Option<i64> = conn
+            .prepare_cached("SELECT version FROM _tombstones WHERE collection = ?1 AND id = ?2")
+            .and_then(|mut statement| statement.query_row([collection.to_string().as_str(), id.as_str()], |r| r.get(0)).optional())
+            .map_err(write_storage)?;
+        let batch = self.versions.get(&(collection.clone(), id.to_string())).copied();
+        Ok(stored.max(batch).map_or(1, |last| last.saturating_add(1)))
+    }
+}
+
+/// The `_version` of a row as the capture recorded it before its delete; 1 when it has none that is an integer.
+pub(crate) fn deleted_version(old: &[Stored], columns: &[String]) -> i64 {
+    match columns.iter().position(|column| column == "_version").and_then(|index| old.get(index)) {
+        Some(Stored::Integer(version)) => *version,
+        _ => 1,
+    }
+}
+
+/// Applies one op of the batch.
 fn apply(
     conn: &Connection,
     schema: &Schema,
     hooks: &mut dyn Hooks,
     user: &User,
     feed: &Feed<'_>,
-    seq: i64,
+    batch: &mut Batch,
     op: Op,
 ) -> Result<(), WriteError> {
     match op {
@@ -1111,7 +1163,8 @@ fn apply(
                 return Err(WriteError::InvalidRow { collection, message: "field \"id\": a hook cannot change id".into() });
             }
             check_relations(conn, &collection, spec, &row, None)?;
-            insert_row(conn, &collection, spec, &row, seq)
+            let version = batch.deleted.version_after(conn, feed, &collection, &id)?;
+            insert_row(conn, &collection, spec, &row, batch.seq, version)
         }
         Op::Update { collection, id, mut set } => {
             let spec = unknown(schema, &collection)?;
@@ -1141,7 +1194,7 @@ fn apply(
                 return Err(WriteError::InvalidRow { collection, message: "field \"id\": a hook cannot change id".into() });
             }
             check_relations(conn, &collection, spec, &new, Some(&old))?;
-            update_row(conn, &collection, spec, &id, &new, seq)
+            update_row(conn, &collection, spec, &id, &new, batch.seq)
         }
         Op::Delete { collection, id } => {
             let spec = unknown(schema, &collection)?;
@@ -1152,7 +1205,7 @@ fn apply(
             let start = feed.capture.recorded();
             // A `restrict` failure ends the batch here; its rollback undoes the statement's actions.
             delete_row(conn, &collection, &id)?;
-            version_set_null_rows(conn, feed, start, seq)
+            version_set_null_rows(conn, feed, start, batch.seq)
         }
     }
 }
@@ -1233,8 +1286,9 @@ fn write_batch(
         return replay(stored, hash);
     }
     let seq: i64 = tx.query_row("SELECT value + 1 FROM _meta WHERE key = 'seq'", [], |r| r.get(0)).map_err(write_storage)?;
+    let mut batch = Batch { seq, deleted: Deleted::default() };
     for op in ops {
-        apply(&tx, schema, hooks, user, feed, seq, op)?;
+        apply(&tx, schema, hooks, user, feed, &mut batch, op)?;
     }
     let Stamped { stamped, tombstones } = stamp(&tx, feed, seq, at)?;
     let stored: i64 =
@@ -1356,8 +1410,9 @@ fn open_writer_connection(dir: &Path) -> Result<Connection, OpenError> {
         "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;
          CREATE TABLE IF NOT EXISTS _meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
          INSERT OR IGNORE INTO _meta (key, value) VALUES ('seq', 0);
+         -- `version` is the `_version` of the deleted row: an insert of the id starts above it.
          CREATE TABLE IF NOT EXISTS _tombstones (
-             collection TEXT NOT NULL, id TEXT NOT NULL, seq INTEGER NOT NULL, at INTEGER NOT NULL,
+             collection TEXT NOT NULL, id TEXT NOT NULL, seq INTEGER NOT NULL, at INTEGER NOT NULL, version INTEGER NOT NULL,
              PRIMARY KEY (collection, id)
          ) STRICT, WITHOUT ROWID;
          CREATE INDEX IF NOT EXISTS _tombstones_seq ON _tombstones (collection, seq);
