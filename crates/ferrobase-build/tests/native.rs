@@ -232,6 +232,64 @@ async fn worklets_package_without_a_version_fails_with_its_name() {
     }
 }
 
+/// The installed `react-native-worklets` version reaches the transform. Worklets 0.4 to 0.8 leave a
+/// module-level `WorkletsError` out of the worklet's closure (the name is registered on the UI
+/// runtime); 0.9.1 and later keep it.
+#[tokio::test]
+async fn the_installed_worklets_version_reaches_the_transform() {
+    for (version, has_closure) in [("0.5.1", false), ("0.13.0", true)] {
+        let (_work, app) = app();
+        add_worklets_package(&app, version);
+        std::fs::write(
+            app.join("app/bound.tsx"),
+            "const WorkletsError = function (m: string) { return new Error(m) }\n\nfunction boundWorklet() {\n  'worklet'\n  throw WorkletsError('MARKER_BOUND')\n}\n\nexport default function Bound() { return String(boundWorklet) }\n",
+        )
+        .unwrap();
+        let code = bundle_native_for_tests(&app, &options(Platform::Ios)).await.unwrap();
+        assert_eq!(code.matches("__workletHash").count(), 1, "{version}: the worklet is workletized");
+        assert_eq!(code.contains("__closure"), has_closure, "{version}");
+    }
+}
+
+#[tokio::test]
+async fn malformed_worklets_package_file_fails_with_its_name() {
+    let (_work, app) = app();
+    add_worklet_code(&app);
+    add_package(&app, "react-native-worklets", &[("package.json", "{")]);
+    let error = bundle_native_for_tests(&app, &options(Platform::Android)).await.unwrap_err();
+    match &error {
+        BuildError::NativeTransform { step, file, .. } => {
+            assert_eq!(*step, "worklets");
+            assert_eq!(file, "node_modules/react-native-worklets/package.json");
+        }
+        other => panic!("expected NativeTransform, got {other:?}"),
+    }
+}
+
+/// A file that gets the Flow strip gets no worklets pass, also in an app with the worklets package.
+#[tokio::test]
+async fn flow_file_gets_no_worklets_pass() {
+    let (_work, app) = app();
+    add_worklet_code(&app);
+    add_worklets_package(&app, "0.5.1");
+    std::fs::create_dir_all(app.join("lib")).unwrap();
+    std::fs::write(
+        app.join("lib/flow-worklet.js"),
+        "// @flow\nexport function flowWorklet(x: number): string {\n  'worklet';\n  return 'MARKER_FLOW_WORKLET' + x;\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        app.join("app/flow.tsx"),
+        "import { flowWorklet } from '../lib/flow-worklet'\n\nexport default function Flow() { return flowWorklet(1) }\n",
+    )
+    .unwrap();
+    let code = bundle_native_for_tests(&app, &options(Platform::Ios)).await.unwrap();
+    // The Flow file is in the bundle with its types removed and as written; only the app's TypeScript
+    // worklet (`add_worklet_code`) is workletized, so the worklets pass did run in this build.
+    assert!(code.contains("function flowWorklet(x)"), "the Flow file is not in the bundle as written");
+    assert_eq!(code.matches("__workletHash").count(), 1, "only the TypeScript worklet is workletized");
+}
+
 #[tokio::test]
 async fn web_only_condition_is_not_used() {
     let (_work, app) = app();

@@ -78,6 +78,21 @@ fn worklet_function_gets_its_workletized_form() {
     assert!(out.contains("__initData"), "{out}");
 }
 
+/// A worklet that throws a module-level `WorkletsError`. Worklets 0.4 to 0.8 register that name on the
+/// UI runtime, so their plugin leaves it out of the worklet's closure; 0.9.1 and later keep it.
+const BOUND_ERROR_WORKLET: &str =
+    "const WorkletsError = function (m) { return new Error(m) };\nexport function f() {\n  'worklet';\n  throw WorkletsError('x');\n}\n";
+
+#[test]
+fn the_worklets_version_reaches_the_transform() {
+    let old = worklets_for_tests("app/w.ts", BOUND_ERROR_WORKLET, "0.5.1").unwrap();
+    assert!(old.contains("__workletHash"), "{old}");
+    assert!(!old.contains("__closure"), "{old}");
+    let new = worklets_for_tests("app/w.ts", BOUND_ERROR_WORKLET, "0.13.0").unwrap();
+    assert!(new.contains("__workletHash"), "{new}");
+    assert!(new.contains("__closure"), "{new}");
+}
+
 #[test]
 fn worklets_reads_tsx() {
     let code =
