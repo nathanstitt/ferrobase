@@ -1670,8 +1670,25 @@ export function connect(options: ConnectOptions): Connection {
         close() {
             stopped = true
             stopKeepalive()
-            // A key subscription can never be answered now: it ends, so that its loads do not wait for ever.
-            keys.fail(new FerrobaseError('offline', 'The connection is closed'))
+            // A subscription that has no answer yet, and every key subscription, can never be answered now: they end
+            // with `offline`, so that their loads do not wait for ever. A subscription that has its snapshot keeps its
+            // rows and gets no error.
+            const offline = new FerrobaseError('offline', 'The connection is closed')
+            for (const [id, sub] of [...subs]) {
+                if (sub.established) {
+                    continue
+                }
+                subs.delete(id)
+                if (sub.wireId !== null) {
+                    subByWireId.delete(sub.wireId)
+                    sub.wireId = null
+                }
+                const onError = sub.handlers.onError
+                if (onError) {
+                    callHandler(() => onError(offline))
+                }
+            }
+            keys.fail(offline)
             for (const listener of [...closeListeners]) {
                 callHandler(listener)
             }

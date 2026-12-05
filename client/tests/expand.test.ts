@@ -1136,6 +1136,22 @@ describe('expand on a fake socket', () => {
             expect(reported).toEqual([expect.objectContaining({ code: 'handler_failed' })])
         })
 
+        it('close() rejects a plain load that waits for its first snapshot with offline (final review I4); a subscription that has its snapshot gets no error', async () => {
+            const s = setup()
+            const answered = createLiveQueryCollection((q) => q.from({ note: s.notes }))
+            await liveOf(s, answered, (frame) => ({ t: 'snapshot', sub: frame.id, seq: 3, rows: [note(testId('n1'), testId('a1'))] }))
+            const waiting = createLiveQueryCollection((q) => q.from({ author: s.authors }))
+            const loaded = waiting.preload().then(
+                () => 'resolved',
+                (error: FerrobaseError) => error.code
+            )
+            await nextSub(s, (frame) => frame.collection === AUTHORS)
+            s.connection.close()
+            expect(await loaded).toBe('offline')
+            expect(s.notes.has(testId('n1'))).toBe(true)
+            expect(s.reported).toEqual([])
+        })
+
         it('close() ends the key sets: a load that waits rejects with offline', async () => {
             const s = setup()
             s.authors.startSyncImmediate()
