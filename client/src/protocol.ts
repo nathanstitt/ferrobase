@@ -534,10 +534,11 @@ function parseLimits(value: unknown): WireLimits | null {
         return null
     }
     const limits: WireLimits = { maxFrameBytes, maxLimit, maxSnapshotRows, maxSubscriptions, writeKeyRetentionSeconds, ratePerSecond, rateBurst }
-    // The key limits are optional: a field that is not a number is left out. Unknown fields are left out too.
+    // The key limits are optional: a field that is not a positive safe integer is left out (the client then uses its
+    // constant). Unknown fields are left out too.
     for (const key of ['keyValues', 'keySetBytes', 'connectionKeyValues'] as const) {
         const limit = value[key]
-        if (typeof limit === 'number') {
+        if (typeof limit === 'number' && Number.isSafeInteger(limit) && limit > 0) {
             limits[key] = limit
         }
     }
