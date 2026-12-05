@@ -1905,6 +1905,30 @@ describe('expand on a fake socket', () => {
             expect(stored(s.authors)).toEqual(byId(author(testId('a1'))))
         })
 
+        it('a sweep that a pass asks for inside the store write of a sweep runs after that write (fix pass 2, F7)', async () => {
+            const s = setup()
+            const { sub, authorsSub } = await threeAuthors(s)
+            let answeredInside = false
+            // Inside the commit of the sweep that deletes a2 and a3, the answer for a1 comes: a1 has no row now. Its pass
+            // asks for a sweep, which must not be lost.
+            const watch = s.authors.subscribeChanges(
+                (changes) => {
+                    if (answeredInside || !changes.some((change) => change.type === 'delete' && change.key === testId('a2'))) {
+                        return
+                    }
+                    answeredInside = true
+                    const asked = keysFrames(s, authorsSub?.id).find((frame) => Array.isArray(frame.remove) && frame.remove.includes(testId('a1')))
+                    s.socket().receive({ t: 'keyed', sub: authorsSub?.id, n: asked?.n, seq: 5, values: [testId('a1'), testId('a2'), testId('a3')], rows: [], full: true })
+                },
+                { includeInitialState: false }
+            )
+            await reloadAndDrop(s, sub)
+            await tick()
+            watch.unsubscribe()
+            expect(answeredInside).toBe(true)
+            expect(stored(s.authors)).toEqual({})
+        })
+
         it('a kept row with an optimistic change that has not persisted is not deleted by the sweep; when the change settles, the sweep deletes it (final review M10)', async () => {
             const s = setup()
             const { sub, authorsSub } = await threeAuthors(s)

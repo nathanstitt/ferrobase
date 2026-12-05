@@ -928,10 +928,15 @@ export function adapterConfig<C extends CollectionHandle>(
                         transaction.when('settled').then(again, again)
                     }
                 }
-                // True while the sweep writes: a sweep that its own store write calls does nothing.
+                // True while the sweep writes. A sweep that a pass asks for inside that write (`again`) runs after it.
                 let sweeping = false
+                let again = false
                 function sweep() {
-                    if (!running || sweeping || kept.length === 0 || pending.size > 0 || filing.active || filing.holdsSweeps) {
+                    if (sweeping) {
+                        again = true
+                        return
+                    }
+                    if (!running || kept.length === 0 || pending.size > 0 || filing.active || filing.holdsSweeps) {
                         return
                     }
                     const waiting: string[] = []
@@ -968,10 +973,15 @@ export function adapterConfig<C extends CollectionHandle>(
                             sweeping = false
                         }
                         if (!written) {
+                            again = false
                             return
                         }
                     }
                     kept = waiting
+                    if (again) {
+                        again = false
+                        sweep()
+                    }
                 }
 
                 // A live window of this collection that holds the whole tie: the same `where`, the first
