@@ -1,6 +1,6 @@
 # Sync 2b, revised: ids, filter spelling, key subscriptions and expand as a prefetch
 
-Date: 2026-12-04. Status: draft for the owner's review.
+Date: 2026-12-04. Status: built. Part 0 and Part A are merged. Part B is built on the branch `key-subscriptions` (2026-12-05); section 22 lists the changes made during its build.
 
 Parent: `docs/specs/2026-11-30-ferrobase-design.md`, section 5 ("Queries"). Builds on part 2a (`docs/specs/2026-12-02-sync-2a-queries-reconnect-design.md`) and on part 2b-1 (aggregates, sections 8 and 17 of `docs/specs/2026-12-03-sync-2b-expand-aggregates-design.md`).
 
@@ -31,7 +31,7 @@ What the new model gives up: an exact cap of children for each parent (section 9
 |---|---|---|---|
 | 0 | Ids are ULIDs | 2 (no frame changes) | from `main`, after pull request 6 is merged |
 | A | Filter spelling | 3 | from Part 0 |
-| B | Key subscriptions, expand prefetch, client | 4 | from `sync-2b-expand`, rebased onto Part A |
+| B | Key subscriptions, expand prefetch, client | 4 | from `sync-2b-expand`, with Part A merged in (section 22) |
 
 - Part 0 goes first: it changes the ids in every test, and Parts A and B then write their tests once with the final ids.
 - Part A goes before Part B: Part B's frames carry filters, and a rename after Part B would touch its tests twice.
@@ -228,17 +228,47 @@ Server to client:
 |---|---|
 | `snapshot`, `delta` | as 2a, and `expanded` when the `sub` has `expand` (section 10) |
 | `change` | as 2a, and `expanded` on an `insert` or `update` when the server computed one (section 10.3). No `path`. |
-| `keyed` | `sub`, `n` (of its `keys`), `seq`, `values` (the added values), `rows`, `deletes` (only when the `keys` had `since`), `full` (boolean), and `expanded` |
+| `keyed` | `sub`, `n` (of its `keys`), `seq`, `values` (the added values), `rows`, `full` (boolean), `deletes` (only when `full` is false, so only when the `keys` had `since`), and `expanded` (only when the `sub` has `expand` and the `keyed` has new values) |
+| `error` | as 2a, `n` for an error that answers a `keys` frame, and `limit` for an error that a limit caused (the rules below) |
+
+The rules of `n` on an `error`:
+
+1. An error that answers a `keys` frame has `id` (the frame's `sub`) and `n` (the frame's `n`, when it is an unsigned integer).
+2. The server puts `n` on every error that answers a `keys` frame. This includes `not_ready` and a `sub` id that is too long.
+3. An error that refuses a `sub` or ends a subscription has no `n`.
+4. So an error with the subscription's id and no `n` ends the subscription.
+5. The client sends that `sub` again only after `rate_limited` and `storage`.
+
+The rules of `limit` on an `error`:
+
+1. `limit` names the limit that refused the frame or ended the subscription. It is a string with one of the values in the table below. An `error` with a different code has no `limit`.
+2. Every `too_many_rows` has `limit`: `"answer"`, `"subscription"` or `"connection"`. This applies to a `sub` with `keys`, a `sub` with `where`, and a `keys` frame, and also to an error that ends a subscription.
+3. An `invalid_keys` that a limit caused has `limit`: `"set"` or `"connection"`. An `invalid_keys` for a bad field or a bad value (not a ULID, an empty `values` in `sub`) has no `limit`.
+
+| `limit` | Code | The limit | What the client can do |
+|---|---|---|---|
+| `answer` | `too_many_rows` | The rows of one answer (a `snapshot`, a `delta` or a `keyed`) pass `MAX_SNAPSHOT_ROWS` (10 000). | Send fewer values in one frame (section 20). |
+| `subscription` | `too_many_rows` | The rows of one subscription pass `MAX_SNAPSHOT_ROWS`. For a refused frame, this is a subscription of a dependent collection: the answer fits, but the subscription would hold more rows than the limit (section 9.5). For an error with no `n` (the end of a subscription), the rows of a live subscription grew past the limit. | Fewer values in a frame do not help. Only a smaller set helps (`remove`, or a second subscription). |
+| `connection` | `too_many_rows` | The subscriptions of the connection would hold more than `MAX_CONNECTION_ROWS` (100 000) rows. The server checks this before the query (the connection is at the limit) and after the query (the answer does not fit). | Send `unsub`, or `remove` values in a subscription. Fewer values in a frame help only when the connection is below the limit. |
+| `set` | `invalid_keys` | One key set or one frame: more than `MAX_KEY_VALUES` values or `MAX_KEY_SET_BYTES` bytes in the set, or a list of a `keys` frame longer than `MAX_KEY_VALUES` (section 9.4). | Send fewer values, or use a second subscription. |
+| `connection` | `invalid_keys` | The key sets of the connection would hold more than `MAX_CONNECTION_KEY_VALUES` values (section 9.5). | Send `unsub`, or `remove` values in a subscription. |
+
+```json
+{"t":"error","code":"too_many_rows","message":"the result has more than 10000 rows; a filter or a limit must narrow it","id":"k1","n":3,"limit":"answer"}
+{"t":"error","code":"invalid_keys","message":"a key subscription holds at most 10000 values","id":"k1","limit":"set"}
+```
 
 The frames `cap` and `change.path` of pull request 7 do not exist.
+
+In the example, each id (`n1`, `a1`, `u1`, ...) stands for a ULID.
 
 ```json
 {"t":"sub","id":"s4","collection":"notes/notes","where":{"private":{"_eq":false}},"expand":["author","comments_via_note"]}
 {"t":"snapshot","sub":"s4","seq":57,"rows":[{"id":"n1","title":"a","private":false,"owner":"u1","author":"a1","_version":1}],"expanded":[{"path":"author","collection":"notes/authors","rows":[{"id":"a1","name":"Alice","user":"u1","_version":3}]},{"path":"comments_via_note","collection":"notes/comments","rows":[{"id":"c1","note":"n1","body":"hi","_version":1}],"capped":[]}]}
 {"t":"sub","id":"k1","collection":"notes/authors","keys":{"field":"id","values":["a1"]},"since":57}
-{"t":"delta","sub":"k1","seq":57,"rows":[],"deletes":[]}
+{"t":"delta","sub":"k1","since":57,"seq":57,"rows":[],"deletes":[]}
 {"t":"sub","id":"k2","collection":"notes/comments","keys":{"field":"note","values":["n1"]},"since":57}
-{"t":"delta","sub":"k2","seq":57,"rows":[],"deletes":[]}
+{"t":"delta","sub":"k2","since":57,"seq":57,"rows":[],"deletes":[]}
 {"t":"change","sub":"s4","seq":58,"event":"insert","row":{"id":"n2","title":"b","private":false,"owner":"u2","author":"a2","_version":1},"expanded":[{"path":"author","collection":"notes/authors","rows":[{"id":"a2","name":"Bob","user":"u2","_version":1}]},{"path":"comments_via_note","collection":"notes/comments","rows":[],"capped":[]}]}
 {"t":"commit","seq":58}
 {"t":"keys","sub":"k1","n":1,"add":["a2"],"since":58}
@@ -268,8 +298,9 @@ It differs from `{"f": {"_in": [...]}}` in three ways:
 ### 9.3 Answers and limits
 
 - A `sub` with `keys` gets a `snapshot`, or a `delta` when it has `since` and the conditions of section 12 hold.
-- An answer (a `snapshot` or a `keyed`) holds at most `MAX_SNAPSHOT_ROWS` (10 000) rows; more is `too_many_rows`. There is NO cap for each value: a parent with many children gets them all, up to that limit. The client keeps answers small by sending values in chunks (section 11.4).
-- The rows of every answer count against `MAX_CONNECTION_ROWS`, as today.
+- An answer (a `snapshot` or a `keyed`) holds at most `MAX_SNAPSHOT_ROWS` (10 000) rows; more is `too_many_rows` with `limit: "answer"`. There is NO cap for each value: a parent with many children gets them all, up to that limit. The client keeps answers small by sending values in chunks (section 11.2), and splits a chunk that the server refuses with `too_many_rows` (section 20).
+- The rows of every answer count against `MAX_CONNECTION_ROWS`, as today. Past it is `too_many_rows` with `limit: "connection"`.
+- A key subscription of a dependent collection holds at most `MAX_SNAPSHOT_ROWS` (10 000) rows in all its values (section 9.5).
 - A key subscription counts as one of the `MAX_SUBSCRIPTIONS` (100) of the connection.
 
 ### 9.4 `keys`
@@ -278,14 +309,21 @@ It differs from `{"f": {"_in": [...]}}` in three ways:
 - `add`: the values that are not in the set (the **new** values). The server reads the rows of the new values in one read transaction and sends `keyed`:
   - without `since`, or when the conditions of section 12 do not hold: `full: true`, and `rows` are all the rows of the new values that the user may read. The client replaces what it held for those values.
   - with `since: N` and the conditions hold: `full: false`, and `rows` and `deletes` are the delta after N for the new values (2a's two statements, with the set of new values as the filter).
-- The new values join the set with the `seq` of their `keyed`: a commit at or below it gives nothing for them; every later commit does.
+- The new values join the set with the `seq` of their `keyed`: a commit at or below it gives nothing for them; every later commit does. The server keeps the ids of the rows of a `keyed` until the connection has handled the commit of its `seq` (S). For a commit at or below S that the connection handles after the `keyed`, a row in that list gets no frame, and every other row is judged as if the new values were outside the set: the `keyed` is the truth at S.
 - A `keys` takes the connection's one pending query slot and one of the `SUB_QUERY_PERMITS`, exactly as a `sub` (2a section 10): the connection keeps reading while it waits. It takes one token of the message bucket. The client paces it as a `sub`.
-- `keys` for an unknown subscription or for one with `where` is `invalid_message`. An `add` that would pass a limit of 9.2 is `invalid_keys`; the set does not change.
-- An error for a `keys` (`invalid_keys`, `too_many_rows`) carries the subscription's id. The subscription stays live with the set it had. (This differs from a refused `sub`: the other values must not lose their feed.)
+- The order of a commit and a frame of the client: the connection handles the frames of the client in their order, and the commits in their order. Between a commit and a frame, the server promises no order, also when the database made the commit before the frame came (the commit of the client's own `write` too). Such a commit can still be in the connection's channel when the frame is handled. The connection handles the commits that are in its queue before the frames that wait behind the pending query slot, but a commit that is still in its channel can come after them. Each order is correct, for these reasons:
+  - The `seq` of an answer (`snapshot`, `delta`, `keyed`) tells which commits it holds. A commit at or below it gives nothing for the subscription or for the new values.
+  - A removed value and an ended subscription get no frame from the moment that the server handles the `remove` or the `unsub`. Before that moment, they can still get frames. Frames that are on the way when the server handles the frame also reach the client after it sent the frame. So the client must accept a `change` for a value that it removed, or for a subscription that it ended, and do nothing with it.
+- `keys` for an unknown subscription or for one with `where` is `invalid_message`. So is a `keys` whose `n` is not larger than the `n` of the last `keys` of the subscription. An `add` that would pass a limit of 9.2 or of 9.5 is `invalid_keys`; the set does not change.
+- Each list of a `keys` frame (`add`, `remove`) has at most `MAX_KEY_VALUES` (10 000) entries; a value given twice counts twice here. A longer list is `invalid_keys`, with the frame's `n`, and nothing changes. The server checks the lengths before it reads the lists, so the work of one frame is bounded by the limits, not by the frame size (1 MiB holds about 36 000 ULIDs). The work of a valid frame is linear in its lists: each value is one hash lookup.
+- The server checks the whole frame first. When the check fails (`invalid_message`, `invalid_keys`), nothing changes. When the frame is valid, its `remove` applies at once and frees the rows of the removed values. The row limit of the connection is then checked with the count after the remove. A refusal after that point (`too_many_rows`, `storage`) keeps the remove, and no new value joins.
+- An error for a `keys` carries the subscription's id and the frame's `n` (section 8). The subscription stays live with its set. (This differs from a refused `sub`: the other values must not lose their feed.)
 
 ### 9.5 State and cost
 
-- State for one key subscription: its set of values. At most 1 MiB. No row, no fingerprint, no count.
+- State for one key subscription: its set of values (at most 1 MiB), with two numbers for each value: the sequence number after which it is live, and the count of the rows of the answer that added it (a `remove` frees that count from the connection's rows). For a short time it also keeps the ids of the rows of each `keyed`: from the `keyed` until the connection has handled the commit of its `seq`. A subscription of a dependent collection also keeps what its tracking keeps for any subscription: the id and the fingerprint of each row that the client holds, and for a key subscription the key value of each such row.
+- A key subscription of a dependent collection holds at most `MAX_SNAPSHOT_ROWS` (10 000) rows, in all its values together: the limit of each subscription of a dependent collection (2a). A key subscription of a collection that is not dependent has no such limit; only its answers and the connection have one. A `sub` or an `add` whose rows would take a dependent key subscription past the limit is `too_many_rows` with `limit: "subscription"`, also when its answer has fewer rows than `MAX_SNAPSHOT_ROWS`. A commit that takes the subscription past the limit ends it with `too_many_rows` and `limit: "subscription"` (no `n`).
+- The key values of all key subscriptions of one connection are at most `MAX_CONNECTION_KEY_VALUES` (100 000), also when the values have no rows. A `sub` with `keys` or a `keys` `add` that would pass it is `invalid_keys` with `limit: "connection"` (the limits of one set give `limit: "set"`; the message names the limit). The count is of the sets after the frame's `remove`; a `remove`, an `unsub` and a subscription that ends free their values at once. So the key sets of one connection hold at most about 8 MB (about 80 bytes for each value).
 - A commit costs, for each changed row of the collection and each key subscription on it, one hash lookup and, for a pure read rule, the in-memory rule check of part 1b. A dependent collection costs what it costs today.
 
 ## 10. Expand as a prefetch
@@ -311,6 +349,21 @@ For a `change`:
 - The read runs under one of the change-feed permits. It NEVER waits: when no permit is free at once, the `change` goes out with no `expanded`.
 - At most `MAX_PREFETCH_ROWS` (100) rows of one subscription get an `expanded` in one commit; the others go out without.
 - An `update` that changes no link, and every `delete`, cost no query.
+- The reads of one commit on one connection follow these rules:
+  1. The rows of one subscription that need a prefetch go into reads: one read for each set of changed link fields.
+  2. All inserts of the subscription are one read.
+  3. The reads run in the order of each read's first frame.
+  4. They share one byte budget of `MAX_EXPANDED_BYTES` (the byte bound of the limits).
+  5. Each read may use what the reads before it left. A node that does not fit is left out whole (section 10.4).
+  6. Once nothing is left, the later reads do not run.
+  7. A read with a small budget left still runs, and can return no node.
+- The `expanded` of the `change` frames of one commit on one connection follow these rules:
+  1. They share a second budget of the same size, counted after the split, on each frame's `expanded` as it goes on the socket.
+  2. Every frame of a read that ran and succeeded joins the frame order, also a frame with no node.
+  3. A frame of a read that did not run, or that failed, is not in the order.
+  4. The frames in the order take the budget in frame order.
+  5. The first frame that does not fit, and every later frame in the order, go out with no `expanded`.
+  6. So a later frame of an earlier read can carry `expanded` when a frame between them (of a read that did not run or failed) does not.
 
 ### 10.4 The content
 
@@ -335,16 +388,34 @@ The registry of collections for each connection and `createFerrobaseCollection`;
 For each (target collection, field, set of expand paths) the connection has one **key set**: the values that something needs, each with a count. Things that need a value:
 
 - a **filing** (section 11.3);
-- a **load**: a `loadSubset` whose `where` is exactly `inArray(field, values)`, with `field` allowed by section 9.2. TanStack DB loads the lazy side of a join or an include this way. Such a load has no limit of 100 values. Every other `where` goes as a plain `sub`, as today.
+- a **load**: a `loadSubset` on a collection made with `createFerrobaseCollection`, with no order, limit, offset or cursor, whose `where` is `inArray(field, values)`, or `and(w, inArray(field, values))` with more than 100 values (the `in` last; TanStack DB applies `w` on the client), with `field` allowed by section 9.2. TanStack DB loads the lazy side of a join or an include this way. Such a load has no limit of 100 values. `and(w, inArray(...))` with 100 values or fewer, and every other `where`, goes as a plain `sub`, as today: an exact filter costs less for a small load.
 
 The key set owns one key subscription (a second one when it passes `MAX_KEY_VALUES`).
 
 - A value whose count goes from 0 to 1 is added; a value whose count goes to 0 is removed. Changes of one tick go in one `keys` frame, `add` in chunks of `KEY_ADD_CHUNK` (500).
 - A value is **live** when its `snapshot`, `delta` or `keyed` arrived. A load resolves when all its values are live; when they are live already, it resolves at once with no frame.
 - A row that arrives for the key subscription is held under the holder (key set, the row's value of the field). When a value is removed, its holder ends, and a row with no other holder leaves the store.
-- An `error` for a `keys`: the collection's health shows it, and the other values stay live. A load that asked for those values REJECTS only for an error that cannot go away by itself (`invalid_keys`, `too_many_rows`, `forbidden`). For every other error (`storage`, `rate_limited`, a closed socket) the load stays pending and the client sends the values again. Why: a live query whose first load rejects stays in the error state for its whole sync run (lesson 6 of section 21).
+- An `error` for a `keys`: the collection's health shows it, and the other values stay live. One table in the client (`TRANSIENT_KEY_CODES`) holds the transient codes: `storage` and `rate_limited`. For them the load stays pending and the client sends the values again (`storage` at most `STORAGE_RETRY_ATTEMPTS`, 5, times for one frame, each wait twice the one before; then the frame's values are refused until the next `ready`, so that a storage that always fails does not hold the load for ever); a closed socket is no error (the values go again at the next `ready`). Every other code is final for the values and the loads that wait on it, and the load REJECTS: for example `invalid_keys`, `too_many_rows`, `forbidden`, `too_many_subscriptions`, `unknown_collection`, `invalid_expand`, `invalid_message`, `handler_failed`, `frame_too_large` (the client's own refusal of a frame of values that the server would not take, or a key `sub` that the server closed with 1009), `offline` after `close()`, and `unsupported_protocol` or `unknown_user` (the connection stops for good). Both the key subscriptions (what they send again) and the filing (what rejects a load) read that one table. Why: a live query whose load rejects stays in the error state for its sync run, and a rejected lazy load of a join freezes the whole query (section 17, item 10). `reload()` of the live query is the way out. A key set that failed is cleared at the next `ready` and at the next sync run of its target. A refused value is cleared when an answer makes it live, and at a `ready` that sends it again.
 - **An old answer.** A value can be added, removed and added again before the first answer arrives. The client keeps, for each value, the `n` of the `keys` that last added it. A `keyed` applies only to the values whose stored `n` equals its `n`; for every other value its rows are dropped.
 - **A row that moves inside the set.** When a row's field changes from one value of the set to another, its holder moves to the new value in the same step.
+- **Frames of a key subscription.** A value is pending from its add until its answer, and live after it. The rules:
+  1. A live `insert` or `update` takes the row that wins the version rule.
+  2. That row goes under its current value when the set counts that value, live or pending.
+  3. It leaves its other value of the set. A row whose value the set does not count leaves the set.
+  4. A row of a `keyed`, snapshot or delta answer follows rules 1 to 3.
+  5. Rule 4 holds also when the answer is of an older frame and the value waits for a later one.
+  6. A live `delete` removes the row only from a holder under a live value.
+  7. A row under a pending value (put there by a prefetch) stays. That value's own answer decides it.
+  8. A full answer replaces the rows of its values. A delta carries the delete when it came after its `since`.
+  9. The `deletes` of a `keyed` apply only to the rows under that `keyed`'s `values`.
+  10. Why rule 9: a delta of new values lists the changed rows of the other values as deletes.
+  11. A delete skipped for a pending value is kept with that value when every frame that filed the row there is of an earlier commit.
+  12. When a frame of the delete's commit, or a later one, filed the row there, the delete is nothing: that frame shows the row after the delete.
+  13. Rules 11 and 12 hold because the server reads a frame's rows and prefetch at or after the frame's commit.
+  14. They also hold because the client keeps the highest commit of a filing.
+  15. When the value's answer is a delta, the kept deletes apply first, then the delta's rows.
+  16. A full answer, a later filing of the row, and the release of the value drop the kept deletes.
+  17. Against this server the kept deletes change no result: the delta always carries such a delete too. The rule stays in both clients as a guard.
 - The client never sends an empty text or null as a value.
 
 ### 11.3 Filings
@@ -367,12 +438,16 @@ In this order, in one step for each collection (the two-phase rule of pull reque
 1. **Count first.** From the frame's own rows (after the version rule below), compute the filings and raise the counts of their values. A value is **prefetched** when its node has an entry and, for a back node, its parent is not in `capped`; the client records this with the frame's `seq`. This step writes no row. It comes first because TanStack DB asks for a join's new key INSIDE the write of the parent row (step 3): the key set must know the value, and that it is prefetched, before that load arrives.
 2. The rows of `expanded`, into their target collections, each under the holder of its key set and value.
 3. The frame's own rows.
-4. The `keys` frames for the new values: a prefetched value with `since` = the frame's `seq` (the answer is a small delta, most often empty), every other value without `since`.
-5. The releases: old link values, rows that left, and every holder of step 2 whose value has a count of 0 (a prefetched row that no filing claimed).
+4. The releases: old link values, rows that left, and every holder of step 2 whose value has a count of 0 (a prefetched row that no filing claimed).
+5. One net flush of each key set that the frame changed, after the releases: the `keys` frames add each new value (a prefetched value with `since` = the frame's `seq`, so that the answer is a small delta, most often empty; every other value without `since`) and remove each value whose count went to 0. A value that the frame released and needed again is in neither list.
 
 - All five steps of one frame run with no `await` between them, and frames are applied one at a time in the order of arrival. A step that must wait blocks every later frame.
-- When a step throws, the steps before it are undone (counts and holders), so that the counts and the stores never disagree.
-- **The version rule.** A row whose `_version` is lower than the stored one does not replace it; its holder is still added. Filings are computed from the row that the store holds after this rule, not from the incoming row. The rule is in ONE function that every frame type uses. (Today `SubsetRows.upsert` has no such check.)
+- **A step that throws.** Nothing is undone: wire facts cannot be undone. The connection reports `handler_failed`, and the client recovers as after a `ready` that is not resumed, but no row leaves a store and no count goes down except by a server answer or by demand that ends. Every need and every held row stays. Every live subscription subscribes again with no `since`, and every key set sends each counted value again (with a `remove` first for each value that the server may still hold). When all of those answers are in (or their owners ended), the client computes the filings again from the rows that it holds, corrects the counts to them, and then sweeps: the rows that no holder takes leave. The sweeps wait until every subscription and key set of the connection has answered. When the pass of a subscription throws again before its recovery is complete, that subscription ends with `handler_failed`, and the others recover. The recovery has four states (`client/src/recovery.ts`):
+  - **idle**: no recovery runs; the sweeps run after each pass. A throw goes to asking.
+  - **asking**: the recovery waits for the answers that it asked for. A throw asks again (the new owners join the wait). When the last answer is in: finishing.
+  - **finishing**: the holders of no owner are let go, the filings and the counts are computed again, then the sweeps run. When that succeeds: idle. A throw here does not start a new recovery (it would end the same way): it is reported once, the rows and the counts stay as the answers made them, and the state is degraded.
+  - **degraded**: the sweeps wait, because no correct count exists. The next `ready` goes to asking for its answers, and the next finishing corrects the counts.
+- **The version rule.** A row whose `_version` is lower than the stored one does not replace it; its holder is still added. Filings are computed from the row that the store holds after this rule, not from the incoming row. The rule is in ONE function that every frame type uses (`applyVersionRule`, `client/src/version.ts`; before Part B, `SubsetRows.upsert` had no such check). A new sync run of a collection writes a row that the store kept as an update, not an insert, so `reload()` no longer fails with TanStack DB's `DuplicateKeySyncError`. The server keeps the rule sound for a re-created id (an id that is deleted and then inserted again): the `_version` of an id never goes down while the server remembers the id. The tombstone keeps the deleted row's `_version`, and an insert of an id that has a tombstone, or that the same commit deleted, starts at that version + 1.
 
 ### 11.5 What is removed
 
@@ -385,12 +460,14 @@ A `since: N` (on a `sub` or a `keys`) gets a delta when the conditions of 2a sec
 1. Condition 1 becomes: the connection is resumed, OR N is at or above the sequence number that the server had at this connection's `ready`. (The client got such an N on this connection: from a frame with `expanded`.)
 2. The condition of pull request 7 "the `sub` has no `expand`" is gone. A `delta` of a `sub` with `expand` carries `expanded` for its `rows`.
 
+A `keys` add gets a delta only when its `since` is at or below the last commit that the connection has handled; else it gets a full answer (`full: true`): a commit that the connection has still to handle can move a row into a new value, and a delta from that `since` does not hold the row.
+
 After a reconnect with `resumed: true`:
 
 - each plain subscription sends `sub` with its `since`, as today;
 - each key subscription sends `sub` with all its live values and its `since`. The values that were not live yet go in a `keys` after it.
 
-So nothing takes a snapshot only because it has related rows. With `resumed: false` every subscription takes a snapshot; the client sends the subscriptions with `expand` first and adds the prefetched values with `since`, so that related rows are not sent twice.
+So nothing takes a snapshot only because it has related rows. With `resumed: false` every subscription takes a snapshot, and every key subscription sends all its values with no `since`. (The first design sent the subscriptions with `expand` first and added the prefetched values with `since`, so that related rows are not sent twice. That order is not built: it only saves the bytes of the related rows after a server restart or a schema change. Section 20.)
 
 **The cost.** A key subscription sends its values at each reconnect: about 30 bytes for each value, at most 1 MiB. For a page of 50 rows that is nothing. For a list of 10 000 rows with `alwaysFetchRelations` it is about 300 KB for each relation, against a snapshot of every related row in pull request 7.
 
@@ -401,7 +478,7 @@ It is closed, not merged. Part B's branch starts from its last commit (`d8d61fa`
 | Stays | Goes |
 |---|---|
 | `Schema::expand_plan`, its errors, its tests | `Expansion::follow`, members, fingerprints, capped flags |
-| `query_expanded`, `query_children` (the prefetch) and the differential test | `Database::has_child_after` |
+| `query_expanded` (the prefetch) and the differential test | `Database::has_child_after`, and `query_children` with `QueryError::ExpandTooLarge` (no production path used them) |
 | The client items of section 11.1 | `cover.ts`, node frames, `cap` |
 | The example and `e2e/expand.spec.ts` (the expected socket log changes) | The frame-order rule for node frames |
 | The harness of the expand property test | Its model of server-side membership |
@@ -412,22 +489,25 @@ It is closed, not merged. Part B's branch starts from its last commit (`d8d61fa`
 |---|---|---|
 | `MAX_KEY_VALUES` | 10 000 | server, for one key subscription |
 | `MAX_KEY_SET_BYTES` | 1 MiB | server, for one key subscription |
+| `MAX_CONNECTION_KEY_VALUES` | 100 000 | server, all key subscriptions of one connection |
 | `KEY_ADD_CHUNK` | 500 | client |
 | `MAX_PREFETCH_ROWS` | 100 | server, rows with `expanded` for one subscription and one commit |
 | `MAX_BACK_RELATION_ROWS` | 1000 | server, the prefetch only |
-| `MAX_EXPANDED_BYTES` | 16 MiB | server, one `expanded` |
+| `MAX_EXPANDED_BYTES` | 16 MiB | server, one `expanded`; also all `expanded` of the `change` frames of one commit on one connection |
 
 | Error | When |
 |---|---|
-| `invalid_keys` | section 9.2 and 9.4 |
+| `invalid_keys` | sections 9.2, 9.4 (also a list of a `keys` frame longer than `MAX_KEY_VALUES`) and 9.5. A limit gives `limit`: `"set"` (one set or one frame) or `"connection"`; a bad field or value gives none (section 8). |
+
+`ready.limits` also carries `keyValues` (`MAX_KEY_VALUES`), `keySetBytes` (`MAX_KEY_SET_BYTES`) and `connectionKeyValues` (`MAX_CONNECTION_KEY_VALUES`), with the values of the server.
 | `invalid_expand` | as today |
-| `too_many_rows` | an answer of a key subscription above `MAX_SNAPSHOT_ROWS` |
+| `too_many_rows` | always with `limit` (section 8): `"answer"` (one answer above `MAX_SNAPSHOT_ROWS`), `"subscription"` (a subscription of a dependent collection above `MAX_SNAPSHOT_ROWS`, or a live subscription that grew past it), or `"connection"` (the connection above `MAX_CONNECTION_ROWS`) |
 
 ## 15. Rules that bind the plans
 
 From the earlier parts, unchanged:
 
-- A query that waits for a permit never stops its connection from reading.
+- A query that waits for a permit never stops its connection from reading. This includes the feed query of a dependent subscription: a commit that waits for a permit of the change feed makes the connection busy, as a pending query does (its later commits and the client's frames wait behind it, and a `ping` gets its `pong`); its queries then run one after the other on that permit.
 - Memory for each connection is bounded in bytes.
 - Every read goes through the rules of the session's user.
 - No test asserts an upper bound on elapsed time, or a count of events that depends on timing.
@@ -446,11 +526,12 @@ From the earlier parts, unchanged:
 
 - Key subscriptions (Rust, protocol): the frames asserted exactly for `sub` with `keys`, `keys` add and remove, add with `since`, a row whose value moves into and out of the set, a row that the user loses, each limit, each error, and an error that leaves the subscription live.
 - The query plan of the key read uses the index (asserted, as for `has_child_after`).
-- **Property test (the core proof).** Random schemas of the test kind, random users, random commits (also link changes, children added and removed, visibility changes, a dependent target), random disconnects, with the real client's key logic driven over the wire. After each step: every key subscription holds exactly the rows of a fresh read of its set; the client's stores hold exactly the rows that a fresh read of each query and its relations gives.
-- The same test with the prefetch turned off on the server (no `expanded` in any frame): the same final state. This proves section 10.1.
-- The same test with no change-feed permit free: a `change` has no `expanded`, and the state is the same.
+- **Property test (the core proof).** It is two tests, because one process cannot drive the TypeScript client from proptest:
+  - A Rust reference client against the server (`crates/ferrobase-sync/tests/keys_property.rs`): random subscriptions with `expand`, random commits (also link changes, children added and removed, re-created ids, visibility changes, two dependent targets), mounts and unmounts, disconnects (resumed and not) and server restarts. After each settled step: every root and every key subscription holds exactly the rows of a fresh read, each key set has exactly the values that the truth needs, and each store holds exactly the truth. It runs in 5 modes: the prefetch on; the prefetch off on the server (no `expanded` in any frame: this proves section 10.1); no free change-feed permit (a `change` has no `expanded`); a small row limit and byte bound of the prefetch; a small node bound. The server rules that the client does not check (a `since` that must get a delta) are checked on the frames.
+  - The real client against the real server (`client/tests/keys-property.test.ts`): live queries with joins and includes, writes of a second user, disconnects. It runs in 3 modes by a frame gate between the server and the client: all frames as sent; `expanded` taken out of every frame ("prefetch off"); `expanded` taken out of `change` frames ("no change prefetch"). The binary has no test setting for the prefetch, so the client's proof of these modes does not run against a server that truly computes none; the Rust test covers the server. One seed gives one history.
+  - Not in the property: windows (`orderBy` and `limit` roots) and `too_many_rows`. Fixed tests cover them.
 - Client (vitest, real server): the two queries of the 2b spec's section 7.6; a join over 300 keys (above the old limit); a link change shows the new related row and never a row without its relation; a reconnect sends `since` for every subscription and gets no snapshot (asserted on the frames).
-- Browser: `e2e/expand.spec.ts` with the new socket log.
+- Browser: `e2e/expand.spec.ts` with the new socket log (the `sub` with `expand`, the key subscription with `since` and its empty `delta`), a rename by another user, a link change, a delete of the related row and its new row with the same id, a reconnect (deltas, no snapshot), and time offline with writes of the page.
 
 ## 17. What each plan's Task 1 must find out first
 
@@ -466,6 +547,49 @@ From the earlier parts, unchanged:
 10. (B) Whether a live query in rc.1.6 can leave the error state after a rejected first load. The rule of section 11.2 assumes that it cannot.
 11. (B) What `collection.reload()` and a restarted sync session do in rc.1.6 (the study reports a `DuplicateKeySyncError` and rows with no holder), and what the remount of a query does when there is no grace time.
 12. (B) Whether an optimistic insert of a related row disappears between the settle of its write and its `keyed` answer when the `change` had no `expanded`.
+
+### Answers (Part B, found 2026-12-04)
+
+Each answer names the test that pins it. The client tests are in `client/tests/keys-facts.test.ts`; "rc.1.6" tests use TanStack DB alone, "today" tests use today's adapter on a fake socket.
+
+3. **The plan.** The bundled SQLite (its version is asserted by `sqlite_version_is_recorded` in `crates/ferrobase-data/tests/sqlite_facts.rs`) uses the index in each case, for 1, 500 and 10 000 values. On `id`: `SEARCH r USING INDEX sqlite_autoindex_<table>_1 (id=?)`, `LIST SUBQUERY 1`, `SCAN json_each VIRTUAL TABLE INDEX 1:`, `CREATE BLOOM FILTER`, and no sort (the ids come in order). On an indexed relation field: `SEARCH r USING INDEX <index> (<field>=?)`, the same three lines, and `USE TEMP B-TREE FOR ORDER BY`. On a dependent collection (`_exists`): the same search of the relation index, and the `_exists` is `CORRELATED SCALAR SUBQUERY` with `SEARCH o0 USING INDEX` of the other table's id. SQLite makes the plan at prepare, so the size of the bound list does not change it. The bundled SQLite has STAT4, but no code runs `ANALYZE`. The test of this point runs on the indexed relation field only: the plan for an empty list and for 10 000 values is the same, and after an `ANALYZE` the plan for 10 000 values is the same again. The test does not run `ANALYZE` for `id` or for the dependent collection. So the form of section 9.1 is correct as it is: no `CROSS JOIN` and no `INDEXED BY`. Tests: `crates/ferrobase-data/tests/key_facts.rs`, `keys_item3_*` (four tests). This agrees with the spec.
+
+4. **A lower `_version`.** Before Part B, the row with the lower `_version` replaced the stored row: for a `change`, for a second snapshot, and in `SubsetRows` (it wrote the incoming row). This agreed with section 11.4. Part B built the version rule (Task 7), and the three tests now assert it: "item 4, the version rule: a change whose _version is lower than the stored one does not replace the stored row", "item 4, the version rule: a second snapshot with a lower _version does not replace the stored row", "item 4, the version rule: SubsetRows writes no row whose _version is lower than the stored one".
+
+5. **Grace time.** The adapter has none. When a live query ends, the `unsub` goes out and the rows leave the store in the same cleanup, with no timer. Test: "item 5, today: unloadSubset has no grace time: at the end of the live query the unsub goes out and the rows leave, with no timer". This agrees with the spec. For what a remount does, see item 11.
+
+6 and 8. **The `where` of a lazy load.** rc.1.6 gives these shapes (the forward and back joins and the plain include are pinned in `expand-facts.test.ts`, fact X1):
+   - a join or an include on a lazy collection: `in(<field>, [values])`;
+   - one key: `in(<field>, [value])`, never `eq`, for a join, an include, and the growth of a join;
+   - 150 keys: one `in` of 150 values, for a join (fact X8) and an include;
+   - a join whose lazy side is a subquery with its own `where w`, and an include with a second condition (with `and` or with a second `.where`): `and(w, in(<field>, [values]))`. The extra condition comes FIRST and the `in` LAST;
+   - a `where` on the joined alias after a left join does not reach the load: `in(<field>, [values])`;
+   - an include with `orderBy` and `limit`: the plain `in(<field>, [values])`, with no order and no limit (TanStack DB applies them for each parent);
+   - a joined subquery with `orderBy` and `limit`: a window load with no key (`orderBy`, `limit 1`, `offset 0`), then a tie load `eq(<order field>, value)`; no `in`;
+   - an inner join: one side loads with NO `where` (the whole collection) and the other side is lazy. When the main store holds fewer rows than the joined store, the main side loads everything. When the main store holds more rows, the same number of rows (3 and 3), or both stores are empty, the joined side loads everything and the main side gets `in(<link field>, [all keys of the joined side])`. These four cases have a test each.
+
+   Tests: the 12 tests of "items 6 and 8: the where of a lazy load (rc.1.6)". A claim that a load does NOT come ("no `in`") holds for one macrotask turn after the last load: the tests show it by no event. **This differs from section 11.2**, which takes as a key load only a `where` that is "exactly `inArray(field, values)`". The shape `and(w, in(field, values))` is real (item 8 expected it), and its `in` is the last conjunct. If the key set does not catch it, the limit of 100 values comes back for it. An inner join always sends one plain `sub` for a whole collection (section 21, lesson 10).
+
+7. **A `keys` behind a `sub`.** On the server, every text frame other than `ping` that arrives while the pending query slot is busy waits in `queued_frames`, in its order of arrival (a `ping` gets its `pong` at once). A queued frame also waits behind the commits that the connection queued during the wait. A second `sub` takes the slot only after the first answer, and a frame behind it waits for the second answer. So the server never handles a `keys` before the `sub` that the client sent before it, with no change of the client's order. Test: `crates/ferrobase-sync/tests/sub_queries.rs`, `keys_item7_a_frame_behind_a_waiting_sub_is_queued_and_handled_after_that_sub_in_arrival_order`. On the client, `sendPaced` keeps one queue: frames that are not writes leave in the order that they were made, and a write goes in front of the later writes only. But a `sub` that the server refuses with `rate_limited` goes out again, with a NEW id, after the frames that were sent after it. Tests: "sendPaced, today: with no token, a sub and a write wait in one queue and leave in the order that they were made", "sendPaced, today: a sub refused with rate_limited goes out again with a new id after the frames that were sent after it". **The rule that Task 8 must keep:** a `keys` frame for a subscription is never written before the `sub` of that subscription with its current id, and two `keys` frames of one subscription keep their order (`n` goes up). When the `sub` is sent again (after `rate_limited` or a reconnect), the `keys` frames that wait for it go after it, or their values go into it.
+
+9. **The paths that end a load.** In each path the signal of the load aborts. They differ in `unloadSubset`:
+   - unmount (the live query ends) while the load waits: abort, then `unloadSubset` at once, with the same options object. An answer that arrives later still writes its rows into the store;
+   - unmount after the load settled: abort and `unloadSubset` for each load;
+   - a parent row that changes its link value: the load of the new key first, then abort and `unloadSubset` of the load of the old key, at once;
+   - a changed query, on the release path of `useLiveQuery` (the test unsubscribes the old query, makes the new one with a `gcTime` of 1 ms, and waits for the event `status:cleaned-up` of the old one), with one value in both queries: the new query's load comes first; then the old query is collected, and its load gets abort and `unloadSubset`. The row of the shared value never leaves the new query;
+   - a `truncate` in the sync while a load waits: abort and `unloadSubset`, then the same demand loads again in the same sync run;
+   - cleanup of the source collection: refused (`CollectionStateError`) while a live query on it has a subscriber; with no subscriber it runs: abort, the sync's cleanup, and NO `unloadSubset`. The live query goes to `crashed`, and its own cleanup later calls nothing;
+   - `reload()` of the source collection (a restarted sync run): abort, the old run's cleanup, and NO `unloadSubset` for the old loads; the new run loads each demand again with a new options object, and only those get `unloadSubset` later.
+
+   Tests: the 8 tests of "item 9: the paths on which rc.1.6 ends a load, and if unloadSubset runs". So a sync cleanup and a sync restart are the two paths with no `unloadSubset`, as lesson 9 of section 21 says. Also, an abort is not a release: the signal aborts also on paths that then call `unloadSubset`.
+
+10. **A rejected first load.** The live query goes to `error` and `preload()` rejects. Later sync rows reach the store but not the query. `reload()` of the live query recovers it: the failed load gets abort and `unloadSubset`, the demand loads again, and the query is `ready` with its rows. A rejected LAZY load of a join also puts the query in `error`: it keeps the rows that it had, it then shows no new parent row, and it asks for no load of a new key (for one macrotask turn: shown by no event). TanStack DB writes each failure to `console.error`; the tests assert the message. Tests: "rc.1.6: a rejected first load leaves the live query in error; later sync rows reach the store but not the query; reload() of the query recovers", "rc.1.6: a rejected lazy load of a join leaves the live query in error with its rows; it then shows no new parent row and asks for no load". This agrees with section 11.2 for one sync run with no call of `reload()`. Two additions: `reload()` of the live query is a way out, and the rule of 11.2 matters for every lazy load, not only for the first load of a query.
+
+11. **A restarted sync run and a remount.** After `reload()` the rows stay. In the new run, an `insert` of a row that the store kept throws `DuplicateKeySyncError`, and the row is not written; an `update` is written. Test: "rc.1.6: after reload() the rows stay; an insert of a kept row in the new run throws DuplicateKeySyncError and is dropped; an update does not". With today's adapter, `reload()` sends `unsub` and a new `sub`; the new snapshot writes its rows as inserts (the holders were cleared), so the apply fails (`handler_failed`, the duplicate key). The store keeps the OLD row (version 1 where the server sent version 2), `reload()` resolves, the status is `ready`, and the old row stays after the query ends. Test: "item 11, today: reload() of an adapter collection: a new sync run sends a new sub; its snapshot fails on the kept row (a duplicate key); the old row stays, also after the query ends". A remount: `useLiveQuery` of `@tanstack/react-db` rc.1.6 makes its live queries with a `gcTime` of 1 ms (`DEFAULT_GC_TIME_MS = 1`; this comes from reading its source, not from a test). The tests make the live queries with `createLiveQueryCollection` and `gcTime: 1`, with no React, and observe the rest: When the new query subscribes before the old one is collected, the subset is shared: no frame, and no row leaves. When the new query comes after the old one was collected, the row leaves the store, `unsub` and a new `sub` go out, and the new query has no rows until its snapshot. Tests: "item 11, today: a remount that subscribes before the old live query is collected keeps the rows and sends no second sub", "item 11, today: a remount after the old live query was collected: the row leaves the store, a new sub goes out, and the new query shows the row only at its snapshot". **For lesson 7 of section 21:** a remount before the old query is collected does not flicker (observed); a mount after it is collected shows an empty result for one round trip (observed). That with react-db the limit between the two is 1 ms after the unmount (a navigation back passes it) follows from its source, not from a test. The decision about a grace time is the controller's.
+
+12. **An optimistic insert and its settle.** Yes, it disappears. In rc.1.6, when the write settles before a sync row for it arrives, the store drops the optimistic row at the settle, and the sync row brings it back later. When the sync row arrives while the write persists, the row never leaves. With today's adapter, a `commit` with no `change` for the row gives the same: insert, delete at the settle, insert at the later `change`. Tests: "rc.1.6: a write that settles before its sync row arrives: the row leaves the store at the settle and comes back with the sync write", "rc.1.6: a sync row that arrives while the write persists: it shows at the settle, and the row never leaves", "item 12, today: an insert whose commit settles with no change of its row: the row leaves the store until a later frame brings it". **This differs from section 20**, which says only that a new related row "shows one round trip after its parent". A related row that the user inserted shows, then goes, then comes back, when its key subscription does not get the row before the `commit` of the write.
+
+**Limits for the tests of Task 10.** `startServer` (`client/tests/server.ts`) takes one option, `aggregateIntervalMs` (the hidden flag `--aggregate-interval-ms`). The binary has no environment variable for limits. Its flags are `--max-connections`, `--max-connections-per-user`, `--tombstone-retention-days`, `--write-key-retention-days`, and the hidden `--ping-interval-ms`, `--idle-timeout-ms` and `--aggregate-interval-ms`. There is no flag for the rate, the frame size, the query permits, the row limits or `back_relation_rows`: a client test cannot change them today. The Rust tests set them through `HubConfig { limits: Limits { .. } }`.
 
 ## 18. Decisions made in this spec
 
@@ -494,8 +618,19 @@ From the earlier parts, unchanged:
 
 ## 20. Known limits
 
-- A key subscription sends its values at each reconnect (section 12).
-- A parent with more than 10 000 readable children in one answer ends in `too_many_rows` for those values. The page then shows the error of the related collection.
+- A key subscription sends its values at each reconnect (section 12). On a socket that is not resumed, every value goes with no `since`, so the related rows of a prefetch come a second time in the key subscription's snapshot.
+- No grace time: a count that reaches 0 sends the `remove` in the same tick. A mount more than 1 ms after an unmount (react-db's `gcTime`) shows an empty result for one round trip, as for every subscription.
+- An optimistic related row can leave the store for one round trip when its parent's value is not live yet (section 17, item 12). When the value is live, it does not flicker.
+- A re-created id continues its `_version` from the tombstone (section 11.4). The trim removes a tombstone after its retention (7 days); after that, a re-created id starts at `_version` 1 again. A connected client got the delete when it was committed, and a `since` below the horizon gets a snapshot, not a delta. But a client store that kept the old row in memory through a disconnection longer than the retention keeps it against the snapshot's lower `_version`, by the version rule.
+- The tombstone table has a new column (the `_version` of the deleted row), and there is no upgrade path: an existing data directory must be made again. The server refuses an old data directory at start, with an error that names the table, the column and the cure.
+- The delta of a key subscription (a `since`) has the cost of each filtered delta of 2a: it reads every row of the collection that changed after `since`. A changed row whose field value is not in the set comes back as a delete id, and it counts toward `MAX_DELTA_ENTRIES` (10 000). When the entries pass that limit, the delta is refused and the server sends a full answer (`full: true` for a `keyed`, a `snapshot` for a `sub`).
+- The connection does not read its socket while the prefetch read of a commit runs, or while the feed query of a dependent subscription runs (it reads while the query waits for a permit). The prefetch never waits for a permit, and its byte budget bounds it.
+- The key sets of one connection hold at most `MAX_CONNECTION_KEY_VALUES` (100 000) values, about 8 MB; with 32 connections for one user, about 250 MB for one user, at zero rows.
+- The frames of the client that wait while the connection is busy (`queued_frames`) hold at most `rate_burst` × `max_frame_bytes`: 200 × 1 MiB = 200 MiB for one connection. A `keys` frame of 1 MiB is a normal frame now, so a client can reach this bound. It is older than Part B.
+- The trim forgets the `_version` of a re-created id (above): a `_meta` watermark of the highest trimmed version would close this, and is not built.
+- An expanded answer can pass its byte limit by 1 byte (the comma after a row is counted after the check).
+- The client tests run once with the React Native polyfills, but that run does not cover `WebSocket`, `crypto.getRandomValues` and `TextEncoder`: Node gives them.
+- `too_many_rows` is about the rows of ONE answer (`MAX_SNAPSHOT_ROWS`, 10 000), not about one value: a chunk of 500 parents with more than 20 children each passes it. The client splits: a `keys` frame refused with `too_many_rows` goes again in two halves, down to one value; a key `sub` refused with `too_many_rows` goes again with one value, and from then on each `sub` of that key subscription carries one value and the rest go in `keys` frames (also a resumed `sub` with `since`, whose live values then go in `keys` frames with the same `since`). Only ONE value whose readable rows pass the limit alone is refused: its load rejects with `too_many_rows`, and the page shows the error of the related collection. The other values of the set stay live. The split applies only to `limit: "answer"`. Two other limits also give `too_many_rows`, and a split does not cure them: `limit: "subscription"` (a key subscription of a dependent collection holds at most `MAX_SNAPSHOT_ROWS` rows in all its values, section 9.5) and `limit: "connection"` (the row limit of the connection, 100 000). The `limit` field (section 8) tells the client which limit it is. For `subscription` and `connection` (and a `too_many_rows` with no `limit`) the client refuses the values of that frame at once, with no split; a refused `sub` of one part refuses only the values that it carried, and the other parts stay. The values go again once at the next `ready`, in their normal chunks.
 - A related row of a dependent collection shows one round trip after its parent.
 - Under load, and above 100 inserted rows in one commit, a new related row shows one round trip after its parent.
 - A link field with a read rule cannot be expanded, and a back-relation needs an index, as before.
@@ -532,3 +667,30 @@ Source: a study of pbtsdb 2.1.5 (its source, its design notes, its 321 commits, 
 | 14 | React Native: no `AbortSignal.any` | The client uses none; the client tests run once with the React Native polyfills |
 
 Not carried over, because the cause is gone: the `'*'` topic and the `ACCEPTED` holder (each query is its own server subscription, and a write settles on its `commit` frame); the lost events of a reconnect; the subscribe-before-fetch order; auth carried on a second channel.
+
+## 22. Changes made during the build (Part B)
+
+Each change is also in the section that it concerns.
+
+- **Merged, not rebased (section 3).** Part B's branch merged `main` (Part 0 and Part A) instead of a rebase: 32 commits would each conflict, and the tree is the same.
+- **Errors of `keys` carry `n` (section 8).** The client could not place an error with no `n`: a key subscription can end at a commit with the same frame as a refused `add`. The server now puts `n` on every error that answers a `keys` frame. An error with the subscription's id and no `n` ends the subscription.
+- **An old `n` (section 9.4).** A `keys` whose `n` is not larger than the last one is `invalid_message`.
+- **A count for each value (section 9.5).** A key subscription keeps, for each value, the row count of the answer that added it, and a `remove` frees that count from the connection's rows. Without it a long session of adds and removes reaches `MAX_CONNECTION_ROWS`. The first text said "no count".
+- **The rows of a `keyed` until its commit (section 9.4).** The server keeps the ids of a `keyed`'s rows until it has handled the commit of its `seq`; for a commit at or below it a row in that list gets no frame. Two earlier rules lost a row in some orders.
+- **A delta for a `keys` add (section 12).** Only when its `since` is at or below the last commit that the connection has handled.
+- **The prefetch of `change` frames (section 10.3).** One byte budget for the reads of one commit and one for the frames, both of `MAX_EXPANDED_BYTES`. A `keyed` with no new value has no `expanded`. A live subscription with `expand` is not ended when its root passes `MAX_SNAPSHOT_ROWS` (as a plain one).
+- **A re-created id (section 11.4).** The tombstone keeps the `_version` of the deleted row, and a re-created id continues from it + 1, also in one commit. The client's version rule is not sound without it. No migration: the project is not live.
+- **Key loads (section 11.2).** `and(w, inArray(f, values))` goes to the key set only above 100 values. A load rejects for every code that is not transient; only `storage` and `rate_limited` are transient, and they are retried. A failed key set is cleared at the next `ready` and the next sync run; a refused value when an answer makes it live, or a `ready` sends it again.
+- **Frames of a key subscription (section 11.2).** The `deletes` of a `keyed` apply only to the rows of its values. Live deletes skipped for a pending value are applied before a delta answer of that value.
+- **No undo of a pass (section 11.4).** The first build undid a pass that threw. Three defects came from the undo, and wire facts cannot be undone. A throw now starts the recovery of section 11.4.
+- **A new sync run writes a kept row as an update (section 11.4).** This fixes the `DuplicateKeySyncError` of `reload()` (section 17, item 11).
+- **No grace time (sections 17 and 20).** A remount after the old live query is collected shows an empty result for one round trip. Four defects of a grace time in pbtsdb (lesson 7) weigh more. The owner can decide later.
+- **The order of a not-resumed reconnect (section 12)** is not built: every key value goes with no `since`.
+- **The property test is two tests (section 16).** The client's "prefetch off" and "no change prefetch" modes take `expanded` out in a frame gate; the binary has no test setting.
+
+Open items for the owner. This section is final when Task 10 is complete.
+
+- **The warning `vite_config_ignored` of the example.** `ferrobase build --app example` warns that `example/vite.config.ts` is not read. The warning is intended code (`crates/ferrobase-build/src/web.rs`, `vite_config_warning`). No test, document or script uses the three `one` scripts of `example/package.json` (`dev`, `build`, `serve`). The cure is to remove `example/vite.config.ts` and those three scripts. The owner decides.
+
+- A regression test of the Rust test harness (a close with a reset and no FIN on macOS) keeps one sleep of 500 ms to provoke the kernel's delayed ACK. No event can show that state without `unsafe` code. It is an exception to the rule "no test waits on a time".
+- **Seed 494.** Open. The failure came once on an uncommitted test version with a server before 1199318. It did not come back in 140 runs of the first committed test on such a server, also under load, nor on the fixed server. The exact history is a named regression and passes on both. The most probable cause is the re-created id defect of the server; this is not proved.

@@ -96,6 +96,35 @@ describe('ferrobaseCollection', () => {
         await waitFor(() => bobsView.toArray.length === 0, 'bob to see the delete')
     })
 
+    it('a load that starts while the collection writes, on a closed connection, fails with offline and reports nothing else', async () => {
+        const errors: FerrobaseError[] = []
+        const real = connect({ url: server.wsUrl, userId: testId('alice'), onProtocolError: (error) => errors.push(error) })
+        connections.push(real)
+        await connectionFor('bob').write(['n1', 'n2', 'n3', 'n4', 'n5', 'n6'].map((name) => ({ op: 'insert', collection: 'notes/notes', row: newNote(name, 'bob', `title ${7 - Number(name.slice(1))}`) })))
+        const notes = createCollection(ferrobaseCollection({ connection: real, package: 'notes', collection: schema.notes }))
+        const all = createLiveQueryCollection((q) => q.from({ note: notes }).orderBy(({ note }) => note.id))
+        const first = createLiveQueryCollection((q) => q.from({ note: notes }).orderBy(({ note }) => note.title).limit(2))
+        await Promise.all([all.preload(), first.preload()])
+        expect([all.toArray.length, first.toArray.length]).toEqual([6, 2])
+        real.close()
+        // The loads that TanStack DB starts from now on: the window of `first` loads more when rows of `all` leave.
+        const late: Promise<unknown>[] = []
+        const load = notes._sync.loadSubset.bind(notes._sync)
+        notes._sync.loadSubset = (options) => {
+            const result = load(options)
+            if (result instanceof Promise) {
+                late.push(result.then(() => 'loaded', (error: unknown) => error))
+            }
+            return result
+        }
+        await all.cleanup()
+        expect(late.length).toBeGreaterThan(0)
+        const outcomes = await Promise.all(late)
+        expect(outcomes.map((outcome) => (outcome instanceof FerrobaseError ? outcome.code : outcome))).toEqual(late.map(() => 'offline'))
+        expect(notes.size).toBe(2)
+        expect(errors.map((error) => [error.code, error.message])).toEqual([])
+    })
+
     it('an optimistic insert shows at once and stays after the server confirms it', async () => {
         const alice = notesFor('alice')
         const view = everything(alice)
@@ -947,9 +976,15 @@ describe('ordered loads on a fake socket', () => {
         socket.receive(ready())
         const receipts: Deferred[] = []
         const written: unknown[] = []
+        const storeBase = new Map<string, unknown>()
         const params = {
+            // The adapter reads the rows that the store holds (`base`); this store applies each write at once.
+            collection: { base: storeBase, _state: { pendingSyncedTransactions: [], optimisticUpserts: new Map(), optimisticDeletes: new Set() } },
             begin: () => {},
-            write: (message: unknown) => written.push(message),
+            write: (message: unknown) => {
+                written.push(message)
+                applyToBase(storeBase, message)
+            },
             commit: () => {
                 if (!options.holdCommits) return true
                 const receipt = deferred()
@@ -968,6 +1003,13 @@ describe('ordered loads on a fake socket', () => {
         const load = (load: LoadSubsetOptions) => {
             const outcome = loadSubset(load)
             if (outcome === true) throw new Error('loadSubset returned true')
+            // As TanStack DB's core does (`trackLoadPromise`): it observes every load that `loadSubset` returns, so
+            // that a load which the test does not wait for (the close of the connection rejects it with `offline`)
+            // is not an unhandled rejection. A test that waits for the load still gets its outcome.
+            outcome.then(
+                () => undefined,
+                () => undefined
+            )
             return outcome
         }
         return { socket, load, unload: unloadSubset, subs, unsubs, receipts, written }
@@ -1220,10 +1262,15 @@ describe('ordered loads on a fake socket', () => {
             socket(0).fireOpen()
             socket(0).receive(ready(0, SESSION))
             const log: unknown[] = []
+            const storeBase = new Map<string, unknown>()
             const errors: { reported: unknown[]; healthy: unknown[] } = { reported: [], healthy: [] }
             const params = {
+                collection: { base: storeBase, _state: { pendingSyncedTransactions: [], optimisticUpserts: new Map(), optimisticDeletes: new Set() } },
                 begin: () => log.push('begin'),
-                write: (message: { type: string; key?: string; value?: { id: string } }) => log.push(`${message.type} ${message.key ?? message.value?.id}`),
+                write: (message: { type: string; key?: string; value?: { id: string } }) => {
+                    log.push(`${message.type} ${message.key ?? message.value?.id}`)
+                    applyToBase(storeBase, message)
+                },
                 commit: () => {
                     log.push('commit')
                     return true
@@ -1345,9 +1392,12 @@ describe('ordered loads on a fake socket', () => {
             const again = a.subsOn(1)[0]
             expect(again?.since).toBe(3)
             second.receive({ t: 'error', code: 'too_many_subscriptions', message: 'a connection holds at most 100 subscriptions', id: again?.id })
+            // The health changes in a microtask after the frame.
+            await Promise.resolve()
             expect(a.errors.reported.map((error) => (error instanceof FerrobaseError ? error.code : error))).toEqual(['too_many_subscriptions'])
             expect(a.log).toEqual([])
             a.unload(plain)
+            await Promise.resolve()
             expect(a.errors.healthy).toEqual(a.errors.reported)
             expect(a.log).toEqual(['begin', `delete ${testId('n1')}`, 'commit'])
         })
@@ -1363,3 +1413,13 @@ describe('ordered loads on a fake socket', () => {
         expect(options.defaultIndexType).toBe(BasicIndex)
     })
 })
+
+// Applies one sync write to the rows of a fake store, as TanStack DB does at its commit when no mutation persists.
+function applyToBase(base: Map<string, unknown>, message: unknown) {
+    const change = message as { type: string; key?: string; value?: { id: string } }
+    if (change.type === 'delete' && change.key !== undefined) {
+        base.delete(change.key)
+    } else if (change.value !== undefined) {
+        base.set(change.value.id, change.value)
+    }
+}

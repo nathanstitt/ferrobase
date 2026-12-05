@@ -363,7 +363,7 @@ describe('what the types cannot see: the server refuses it with invalid_aggregat
 
     it('exports the helper types', () => {
         typeOnly(() => {
-            expectTypeOf<GroupField<Notes>>().toEqualTypeOf<'id' | 'title' | 'private' | 'owner'>()
+            expectTypeOf<GroupField<Notes>>().toEqualTypeOf<'id' | 'title' | 'private' | 'owner' | 'author'>()
             expectTypeOf<Notes>().toExtend<CollectionHandle>()
         })
     })

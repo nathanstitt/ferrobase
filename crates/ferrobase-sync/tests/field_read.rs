@@ -1,7 +1,7 @@
 //! Field read rules on the wire: snapshots and change frames carry only the fields that the subscriber
 //! may read, a filter sees a hidden field as null, and a write that changes only a hidden field sends
 //! nothing to a subscriber who cannot read it.
-use std::{collections::BTreeSet, time::Duration};
+use std::collections::BTreeSet;
 
 use ferrobase_data::{Hooks, HooksFactory, NoHooks, User};
 use ferrobase_sync::test_support::{Client, TestServer, start, test_id};
@@ -166,7 +166,7 @@ async fn a_filter_on_a_hidden_field_sees_null_and_a_change_of_the_hidden_value_s
     assert_eq!(changes_until_commit(&mut alice, seq).await, Vec::<Value>::new());
     let seq = server.write_as(&carol(), update("staff", &test_id("s2"), json!({"salary": 1000}))).unwrap();
     assert_eq!(changes_until_commit(&mut alice, seq).await, Vec::<Value>::new());
-    alice.expect_none(Duration::from_millis(100)).await;
+    alice.expect_nothing_before_pong().await;
 }
 
 #[tokio::test]

@@ -3,6 +3,33 @@
 
 type Listener = (event: Event) => void
 
+/**
+ * The close event that the tests give the client: an `Event` with what the client reads of a close (`code`, `reason`,
+ * `wasClean`). Not the global `CloseEvent`: Node 22 has none (it came in Node 23).
+ */
+export class TestCloseEvent extends Event {
+    readonly code: number
+    readonly reason: string
+    readonly wasClean: boolean
+
+    constructor(init: { code: number; reason?: string; wasClean?: boolean }) {
+        super('close')
+        this.code = init.code
+        this.reason = init.reason ?? ''
+        this.wasClean = init.wasClean ?? false
+    }
+
+    /** The close fields of a close event of a real socket (its `code`, `reason`, `wasClean`). */
+    static from(event: Event): TestCloseEvent {
+        const fields = event as Event & { code?: unknown; reason?: unknown; wasClean?: unknown }
+        return new TestCloseEvent({
+            code: typeof fields.code === 'number' ? fields.code : 1006,
+            reason: typeof fields.reason === 'string' ? fields.reason : '',
+            wasClean: fields.wasClean === true,
+        })
+    }
+}
+
 export class FakeSocket {
     readonly OPEN = 1
     readyState = 0
@@ -11,6 +38,7 @@ export class FakeSocket {
     readonly sentAt: number[] = []
     closeCalls = 0
     private readonly listeners = new Map<string, Listener[]>()
+    private readonly sendWaiters = new Set<{ from: number; match: (frame: Record<string, unknown>) => boolean; resolve: (frame: Record<string, unknown>) => void }>()
 
     addEventListener(type: string, listener: Listener): void {
         this.listeners.set(type, [...(this.listeners.get(type) ?? []), listener])
@@ -19,6 +47,30 @@ export class FakeSocket {
     send(data: string): void {
         this.sent.push(data)
         this.sentAt.push(Date.now())
+        const frame = JSON.parse(data) as Record<string, unknown>
+        for (const waiter of [...this.sendWaiters]) {
+            if (this.sent.length - 1 >= waiter.from && waiter.match(frame)) {
+                this.sendWaiters.delete(waiter)
+                waiter.resolve(frame)
+            }
+        }
+    }
+
+    /**
+     * The first frame at index `from` of `sent` or later for which `match` is true: at once when the client sent it
+     * already, else when the client sends it. It waits on the event of the send, with no timer.
+     */
+    sentFrame(match: (frame: Record<string, unknown>) => boolean, from = 0): Promise<Record<string, unknown>> {
+        const found = this.sent
+            .slice(from)
+            .map((text) => JSON.parse(text) as Record<string, unknown>)
+            .find(match)
+        if (found !== undefined) {
+            return Promise.resolve(found)
+        }
+        return new Promise((resolve) => {
+            this.sendWaiters.add({ from, match, resolve })
+        })
     }
 
     close(): void {
@@ -42,7 +94,7 @@ export class FakeSocket {
     /** The close event of the socket, with the close code that the server sent (1006 when there was none). */
     fireClose(code = 1006): void {
         this.readyState = 3
-        this.emit('close', Object.assign(new Event('close'), { code }))
+        this.emit('close', new TestCloseEvent({ code }))
     }
 
     receive(message: object): void {
@@ -81,7 +133,7 @@ export const LIMITS = {
     rateBurst: 200,
 }
 
-/** A `ready` frame of protocol 3, with the fields that the client reads. */
+/** A `ready` frame of protocol 4, with the fields that the client reads. */
 export function ready(seq = 0, session = 'a'.repeat(32), resumed = false, limits: object = LIMITS): object {
-    return { t: 'ready', protocol: 3, seq, schemaVersion: 'b'.repeat(32), session, resumed, limits }
+    return { t: 'ready', protocol: 4, seq, schemaVersion: 'b'.repeat(32), session, resumed, limits }
 }

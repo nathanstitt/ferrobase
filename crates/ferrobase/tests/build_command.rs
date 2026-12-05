@@ -432,17 +432,34 @@ fn the_time_limit_stops_the_build_and_leaves_the_output_as_it_was() {
 }
 
 /// After a limit the process exits at once: a blocking task that still runs does not hold the exit. The
-/// limit is one nanosecond and the app is a Tailwind app, whose compile step is a long blocking task.
+/// blocking task is the evaluation of a `schema.ts` that loops: QuickJS runs it on a blocking thread until its own
+/// load limit (5 s), and the `schema_evaluation` span closes on that thread when the evaluation ends. The proof is
+/// by events, not by a clock: the limit stopped the build while the evaluation ran (the bundle of the schema was
+/// done, and the result is `time_limit`, not the schema's own timeout), and the process ended before the
+/// evaluation did (no `schema_evaluation` line). The limit sweeps from short to long until it fires after the
+/// bundle: a limit that fires before it proves nothing, because then no blocking task runs.
 #[test]
 fn a_limit_ends_the_process_promptly() {
-    let app = tailwind_app("@import 'tailwindcss';\n");
+    let app = example_copy();
+    write(app.path(), "packages/notes/schema.ts", "let n = 0\nwhile (n >= 0) {\n    n++\n}\nexport default n\n");
     let parent = tempfile::tempdir().unwrap();
-    let started = std::time::Instant::now();
-    let output = build(app.path(), &parent.path().join("web"), &["--json", "--time-limit", "0.000000001"]);
-    let elapsed = started.elapsed();
-    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
-    assert_eq!(json(&output)["error"]["code"], "time_limit");
-    assert!(elapsed < std::time::Duration::from_secs(3), "the process took {elapsed:?} to exit");
+    let target = parent.path().join("web");
+    for limit in ["0.25", "1", "3"] {
+        let output = build(app.path(), &target, &["--json", "--time-limit", limit]);
+        let log = stderr(&output);
+        assert_eq!(output.status.code(), Some(1), "{log}");
+        let error = json(&output)["error"].clone();
+        assert_eq!(error["code"], "time_limit", "the limit of {limit} s did not stop the build: {error}\n{log}");
+        assert!(error["message"].as_str().unwrap().contains("loading the app"), "{error}");
+        let bundled = log.lines().any(|line| line.contains("schema_bundle{package=\"notes\" ") && line.contains("schema_bundle: close"));
+        if !bundled {
+            continue;
+        }
+        assert!(!log.contains("schema_evaluation"), "the process waited for the evaluation to end:\n{log}");
+        assert!(!target.exists());
+        return;
+    }
+    panic!("no limit fired after the bundle of the schema was done");
 }
 
 #[test]

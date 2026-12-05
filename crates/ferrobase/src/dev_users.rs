@@ -103,18 +103,31 @@ pub(crate) struct Applied {
     pub(crate) changed: usize,
 }
 
+/// Inserts the user `?1` with the role `?2`. Its `_version` is 1 above the version that a tombstone of the id
+/// keeps, else 1, as an insert of the write path (spec 2b, section 11.4): the version of an id never goes down
+/// while the server remembers the id.
+const INSERT_WITH_ROLE: &str = "INSERT INTO users (id, role, _version)
+     VALUES (?1, ?2, COALESCE((SELECT version FROM _tombstones WHERE collection = 'users' AND id = ?1), 0) + 1)
+     ON CONFLICT (id) DO NOTHING";
+
+/// Inserts the user `?1` with the default role, and the `_version` of `INSERT_WITH_ROLE`.
+const INSERT: &str = "INSERT INTO users (id, _version)
+     VALUES (?1, COALESCE((SELECT version FROM _tombstones WHERE collection = 'users' AND id = ?1), 0) + 1)
+     ON CONFLICT (id) DO NOTHING";
+
 /// Adds the users that `users` lacks and sets the given roles, in one transaction, with bound values.
-/// It runs before any client connects, with change capture off, so no commit goes out.
+/// It runs before any client connects, with change capture off, so no commit goes out. These writes do not go
+/// through the write path, so they apply its version rule themselves (`INSERT`, `INSERT_WITH_ROLE`).
 pub(crate) fn apply(conn: &mut rusqlite::Connection, users: &[DevUser]) -> rusqlite::Result<Applied> {
     let tx = conn.transaction()?;
     let mut applied = Applied::default();
     for user in users {
         let id = user.id.as_str();
         match &user.role {
-            None => applied.added += tx.execute("INSERT INTO users (id) VALUES (?1) ON CONFLICT (id) DO NOTHING", [id])?,
+            None => applied.added += tx.execute(INSERT, [id])?,
             Some(role) => {
                 let role = role.as_str();
-                let inserted = tx.execute("INSERT INTO users (id, role) VALUES (?1, ?2) ON CONFLICT (id) DO NOTHING", [id, role])?;
+                let inserted = tx.execute(INSERT_WITH_ROLE, [id, role])?;
                 applied.added += inserted;
                 if inserted == 0 {
                     applied.changed +=
@@ -185,5 +198,36 @@ mod tests {
         assert_eq!(conflicting_roles(&users(&same)), None);
         let message = conflicting_roles(&users(&[format!("{alice}:admin"), format!("{bob}:x"), format!("{alice}:member")])).unwrap();
         assert!(message.contains(&format!("{alice:?}")) && message.contains("two roles"), "{message}");
+    }
+
+    /// The version of each user row, by id.
+    fn versions(conn: &rusqlite::Connection) -> Vec<(String, i64)> {
+        let mut statement = conn.prepare("SELECT id, _version FROM users ORDER BY id").unwrap();
+        statement.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<Result<_, _>>().unwrap()
+    }
+
+    /// A dev user whose id has a tombstone starts above the tombstone's version, as an insert of the write
+    /// path does (spec 2b, section 11.4); a new id starts at 1.
+    #[test]
+    fn a_dev_user_whose_id_has_a_tombstone_starts_above_its_version() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE users (id TEXT PRIMARY KEY, role TEXT NOT NULL DEFAULT 'member', _version INTEGER NOT NULL DEFAULT 1);
+             CREATE TABLE _tombstones (collection TEXT NOT NULL, id TEXT NOT NULL, seq INTEGER NOT NULL, at INTEGER NOT NULL,
+                 version INTEGER NOT NULL, PRIMARY KEY (collection, id));",
+        )
+        .unwrap();
+        let (alice, bob, carol) = (test_id("alice"), test_id("bob"), test_id("carol"));
+        for (id, version) in [(&alice, 4), (&carol, 7)] {
+            conn.execute("INSERT INTO _tombstones VALUES ('users', ?1, 1, 0, ?2)", rusqlite::params![id, version]).unwrap();
+        }
+        // A tombstone of the same id in another collection does not count.
+        conn.execute("INSERT INTO _tombstones VALUES ('app/users', ?1, 1, 0, 9)", [&bob]).unwrap();
+        let users = [DevUser::parse(&alice).unwrap(), DevUser::parse(&bob).unwrap(), DevUser::parse(&format!("{carol}:admin")).unwrap()];
+        let applied = apply(&mut conn, &users).unwrap();
+        assert_eq!((applied.added, applied.changed), (3, 0));
+        let mut expected = vec![(alice, 5), (bob, 1), (carol, 8)];
+        expected.sort();
+        assert_eq!(versions(&conn), expected);
     }
 }

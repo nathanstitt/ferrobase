@@ -78,3 +78,13 @@ export const newId: () => string = createIdMaker(
         crypto.getRandomValues(bytes)
     }
 )
+
+const ULID = /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/
+
+/**
+ * True when `text` is a ULID as the server takes it (`is_ulid` of the server): 26 characters of Crockford base 32
+ * in upper case, the first `0` to `7`. The time part is not checked.
+ */
+export function isUlid(text: string): boolean {
+    return ULID.test(text)
+}

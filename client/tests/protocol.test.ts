@@ -121,6 +121,16 @@ describe('parseServerMessage', () => {
         expect(parseServerMessage(JSON.stringify({ ...fullReady, session: 1 }))).toBeNull()
     })
 
+    it('reads the optional key limits of a ready (keyValues, keySetBytes, connectionKeyValues), and takes a ready with unknown fields', () => {
+        const keyLimits = { keyValues: 10_000, keySetBytes: 1_048_576, connectionKeyValues: 100_000 }
+        expect(parseServerMessage(JSON.stringify({ ...fullReady, limits: { ...limits, ...keyLimits, later: 1 } }))).toEqual({ ...fullReady, limits: { ...limits, ...keyLimits } })
+        expect(parseServerMessage(JSON.stringify({ ...fullReady, limits: { ...limits, keyValues: 5 } }))).toEqual({ ...fullReady, limits: { ...limits, keyValues: 5 } })
+        // An optional limit that is not a positive safe integer is left out (fix pass 2, F8).
+        for (const bad of ['5', 0, -3, 2.5, Number.MAX_SAFE_INTEGER + 2, null]) {
+            expect(parseServerMessage(JSON.stringify({ ...fullReady, limits: { ...limits, keyValues: bad, keySetBytes: bad, connectionKeyValues: bad } })), String(bad)).toEqual(fullReady)
+        }
+    })
+
     it('refuses a ready whose limits lack a number or have a wrong one', () => {
         for (const key of Object.keys(limits)) {
             const { [key]: _removed, ...without } = limits as Record<string, unknown>
@@ -140,6 +150,15 @@ describe('parseServerMessage', () => {
         expect(parseServerMessage(JSON.stringify({ ...error, supported: { min: 1 } }))).toBeNull()
         expect(parseServerMessage(JSON.stringify({ ...error, supported: 'x' }))).toBeNull()
         expect(parseServerMessage(JSON.stringify({ t: 'error', code: 'c', message: 'm', id: 's1' }))).toEqual({ t: 'error', code: 'c', message: 'm', id: 's1' })
+    })
+
+    it('reads the limit of an error (answer, subscription, connection, set); an unknown or wrong limit is left out (fix pass 2, F1)', () => {
+        const error = { t: 'error', code: 'too_many_rows', message: 'm', id: 'k1', n: 3 }
+        for (const limit of ['answer', 'subscription', 'connection', 'set']) {
+            expect(parseServerMessage(JSON.stringify({ ...error, limit }))).toEqual({ ...error, limit })
+        }
+        expect(parseServerMessage(JSON.stringify({ ...error, limit: 'later' }))).toEqual(error)
+        expect(parseServerMessage(JSON.stringify({ ...error, limit: 3 }))).toEqual(error)
     })
 
     it('reads the until of a snapshot (a null end too), and refuses one that is not {value: scalar}', () => {
@@ -172,8 +191,8 @@ describe('parseServerMessage', () => {
 describe('aggregate frames (protocol 2)', () => {
     const group = { key: [testId('alice')], values: { notes: 3, last: 'c', none: null, flag: true } }
 
-    it('speaks protocol 3', () => {
-        expect(PROTOCOL_VERSION).toBe(3)
+    it('speaks protocol 4', () => {
+        expect(PROTOCOL_VERSION).toBe(4)
     })
 
     it('reads an aggSnapshot and an aggChange, with a key of any scalar kind and an empty key', () => {
@@ -209,6 +228,89 @@ describe('aggregate frames (protocol 2)', () => {
         for (const frame of bad) {
             expect(parseServerMessage(JSON.stringify(frame)), JSON.stringify(frame)).toBeNull()
         }
+    })
+})
+
+describe('frames of protocol 4: expanded, keyed and the n of an error', () => {
+    const author = { id: testId('alice'), name: 'Alice', _version: 3 }
+    const node = { path: 'author', collection: 'notes/authors', rows: [author] }
+    const back = { path: 'comments_via_note', collection: 'notes/comments', rows: [], capped: [testId('n1')] }
+    // A field `expanded` that is not a list of nodes.
+    const badExpanded: unknown[] = [
+        null,
+        node,
+        [{ ...node, path: 1 }],
+        [{ collection: 'notes/authors', rows: [] }],
+        [{ ...node, collection: null }],
+        [{ path: 'author', collection: 'notes/authors' }],
+        [{ ...node, rows: [1] }],
+        [{ ...node, capped: testId('n1') }],
+        [{ ...node, capped: [1] }],
+        [{ ...node, capped: null }],
+    ]
+
+    it('reads a snapshot with expanded nodes, a back node with its capped parents, and a node with no rows', () => {
+        const snapshot = {
+            t: 'snapshot',
+            sub: 's4',
+            rows: [{ id: testId('n1'), author: testId('alice'), _version: 1 }],
+            seq: 57,
+            expanded: [node, back, { path: 'comments_via_note.author', collection: 'notes/authors', rows: [] }],
+        }
+        expect(parseServerMessage(JSON.stringify(snapshot))).toEqual(snapshot)
+        const window = { ...snapshot, until: { value: 'x' } }
+        expect(parseServerMessage(JSON.stringify(window))).toEqual(window)
+    })
+
+    it('reads expanded on a delta, on an insert and an update, and on a keyed; refuses one that is not a list of nodes', () => {
+        const frames = [
+            { t: 'snapshot', sub: 's4', rows: [], seq: 57 },
+            { t: 'delta', sub: 's4', since: 50, seq: 57, rows: [], deletes: [] },
+            { t: 'change', sub: 's4', seq: 58, event: 'insert', row: author },
+            { t: 'change', sub: 's4', seq: 58, event: 'update', row: author },
+            { t: 'keyed', sub: 'k1', n: 1, seq: 58, values: [testId('alice')], rows: [author], full: true },
+        ]
+        for (const frame of frames) {
+            expect(parseServerMessage(JSON.stringify(frame)), frame.t).toEqual(frame)
+            const expanded = { ...frame, expanded: [node, back] }
+            expect(parseServerMessage(JSON.stringify(expanded)), frame.t).toEqual(expanded)
+            for (const bad of badExpanded) {
+                expect(parseServerMessage(JSON.stringify({ ...frame, expanded: bad })), `${frame.t} ${JSON.stringify(bad)}`).toBeNull()
+            }
+        }
+    })
+
+    it('reads the keyed of spec section 8: full with no deletes, and a delta (full false) with its deletes', () => {
+        const text = `{"t":"keyed","sub":"k1","n":1,"seq":58,"values":["${testId('a2')}"],"rows":[],"deletes":[],"full":false}`
+        expect(parseServerMessage(text)).toEqual({ t: 'keyed', sub: 'k1', n: 1, seq: 58, values: [testId('a2')], rows: [], deletes: [], full: false })
+        const full = { t: 'keyed', sub: 'k1', n: 2, seq: 59, values: [], rows: [], full: true }
+        expect(parseServerMessage(JSON.stringify(full))).toEqual(full)
+    })
+
+    it('refuses a keyed with a missing or wrong field, deletes with full, or no deletes with full false', () => {
+        const keyed = { t: 'keyed', sub: 'k1', n: 1, seq: 58, values: [testId('a2')], rows: [author], full: true }
+        for (const key of ['sub', 'n', 'seq', 'values', 'rows', 'full']) {
+            const { [key]: _removed, ...without } = keyed as Record<string, unknown>
+            expect(parseServerMessage(JSON.stringify(without)), key).toBeNull()
+        }
+        const wrong: object[] = [{ sub: 1 }, { n: '1' }, { seq: null }, { values: [1] }, { values: testId('a2') }, { rows: [1] }, { full: 'true' }, { full: true, deletes: [] }, { full: false }, { full: false, deletes: [1] }]
+        for (const change of wrong) {
+            expect(parseServerMessage(JSON.stringify({ ...keyed, ...change })), JSON.stringify(change)).toBeNull()
+        }
+    })
+
+    it('reads the n of an error beside its id, and refuses an n that is not a number', () => {
+        const error = { t: 'error', code: 'invalid_keys', message: 'a key subscription holds at most 3 values', id: 'k1', n: 4 }
+        expect(parseServerMessage(JSON.stringify(error))).toEqual(error)
+        for (const n of ['4', null, [4]]) {
+            expect(parseServerMessage(JSON.stringify({ ...error, n })), JSON.stringify(n)).toBeNull()
+        }
+    })
+
+    it('has no cap frame and no path on a change: a cap is not valid, and a path is not read', () => {
+        expect(parseServerMessage(JSON.stringify({ t: 'cap', sub: 's4', seq: 60, path: 'comments_via_note', parent: testId('n1'), capped: true }))).toBeNull()
+        const change = parseServerMessage(JSON.stringify({ t: 'change', sub: 's4', seq: 58, path: 'author', event: 'insert', row: author }))
+        expect(change).toEqual({ t: 'change', sub: 's4', seq: 58, event: 'insert', row: author })
     })
 })
 
@@ -259,11 +361,11 @@ describe('the filter of each frame that leaves the client', () => {
 
     const flush = () => vi.advanceTimersByTimeAsync(0)
 
-    it('hello sends protocol 3', async () => {
+    it('hello sends protocol 4', async () => {
         const { socket } = openFake()
         socket(0).fireOpen()
         await flush()
-        expect(socket(0).frames()[0]).toMatchObject({ t: 'hello', protocol: 3 })
+        expect(socket(0).frames()[0]).toMatchObject({ t: 'hello', protocol: 4 })
     })
 
     it('a live query sends its where in the JSON form: _and, _eq and _is_null', async () => {

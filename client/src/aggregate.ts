@@ -123,6 +123,9 @@ function sameRow(a: AggregateRowValue, b: AggregateRowValue): boolean {
     return names.length === Object.keys(b).length && names.every((name) => Object.hasOwn(b, name) && a[name] === b[name])
 }
 
+// The codes of a connection that is closed by the app (`offline`) or stopped for good: the connection reports these.
+const CLOSED_CODES: ReadonlySet<string> = new Set(['offline', 'unsupported_protocol', 'unknown_user'])
+
 /**
  * The options of a read-only TanStack DB collection with one row for each group of a live aggregate:
  * `createCollection(ferrobaseAggregate({ connection, package: 'notes', collection: schema.notes, groupBy: ['owner'], measures: [{ fn: 'count', as: 'notes' }] }))`.
@@ -236,15 +239,10 @@ export function ferrobaseAggregate<
                 // A fresh snapshot was asked for after a handler failure; cleared when a snapshot applies.
                 let refreshing = false
                 const query = { where, groupBy, measures }
-                // Set by `onError`: the aggregate on the connection ended. A connection that is closed for good calls
-                // `onError` inside `connection.aggregate`, before `start` gets its handle.
-                let ended = false
-                // Starts the aggregate; false when the connection ended it at once (its `onError` reported why).
-                function start(): boolean {
-                    ended = false
-                    const handle = connection.aggregate(address, query, handlers)
-                    end = ended ? null : handle
-                    return !ended
+                // The connection calls `onError` only after `connection.aggregate` returns (never inside a call of the
+                // caller), so `start` always gets its handle first.
+                function start() {
+                    end = connection.aggregate(address, query, handlers)
                 }
                 function stop() {
                     const ending = end
@@ -267,12 +265,7 @@ export function ferrobaseAggregate<
                         return
                     }
                     refreshing = true
-                    if (!start()) {
-                        // The refresh was refused at once (a connection closed for good): its `onError` reported that
-                        // error, and the aggregate is over. One report is enough.
-                        failed = true
-                        return
-                    }
+                    start()
                     throw cause
                 }
 
@@ -320,8 +313,17 @@ export function ferrobaseAggregate<
                         }
                     },
                     onError: (error: FerrobaseError) => {
-                        ended = true
                         end = null
+                        if (refreshing) {
+                            // The refresh after a failure was refused: the aggregate is over, with stale numbers, and
+                            // its health shows why. A connection that is closed (`offline`) or stopped for good
+                            // reports its own error: one report of that is enough.
+                            failed = true
+                            if (!CLOSED_CODES.has(error.code)) {
+                                reportError(error)
+                            }
+                            return
+                        }
                         if (isReady) {
                             // The server ended the aggregate after its snapshot: nothing updates the groups any more.
                             // They stay (labelled stale numbers are better than none), and the collection's health

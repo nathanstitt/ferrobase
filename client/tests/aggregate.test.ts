@@ -471,6 +471,15 @@ describe('ferrobaseAggregate on a fake socket', () => {
         expect(collection.status).toBe('error')
     })
 
+    it('close() fails an aggregate that waits for its first aggSnapshot with offline (fix pass 2, F6)', async () => {
+        const { connection, collection, preloaded } = byOwner()
+        const rejected = expect(preloaded).rejects.toSatisfy((error: unknown) => error instanceof FerrobaseError && error.code === 'offline')
+        await flush()
+        connection.close()
+        await rejected
+        expect(collection.status).toBe('error')
+    })
+
     it('a group that does not fit the aggregate fails the collection before it is ready', async () => {
         const { socket, collection, preloaded } = byOwner()
         const rejected = expect(preloaded).rejects.toSatisfy((error: unknown) => error instanceof FerrobaseError && error.code === 'invalid_message')
@@ -777,7 +786,7 @@ describe('ferrobaseAggregate store writes', () => {
         expect(calls).toEqual(['begin', 'commit', 'reportError'])
     })
 
-    it('a refresh on a connection that is closed for good is reported once, not twice', () => {
+    it('a refresh on a connection that is closed for good is reported once, not twice', async () => {
         const reports: unknown[] = []
         let handlers: Parameters<Connection['aggregate']>[2] | undefined
         let calls = 0
@@ -785,8 +794,9 @@ describe('ferrobaseAggregate store writes', () => {
             aggregate: (_collection: string, _query: unknown, given: Parameters<Connection['aggregate']>[2]) => {
                 calls += 1
                 handlers = given
-                // The refresh: the connection is closed for good and fails the new aggregate at once.
-                if (calls > 1) given.onError?.(new FerrobaseError('offline', 'The connection is closed'))
+                // The refresh: the connection is closed for good and fails the new aggregate at once, after the call
+                // returns (as the real connection does: it never calls a handler inside a call of the caller).
+                if (calls > 1) queueMicrotask(() => given.onError?.(new FerrobaseError('offline', 'The connection is closed')))
                 return () => {}
             },
         } as unknown as Connection
@@ -814,9 +824,28 @@ describe('ferrobaseAggregate store writes', () => {
         } catch (error) {
             reports.push(error)
         }
+        await Promise.resolve()
         expect(calls).toBe(2)
+        // The store's refusal is the one report (the connection reports what the handler threw); the refused refresh
+        // only ends the aggregate.
         expect(reports).toHaveLength(1)
-        expect(reports[0]).toMatchObject({ code: 'offline' })
+        expect(reports[0]).toMatchObject({ message: 'store refused' })
+    })
+
+    it('a refresh that the server refuses (too_many_subscriptions) stops the aggregate with the error in its health: one report (final review M1)', () => {
+        const { given, refuseOnce, ended, started, reported, calls } = start()
+        given().onSnapshot([group('alice', 1)])
+        refuseOnce()
+        expect(() => given().onChange([group('bob', 1)], [])).toThrow('store refused once')
+        expect([ended(), started()]).toEqual([1, 2])
+        given().onError?.(new FerrobaseError('too_many_subscriptions', 'too many'))
+        expect(reported()).toMatchObject({ code: 'too_many_subscriptions' })
+        expect(calls.filter((call) => call === 'reportError')).toEqual(['reportError'])
+        // The aggregate is over: a later frame writes nothing, and nothing is asked again.
+        calls.length = 0
+        given().onChange([group('carol', 1)], [])
+        expect(calls).toEqual([])
+        expect(started()).toBe(2)
     })
 
     it('cleanup ends the aggregate once', () => {

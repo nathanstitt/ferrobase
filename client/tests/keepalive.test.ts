@@ -280,7 +280,7 @@ describe('keepalive and close codes', () => {
             expect(socket(0).sent).toEqual([])
         })
 
-        it('a sub over the limit ends with frame_too_large through its onError and is not sent', () => {
+        it('a sub over the limit ends with frame_too_large through its onError (after the call returns) and is not sent', async () => {
             const { connection, socket } = openFake({ ready: false })
             socket(0).receive(ready(0, 'a'.repeat(32), false, { ...LIMITS, maxFrameBytes: 1000 }))
             const errors: FerrobaseError[] = []
@@ -289,6 +289,8 @@ describe('keepalive and close codes', () => {
                 { where: { eq: [{ field: 'title' }, { value: 'x'.repeat(2000) }] } },
                 { ...NOOP, onError: (error) => errors.push(error) }
             )
+            expect(errors).toEqual([])
+            await Promise.resolve()
             expect(errors.map((error) => error.code)).toEqual(['frame_too_large'])
             expect(socket(0).frames().filter((frame) => frame.t === 'sub')).toEqual([])
         })

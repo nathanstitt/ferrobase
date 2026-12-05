@@ -2,8 +2,6 @@
 //! connection that sends `sub` with `since: N` gets a `delta` (the rows changed after N that match, and
 //! deletes), when the server can give one, else a `snapshot`. After either, the live feed continues from
 //! its `seq` with no gap and no repeat.
-use std::time::Duration;
-
 use ferrobase_data::{Hooks, HooksFactory, MAX_DELTA_ENTRIES, NoHooks, User};
 use ferrobase_sync::{
     protocol::{ClientMessage, ServerMessage},
@@ -140,6 +138,7 @@ fn sub_with_since_and_delta_have_the_json_of_the_spec() {
         seq: 63,
         rows: vec![row],
         deletes: vec![test_id("n2").into(), test_id("n8").into()],
+        expanded: None,
     };
     assert_eq!(
         serde_json::to_string(&delta).unwrap(),
@@ -233,7 +232,50 @@ async fn a_resumed_sub_with_since_gets_a_delta_and_then_the_feed_continues_with_
     assert_eq!(changes.len(), wanted, "n5 once (from the delta or from the feed), then n4 and n6: {frames:?}");
     assert_eq!(held.subs["s"], rows_now(&server, &a, NOTES));
     assert_eq!((held.unknown_updates, held.unknown_deletes), (0, 0));
-    client.expect_none(Duration::from_millis(50)).await;
+    client.expect_nothing_before_pong().await;
+}
+
+/// An id that is deleted and inserted again keeps a rising `_version` (spec section 11.4): a client that
+/// applies "the higher `_version` wins" takes the new row. A live subscription sees the delete and then the
+/// insert with a higher version; a delta over the delete and the insert gives the new row with that version.
+#[tokio::test]
+async fn an_id_that_is_deleted_and_inserted_again_comes_with_a_higher_version_live_and_in_a_delta() {
+    let server = serve().await;
+    let n1 = test_id("n1");
+    let alice_id = test_id("alice");
+    write(&server, json!([note(&n1, "a", &alice_id, false)]));
+    write(&server, json!([update(&n1, json!({"title": "a2"}))]));
+    let session = session_of(&server, &alice_id).await;
+    let mut client = Client::connect(server.port, &alice_id).await;
+    let snapshot = sub(&mut client, "s", NOTES, json!({})).await;
+    assert_eq!(snapshot["rows"][0]["_version"], 2, "{snapshot}");
+    let n = snapshot["seq"].as_u64().unwrap();
+    let mut held = Held::default();
+    held.apply(&snapshot);
+    let deleted = write(&server, json!([delete(&n1)]));
+    let inserted = write(&server, json!([note(&n1, "b", &alice_id, false)]));
+    let row_now = row(&server, &alice(), &n1);
+    assert_eq!(row_now["_version"], 3, "{row_now}");
+    let frames = client.apply_until_commit(&mut held, inserted).await;
+    assert_eq!(
+        frames,
+        [
+            json!({"t": "change", "sub": "s", "seq": deleted, "event": "delete", "id": n1}),
+            json!({"t": "commit", "seq": deleted}),
+            json!({"t": "change", "sub": "s", "seq": inserted, "event": "insert", "row": row_now}),
+            json!({"t": "commit", "seq": inserted}),
+        ]
+    );
+    assert_eq!(held.subs["s"], rows_now(&server, &alice(), NOTES));
+    drop(client);
+    // A delete and an insert in one commit: the row goes on from 3.
+    let both = write(&server, json!([delete(&n1), note(&n1, "c", &alice_id, false)]));
+    let row_now = row(&server, &alice(), &n1);
+    assert_eq!(row_now["_version"], 4, "{row_now}");
+    // A client that held the row at version 2 resumes from `n`: the delta has the new row.
+    let mut client = resumed(&server, &alice_id, &session).await;
+    let delta = sub(&mut client, "s", NOTES, json!({"since": n})).await;
+    assert_eq!(delta, json!({"t": "delta", "sub": "s", "since": n, "seq": both, "rows": [row_now], "deletes": []}));
 }
 
 #[tokio::test]
@@ -319,8 +361,9 @@ fn is_snapshot_of_now(server: &TestServer, answer: &Value, address: &str) {
     assert_eq!(answer["seq"], server.database.seq().unwrap());
 }
 
+/// A connection that is not resumed ignores a `since` below the `seq` of its `ready`.
 #[tokio::test]
-async fn a_connection_that_is_not_resumed_ignores_every_since() {
+async fn a_connection_that_is_not_resumed_ignores_every_since_below_its_ready() {
     let server = serve().await;
     let (session, n) = history(&server).await;
     for resume in [None, Some("00000000000000000000000000000000"), Some(&session[..31])] {
@@ -335,6 +378,34 @@ async fn a_connection_that_is_not_resumed_ignores_every_since() {
     let (mut client, ready) = Client::connect_resuming(server.port, &test_id("bob"), Some(&session)).await;
     assert_eq!(ready["resumed"], false);
     assert_eq!(sub(&mut client, "s", NOTES, json!({"since": n})).await["t"], "snapshot");
+}
+
+/// Spec section 12: on a connection that is not resumed, a `since` at or above the `seq` of its `ready` came
+/// from a frame of this connection, so it gets a delta; a `since` below it gets a snapshot.
+#[tokio::test]
+async fn a_connection_that_is_not_resumed_gives_a_delta_from_a_since_at_or_above_the_seq_of_its_ready() {
+    let server = serve().await;
+    let (_, n) = history(&server).await;
+    let (mut client, ready) = Client::connect_resuming(server.port, &test_id("alice"), None).await;
+    let ready_seq = ready["seq"].as_u64().unwrap();
+    assert_eq!((ready["resumed"].as_bool(), ready_seq), (Some(false), n + 1));
+    let below = sub(&mut client, "below", NOTES, json!({"since": ready_seq - 1})).await;
+    is_snapshot_of_now(&server, &below, NOTES);
+    let at = sub(&mut client, "at", NOTES, json!({"since": ready_seq})).await;
+    assert_eq!(at, json!({"t": "delta", "sub": "at", "since": ready_seq, "seq": ready_seq, "rows": [], "deletes": []}));
+    let seq = write(&server, json!([note(&test_id("n7"), "g", &test_id("alice"), false)]));
+    let change = json!({"t": "change", "sub": "at", "seq": seq, "event": "insert", "row": row(&server, &alice(), &test_id("n7"))});
+    let below_change = json!({"t": "change", "sub": "below", "seq": seq, "event": "insert", "row": row(&server, &alice(), &test_id("n7"))});
+    assert_eq!(client.next().await, change);
+    assert_eq!(client.next().await, below_change);
+    assert_eq!(client.next().await, json!({"t": "commit", "seq": seq}));
+    let above = sub(&mut client, "above", NOTES, json!({"since": seq})).await;
+    assert_eq!(above, json!({"t": "delta", "sub": "above", "since": seq, "seq": seq, "rows": [], "deletes": []}));
+    let between = sub(&mut client, "between", NOTES, json!({"since": ready_seq})).await;
+    assert_eq!(
+        between,
+        json!({"t": "delta", "sub": "between", "since": ready_seq, "seq": seq, "rows": [row(&server, &alice(), &test_id("n7"))], "deletes": []})
+    );
 }
 
 #[tokio::test]
@@ -444,12 +515,13 @@ async fn the_rows_of_a_delta_count_against_the_connection_rows_and_unsub_frees_t
     let message = "the subscriptions of a connection hold at most 100000 snapshot rows; send unsub for one first";
     assert_eq!(
         sub(&mut client, "two", NOTES, json!({"since": n})).await,
-        json!({"t": "error", "code": "too_many_rows", "message": message, "id": "two"})
+        json!({"t": "error", "code": "too_many_rows", "message": message, "id": "two", "limit": "connection"})
     );
     let one = sub(&mut client, "one", NOTES, json!({"since": n + 1})).await;
     assert_eq!((one["t"].as_str(), one["rows"].as_array().map(Vec::len)), (Some("delta"), Some(1)));
     // The connection holds 100 000 rows: a sub is refused before its query.
-    assert_eq!(sub(&mut client, "none", NOTES, json!({"since": n + 2})).await["code"], "too_many_rows");
+    let none = sub(&mut client, "none", NOTES, json!({"since": n + 2})).await;
+    assert_eq!((none["code"].as_str(), none["limit"].as_str()), (Some("too_many_rows"), Some("connection")), "{none}");
     client.send(json!({"t": "unsub", "id": "one"})).await;
     let again = sub(&mut client, "again", NOTES, json!({"since": n + 1})).await;
     assert_eq!(again["t"], "delta", "{again}");

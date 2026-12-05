@@ -449,6 +449,12 @@ fn stored_scalar(field_type: &FieldType, stored: ValueRef<'_>) -> Result<Scalar,
 /// and stops at the budget, so a large group never becomes a large string.
 #[must_use]
 pub fn group_bytes(group: &Group, budget: usize) -> Option<usize> {
+    json_bytes(group, budget)
+}
+
+/// The bytes of `value` as JSON, when they fit in `budget`; `None` when they do not. It counts as it
+/// serializes and stops at the budget, so a large value never becomes a large string.
+pub(crate) fn json_bytes(value: &impl serde::Serialize, budget: usize) -> Option<usize> {
     struct Count {
         bytes: usize,
         budget: usize,
@@ -466,7 +472,7 @@ pub fn group_bytes(group: &Group, budget: usize) -> Option<usize> {
         }
     }
     let mut count = Count { bytes: 0, budget };
-    serde_json::to_writer(&mut count, group).ok().map(|()| count.bytes)
+    serde_json::to_writer(&mut count, value).ok().map(|()| count.bytes)
 }
 
 #[cfg(test)]

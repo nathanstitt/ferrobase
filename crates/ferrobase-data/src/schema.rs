@@ -6,6 +6,7 @@ use serde::{Deserialize, Deserializer};
 
 use crate::{
     database::normalize_value,
+    expand::{ExpandError, ExpandPlan},
     expr::{Columns, Expr, ExprError, Sql},
     names::{CollectionName, NameError, PackageName, short_name_ok},
     order::{CheckedOrder, Direction, Nulls},
@@ -297,6 +298,13 @@ impl Collection {
     #[must_use]
     pub fn has_field_read_rules(&self) -> bool {
         self.fields.values().any(|field| field.read.is_some())
+    }
+
+    /// True when `field` is the first column of an index that the collection declares: a read by its
+    /// value (a back node of an expansion, a key read) then searches the index and never scans the table.
+    #[must_use]
+    pub fn leads_index(&self, field: &str) -> bool {
+        self.indexes.iter().any(|index| index.fields.first().map(String::as_str) == Some(field))
     }
 
     /// The names of the fields that `user` may read in `row`: `id`, each field without a read rule, and each
@@ -1064,6 +1072,17 @@ impl Schema {
     #[must_use]
     pub fn is_dependent(&self, collection: &CollectionName) -> bool {
         self.collections.get(collection).and_then(|c| c.rules.read.as_ref()).is_some_and(|rule| rule.pure().is_none())
+    }
+
+    /// The expand plan of `paths` for subscriptions on `root` (spec section 6.2): the nodes in
+    /// breadth-first order, with prefixes added and repeats merged. It reads the schema and the paths
+    /// only, so a refusal is the same for every user.
+    ///
+    /// # Errors
+    ///
+    /// `ExpandError` for a list or a path that the rules of section 6.2 refuse.
+    pub fn expand_plan(&self, root: &CollectionName, paths: &[String]) -> Result<ExpandPlan, ExpandError> {
+        crate::expand::plan(self, root, paths)
     }
 
     /// Adds the collections of another schema, after the checks that need no other collection.

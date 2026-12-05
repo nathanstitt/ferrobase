@@ -217,15 +217,30 @@ async fn thirty_collections_evaluate_to_the_same_bytes_in_insertion_order() {
     assert_eq!(names, expected.iter().collect::<Vec<_>>());
 }
 
-/// The example's compiled schema: `owner` is a relation to the core `users` since data core 1a, Task 9.
+/// The example's compiled schema: `owner` is a relation to the core `users` since data core 1a, Task 9; `authors`
+/// and `notes.author` since sync 2b-2, Task 10 (a `unique` field compiles to a unique index).
 const EXAMPLE_COMPILED: &str = r#"{
     "formatVersion": 3,
     "collections": {
+        "authors": {
+            "fields": {
+                "name": { "type": "text", "required": true },
+                "user": { "type": "relation", "target": "users", "onDelete": "cascade", "required": true }
+            },
+            "indexes": [{ "fields": ["user"], "unique": true }],
+            "rules": {
+                "read": {},
+                "create": { "user": { "_eq": { "_user": "id" } } },
+                "update": { "user": { "_eq": { "_user": "id" } } },
+                "delete": { "user": { "_eq": { "_user": "id" } } }
+            }
+        },
         "notes": {
             "fields": {
                 "title": { "type": "text", "required": true },
                 "private": { "type": "bool", "required": true },
-                "owner": { "type": "relation", "target": "users", "onDelete": "cascade", "required": true }
+                "owner": { "type": "relation", "target": "users", "onDelete": "cascade", "required": true },
+                "author": { "type": "relation", "target": "authors", "onDelete": "setNull", "required": false }
             },
             "indexes": [],
             "rules": {
