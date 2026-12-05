@@ -229,16 +229,19 @@ Server to client:
 | `snapshot`, `delta` | as 2a, and `expanded` when the `sub` has `expand` (section 10) |
 | `change` | as 2a, and `expanded` on an `insert` or `update` when the server computed one (section 10.3). No `path`. |
 | `keyed` | `sub`, `n` (of its `keys`), `seq`, `values` (the added values), `rows`, `deletes` (only when the `keys` had `since`), `full` (boolean), and `expanded` |
+| `error` | as 2a. An error that answers a `keys` frame also has `n`, the `n` of that frame (when the frame has an unsigned integer there), beside `id` (the frame's `sub`). An error that refuses a `sub` or ends a subscription has no `n`. |
 
 The frames `cap` and `change.path` of pull request 7 do not exist.
+
+In the example, each id (`n1`, `a1`, `u1`, ...) stands for a ULID.
 
 ```json
 {"t":"sub","id":"s4","collection":"notes/notes","where":{"private":{"_eq":false}},"expand":["author","comments_via_note"]}
 {"t":"snapshot","sub":"s4","seq":57,"rows":[{"id":"n1","title":"a","private":false,"owner":"u1","author":"a1","_version":1}],"expanded":[{"path":"author","collection":"notes/authors","rows":[{"id":"a1","name":"Alice","user":"u1","_version":3}]},{"path":"comments_via_note","collection":"notes/comments","rows":[{"id":"c1","note":"n1","body":"hi","_version":1}],"capped":[]}]}
 {"t":"sub","id":"k1","collection":"notes/authors","keys":{"field":"id","values":["a1"]},"since":57}
-{"t":"delta","sub":"k1","seq":57,"rows":[],"deletes":[]}
+{"t":"delta","sub":"k1","since":57,"seq":57,"rows":[],"deletes":[]}
 {"t":"sub","id":"k2","collection":"notes/comments","keys":{"field":"note","values":["n1"]},"since":57}
-{"t":"delta","sub":"k2","seq":57,"rows":[],"deletes":[]}
+{"t":"delta","sub":"k2","since":57,"seq":57,"rows":[],"deletes":[]}
 {"t":"change","sub":"s4","seq":58,"event":"insert","row":{"id":"n2","title":"b","private":false,"owner":"u2","author":"a2","_version":1},"expanded":[{"path":"author","collection":"notes/authors","rows":[{"id":"a2","name":"Bob","user":"u2","_version":1}]},{"path":"comments_via_note","collection":"notes/comments","rows":[],"capped":[]}]}
 {"t":"commit","seq":58}
 {"t":"keys","sub":"k1","n":1,"add":["a2"],"since":58}
@@ -281,7 +284,8 @@ It differs from `{"f": {"_in": [...]}}` in three ways:
 - The new values join the set with the `seq` of their `keyed`: a commit at or below it gives nothing for them; every later commit does.
 - A `keys` takes the connection's one pending query slot and one of the `SUB_QUERY_PERMITS`, exactly as a `sub` (2a section 10): the connection keeps reading while it waits. It takes one token of the message bucket. The client paces it as a `sub`.
 - `keys` for an unknown subscription or for one with `where` is `invalid_message`. An `add` that would pass a limit of 9.2 is `invalid_keys`; the set does not change.
-- An error for a `keys` (`invalid_keys`, `too_many_rows`) carries the subscription's id. The subscription stays live with the set it had. (This differs from a refused `sub`: the other values must not lose their feed.)
+- The server checks the whole frame first. When the check fails (`invalid_message`, `invalid_keys`), nothing changes. When the frame is valid, its `remove` applies at once and frees the rows of the removed values. The row limit of the connection is then checked with the count after the remove. A refusal after that point (`too_many_rows`, `storage`) keeps the remove, and no new value joins.
+- An error for a `keys` carries the subscription's id and the frame's `n` (section 8). The subscription stays live with its set. (This differs from a refused `sub`: the other values must not lose their feed.)
 
 ### 9.5 State and cost
 
