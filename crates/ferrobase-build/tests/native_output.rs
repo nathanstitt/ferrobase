@@ -95,6 +95,12 @@ fn gif(width: u16, height: u16) -> Vec<u8> {
 /// A small One app with the example's `node_modules`, whose page imports each of `imports`
 /// (`(name, path from app/)`); `files` are written as they are.
 fn app(dir: &Path, imports: &[(&str, &str)], files: &[(&str, Vec<u8>)]) -> PathBuf {
+    app_with_packages(dir, imports, files, &[])
+}
+
+/// As [`app`], with `packages` (`(path under node_modules, bytes)`) written into a real `node_modules`
+/// directory that links each package of the example.
+fn app_with_packages(dir: &Path, imports: &[(&str, &str)], files: &[(&str, Vec<u8>)], packages: &[(&str, Vec<u8>)]) -> PathBuf {
     let app = dir.join("app");
     write(&app, "package.json", b"{\"name\": \"native-output\"}");
     write(&app, "app/_layout.tsx", b"import { Slot } from 'one'\nexport default function L() { return <Slot /> }\n");
@@ -108,14 +114,44 @@ fn app(dir: &Path, imports: &[(&str, &str)], files: &[(&str, Vec<u8>)]) -> PathB
     for (path, bytes) in files {
         write(&app, path, bytes);
     }
-    std::os::unix::fs::symlink(
-        Path::new(EXAMPLE_MODULES)
-            .canonicalize()
-            .unwrap_or_else(|e| panic!("cannot find example/node_modules ({e}); run `pnpm install --frozen-lockfile` in example/")),
-        app.join("node_modules"),
-    )
-    .unwrap();
+    let example = Path::new(EXAMPLE_MODULES)
+        .canonicalize()
+        .unwrap_or_else(|e| panic!("cannot find example/node_modules ({e}); run `pnpm install --frozen-lockfile` in example/"));
+    if packages.is_empty() {
+        std::os::unix::fs::symlink(example, app.join("node_modules")).unwrap();
+        return app;
+    }
+    let modules = app.join("node_modules");
+    std::fs::create_dir_all(&modules).unwrap();
+    for entry in std::fs::read_dir(&example).unwrap() {
+        let entry = entry.unwrap();
+        std::os::unix::fs::symlink(entry.path(), modules.join(entry.file_name())).unwrap();
+    }
+    for (path, bytes) in packages {
+        write(&modules, path, bytes);
+    }
     app
+}
+
+/// A progressive JPEG (`SOF2`) of `width` × `height`, after an APP1 (Exif) segment.
+fn jpeg_progressive_with_exif(width: u16, height: u16) -> Vec<u8> {
+    let mut bytes = vec![0xff, 0xd8, 0xff, 0xe1, 0x00, 0x10];
+    bytes.extend(b"Exif\0\0MM\0\x2a\0\0\0\x08");
+    bytes.extend([0xff, 0xc2, 0x00, 0x11, 0x08]);
+    bytes.extend(height.to_be_bytes());
+    bytes.extend(width.to_be_bytes());
+    bytes.extend([0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01]);
+    bytes.extend([0xff, 0xd9]);
+    bytes
+}
+
+/// A JPEG with an APP1 (Exif) segment, then a baseline frame, as a phone camera writes it.
+fn jpeg_with_exif(width: u16, height: u16) -> Vec<u8> {
+    let plain = jpeg(width, height);
+    let mut bytes = vec![0xff, 0xd8, 0xff, 0xe1, 0x00, 0x10];
+    bytes.extend(b"Exif\0\0II\x2a\0\x08\0\0\0");
+    bytes.extend(&plain[2..]);
+    bytes
 }
 
 /// The app of most tests: an image of the app in `lib/media`.
@@ -295,8 +331,10 @@ async fn jpeg_and_webp_assets_have_their_real_size() {
     /// The name, the extension, the bytes and the size of one image.
     type Case = (&'static str, &'static str, Vec<u8>, (u32, u32));
     let work = tempfile::tempdir().unwrap();
-    let cases: [Case; 5] = [
+    let cases: [Case; 7] = [
         ("photo", "jpg", jpeg(37, 21), (37, 21)),
+        ("camera", "jpeg", jpeg_with_exif(4032, 3024), (4032, 3024)),
+        ("progressive", "jpg", jpeg_progressive_with_exif(640, 427), (640, 427)),
         ("lossy", "webp", webp_lossy(40, 30), (40, 30)),
         ("lossless", "webp", webp_lossless(300, 17), (300, 17)),
         // Not 1000: the printer of the bundle may write it as `1e3`.
@@ -360,7 +398,8 @@ async fn scale_files_are_listed() {
     let ios = work.path().join("ios");
     let (output, code) = build(&app, &ios, &options(Platform::Ios)).await.unwrap();
     let icon = registered(&code, "icon");
-    assert!(icon.contains("scales:[1,1.5,2,3]"), "{icon}");
+    // iOS registers the scales that it copies: 1.5 is not one of them.
+    assert!(icon.contains("scales:[1,2,3]"), "{icon}");
     assert!(icon.ends_with(",width:10,height:6}"), "{icon}");
     let logo = registered(&code, "logo");
     assert!(logo.contains("scales:[2]") && logo.ends_with(",width:4.5,height:2}"), "{logo}");
@@ -547,4 +586,118 @@ async fn read_native_manifest_refuses_a_web_build_directory() {
     let text = std::fs::read_to_string(native.join("native.json")).unwrap();
     std::fs::write(native.join("native.json"), text.replacen('{', "{\"extra\": 1,", 1)).unwrap();
     assert!(matches!(read_native_manifest(&native).unwrap_err(), ManifestError::Invalid { .. }));
+}
+
+#[tokio::test]
+async fn android_resources_with_one_name_and_two_extensions_fail_with_both_files() {
+    // aapt2 names a resource by its type (`drawable`, `raw`) and the file name without the extension, and
+    // React Native looks an embedded asset up by that name only: `a.png` and `a.jpg` are one resource.
+    for (kind, first, second) in [("drawable", "lib/a.png", "lib/a.jpg"), ("raw", "lib/s.mp3", "lib/s.wav")] {
+        let work = tempfile::tempdir().unwrap();
+        let bytes = |file: &str| match file.rsplit_once('.').map(|(_, ext)| ext) {
+            Some("png") => png(2, 2),
+            Some("jpg") => jpeg(2, 2),
+            _ => b"sound".to_vec(),
+        };
+        let app = app(
+            work.path(),
+            &[("one", &format!("../{first}")), ("two", &format!("../{second}"))],
+            &[(first, bytes(first)), (second, bytes(second))],
+        );
+        let out = work.path().join("android");
+        let error = build(&app, &out, &options(Platform::Android)).await.unwrap_err();
+        assert_eq!(error.code(), "native_asset", "{kind}: {error}");
+        let text = error.to_string();
+        assert!(text.contains(first) && text.contains(second), "{kind}: {text}");
+        assert!(!out.exists());
+        // iOS names files by path: the two are two files.
+        build(&app, &work.path().join("ios"), &options(Platform::Ios)).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn ios_registers_only_the_scales_that_it_copies() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(
+        work.path(),
+        &[("half", "../lib/media/half.png"), ("four", "../lib/media/four.png")],
+        &[
+            ("lib/media/half.png", png(4, 4)),
+            ("lib/media/half@1.5x.png", png(6, 6)),
+            ("lib/media/four.png", png(4, 4)),
+            ("lib/media/four@4x.png", png(16, 16)),
+        ],
+    );
+    let ios = work.path().join("ios");
+    let (output, code) = build(&app, &ios, &options(Platform::Ios)).await.unwrap();
+    for name in ["half", "four"] {
+        let object = registered(&code, name);
+        assert!(object.contains("scales:[1]"), "{object}");
+        assert!(object.contains(&format!("hash:\"{}\"", &sha256(&png(4, 4))[..16])), "the hash covers a file that is not copied: {object}");
+    }
+    assert_eq!(app_assets(&output), ["assets/lib/media/four.png", "assets/lib/media/half.png"]);
+    // Android copies every scale and registers them all.
+    let (output, code) = build(&app, &work.path().join("android"), &options(Platform::Android)).await.unwrap();
+    assert!(registered(&code, "half").contains("scales:[1,1.5]"));
+    assert!(registered(&code, "four").contains("scales:[1,4]"));
+    assert_eq!(
+        app_assets(&output),
+        [
+            "drawable-hdpi/lib_media_half.png",
+            "drawable-mdpi/lib_media_four.png",
+            "drawable-mdpi/lib_media_half.png",
+            "drawable-xxxhdpi/lib_media_four.png",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn android_resource_names_that_android_refuses_fail_with_the_file() {
+    // Assets at the app root: the resource name is the file name, with only [a-z0-9_] kept.
+    for (file, why) in [
+        ("-.png", "empty"),
+        ("日本.png", "empty"),
+        ("404.png", "letter"),
+        ("class.png", "keyword"),
+        ("true.png", "keyword"),
+        ("_.png", "keyword"),
+    ] {
+        let work = tempfile::tempdir().unwrap();
+        let app = app(work.path(), &[("image", &format!("../{file}"))], &[(file, png(2, 2))]);
+        let error = build(&app, &work.path().join("android"), &options(Platform::Android)).await.unwrap_err();
+        assert!(matches!(&error, BuildError::NativeAsset { file: named, .. } if named == file), "{file}: {error}");
+        assert!(error.to_string().contains(why), "{file}: {error}");
+        // iOS has no such rule.
+        build(&app, &work.path().join("ios"), &options(Platform::Ios)).await.unwrap();
+    }
+    // A leading underscore and a name with digits after a letter are valid.
+    let work = tempfile::tempdir().unwrap();
+    let app = app(work.path(), &[("a", "../_icon.png"), ("b", "../icon2x.png")], &[("_icon.png", png(2, 2)), ("icon2x.png", png(2, 2))]);
+    let (output, _) = build(&app, &work.path().join("android"), &options(Platform::Android)).await.unwrap();
+    assert_eq!(app_assets(&output), ["drawable-mdpi/_icon.png", "drawable-mdpi/icon2x.png"]);
+}
+
+#[tokio::test]
+async fn package_specifier_of_an_asset_with_only_scaled_files_resolves() {
+    // Metro's `resolveAsset` expands `pkg/img/x.png` to `x@2x.png` as it does a relative path, from app
+    // code and from package code.
+    let work = tempfile::tempdir().unwrap();
+    let app = app_with_packages(
+        work.path(),
+        &[("star", "scaledpkg/img/star.png"), ("user", "scaleduser")],
+        &[],
+        &[
+            ("scaledpkg/package.json", b"{\"name\": \"scaledpkg\", \"version\": \"1.0.0\"}".to_vec()),
+            ("scaledpkg/img/star@2x.png", png(8, 6)),
+            ("scaledpkg/img/moon@3x.png", png(9, 9)),
+            ("scaleduser/package.json", b"{\"name\": \"scaleduser\", \"version\": \"1.0.0\", \"main\": \"index.js\"}".to_vec()),
+            ("scaleduser/index.js", b"module.exports = require('scaledpkg/img/moon.png')\n".to_vec()),
+        ],
+    );
+    let (output, code) = build(&app, &work.path().join("ios"), &options(Platform::Ios)).await.unwrap();
+    assert!(registered(&code, "star").contains("scales:[2]"));
+    assert!(registered(&code, "star").ends_with(",width:4,height:3}"));
+    assert!(registered(&code, "moon").contains("scales:[3]"));
+    let files: Vec<&str> = output.manifest.files.keys().map(String::as_str).filter(|p| p.contains("scaledpkg")).collect();
+    assert_eq!(files, ["assets/node_modules/scaledpkg/img/moon@3x.png", "assets/node_modules/scaledpkg/img/star@2x.png"]);
 }

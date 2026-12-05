@@ -358,17 +358,21 @@ fn is_one_scale_import(specifier: &str) -> bool {
     asset_file_name(specifier).is_some_and(assets::is_one_scale)
 }
 
-/// For an import by a relative or absolute path of an asset that does not exist: the first scaled file
-/// beside it, as Metro's `resolveAsset` finds it.
+/// For an import of an asset that does not exist, by a relative or absolute path or by a package
+/// specifier (`pkg/img/x.png`): the first scaled file beside it, as Metro's `resolveAsset` finds it.
 fn scaled_asset(importer: &str, specifier: &str) -> Option<String> {
     asset_file_name(specifier)?;
     let path = split_query(specifier).0;
+    let from = Path::new(split_query(importer).0).parent()?;
     let target = if Path::new(path).is_absolute() {
         PathBuf::from(path)
     } else if path.starts_with("./") || path.starts_with("../") {
-        Path::new(split_query(importer).0).parent()?.join(path)
+        from.join(path)
     } else {
-        return None;
+        // The path in the package that Node finds from the importer.
+        let name = crate::sources::package_name(path)?;
+        let rest = path[name.len()..].strip_prefix('/')?;
+        crate::sources::named_package_root(from, name)?.join(rest)
     };
     assets::scaled_file(&crate::sources::normalize(&target)).map(|found| found.display().to_string())
 }

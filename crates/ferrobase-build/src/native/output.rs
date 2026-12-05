@@ -18,7 +18,11 @@ use sha2::{Digest, Sha256};
 use tracing::Instrument;
 
 use super::hermes::{self, BYTECODE_VERSION, HERMES_TAG, HermesCompiler};
-use super::{NativeOptions, Platform, assets::NativeAsset, bundle_native};
+use super::{
+    NativeOptions, Platform,
+    assets::{NativeAsset, android_name_problem},
+    bundle_native,
+};
 use crate::diagnostic::Diagnostic;
 use crate::error::{BuildError, io};
 use crate::output::{
@@ -212,24 +216,51 @@ async fn build_native_in_span(app: &Path, out: &Path, options: &NativeOptions) -
     Ok(NativeOutput { files, warnings: bundle.warnings, manifest })
 }
 
-/// The file of each asset scale in the output, with its source. Two assets with one output path (two
-/// equal Android resource names) are an error that names both.
+/// The file of each asset scale in the output, with its source.
+///
+/// # Errors
+///
+/// A [`BuildError::NativeAsset`] that names both files for two assets with one output path, also when
+/// the paths differ only by letter case (one file on a case-insensitive file system, and the manifest
+/// reader refuses such a pair); on Android, for two assets with one resource (type `drawable` or `raw`,
+/// and name: `a.png` and `a.jpg` are one resource for aapt2, and React Native finds an embedded asset by
+/// its name only), and for a resource name that Android refuses (`assets::android_name_problem`).
 fn asset_copies(assets: &[NativeAsset], platform: Platform) -> Result<BTreeMap<String, PathBuf>, BuildError> {
+    let conflict = |first: &str, second: &str, what: String| BuildError::NativeAsset {
+        file: first.to_string(),
+        reason: format!("it and {second} have one {what} in the {platform} output; rename one of them"),
+    };
+    let same_asset = |a: &NativeAsset, b: &NativeAsset| (&a.dir, &a.name, &a.kind) == (&b.dir, &b.name, &b.kind);
+    if platform == Platform::Android {
+        let mut resources: BTreeMap<(&'static str, String), &NativeAsset> = BTreeMap::new();
+        for asset in assets {
+            let (kind, name) = asset.android_resource();
+            if let Some(problem) = android_name_problem(&name) {
+                return Err(BuildError::NativeAsset { file: asset.shown[0].clone(), reason: problem });
+            }
+            if let Some(other) = resources.get(&(kind, name.clone()))
+                && !same_asset(other, asset)
+            {
+                return Err(conflict(&other.shown[0], &asset.shown[0], format!("Android resource, {kind}/{name}")));
+            }
+            resources.insert((kind, name), asset);
+        }
+    }
     let mut owners: BTreeMap<String, (&NativeAsset, usize)> = BTreeMap::new();
+    let mut folded: BTreeMap<String, (&NativeAsset, usize)> = BTreeMap::new();
     for asset in assets {
         for (path, index) in asset.outputs(platform) {
-            if let Some((other, other_index)) = owners.get(&path) {
+            if let Some((other, other_index)) = folded.get(&path.to_lowercase()) {
                 if other.files[*other_index] == asset.files[index] {
                     continue;
                 }
-                return Err(BuildError::NativeAsset {
-                    file: other.shown[*other_index].clone(),
-                    reason: format!(
-                        "it and {} have one file name in the {platform} output, {path}; React Native names an asset by its directory and name with only [a-z0-9_] on Android, so rename one of them",
-                        asset.shown[index]
-                    ),
-                });
+                return Err(conflict(
+                    &other.shown[*other_index],
+                    &asset.shown[index],
+                    format!("file name (when letter case does not count), {path}"),
+                ));
             }
+            folded.insert(path.to_lowercase(), (asset, index));
             owners.insert(path, (asset, index));
         }
     }
@@ -289,4 +320,88 @@ pub fn read_native_manifest(dir: &Path) -> Result<NativeManifest, ManifestError>
     reader.listed(&manifest.files, &manifest.launch, "the launch file")?;
     reader.verify(&manifest.files)?;
     Ok(manifest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{env::BuildEnv, output::Cancel};
+
+    fn options(fingerprint: Option<&str>) -> NativeOptions {
+        NativeOptions {
+            platform: Platform::Ios,
+            minify: false,
+            bytecode: Bytecode::PlainJs,
+            fingerprint: fingerprint.map(String::from),
+            env: BuildEnv::new(),
+            cancel: Cancel::new(),
+        }
+    }
+
+    fn asset(dir: &str, name: &str, kind: &str) -> NativeAsset {
+        NativeAsset {
+            dir: dir.into(),
+            name: name.into(),
+            kind: kind.into(),
+            scales: vec![1.0],
+            files: vec![PathBuf::from(format!("/src/{dir}/{name}.{kind}"))],
+            shown: vec![format!("{dir}/{name}.{kind}")],
+        }
+    }
+
+    fn entry(sha: char) -> FileEntry {
+        FileEntry { bytes: 1, sha256: sha.to_string().repeat(64) }
+    }
+
+    #[test]
+    fn the_asset_files_are_an_input_of_the_id_besides_the_code() {
+        // Every asset module carries the hash of its copied files, so in a build the code changes with
+        // them; the id takes the files as an input of their own all the same.
+        let code = "the same plain JavaScript";
+        let files = |sha| BTreeMap::from([("bundle.js".to_string(), entry('0')), ("assets/a.png".to_string(), entry(sha))]);
+        let id = |files: &BTreeMap<String, FileEntry>| bundle_id(&options(None), code, files, "bundle.js");
+        assert_ne!(id(&files('a')), id(&files('b')));
+        let renamed = BTreeMap::from([("bundle.js".to_string(), entry('0')), ("assets/b.png".to_string(), entry('a'))]);
+        assert_ne!(id(&files('a')), id(&renamed));
+        // The launch file is no input: the bytecode of one source must not change the id.
+        let launch = BTreeMap::from([("bundle.js".to_string(), entry('9')), ("assets/a.png".to_string(), entry('a'))]);
+        assert_eq!(id(&files('a')), id(&launch));
+    }
+
+    #[test]
+    fn no_fingerprint_and_an_empty_fingerprint_are_two_ids() {
+        let files = BTreeMap::new();
+        let id = |fingerprint| bundle_id(&options(fingerprint), "code", &files, "bundle.js");
+        assert_ne!(id(None), id(Some("")));
+        assert_ne!(id(Some("")), id(Some("no fingerprint")));
+    }
+
+    #[test]
+    fn two_output_paths_that_differ_only_by_case_are_an_error_on_both_platforms() {
+        // iOS keeps the directory and the name as they are.
+        let error = asset_copies(&[asset("lib/Img", "x", "png"), asset("lib/img", "x", "png")], Platform::Ios).unwrap_err();
+        assert_eq!(error.code(), "native_asset");
+        assert!(error.to_string().contains("lib/Img/x.png") && error.to_string().contains("lib/img/x.png"), "{error}");
+        // Android: the type keeps its case (`MP3` and `mp3` are both raw files).
+        let error = asset_copies(&[asset("lib", "s", "MP3"), asset("lib", "s", "mp3")], Platform::Android).unwrap_err();
+        assert_eq!(error.code(), "native_asset");
+        // Different names are no conflict.
+        asset_copies(&[asset("lib", "x", "png"), asset("lib", "y", "png")], Platform::Ios).unwrap();
+    }
+
+    #[test]
+    fn the_scales_of_one_asset_share_one_android_name() {
+        let mut icon = asset("lib", "icon", "png");
+        icon.scales = vec![1.0, 2.0, 3.0];
+        icon.files = vec!["/s/icon.png".into(), "/s/icon@2x.png".into(), "/s/icon@3x.png".into()];
+        icon.shown = vec!["lib/icon.png".into(), "lib/icon@2x.png".into(), "lib/icon@3x.png".into()];
+        let copies = asset_copies(&[icon], Platform::Android).unwrap();
+        assert_eq!(copies.len(), 3);
+        // Another asset with that name in another density is still a conflict.
+        let mut big = asset("lib", "icon", "jpg");
+        big.scales = vec![4.0];
+        let mut icon = asset("lib", "icon", "png");
+        icon.scales = vec![2.0];
+        assert!(asset_copies(&[icon, big], Platform::Android).is_err());
+    }
 }

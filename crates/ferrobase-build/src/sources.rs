@@ -85,7 +85,7 @@ fn is_app_file(app: &Path, file: &Path) -> bool {
 
 /// The package name at the start of a bare specifier (`pkg`, `@scope/pkg`), or `None` for a relative
 /// or absolute path.
-fn package_name(specifier: &str) -> Option<&str> {
+pub(crate) fn package_name(specifier: &str) -> Option<&str> {
     if specifier.is_empty() || specifier.starts_with('.') || specifier.starts_with('/') || Path::new(specifier).is_absolute() {
         return None;
     }
@@ -142,7 +142,7 @@ fn package_json_name(dir: &Path) -> Option<String> {
 
 /// The canonical root of the package `name` as Node finds it from `from` (a directory):
 /// `<ancestor>/node_modules/<name>`.
-fn named_package_root(from: &Path, name: &str) -> Option<PathBuf> {
+pub(crate) fn named_package_root(from: &Path, name: &str) -> Option<PathBuf> {
     from.ancestors().map(|dir| dir.join("node_modules").join(name)).find(|dir| dir.is_dir()).and_then(|dir| dir.canonicalize().ok())
 }
 

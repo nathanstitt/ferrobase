@@ -5,6 +5,12 @@
 # present and of the right bytecode version, does nothing and exits 0. Then build ferrobase again
 # (crates/ferrobase/build.rs embeds the file; FERROBASE_HERMESC names another one).
 #
+# Cargo does not watch a compiler that is not there (a watch on a missing file would rebuild ferrobase on
+# every build), and it compares modification times only. So each run, also one with nothing to do, touches
+# crates/ferrobase/build.rs, and the next build of ferrobase embeds the compiler. A compiler that you put
+# at target/hermesc/hermesc by hand (or with an old time, `cp -p`) is seen after you run this script or
+# touch crates/ferrobase/build.rs.
+#
 # The tag must equal HERMES_TAG in crates/ferrobase-build/src/native/hermes.rs (a test compares them).
 set -euo pipefail
 
@@ -43,7 +49,13 @@ probe() {
 
 mkdir -p "$DIR"
 
+# Makes Cargo run crates/ferrobase/build.rs again at the next build (see the top of this file).
+mark_for_cargo() {
+    touch "$ROOT/crates/ferrobase/build.rs"
+}
+
 if [ -x "$OUT" ] && [ "$(probe "$OUT")" = "$BYTECODE_VERSION" ]; then
+    mark_for_cargo
     echo "$OUT is present (bytecode version $BYTECODE_VERSION, $TAG); nothing to do"
     exit 0
 fi
@@ -76,5 +88,6 @@ if [ "$VERSION" != "$BYTECODE_VERSION" ]; then
     exit 1
 fi
 mv "$TMP" "$OUT"
+mark_for_cargo
 
 echo "built $OUT from $TAG (bytecode version $VERSION) in $(( $(date +%s) - START )) s, $(wc -c < "$OUT" | tr -d ' ') bytes"

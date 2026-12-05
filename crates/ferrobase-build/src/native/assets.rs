@@ -24,15 +24,17 @@
 //! - `httpServerLocation` is `/assets/<directory>`: `Assets.js.flow` 222-227.
 //! - iOS files: `getAssetDestPathIOS.js` 11-18 (`@react-native/community-cli-plugin/dist/commands/bundle`),
 //!   with the scales 1, 2 and 3 only (`filterPlatformAssetScales.js` 7-29); React Native reads them at
-//!   `AssetSourceResolver.js` 38-43 and 169-177.
+//!   `AssetSourceResolver.js` 38-43 and 169-177. Unlike Metro, the iOS module registers only the scales
+//!   that are copied, so that React Native never picks a scale whose file is not in the output.
 //! - Android files: `getAssetDestPathAndroid.js` 12-19, with `getAndroidResourceFolderName` and
 //!   `getAndroidResourceIdentifier` of `@react-native/asset-utils/src/AndroidPathUtils.js` 23-87; React
-//!   Native reads them at `AssetSourceResolver.js` 48-53 and 198-200.
+//!   Native reads them at `AssetSourceResolver.js` 48-53 and 198-200. The resource name must be one that
+//!   Android takes ([`android_name_problem`]).
 //!
 //! The directory of an asset is its directory in the app, or from its last `node_modules` component for
 //! a package (`node_modules/pkg/img`), or `node_modules/<name>/...` for a linked package: no path of the
-//! build machine. The hash is the first 16 hex characters of the SHA-256 of the files' bytes, in the
-//! order of the scales (Metro takes the MD5 of the same bytes).
+//! build machine. The hash is the first 16 hex characters of the SHA-256 of the bytes of the registered
+//! files, in the order of the scales (Metro takes the MD5 of the same bytes).
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -99,7 +101,7 @@ impl NativeAsset {
                     .collect()
             }
             Platform::Android => {
-                let id = android_resource_identifier(base, &self.name);
+                let (_, id) = self.android_resource();
                 self.scales
                     .iter()
                     .enumerate()
@@ -108,6 +110,93 @@ impl NativeAsset {
             }
         }
     }
+
+    /// The Android resource of the asset, as aapt2 names it: the resource type (`drawable` or `raw`, as
+    /// `getAndroidResourceFolderName` chooses the folder) and the resource name. Every scale of the asset
+    /// is this one resource in another density.
+    pub(crate) fn android_resource(&self) -> (&'static str, String) {
+        let location = self.http_server_location();
+        let base = location.strip_prefix('/').unwrap_or(&location);
+        let kind = if DRAWABLE_TYPES.contains(&self.kind.as_str()) { "drawable" } else { "raw" };
+        (kind, android_resource_identifier(base, &self.name))
+    }
+}
+
+/// Java's keywords and literals, which `javax.lang.model.SourceVersion.isKeyword` refuses (with `_`, a
+/// keyword since Java 9).
+const JAVA_KEYWORDS: [&str; 54] = [
+    "abstract",
+    "assert",
+    "boolean",
+    "break",
+    "byte",
+    "case",
+    "catch",
+    "char",
+    "class",
+    "const",
+    "continue",
+    "default",
+    "do",
+    "double",
+    "else",
+    "enum",
+    "extends",
+    "final",
+    "finally",
+    "float",
+    "for",
+    "goto",
+    "if",
+    "implements",
+    "import",
+    "instanceof",
+    "int",
+    "interface",
+    "long",
+    "native",
+    "new",
+    "package",
+    "private",
+    "protected",
+    "public",
+    "return",
+    "short",
+    "static",
+    "strictfp",
+    "super",
+    "switch",
+    "synchronized",
+    "this",
+    "throw",
+    "throws",
+    "transient",
+    "try",
+    "void",
+    "volatile",
+    "while",
+    "true",
+    "false",
+    "null",
+    "_",
+];
+
+/// Why Android refuses `name` as the name of a file-based resource, or `None`. The rules of the Android
+/// Gradle plugin's resource merger (`com.android.ide.common.resources.FileResourceNameValidator`
+/// `getErrorTextForNameWithoutExtension`, sdk-common 32.3.1): not empty, the first character a Java
+/// identifier start (of `[a-z0-9_]`, which `android_resource_identifier` leaves: a letter or `_`), only
+/// `[a-z0-9_]`, and no Java keyword.
+pub(crate) fn android_name_problem(name: &str) -> Option<String> {
+    let Some(first) = name.chars().next() else {
+        return Some("the Android resource name is empty: the path and name have no character of a-z, 0-9 or _".into());
+    };
+    if !(first.is_ascii_lowercase() || first == '_') {
+        return Some(format!("the Android resource name {name:?} does not start with a letter or _"));
+    }
+    if let Some(bad) = name.chars().find(|c| !(c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '_')) {
+        return Some(format!("the Android resource name {name:?} has the character {bad:?}; only a-z, 0-9 and _ are valid"));
+    }
+    JAVA_KEYWORDS.contains(&name).then(|| format!("the Android resource name {name:?} is a Java keyword"))
 }
 
 /// `filterPlatformAssetScales` for iOS: the scales 1, 2 and 3; when the asset has none of them, the
@@ -284,15 +373,25 @@ pub(crate) fn asset_module(app: &Path, file: &Path, platform: Platform) -> Resul
         .get(&(requested.asset_name.clone(), Some(platform.as_str().to_string())))
         .or_else(|| map.get(&(requested.asset_name.clone(), None)))
         .ok_or_else(|| fail(&shown, "the asset is not in its directory".into()))?;
+    if let Some((scale, path)) = record.iter().find(|(scale, _)| !(scale.is_finite() && *scale > 0.0)) {
+        return Err(fail(&display(app, path), format!("the scale {} of the file name is not a number above 0", js_number(*scale))));
+    }
+    // iOS gets the scales that React Native's CLI copies (`filterPlatformAssetScales`), and the module
+    // registers only those, so that React Native never asks for a file that is not in the output.
+    let kept: Vec<&(f64, PathBuf)> = match platform {
+        Platform::Ios => {
+            let scales: Vec<f64> = record.iter().map(|(scale, _)| *scale).collect();
+            let kept = ios_scales(&scales);
+            record.iter().filter(|(scale, _)| kept.contains(scale)).collect()
+        }
+        Platform::Android => record.iter().collect(),
+    };
 
     let mut files = Vec::new();
     let mut shown_files = Vec::new();
     let mut contents = Vec::new();
     let mut hasher = Sha256::new();
-    for (scale, path) in record {
-        if !(scale.is_finite() && *scale > 0.0) {
-            return Err(fail(&display(app, path), format!("the scale {} of the file name is not a number above 0", js_number(*scale))));
-        }
+    for (_, path) in &kept {
         let relative = format!("./{}", path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default());
         let real = check_read(app, &canonical, &relative, path).map_err(|refusal| fail(&shown, refusal.to_string()))?;
         let bytes = std::fs::read(&real).map_err(io("read", &real))?;
@@ -302,7 +401,7 @@ pub(crate) fn asset_module(app: &Path, file: &Path, platform: Platform) -> Resul
         contents.push(bytes);
     }
     let hash: String = hasher.finalize().iter().take(8).map(|b| format!("{b:02x}")).collect();
-    let scales: Vec<f64> = record.iter().map(|(scale, _)| *scale).collect();
+    let scales: Vec<f64> = kept.iter().map(|(scale, _)| *scale).collect();
 
     let size = if IMAGE_TYPES.contains(&requested.kind.to_ascii_lowercase().as_str()) {
         let (first, bytes, scale) = (&shown_files[0], &contents[0], scales[0]);
@@ -505,6 +604,24 @@ mod tests {
         assert_eq!(parse(".png"), None);
         assert!(is_one_scale("logo@2x.png") && is_one_scale("logo@1.5x.png") && is_one_scale("@2x.png"));
         assert!(!is_one_scale("logo.png") && !is_one_scale("me@home.png") && !is_one_scale("a@1.x.png") && !is_one_scale("a@.5x.png"));
+    }
+
+    #[test]
+    fn android_resource_names_follow_the_android_gradle_plugin() {
+        for ok in ["a", "_icon", "lib_media_x2", "icon2x", "var", "record", "classes"] {
+            assert_eq!(android_name_problem(ok), None, "{ok}");
+        }
+        for (bad, why) in [
+            ("", "empty"),
+            ("404", "letter"),
+            ("2x_icon", "letter"),
+            ("class", "keyword"),
+            ("goto", "keyword"),
+            ("null", "keyword"),
+            ("_", "keyword"),
+        ] {
+            assert!(android_name_problem(bad).is_some_and(|p| p.contains(why)), "{bad}: {:?}", android_name_problem(bad));
+        }
     }
 
     #[test]
