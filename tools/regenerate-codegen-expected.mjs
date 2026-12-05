@@ -12,11 +12,12 @@
 //   <n>.expected.js    Babel's output for the spec on line n (Flow or TypeScript stays, as in the input)
 //   <n>.expected.err   in its place, Babel's error when React Native's generator rejects the spec
 //   <n>.expected.unchanged  in its place, an empty marker when the codegen plugin changes nothing
-//   versions.json      the versions of the packages that made the files
+//   versions.json      `tools`: the versions of the packages that made the files; `specs`: the version
+//                      of each package that specs.txt names (by its directory in example/node_modules)
 //   counts.json        how many specs are in each of the three groups
 // A spec is a file that passes One's file test, the same test as the build's (`is_codegen_spec`): a
-// `*NativeComponent.{js,jsx,ts,tsx}` file, or a script in a `spec` or `specs` directory, with a
-// `codegenNativeComponent` call.
+// script (`.[cm]?[jt]sx?`) named `*NativeComponent.<ext>` or in a `spec` or `specs` directory, whose
+// code matches `codegenNativeComponent\s*[<(]`.
 import { readdirSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join, relative, sep } from 'node:path'
@@ -29,12 +30,23 @@ const require = createRequire(join(repo, 'example/package.json'))
 const resolve = (name) => require.resolve(name)
 const version = (name) => JSON.parse(readFileSync(join(modules, name, 'package.json'), 'utf8')).version
 
+// One's test (`@vxrn/compiler`'s `isReactNativeCodegenSpec`, behind the filter of `rnCodegenPlugin`).
+const SCRIPT_RE = /\.[cm]?[jt]sx?$/
+const CODEGEN_FILE_RE = /(?:NativeComponent\.[cm]?[jt]sx?$|[/\\]specs?[/\\])/
+const CODEGEN_CALL_RE = /codegenNativeComponent\s*[<(]/
+
 function isSpec(path, code) {
     const id = path.split(sep).join('/')
-    const named = ['NativeComponent.js', 'NativeComponent.ts', 'NativeComponent.tsx', 'NativeComponent.jsx'].some((s) => id.endsWith(s))
-    const inSpecDir = id.includes('/spec/') || id.includes('/specs/')
-    const isSource = ['.js', '.ts', '.tsx', '.jsx'].some((s) => id.endsWith(s))
-    return (named || inSpecDir) && isSource && (code.includes('codegenNativeComponent<') || code.includes('codegenNativeComponent('))
+    return SCRIPT_RE.test(id) && CODEGEN_FILE_RE.test(id) && CODEGEN_CALL_RE.test(code)
+}
+
+// The package directory of a spec, as a path in example/node_modules: up to the package name after
+// the last `node_modules/` (`react-native`, `@scope/name`, `a/node_modules/b`).
+function packageOf(spec) {
+    const at = spec.lastIndexOf('node_modules/')
+    const base = at < 0 ? '' : spec.slice(0, at + 'node_modules/'.length)
+    const parts = spec.slice(base.length).split('/')
+    return base + parts.slice(0, parts[0].startsWith('@') ? 2 : 1).join('/')
 }
 
 // Real directories only: a link (`link:` packages, `.bin`) leads out of node_modules or to a copy.
@@ -49,7 +61,7 @@ function* walk(dir) {
 function scan() {
     const specs = []
     for (const path of walk(modules)) {
-        if (!/\.(js|jsx|ts|tsx)$/.test(path) || path.endsWith('.d.ts')) continue
+        if (!SCRIPT_RE.test(path) || /\.d\.[cm]?ts$/.test(path)) continue
         const id = relative(modules, path).split(sep).join('/')
         if (isSpec(`/node_modules/${id}`, readFileSync(path, 'utf8'))) specs.push(id)
     }
@@ -67,7 +79,7 @@ const counts = { transformed: 0, unchanged: 0, rejected: 0 }
 specs.forEach((spec, index) => {
     const filename = join(modules, spec)
     const code = readFileSync(filename, 'utf8')
-    const ts = /\.tsx?$/.test(spec)
+    const ts = /\.[cm]?tsx?$/.test(spec)
     // React Native's Flow uses syntax (`as` casts) that only the Hermes parser reads.
     const syntax = ts
         ? [resolve('@babel/plugin-syntax-typescript'), { isTSX: spec.endsWith('x') }]
@@ -97,7 +109,12 @@ specs.forEach((spec, index) => {
     counts.transformed++
 })
 
-const packages = ['@babel/core', 'babel-plugin-syntax-hermes-parser', '@babel/plugin-syntax-typescript', '@react-native/babel-plugin-codegen', '@react-native/codegen']
-writeFileSync(join(expected, 'versions.json'), `${JSON.stringify(Object.fromEntries(packages.map((p) => [p, version(p)])), null, 4)}\n`)
+const tools = ['@babel/core', 'babel-plugin-syntax-hermes-parser', '@babel/plugin-syntax-typescript', '@react-native/babel-plugin-codegen', '@react-native/codegen']
+const specPackages = [...new Set(specs.map(packageOf))].sort()
+const versions = {
+    tools: Object.fromEntries(tools.map((p) => [p, version(p)])),
+    specs: Object.fromEntries(specPackages.map((p) => [p, version(p)])),
+}
+writeFileSync(join(expected, 'versions.json'), `${JSON.stringify(versions, null, 4)}\n`)
 writeFileSync(join(expected, 'counts.json'), `${JSON.stringify(counts, null, 4)}\n`)
 console.log(`wrote ${specs.length} specs (${JSON.stringify(counts)}) to ${expected}`)

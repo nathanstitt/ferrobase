@@ -68,6 +68,8 @@ fn normalise(text: &str) -> String {
 /// fails, the crate fails. Any other difference fails and names the spec.
 #[test]
 fn codegen_equals_babel_for_each_spec() {
+    // After an upgrade, say "run the tool again", not "differs".
+    check_versions();
     let modules = example_modules();
     let specs = lines("specs.txt");
     assert!(specs.len() >= 16, "specs.txt has {} specs; React Native 0.88 alone has 16", specs.len());
@@ -133,24 +135,56 @@ fn codegen_equals_babel_for_each_spec() {
     assert!(transformed >= 16, "only {transformed} specs have a view config");
 }
 
-/// The expected files were made with the packages that the example has now. After an upgrade, the tool
-/// must run again.
-#[test]
-fn versions_of_the_expected_files_are_the_installed_versions() {
+/// The package directory of a spec, as a path in `example/node_modules`: up to the package name after
+/// the last `node_modules/` (`react-native`, `@scope/name`, `a/node_modules/b`). As the tool's `packageOf`.
+fn package_of(spec: &str) -> String {
+    let base = spec.rfind("node_modules/").map_or(0, |at| at + "node_modules/".len());
+    let parts: Vec<&str> = spec[base..].split('/').collect();
+    let take = if parts[0].starts_with('@') { 2 } else { 1 };
+    format!("{}{}", &spec[..base], parts[..take].join("/"))
+}
+
+/// The expected files were made with the packages that the example has now: the Babel and codegen
+/// packages (`tools`) and each package that `specs.txt` names (`specs`). After an upgrade, the tool must
+/// run again; this check says so before the comparison reports a difference.
+fn check_versions() {
     let modules = example_modules();
     let text = std::fs::read_to_string(expected_dir().join("versions.json")).unwrap();
-    let versions: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&text).unwrap();
-    assert!(versions.contains_key("@react-native/babel-plugin-codegen"), "{text}");
-    for (package, version) in &versions {
+    let versions: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let rerun = "run `node tools/regenerate-codegen-expected.mjs --scan`";
+    let section =
+        |name: &str| versions[name].as_object().cloned().unwrap_or_else(|| panic!("versions.json has no {name:?} object; {rerun}"));
+    let (tools, specs) = (section("tools"), section("specs"));
+    assert!(tools.contains_key("@react-native/babel-plugin-codegen"), "{text}");
+    let mut named: Vec<String> = lines("specs.txt").iter().map(|spec| package_of(spec)).collect();
+    named.sort();
+    named.dedup();
+    let recorded: Vec<String> = specs.keys().cloned().collect();
+    assert_eq!(recorded, named, "versions.json does not record the packages of specs.txt; {rerun}");
+    for (package, version) in tools.iter().chain(&specs) {
         let manifest = std::fs::read_to_string(modules.join(package).join("package.json"))
             .unwrap_or_else(|e| panic!("{package} is not installed ({e}): run `pnpm install --frozen-lockfile` in example/"));
         let installed: serde_json::Value = serde_json::from_str(&manifest).unwrap();
         assert_eq!(
             installed["version"].as_str(),
             version.as_str(),
-            "{package}: the expected files were made with another version; run `node tools/regenerate-codegen-expected.mjs`"
+            "{package}: the expected files were made with version {version}, and {} is installed; {rerun}",
+            installed["version"]
         );
     }
+}
+
+#[test]
+fn versions_of_the_expected_files_are_the_installed_versions() {
+    check_versions();
+}
+
+#[test]
+fn package_of_a_spec() {
+    assert_eq!(package_of("react-native/Libraries/Components/Switch/SwitchNativeComponent.js"), "react-native");
+    assert_eq!(package_of("@scope/name/src/specs/X.ts"), "@scope/name");
+    assert_eq!(package_of("a/node_modules/b/src/XNativeComponent.js"), "a/node_modules/b");
+    assert_eq!(package_of("a/node_modules/@s/b/specs/X.ts"), "a/node_modules/@s/b");
 }
 
 /// Why a Flow spec gets the codegen and the Flow strip in one pass: SWC prints React Native's
