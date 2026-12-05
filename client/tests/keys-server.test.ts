@@ -149,9 +149,12 @@ describe('key subscriptions on the real server', () => {
         expect(caller.seen.keysErrors).toEqual([])
     })
 
-    // RED until the server puts `n` on the error of a `keys` frame (the ruling of Task 8; the next server task).
-    it('an add of a value that is not a ULID is invalid_keys for that keys frame (with its n): onKeysError, and the subscription stays live', async () => {
-        const { gate, connection } = await open()
+    it('a value that is not a ULID is refused by the client and never sent; an add that passes the server limit of the set is invalid_keys for that keys frame (with its n): onKeysError, and the subscription stays live', async () => {
+        // The client's limit of a part is above the server's (10 000 values), so that the server refuses the add.
+        const gate = new FrameGate({ pass: (frame, socket) => frame.t === 'ready' && socket > 0 })
+        const connection = connect({ url: server.wsUrl, userId: testId('alice'), webSocketFactory: gate.factory, keyLimits: { values: 20_000 } })
+        connections.push(connection)
+        await releaseThrough(gate, isType('ready'))
         const caller = keyCaller(connection, COMMENTS, { field: 'note' })
         caller.need(['kn1'])
         await tick()
@@ -159,14 +162,24 @@ describe('key subscriptions on the real server', () => {
         caller.ledger.need('not-a-ulid')
         caller.sub.change(caller.ledger.flush())
         await tick()
-        const error = await releaseThrough(gate, isType('error'))
-        expect([error.code, error.n]).toEqual(['invalid_keys', 2])
         expect(caller.seen.keysErrors).toEqual([{ code: 'invalid_keys', values: ['not-a-ulid'] }])
+        expect(caller.seen.sent).toHaveLength(1)
+        // kn1 and 9 999 values (20 frames) reach the server's limit of 10 000 values; one more value passes it.
+        caller.need(Array.from({ length: 9_999 }, (_, index) => `v${index}`))
+        await tick()
+        caller.need(['v9999'])
+        await tick()
+        const error = await releaseThrough(gate, isType('error'))
+        expect([error.code, error.n]).toEqual(['invalid_keys', 22])
+        expect(caller.seen.keysErrors.at(-1)).toEqual({ code: 'invalid_keys', values: ids('v9999') })
+        expect(caller.seen.rows.map((frame) => frame.n)).toEqual([1, ...Array.from({ length: 20 }, (_, index) => index + 2)])
         expect(caller.seen.errors).toEqual([])
+        caller.release(['v0'])
         caller.need(['kn2'])
         await tick()
-        await releaseThrough(gate, isType('keyed'))
-        expect(caller.seen.rows.at(-1)).toMatchObject({ n: 3, values: ids('kn2') })
+        const keyed = await releaseThrough(gate, isType('keyed'))
+        expect([keyed.n, keyed.values]).toEqual([23, ids('kn2')])
+        expect(rowIds(caller.seen.rows.at(-1)?.rows ?? [])).toEqual(ids('kc2'))
     })
 
     it('after a resumed reconnect the sub carries the live values with since and gets a delta with what changed; a value that was not live goes in a keys after it', async () => {

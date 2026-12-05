@@ -590,6 +590,146 @@ describe('key subscriptions on a fake socket', () => {
         expect(caller.seen.errors).toEqual([])
     })
 
+    describe('the items of the review of Task 8', () => {
+        it('M1: a value that is not a ULID never goes in a frame: onKeysError gets it at the end of the tick with a local invalid_keys; the other values go', async () => {
+            const { connection, socket, reports } = openFake()
+            const caller = keyCaller(connection)
+            for (const value of ['not-a-ulid', testId('z').toLowerCase(), testId('a')]) {
+                caller.ledger.need(value)
+            }
+            caller.sub.change(caller.ledger.flush())
+            expect(caller.seen.keysErrors).toEqual([])
+            await tick()
+            expect(sent(socket(0))).toEqual([{ t: 'sub', id: sent(socket(0))[0]?.id, collection: 'notes/authors', keys: { field: 'id', values: ids('a') } }])
+            expect(caller.seen.keysErrors).toEqual([{ code: 'invalid_keys', values: ['not-a-ulid', testId('z').toLowerCase()] }])
+            // A later add of one (also after a reconnect) is refused the same way; its release sends nothing.
+            caller.ledger.release('not-a-ulid')
+            caller.sub.change(caller.ledger.flush())
+            await tick()
+            expect(sent(socket(0))).toHaveLength(1)
+            const second = reconnect(socket, 0, false)
+            await tick()
+            expect(sent(second).map((frame) => frame.keys?.values)).toEqual([ids('a')])
+            expect(caller.seen.keysErrors.at(-1)).toEqual({ code: 'invalid_keys', values: [testId('z').toLowerCase()] })
+            expect([caller.seen.errors, reports]).toEqual([[], []])
+        })
+
+        it('M1: a remove-only frame that the server refuses (not for rate or storage) sends its removes again in halves; a refused remove of one value ends the key subscription', async () => {
+            const { connection, socket, reports } = openFake()
+            const caller = await answered(connection, socket(0), ['x', 'a', 'b', 'c', 'd'])
+            caller.release(['a', 'b', 'c', 'd'])
+            await tick()
+            expect(sent(socket(0), 1)).toEqual([{ t: 'keys', sub: caller.id, n: 2, remove: ids('a', 'b', 'c', 'd') }])
+            socket(0).receive({ t: 'error', code: 'invalid_message', message: 'm', id: caller.id, n: 2 })
+            expect(sent(socket(0), 2)).toEqual([
+                { t: 'keys', sub: caller.id, n: 3, remove: ids('a', 'b') },
+                { t: 'keys', sub: caller.id, n: 4, remove: ids('c', 'd') },
+            ])
+            // A value of a half that the caller needs again meanwhile is removed and added by its own frame.
+            caller.need(['d'])
+            await tick()
+            expect(sent(socket(0), 4)).toEqual([{ t: 'keys', sub: caller.id, n: 5, add: ids('d'), remove: ids('d') }])
+            // The server reads in order: it refuses frame 3, then frame 4. Of frame 4, d is in frame 5 now.
+            socket(0).receive({ t: 'error', code: 'invalid_keys', message: 'm', id: caller.id, n: 3 })
+            socket(0).receive({ t: 'error', code: 'invalid_keys', message: 'm', id: caller.id, n: 4 })
+            expect(sent(socket(0), 5)).toEqual([
+                { t: 'keys', sub: caller.id, n: 6, remove: ids('a') },
+                { t: 'keys', sub: caller.id, n: 7, remove: ids('b') },
+                { t: 'keys', sub: caller.id, n: 8, remove: ids('c') },
+            ])
+            expect([caller.seen.keysErrors, caller.seen.errors, reports]).toEqual([[], [], []])
+            // No value may stay on the server with no count: a refused remove of one value ends the subscription.
+            socket(0).receive({ t: 'error', code: 'invalid_message', message: 'm', id: caller.id, n: 6 })
+            expect(caller.seen.errors).toEqual(['invalid_message'])
+            expect(reports.map((error) => error.code)).toEqual(['invalid_message'])
+            expect(sent(socket(0)).at(-1)).toEqual({ t: 'unsub', id: caller.id })
+        })
+
+        it('M2: a remove-only frame leaves the frames that a close 1009 can blame when the server answers a frame written after it', async () => {
+            const { connection, socket, reports } = openFake()
+            const caller = await answered(connection, socket(0), ['x', 'y'])
+            caller.release(['y'])
+            await tick()
+            // A frame of another subscription, written after the remove-only frame, is answered: the server read both.
+            const other = keyCaller(connection, 'notes/notes')
+            other.need(['z'])
+            await tick()
+            socket(0).receive({ t: 'snapshot', sub: sent(socket(0)).at(-1)?.id, rows: [], seq: 11 })
+            const settled: string[] = []
+            connection.write([{ op: 'insert', collection: 'notes/notes', row: { id: testId('n1'), title: 'x' } }]).then(
+                () => settled.push('resolved'),
+                (error: FerrobaseError) => settled.push(error.code)
+            )
+            socket(0).fireClose(1009)
+            await tick()
+            // The write is the first frame with no answer: it is the frame that the server refused.
+            expect(settled).toEqual(['frame_too_large'])
+            expect(reports).toEqual([])
+            expect([caller.seen.errors, other.seen.errors]).toEqual([[], []])
+        })
+
+        it('M3: a value released and needed again goes back to the part whose server set may still hold it, also when a new value of the tick came first', async () => {
+            const { connection, socket, reports } = openFake({ keyLimits: { values: 3 } })
+            const caller = keyCaller(connection)
+            caller.need(['a', 'b', 'c', 'd'])
+            await tick()
+            const [first, second] = sent(socket(0))
+            socket(0).receive({ t: 'snapshot', sub: first?.id, rows: [], seq: 10 })
+            socket(0).receive({ t: 'snapshot', sub: second?.id, rows: [], seq: 10 })
+            caller.need(['e'])
+            caller.release(['a'])
+            caller.need(['a'])
+            await tick()
+            expect(sent(socket(0), 2)).toEqual([
+                { t: 'keys', sub: first?.id, n: 3, add: ids('a'), remove: ids('a') },
+                { t: 'keys', sub: second?.id, n: 4, add: ids('e') },
+            ])
+            expect(reports).toEqual([])
+        })
+
+        it('M4: a remove that waits for its retry (rate_limited) counts against the limit of its part: a new value goes to another part', async () => {
+            const { connection, socket, reports } = openFake({ keyLimits: { values: 3 } })
+            const caller = await answered(connection, socket(0), ['a', 'b', 'c'])
+            caller.release(['c'])
+            await tick()
+            expect(sent(socket(0), 1)).toEqual([{ t: 'keys', sub: caller.id, n: 2, remove: ids('c') }])
+            socket(0).receive({ t: 'error', code: 'rate_limited', message: 'm', id: caller.id, n: 2 })
+            caller.need(['d'])
+            await tick()
+            const [sub] = sent(socket(0), 2)
+            expect(sub).toEqual({ t: 'sub', id: sub?.id, collection: 'notes/authors', keys: { field: 'id', values: ids('d') } })
+            expect(sub?.id).not.toBe(caller.id)
+            vi.advanceTimersByTime(RATE_RETRY_MS)
+            await tick()
+            expect(sent(socket(0), 3)).toEqual([{ t: 'keys', sub: caller.id, n: 4, remove: ids('c') }])
+            expect(reports).toEqual([])
+        })
+
+        it('M5: more than KEY_ADD_CHUNK removes with re-adds among them: the re-added values go in the remove and the add of the first frame, the rest in chunks', async () => {
+            const { connection, socket, reports } = openFake()
+            const names = Array.from({ length: 1001 }, (_, index) => `v${index}`)
+            const caller = keyCaller(connection)
+            caller.need(names)
+            await tick()
+            const id = sent(socket(0))[0]?.id
+            socket(0).receive({ t: 'snapshot', sub: id, rows: [], seq: 10 })
+            socket(0).receive({ t: 'keyed', sub: id, n: 2, seq: 10, values: ids(...names.slice(500, 1000)), rows: [], full: true })
+            socket(0).receive({ t: 'keyed', sub: id, n: 3, seq: 10, values: ids(...names.slice(1000)), rows: [], full: true })
+            const readded = ['v0', 'v600', 'v1000']
+            caller.release(names)
+            caller.need(readded)
+            await tick()
+            const rest = names.filter((name) => !readded.includes(name))
+            expect(sent(socket(0), 3)).toEqual([
+                { t: 'keys', sub: id, n: 4, add: ids(...readded), remove: ids(...readded, ...rest.slice(0, 497)) },
+                { t: 'keys', sub: id, n: 5, remove: ids(...rest.slice(497, 997)) },
+                { t: 'keys', sub: id, n: 6, remove: ids(...rest.slice(997)) },
+            ])
+            expect(caller.seen.sent.at(-1)).toEqual({ values: ids(...readded), n: 4 })
+            expect(reports).toEqual([])
+        })
+    })
+
     it('an onReset that throws ends that key subscription with onError (handler_failed); its values are not sent', async () => {
         const { connection, socket, reports } = openFake()
         const errors: string[] = []

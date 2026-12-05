@@ -1044,7 +1044,46 @@ export function connect(options: ConnectOptions): Connection {
         if ('seq' in message && message.t !== 'ready') {
             socketSeq = Math.max(socketSeq, message.seq)
         }
+        settleRemoveOnlyFrames(message)
         handleMessage(message)
+    }
+
+    // The key of `unanswered` that a server frame answers, or null.
+    function answeredKey(message: ServerMessage): string | null {
+        switch (message.t) {
+            case 'snapshot':
+            case 'delta':
+                return message.sub
+            case 'keyed':
+                return `${message.sub}#${message.n}`
+            case 'writeResult':
+                return message.id
+            case 'aggSnapshot':
+                return message.agg
+            case 'error':
+                return message.id === undefined ? null : message.n === undefined ? message.id : `${message.id}#${message.n}`
+            default:
+                return null
+        }
+    }
+
+    // A `keys` frame that only removes has no answer when the server takes it. The server reads the frames of a socket
+    // in order, so an answer to a frame written after it shows that the server read it: it leaves `unanswered`, and a
+    // close 1009 cannot blame it. (A refusal of it comes before such an answer, because the server refuses a frame
+    // when it reads it.)
+    function settleRemoveOnlyFrames(message: ServerMessage) {
+        const key = answeredKey(message)
+        if (key === null || !unanswered.has(key)) {
+            return
+        }
+        for (const [earlier, entry] of [...unanswered]) {
+            if (earlier === key) {
+                return
+            }
+            if ('keyFrame' in entry && entry.keyFrame.n !== null && entry.keyFrame.added.length === 0) {
+                unanswered.delete(earlier)
+            }
+        }
     }
 
     function handleMessage(message: ServerMessage) {

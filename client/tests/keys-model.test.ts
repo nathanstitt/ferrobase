@@ -4,6 +4,9 @@
 // `rate_limited`, `invalid_keys` or `storage`, delivers its answers at random points, and closes the socket at
 // random points (the next `ready` is resumed or not). After each sequence settles, the ledger, the model's sets
 // and the counts must agree. A failure names its seed: `SEEDS` with that one seed runs it again.
+// The limit of a server set is LIMIT values, so that a key set has two or more parts; one value is not a ULID, so
+// that the client refuses it itself. The model records a frame that passes the limit or that carries a value that
+// is not a ULID: none may come.
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { type Connection, connect, type FerrobaseError, RATE_RETRY_MS } from '../src/index.ts'
 import { KeyLedger } from '../src/key-ledger.ts'
@@ -12,7 +15,9 @@ import { testId } from './helpers.ts'
 
 const SEEDS = Array.from({ length: 200 }, (_, index) => index + 1)
 const STEPS = 40
-const VALUES = ['m0', 'm1', 'm2', 'm3', 'm4'].map(testId)
+const VALUES = [...['m0', 'm1', 'm2', 'm3', 'm4'].map(testId), 'not-a-ulid']
+const LIMIT = 3
+const ULID = /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/
 const SESSION = 'c'.repeat(32)
 
 // A small seeded generator (mulberry32): the same seed gives the same sequence.
@@ -50,6 +55,8 @@ interface ClientFrame {
 class ServerModel {
     sets = new Map<string, Set<string>>()
     inbox: object[] = []
+    // Frames that the client must never send: a set over the limit, or a value that is not a ULID.
+    violations: string[] = []
     seq = 10
     read = 0
     refusing = true
@@ -81,6 +88,10 @@ class ServerModel {
                 this.inbox.push({ t: 'error', code: 'rate_limited', message: 'over the rate', id: frame.id })
                 return
             }
+            this.check(frame.keys.values, `sub ${frame.id}`)
+            if (frame.keys.values.length > LIMIT) {
+                this.violations.push(`sub ${frame.id} has ${frame.keys.values.length} values`)
+            }
             this.sets.set(frame.id, new Set(frame.keys.values))
             this.inbox.push(
                 frame.since === undefined
@@ -94,9 +105,18 @@ class ServerModel {
         }
     }
 
+    private check(values: readonly string[], what: string) {
+        for (const value of values) {
+            if (!ULID.test(value)) {
+                this.violations.push(`${what} carries a value that is not a ULID`)
+            }
+        }
+    }
+
     private readKeys(sub: string, frame: ClientFrame) {
         const set = this.sets.get(sub)
         const add = frame.add ?? []
+        this.check([...add, ...(frame.remove ?? [])], `keys ${sub}#${frame.n}`)
         if (set === undefined) {
             this.inbox.push({ t: 'error', code: 'invalid_message', message: 'no key subscription', id: sub, n: frame.n })
             return
@@ -107,6 +127,22 @@ class ServerModel {
         }
         if (add.length > 0 && this.refuse(0.06)) {
             this.inbox.push({ t: 'error', code: 'invalid_keys', message: 'refused', id: sub, n: frame.n })
+            return
+        }
+        // A frame that only removes, refused before its check: the client sends the removes again in halves. (A
+        // refused remove of one value ends the key subscription: its own test is in keys.test.ts.)
+        if (add.length === 0 && (frame.remove?.length ?? 0) > 1 && this.refuse(0.1)) {
+            this.inbox.push({ t: 'error', code: 'invalid_message', message: 'refused', id: sub, n: frame.n })
+            return
+        }
+        const after = new Set(set)
+        for (const value of frame.remove ?? []) {
+            after.delete(value)
+        }
+        const joining = add.filter((value) => !after.has(value))
+        if (after.size + joining.length > LIMIT) {
+            this.violations.push(`keys ${sub}#${frame.n} makes a set of ${after.size + joining.length} values`)
+            this.inbox.push({ t: 'error', code: 'invalid_keys', message: 'too many values', id: sub, n: frame.n })
             return
         }
         for (const value of frame.remove ?? []) {
@@ -161,6 +197,7 @@ describe('a model test of the key logic of the connection', () => {
             random: () => 0.5,
             pingAfterMs: 1e12,
             onProtocolError: (error) => reports.push(error),
+            keyLimits: { values: LIMIT },
         })
         connections.push(connection)
         const model = new ServerModel(random)
@@ -277,11 +314,15 @@ describe('a model test of the key logic of the connection', () => {
 
         const expected = VALUES.filter((value) => ledger.count(value) > 0 && !refused.has(value)).sort()
         const live = VALUES.filter((value) => ledger.isLive(value)).sort()
-        expect({ live, held: model.held(), errors, reports: reports.map((error) => `${error.code}: ${error.message}`) }, `seed ${seed}`).toEqual({
+        expect(
+            { live, held: model.held(), errors, reports: reports.map((error) => `${error.code}: ${error.message}`), violations: model.violations },
+            `seed ${seed}`
+        ).toEqual({
             live: expected,
             held: expected,
             errors: [],
             reports: [],
+            violations: [],
         })
         connection.close()
         vi.useRealTimers()
