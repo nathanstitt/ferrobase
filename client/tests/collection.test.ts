@@ -96,6 +96,22 @@ describe('ferrobaseCollection', () => {
         await waitFor(() => bobsView.toArray.length === 0, 'bob to see the delete')
     })
 
+    it('a load that starts while the collection writes, on a closed connection, fails with offline and reports nothing else', async () => {
+        const errors: FerrobaseError[] = []
+        const real = connect({ url: server.wsUrl, userId: testId('alice'), onProtocolError: (error) => errors.push(error) })
+        connections.push(real)
+        await connectionFor('bob').write(['n1', 'n2', 'n3', 'n4', 'n5', 'n6'].map((name) => ({ op: 'insert', collection: 'notes/notes', row: newNote(name, 'bob', `title ${7 - Number(name.slice(1))}`) })))
+        const notes = createCollection(ferrobaseCollection({ connection: real, package: 'notes', collection: schema.notes }))
+        const all = createLiveQueryCollection((q) => q.from({ note: notes }).orderBy(({ note }) => note.id))
+        const first = createLiveQueryCollection((q) => q.from({ note: notes }).orderBy(({ note }) => note.title).limit(2))
+        await Promise.all([all.preload(), first.preload()])
+        await waitFor(() => all.toArray.length === 6 && first.toArray.length === 2 && !notes.isLoadingSubset, 'the notes')
+        real.close()
+        await all.cleanup()
+        await waitFor(() => notes.size === 2, 'the rows of the first two only')
+        expect(errors.map((error) => [error.code, error.message])).toEqual([])
+    })
+
     it('an optimistic insert shows at once and stays after the server confirms it', async () => {
         const alice = notesFor('alice')
         const view = everything(alice)

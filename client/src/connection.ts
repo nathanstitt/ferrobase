@@ -954,6 +954,22 @@ export function connect(options: ConnectOptions): Connection {
         }
     }
 
+    // A failure that is known when the caller starts a subscription or an aggregate: its handler runs in a microtask,
+    // after the call returns, and not at all when the caller ends it first. A handler never runs inside the caller's
+    // own call: the caller can be in a store write (TanStack DB starts a load while the collection writes), and a
+    // handler that writes to the store there would write inside that write. Returns the end function of the call.
+    function failLater(onError: ((error: FerrobaseError) => void) | undefined, failure: FerrobaseError): () => void {
+        let ended = false
+        queueMicrotask(() => {
+            if (!ended && onError) {
+                callHandler(() => onError(failure))
+            }
+        })
+        return () => {
+            ended = true
+        }
+    }
+
     // A handler is the caller's code: its failure must not stop the message loop or the bookkeeping.
     // Returns false when it threw.
     function callHandler(call: () => void): boolean {
@@ -1484,15 +1500,11 @@ export function connect(options: ConnectOptions): Connection {
         },
         subscribe(collection, query, handlers) {
             // Closed for good (by the server's refusal, or by the app): no socket will ever carry it. It fails at
-            // once, as a write does, so that a load does not wait for ever.
+            // once (after the call returns, see `failLater`), as a write does, so that a load does not wait for ever.
             const written = writeWhere(query.where)
             const failure = permanentFailure ?? (stopped ? new FerrobaseError('offline', 'The connection is closed') : null) ?? written.error
             if (failure) {
-                const onError = handlers.onError
-                if (onError) {
-                    callHandler(() => onError(failure))
-                }
-                return () => {}
+                return failLater(handlers.onError, failure)
             }
             const key = nextId++
             const sub: Subscription = { collection, query, where: written.where, end: null, handlers, wireId: null, established: false, appliedSeq: null, answered: false }
@@ -1521,23 +1533,19 @@ export function connect(options: ConnectOptions): Connection {
         subscribeKeys(collection, query, handlers) {
             const failure = permanentFailure ?? (stopped ? new FerrobaseError('offline', 'The connection is closed') : null)
             if (failure) {
-                callHandler(() => handlers.onError(failure))
-                return { change: () => {}, end: () => {} }
+                const end = failLater((error) => handlers.onError(error), failure)
+                return { change: () => {}, end }
             }
             return keys.subscribe(collection, query, handlers)
         },
 
         aggregate(collection, query, handlers) {
             // Closed for good (by the server's refusal, or by the app): no socket will ever carry it. It fails at
-            // once, as a write does, so that a load does not wait for ever.
+            // once (after the call returns, see `failLater`), as a write does, so that a load does not wait for ever.
             const written = writeWhere(query.where)
             const failure = permanentFailure ?? (stopped ? new FerrobaseError('offline', 'The connection is closed') : null) ?? written.error
             if (failure) {
-                const onError = handlers.onError
-                if (onError) {
-                    callHandler(() => onError(failure))
-                }
-                return () => {}
+                return failLater(handlers.onError, failure)
             }
             const key = nextId++
             const agg: LiveAggregate = { collection, query, where: written.where, handlers, wireId: null, established: false, answered: false }

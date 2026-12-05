@@ -898,18 +898,32 @@ describe('aggregate on a fake socket', () => {
         expect(reports).toEqual([])
     })
 
-    it('aggregate and subscribe after close() fail at once with offline, as a write does, and send nothing', async () => {
+    it('aggregate and subscribe after close() fail with offline, as a write does, and send nothing; the handler runs after the call returns', async () => {
         const { connection, socket } = openFake()
         socket(0).fireOpen()
         socket(0).receive(ready(0, SESSION))
         connection.close()
         socket(0).fireClose()
         const { handlers, seen } = record()
+        // A handler never runs inside the call that starts it: the caller can be in a store write (a load that TanStack DB
+        // starts while the collection writes), and a handler that writes inside it would nest.
         connection.aggregate('notes/notes', QUERY, handlers)
-        expect(seen.errors.map((error) => [error.code, error.message])).toEqual([['offline', 'The connection is closed']])
+        expect(seen.errors).toEqual([])
         const subErrors: FerrobaseError[] = []
-        connection.subscribe('notes/notes', { where: null }, { onSnapshot: () => {}, onDelta: () => {}, onInsert: () => {}, onUpdate: () => {}, onDelete: () => {}, onError: (error) => subErrors.push(error) })
+        const handlersOfSub = { onSnapshot: () => {}, onDelta: () => {}, onInsert: () => {}, onUpdate: () => {}, onDelete: () => {}, onError: (error: FerrobaseError) => subErrors.push(error) }
+        connection.subscribe('notes/notes', { where: null }, handlersOfSub)
+        const keyErrors: FerrobaseError[] = []
+        connection.subscribeKeys('notes/notes', { field: 'id' }, { onRows: () => {}, onInsert: () => {}, onUpdate: () => {}, onDelete: () => {}, onSent: () => {}, onKeysError: () => {}, onReset: () => [], onError: (error) => keyErrors.push(error) })
+        expect(subErrors).toEqual([])
+        expect(keyErrors).toEqual([])
+        // A subscription that the caller ends first gets no error.
+        const endedErrors: FerrobaseError[] = []
+        connection.subscribe('notes/notes', { where: null }, { ...handlersOfSub, onError: (error) => endedErrors.push(error) })()
+        await Promise.resolve()
+        expect(seen.errors.map((error) => [error.code, error.message])).toEqual([['offline', 'The connection is closed']])
         expect(subErrors.map((error) => error.code)).toEqual(['offline'])
+        expect(keyErrors.map((error) => error.code)).toEqual(['offline'])
+        expect(endedErrors).toEqual([])
         await expect(connection.write([{ op: 'delete', collection: 'notes/notes', id: testId('n1') }])).rejects.toMatchObject({ code: 'offline', message: 'The connection is closed' })
         vi.advanceTimersByTime(60_000)
         expect(socket(0).frames().filter((frame) => frame.t === 'agg' || frame.t === 'sub')).toEqual([])
@@ -1112,7 +1126,7 @@ describe('aggregate on a fake socket', () => {
         expect(aggs(socket(1))).toEqual([])
     })
 
-    it('an unsupported_protocol error ends every aggregate with that error, and a later aggregate gets it at once', () => {
+    it('an unsupported_protocol error ends every aggregate with that error, and a later aggregate gets it at once (after the call returns)', async () => {
         const { connection, socket } = openFake()
         const { handlers, seen } = record()
         connection.aggregate('notes/notes', QUERY, handlers)
@@ -1121,6 +1135,7 @@ describe('aggregate on a fake socket', () => {
         expect(seen.errors.map((error) => error.code)).toEqual(['unsupported_protocol'])
         const later = record()
         connection.aggregate('notes/notes', QUERY, later.handlers)
+        await Promise.resolve()
         expect(later.seen.errors.map((error) => error.code)).toEqual(['unsupported_protocol'])
     })
 
