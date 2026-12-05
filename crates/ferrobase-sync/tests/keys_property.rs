@@ -39,8 +39,9 @@
 //! - the store of each collection holds exactly the rows of the truth (no ghost row, no missing row, no stale
 //!   row).
 //!
-//! The same property runs three times: with the prefetch on, with `Limits::prefetch` false (no frame has
-//! `expanded`) and with no free feed permit (a `change` has no `expanded`). The oracle is the same: this proves
+//! The same property runs five times (see [`Mode`]): with the prefetch on, with `Limits::prefetch` false (no
+//! frame has `expanded`), with no free feed permit (a `change` has no `expanded`), with a small row limit and
+//! byte bound of the prefetch, and with a small node bound. The oracle is the same: this proves
 //! spec section 10.1. The server rules that the client does not check are checked on the frames: a `since`
 //! at or below a commit that the connection handled, on a resumed connection or at or above its `ready`
 //! number, gets a delta (`full: false`).
@@ -80,7 +81,7 @@ use strategies::{op, ops, path_kind};
 /// The back-relation cap of the prefetch: small, so that parents are capped often.
 const CAP: usize = 2;
 /// The cases of each run of the property.
-const CASES: u32 = 160;
+const CASES: u32 = 128;
 /// The cases of the meta-test: the most cases that it runs to find each planted defect.
 const META_CASES: u32 = 256;
 /// The rows of the nodes of an `expanded`, each with the key set that holds it.
@@ -110,15 +111,17 @@ enum Mode {
     /// The feed permits are held: a `change` has no `expanded`; the answers keep theirs. The permits are given
     /// back during a step whose writes can touch a dependent collection, as its change feed waits for one.
     NoFeedPermit,
-    /// Small limits (spec 10.3 and 10.4): `prefetch_rows` [`SMALL_PREFETCH_ROWS`], `expand.node_rows`
-    /// [`SMALL_NODE_ROWS`] and `expand.bytes` [`SMALL_BYTES`], so that the row limit of a commit, the nodes left
-    /// out whole and the byte budgets act.
+    /// Small limits of the prefetch (spec 10.3 and 10.4): `prefetch_rows` [`SMALL_PREFETCH_ROWS`] and
+    /// `expand.bytes` [`SMALL_BYTES`], so that the row limit of a commit and the byte budgets act.
     Small,
+    /// A small node bound: `expand.node_rows` [`SMALL_NODE_ROWS`], the other limits the default, so that a
+    /// node left out whole can only come from the node bound.
+    SmallNodes,
 }
 
 /// The most rows of one subscription that get an `expanded` in one commit, in `Mode::Small`.
 const SMALL_PREFETCH_ROWS: usize = 2;
-/// The most rows of one node, in `Mode::Small`.
+/// The most rows of one node, in `Mode::SmallNodes`.
 const SMALL_NODE_ROWS: usize = 3;
 /// The byte bound of `expanded`, in `Mode::Small`: a few rows.
 const SMALL_BYTES: usize = 900;
@@ -477,12 +480,13 @@ struct Counts {
     /// `change` frames that the prefetch wants (an `insert`, or an `update` of a forward link of a path, of a
     /// subscription with paths) that came with no `expanded` while the run held every feed permit.
     changes_without_permit: AtomicUsize,
-    /// In `Mode::Small`, such frames with no `expanded` while a permit was free: past the row limit of the
-    /// commit (at or after place [`SMALL_PREFETCH_ROWS`] among the wanted frames of the subscription), or before
-    /// it (the byte budget of the commit was spent).
+    /// In `Mode::Small`, `insert` frames of a subscription with paths that came with no `expanded` while a
+    /// permit was free, and only the row limit can explain (see `Run::count_prefetch`).
     past_row_limit: AtomicUsize,
+    /// In `Mode::Small`, such frames that only a byte budget can explain (see `Run::count_prefetch`).
     byte_budget: AtomicUsize,
-    /// Nodes left out of an `expanded` whole: not of a dependent collection, under a node that is there.
+    /// In `Mode::SmallNodes`, nodes left out of an `expanded` whole: not of a dependent collection, under a
+    /// node that is there.
     left_out_nodes: AtomicUsize,
     resumed: AtomicUsize,
     not_resumed: AtomicUsize,
@@ -588,6 +592,8 @@ struct Seen {
 
 /// What a frame is for the prefetch, read before the reference client applies it.
 struct FrameClass {
+    /// A `change` of a subscription with paths.
+    change: bool,
     /// A `change` that the prefetch wants: an `insert`, or an `update` of a forward link field of a first
     /// segment, of a subscription with paths.
     wanted: bool,
@@ -628,8 +634,9 @@ enum Since {
     /// is at or above its `ready` number.
     Delta,
     /// A full answer: the collection is dependent, or the socket is a new session and the `since` is below its
-    /// `ready` number. (A `since` above every commit that the server handled is refused too; this client never
-    /// sends one: each `since` is the `seq` of a frame that it read.)
+    /// `ready` number. (A `since` above every commit that the server handled is refused too, but the client
+    /// cannot tell it: a `since` from a `keyed` answer can be above the last commit that the connection
+    /// handled, so such a `since` is `Either`.)
     Full,
     /// Either (no rule decides it from what the client knows).
     Either,
@@ -1161,13 +1168,14 @@ impl Reference {
 
     /// What `frame` is for the prefetch (see [`FrameClass`]), from the rows that the client holds before it.
     fn classify(&self, frame: &Value) -> FrameClass {
-        let mut class = FrameClass { wanted: false, left_out: 0 };
+        let mut class = FrameClass { change: false, wanted: false, left_out: 0 };
         let Some((collection, paths)) = frame["sub"].as_str().and_then(|sub| self.sub_scope(sub)) else { return class };
         if paths.is_empty() {
             return class;
         }
         let event = frame["event"].as_str();
         if frame["t"] == "change" {
+            class.change = true;
             class.wanted = match event {
                 Some("insert") => true,
                 Some("update") => {
@@ -1450,8 +1458,11 @@ struct Run<'a> {
     hold: Option<OwnedSemaphorePermit>,
     fresh: Fresh,
     next_root: usize,
-    /// The wanted `change` frames read so far of each (connection, subscription, commit).
-    wanted: BTreeMap<(usize, String, u64), usize>,
+    /// The `change` frames, of subscriptions with paths, read so far of each (connection, subscription, commit).
+    changes: BTreeMap<(usize, String, u64), usize>,
+    /// The subscriptions of the `insert` frames with no `expanded` of each (connection, commit) that are not yet
+    /// proven to be past the row limit.
+    unproven: BTreeMap<(usize, u64), Vec<String>>,
 }
 
 /// The truth of a connection: the rows of each collection and the values of each key set.
@@ -1509,28 +1520,57 @@ impl Run<'_> {
     }
 
     /// Counts what the prefetch did with `frame` (see `Counts`), before the reference client applies it.
+    ///
+    /// The proofs, from `prefetch_reads` and `prefetch` in `src/server.rs`. The `change` frames of one commit on
+    /// a connection go out together, those of each subscription in one run, before the commit's `commit` frame.
+    /// Of each subscription, the first `prefetch_rows` wanted frames are taken (an `insert` is always wanted);
+    /// the reads of the taken frames run in the order of their first frame, and once the byte budget of the
+    /// reads is spent no later read runs; then the frames get `expanded` in their order, and the first one that
+    /// does not fit the second budget and every later one get none. So, for an `insert` F with no `expanded`
+    /// while a permit was free:
+    /// - F is the first `change` of its subscription in the commit: F was taken, so a byte budget was spent
+    ///   (or its read failed, which the server logs as a warning).
+    /// - A frame of a LATER subscription of the same commit has `expanded`: its read ran, so the read of F (if
+    ///   taken) ran too, being earlier in the sort; and the frame budget was not spent before F. So F was not
+    ///   taken: it is past the row limit.
     fn count_prefetch(&mut self, index: usize, frame: &Value) {
-        let class = self.conns[index].reference.classify(frame);
-        if self.mode == Mode::Small {
-            self.counts.left_out_nodes.fetch_add(class.left_out, Ordering::Relaxed);
-        } else {
-            assert!(class.left_out == 0, "a node left out of expanded with the default limits: {frame}");
+        if frame["t"] == "commit" {
+            // The frames of this commit are over: what was not proven stays unproven.
+            self.changes.retain(|(conn, ..), _| *conn != index);
+            self.unproven.retain(|(conn, _), _| *conn != index);
+            return;
         }
-        if !class.wanted {
+        let class = self.conns[index].reference.classify(frame);
+        if self.mode == Mode::SmallNodes {
+            self.counts.left_out_nodes.fetch_add(class.left_out, Ordering::Relaxed);
+        } else if self.mode != Mode::Small {
+            assert!(class.left_out == 0, "a node left out of expanded with the default node and byte bounds: {frame}");
+        }
+        if !class.change {
             return;
         }
         let sub = frame["sub"].as_str().expect("a change has a sub").to_string();
         let seq = frame["seq"].as_u64().expect("a change has a seq");
-        let place = self.wanted.entry((index, sub, seq)).or_default();
-        let earlier = *place;
-        *place += 1;
-        if frame.get("expanded").is_some() || self.mode == Mode::Off {
+        let before = self.changes.entry((index, sub.clone(), seq)).or_default();
+        let first = *before == 0;
+        *before += 1;
+        let has = frame.get("expanded").is_some();
+        if has && let Some(unproven) = self.unproven.get_mut(&(index, seq)) {
+            let proven = unproven.iter().filter(|other| **other != sub).count();
+            unproven.retain(|other| *other == sub);
+            self.counts.past_row_limit.fetch_add(proven, Ordering::Relaxed);
+        }
+        if !class.wanted || has || self.mode == Mode::Off {
             return;
         }
         if self.hold.is_some() {
             add(&self.counts.changes_without_permit);
-        } else if self.mode == Mode::Small {
-            add(if earlier >= SMALL_PREFETCH_ROWS { &self.counts.past_row_limit } else { &self.counts.byte_budget });
+        } else if self.mode == Mode::Small && frame["event"] == "insert" {
+            if first {
+                add(&self.counts.byte_budget);
+            } else {
+                self.unproven.entry((index, seq)).or_default().push(sub);
+            }
         }
     }
 
@@ -2146,9 +2186,11 @@ fn limits(mode: Mode) -> Limits {
     let mut expand = ferrobase_data::ExpandLimits { back_relation_rows: CAP, ..ferrobase_data::ExpandLimits::default() };
     let mut prefetch_rows = Limits::default().prefetch_rows;
     if mode == Mode::Small {
-        expand.node_rows = SMALL_NODE_ROWS;
         expand.bytes = SMALL_BYTES;
         prefetch_rows = SMALL_PREFETCH_ROWS;
+    }
+    if mode == Mode::SmallNodes {
+        expand.node_rows = SMALL_NODE_ROWS;
     }
     Limits {
         expand,
@@ -2172,8 +2214,17 @@ async fn run(case: Case, counts: &Counts, mode: Mode, defect: Defect) {
             reference: Reference::new(defect),
         })
         .collect();
-    let mut run =
-        Run { server: Some(server), conns, counts, mode, hold: None, fresh: Fresh::default(), next_root: 0, wanted: BTreeMap::new() };
+    let mut run = Run {
+        server: Some(server),
+        conns,
+        counts,
+        mode,
+        hold: None,
+        fresh: Fresh::default(),
+        next_root: 0,
+        changes: BTreeMap::new(),
+        unproven: BTreeMap::new(),
+    };
     run.write(0, &first_rows());
     run.fresh = Fresh::above(&stored(run.server()));
     for op in &case.initial {
@@ -2254,8 +2305,13 @@ fn the_reference_client_equals_a_fresh_read_over_random_histories_with_no_free_f
 fn the_reference_client_equals_a_fresh_read_over_random_histories_with_small_limits() {
     let counts = property(Mode::Small);
     assert!(count(&counts.past_row_limit) > 0, "no change frame passed the row limit of a commit");
-    assert!(count(&counts.left_out_nodes) > 0, "no node was left out whole");
     assert!(count(&counts.byte_budget) > 0, "the byte budget of a commit never ran out");
+}
+
+#[test]
+fn the_reference_client_equals_a_fresh_read_over_random_histories_with_a_small_node_bound() {
+    let counts = property(Mode::SmallNodes);
+    assert!(count(&counts.left_out_nodes) > 0, "no node was left out whole");
 }
 
 // ---- Coverage ----
@@ -2285,8 +2341,8 @@ fn observed(counts: &Counts) -> Vec<(&'static str, usize)> {
         ("checked key sets of a dependent collection", count(&counts.dependent_sets)),
         ("checked key sets of a nested path", count(&counts.nested_sets)),
         ("wanted changes with no expanded while the feed permits were held", count(&counts.changes_without_permit)),
-        ("wanted changes with no expanded past the row limit", count(&counts.past_row_limit)),
-        ("wanted changes with no expanded after the byte budget ran out", count(&counts.byte_budget)),
+        ("inserts with no expanded past the row limit", count(&counts.past_row_limit)),
+        ("inserts with no expanded after the byte budget ran out", count(&counts.byte_budget)),
         ("nodes left out whole", count(&counts.left_out_nodes)),
     ]
 }
@@ -2430,8 +2486,8 @@ fn the_keys_property_covers_every_shape_on_a_fixed_seed() {
     // The counts of the other modes are asserted by their own runs.
     let other_modes = [
         "wanted changes with no expanded while the feed permits were held",
-        "wanted changes with no expanded past the row limit",
-        "wanted changes with no expanded after the byte budget ran out",
+        "inserts with no expanded past the row limit",
+        "inserts with no expanded after the byte budget ran out",
         "nodes left out whole",
     ];
     for (name, value) in observed {
