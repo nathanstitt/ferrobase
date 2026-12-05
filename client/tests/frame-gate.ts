@@ -1,6 +1,6 @@
 // A test tool in front of the real server (2b spec section 21, lesson 13): every frame of the server waits in the
 // gate until the test releases it, so that each order of frames is a deterministic test. The close of a socket waits
-// in the same queue, behind the frames of that socket. The frames of the client go to the server at once; the gate
+// in the same queue, behind the frames of that socket; the socket's `error` event reaches the client with its close. The frames of the client go to the server at once; the gate
 // records them (`sent`). It works through `connect({ webSocketFactory })`; it uses no timer.
 
 type Listener = EventListenerOrEventListenerObject
@@ -71,6 +71,13 @@ export class FrameGate {
     private readonly queue: { held: HeldFrame; socket: GatedSocket; close?: CloseEvent }[] = []
     private readonly sockets: GatedSocket[] = []
     private readonly waiters: Waiter[] = []
+    // The waits of `nextSent`: each runs after every frame that the client sends.
+    private readonly sentWaiters: Waiter[] = []
+    // The waits of `drain`: the id of the barrier `sub`, its socket, and the wait.
+    private readonly drains = new Map<string, { socket: GatedSocket; resolve: (answered: boolean) => void }>()
+    private drainCount = 0
+    // Waits that run at the next frame that the client sends and at the next close of the server.
+    private changeWaiters: (() => void)[] = []
     private readonly options: FrameGateOptions
 
     constructor(options: FrameGateOptions = {}) {
@@ -129,6 +136,70 @@ export class FrameGate {
         return this.wait(() => this.queue.find((entry) => match(entry.held.frame, entry.held.socket))?.held)
     }
 
+    /**
+     * Resolves with the first frame that the client sent from index `from` of `sent` on (also one that went already)
+     * for which `match` is true. It waits for the frame, never for a time.
+     */
+    nextSent(match: FrameMatch, from = 0): Promise<HeldFrame> {
+        const check = () => this.sent.slice(from).find((held) => match(held.frame, held.socket))
+        const found = check()
+        if (found) {
+            return Promise.resolve(found)
+        }
+        return new Promise((resolve) => {
+            this.sentWaiters.push({ check, resolve })
+        })
+    }
+
+    /**
+     * Resolves when the server has handled every frame that the client sent on its current socket so far: the gate
+     * sends a barrier `sub` (of `collection` with `where`, a filter that matches no row) on that socket, out of the
+     * client's sight, and waits for its answer. The server handles the frames of a connection in order, so the answer
+     * comes after the answers of every earlier frame, and nothing that the client sent waits in the server. The answer
+     * and the barrier's `unsub` never reach the client or the logs. Resolves with false, at once, when the socket is
+     * dropped or closed by the server (no connection holds anything), or when the server closes it during the wait.
+     */
+    async drain(collection: string, where: unknown): Promise<boolean> {
+        const socket = this.sockets.at(-1)
+        if (socket === undefined) {
+            return false
+        }
+        // The barrier goes after the client's `hello`: the client sends it when the socket opens.
+        while (!socket.dropped && !socket.serverClosed && !this.sent.some((held) => held.socket === socket.index && held.frame.t === 'hello')) {
+            await new Promise<void>((resolve) => this.changeWaiters.push(resolve))
+        }
+        if (socket.dropped || socket.serverClosed) {
+            return false
+        }
+        this.drainCount += 1
+        const id = `gate-drain-${this.drainCount}`
+        const answered = new Promise<boolean>((resolve) => this.drains.set(id, { socket, resolve }))
+        socket.sendRaw(JSON.stringify({ t: 'sub', id, collection, where }))
+        const done = await answered
+        if (done) {
+            socket.sendRaw(JSON.stringify({ t: 'unsub', id }))
+        }
+        return done
+    }
+
+    /**
+     * Resolves with the first held frame of the current socket for which `match` is true, or with null when that socket
+     * is dropped or closed by the server first (also at once).
+     */
+    async nextOnSocket(match: FrameMatch): Promise<HeldFrame | null> {
+        const socket = this.sockets.at(-1)
+        if (socket === undefined) {
+            return null
+        }
+        const closed = (async () => {
+            while (!socket.dropped && !socket.serverClosed) {
+                await new Promise<void>((resolve) => this.changeWaiters.push(resolve))
+            }
+            return null
+        })()
+        return Promise.race([this.next((frame, index) => index === socket.index && match(frame, index)), closed])
+    }
+
     /** Resolves with the last held frame when at least `count` frames wait. */
     heldAtLeast(count: number): Promise<HeldFrame> {
         return this.wait(() => (this.queue.length >= count ? this.queue.at(-1)?.held : undefined))
@@ -160,6 +231,7 @@ export class FrameGate {
             }
         }
         socket.dropped = true
+        this.changed()
         const held: HeldFrame = { socket: socket.index, frame: { t: 'close', code: 1006, reason: '' } }
         this.give(held)
         socket.dispatchCloseToClient(new CloseEvent('close', { code: 1006, reason: '', wasClean: false }))
@@ -172,15 +244,32 @@ export class FrameGate {
             const held: HeldFrame = { socket: socket.index, frame: parse(data) }
             this.sent.push(held)
             this.log.push({ direction: 'sent', held })
+            for (const waiter of [...this.sentWaiters]) {
+                const found = waiter.check()
+                if (found) {
+                    this.sentWaiters.splice(this.sentWaiters.indexOf(waiter), 1)
+                    waiter.resolve(found)
+                }
+            }
+            this.changed()
         }
     }
 
     /** Called by a socket for each frame of the server. */
     arrive(socket: GatedSocket, data: unknown): void {
+        const frame = parse(data)
+        // The answer of a barrier of `drain`: a snapshot (`sub`) or an error (`id`).
+        const drainId = frame.t === 'error' ? frame.id : frame.sub
+        const drain = typeof drainId === 'string' ? this.drains.get(drainId) : undefined
+        if (drain !== undefined && typeof drainId === 'string') {
+            this.drains.delete(drainId)
+            drain.resolve(true)
+            return
+        }
         if (socket.dropped) {
             return
         }
-        const held: HeldFrame = { socket: socket.index, frame: parse(data) }
+        const held: HeldFrame = { socket: socket.index, frame }
         if (!this.waits(socket) && this.options.pass?.(held.frame, held.socket)) {
             this.deliver(socket, held)
             return
@@ -188,17 +277,51 @@ export class FrameGate {
         this.hold({ held, socket })
     }
 
-    /** Called by a socket for its close: it reaches the client after the frames of the socket that wait. */
+    /** Called by a socket for its close: it waits in the queue as a frame, behind the frames of its socket. */
     arriveClose(socket: GatedSocket, event: CloseEvent): void {
+        // One close for each socket: a failed connect gives an error and, on some Node versions, a close after it.
+        if (socket.serverClosed) {
+            return
+        }
+        socket.serverClosed = true
+        for (const [id, drain] of [...this.drains]) {
+            if (drain.socket === socket) {
+                this.drains.delete(id)
+                drain.resolve(false)
+            }
+        }
+        this.changed()
         if (socket.dropped) {
             return
         }
         const held: HeldFrame = { socket: socket.index, frame: { t: 'close', code: event.code, reason: event.reason } }
-        if (!this.waits(socket)) {
+        // A close waits as a frame does: it goes at once only through `pass`, when no frame of its socket waits.
+        if (!this.waits(socket) && this.options.pass?.(held.frame, held.socket) === true) {
             this.deliver(socket, held, event)
             return
         }
         this.hold({ held, socket, close: event })
+    }
+
+    /**
+     * Called by a socket for its `error` event. The client gets it just before the close of the socket, when the gate
+     * gives that close: so the client learns of a broken socket only through the gate. A socket that never opened gets
+     * no close after its error on Node 22: the error stands for the close (code 1006).
+     */
+    arriveError(socket: GatedSocket, event: Event): void {
+        socket.errorEvent = event
+        if (!socket.opened) {
+            this.arriveClose(socket, new CloseEvent('close', { code: 1006, reason: '', wasClean: false }))
+        }
+    }
+
+    // Runs the waits of `drain` for a sent frame or a close.
+    private changed() {
+        const waiting = this.changeWaiters
+        this.changeWaiters = []
+        for (const resolve of waiting) {
+            resolve()
+        }
     }
 
     private waits(socket: GatedSocket): boolean {
@@ -244,9 +367,15 @@ class GatedSocket extends WebSocket {
     dropped = false
     // The client got its close.
     closedForClient = false
+    // The real socket closed (the server or the network): its close came to the gate.
+    serverClosed = false
+    // The real socket opened.
+    opened = false
+    // The `error` event of the real socket: the client gets it with the close.
+    errorEvent: Event | null = null
     private readonly gate: FrameGate
     // The client's listeners of the events that the gate holds.
-    private readonly clientListeners: { type: 'message' | 'close'; listener: Listener; once: boolean }[] = []
+    private readonly clientListeners: { type: 'message' | 'close' | 'error'; listener: Listener; once: boolean }[] = []
 
     constructor(url: string, gate: FrameGate, index: number) {
         super(url)
@@ -254,13 +383,17 @@ class GatedSocket extends WebSocket {
         this.index = index
         super.addEventListener('message', (event) => this.gate.arrive(this, event.data))
         super.addEventListener('close', (event) => this.gate.arriveClose(this, event))
+        super.addEventListener('open', () => {
+            this.opened = true
+        })
+        super.addEventListener('error', (event) => this.gate.arriveError(this, event))
     }
 
     override addEventListener(type: string, listener: Listener | null, options?: boolean | AddEventListenerOptions): void {
         if (!listener) {
             return
         }
-        if (type === 'message' || type === 'close') {
+        if (type === 'message' || type === 'close' || type === 'error') {
             this.clientListeners.push({ type, listener, once: typeof options === 'object' && options.once === true })
             return
         }
@@ -272,6 +405,11 @@ class GatedSocket extends WebSocket {
         super.send(data)
     }
 
+    /** Sends a frame of the gate itself: the gate does not record it in `sent`. */
+    sendRaw(text: string): void {
+        super.send(text)
+    }
+
     /** Gives one text frame to the client's `message` listeners. */
     dispatchToClient(text: string): void {
         this.dispatchToListeners('message', new MessageEvent('message', { data: text }))
@@ -280,10 +418,13 @@ class GatedSocket extends WebSocket {
     /** Gives the close of the socket to the client's `close` listeners. */
     dispatchCloseToClient(event: CloseEvent): void {
         this.closedForClient = true
+        if (this.errorEvent !== null) {
+            this.dispatchToListeners('error', new Event('error'))
+        }
         this.dispatchToListeners('close', new CloseEvent('close', { code: event.code, reason: event.reason, wasClean: event.wasClean }))
     }
 
-    private dispatchToListeners(type: 'message' | 'close', event: Event) {
+    private dispatchToListeners(type: 'message' | 'close' | 'error', event: Event) {
         for (const entry of this.clientListeners.filter((candidate) => candidate.type === type)) {
             if (entry.once) {
                 this.clientListeners.splice(this.clientListeners.indexOf(entry), 1)
