@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
+import { testId } from './helpers.ts'
 
 const repo = resolve(import.meta.dirname, '../..')
 const binary = join(repo, 'target/release/ferrobase')
@@ -28,7 +29,11 @@ export interface TestServer {
     url: string
     wsUrl: string
     stop(): Promise<void>
-    restart(): Promise<void>
+    /**
+     * Stops the server and starts it again on the same port and data directory. `options` replaces those of the start
+     * for this and each later restart.
+     */
+    restart(options?: ServerOptions): Promise<void>
 }
 
 interface Started {
@@ -38,13 +43,34 @@ interface Started {
 
 const START_DEADLINE_MS = 60_000
 
-// The users that the client tests act as: `owner` is a relation to `users`, so each must exist.
-// tests/rules.test.ts acts as dave (an admin), erin and frank.
-const DEV_USERS = ['alice', 'bob', 'dave:admin', 'erin', 'frank']
+// The users that the client tests act as: `owner` is a relation to `users`, so each must exist. A user id is
+// `testId(name)`. tests/rules.test.ts acts as dave (an admin), erin and frank.
+const DEV_USERS = ['alice', 'bob', 'dave', 'erin', 'frank']
+const DEV_ROLES: Readonly<Record<string, string>> = { dave: 'admin' }
 
-function launch(dataDir: string, port: number): Promise<Started> {
-    const devUsers = DEV_USERS.flatMap((user) => ['--dev-user', user])
-    const child = spawn(binary, ['serve', '--app', exampleApp(), '--data', dataDir, '--port', String(port), '--insecure-dev-auth', ...devUsers], {
+/** What a test can change in the server that it starts. */
+export interface ServerOptions {
+    /**
+     * The least time between two runs of a dirty aggregate, in ms (the hidden flag `--aggregate-interval-ms`). Left out: the
+     * server's own 250 ms. A test that waits for a live aggregate sets 0, so that it waits for a frame and not for a time.
+     */
+    aggregateIntervalMs?: number
+    /**
+     * Roles to set, by user name, in addition to dave's `admin` (`--dev-user <id>:<role>`). A user that is not named keeps
+     * the role that it has. The role is part of the session fingerprint, so a restart that changes the role of a user
+     * gives that user's next `ready` as not resumed.
+     */
+    roles?: Readonly<Record<string, string>>
+}
+
+function launch(dataDir: string, port: number, options: ServerOptions): Promise<Started> {
+    const roles: Record<string, string | undefined> = { ...DEV_ROLES, ...options.roles }
+    const devUsers = DEV_USERS.flatMap((name) => {
+        const role = roles[name]
+        return ['--dev-user', role === undefined ? testId(name) : `${testId(name)}:${role}`]
+    })
+    const interval = options.aggregateIntervalMs === undefined ? [] : ['--aggregate-interval-ms', String(options.aggregateIntervalMs)]
+    const child = spawn(binary, ['serve', '--app', exampleApp(), '--data', dataDir, '--port', String(port), '--insecure-dev-auth', ...interval, ...devUsers], {
         stdio: ['ignore', 'pipe', 'inherit'],
     })
     running.add(child)
@@ -80,9 +106,10 @@ function terminate(child: ChildProcess): Promise<void> {
     })
 }
 
-export async function startServer(): Promise<TestServer> {
+export async function startServer(options: ServerOptions = {}): Promise<TestServer> {
     const dataDir = mkdtempSync(join(tmpdir(), 'ferrobase-test-'))
-    let current = await launch(dataDir, 0)
+    let current = await launch(dataDir, 0, options)
+    let currentOptions = options
     // The same port is needed after a restart, so that the client reconnects to the same url.
     const port = current.port
     return {
@@ -92,9 +119,10 @@ export async function startServer(): Promise<TestServer> {
             await terminate(current.child)
             rmSync(dataDir, { recursive: true, force: true })
         },
-        async restart() {
+        async restart(options) {
+            currentOptions = options ?? currentOptions
             await terminate(current.child)
-            current = await launch(dataDir, port)
+            current = await launch(dataDir, port, currentOptions)
         },
     }
 }

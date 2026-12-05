@@ -3,23 +3,48 @@
 //!
 //! A server reads each package's compiled schema with [`Schema::from_compiled`], merges them, opens a
 //! [`Database`] with the merged [`Schema`], runs the migrations and checks the tables through
-//! [`Database::with_writer`] (the runner is in `ferrobase-migrate`), then queries with [`Database::query`] and writes with [`Database::write`]. Each write
+//! [`Database::with_writer`] (the runner is in `ferrobase-migrate`), then queries with [`Database::query`] (or [`Database::query_ordered`] for an ordered window, [`Database::query_delta`] for what changed after a sequence number, and [`Database::query_aggregate`] for the groups of an aggregate, [`Database::query_expanded`] for the root rows and the related rows of an expand plan, [`Database::query_keys`] and [`Database::query_keys_delta`] for the rows whose key field is one of a set of values, and [`Database::expand_rows`] for the related rows of given rows) and writes with [`Database::write`]. Each write
 //! batch that commits goes to [`Options::on_commit`] as a [`Commit`].
+pub mod aggregate;
 mod capture;
 pub mod database;
+pub mod expand;
 pub mod expr;
-mod names;
+pub mod keys;
+pub mod names;
+pub mod order;
 pub mod rule;
 mod rule_sql;
 pub mod scalar;
 pub mod schema;
+mod stamp;
+mod wire;
+mod write_key;
 
+pub use aggregate::{
+    AggregateError, AggregateFn, AggregateQuery, AggregateSnapshot, Group, MAX_AGGREGATE_BYTES, MAX_GROUP_FIELDS, MAX_GROUPS,
+    MAX_MEASURE_NAME_BYTES, MAX_MEASURES, Measure, group_bytes,
+};
 pub use database::{
-    Change, Commit, Database, HookError, Hooks, HooksFactory, MAX_DEPENDENT_ROWS, NoHooks, OldRow, Op, OpenError, Options, QueryError,
-    Snapshot, WriteError, WriterError,
+    Change, Clock, Commit, DEFAULT_TOMBSTONE_RETENTION, DEFAULT_WRITE_KEY_RETENTION, Database, DatabaseIdError, Delta, HookError, Hooks,
+    HooksFactory, MAX_DELTA_ENTRIES, MAX_SNAPSHOT_ROWS, NoHooks, OldRow, Op, OpenError, Options, QueryError, Resume, ResumeRefusal,
+    Snapshot, SystemClock, TRIM_INTERVAL, TrimReport, WriteError, WriterError, replace_database_id,
+};
+pub use expand::{
+    ExpandError, ExpandLimits, ExpandNode, ExpandPlan, ExpandedSnapshot, Link, MAX_BACK_RELATION_ROWS, MAX_EXPAND_DEPTH,
+    MAX_EXPAND_PATH_BYTES, MAX_EXPAND_PATHS, MAX_EXPANDED_BYTES, NodeRows,
 };
 pub use expr::{Expr, ExprError};
-pub use names::{CollectionName, NameError, PackageName, RowId, UserId};
+pub use keys::{KeyError, KeyField};
+#[cfg(any(test, feature = "test-support"))]
+pub use names::test_id;
+pub use names::{CollectionName, NameError, PackageName, RowId, UserId, is_ulid};
+pub use order::{
+    Direction, Extent, MAX_LIMIT, MAX_ORDER_TERMS, Nulls, OrderError, OrderTerm, OrderedSnapshot, Window, WindowEnd, compare_rows,
+    effective_filter, window_range,
+};
 pub use rule::{Exists, Operand, ROW_ALIAS, RowRule, RuleTree, UserValue};
 pub use scalar::{MAX_DATE, MAX_INT, MAX_JSON_DEPTH, NotAScalar, Row, Scalar, StoredValueError, User, Value};
 pub use schema::{Collection, Field, FieldType, FilterSql, Index, OnDelete, Rules, Schema, SchemaError};
+pub use wire::{Json, condition_from_str, read_condition, write_condition};
+pub use write_key::{WriteKey, WriteKeyError};

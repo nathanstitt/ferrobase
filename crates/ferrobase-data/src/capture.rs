@@ -3,7 +3,7 @@ use std::{
     collections::BTreeMap,
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -66,11 +66,14 @@ pub struct Capture {
     buffer: Arc<Mutex<Vec<RawChange>>>,
     /// False while `Database::with_writer` runs its closure: the hook records nothing.
     enabled: Arc<AtomicBool>,
+    /// The row changes of tables that are not bookkeeping (a name that does not start with `_`; the
+    /// core collections such as `users` count) that the hook saw while recording was off.
+    unrecorded: Arc<AtomicUsize>,
 }
 
 impl Default for Capture {
     fn default() -> Self {
-        Capture { buffer: Arc::default(), enabled: Arc::new(AtomicBool::new(true)) }
+        Capture { buffer: Arc::default(), enabled: Arc::new(AtomicBool::new(true)), unrecorded: Arc::new(AtomicUsize::new(0)) }
     }
 }
 
@@ -90,8 +93,13 @@ impl Capture {
     pub fn install(&self, conn: &Connection) {
         let buffer = self.buffer.clone();
         let enabled = self.enabled.clone();
+        let unrecorded = self.unrecorded.clone();
         conn.preupdate_hook(Some(move |_action, _db: &str, table: &str, case: &PreUpdateCase| {
-            if table.starts_with('_') || !enabled.load(Ordering::SeqCst) {
+            if table.starts_with('_') {
+                return;
+            }
+            if !enabled.load(Ordering::SeqCst) {
+                unrecorded.fetch_add(1, Ordering::SeqCst);
                 return;
             }
             let (old, new) = match case {
@@ -114,6 +122,12 @@ impl Capture {
     /// Turns recording on or off. The writer thread is the one caller, so the order is plain.
     pub fn set_enabled(&self, enabled: bool) {
         self.enabled.store(enabled, Ordering::SeqCst);
+    }
+
+    /// The number of row changes of non-bookkeeping tables that the hook saw while recording was off,
+    /// since the last call; the count starts again at 0.
+    pub fn take_unrecorded(&self) -> usize {
+        self.unrecorded.swap(0, Ordering::SeqCst)
     }
 
     /// The number of changes recorded since the last `clear` or `take`.
@@ -190,13 +204,33 @@ fn to_row(values: Vec<Stored>, names: &[String], name: &CollectionName, collecti
     Some(row)
 }
 
-/// The `id` of the row of a captured change, when its table is a collection and the `id` is UTF-8 text.
-pub fn raw_id<'a>(change: &'a RawChange, names: &[String]) -> Option<&'a str> {
+/// The `id` in a list of values, when it is UTF-8 text.
+pub fn id_in<'a>(values: &'a [Stored], names: &[String]) -> Option<&'a str> {
     let index = names.iter().position(|column| column == "id")?;
-    match change.old.as_ref().or(change.new.as_ref())?.get(index)? {
+    match values.get(index)? {
         Stored::Text(id) => std::str::from_utf8(id).ok(),
         _ => None,
     }
+}
+
+/// The `id` of the row of a captured change, when its table is a collection and the `id` is UTF-8 text.
+/// An update that changed the `id` gives the old one (see `split_moved`).
+pub fn raw_id<'a>(change: &'a RawChange, names: &[String]) -> Option<&'a str> {
+    id_in(change.old.as_ref().or(change.new.as_ref())?, names)
+}
+
+/// An update that changes the `id` (raw SQL or a trigger can do it) is the delete of the old id and the
+/// insert of the new one: no client can follow a row to another id. Any other change stays as it is.
+pub fn split_moved(change: RawChange, names: &[String]) -> Vec<RawChange> {
+    let moved = match (&change.old, &change.new) {
+        (Some(old), Some(new)) => matches!((id_in(old, names), id_in(new, names)), (Some(a), Some(b)) if a != b),
+        _ => false,
+    };
+    if !moved {
+        return vec![change];
+    }
+    let RawChange { table, old, new } = change;
+    vec![RawChange { table: table.clone(), old, new: None }, RawChange { table, old: None, new }]
 }
 
 /// The changes of one row in a commit, merged: the values before the first change and after the last.
@@ -227,16 +261,18 @@ pub fn to_changes(
     for change in raw {
         let Some(name) = tables.get(&change.table) else { continue };
         let Some(names) = columns.get(name) else { continue };
-        let id = raw_id(&change, names).map(str::to_string);
-        let key = id.clone().map(|id| (name.clone(), id));
-        if let Some(&position) = key.as_ref().and_then(|key| positions.get(key)) {
-            merged[position].new = change.new;
-            continue;
+        for change in split_moved(change, names) {
+            let id = raw_id(&change, names).map(str::to_string);
+            let key = id.clone().map(|id| (name.clone(), id));
+            if let Some(&position) = key.as_ref().and_then(|key| positions.get(key)) {
+                merged[position].new = change.new;
+                continue;
+            }
+            if let Some(key) = key {
+                positions.insert(key, merged.len());
+            }
+            merged.push(Merged { name: name.clone(), id, old: change.old, new: change.new });
         }
-        if let Some(key) = key {
-            positions.insert(key, merged.len());
-        }
-        merged.push(Merged { name: name.clone(), id, old: change.old, new: change.new });
     }
     merged
         .into_iter()
@@ -268,7 +304,7 @@ mod tests {
     use crate::names::PackageName;
 
     fn schema() -> Schema {
-        let json = r#"{"formatVersion":2,"collections":{"items":{"fields":{"name":{"type":"text","required":false},"done":{"type":"bool","required":false}},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
+        let json = r#"{"formatVersion":3,"collections":{"items":{"fields":{"name":{"type":"text","required":false},"done":{"type":"bool","required":false}},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
         Schema::from_compiled(&PackageName::parse("app").unwrap(), json).unwrap()
     }
 
@@ -276,9 +312,15 @@ mod tests {
         CollectionName::parse("app/items").unwrap()
     }
 
-    /// The values of a row of `app_items`, in the column order `id, name, done, _version`.
+    /// The values of a row of `app_items`, in the column order `id, name, done, _version`. The id is
+    /// `test_id(id)`.
     fn stored(id: &str, name: &str, done: i64, version: i64) -> Vec<Stored> {
-        vec![Stored::Text(id.into()), Stored::Text(name.as_bytes().to_vec()), Stored::Integer(done), Stored::Integer(version)]
+        vec![
+            Stored::Text(crate::test_id(id).into_bytes()),
+            Stored::Text(name.as_bytes().to_vec()),
+            Stored::Integer(done),
+            Stored::Integer(version),
+        ]
     }
 
     fn raw(old: Option<Vec<Stored>>, new: Option<Vec<Stored>>) -> RawChange {
@@ -291,9 +333,10 @@ mod tests {
         to_changes(raw, &schema, &table_names(&schema), &columns)
     }
 
+    /// A row whose id is `test_id(id)`.
     fn row(id: &str, name: &str, version: i64) -> Row {
         [
-            ("id".to_string(), Value::Text(id.into())),
+            ("id".to_string(), Value::Text(crate::test_id(id))),
             ("name".to_string(), Value::Text(name.into())),
             ("done".to_string(), Value::Bool(false)),
             ("_version".to_string(), Value::Int(version)),
@@ -347,14 +390,14 @@ mod tests {
     fn an_old_row_that_does_not_convert_keeps_its_id() {
         let bad = || stored("i1", "a", 2, 1);
         let deleted = convert(vec![raw(Some(bad()), None)]);
-        assert_eq!(deleted, vec![change(OldRow::Unreadable { id: "i1".into() }, None)]);
+        assert_eq!(deleted, vec![change(OldRow::Unreadable { id: crate::test_id("i1").into() }, None)]);
         let repaired = convert(vec![raw(Some(bad()), Some(stored("i1", "a", 0, 2)))]);
-        assert_eq!(repaired, vec![change(OldRow::Unreadable { id: "i1".into() }, Some(row("i1", "a", 2)))]);
+        assert_eq!(repaired, vec![change(OldRow::Unreadable { id: crate::test_id("i1").into() }, Some(row("i1", "a", 2)))]);
         // An insert whose row does not convert was never sent: there is nothing to send.
         assert_eq!(convert(vec![raw(None, Some(bad()))]), vec![]);
         // Text that is not UTF-8 does not convert either.
         let mut not_utf8 = stored("i1", "a", 0, 1);
         not_utf8[1] = Stored::Text(vec![0xff]);
-        assert_eq!(convert(vec![raw(Some(not_utf8), None)]), vec![change(OldRow::Unreadable { id: "i1".into() }, None)]);
+        assert_eq!(convert(vec![raw(Some(not_utf8), None)]), vec![change(OldRow::Unreadable { id: crate::test_id("i1").into() }, None)]);
     }
 }

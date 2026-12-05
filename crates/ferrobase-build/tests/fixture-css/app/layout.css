@@ -1,0 +1,9 @@
+/* The browser test (e2e/css.spec.ts) reads the computed styles of these rules. */
+@import './fonts.css';
+
+.styled-box {
+    color: rgb(1, 2, 3);
+    width: 24px;
+    height: 24px;
+    background-image: url(./bg.png);
+}

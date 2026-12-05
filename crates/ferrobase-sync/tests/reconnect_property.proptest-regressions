@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 74d973b9344faf57cb07ed6db6abee523c92f4149ad5ee96d8995cd9300b2286 # shrinks to Case { connections: [[NotesWindow { filter: None, field: 2, desc: false, nulls_last: true, limit: 1 }]], initial: [NoteInsert { note: 1, title: None, rank: None, owner: 0, private: false, secret: Some(0), project: None, origin: None }, ProjectInsert { project: 0 }, NoteInsert { note: 0, title: None, rank: None, owner: 1, private: false, secret: None, project: None, origin: None }], steps: [Write { user: 0, ops: [NoteDelete { note: 1 }] }, WriteThenCut { user: 0, ops: [NoteInsert { note: 0, title: None, rank: None, owner: 0, private: false, secret: None, project: None, origin: None }, NoteInsert { note: 0, title: None, rank: None, owner: 0, private: false, secret: None, project: None, origin: None }], conn: 0, frames: 0 }, Trim, Write { user: 0, ops: [NoteSet { note: 0, set: Title(None) }] }] }

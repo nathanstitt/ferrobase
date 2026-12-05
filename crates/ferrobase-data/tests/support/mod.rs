@@ -51,14 +51,18 @@ fn column(name: &str, field: &Field) -> String {
 }
 
 /// `CREATE TABLE` statements for every collection of the schema, as the generator will write them:
-/// `STRICT`, `id TEXT PRIMARY KEY`, the fields in name order, then `_version`.
+/// `STRICT`, `id TEXT PRIMARY KEY`, the fields in name order, then `_version` and `_seq`, and the
+/// index on `_seq`.
 pub fn ddl(schema: &Schema) -> String {
     let mut sql = String::new();
     for (name, collection) in &schema.collections {
+        let table = name.table();
         let mut columns = vec!["\"id\" TEXT PRIMARY KEY".to_string()];
         columns.extend(collection.fields.iter().filter(|(field, _)| *field != "id").map(|(field, spec)| column(field, spec)));
         columns.push("\"_version\" INTEGER NOT NULL DEFAULT 1".into());
-        sql.push_str(&format!("CREATE TABLE \"{}\" ({}) STRICT;\n", name.table(), columns.join(", ")));
+        columns.push("\"_seq\" INTEGER NOT NULL DEFAULT 0".into());
+        sql.push_str(&format!("CREATE TABLE \"{table}\" ({}) STRICT;\n", columns.join(", ")));
+        sql.push_str(&format!("CREATE INDEX \"ix_{table}:_seq\" ON \"{table}\" (\"_seq\");\n"));
     }
     sql
 }

@@ -445,3 +445,243 @@ fn a_restrict_delete_fails_with_the_trigger_code_and_a_missing_parent_with_the_f
     assert_eq!(code("INSERT INTO child VALUES ('c2', 'nobody')"), (rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY, fk.clone()));
     assert_eq!(code("UPDATE child SET parent = 'nobody'"), (rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY, fk));
 }
+
+// ---- Facts of aggregates (plan 2b-1, fact A-c): what the bundled SQLite does for the statements of section 8.3 ----
+
+/// A STRICT table of one id, one int, one real, one text and one bool column, in a temporary database file.
+fn conn_aggregates() -> (tempfile::TempDir, Connection) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let conn = Connection::open(dir.path().join("aggregates.db")).expect("open");
+    conn.execute_batch(
+        "CREATE TABLE t(
+            id INTEGER PRIMARY KEY,
+            i INTEGER,
+            r REAL,
+            s TEXT,
+            b INTEGER CHECK (b IN (0, 1)),
+            g TEXT
+        ) STRICT;",
+    )
+    .expect("table");
+    (dir, conn)
+}
+
+#[test]
+fn aggregates_a_c_int_sum_overflows_with_the_integer_overflow_message() {
+    let (_dir, conn) = conn_aggregates();
+    // 9007199254740991 * 1024 = 9223372036854774784, which fits an i64 (max 9223372036854775807): the sum of the two
+    // does not.
+    let big: i64 = 9_007_199_254_740_991 * 1024;
+    assert_eq!(big, 9_223_372_036_854_774_784);
+    conn.execute("INSERT INTO t(id, i) VALUES (1, ?1), (2, ?1)", [big]).expect("insert");
+    let error = conn.query_row("SELECT SUM(i) FROM t", [], |r| r.get::<_, i64>(0)).expect_err("overflow");
+    match &error {
+        rusqlite::Error::SqliteFailure(failure, message) => {
+            assert_eq!(failure.code, rusqlite::ErrorCode::Unknown, "{error}");
+            assert_eq!(message.as_deref(), Some("integer overflow"));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(error.to_string(), "integer overflow");
+    // One value does not overflow, and `TOTAL` and `AVG` do not raise: they sum as real.
+    assert_eq!(int(&conn, "SELECT SUM(i) FROM t WHERE id = 1"), big);
+    let total: f64 = conn.query_row("SELECT TOTAL(i) FROM t", [], |r| r.get(0)).expect("total");
+    assert!((total - 18_446_744_073_709_549_568.0).abs() < 1e4, "{total}");
+    // The statement of section 8.3 for `avg` of an int field raises the same error: the guard is on SUM.
+    let error = conn.query_row("SELECT CAST(SUM(i) AS REAL) / COUNT(i) FROM t", [], |r| r.get::<_, f64>(0)).expect_err("overflow");
+    assert_eq!(error.to_string(), "integer overflow");
+}
+
+#[test]
+fn aggregates_a_c_real_sum_against_a_plain_sum_in_id_order() {
+    let (_dir, conn) = conn_aggregates();
+    let sums = |values: &[f64]| -> (f64, f64, f64) {
+        conn.execute("DELETE FROM t", []).expect("clear");
+        for (index, value) in values.iter().enumerate() {
+            conn.execute("INSERT INTO t(id, r) VALUES (?1, ?2)", rusqlite::params![i64::try_from(index).expect("small") + 1, value])
+                .expect("insert");
+        }
+        let sqlite: f64 = conn.query_row("SELECT SUM(r) FROM t", [], |r| r.get(0)).expect("sum");
+        let avg: f64 = conn.query_row("SELECT AVG(r) FROM t", [], |r| r.get(0)).expect("avg");
+        let plain = values.iter().fold(0.0, |sum, value| sum + value);
+        (sqlite, plain, avg)
+    };
+    // Ten times 0.1: a plain sum in id order is 0.9999999999999999; SQLite compensates.
+    let tenth = [0.1; 10];
+    let (sqlite, plain, avg) = sums(&tenth);
+    assert_eq!(plain, 0.999_999_999_999_999_9);
+    assert_eq!(sqlite, 1.0);
+    assert_eq!(avg, 0.1);
+    assert_ne!(sqlite, plain, "SUM of reals is not the plain sum in id order");
+    // 1e16 + 1 - 1e16: a plain sum loses the 1; SQLite keeps it.
+    let (sqlite, plain, _) = sums(&[1e16, 1.0, -1e16]);
+    assert_eq!(plain, 0.0);
+    assert_eq!(sqlite, 1.0);
+    assert_ne!(sqlite, plain);
+}
+
+#[test]
+fn aggregates_a_c_min_and_max_of_text_with_collate_binary_are_by_bytes() {
+    let (_dir, conn) = conn_aggregates();
+    conn.execute_batch("INSERT INTO t(id, s) VALUES (1, 'B'), (2, 'a'), (3, 'é'), (4, 'z')").expect("insert");
+    // By bytes: 'B' (0x42) < 'a' (0x61) < 'z' (0x7a) < 'é' (0xc3 0xa9).
+    assert_eq!(strings(&conn, "SELECT MIN(s COLLATE BINARY) FROM t"), ["B"]);
+    assert_eq!(strings(&conn, "SELECT MAX(s COLLATE BINARY) FROM t"), ["é"]);
+    // The statement of section 8.3 writes `MAX(r."f")` with no collation: the column has none, so it is BINARY too.
+    assert_eq!(strings(&conn, "SELECT MAX(s) FROM t"), ["é"]);
+    assert_eq!(strings(&conn, "SELECT s FROM t ORDER BY s COLLATE BINARY"), ["B", "a", "z", "é"]);
+    // A column declared NOCASE changes `MIN` unless the statement says BINARY: the collation is the point of the clause.
+    conn.execute_batch("CREATE TABLE n(id INTEGER PRIMARY KEY, s TEXT COLLATE NOCASE) STRICT; INSERT INTO n VALUES (1, 'B'), (2, 'a')")
+        .expect("nocase");
+    assert_eq!(strings(&conn, "SELECT MIN(s) FROM n"), ["a"]);
+    assert_eq!(strings(&conn, "SELECT MIN(s COLLATE BINARY) FROM n"), ["B"]);
+}
+
+#[test]
+fn aggregates_a_c_min_of_a_bool_column_is_an_int_and_group_by_puts_nulls_in_one_group() {
+    let (_dir, conn) = conn_aggregates();
+    conn.execute_batch("INSERT INTO t(id, b, g) VALUES (1, 1, NULL), (2, 0, NULL), (3, 1, 'x')").expect("insert");
+    // MIN of a bool is the int 0 (false when any value is false), and MAX is the int 1.
+    assert_eq!(int(&conn, "SELECT MIN(b) FROM t"), 0);
+    assert_eq!(int(&conn, "SELECT MAX(b) FROM t"), 1);
+    let kind: String = conn.query_row("SELECT typeof(MIN(b)) FROM t", [], |r| r.get(0)).expect("typeof");
+    assert_eq!(kind, "integer");
+    assert_eq!(int(&conn, "SELECT MIN(b) FROM t WHERE id IN (1, 3)"), 1);
+    // The two null group values are one group.
+    let mut statement = conn.prepare("SELECT g, COUNT(*) FROM t GROUP BY g ORDER BY g COLLATE BINARY ASC NULLS FIRST").expect("prepare");
+    let groups: Vec<(Option<String>, i64)> =
+        statement.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).expect("query").collect::<Result<_, _>>().expect("rows");
+    assert_eq!(groups, [(None, 2), (Some("x".to_string()), 1)]);
+}
+
+#[test]
+fn aggregates_a_c_an_aggregate_with_no_group_by_on_no_rows_gives_one_row() {
+    let (_dir, conn) = conn_aggregates();
+    conn.execute_batch("INSERT INTO t(id, i, r, s, b) VALUES (1, 5, 1.5, 'a', 1)").expect("insert");
+    let row: (i64, Option<i64>, Option<f64>, Option<i64>, Option<String>) = conn
+        .query_row("SELECT COUNT(*), SUM(i), AVG(r), MIN(b), MAX(s COLLATE BINARY) FROM t WHERE 0", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .expect("one row");
+    assert_eq!(row, (0, None, None, None, None));
+    // The average of an int field of section 8.3 is null when the count is 0 (a division by zero is null in SQLite).
+    let average: Option<f64> = conn.query_row("SELECT CAST(SUM(i) AS REAL) / COUNT(i) FROM t WHERE 0", [], |r| r.get(0)).expect("average");
+    assert_eq!(average, None);
+    // With a GROUP BY the same empty set gives no row.
+    let rows: i64 = conn.query_row("SELECT COUNT(*) FROM (SELECT g, COUNT(*) FROM t WHERE 0 GROUP BY g)", [], |r| r.get(0)).expect("count");
+    assert_eq!(rows, 0);
+}
+
+/// The facts of spec section 13, A-c, were proved on this version (Task 1 of plan 2b-1).
+#[test]
+fn aggregates_a_c_run_on_sqlite_3_50_2() {
+    let (_dir, conn) = conn_aggregates();
+    let version: String = conn.query_row("SELECT sqlite_version()", [], |r| r.get(0)).expect("version");
+    assert_eq!(version, "3.50.2");
+}
+
+/// `MIN` and `MAX` keep the first of two equal values, so over `-0.0` and `0.0` the sign of the result
+/// depends on the scan order. A REAL column does not keep `-0.0`: SQLite stores a real with an integer value
+/// as an integer, and reads it back as `0.0`.
+#[test]
+fn aggregates_a_c_min_of_zeros_keeps_the_first_and_a_real_column_stores_no_negative_zero() {
+    let (_dir, conn) = conn_aggregates();
+    let first = |sql: &str| -> f64 { conn.query_row(sql, [], |r| r.get(0)).expect("query") };
+    assert!(first("SELECT MIN(x) FROM (SELECT -0.0 AS x UNION ALL SELECT 0.0)").is_sign_negative());
+    assert!(first("SELECT MIN(x) FROM (SELECT 0.0 AS x UNION ALL SELECT -0.0)").is_sign_positive());
+    conn.execute("INSERT INTO t(id, r) VALUES (1, ?1)", [-0.0_f64]).expect("insert");
+    assert!(first("SELECT r FROM t WHERE id = 1").is_sign_positive());
+    assert!(first("SELECT MIN(r) FROM t").is_sign_positive());
+}
+
+// ---- Fact X7 (plan 2b-2): the children query of a back-relation expand (spec section 6.4) ----
+
+/// Parents `p1` (3 children), `p2` (1 child) and `p3` (no child) in STRICT tables, with an index on the
+/// child field `note`. Child `c5` of `p1` is private to `bob`, so the read rule hides it from `ann`.
+fn conn_children() -> (tempfile::TempDir, Connection) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let conn = Connection::open(dir.path().join("children.db")).expect("open");
+    conn.execute_batch(
+        "CREATE TABLE notes(id TEXT PRIMARY KEY, title TEXT, \"_version\" INTEGER NOT NULL) STRICT;
+         CREATE TABLE comments(
+             id TEXT PRIMARY KEY,
+             note TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+             body TEXT,
+             owner TEXT,
+             private INTEGER NOT NULL CHECK (private IN (0, 1)),
+             \"_version\" INTEGER NOT NULL
+         ) STRICT;
+         CREATE INDEX idx_comments_note ON comments(note);
+         INSERT INTO notes VALUES ('p1', 'one', 1), ('p2', 'two', 1), ('p3', 'three', 1);
+         INSERT INTO comments VALUES
+             ('c3', 'p1', 'z', 'ann', 0, 1),
+             ('c1', 'p1', 'x', 'ann', 0, 1),
+             ('c2', 'p1', 'y', 'bob', 0, 1),
+             ('c4', 'p2', 'w', 'bob', 0, 1),
+             ('c5', 'p1', 'v', 'bob', 1, 1);",
+    )
+    .expect("tables");
+    (dir, conn)
+}
+
+/// The children query of section 6.4 for child field `note`, a read rule (`private = 0 OR owner = ?1`) and the
+/// parents `?3`, `?4`, `?5`; `?2` is the cap + 1.
+const CHILDREN_SQL: &str = "SELECT \"id\", \"note\", \"body\", \"_version\", \"__n\" FROM (
+        SELECT r.\"id\", r.\"note\", r.\"body\", r.\"_version\",
+               ROW_NUMBER() OVER (PARTITION BY r.\"note\" ORDER BY r.\"id\" COLLATE BINARY) AS \"__n\"
+        FROM \"comments\" AS r
+        WHERE (r.\"private\" = 0 OR r.\"owner\" = ?1) AND r.\"note\" IN (?3, ?4, ?5)
+    )
+    WHERE \"__n\" <= ?2
+    ORDER BY \"note\" COLLATE BINARY, \"id\" COLLATE BINARY";
+
+fn children(conn: &Connection, user: &str, cap: i64) -> Vec<(String, String, i64)> {
+    let mut statement = conn.prepare(CHILDREN_SQL).expect("prepare");
+    statement
+        .query_map(rusqlite::params![user, cap + 1, "p1", "p2", "p3"], |r| Ok((r.get(0)?, r.get(1)?, r.get(4)?)))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("rows")
+}
+
+#[test]
+fn expand_x7_children_query_caps_each_parent_and_marks_a_capped_parent() {
+    let (_dir, conn) = conn_children();
+    let row = |id: &str, note: &str, n: i64| (id.to_string(), note.to_string(), n);
+    // Cap 2: `p1` has 3 readable children for ann (c1, c2, c3; c5 is hidden), so its first 2 by id come with
+    // `__n` 1 and 2, and a row with `__n = 3` marks it capped. `p2` has 1 child; `p3` has none and gives no row.
+    assert_eq!(children(&conn, "ann", 2), vec![row("c1", "p1", 1), row("c2", "p1", 2), row("c3", "p1", 3), row("c4", "p2", 1)]);
+    // For bob, c5 passes the rule: p1 has 4 children; still 2 + the marker.
+    assert_eq!(children(&conn, "bob", 2), vec![row("c1", "p1", 1), row("c2", "p1", 2), row("c3", "p1", 3), row("c4", "p2", 1)]);
+    // Cap 3: p1 has exactly 3 for ann, so no row has `__n = 4`: p1 is complete.
+    assert_eq!(children(&conn, "ann", 3), vec![row("c1", "p1", 1), row("c2", "p1", 2), row("c3", "p1", 3), row("c4", "p2", 1)]);
+    // Cap 3 for bob: c5 is the 4th child, so `__n = 4` marks p1 capped.
+    assert_eq!(
+        children(&conn, "bob", 3),
+        vec![row("c1", "p1", 1), row("c2", "p1", 2), row("c3", "p1", 3), row("c5", "p1", 4), row("c4", "p2", 1)]
+    );
+}
+
+#[test]
+fn expand_x7_children_query_plan_uses_the_index_on_the_child_field() {
+    let (_dir, conn) = conn_children();
+    let plan = |conn: &Connection| -> Vec<String> {
+        let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {CHILDREN_SQL}")).expect("prepare");
+        statement
+            .query_map(rusqlite::params!["ann", 3, "p1", "p2", "p3"], |r| r.get::<_, String>(3))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("rows")
+    };
+    // The window's partitions come from a search of the index on the child field (one search for each value
+    // of the `IN`), never from a scan of the child table. The rest of the plan's text (the co-routines and the
+    // temporary B-trees of the sorts) is SQLite's to choose and is not part of the fact.
+    let with = plan(&conn);
+    assert!(with.iter().any(|line| line.starts_with("SEARCH r USING INDEX") && line.ends_with("(note=?)")), "{with:?}");
+    assert!(!with.iter().any(|line| line == "SCAN r" || line.starts_with("SCAN r ")), "{with:?}");
+    // With no index on the child field, the query reads the whole child table.
+    conn.execute_batch("DROP INDEX idx_comments_note;").expect("drop index");
+    let without = plan(&conn);
+    assert!(without.contains(&"SCAN r".to_string()), "{without:?}");
+    assert!(!without.iter().any(|line| line.contains("USING INDEX")), "{without:?}");
+}

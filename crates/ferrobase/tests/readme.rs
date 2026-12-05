@@ -1,11 +1,14 @@
 //! The quick start of README.md must work: its `serve` command line runs, with this test's port and
-//! data directory, and a `hello` as `alice` gets `ready`.
+//! data directory, its `--dev-user` ids are the fixed users of the example, and a `hello` as the first
+//! of them gets `ready`. Each JSON condition of the part "Filters and rules as JSON" must be read by the
+//! server, so the README cannot show a form that the server refuses.
 use std::{
     io::{BufRead, BufReader},
     path::Path,
     process::{Child, Command, Stdio},
 };
 
+use ferrobase_data::{CollectionName, PackageName, Schema, condition_from_str};
 use ferrobase_sync::test_support::Client;
 use serde_json::json;
 
@@ -55,8 +58,14 @@ fn with_test_data_and_port(args: &[String], data: &Path) -> Vec<String> {
     out
 }
 
+/// The ids of the fixed users of the example, in the order of `example/lib/users.ts`.
+fn example_user_ids() -> Vec<String> {
+    let users = std::fs::read_to_string(Path::new(ROOT).join("example/lib/users.ts")).unwrap();
+    users.split("id: '").skip(1).map(|rest| rest.split('\'').next().unwrap().to_string()).collect()
+}
+
 #[tokio::test]
-async fn the_quick_start_serve_line_of_the_readme_lets_alice_connect() {
+async fn the_quick_start_serve_line_of_the_readme_lets_its_first_dev_user_connect() {
     let args = quick_start_serve_args();
     assert!(args.iter().any(|a| a == "--data") && args.iter().any(|a| a == "--port"), "{args:?}");
     let data = tempfile::tempdir().unwrap();
@@ -68,8 +77,101 @@ async fn the_quick_start_serve_line_of_the_readme_lets_alice_connect() {
     BufReader::new(server.0.stdout.take().unwrap()).read_line(&mut line).unwrap();
     let ready: serde_json::Value = serde_json::from_str(&line).unwrap_or_else(|_| panic!("no ready line for {args:?}: {line:?}"));
     let port: u16 = ready["url"].as_str().unwrap().rsplit(':').next().unwrap().parse().unwrap();
-    let mut alice = Client::connect_raw(port).await;
-    alice.send(json!({"t": "hello", "userId": "alice"})).await;
-    let answer = alice.next().await;
+    // The users of the `--dev-user` arguments of the quick start, without their roles.
+    let users: Vec<String> =
+        args.windows(2).filter(|pair| pair[0] == "--dev-user").map(|pair| pair[1].split(':').next().unwrap().to_string()).collect();
+    assert_eq!(users, example_user_ids(), "the quick start creates the fixed users of the example");
+    let mut client = Client::connect_raw(port).await;
+    client.send(json!({"t": "hello", "protocol": 4, "userId": users[0]})).await;
+    let answer = client.next().await;
     assert_eq!(answer["t"], "ready", "{answer}");
+}
+
+/// The heading of the README part with the JSON conditions.
+const JSON_PART: &str = "\n## Filters and rules as JSON\n";
+
+/// The languages of a fenced block in the README part "Filters and rules as JSON" that is not a JSON example.
+/// A block of another language, or with no language, fails the test: its conditions would not be checked.
+const OTHER_LANGUAGES: &[&str] = &["ts"];
+
+/// The number of JSON conditions in the README part "Filters and rules as JSON". A changed count is a changed
+/// README: update it here on purpose.
+const JSON_CONDITION_COUNT: usize = 9;
+
+/// Each line of each fenced `json` block of the README part "Filters and rules as JSON": one condition a line.
+/// Panics at a fenced block whose language is not `json` and not in `OTHER_LANGUAGES`, and at a block that does not end.
+fn json_conditions() -> Vec<String> {
+    let readme = std::fs::read_to_string(Path::new(ROOT).join("README.md")).unwrap();
+    let (_, part) = readme.split_once(JSON_PART).unwrap_or_else(|| panic!("README.md has no part {JSON_PART:?}"));
+    let part = part.split("\n## ").next().unwrap();
+    let mut conditions = Vec::new();
+    let mut lines = part.lines();
+    while let Some(line) = lines.next() {
+        let Some(language) = line.trim_start().strip_prefix("```") else { continue };
+        let language = language.trim();
+        let is_json = language == "json";
+        assert!(
+            is_json || OTHER_LANGUAGES.contains(&language),
+            "a fenced block of the language {language:?} in the README part {JSON_PART:?}: write a condition as `json`, or add the language to OTHER_LANGUAGES"
+        );
+        let mut ended = false;
+        for line in lines.by_ref() {
+            if line.trim_start().starts_with("```") {
+                ended = true;
+                break;
+            }
+            if is_json && !line.trim().is_empty() {
+                conditions.push(line.to_string());
+            }
+        }
+        assert!(ended, "a fenced block of the language {language:?} in the README part {JSON_PART:?} does not end");
+    }
+    conditions
+}
+
+/// A compiled schema of the package `notes` whose collection `tasks` has `read` as its read rule, with every
+/// field that the examples name, and a collection `members` for `_exists`.
+fn schema_with_read_rule(read: &str) -> String {
+    let text = |name: &str| format!(r#""{name}":{{"type":"text","required":false}}"#);
+    let int = |name: &str| format!(r#""{name}":{{"type":"int","required":false}}"#);
+    let task_fields = [
+        text("owner"),
+        text("author"),
+        text("project"),
+        text("state"),
+        text("title"),
+        r#""private":{"type":"bool","required":false}"#.to_string(),
+        int("due"),
+        int("starts"),
+        int("ends"),
+    ]
+    .join(",");
+    let member_fields = [text("project"), text("user"), text("role")].join(",");
+    let rules = |read: &str| format!(r#"{{"read":{read},"create":null,"update":null,"delete":null}}"#);
+    format!(
+        r#"{{"formatVersion":3,"collections":{{"members":{{"fields":{{{member_fields}}},"indexes":[],"rules":{}}},"tasks":{{"fields":{{{task_fields}}},"indexes":[],"rules":{}}}}}}}"#,
+        rules("null"),
+        rules(read)
+    )
+}
+
+#[test]
+fn each_json_condition_of_the_readme_is_read_by_the_server() {
+    let conditions = json_conditions();
+    assert_eq!(conditions.len(), JSON_CONDITION_COUNT, "the part shows the examples of the grammar: {conditions:?}");
+    let package = PackageName::parse("notes").unwrap();
+    for condition in &conditions {
+        // As a row rule: read, then checked against the fields of the collection.
+        let schema = Schema::from_compiled(&package, &schema_with_read_rule(condition))
+            .unwrap_or_else(|error| panic!("the rule {condition} is refused: {error}"));
+        if condition.contains("\"_exists\"") {
+            continue;
+        }
+        // As a filter or a field rule: no `_exists`; a filter also has no `_user`.
+        let expr = condition_from_str(condition).unwrap_or_else(|error| panic!("the condition {condition} is refused: {error}"));
+        if !condition.contains("\"_user\"") {
+            let tasks = &schema.collections[&CollectionName::parse("notes/tasks").unwrap()];
+            expr.check(&tasks.fields, false).unwrap_or_else(|error| panic!("the filter {condition} is refused: {error}"));
+        }
+    }
 }

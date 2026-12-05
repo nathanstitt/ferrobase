@@ -416,7 +416,7 @@ pub async fn check(app: &Path, package: Option<&str>, json: bool) -> anyhow::Res
 }
 
 /// The database file of a data directory.
-fn database_file(data: &Path) -> anyhow::Result<PathBuf> {
+pub(crate) fn database_file(data: &Path) -> anyhow::Result<PathBuf> {
     let file = data.join("db").join("data.sqlite");
     if !file.is_file() {
         bail!("there is no database at {}: no server has run on the data directory {}", file.display(), data.display());

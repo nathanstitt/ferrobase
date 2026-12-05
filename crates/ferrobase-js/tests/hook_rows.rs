@@ -7,21 +7,21 @@ mod data_support;
 
 use std::time::Duration;
 
-use ferrobase_data::{CollectionName, Database, MAX_INT, Op, Options, PackageName, Row, Schema, User, Value};
+use ferrobase_data::{CollectionName, Database, MAX_INT, Op, Options, PackageName, Row, Schema, User, Value, test_id};
 use ferrobase_js::HookRuntime;
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 2,
+    "formatVersion": 3,
     "collections": {
         "hooked": {
             "fields": { "n": { "type": "int", "required": false }, "data": { "type": "json", "required": false } },
             "indexes": [],
-            "rules": { "read": { "and": [] }, "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] } }
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
         },
         "plain": {
             "fields": { "n": { "type": "int", "required": false }, "data": { "type": "json", "required": false } },
             "indexes": [],
-            "rules": { "read": { "and": [] }, "create": { "and": [] }, "update": { "and": [] }, "delete": { "and": [] } }
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
         }
     }
 }"#;
@@ -35,22 +35,23 @@ fn schema() -> Schema {
 
 fn open(dir: &std::path::Path) -> Database {
     let hooks = Box::new(|| Box::new(HookRuntime::new(BUNDLE, Duration::from_millis(500)).unwrap()) as Box<dyn ferrobase_data::Hooks>);
-    let db = Database::open(&dir.join("data"), schema(), Options { hooks, on_commit: Box::new(|_| {}) }).unwrap();
+    let db = Database::open(&dir.join("data"), schema(), Options { hooks, on_commit: Box::new(|_| {}), ..Options::default() }).unwrap();
     let sql = data_support::ddl(&schema());
     db.with_writer(move |conn| conn.execute_batch(&sql)).unwrap().unwrap();
     db
 }
 
 fn alice() -> User {
-    User { id: "alice".into(), role: "member".into() }
+    User { id: test_id("alice").into(), role: "member".into() }
 }
 
 fn collection(short: &str) -> CollectionName {
     CollectionName::parse(&format!("app/{short}")).unwrap()
 }
 
+/// A row with the test id of the name `id`.
 fn row(id: &str, field: &str, value: Value) -> Row {
-    [("id".to_string(), Value::Text(id.into())), (field.to_string(), value)].into()
+    [("id".to_string(), Value::Text(test_id(id))), (field.to_string(), value)].into()
 }
 
 /// Inserts `value` into `field` of a row with an empty `field` and then updates it to `value`, in
@@ -62,12 +63,12 @@ fn through_both(db: &Database, field: &str, value: &Value) -> (Value, Value) {
         db.write(&alice(), vec![Op::Insert { collection: name.clone(), row: row("r1", field, value.clone()) }]).unwrap();
         db.write(
             &alice(),
-            vec![Op::Update { collection: name.clone(), id: "r1".into(), set: [(field.to_string(), value.clone())].into() }],
+            vec![Op::Update { collection: name.clone(), id: test_id("r1").into(), set: [(field.to_string(), value.clone())].into() }],
         )
         .unwrap();
         let rows = db.query(&alice(), &name, None).unwrap().rows;
         stored.push(rows[0][field].clone());
-        db.write(&alice(), vec![Op::Delete { collection: name, id: "r1".into() }]).unwrap();
+        db.write(&alice(), vec![Op::Delete { collection: name, id: test_id("r1").into() }]).unwrap();
     }
     (stored.remove(0), stored.remove(0))
 }

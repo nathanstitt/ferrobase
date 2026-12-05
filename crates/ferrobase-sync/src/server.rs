@@ -1,62 +1,247 @@
 //! The WebSocket server: one task for each connection, a hub that fans each commit out to them.
 //!
 //! A connection task handles one thing at a time, in arrival order: a client message or a commit
-//! from its channel. A commit that arrives while a `sub` waits for its snapshot stays in the
-//! channel; after the snapshot it is handled, and the sequence number of the snapshot drops what
-//! the snapshot has already read.
+//! from its channel. While a `sub`, an `agg` or the `add` of a `keys` waits for its permit and its query (one
+//! pending slot), the task keeps reading: it answers a `ping` at once, and queues the other client frames and
+//! the commits. After the answer it handles the queued commits one at a time (the sequence number of the
+//! answer drops what it has already read), then the queued frames. A commit that waits for a permit of the
+//! change feed (`CommitWait`) makes the task busy in the same way.
 //!
 //! A subscription to a dependent collection (a read rule with `exists`) is not decided in memory: after
 //! a commit that can change it, the connection task queries its rows again and sends the difference from
-//! what it sent before. The query can read a state after the commit that it handles; the subscription's
+//! what it sent before. The queries of one commit run one after the other on one permit of the change feed.
+//! The query can read a state after the commit that it handles; the subscription's
 //! `synced_seq` then skips the commits that the query has read already (see `Subscription::synced_seq`).
+//!
+//! A subscription with `expand` keeps no related rows (spec 2b, section 10): its answers (`snapshot`,
+//! `delta`, `keyed`) read them with their rows, and after a commit its `insert` frames, and its `update`
+//! frames that changed a forward link field, get them from the reads of the prefetch (`prefetch`, spec 2b
+//! section 10.3): one read for each set of changed link fields and one for the inserts, in frame order, with
+//! one byte budget for the reads and one for the frames of the commit. The prefetch takes a free permit of the
+//! feed queries or none: with no free permit the frames go out without `expanded`.
+//!
+//! A key subscription (a `sub` with `keys`) is a subscription whose filter is "the key field is one of the
+//! values of its set" (module `keys`). It follows each commit as any subscription does, with one lookup in its
+//! set for each changed row. A `keys` frame changes the set: its `remove` at once, its `add` through the one
+//! pending query slot, as a `sub`; the answer is a `keyed`.
+//!
+//! A live aggregate is not queried in a commit's step either: a commit that can change it only marks it
+//! dirty. The task loop waits on a timer for the earliest dirty aggregate whose interval has passed since
+//! its last query (`Limits::aggregate_interval`); when the timer fires and no re-run of the connection is in
+//! flight, the re-run of that aggregate starts as a future of the loop of its own (`Connection::start_rerun`):
+//! commits and client frames are handled as they come meanwhile, as if no re-run ran. Its answer is an
+//! `aggChange` when the groups changed, sent between two turns of the loop.
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     sync::{
         Arc, Mutex, MutexGuard, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 
 use axum::{
     Router,
-    extract::{
-        State,
-        ws::{Message, WebSocket, WebSocketUpgrade},
-    },
-    http::{HeaderMap, StatusCode, header},
+    body::Body,
+    extract::{Request, State},
+    http::{HeaderMap, Method, StatusCode, header},
     response::{IntoResponse, Response},
     routing::get,
 };
-use ferrobase_data::{CollectionName, Commit, Database, Expr, MAX_DEPENDENT_ROWS, Op, QueryError, RowId, Snapshot, User, UserId, Value};
+use ferrobase_data::{
+    AggregateQuery, AggregateSnapshot, CollectionName, Commit, Database, Delta, ExpandLimits, ExpandPlan, Expr, Extent, Json, KeyField,
+    MAX_SNAPSHOT_ROWS, NodeRows, Op, OrderTerm, QueryError, Resume, Row, RowId, Snapshot, User, UserId, Value, Window, WindowEnd, WriteKey,
+    effective_filter, is_ulid, read_condition,
+};
+use futures_util::{SinkExt, StreamExt};
+use hyper_util::rt::TokioIo;
+use sha2::{Digest, Sha256};
+use tokio::io::AsyncReadExt;
 use tokio::sync::{
-    Semaphore,
+    Notify, OwnedSemaphorePermit, Semaphore,
     mpsc::{self, error::TrySendError},
     oneshot,
+};
+use tokio_tungstenite::{
+    WebSocketStream,
+    tungstenite::{
+        Message,
+        handshake::derive_accept_key,
+        protocol::{CloseFrame, Role, WebSocketConfig, frame::coding::CloseCode},
+    },
 };
 use tracing::{Instrument, Span, field::Empty};
 
 use crate::{
-    matching::{changed_ids, diff, event_for, fingerprint, id_of},
-    protocol::{ClientMessage, ErrorBody, Event, ServerMessage, collection_name, parse_failure},
+    aggregates::{LiveAggregate, Rerun, rerun_result},
+    expand::{changed_links, expanded, split},
+    keys::{FIELD_NAME_MESSAGE, KeySet, Refused, SetLimits, check_lists, field_name_ok, parse_values},
+    limits::{AllowedOrigin, HubConfig, Limits, TokenBucket},
+    matching::{change_id, changed_ids, diff, event_for, event_with, fingerprint, id_of},
+    protocol::{
+        ClientMessage, ErrorBody, Event, HelloProtocol, KeySpec, Limit, MAX_ID_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION,
+        ServerMessage, Supported, UntilValue, WireLimits, collection_name, hello_protocol, parse_failure, rate_limited,
+    },
 };
+
+/// The close code that follows the `unsupported_protocol` error: the `hello`'s protocol version is
+/// outside the range that the server serves. A client does not reconnect after it.
+pub const CLOSE_UNSUPPORTED_PROTOCOL: u16 = 4001;
+
+/// The close code of a frame that is larger than the limit: "message too big".
+pub const CLOSE_FRAME_TOO_LARGE: u16 = 1009;
+
+/// The close code of a connection that the server cannot take now: "try again later". Its reason is
+/// `too_many_connections` (the user holds the most connections) or `fell_behind` (the hub dropped the
+/// connection, because it did not take its commits). A client reconnects with its back-off.
+pub const CLOSE_TRY_AGAIN: u16 = 1013;
+
+/// The close code of a connection that sent no frame for the idle time, or no valid `hello` in the
+/// pre-hello time. A client reconnects.
+pub const CLOSE_IDLE: u16 = 4000;
+
+/// The close code after an `unknown_user` error: the server does not know the user of the `hello`; also
+/// after the `invalid_message` error of a `hello` whose user id is no ULID. A client stops: it does not
+/// reconnect.
+pub const CLOSE_UNKNOWN_USER: u16 = 4002;
+
+/// The text that starts the input of the session fingerprint; a change of the fingerprint's input is a new tag.
+const SESSION_TAG: &[u8] = b"ferrobase-session-1";
+
+/// The session fingerprint of `ready`: the first 16 bytes, as 32 lower-case hex characters, of SHA-256 over
+/// the bytes of `"ferrobase-session-1"`, the database id (8 bytes, big endian), then the schema version, the
+/// user id and the user's role, each as its length in bytes (8 bytes, big endian) and then its UTF-8 bytes.
+/// The lengths keep the fields apart: no split of the same bytes between two fields gives the same input.
+///
+/// Two connections get the same fingerprint when the database, the schema version, the user id and the
+/// role are the same. It is a hash: it holds no input in clear.
+#[must_use]
+pub fn session_fingerprint(database_id: u64, schema_version: &str, user: &User) -> String {
+    let mut hash = Sha256::new();
+    hash.update(SESSION_TAG);
+    hash.update(database_id.to_be_bytes());
+    for field in [schema_version, user.id.as_str(), user.role.as_str()] {
+        // A usize fits in a u64 on every target that Rust supports.
+        hash.update(u64::try_from(field.len()).unwrap_or(u64::MAX).to_be_bytes());
+        hash.update(field.as_bytes());
+    }
+    hash.finalize().iter().take(16).fold(String::with_capacity(32), |mut text, byte| {
+        text.push_str(&format!("{byte:02x}"));
+        text
+    })
+}
 
 /// The most commits that one connection's channel holds. A connection whose task falls this far
 /// behind is dropped, because the writer thread must never wait for a client.
 pub const COMMIT_BUFFER: usize = 1024;
 
-/// The most live subscriptions that one connection holds. A `sub` beyond it gets an `error` frame with
-/// its id and the code `too_many_subscriptions`; an `unsub` frees a slot. Each subscription to a
-/// dependent collection costs a query after each commit that can change it, so the limit bounds the
-/// work that one connection can ask of the server.
+/// The most live subscriptions that one connection holds, aggregates included: an aggregate counts as one.
+/// A `sub` or an `agg` beyond it gets an `error` frame with its id and the code `too_many_subscriptions`;
+/// an `unsub` frees a slot. Each subscription to a dependent collection costs a query after each commit
+/// that can change it, and each aggregate at most one query in each `Limits::aggregate_interval`, so the
+/// limit bounds the work that one connection can ask of the server.
 pub const MAX_SUBSCRIPTIONS: usize = 100;
 
-/// The most change-feed queries (the queries of dependent subscriptions after a commit) that run at
-/// once, over all connections of a hub. They take a permit before their blocking task; writes, `hello`
-/// and the snapshot of a `sub` do not, so a flood of feed queries cannot make them wait for a thread.
+/// The most live aggregates that one connection holds. An `agg` beyond it gets an `error` frame with its id
+/// and the code `too_many_aggregates`; an `unsub` frees a place. Each aggregate also counts against
+/// `MAX_SUBSCRIPTIONS`. An aggregate holds at most `ferrobase_data::MAX_GROUPS` groups, so a connection
+/// holds at most `MAX_AGGREGATES` times that many.
+pub const MAX_AGGREGATES: usize = 16;
+
+/// The most snapshot rows that the live subscriptions of one connection hold in total. Each
+/// subscription counts the rows of its snapshot when the snapshot is sent, or the rows of its delta when
+/// the delta is sent (the server does not know which rows the client held before), also rows that another
+/// subscription of the connection holds too; rows that enter a subscription later are not counted (the
+/// server keeps no state for them). The rows of an `expanded` do not count: the server keeps nothing of
+/// them. A key subscription counts the rows of each of its answers, and a `keys` remove frees the rows of
+/// the removed values. A `sub` whose snapshot or delta would take the connection past it gets
+/// `too_many_rows` and nothing is kept; a `sub` on a connection that holds the limit already gets it
+/// before any query runs. An `unsub`, or a subscription that ends, frees its count.
+pub const MAX_CONNECTION_ROWS: usize = 100_000;
+
+/// The most change-feed queries (the queries of dependent subscriptions after a commit) that run at once,
+/// over all connections of a hub. They take a permit before their blocking task; writes, `hello`, the
+/// snapshot of a `sub` or an `agg` and the re-runs of live aggregates do not (a re-run takes one of
+/// `AGGREGATE_QUERY_PERMITS`), so a flood of other queries cannot make a feed query wait, and a flood of feed
+/// queries cannot make the others wait for a thread. A commit that waits for a permit keeps its connection
+/// reading (`CommitWait`); its later commits and the client's frames wait behind it, so these permits must
+/// never wait behind a long scan.
 /// Four is the number of readers that the database opens at start: SQLite runs that many WAL reads side
 /// by side, and the threads that are left serve the writes and the other connections. A connection that
 /// waits for a permit is slower; its commits wait in its channel, which `COMMIT_BUFFER` bounds.
 pub const FEED_QUERY_PERMITS: usize = 4;
+
+/// The most re-runs of live aggregates (spec section 8.5) whose queries run at once, over all connections of a
+/// hub. A re-run takes one of these permits, and no other: an aggregate scans every row of its collection
+/// that its user may read, so a re-run can take long, and the feed queries of dependent subscriptions (which
+/// `FEED_QUERY_PERMITS` bounds, and which a connection waits for in its commit's step) must never wait behind
+/// re-runs. The first answer of an `agg` takes a permit of `SUB_QUERY_PERMITS`, as a `sub` does. Four, as
+/// `FEED_QUERY_PERMITS`: with both kinds busy, eight reads run beside the writer.
+pub const AGGREGATE_QUERY_PERMITS: usize = 4;
+
+/// The own queue of a busy connection (a pending query of a `sub`, an `agg` or a `keys`, or a `commit_wait`)
+/// holds at most this many times `COMMIT_BUFFER` commits (see `Connection::queued`); one more closes it with
+/// `fell_behind`.
+const QUEUE_FACTOR: usize = 8;
+
+/// The most queries of `sub` (a snapshot, an ordered window or a delta) and of `agg` (an aggregate) that run
+/// at once, over all connections of a hub. A `sub` or an `agg` takes a permit before its query and gives it
+/// back after; a query that
+/// finds none waits, in the order of arrival (a tokio semaphore is fair). Without this bound, the clients
+/// of a restarted server that reconnect in the same instant would each open a read transaction, and these
+/// also hold back the checkpoints of the WAL. The permits are not those of `FEED_QUERY_PERMITS`: a feed query
+/// and a `sub` do not wait for each other. While a `sub` of a connection waits, its task keeps reading: it
+/// answers `ping` at once, and queues the other client frames and its commits (at most `QUEUE_FACTOR` times
+/// `COMMIT_BUFFER` commits), so that a wait that the server makes neither closes it as a slow client nor
+/// looks like a dead socket to the client.
+pub const SUB_QUERY_PERMITS: usize = 8;
+
+/// The open sockets of a hub, in all and for each user.
+#[derive(Default)]
+struct Slots {
+    sockets: AtomicUsize,
+    /// The connections that each user holds (only users with at least one).
+    users: Mutex<HashMap<UserId, usize>>,
+}
+
+impl Slots {
+    fn users(&self) -> MutexGuard<'_, HashMap<UserId, usize>> {
+        // The map has no invariant that a panic can break half way.
+        self.users.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// One place of the total limit. It is taken at the upgrade and held by the connection's task: it is
+/// given back when the task ends, on every way out (a return, an error, a panic or a dropped future).
+#[must_use = "dropping the slot gives the place back"]
+struct SocketSlot {
+    slots: Arc<Slots>,
+}
+
+impl Drop for SocketSlot {
+    fn drop(&mut self) {
+        self.slots.sockets.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// One place of a user's limit. It is taken at a successful `hello`, kept in the connection's session,
+/// and given back on every way out of the connection's task, as a [`SocketSlot`] is.
+#[must_use = "dropping the slot gives the place back"]
+struct UserSlot {
+    slots: Arc<Slots>,
+    user: UserId,
+}
+
+impl Drop for UserSlot {
+    fn drop(&mut self) {
+        let mut users = self.slots.users();
+        if let Some(count) = users.get_mut(&self.user) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                users.remove(&self.user);
+            }
+        }
+    }
+}
 
 /// What the hub keeps for one connection.
 struct Feed {
@@ -83,23 +268,132 @@ fn locked(connections: &Connections) -> MutexGuard<'_, HashMap<u64, Feed>> {
 /// that has sent `hello`.
 pub struct Hub {
     connections: Connections,
-    commit_buffer: usize,
+    pub(crate) limits: Limits,
+    allowed_origins: Vec<AllowedOrigin>,
+    write_key_retention: std::time::Duration,
     next_id: AtomicU64,
-    database: OnceLock<Arc<Database>>,
-    counters: Arc<Counters>,
+    pub(crate) database: OnceLock<Arc<Database>>,
+    /// The schema version of the attached database; set with `database`.
+    schema_version: OnceLock<String>,
+    pub(crate) counters: Arc<Counters>,
+    slots: Arc<Slots>,
     /// The permits of the change-feed queries: `FEED_QUERY_PERMITS`, or the count given to `with_limits`.
     feed_permits: Arc<Semaphore>,
+    /// The permits of the queries of `sub`: `SUB_QUERY_PERMITS`, or the count given to `with_sub_queries`.
+    sub_permits: Arc<Semaphore>,
+    /// The permits of the re-runs of live aggregates: `AGGREGATE_QUERY_PERMITS`, or `Limits::aggregate_queries`.
+    pub(crate) aggregate_permits: Arc<Semaphore>,
+}
+
+/// How many queries of `sub` wait for a permit, run now, and ran at once at most, for tests and diagnostics.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SubQueries {
+    /// The `sub` frames that wait for a permit.
+    pub waiting: usize,
+    /// The queries that run now.
+    pub running: usize,
+    /// The most queries that ever ran at once.
+    pub peak: usize,
+    /// The commits that connections hold in their own queues while their `sub` waits for a permit or for its query.
+    pub queued_commits: usize,
+    /// The most frames that one send of a connection carried.
+    pub peak_frames_per_send: usize,
+}
+
+/// Counts one thing up for as long as it lives, on every way out (also a dropped future or a panic).
+struct Tally {
+    counters: Arc<Counters>,
+    count: fn(&Counters) -> &AtomicUsize,
+}
+
+impl Tally {
+    fn new(counters: &Arc<Counters>, count: fn(&Counters) -> &AtomicUsize) -> Tally {
+        count(counters).fetch_add(1, Ordering::Relaxed);
+        Tally { counters: counters.clone(), count }
+    }
+}
+
+impl Drop for Tally {
+    fn drop(&mut self) {
+        (self.count)(&self.counters).fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// The counters behind `FeedCounts`.
 #[derive(Default)]
-struct Counters {
+pub(crate) struct Counters {
     skipped_commits: AtomicU64,
     ahead_reads: AtomicU64,
     partly_ahead_reads: AtomicU64,
     /// The highest commit number that `on_commit` has seen.
     latest_commit: AtomicU64,
+    /// The reads of the prefetch of `change` frames (`FeedCounts::prefetch_queries`).
+    prefetch_queries: AtomicU64,
+    /// The commits that wait for a feed permit (`FeedCounts::waiting`).
+    feed_waiting: AtomicUsize,
+    sub_waiting: AtomicUsize,
+    sub_running: AtomicUsize,
+    sub_peak: AtomicUsize,
+    rerun_waiting: AtomicUsize,
+    rerun_running: AtomicUsize,
+    rerun_peak: AtomicUsize,
+    queued_commits: AtomicUsize,
+    peak_frames_per_send: AtomicUsize,
+    /// The live aggregate queries that ran (`Hub::aggregate_queries`).
+    pub(crate) aggregate_queries: AtomicU64,
+    /// The live aggregates of all connections that are dirty now (a query of one runs while it is dirty).
+    unsettled_aggregates: AtomicUsize,
+    /// Wakes `Hub::aggregates_settled` when `unsettled_aggregates` goes to 0.
+    settled: Notify,
 }
+
+impl Counters {
+    /// Counts one more dirty aggregate.
+    pub(crate) fn aggregate_dirty(&self) {
+        self.unsettled_aggregates.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Counts one dirty aggregate less (it ran, or it ended), and wakes the waiters at 0.
+    pub(crate) fn aggregate_settled(&self) {
+        if self.unsettled_aggregates.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.settled.notify_waiters();
+        }
+    }
+}
+
+/// How many live queries of aggregates (re-runs after a commit) wait for a permit and run now, over all
+/// connections of a hub, for tests and diagnostics.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AggregateReruns {
+    /// The re-runs that wait for a permit of `AGGREGATE_QUERY_PERMITS`.
+    pub waiting: usize,
+    /// The re-runs whose query runs now.
+    pub running: usize,
+}
+
+/// Which counters of `Counters` a kind of permitted query (`permitted_query`) keeps.
+#[derive(Clone, Copy)]
+pub(crate) struct QueryCounts {
+    waiting: fn(&Counters) -> &AtomicUsize,
+    running: fn(&Counters) -> &AtomicUsize,
+    peak: fn(&Counters) -> &AtomicUsize,
+}
+
+/// The queries of `sub` and `agg` (`Hub::sub_queries`).
+const SUB_COUNTS: QueryCounts = QueryCounts {
+    waiting: |counters| &counters.sub_waiting,
+    running: |counters| &counters.sub_running,
+    peak: |counters| &counters.sub_peak,
+};
+
+/// The re-runs of live aggregates (`Hub::aggregate_reruns`).
+pub(crate) const RERUN_COUNTS: QueryCounts = QueryCounts {
+    waiting: |counters| &counters.rerun_waiting,
+    running: |counters| &counters.rerun_running,
+    peak: |counters| &counters.rerun_peak,
+};
 
 /// What the change feed of dependent subscriptions did, summed over all connections of a hub, for
 /// tests and diagnostics.
@@ -113,12 +407,19 @@ pub struct FeedCounts {
     /// Of `ahead_reads`, those whose state was not the newest either: a later commit had reached the
     /// hub when the query ended. Such a query read some, not all, of the commits after its own.
     pub partly_ahead_reads: u64,
+    /// The reads of related rows for the `change` frames of a commit (spec section 10.3): one
+    /// `Database::expand_rows` for each subscription and set of nodes that a commit gave an `expanded` to. A
+    /// delete, and an update that changed no forward link field, read none.
+    pub prefetch_queries: u64,
+    /// The commits that wait now for a permit of the change-feed queries, one at most for each connection.
+    pub waiting: usize,
 }
 
 impl Hub {
-    /// A hub with no database yet: `attach` gives it one.
+    /// A hub with no database yet: `attach` gives it one. It has the limits of the spec
+    /// (`HubConfig::default()`).
     pub fn new() -> Arc<Hub> {
-        Hub::with_commit_buffer(COMMIT_BUFFER)
+        Hub::with_config(HubConfig::default())
     }
 
     /// A hub whose connections buffer at most `commits` commits each. `new` uses `COMMIT_BUFFER`.
@@ -127,7 +428,7 @@ impl Hub {
     ///
     /// When `commits` is 0, at the first `hello`.
     pub fn with_commit_buffer(commits: usize) -> Arc<Hub> {
-        Hub::with_limits(commits, FEED_QUERY_PERMITS)
+        Hub::with_config(HubConfig { limits: Limits { commit_buffer: commits, ..Limits::default() }, ..HubConfig::default() })
     }
 
     /// A hub whose connections buffer at most `commits` commits each, and whose change-feed queries run
@@ -138,14 +439,107 @@ impl Hub {
     /// When `commits` is 0, at the first `hello`. When `feed_queries` is 0, no change-feed query ever
     /// runs: give at least 1.
     pub fn with_limits(commits: usize, feed_queries: usize) -> Arc<Hub> {
+        Hub::with_config(HubConfig { limits: Limits { commit_buffer: commits, feed_queries, ..Limits::default() }, ..HubConfig::default() })
+    }
+
+    /// A hub whose queries of `sub` run at most `sub_queries` at a time. `new` uses `SUB_QUERY_PERMITS`.
+    ///
+    /// # Panics
+    ///
+    /// When `sub_queries` is 0, no `sub` is ever answered: give at least 1.
+    pub fn with_sub_queries(sub_queries: usize) -> Arc<Hub> {
+        Hub::with_config(HubConfig { limits: Limits { sub_queries, ..Limits::default() }, ..HubConfig::default() })
+    }
+
+    /// A hub with this configuration: its limits and its allowed origins.
+    ///
+    /// # Panics
+    ///
+    /// When `commit_buffer` is 0, at the first `hello`. When `feed_queries`, `sub_queries` or
+    /// `aggregate_queries` is 0, no query of that kind ever runs: give at least 1.
+    pub fn with_config(config: HubConfig) -> Arc<Hub> {
+        let HubConfig { limits, allowed_origins, write_key_retention } = config;
         Arc::new(Hub {
             connections: Connections::default(),
-            commit_buffer: commits,
+            feed_permits: Arc::new(Semaphore::new(limits.feed_queries)),
+            sub_permits: Arc::new(Semaphore::new(limits.sub_queries)),
+            aggregate_permits: Arc::new(Semaphore::new(limits.aggregate_queries)),
+            limits,
+            allowed_origins,
+            write_key_retention,
             next_id: AtomicU64::new(1),
             database: OnceLock::new(),
+            schema_version: OnceLock::new(),
             counters: Arc::default(),
-            feed_permits: Arc::new(Semaphore::new(feed_queries)),
+            slots: Arc::default(),
         })
+    }
+
+    /// Takes a place of the total limit, or `None` when the hub holds `max_connections` sockets.
+    fn admit_socket(&self) -> Option<SocketSlot> {
+        let max = self.limits.max_connections;
+        self.slots.sockets.try_update(Ordering::SeqCst, Ordering::SeqCst, |open| (open < max).then_some(open + 1)).ok()?;
+        Some(SocketSlot { slots: self.slots.clone() })
+    }
+
+    /// Takes a place of `user`'s limit, or `None` when the user holds `max_connections_per_user` connections.
+    fn admit_user(&self, user: &UserId) -> Option<UserSlot> {
+        let mut users = self.slots.users();
+        let count = users.get(user).copied().unwrap_or(0);
+        if count >= self.limits.max_connections_per_user {
+            return None;
+        }
+        users.insert(user.clone(), count + 1);
+        Some(UserSlot { slots: self.slots.clone(), user: user.clone() })
+    }
+
+    /// The limits that `ready` tells a client.
+    fn wire_limits(&self) -> WireLimits {
+        WireLimits {
+            max_frame_bytes: self.limits.max_frame_bytes,
+            max_limit: ferrobase_data::MAX_LIMIT,
+            max_snapshot_rows: MAX_SNAPSHOT_ROWS,
+            max_subscriptions: MAX_SUBSCRIPTIONS,
+            write_key_retention_seconds: self.write_key_retention.as_secs(),
+            rate_per_second: self.limits.rate_per_second,
+            rate_burst: self.limits.rate_burst,
+            key_values: self.limits.key_values,
+            key_set_bytes: self.limits.key_set_bytes,
+            connection_key_values: self.limits.connection_key_values,
+        }
+    }
+
+    /// The sockets that are open now: from the upgrade, before `hello`, to the end of the connection's task.
+    /// A test and diagnostic reading.
+    #[must_use]
+    pub fn open_sockets(&self) -> usize {
+        self.slots.sockets.load(Ordering::SeqCst)
+    }
+
+    /// The connections that `user` holds now: those with a successful `hello`, until the end of their task.
+    #[must_use]
+    pub fn user_connections(&self, user: &UserId) -> usize {
+        self.slots.users().get(user).copied().unwrap_or(0)
+    }
+
+    /// Takes every free permit of the queries of `sub` and holds them until the guard is dropped. A test
+    /// hook, to make the `sub` frames wait deterministically.
+    #[cfg(feature = "test-support")]
+    pub async fn hold_sub_permits(&self) -> tokio::sync::OwnedSemaphorePermit {
+        let all = u32::try_from(self.sub_permits.available_permits()).expect("the permit count fits u32");
+        self.sub_permits.clone().acquire_many_owned(all).await.expect("the hub never closes its semaphore")
+    }
+
+    /// What the queries of `sub` do now.
+    #[must_use]
+    pub fn sub_queries(&self) -> SubQueries {
+        SubQueries {
+            waiting: self.counters.sub_waiting.load(Ordering::Relaxed),
+            running: self.counters.sub_running.load(Ordering::Relaxed),
+            peak: self.counters.sub_peak.load(Ordering::Relaxed),
+            queued_commits: self.counters.queued_commits.load(Ordering::Relaxed),
+            peak_frames_per_send: self.counters.peak_frames_per_send.load(Ordering::Relaxed),
+        }
     }
 
     /// Takes every free permit of the change-feed queries and holds them until the guard is dropped: when
@@ -154,6 +548,14 @@ impl Hub {
     pub async fn hold_feed_permits(&self) -> tokio::sync::OwnedSemaphorePermit {
         let all = u32::try_from(self.feed_permits.available_permits()).expect("the permit count fits u32");
         self.feed_permits.clone().acquire_many_owned(all).await.expect("the hub never closes its semaphore")
+    }
+
+    /// Takes every free permit of the re-runs of live aggregates and holds them until the guard is dropped: no
+    /// re-run starts its query meanwhile. A test hook, to make the re-runs wait deterministically.
+    #[cfg(feature = "test-support")]
+    pub async fn hold_aggregate_permits(&self) -> tokio::sync::OwnedSemaphorePermit {
+        let all = u32::try_from(self.aggregate_permits.available_permits()).expect("the permit count fits u32");
+        self.aggregate_permits.clone().acquire_many_owned(all).await.expect("the hub never closes its semaphore")
     }
 
     /// For `ferrobase_data::Options`. It runs on the writer thread and never waits: a connection
@@ -172,13 +574,16 @@ impl Hub {
         })
     }
 
-    /// Gives the hub the database it reads and writes. The schema is read from the database.
+    /// Gives the hub the database it reads and writes, and the schema version that `ready` reports. The
+    /// schema is read from the database. The caller computes `schema_version` after the migrations ran.
     ///
     /// # Panics
     ///
     /// When the hub has a database already.
-    pub fn attach(self: &Arc<Self>, database: Arc<Database>) {
+    pub fn attach(self: &Arc<Self>, database: Arc<Database>, schema_version: String) {
         assert!(self.database.set(database).is_ok(), "a hub takes one database");
+        // `set` of the database succeeded, so this is the first call: the cell is empty.
+        let _ = self.schema_version.set(schema_version);
     }
 
     /// What the change feed of dependent subscriptions did so far.
@@ -188,6 +593,41 @@ impl Hub {
             skipped_commits: self.counters.skipped_commits.load(Ordering::Relaxed),
             ahead_reads: self.counters.ahead_reads.load(Ordering::Relaxed),
             partly_ahead_reads: self.counters.partly_ahead_reads.load(Ordering::Relaxed),
+            prefetch_queries: self.counters.prefetch_queries.load(Ordering::Relaxed),
+            waiting: self.counters.feed_waiting.load(Ordering::Relaxed),
+        }
+    }
+
+    /// What the re-runs of live aggregates do now. A test seam.
+    #[must_use]
+    pub fn aggregate_reruns(&self) -> AggregateReruns {
+        AggregateReruns {
+            waiting: self.counters.rerun_waiting.load(Ordering::Relaxed),
+            running: self.counters.rerun_running.load(Ordering::Relaxed),
+        }
+    }
+
+    /// The live aggregate queries that ran since the hub started (not the snapshots). A test seam.
+    #[must_use]
+    pub fn aggregate_queries(&self) -> u64 {
+        self.counters.aggregate_queries.load(Ordering::Relaxed)
+    }
+
+    /// Resolves when no aggregate of any connection is dirty or running. A test seam.
+    ///
+    /// An aggregate is dirty from the commit that changes it to the end of its next query; a query runs
+    /// only while its aggregate is dirty. A commit that a connection has not read from its channel yet has
+    /// made nothing dirty: wait for the commit's `commit` frame first.
+    pub async fn aggregates_settled(&self) {
+        loop {
+            let notified = self.counters.settled.notified();
+            let mut notified = std::pin::pin!(notified);
+            // Registered before the count is read, so a wake between the read and the wait is not lost.
+            notified.as_mut().enable();
+            if self.counters.unsettled_aggregates.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            notified.await;
         }
     }
 
@@ -202,7 +642,7 @@ impl Hub {
     }
 
     fn register(self: &Arc<Self>, id: u64) -> (Registration, FeedReceiver) {
-        let (commits, commits_receiver) = mpsc::channel(self.commit_buffer);
+        let (commits, commits_receiver) = mpsc::channel(self.limits.commit_buffer);
         let (closer, closed) = oneshot::channel();
         locked(&self.connections).insert(id, Feed { commits, _closer: closer });
         (Registration { connections: self.connections.clone(), id }, FeedReceiver { commits: commits_receiver, closed })
@@ -229,16 +669,93 @@ pub fn router(hub: Arc<Hub>) -> Router {
 
 /// Browsers do not apply the same-origin policy to WebSockets, so without this check any web page
 /// that a developer opens could connect to the local server (which has no authentication yet) and
-/// read and write its data. A request with no `Origin` header comes from a client that is not a browser.
-async fn upgrade(headers: HeaderMap, socket: WebSocketUpgrade, State(hub): State<Arc<Hub>>) -> Response {
+/// read and write its data. A request with no `Origin` header comes from a client that is not a browser
+/// (a native app, a script): it is let in, as the same-origin policy is a browser's. An `Origin` is let in
+/// when it is a local one (`origin_allowed`) or one of the hub's allowed origins; else the answer is 403.
+///
+/// A socket over the total limit gets 503 before it is upgraded. The frame size is set here, on the
+/// WebSocket layer: it checks a frame's length from its header and refuses a larger one before it reads it.
+///
+/// The server makes the WebSocket itself (the handshake of RFC 6455, section 4.2) and keeps the raw
+/// socket under it, so that after a frame over the limit it can send the close frame and then read and
+/// drop the rest of that frame (`drain`): a socket closed with unread bytes is reset, and a reset can lose
+/// the close frame on the client.
+async fn upgrade(State(hub): State<Arc<Hub>>, mut request: Request) -> Response {
+    if request.method() != Method::GET {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+    let headers = request.headers();
+    if !is_websocket_request(headers) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    // RFC 6455, section 4.4: a version that the server does not serve gets 426 and the version it serves.
+    if headers.get(header::SEC_WEBSOCKET_VERSION).is_none_or(|version| version.as_bytes() != b"13") {
+        return (StatusCode::UPGRADE_REQUIRED, [(header::SEC_WEBSOCKET_VERSION, "13")]).into_response();
+    }
+    let Some(key) = headers.get(header::SEC_WEBSOCKET_KEY).filter(|key| is_websocket_key(key.as_bytes())).cloned() else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
     if let Some(origin) = headers.get(header::ORIGIN)
-        && !origin.to_str().is_ok_and(origin_allowed)
+        && !origin.to_str().is_ok_and(|origin| origin_allowed(origin) || hub.allowed_origins.iter().any(|allowed| allowed.matches(origin)))
     {
+        tracing::debug!(code = "origin_refused", "an upgrade is refused");
         return StatusCode::FORBIDDEN.into_response();
     }
+    let Some(on_upgrade) = request.extensions_mut().remove::<hyper::upgrade::OnUpgrade>() else {
+        return StatusCode::UPGRADE_REQUIRED.into_response();
+    };
+    let Some(slot) = hub.admit_socket() else {
+        tracing::debug!(max = hub.limits.max_connections, code = "too_many_connections", "an upgrade is refused");
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
     let id = hub.next_connection_id();
-    let span = tracing::debug_span!("connection", id, user.id = Empty);
-    socket.on_upgrade(move |socket| serve(socket, hub, id).instrument(span))
+    let span = tracing::debug_span!("connection", id, user.id = Empty, protocol = Empty, bundle.id = Empty, client.schema_version = Empty);
+    let max = hub.limits.max_frame_bytes;
+    let config = WebSocketConfig::default().max_message_size(Some(max)).max_frame_size(Some(max));
+    tokio::spawn(
+        async move {
+            match on_upgrade.await {
+                Ok(upgraded) => {
+                    let socket = WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(config)).await;
+                    serve(socket, hub, id, slot).await;
+                }
+                Err(failure) => tracing::debug!(error = %failure, "the upgrade failed"),
+            }
+        }
+        .instrument(span),
+    );
+    let accept = derive_accept_key(key.as_bytes());
+    Response::builder()
+        .status(StatusCode::SWITCHING_PROTOCOLS)
+        .header(header::CONNECTION, "upgrade")
+        .header(header::UPGRADE, "websocket")
+        .header(header::SEC_WEBSOCKET_ACCEPT, accept)
+        .body(Body::empty())
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+/// True for a `Sec-WebSocket-Key`: 16 bytes in base64, so 22 characters of the base64 alphabet and `==`,
+/// with the unused low bits of the last character zero (RFC 6455, section 4.1).
+fn is_websocket_key(key: &[u8]) -> bool {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let Some((body, padding)) = key.split_at_checked(22) else { return false };
+    let value = |byte: &u8| ALPHABET.iter().position(|letter| letter == byte);
+    key.len() == 24
+        && padding == b"=="
+        && body.iter().all(|byte| value(byte).is_some())
+        && body.last().and_then(value).is_some_and(|last| last % 16 == 0)
+}
+
+/// True for the headers of a WebSocket upgrade: `Connection` has the token `upgrade` and `Upgrade` has the
+/// token `websocket` (case does not count). The version and the key are checked apart.
+fn is_websocket_request(headers: &HeaderMap) -> bool {
+    let has_token = |name: header::HeaderName, token: &str| {
+        headers
+            .get_all(name)
+            .iter()
+            .any(|value| value.to_str().is_ok_and(|value| value.split(',').any(|part| part.trim().eq_ignore_ascii_case(token))))
+    };
+    has_token(header::CONNECTION, "upgrade") && has_token(header::UPGRADE, "websocket")
 }
 
 /// True for an `http(s)` origin whose host is exactly `localhost`, `127.0.0.1` or `[::1]`, with an optional port.
@@ -263,26 +780,185 @@ fn origin_allowed(origin: &str) -> bool {
 /// How a subscription follows the commits.
 enum Tracking {
     /// A collection whose read rule has no `exists`: `event_for` decides each change in memory with the
-    /// collection's read rule (a pure one) and this filter: the client's filter MASKED for the
-    /// collection's field read rules (`Collection::masked_filter`), so that it never sees a hidden value.
+    /// collection's read rule (a pure one) and this filter: the client's filter AND the range of the
+    /// window's end value (`effective_filter`; the filter alone without a window or for an open window),
+    /// MASKED for the collection's field read rules (`Collection::masked_filter`), so that it never sees a
+    /// hidden value: a hidden first-term value is null in the range, as in the SQL of the snapshot.
     InMemory { masked_filter: Option<Expr> },
     /// A dependent collection: the rows are queried again after each commit that can change them.
     /// `sent` holds the id of each row that the client holds, with the `fingerprint` of the row as
-    /// sent; `MAX_DEPENDENT_ROWS` bounds it.
-    Queried { sent: BTreeMap<RowId, u64> },
+    /// sent; `Limits::queried_rows` bounds it. For a key subscription, `held` gives the key value of each row
+    /// of `sent`, so that a `remove` drops the rows of its values from `sent` at once (the client drops
+    /// them itself); it is empty for any other subscription.
+    Queried { sent: BTreeMap<RowId, u64>, held: BTreeMap<RowId, String> },
 }
 
 struct Subscription {
     collection: CollectionName,
     /// The client's filter as it came. `Database::query` and `query_ids` mask it themselves.
     filter: Option<Expr>,
+    /// The window of an ordered subscription: its order and the end that its snapshot fixed. The queried
+    /// path passes it to `Database::query_window` and `query_window_ids`, apart from the client's filter.
+    window: Option<Window>,
+    /// The rows of the snapshot (or of the delta), counted against `MAX_CONNECTION_ROWS` while the subscription
+    /// lives. The rows of an `expanded` do not count: the server keeps nothing of them.
+    rows: usize,
     tracking: Tracking,
     /// The client's rows for this subscription include every commit up to this sequence number, so a
-    /// commit at or below it is skipped. It starts at the snapshot's number. For a queried subscription
+    /// commit at or below it is skipped. It starts at the number of the snapshot or the delta. For a queried subscription
     /// it moves to the number of the state that a full query read (which can be past the commit being
     /// handled); after an id query it moves to the commit being handled only, because that query read
     /// the later state for the changed ids alone (see `follow`).
     synced_seq: u64,
+    /// The plan of a `sub` with `expand`, when `Limits::prefetch` is on: the `change` frames of a commit
+    /// get their `expanded` from it (`prefetch`), and so does each `keyed`.
+    plan: Option<ExpandPlan>,
+    /// The set of a key subscription (whose `filter` and `window` are none).
+    keys: Option<KeySet>,
+}
+
+/// A `sub` as it came, apart from its order.
+struct SubRequest {
+    id: String,
+    address: String,
+    /// The `where`: `None` when the key is missing, `Some(None)` for null.
+    filter: Option<Option<Json>>,
+    keys: Option<KeySpec>,
+    since: Option<u64>,
+    expand: Option<Vec<String>>,
+}
+
+/// The order part of a `sub`, as it came.
+struct Order {
+    terms: Option<Vec<OrderTerm>>,
+    limit: Option<usize>,
+    until: Option<UntilValue>,
+}
+
+impl Order {
+    /// The terms and the extent of an ordered `sub`, or `None` for a `sub` with no order. The data layer
+    /// checks the terms, the limit's range and the end value's kind (`Collection::check_order`).
+    ///
+    /// # Errors
+    ///
+    /// The message of `invalid_order` for a `limit` or an `until` without `orderBy`, and for both together.
+    fn extent(self) -> Result<Option<(Vec<OrderTerm>, Extent)>, &'static str> {
+        match (self.terms, self.limit, self.until) {
+            (None, None, None) => Ok(None),
+            (None, Some(_), _) => Err("limit needs orderBy"),
+            (None, None, Some(_)) => Err("until needs orderBy"),
+            (Some(_), Some(_), Some(_)) => Err("a sub has limit or until, not both"),
+            (Some(terms), Some(limit), None) => Ok(Some((terms, Extent::Limit(limit)))),
+            (Some(terms), None, Some(until)) => Ok(Some((terms, Extent::Until(until.value)))),
+            (Some(terms), None, None) => Ok(Some((terms, Extent::All))),
+        }
+    }
+}
+
+/// The answer to a `sub`, before its frame.
+enum Answer {
+    /// The rows at `seq`; the window that the snapshot fixed, for an ordered `sub`; the rows of each node of
+    /// the plan that is not left out, for a `sub` with a plan (else empty).
+    Snapshot { rows: Vec<Row>, seq: u64, window: Option<Window>, nodes: Vec<NodeRows> },
+    /// What changed after `since` (with the nodes of its rows, for a `sub` with a plan); the window that the
+    /// `sub` gave, for an ordered `sub`.
+    Delta { since: u64, delta: Delta, window: Option<Window> },
+}
+
+/// The window of an ordered `sub` whose end the `sub` gives, for a delta: `Some(None)` for a `sub` with no
+/// order, `Some(Some(window))` for an `until` or an open window, and `None` for a `limit`: its end comes
+/// from the rows of now, which can differ from the window that the client held, so it takes a snapshot.
+fn known_window(ordered: Option<&(Vec<OrderTerm>, Extent)>) -> Option<Option<Window>> {
+    match ordered {
+        None => Some(None),
+        Some((terms, Extent::All)) => Some(Some(Window { order: terms.clone(), end: WindowEnd::Open })),
+        Some((terms, Extent::Until(value))) => Some(Some(Window { order: terms.clone(), end: WindowEnd::Until(value.clone()) })),
+        Some((_, Extent::Limit(_))) => None,
+    }
+}
+
+/// What the query of a `sub` reads.
+struct SubQuery {
+    collection: CollectionName,
+    filter: Option<Expr>,
+    ordered: Option<(Vec<OrderTerm>, Extent)>,
+    /// The client's number, for the log.
+    since: Option<u64>,
+    /// The number to give a delta from: the client's, on a resumed connection, for a collection that is not
+    /// dependent.
+    resume_from: Option<u64>,
+    dependent: bool,
+    /// The plan of a `sub` with `expand` (when `Limits::prefetch` is on), and the bounds of its read: the
+    /// query reads the rows and every node in one read transaction.
+    plan: Option<(ExpandPlan, ExpandLimits)>,
+    /// The key field and the values of a `sub` with `keys`: the query reads the rows of the values.
+    keys: Option<(KeyField, Vec<RowId>)>,
+}
+
+/// The query of a `sub`, on a blocking thread: a delta from `resume_from` when the server can give one,
+/// else a snapshot (an ordered window for an ordered `sub`). With a plan, either one reads the nodes of its
+/// rows in the same read transaction.
+fn answer_sub(database: &Database, user: &User, query: SubQuery) -> Result<Answer, QueryError> {
+    let SubQuery { collection, filter, ordered, since, resume_from, dependent, plan, keys } = query;
+    let (collection, filter) = (&collection, filter.as_ref());
+    if let Some((key, values)) = keys {
+        let no_delta = if dependent { "dependent" } else { "not_resumed" };
+        return Ok(match answer_keys(database, user, KeysQuery { key, values, since, resume_from, no_delta, plan })? {
+            KeysAnswer::Full { rows, seq, nodes } => Answer::Snapshot { rows, seq, window: None, nodes },
+            KeysAnswer::Delta { since, delta } => Answer::Delta { since, delta, window: None },
+        });
+    }
+    if let Some(since) = resume_from {
+        match known_window(ordered.as_ref()) {
+            Some(window) => {
+                let resume = match &plan {
+                    Some((plan, limits)) => {
+                        database.query_delta_expanded(user, collection, filter, window.as_ref(), since, (plan, *limits))?
+                    }
+                    None => match &window {
+                        None => database.query_delta(user, collection, filter, since)?,
+                        Some(window) => database.query_window_delta(user, collection, filter, window, since)?,
+                    },
+                };
+                match resume {
+                    Resume::Delta(delta) => return Ok(Answer::Delta { since, delta, window }),
+                    Resume::Refused(refusal) => {
+                        Span::current().record("no_delta", refusal.reason());
+                    }
+                }
+            }
+            None => {
+                Span::current().record("no_delta", "limit");
+            }
+        }
+    } else if since.is_some() {
+        Span::current().record("no_delta", if dependent { "dependent" } else { "not_resumed" });
+    }
+    if let Some((plan, limits)) = &plan {
+        let order = ordered.as_ref().map(|(terms, extent)| (terms.as_slice(), extent));
+        let snapshot = database.query_expanded(user, collection, filter, order, plan, *limits)?;
+        let window = match (ordered, snapshot.end) {
+            (Some((terms, _)), Some(end)) => Some(Window { order: terms, end }),
+            _ => None,
+        };
+        return Ok(Answer::Snapshot { rows: snapshot.rows, seq: snapshot.seq, window, nodes: snapshot.nodes });
+    }
+    // An ordered sub reads its window (the end value, then the rows, in one read transaction); the
+    // end value is checked there against the first term's field.
+    match ordered {
+        None => database.query(user, collection, filter).map(|snapshot| Answer::Snapshot {
+            rows: snapshot.rows,
+            seq: snapshot.seq,
+            window: None,
+            nodes: Vec::new(),
+        }),
+        Some((terms, extent)) => database.query_ordered(user, collection, filter, &terms, &extent).map(|snapshot| Answer::Snapshot {
+            rows: snapshot.rows,
+            seq: snapshot.seq,
+            window: Some(Window { order: terms, end: snapshot.end }),
+            nodes: Vec::new(),
+        }),
+    }
 }
 
 /// What a commit asks of a queried subscription.
@@ -295,41 +971,348 @@ enum Requery {
 
 /// A query of the change feed that failed. For `storage` the connection closes; for any other code the
 /// subscription ends with an `error` frame of this code.
-struct Ended {
-    code: &'static str,
-    message: String,
+pub(crate) struct Ended {
+    pub(crate) code: &'static str,
+    pub(crate) message: String,
+    /// The limit that ended the subscription, if any.
+    pub(crate) limit: Option<Limit>,
 }
 
 /// The state after `hello`.
-struct Session {
+pub(crate) struct Session {
     /// The id and role, read from `users` once, at `hello`. The session keeps this role until the
     /// connection ends: a change of the user's role reaches a new connection only. Part 1c
     /// (authentication) closes or refreshes the sessions of a user whose role changes.
-    user: User,
+    pub(crate) user: User,
     /// The highest commit number that this connection has seen or that `ready` covered.
-    last_commit: u64,
+    pub(crate) last_commit: u64,
+    /// The sequence number of `ready`. A `since` at or above it came from a frame of this connection, so it
+    /// can take a delta also when the session is not resumed (spec section 12).
+    ready_seq: u64,
+    /// The `resumed` of `ready`: the `hello`'s `resume` was this session's fingerprint (the same
+    /// database, schema version, user and role). When it is false, the server ignores every `since` below
+    /// `ready_seq`.
+    resumed: bool,
     subscriptions: BTreeMap<String, Subscription>,
+    /// The live aggregates. An id is in `subscriptions` or here, never in both. Each counts against
+    /// `MAX_SUBSCRIPTIONS` with the subscriptions, and against `MAX_AGGREGATES`.
+    pub(crate) aggregates: BTreeMap<String, LiveAggregate>,
+    /// The sum of `Subscription::rows` over `subscriptions`: at most `MAX_CONNECTION_ROWS`.
+    rows: usize,
+    /// The sum of the values of the key subscriptions (`KeySet::len`): at most `Limits::connection_key_values`.
+    key_values: usize,
+    /// The number that the next live aggregate takes (`LiveAggregate::generation`): a re-run's answer is for
+    /// the aggregate of its id and number only, never for a later aggregate that took the same id.
+    next_generation: u64,
     _registration: Registration,
+    /// The place of this connection in its user's limit.
+    _user_slot: UserSlot,
 }
 
-struct Connection {
+impl Session {
+    /// Removes a subscription or an aggregate, and frees its count of rows and its places.
+    pub(crate) fn remove(&mut self, id: &str) {
+        if let Some(subscription) = self.subscriptions.remove(id) {
+            self.rows = self.rows.saturating_sub(subscription.rows);
+            self.key_values = self.key_values.saturating_sub(subscription.keys.as_ref().map_or(0, KeySet::len));
+        }
+        self.aggregates.remove(id);
+        debug_assert!(self.rows_hold(), "the row counts of the connection");
+        debug_assert!(self.key_values_hold(), "the key value count of the connection");
+    }
+
+    /// The invariant of the key value count: the connection counts the sum of the values of its key
+    /// subscriptions. Checked in debug builds after each change of a set.
+    fn key_values_hold(&self) -> bool {
+        let sum: usize = self.subscriptions.values().filter_map(|subscription| subscription.keys.as_ref()).map(KeySet::len).sum();
+        sum == self.key_values
+    }
+
+    /// The invariant of the row counts: the connection counts the sum of its subscriptions' rows, and a key
+    /// subscription counts the sum of the rows of its values (`KeySet::rows`). The rows of an `expanded`
+    /// count nowhere. Checked in debug builds after each change of a count.
+    fn rows_hold(&self) -> bool {
+        let sum: usize = self.subscriptions.values().map(|subscription| subscription.rows).sum();
+        sum == self.rows
+            && self.subscriptions.values().all(|subscription| subscription.keys.as_ref().is_none_or(|set| set.rows() == subscription.rows))
+    }
+
+    /// What holds `id` (a subscription or an aggregate), or `None` when the id is free.
+    fn holder(&self, id: &str) -> Option<&'static str> {
+        if self.subscriptions.contains_key(id) {
+            Some("subscription")
+        } else if self.aggregates.contains_key(id) {
+            Some("aggregate")
+        } else {
+            None
+        }
+    }
+
+    /// The places that `MAX_SUBSCRIPTIONS` counts: the subscriptions and the aggregates.
+    fn live(&self) -> usize {
+        self.subscriptions.len() + self.aggregates.len()
+    }
+
+    /// The client's `since` when it may give a delta (spec section 12): the session is resumed, or `since` is
+    /// at or above the `seq` of this connection's `ready`. The other conditions are checked by the query.
+    fn resume_from(&self, since: Option<u64>) -> Option<u64> {
+        since.filter(|since| self.resumed || *since >= self.ready_seq)
+    }
+}
+
+/// A client frame that came while the connection was busy, kept in arrival order.
+enum QueuedFrame {
+    Text(String),
+    /// A binary frame: it is refused (`invalid_message`) in its turn.
+    Binary,
+}
+
+/// The query that runs (or waits for its permit) while the connection keeps reading: one slot, taken by a
+/// `sub`, an `agg` or the `add` of a `keys`. (The re-run of a live aggregate is not in this slot: see `Connection::rerun`.)
+pub(crate) enum PendingQuery {
+    // Boxed: one slot of the connection, so the enum stays small.
+    Sub(Box<PendingSub>),
+    Agg(Box<PendingAgg>),
+    Keys(Box<PendingKeys>),
+}
+
+impl PendingQuery {
+    /// The kind of the query, for the log.
+    fn kind(&self) -> &'static str {
+        match self {
+            PendingQuery::Sub(_) => "sub",
+            PendingQuery::Agg(_) => "agg",
+            PendingQuery::Keys(_) => "keys",
+        }
+    }
+}
+
+/// The query of a `sub`, with what `Connection::finish_sub` needs to answer it.
+pub(crate) struct PendingSub {
+    id: String,
+    collection: CollectionName,
+    filter: Option<Expr>,
+    definition: ferrobase_data::Collection,
+    dependent: bool,
+    /// The plan of a `sub` with `expand`; the subscription keeps it.
+    plan: Option<ExpandPlan>,
+    /// The key field and the values of a `sub` with `keys`; the subscription keeps them as its set.
+    keys: Option<(KeyField, Vec<RowId>)>,
+    span: Span,
+    work: std::pin::Pin<Box<dyn std::future::Future<Output = SubResult> + Send>>,
+}
+
+/// The query of the `add` of a `keys`, with what `Connection::finish_keys` needs to answer it.
+pub(crate) struct PendingKeys {
+    sub: String,
+    n: u64,
+    /// The new values: they join the set with the answer.
+    values: Vec<RowId>,
+    span: Span,
+    work: std::pin::Pin<Box<dyn std::future::Future<Output = KeysResult> + Send>>,
+}
+
+/// The answer to the `add` of a `keys`, before its frame.
+enum KeysAnswer {
+    /// Every row of the new values at `seq`, and the nodes of those rows for a subscription with a plan.
+    Full { rows: Vec<Row>, seq: u64, nodes: Vec<NodeRows> },
+    /// What changed after `since` for the new values (with the nodes of its rows, for a plan).
+    Delta { since: u64, delta: Delta },
+}
+
+/// What the query of a `keys` gives.
+type KeysResult = QueryOutcome<Result<KeysAnswer, QueryError>>;
+
+/// What the query of a `keys` reads.
+struct KeysQuery {
+    key: KeyField,
+    values: Vec<RowId>,
+    /// The client's number, for the log.
+    since: Option<u64>,
+    /// The number to give a delta from, when the conditions of spec section 12 hold.
+    resume_from: Option<u64>,
+    /// Why there is no `resume_from` for a `since`, for the log.
+    no_delta: &'static str,
+    /// The plan of the subscription and the bounds of its read, as in `SubQuery`.
+    plan: Option<(ExpandPlan, ExpandLimits)>,
+}
+
+/// The query of a `keys`, and of a `sub` with `keys`, on a blocking thread: a delta of the values from
+/// `resume_from` when the server can give one, else all their rows. With a plan, either one reads the nodes
+/// of its rows in the same read transaction.
+fn answer_keys(database: &Database, user: &User, query: KeysQuery) -> Result<KeysAnswer, QueryError> {
+    let KeysQuery { key, values, since, resume_from, no_delta, plan } = query;
+    if let Some(since) = resume_from {
+        let resume = match &plan {
+            Some((plan, limits)) => database.query_keys_delta_expanded(user, &key, &values, since, plan, *limits)?,
+            None => database.query_keys_delta(user, &key, &values, since)?,
+        };
+        match resume {
+            Resume::Delta(delta) => return Ok(KeysAnswer::Delta { since, delta }),
+            Resume::Refused(refusal) => {
+                Span::current().record("no_delta", refusal.reason());
+            }
+        }
+    } else if since.is_some() {
+        Span::current().record("no_delta", no_delta);
+    }
+    match &plan {
+        Some((plan, limits)) => database.query_keys_expanded(user, &key, &values, plan, *limits).map(|answer| KeysAnswer::Full {
+            rows: answer.rows,
+            seq: answer.seq,
+            nodes: answer.nodes,
+        }),
+        None => database.query_keys(user, &key, &values).map(|Snapshot { rows, seq }| KeysAnswer::Full { rows, seq, nodes: Vec::new() }),
+    }
+}
+
+/// The query of an `agg`, with what `Connection::finish_agg` needs to answer it.
+pub(crate) struct PendingAgg {
+    id: String,
+    collection: CollectionName,
+    filter: Option<Expr>,
+    query: AggregateQuery,
+    span: Span,
+    work: std::pin::Pin<Box<dyn std::future::Future<Output = AggResult> + Send>>,
+}
+
+/// What a query that waits for a permit gives: `None` when the permits are closed, else the blocking
+/// task's result.
+pub(crate) type QueryOutcome<T> = Option<Result<T, tokio::task::JoinError>>;
+
+/// What the query of a `sub` gives.
+type SubResult = QueryOutcome<Result<Answer, QueryError>>;
+
+/// What the query of an `agg` gives.
+pub(crate) type AggResult = QueryOutcome<Result<AggregateSnapshot, QueryError>>;
+
+/// The result of the pending query, of the kind of the pending slot.
+enum QueryResult {
+    Sub(SubResult),
+    Agg(AggResult),
+    Keys(KeysResult),
+}
+
+/// A commit whose feed queries wait for a permit of the change feed (`Hub::feed_permits`). While it waits,
+/// the connection is busy, as with a pending query: it reads the socket (a `ping` gets its `pong`), and the
+/// later commits and the frames of the client queue behind it. With the permit, `on_commit` runs its
+/// queries one after the other on that permit and never waits for another (spec section 15, rule 1).
+struct CommitWait {
+    commit: Arc<Commit>,
+    /// Ends with the permit; `None` when the hub closed its permits.
+    permit: std::pin::Pin<Box<dyn std::future::Future<Output = Option<OwnedSemaphorePermit>> + Send>>,
+}
+
+/// Ends when the waiting commit has its permit; pending for ever when no commit waits.
+async fn commit_permit(wait: &mut Option<CommitWait>) -> Option<OwnedSemaphorePermit> {
+    match wait {
+        Some(wait) => wait.permit.as_mut().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Ends when the pending query has its result; pending for ever when there is none.
+async fn pending_result(pending: &mut Option<PendingQuery>) -> QueryResult {
+    match pending {
+        Some(PendingQuery::Sub(pending)) => QueryResult::Sub(pending.work.as_mut().await),
+        Some(PendingQuery::Agg(pending)) => QueryResult::Agg(pending.work.as_mut().await),
+        Some(PendingQuery::Keys(pending)) => QueryResult::Keys(pending.work.as_mut().await),
+        None => std::future::pending().await,
+    }
+}
+
+/// The work of a pending query of a connection: it takes a permit of `permits` (a tokio semaphore, which is
+/// fair, so a query that finds none waits in the order of arrival), then runs `run` on a blocking thread.
+/// The permit moves into the blocking task, so it is held exactly while the query runs, also when the
+/// connection's task ends meanwhile. `counts` names the counters of its kind: the queries of `sub` and
+/// `agg` take `SUB_QUERY_PERMITS` and count in `Hub::sub_queries`; the re-runs of live aggregates take
+/// `AGGREGATE_QUERY_PERMITS` and count in `Hub::aggregate_reruns`.
+pub(crate) fn permitted_query<T: Send + 'static>(
+    counters: &Arc<Counters>,
+    permits: &Arc<Semaphore>,
+    counts: QueryCounts,
+    span: Span,
+    run: impl FnOnce() -> T + Send + 'static,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = QueryOutcome<T>> + Send>> {
+    let (counters, permits) = (counters.clone(), permits.clone());
+    let work = async move {
+        let waiting = Tally::new(&counters, counts.waiting);
+        let permit = permits.acquire_owned().await.ok()?;
+        drop(waiting);
+        Some(
+            blocking(move || {
+                let _permit = permit;
+                let _running = Tally::new(&counters, counts.running);
+                (counts.peak)(&counters).fetch_max((counts.running)(&counters).load(Ordering::Relaxed), Ordering::Relaxed);
+                run()
+            })
+            .await,
+        )
+    };
+    Box::pin(work.instrument(span))
+}
+
+pub(crate) struct Connection {
     id: u64,
-    hub: Arc<Hub>,
-    session: Option<Session>,
+    pub(crate) hub: Arc<Hub>,
+    pub(crate) session: Option<Session>,
     /// Set by `hello`; the task loop takes it.
     new_commits: Option<FeedReceiver>,
+    /// The channel of the hub's commits for this connection, after `hello`.
+    commits: Option<mpsc::Receiver<Arc<Commit>>>,
+    /// The commits that came while a pending query (of a `sub`, an `agg` or a `keys`) waited for its permit or
+    /// its query, or while a commit waited for a feed permit (`commit_wait`), and those that came while the
+    /// queue was not empty, in order. They are handled one at a time after the answer or the waiting commit,
+    /// before the queued frames of the client. At most `commit_buffer * QUEUE_FACTOR`.
+    queued: VecDeque<Arc<Commit>>,
+    /// The query (of a `sub`, an `agg` or a `keys`) whose permit or query the connection waits for.
+    pub(crate) pending: Option<PendingQuery>,
+    /// The commit whose feed queries wait for a permit; never together with `pending`.
+    commit_wait: Option<CommitWait>,
+    /// The re-run of a live aggregate that waits for its permit or runs: at most one for each connection. It
+    /// does not make the connection busy: commits and client frames are handled as they come meanwhile.
+    pub(crate) rerun: Option<Rerun>,
+    /// The client frames (other than `ping`) that came while the connection was busy, in order. At most
+    /// `rate_burst` of them; then the task stops reading the socket until they are handled.
+    queued_frames: VecDeque<QueuedFrame>,
     /// Set when a change-feed query fails with a storage error: the task closes the socket and sends
     /// nothing more, so that the client reconnects and takes new snapshots.
-    closing: bool,
+    pub(crate) closing: bool,
+    /// Set when the task must send a close frame with this code and reason after its frames, and then end.
+    close_with: Option<(u16, &'static str)>,
+    /// The message bucket of this connection.
+    bucket: TokenBucket,
+    /// The zero of the bucket's clock: the bucket gets the time since the connection began.
+    began: std::time::Instant,
 }
 
-fn error(code: &str, message: impl Into<String>, id: Option<String>) -> ServerMessage {
-    ServerMessage::Error { code: code.to_string(), message: message.into(), id }
+pub(crate) fn error(code: &str, message: impl Into<String>, id: Option<String>) -> ServerMessage {
+    ServerMessage::Error { code: code.to_string(), message: message.into(), id, n: None, supported: None, limit: None }
+}
+
+/// `frame` (an `error`) with the limit that refused it or ended its subscription.
+pub(crate) fn with_limit(mut frame: ServerMessage, limit: Option<Limit>) -> ServerMessage {
+    if let ServerMessage::Error { limit: field, .. } = &mut frame {
+        *field = limit;
+    }
+    frame
+}
+
+/// The limit of a query that failed: `limit` for `too_many_rows`, none for every other failure. The answer
+/// to a frame passes `Limit::Answer`; a query of the change feed passes `Limit::Subscription`, as there the
+/// rows of a live subscription grew past `MAX_SNAPSHOT_ROWS`.
+pub(crate) fn query_limit(failure: &QueryError, limit: Limit) -> Option<Limit> {
+    matches!(failure, QueryError::TooManyRows { .. }).then_some(limit)
+}
+
+/// The error that answers the `keys` frame `n` of the subscription `sub` (spec section 8): it carries both.
+fn keys_error(code: &str, message: impl Into<String>, sub: String, n: u64) -> ServerMessage {
+    ServerMessage::Error { code: code.to_string(), message: message.into(), id: Some(sub), n: Some(n), supported: None, limit: None }
 }
 
 /// Runs blocking database work on tokio's blocking pool, in the current span, so that its events
 /// (and the writer thread's, which takes the span on) keep the connection's context.
-async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, tokio::task::JoinError> {
+pub(crate) async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, tokio::task::JoinError> {
     let span = Span::current();
     tokio::task::spawn_blocking(move || span.in_scope(work)).await
 }
@@ -376,6 +1359,73 @@ async fn find_user(database: &Arc<Database>, user_id: &UserId) -> Result<Option<
     }
 }
 
+/// The message of `too_many_rows` when the subscriptions of a connection would hold more than `MAX_CONNECTION_ROWS` rows.
+fn connection_rows_message() -> String {
+    format!("the subscriptions of a connection hold at most {MAX_CONNECTION_ROWS} snapshot rows; send unsub for one first")
+}
+
+/// The refusal of a `sub` that would take its connection past `MAX_CONNECTION_ROWS`; nothing is kept.
+fn too_many_connection_rows(id: String) -> Vec<ServerMessage> {
+    let message = connection_rows_message();
+    record_failure("too_many_rows", &message);
+    vec![with_limit(error("too_many_rows", message, Some(id)), Some(Limit::Connection))]
+}
+
+/// The refusal of a frame with `code` and `message`, which carries `id` (the id of a `sub`, or the subscription
+/// of a `keys`) and the `limit` that refused it, if any; it is recorded and logged as any failure.
+fn refuse(code: &str, message: String, id: &str, limit: Option<Limit>) -> Vec<ServerMessage> {
+    record_failure(code, &message);
+    vec![with_limit(error(code, message, Some(id.to_string())), limit)]
+}
+
+/// The rows of all nodes of an `expanded`, for the log; 0 for none.
+fn node_rows(expanded: Option<&[crate::protocol::ExpandedNode]>) -> usize {
+    expanded.unwrap_or_default().iter().map(|node| node.rows.len()).sum()
+}
+
+/// The refusal of the `keys` frame `n` of the subscription `sub`, as `refuse` (with the frame's `n`).
+fn refuse_keys(code: &str, message: String, sub: String, n: u64, limit: Option<Limit>) -> Vec<ServerMessage> {
+    record_failure(code, &message);
+    vec![with_limit(keys_error(code, message, sub, n), limit)]
+}
+
+/// A `keys` as it came.
+struct KeysRequest {
+    sub: String,
+    n: u64,
+    add: Option<Vec<String>>,
+    remove: Option<Vec<String>>,
+    since: Option<u64>,
+}
+
+/// The key field and the values of a `sub` with `keys`, checked: the field is a field name (checked before the
+/// schema, so that no message repeats a long text of the client) that may be a key (`Schema::key_field`), and
+/// the values are ULIDs, at least one, within the limits of a set. A value given twice counts once.
+///
+/// # Errors
+///
+/// The message of `invalid_keys`.
+fn key_request(
+    database: &Database,
+    collection: &CollectionName,
+    spec: &KeySpec,
+    limits: SetLimits,
+) -> Result<(KeyField, Vec<RowId>), Refused> {
+    if !field_name_ok(&spec.field) {
+        return Err(Refused::invalid(FIELD_NAME_MESSAGE));
+    }
+    let key = database
+        .schema()
+        .key_field(collection, &spec.field)
+        .map_err(|failure| Refused::invalid(QueryError::InvalidKey(failure).to_string()))?;
+    let values = parse_values(&spec.field, &spec.values)?;
+    if values.is_empty() {
+        return Err(Refused::invalid("a sub with keys needs at least one value"));
+    }
+    KeySet::check_new(&values, limits)?;
+    Ok((key, values))
+}
+
 /// Records a failure's code on the current span and logs it once: a storage error or a failed task
 /// is an error; any other code is the client's mistake or a rule, which is normal.
 fn record_failure(code: &str, message: &str) {
@@ -388,41 +1438,181 @@ fn record_failure(code: &str, message: &str) {
 }
 
 impl Connection {
-    fn database(&self) -> Result<Arc<Database>, ServerMessage> {
-        self.hub.database.get().cloned().ok_or_else(|| error("storage", "the server has no database", None))
+    /// The hub's database; else the `storage` error to send (boxed: a frame is large, and this path is rare).
+    fn database(&self) -> Result<Arc<Database>, Box<ServerMessage>> {
+        self.hub.database.get().cloned().ok_or_else(|| Box::new(error("storage", "the server has no database", None)))
+    }
+
+    /// Takes one token of the connection's message bucket; false when it has none.
+    fn take_token(&mut self) -> bool {
+        self.bucket.try_take(self.began.elapsed())
+    }
+
+    /// The refusal of a message over the rate: a `writeResult` for a write, else an `error`, with the id
+    /// of the message when it has one. The connection stays open.
+    fn refuse_rate(&self, text: &str) -> ServerMessage {
+        tracing::debug!(code = "rate_limited", "refused");
+        rate_limited(text)
     }
 
     async fn on_text(&mut self, text: &str) -> Vec<ServerMessage> {
+        // The version of a first `hello` decides before the strict parse: a newer client's `hello` may
+        // have fields that this version does not know. A second `hello` goes to the strict parse.
+        if self.session.is_none() {
+            match hello_protocol(text) {
+                Some(HelloProtocol::Invalid) => return self.refuse_protocol("a protocol that is not a version number".into()),
+                Some(HelloProtocol::Version(protocol)) if !(MIN_PROTOCOL_VERSION..=PROTOCOL_VERSION).contains(&protocol) => {
+                    return self.refuse_protocol(format!("protocol {protocol}"));
+                }
+                Some(HelloProtocol::Version(_)) | None => {}
+            }
+        }
         let message = match serde_json::from_str::<ClientMessage>(text) {
             Ok(message) => message,
             Err(parse_error) => {
                 // The position only: the error text can quote the frame, which may hold user data.
                 tracing::debug!(line = parse_error.line(), column = parse_error.column(), "a frame does not parse");
+                // A frame that does not parse is a message: it takes a token, as it costs the server a reply.
+                if !self.take_token() {
+                    return vec![self.refuse_rate(text)];
+                }
                 return vec![parse_failure(text, &parse_error)];
             }
         };
+        // After `hello`, `unsub` and `ping` are never refused: a client can always lower its load and show
+        // that it is alive. Before `hello` every message takes a token, so a refused frame is never free work.
+        let free = self.session.is_some() && matches!(message, ClientMessage::Unsub { .. } | ClientMessage::Ping {});
+        if !free && !self.take_token() {
+            return vec![self.refuse_rate(text)];
+        }
+        // An error that answers a `keys` frame carries its `n` (spec section 8).
+        let keys_n = if let ClientMessage::Keys { n, .. } = &message { Some(*n) } else { None };
+        if let ClientMessage::Sub { id, .. }
+        | ClientMessage::Agg { id, .. }
+        | ClientMessage::Unsub { id }
+        | ClientMessage::Write { id, .. }
+        | ClientMessage::Keys { sub: id, .. } = &message
+            && id.len() > MAX_ID_BYTES
+        {
+            record_failure("invalid_message", "an id that is too long");
+            let mut refusal = error("invalid_message", format!("an id has at most {MAX_ID_BYTES} bytes"), None);
+            if let ServerMessage::Error { n, .. } = &mut refusal {
+                *n = keys_n;
+            }
+            return vec![refusal];
+        }
         if self.session.is_none() && !matches!(message, ClientMessage::Hello { .. }) {
             let id = match &message {
-                ClientMessage::Sub { id, .. } | ClientMessage::Unsub { id } | ClientMessage::Write { id, .. } => Some(id.clone()),
-                ClientMessage::Hello { .. } => None,
+                ClientMessage::Sub { id, .. }
+                | ClientMessage::Agg { id, .. }
+                | ClientMessage::Unsub { id }
+                | ClientMessage::Write { id, .. }
+                | ClientMessage::Keys { sub: id, .. } => Some(id.clone()),
+                ClientMessage::Hello { .. } | ClientMessage::Ping {} => None,
             };
-            return vec![error("not_ready", "send hello first", id)];
+            return vec![ServerMessage::Error {
+                code: "not_ready".into(),
+                message: "send hello first".into(),
+                id,
+                n: keys_n,
+                supported: None,
+                limit: None,
+            }];
         }
         match message {
-            ClientMessage::Hello { user_id } => self.hello(user_id).await,
-            ClientMessage::Sub { id, collection, r#where } => {
-                let span = tracing::debug_span!("sub", id = %id, collection = %collection, rows = Empty, seq = Empty, code = Empty);
-                self.subscribe(id, collection, r#where).instrument(span).await
+            ClientMessage::Hello { protocol, user_id, bundle_id, schema_version, resume } => {
+                let span = Span::current();
+                span.record("protocol", protocol);
+                // For the log only; a client's text is cut and cleaned, as a user id is.
+                if let Some(bundle_id) = &bundle_id {
+                    span.record("bundle.id", shown(bundle_id));
+                }
+                if let Some(schema_version) = &schema_version {
+                    span.record("client.schema_version", shown(schema_version));
+                }
+                self.hello(protocol, user_id, resume).await
             }
+            ClientMessage::Sub { id, collection, r#where, keys, order_by, limit, until, since, expand } => {
+                // The until value is never logged; only the number of terms and whether there is a limit.
+                // Of `expand`, only the number of paths, then of nodes and of their rows.
+                let terms = order_by.as_ref().map_or(0, Vec::len);
+                let span = tracing::debug_span!(
+                    "sub",
+                    id = %id,
+                    collection = %collection,
+                    terms,
+                    limit = limit.is_some(),
+                    since = since,
+                    paths = expand.as_ref().map(Vec::len),
+                    key_values = keys.as_ref().map(|keys| keys.values.len()),
+                    nodes = Empty,
+                    node_rows = Empty,
+                    answer = Empty,
+                    no_delta = Empty,
+                    open = Empty,
+                    rows = Empty,
+                    deletes = Empty,
+                    seq = Empty,
+                    code = Empty
+                );
+                let order = Order { terms: order_by, limit, until };
+                let request = SubRequest { id, address: collection, filter: r#where, keys, since, expand };
+                // A refusal answers at once; a query becomes the pending `sub`, which the task loop waits for.
+                span.in_scope(|| self.subscribe(request, order, span.clone()))
+            }
+            ClientMessage::Agg { id, collection, r#where, group_by, measures } => {
+                // Only the sizes are logged: the filter and the names are the client's text.
+                let span = tracing::debug_span!(
+                    "agg",
+                    id = %id,
+                    collection = %collection,
+                    group_fields = group_by.as_ref().map_or(0, Vec::len),
+                    measures = measures.len(),
+                    groups = Empty,
+                    seq = Empty,
+                    code = Empty
+                );
+                span.in_scope(|| {
+                    self.aggregate(
+                        id,
+                        collection,
+                        r#where,
+                        AggregateQuery { group_by: group_by.unwrap_or_default(), measures },
+                        span.clone(),
+                    )
+                })
+            }
+            ClientMessage::Keys { sub, n, add, remove, since } => {
+                // Of the values, only their numbers are logged.
+                let span = tracing::debug_span!(
+                    "keys",
+                    sub = %sub,
+                    n,
+                    add = add.as_ref().map(Vec::len),
+                    remove = remove.as_ref().map(Vec::len),
+                    since = since,
+                    new = Empty,
+                    answer = Empty,
+                    no_delta = Empty,
+                    rows = Empty,
+                    deletes = Empty,
+                    seq = Empty,
+                    code = Empty
+                );
+                let request = KeysRequest { sub, n, add, remove, since };
+                span.in_scope(|| self.keys(request, span.clone()))
+            }
+            ClientMessage::Ping {} => vec![ServerMessage::Pong],
             ClientMessage::Unsub { id } => {
                 if let Some(session) = self.session.as_mut() {
-                    session.subscriptions.remove(&id);
+                    session.remove(&id);
                 }
                 Vec::new()
             }
-            ClientMessage::Write { id, ops } => {
+            ClientMessage::Write { id, key, ops } => {
+                // The key is never logged.
                 let span = tracing::debug_span!("write", id = %id, ops = ops.len(), seq = Empty, code = Empty);
-                self.write(id, ops).instrument(span).await
+                self.write(id, key, ops).instrument(span).await
             }
         }
     }
@@ -430,18 +1620,36 @@ impl Connection {
     /// The connection joins the hub before it reads the sequence number, so no commit can fall in
     /// between. `ready` carries that number S; every `commit` after it has a number above S, in
     /// rising order, because the commits with a number of S or lower are dropped.
-    async fn hello(&mut self, user_id: UserId) -> Vec<ServerMessage> {
+    ///
+    /// The protocol version is checked first, before the user: a client that this server cannot serve
+    /// learns that, and the server reads nothing for it. Then the user id must be a ULID (`invalid_message`),
+    /// before the server looks the user up. The socket closes after each refusal.
+    async fn hello(&mut self, protocol: u32, user_id: UserId, resume: Option<String>) -> Vec<ServerMessage> {
         if self.session.is_some() {
             return vec![error("invalid_message", "hello was sent already", None)];
         }
+        if !(MIN_PROTOCOL_VERSION..=PROTOCOL_VERSION).contains(&protocol) {
+            return self.refuse_protocol(format!("protocol {protocol}"));
+        }
+        if !is_ulid(user_id.as_str()) {
+            tracing::debug!(code = "invalid_message", "refused: the user id is no ULID");
+            // No such id names a user, so the client stops, as at `unknown_user`.
+            self.close_with = Some((CLOSE_UNKNOWN_USER, "invalid_message"));
+            return vec![error("invalid_message", "the user id must be a ULID", None)];
+        }
         let database = match self.database() {
             Ok(database) => database,
-            Err(message) => return vec![message],
+            Err(message) => return vec![*message],
+        };
+        let Some(schema_version) = self.hub.schema_version.get().cloned() else {
+            return vec![error("storage", "the server has no schema version", None)];
         };
         let user = match find_user(&database, &user_id).await {
             Ok(Some(user)) => user,
             Ok(None) => {
                 tracing::debug!(user.id = %user_id, code = "unknown_user", "refused");
+                // The client stops at this error; the socket has nothing more to do.
+                self.close_with = Some((CLOSE_UNKNOWN_USER, "unknown_user"));
                 return vec![error("unknown_user", format!("unknown user \"{}\"", shown(user_id.as_str())), None)];
             }
             Err(message) => {
@@ -449,9 +1657,16 @@ impl Connection {
                 return vec![error("storage", message, None)];
             }
         };
+        let Some(user_slot) = self.hub.admit_user(&user.id) else {
+            let max = self.hub.limits.max_connections_per_user;
+            tracing::debug!(user.id = %user_id, max, code = "too_many_connections", "refused");
+            self.close_with = Some((CLOSE_TRY_AGAIN, "too_many_connections"));
+            return vec![error("too_many_connections", format!("a user holds at most {max} connections"), None)];
+        };
         let (registration, commits) = self.hub.register(self.id);
-        let seq = match blocking(move || database.seq()).await {
-            Ok(Ok(seq)) => seq,
+        let read = blocking(move || Ok::<_, QueryError>((database.seq()?, database.database_id()?))).await;
+        let (seq, database_id) = match read {
+            Ok(Ok(read)) => read,
             Ok(Err(failure)) => {
                 tracing::error!(error = %failure, "cannot read the sequence number");
                 return vec![error("storage", failure.to_string(), None)];
@@ -462,27 +1677,98 @@ impl Connection {
             }
         };
         Span::current().record("user.id", user_id.as_str());
-        tracing::debug!(seq, "ready");
-        self.session = Some(Session { user, last_commit: seq, subscriptions: BTreeMap::new(), _registration: registration });
+        let session = session_fingerprint(database_id, &schema_version, &user);
+        let resumed = resume.as_deref() == Some(session.as_str());
+        tracing::debug!(seq, resumed, "ready");
+        self.session = Some(Session {
+            user,
+            last_commit: seq,
+            ready_seq: seq,
+            resumed,
+            subscriptions: BTreeMap::new(),
+            aggregates: BTreeMap::new(),
+            next_generation: 1,
+            rows: 0,
+            key_values: 0,
+            _registration: registration,
+            _user_slot: user_slot,
+        });
         self.new_commits = Some(commits);
-        vec![ServerMessage::Ready { seq }]
+        // `ready` names the version of the `hello`: the connection is answered in it.
+        vec![ServerMessage::Ready { protocol, seq, schema_version, session, resumed, limits: self.hub.wire_limits() }]
     }
 
-    async fn subscribe(&mut self, id: String, address: String, filter: Option<serde_json::Value>) -> Vec<ServerMessage> {
+    /// The refusal of a `hello` whose protocol this server does not serve; the socket closes after it
+    /// with [`CLOSE_UNSUPPORTED_PROTOCOL`]. `sent` says what the client sent, and holds no text of the client.
+    fn refuse_protocol(&mut self, sent: String) -> Vec<ServerMessage> {
+        tracing::debug!(sent = %sent, code = "unsupported_protocol", "refused");
+        self.close_with = Some((CLOSE_UNSUPPORTED_PROTOCOL, "unsupported_protocol"));
+        vec![ServerMessage::Error {
+            code: "unsupported_protocol".into(),
+            message: format!("this server speaks protocol {MIN_PROTOCOL_VERSION} to {PROTOCOL_VERSION}; the client sent {sent}"),
+            id: None,
+            n: None,
+            supported: Some(Supported { min: MIN_PROTOCOL_VERSION, max: PROTOCOL_VERSION }),
+            limit: None,
+        }]
+    }
+
+    /// Validates a `sub` and answers it with a `snapshot`, or with a `delta` from `since` (spec section 8).
+    ///
+    /// A delta is tried only when the connection is resumed or `since` is at or above the `seq` of its
+    /// `ready` (`Session::resume_from`), the collection is not dependent, and the
+    /// window's end is known from the `sub` (an `until`, or an open window); `Database::query_delta`
+    /// refuses the rest (`since` below the horizon or above the current number, too many entries). Each
+    /// other case takes the snapshot path, as a `sub` with no `since`. So a dependent subscription always
+    /// builds its `sent` map from a snapshot.
+    ///
+    /// A `sub` with `expand` takes a delta on the same terms. Its plan is made from the schema before the
+    /// query (a refused path is `invalid_expand`, also when `Limits::prefetch` is off); with the prefetch on,
+    /// its query reads the rows and every node for the session's user in one read transaction
+    /// (`Database::query_expanded`, `Database::query_delta_expanded`), and the frame has `expanded`.
+    ///
+    /// A `sub` with `keys` (protocol 4) has no `where` and no order (`invalid_message`); it can have `expand`.
+    /// Its key field and its values are checked before the query (`invalid_keys`), and its answer is the rows
+    /// of the values (`Database::query_keys`), or their delta (`Database::query_keys_delta`), with the nodes
+    /// of the plan for a `sub` with `expand`.
+    fn subscribe(&mut self, request: SubRequest, order: Order, span: Span) -> Vec<ServerMessage> {
+        let SubRequest { id, address, filter, keys, since, expand } = request;
+        let shape = match (&filter, &keys) {
+            (Some(_), Some(_)) => Some("a sub has where or keys, not both"),
+            (None, None) => Some("a sub needs where or keys"),
+            (None, Some(_)) if order.terms.is_some() || order.limit.is_some() || order.until.is_some() => {
+                Some("a sub with keys has no orderBy, limit or until")
+            }
+            _ => None,
+        };
+        if let Some(message) = shape {
+            return refuse("invalid_message", message.to_string(), &id, None);
+        }
+        let filter = filter.flatten();
         let database = match self.database() {
             Ok(database) => database,
-            Err(message) => return vec![message],
+            Err(message) => return vec![*message],
         };
         let Some(session) = self.session.as_mut() else { return Vec::new() };
-        if session.subscriptions.contains_key(&id) {
-            let message = format!("subscription \"{id}\" exists already");
+        let limits = SetLimits {
+            values: self.hub.limits.key_values,
+            bytes: self.hub.limits.key_set_bytes,
+            connection: self.hub.limits.connection_key_values,
+            others: session.key_values,
+        };
+        if let Some(holder) = session.holder(&id) {
+            let message = format!("{holder} \"{id}\" exists already");
             record_failure("invalid_message", &message);
             return vec![error("invalid_message", message, Some(id))];
         }
-        if session.subscriptions.len() >= MAX_SUBSCRIPTIONS {
+        if session.live() >= MAX_SUBSCRIPTIONS {
             let message = format!("a connection holds at most {MAX_SUBSCRIPTIONS} subscriptions; send unsub for one first");
             record_failure("too_many_subscriptions", &message);
             return vec![error("too_many_subscriptions", message, Some(id))];
+        }
+        // A connection at its row limit is refused before any query runs.
+        if session.rows >= MAX_CONNECTION_ROWS {
+            return too_many_connection_rows(id);
         }
         let unknown = |message: String| {
             record_failure("unknown_collection", &message);
@@ -495,7 +1781,11 @@ impl Connection {
         let Some(definition) = database.schema().collections.get(&collection) else {
             return unknown(format!("unknown collection \"{collection}\""));
         };
-        let filter = match filter.map(serde_json::from_value::<Expr>).transpose() {
+        let keys = match keys.map(|spec| key_request(&database, &collection, &spec, limits)).transpose() {
+            Ok(keys) => keys,
+            Err(Refused { message, limit }) => return refuse("invalid_keys", message, &id, limit),
+        };
+        let filter = match filter.as_ref().map(read_condition).transpose() {
             Ok(filter) => filter,
             Err(failure) => {
                 let message = format!("invalid filter: {failure}");
@@ -503,17 +1793,322 @@ impl Connection {
                 return vec![error("invalid_expression", message, Some(id))];
             }
         };
+        let ordered = match order.extent() {
+            Ok(ordered) => ordered,
+            Err(message) => {
+                record_failure("invalid_order", message);
+                return vec![error("invalid_order", message, Some(id))];
+            }
+        };
+        // The plan depends on the schema and the paths alone, never on a user or a row.
+        let plan = match expand.map(|paths| database.schema().expand_plan(&collection, &paths)).transpose() {
+            Ok(plan) => plan,
+            Err(failure) => {
+                let failure = QueryError::InvalidExpand(failure);
+                let message = failure.to_string();
+                record_failure(failure.code(), &message);
+                return vec![error(failure.code(), message, Some(id))];
+            }
+        };
+        // With the prefetch off, the paths are checked and the plan is not kept: no frame has `expanded`.
+        let plan = plan.filter(|_| self.hub.limits.prefetch);
+        if let Some(plan) = &plan {
+            span.record("nodes", plan.nodes().len());
+        }
         let dependent = database.schema().is_dependent(&collection);
         let definition = definition.clone();
         let user = session.user.clone();
-        let (query_collection, query_filter) = (collection.clone(), filter.clone());
-        let snapshot = blocking(move || database.query(&user, &query_collection, query_filter.as_ref())).await;
-        let snapshot = match snapshot {
+        // `since` is a claim of the client: it is used only on a resumed connection or when it is at or above
+        // the `seq` of `ready`, and the delta is computed for this session's user and the rules of now.
+        let resume_from = session.resume_from(since).filter(|_| !dependent);
+        let query = SubQuery {
+            collection: collection.clone(),
+            filter: filter.clone(),
+            ordered,
+            since,
+            resume_from,
+            dependent,
+            plan: plan.clone().map(|plan| (plan, self.hub.limits.expand)),
+            keys: keys.clone(),
+        };
+        // The query takes a permit first (`SUB_QUERY_PERMITS`); the task loop waits for the permit and the
+        // query and keeps reading the socket and the commits meanwhile.
+        let work = permitted_query(&self.hub.counters, &self.hub.sub_permits, SUB_COUNTS, span.clone(), move || {
+            answer_sub(&database, &user, query)
+        });
+        self.pending =
+            Some(PendingQuery::Sub(Box::new(PendingSub { id, collection, filter, definition, dependent, plan, keys, span, work })));
+        Vec::new()
+    }
+
+    /// Changes the set of a key subscription (spec section 9.4). An `add` with `since` gets a delta only when
+    /// `since` is also at or below the last commit that the connection has handled (spec section 12). The
+    /// frame is checked whole first: a refusal (`invalid_message`, `invalid_keys`) changes nothing. Then
+    /// `remove` leaves the set at once, with no answer, and frees the rows of its values. The rest can be
+    /// refused (`too_many_rows` for a connection at its row limit after the remove, then the errors of the
+    /// query): the remove stays, and no value joins. Each error carries the subscription's id and the `n`. An
+    /// `add` with no new value is answered at once with an empty `keyed`; one with new values reads their rows
+    /// as the one pending query of the connection (a permit of `SUB_QUERY_PERMITS`, as a `sub`), and
+    /// `finish_keys` answers.
+    fn keys(&mut self, request: KeysRequest, span: Span) -> Vec<ServerMessage> {
+        let KeysRequest { sub, n, add, remove, since } = request;
+        let database = match self.database() {
+            Ok(database) => database,
+            Err(message) => {
+                let mut failure = *message;
+                if let ServerMessage::Error { n: frame_n, .. } = &mut failure {
+                    *frame_n = Some(n);
+                }
+                return vec![failure];
+            }
+        };
+        let expand = self.hub.limits.expand;
+        let Some(session) = self.session.as_mut() else { return Vec::new() };
+        let (last_commit, user, key_values) = (session.last_commit, session.user.clone(), session.key_values);
+        let resume_from = session.resume_from(since);
+        let Some(subscription) = session.subscriptions.get_mut(&sub) else {
+            return refuse_keys("invalid_message", format!("no key subscription \"{sub}\""), sub, n, None);
+        };
+        let Some(set) = subscription.keys.as_mut() else {
+            return refuse_keys("invalid_message", format!("no key subscription \"{sub}\""), sub, n, None);
+        };
+        if let Some(last) = set.last_n()
+            && n <= last
+        {
+            return refuse_keys("invalid_message", format!("n must be larger than {last}"), sub, n, None);
+        }
+        if add.is_none() && remove.is_none() {
+            return refuse_keys("invalid_message", "keys needs add or remove".to_string(), sub, n, None);
+        }
+        if since.is_some() && add.is_none() {
+            return refuse_keys("invalid_message", "since needs add".to_string(), sub, n, None);
+        }
+        let limits = SetLimits {
+            values: self.hub.limits.key_values,
+            bytes: self.hub.limits.key_set_bytes,
+            connection: self.hub.limits.connection_key_values,
+            others: key_values - set.len(),
+        };
+        // The lists are bounded before any other work on them.
+        if let Err(Refused { message, limit }) =
+            check_lists(add.as_deref().unwrap_or_default(), remove.as_deref().unwrap_or_default(), limits)
+        {
+            return refuse_keys("invalid_keys", message, sub, n, limit);
+        }
+        let field = set.key().field().to_string();
+        let checked = parse_values(&field, remove.as_deref().unwrap_or_default()).and_then(|remove| {
+            let added = parse_values(&field, add.as_deref().unwrap_or_default())?;
+            let fresh = set.plan(&remove, &added, limits)?;
+            Ok((remove, fresh))
+        });
+        let (remove, fresh) = match checked {
+            Ok(checked) => checked,
+            Err(Refused { message, limit }) => return refuse_keys("invalid_keys", message, sub, n, limit),
+        };
+        // The frame is valid: its remove applies now, whatever comes after.
+        let before = set.len();
+        let freed = set.take(n, &remove);
+        subscription.rows = subscription.rows.saturating_sub(freed);
+        session.rows = session.rows.saturating_sub(freed);
+        session.key_values -= before - set.len();
+        debug_assert_eq!(set.rows(), subscription.rows, "the row counts of the set after a remove");
+        if let Tracking::Queried { sent, held } = &mut subscription.tracking {
+            // The client drops the rows of the removed values itself. One pass over `held`, with one
+            // lookup in a hash set for each entry: linear.
+            let removing: HashSet<&str> = remove.iter().map(RowId::as_str).collect();
+            held.retain(|row, value| {
+                let removed = removing.contains(value.as_str());
+                if removed {
+                    sent.remove(row);
+                }
+                !removed
+            });
+        }
+        span.record("new", fresh.len());
+        if add.is_none() {
+            return Vec::new();
+        }
+        if fresh.is_empty() {
+            span.record("seq", last_commit);
+            return vec![ServerMessage::Keyed {
+                sub,
+                n,
+                seq: last_commit,
+                values: Vec::new(),
+                rows: Vec::new(),
+                deletes: None,
+                full: true,
+                // No rows: nothing to expand.
+                expanded: None,
+            }];
+        }
+        // A connection at its row limit (after the remove) is refused before any query runs.
+        if session.rows >= MAX_CONNECTION_ROWS {
+            return refuse_keys("too_many_rows", connection_rows_message(), sub, n, Some(Limit::Connection));
+        }
+        // A `since` above the last handled commit gets the full answer: a commit that is still to be handled
+        // can have moved a row into a new value at or below `since`, and a delta from `since` does not hold
+        // that row; the commit would then judge the row against a set without the value and delete it.
+        let dependent = database.schema().is_dependent(&subscription.collection);
+        let ahead = resume_from.is_some_and(|since| since > last_commit);
+        let no_delta = match (dependent, ahead) {
+            (true, _) => "dependent",
+            (false, true) => "ahead",
+            (false, false) => "not_resumed",
+        };
+        let resume_from = resume_from.filter(|_| !dependent && !ahead);
+        let plan = subscription.plan.clone().map(|plan| (plan, expand));
+        let query = KeysQuery { key: set.key().clone(), values: fresh.clone(), since, resume_from, no_delta, plan };
+        let work = permitted_query(&self.hub.counters, &self.hub.sub_permits, SUB_COUNTS, span.clone(), move || {
+            answer_keys(&database, &user, query)
+        });
+        self.pending = Some(PendingQuery::Keys(Box::new(PendingKeys { sub, n, values: fresh, span, work })));
+        Vec::new()
+    }
+
+    /// Answers the pending `keys` with the result of its query: the `keyed` frame, or the error with the
+    /// frame's `n`. The new values join the set with the answer's `seq` and its rows (`KeySet::join`). On an
+    /// error they join nothing, and the subscription stays live with its set (the frame's remove stays
+    /// applied): also on `too_many_rows`, when the rows would take the connection past
+    /// `MAX_CONNECTION_ROWS`, or a subscription of a dependent collection past `Limits::queried_rows`. The
+    /// rows of `expanded` do not count.
+    fn finish_keys(&mut self, pending: PendingKeys, result: KeysResult) -> Vec<ServerMessage> {
+        let PendingKeys { sub, n, values, span, .. } = pending;
+        let database = self.hub.database.get().cloned();
+        let _entered = span.enter();
+        let Some(answer) = result else {
+            return vec![keys_error("storage", "the permits of the sub queries are closed", sub, n)];
+        };
+        let answer = match answer {
+            Ok(Ok(answer)) => answer,
+            Ok(Err(failure)) => return refuse_keys(failure.code(), failure.to_string(), sub, n, query_limit(&failure, Limit::Answer)),
+            Err(failure) => return refuse_keys("storage", failure.to_string(), sub, n, None),
+        };
+        let (rows, deletes, seq, full, nodes) = match answer {
+            KeysAnswer::Full { rows, seq, nodes } => (rows, None, seq, true, nodes),
+            KeysAnswer::Delta { delta, .. } => (delta.rows, Some(delta.deletes), delta.seq, false, delta.nodes),
+        };
+        let span = Span::current();
+        span.record("answer", if full { "full" } else { "delta" });
+        span.record("rows", rows.len());
+        span.record("seq", seq);
+        if let Some(deletes) = &deletes {
+            span.record("deletes", deletes.len());
+        }
+        let (Some(session), Some(database)) = (self.session.as_mut(), database) else { return Vec::new() };
+        if session.rows.saturating_add(rows.len()) > MAX_CONNECTION_ROWS {
+            return refuse_keys("too_many_rows", connection_rows_message(), sub, n, Some(Limit::Connection));
+        }
+        let last_commit = session.last_commit;
+        // While the query ran, the connection handled no frame and no commit: the subscription is there.
+        let Some(subscription) = session.subscriptions.get_mut(&sub) else { return Vec::new() };
+        let Some(set) = subscription.keys.as_mut() else { return Vec::new() };
+        if let (Tracking::Queried { sent, held }, Some(definition)) =
+            (&mut subscription.tracking, database.schema().collections.get(&subscription.collection))
+        {
+            // A row of the answer can be in `sent` already: it moved from a value of the set into a new one.
+            let held_after = sent.len() + rows.iter().filter(|row| !sent.contains_key(&id_of(row))).count();
+            if held_after > self.hub.limits.queried_rows {
+                let failure = QueryError::TooManyRows { limit: self.hub.limits.queried_rows };
+                return refuse_keys(failure.code(), failure.to_string(), sub, n, Some(Limit::Subscription));
+            }
+            for row in &rows {
+                sent.insert(id_of(row), fingerprint(definition, row));
+                if let Some(value) = set.value_of(row) {
+                    held.insert(id_of(row), value.to_string());
+                }
+            }
+        }
+        let before = set.len();
+        set.join(&values, seq, &rows);
+        // No commit at or below `seq` comes after the commits that the connection has handled.
+        set.settle(last_commit);
+        subscription.rows += rows.len();
+        session.rows += rows.len();
+        // The frame was checked against the count of the connection, and no frame was handled since.
+        session.key_values += set.len() - before;
+        let expanded = subscription.plan.as_ref().map(|plan| expanded(plan, nodes));
+        debug_assert!(session.rows_hold(), "the row counts after a keyed");
+        debug_assert!(session.key_values_hold(), "the key value count after a keyed");
+        vec![ServerMessage::Keyed { sub, n, seq, values, rows, deletes, full, expanded }]
+    }
+
+    /// Validates an `agg` and starts its query: the `aggSnapshot` comes from `finish_agg`. The query is a
+    /// read like that of a `sub`: it takes a message token (the caller did), waits for a permit of
+    /// `SUB_QUERY_PERMITS` and runs on a blocking thread, as the one pending query of the connection
+    /// (`PendingQuery`). It runs for the session's user, whatever the message says.
+    ///
+    /// A refusal answers at once and keeps nothing. The request is checked in the data layer: the checks
+    /// that need no read (the fields, the kinds, the names) run here; the filter is checked with the query.
+    fn aggregate(&mut self, id: String, address: String, filter: Option<Json>, query: AggregateQuery, span: Span) -> Vec<ServerMessage> {
+        let database = match self.database() {
+            Ok(database) => database,
+            Err(message) => return vec![*message],
+        };
+        let Some(session) = self.session.as_mut() else { return Vec::new() };
+        if let Some(holder) = session.holder(&id) {
+            let message = format!("{holder} \"{id}\" exists already");
+            record_failure("invalid_message", &message);
+            return vec![error("invalid_message", message, Some(id))];
+        }
+        if session.live() >= MAX_SUBSCRIPTIONS {
+            let message = format!("a connection holds at most {MAX_SUBSCRIPTIONS} subscriptions; send unsub for one first");
+            record_failure("too_many_subscriptions", &message);
+            return vec![error("too_many_subscriptions", message, Some(id))];
+        }
+        if session.aggregates.len() >= MAX_AGGREGATES {
+            let message = format!("a connection holds at most {MAX_AGGREGATES} aggregates; send unsub for one first");
+            record_failure("too_many_aggregates", &message);
+            return vec![error("too_many_aggregates", message, Some(id))];
+        }
+        let unknown = |message: String| {
+            record_failure("unknown_collection", &message);
+            vec![error("unknown_collection", message, Some(id.clone()))]
+        };
+        let collection = match collection_name(&address) {
+            Ok(collection) => collection,
+            Err(failure) => return unknown(failure.to_string()),
+        };
+        let Some(definition) = database.schema().collections.get(&collection) else {
+            return unknown(format!("unknown collection \"{collection}\""));
+        };
+        let filter = match filter.as_ref().map(read_condition).transpose() {
+            Ok(filter) => filter,
+            Err(failure) => {
+                let message = format!("invalid filter: {failure}");
+                record_failure("invalid_expression", &message);
+                return vec![error("invalid_expression", message, Some(id))];
+            }
+        };
+        if let Err(failure) = definition.check_aggregate(&query) {
+            let failure = QueryError::InvalidAggregate(failure);
+            let message = failure.to_string();
+            record_failure(failure.code(), &message);
+            return vec![error(failure.code(), message, Some(id))];
+        }
+        let user = session.user.clone();
+        let (run_collection, run_filter, run_query) = (collection.clone(), filter.clone(), query.clone());
+        let work = permitted_query(&self.hub.counters, &self.hub.sub_permits, SUB_COUNTS, span.clone(), move || {
+            database.query_aggregate(&user, &run_collection, run_filter.as_ref(), &run_query)
+        });
+        self.pending = Some(PendingQuery::Agg(Box::new(PendingAgg { id, collection, filter, query, span, work })));
+        Vec::new()
+    }
+
+    /// Answers the pending `agg` with the result of its query: the `aggSnapshot` frame, or the error. A
+    /// snapshot makes the aggregate live: the connection keeps the request, the groups and the `seq`.
+    fn finish_agg(&mut self, pending: PendingAgg, result: AggResult) -> Vec<ServerMessage> {
+        let PendingAgg { id, collection, filter, query, span, .. } = pending;
+        let _entered = span.enter();
+        let Some(answer) = result else {
+            return vec![error("storage", "the permits of the sub queries are closed", Some(id))];
+        };
+        let snapshot = match answer {
             Ok(Ok(snapshot)) => snapshot,
             Ok(Err(failure)) => {
                 let (code, message) = (failure.code(), failure.to_string());
                 record_failure(code, &message);
-                return vec![error(code, message, Some(id))];
+                return vec![with_limit(error(code, message, Some(id)), query_limit(&failure, Limit::Answer))];
             }
             Err(failure) => {
                 record_failure("storage", &failure.to_string());
@@ -521,24 +2116,191 @@ impl Connection {
             }
         };
         let span = Span::current();
-        span.record("rows", snapshot.rows.len());
+        span.record("groups", snapshot.groups.len());
         span.record("seq", snapshot.seq);
-        // The query projected the rows for the user, and refused a filter on a field that the user can read in no row.
-        let rows = snapshot.rows;
-        let tracking = if dependent {
-            // A rule with exists is never evaluated in memory: the feed queries the rows again.
-            Tracking::Queried { sent: rows.iter().map(|row| (id_of(row), fingerprint(&definition, row))).collect() }
-        } else {
-            Tracking::InMemory { masked_filter: filter.as_ref().map(|filter| definition.masked_filter(filter)) }
-        };
-        session.subscriptions.insert(id.clone(), Subscription { collection, filter, tracking, synced_seq: snapshot.seq });
-        vec![ServerMessage::Snapshot { sub: id, rows, seq: snapshot.seq }]
+        let Some(session) = self.session.as_mut() else { return Vec::new() };
+        let AggregateSnapshot { groups, seq } = snapshot;
+        let generation = session.next_generation;
+        session.next_generation += 1;
+        let live = LiveAggregate::new(collection, filter, query, &groups, seq, generation, self.hub.counters.clone());
+        session.aggregates.insert(id.clone(), live);
+        vec![ServerMessage::AggSnapshot { agg: id, seq, groups }]
     }
 
-    async fn write(&mut self, id: String, ops: Vec<crate::protocol::WriteOp>) -> Vec<ServerMessage> {
+    /// Answers the pending `sub` with the result of its query: the `snapshot` or `delta` frame, or the error.
+    fn finish_sub(&mut self, pending: PendingSub, result: SubResult) -> Vec<ServerMessage> {
+        let PendingSub { id, collection, filter, definition, dependent, plan, keys, span, .. } = pending;
+        let _entered = span.enter();
+        let Some(answer) = result else {
+            return vec![error("storage", "the permits of the sub queries are closed", Some(id))];
+        };
+        let answer = match answer {
+            Ok(Ok(answer)) => answer,
+            Ok(Err(failure)) => {
+                let (code, message) = (failure.code(), failure.to_string());
+                record_failure(code, &message);
+                return vec![with_limit(error(code, message, Some(id)), query_limit(&failure, Limit::Answer))];
+            }
+            Err(failure) => {
+                record_failure("storage", &failure.to_string());
+                return vec![error("storage", failure.to_string(), Some(id))];
+            }
+        };
+        let (rows, seq, window) = match &answer {
+            Answer::Snapshot { rows, seq, window, .. } => (rows, *seq, window),
+            Answer::Delta { delta, window, .. } => (&delta.rows, delta.seq, window),
+        };
+        let span = Span::current();
+        span.record("answer", if matches!(answer, Answer::Delta { .. }) { "delta" } else { "snapshot" });
+        span.record("rows", rows.len());
+        span.record("seq", seq);
+        if let Answer::Delta { delta, .. } = &answer {
+            span.record("deletes", delta.deletes.len());
+        }
+        if let Some(window) = window {
+            span.record("open", window.end == WindowEnd::Open);
+        }
+        // A dependent collection never takes a delta: `sent` holds exactly the rows of the snapshot.
+        if dependent && rows.len() > self.hub.limits.queried_rows {
+            let failure = QueryError::TooManyRows { limit: self.hub.limits.queried_rows };
+            return refuse(failure.code(), failure.to_string(), &id, Some(Limit::Subscription));
+        }
+        let Some(session) = self.session.as_mut() else { return Vec::new() };
+        // The server does not know which rows the client holds: a delta counts its rows, as a snapshot does.
+        // The rows of `expanded` do not count: the server keeps nothing of them.
+        let count = rows.len();
+        if session.rows.saturating_add(count) > MAX_CONNECTION_ROWS {
+            return too_many_connection_rows(id);
+        }
+        // The query projected the rows for the user, and refused a filter or an order on a field that the
+        // user can read in no row.
+        // The values of a key subscription are live after the answer's number.
+        let keys = keys.map(|(key, values)| KeySet::new(key, &values, seq, rows));
+        let tracking = if dependent {
+            // A rule with exists is never evaluated in memory: the feed queries the rows again. A
+            // dependent collection never takes a delta (`resume_from` is none for it, and `query_delta`
+            // refuses it), so `sent` always holds exactly the rows of a snapshot.
+            let held = keys.as_ref().map_or_else(BTreeMap::new, |set| {
+                rows.iter().filter_map(|row| set.value_of(row).map(|value| (id_of(row), value.to_string()))).collect()
+            });
+            Tracking::Queried { sent: rows.iter().map(|row| (id_of(row), fingerprint(&definition, row))).collect(), held }
+        } else {
+            // The live window is the filter AND the range of the end value, masked: the same condition
+            // as the SQL of the snapshot.
+            let live = match &window {
+                Some(window) => effective_filter(filter.as_ref(), &window.order, &window.end),
+                None => filter.clone(),
+            };
+            Tracking::InMemory { masked_filter: live.as_ref().map(|live| definition.masked_filter(live)) }
+        };
+        session.rows += count;
+        session.key_values += keys.as_ref().map_or(0, KeySet::len);
+        // The `expanded` list has one entry for each node that the read did not leave out, in plan order. A
+        // `sub` with no plan gets no `expanded`.
+        let (frame, window) = match answer {
+            Answer::Snapshot { rows, seq, window, nodes } => {
+                let until = match &window {
+                    Some(Window { end: WindowEnd::Until(value), .. }) => Some(UntilValue { value: value.clone() }),
+                    _ => None,
+                };
+                let expanded = plan.as_ref().map(|plan| expanded(plan, nodes));
+                span.record("node_rows", node_rows(expanded.as_deref()));
+                (ServerMessage::Snapshot { sub: id.clone(), rows, seq, until, expanded }, window)
+            }
+            Answer::Delta { since, delta, window } => {
+                let Delta { rows, deletes, seq, nodes } = delta;
+                let expanded = plan.as_ref().map(|plan| expanded(plan, nodes));
+                span.record("node_rows", node_rows(expanded.as_deref()));
+                (ServerMessage::Delta { sub: id.clone(), since, seq, rows, deletes, expanded }, window)
+            }
+        };
+        // After a delta as after a snapshot, the feed continues from its number: commits at or below it are skipped.
+        let subscription = Subscription { collection, filter, window, rows: count, tracking, synced_seq: seq, plan, keys };
+        session.subscriptions.insert(id, subscription);
+        debug_assert!(session.rows_hold(), "the row counts after an answer");
+        debug_assert!(session.key_values_hold(), "the key value count after an answer");
+        vec![frame]
+    }
+
+    /// True while the connection waits for its pending query (of a `sub`, an `agg` or a `keys`), has a commit
+    /// that waits for a feed permit (`commit_wait`), or has queued work: then a commit and a client frame
+    /// (other than `ping`) wait in the queues, so that they are handled in arrival order after the answer or
+    /// the waiting commit.
+    fn busy(&self) -> bool {
+        self.pending.is_some() || self.commit_wait.is_some() || !self.queued.is_empty() || !self.queued_frames.is_empty()
+    }
+
+    /// Puts a commit at the end of `queued`. Past its bound the connection closes with `fell_behind`.
+    fn queue_commit(&mut self, commit: Arc<Commit>) {
+        let bound = self.hub.limits.commit_buffer.saturating_mul(QUEUE_FACTOR);
+        if self.queued.len() >= bound {
+            log_dropped(bound);
+            self.close_with = Some((CLOSE_TRY_AGAIN, "fell_behind"));
+            return;
+        }
+        self.queued.push_back(commit);
+        self.hub.counters.queued_commits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The first queued commit, when no query (of a `sub`, an `agg` or a `keys`) is pending and no commit
+    /// waits for a feed permit.
+    fn next_queued_commit(&mut self) -> Option<Arc<Commit>> {
+        if self.pending.is_some() || self.commit_wait.is_some() {
+            return None;
+        }
+        let commit = self.queued.pop_front()?;
+        self.hub.counters.queued_commits.fetch_sub(1, Ordering::Relaxed);
+        Some(commit)
+    }
+
+    /// The first queued client frame, when no query (of a `sub`, an `agg` or a `keys`) is pending, no commit
+    /// waits for a feed permit and no commit is queued.
+    fn next_queued_frame(&mut self) -> Option<QueuedFrame> {
+        if self.pending.is_some() || self.commit_wait.is_some() || !self.queued.is_empty() {
+            return None;
+        }
+        self.queued_frames.pop_front()
+    }
+
+    /// A text frame that came while the connection was busy: a `ping` after `hello` is answered at once
+    /// (it is never refused, and the client counts the socket dead without an answer); every other frame
+    /// waits in `queued_frames`, in order.
+    fn on_busy_text(&mut self, text: &str) -> Vec<ServerMessage> {
+        if self.session.is_some() && matches!(serde_json::from_str::<ClientMessage>(text), Ok(ClientMessage::Ping {})) {
+            return vec![ServerMessage::Pong];
+        }
+        self.queued_frames.push_back(QueuedFrame::Text(text.to_string()));
+        Vec::new()
+    }
+
+    /// Drops what the queues hold, when the connection ends.
+    fn clear_queues(&mut self) {
+        let dropped = std::mem::take(&mut self.queued).len();
+        self.hub.counters.queued_commits.fetch_sub(dropped, Ordering::Relaxed);
+        self.queued_frames.clear();
+        self.pending = None;
+        self.commit_wait = None;
+    }
+
+    /// Refuses a key that does not fit; else writes under the key, so that a write sent again (after a
+    /// reconnect) applies once: the answer to a repeat is the stored one, with the original `seq`.
+    async fn write(&mut self, id: String, key: String, ops: Vec<crate::protocol::WriteOp>) -> Vec<ServerMessage> {
+        let key = match WriteKey::parse(&key) {
+            Ok(key) => key,
+            Err(failure) => {
+                let message = failure.to_string();
+                record_failure("invalid_message", &message);
+                return vec![ServerMessage::WriteResult {
+                    id,
+                    ok: false,
+                    seq: None,
+                    error: Some(ErrorBody { code: "invalid_message".into(), message }),
+                }];
+            }
+        };
         let database = match self.database() {
             Ok(database) => database,
-            Err(message) => return vec![message],
+            Err(message) => return vec![*message],
         };
         let Some(session) = self.session.as_ref() else { return Vec::new() };
         let user = session.user.clone();
@@ -555,7 +2317,7 @@ impl Connection {
                 }];
             }
         };
-        let result = blocking(move || database.write(&user, ops)).await;
+        let result = blocking(move || database.write_keyed(&user, &key, ops)).await;
         let (code, message) = match result {
             Ok(Ok(seq)) => {
                 Span::current().record("seq", seq);
@@ -571,25 +2333,76 @@ impl Connection {
     /// The changes of the commit for each subscription, then the `commit` marker. A queried
     /// subscription whose query has too many rows ends: it gets an `error` frame with its id, before the
     /// marker. A query that fails with a storage error (or whose task fails) sets `closing` and gives
-    /// no frame: a transient failure heals when the client reconnects.
-    async fn on_commit(&mut self, commit: &Commit) -> Vec<ServerMessage> {
+    /// no frame: a transient failure heals when the client reconnects. The `change` frames of a subscription
+    /// with a plan get their `expanded` from `prefetch` before they go out; every frame has the commit's `seq`.
+    ///
+    /// A commit that needs a feed query takes a permit of the change feed first. When none is free, the
+    /// commit waits for one as `commit_wait`, and the connection keeps reading meanwhile.
+    async fn handle_commit(&mut self, commit: Arc<Commit>) -> Vec<ServerMessage> {
+        if !self.needs_feed_query(&commit) {
+            return self.on_commit(&commit, None).await;
+        }
+        match self.hub.feed_permits.clone().try_acquire_owned() {
+            Ok(permit) => self.on_commit(&commit, Some(permit)).await,
+            Err(_) => {
+                let (counters, permits) = (self.hub.counters.clone(), self.hub.feed_permits.clone());
+                let permit = Box::pin(async move {
+                    let _waiting = Tally::new(&counters, |counters| &counters.feed_waiting);
+                    permits.acquire_owned().await.ok()
+                });
+                self.commit_wait = Some(CommitWait { commit, permit });
+                Vec::new()
+            }
+        }
+    }
+
+    /// Handles the commit that waited for a feed permit, with the permit.
+    async fn finish_commit_wait(&mut self, wait: CommitWait, permit: Option<OwnedSemaphorePermit>) -> Vec<ServerMessage> {
+        let Some(permit) = permit else {
+            tracing::error!("the change feed's permits are closed; the connection closes");
+            self.closing = true;
+            return Vec::new();
+        };
+        self.on_commit(&wait.commit, Some(permit)).await
+    }
+
+    /// True when `commit` makes a queried subscription of this connection run a feed query.
+    fn needs_feed_query(&self, commit: &Commit) -> bool {
+        let (Some(session), Some(database)) = (self.session.as_ref(), self.hub.database.get()) else { return false };
+        if commit.seq <= session.last_commit {
+            return false;
+        }
+        let queried = |subscription: &&Subscription| {
+            matches!(subscription.tracking, Tracking::Queried { .. }) && commit.seq > subscription.synced_seq
+        };
+        if !session.subscriptions.values().any(|subscription| queried(&subscription)) {
+            return false;
+        }
+        let (touched, affected) = commit_scope(database, commit, true);
+        session.subscriptions.values().filter(queried).any(|subscription| requery_for(subscription, commit, &touched, &affected).is_some())
+    }
+
+    async fn on_commit(&mut self, commit: &Commit, permit: Option<OwnedSemaphorePermit>) -> Vec<ServerMessage> {
+        let mut permit = permit;
         let database = self.hub.database.get().cloned();
         let hub = self.hub.clone();
         let (Some(session), Some(database)) = (self.session.as_mut(), database) else { return Vec::new() };
         if commit.seq <= session.last_commit {
             return Vec::new();
         }
-        let touched: BTreeSet<&CollectionName> = commit.changes.iter().map(|change| &change.collection).collect();
         // The collections whose read rule reads a touched collection: their subscriptions need a full
         // query. Only a connection with a queried subscription needs them.
+        // The same set marks the aggregates of those collections dirty.
         let queried = session.subscriptions.values().any(|subscription| matches!(subscription.tracking, Tracking::Queried { .. }));
-        let affected: BTreeSet<CollectionName> = if queried {
-            touched.iter().flat_map(|collection| database.schema().dependents_of(collection)).collect()
-        } else {
-            BTreeSet::new()
-        };
-        let Session { user, subscriptions, .. } = session;
+        let (touched, affected) = commit_scope(&database, commit, queried || !session.aggregates.is_empty());
+        let Session { user, subscriptions, aggregates, .. } = &mut *session;
+        // No query here: an aggregate that the commit can change becomes dirty, and the task loop runs it
+        // when its interval has passed. A commit that its last query read already changes nothing.
+        for aggregate in aggregates.values_mut() {
+            aggregate.follow_commit(commit.seq, &touched, &affected);
+        }
         let mut out = Vec::new();
+        let mut reads = Vec::new();
         let mut ended = Vec::new();
         for (id, subscription) in subscriptions.iter_mut() {
             if commit.seq <= subscription.synced_seq {
@@ -600,52 +2413,283 @@ impl Connection {
             }
             // The schema does not change while the server runs, and `subscribe` found the collection in it.
             let Some(definition) = database.schema().collections.get(&subscription.collection) else { continue };
+            // The subscription's own frames of this commit.
+            let mut own = Vec::new();
             match &mut subscription.tracking {
                 Tracking::InMemory { masked_filter } => {
                     for change in commit.changes.iter().filter(|change| change.collection == subscription.collection) {
-                        let Some((event, row, row_id)) = event_for(definition, masked_filter.as_ref(), user, change) else {
+                        let event = match &subscription.keys {
+                            // A `keyed` at or above this commit gave the row as it was then.
+                            Some(set) if set.skips(change_id(change).as_str(), commit.seq) => None,
+                            // One lookup in the set; the key field has no field read rule, so the row's value is
+                            // the value that the user reads.
+                            Some(set) => event_with(definition, user, change, |row| set.member(row, commit.seq)),
+                            None => event_for(definition, masked_filter.as_ref(), user, change),
+                        };
+                        let Some((event, row, row_id)) = event else {
                             continue;
                         };
                         let id_for_delete = (event == Event::Delete).then_some(row_id);
-                        out.push(ServerMessage::Change { sub: id.clone(), seq: commit.seq, event, row, id: id_for_delete });
+                        own.push(ServerMessage::Change { sub: id.clone(), seq: commit.seq, event, row, id: id_for_delete, expanded: None });
                     }
                 }
-                Tracking::Queried { sent } => {
-                    let requery = if affected.contains(&subscription.collection) {
-                        Requery::Full
-                    } else if touched.contains(&subscription.collection) {
-                        Requery::Ids(changed_ids(commit, &subscription.collection).into_iter().collect())
-                    } else {
+                Tracking::Queried { .. } => {
+                    let requery = requery_for(subscription, commit, &touched, &affected);
+                    if requery.is_none() {
                         // Nothing that the rows read changed: they are those of this commit too.
                         subscription.synced_seq = commit.seq;
-                        continue;
-                    };
-                    let query = Query {
-                        database: &database,
-                        user,
-                        collection: &subscription.collection,
-                        filter: subscription.filter.as_ref(),
-                        counters: &hub.counters,
-                        permits: &hub.feed_permits,
-                    };
-                    match follow(query, id, commit.seq, sent, requery, &mut out).await {
-                        Ok(seq) => subscription.synced_seq = seq,
-                        Err(Ended { code: "storage", .. }) => {
-                            self.closing = true;
-                            return Vec::new();
+                    }
+                    let Tracking::Queried { sent, held } = &mut subscription.tracking else { continue };
+                    if let Some(requery) = requery {
+                        let query = Query {
+                            database: &database,
+                            user,
+                            collection: &subscription.collection,
+                            filter: subscription.filter.as_ref(),
+                            window: subscription.window.as_ref(),
+                            keys: subscription.keys.as_ref(),
+                            rows_limit: hub.limits.queried_rows,
+                            counters: &hub.counters,
+                            permits: &hub.feed_permits,
+                            permit: &mut permit,
+                        };
+                        match follow(query, id, commit.seq, (sent, held), requery, &mut own).await {
+                            Ok(seq) => subscription.synced_seq = seq,
+                            Err(Ended { code: "storage", .. }) => {
+                                self.closing = true;
+                                return Vec::new();
+                            }
+                            Err(failure) => {
+                                ended.push((id.clone(), failure));
+                                continue;
+                            }
                         }
-                        Err(failure) => ended.push((id.clone(), failure)),
                     }
                 }
             }
+            if let Some(plan) = &subscription.plan {
+                let first = out.len();
+                reads.extend(prefetch_reads(plan, &subscription.collection, commit, &own, hub.limits.prefetch_rows, first));
+            }
+            out.extend(own);
         }
-        for (id, Ended { code, message }) in ended {
-            subscriptions.remove(&id);
-            out.push(error(code, message, Some(id)));
+        if !reads.is_empty() {
+            prefetch(&hub, &database, user, reads, permit.take(), &mut out).await;
+        }
+        for set in subscriptions.values_mut().filter_map(|subscription| subscription.keys.as_mut()) {
+            set.settle(commit.seq);
+        }
+        for (id, Ended { code, message, limit }) in ended {
+            session.remove(&id);
+            out.push(with_limit(error(code, message, Some(id)), limit));
         }
         out.push(ServerMessage::Commit { seq: commit.seq });
         session.last_commit = commit.seq;
         out
+    }
+}
+
+/// The collections that `commit` changed, and, when `dependents` is true, the collections whose read rule
+/// reads one of them (their queried subscriptions need a full query, and their aggregates become dirty).
+fn commit_scope<'c>(database: &Database, commit: &'c Commit, dependents: bool) -> (BTreeSet<&'c CollectionName>, BTreeSet<CollectionName>) {
+    let touched: BTreeSet<&CollectionName> = commit.changes.iter().map(|change| &change.collection).collect();
+    let affected = if dependents {
+        touched.iter().flat_map(|collection| database.schema().dependents_of(collection)).collect()
+    } else {
+        BTreeSet::new()
+    };
+    (touched, affected)
+}
+
+/// The feed query that `commit` needs for a queried subscription: a full query when a dependency of its
+/// rule changed, an id query when only rows of its collection changed, else none.
+fn requery_for(
+    subscription: &Subscription,
+    commit: &Commit,
+    touched: &BTreeSet<&CollectionName>,
+    affected: &BTreeSet<CollectionName>,
+) -> Option<Requery> {
+    if affected.contains(&subscription.collection) {
+        Some(Requery::Full)
+    } else if touched.contains(&subscription.collection) {
+        Some(Requery::Ids(changed_ids(commit, &subscription.collection).into_iter().collect()))
+    } else {
+        None
+    }
+}
+
+/// One read of the prefetch of a commit (spec section 10.3): the rows of some `change` frames of one
+/// subscription, which need the same nodes of its plan.
+struct PrefetchRead {
+    plan: ExpandPlan,
+    collection: CollectionName,
+    /// The depth-1 forward link fields whose nodes the frames need; `None` for every node (an insert).
+    only: Option<BTreeSet<String>>,
+    /// The places of the frames in the commit's frames, in the order of `rows`.
+    frames: Vec<usize>,
+    rows: Vec<Row>,
+}
+
+/// The places of the frames of one read of the prefetch, and their rows, in the same order.
+type PrefetchGroup = (Vec<usize>, Vec<Row>);
+
+/// The reads of the prefetch for the `change` frames `own` of a subscription with `plan` of `collection`,
+/// whose places in the commit's frames start at `first`. An `insert` (also of a row that enters the
+/// subscription by an update) needs every node. An `update` that changed the value of a depth-1 forward link
+/// field needs the nodes under the changed fields; any other `update` and a `delete` need none, nor does an
+/// `update` of a queried subscription whose row has no change in this commit (its query read a later state).
+/// At most `most` frames get an `expanded`, the first ones. The frames that need the same nodes share one
+/// read.
+fn prefetch_reads(
+    plan: &ExpandPlan,
+    collection: &CollectionName,
+    commit: &Commit,
+    own: &[ServerMessage],
+    most: usize,
+    first: usize,
+) -> Vec<PrefetchRead> {
+    let changes: HashMap<RowId, &ferrobase_data::Change> =
+        commit.changes.iter().filter(|change| &change.collection == collection).map(|change| (change_id(change), change)).collect();
+    let mut groups: BTreeMap<Option<BTreeSet<String>>, PrefetchGroup> = BTreeMap::new();
+    let wanted = own.iter().enumerate().filter_map(|(place, frame)| {
+        let ServerMessage::Change { event, row: Some(row), .. } = frame else { return None };
+        let only = match event {
+            Event::Insert => None,
+            Event::Update => {
+                let change = changes.get(&id_of(row))?;
+                let changed = changed_links(plan, change.old.row()?, change.new.as_ref()?);
+                if changed.is_empty() {
+                    return None;
+                }
+                Some(changed)
+            }
+            Event::Delete => return None,
+        };
+        Some((place, row, only))
+    });
+    for (place, row, only) in wanted.take(most) {
+        let (frames, rows) = groups.entry(only).or_default();
+        frames.push(first + place);
+        rows.push(row.clone());
+    }
+    groups
+        .into_iter()
+        .map(|(only, (frames, rows))| PrefetchRead { plan: plan.clone(), collection: collection.clone(), only, frames, rows })
+        .collect()
+}
+
+/// Runs the reads of the prefetch of a commit and puts the nodes of each row into its frame of `out`
+/// (`expand::split`). The reads run on one blocking thread under one permit of the feed queries, which they
+/// take only when one is free: with none free, the frames go out without `expanded` (the prefetch never waits
+/// and never queues). A read that fails leaves its frames without `expanded`: the client gets the related
+/// rows through its key subscriptions. The reads share one byte budget, the byte bound of `Limits::expand`,
+/// in frame order (the rows of their nodes as JSON); a read after the budget is spent does not run. The
+/// `expanded` of all frames of the commit share a second budget of the same size, counted after the split: a
+/// split gives each row the whole subtree that it reaches, so rows that share a related row would each carry it.
+///
+/// `held` is the permit of the commit's feed queries, when it has one: the prefetch runs on it, so that one
+/// commit takes one permit of the change feed.
+async fn prefetch(
+    hub: &Hub,
+    database: &Arc<Database>,
+    user: &User,
+    reads: Vec<PrefetchRead>,
+    held: Option<OwnedSemaphorePermit>,
+    out: &mut [ServerMessage],
+) {
+    let Some(permit) = held.or_else(|| hub.feed_permits.clone().try_acquire_owned().ok()) else {
+        tracing::debug!(reads = reads.len(), "no free feed permit: the change frames go out without expanded");
+        return;
+    };
+    let (database, user, limits, counters) = (database.clone(), user.clone(), hub.limits.expand, hub.counters.clone());
+    let mut reads = reads;
+    reads.sort_by_key(|read| read.frames.first().copied());
+    // The reads take one byte budget too, in frame order, so that the rows held at once stay bounded: each
+    // read may use what the reads before it left (a node that does not fit is left out whole, spec section
+    // 10.4), and once nothing is left the later reads do not run.
+    let done = blocking(move || {
+        let _permit = permit;
+        let mut left = limits.bytes;
+        reads
+            .into_iter()
+            .map(|read| {
+                if left == 0 {
+                    return (read, None);
+                }
+                counters.prefetch_queries.fetch_add(1, Ordering::Relaxed);
+                let bounded = ExpandLimits { bytes: left, ..limits };
+                let nodes = database.expand_rows(&user, &read.collection, &read.rows, &read.plan, read.only.as_ref(), bounded);
+                if let Ok(nodes) = &nodes {
+                    let size: usize = nodes.iter().map(|node| json_bytes(&node.rows)).fold(0, usize::saturating_add);
+                    left = left.saturating_sub(size);
+                }
+                (read, Some(nodes))
+            })
+            .collect::<Vec<_>>()
+    })
+    .await;
+    let done = match done {
+        Ok(done) => done,
+        Err(failure) => {
+            tracing::warn!(error = %failure, "the prefetch task failed: the change frames go out without expanded");
+            return;
+        }
+    };
+    // The frames take one byte budget, in their order: the first whose `expanded` does not fit, and every later
+    // one, get none. A row's nodes are split out of its read only when its frame comes up.
+    let mut wanted: Vec<(usize, usize, usize)> = Vec::new();
+    let mut reads = Vec::with_capacity(done.len());
+    for (index, (read, nodes)) in done.into_iter().enumerate() {
+        let nodes = match nodes {
+            Some(Ok(nodes)) => {
+                wanted.extend(read.frames.iter().enumerate().map(|(row, place)| (*place, index, row)));
+                nodes
+            }
+            Some(Err(failure)) => {
+                tracing::warn!(error = %failure, code = failure.code(), "a prefetch read failed: its change frames go out without expanded");
+                Vec::new()
+            }
+            None => {
+                tracing::debug!(frames = read.frames.len(), "the byte budget of the commit's reads is spent: a read did not run");
+                Vec::new()
+            }
+        };
+        reads.push((read, nodes));
+    }
+    wanted.sort_unstable();
+    let mut left = hub.limits.expand.bytes;
+    for (place, index, row) in wanted {
+        let (read, nodes) = &reads[index];
+        let Some(row_nodes) = split(&read.plan, std::slice::from_ref(&read.rows[row]), nodes).pop() else { continue };
+        let frame_nodes = expanded(&read.plan, row_nodes);
+        let bytes = json_bytes(&frame_nodes);
+        if bytes > left {
+            tracing::debug!(place, bytes, left, "the expanded of a commit's change frames passed its byte budget");
+            break;
+        }
+        left -= bytes;
+        if let Some(ServerMessage::Change { expanded: slot, .. }) = out.get_mut(place) {
+            *slot = Some(frame_nodes);
+        }
+    }
+}
+
+/// The bytes of `value` as JSON, as the socket carries it; `usize::MAX` when it does not serialize.
+fn json_bytes(value: &impl serde::Serialize) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    match serde_json::to_writer(&mut count, value) {
+        Ok(()) => count.0,
+        Err(_) => usize::MAX,
     }
 }
 
@@ -655,7 +2699,17 @@ struct Query<'a> {
     user: &'a User,
     collection: &'a CollectionName,
     filter: Option<&'a Expr>,
-    counters: &'a Counters,
+    /// The window of an ordered subscription; its range is passed apart from the client's filter.
+    window: Option<&'a Window>,
+    /// The set of a key subscription: a full query reads the rows of its values, an id query keeps the
+    /// rows whose value is in it. The read is at or above the `seq` of every `keyed` that the connection
+    /// sent, so every value of the set is live for it, also for a commit at or below such a `seq`.
+    keys: Option<&'a KeySet>,
+    /// The most rows that the subscription holds (`Limits::queried_rows`).
+    rows_limit: usize,
+    counters: &'a Arc<Counters>,
+    /// The permit of the commit, which each query of the commit uses in turn (`handle_commit`).
+    permit: &'a mut Option<OwnedSemaphorePermit>,
     /// The hub's permits of the change-feed queries.
     permits: &'a Arc<Semaphore>,
 }
@@ -672,18 +2726,19 @@ struct Query<'a> {
 ///
 /// # Errors
 ///
-/// `Ended` when the query fails, or when the subscription would hold more than `MAX_DEPENDENT_ROWS`
+/// `Ended` when the query fails, or when the subscription would hold more than `Limits::queried_rows`
 /// rows (`too_many_rows`; no frame of this diff goes out then). A `storage` failure is also logged; the caller then closes the connection.
 async fn follow(
     query: Query<'_>,
     sub: &str,
     seq: u64,
-    sent: &mut BTreeMap<RowId, u64>,
+    (sent, held): (&mut BTreeMap<RowId, u64>, &mut BTreeMap<RowId, String>),
     requery: Requery,
     out: &mut Vec<ServerMessage>,
 ) -> Result<u64, Ended> {
-    let (database, user, collection, filter) =
-        (query.database.clone(), query.user.clone(), query.collection.clone(), query.filter.cloned());
+    let (database, user, collection, filter, window) =
+        (query.database.clone(), query.user.clone(), query.collection.clone(), query.filter.cloned(), query.window.cloned());
+    let keys = query.keys.map(|set| (set.key().clone(), set.values()));
     let (kind, scope) = match requery {
         Requery::Full => ("full", None),
         Requery::Ids(ids) => ("ids", Some(ids)),
@@ -691,22 +2746,54 @@ async fn follow(
     let ids: Option<Vec<RowId>> = scope.as_ref().map(|ids| ids.iter().cloned().collect());
     // The permit moves into the blocking task, so it is held exactly while the query runs, also when
     // the connection's task ends meanwhile.
-    let Ok(permit) = query.permits.clone().acquire_owned().await else {
-        return Err(end_with(query.collection, kind, "storage", "the change feed's permits are closed".to_string()));
-    };
-    let result: Result<Result<Snapshot, QueryError>, _> = blocking(move || {
-        let _permit = permit;
-        match ids {
-            None => database.query(&user, &collection, filter.as_ref()),
-            Some(ids) => database.query_ids(&user, &collection, filter.as_ref(), &ids),
+    // The commit's permit (`handle_commit`). It is gone only after a query of this commit panicked: then
+    // this query waits for a permit.
+    let permit = match query.permit.take() {
+        Some(permit) => permit,
+        None => {
+            let waiting = Tally::new(query.counters, |counters| &counters.feed_waiting);
+            let acquired = query.permits.clone().acquire_owned().await;
+            drop(waiting);
+            let Ok(permit) = acquired else {
+                return Err(end_with(query.collection, kind, "storage", "the change feed's permits are closed".to_string(), None));
+            };
+            permit
         }
-    })
-    .await;
-    let snapshot = match result {
-        Ok(Ok(snapshot)) => snapshot,
-        Ok(Err(failure)) => return Err(end_with(query.collection, kind, failure.code(), failure.to_string())),
-        Err(failure) => return Err(end_with(query.collection, kind, "storage", failure.to_string())),
     };
+    let result = blocking(move || {
+        let answer = match (ids, window) {
+            (None, _) if let Some((key, values)) = keys => database.query_keys(&user, &key, &values),
+            // The key field has no field read rule: the projected rows carry it, and the caller keeps those of the set.
+            (Some(ids), _) if keys.is_some() => database.query_ids(&user, &collection, None, &ids),
+            (None, None) => database.query(&user, &collection, filter.as_ref()),
+            (Some(ids), None) => database.query_ids(&user, &collection, filter.as_ref(), &ids),
+            (None, Some(window)) => database.query_window(&user, &collection, filter.as_ref(), &window),
+            (Some(ids), Some(window)) => database.query_window_ids(&user, &collection, filter.as_ref(), &window, &ids),
+        };
+        // The permit goes back to the commit for its next query.
+        (answer, permit)
+    })
+    .await
+    .map(|(answer, permit)| {
+        *query.permit = Some(permit);
+        answer
+    });
+    let mut snapshot = match result {
+        Ok(Ok(snapshot)) => snapshot,
+        Ok(Err(failure)) => {
+            return Err(end_with(query.collection, kind, failure.code(), failure.to_string(), query_limit(&failure, Limit::Subscription)));
+        }
+        Err(failure) => return Err(end_with(query.collection, kind, "storage", failure.to_string(), None)),
+    };
+    if let Some(set) = query.keys {
+        // Every value of the set is live for this read: it is later than the answer of each value.
+        snapshot.rows.retain(|row| set.value_of(row).is_some_and(|value| set.contains(value)));
+        for row in &snapshot.rows {
+            if let Some(value) = set.value_of(row) {
+                held.insert(id_of(row), value.to_string());
+            }
+        }
+    }
     if snapshot.seq > seq {
         query.counters.ahead_reads.fetch_add(1, Ordering::Relaxed);
         if snapshot.seq < query.counters.latest_commit.load(Ordering::Relaxed) {
@@ -716,13 +2803,14 @@ async fn follow(
     let rows = snapshot.rows.len();
     let mut frames = Vec::new();
     let Some(definition) = query.database.schema().collections.get(query.collection) else {
-        return Err(end_with(query.collection, kind, "unknown_collection", format!("unknown collection \"{}\"", query.collection)));
+        return Err(end_with(query.collection, kind, "unknown_collection", format!("unknown collection \"{}\"", query.collection), None));
     };
     let counts = diff(definition, sub, seq, sent, snapshot.rows, scope.as_ref(), &mut frames);
+    held.retain(|row, _| sent.contains_key(row));
     // An id query has no row limit: rows that enter one by one can take the subscription past it.
-    if sent.len() > MAX_DEPENDENT_ROWS {
-        let failure = QueryError::TooManyRows { limit: MAX_DEPENDENT_ROWS };
-        return Err(end_with(query.collection, kind, failure.code(), failure.to_string()));
+    if sent.len() > query.rows_limit {
+        let failure = QueryError::TooManyRows { limit: query.rows_limit };
+        return Err(end_with(query.collection, kind, failure.code(), failure.to_string(), Some(Limit::Subscription)));
     }
     out.extend(frames);
     tracing::debug!(
@@ -740,13 +2828,13 @@ async fn follow(
 }
 
 /// Logs the end of a queried subscription (names and codes only) and gives its `error` frame's content.
-fn end_with(collection: &CollectionName, kind: &str, code: &'static str, message: String) -> Ended {
+pub(crate) fn end_with(collection: &CollectionName, kind: &str, code: &'static str, message: String, limit: Option<Limit>) -> Ended {
     if code == "storage" {
         tracing::error!(collection = %collection, kind, code, "a change-feed query failed; the connection closes");
     } else {
         tracing::debug!(collection = %collection, kind, code, "a subscription ends");
     }
-    Ended { code, message }
+    Ended { code, message, limit }
 }
 
 async fn next_commit(commits: &mut Option<mpsc::Receiver<Arc<Commit>>>) -> Option<Arc<Commit>> {
@@ -770,61 +2858,288 @@ fn log_dropped(commit_buffer: usize) {
     tracing::warn!(commit_buffer, "closing a connection that fell behind by a full commit buffer; the client reconnects");
 }
 
-async fn send_all(socket: &mut WebSocket, messages: Vec<ServerMessage>) -> bool {
-    for message in messages {
-        let Ok(text) = serde_json::to_string(&message) else { return false };
-        if socket.send(Message::text(text)).await.is_err() {
-            return false;
+/// How long the server waits to send a close frame to a client that does not read. A client that does
+/// not read gets no close frame, and the socket ends as it is.
+const CLOSE_SEND_TIME: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The WebSocket of one connection, over the raw upgraded socket.
+type Socket = WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>;
+
+/// How long the server reads and drops the rest of a frame over the limit after its close frame.
+const DRAIN_TIME: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Reads and drops what the client still sends, until it closes the socket or `DRAIN_TIME` passes. After a
+/// frame over the limit the WebSocket layer has read only its header; the rest of the frame is read here,
+/// a small buffer at a time, and never held. So the socket closes with no unread byte, and the client's
+/// send ends normally and it reads the close frame, where an unread byte would reset the socket.
+async fn drain(socket: &mut Socket) {
+    let deadline = tokio::time::Instant::now() + DRAIN_TIME;
+    let mut buffer = [0_u8; 4096];
+    while let Ok(Ok(read)) = tokio::time::timeout_at(deadline, socket.get_mut().read(&mut buffer)).await {
+        if read == 0 {
+            return;
         }
     }
-    true
 }
 
-async fn serve(mut socket: WebSocket, hub: Arc<Hub>, id: u64) {
+/// Sends the close frame of `code` and `reason`; a client that has gone, or does not read, gets none.
+async fn close(socket: &mut Socket, code: u16, reason: &'static str) {
+    let frame = Message::Close(Some(CloseFrame { code: CloseCode::from(code), reason: reason.into() }));
+    // A failed send means the client has gone: nothing is left to do.
+    let _ = tokio::time::timeout(CLOSE_SEND_TIME, socket.send(frame)).await;
+}
+
+/// Sends the messages, one frame each. False when the client has gone or did not take a frame for `patience`.
+async fn send_all(socket: &mut Socket, messages: Vec<ServerMessage>, patience: std::time::Duration) -> bool {
+    let send = async {
+        for message in messages {
+            let Ok(text) = serde_json::to_string(&message) else { return false };
+            if socket.send(Message::text(text)).await.is_err() {
+                return false;
+            }
+        }
+        true
+    };
+    tokio::time::timeout(patience, send).await.unwrap_or(false)
+}
+
+/// True when a receive failed because a frame was larger than the limit.
+fn frame_too_large(failure: &tokio_tungstenite::tungstenite::Error) -> bool {
+    matches!(failure, tokio_tungstenite::tungstenite::Error::Capacity(_))
+}
+
+async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, _slot: SocketSlot) {
     tracing::debug!("connection opened");
-    let mut connection = Connection { id, hub, session: None, new_commits: None, closing: false };
-    let mut commits = None;
+    let limits = hub.limits.clone();
+    let opened = tokio::time::Instant::now();
+    let began = std::time::Instant::now();
+    let bucket = TokenBucket::new(limits.rate_per_second, limits.rate_burst, began.elapsed());
+    let mut connection = Connection {
+        id,
+        hub,
+        session: None,
+        new_commits: None,
+        commits: None,
+        queued: VecDeque::new(),
+        pending: None,
+        commit_wait: None,
+        rerun: None,
+        queued_frames: VecDeque::new(),
+        closing: false,
+        close_with: None,
+        bucket,
+        began,
+    };
     let mut closed = None;
-    let commit_buffer = connection.hub.commit_buffer;
+    let commit_buffer = limits.commit_buffer;
+    // The client frames that wait while the connection is busy; past it the task stops reading the socket.
+    let frame_queue_bound = usize::try_from(limits.rate_burst).unwrap_or(usize::MAX).max(1);
+    // The server's own WebSocket ping: a browser answers it with no code of the page, and the pong is a frame.
+    let mut pings = tokio::time::interval_at(opened + limits.ping_interval, limits.ping_interval);
+    pings.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_frame = opened;
     loop {
-        let outgoing = tokio::select! {
+        // A socket with no session must send a valid `hello` within the pre-hello time of its opening,
+        // whatever else it sends; after that, the idle time runs from the last frame.
+        let (deadline, reason) = match connection.session {
+            None => (opened + limits.pre_hello_timeout, "no_hello"),
+            Some(_) => (last_frame + limits.idle_timeout, "idle"),
+        };
+        // The select below takes a ready frame before the time, so a socket that sends frames all the time
+        // and no valid `hello` is closed here.
+        if connection.session.is_none() && tokio::time::Instant::now() >= deadline {
+            tracing::debug!("closing a socket that sent no valid hello in time");
+            close(&mut socket, CLOSE_IDLE, reason).await;
+            break;
+        }
+        // Queued work first, one item at a time, so that the frames of one commit go out before the next is
+        // handled: the queued commits, then the queued frames of the client.
+        let queued_work = if let Some(commit) = connection.next_queued_commit() {
+            Some(connection.handle_commit(commit).await)
+        } else if let Some(frame) = connection.next_queued_frame() {
+            Some(match frame {
+                QueuedFrame::Text(text) => connection.on_text(&text).await,
+                QueuedFrame::Binary => vec![error("invalid_message", "send text frames", None)],
+            })
+        } else {
+            None
+        };
+        let busy = connection.busy();
+        // A re-run whose aggregate ended (`unsub`, or an id given to a new aggregate) is dropped, and its permit with it.
+        connection.drop_stale_rerun();
+        // The time of the first dirty aggregate's next query; it waits while a re-run is in flight.
+        let aggregate_due = connection.next_aggregate_run().filter(|_| connection.rerun.is_none());
+        let reading = connection.queued_frames.len() < frame_queue_bound;
+        // While the frame queue is full the server chose not to read the socket: the idle time does not run
+        // against the client then, and starts again from the moment the server reads again.
+        if !reading {
+            last_frame = tokio::time::Instant::now();
+        }
+        // Biased, in this order: after a long block (a query, a slow send) a frame of the client and the
+        // passed idle time can both be ready, and the frame must win, or a healthy client is closed with 4000.
+        let outgoing = if let Some(outgoing) = queued_work {
+            outgoing
+        } else {
+            tokio::select! {
+            biased;
             () = dropped_by_hub(&mut closed) => {
                 log_dropped(commit_buffer);
+                close(&mut socket, CLOSE_TRY_AGAIN, "fell_behind").await;
                 break;
             }
-            frame = socket.recv() => match frame {
-                None | Some(Err(_) | Ok(Message::Close(_))) => break,
-                Some(Ok(Message::Text(text))) => connection.on_text(text.as_str()).await,
-                Some(Ok(Message::Binary(_))) => vec![error("invalid_message", "send text frames", None)],
-                Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
-            },
-            Some(commit) = next_commit(&mut commits) => connection.on_commit(&commit).await,
+            result = pending_result(&mut connection.pending), if connection.pending.is_some() => {
+                match (connection.pending.take(), result) {
+                    (Some(PendingQuery::Sub(pending)), QueryResult::Sub(result)) => connection.finish_sub(*pending, result),
+                    (Some(PendingQuery::Agg(pending)), QueryResult::Agg(result)) => connection.finish_agg(*pending, result),
+                    (Some(PendingQuery::Keys(pending)), QueryResult::Keys(result)) => connection.finish_keys(*pending, result),
+                    // The result is of the kind of the slot that made it: no other pair occurs. Should one
+                    // occur, the pending query is dropped: say so loudly, as its client never gets an answer.
+                    (pending, _) => {
+                        tracing::error!(slot = pending.as_ref().map(PendingQuery::kind), "a pending query's result does not fit its slot; it is dropped");
+                        debug_assert!(pending.is_none(), "a pending query's result does not fit its slot");
+                        Vec::new()
+                    }
+                }
+            }
+            permit = commit_permit(&mut connection.commit_wait), if connection.commit_wait.is_some() => {
+                match connection.commit_wait.take() {
+                    Some(wait) => connection.finish_commit_wait(wait, permit).await,
+                    None => Vec::new(),
+                }
+            }
+            // The re-run's answer, then the re-run timer, both before the socket and the commits: a stream of
+            // commits or frames that is always ready must not keep a due aggregate from its re-run, nor its answer
+            // from the client. Neither starves the socket or the commits: the answer is ready once for each re-run,
+            // and the timer starts a re-run only when none is in flight, which then takes a query's time. The
+            // answer is a send of its own, between two turns of the loop, so it never lies between a commit's
+            // `change` frames and its `commit` frame.
+            result = rerun_result(&mut connection.rerun), if connection.rerun.is_some() => {
+                match connection.rerun.take() {
+                    Some(rerun) => connection.finish_rerun(rerun, result),
+                    None => Vec::new(),
+                }
+            }
+            () = tokio::time::sleep_until(aggregate_due.unwrap_or_else(tokio::time::Instant::now)), if aggregate_due.is_some() => {
+                connection.start_rerun();
+                Vec::new()
+            }
+            frame = socket.next(), if reading => {
+                last_frame = tokio::time::Instant::now();
+                match frame {
+                    None | Some(Ok(Message::Close(_))) => break,
+                    Some(Err(failure)) => {
+                        if frame_too_large(&failure) {
+                            tracing::debug!(max = limits.max_frame_bytes, "closing a connection that sent a frame over the limit");
+                            close(&mut socket, CLOSE_FRAME_TOO_LARGE, "frame_too_large").await;
+                            drain(&mut socket).await;
+                        }
+                        break;
+                    }
+                    Some(Ok(Message::Text(text))) if busy => connection.on_busy_text(text.as_str()),
+                    Some(Ok(Message::Text(text))) => connection.on_text(text.as_str()).await,
+                    Some(Ok(Message::Binary(_))) if busy => {
+                        connection.queued_frames.push_back(QueuedFrame::Binary);
+                        Vec::new()
+                    }
+                    Some(Ok(Message::Binary(_))) => vec![error("invalid_message", "send text frames", None)],
+                    Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => continue,
+                }
+            }
+            Some(commit) = next_commit(&mut connection.commits) => {
+                if busy {
+                    connection.queue_commit(commit);
+                    Vec::new()
+                } else {
+                    connection.handle_commit(commit).await
+                }
+            }
+            _ = pings.tick() => {
+                let ping = Message::Ping(Default::default());
+                if !matches!(tokio::time::timeout(limits.idle_timeout, socket.send(ping)).await, Ok(Ok(()))) {
+                    break;
+                }
+                continue;
+            }
+            () = tokio::time::sleep_until(deadline), if reading => {
+                tracing::debug!(reason, "closing an idle connection");
+                close(&mut socket, CLOSE_IDLE, reason).await;
+                break;
+            }
+            }
         };
         if connection.closing {
             break;
         }
         if let Some(feed) = connection.new_commits.take() {
-            commits = Some(feed.commits);
+            connection.commits = Some(feed.commits);
             closed = Some(feed.closed);
         }
+        connection.hub.counters.peak_frames_per_send.fetch_max(outgoing.len(), Ordering::Relaxed);
         // The send waits while the client does not read; the hub can drop the connection meanwhile.
         let sent = tokio::select! {
             () = dropped_by_hub(&mut closed) => {
                 log_dropped(commit_buffer);
+                close(&mut socket, CLOSE_TRY_AGAIN, "fell_behind").await;
                 break;
             }
-            sent = send_all(&mut socket, outgoing) => sent,
+            sent = send_all(&mut socket, outgoing, limits.idle_timeout) => sent,
         };
         if !sent {
             break;
         }
+        if let Some((code, reason)) = connection.close_with.take() {
+            close(&mut socket, code, reason).await;
+            break;
+        }
     }
+    connection.clear_queues();
     tracing::debug!("connection closed");
 }
 
 #[cfg(test)]
 mod tests {
-    use super::origin_allowed;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use ferrobase_data::{UserId, test_id};
+
+    use super::{Hub, origin_allowed};
+    use crate::limits::{HubConfig, Limits};
+
+    /// A place of the total limit and one of the user's limit come back on every way out of the task that
+    /// holds them: a return, and a panic.
+    #[test]
+    fn the_counts_return_to_zero_on_a_return_and_on_a_panic() {
+        let hub = Hub::with_config(HubConfig {
+            limits: Limits { max_connections: 2, max_connections_per_user: 2, ..Limits::default() },
+            ..HubConfig::default()
+        });
+        let alice = UserId::from(test_id("alice"));
+        let (socket, user) = (hub.admit_socket().unwrap(), hub.admit_user(&alice).unwrap());
+        assert_eq!((hub.open_sockets(), hub.user_connections(&alice)), (1, 1));
+        drop((socket, user));
+        assert_eq!((hub.open_sockets(), hub.user_connections(&alice)), (0, 0));
+
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            let _socket = hub.admit_socket().unwrap();
+            let _user = hub.admit_user(&alice).unwrap();
+            assert_eq!((hub.open_sockets(), hub.user_connections(&alice)), (1, 1));
+            panic!("the task of a connection panics");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!((hub.open_sockets(), hub.user_connections(&alice)), (0, 0), "a panic gave the places back");
+    }
+
+    #[test]
+    fn a_place_over_the_limit_is_refused_and_not_counted() {
+        let hub = Hub::with_config(HubConfig {
+            limits: Limits { max_connections: 1, max_connections_per_user: 1, ..Limits::default() },
+            ..HubConfig::default()
+        });
+        let alice = UserId::from(test_id("alice"));
+        let (_socket, _user) = (hub.admit_socket().unwrap(), hub.admit_user(&alice).unwrap());
+        assert!(hub.admit_socket().is_none() && hub.admit_user(&alice).is_none());
+        assert_eq!((hub.open_sockets(), hub.user_connections(&alice)), (1, 1));
+    }
 
     #[test]
     fn only_local_origins_are_allowed() {

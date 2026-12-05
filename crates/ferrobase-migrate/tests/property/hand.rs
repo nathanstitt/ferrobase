@@ -1,6 +1,6 @@
 //! A renderer of hand-written DDL for a schema: what a developer might write instead of the
 //! generator's canonical DDL. Lower-case keywords, unquoted identifiers, another column order
-//! (`_version` first, the fields in reverse order, `id` last), unnamed `CHECK`s (on the column for
+//! (`_seq` and `_version` first, the fields in reverse order, `id` last), unnamed `CHECK`s (on the column for
 //! every second field, as a table constraint for the others; `+` before the upper bound of an int), a column-level `UNIQUE` in place of a
 //! unique index of one field, and other index names.
 use ferrobase_data::{FieldType, MAX_DATE, MAX_INT, OnDelete, Schema, Value};
@@ -12,7 +12,7 @@ pub fn statements(schema: &Schema) -> Vec<String> {
     let mut out = Vec::new();
     for (name, collection) in &schema.collections {
         let table = name.table();
-        let mut lines = vec!["_version integer not null default 1".to_string()];
+        let mut lines = vec!["_seq integer not null default 0".to_string(), "_version integer not null default 1".to_string()];
         let mut table_checks = Vec::new();
         let unique_columns: Vec<&String> =
             collection.indexes.iter().filter(|i| i.unique && i.fields.len() == 1).map(|i| &i.fields[0]).collect();
@@ -70,6 +70,7 @@ pub fn statements(schema: &Schema) -> Vec<String> {
             let unique = if index.unique { "unique " } else { "" };
             out.push(format!("create {unique}index {table}_by_{number} on {table} ({})", index.fields.join(",")));
         }
+        out.push(format!("create index {table}_by_seq on {table} (_seq)"));
     }
     out
 }

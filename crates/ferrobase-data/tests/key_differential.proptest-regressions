@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 7c53cba11d61c4d43ee28a1cba60298329e48e80a4cacbff2181f23054b50012 # shrinks to Case { shape: Shape { read_rule: 2, secret_rule: false, by_team: false }, before: [None, None, None, None, None, None, None, None], values: [3], after: [Insert { id: 0, owner: 0, private: false, secret: None, team: None }, Delete { id: 0 }, Insert { id: 0, owner: 0, private: false, secret: None, team: None }] }

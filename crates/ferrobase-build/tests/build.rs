@@ -9,9 +9,11 @@ async fn the_server_bundle_is_one_script_that_defines_the_hooks() {
     assert!(bundle.contains("__ferrobaseHooks"));
     // The bundle must run in the hook runtime: the cross-crate check.
     let mut runtime = ferrobase_js::HookRuntime::new(&bundle, std::time::Duration::from_millis(100)).unwrap();
-    let row: ferrobase_data::Row =
-        [("id".to_string(), ferrobase_data::Value::Text("n1".into())), ("title".to_string(), ferrobase_data::Value::Text("  hi  ".into()))]
-            .into();
+    let row: ferrobase_data::Row = [
+        ("id".to_string(), ferrobase_data::Value::Text(ferrobase_data::test_id("n1"))),
+        ("title".to_string(), ferrobase_data::Value::Text("  hi  ".into())),
+    ]
+    .into();
     use ferrobase_data::Hooks;
     assert_eq!(
         runtime.before_create(&ferrobase_data::CollectionName::parse("notes/notes").unwrap(), row).unwrap()["title"],
@@ -50,8 +52,13 @@ async fn a_missing_export_and_an_unresolved_package_are_errors() {
     assert!(format!("{error:#}").contains("no-such-package"), "{error:#}");
 }
 
+/// A note with the test id of the name `id`.
 fn note(id: &str) -> ferrobase_data::Row {
-    [("id".to_string(), ferrobase_data::Value::Text(id.into())), ("title".to_string(), ferrobase_data::Value::Text("x".into()))].into()
+    [
+        ("id".to_string(), ferrobase_data::Value::Text(ferrobase_data::test_id(id))),
+        ("title".to_string(), ferrobase_data::Value::Text("x".into())),
+    ]
+    .into()
 }
 
 fn address(text: &str) -> ferrobase_data::CollectionName {
@@ -148,7 +155,7 @@ async fn a_collection_named_constructor_works_and_a_bad_collection_name_fails() 
     let bundle = ferrobase_build::build_server_bundle(dir.path()).await.unwrap();
     let mut runtime = ferrobase_js::HookRuntime::new(&bundle, std::time::Duration::from_millis(100)).unwrap();
     use ferrobase_data::Hooks;
-    let row: ferrobase_data::Row = [("id".to_string(), ferrobase_data::Value::Text("n1".into()))].into();
+    let row: ferrobase_data::Row = [("id".to_string(), ferrobase_data::Value::Text(ferrobase_data::test_id("n1")))].into();
     assert_eq!(runtime.before_create(&address("notes/constructor"), row).unwrap()["title"], ferrobase_data::Value::Text("set".into()));
 
     let hooks = "import { defineHooks } from 'ferrobase:server'\n";
@@ -222,8 +229,10 @@ fn tiny_web_app(index: &str) -> tempfile::TempDir {
 async fn a_missing_export_inside_a_dependency_is_a_warning() {
     let app = tiny_web_app("import { value } from 'thirdparty'\nexport default function Page() { return value }\n");
     let out = tempfile::tempdir().unwrap();
-    let output = ferrobase_build::build_web(app.path(), out.path(), false).await.unwrap();
-    assert!(output.warnings.iter().any(|w| w.contains("MISSING_EXPORT") && w.contains("notThere")), "{:?}", output.warnings);
+    let output = ferrobase_build::build_web(app.path(), out.path(), &ferrobase_build::BuildOptions { minify: false, ..Default::default() })
+        .await
+        .unwrap();
+    assert!(output.warnings.iter().any(|w| w.code == "missing_export" && w.message.contains("notThere")), "{:?}", output.warnings);
     assert!(out.path().join("index.html").is_file());
 }
 
@@ -237,7 +246,12 @@ async fn a_missing_export_or_an_unresolved_import_in_app_code_is_an_error_that_n
     for (index, needle) in cases {
         let app = tiny_web_app(index);
         let out = tempfile::tempdir().unwrap();
-        let error = format!("{:#}", ferrobase_build::build_web(app.path(), out.path(), false).await.unwrap_err());
+        let error = format!(
+            "{:#}",
+            ferrobase_build::build_web(app.path(), out.path(), &ferrobase_build::BuildOptions { minify: false, ..Default::default() })
+                .await
+                .unwrap_err()
+        );
         assert!(error.contains("index.tsx") && error.contains(needle), "{error}");
     }
 }

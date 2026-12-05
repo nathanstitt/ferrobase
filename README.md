@@ -8,19 +8,23 @@ This repository holds a thin slice of the design. It has one example app that ru
 
 The slice has NO authentication. The client sends a user id. The server accepts that id when the user is in the table `users`; it does not verify that the client is that user. The server starts only with the flag `--insecure-dev-auth`. Use it on a development machine only. Do not use it in production.
 
-`--dev-user <id>` adds the user `<id>` to `users` at start when it is not there. Give it once for each user. Without it, a fresh data directory has no users, and the server refuses each client with `unknown_user`.
+`--dev-user <id>` adds the user `<id>` to `users` at start when it is not there. The id is a ULID (see "Ids"); the server does not start with another text. Give it once for each user. Without it, a fresh data directory has no users, and the server refuses each client with `unknown_user`.
 
-Each user has a role. A rule reads it as `user.role`. `--dev-user <id>:<role>` creates the user with that role, or sets the role of an existing user (for example `--dev-user carol:admin`). `--dev-user <id>` gives a new user the role `member` and does not change the role of an existing user. A role matches `[a-z][a-z0-9_]*` and has at most 32 characters. With `--dev-user`, a user id cannot contain `:`. The server reads the role when a client connects; a client that is connected keeps that role until it connects again.
+Each user has a role. A rule reads it as `user.role`. `--dev-user <id>:<role>` creates the user with that role, or sets the role of an existing user (for example `--dev-user 06361726F6C000000000000000:admin`). `--dev-user <id>` gives a new user the role `member` and does not change the role of an existing user. A role matches `[a-z][a-z0-9_]*` and has at most 32 characters. The server reads the role when a client connects; a client that is connected keeps that role until it connects again.
+
+The internal tables have no upgrade path between versions of the slice. The server refuses to start on a data directory whose internal tables have an older shape, and the error names the table and the missing column (for example `_tombstones` has no column "version"). Make a new data directory.
 
 ## Quick start
 
 <!-- test: quick-start-serve -->
 ```bash
 (cd example && pnpm install)
-cargo run --release -p ferrobase -- serve --app example --data /tmp/ferrobase-data --port 4200 --insecure-dev-auth --dev-user alice --dev-user bob --dev-user carol:admin
+cargo run --release -p ferrobase -- serve --app example --data /tmp/ferrobase-data --port 4200 --insecure-dev-auth --dev-user 0616C696365000000000000000 --dev-user 0626F620000000000000000000 --dev-user 06361726F6C000000000000000:admin
 ```
 
 Run these commands in the root of the repository.
+
+The three ids are the fixed ids of the example's users Alice, Bob and Carol (`example/lib/users.ts`); an app makes a real id with `newId()`. The page maps `?user=alice` to Alice's id; with no `user` in the URL, the page is Alice's.
 
 Open three browser windows:
 
@@ -33,6 +37,123 @@ A note that Alice adds appears on Bob's page. A private note stays hidden from B
 The server writes its log to stderr; stdout has only the JSON ready line. Set `RUST_LOG` to change the log filter, for example `RUST_LOG=debug` or `RUST_LOG=ferrobase_sync=debug`. The default is `info`.
 
 The server binds to 127.0.0.1. The build of the web app runs inside the binary, so the running server needs no Node. One data directory serves one server at a time: a second `serve` with the same `--data` stops with an error.
+
+## Build for production
+
+```bash
+./target/release/ferrobase build --app example --out dist-web
+```
+
+`build` writes a complete web build to `--out`: `index.html`, `assets/` (hashed names, one chunk for each route), the files of `public/`, and `build.json`, which lists every file with its size and SHA-256. It also builds and loads the schemas and the server code of the packages, to check them; it does not write those. No Node runs. Serve the result with `ferrobase serve --prebuilt dist-web ...`.
+
+| Flag | Meaning |
+|---|---|
+| `--app <dir>` | The app directory. |
+| `--out <dir>` | The output directory. It must be absent, empty, or an earlier Ferrobase build; it is replaced only when the build succeeds. |
+| `--source-maps <dir>` | Write the source maps to this directory. The output has none, and no `sourceMappingURL`. Default: no maps. |
+| `--no-minify` | Do not minify. |
+| `--time-limit <s>` | Stop after this many seconds (a decimal is allowed; `0` is no limit; default 600). |
+| `--max-memory <MB>` | A soft memory limit (see below). Default: none. |
+| `--json` | Print the result as one JSON object. |
+
+There is no module cache and no `--cache` flag. A build is fast without one: see "Numbers" below, and the design, section 6.
+
+### What `build.json` holds
+
+`build.json` is the manifest of the output. Its fields, in this order: `buildId`, `entry` (the entry chunk), `files` (every file except `build.json`, with `bytes` and `sha256`), `formatVersion`, `routes` (One's route key to the chunk of that route) and `styles` (the stylesheets, in link order). The `buildId` is a hash of the output, of the options that change the output and of the public env values. The same app, options and public values give the same bytes and the same `buildId`, on any machine.
+
+### Env values
+
+Only a name with the prefix `FERROBASE_PUBLIC_` reaches a client file. The build reads the process environment, then `<app>/.env.production`, then `<app>/.env`. The first source that has a name wins. `.env.local` and the other `.env.*` files are not read. Use a value as `process.env.FERROBASE_PUBLIC_NAME` or `import.meta.env.FERROBASE_PUBLIC_NAME`. Any other name reads as `undefined`, and the build warns (`env_not_public`) when app code uses one. Code that reads the whole `process.env` object is a build error.
+
+### Source maps
+
+By default the build writes no source map, and no file has a `sourceMappingURL` comment. `--source-maps <dir>` writes one map for each `.js` and `.css` file into `<dir>`, outside `--out`. `ferrobase serve` also publishes no map by default. `ferrobase serve --source-maps` (a build at start, not `--prebuilt`) serves the maps at `/assets/<file>.map`. A map holds the source text of every client module that the bundle contains. Whoever can reach the server can then read that source. Use the flag for debugging only.
+
+### Not supported in this version
+
+- CSS modules, Sass and Less. Plain CSS and Tailwind CSS v4 (with uniwind) work.
+- Tailwind plugins and `@config`. Both are build errors.
+- `vite.config.ts` (or `.js`, `.mjs`) is not read. The build warns once (`vite_config_ignored`).
+- Server-side rendering, static generation, API routes, middleware and a custom `+html`. The output is a single-page app.
+- Native bundles and OTA updates (parts 5b and 5c of sub-project 5), and a dev mode with file watch (part 5d).
+- Tailwind scans `app/`, `lib/` and `packages/` of the app for class names, and no other directory. Put shared components in `lib/`. Use `@source` to add a directory inside the app.
+
+### Numbers
+
+A generated One app of 300 routes (`crates/ferrobase-build/tests/support/generate_app.rs`: nested layouts, route groups, dynamic segments, 20 shared components, Tailwind with uniwind, images, a font, one package). One local run on an Apple M4 Pro (macOS 27, arm64), release binary, each build a new process (`cargo test --release -p ferrobase --test build_numbers -- --ignored --nocapture`; CI runs the same test on the three targets and prints the numbers; it fails on an error, not on a number):
+
+| Measure | Value |
+|---|---|
+| Cold build (the first run, `durationMs` of the command) | 360 ms (935 ms wall time, with a cold file cache) |
+| Second build | 354 ms |
+| Peak memory (resident size) | 157,136 KiB (about 153 MiB) |
+| Chunks (`.js` files) | 370 |
+| Total output | 812,053 bytes in 376 files |
+| Entry chunk | 265,344 bytes |
+| `read_manifest` (reads and hashes every file) | 8 ms |
+| Size of the release binary | 50,339,200 bytes (48 MiB) |
+
+A server that builds at start needs about 160 MB of memory for an app of this size. These numbers come from one machine. Other machines differ.
+
+### Output contract
+
+- Stdout has only the result. Progress, warnings and errors in text go to stderr. The command asks nothing.
+- Exit `0`: built. Stdout is the output path, or with `--json` one object: the fields of `build.json` (`buildId`, `entry`, `styles`, `routes`, `files`, `formatVersion`) and `out`, `durationMs`, `peakMemoryBytes` (the peak resident size of the process; left out where the platform gives none) and `warnings`.
+- Exit `1`: failed. Stderr has one `error:` line for each error, with `file:line:column:` first when it is known (the file is relative to the app). `line` and `column` both count from 1. `column` counts characters (Unicode scalar values), not bytes. With `--json`, stdout is `{"error": {...}}`, with `code`, `message` and, when known, `file`, `line`, `column`. When there is more than one error, `errors` has all of them and `error` is the first one. The build reports at most 20 errors; `omittedErrors` counts the others, and stderr says `and N more`.
+- Exit `2`: a usage error (from the argument parser). Nothing is built.
+- A warning is `{ "code", "message", "file"?, "line"?, "column"? }`, on stderr as `warning: ...` and in the JSON. A `vite.config.ts`, `.js` or `.mjs` in the app gives one warning, `vite_config_ignored`: Ferrobase does not read it. The warning codes are in the table below.
+- No message holds an absolute path of the build machine, except the paths that you gave on the command line (the output directory).
+
+### Limits
+
+- `--time-limit` stops the whole command (schemas, server code and web build). The build runs in its own task, so a limit fires also during a long step (QuickJS, Tailwind, hashing). The build asks a cancel token right before it replaces the output, so a build that a limit has stopped never changes the output: the output is as it was, the temporary directory is deleted, and the error has the code `time_limit` and names the step. A step that is still running when the limit is reported ends alone. QuickJS build code has its own limits (30 s, 64 MiB).
+- `--max-memory` is a soft limit. A watchdog reads the highest resident size of the process (`getrusage`, `ru_maxrss`) every 50 ms; above the limit, the build stops with the code `memory_limit`, as for a time limit. A build can pass the limit between two samples. The resident size includes the binary and its start-up memory (about 8 MB). On a platform with no such value the flag stops with `memory_limit_unsupported`.
+
+### Error codes
+
+| Code | What is wrong |
+|---|---|
+| `syntax_error`, `unresolved_import`, `missing_export` | Rolldown found a syntax error, an import that does not resolve, or an import of a name that app code does not export. They have file, line and column. Any other Rolldown kind has its own name in lower case. |
+| `css_error` | A CSS syntax error, an `@import` or `url()` that cannot be read. |
+| `route_conflict`, `invalid_route_file`, `missing_platform_fallback` | The route files of `app/` that One's router cannot hold. |
+| `server_code_imported`, `unsupported_import`, `file_refused` | An import that the web build refuses. |
+| `env_object`, `env_file_invalid` | `process.env` read as a whole; a bad line in `.env`. |
+| `tsconfig_unreadable`, `tsconfig_outside_app` | The tsconfig. |
+| `tailwind_error`, `uniwind_error`, `package_missing`, `unsupported_version`, `build_script_failed` | Tailwind and uniwind (also: `DEBUG` set in the environment of a Tailwind build). |
+| `public_file_error`, `route_chunk_missing`, `no_entry_chunk`, `bundler_setup_failed`, `web_build_failed` | `public/` files; the output of Rolldown. |
+| `output_not_a_build`, `output_dir_invalid`, `source_maps_dir_invalid` | The output or source map directory is refused; the message names the path that is not part of a build. |
+| `io_error`, `app_dir_unreadable`, `random_source_failed` | A file operation or the operating system failed. |
+| `schema_bundle_failed`, `server_bundle_failed`, `app_invalid`, `server_code_invalid` | A schema or the server code of a package fails to build, to evaluate or to load. |
+| `time_limit`, `memory_limit`, `memory_limit_unsupported` | A limit. |
+
+Warning codes:
+
+| Code | What it says |
+|---|---|
+| `vite_config_ignored` | The app has a `vite.config.*` file. The build does not read it. |
+| `route_warning` | A route file that One accepts but that you should look at (two groups with one URL, for example). |
+| `route_without_component` | A route file has no component export. One renders nothing for it. |
+| `env_not_public` | App code uses an env name that does not start with `FERROBASE_PUBLIC_`. It reads as `undefined`. |
+| `style_warning` | A warning from the CSS step (Lightning CSS, Tailwind or uniwind). |
+
+Any other warning code comes from the bundler (Rolldown's kind in lower case). Those codes are not stable.
+
+## Serve a prebuilt build
+
+```bash
+./target/release/ferrobase serve --app example --data ./data --port 8080 --insecure-dev-auth --prebuilt dist-web
+```
+
+`--prebuilt <dir>` serves the web app from a directory that `ferrobase build` made. The server builds no web app at start, so a start is fast and cannot fail on a build. `--app` is still read, for the schemas and the server code.
+
+- At start the server checks the directory against its `build.json`: every listed file must exist with its size and SHA-256, and no other file may be there. If one check fails, the server does not start, and the error names the file. The server writes nothing into the directory. `--source-maps` is a usage error with `--prebuilt`.
+- The ready line on stdout holds the `buildId` of the build that is served.
+- Files under `assets/` have `Cache-Control: public, max-age=31536000, immutable`. `index.html` and the files of `public/` have `no-cache`. Every file has a strong `ETag`, `If-None-Match` gives 304, and `HEAD` works. Every response has `X-Content-Type-Options: nosniff`.
+- A path that is not a file of the build gets the app (`index.html`), so that client routes load by a direct URL. There are two exceptions. A path under `assets/`, and a path whose last part has an extension of a known static type (`/x.js`, `/x.JS`, `/logo.png`), get 404. A path with any other extension, or none (`/users/john.doe`, `/.env`), gets the app. A request that does not accept HTML (an `Accept` of `image/png`, for example) gets 404, not the app.
+- One's client asks for small preload files under `/assets/` when a pointer moves towards a link. The server answers those requests itself, as One's own server does.
+
+Without `--prebuilt`, `serve` builds the web app at start with the same code as `ferrobase build`, but it does not minify (a development build, as the design says). Use `ferrobase build` and `--prebuilt` for a minified build.
 
 ## Change the schema
 
@@ -80,26 +201,28 @@ In these commands, `ferrobase` is `./target/release/ferrobase` or the binary on 
 - `ferrobase migrate status --app example --data <dir>` lists the applied and the pending migrations of each package. It reads the database and does not lock it, so it runs beside a server.
 - `ferrobase migrate down --app example --data <dir> --package <package> --to <name>` reverses the migrations after `<name>`. `--to none` reverses all migrations of the package. It locks the data directory, so it cannot run beside a server. The next start applies the reversed migrations again. To keep them out, delete their files and undo the change of `schema.ts`.
 - `ferrobase schema print --app example --package <package>` prints the compiled schema of a package as JSON. `--pretty` indents it. `ferrobase schema print --core` prints the core schema that the binary contains.
+- `ferrobase data new-id --data <dir>` writes a new database id (see "Restore a data directory").
 
 ## Use a collection in the app
 
 The app imports a package's `schema.ts` for its types. There are no generated type files.
 
 ```ts
-import { connect, ferrobaseCollection, type FerrobaseRow } from '@ferrobase/client'
+import { connect, ferrobaseCollection, type FerrobaseRow, newId } from '@ferrobase/client'
 import { createCollection } from '@tanstack/react-db'
 import schema from '../packages/notes/schema'
 
-const connection = connect({ url: 'ws://127.0.0.1:4200/ws', userId: 'alice' })
+const connection = connect({ url: 'ws://127.0.0.1:4200/ws', userId: '0616C696365000000000000000' })
 export const notes = createCollection(ferrobaseCollection({ connection, package: 'notes', collection: schema.notes }))
 export type Note = FerrobaseRow<typeof schema.notes> // { id; title; private; owner; readonly _version }
 
-notes.insert({ id: crypto.randomUUID(), title: 'Milk', private: false, owner: 'alice' })
+notes.insert({ id: newId(), title: 'Milk', private: false, owner: '0616C696365000000000000000' })
 ```
 
 - The address on the wire is `<package>/<collection>`, here `notes/notes`. Leave out `package` for a core collection such as `users`.
 - An insert takes `InferInsert`: a field with a default, or a field that can hold `null`, can be left out. A field whose value is `undefined` counts as left out, also in an update. The new row shows the defaults at once.
 - `_version` comes from the server. A write never sends it, so a row read from the collection can be spread into an update.
+- To read related rows with a list (joins, includes, `expand`), make the collections with `createFerrobaseCollection` in place of `createCollection(ferrobaseCollection(...))`. See "Related rows".
 - A value that the schema refuses (an unknown field, `null` for a required field, an enum value outside the list, an `int` or a `date` that is not an integer in its range) rejects the write with `invalid_row` before it leaves the client.
 
 A hook in `server.ts` gets its row type the same way, with a type-only import that the server bundle leaves out:
@@ -114,6 +237,14 @@ export default defineHooks<typeof schema>({
 ```
 
 A row passes through a hook as JavaScript values. An `int` and a `date` are safe integers, so they stay exact. In a `json` value, the hook gets back normalized number text (`1.50` becomes `1.5`), and object keys that look like integers move first (`{"b": 1, "2": 2}` becomes `{"2": 2, "b": 1}`). A collection with no hook keeps the text and the key order that the client sent. The server refuses a `json` number that a JavaScript number cannot hold exactly: a number that is not finite, or an integer outside ±9007199254740991.
+
+## Ids
+
+- **The format.** The `id` of every row, and so every user id, is a ULID: 26 characters of Crockford base 32 in upper case, the first one `0` to `7` (`^[0-7][0-9A-HJKMNP-TV-Z]{25}$`). It holds 48 bits of time in milliseconds, then 80 random bits.
+- **Who makes it.** The client: `newId()` of `@ferrobase/client`. The server makes no id.
+- **The server refuses another text.** An insert with an id that is no ULID gets `invalid_row` ("the id must be a ULID (26 characters, upper case)"); a lower-case ULID is refused too. A `hello` whose user id is no ULID gets `invalid_message`, and the socket closes with 4002. An update or a delete of a row that exists is not checked again, and a text in a filter or a rule is not checked.
+- **Ids sort by creation time.** Inside one millisecond, the ids of one client still sort in the order that it made them.
+- **An id shows its creation time** to each user who sees the id. A client can get the id of a row that it cannot read (a delete, or a row that left its filter), so it can also learn when that row was made.
 
 ## Rules
 
@@ -183,7 +314,7 @@ Limits:
 - The condition of an `exists` is equalities joined by `and`, at most 8 of them. A rule has at most 4 `exists`.
 - `exists` is not allowed in a field rule or in a client filter.
 - `inList` takes at most 100 values. `inArray` in a live query filter has the same limit.
-- A subscription to a collection whose read rule has `exists` holds at most 10 000 rows. A larger result is refused with `too_many_rows`; narrow the filter. Any user who can add rows that another user can see can push that user's unfiltered subscription over 10 000 rows, so an app with a large collection must subscribe with a filter.
+- A subscription holds at most 10 000 rows, for every collection. A larger result is refused with `too_many_rows`; narrow the filter, or use `orderBy` and `limit` (see "Ordered and limited queries"). Any user who can add rows that another user can see can push that user's unfiltered subscription over 10 000 rows, so an app with a large collection must subscribe with a filter or a limit.
 - A connection holds at most 100 subscriptions. A subscription beyond them is refused with `too_many_subscriptions`.
 - A field rule cannot name a field that has a read rule, itself included.
 - A unique index cannot hold a field that has a read rule.
@@ -191,9 +322,466 @@ Limits:
 - The server reads the role at `hello` and keeps it for the connection. A user gets a new role at the next connect.
 - In the two checks of an update, an `exists` on the rule's own collection leaves out the row that is updated. The create check, the delete check and reads count every row. This applies to every `exists` on the rule's own collection, also a positive one: for "I have a post in this thread" on update, write `or(eq(post.user, user.id), exists(posts, (o) => and(eq(o.thread, post.thread), eq(o.user, user.id))))`, so that the row itself counts through the first part.
 
-When the server ends a live subscription (`too_many_rows` when other users' writes take it past 10 000 rows; also `too_many_subscriptions` or `storage` at its `sub` after a reconnect), the TanStack DB collection enters the status `error`, and its live queries too. The rows that the app had stay, but nothing updates them, and a write through the collection throws; `collection.preload()` rejects with the `FerrobaseError`, and the connection's `onProtocolError` gets it. The collection is `ready` again when the live query that read that subscription ends. A refusal of the first `sub` rejects the load of the live query instead.
+When the server ends a live subscription after its first rows (`too_many_rows` when other users' writes take it past 10 000 rows; also `too_many_subscriptions` or `storage` at its `sub` after a reconnect), see "Sync errors" below. A refusal of the first `sub` rejects the load of the live query instead.
 
 The adapter syncs on demand: a collection that no live query reads holds no rows, so an update or a delete through it finds no row. Write through a collection that a live query is reading, or call `preload()` on a live query of it first.
+
+## Filters and rules as JSON
+
+The builders write each rule, and each `where` of a live query, as JSON in the spelling of Hasura. You see this form in `ferrobase schema print`, in the compiled schema, and in the `where` of a `sub` or `agg` frame. The full grammar is in [spec 2b revised, section 5](docs/specs/2026-12-04-sync-2b-keys-and-filter-spelling-design.md#5-the-format).
+
+A condition is a JSON object. The object is true when ALL its entries are true. `{}` is true.
+
+| Key | Value | Meaning |
+|---|---|---|
+| `<field>` | an object of operators | each operator holds for the field |
+| `_and` | a list of conditions | all hold; `[]` is true |
+| `_or` | a list of conditions | at least one holds; `[]` is false |
+| `_not` | a condition | the condition does not hold |
+| `_user` | `{"id": {operators}}`, `{"role": {operators}}`, or both | the operators hold for that value of the user. Rules only. |
+| `_exists` | `{"_collection": ..., "_on": {...}}` | at least one row of the other collection matches. Row rules only. |
+
+| Operator | Value | Meaning |
+|---|---|---|
+| `_eq`, `_neq` | an operand | equal; not equal |
+| `_gt`, `_gte`, `_lt`, `_lte` | an operand | greater; greater or equal; less; less or equal |
+| `_in`, `_nin` | a list of at most 100 literals | in the list; not in the list |
+| `_is_null` | `true` or `false` | the field is null; the field is not null |
+
+A field with two or more operators means "all of them". An operand is a literal (text, a number or a boolean), `{"_field": "<name>"}` (another field of the same row), or `{"_user": "id"}` or `{"_user": "role"}` (a value of the user; rules only).
+
+Examples:
+
+```json
+{"private": {"_eq": false}}
+{"_or": [{"private": {"_eq": false}}, {"owner": {"_eq": {"_user": "id"}}}]}
+{"_or": [{"owner": {"_eq": {"_user": "id"}}}, {"_user": {"role": {"_eq": "admin"}}}]}
+{"state": {"_in": ["draft", "open"]}, "due": {"_gte": 20261201, "_lt": 20270101}}
+{"_not": {"author": {"_is_null": true}}}
+{"starts": {"_lt": {"_field": "ends"}}}
+```
+
+`_exists` in a row rule: the key of each entry of `_on` is a field of the other collection. The value is an operand; `null` is also permitted. Each entry is an equality, and all entries must hold. `_collection` is a collection of the same package, or `core/users`. `_on` has 1 to 8 entries. The read rule of the other collection does not apply.
+
+```json
+{"_exists": {"_collection": "members", "_on": {"project": {"_field": "project"}, "user": {"_user": "id"}}}}
+```
+
+A rule for all users, and a rule for no user:
+
+```json
+{}
+{"_or": []}
+```
+
+The builder writes `and()` as `{}` and `or()` as `{"_or": []}`. A missing rule also denies.
+
+The server refuses these forms. The message names the key:
+
+- A key that is two times in one object. So an `_exists` names a field of the other collection only one time in `_on`. For two conditions on one field, use two `_exists` in an `_and`.
+- `{"_eq": null}`, and each other comparison with `null`. Use `{"_is_null": true}`. A list of `_in` or `_nin` can hold `null`.
+- A field with no operator: `{"a": {}}`.
+- `_in` and `_nin` under `_user`.
+- A field name that does not match `^[a-z][a-z0-9_]*$`, and a key that starts with `_` and is not in the tables above.
+- These names of Hasura, as "not supported": `_like`, `_nlike`, `_ilike`, `_nilike`, `_similar`, `_nsimilar`, `_regex`, `_nregex`, `_iregex`, `_niregex`, `_contains`, `_contained_in`, `_has_key`, `_has_keys_any`, `_has_keys_all`, `_ceq`, `_cne`, `_cgt`, `_clt`, `_cgte`, `_clte`.
+
+A message shows a key of the input as JSON text, cut to 64 characters.
+
+A number that is not finite, such as `1e400`, fails before the server reads the keys, and the message names no key. In a frame, the whole frame fails with `invalid_message`. In a compiled schema, the whole parse of the schema fails.
+
+The JSON form has no comparison of two literals. A rule that compares two literals, such as `eq(1, 1)`, is refused when the schema is compiled ("compare a field or a value of the user"). In the `where` of a live query, the client computes such a comparison before it sends the filter: true becomes `{}`, and false becomes `{"_or": []}`.
+
+### Where Ferrobase differs from Hasura
+
+Hasura uses the three-valued logic of SQL. Ferrobase uses two values: a comparison with null is false, and `_not` of false is true.
+
+| Case | Ferrobase | Hasura |
+|---|---|---|
+| `_neq` on a field that is null | true | no match |
+| `_nin` on a field that is null (null is not in the list) | true | no match |
+| `_in` with `null` in the list, and the field is null | true | no match |
+| `_eq` of two fields that are both null | true | no match |
+| An ordering with null, or of values of two kinds | false | no match, or a cast |
+| `_eq: null` | refused | refused |
+| A field compared with a field | `{"_eq": {"_field": "b"}}` | `_ceq: "b"` |
+| A value of the user | `{"_user": "id"}` | the text `"X-Hasura-User-Id"` |
+
+**Known limit.** TanStack DB 1.0.0-rc.1.6 uses the three-valued logic of SQL: a comparison with null is unknown, and `not`, `and` and `or` of unknown can stay unknown. TanStack DB shows a row only when its `where` is true. The server uses two values (see the table above). So the general rule is: when the `where` of a live query is unknown for a row in TanStack DB and true on the server, the server sends that row and the query does not show it. The server sends more rows, never fewer. Examples, each on a field that is null:
+
+- `eq(f, null)`. This is also `eq(row.parent, selectedId)` when the variable `selectedId` is null at run time.
+- `not(eq(f, null))` and `not(eq(f, v))`.
+- `eq(f, g)` when both fields are null.
+- `inArray(f, [v, null])` and `not(inArray(f, [...]))`.
+- `not(gt(f, v))`, and `not` of each other ordering.
+- `not(and(...))` and `not(or(...))` when a part is unknown.
+
+The effects:
+
+- The result of the live query is the result of TanStack DB.
+- The collection can hold rows that the query does not show.
+- A query with a `limit` can show fewer rows than its limit.
+- A live aggregate counts by the rule of the server. Its count can be larger than the number of rows that the query shows.
+- The extra rows count toward the limit of 10 000 rows of a subscription (`too_many_rows`). So the server can refuse a query that shows few rows.
+
+To prevent these effects, test for null with `isNull(f)` and `not(isNull(f))`. Do not use `eq` with a variable that can be null. `client/tests/collection.test.ts` asserts each example above as a known limit. Which side changes, if any, is the decision of the owner. It is open.
+
+## Ordered and limited queries
+
+A live query can have `orderBy` and `limit`. The server serves it as a window and keeps it live:
+
+```ts
+const firstFive = useLiveQuery((q) => q.from({ note: notes }).orderBy(({ note }) => note.title).limit(5))
+```
+
+- `orderBy` takes up to 3 fields, each ascending or descending, with nulls first or last. A field of the kind `json` cannot be an order field.
+- `limit` is 1 to 1000.
+- A window holds every matching row from the start of the order up to the order value of its last row, ties included. TanStack DB loads the next page and repairs a window after a delete by itself. A window can hold more rows than its limit: a row that enters its range stays in it.
+- Text orders by code point (the bytes of UTF-8), not by language. So `"B"` comes before `"a"` (every capital letter comes before every small letter), and `"é"` comes after `"z"`. The adapter sets the same order for TanStack DB (`stringSort: 'lexical'`). A query with a `locale` or a custom text order fails with `unsupported_order`.
+- JavaScript's `<` compares UTF-16 units. That order is the same, except between a character from U+E000 to U+FFFF and a character above U+FFFF (most emoji). For example, the server puts `"｡"` (U+FF61) before `"😀"` (U+1F600), and JavaScript puts `"😀"` first. A window whose end falls between two such texts can miss a row at its end.
+- A field that a field read rule hides from the user sorts as null for that user.
+- A subscription with no `limit` holds at most 10 000 rows. For a larger list, use `orderBy` and `limit`.
+
+## Reconnect
+
+When the socket closes, the client connects again with a back-off: 250 ms, 500 ms, 1 s, 2 s, 5 s, then every 10 s, each with ±20 % random jitter. The rows stay on the screen while the client is away.
+
+- The server gives each connection a session (`ready.session`). The client sends it back in its next `hello`. `ready.resumed` is true when the session is the same: the same data directory, the same schema, the same user and the same role.
+- When `resumed` is true, the client sends for each subscription the number of the last commit that it applied. The server answers with a `delta`: the rows that changed after that number, and the ids of the rows that left. The client applies it with no flash of an empty list.
+- The server sends a full snapshot in place of a delta when `resumed` is false, when the client was away longer than the tombstone retention (7 days by default), for a collection whose read rule has `exists`, and when the delta has more than 10 000 entries. A subscription with `expand` and a key subscription of related rows resume with a delta too, except a key subscription of a collection whose read rule has `exists`: it gets a snapshot, as above (see "Related rows").
+- A write that the app makes while the client is away, or a write whose answer the socket lost, waits up to 60 s for the reconnect. The client then sends it again with the same write key, and the server applies it once. After 60 s the write rejects: `unknown_outcome` when the client sent it at least once, `offline` when it never sent it.
+
+## Aggregates
+
+An aggregate is a live count, sum, average, minimum or maximum of one collection. The server computes it in SQL and sends a small collection: one row for each group. Use it for a number that a list cannot give, such as the count of all public notes when the list holds only some of them.
+
+This client and server speak protocol 4 (see "Sync protocol").
+
+```ts
+import { connect, ferrobaseAggregate } from '@ferrobase/client'
+import { eq } from '@ferrobase/client/schema'
+import { createCollection, useLiveQuery } from '@tanstack/react-db'
+import schema from '../packages/notes/schema'
+
+// A count with a filter: one row, because there is no `groupBy`.
+const publicCount = createCollection(
+    ferrobaseAggregate({
+        connection,
+        package: 'notes',
+        collection: schema.notes,
+        where: (note) => eq(note.private, false),
+        measures: [{ fn: 'count', as: 'total' }],
+    })
+)
+const { data } = useLiveQuery((query) => query.from({ count: publicCount }))
+// data[0] is { key: '[]', total: 5 }
+
+// A grouped count and the last title: one row for each owner.
+const byOwner = createCollection(
+    ferrobaseAggregate({
+        connection,
+        package: 'notes',
+        collection: schema.notes,
+        groupBy: ['owner'],
+        measures: [
+            { fn: 'count', as: 'notes' },
+            { fn: 'max', field: 'title', as: 'last' },
+        ],
+    })
+)
+// a row: { key: '["0616C696365000000000000000"]', owner: '0616C696365000000000000000', notes: 3, last: 'c' }
+```
+
+- **Measures.** `count` (with no field: every row; with a field: the rows where it is not null), `sum` and `avg` (an `int` or `real` field), `min` and `max` (`id`, text, enum, relation, `int`, `real`, `date` or `bool`). Each measure has a name, `as`, that is unique. `count` is a number. `sum`, `avg`, `min` and `max` are `null` when no row has a value.
+- **A row.** `key` is the JSON text of the group's values and is the collection's key. Then come the group fields and the measures. The types follow the schema. A group field with no `groupBy` is not there, and the result is always one row, also on an empty collection (`count` is 0).
+- **`where`.** Write it with the filter builder of `@ferrobase/client/schema` (`eq`, `ne`, `lt`, `lte`, `gt`, `gte`, `and`, `or`, `not`, `inList`, `isNull`). `user` and `exists` are not allowed in it.
+- **The collection is read-only.** An insert, update or delete on it throws.
+
+### What the server computes, and when
+
+- The server runs the aggregate when the collection is first used, and sends the groups as `aggSnapshot`. After a commit that changes the collection (or a rule dependency of it), the aggregate is dirty. The server runs it again at most once every 250 ms and sends an `aggChange` with the groups that changed. A burst of writes costs one run at its end.
+- So the count can lag a list for a moment (the list shows a new row at once, the count a quarter of a second later at most, plus the time of the query). Do not compare the two in one render.
+- After a reconnect, the client asks again and gets a new snapshot. The groups change in one step: the screen does not flash.
+- Aggregates have no `_version` and no resume. Each reconnect costs one query for each aggregate.
+
+### Rules and limits
+
+- **The read rule applies.** The server counts only the rows that the user may read. Two users can see two different counts.
+- **A field with a read rule cannot be a group field or a measure field**, also for a user who may read it: the refusal must tell nothing about a hidden value. A filter may use such a field (it reads as null where it is hidden). The types refuse these fields at compile time.
+- A group field is `id` or a field of kind text, enum, bool, int, date or relation. A `real` field and a `json` field cannot group rows. `sum` and `avg` of a `date` field are refused. The types cannot tell a `real` from an `int`, or a `date` from an `int`, so the server refuses these two cases with `invalid_aggregate`.
+- `key` is reserved: a group field or a measure cannot be named `key`.
+- An integer `sum` outside ±(2^53 − 1) is an error (`aggregate_overflow`): JavaScript cannot hold it exactly. Sums and averages of `real` fields can differ in the last bits from a sum that you compute in another order.
+
+| Limit | Value | When it is passed |
+|---|---|---|
+| Measures | 8 | `invalid_aggregate` |
+| Group fields | 2 | `invalid_aggregate` (a type error in TypeScript) |
+| Groups | 1000 | `too_many_groups` |
+| Bytes of an answer (the groups as JSON) | 1 MiB | `too_many_groups` ("the answer of the aggregate is too large") |
+| Aggregates on one connection | 16 (each also counts as a subscription) | `too_many_aggregates` |
+
+### Errors and recovery
+
+- An error for the first request (for example `invalid_aggregate`) puts the collection in the status `error`, and `preload()` rejects with it.
+- An error after the first load (`too_many_groups` or `aggregate_overflow` when a write grows the aggregate past a limit) ends the aggregate. The collection stays `ready` and keeps its last groups, which are now stale. Read the problem from `collection.health.failureReason`, as in "Sync errors".
+- To start again, call `await collection.cleanup()` and then `collection.preload()`. The client sends a new request, the groups become current, and `health.failureReason` clears.
+- A frame that the local store does not take after the first load makes the client ask for a fresh snapshot, once. When that fails too, the aggregate stops and the error is in `health.failureReason`.
+
+### Cost
+
+Each run reads every row that the user may read in the collection and that the filter keeps. The limit of 1000 groups bounds the answer, not the rows read. An aggregate over a very large collection is expensive, for each aggregate that is live and for each re-run (up to 4 a second). Use a `where` that keeps few rows, and keep few aggregates live.
+
+## Related rows
+
+A list of notes often shows a value from another row: the name of each note's author, or the comments of each note. The client keeps such related rows live itself. It reads the link value of each row that it holds (a note's `author`, or a note's `id` for its comments), and keeps the rows with those values live through **key subscriptions**: one subscription for each related collection and link field, "the rows whose `<field>` is one of these values". The client adds and removes values as its rows change. The server keeps no record of which rows are related. Each related row passes the read rule of its own collection for the user.
+
+`expand` on a subscription is a **prefetch** only: the server sends the related rows of an answer's rows with that answer, so that the page shows them at once. The result is the same without it, one round trip later.
+
+### The schema side
+
+A path follows the relations of the schema. The example's `notes` package:
+
+```ts
+import { and, bool, collection, defineSchema, eq, relation, text, user } from '@ferrobase/client/schema'
+
+export default defineSchema({
+    authors: collection({
+        fields: {
+            name: text({ required: true }),
+            user: relation('users', { required: true, unique: true, onDelete: 'cascade' }),
+        },
+        rules: { read: () => and(), create: (a) => eq(a.user, user.id), update: (a) => eq(a.user, user.id), delete: (a) => eq(a.user, user.id) },
+    }),
+    notes: collection({
+        fields: {
+            title: text({ required: true }),
+            private: bool({ required: true }),
+            owner: relation('users', { required: true, onDelete: 'cascade' }),
+            author: relation('authors', { onDelete: 'setNull' }),
+        },
+        rules: { /* ... */ },
+    }),
+    // Only in this README: a collection that points back to notes.
+    comments: collection({
+        fields: {
+            note: relation('notes', { required: true, onDelete: 'cascade' }),
+            author: relation('authors'),
+            body: text(),
+        },
+        // A back-relation (`comments_via_note`) reads the comments by `note`: the field needs an index.
+        indexes: [{ fields: ['note'] }],
+        rules: { /* ... */ },
+    }),
+})
+```
+
+- **A forward relation** follows a relation field: `author` on `notes` gives the author row of each note.
+- **A back-relation** gives the rows that point to a row: `comments_via_note` on `notes` gives the comments whose `note` is the note. The server reads the children by the link field, so that field must be the first field of an index of the child collection (a unique index or an index of more fields counts). Without one, the path is refused with `invalid_expand`. The server makes no index for a relation field by itself.
+- **A link field with a read rule cannot be expanded.** The related row would tell the hidden value. Such a path is `invalid_expand`. A related row still loses its own hidden fields.
+
+### The client side
+
+Make each collection that takes part with `createFerrobaseCollection`. It makes the TanStack DB collection and registers it with the connection, so that the client can put related rows into it and keep them live. Make the collections once, at module scope.
+
+```ts
+import { connect, createFerrobaseCollection } from '@ferrobase/client'
+import schema from '../packages/notes/schema'
+
+export const connection = connect({ url, userId })
+export const authors = createFerrobaseCollection({ connection, package: 'notes', collection: schema.authors })
+export const comments = createFerrobaseCollection({ connection, package: 'notes', collection: schema.comments })
+export const notes = createFerrobaseCollection({ connection, package: 'notes', collection: schema.notes })
+```
+
+What each part does:
+
+- **A join or an include** on a registered collection, over `id` or over a relation field that may be a key (below): TanStack DB loads the related rows with `inArray(field, values)`. The client sends this load as values of the key subscription of that collection and field, with no limit of 100 values. The rows stay live: a change, a new row, a delete, or a rule that now hides a row reaches the page. A row that points to a new value adds that value; the last row that needs a value removes it, and its rows leave the store.
+- **`notes.fetchRelations('author')`**: a view of the collection. It shares the store and the writes of `notes`. The live queries that read from the view send their subscription with `expand` (the prefetch), and the client also files the link values of the rows that they hold, so the related rows are live even with no join. The types allow only the paths of the schema.
+- **`alwaysFetchRelations: ['author']`** in the options of `createFerrobaseCollection`: as `fetchRelations`, for every load of the collection.
+- A collection made with `createCollection(ferrobaseCollection(...))` is not registered: its loads are plain subscriptions, and an `inArray` of more than 100 values fails with `unsupported_expression`.
+
+A field may be a key when it is `id`, or a relation field with no field read rule that is the first field of an index of its collection. Every other load is a plain subscription.
+
+A forward relation, through a `left` join (the example app does this):
+
+```ts
+import { eq, useLiveQuery } from '@tanstack/react-db'
+import { authors, notes } from '../lib/db'
+
+const { data } = useLiveQuery((q) =>
+    q
+        .from({ note: notes.fetchRelations('author') })
+        .join({ author: authors }, ({ note, author }) => eq(note.author, author.id), 'left')
+        .orderBy(({ note }) => note.title)
+        .select(({ note, author }) => ({ ...note, authorName: author?.name }))
+)
+// On the socket: one `sub` of notes/notes with `expand: ["author"]`, whose snapshot holds the author rows; then one
+// `sub` of notes/authors with `keys: {field: "id", values: [...]}` and `since` (the values came with the prefetch), whose
+// answer is a small `delta`, most often empty. The join's loads of `authors` go to that key subscription.
+```
+
+A back-relation, through an include:
+
+```ts
+import { eq, toArray, useLiveQuery } from '@tanstack/react-db'
+import { comments, notes } from '../lib/db'
+
+const { data } = useLiveQuery((q) =>
+    q
+        .from({ note: notes.fetchRelations('comments_via_note', 'comments_via_note.author') })
+        .where(({ note }) => eq(note.id, noteId))
+        .select(({ note }) => ({
+            id: note.id,
+            title: note.title,
+            // Correlate on the parent's id: the load of the comments goes to the key subscription of comments by `note`.
+            comments: toArray(q.from({ comment: comments }).where(({ comment }) => eq(comment.note, note.id))),
+        }))
+)
+```
+
+**Use a `left` join or an include, not an `inner` join.** TanStack DB picks which side of an `inner` join loads first by the size of the two stores when the query compiles. That side loads with no filter: a plain subscription of the whole collection (and `too_many_rows` above 10 000 rows). When the store sizes change, a row that a new membership made readable can stay missing until a reload.
+
+### Paths
+
+- A path is up to 3 segments joined with `.`: `author`, `comments_via_note`, `comments_via_note.author`. Each segment is read against the collection of the segment before it.
+- A back-relation segment is `<child>_via_<field>`, with the SHORT name of the child collection (`comments`, not `notes/comments`). The child is in the same package as the parent. A core collection (such as `users`) has back-relations only from core collections.
+- A path asks also for each of its prefixes: `comments_via_note.author` also gives `comments_via_note`. A path given twice is not an error.
+- A load has at most 16 paths. A path has at most 256 bytes.
+
+### How related rows stay live
+
+- **Rules.** Each related row passes the read rule of its OWN collection for the user, and loses the fields that its field read rules hide. A related row that the user may not read is not sent, and nothing tells that it exists. The filter of the list does not apply to the related rows.
+- **The prefetch.** A `snapshot`, a `delta`, a `keyed` and (when it can) a `change` frame carry the related rows of their rows (`expanded`). For a `change`, the server reads them only for an insert, or an update that changed a link, for at most 100 rows of one subscription in one commit, and only when a read slot is free at once: it never waits. A back-relation prefetch holds the first 1000 children of each parent by id; the key subscription then brings every child. A level of more than 10 000 rows, a related collection whose read rule has `exists`, and an `expanded` over 16 MiB are left out of the prefetch (never an error): those rows come through the key subscriptions, one round trip later.
+- **Key subscriptions.** One for each related collection, link field and set of nested paths, with its values as a set. The client sends changes of the set in `keys` frames (`add` in chunks of 500 values); the server answers each `add` with `keyed`. A set larger than 10 000 values or 1 MiB of value text gets a second subscription.
+- **Reconnect.** A subscription with `expand` and a key subscription resume with a `delta`, as any other subscription (see "Reconnect"). After a reconnect that is not resumed (a new server, a new schema), every subscription takes a snapshot, and each key subscription sends all its values again.
+- **A failure in the client.** When the client cannot apply a frame (a store refuses a write), it reports `handler_failed`, keeps every row, asks the server again for everything, and then corrects its counts. No row leaves the store except by a server answer.
+
+### Costs and limits
+
+| Limit | Value | When it is passed |
+|---|---|---|
+| Depth of a path | 3 | `invalid_expand` |
+| Paths of a load | 16 | `invalid_expand` |
+| Bytes of a path | 256 | `invalid_expand` |
+| Values of one key subscription (`MAX_KEY_VALUES`) | 10 000 | The client opens a second key subscription; the server refuses more with `invalid_keys` |
+| Value text of one key subscription (`MAX_KEY_SET_BYTES`) | 1 MiB | As above |
+| Values in one `add` of a `keys` frame (`KEY_ADD_CHUNK`, client) | 500 | The client sends more frames |
+| Rows of one answer of a key subscription | 10 000 | The client splits the values of the answer, down to one value; only a value whose rows pass the limit alone gets `too_many_rows` |
+| Rows of one key subscription on a dependent collection, in all its values together | 10 000 | `too_many_rows` for the values of that frame; no split |
+| Values of all key subscriptions of one connection (`MAX_CONNECTION_KEY_VALUES`) | 100 000 | `invalid_keys` for the values of that frame |
+| Rows with a prefetch, of one subscription in one commit (`MAX_PREFETCH_ROWS`) | 100 | The other rows' frames have no `expanded` (not an error) |
+| Children of one parent in a back-relation prefetch (`MAX_BACK_RELATION_ROWS`) | 1000 | The parent is listed in `capped` (not an error) |
+| Bytes of one `expanded`, and of all `expanded` of the `change` frames of one commit on one connection (`MAX_EXPANDED_BYTES`) | 16 MiB | Nodes, or later frames, have no `expanded` (not an error) |
+| Rows of all subscriptions of one connection, key subscriptions included | 100 000 | `too_many_rows` |
+
+- A key subscription is one subscription of the 100 of a connection.
+- Each reconnect sends the values of each key subscription again: about 30 bytes for each value.
+- The delta of a key subscription reads every row of the collection that changed after its number, and lists a changed row whose value is not in the set as a delete id (with no fields).
+
+Limits that an app can see:
+
+- A new related row shows one round trip after its parent when it has no prefetch: in a related collection whose read rule has `exists`, under load, and above 100 inserted rows in one commit.
+- A write of the page shows at once. When it inserts a related row whose value the page does not hold live yet (for example a new author row and a note that points to it), the related row can leave the store for one round trip when the write settles before the key subscription's answer, and then comes back.
+- No grace time: when the last query that needs a value unmounts, the client removes the value in the same tick. A query that mounts again more than 1 ms later (react-db's `gcTime`) shows an empty result for one round trip, as for every subscription.
+- A parent with more than 10 000 readable children ends in `too_many_rows` for that value only: many values whose rows together pass the limit are split by the client into smaller answers. The related collection's `health` shows the error.
+- A re-created id (an id that is deleted and then inserted again) continues its `_version`. After the tombstone retention (7 days) it starts at 1 again; a page that kept the old row in memory through a disconnection longer than that can keep the old row.
+
+### Errors
+
+- `invalid_expand` refuses the load (its `preload()` rejects). The causes: an unknown field or child collection; a field that is not a relation; a child field that does not point to the parent collection; a back-relation into another package, or from core into a package; a segment that names more than one relation (a name with `_via_` that can be read in two ways); a link field with a read rule; a back-relation over a field that is the first field of no index; more than 3 segments, more than 16 paths, a path over 256 bytes, or an empty path or segment. The message names the path and the segment (but not a path over 256 bytes).
+- `invalid_keys`: the server refuses the field or the values of a key subscription (a value that is not a ULID, an empty `values` in a `sub`, more than 10 000 values or 1 MiB of value text, a field that may not be a key). The client does not send a value that is not a ULID: it gives the load the same error itself. The message names the field or the limit, never a value.
+- An error of a key subscription shows in the `health` of the related collection, and the other values stay live. Only two codes are transient: for `storage` and `rate_limited` the client sends the values again (`storage` at most `STORAGE_RETRY_ATTEMPTS`, 5, times for one frame, each wait twice the one before; then the values are refused until the next `ready`), and the load waits (also through a closed socket: the values go again at the next `ready`). Every other code rejects the loads that wait on it: for example `invalid_keys`, `too_many_rows`, `forbidden`, `too_many_subscriptions`, `handler_failed`, `frame_too_large` (the client's own refusal of a frame of values that the server would not take), `offline` after `connection.close()`, and `unsupported_protocol` or `unknown_user` when the connection stops for good. A refused value is sent again at the next `ready`; when it is answered, a new load of it resolves. A live query whose load rejected stays in the error state; `reload()` of the live query starts it again.
+- `unregistered_collection` (from the client, before anything is sent): a path goes through a collection that was not made with `createFerrobaseCollection` on this connection.
+- `too_many_rows`: the limits above. The error names its cause in `FerrobaseError.limit`: `answer` (the rows of one answer; the client splits the values, so only a value too large alone is refused), `subscription` (a key subscription on a dependent collection holds at most 10 000 rows in all its values) or `connection` (the 100 000 rows of the connection). For `subscription` and `connection` a split does not help: the values of that frame are refused at once, and go again once at the next `ready`. At the first answer, the load rejects. Later (when writes grow a set past its limits), the subscription ends and the rows stay; see "Sync errors".
+- A second `createFerrobaseCollection` of the same collection on one connection replaces the first, with a console warning. This keeps a module hot reload working.
+
+## Sync protocol
+
+The client and the server speak JSON frames on one WebSocket at `/ws`. The full protocol is in [spec 2a, section 5](docs/specs/2026-12-02-sync-2a-queries-reconnect-design.md#5-wire-protocol). Spec 2a shows `where` in the old form; [spec 2b revised, section 5](docs/specs/2026-12-04-sync-2b-keys-and-filter-spelling-design.md#5-the-format) gives the form of version 3.
+
+The protocol version is 4. Version 3 writes each `where` in the JSON form of "Filters and rules as JSON", and has `expand` in `sub`. Version 4 adds key subscriptions (a `sub` with `keys`, the `keys` message and its `keyed` answer, [spec 2b revised, sections 8 and 9](docs/specs/2026-12-04-sync-2b-keys-and-filter-spelling-design.md#8-wire-protocol-version-4)), and a `sub` has exactly one of `where` and `keys`. In version 4 `expand` is a prefetch: `delta`, `keyed` and `change` can carry `expanded`, the frame `cap` and the field `change.path` are gone, and the client keeps related rows live (see "Related rows"). The server refuses a `hello` with protocol 1, 2 or 3: it sends `unsupported_protocol` ("this server speaks protocol 4 to 4; the client sent protocol 3") and closes the socket with 4001. Upgrade the server and the clients together.
+
+Upgrade notes for a wrapper of a client `Connection`:
+
+- `Connection.subscribeKeys` is now a required member. A wrapper must pass it through.
+- `Connection.onReady` and `Connection.onClose` stay optional. A wrapper without them loses retry and recovery of related rows: a key set that the server ended does not subscribe again at the next `ready`, and a recovery does not end at a close. The client reports this once, with the code `incomplete_connection`.
+
+The compiled schema has `formatVersion` 3. A server refuses a compiled schema of an older format ("... has formatVersion 2; this server reads formatVersion 3 ..."): build the app again with the current `@ferrobase/client`. A compiled schema that names a collection, or a field of one collection, two times is also refused.
+
+| Client to server | What it does |
+|---|---|
+| `hello` | Starts the connection: `protocol` (4), `userId`, and `resume` (the session of an earlier `ready`) |
+| `sub` | Subscribes: `id`, `collection`, `where` (a condition, or `null`) or `keys` (`field` and `values`: the rows whose field is one of the values); for a window `orderBy` and `limit` or `until`; `since` (after a reconnect, or for values that a prefetch brought); `expand`, the paths of the related rows to prefetch |
+| `keys` | Changes the set of a key subscription: `sub`, `n` (larger for each `keys`), `add` and `remove` (values), `since` (for `add`) |
+| `unsub` | Ends a subscription or an aggregate |
+| `agg` | Asks for a live aggregate: `id`, `collection`, `where` (a condition, or `null`), `groupBy`, `measures` |
+| `write` | A batch of operations: `id`, `key` (the write key), `ops` |
+| `ping` | Asks for a `pong` |
+
+| Server to client | What it says |
+|---|---|
+| `ready` | `protocol`, `seq`, `schemaVersion`, `session`, `resumed`, `limits` |
+| `snapshot` | The rows of a subscription at `seq`; `until` for a window with an end; for a `sub` with `expand`, `expanded` (the prefetch): for each path, its collection, its rows and (for a back-relation) the parents whose children it does not hold all (`capped`) |
+| `delta` | What changed after `since`: `rows` and `deletes`; `expanded` for a `sub` with `expand` |
+| `keyed` | The answer to a `keys` with `add`: `sub`, `n`, `seq`, the new `values`, their `rows`, `full`, `deletes` when it is a delta, and `expanded` |
+| `change`, `commit` | A live change of a subscription (with `expanded` on an insert, or an update that changed a link, when the server computed one), and the end of each commit |
+| `aggSnapshot`, `aggChange` | The groups of an aggregate at `seq`; then the groups that changed (`upserts`) and the keys that left (`deletes`) |
+| `writeResult` | `ok` with `seq`, or `error` |
+| `error`, `pong` | An error with a code (an error that answers a `keys` frame also has its `n`, and the key subscription stays); the answer to `ping` |
+
+- **Write keys.** Each `write` carries a key of 16 to 64 characters (`[A-Za-z0-9_-]`); the client makes 32 random hex characters. The server stores the key with the commit, for each user, for 7 days by default. A write with a key that the server knows is not applied again: the answer is the stored one. The same key with another payload is `key_reused`.
+- **Pacing.** The client sends its `sub` and `write` frames no faster than the rate that `ready.limits` tells (`ratePerSecond`, `rateBurst`), with a margin. A frame that the server still refuses with `rate_limited` is sent again after 1 s; the app gets no error.
+- **Write rate.** Writes reach the server in the order that the app made them: a write that waits to be sent again holds back the later writes. An app that writes faster than 40 writes a second for 60 s gets `rate_limited` for the writes that could not be sent; a refused write whose later write the server already applied also rejects with `rate_limited`, and is not stored.
+
+## Limits and flags
+
+| Limit | Value | When it is passed |
+|---|---|---|
+| Frame from a client | 1 MiB | The server sends close 1009, then reads and drops the rest of the frame until the client closes |
+| Connections in all | 10 000 (`--max-connections`) | The upgrade gets HTTP 503 |
+| Connections of one user | 32 (`--max-connections-per-user`) | `error` `too_many_connections`, then close 1013 |
+| Message rate of one connection | 50 a second, bursts of 200; `hello` counts | `rate_limited`; `unsub` and `ping` after `hello` are never refused |
+| Subscriptions of one connection | 100 (aggregates count) | `too_many_subscriptions` |
+| Rows of one snapshot | 10 000 | `too_many_rows` |
+| Rows of all subscriptions of one connection | 100 000 | `too_many_rows` |
+| `limit` of a window | 1000 | `invalid_order` |
+| Order fields | 3 | `invalid_order` |
+| An `id` of `sub`, `unsub` or `write` | 128 bytes | `invalid_message`, with no id in the answer |
+| Silence | 75 s with no frame | Close 4000 (`idle`). The server pings every 30 s; a browser answers by itself, and the client sends its own `ping` after 25 s of silence |
+| No `hello` | 10 s after the socket opens | Close 4000 (`no_hello`) |
+| Slow client | 1024 commits that it did not read; while one of its `sub` frames waits for the server, 8192 | Close 1013 (`fell_behind`) |
+| Frames while a `sub` waits | 200 frames wait in order; a `ping` gets its `pong` at once | Past 200, the server stops reading the socket until the `sub` is answered |
+
+Close codes: 1009 frame too large; 1013 try again later (`too_many_connections` or `fell_behind`); 4000 idle or no `hello`; 4001 unsupported protocol; 4002 unknown user, or a user id that is no ULID. The client connects again after every close except 4001 and 4002.
+
+Flags of `serve`:
+
+- `--max-connections <n>` and `--max-connections-per-user <n>`: the connection limits above.
+- `--allow-origin <origin>`: lets web pages of this origin open the socket, in addition to `localhost`, `127.0.0.1` and `[::1]` on any port. An origin is a scheme, a host and an optional port, such as `https://app.example.com`. Give it once for each origin. A request with no `Origin` header (a native app, a script) is always let in.
+- `--tombstone-retention-days <n>` (7 by default, at least 1): how long the server keeps the record of a deleted row. A client that was away longer gets snapshots.
+- `--write-key-retention-days <n>` (7 by default, at least 1): how long the server keeps a write key. A write sent again after this time runs again.
+
+The server has no limit for each client address. Put that limit in the reverse proxy in front of the server.
+
+## Restore a data directory: `ferrobase data new-id`
+
+```bash
+ferrobase data new-id --data <dir>
+```
+
+Run it after you restore a data directory from a backup by hand (a copy of the files), before the server starts again. It writes a new random database id. Every session then changes, and every client takes full snapshots at its next connect.
+
+Without it, the commit numbers of the restored database go back, and a client that reconnects can get a delta that misses changes: it keeps stale rows, and it does not learn that they are stale. The command refuses a data directory that a server holds. `--json` prints the old and the new id as one JSON document.
+
+## Sync errors
+
+A sync problem after the first load (for example `too_many_rows` when other users' writes take a live subscription past its limit) does not change the collection's status: it stays `ready`, and the rows stay, but nothing updates them. Read the problem from `collection.health.failureReason`; its `cause` is the `FerrobaseError`. The health of a live query shows the problems of its sources. The connection's `onProtocolError` also gets the error. The problem clears when the live query that read that subscription ends.
+
+```ts
+const message = notes.health.failureReason?.cause instanceof Error ? notes.health.failureReason.cause.message : ''
+notes.on('health:change', () => {/* read health again */})
+```
+
+Do not read `collection.status` for a sync problem: it stays `ready` after the first load. The example app shows the problem in the element `sync-problem` (`example/app/index.tsx`).
 
 ## Checks
 
@@ -236,4 +824,8 @@ spike/                        # the earlier spike and its answers
 - [Thin slice design](docs/specs/2026-11-30-thin-slice-design.md)
 - [Data core part 1a: schema file and migrations](docs/specs/2026-11-30-data-core-1a-schema-migrations-design.md)
 - [Data core part 1b: rules](docs/specs/2026-12-01-data-core-1b-rules-design.md)
+- [Build part 5a: production web build](docs/specs/2026-12-01-build-5a-web-build-design.md)
+- [Sync part 2a: protocol version, ordered queries, reconnect, idempotent writes and limits](docs/specs/2026-12-02-sync-2a-queries-reconnect-design.md)
+- [Sync part 2b: aggregates and expand](docs/specs/2026-12-03-sync-2b-expand-aggregates-design.md)
+- [Sync part 2b revised: ids, filter spelling, key subscriptions and expand as a prefetch](docs/specs/2026-12-04-sync-2b-keys-and-filter-spelling-design.md)
 - [Spike summary](spike/answers/SUMMARY.md)

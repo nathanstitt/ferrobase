@@ -99,6 +99,16 @@ One data directory holds the databases, files, bundles, the dependency store, th
 - SQLite in WAL mode. One writer task and a pool of reader connections. All writes go through the writer, so the change feed has one order.
 - Logs and jobs are in a separate SQLite file, so they do not slow down data writes.
 
+### Row ids
+
+The spec is `docs/specs/2026-12-04-sync-2b-keys-and-filter-spelling-design.md`, sections 4a to 4e.
+
+- The `id` of every row, and so every user id, is a ULID: 26 characters of Crockford base 32 in upper case, the first one `0` to `7` (`^[0-7][0-9A-HJKMNP-TV-Z]{25}$`): 48 bits of time in milliseconds, then 80 random bits.
+- The client makes the id: `newId()` of `@ferrobase/client`. Inside one millisecond it raises the random part by one, so the ids of one client sort in the order of creation. The server makes no id.
+- The server refuses another text: an insert gets `invalid_row` ("the id must be a ULID (26 characters, upper case)"), a `hello` gets `invalid_message`. A lower-case ULID is refused. An update or a delete of a row that exists is not checked again; a literal in a filter or a rule and the SQL of a migration are not checked. A relation value needs no check: its foreign key needs a row whose id passed the check.
+- The storage does not change: `"id" TEXT PRIMARY KEY`, relation fields `TEXT`.
+- Ids sort by creation time. An id shows its creation time to each user who sees the id: a client that gets the id of a row that it cannot read (see "Reconnect") can learn when that row was made.
+
 ### Schema and migrations
 
 Part 1a built this section; its spec is `docs/specs/2026-11-30-data-core-1a-schema-migrations-design.md`.
@@ -178,13 +188,16 @@ Part 1b built this section; its spec is `docs/specs/2026-12-01-data-core-1b-rule
 - One WebSocket for each client. It carries queries, changes, writes, RPC, channels, and Yjs updates, multiplexed by channel.
 - File upload and download use plain HTTP.
 - Auth: the client sends its access token in the first message, with its bundle id and schema version.
+- The first message also carries the protocol version. A server serves one version (now 4) and refuses another version with a stable error code (`unsupported_protocol`, part 2a).
 
 ### Queries
 
 - The client sends a structured query: one collection, a `where` expression tree, `orderBy`, `limit`, `offset`, and a cursor. This matches TanStack DB on-demand sync (`loadSubset`).
-- Joins and related rows stay on the client.
-- Counts and aggregates are not in the sync protocol in v1. RPC supplies them.
-- The server converts the tree to SQL with bound values and adds the access rule.
+- Ordered and limited queries are built (part 2a): `orderBy` on up to 3 fields and `limit` up to 1000. The server serves an ordered query as a window: every matching row from the start of the order up to a fixed end value of the first order field. The adapter folds a cursor and an `offset` into this form.
+- Related rows are built (part 2b-2, revised by the keys spec of 2026-12-04, Part B), with the pbtsdb names `fetchRelations` and `alwaysFetchRelations`: forward relations and back-relations (`x_via_y`), to a depth of 3. The client owns the membership: it files the link values of the rows that it holds into key sets and keeps the related rows live through key subscriptions (a `sub` with `keys`, changed by `keys` frames and answered by `keyed`), one for each target collection, field and set of paths. The server keeps no membership. `expand` on a `sub` is only a prefetch: the server sends the related rows of an answer's rows (`expanded`), under each collection's own read rule and field rules, at most 1000 children of one parent, and forgets them. The adapter files each row into its own TanStack DB collection, and the lazy loads of a join or an include go to the same key subscriptions, with no limit of 100 keys. A subscription with `expand` resumes with a delta, as any other.
+- Counts and aggregates are a separate live aggregate query (part 2b-1, built): count, sum, avg, min and max; one collection; a `where`; at most 2 `groupBy` fields. The read rule applies, and a field that has a read rule cannot be aggregated. The result is a small live collection. The server runs a dirty aggregate again at most once every 250 ms, so a count can lag a list for a moment.
+- The protocol version is 4: a `where` and a rule are JSON in the spelling of Hasura (`{"owner": {"_eq": {"_user": "id"}}}`), see the 2b revised spec, section 5; version 4 adds key subscriptions (sections 8 and 9 of that spec).
+- The server converts the tree to SQL with bound values and adds the access rules, also for expanded rows.
 
 ### Subscriptions
 
@@ -199,7 +212,7 @@ Part 1b built this section; its spec is `docs/specs/2026-12-01-data-core-1b-rule
 | yes | no | delete |
 
 - Field read rules apply to each event.
-- For a query with `limit`: when a row leaves, the server sends the next row to fill the gap.
+- The server sends no fill row when a row leaves a window. TanStack DB holds each served page as a range up to an end value, and it loads the next page and repairs a window by itself. A window that dropped or added rows by count would leave a hole in such a range (part 2a).
 
 ### Rules that read other tables
 
@@ -210,7 +223,8 @@ A rule can read other tables (for example, "the user is a member of this project
 
 ### Writes
 
-- The client sends a batch of operations, with ids that the client makes, in one transaction.
+- The client sends a batch of operations, with ids that the client makes (ULIDs, see "Row ids"), in one transaction.
+- Each batch carries a write key that the client makes. The server stores the key with the commit, in the same transaction, for 7 days by default. A batch that the client sends again with the same key is not applied again: the answer is the stored one (part 2a).
 - The TanStack DB adapter shows the change at once (optimistic).
 - The server reply carries the commit sequence number. The adapter drops the optimistic state when the stream reaches that number. A rejected write reverts.
 
@@ -221,8 +235,10 @@ A rule can read other tables (for example, "the user is a member of this project
 
 ### Reconnect
 
-- There is no change log. The client sends, for each subscription, the row ids and versions that it holds.
-- The server runs each subscription again and sends the difference. This is correct when a rule dependency changed during the gap.
+- There is no change log. The client keeps one number for each subscription: the last commit sequence number that it applied. After a reconnect it sends that number (part 2a).
+- Each row has a system column `_seq`: the number of the commit that last changed it. A delete leaves a tombstone (the collection, the id and the number; no field). The trim removes old tombstones and raises the horizon: the number below which a reconnect is not complete.
+- The server answers with a delta (the rows changed after the number, and deletes) when the session is the same (database, schema, user and role), the number is at or above the horizon and not above the current number, the read rule of the collection has no `exists`, and the delta has at most 10 000 entries. Else it sends a full snapshot. A subscription with `expand` and a key subscription also resume with a delta (keys spec, section 12).
+- The accepted cost: the server cannot know which rows the client held, so the delta has a delete for each row that changed and does not match now, and for each row that was deleted. A client can learn that a row with such an id exists or existed; no field is sent.
 
 ### Yjs
 
@@ -232,9 +248,9 @@ A rule can read other tables (for example, "the user is a member of this project
 - The server extracts text from a document for FTS.
 - Awareness (cursors, presence) goes over the same WebSocket.
 
-### Later
+### Perhaps Later
 
-- An offline write queue in the client adapter.
+- An offline write queue in the client adapter is planned as part 2c, through `@tanstack/offline-transactions`, with local persistence. Part 2a already makes writes idempotent (the write key), and the queue sends its own idempotency key as that key.
 
 ## 6. JS runtime
 
@@ -249,7 +265,7 @@ A rule can read other tables (for example, "the user is a member of this project
 
 ### Package server code
 
-- The build pipeline bundles each package's server code into one ES module. The runtime does no npm resolution.
+- The build pipeline bundles each package's server code into one ES module. If possible, a package can use npm modules. If that is too difficult, a package cannot have dependencies. Sub-project 3 confirms which.
 - Globals: the WinterTC minimum common API (`fetch`, `URL`, `TextEncoder`/`TextDecoder`, `crypto.getRandomValues`, `crypto.subtle`, timers, `Request`/`Response`, `AbortController`). No Node APIs.
 - A server dependency that needs Node built-ins, install scripts, or native addons does not work. The build gives a clear error. There are no Node polyfills.
 
@@ -365,7 +381,7 @@ The build depends on both Oxc (inside Rolldown, and for React Compiler) and SWC 
 
 App code must not build with missing exports shimmed: a wrong import must be a build error, not a warning (spike Q2).
 
-A cache keyed on the content hash of each module transform makes a rebuild do only the changed modules.
+The production build has no module cache: a build of 300 modules takes about 15 ms, and a cache at the one seam of the `rolldown` crate saves about 23 % of that (part 5a spec, section 6). Web dev mode (part 5d) gets an in-process incremental rebuild instead.
 
 ### Styling
 
@@ -539,7 +555,7 @@ Each sub-project gets its own spec, plan, and build.
 | 0 | Spike (code that is discarded) | done, 2026-11-30 |
 | 0.5 | Thin slice through 1, 2, 3, and 5: one collection, one subscription, one hook, one built bundle. It includes a Linux build in CI | 0 |
 | 1 | Data core, with FTS5, in five parts (below) | 0.5 |
-| 2 | Sync protocol, client adapter, Yjs | 1 |
+| 2 | Sync protocol, client adapter, Yjs, in four parts (below) | 1 |
 | 3 | JS runtime and primitives | 1 |
 | 4 | Package system and seed data | 1, 3 |
 | 5 | Build pipeline, dev mode, and OTA | 0.5; 4 for the rebuild trigger only |
@@ -547,7 +563,24 @@ Each sub-project gets its own spec, plan, and build.
 | 7 | Admin API, CLI, MCP, and built-in docs | 1; grows with each sub-project |
 | 8 | Test server, Playwright fixture, dev TLS, native e2e | 4, 5 |
 
-Sub-project 5 can start after the thin slice and run in parallel with 1 to 4.
+Sub-project 5 can start after the thin slice and run in parallel with 1 to 4. It has five parts. Each part has its own spec, plan and build.
+
+| Part | Contents | Depends on | State |
+|---|---|---|---|
+| 5a | Production web build: `ferrobase build`, `serve --prebuilt`, route code splitting, assets, plain CSS, Tailwind with uniwind, env values, source maps | thin slice | built |
+| 5b | Native bundles: React Native transforms, Hermes bytecode, bundles for each (platform, fingerprint) | 5a, and a native spike | |
+| 5c | OTA updates: fingerprint, run-time update URL, "the connected server's bundle wins", channels, rollback | 5b | |
+| 5d | Web dev mode: `ferrobase dev`, file watch, incremental rebuild with the module cache, React Fast Refresh | 5a | |
+| 5e | Native dev mode: dev server for phones, dev TLS, Fast Refresh on native | 5b, 5d | |
+
+Sub-project 2 is built in four parts (2b is built in two plans). Each part has its own spec, plan and build.
+
+| Part | Contents | Depends on | State |
+|---|---|---|---|
+| 2a | Protocol version, ordered and limited queries, reconnect by sequence number, idempotent writes, connection and frame limits, TanStack DB 1.0 | 1b | built |
+| 2b | Expand and aggregates, in two plans: 2b-1 aggregates, 2b-2 expand | 2a | built (2b-1 aggregates; 2b-2 expand) |
+| 2c | Offline write queue and local persistence | 2a | |
+| 2d | RPC, channels, Yjs | 2a, sub-project 3 | |
 
 Sub-project 1 is built in five parts. Each part has its own spec, plan and build.
 

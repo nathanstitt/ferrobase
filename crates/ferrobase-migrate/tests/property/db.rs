@@ -1,6 +1,6 @@
 //! The database side of the property test: a database at the canonical DDL, the runner of statements,
 //! the rows of the tables, probe rows, and the writes that show that a database enforces a schema.
-use ferrobase_data::{Collection, FieldType, Schema};
+use ferrobase_data::{Collection, FieldType, Schema, Value, test_id};
 use ferrobase_migrate::{create_statements, run_statements, sql::ident, sql::literal};
 use rusqlite::{Connection, types::Value as Sql};
 
@@ -68,10 +68,15 @@ fn sample(field_type: &FieldType, parent: Option<&str>) -> Option<String> {
         FieldType::Int | FieldType::Date => "7".into(),
         FieldType::Real => "1.5".into(),
         FieldType::Bool => "1".into(),
-        FieldType::Enum(values) => literal(&ferrobase_data::Value::Text(values[0].clone())).expect("literal"),
+        FieldType::Enum(values) => literal(&Value::Text(values[0].clone())).expect("literal"),
         FieldType::Json => "'[1]'".into(),
-        FieldType::Relation { .. } => literal(&ferrobase_data::Value::Text(parent?.to_string())).expect("literal"),
+        FieldType::Relation { .. } => literal(&Value::Text(parent?.to_string())).expect("literal"),
     })
+}
+
+/// The SQL literal of the id of a row that no table holds.
+fn missing() -> String {
+    literal(&Value::Text(test_id("missing"))).expect("literal")
 }
 
 fn insert(
@@ -81,14 +86,14 @@ fn insert(
     overrides: &[(&str, String)],
     parent: &dyn Fn(&str) -> Option<String>,
 ) -> Option<String> {
-    let mut values: Vec<(String, String)> = vec![("id".into(), literal(&ferrobase_data::Value::Text(id.into())).expect("id"))];
+    let mut values: Vec<(String, String)> = vec![("id".into(), literal(&Value::Text(id.into())).expect("id"))];
     for (name, field) in &collection.fields {
         if name != "id" && field.required && field.default.is_none() {
             let target = match &field.field_type {
                 FieldType::Relation { target, .. } => parent(&target.table()),
                 _ => None,
             };
-            values.push((name.clone(), sample(&field.field_type, target.as_deref()).unwrap_or_else(|| "'missing'".into())));
+            values.push((name.clone(), sample(&field.field_type, target.as_deref()).unwrap_or_else(missing)));
         }
     }
     for (name, value) in overrides {
@@ -100,7 +105,7 @@ fn insert(
     Some(format!("INSERT INTO {} ({}) VALUES ({})", ident(table), columns.join(", "), values.join(", ")))
 }
 
-/// Inserts one probe row (id `probe'`) into each table of `schema`, with null in each field that
+/// Inserts one probe row (the id `test_id("probe")`) into each table of `schema`, with null in each field that
 /// allows it: the rows that the down of a migration meets after the app wrote with the new schema.
 /// A probe that the database refuses (a unique index, a relation with no parent row) is left out.
 /// Returns the count of probes.
@@ -110,7 +115,7 @@ pub fn insert_probes(conn: &Connection, schema: &Schema) -> usize {
     let mut count = 0;
     for (name, collection) in &schema.collections {
         let table = name.table();
-        let Some(sql) = insert(&table, collection, "probe'", &[], &parent) else { continue };
+        let Some(sql) = insert(&table, collection, &test_id("probe"), &[], &parent) else { continue };
         if conn.execute_batch(&sql).is_ok() {
             count += 1;
         }
@@ -152,16 +157,12 @@ pub fn enforces(conn: &Connection, schema: &Schema) -> Result<(), String> {
         .expect("count");
         let insert_of = |id: &str, overrides: &[(&str, String)]| insert(&table, collection, id, overrides, &none).expect("insert");
         in_rolled_back_transaction(conn, || {
-            conn.execute_batch(&insert_of("d'", &[])).map_err(|e| format!("{table}: the probe: {e}"))?;
+            conn.execute_batch(&insert_of(&test_id("d"), &[])).map_err(|e| format!("{table}: the probe: {e}"))?;
             for (field_name, field) in &collection.fields {
                 let Some(default) = &field.default else { continue };
-                let sql = format!(
-                    "SELECT {} IS {} FROM {} WHERE id = 'd'''",
-                    ident(field_name),
-                    literal(default).expect("literal"),
-                    ident(&table)
-                );
-                let same: bool = conn.query_row(&sql, [], |r| r.get(0)).expect("select");
+                let sql =
+                    format!("SELECT {} IS {} FROM {} WHERE id = ?1", ident(field_name), literal(default).expect("literal"), ident(&table));
+                let same: bool = conn.query_row(&sql, [test_id("d")], |r| r.get(0)).expect("select");
                 if !same {
                     return Err(format!("{table}.{field_name}: the default does not fill the row"));
                 }
@@ -173,7 +174,8 @@ pub fn enforces(conn: &Connection, schema: &Schema) -> Result<(), String> {
             Ok(())
         })?;
         for (field_name, field) in collection.fields.iter().filter(|(n, _)| *n != "id") {
-            let error = |value: String| in_rolled_back_transaction(conn, || error_of(conn, &insert_of("x'", &[(field_name, value)])));
+            let error =
+                |value: String| in_rolled_back_transaction(conn, || error_of(conn, &insert_of(&test_id("x"), &[(field_name, value)])));
             if !field.nullable() && !error("NULL".into()).contains("NOT NULL constraint failed") {
                 return Err(format!("{table}.{field_name} takes null"));
             }
@@ -191,7 +193,7 @@ pub fn enforces(conn: &Connection, schema: &Schema) -> Result<(), String> {
                 }
             }
             if matches!(field.field_type, FieldType::Relation { .. }) {
-                let message = error_of(conn, &insert_of("x'", &[(field_name, "'missing'".into())]));
+                let message = error_of(conn, &insert_of(&test_id("x"), &[(field_name, missing())]));
                 if !message.contains("FOREIGN KEY constraint failed") {
                     return Err(format!("{table}.{field_name} takes a missing row: {message}"));
                 }
@@ -204,7 +206,8 @@ pub fn enforces(conn: &Connection, schema: &Schema) -> Result<(), String> {
                 .map(|f| (f.as_str(), sample(&collection.fields[f].field_type, Some("missing")).expect("sample")))
                 .collect();
             let message = in_rolled_back_transaction(conn, || {
-                conn.execute_batch(&insert_of("a'", &values)).map_or_else(|e| e.to_string(), |()| error_of(conn, &insert_of("b'", &values)))
+                conn.execute_batch(&insert_of(&test_id("a"), &values))
+                    .map_or_else(|e| e.to_string(), |()| error_of(conn, &insert_of(&test_id("b"), &values)))
             });
             if !message.contains("UNIQUE constraint failed") {
                 return Err(format!("{table} {:?} is not unique: {message}", index.fields));

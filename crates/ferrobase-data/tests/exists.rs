@@ -5,14 +5,16 @@
 //! relation can hold any text: the SQL compares values, it does not follow keys.
 use std::collections::BTreeMap;
 
-use ferrobase_data::{CollectionName, Exists, Expr, Operand, PackageName, Row, RowRule, RuleTree, Scalar, Schema, User, UserValue, Value};
+use ferrobase_data::{
+    CollectionName, Exists, Expr, Operand, PackageName, Row, RowRule, RuleTree, Scalar, Schema, User, UserValue, Value, test_id,
+};
 use proptest::prelude::*;
 use rusqlite::Connection;
 
 mod support;
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 2,
+    "formatVersion": 3,
     "collections": {
         "projects": { "fields": { "name": { "type": "text", "required": false } }, "indexes": [], "rules": {} },
         "members": {
@@ -82,7 +84,7 @@ fn user(id: &str, role: &str) -> User {
 }
 
 fn alice() -> User {
-    user("alice", "member")
+    user(&test_id("alice"), "member")
 }
 
 fn field(name: &str) -> Operand {
@@ -143,8 +145,8 @@ fn fixture() -> (Schema, Connection) {
     let schema = schema();
     let conn = open(&schema);
     let null = || Scalar::Null;
-    for id in ["p1", "p2"] {
-        insert(&conn, "projects", &[("id", text(id))]);
+    for name in ["p1", "p2"] {
+        insert(&conn, "projects", &[("id", text(&test_id(name)))]);
     }
     let member = |id: &str, user: Scalar, project: Scalar, level: Scalar, score: Scalar, admin: Scalar| {
         insert(
@@ -153,9 +155,9 @@ fn fixture() -> (Schema, Connection) {
             &[("id", text(id)), ("user", user), ("project", project), ("level", level), ("score", score), ("admin", admin)],
         );
     };
-    member("m1", text("alice"), text("p1"), Scalar::Int(1), Scalar::Real(1.0), Scalar::Bool(true));
-    member("m2", text("bob"), text("p2"), null(), null(), Scalar::Bool(false));
-    member("m3", null(), null(), Scalar::Int(2), Scalar::Real(2.5), null());
+    member(&test_id("m1"), text(&test_id("alice")), text(&test_id("p1")), Scalar::Int(1), Scalar::Real(1.0), Scalar::Bool(true));
+    member(&test_id("m2"), text(&test_id("bob")), text(&test_id("p2")), null(), null(), Scalar::Bool(false));
+    member(&test_id("m3"), null(), null(), Scalar::Int(2), Scalar::Real(2.5), null());
     let note = |id: &str, owner: Scalar, project: Scalar, rank: Scalar, weight: Scalar, flag: Scalar, parent: Scalar| {
         let cells = [
             ("id", text(id)),
@@ -168,15 +170,32 @@ fn fixture() -> (Schema, Connection) {
         ];
         insert(&conn, "notes", &cells);
     };
-    note("n1", text("alice"), text("p1"), Scalar::Int(1), Scalar::Real(1.0), Scalar::Bool(true), null());
-    note("n2", text("bob"), text("p2"), Scalar::Int(2), Scalar::Real(2.0), Scalar::Bool(false), text("n1"));
-    note("n3", null(), null(), null(), null(), null(), text("n2"));
-    note("n4", text("carol"), text("p3"), Scalar::Int(3), Scalar::Real(0.5), Scalar::Bool(false), text("n1"));
+    note(&test_id("n1"), text(&test_id("alice")), text(&test_id("p1")), Scalar::Int(1), Scalar::Real(1.0), Scalar::Bool(true), null());
+    note(
+        &test_id("n2"),
+        text(&test_id("bob")),
+        text(&test_id("p2")),
+        Scalar::Int(2),
+        Scalar::Real(2.0),
+        Scalar::Bool(false),
+        text(&test_id("n1")),
+    );
+    note(&test_id("n3"), null(), null(), null(), null(), null(), text(&test_id("n2")));
+    note(
+        &test_id("n4"),
+        text(&test_id("carol")),
+        text(&test_id("p3")),
+        Scalar::Int(3),
+        Scalar::Real(0.5),
+        Scalar::Bool(false),
+        text(&test_id("n1")),
+    );
     (schema, conn)
 }
 
+/// The ids of the names in `list`: each is `test_id` of its name.
 fn ids(list: &[&str]) -> Vec<String> {
-    list.iter().map(|id| (*id).to_string()).collect()
+    list.iter().map(|name| test_id(name)).collect()
 }
 
 #[test]
@@ -184,10 +203,10 @@ fn a_pair_against_the_user_id_or_role_reads_no_field_of_the_row() {
     let (schema, conn) = fixture();
     let by_id = rule(exists("members", vec![("user", Operand::User(UserValue::Id))]));
     assert_eq!(matching(&conn, &schema, &by_id, &alice()), ids(&["n1", "n2", "n3", "n4"]));
-    assert_eq!(matching(&conn, &schema, &by_id, &user("carol", "member")), ids(&[]));
+    assert_eq!(matching(&conn, &schema, &by_id, &user(&test_id("carol"), "member")), ids(&[]));
     let by_role = rule(exists("members", vec![("user", Operand::User(UserValue::Role))]));
-    assert_eq!(matching(&conn, &schema, &by_role, &user("carol", "bob")), ids(&["n1", "n2", "n3", "n4"]));
-    assert_eq!(matching(&conn, &schema, &by_role, &user("bob", "admin")), ids(&[]));
+    assert_eq!(matching(&conn, &schema, &by_role, &user(&test_id("carol"), &test_id("bob"))), ids(&["n1", "n2", "n3", "n4"]));
+    assert_eq!(matching(&conn, &schema, &by_role, &user(&test_id("bob"), "admin")), ids(&[]));
 }
 
 #[test]
@@ -195,7 +214,7 @@ fn a_pair_against_a_row_field_and_the_user() {
     let (schema, conn) = fixture();
     let member_of_project = rule(exists("members", vec![("project", field("project")), ("user", Operand::User(UserValue::Id))]));
     assert_eq!(matching(&conn, &schema, &member_of_project, &alice()), ids(&["n1"]));
-    assert_eq!(matching(&conn, &schema, &member_of_project, &user("bob", "member")), ids(&["n2"]));
+    assert_eq!(matching(&conn, &schema, &member_of_project, &user(&test_id("bob"), "member")), ids(&["n2"]));
 }
 
 #[test]
@@ -249,7 +268,7 @@ fn int_and_real_compare_as_numbers_and_a_bool_is_zero_or_one() {
     // as `eq` has it: a bool is the number 0 or 1
     let admin_one = rule(exists("members", vec![("admin", literal(Scalar::Int(1)))]));
     assert_eq!(matching(&conn, &schema, &admin_one, &alice()), ids(&["n1", "n2", "n3", "n4"]));
-    let admin_is_flag = rule(exists("members", vec![("admin", field("flag")), ("user", literal(text("bob")))]));
+    let admin_is_flag = rule(exists("members", vec![("admin", field("flag")), ("user", literal(text(&test_id("bob"))))]));
     assert_eq!(matching(&conn, &schema, &admin_is_flag, &alice()), ids(&["n2", "n4"]));
     assert!(
         eq(Expr::Value(Scalar::Bool(true)), Expr::Value(Scalar::Int(1))).eval(&Row::new(), &alice()),
@@ -289,7 +308,7 @@ fn two_exists_in_one_rule() {
     let (sql, _) = both.to_sql(&schema, &notes(), &alice());
     assert!(sql.contains("AS o0") && sql.contains("AS o1"), "{sql}");
     assert_eq!(matching(&conn, &schema, &both, &alice()), ids(&["n2", "n3", "n4"]));
-    assert_eq!(matching(&conn, &schema, &both, &user("carol", "member")), ids(&[]));
+    assert_eq!(matching(&conn, &schema, &both, &user(&test_id("carol"), "member")), ids(&[]));
 }
 
 #[test]
@@ -298,7 +317,7 @@ fn exists_under_not_and_under_or_with_a_plain_comparison() {
     let no_member = rule(RuleTree::Not(Box::new(exists("members", vec![("project", field("project"))]))));
     assert_eq!(matching(&conn, &schema, &no_member, &alice()), ids(&["n4"]));
     let carol_or_member = rule(RuleTree::Or(vec![
-        condition(eq(Expr::Field("owner".into()), Expr::Value(text("carol")))),
+        condition(eq(Expr::Field("owner".into()), Expr::Value(text(&test_id("carol"))))),
         exists("members", vec![("project", field("project")), ("user", Operand::User(UserValue::Id))]),
     ]));
     assert_eq!(matching(&conn, &schema, &carol_or_member, &alice()), ids(&["n1", "n4"]));
@@ -341,7 +360,7 @@ fn a_pure_rule_compiles_with_the_alias_too() {
     assert!(mine.pure().is_some());
     let (sql, params) = mine.to_sql(&schema, &notes(), &alice());
     assert!(sql.contains("r.\"owner\""), "{sql}");
-    assert_eq!(params.iter().filter(|value| **value == text("alice")).count(), 3, "the user id is bound: {params:?}");
+    assert_eq!(params.iter().filter(|value| **value == text(&test_id("alice"))).count(), 3, "the user id is bound: {params:?}");
     assert_eq!(matching(&conn, &schema, &mine, &alice()), ids(&["n1"]));
 }
 
@@ -379,7 +398,7 @@ fn a_pair_of_one_storage_class_is_plain_is_and_another_pair_is_guarded_or_false(
     plain(sql(vec![("score", literal(Scalar::Null))]), "(o0.\"score\" COLLATE BINARY IS ?)", 1);
     // a candidate field binds its value, with the value's class
     let project = |value: Value| row(&[("project", value)]);
-    plain(candidate(vec![("project", field("project"))], project(Value::Text("p1".into()))), "(o0.\"project\" COLLATE BINARY IS ?)", 1);
+    plain(candidate(vec![("project", field("project"))], project(Value::Text(test_id("p1")))), "(o0.\"project\" COLLATE BINARY IS ?)", 1);
     plain(candidate(vec![("project", field("project"))], project(Value::Null)), "(o0.\"project\" COLLATE BINARY IS ?)", 1);
     plain(candidate(vec![("project", field("project"))], Row::new()), "(o0.\"project\" COLLATE BINARY IS ?)", 1);
     // a bound value of another class can never equal the column: false
@@ -415,7 +434,7 @@ fn a_plain_pair_lets_the_exists_use_an_index_of_the_other_table() {
     let query = format!("SELECT \"id\" FROM \"t_notes\" AS r WHERE {condition}");
     let details = plan(&conn, &query, &params);
     assert!(uses_index(&details), "{details:#?}");
-    let (condition, params) = member.to_candidate_sql(&schema, &notes(), &alice(), &row(&[("project", Value::Text("p1".into()))]), None);
+    let (condition, params) = member.to_candidate_sql(&schema, &notes(), &alice(), &row(&[("project", Value::Text(test_id("p1")))]), None);
     let details = plan(&conn, &format!("SELECT {condition}"), &params);
     assert!(uses_index(&details), "{details:#?}");
     // the guarded form scans, and it is still correct: n1 1.0 = m1 1, n2 2.0 = m3 2, n3 null = m2 null
@@ -423,7 +442,7 @@ fn a_plain_pair_lets_the_exists_use_an_index_of_the_other_table() {
     assert_eq!(matching(&conn, &schema, &guarded, &alice()), ids(&["n1", "n2", "n3"]));
     // the result with the index is the result without it
     assert_eq!(matching(&conn, &schema, &member, &alice()), ids(&["n1"]));
-    assert_eq!(matching(&conn, &schema, &member, &user("bob", "member")), ids(&["n2"]));
+    assert_eq!(matching(&conn, &schema, &member, &user(&test_id("bob"), "member")), ids(&["n2"]));
 }
 
 #[test]
@@ -432,11 +451,14 @@ fn a_nocase_column_still_compares_by_bytes_in_a_plain_pair() {
     // as in tests/database.rs: a table whose columns a migration declared NOCASE
     let conn = Connection::open_in_memory().unwrap();
     conn.execute_batch(
-        "CREATE TABLE t_members (id TEXT PRIMARY KEY, user TEXT COLLATE NOCASE, project TEXT, level INTEGER, score REAL, admin INTEGER, _version INTEGER NOT NULL DEFAULT 1) STRICT;
-         CREATE TABLE t_notes (id TEXT PRIMARY KEY, owner TEXT COLLATE NOCASE, project TEXT, rank INTEGER, weight REAL, flag INTEGER, parent TEXT, _version INTEGER NOT NULL DEFAULT 1) STRICT;
-         INSERT INTO t_members (id, user) VALUES ('m1', 'ALICE'); INSERT INTO t_notes (id, owner) VALUES ('n1', 'alice');",
+        "CREATE TABLE t_members (id TEXT PRIMARY KEY, user TEXT COLLATE NOCASE, project TEXT, level INTEGER, score REAL, admin INTEGER, _version INTEGER NOT NULL DEFAULT 1, _seq INTEGER NOT NULL DEFAULT 0) STRICT;
+         CREATE TABLE t_notes (id TEXT PRIMARY KEY, owner TEXT COLLATE NOCASE, project TEXT, rank INTEGER, weight REAL, flag INTEGER, parent TEXT, _version INTEGER NOT NULL DEFAULT 1, _seq INTEGER NOT NULL DEFAULT 0) STRICT;
+",
     )
     .unwrap();
+    // The member's user is alice's id in lower case: NOCASE would match it, the comparison by bytes does not.
+    conn.execute("INSERT INTO t_members (id, user) VALUES (?1, ?2)", (test_id("m1"), test_id("alice").to_lowercase())).unwrap();
+    conn.execute("INSERT INTO t_notes (id, owner) VALUES (?1, ?2)", (test_id("n1"), test_id("alice"))).unwrap();
     assert_eq!(matching(&conn, &schema, &rule(exists("members", vec![("user", Operand::User(UserValue::Id))])), &alice()), ids(&[]));
     assert_eq!(matching(&conn, &schema, &rule(exists("members", vec![("user", field("owner"))])), &alice()), ids(&[]));
 }
@@ -462,7 +484,7 @@ fn row(cells: &[(&str, Value)]) -> Row {
 #[test]
 fn a_candidate_value_of_another_kind_never_equals_the_other_column() {
     let (schema, conn) = fixture();
-    insert(&conn, "members", &[("id", text("m9")), ("project", text("1")), ("level", Scalar::Int(1))]);
+    insert(&conn, "members", &[("id", text(&test_id("m9"))), ("project", text("1")), ("level", Scalar::Int(1))]);
     let same_project = rule(exists("members", vec![("project", field("project"))]));
     assert!(candidate(&conn, &schema, &same_project, &alice(), &row(&[("project", Value::Text("1".into()))])));
     assert!(!candidate(&conn, &schema, &same_project, &alice(), &row(&[("project", Value::Int(1))])));
@@ -482,20 +504,20 @@ fn a_candidate_binds_its_fields_and_reads_the_other_table() {
         &schema,
         &notes(),
         &alice(),
-        &row(&[("id", Value::Text("c".into())), ("project", Value::Text("p1".into()))]),
+        &row(&[("id", Value::Text(test_id("c"))), ("project", Value::Text(test_id("p1")))]),
         None,
     );
     assert!(!sql.contains("r.") && sql.contains("FROM \"t_members\" AS o0"), "{sql}");
-    assert!(params.contains(&text("p1")) && params.contains(&text("alice")), "{params:?}");
-    let in_project = |project: Value| row(&[("id", Value::Text("c".into())), ("project", project)]);
-    assert!(candidate(&conn, &schema, &member_of_project, &alice(), &in_project(Value::Text("p1".into()))));
-    assert!(!candidate(&conn, &schema, &member_of_project, &alice(), &in_project(Value::Text("p2".into()))));
+    assert!(params.contains(&text(&test_id("p1"))) && params.contains(&text(&test_id("alice"))), "{params:?}");
+    let in_project = |project: Value| row(&[("id", Value::Text(test_id("c"))), ("project", project)]);
+    assert!(candidate(&conn, &schema, &member_of_project, &alice(), &in_project(Value::Text(test_id("p1")))));
+    assert!(!candidate(&conn, &schema, &member_of_project, &alice(), &in_project(Value::Text(test_id("p2")))));
     // a missing key and a null bind null: m3 has a null project and a null user
     let null_project = rule(exists("members", vec![("project", field("project")), ("user", field("owner"))]));
-    assert!(candidate(&conn, &schema, &null_project, &alice(), &row(&[("id", Value::Text("c".into()))])));
+    assert!(candidate(&conn, &schema, &null_project, &alice(), &row(&[("id", Value::Text(test_id("c")))])));
     assert!(candidate(&conn, &schema, &null_project, &alice(), &in_project(Value::Null)));
     // a bool binds as the integer that a stored bool is
-    let admin_flag = rule(exists("members", vec![("admin", field("flag")), ("user", literal(text("alice")))]));
+    let admin_flag = rule(exists("members", vec![("admin", field("flag")), ("user", literal(text(&test_id("alice"))))]));
     assert!(candidate(&conn, &schema, &admin_flag, &alice(), &row(&[("flag", Value::Bool(true))])));
     assert!(!candidate(&conn, &schema, &admin_flag, &alice(), &row(&[("flag", Value::Bool(false))])));
 }
@@ -508,7 +530,7 @@ fn a_candidate_with_a_json_value_in_a_field_that_the_rule_reads_fails_closed() {
     assert_eq!(not_member.to_candidate_sql(&schema, &notes(), &alice(), &json, None), ("(0)".to_string(), vec![]));
     assert!(!candidate(&conn, &schema, &not_member, &alice(), &json));
     // a json value in a field that the rule does not read changes nothing
-    let other = row(&[("project", Value::Text("p3".into())), ("owner", Value::Json(serde_json::json!([1])))]);
+    let other = row(&[("project", Value::Text(test_id("p3"))), ("owner", Value::Json(serde_json::json!([1])))]);
     assert!(candidate(&conn, &schema, &not_member, &alice(), &other));
 }
 
@@ -517,15 +539,15 @@ fn a_self_referencing_candidate_does_not_see_itself() {
     let (schema, conn) = fixture();
     // "a row with my id exists": a stored row sees itself, a candidate does not
     let itself = rule(exists("notes", vec![("id", field("id"))]));
-    let new = row(&[("id", Value::Text("n9".into()))]);
+    let new = row(&[("id", Value::Text(test_id("n9")))]);
     assert!(!candidate(&conn, &schema, &itself, &alice(), &new), "the candidate is not in the table yet");
-    insert(&conn, "notes", &[("id", text("n9"))]);
-    assert!(matching(&conn, &schema, &itself, &alice()).contains(&"n9".to_string()), "the stored row sees itself");
+    insert(&conn, "notes", &[("id", text(&test_id("n9")))]);
+    assert!(matching(&conn, &schema, &itself, &alice()).contains(&test_id("n9")), "the stored row sees itself");
     assert!(candidate(&conn, &schema, &itself, &alice(), &new), "once stored, the candidate form reads it from the table");
     // a stored row as a candidate gives the stored answer: n1 has children, n4 has none
     let has_child = rule(exists("notes", vec![("parent", field("id"))]));
-    assert!(candidate(&conn, &schema, &has_child, &alice(), &row(&[("id", Value::Text("n1".into()))])));
-    assert!(!candidate(&conn, &schema, &has_child, &alice(), &row(&[("id", Value::Text("n4".into()))])));
+    assert!(candidate(&conn, &schema, &has_child, &alice(), &row(&[("id", Value::Text(test_id("n1")))])));
+    assert!(!candidate(&conn, &schema, &has_child, &alice(), &row(&[("id", Value::Text(test_id("n4")))])));
 }
 
 /// The update checks pass the id of the row being updated: an `exists` on the rule's own collection
@@ -533,27 +555,27 @@ fn a_self_referencing_candidate_does_not_see_itself() {
 #[test]
 fn a_candidate_with_an_excluded_id_leaves_that_row_out_of_an_exists_on_its_own_collection() {
     let (schema, conn) = fixture();
-    insert(&conn, "notes", &[("id", text("n9"))]);
+    insert(&conn, "notes", &[("id", text(&test_id("n9")))]);
     let itself = rule(exists("notes", vec![("id", field("id"))]));
-    let n9 = row(&[("id", Value::Text("n9".into()))]);
+    let n9 = row(&[("id", Value::Text(test_id("n9")))]);
     let excluded = |rule: &RowRule, row: &Row, id: &str| {
         let id = ferrobase_data::RowId::from(id);
         let (condition, params) = rule.to_candidate_sql(&schema, &notes(), &alice(), row, Some(&id));
         let value: i64 = conn.query_row(&format!("SELECT {condition}"), rusqlite::params_from_iter(params.iter()), |r| r.get(0)).unwrap();
         (condition, params, value == 1)
     };
-    let (sql, params, found) = excluded(&itself, &n9, "n9");
+    let (sql, params, found) = excluded(&itself, &n9, &test_id("n9"));
     assert!(!found, "n9 is left out: {sql}");
-    assert!(sql.contains("o0.\"id\" IS NOT ?") && params.last() == Some(&text("n9")), "{sql} {params:?}");
+    assert!(sql.contains("o0.\"id\" IS NOT ?") && params.last() == Some(&text(&test_id("n9"))), "{sql} {params:?}");
     assert!(candidate(&conn, &schema, &itself, &alice(), &n9), "without the exclusion n9 sees itself");
     // another id is excluded: n9 is found
-    assert!(excluded(&itself, &n9, "n1").2);
+    assert!(excluded(&itself, &n9, &test_id("n1")).2);
     // n1 has children (other rows): excluding n1 itself changes nothing
     let has_child = rule(exists("notes", vec![("parent", field("id"))]));
-    assert!(excluded(&has_child, &row(&[("id", Value::Text("n1".into()))]), "n1").2);
+    assert!(excluded(&has_child, &row(&[("id", Value::Text(test_id("n1")))]), &test_id("n1")).2);
     // an exists on another collection gets no exclusion
     let member = rule(exists("members", vec![("user", Operand::User(UserValue::Id))]));
-    let (sql, _, _) = excluded(&member, &n9, "n9");
+    let (sql, _, _) = excluded(&member, &n9, &test_id("n9"));
     assert!(!sql.contains("IS NOT ?"), "{sql}");
 }
 
@@ -563,9 +585,27 @@ const NOTE_COLUMNS: &[&str] = &["id", "owner", "project", "rank", "weight", "fla
 const MEMBER_COLUMNS: &[&str] = &["id", "user", "project", "level", "score", "admin"];
 const PROJECT_COLUMNS: &[&str] = &["id", "name"];
 
-const TEXTS: &[&str] = &["alice", "bob", "p1", "p2", "1", "", "admin", "n1"];
-const USER_IDS: &[&str] = &["alice", "bob", "nobody"];
-const ROLES: &[&str] = &["admin", "member", "alice"];
+/// The texts of the user and owner columns: ids of users and of rows, and three texts that are not ids
+/// (one of them a role).
+fn texts() -> Vec<String> {
+    let mut texts: Vec<String> = ["alice", "bob", "p1", "p2", "n1"].into_iter().map(test_id).collect();
+    texts.extend(["1", "", "admin"].map(String::from));
+    texts
+}
+
+fn user_ids() -> Vec<String> {
+    ["alice", "bob", "nobody"].into_iter().map(test_id).collect()
+}
+
+/// The roles: one of them is the id of a user, so that a pair with the role can match a user column.
+fn roles() -> Vec<String> {
+    vec!["admin".into(), "member".into(), test_id("alice")]
+}
+
+/// The `test_id` of each name.
+fn id_pool(names: &[&str]) -> Vec<String> {
+    names.iter().map(|name| test_id(name)).collect()
+}
 const REALS: &[f64] = &[0.0, -0.0, 1.0, 1.5, 2.0];
 
 fn columns(collection: &str) -> &'static [&'static str] {
@@ -579,9 +619,9 @@ fn columns(collection: &str) -> &'static [&'static str] {
 /// A value of the column's type, or null.
 fn cell(column: &str) -> BoxedStrategy<Scalar> {
     let value: BoxedStrategy<Scalar> = match column {
-        "user" | "owner" | "name" => proptest::sample::select(TEXTS).prop_map(text).boxed(),
-        "project" => proptest::sample::select(&["p1", "p2", "p3"][..]).prop_map(text).boxed(),
-        "parent" => proptest::sample::select(&["n0", "n1", "n2", "c"][..]).prop_map(text).boxed(),
+        "user" | "owner" | "name" => proptest::sample::select(texts()).prop_map(|value| text(&value)).boxed(),
+        "project" => proptest::sample::select(id_pool(&["p1", "p2", "p3"])).prop_map(|value| text(&value)).boxed(),
+        "parent" => proptest::sample::select(id_pool(&["n0", "n1", "n2", "c"])).prop_map(|value| text(&value)).boxed(),
         "level" | "rank" => (-1i64..3).prop_map(Scalar::Int).boxed(),
         "score" | "weight" => proptest::sample::select(REALS).prop_map(Scalar::Real).boxed(),
         _ => any::<bool>().prop_map(Scalar::Bool).boxed(),
@@ -604,7 +644,7 @@ fn table(collection: &'static str, prefix: &'static str, rows: std::ops::RangeIn
         rows.into_iter()
             .enumerate()
             .map(|(index, cells)| {
-                let mut row = BTreeMap::from([("id".to_string(), text(&format!("{prefix}{index}")))]);
+                let mut row = BTreeMap::from([("id".to_string(), text(&test_id(&format!("{prefix}{index}"))))]);
                 row.extend(columns(collection)[1..].iter().map(ToString::to_string).zip(cells));
                 row
             })
@@ -618,8 +658,9 @@ fn scalar() -> impl Strategy<Value = Scalar> {
         any::<bool>().prop_map(Scalar::Bool),
         (-1i64..3).prop_map(Scalar::Int),
         proptest::sample::select(REALS).prop_map(Scalar::Real),
-        proptest::sample::select(TEXTS).prop_map(text),
-        proptest::sample::select(&["p1", "n1", "m1", "nobody", "member"][..]).prop_map(text),
+        proptest::sample::select(texts()).prop_map(|value| text(&value)),
+        proptest::sample::select([id_pool(&["p1", "n1", "m1", "nobody"]), vec!["member".to_string()]].concat())
+            .prop_map(|value| text(&value)),
     ]
 }
 
@@ -726,7 +767,7 @@ fn rule_tree(targets: &'static [&'static str]) -> impl Strategy<Value = RuleTree
 }
 
 fn calling_user() -> impl Strategy<Value = User> {
-    (proptest::sample::select(USER_IDS), proptest::sample::select(ROLES)).prop_map(|(id, role)| user(id, role))
+    (proptest::sample::select(user_ids()), proptest::sample::select(roles())).prop_map(|(id, role)| user(&id, &role))
 }
 
 /// The documented equality: the crate's in-memory `eq` on two literals. The model shares only this with the implementation.
@@ -812,13 +853,14 @@ proptest! {
     ) {
         let (schema, conn) = populated(&members, &notes, &projects);
         let rule = rule(tree.clone());
-        let mut cells = BTreeMap::from([("id".to_string(), text("c"))]);
+        let mut cells = BTreeMap::from([("id".to_string(), text(&test_id("c")))]);
         cells.extend(NOTE_COLUMNS[1..].iter().map(ToString::to_string).zip(new));
         let before = candidate(&conn, &schema, &rule, &user, &to_row(&cells));
         store(&conn, "notes", std::slice::from_ref(&cells));
         let (condition, params) = rule.to_sql(&schema, &name("notes"), &user);
-        let sql = format!("SELECT {condition} FROM \"{}\" AS r WHERE r.\"id\" = 'c'", name("notes").table());
-        let stored: i64 = conn.query_row(&sql, rusqlite::params_from_iter(params.iter()), |r| r.get(0)).unwrap();
+        let sql = format!("SELECT {condition} FROM \"{}\" AS r WHERE r.\"id\" = ?", name("notes").table());
+        let bound = params.iter().cloned().chain([text(&test_id("c"))]);
+        let stored: i64 = conn.query_row(&sql, rusqlite::params_from_iter(bound), |r| r.get(0)).unwrap();
         prop_assert_eq!(before, stored == 1, "tree: {:?}", tree);
         let tables = BTreeMap::from([("members", members.as_slice()), ("notes", notes.as_slice()), ("projects", projects.as_slice())]);
         prop_assert_eq!(before, model(&tree, &cells, &tables, &user), "tree: {:?}", tree);
@@ -838,7 +880,7 @@ proptest! {
     ) {
         let (schema, conn) = populated(&members, &notes, &projects);
         let rule = rule(tree.clone());
-        let mut cells = BTreeMap::from([("id".to_string(), text("c"))]);
+        let mut cells = BTreeMap::from([("id".to_string(), text(&test_id("c")))]);
         cells.extend(NOTE_COLUMNS[1..].iter().map(ToString::to_string).zip(new));
         let answer = candidate(&conn, &schema, &rule, &user, &to_row(&cells));
         let tables = BTreeMap::from([("members", members.as_slice()), ("notes", notes.as_slice()), ("projects", projects.as_slice())]);

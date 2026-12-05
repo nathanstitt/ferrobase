@@ -6,7 +6,7 @@
 use std::{collections::BTreeSet, sync::Arc, thread};
 
 use ferrobase_data::{Database, Hooks, HooksFactory, NoHooks, Op, Row, User, Value as Data};
-use ferrobase_sync::test_support::{Client, Deletes, Held, PROJECTS_SCHEMA, start_with_commit_buffer};
+use ferrobase_sync::test_support::{Client, Deletes, Held, PROJECTS_SCHEMA, start_with_commit_buffer, test_id};
 use serde_json::{Value, json};
 
 /// The number of commits that the writer makes.
@@ -14,7 +14,7 @@ const COMMITS: u64 = 2_000;
 const PROJECTS: usize = 3;
 const NOTE_IDS: usize = 40;
 const TITLES: [&str; 3] = ["x", "y", "z"];
-/// The users whose memberships the writer changes; `carol` (an admin) is a member of every project and writes every batch.
+/// The names of the users whose memberships the writer changes (their ids are `test_id` of the names); `carol` (an admin) is a member of every project and writes every batch.
 const MOVERS: [&str; 2] = ["alice", "bob"];
 
 fn no_hooks() -> HooksFactory {
@@ -22,11 +22,11 @@ fn no_hooks() -> HooksFactory {
 }
 
 fn carol() -> User {
-    User { id: "carol".into(), role: "admin".into() }
+    User { id: test_id("carol").into(), role: "admin".into() }
 }
 
-fn member_user(id: &str) -> User {
-    User { id: id.into(), role: "member".into() }
+fn member_user(name: &str) -> User {
+    User { id: test_id(name).into(), role: "member".into() }
 }
 
 fn name(short: &str) -> ferrobase_data::CollectionName {
@@ -57,7 +57,15 @@ struct State {
 }
 
 fn member_id(project: usize, mover: usize) -> String {
-    format!("m{project}{mover}")
+    test_id(&format!("m{project}{mover}"))
+}
+
+fn note_id(note: usize) -> String {
+    test_id(&format!("n{note}"))
+}
+
+fn project_id(project: usize) -> String {
+    test_id(&format!("p{project}"))
 }
 
 /// One op that the state allows, chosen by `random`, and the state after it.
@@ -70,39 +78,35 @@ fn next_op(random: &mut Lcg, state: &mut State) -> Op {
             0..=2 if !free.is_empty() => {
                 let (note, project) = (free[random.next(free.len())], random.next(PROJECTS));
                 state.notes.insert(note, project);
-                let (id, project, title) = (format!("n{note}"), format!("p{project}"), TITLES[random.next(TITLES.len())]);
+                let (id, project, title) = (note_id(note), project_id(project), TITLES[random.next(TITLES.len())]);
                 return Op::Insert {
                     collection: name("notes"),
-                    row: row(&[("id", &id), ("project", &project), ("title", title), ("owner", "carol")]),
+                    row: row(&[("id", &id), ("project", &project), ("title", title), ("owner", &test_id("carol"))]),
                 };
             }
             3 | 4 if !held.is_empty() => {
                 let note = held[random.next(held.len())];
                 let title = TITLES[random.next(TITLES.len())];
-                return Op::Update { collection: name("notes"), id: format!("n{note}").as_str().into(), set: row(&[("title", title)]) };
+                return Op::Update { collection: name("notes"), id: note_id(note).into(), set: row(&[("title", title)]) };
             }
             5 if !held.is_empty() => {
                 let (note, project) = (held[random.next(held.len())], random.next(PROJECTS));
                 state.notes.insert(note, project);
-                let project = format!("p{project}");
-                return Op::Update {
-                    collection: name("notes"),
-                    id: format!("n{note}").as_str().into(),
-                    set: row(&[("project", &project)]),
-                };
+                let project = project_id(project);
+                return Op::Update { collection: name("notes"), id: note_id(note).into(), set: row(&[("project", &project)]) };
             }
             6 if !held.is_empty() => {
                 let note = held[random.next(held.len())];
                 state.notes.remove(&note);
-                return Op::Delete { collection: name("notes"), id: format!("n{note}").as_str().into() };
+                return Op::Delete { collection: name("notes"), id: note_id(note).into() };
             }
             7 | 8 => {
                 let (project, mover) = (random.next(PROJECTS), random.next(MOVERS.len()));
                 if state.members.insert((project, mover)) {
-                    let (id, project_id) = (member_id(project, mover), format!("p{project}"));
+                    let (id, project_id) = (member_id(project, mover), project_id(project));
                     return Op::Insert {
                         collection: name("members"),
-                        row: row(&[("id", &id), ("project", &project_id), ("user", MOVERS[mover])]),
+                        row: row(&[("id", &id), ("project", &project_id), ("user", &test_id(MOVERS[mover]))]),
                     };
                 }
             }
@@ -110,7 +114,7 @@ fn next_op(random: &mut Lcg, state: &mut State) -> Op {
                 let pairs: Vec<(usize, usize)> = state.members.iter().copied().collect();
                 let (project, mover) = pairs[random.next(pairs.len())];
                 state.members.remove(&(project, mover));
-                return Op::Delete { collection: name("members"), id: member_id(project, mover).as_str().into() };
+                return Op::Delete { collection: name("members"), id: member_id(project, mover).into() };
             }
             _ => {}
         }
@@ -151,24 +155,28 @@ async fn follow(mut client: Client, mut held: Held, last: u64) -> (Client, Held)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn under_concurrent_commits_every_client_ends_with_the_rows_of_a_new_snapshot() {
     let server = start_with_commit_buffer(PROJECTS_SCHEMA, no_hooks(), usize::try_from(COMMITS).unwrap() * 2).await;
-    server.add_user_with_role("carol", "admin");
+    server.add_user_with_role(&test_id("carol"), "admin");
     let mut setup: Vec<Op> =
-        (0..PROJECTS).map(|project| Op::Insert { collection: name("projects"), row: row(&[("id", &format!("p{project}"))]) }).collect();
+        (0..PROJECTS).map(|project| Op::Insert { collection: name("projects"), row: row(&[("id", &project_id(project))]) }).collect();
     for project in 0..PROJECTS {
-        let (id, project) = (format!("c{project}"), format!("p{project}"));
-        setup.push(Op::Insert { collection: name("members"), row: row(&[("id", &id), ("project", &project), ("user", "carol")]) });
+        let (id, project) = (test_id(&format!("c{project}")), project_id(project));
+        setup
+            .push(Op::Insert { collection: name("members"), row: row(&[("id", &id), ("project", &project), ("user", &test_id("carol"))]) });
     }
     let mut state = State::default();
     for (project, mover) in [(0, 0), (1, 1)] {
         state.members.insert((project, mover));
-        let (id, project_id) = (member_id(project, mover), format!("p{project}"));
-        setup.push(Op::Insert { collection: name("members"), row: row(&[("id", &id), ("project", &project_id), ("user", MOVERS[mover])]) });
+        let (id, project_id) = (member_id(project, mover), project_id(project));
+        setup.push(Op::Insert {
+            collection: name("members"),
+            row: row(&[("id", &id), ("project", &project_id), ("user", &test_id(MOVERS[mover]))]),
+        });
     }
     let start_seq = server.database.write(&carol(), setup).unwrap();
     let last = start_seq + COMMITS;
 
     // (user, sub id, address, filter) of each subscription; carol's second one is of a pure collection.
-    let title_x = json!({"eq": [{"field": "title"}, {"value": "x"}]});
+    let title_x = json!({"title": {"_eq": "x"}});
     let plan: Vec<(User, Vec<Subscription>)> = vec![
         (member_user("alice"), vec![("a", "notes/notes", Value::Null)]),
         (member_user("bob"), vec![("b", "notes/notes", title_x)]),

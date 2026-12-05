@@ -2,13 +2,15 @@
 //! writes, checks, lists and reverses migrations; `schema print` prints a compiled schema.
 //!
 //! Exit codes: 0 success, 1 failure, 2 a usage error (clap), 3 a change that needs a decision flag
-//! (`migrate generate`).
+//! (`migrate generate`). `build` prints its result, also a failure, by its own contract (see
+//! `ferrobase::build_command`).
 use std::{io::Write, path::PathBuf, process::ExitCode};
 
 use anyhow::bail;
 use clap::{CommandFactory, Parser, Subcommand, error::ErrorKind};
 use ferrobase::dev_users::{DevUser, conflicting_roles};
 use ferrobase::migrate::{self, DecisionFlags, GenerateArgs, Outcome};
+use ferrobase_sync::limits::AllowedOrigin;
 
 #[derive(Parser)]
 #[command(version, about = "The Ferrobase server framework")]
@@ -19,12 +21,42 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Build the web app into a directory, and build and check the server code.
+    /// Build the web app into a directory, and build and check the schemas and the server code.
+    ///
+    /// Stdout holds only the result: the output path, or with --json one JSON object (the fields of
+    /// build.json, and `out`, `durationMs`, `peakMemoryBytes`, `warnings`). Progress, warnings and errors in
+    /// text go to stderr. Exit 0: built. Exit 1: failed; with --json stdout holds `{"error": {code, message,
+    /// file?, line?, column?}}` and, when there are more errors, `errors` (at most 20) and `omittedErrors`.
+    /// Exit 2: a usage error. The directory --out is replaced only when the build succeeds, and only when it
+    /// is empty, absent or an earlier build. The build never reads vite.config.ts.
     Build {
+        /// The app directory.
         #[arg(long)]
         app: PathBuf,
+        /// The output directory: absent, empty, or an earlier Ferrobase build.
         #[arg(long)]
         out: PathBuf,
+        /// Write the source maps to this directory (they are not in --out, and the files have no
+        /// sourceMappingURL comment). Without it, no source maps are written.
+        #[arg(long, value_name = "DIR")]
+        source_maps: Option<PathBuf>,
+        /// Do not minify the JavaScript and the CSS.
+        #[arg(long)]
+        no_minify: bool,
+        /// A soft memory limit in MB (1 MB is 1,048,576 bytes), checked by sampling the resident size of the
+        /// process every 50 ms: the build stops with the code memory_limit and the output is as it was. A
+        /// build can pass the limit between two samples. The platform must give a resident size (Unix).
+        #[arg(long, value_name = "MB", value_parser = clap::value_parser!(u64).range(1..))]
+        max_memory: Option<u64>,
+        /// Stop the whole build after this many seconds (a decimal is allowed; 0 is no limit) with the code
+        /// time_limit; the output is as it was. The build runs in its own task, so the limit also fires during a
+        /// long step (build code in QuickJS has its own limits, too). A step that is still running when the
+        /// limit is reported ends alone and never changes the output.
+        #[arg(long, value_name = "SECONDS", default_value_t = ferrobase::build_command::DEFAULT_TIME_LIMIT_SECONDS, value_parser = parse_seconds)]
+        time_limit: f64,
+        /// Print the result, or the error, as one JSON object on stdout.
+        #[arg(long)]
+        json: bool,
     },
     /// Build, migrate and serve the app.
     Serve {
@@ -39,10 +71,51 @@ enum Command {
         insecure_dev_auth: bool,
         /// Add this user to `users` at start when it is missing. With `:ROLE`, create it with that role
         /// or set the role of the existing user; without, a new user gets `member` and an existing one
-        /// keeps its role. A role matches [a-z][a-z0-9_]*, at most 32 characters; the id cannot contain
-        /// `:`. Any number of times; only with --insecure-dev-auth.
+        /// keeps its role. The id is a ULID (26 characters, upper case); a role matches [a-z][a-z0-9_]*,
+        /// at most 32 characters. Any number of times; only with --insecure-dev-auth.
         #[arg(long = "dev-user", value_name = "ID[:ROLE]", value_parser = DevUser::parse)]
         dev_user: Vec<DevUser>,
+        /// Serve source maps at /assets/*.map. The maps hold the source text of every bundled client module:
+        /// that text becomes public to everyone who can reach the server. Off by default. Not with --prebuilt
+        /// (the maps of a prebuilt directory are those that its build.json lists).
+        #[arg(long, conflicts_with = "prebuilt")]
+        source_maps: bool,
+        /// Serve the web app from this directory (made by `ferrobase build`) and build none. It covers the web
+        /// output only: --app is still read for the schema and the server code. The directory must match
+        /// its build.json exactly, or the server does not start. The server writes nothing there.
+        #[arg(long, value_name = "DIR")]
+        prebuilt: Option<PathBuf>,
+        /// Keep the record of a deleted row this many days (at least 1). A client that was offline longer
+        /// gets full snapshots when it reconnects, not only the changes.
+        #[arg(long, value_name = "DAYS", default_value_t = 7, value_parser = clap::value_parser!(u32).range(1..))]
+        tombstone_retention_days: u32,
+        /// Keep the key of a write this many days (at least 1). A write that a client sends again after
+        /// this time runs again; it must be longer than any time in which a client sends a write again.
+        #[arg(long, value_name = "DAYS", default_value_t = 7, value_parser = clap::value_parser!(u32).range(1..))]
+        write_key_retention_days: u32,
+        /// Let web pages of this origin open the sync socket, in addition to localhost, 127.0.0.1 and [::1]
+        /// on any port. An origin is a scheme (http or https), a host and an optional port, such as
+        /// https://app.example.com: no path, no wildcard. A request with no Origin header (not a browser) is always let in.
+        /// Any number of times.
+        #[arg(long, value_name = "ORIGIN", value_parser = parse_origin)]
+        allow_origin: Vec<AllowedOrigin>,
+        /// The most sync connections in all. A new connection beyond it gets HTTP 503.
+        #[arg(long, value_name = "N", default_value_t = ferrobase_sync::limits::MAX_CONNECTIONS as u32, value_parser = clap::value_parser!(u32).range(1..))]
+        max_connections: u32,
+        /// The most sync connections of one user. A hello beyond it gets the error too_many_connections and the
+        /// socket closes with code 1013.
+        #[arg(long, value_name = "N", default_value_t = ferrobase_sync::limits::MAX_CONNECTIONS_PER_USER as u32, value_parser = clap::value_parser!(u32).range(1..))]
+        max_connections_per_user: u32,
+        /// A test setting: the time between the WebSocket pings of the server, in ms.
+        #[arg(long, value_name = "MS", hide = true, value_parser = clap::value_parser!(u64).range(1..))]
+        ping_interval_ms: Option<u64>,
+        /// A test setting: a connection that sent no frame for this long closes with code 4000, in ms.
+        #[arg(long, value_name = "MS", hide = true, value_parser = clap::value_parser!(u64).range(1..))]
+        idle_timeout_ms: Option<u64>,
+        /// A test setting: a dirty live aggregate runs its query again when this time has passed since its
+        /// last query, in ms (0 or more; 0 runs it at the first free turn of its connection).
+        #[arg(long, value_name = "MS", hide = true)]
+        aggregate_interval_ms: Option<u64>,
     },
     /// Write, check, list and reverse migrations.
     Migrate {
@@ -53,6 +126,26 @@ enum Command {
     Schema {
         #[command(subcommand)]
         command: SchemaCommand,
+    },
+    /// Work on a data directory that no server holds.
+    Data {
+        #[command(subcommand)]
+        command: DataCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum DataCommand {
+    /// Write a new random database id. Every client then takes a full snapshot when it reconnects, as
+    /// no session of the old id resumes. Use it after you restored the data directory from an older
+    /// backup by hand: its sequence numbers go back, and a client could get a delta that misses
+    /// changes. Refused while a server holds the data directory. Prints the old and the new id in hex.
+    NewId {
+        #[arg(long)]
+        data: PathBuf,
+        /// Print one JSON document.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -155,6 +248,7 @@ impl Command {
                 | MigrateCommand::Status { json, .. }
                 | MigrateCommand::Down { json, .. } => *json,
             },
+            Command::Data { command: DataCommand::NewId { json, .. } } => *json,
             _ => false,
         }
     }
@@ -164,7 +258,7 @@ impl Command {
     fn default_log_filter(&self) -> &'static str {
         match self {
             Command::Build { .. } | Command::Serve { .. } => "info,rolldown=warn",
-            Command::Migrate { .. } | Command::Schema { .. } => "warn",
+            Command::Migrate { .. } | Command::Schema { .. } | Command::Data { .. } => "warn",
         }
     }
 }
@@ -182,6 +276,41 @@ fn init_tracing(default: &str) {
         .with_env_filter(filter)
         .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
         .init();
+}
+
+/// The shortest keepalive time that `serve` takes: a smaller one closes healthy connections.
+const MIN_KEEPALIVE: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Refuses keepalive times that close healthy connections: either time below [`MIN_KEEPALIVE`], or a
+/// ping interval that is not below the idle time (a client that only answers pings would be closed).
+fn check_keepalive(ping_interval: std::time::Duration, idle_timeout: std::time::Duration) -> anyhow::Result<()> {
+    if ping_interval < MIN_KEEPALIVE {
+        bail!("--ping-interval-ms must be at least {} ms", MIN_KEEPALIVE.as_millis());
+    }
+    if idle_timeout < MIN_KEEPALIVE {
+        bail!("--idle-timeout-ms must be at least {} ms", MIN_KEEPALIVE.as_millis());
+    }
+    if ping_interval >= idle_timeout {
+        bail!(
+            "the ping interval ({} ms, --ping-interval-ms) must be below the idle time ({} ms, --idle-timeout-ms)",
+            ping_interval.as_millis(),
+            idle_timeout.as_millis()
+        );
+    }
+    Ok(())
+}
+
+/// The value of `--allow-origin`: an origin, as `AllowedOrigin::parse` reads it.
+fn parse_origin(text: &str) -> Result<AllowedOrigin, String> {
+    AllowedOrigin::parse(text).map_err(|failure| failure.to_string())
+}
+
+/// A number of seconds: a finite number, not negative, that a `Duration` can hold.
+fn parse_seconds(text: &str) -> Result<f64, String> {
+    match text.parse::<f64>() {
+        Ok(seconds) if seconds >= 0.0 && std::time::Duration::try_from_secs_f64(seconds).is_ok() => Ok(seconds),
+        _ => Err(format!("{text:?} is not a number of seconds (0 or more)")),
+    }
 }
 
 fn main() -> ExitCode {
@@ -204,7 +333,13 @@ fn main() -> ExitCode {
     }
     init_tracing(cli.command.default_log_filter());
     let json = cli.command.json();
-    let result = tokio::runtime::Runtime::new().map_err(Into::into).and_then(|runtime| runtime.block_on(run(cli.command)));
+    let result = tokio::runtime::Runtime::new().map_err(Into::into).and_then(|runtime| {
+        let result = runtime.block_on(run(cli.command));
+        // After a limit, a blocking task (a build step) may still run. Dropping the runtime would wait for it;
+        // this gives it a short time and then ends the process.
+        runtime.shutdown_timeout(std::time::Duration::from_millis(200));
+        result
+    });
     match result {
         Ok(outcome) => {
             print!("{}", outcome.stdout);
@@ -225,14 +360,56 @@ fn main() -> ExitCode {
 async fn run(command: Command) -> anyhow::Result<Outcome> {
     let done = |()| Outcome { code: 0, stdout: String::new(), stderr: String::new() };
     match command {
-        Command::Build { app, out } => ferrobase::build(&app, &out).await.map(done),
-        Command::Serve { app, data, port, insecure_dev_auth, dev_user } => {
+        Command::Build { app, out, source_maps, no_minify, max_memory, time_limit, json } => {
+            let args = ferrobase::build_command::BuildArgs {
+                app,
+                out,
+                source_maps,
+                minify: !no_minify,
+                max_memory_mb: max_memory,
+                time_limit_seconds: Some(time_limit),
+                json,
+            };
+            Ok(ferrobase::build_command::run(&args).await)
+        }
+        Command::Serve {
+            app,
+            data,
+            port,
+            insecure_dev_auth,
+            dev_user,
+            source_maps,
+            prebuilt,
+            tombstone_retention_days,
+            write_key_retention_days,
+            allow_origin,
+            max_connections,
+            max_connections_per_user,
+            ping_interval_ms,
+            idle_timeout_ms,
+            aggregate_interval_ms,
+        } => {
             if !insecure_dev_auth {
                 bail!(
                     "the thin slice has no authentication. Start with --insecure-dev-auth to accept an unverified user id from each client. Do not use it outside development."
                 );
             }
-            ferrobase::serve(&app, &data, port, &dev_user).await.map(done)
+            let days = |count: u32| std::time::Duration::from_secs(u64::from(count) * 24 * 3600);
+            let retention = ferrobase::Retention { tombstones: days(tombstone_retention_days), write_keys: days(write_key_retention_days) };
+            let defaults = ferrobase::SyncSettings::default();
+            let ping_interval = ping_interval_ms.map_or(defaults.ping_interval, std::time::Duration::from_millis);
+            let idle_timeout = idle_timeout_ms.map_or(defaults.idle_timeout, std::time::Duration::from_millis);
+            check_keepalive(ping_interval, idle_timeout)?;
+            let sync = ferrobase::SyncSettings {
+                max_connections: usize::try_from(max_connections)?,
+                max_connections_per_user: usize::try_from(max_connections_per_user)?,
+                allowed_origins: allow_origin,
+                ping_interval,
+                idle_timeout,
+                aggregate_interval: aggregate_interval_ms.map_or(defaults.aggregate_interval, std::time::Duration::from_millis),
+            };
+            let settings = ferrobase::Settings { retention, sync };
+            ferrobase::serve(&app, &data, port, &dev_user, source_maps, prebuilt.as_deref(), settings).await.map(done)
         }
         Command::Migrate { command } => match command {
             MigrateCommand::Generate { app, package, name, rename, allow_drop, backfill, allow_cast, allow_lossy, json, dry_run } => {
@@ -243,6 +420,7 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
             MigrateCommand::Status { app, data, json } => migrate::status(&app, &data, json),
             MigrateCommand::Down { app, data, package, to, json } => migrate::down(&app, &data, &package, &to, json),
         },
+        Command::Data { command: DataCommand::NewId { data, json } } => ferrobase::data_command::new_id(&data, json),
         Command::Schema { command: SchemaCommand::Print { app, package, core, pretty } } => match (app, package) {
             (Some(app), Some(package)) if !core => migrate::print_schema(&app, &package, pretty).await,
             _ => Ok(migrate::print_core_schema()),

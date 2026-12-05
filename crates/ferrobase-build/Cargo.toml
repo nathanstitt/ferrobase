@@ -10,14 +10,35 @@ anyhow.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
 rolldown.workspace = true
+rolldown_common.workspace = true
 rolldown_error.workspace = true
+oxc_resolver.workspace = true
+oxc = { workspace = true, features = ["ast_visit"] }
 serde_json.workspace = true
 tempfile.workspace = true
 walkdir.workspace = true
+sha2.workspace = true
+# Bundles and minifies the plain CSS of the web build; `bundler` resolves `@import`.
+lightningcss = { workspace = true, features = ["bundler"] }
+parcel_sourcemap.workspace = true
+# Tailwind CSS v4: the compile step (a Rust port of Tailwind's compiler) and the class-name scan.
+tailwind.workspace = true
+tailwind-scanner.workspace = true
+# uniwind's build code runs in QuickJS; its CSS AST crosses as JSON (`serde-content`: see uniwind.rs).
+rquickjs.workspace = true
+serde.workspace = true
+serde-content.workspace = true
+# 16 random bytes for the nonce of the CSS `url()` marks (version of Cargo.lock).
+getrandom = { version = "=0.3.4", features = ["std"] }
 
 [dev-dependencies]
+# The in-process incremental build of the rolldown crate (`Bundler::incremental_write`) is behind this feature.
+rolldown = { workspace = true, features = ["experimental"] }
+oxc = { workspace = true, features = ["semantic", "transformer", "codegen"] }
+oxc_sourcemap.workspace = true
 tokio.workspace = true
-ferrobase-data = { path = "../ferrobase-data" }
+# `test_id`: the fixed ULIDs of the test rows.
+ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
 ferrobase-js = { path = "../ferrobase-js" }
 
 [lints]

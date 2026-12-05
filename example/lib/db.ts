@@ -1,23 +1,46 @@
-import { connect, ferrobaseCollection, type FerrobaseRow } from '@ferrobase/client'
+import { connect, createFerrobaseCollection, ferrobaseAggregate, type FerrobaseRow } from '@ferrobase/client'
 import { createCollection } from '@tanstack/react-db'
-import { coreSchema } from '@ferrobase/client/schema'
+import { coreSchema, eq } from '@ferrobase/client/schema'
 import schema from '../packages/notes/schema'
+import { USERS, userIdOf } from './users'
 
 /** A note as the app reads it; the type comes from `packages/notes/schema.ts`. */
 export type Note = FerrobaseRow<typeof schema.notes>
 
+/** An author row: the name that the notes of one user show. */
+export type Author = FerrobaseRow<typeof schema.authors>
+
 const location = globalThis.location
 const params = new URLSearchParams(location?.search ?? '')
 
-// The slice has no authentication: the user id comes from the URL.
-export const userId = params.get('user') ?? 'anonymous'
+// The slice has no authentication: the user comes from the URL, as a user id or the name of a user of `./users`. With no
+// `user` in the URL, the page is the first fixed user's: the server takes only a ULID as a user id.
+const user = params.get('user')
+export const userId = user === null ? USERS[0].id : userIdOf(user)
 
 const scheme = location?.protocol === 'https:' ? 'wss' : 'ws'
 const wsUrl = `${scheme}://${location?.host ?? '127.0.0.1:4200'}/ws`
 
 export const connection = connect({ url: wsUrl, userId })
 
-export const notesCollection = createCollection(ferrobaseCollection({ connection, package: 'notes', collection: schema.notes }))
+// Each collection is registered with the connection, so that the client can put related rows into it and keep them
+// live. The page reads the notes through `notesCollection.fetchRelations('author')`: the server sends the author row of
+// each note with the notes (a prefetch), and the client keeps the author rows live through one key subscription of
+// `notes/authors` (the ids that the notes point to). The join on `authorsCollection` reads the rows from the store.
+export const notesCollection = createFerrobaseCollection({ connection, package: 'notes', collection: schema.notes })
+export const authorsCollection = createFerrobaseCollection({ connection, package: 'notes', collection: schema.authors })
 
 // The core `users` collection: a user reads only the own row, which holds the user's role.
-export const usersCollection = createCollection(ferrobaseCollection({ connection, collection: coreSchema.users }))
+export const usersCollection = createFerrobaseCollection({ connection, collection: coreSchema.users })
+
+// A live count of the public notes: one row, because there is no `groupBy`. The server counts the notes that the user may
+// read, so a private note of another user never counts. The count can lag the list by up to the server's interval.
+export const publicCountCollection = createCollection(
+    ferrobaseAggregate({
+        connection,
+        package: 'notes',
+        collection: schema.notes,
+        where: (note) => eq(note.private, false),
+        measures: [{ fn: 'count', as: 'total' }],
+    })
+)

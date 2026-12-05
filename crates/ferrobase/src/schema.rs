@@ -51,15 +51,18 @@ async fn evaluate(app: &Path, package: &Package, file: &str) -> anyhow::Result<S
         duration_us = tracing::field::Empty,
         size = tracing::field::Empty
     );
-    let started = Instant::now();
-    // QuickJS blocks for up to the load limit; keep it off the async worker threads.
-    let result = tokio::task::spawn_blocking(move || ferrobase_js::evaluate_pure(&bundle, ferrobase_js::LOAD_LIMIT))
-        .await
-        .context("the schema evaluation thread panicked")?;
-    span.record("duration_us", u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX));
-    if let Ok(json) = &result {
-        span.record("size", json.len());
-    }
-    drop(span);
+    // QuickJS blocks for up to the load limit; keep it off the async worker threads. The span lives on that thread,
+    // so it closes when the evaluation ends: a build that a limit stopped drops its wait, not the evaluation.
+    let result = tokio::task::spawn_blocking(move || {
+        let started = Instant::now();
+        let result = ferrobase_js::evaluate_pure(&bundle, ferrobase_js::LOAD_LIMIT);
+        span.record("duration_us", u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX));
+        if let Ok(json) = &result {
+            span.record("size", json.len());
+        }
+        result
+    })
+    .await
+    .context("the schema evaluation thread panicked")?;
     result.with_context(|| format!("the schema {file} failed to evaluate"))
 }

@@ -1,0 +1,4 @@
+nodeLinker: hoisted
+packages: []
+# uniwind's peers (react-native, metro) are not needed to compile CSS.
+autoInstallPeers: false

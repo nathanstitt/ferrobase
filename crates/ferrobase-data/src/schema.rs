@@ -6,14 +6,17 @@ use serde::{Deserialize, Deserializer};
 
 use crate::{
     database::normalize_value,
-    expr::{Columns, Expr, ExprError},
+    expand::{ExpandError, ExpandPlan},
+    expr::{Columns, Expr, ExprError, Sql},
     names::{CollectionName, NameError, PackageName, short_name_ok},
+    order::{CheckedOrder, Direction, Nulls},
     rule::{ROW_ALIAS, RowRule, parse_field_rule, parse_row_rule},
     scalar::{Row, Scalar, User, Value, value_problem},
+    wire::{Json, shown_key},
 };
 
 /// The `formatVersion` of the compiled schema that this crate reads.
-pub const FORMAT_VERSION: u64 = 2;
+pub const FORMAT_VERSION: u64 = 3;
 
 /// The keywords of SQLite 3.50 (<https://www.sqlite.org/lang_keywords.html>), in upper case. A name
 /// of a collection, a field or a table must not be one of them. A test compares the list with what SQLite parses.
@@ -297,6 +300,13 @@ impl Collection {
         self.fields.values().any(|field| field.read.is_some())
     }
 
+    /// True when `field` is the first column of an index that the collection declares: a read by its
+    /// value (a back node of an expansion, a key read) then searches the index and never scans the table.
+    #[must_use]
+    pub fn leads_index(&self, field: &str) -> bool {
+        self.indexes.iter().any(|index| index.fields.first().map(String::as_str) == Some(field))
+    }
+
     /// The names of the fields that `user` may read in `row`: `id`, each field without a read rule, and each
     /// field whose read rule is true. A rule sees the whole `row`, also the fields that it hides from `user`.
     /// Give it the full row: a field that the row lacks reads as null, as in `Expr::eval`.
@@ -367,15 +377,34 @@ impl Collection {
     /// with `source_params` bound before the condition's.
     #[must_use]
     pub fn filter_sql(&self, table: &str, filter: &Expr, user: &User) -> FilterSql {
-        let masked: Vec<(&str, &Expr)> =
-            filter.row_fields().into_iter().filter_map(|name| Some((name, self.fields.get(name)?.read.as_ref()?))).collect();
+        self.query_sql(table, Some(filter), CheckedOrder::ID, user)
+    }
+
+    /// The SQL that an ordered query runs: [`Collection::filter_sql`] for the filter (its condition is
+    /// `(1)` when there is none), where the masked columns also hold each order term's field that has a
+    /// read rule, and `order_by`: each term as `<column> [COLLATE BINARY] ASC|DESC NULLS FIRST|LAST`,
+    /// then `r."id" COLLATE BINARY ASC`. A text kind (`text`, `enum`, `relation`, `id`) gets
+    /// `COLLATE BINARY`; a field with a read rule orders by its masked column, so a hidden value sorts as
+    /// null. Give it a filter that `check_filter` accepted (or a window's filter built from one); the
+    /// order is checked by its type (`CheckedOrder`, made by `check_order`), so no unchecked term reaches
+    /// the SQL text.
+    pub(crate) fn query_sql(&self, table: &str, filter: Option<&Expr>, order: CheckedOrder<'_>, user: &User) -> FilterSql {
+        let mut names: BTreeSet<&str> = filter.map(Expr::row_fields).unwrap_or_default();
+        names.extend(order.terms().iter().map(|term| term.field.as_str()));
+        let masked: Vec<(&str, &Expr)> = names.into_iter().filter_map(|name| Some((name, self.fields.get(name)?.read.as_ref()?))).collect();
+        let order_by = self.order_by(order);
+        let condition_of = |filter: Option<&Expr>| match filter {
+            Some(filter) => filter.condition_sql(user, &Columns::Alias(ROW_ALIAS)),
+            None => Sql::new("(1)", Vec::new()),
+        };
         if masked.is_empty() {
-            let condition = filter.condition_sql(user, &Columns::Alias(ROW_ALIAS));
+            let condition = condition_of(filter);
             return FilterSql {
                 source: format!("\"{table}\" AS {ROW_ALIAS}"),
                 source_params: Vec::new(),
                 condition: condition.text,
                 condition_params: condition.params,
+                order_by,
             };
         }
         let inner = Columns::Alias(MASK_ALIAS);
@@ -389,13 +418,56 @@ impl Collection {
             source_params.extend(column.params);
         }
         let renamed = |name: &str| masked.iter().any(|(masked, _)| *masked == name).then(|| Expr::Field(format!("{MASKED_PREFIX}{name}")));
-        let condition = replace_fields(filter, &renamed).condition_sql(user, &Columns::Alias(ROW_ALIAS));
+        let condition = condition_of(filter.map(|filter| replace_fields(filter, &renamed)).as_ref());
         FilterSql {
             source: format!("(SELECT {MASK_ALIAS}.*, {} FROM \"{table}\" AS {MASK_ALIAS}) AS {ROW_ALIAS}", columns.join(", ")),
             source_params,
             condition: condition.text,
             condition_params: condition.params,
+            order_by,
         }
+    }
+
+    /// The column of `query_sql`'s source that an order term on `field` reads: the masked column for a
+    /// field with a read rule, else the field's column. The name must be a field of the collection.
+    pub(crate) fn order_column(&self, field: &str) -> String {
+        if self.fields.get(field).is_some_and(|spec| spec.read.is_some()) {
+            format!("{ROW_ALIAS}.\"{MASKED_PREFIX}{field}\"")
+        } else {
+            format!("{ROW_ALIAS}.\"{field}\"")
+        }
+    }
+
+    /// The `ORDER BY` list of `query_sql`: the terms, then the id.
+    fn order_by(&self, order: CheckedOrder<'_>) -> String {
+        let mut terms = self.order_terms(order);
+        terms.push(format!("{ROW_ALIAS}.\"id\" COLLATE BINARY ASC"));
+        terms.join(", ")
+    }
+
+    /// The SQL of each order term, over the source of `query_sql`. SQLite puts nulls first in an
+    /// ascending order and last in a descending one; each term states its nulls, so the default never decides.
+    pub(crate) fn order_terms(&self, order: CheckedOrder<'_>) -> Vec<String> {
+        order
+            .terms()
+            .iter()
+            .map(|term| {
+                let text = self
+                    .fields
+                    .get(&term.field)
+                    .is_some_and(|spec| matches!(spec.field_type, FieldType::Text | FieldType::Enum(_) | FieldType::Relation { .. }));
+                let collate = if text { " COLLATE BINARY" } else { "" };
+                let direction = match term.direction {
+                    Direction::Asc => "ASC",
+                    Direction::Desc => "DESC",
+                };
+                let nulls = match term.nulls {
+                    Nulls::First => "NULLS FIRST",
+                    Nulls::Last => "NULLS LAST",
+                };
+                format!("{}{collate} {direction} {nulls}", self.order_column(&term.field))
+            })
+            .collect()
     }
 
     /// Checks a client filter for `user`: `Expr::check` against the fields with no user values, and no
@@ -461,6 +533,9 @@ pub struct FilterSql {
     pub condition: String,
     /// The values that `condition` binds, in the order of its `?` marks.
     pub condition_params: Vec<Scalar>,
+    /// The `ORDER BY` list (no values): the order terms, then `r."id" COLLATE BINARY ASC`. It names the
+    /// masked column of a field with a read rule.
+    pub order_by: String,
 }
 
 /// The collections of an app: the merged compiled schemas of core and of its packages.
@@ -535,25 +610,73 @@ fn name_problem(name: &str) -> Option<&'static str> {
 struct CompiledSchema {
     #[serde(rename = "formatVersion")]
     _format_version: u64,
-    collections: BTreeMap<String, CompiledCollection>,
+    collections: Entries<CompiledCollection>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CompiledCollection {
-    fields: BTreeMap<String, CompiledField>,
+    fields: Entries<CompiledField>,
     indexes: Vec<Index>,
     rules: CompiledRules,
 }
 
-/// The rule trees, read by `rule::parse_row_rule` once the collection's name is known.
+/// The entries of a JSON object in their order, a key that appears twice included. A `BTreeMap` would
+/// keep only the last entry of a key, so a field given twice would lose the rules of the first without a
+/// word; `unique` refuses it where the collection's name is known for the message.
+struct Entries<T>(Vec<(String, T)>);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Entries<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visit<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Visit<T> {
+            type Value = Entries<T>;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("an object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut entries = Vec::new();
+                while let Some(entry) = map.next_entry()? {
+                    entries.push(entry);
+                }
+                Ok(Entries(entries))
+            }
+        }
+        deserializer.deserialize_map(Visit(std::marker::PhantomData))
+    }
+}
+
+impl<T> Entries<T> {
+    /// The entries as a map; a key that appears twice is refused with `the <what> "<key>" appears twice`.
+    fn unique(self, what: &str) -> Result<BTreeMap<String, T>, String> {
+        let mut map = BTreeMap::new();
+        for (key, value) in self.0 {
+            if map.contains_key(&key) {
+                return Err(format!("the {what} {} appears twice", shown_key(&key)));
+            }
+            map.insert(key, value);
+        }
+        Ok(map)
+    }
+}
+
+/// The `formatVersion` of a compiled schema, read before its shape; every other key is skipped.
+#[derive(Deserialize)]
+struct VersionProbe {
+    #[serde(rename = "formatVersion")]
+    format_version: Option<serde_json::Value>,
+}
+
+/// The rule trees, read by `rule::parse_row_rule` once the collection's name is known. They are `Json`,
+/// read in the one parse of the schema's text, so that a duplicate key in a rule is seen (a
+/// `serde_json::Value` would keep only its last entry) and refused with the collection and the rule.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CompiledRules {
-    read: Option<serde_json::Value>,
-    create: Option<serde_json::Value>,
-    update: Option<serde_json::Value>,
-    delete: Option<serde_json::Value>,
+    read: Option<Json>,
+    create: Option<Json>,
+    update: Option<Json>,
+    delete: Option<Json>,
 }
 
 #[derive(Deserialize)]
@@ -567,8 +690,8 @@ struct CompiledField {
     values: Option<Vec<String>>,
     target: Option<String>,
     on_delete: Option<String>,
-    read: Option<serde_json::Value>,
-    write: Option<serde_json::Value>,
+    read: Option<Json>,
+    write: Option<Json>,
 }
 
 /// A key that is present is `Some`, also with the value `null`, so that `"default": null` is refused.
@@ -606,7 +729,7 @@ fn default_value(field_type: &FieldType, json: serde_json::Value) -> Result<Valu
 /// An error of a field rule names the rule (`<field>.read`, `<field>.write`); `name` is the field's name.
 fn compile_field(package: &PackageName, local: &BTreeSet<String>, name: &str, compiled: CompiledField) -> Result<Field, String> {
     let CompiledField { field_type, required, default, values, target, on_delete, read, write } = compiled;
-    let field_rule = |kind: &str, json: Option<serde_json::Value>| {
+    let field_rule = |kind: &str, json: Option<Json>| {
         json.map(|json| parse_field_rule(&json).map_err(|e| format!("rule \"{name}.{kind}\": {e}"))).transpose()
     };
     let (read, write) = (field_rule("read", read)?, field_rule("write", write)?);
@@ -808,33 +931,45 @@ impl Schema {
     /// does not parse, or a collection that the checks of `validate` refuse (other than its relation
     /// targets and the core collections of its `exists`).
     pub fn from_compiled(package: &PackageName, json: &str) -> Result<Schema, SchemaError> {
-        let document: serde_json::Value = serde_json::from_str(json).map_err(SchemaError::Parse)?;
-        match document.get("formatVersion") {
+        // The version first, so that a schema of another format gets the version message, not an error of its shape.
+        let version: VersionProbe = serde_json::from_str(json).map_err(SchemaError::Parse)?;
+        match version.format_version {
             Some(version) if version.as_u64() == Some(FORMAT_VERSION) => {}
             other => {
                 return Err(SchemaError::FormatVersion {
                     package: package.to_string(),
-                    found: other.map_or_else(|| "null".into(), ToString::to_string),
+                    found: other.map_or_else(|| "null".into(), |version| version.to_string()),
                 });
             }
         }
-        let compiled: CompiledSchema = serde_json::from_value(document).map_err(SchemaError::Parse)?;
-        let local: BTreeSet<String> = compiled.collections.keys().cloned().collect();
+        // From the text, not from a `serde_json::Value`: the rules keep a duplicate key (see `CompiledRules`).
+        let compiled: CompiledSchema = serde_json::from_str(json).map_err(SchemaError::Parse)?;
+        let compiled_collections = compiled.collections.unique("collection").map_err(|message| SchemaError::Invalid {
+            collection: package.to_string(),
+            field: None,
+            message,
+        })?;
+        let local: BTreeSet<String> = compiled_collections.keys().cloned().collect();
         let resolve = |text: &str| -> Result<CollectionName, String> {
             let (owner, short) = match text.strip_prefix("core/") {
                 Some(short) => (PackageName::core(), short),
                 None => (package.clone(), text),
             };
-            CollectionName::new(&owner, short).map_err(|e| format!("exists names the collection \"{text}\": {e}"))
+            CollectionName::new(&owner, short).map_err(|e| format!("\"_exists\" names the collection {}: {e}", shown_key(text)))
         };
         let mut collections = BTreeMap::new();
-        for (short, CompiledCollection { fields: compiled_fields, indexes, rules }) in compiled.collections {
+        for (short, CompiledCollection { fields: compiled_fields, indexes, rules }) in compiled_collections {
             let name = CollectionName::new(package, &short).map_err(|source| SchemaError::Name {
                 collection: if package.is_core() { short.clone() } else { format!("{package}/{short}") },
                 source,
             })?;
             let invalid =
                 |field: &str, message: String| SchemaError::Invalid { collection: name.to_string(), field: Some(field.into()), message };
+            let compiled_fields = compiled_fields.unique("field").map_err(|message| SchemaError::Invalid {
+                collection: name.to_string(),
+                field: None,
+                message,
+            })?;
             let mut fields = BTreeMap::new();
             for (field_name, field) in compiled_fields {
                 if field_name == "id" {
@@ -844,7 +979,7 @@ impl Schema {
                 fields.insert(field_name, field);
             }
             fields.insert("id".into(), id_field());
-            let row_rule = |rule_name: &str, json: Option<serde_json::Value>| {
+            let row_rule = |rule_name: &str, json: Option<Json>| {
                 json.map(|json| {
                     parse_row_rule(&json, &resolve).map_err(|message| SchemaError::Invalid {
                         collection: name.to_string(),
@@ -911,7 +1046,7 @@ impl Schema {
                     return Err(SchemaError::Invalid {
                         collection: name.to_string(),
                         field: None,
-                        message: format!("rule \"{rule_name}\": exists names the collection \"{target}\" of another package"),
+                        message: format!("rule \"{rule_name}\": \"_exists\" names the collection \"{target}\" of another package"),
                     });
                 }
             }
@@ -937,6 +1072,17 @@ impl Schema {
     #[must_use]
     pub fn is_dependent(&self, collection: &CollectionName) -> bool {
         self.collections.get(collection).and_then(|c| c.rules.read.as_ref()).is_some_and(|rule| rule.pure().is_none())
+    }
+
+    /// The expand plan of `paths` for subscriptions on `root` (spec section 6.2): the nodes in
+    /// breadth-first order, with prefixes added and repeats merged. It reads the schema and the paths
+    /// only, so a refusal is the same for every user.
+    ///
+    /// # Errors
+    ///
+    /// `ExpandError` for a list or a path that the rules of section 6.2 refuse.
+    pub fn expand_plan(&self, root: &CollectionName, paths: &[String]) -> Result<ExpandPlan, ExpandError> {
+        crate::expand::plan(self, root, paths)
     }
 
     /// Adds the collections of another schema, after the checks that need no other collection.

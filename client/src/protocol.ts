@@ -1,11 +1,28 @@
 // Wire types of the sync protocol. The Rust side is crates/ferrobase-sync/src/protocol.rs.
 
+import type { Condition } from './wire.ts'
+
+/**
+ * The protocol version that this client speaks. The client sends exactly this one and never tries a
+ * lower one: a server that does not serve it answers `unsupported_protocol`. Version 2 added aggregates
+ * (`agg`, `aggSnapshot`, `aggChange`). Version 3 writes the `where` of `sub` and `agg` in the JSON form of
+ * spec section 5 (`{"owner": {"_eq": "x"}}`); the server reads no other form. Version 3 also has expand
+ * (the `expand` of `sub`). Version 4 adds key subscriptions (a `sub` with `keys`, the `keys` message and its
+ * `keyed` answer, the `n` of an error that answers a `keys`), puts `expanded` on `delta`, `change` and `keyed`,
+ * and removes `cap` and the `path` of `change` (2b spec section 8).
+ */
+export const PROTOCOL_VERSION = 4
+
 export type Scalar = string | number | boolean | null
 /** The value of a `json` field: any value that JSON can carry. */
 export type JsonValue = Scalar | JsonValue[] | { [key: string]: JsonValue }
 /** A row on the wire. A value is a scalar, or for a `json` field any JSON value. */
 export type Row = Record<string, JsonValue>
 
+/**
+ * The client's tree of a filter. It stays inside the client: the adapter, the window ranges and the cursors
+ * work on it, and `toWire` (wire.ts) writes its JSON form (`Condition`) only into a frame that leaves the client.
+ */
 export type Expr =
     | { field: string }
     | { user: string }
@@ -21,39 +38,211 @@ export type Expr =
     | { or: Expr[] }
     | { not: Expr }
 
+/**
+ * One term of the order of an ordered `sub`: a field (`id` or a field of the collection), its
+ * direction, and where nulls go. The server orders text by the bytes of its UTF-8 form.
+ */
+export interface OrderTerm {
+    field: string
+    direction: 'asc' | 'desc'
+    nulls: 'first' | 'last'
+}
+
+/**
+ * The end of a window: the value of the first order term of its last row (spec section 6, "The
+ * window"). Every matching row from the start of the order through this value, ties included, is in
+ * the window. `value` is null when the end row has null there.
+ */
+export interface UntilValue {
+    value: Scalar
+}
+
+/** The function of an aggregate measure. */
+export type AggregateFn = 'count' | 'sum' | 'avg' | 'min' | 'max'
+
+/**
+ * One measure of an aggregate: `fn` over `field` (`count` may leave it out and then counts rows), named `as`
+ * in the group's `values`. The server checks it (spec section 8.2).
+ */
+export interface Measure {
+    fn: AggregateFn
+    field?: string
+    as: string
+}
+
+/**
+ * One group of an aggregate on the wire: `key` holds the values of the `groupBy` fields in their order (an
+ * empty list when there is no `groupBy`), and `values` holds each measure under its `as` name.
+ */
+export interface AggregateGroup {
+    key: Scalar[]
+    values: Record<string, Scalar>
+}
+
+/**
+ * One expanded node of a frame (2b spec sections 8 and 10): the related rows of one path of the `sub`'s `expand`,
+ * for the rows of that frame. `collection` is the address of the collection that the rows belong to. `capped`
+ * (only for a back-relation node) lists the parents that have more children than the server sends (1000); an
+ * empty list when there are none.
+ */
+export interface ExpandedNode {
+    path: string
+    collection: string
+    rows: Row[]
+    capped?: string[]
+}
+
 export type WriteOp =
     | { op: 'insert'; collection: string; row: Row }
     | { op: 'update'; collection: string; id: string; set: Row }
     | { op: 'delete'; collection: string; id: string }
 
 export type ClientMessage =
-    | { t: 'hello'; userId: string }
-    | { t: 'sub'; id: string; collection: string; where: Expr | null }
+    | {
+          t: 'hello'
+          protocol: number
+          userId: string
+          bundleId?: string | null
+          schemaVersion?: string | null
+          /** The `session` of the last `ready`: the server then says whether it is the same session. */
+          resume?: string
+      }
+    /**
+     * `orderBy` (1 to 3 terms) makes the sub ordered: its rows are a window. `limit` (1 to 1000) sets the
+     * window's end to the first-term value of the limit-th row; `until` gives that end, after the
+     * first snapshot. Both need `orderBy`, and a sub has at most one of them. With neither, an ordered
+     * sub is an open window: every matching row. `since` (only after a `ready` with `resumed: true`) is
+     * the last sequence number that the client applied for the subscription: the server answers with a
+     * `delta` from it, or with a `snapshot`. A sub with `since` sends `until` (or neither), never `limit`.
+     * `expand` (1 to 16 paths) asks for the related rows of each path: the answers carry `expanded`.
+     * A sub has exactly one of `where` and `keys`. With `keys` it is a key subscription (2b spec section 9): the
+     * rows whose `field` is one of `values`; it has no order and no window.
+     */
+    | {
+          t: 'sub'
+          id: string
+          collection: string
+          where?: Condition | null
+          keys?: { field: string; values: string[] }
+          orderBy?: OrderTerm[]
+          limit?: number
+          until?: UntilValue
+          since?: number
+          expand?: string[]
+      }
+    /**
+     * Changes the set of the key subscription `sub` (2b spec section 9.4). `n` is larger for each `keys` of the
+     * subscription. `remove` leaves the set at once and has no answer; `add` gets `keyed` (or an `error` with
+     * this `n`). `since` applies to `add`.
+     */
+    | { t: 'keys'; sub: string; n: number; add?: string[]; remove?: string[]; since?: number }
     | { t: 'unsub'; id: string }
-    | { t: 'write'; id: string; ops: WriteOp[] }
+    /**
+     * A live aggregate (added in protocol 2; spec section 8). `where` is required, in the JSON form of protocol 3,
+     * and may be null. `groupBy` (0 to 2 fields) is left out when empty. The server answers with `aggSnapshot`, later `aggChange`, or `error`
+     * with this `id`. `unsub` with the same `id` ends it.
+     */
+    | { t: 'agg'; id: string; collection: string; where: Condition | null; groupBy?: string[]; measures: Measure[] }
+    /** A keepalive: the server answers with `pong`. Sent when no frame came for a while (spec section 10). */
+    | { t: 'ping' }
+    /** `key`: the write key (16 to 64 of `[A-Za-z0-9_-]`); a write that is sent again with its key applies once. */
+    | { t: 'write'; id: string; key: string; ops: WriteOp[] }
 
 export interface ErrorBody {
     code: string
     message: string
 }
 
+/** The limits of the server that `ready` tells (spec section 5). */
+export interface WireLimits {
+    /** The largest text frame that the server takes, in bytes. A larger one closes the socket with 1009. */
+    maxFrameBytes: number
+    maxLimit: number
+    maxSnapshotRows: number
+    maxSubscriptions: number
+    /** How long the server keeps a write key, in seconds. */
+    writeKeyRetentionSeconds: number
+    /** The messages per second that the connection may send in the long run; the client paces `sub` and `write` by it. */
+    ratePerSecond: number
+    /** The messages that the connection may send in a burst; `hello` takes one. */
+    rateBurst: number
+    /** The most values of one key subscription. Optional: a server that does not tell it has 10 000. */
+    keyValues?: number
+    /** The most bytes of value text of one key subscription. Optional: a server that does not tell it has 1 MiB. */
+    keySetBytes?: number
+    /**
+     * The most values of all key subscriptions of one connection. Optional and informative: the client does not split
+     * by it (the key sets of one connection have no shared owner); the server refuses a value past it with
+     * `invalid_keys` and `limit: "connection"`, and the client refuses only the values of that frame.
+     */
+    connectionKeyValues?: number
+}
+
 export type ServerMessage =
-    | { t: 'ready'; seq: number }
-    | { t: 'snapshot'; sub: string; rows: Row[]; seq: number }
-    | { t: 'change'; sub: string; seq: number; event: 'insert'; row: Row }
-    | { t: 'change'; sub: string; seq: number; event: 'update'; row: Row }
+    | { t: 'ready'; protocol: number; seq: number; schemaVersion: string; session: string; resumed: boolean; limits: WireLimits }
+    /** The answer to `ping`. */
+    | { t: 'pong' }
+    /**
+     * `until`: the end of the window of an ordered sub, when it has one; absent for an open window and for a sub with no order.
+     * `expanded`: only for a sub with `expand`, one entry for each node, in breadth-first order.
+     */
+    | { t: 'snapshot'; sub: string; rows: Row[]; seq: number; until?: UntilValue; expanded?: ExpandedNode[] }
+    /**
+     * The answer to a `sub` with `since`: what changed for the subscription after `since`, up to `seq`.
+     * The client upserts `rows` and removes each id of `deletes` that the subscription holds (an id that
+     * it does not hold is nothing). Both are in `id` order, and no id is in both. `expanded`: the related rows
+     * of `rows`, for a sub with `expand`.
+     */
+    | { t: 'delta'; sub: string; since: number; seq: number; rows: Row[]; deletes: string[]; expanded?: ExpandedNode[] }
+    /** `expanded`: on an `insert` or `update` of a sub with `expand`, when the server computed one (2b spec section 10.3). */
+    | { t: 'change'; sub: string; seq: number; event: 'insert'; row: Row; expanded?: ExpandedNode[] }
+    | { t: 'change'; sub: string; seq: number; event: 'update'; row: Row; expanded?: ExpandedNode[] }
     | { t: 'change'; sub: string; seq: number; event: 'delete'; id: string }
+    /**
+     * The answer to a `keys` with `add` (2b spec section 9.4). `values`: the added values that were not in the set.
+     * `full`: `rows` are all the rows of those values, and the client replaces what it held for them. Else `rows`
+     * and `deletes` are the delta after the `keys`'s `since`; `deletes` can name rows of other values of the set.
+     */
+    | { t: 'keyed'; sub: string; n: number; seq: number; values: string[]; rows: Row[]; deletes?: string[]; full: boolean; expanded?: ExpandedNode[] }
     | { t: 'commit'; seq: number }
+    /** The groups of an aggregate, in full; also the answer to an `agg` that the client sends again after a reconnect. */
+    | { t: 'aggSnapshot'; agg: string; seq: number; groups: AggregateGroup[] }
+    /** What changed in an aggregate: the groups to upsert (new, or with other values) and the keys of the groups that are gone. */
+    | { t: 'aggChange'; agg: string; seq: number; upserts: AggregateGroup[]; deletes: Scalar[][] }
     | { t: 'writeResult'; id: string; ok: true; seq: number }
     | { t: 'writeResult'; id: string; ok: false; error: ErrorBody }
-    | { t: 'error'; code: string; message: string; id?: string }
+    /**
+     * `id`: the id of the message that failed. For a `keys` it is the subscription's id, and `n` is the `n` of
+     * that `keys`; an error with a key subscription's id and no `n` is about the `sub` (it ended).
+     */
+    | { t: 'error'; code: string; message: string; id?: string; n?: number; limit?: ErrorLimit; supported?: { min: number; max: number } }
 
 /**
  * The error codes that the server sends, in an `error` frame or in a failed `writeResult`.
- * `too_many_rows`: a subscription to a collection whose read rule has `exists` holds at most 10 000 rows;
- * the server refuses a larger one, or ends it when it grows past the limit. Narrow its filter.
+ * `too_many_rows`: the snapshot of any subscription holds at most 10 000 rows, and the live subscriptions
+ * of one connection hold at most 100 000 snapshot rows in total; the server refuses a `sub` beyond
+ * either. A subscription to a collection whose read rule has `exists` also ends when it grows past
+ * 10 000 rows. Narrow the filter, or page with `orderBy` and `limit`.
+ * `invalid_order`: the server cannot serve the order of a `sub`: an unknown, `json` or hidden field, a
+ * field in two terms, more than 3 terms, or a `limit` outside 1 to 1000.
  * `too_many_subscriptions`: a connection holds at most 100 live subscriptions; the server refuses a
  * `sub` beyond them. An `unsub` frees a slot.
+ * `rate_limited`: the connection sent more messages than its rate allows (50 a second, a burst of 200);
+ * the server refuses that message and keeps the connection. `unsub` and `ping` are never refused.
+ * `too_many_connections`: the user holds the most connections that the server allows (32 by default);
+ * the server then closes the socket with 1013 and the client tries again with its back-off.
+ * `invalid_aggregate`: the server refuses an `agg` (an unknown field, a field with a read rule, a kind that the
+ * function cannot take, a bad measure name, too many group fields or measures).
+ * `too_many_groups`: an aggregate has more than 1000 groups, or an answer over 1 MiB, at its snapshot or later (then it ends).
+ * `aggregate_overflow`: an int `sum` or `avg` is outside +-(2^53 - 1), at its snapshot or later (then it ends).
+ * `too_many_aggregates`: a connection holds at most 16 aggregates. An `unsub` frees one.
+ * `unsupported_protocol`: the server does not serve the protocol version of this client. The connection
+ * stops and does not reconnect: the app must be reloaded or updated.
+ * `invalid_expand`: the server refuses a path of a `sub`'s `expand` (an unknown or ambiguous segment, a link
+ * field with a read rule, a back-relation over a field with no index, a path that is too deep or too long).
+ * `invalid_keys`: the server refuses the field or the values of a key subscription (a value that is not a ULID,
+ * an empty `values` in `sub`, more than 10 000 values or 1 MiB of value text, a field that is not allowed).
+ * `forbidden`: the user may not read what a `keys` asks for.
  */
 export type ServerErrorCode =
     | 'invalid_message'
@@ -61,6 +250,7 @@ export type ServerErrorCode =
     | 'unknown_user'
     | 'unknown_collection'
     | 'invalid_expression'
+    | 'invalid_order'
     | 'rule_denied'
     | 'invalid_row'
     | 'hook_rejected'
@@ -70,19 +260,57 @@ export type ServerErrorCode =
     | 'storage'
     | 'too_many_rows'
     | 'too_many_subscriptions'
+    | 'too_many_connections'
+    | 'too_many_groups'
+    | 'aggregate_overflow'
+    | 'too_many_aggregates'
+    | 'invalid_aggregate'
+    | 'invalid_expand'
+    | 'invalid_keys'
+    | 'forbidden'
+    | 'rate_limited'
+    | 'unsupported_protocol'
 
 export class FerrobaseError extends Error {
-    /** A `ServerErrorCode`, or a code of the client (such as `offline` or `unknown_outcome`). */
+    /**
+     * A `ServerErrorCode`, or a code of the client: `offline`, `unknown_outcome`, `frame_too_large` (a write
+     * or a `where` whose frame is larger than the server takes, which `ready.limits.maxFrameBytes` tells),
+     * `unsupported_expression`
+     * (a `where` that the adapter cannot send), `unsupported_order` (an order that the adapter cannot
+     * send: a term that is not one field, a `locale` or `custom` text order, or more than 1000 rows),
+     * `unregistered_collection` (an expand path names a collection that is not registered with
+     * `createFerrobaseCollection` on the connection), `invalid_expand` also from the client (a
+     * path that the registered collections cannot follow), `incomplete_connection` (reported once: a wrapper of a
+     * connection has no `onReady` or no `onClose`, so the related rows lose retry and recovery).
+     */
     readonly code: string
+    /**
+     * The limit that refused the frame, for `too_many_rows` and for an `invalid_keys` that a limit caused (2b spec
+     * section 8): `answer` (fewer values in one frame cure it), `subscription`, `connection` or `set`. Absent
+     * otherwise.
+     */
+    readonly limit?: ErrorLimit
 
-    constructor(code: string, message: string) {
+    constructor(code: string, message: string, limit?: ErrorLimit) {
         super(message)
         this.name = 'FerrobaseError'
         this.code = code
+        if (limit !== undefined) {
+            this.limit = limit
+        }
     }
 }
 
-function isScalarValue(value: unknown): boolean {
+/** The limits that an `error` can name (2b spec section 8). */
+export type ErrorLimit = 'answer' | 'subscription' | 'connection' | 'set'
+
+const ERROR_LIMITS: ReadonlySet<string> = new Set(['answer', 'subscription', 'connection', 'set'])
+
+function isErrorLimit(value: unknown): value is ErrorLimit {
+    return typeof value === 'string' && ERROR_LIMITS.has(value)
+}
+
+function isScalarValue(value: unknown): value is Scalar {
     return value === null || typeof value === 'string' || typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))
 }
 
@@ -180,6 +408,36 @@ function isRows(value: unknown): value is Row[] {
     return Array.isArray(value) && value.every(isRow)
 }
 
+function isStrings(value: unknown): value is string[] {
+    return Array.isArray(value) && value.every((item: unknown) => typeof item === 'string')
+}
+
+function isScalars(value: unknown): value is Scalar[] {
+    return Array.isArray(value) && value.every(isScalarValue)
+}
+
+function isKeys(value: unknown): value is Scalar[][] {
+    return Array.isArray(value) && value.every(isScalars)
+}
+
+function isExpandedNode(value: unknown): value is ExpandedNode {
+    return (
+        isObj(value) &&
+        typeof value.path === 'string' &&
+        typeof value.collection === 'string' &&
+        isRows(value.rows) &&
+        (value.capped === undefined || isStrings(value.capped))
+    )
+}
+
+function isGroup(value: unknown): value is AggregateGroup {
+    return isObj(value) && isScalars(value.key) && isObj(value.values) && Object.values(value.values).every(isScalarValue)
+}
+
+function isGroups(value: unknown): value is AggregateGroup[] {
+    return Array.isArray(value) && value.every(isGroup)
+}
+
 function parseErrorBody(value: unknown): ErrorBody | null {
     if (!isObj(value) || typeof value.code !== 'string' || typeof value.message !== 'string') {
         return null
@@ -199,28 +457,172 @@ export function parseServerMessage(text: string): ServerMessage | null {
         return null
     }
     switch (json.t) {
-        case 'ready':
-            return typeof json.seq === 'number' ? { t: 'ready', seq: json.seq } : null
+        case 'ready': {
+            const limits = parseLimits(json.limits)
+            return typeof json.protocol === 'number' &&
+                typeof json.seq === 'number' &&
+                typeof json.schemaVersion === 'string' &&
+                typeof json.session === 'string' &&
+                typeof json.resumed === 'boolean' &&
+                limits
+                ? {
+                      t: 'ready',
+                      protocol: json.protocol,
+                      seq: json.seq,
+                      schemaVersion: json.schemaVersion,
+                      session: json.session,
+                      resumed: json.resumed,
+                      limits,
+                  }
+                : null
+        }
+        case 'pong':
+            return { t: 'pong' }
         case 'commit':
             return typeof json.seq === 'number' ? { t: 'commit', seq: json.seq } : null
         case 'snapshot':
-            return typeof json.sub === 'string' && typeof json.seq === 'number' && isRows(json.rows)
-                ? { t: 'snapshot', sub: json.sub, rows: json.rows, seq: json.seq }
+            return parseSnapshot(json)
+        case 'delta': {
+            const expanded = parseExpanded(json.expanded)
+            return typeof json.sub === 'string' &&
+                typeof json.since === 'number' &&
+                typeof json.seq === 'number' &&
+                isRows(json.rows) &&
+                isStrings(json.deletes) &&
+                expanded !== null
+                ? { t: 'delta', sub: json.sub, since: json.since, seq: json.seq, rows: json.rows, deletes: json.deletes, ...expanded }
                 : null
+        }
         case 'change':
             return parseChange(json)
+        case 'keyed':
+            return parseKeyed(json)
+        case 'aggSnapshot':
+            return typeof json.agg === 'string' && typeof json.seq === 'number' && isGroups(json.groups)
+                ? { t: 'aggSnapshot', agg: json.agg, seq: json.seq, groups: json.groups }
+                : null
+        case 'aggChange':
+            return typeof json.agg === 'string' && typeof json.seq === 'number' && isGroups(json.upserts) && isKeys(json.deletes)
+                ? { t: 'aggChange', agg: json.agg, seq: json.seq, upserts: json.upserts, deletes: json.deletes }
+                : null
         case 'writeResult':
             return parseWriteResult(json)
         case 'error':
             if (typeof json.code !== 'string' || typeof json.message !== 'string') {
                 return null
             }
-            return typeof json.id === 'string'
-                ? { t: 'error', code: json.code, message: json.message, id: json.id }
-                : { t: 'error', code: json.code, message: json.message }
+            return parseError(json, json.code, json.message)
         default:
             return null
     }
+}
+
+function parseLimits(value: unknown): WireLimits | null {
+    if (!isObj(value)) {
+        return null
+    }
+    const { maxFrameBytes, maxLimit, maxSnapshotRows, maxSubscriptions, writeKeyRetentionSeconds, ratePerSecond, rateBurst } = value
+    if (
+        typeof maxFrameBytes !== 'number' ||
+        typeof maxLimit !== 'number' ||
+        typeof maxSnapshotRows !== 'number' ||
+        typeof maxSubscriptions !== 'number' ||
+        typeof writeKeyRetentionSeconds !== 'number' ||
+        typeof ratePerSecond !== 'number' ||
+        typeof rateBurst !== 'number'
+    ) {
+        return null
+    }
+    const limits: WireLimits = { maxFrameBytes, maxLimit, maxSnapshotRows, maxSubscriptions, writeKeyRetentionSeconds, ratePerSecond, rateBurst }
+    // The key limits are optional: a field that is not a positive safe integer is left out (the client then uses its
+    // constant). Unknown fields are left out too.
+    for (const key of ['keyValues', 'keySetBytes', 'connectionKeyValues'] as const) {
+        const limit = value[key]
+        if (typeof limit === 'number' && Number.isSafeInteger(limit) && limit > 0) {
+            limits[key] = limit
+        }
+    }
+    return limits
+}
+
+function parseSnapshot(json: Obj): ServerMessage | null {
+    if (typeof json.sub !== 'string' || typeof json.seq !== 'number' || !isRows(json.rows)) {
+        return null
+    }
+    const snapshot: ServerMessage & { t: 'snapshot' } = { t: 'snapshot', sub: json.sub, rows: json.rows, seq: json.seq }
+    if (json.until !== undefined) {
+        const until = json.until
+        if (!isObj(until) || !('value' in until) || !isScalarValue(until.value)) {
+            return null
+        }
+        snapshot.until = { value: until.value }
+    }
+    const expanded = parseExpanded(json.expanded)
+    return expanded === null ? null : { ...snapshot, ...expanded }
+}
+
+/**
+ * The field `expanded` of a frame: `{}` when it is absent, `{ expanded }` when it is a list of nodes (copied with
+ * their known fields only), and null when it is not valid.
+ */
+function parseExpanded(value: unknown): { expanded?: ExpandedNode[] } | null {
+    if (value === undefined) {
+        return {}
+    }
+    if (!Array.isArray(value) || !value.every(isExpandedNode)) {
+        return null
+    }
+    return {
+        expanded: value.map((node: ExpandedNode) =>
+            node.capped === undefined ? { path: node.path, collection: node.collection, rows: node.rows } : { path: node.path, collection: node.collection, rows: node.rows, capped: node.capped }
+        ),
+    }
+}
+
+// A `keyed`: `deletes` is there exactly when `full` is false.
+function parseKeyed(json: Obj): ServerMessage | null {
+    const expanded = parseExpanded(json.expanded)
+    if (
+        typeof json.sub !== 'string' ||
+        typeof json.n !== 'number' ||
+        typeof json.seq !== 'number' ||
+        !isStrings(json.values) ||
+        !isRows(json.rows) ||
+        typeof json.full !== 'boolean' ||
+        expanded === null
+    ) {
+        return null
+    }
+    const base = { t: 'keyed' as const, sub: json.sub, n: json.n, seq: json.seq, values: json.values, rows: json.rows, full: json.full }
+    if (json.full) {
+        return json.deletes === undefined ? { ...base, ...expanded } : null
+    }
+    return isStrings(json.deletes) ? { ...base, deletes: json.deletes, ...expanded } : null
+}
+
+function parseError(json: Obj, code: string, message: string): ServerMessage | null {
+    const error: ServerMessage & { t: 'error' } = { t: 'error', code, message }
+    if (typeof json.id === 'string') {
+        error.id = json.id
+    }
+    if (json.n !== undefined) {
+        if (typeof json.n !== 'number') {
+            return null
+        }
+        error.n = json.n
+    }
+    // A limit that this client does not know is left out: the error is then handled as one with no limit.
+    if (isErrorLimit(json.limit)) {
+        error.limit = json.limit
+    }
+    if (json.supported !== undefined) {
+        const supported = json.supported
+        if (!isObj(supported) || typeof supported.min !== 'number' || typeof supported.max !== 'number') {
+            return null
+        }
+        error.supported = { min: supported.min, max: supported.max }
+    }
+    return error
 }
 
 function parseChange(json: Obj): ServerMessage | null {
@@ -228,15 +630,17 @@ function parseChange(json: Obj): ServerMessage | null {
         return null
     }
     if (json.event === 'delete') {
-        return typeof json.id === 'string'
-            ? { t: 'change', sub: json.sub, seq: json.seq, event: 'delete', id: json.id }
-            : null
+        return typeof json.id === 'string' ? { t: 'change', sub: json.sub, seq: json.seq, event: 'delete', id: json.id } : null
     }
-    if (json.event === 'insert' && isRow(json.row)) {
-        return { t: 'change', sub: json.sub, seq: json.seq, event: 'insert', row: json.row }
+    const expanded = parseExpanded(json.expanded)
+    if (expanded === null || !isRow(json.row)) {
+        return null
     }
-    if (json.event === 'update' && isRow(json.row)) {
-        return { t: 'change', sub: json.sub, seq: json.seq, event: 'update', row: json.row }
+    if (json.event === 'insert') {
+        return { t: 'change', sub: json.sub, seq: json.seq, event: 'insert', row: json.row, ...expanded }
+    }
+    if (json.event === 'update') {
+        return { t: 'change', sub: json.sub, seq: json.seq, event: 'update', row: json.row, ...expanded }
     }
     return null
 }

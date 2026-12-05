@@ -1,0 +1,233 @@
+//! Write keys: the client's name for one write, so that a write sent again applies once (spec section 9).
+use sha2::{Digest, Sha256};
+
+use crate::{
+    database::Op,
+    scalar::{Row, Value},
+};
+
+/// The fewest bytes of a write key.
+const MIN_LENGTH: usize = 16;
+
+/// The most bytes of a write key.
+const MAX_LENGTH: usize = 64;
+
+/// A write key: 16 to 64 characters of `[A-Za-z0-9_-]`. The client makes it, one for each write.
+/// Its `Debug` text shows no part of it, because a key must not reach a log.
+#[derive(Clone, PartialEq, Eq)]
+pub struct WriteKey(String);
+
+impl std::fmt::Debug for WriteKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WriteKey(..)")
+    }
+}
+
+/// Why a text is not a write key. Neither case holds the text.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum WriteKeyError {
+    /// The key has fewer than 16 or more than 64 bytes.
+    #[error("a write key has 16 to 64 characters, not {length}")]
+    Length {
+        /// The length of the text, in bytes.
+        length: usize,
+    },
+    /// A character is not one of `[A-Za-z0-9_-]`.
+    #[error("a write key has only the characters A-Z, a-z, 0-9, \"_\" and \"-\"; the character at position {position} is another one")]
+    Character {
+        /// The index of the first character that does not fit, counted in characters from 0.
+        position: usize,
+    },
+}
+
+impl WriteKey {
+    /// Checks the text: first its length, then its characters.
+    ///
+    /// # Errors
+    ///
+    /// `WriteKeyError::Length` for a text of fewer than 16 or more than 64 bytes;
+    /// `WriteKeyError::Character` for a character outside `[A-Za-z0-9_-]`.
+    pub fn parse(text: &str) -> Result<WriteKey, WriteKeyError> {
+        if !(MIN_LENGTH..=MAX_LENGTH).contains(&text.len()) {
+            return Err(WriteKeyError::Length { length: text.len() });
+        }
+        if let Some(position) = text.chars().position(|c| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')) {
+            return Err(WriteKeyError::Character { position });
+        }
+        Ok(WriteKey(text.to_owned()))
+    }
+
+    /// The text of the key.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// The SHA-256 of a canonical encoding of the ops of a write: what a repeated key must match.
+pub(crate) type PayloadHash = [u8; 32];
+
+/// The hash of the parsed ops, not of the frame's text: the ops are encoded again in one fixed form,
+/// so the key order and the white space of the frame do not matter. A row is a sorted map. The
+/// members of an object inside a `json` value are sorted by key. Each text and each list has its
+/// length first, so that no two different ops give the same bytes. A number inside a `json` value
+/// keeps its text (`1` and `1.0` differ).
+pub(crate) fn payload_hash(ops: &[Op]) -> PayloadHash {
+    let mut hasher = Sha256::new();
+    put_len(&mut hasher, ops.len());
+    for op in ops {
+        match op {
+            Op::Insert { collection, row } => {
+                hasher.update(b"i");
+                put_text(&mut hasher, &collection.to_string());
+                put_row(&mut hasher, row);
+            }
+            Op::Update { collection, id, set } => {
+                hasher.update(b"u");
+                put_text(&mut hasher, &collection.to_string());
+                put_text(&mut hasher, id.as_str());
+                put_row(&mut hasher, set);
+            }
+            Op::Delete { collection, id } => {
+                hasher.update(b"d");
+                put_text(&mut hasher, &collection.to_string());
+                put_text(&mut hasher, id.as_str());
+            }
+        }
+    }
+    hasher.finalize().into()
+}
+
+fn put_len(hasher: &mut Sha256, length: usize) {
+    hasher.update((length as u64).to_le_bytes());
+}
+
+fn put_text(hasher: &mut Sha256, text: &str) {
+    put_len(hasher, text.len());
+    hasher.update(text.as_bytes());
+}
+
+fn put_row(hasher: &mut Sha256, row: &Row) {
+    put_len(hasher, row.len());
+    for (field, value) in row {
+        put_text(hasher, field);
+        put_value(hasher, value);
+    }
+}
+
+fn put_value(hasher: &mut Sha256, value: &Value) {
+    match value {
+        Value::Null => hasher.update(b"n"),
+        Value::Bool(flag) => hasher.update([b'b', u8::from(*flag)]),
+        Value::Int(int) => {
+            hasher.update(b"i");
+            hasher.update(int.to_le_bytes());
+        }
+        Value::Real(real) => {
+            hasher.update(b"r");
+            hasher.update(real.to_bits().to_le_bytes());
+        }
+        Value::Text(text) => {
+            hasher.update(b"t");
+            put_text(hasher, text);
+        }
+        Value::Json(json) => {
+            hasher.update(b"j");
+            put_json(hasher, json);
+        }
+    }
+}
+
+fn put_json(hasher: &mut Sha256, json: &serde_json::Value) {
+    match json {
+        serde_json::Value::Null => hasher.update(b"n"),
+        serde_json::Value::Bool(flag) => hasher.update([b'b', u8::from(*flag)]),
+        serde_json::Value::Number(number) => {
+            hasher.update(b"N");
+            put_text(hasher, &number.to_string());
+        }
+        serde_json::Value::String(text) => {
+            hasher.update(b"t");
+            put_text(hasher, text);
+        }
+        serde_json::Value::Array(items) => {
+            hasher.update(b"a");
+            put_len(hasher, items.len());
+            for item in items {
+                put_json(hasher, item);
+            }
+        }
+        serde_json::Value::Object(members) => {
+            hasher.update(b"o");
+            put_len(hasher, members.len());
+            let mut sorted: Vec<_> = members.iter().collect();
+            sorted.sort_by(|a, b| a.0.cmp(b.0));
+            for (key, member) in sorted {
+                put_text(hasher, key);
+                put_json(hasher, member);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::names::CollectionName;
+
+    fn insert(row: &[(&str, Value)]) -> Op {
+        Op::Insert {
+            collection: CollectionName::parse("app/docs").unwrap(),
+            row: row.iter().map(|(field, value)| ((*field).to_string(), value.clone())).collect(),
+        }
+    }
+
+    fn json(text: &str) -> Value {
+        Value::Json(serde_json::from_str(text).unwrap())
+    }
+
+    #[test]
+    fn a_key_has_16_to_64_characters_of_the_set() {
+        assert!(WriteKey::parse("0123456789abcdef").is_ok());
+        assert!(WriteKey::parse(&"a".repeat(64)).is_ok());
+        assert!(WriteKey::parse("ABC_def-0123456789").is_ok());
+        assert_eq!(WriteKey::parse("0123456789abcde"), Err(WriteKeyError::Length { length: 15 }));
+        assert_eq!(WriteKey::parse(&"a".repeat(65)), Err(WriteKeyError::Length { length: 65 }));
+        assert_eq!(WriteKey::parse(""), Err(WriteKeyError::Length { length: 0 }));
+        assert_eq!(WriteKey::parse("0123456789abcd ef"), Err(WriteKeyError::Character { position: 14 }));
+        assert_eq!(WriteKey::parse("0123456789abcdé!"), Err(WriteKeyError::Character { position: 14 }));
+        assert_eq!(WriteKey::parse("0123456789abcdef").unwrap().as_str(), "0123456789abcdef");
+        assert!(!format!("{:?}", WriteKey::parse("0123456789abcdef").unwrap()).contains("0123"));
+    }
+
+    #[test]
+    fn the_hash_ignores_the_member_order_of_a_json_value_and_sees_any_other_change() {
+        let a =
+            payload_hash(&[insert(&[("id", Value::Text(crate::test_id("d1"))), ("data", json(r#"{"a":1,"b":{"x":[1,2],"y":null}}"#))])]);
+        let reordered = payload_hash(&[insert(&[
+            ("data", json(r#"{ "b" : {"y":null,"x":[1,2]}, "a" : 1 }"#)),
+            ("id", Value::Text(crate::test_id("d1"))),
+        ])]);
+        assert_eq!(a, reordered);
+        let other_value =
+            payload_hash(&[insert(&[("id", Value::Text(crate::test_id("d1"))), ("data", json(r#"{"a":2,"b":{"x":[1,2],"y":null}}"#))])]);
+        let other_array_order =
+            payload_hash(&[insert(&[("id", Value::Text(crate::test_id("d1"))), ("data", json(r#"{"a":1,"b":{"x":[2,1],"y":null}}"#))])]);
+        assert_ne!(a, other_value);
+        assert_ne!(a, other_array_order);
+    }
+
+    #[test]
+    fn the_hash_keeps_the_order_of_ops_and_the_borders_of_texts() {
+        let one = insert(&[("id", Value::Text(crate::test_id("a")))]);
+        let two = insert(&[("id", Value::Text(crate::test_id("b")))]);
+        assert_ne!(payload_hash(&[one.clone(), two.clone()]), payload_hash(&[two, one.clone()]));
+        assert_ne!(payload_hash(std::slice::from_ref(&one)), payload_hash(&[one.clone(), one]));
+        let split_a = insert(&[("ab", Value::Text("c".into()))]);
+        let split_b = insert(&[("a", Value::Text("bc".into()))]);
+        assert_ne!(payload_hash(&[split_a]), payload_hash(&[split_b]));
+        assert_ne!(payload_hash(&[insert(&[("n", Value::Int(1))])]), payload_hash(&[insert(&[("n", Value::Text("1".into()))])]));
+        assert_ne!(payload_hash(&[insert(&[("n", Value::Null)])]), payload_hash(&[insert(&[("n", Value::Bool(false))])]));
+    }
+}

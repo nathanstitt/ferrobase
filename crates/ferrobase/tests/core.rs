@@ -1,7 +1,8 @@
 //! The checked-in files that the binary embeds or serves: the compiled core schema and the core
-//! migrations, and the example's generated migration. Each must equal what the source and the
-//! generator give now (a released core migration is compared with what the generator gives from the
-//! files before it). Set `FERROBASE_BLESS=1` to write them again; review the diff by eye.
+//! migrations, and the example's generated migrations. The last migration of core and of the example
+//! must equal what the generator gives now from the shape that the files before it make; an older
+//! file is released history and is not written again. Set `FERROBASE_BLESS=1` to write the last
+//! files again; review the diff by eye.
 use std::path::Path;
 
 use ferrobase_data::{PackageName, Schema};
@@ -24,9 +25,10 @@ fn assert_file(path: &Path, text: &str, refresh: &str) {
     assert!(found == text, "{} is not what the generator gives now; {refresh}\n--- now:\n{text}", path.display());
 }
 
-fn generated_from_nothing(schema: &Schema, package: &PackageName) -> String {
-    let migration = generate(&Shape::default(), schema, package, &Decisions::default()).expect("generate").expect("a migration");
-    render(&migration)
+/// The file that the generator writes for `package` from `shape`, or "" when it sees no change.
+fn generated_from(shape: &Shape, schema: &Schema, package: &PackageName) -> String {
+    let migration = generate(shape, schema, package, &Decisions::default()).expect("generate");
+    migration.map(|migration| render(&migration)).unwrap_or_default()
 }
 
 #[tokio::test]
@@ -72,20 +74,25 @@ fn shape_after(count: usize) -> Shape {
     read_shape(&conn).expect("shape")
 }
 
-/// A core migration is history once it is released: `0001_users.sql` was written from the core schema
-/// of its time and is never written again. Each later file is checked step by step: the generator,
-/// given the shape that the files before it make, writes exactly that file for the current schema.
-/// The last file is the one that `FERROBASE_BLESS=1` writes; an older file is compared only.
+/// A core migration is history once it is released: each file was written by the generator of its
+/// time, from the shape that the files before it make, and is never written again. The last file is
+/// checked: the generator of now, given the shape that the files before it make, writes exactly that
+/// file for the current schema. `FERROBASE_BLESS=1` writes it.
 #[test]
-fn each_core_migration_after_the_first_is_what_the_generator_gives_from_the_files_before_it() {
+fn the_last_core_migration_is_what_the_generator_gives_from_the_files_before_it() {
     let schema = ferrobase::core_package::schema().expect("valid");
     let files = core_files();
-    assert_eq!(files.iter().map(|file| file.name.as_str()).collect::<Vec<_>>(), ["0001_users.sql", "0002_role.sql"]);
-    let before_last = shape_after(files.len() - 1);
-    let migration = generate(&before_last, &schema, &PackageName::core(), &Decisions::default()).expect("generate");
-    let text = migration.map(|migration| render(&migration)).unwrap_or_default();
+    assert_eq!(files.iter().map(|file| file.name.as_str()).collect::<Vec<_>>(), ["0001_users.sql", "0002_role.sql", "0003_seq.sql"]);
+    let text = generated_from(&shape_after(files.len() - 1), &schema, &PackageName::core());
     let refresh = "run the tests with FERROBASE_BLESS=1 to write it again";
-    assert_file(&Path::new(CORE).join("migrations/0002_role.sql"), &text, refresh);
+    assert_file(&Path::new(CORE).join("migrations/0003_seq.sql"), &text, refresh);
+}
+
+#[test]
+fn the_seq_migration_of_core_adds_the_column_and_its_index() {
+    let text = ferrobase::core_package::MIGRATIONS[2].1;
+    assert!(text.contains(r#"ALTER TABLE "users" ADD COLUMN "_seq" INTEGER NOT NULL DEFAULT 0;"#), "{text}");
+    assert!(text.contains(r#"CREATE INDEX "ix_users:_seq" ON "users" ("_seq");"#), "{text}");
 }
 
 #[test]
@@ -97,12 +104,24 @@ fn the_core_migrations_make_the_tables_that_the_core_schema_wants() {
     assert!(differences.is_empty(), "{differences:?}");
 }
 
+/// `0001_init.sql` and `0002_seq.sql` of the example are released history; its last file, `0003_authors.sql`,
+/// is what the generator gives from the shape that core's files and the files before it make.
 #[tokio::test]
-async fn the_example_migration_is_what_the_generator_gives() {
+async fn the_last_example_migration_is_what_the_generator_gives_from_the_files_before_it() {
     let schema = ferrobase::load_schema(Path::new(EXAMPLE)).await.expect("schema");
-    let text = generated_from_nothing(&schema, &PackageName::parse("notes").expect("package"));
+    let package = PackageName::parse("notes").expect("package");
+    let dir = Path::new(EXAMPLE).join("packages/notes/migrations");
+    let notes = PackageMigrations::from_dir(package.clone(), &dir).expect("files");
+    assert_eq!(
+        notes.files.iter().map(|file| file.name.as_str()).collect::<Vec<_>>(),
+        ["0001_init.sql", "0002_seq.sql", "0003_authors.sql"]
+    );
+    let mut conn = rusqlite::Connection::open_in_memory().expect("database");
+    let before = PackageMigrations { package: package.clone(), files: notes.files[..2].to_vec() };
+    up(&mut conn, &[ferrobase::core_package::migrations(), before]).expect("the migrations run");
+    let text = generated_from(&read_shape(&conn).expect("shape"), &schema, &package);
     let refresh = "run the tests with FERROBASE_BLESS=1 to write it again (tests/migrate.rs checks that `ferrobase migrate generate` writes the same bytes)";
-    assert_file(&Path::new(EXAMPLE).join("packages/notes/migrations/0001_init.sql"), &text, refresh);
+    assert_file(&dir.join("0003_authors.sql"), &text, refresh);
 }
 
 #[test]

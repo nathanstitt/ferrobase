@@ -1,0 +1,555 @@
+//! The limits of the server (spec section 10), over a real WebSocket, with small test values: the size of
+//! a frame, the connections, the rate of messages, the idle time, the slow client and the origins.
+use std::time::{Duration, Instant};
+
+use ferrobase_data::{Hooks, HooksFactory, NoHooks, UserId};
+use ferrobase_sync::{
+    limits::{AllowedOrigin, HubConfig, Limits, OriginError, PRE_HELLO_TIMEOUT},
+    protocol::MAX_ID_BYTES,
+    server::{CLOSE_FRAME_TOO_LARGE, CLOSE_IDLE, CLOSE_TRY_AGAIN, CLOSE_UNKNOWN_USER},
+    test_support::{Client, TestServer, start_with_config, test_id},
+};
+use serde_json::{Value, json};
+
+const SCHEMA: &str = r#"{
+    "formatVersion": 3,
+    "collections": {
+        "notes": {
+            "fields": { "title": { "type": "text", "required": true } },
+            "indexes": [],
+            "rules": { "read": {}, "create": {}, "update": null, "delete": null }
+        }
+    }
+}"#;
+
+fn no_hooks() -> HooksFactory {
+    Box::new(|| Box::new(NoHooks) as Box<dyn Hooks>)
+}
+
+fn config(limits: Limits) -> HubConfig {
+    HubConfig { limits, ..HubConfig::default() }
+}
+
+async fn serve(limits: Limits) -> TestServer {
+    start_with_config(SCHEMA, no_hooks(), config(limits)).await
+}
+
+/// A `sub` of a collection that does not exist: the cheapest message that gets an answer.
+fn bad_sub(id: &str) -> Value {
+    json!({"t": "sub", "id": id, "collection": "notes/nothing", "where": null})
+}
+
+/// Waits (for an event, with a limit) until `done` is true.
+async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what}"));
+}
+
+// ---- origins ----
+
+#[test]
+fn an_origin_parses_to_a_scheme_a_host_and_a_port_and_nothing_else() {
+    for good in
+        ["https://app.example.com", "http://localhost:4200", "https://App.Example.COM:8443", "http://[::1]:3000", "http://127.0.0.1"]
+    {
+        assert!(AllowedOrigin::parse(good).is_ok(), "{good}");
+    }
+    for (bad, expected) in [
+        ("https://app.example.com/", "form"),
+        ("https://app.example.com/path", "form"),
+        ("https://app.example.com?x=1", "form"),
+        ("https://app.example.com#top", "form"),
+        ("https://user@app.example.com", "form"),
+        ("https://user:secret@app.example.com", "form"),
+        ("https://*.example.com", "form"),
+        ("*", "scheme"),
+        ("app.example.com", "scheme"),
+        ("ftp://app.example.com", "scheme"),
+        ("https://", "host"),
+        ("https://:8443", "host"),
+        ("https://app.example.com:0", "port"),
+        ("https://app.example.com:65536", "port"),
+        ("https://app.example.com:abc", "port"),
+        ("https://app.example.com:", "port"),
+        ("https://app.example.com:+80", "form"),
+    ] {
+        let failure = AllowedOrigin::parse(bad).expect_err(bad);
+        let kind = match failure {
+            OriginError::Scheme(_) => "scheme",
+            OriginError::Form(_) => "form",
+            OriginError::Host(_) => "host",
+            OriginError::Port(_) => "port",
+            _ => "other",
+        };
+        assert_eq!(kind, expected, "{bad}: {failure}");
+    }
+}
+
+#[test]
+fn an_origin_matches_on_scheme_host_and_port_exactly() {
+    let origin = AllowedOrigin::parse("https://app.example.com").unwrap();
+    assert!(origin.matches("https://app.example.com"));
+    assert!(origin.matches("https://APP.example.com"), "a host has no case");
+    assert!(origin.matches("https://app.example.com:443"), "the default port of the scheme is no port");
+    for other in [
+        "https://app.example.com.evil.com",
+        "https://evil.com",
+        "http://app.example.com",
+        "https://app.example.com:8443",
+        "https://app.example.com/",
+        "https://sub.app.example.com",
+        "null",
+        "",
+        "*",
+    ] {
+        assert!(!origin.matches(other), "{other}");
+    }
+    assert!(AllowedOrigin::parse("https://app.example.com:443").unwrap().matches("https://app.example.com"));
+    assert!(!AllowedOrigin::parse("https://app.example.com:8443").unwrap().matches("https://app.example.com"));
+}
+
+#[tokio::test]
+async fn a_configured_origin_is_let_in_and_a_look_alike_is_not() {
+    let config = HubConfig { allowed_origins: vec![AllowedOrigin::parse("https://app.example.com").unwrap()], ..HubConfig::default() };
+    let server = start_with_config(SCHEMA, no_hooks(), config).await;
+    let status = |origin: Option<&str>| {
+        let origin = origin.map(str::to_string);
+        async move { Client::try_connect_raw(server.port, origin.as_deref()).await.map(|_| ()) }
+    };
+    assert_eq!(status(Some("https://app.example.com")).await, Ok(()));
+    assert_eq!(status(Some("https://app.example.com.evil.com")).await, Err(403));
+    assert_eq!(status(Some("http://app.example.com")).await, Err(403));
+    assert_eq!(status(Some("https://app.example.com:8443")).await, Err(403));
+    assert_eq!(status(Some("https://evil.example")).await, Err(403));
+    assert_eq!(status(Some("null")).await, Err(403));
+    // The local origins stay, and a request with no Origin header (a native app, a script) is let in, as before.
+    assert_eq!(status(Some("http://localhost:4200")).await, Ok(()));
+    assert_eq!(status(None).await, Ok(()));
+}
+
+// ---- ready ----
+
+#[tokio::test]
+async fn ready_tells_the_limits_of_the_server() {
+    let limits = Limits { max_frame_bytes: 4096, rate_per_second: 7, rate_burst: 30, ..Limits::default() };
+    let config = HubConfig { limits, write_key_retention: Duration::from_secs(2 * 24 * 3600), ..HubConfig::default() };
+    let server = start_with_config(SCHEMA, no_hooks(), config).await;
+    let (_client, ready) = Client::connect_resuming(server.port, &test_id("alice"), None).await;
+    assert_eq!(
+        ready["limits"],
+        json!({
+            "maxFrameBytes": 4096, "maxLimit": 1000, "maxSnapshotRows": 10_000, "maxSubscriptions": 100,
+            "writeKeyRetentionSeconds": 172_800, "ratePerSecond": 7, "rateBurst": 30,
+            "keyValues": 10_000, "keySetBytes": 1_048_576, "connectionKeyValues": 100_000
+        }),
+    );
+}
+
+#[tokio::test]
+async fn ping_gets_pong_also_when_the_bucket_is_empty() {
+    let server = serve(Limits { rate_per_second: 1, rate_burst: 2, ..Limits::default() }).await;
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    for _ in 0..20 {
+        client.send(json!({"t": "ping"})).await;
+        assert_eq!(client.next().await, json!({"t": "pong"}));
+    }
+}
+
+// ---- the size of a frame ----
+
+#[tokio::test]
+async fn a_frame_of_the_limit_passes_and_one_byte_more_closes_the_socket_with_1009() {
+    let server = serve(Limits { max_frame_bytes: 4096, ..Limits::default() }).await;
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    client.send_text("x".repeat(4096)).await;
+    let answer = client.next().await;
+    assert_eq!((answer["t"].as_str(), answer["code"].as_str()), (Some("error"), Some("invalid_message")), "{answer}");
+    client.send_text("x".repeat(4097)).await;
+    let (code, _) = client.read_close().await.expect("a close frame");
+    assert_eq!(code, CLOSE_FRAME_TOO_LARGE);
+    until("the connection leaves the hub", || server.hub.connection_count() == 0).await;
+}
+
+#[tokio::test]
+async fn the_default_limit_is_1_mib() {
+    let server = serve(Limits::default()).await;
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    client.send_text("x".repeat(1_048_576)).await;
+    assert_eq!(client.next().await["code"], "invalid_message");
+    client.send_text("x".repeat(1_048_577)).await;
+    assert_eq!(client.read_close().await.map(|(code, _)| code), Some(1009));
+}
+
+/// A frame over the limit is refused from its header (its payload is never held in memory), and the
+/// client still gets the close frame 1009, not a reset: the server sends the close frame and then reads
+/// and drops the rest of the frame until the client closes. Many rounds, as the race showed in about one
+/// of six runs before the closing handshake.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_frame_just_over_the_limit_and_one_of_5_mib_both_get_close_1009_every_time() {
+    const ROUNDS: usize = 40;
+    let server = serve(Limits::default()).await;
+    for round in 0..ROUNDS {
+        for size in [1_048_577, 5 * 1_048_576] {
+            let mut client = Client::connect(server.port, &test_id("alice")).await;
+            // The server reads the rest of the frame after its close frame: the client's send ends normally,
+            // with no reset, and the close frame comes.
+            assert!(client.try_send_text("x".repeat(size)).await, "round {round}, {size} bytes: the send was reset");
+            assert_eq!(client.read_close().await.map(|(code, _)| code), Some(CLOSE_FRAME_TOO_LARGE), "round {round}, {size} bytes");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_frame_that_is_too_large_before_hello_closes_the_socket_too() {
+    let server = serve(Limits { max_frame_bytes: 4096, ..Limits::default() }).await;
+    let mut client = Client::connect_raw(server.port).await;
+    client.send_text("x".repeat(4097)).await;
+    assert_eq!(client.read_close().await.map(|(code, _)| code), Some(1009));
+}
+
+// ---- connections ----
+
+#[tokio::test]
+async fn the_connection_of_a_user_over_the_limit_gets_an_error_and_1013_and_another_user_is_not_held_back() {
+    let server = serve(Limits { max_connections_per_user: 3, ..Limits::default() }).await;
+    let mut alice = Vec::new();
+    for _ in 0..3 {
+        alice.push(Client::connect(server.port, &test_id("alice")).await);
+    }
+    let alice_id = UserId::from(test_id("alice"));
+    assert_eq!(server.hub.user_connections(&alice_id), 3);
+    let mut fourth = Client::connect_raw(server.port).await;
+    fourth.send(json!({"t": "hello", "protocol": 4, "userId": test_id("alice")})).await;
+    let refusal = fourth.next().await;
+    assert_eq!((refusal["t"].as_str(), refusal["code"].as_str()), (Some("error"), Some("too_many_connections")), "{refusal}");
+    assert_eq!(fourth.read_close().await.map(|(code, _)| code), Some(CLOSE_TRY_AGAIN));
+    // The refused connection is not counted: closing one of the three makes room.
+    assert_eq!(server.hub.user_connections(&alice_id), 3);
+    let _bob = Client::connect(server.port, &test_id("bob")).await;
+    drop(alice.pop());
+    until("a slot of alice is free", || server.hub.user_connections(&alice_id) == 2).await;
+    let _again = Client::connect(server.port, &test_id("alice")).await;
+    drop(alice);
+    drop(_again);
+    until("every count is back to 0", || server.hub.user_connections(&alice_id) == 0 && server.hub.open_sockets() == 1).await;
+    drop(_bob);
+    until("every socket is gone", || server.hub.open_sockets() == 0 && server.hub.connection_count() == 0).await;
+}
+
+#[tokio::test]
+async fn the_total_limit_refuses_the_upgrade_with_503_and_a_closed_socket_frees_its_place() {
+    let server = serve(Limits { max_connections: 2, ..Limits::default() }).await;
+    let first = Client::try_connect_raw(server.port, None).await.unwrap();
+    let second = Client::try_connect_raw(server.port, None).await.unwrap();
+    assert_eq!(server.hub.open_sockets(), 2, "a socket counts before its hello");
+    assert!(matches!(Client::try_connect_raw(server.port, None).await, Err(503)));
+    drop(first);
+    until("a place is free", || server.hub.open_sockets() == 1).await;
+    let mut third = Client::connect(server.port, &test_id("alice")).await;
+    assert_eq!(third.next_ping().await, json!({"t": "pong"}));
+    drop((second, third));
+    until("every place is free", || server.hub.open_sockets() == 0).await;
+    // Open, close and open again, many times, within a limit of one place.
+    let single = serve(Limits { max_connections: 1, ..Limits::default() }).await;
+    for _ in 0..5 {
+        let client = Client::connect(single.port, &test_id("alice")).await;
+        drop(client);
+        until("the place is free", || single.hub.open_sockets() == 0).await;
+    }
+}
+
+// ---- the rate of messages ----
+
+#[tokio::test]
+async fn the_message_over_the_rate_is_refused_with_its_id_and_the_connection_stays() {
+    // `hello` is a message: it takes one of the 10 tokens of the burst. The bucket never refills, so the
+    // result does not depend on the speed of the machine.
+    let server = serve(Limits { rate_per_second: 0, rate_burst: 10, ..Limits::default() }).await;
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    for index in 0..12 {
+        client.send(bad_sub(&format!("s{index}"))).await;
+    }
+    for index in 0..12 {
+        let answer = client.next().await;
+        let expected = if index < 9 { "unknown_collection" } else { "rate_limited" };
+        assert_eq!((answer["code"].as_str(), answer["id"].as_str()), (Some(expected), Some(format!("s{index}").as_str())), "{answer}");
+    }
+    // A write gets a writeResult.
+    let written =
+        client.write("w1", json!([{"op": "insert", "collection": "notes/notes", "row": {"id": test_id("n1"), "title": "t"}}])).await;
+    assert_eq!(
+        (written["ok"].clone(), written["error"]["code"].clone(), written["id"].clone()),
+        (json!(false), json!("rate_limited"), json!("w1")),
+        "{written}"
+    );
+    // A frame that does not parse is a message too.
+    client.send_text("not json".into()).await;
+    assert_eq!(client.next().await["code"], "rate_limited");
+    // `unsub` and `ping` are never refused: no error comes, and each ping gets its pong.
+    for index in 0..30 {
+        client.send(json!({"t": "unsub", "id": format!("s{index}")})).await;
+        client.send(json!({"t": "ping"})).await;
+        assert_eq!(client.next().await, json!({"t": "pong"}), "frame {index}");
+    }
+}
+
+#[tokio::test]
+async fn the_bucket_refills() {
+    // One token a second. `hello` takes one of the 2 tokens of the burst.
+    let server = serve(Limits { rate_per_second: 1, rate_burst: 2, ..Limits::default() }).await;
+    // The server's bucket starts when the socket opens, so the time runs from before the connect.
+    let started = Instant::now();
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    client.send(bad_sub("a0")).await;
+    client.send(bad_sub("a1")).await;
+    let first = client.next().await;
+    let second = client.next().await;
+    assert_eq!(first["code"], "unknown_collection");
+    // The second sub is refused unless a whole second passed (a very slow machine): then it took the new token.
+    if started.elapsed() < Duration::from_millis(900) {
+        assert_eq!(second["code"], "rate_limited", "{second}");
+    }
+    // After a wait well above one second, the bucket has at least one token again: the next message passes.
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    client.send(bad_sub("b0")).await;
+    assert_eq!(client.next().await["code"], "unknown_collection");
+}
+
+// ---- idle sockets ----
+
+#[tokio::test]
+async fn a_client_that_sends_nothing_is_closed_with_4000() {
+    let server = serve(Limits { idle_timeout: Duration::from_millis(200), ..Limits::default() }).await;
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    assert_eq!(client.read_close().await.map(|(code, _)| code), Some(CLOSE_IDLE));
+    until("the connection leaves the hub", || server.hub.connection_count() == 0 && server.hub.open_sockets() == 0).await;
+}
+
+#[tokio::test]
+async fn a_client_that_sends_pings_or_answers_pings_stays() {
+    // The idle time is ten ping intervals: a slow machine that delays a ping by a few intervals keeps the socket.
+    let limits = Limits { idle_timeout: Duration::from_millis(2_000), ping_interval: Duration::from_millis(200), ..Limits::default() };
+    let server = serve(limits).await;
+    // Application pings, more often than the idle time, for longer than the idle time.
+    let mut sender = Client::connect(server.port, &test_id("alice")).await;
+    for _ in 0..12 {
+        sender.send(json!({"t": "ping"})).await;
+        assert_eq!(sender.next().await, json!({"t": "pong"}));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    // A client that only reads answers the WebSocket pings of the server: the client library sends the pong.
+    let mut reader = Client::connect(server.port, &test_id("bob")).await;
+    reader.listen(Duration::from_millis(3_000)).await;
+    reader.send(json!({"t": "ping"})).await;
+    assert_eq!(reader.next().await, json!({"t": "pong"}), "the connection that answered pings is open");
+}
+
+#[tokio::test]
+async fn the_idle_time_runs_during_a_permit_wait_and_a_client_that_pings_stays() {
+    // A `sub` waits for a permit for longer than the idle time. The task still reads the socket: a client
+    // that sends pings gets each pong at once and stays; a client that sends nothing is closed with 4000.
+    let limits = Limits { idle_timeout: Duration::from_millis(300), sub_queries: 1, ..Limits::default() };
+    let server = serve(limits).await;
+    let held = server.hub.hold_sub_permits().await;
+    let mut pinging = Client::connect(server.port, &test_id("alice")).await;
+    pinging.send(json!({"t": "sub", "id": "s", "collection": "notes/notes", "where": null})).await;
+    let mut silent = Client::connect(server.port, &test_id("bob")).await;
+    silent.send(json!({"t": "sub", "id": "s", "collection": "notes/notes", "where": null})).await;
+    until("both subs wait", || server.hub.sub_queries().waiting == 2).await;
+    for round in 0..8 {
+        pinging.send(json!({"t": "ping"})).await;
+        assert_eq!(pinging.next().await, json!({"t": "pong"}), "round {round}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(silent.read_close().await.map(|(code, _)| code), Some(CLOSE_IDLE));
+    drop(held);
+    assert_eq!(pinging.next().await["t"], "snapshot");
+}
+
+#[tokio::test]
+async fn a_socket_with_no_valid_hello_is_closed_after_the_pre_hello_time_also_when_it_sends_frames() {
+    assert_eq!(PRE_HELLO_TIMEOUT, Duration::from_secs(10));
+    // The idle time is long: the close comes from the pre-hello time.
+    let limits = Limits { pre_hello_timeout: Duration::from_millis(300), idle_timeout: Duration::from_secs(60), ..Limits::default() };
+    let server = serve(limits).await;
+    // Never sends anything.
+    let mut silent = Client::connect_raw(server.port).await;
+    assert_eq!(silent.read_close().await, Some((CLOSE_IDLE, "no_hello".to_string())));
+    // Frames that are no hello do not move the time. The bucket is empty soon, so most get rate_limited.
+    let mut noisy = Client::connect_raw(server.port).await;
+    let mut closed = None;
+    for _ in 0..400 {
+        noisy.send_text("noise".into()).await;
+        if let Ok(close) = tokio::time::timeout(Duration::from_millis(25), noisy.read_close()).await {
+            closed = Some(close);
+            break;
+        }
+    }
+    assert_eq!(closed.flatten().map(|(code, _)| code), Some(CLOSE_IDLE), "the noise kept the socket open");
+    // A connection with a session is not bound by the pre-hello time.
+    let mut ready = Client::connect(server.port, &test_id("alice")).await;
+    ready.listen(Duration::from_millis(600)).await;
+    assert_eq!(ready.next_ping().await, json!({"t": "pong"}));
+}
+
+#[tokio::test]
+async fn an_unknown_user_gets_the_error_and_then_close_4002_at_once() {
+    // The pre-hello time and the idle time are long: the close comes from the refusal.
+    let server = serve(Limits::default()).await;
+    let mut refused = Client::connect_raw(server.port).await;
+    refused.send(json!({"t": "hello", "protocol": 4, "userId": test_id("nobody")})).await;
+    assert_eq!(refused.next().await["code"], "unknown_user");
+    assert_eq!(refused.read_close().await, Some((CLOSE_UNKNOWN_USER, "unknown_user".to_string())));
+    until("the socket is gone", || server.hub.open_sockets() == 0).await;
+}
+
+#[tokio::test]
+async fn before_hello_every_message_takes_a_token_also_ping_and_unsub() {
+    let server = serve(Limits { rate_per_second: 0, rate_burst: 4, ..Limits::default() }).await;
+    let mut client = Client::connect_raw(server.port).await;
+    client.send(json!({"t": "ping"})).await;
+    client.send(json!({"t": "unsub", "id": "s1"})).await;
+    client.send(json!({"t": "ping"})).await;
+    client.send(json!({"t": "unsub", "id": "s2"})).await;
+    for _ in 0..4 {
+        assert_eq!(client.next().await["code"], "not_ready");
+    }
+    client.send(json!({"t": "ping"})).await;
+    client.send(json!({"t": "unsub", "id": "s3"})).await;
+    client.send(json!({"t": "hello", "protocol": 4, "userId": test_id("alice")})).await;
+    for _ in 0..3 {
+        assert_eq!(client.next().await["code"], "rate_limited");
+    }
+}
+
+#[tokio::test]
+async fn an_id_longer_than_128_bytes_is_invalid_message_and_is_not_echoed() {
+    assert_eq!(MAX_ID_BYTES, 128);
+    let server = serve(Limits::default()).await;
+    let (long, fits) = ("x".repeat(MAX_ID_BYTES + 1), "y".repeat(MAX_ID_BYTES));
+    // Before hello.
+    let mut raw = Client::connect_raw(server.port).await;
+    raw.send(json!({"t": "unsub", "id": long})).await;
+    let answer = raw.next().await;
+    assert_eq!((answer["code"].as_str(), answer.get("id")), (Some("invalid_message"), None), "{answer}");
+    raw.send(json!({"t": "sub", "id": fits, "collection": "notes/notes", "where": null})).await;
+    assert_eq!(raw.next().await, json!({"t": "error", "code": "not_ready", "message": "send hello first", "id": fits}));
+    // After hello: sub, unsub, write, and a frame that does not parse.
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    let frames = [
+        json!({"t": "sub", "id": long, "collection": "notes/notes", "where": null}),
+        json!({"t": "unsub", "id": long}),
+        json!({"t": "write", "id": long, "key": "0123456789abcdef", "ops": []}),
+        json!({"t": "sub", "id": long, "collection": "notes/notes", "where": null, "nope": 1}),
+    ];
+    for frame in frames {
+        client.send(frame.clone()).await;
+        let answer = client.next().await;
+        assert_eq!(
+            (answer["t"].as_str(), answer["code"].as_str(), answer.get("id")),
+            (Some("error"), Some("invalid_message"), None),
+            "{frame}: {answer}"
+        );
+        assert!(!answer.to_string().contains(&long), "{answer}");
+    }
+    // An id of 128 bytes is echoed.
+    client.send(json!({"t": "sub", "id": fits, "collection": "notes/nothing", "where": null})).await;
+    assert_eq!(client.next().await["id"], json!(fits));
+}
+
+#[tokio::test]
+async fn a_rate_limited_frame_with_a_long_id_is_not_echoed() {
+    let server = serve(Limits { rate_per_second: 0, rate_burst: 1, ..Limits::default() }).await;
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    let long = "x".repeat(MAX_ID_BYTES + 1);
+    client.send(json!({"t": "write", "id": long, "key": "0123456789abcdef", "ops": []})).await;
+    let answer = client.next().await;
+    assert_eq!((answer["t"].as_str(), answer["code"].as_str(), answer.get("id")), (Some("error"), Some("rate_limited"), None), "{answer}");
+}
+
+// ---- a slow client ----
+
+#[tokio::test]
+async fn a_client_that_falls_behind_is_closed_with_1013_and_its_queue_is_bounded() {
+    const BUFFER: usize = 2;
+    let server = start_with_config(SCHEMA, no_hooks(), config(Limits { commit_buffer: BUFFER, sub_queries: 1, ..Limits::default() })).await;
+    let mut slow = Client::connect(server.port, &test_id("alice")).await;
+    // The task of this connection waits for a permit of the queries of `sub`, so it takes no commit.
+    let held = server.hub.hold_sub_permits().await;
+    slow.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null})).await;
+    until("the sub waits", || server.hub.sub_queries().waiting == 1).await;
+    let alice = ferrobase_data::User { id: test_id("alice").into(), role: "member".into() };
+    for index in 0..=BUFFER {
+        server
+            .write_as(
+                &alice,
+                json!([{"op": "insert", "collection": "notes/notes", "row": {"id": test_id(&format!("n{index}")), "title": "t"}}]),
+            )
+            .unwrap();
+    }
+    // The hub dropped the connection at once: the channel held `BUFFER` commits, no more.
+    assert_eq!(server.hub.connection_count(), 0);
+    drop(held);
+    let (code, reason) = slow.read_close().await.expect("a close frame");
+    assert_eq!((code, reason.as_str()), (CLOSE_TRY_AGAIN, "fell_behind"));
+    until("the socket is gone", || server.hub.open_sockets() == 0).await;
+}
+
+/// While a `sub` waits and the queue of client frames is full, the server does not read the socket: the
+/// idle time does not run against the client then (the server chose not to read), so a live client is not
+/// closed with 4000.
+#[tokio::test]
+async fn a_full_frame_queue_during_a_permit_wait_does_not_count_as_idle() {
+    // A burst of 3: the frame queue holds 3 frames.
+    let limits = Limits { idle_timeout: Duration::from_millis(300), sub_queries: 1, rate_burst: 3, ..Limits::default() };
+    let server = serve(limits).await;
+    let held = server.hub.hold_sub_permits().await;
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    client.send(json!({"t": "sub", "id": "s", "collection": "notes/notes", "where": null})).await;
+    until("the sub waits", || server.hub.sub_queries().waiting == 1).await;
+    for index in 0..4 {
+        client.send(json!({"t": "unsub", "id": format!("x{index}")})).await;
+    }
+    // Longer than the idle time; the queue is full, so the server reads nothing meanwhile.
+    client.expect_none(Duration::from_millis(700)).await;
+    drop(held);
+    assert_eq!(client.next().await["t"], "snapshot");
+    assert_eq!(client.next_ping().await, json!({"t": "pong"}));
+}
+
+/// Sends a raw HTTP upgrade request with these extra header lines and returns the response head.
+async fn upgrade_response(port: u16, headers: &str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let request = format!("GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n{headers}\r\n");
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut buffer = vec![0_u8; 4096];
+    let read = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buffer)).await.unwrap().unwrap();
+    String::from_utf8_lossy(&buffer[..read]).to_string()
+}
+
+#[tokio::test]
+async fn the_handshake_refuses_a_bad_key_with_400_and_a_wrong_version_with_426_and_the_version_header() {
+    let server = serve(Limits::default()).await;
+    let good = "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+    assert!(upgrade_response(server.port, &format!("{good}Sec-WebSocket-Version: 13\r\n")).await.starts_with("HTTP/1.1 101"));
+    for key in [
+        "",
+        "Sec-WebSocket-Key: short\r\n",
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ\r\n",
+        "Sec-WebSocket-Key: !!!!!!!!!!!!!!!!!!!!!!==\r\n",
+    ] {
+        let head = upgrade_response(server.port, &format!("{key}Sec-WebSocket-Version: 13\r\n")).await;
+        assert!(head.starts_with("HTTP/1.1 400"), "{key:?}: {head}");
+    }
+    for version in ["", "Sec-WebSocket-Version: 8\r\n"] {
+        let head = upgrade_response(server.port, &format!("{good}{version}")).await;
+        assert!(head.starts_with("HTTP/1.1 426"), "{version:?}: {head}");
+        assert!(head.to_ascii_lowercase().contains("sec-websocket-version: 13"), "{head}");
+    }
+}

@@ -18,13 +18,14 @@ use std::{
 };
 
 use ferrobase_data::{Hooks, HooksFactory, NoHooks, User};
-use ferrobase_sync::test_support::{Client, Deletes, Held, PROJECTS_SCHEMA, TestServer, start};
+use ferrobase_sync::test_support::{Client, Deletes, Held, PROJECTS_SCHEMA, TestServer, name_of, start, test_id};
 use proptest::{
     prelude::*,
     test_runner::{Config, FileFailurePersistence, TestRunner},
 };
 use serde_json::{Value, json};
 
+/// The names of the users; their ids are `test_id` of the names (`user_id`).
 const USERS: [&str; 3] = ["alice", "bob", "carol"];
 const TITLES: [&str; 3] = ["x", "y", "z"];
 const SECRETS: [&str; 2] = ["s", "t"];
@@ -207,15 +208,20 @@ fn case() -> impl Strategy<Value = Case> {
 }
 
 fn project_id(project: usize) -> String {
-    format!("p{project}")
+    test_id(&format!("p{project}"))
 }
 
 fn member_id(project: usize, user: usize) -> String {
-    format!("m{project}{user}")
+    test_id(&format!("m{project}{user}"))
 }
 
 fn note_id(note: usize) -> String {
-    format!("n{note}")
+    test_id(&format!("n{note}"))
+}
+
+/// The id of the user of index `user` in `USERS`.
+fn user_id(user: usize) -> String {
+    test_id(USERS[user])
 }
 
 fn thread_name(thread: usize) -> String {
@@ -223,20 +229,20 @@ fn thread_name(thread: usize) -> String {
 }
 
 fn post_id(thread: usize, user: usize) -> String {
-    format!("t{thread}{user}")
+    test_id(&format!("t{thread}{user}"))
 }
 
 fn op(write: &Write) -> Value {
     match write {
         Write::MemberInsert { project, user } => json!({"op": "insert", "collection": "notes/members", "row": {
-            "id": member_id(*project, *user), "project": project_id(*project), "user": USERS[*user]
+            "id": member_id(*project, *user), "project": project_id(*project), "user": user_id(*user)
         }}),
         Write::MemberDelete { project, user } => json!({"op": "delete", "collection": "notes/members", "id": member_id(*project, *user)}),
         Write::NoteInsert { note, project, title, owner } => json!({"op": "insert", "collection": "notes/notes", "row": {
-            "id": note_id(*note), "project": project_id(*project), "title": TITLES[*title], "owner": USERS[*owner]
+            "id": note_id(*note), "project": project_id(*project), "title": TITLES[*title], "owner": user_id(*owner)
         }}),
         Write::NoteOwner { note, owner } => {
-            json!({"op": "update", "collection": "notes/notes", "id": note_id(*note), "set": {"owner": USERS[*owner]}})
+            json!({"op": "update", "collection": "notes/notes", "id": note_id(*note), "set": {"owner": user_id(*owner)}})
         }
         Write::NoteSecret { note, secret } => {
             json!({"op": "update", "collection": "notes/notes", "id": note_id(*note), "set": {"secret": secret.map(|s| SECRETS[s])}})
@@ -252,7 +258,7 @@ fn op(write: &Write) -> Value {
         }
         Write::NoteDelete { note } => json!({"op": "delete", "collection": "notes/notes", "id": note_id(*note)}),
         Write::ThreadInsert { thread, user } => json!({"op": "insert", "collection": "notes/threads", "row": {
-            "id": post_id(*thread, *user), "thread": thread_name(*thread), "user": USERS[*user]
+            "id": post_id(*thread, *user), "thread": thread_name(*thread), "user": user_id(*user)
         }}),
         Write::ThreadDelete { thread, user } => json!({"op": "delete", "collection": "notes/threads", "id": post_id(*thread, *user)}),
     }
@@ -261,13 +267,13 @@ fn op(write: &Write) -> Value {
 fn filter_json(filter: &Filter) -> Value {
     match filter {
         Filter::None => Value::Null,
-        Filter::Title(title) => json!({"eq": [{"field": "title"}, {"value": TITLES[*title]}]}),
+        Filter::Title(title) => json!({"title": {"_eq": TITLES[*title]}}),
         Filter::Titles(titles) => {
-            json!({"in": [{"field": "title"}, titles.iter().map(|t| json!({"value": TITLES[*t]})).collect::<Vec<_>>()]})
+            json!({"title": {"_in": titles.iter().map(|t| json!(TITLES[*t])).collect::<Vec<_>>()}})
         }
-        Filter::Project(project) => json!({"eq": [{"field": "project"}, {"value": project_id(*project)}]}),
-        Filter::Thread(thread) => json!({"eq": [{"field": "thread"}, {"value": thread_name(*thread)}]}),
-        Filter::Secret(secret) => json!({"eq": [{"field": "secret"}, {"value": SECRETS[*secret]}]}),
+        Filter::Project(project) => json!({"project": {"_eq": project_id(*project)}}),
+        Filter::Thread(thread) => json!({"thread": {"_eq": thread_name(*thread)}}),
+        Filter::Secret(secret) => json!({"secret": {"_eq": SECRETS[*secret]}}),
     }
 }
 
@@ -276,10 +282,8 @@ fn filter_json(filter: &Filter) -> Value {
 fn schema() -> String {
     let mut schema: Value = serde_json::from_str(PROJECTS_SCHEMA).unwrap();
     let fields = &mut schema["collections"]["notes"]["fields"];
-    fields["secret"] = json!({"type": "text", "required": false, "read": {"or": [
-        {"eq": [{"field": "owner"}, {"user": "id"}]}, {"eq": [{"user": "role"}, {"value": "admin"}]}
-    ]}});
-    fields["score"] = json!({"type": "int", "required": false, "read": {"eq": [{"user": "role"}, {"value": "admin"}]}});
+    fields["secret"] = json!({"type": "text", "required": false, "read": {"_or": [{"owner": {"_eq": {"_user": "id"}}}, {"_user": {"role": {"_eq": "admin"}}}]}});
+    fields["score"] = json!({"type": "int", "required": false, "read": {"_user": {"role": {"_eq": "admin"}}}});
     schema.to_string()
 }
 
@@ -307,7 +311,7 @@ fn users(case: &Case) -> Vec<User> {
     USERS
         .iter()
         .zip(case.admins)
-        .map(|(id, admin)| User { id: (*id).into(), role: if admin { "admin" } else { "member" }.into() })
+        .map(|(name, admin)| User { id: test_id(name).into(), role: if admin { "admin" } else { "member" }.into() })
         .collect()
 }
 
@@ -318,9 +322,9 @@ fn load(server: &TestServer, case: &Case) {
         .database
         .with_writer(move |conn| {
             let tx = conn.transaction().unwrap();
-            tx.execute("INSERT INTO users (id) VALUES ('carol')", []).unwrap();
+            tx.execute("INSERT INTO users (id) VALUES (?1)", [test_id("carol")]).unwrap();
             for (user, admin) in USERS.iter().zip(case.admins) {
-                tx.execute("UPDATE users SET role = ?1 WHERE id = ?2", [if admin { "admin" } else { "member" }, user]).unwrap();
+                tx.execute("UPDATE users SET role = ?1 WHERE id = ?2", [if admin { "admin" } else { "member" }, &test_id(user)]).unwrap();
             }
             for project in 0..case.projects {
                 tx.execute("INSERT INTO notes_projects (id) VALUES (?1)", [project_id(project)]).unwrap();
@@ -328,21 +332,21 @@ fn load(server: &TestServer, case: &Case) {
             for (project, user) in &case.members {
                 tx.execute(
                     "INSERT OR IGNORE INTO notes_members (id, project, user) VALUES (?1, ?2, ?3)",
-                    [member_id(*project, *user), project_id(*project), USERS[*user].to_string()],
+                    [member_id(*project, *user), project_id(*project), user_id(*user)],
                 )
                 .unwrap();
             }
             for (note, (project, title, owner, secret)) in case.notes.iter().enumerate() {
                 tx.execute(
                     "INSERT INTO notes_notes (id, project, title, owner, secret) VALUES (?1, ?2, ?3, ?4, ?5)",
-                    (note_id(note), project_id(*project), TITLES[*title], USERS[*owner], secret.map(|s| SECRETS[s])),
+                    (note_id(note), project_id(*project), TITLES[*title], user_id(*owner), secret.map(|s| SECRETS[s])),
                 )
                 .unwrap();
             }
             for (thread, user) in &case.threads {
                 tx.execute(
                     "INSERT OR IGNORE INTO notes_threads (id, thread, user) VALUES (?1, ?2, ?3)",
-                    [post_id(*thread, *user), thread_name(*thread), USERS[*user].to_string()],
+                    [post_id(*thread, *user), thread_name(*thread), user_id(*user)],
                 )
                 .unwrap();
             }
@@ -360,9 +364,10 @@ struct Stored {
     posts: Vec<(usize, usize)>,
 }
 
-/// The two digits after the first character of an id, as a pair.
+/// The two digits after the first character of the name of an id, as a pair.
 fn pair_of(id: &str) -> (usize, usize) {
-    (id[1..2].parse().unwrap(), id[2..3].parse().unwrap())
+    let name = name_of(id);
+    (name[1..2].parse().unwrap(), name[2..3].parse().unwrap())
 }
 
 fn stored(server: &TestServer) -> Stored {
@@ -371,7 +376,7 @@ fn stored(server: &TestServer) -> Stored {
         .with_writer(|conn| {
             let mut notes = conn.prepare("SELECT id FROM notes_notes").unwrap();
             let notes: Vec<usize> =
-                notes.query_map([], |row| row.get::<_, String>(0)).unwrap().map(|id| id.unwrap()[1..].parse().unwrap()).collect();
+                notes.query_map([], |row| row.get::<_, String>(0)).unwrap().map(|id| name_of(&id.unwrap())[1..].parse().unwrap()).collect();
             let pairs = |table: &str| -> Vec<(usize, usize)> {
                 let mut statement = conn.prepare(&format!("SELECT id FROM {table}")).unwrap();
                 statement.query_map([], |row| row.get::<_, String>(0)).unwrap().map(|id| pair_of(&id.unwrap())).collect()
@@ -448,7 +453,7 @@ fn allowed_writers(server: &TestServer, users: &[User], write: &Write) -> Vec<us
     };
     let in_projects = |projects: Vec<String>| -> Vec<usize> {
         let lists: Vec<Vec<String>> = projects.into_iter().map(members).collect();
-        (0..USERS.len()).filter(|user| lists.iter().all(|list| list.iter().any(|id| id == USERS[*user]))).collect()
+        (0..USERS.len()).filter(|user| lists.iter().all(|list| list.iter().any(|id| *id == user_id(*user)))).collect()
     };
     match write {
         Write::MemberInsert { .. } | Write::MemberDelete { .. } => (0..users.len()).filter(|user| users[*user].role == "admin").collect(),
@@ -551,10 +556,10 @@ async fn run(case: Case, coverage: &Coverage) {
     let users = users(&case);
     let mut connections: Vec<Connection> = Vec::new();
     for (index, sub) in case.subs.iter().enumerate() {
-        let position = match connections.iter().position(|c| c.user.id.as_str() == USERS[sub.connection]) {
+        let position = match connections.iter().position(|c| c.user.id.as_str() == user_id(sub.connection)) {
             Some(position) => position,
             None => {
-                let client = Client::connect(server.port, USERS[sub.connection]).await;
+                let client = Client::connect(server.port, &user_id(sub.connection)).await;
                 let held = Held::with_deletes(deletes.clone());
                 connections.push(Connection { user: users[sub.connection].clone(), client, held, subs: Vec::new() });
                 connections.len() - 1
@@ -631,17 +636,9 @@ async fn run(case: Case, coverage: &Coverage) {
     }
 }
 
-#[test]
-fn every_client_holds_the_rows_of_a_new_snapshot_after_each_commit() {
+/// Runs the cases with the given runner and returns what they covered.
+fn run_cases(mut runner: TestRunner) -> Coverage {
     let coverage = Coverage::default();
-    // A failing case is saved beside this file, in `dependent_property.proptest-regressions`, and runs first next time.
-    let config = Config {
-        cases: 500,
-        source_file: Some(file!()),
-        failure_persistence: Some(Box::new(FileFailurePersistence::WithSource("proptest-regressions"))),
-        ..Config::default()
-    };
-    let mut runner = TestRunner::new(config);
     runner
         .run(&case(), |case| {
             let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
@@ -649,6 +646,87 @@ fn every_client_holds_the_rows_of_a_new_snapshot_after_each_commit() {
             Ok(())
         })
         .unwrap();
+    coverage
+}
+
+const CASES: u32 = 500;
+
+#[test]
+fn every_client_holds_the_rows_of_a_new_snapshot_after_each_commit() {
+    // A failing case is saved beside this file, in `dependent_property.proptest-regressions`, and runs first next time.
+    let config = Config {
+        cases: CASES,
+        source_file: Some(file!()),
+        failure_persistence: Some(Box::new(FileFailurePersistence::WithSource("proptest-regressions"))),
+        ..Config::default()
+    };
+    // A random seed: the test asserts the property only. Coverage is asserted on the fixed seed below.
+    run_cases(TestRunner::new(config));
+}
+
+/// What the strategy generated, counted from the cases themselves: deterministic on a fixed seed.
+#[derive(Default)]
+struct Plan {
+    batches: usize,
+    back_to_back: usize,
+    deletes: usize,
+    owner_changes: usize,
+    hidden_writes: usize,
+    member_writes: usize,
+    thread_writes: usize,
+    note_subs: usize,
+    secret_filters: usize,
+}
+
+impl Plan {
+    fn add(&mut self, case: &Case) {
+        for sub in &case.subs {
+            self.note_subs += usize::from(sub.collection == Subscribed::Notes);
+            self.secret_filters += usize::from(matches!(sub.filter, Filter::Secret(_)));
+        }
+        for batch in &case.batches {
+            self.batches += 1;
+            self.back_to_back += usize::from(batch.back_to_back);
+            for write in &batch.writes {
+                match write {
+                    Write::MemberDelete { .. } | Write::NoteDelete { .. } | Write::ThreadDelete { .. } => self.deletes += 1,
+                    Write::NoteOwner { .. } => self.owner_changes += 1,
+                    Write::NoteSecret { .. } | Write::NoteScore { .. } => self.hidden_writes += 1,
+                    _ => {}
+                }
+                self.member_writes += usize::from(matches!(write, Write::MemberInsert { .. } | Write::MemberDelete { .. }));
+                self.thread_writes += usize::from(matches!(write, Write::ThreadInsert { .. } | Write::ThreadDelete { .. }));
+            }
+        }
+    }
+}
+
+/// The strategy reaches enough of each shape. A fixed seed, so that a low count is a defect of the strategy
+/// and never a chance of one run. Only counts that do not depend on the timing of threads are asserted: what
+/// the strategy generated, and the commits and their kinds (the data that a case writes does not depend on
+/// timing). The frames, the deletes and the visibility frames that the clients observe depend on whether a
+/// feed query read ahead (it then sends fewer frames), so they are printed, not asserted. Their outcomes are
+/// proved by deterministic examples: deletes in `tests/dependent.rs`
+/// (`a_new_member_gets_the_notes_of_the_project_as_inserts_and_a_removed_member_gets_deletes`,
+/// `a_note_insert_update_and_delete_by_a_member_reach_the_members_and_no_one_else`), visibility frames in
+/// `tests/field_read.rs` (`a_change_of_owner_moves_the_key_from_one_row_to_the_other`,
+/// `a_write_of_a_hidden_field_only_sends_nothing_to_who_cannot_read_it_and_an_update_to_who_can`).
+#[test]
+fn the_strategy_reaches_enough_of_each_shape_on_a_fixed_seed() {
+    let config = Config { cases: CASES, failure_persistence: None, max_shrink_iters: 0, ..Config::default() };
+    let mut runner =
+        TestRunner::new_with_rng(config, proptest::test_runner::TestRng::deterministic_rng(proptest::test_runner::RngAlgorithm::ChaCha));
+    let plan = std::sync::Mutex::new(Plan::default());
+    let coverage = Coverage::default();
+    runner
+        .run(&case(), |case| {
+            plan.lock().unwrap().add(&case);
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(run(case, &coverage));
+            Ok(())
+        })
+        .unwrap();
+    let plan = plan.into_inner().unwrap();
     let count = |counter: &AtomicUsize| counter.load(Ordering::Relaxed);
     let (commits, member_commits, thread_commits, groups, frames, deletes) = (
         count(&coverage.commits),
@@ -664,11 +742,21 @@ fn every_client_holds_the_rows_of_a_new_snapshot_after_each_commit() {
         count(&coverage.visibility_frames),
     );
     println!(
-        "commits {commits}, member commits with a dependent sub {member_commits}, thread commits with a thread sub {thread_commits}, back-to-back groups {groups}, frames {frames}, deletes {deletes}, hidden-only commits with a notes sub {hidden}, owner commits with a notes sub {owners}, visibility frames {visibility}"
+        "generated: batches {}, back-to-back {}, deletes {}, owner changes {}, hidden writes {}, member writes {}, thread writes {}, notes subs {}, secret filters {}; commits {commits}, member commits with a dependent sub {member_commits}, thread commits with a thread sub {thread_commits}, back-to-back groups {groups}, hidden-only commits with a notes sub {hidden}, owner commits with a notes sub {owners}; observed (not asserted): frames {frames}, deletes {deletes}, visibility frames {visibility}",
+        plan.batches,
+        plan.back_to_back,
+        plan.deletes,
+        plan.owner_changes,
+        plan.hidden_writes,
+        plan.member_writes,
+        plan.thread_writes,
+        plan.note_subs,
+        plan.secret_filters
     );
     assert!(
-        commits >= 600 && member_commits >= 150 && thread_commits >= 60 && groups >= 50 && frames >= 600 && deletes >= 100,
-        "the strategy reaches too little"
+        plan.deletes >= 100 && plan.owner_changes >= 50 && plan.hidden_writes >= 50 && plan.secret_filters > 0 && plan.back_to_back >= 50,
+        "the strategy generates too little"
     );
-    assert!(hidden >= 60 && owners >= 100 && visibility >= 8, "the strategy reaches too little of the field rules");
+    assert!(commits >= 600 && member_commits >= 150 && thread_commits >= 60 && groups >= 50, "the strategy reaches too little");
+    assert!(hidden >= 60 && owners >= 100, "the strategy reaches too little of the field rules");
 }

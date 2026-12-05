@@ -287,9 +287,9 @@ pub type Row = BTreeMap<String, Value>;
 /// The calling user, as the rules see it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct User {
-    /// The user's id, as the rules see it in `{"user": "id"}`.
+    /// The user's id, as the rules see it in `{"_user": "id"}`.
     pub id: UserId,
-    /// The user's role, as the rules see it in `{"user": "role"}`: a text.
+    /// The user's role, as the rules see it in `{"_user": "role"}`: a text.
     pub role: String,
 }
 
