@@ -2747,7 +2747,7 @@ impl Database {
 
     /// The readable rows of `child` whose `field` is one of `parents`, at most `cap` for each parent (the first by id); a parent with more is in `capped`. No row limit beyond the cap.
     ///
-    /// The children query of a back node (spec section 6.4), for the change feed of an expansion: the
+    /// The children query of a back node (spec section 6.4), for the tests of an expansion: the
     /// rows pass the read rule of `child` (also with `exists`) for `user` and are projected with its
     /// field read rules; a row that `user` may not read never counts toward the cap. The rows are in id
     /// order and the capped parents too. A parent given twice counts once; the parents are bound in chunks

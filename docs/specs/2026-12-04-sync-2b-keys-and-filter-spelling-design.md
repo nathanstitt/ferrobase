@@ -315,6 +315,7 @@ For a `change`:
 - The read runs under one of the change-feed permits. It NEVER waits: when no permit is free at once, the `change` goes out with no `expanded`.
 - At most `MAX_PREFETCH_ROWS` (100) rows of one subscription get an `expanded` in one commit; the others go out without.
 - An `update` that changes no link, and every `delete`, cost no query.
+- The `expanded` of all `change` frames of one commit on one connection share one budget of `MAX_EXPANDED_BYTES` (the byte bound of the limits), counted on each frame's `expanded` as it goes on the socket: the frames take it in order, and the first frame that does not fit and every later frame of that commit go out with no `expanded`.
 
 ### 10.4 The content
 
@@ -421,7 +422,7 @@ It is closed, not merged. Part B's branch starts from its last commit (`d8d61fa`
 | `KEY_ADD_CHUNK` | 500 | client |
 | `MAX_PREFETCH_ROWS` | 100 | server, rows with `expanded` for one subscription and one commit |
 | `MAX_BACK_RELATION_ROWS` | 1000 | server, the prefetch only |
-| `MAX_EXPANDED_BYTES` | 16 MiB | server, one `expanded` |
+| `MAX_EXPANDED_BYTES` | 16 MiB | server, one `expanded`; also all `expanded` of the `change` frames of one commit on one connection |
 
 | Error | When |
 |---|---|

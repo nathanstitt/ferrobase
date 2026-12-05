@@ -1008,10 +1008,10 @@ async fn with_no_free_feed_permit_a_change_has_no_expanded_and_the_answers_keep_
     );
 }
 
-/// The prefetch of a commit is one query for each subscription (all its inserts together); a `delete`, and an
-/// `update` that changes no link field, run none.
+/// The prefetch of a commit is one `Database::expand_rows` call for each subscription (all its inserts
+/// together); a `delete`, and an `update` that changes no link field, make none.
 #[tokio::test]
-async fn a_delete_and_an_update_with_no_link_change_run_no_prefetch_query() {
+async fn a_delete_and_an_update_with_no_link_change_make_no_expand_rows_call() {
     let server = serve().await;
     fill(&server);
     let mut client = Client::connect(server.port, &test_id("alice")).await;
@@ -1021,7 +1021,7 @@ async fn a_delete_and_an_update_with_no_link_change_run_no_prefetch_query() {
     let seq =
         write(&server, &alice(), json!([note("n4", "d", "alice", false, Some("bob")), note("n5", "e", "alice", false, None)])).unwrap();
     frames_until_commit(&mut client, seq).await;
-    assert_eq!(queries(), before + 1, "two inserts, one query");
+    assert_eq!(queries(), before + 1, "two inserts, one call");
     let seq = write(&server, &alice(), json!([{"op": "delete", "collection": "notes/notes", "id": "n5"}])).unwrap();
     frames_until_commit(&mut client, seq).await;
     let seq = write(&server, &alice(), json!([update("notes", "n4", json!({"title": "d2"}))])).unwrap();
@@ -1030,6 +1030,134 @@ async fn a_delete_and_an_update_with_no_link_change_run_no_prefetch_query() {
     let seq = write(&server, &alice(), json!([update("notes", "n4", json!({"author": "alice"}))])).unwrap();
     frames_until_commit(&mut client, seq).await;
     assert_eq!(queries(), before + 2, "an update of a link field");
+}
+
+/// A back node of an inserted row has `capped` for a parent with more children than the cap: here the note
+/// and three comments of it come in one commit, with a cap of 1.
+#[tokio::test]
+async fn a_change_insert_has_a_back_node_with_its_capped_parent() {
+    let limits = Limits { expand: ExpandLimits { back_relation_rows: 1, ..ExpandLimits::default() }, ..Limits::default() };
+    let server = serve_with(limits).await;
+    fill(&server);
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    assert_eq!(sub(&mut client, "s", json!(["comments_via_note"])).await["t"], "snapshot");
+    let seq = write(
+        &server,
+        &alice(),
+        json!([
+            note("n4", "d", "alice", false, None),
+            comment("c5", "n4", None, "alice", false),
+            comment("c6", "n4", None, "alice", false),
+            comment("c7", "n4", None, "alice", false)
+        ]),
+    )
+    .unwrap();
+    assert_eq!(
+        frames_until_commit(&mut client, seq).await,
+        [
+            json!({"t": "change", "sub": "s", "seq": seq, "event": "insert", "row": row_as(&server, &alice(), "notes", "n4"), "expanded": [
+                back("comments_via_note", "comments", rows_as(&server, &alice(), "comments", &["c5"]), &["n4"])
+            ]}),
+            commit(seq),
+        ]
+    );
+}
+
+/// Two rows of one commit that link to the same row: the `expanded` of each frame has that row.
+#[tokio::test]
+async fn two_inserts_with_one_forward_target_each_carry_it() {
+    let server = serve().await;
+    fill(&server);
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    assert_eq!(sub(&mut client, "s", json!(["author"])).await["t"], "snapshot");
+    let seq = write(&server, &alice(), json!([note("n4", "d", "alice", false, Some("bob")), note("n5", "e", "alice", false, Some("bob"))]))
+        .unwrap();
+    let bob_node = json!([forward("author", "authors", rows_as(&server, &alice(), "authors", &["bob"]))]);
+    assert_eq!(
+        frames_until_commit(&mut client, seq).await,
+        [
+            json!({"t": "change", "sub": "s", "seq": seq, "event": "insert", "row": row_as(&server, &alice(), "notes", "n4"), "expanded": bob_node}),
+            json!({"t": "change", "sub": "s", "seq": seq, "event": "insert", "row": row_as(&server, &alice(), "notes", "n5"), "expanded": bob_node}),
+            commit(seq),
+        ]
+    );
+}
+
+/// The `expanded` of all `change` frames of one commit on one connection share ONE byte budget, the byte
+/// bound of `Limits::expand`, counted on each frame's `expanded` as the socket carries it. The frames take it
+/// in order; the first whose `expanded` does not fit, and every later frame of the commit (of every
+/// subscription of the connection), go out with no `expanded`. Here three notes link to one author with a
+/// nested node under it: one read, but each frame would carry all of it.
+#[tokio::test]
+async fn the_change_frames_of_one_commit_share_one_byte_budget_on_a_connection() {
+    let paths = json!(["author", "author.comments_via_author"]);
+    let inserts = json!([
+        note("n4", "d", "alice", false, Some("bob")),
+        note("n5", "e", "alice", false, Some("bob")),
+        note("n6", "f", "alice", false, Some("bob"))
+    ]);
+    // The bytes of the `expanded` of one of these frames, with the default bound.
+    let probe = serve().await;
+    fill(&probe);
+    let mut client = Client::connect(probe.port, &test_id("alice")).await;
+    assert_eq!(sub(&mut client, "s", paths.clone()).await["t"], "snapshot");
+    let seq = write(&probe, &alice(), json!([note("n4", "d", "alice", false, Some("bob"))])).unwrap();
+    let one = serde_json::to_string(&frames_raw(&mut client, seq).await[0]["expanded"]).unwrap().len();
+    // Room for one frame's `expanded`, not for two; the read of the related rows fits.
+    let limits = Limits { expand: ExpandLimits { bytes: one + one / 2, ..ExpandLimits::default() }, ..Limits::default() };
+    let server = serve_with(limits).await;
+    fill(&server);
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    assert_eq!(sub(&mut client, "a", paths.clone()).await["t"], "snapshot");
+    assert_eq!(sub(&mut client, "b", paths).await["t"], "snapshot");
+    let seq = write(&server, &alice(), inserts).unwrap();
+    let insert = |sub: &str, name: &str| json!({"t": "change", "sub": sub, "seq": seq, "event": "insert", "row": row_as(&server, &alice(), "notes", name)});
+    let mut first = insert("a", "n4");
+    first["expanded"] = json!([
+        forward("author", "authors", rows_as(&server, &alice(), "authors", &["bob"])),
+        back("author.comments_via_author", "comments", rows_as(&server, &alice(), "comments", &["c1"]), &[])
+    ]);
+    assert_eq!(
+        frames_until_commit(&mut client, seq).await,
+        [first, insert("a", "n5"), insert("a", "n6"), insert("b", "n4"), insert("b", "n5"), insert("b", "n6"), commit(seq)]
+    );
+    // The next commit has its own budget.
+    let seq = write(&server, &alice(), json!([note("n7", "g", "alice", false, Some("bob"))])).unwrap();
+    let frames = frames_until_commit(&mut client, seq).await;
+    assert_eq!((frames[0]["expanded"].is_array(), frames[1].get("expanded")), (true, None), "{frames:?}");
+}
+
+/// A prefetch read that fails (a stored value of a related row does not convert) gives no `expanded`: the
+/// `change` frames of the commit go out without it, and the connection stays open.
+#[tokio::test]
+async fn a_prefetch_read_that_fails_sends_the_change_frames_without_expanded() {
+    let server = serve().await;
+    fill(&server);
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    assert_eq!(sub(&mut client, "s", json!(["author"])).await["t"], "snapshot");
+    // Text that is not UTF-8, written outside capture.
+    server
+        .database
+        .with_writer(|conn| conn.execute("UPDATE notes_authors SET name = CAST(x'ff' AS TEXT) WHERE id = ?1", [test_id("bob")]))
+        .unwrap()
+        .unwrap();
+    let seq = write(&server, &alice(), json!([note("n4", "d", "alice", false, Some("bob"))])).unwrap();
+    assert_eq!(
+        frames_until_commit(&mut client, seq).await,
+        [json!({"t": "change", "sub": "s", "seq": seq, "event": "insert", "row": row_as(&server, &alice(), "notes", "n4")}), commit(seq)]
+    );
+    client.send(json!({"t": "ping"})).await;
+    assert_eq!(client.next().await, json!({"t": "pong"}));
+    let seq = write(&server, &alice(), json!([note("n5", "e", "alice", false, Some("alice"))])).unwrap();
+    assert_eq!(
+        frames_until_commit(&mut client, seq).await,
+        [
+            json!({"t": "change", "sub": "s", "seq": seq, "event": "insert", "row": row_as(&server, &alice(), "notes", "n5"), "expanded": [
+                forward("author", "authors", rows_as(&server, &alice(), "authors", &["alice"]))
+            ]}),
+            commit(seq),
+        ]
+    );
 }
 
 // ---------------------------------------------------------------------------------------------- the pending query

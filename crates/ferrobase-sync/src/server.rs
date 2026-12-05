@@ -147,9 +147,9 @@ pub const MAX_AGGREGATES: usize = 16;
 /// subscription counts the rows of its snapshot when the snapshot is sent, or the rows of its delta when
 /// the delta is sent (the server does not know which rows the client held before), also rows that another
 /// subscription of the connection holds too; rows that enter a subscription later are not counted (the
-/// server keeps no state for them). A `sub` with `expand` counts the members of its root and of every
-/// node, and its count follows them after each commit: one whose growth takes the connection past the
-/// limit ends with `too_many_rows`. A `sub` whose snapshot or delta would take the connection past it gets
+/// server keeps no state for them). The rows of an `expanded` do not count: the server keeps nothing of
+/// them. A key subscription counts the rows of each of its answers, and a `keys` remove frees the rows of
+/// the removed values. A `sub` whose snapshot or delta would take the connection past it gets
 /// `too_many_rows` and nothing is kept; a `sub` on a connection that holds the limit already gets it
 /// before any query runs. An `unsub`, or a subscription that ends, frees its count.
 pub const MAX_CONNECTION_ROWS: usize = 100_000;
@@ -2415,7 +2415,9 @@ fn prefetch_reads(
 /// (`expand::split`). The reads run on one blocking thread under one permit of the feed queries, which they
 /// take only when one is free: with none free, the frames go out without `expanded` (the prefetch never waits
 /// and never queues). A read that fails leaves its frames without `expanded`: the client gets the related
-/// rows through its key subscriptions.
+/// rows through its key subscriptions. The `expanded` of all frames of the commit share one byte budget, the
+/// byte bound of `Limits::expand`, counted after the split: a split gives each row the whole subtree that it
+/// reaches, so rows that share a related row would each carry it.
 async fn prefetch(hub: &Hub, database: &Arc<Database>, user: &User, reads: Vec<PrefetchRead>, out: &mut [ServerMessage]) {
     let Ok(permit) = hub.feed_permits.clone().try_acquire_owned() else {
         tracing::debug!(reads = reads.len(), "no free feed permit: the change frames go out without expanded");
@@ -2441,19 +2443,57 @@ async fn prefetch(hub: &Hub, database: &Arc<Database>, user: &User, reads: Vec<P
             return;
         }
     };
-    for (read, nodes) in done {
+    // The frames take one byte budget, in their order: the first whose `expanded` does not fit, and every later
+    // one, get none. A row's nodes are split out of its read only when its frame comes up.
+    let mut wanted: Vec<(usize, usize, usize)> = Vec::new();
+    let mut reads = Vec::with_capacity(done.len());
+    for (index, (read, nodes)) in done.into_iter().enumerate() {
         let nodes = match nodes {
-            Ok(nodes) => nodes,
+            Ok(nodes) => {
+                wanted.extend(read.frames.iter().enumerate().map(|(row, place)| (*place, index, row)));
+                nodes
+            }
             Err(failure) => {
                 tracing::warn!(error = %failure, code = failure.code(), "a prefetch read failed: its change frames go out without expanded");
-                continue;
+                Vec::new()
             }
         };
-        for (place, row_nodes) in read.frames.iter().zip(split(&read.plan, &read.rows, &nodes)) {
-            if let Some(ServerMessage::Change { expanded: slot, .. }) = out.get_mut(*place) {
-                *slot = Some(expanded(&read.plan, row_nodes));
-            }
+        reads.push((read, nodes));
+    }
+    wanted.sort_unstable();
+    let mut left = hub.limits.expand.bytes;
+    for (place, index, row) in wanted {
+        let (read, nodes) = &reads[index];
+        let Some(row_nodes) = split(&read.plan, std::slice::from_ref(&read.rows[row]), nodes).pop() else { continue };
+        let frame_nodes = expanded(&read.plan, row_nodes);
+        let bytes = json_bytes(&frame_nodes);
+        if bytes > left {
+            tracing::debug!(place, bytes, left, "the expanded of a commit's change frames passed its byte budget");
+            break;
         }
+        left -= bytes;
+        if let Some(ServerMessage::Change { expanded: slot, .. }) = out.get_mut(place) {
+            *slot = Some(frame_nodes);
+        }
+    }
+}
+
+/// The bytes of `value` as JSON, as the socket carries it; `usize::MAX` when it does not serialize.
+fn json_bytes(value: &impl serde::Serialize) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    match serde_json::to_writer(&mut count, value) {
+        Ok(()) => count.0,
+        Err(_) => usize::MAX,
     }
 }
 

@@ -359,7 +359,7 @@ fn resolve(schema: &Schema, path: &str, current: &CollectionName, segment: &str)
 
 /// The checks of the one relation that a segment names: no field read rule (it would show which row the
 /// hidden value names) and, for a back-relation, an index that starts with the field (the children are
-/// read by it for each chunk of parents, on every snapshot and every follow).
+/// read by it for each chunk of parents, on every read of an expansion).
 fn check_link(schema: &Schema, path: &str, current: &CollectionName, resolved: &Resolved) -> Result<(), ExpandError> {
     let (owner, field) = match &resolved.link {
         Link::Forward { field } => (current, field),
