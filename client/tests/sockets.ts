@@ -19,11 +19,43 @@ export class Gate {
     current: WebSocket | null = null
     /** The frame types that reached the client, in order. */
     delivered: string[] = []
+    /** The frames that reached the client, in order, parsed. */
+    frames: Record<string, unknown>[] = []
+    // The waits of `untilDelivered`: each runs after every frame that reached the client.
+    private waiters: (() => void)[] = []
 
     factory = (url: string): WebSocket => {
         const socket = this.offline ? new WebSocket('ws://127.0.0.1:1/ws') : new GatedSocket(url, this)
         this.current = socket
         return socket
+    }
+
+    /**
+     * Resolves when `check` is true: at once, or after the client handled a frame after which it is true. It waits on
+     * the frames and not on a time; the test timeout of vitest is its only limit.
+     */
+    untilDelivered(check: () => boolean): Promise<void> {
+        if (check()) {
+            return Promise.resolve()
+        }
+        return new Promise((resolve) => {
+            const waiter = () => {
+                if (check()) {
+                    this.waiters = this.waiters.filter((other) => other !== waiter)
+                    resolve()
+                }
+            }
+            this.waiters.push(waiter)
+        })
+    }
+
+    /** Records a frame that reached the client, after the client handled it, and runs the waits. */
+    handled(type: string, data: unknown) {
+        this.delivered.push(type)
+        this.frames.push(typeof data === 'string' ? (JSON.parse(data) as Record<string, unknown>) : {})
+        for (const waiter of [...this.waiters]) {
+            waiter()
+        }
     }
 
     /** Resolves the type of a frame; the client reads only valid JSON objects. */
@@ -55,12 +87,13 @@ class GatedSocket extends WebSocket {
         super.addEventListener(
             'message',
             (event) => {
-                const frame = this.gate.frameType(event instanceof MessageEvent ? event.data : undefined)
+                const data = event instanceof MessageEvent ? event.data : undefined
+                const frame = this.gate.frameType(data)
                 if (this.gate.dropped.has(frame)) {
                     return
                 }
-                this.gate.delivered.push(frame)
                 callListener(listener, event)
+                this.gate.handled(frame, data)
             },
             options
         )

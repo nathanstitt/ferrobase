@@ -17,7 +17,7 @@ import type { Condition } from '../src/wire.ts'
 import { coreSchema } from '../src/schema.ts'
 import { type FakeSocket, fakeSockets, ready } from './fake-socket.ts'
 import schema from './fixtures/expand/schema.ts'
-import { nameOf, testId, waitFor } from './helpers.ts'
+import { nameOf, testId, untilChanged, waitFor } from './helpers.ts'
 import { FrameGate } from './frame-gate.ts'
 import { Gate } from './sockets.ts'
 import { startServer, type TestServer } from './server.ts'
@@ -2355,24 +2355,33 @@ describe('expand against the real server', () => {
         await query.cleanup()
     })
 
-    it('a server restart gives a fresh snapshot with its expanded nodes: the root list and the targets never lose a kept row', async () => {
+    it('a server restart that changes the role of the user (a ready that is not resumed) gives a fresh snapshot with its expanded nodes: the root list and the targets never lose a kept row', async () => {
         const writer = open('bob')
         await seed(writer)
         const gate = new Gate()
         const alice = open('alice', gate)
         const query = createLiveQueryCollection((q) => q.from({ note: alice.notes.fetchRelations('author', 'comments_via_note') }))
         await query.preload()
+        // The snapshot of the notes and the answers of the two key subscriptions: each subscription has a number.
+        const answers = (from: number) => gate.frames.slice(from).filter((frame) => frame.t === 'snapshot' || frame.t === 'delta')
+        await gate.untilDelivered(() => answers(0).length === 3)
         const changed: string[] = []
         logChanges(changed, 'notes', alice.notes)
         logChanges(changed, 'authors', alice.authors)
         logChanges(changed, 'comments', alice.comments)
         logChanges(changed, 'query', query)
         const removed = () => changed.filter((entry) => entry.includes(' delete '))
-        const snapshotsBefore = gate.delivered.filter((frame) => frame === 'snapshot').length
-        await server.restart()
-        await waitFor(() => gate.delivered.filter((frame) => frame === 'snapshot').length > snapshotsBefore, 'the snapshot after the restart')
+        const before = gate.frames.length
+        // The server resumes a session across a restart on the same database (the session is a fingerprint of the
+        // database, the schema, the user and the role), and a resumed subscription gets a delta. A new role is a new session.
+        await server.restart({ roles: { alice: 'admin' } })
+        await gate.untilDelivered(() => answers(before).length === 3)
+        expect(gate.frames.slice(before).find((frame) => frame.t === 'ready')).toMatchObject({ resumed: false })
+        const fresh = answers(before)
+        expect(fresh.map((frame) => frame.t)).toEqual(['snapshot', 'snapshot', 'snapshot'])
+        expect(fresh[0]).toMatchObject({ expanded: [{ path: 'author' }, { path: 'comments_via_note' }] })
         await writer.connection.write([{ op: 'update', collection: NOTES, id: testId('n1'), set: { title: 'one again' } }])
-        await waitFor(() => query.get(testId('n1'))?.title === 'one again', 'the write after the restart')
+        await untilChanged([query], () => query.get(testId('n1'))?.title === 'one again')
         expect(removed()).toEqual([])
         expect(ids(query)).toEqual([testId('n1'), testId('n2')])
         expect(ids(alice.authors)).toEqual([testId('ann'), testId('bo')])
