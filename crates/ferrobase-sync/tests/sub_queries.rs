@@ -249,3 +249,31 @@ async fn a_binary_frame_during_a_permit_wait_is_refused_in_its_order() {
     // before the write's commit was made), then the write's commit.
     assert_eq!(kinds, ["snapshot", "writeResult", "error invalid_message", "change", "commit"]);
 }
+
+/// Fact for Part B (spec section 17 item 7): a frame that arrives while the pending query slot is busy waits
+/// in the connection's queue of frames, in its arrival order, whatever its type. A second `sub` behind a
+/// waiting `sub` takes the slot only after the first answer, and a frame behind the second `sub` (here a
+/// `keys`, which protocol 3 does not know) is handled only after the second answer. So a `keys` that the
+/// client sends after its `sub` is never handled before that `sub`, with no change of the client's order.
+#[tokio::test]
+async fn keys_item7_a_frame_behind_a_waiting_sub_is_queued_and_handled_after_that_sub_in_arrival_order() {
+    let config = HubConfig { limits: Limits { sub_queries: 1, ..Limits::default() }, ..HubConfig::default() };
+    let server = start_with_config(NOTES_SCHEMA, no_hooks(), config).await;
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    let permits = server.hub.hold_sub_permits().await;
+    client.send(json!({"t": "sub", "id": "b", "collection": "notes/notes", "where": null})).await;
+    until("the sub waits", || server.hub.sub_queries().waiting == 1).await;
+    client.send(json!({"t": "sub", "id": "c", "collection": "notes/notes", "where": null})).await;
+    client.send(json!({"t": "keys", "sub": "c", "n": 1, "add": [test_id("n1")]})).await;
+    client.send(json!({"t": "ping"})).await;
+    assert_eq!(client.next_within(Duration::from_secs(2)).await, Some(json!({"t": "pong"})), "the ping is answered at once");
+    // Only the first `sub` reached the permit: the second waits in the queue of frames, not for the permit.
+    assert_eq!(server.hub.sub_queries().waiting, 1);
+    drop(permits);
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        let frame = client.next().await;
+        seen.push(format!("{} {}", frame["t"].as_str().unwrap(), frame["sub"].as_str().or(frame["code"].as_str()).unwrap_or_default()));
+    }
+    assert_eq!(seen, ["snapshot b", "snapshot c", "error invalid_message"]);
+}
