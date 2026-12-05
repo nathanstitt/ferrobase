@@ -61,6 +61,11 @@ export interface FilingRun {
      * subset calls `Filing.recovered` with itself at its next answer, at its error, or at its end.
      */
     restart(error: FerrobaseError, wait: (owner: object) => void): void
+    /**
+     * After a `ready`: `wait` gets each live subset of the run (the connection sent it again). The subset calls
+     * `Filing.recovered` with itself at its next answer (a snapshot or a delta), at its error, or at its end.
+     */
+    awaitAnswers(wait: (owner: object) => void): void
     /** The filer and the held rows of each subset of the run (also a failed one): the recovery files them again. */
     holders(): { filer: Filer; rows: Row[] }[]
     /**
@@ -250,16 +255,17 @@ export class Filing {
         this.recovery = new Recovery({
             runs: () => this.runs,
             ask: (error, owner, wait) => this.ask(error, owner, wait),
+            awaitAnswers: (wait) => this.awaitAnswers(wait),
             rederive: () => this.rederive(),
             report: (error) => this.report(error),
         })
-        // A key set that the server ended subscribes again at the next `ready`. A `ready` also ends the degraded
-        // state: the passes of the new socket start clean.
+        // A key set that the server ended subscribes again at the next `ready`. A degraded filing then waits for the
+        // answers of the `ready` and finishes again (recovery.ts).
         connection.onReady?.(() => {
-            this.recovery.clean()
             for (const set of [...this.sets.values()]) {
                 this.retry(set)
             }
+            this.recovery.ready()
         })
         // No answer comes after a close: every owner that a recovery waits for is settled.
         connection.onClose?.(() => this.recovery.close())
@@ -301,7 +307,6 @@ export class Filing {
     /** Adds a sync run; the result removes it, and settles every owner of the run that a recovery waits for. */
     attach(run: FilingRun): () => void {
         this.runs.add(run)
-        this.recovery.clean()
         return () => {
             this.runs.delete(run)
             this.recovery.leave(run)
@@ -335,8 +340,10 @@ export class Filing {
             this.current = null
             const detail = cause instanceof Error ? cause.message : String(cause)
             const error = new FerrobaseError('handler_failed', `A frame could not be applied, so the collections sync again: ${detail}`)
-            // A pass of the end of a recovery: the recovery handles the throw, and no new recovery starts from it.
+            // A pass of the end of a recovery: the recovery handles the throw, and no new recovery starts from it. The
+            // throw is recorded too, in case the caller of the pass (a store write of a sweep) catches it.
             if (this.recovery.finishing) {
+                this.recovery.thrown(error)
                 throw cause
             }
             this.recovery.start(error, owner)
@@ -950,7 +957,8 @@ export class Filing {
                 waiter.resolve(receipt)
             }
         }
-        if (set.recoveryError !== null && [...set.counted].every((value) => set.ledger.isLive(value) || set.refused.has(value))) {
+        // Every counted value has its answer: a recovery (or the wait after a `ready`) no longer waits for the set.
+        if ([...set.counted].every((value) => set.ledger.isLive(value) || set.refused.has(value))) {
             set.recoveryError = null
             this.recovered(set)
         }
@@ -972,6 +980,19 @@ export class Filing {
             }
             this.resend(set)
             this.reconcile(set)
+        }
+    }
+
+    // The wait after a `ready` of a degraded filing (recovery.ts): each live subset, and each key set with a counted
+    // value that has no answer yet. The connection sent them again before this runs.
+    private awaitAnswers(wait: (owner: object, run: FilingRun | null) => void) {
+        for (const run of [...this.runs]) {
+            run.awaitAnswers((owner) => wait(owner, run))
+        }
+        for (const set of [...this.sets.values()]) {
+            if (!set.disposed && set.failure === null && [...set.counted].some((value) => !set.ledger.isLive(value) && !set.refused.has(value))) {
+                wait(set, null)
+            }
         }
     }
 

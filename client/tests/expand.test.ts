@@ -1232,6 +1232,52 @@ describe('expand on a fake socket', () => {
             }
         })
 
+        it('a degraded filing stays degraded at a new sync run of one collection; at the next ready it finishes once the answers of that ready are in: the counts that the failed end left too high are corrected, and the rows that nothing needs leave', async () => {
+            const s = setup()
+            const { query, authorsSub } = await authorsLive(s)
+            const original = SubsetRows.prototype.release
+            const release = vi.spyOn(SubsetRows.prototype, 'release').mockImplementation(function (this: SubsetRows, owner: string) {
+                if (!owner.startsWith('k:')) {
+                    throw new Error('the store refuses every release of a subset')
+                }
+                return original.call(this, owner)
+            })
+            const from = s.socket().sent.length
+            await query.cleanup().catch(() => undefined)
+            await s.reports(1)
+            const asked = await nextKeys(s, authorsSub?.id, from)
+            s.socket().receive({ t: 'keyed', sub: authorsSub?.id, n: asked.n, seq: 5, values: asked.add, rows: [author(testId('a1')), author(testId('a2'))], full: true })
+            await s.reports(2)
+            await registryOf(s.connection).filing.idle()
+            release.mockRestore()
+            expect(registryOf(s.connection).filing.state).toBe('degraded')
+            // A new sync run of the comments: the degraded state of the other collections stays.
+            const comments = await liveOf(s, createLiveQueryCollection((q) => q.from({ comment: s.comments })), (frame) => ({ t: 'snapshot', sub: frame.id, seq: 5, rows: [] }))
+            expect(registryOf(s.connection).filing.state).toBe('degraded')
+            // The authors' counts are too high (the release of n1 and n2 threw): a1 and a2 stay live with no note.
+            expect(Object.keys(stored(s.authors))).toEqual([testId('a1'), testId('a2')])
+            vi.useFakeTimers()
+            s.socket().fireClose()
+            vi.advanceTimersByTime(250)
+            vi.useRealTimers()
+            s.socket(1).fireOpen()
+            s.socket(1).receive(ready(6, 'a'.repeat(32), true))
+            await tick()
+            // The subscriptions of the ready wait for their answers: so does the filing.
+            expect(registryOf(s.connection).filing.state).toBe('asking')
+            const keyed = keySubs(s, AUTHORS)
+            const commentsAgain = s.subs().find((frame) => frame.collection === COMMENTS && frame.keys === undefined) as SubFrame
+            s.socket(1).receive({ t: 'delta', sub: keyed[0]?.id, since: 5, seq: 6, rows: [], deletes: [] })
+            s.socket(1).receive({ t: 'delta', sub: commentsAgain.id, since: 5, seq: 6, rows: [], deletes: [] })
+            await registryOf(s.connection).filing.idle()
+            expect(registryOf(s.connection).filing.state).toBe('idle')
+            // The end ran again: the rows of the ended subset leave, the authors' counts go to 0, and the key set ends.
+            await s.socket(1).sentFrame((frame) => frame.t === 'unsub' && frame.id === keyed[0]?.id)
+            expect(stored(s.notes)).toEqual({})
+            expect(stored(s.authors)).toEqual({})
+            await comments.query.cleanup()
+        })
+
         it('the rows of a key set under a value that is no longer counted (a release that threw before they moved) file no needs after the recovery', async () => {
             const s = setup()
             const view = s.notes.fetchRelations('comments_via_note', 'comments_via_note.author')

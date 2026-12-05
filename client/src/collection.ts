@@ -1092,10 +1092,9 @@ export function adapterConfig<C extends CollectionHandle>(
                                 subset.end = until ?? 'open'
                             }
                             subset.established = true
-                            if (subset.recovering !== null) {
-                                subset.recovering = null
-                                filing.recovered(subset)
-                            }
+                            // An answer: a recovery, or the wait after a `ready` (recovery.ts), no longer waits for it.
+                            subset.recovering = null
+                            filing.recovered(subset)
                             resolveReady(receipt)
                         },
                         // After a reconnect from the last number of the subscription: one commit with the
@@ -1109,6 +1108,7 @@ export function adapterConfig<C extends CollectionHandle>(
                                 seq,
                                 () => held.applyDelta(owner, rows, deletes)
                             )
+                            filing.recovered(subset)
                         },
                         onInsert: (row, expanded, seq) => {
                             frame([row], [], expanded, seq, () => held.applyInsert(owner, row))
@@ -1166,6 +1166,13 @@ export function adapterConfig<C extends CollectionHandle>(
                             wait(subset)
                             subset.unsubscribe()
                             subset.unsubscribe = connection.subscribe(address, subset.query, subset.handlers)
+                        }
+                    },
+                    awaitAnswers(wait) {
+                        for (const subset of [...subsets.values()]) {
+                            if (subset.failure === null && !subset.ended) {
+                                wait(subset)
+                            }
                         }
                     },
                     holders() {
