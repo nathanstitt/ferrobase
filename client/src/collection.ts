@@ -935,7 +935,7 @@ export function adapterConfig<C extends CollectionHandle>(
                     filing.whenIdle(sweepNow)
                 }
                 function sweepNow() {
-                    if (!running || kept.length === 0 || pending.size > 0 || filing.active || filing.holdsSweeps) {
+                    if (!running || kept.length === 0 || pending.size > 0 || filing.holdsSweeps) {
                         return
                     }
                     const waiting: string[] = []

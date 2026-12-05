@@ -6,6 +6,7 @@
 import { createLiveQueryCollection, eq } from '@tanstack/db'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { type Connection, connect, createFerrobaseCollection, type FerrobaseError, type Row } from '../src/index.ts'
+import { Recovery } from '../src/recovery.ts'
 import { registryOf } from '../src/registry.ts'
 import { type CollectionWrite, SubsetRows } from '../src/subset-rows.ts'
 import { type FakeSocket, fakeSockets, ready } from './fake-socket.ts'
@@ -127,11 +128,13 @@ describe('a load or an unload inside a store write, on a fake socket', () => {
         }
     })
 
-    function setup() {
+    // `wrap` gives the collections a wrapper of the connection.
+    function setup(wrap: (connection: Connection) => Connection = (connection) => connection) {
         const fakes = fakeSockets()
         const reported: FerrobaseError[] = []
-        const connection = connect({ url: 'ws://fake/ws', userId: testId('alice'), webSocketFactory: fakes.factory, onProtocolError: (error) => reported.push(error), random: () => 0.5 })
-        connections.push(connection)
+        const real = connect({ url: 'ws://fake/ws', userId: testId('alice'), webSocketFactory: fakes.factory, onProtocolError: (error) => reported.push(error), random: () => 0.5 })
+        connections.push(real)
+        const connection = wrap(real)
         const socket = (): FakeSocket => {
             const found = fakes.sockets.at(-1)
             if (!found) throw new Error('no socket')
@@ -150,6 +153,18 @@ describe('a load or an unload inside a store write, on a fake socket', () => {
         /** The next `sub` frame that `match` takes, from index `from` of the frames sent. */
         const nextSub = async (match: (frame: SubFrame) => boolean, from = 0) =>
             (await socket().sentFrame((frame) => frame.t === 'sub' && match(frame as unknown as SubFrame), from)) as unknown as SubFrame
+        /** The frames that the client sent on the last socket, from index `from`, in short (no `hello`, no `ping`). */
+        const wire = (from = 0) =>
+            socket()
+                .sent.slice(from)
+                .map((text) => JSON.parse(text) as Record<string, unknown>)
+                .filter((frame) => frame.t !== 'hello' && frame.t !== 'ping')
+                .map((frame) => {
+                    const values = (list: unknown) => (Array.isArray(list) ? list.map((value) => nameOf(String(value))).join(',') : '')
+                    if (frame.t === 'sub') return `sub ${String(frame.id)} ${String(frame.collection)}${frame.keys === undefined ? '' : ` keys ${values((frame.keys as { values: unknown }).values)}`}`
+                    if (frame.t === 'keys') return `keys ${String(frame.sub)}${frame.add === undefined ? '' : ` +${values(frame.add)}`}${frame.remove === undefined ? '' : ` -${values(frame.remove)}`}`
+                    return `${String(frame.t)} ${String(frame.id ?? frame.sub ?? '')}`
+                })
         /** Where a callback runs: in the store write of a holder change, in a pass of the filing. */
         const where = () => ({ inChange: changeDepth > 0, inPass: filing.active })
         /** The internal records of the filing (no problem, nothing left), and its state. */
@@ -166,7 +181,7 @@ describe('a load or an unload inside a store write, on a fake socket', () => {
             socket().fireOpen()
             socket().receive(ready(seq, 'a'.repeat(32), true))
         }
-        return { connection, socket, authors, notes, comments, filing, holders, subs, unsubs, nextSub, where, reported, records, reconnect }
+        return { connection, socket, authors, notes, comments, filing, holders, subs, unsubs, nextSub, where, reported, records, reconnect, wire }
     }
 
     const EMPTY = { problems: [], leftovers: { sets: 0, total: 0, loads: 0, valueOf: 0, rowsOf: 0, waiters: 0, skipped: 0, refused: 0, filedAt: 0, ledger: 0, waiting: 0 }, state: 'idle' }
@@ -189,7 +204,7 @@ describe('a load or an unload inside a store write, on a fake socket', () => {
         expect(await watch.ran).toEqual({ inChange: true, inPass: true })
         await turn()
         noErrors(s)
-        expect(s.unsubs()).toEqual([sub.id])
+        expect(s.wire()).toEqual([`sub ${sub.id} ${NOTES}`, `unsub ${sub.id}`])
         expect(names(s.notes)).toEqual([])
         expect(s.subs().length).toBe(1)
         expect(s.records()).toEqual(EMPTY)
@@ -211,7 +226,7 @@ describe('a load or an unload inside a store write, on a fake socket', () => {
         await s.filing.idle()
         await turn()
         expect({ reported: s.reported.map((error) => error.code), uncaught }).toEqual({ reported: ['handler_failed'], uncaught: [] })
-        expect(s.unsubs()).toEqual([sub.id])
+        expect(s.wire()).toEqual([`sub ${sub.id} ${NOTES}`, `unsub ${sub.id}`])
         expect(names(s.notes)).toEqual([])
         expect(s.records()).toEqual(EMPTY)
     })
@@ -262,7 +277,7 @@ describe('a load or an unload inside a store write, on a fake socket', () => {
         expect(await watch.ran).toEqual({ inChange: true, inPass: true })
         await turn()
         noErrors(s)
-        expect(s.unsubs()).toEqual(expect.arrayContaining([sub.id, keyed.id]))
+        expect(s.wire()).toEqual([`sub ${sub.id} ${NOTES}`, `sub ${keyed.id} ${AUTHORS} keys a1`, `unsub ${sub.id}`, `unsub ${keyed.id}`])
         expect({ notes: names(s.notes), authors: names(s.authors), holders: [...s.holders(NOTES), ...s.holders(AUTHORS)] }).toEqual({ notes: [], authors: [], holders: [] })
         expect(s.records()).toEqual(EMPTY)
     })
@@ -278,7 +293,8 @@ describe('a load or an unload inside a store write, on a fake socket', () => {
         expect(await watch.ran).toEqual({ inChange: true, inPass: true })
         await turn()
         noErrors(s)
-        expect(s.unsubs()).toContain(again.id)
+        const keyedAgain = s.subs().find((frame) => frame.collection === AUTHORS)?.id
+        expect(s.wire()).toEqual([`sub ${again.id} ${NOTES}`, `sub ${keyedAgain} ${AUTHORS} keys a1`, `unsub ${again.id}`, `unsub ${keyedAgain}`])
         expect({ notes: names(s.notes), authors: names(s.authors), holders: [...s.holders(NOTES), ...s.holders(AUTHORS)] }).toEqual({ notes: [], authors: [], holders: [] })
         expect(s.records()).toEqual(EMPTY)
     })
@@ -312,7 +328,7 @@ describe('a load or an unload inside a store write, on a fake socket', () => {
         expect(await watch.ran).toEqual({ inChange: true, inPass: true })
         await turn()
         noErrors(s)
-        expect(s.unsubs()).toEqual(expect.arrayContaining([sub.id, keyed.id]))
+        expect(s.wire()).toEqual([`sub ${sub.id} ${NOTES}`, `sub ${keyed.id} ${COMMENTS} keys n1`, `keys ${keyed.id} +n2`, `unsub ${sub.id}`, `unsub ${keyed.id}`])
         expect({ notes: names(s.notes), comments: names(s.comments), authors: names(s.authors) }).toEqual({ notes: [], comments: [], authors: [] })
         expect([...s.holders(NOTES), ...s.holders(COMMENTS), ...s.holders(AUTHORS)]).toEqual([])
         expect(s.records()).toEqual(EMPTY)
@@ -374,6 +390,74 @@ describe('a load or an unload inside a store write, on a fake socket', () => {
         expect(s.records()).toEqual(EMPTY)
     })
 
+    it("a release whose throw leaves its own guard, in the write of a ghost sweep that a frame's settle asks for, is not blamed on the frame's owner", async () => {
+        // The end function of the plain subscription of the authors titled "zzz" throws once.
+        let throwAtEnd = false
+        const s = setup((real) => ({
+            ...real,
+            subscribe(collection, query, handlers) {
+                const end = real.subscribe(collection, query, handlers)
+                if (collection !== AUTHORS || query.where === null) {
+                    return end
+                }
+                return () => {
+                    if (throwAtEnd) {
+                        throwAtEnd = false
+                        throw new Error('the end of the subscription throws once')
+                    }
+                    end()
+                }
+            },
+        }))
+        const owners: unknown[] = []
+        const start = Recovery.prototype.start
+        vi.spyOn(Recovery.prototype, 'start').mockImplementation(function (this: Recovery, error, owner) {
+            owners.push(owner)
+            start.call(this, error, owner)
+        })
+        // The notes with their authors: the key set of the authors holds a1 and a2.
+        const from = s.socket().sent.length
+        const query = s.notes.fetchRelations('author').subscribeChanges(() => {}, { includeInitialState: true })
+        const sub = await s.nextSub((frame) => frame.collection === NOTES, from)
+        s.socket().receive({ t: 'snapshot', sub: sub.id, rows: [note('n1', 'a1'), note('n2', 'a2')], seq: 3, expanded: [{ path: 'author', collection: AUTHORS, rows: [author('a1'), author('a2')] }] })
+        const keyed = await s.nextSub((frame) => frame.collection === AUTHORS && frame.keys !== undefined, from)
+        s.socket().receive({ t: 'delta', sub: keyed.id, since: 3, seq: 3, rows: [], deletes: [] })
+        s.socket().receive({ t: 'commit', seq: 3 })
+        // A plain subscription of the authors titled "zzz", with no row, and an observer that ends it at the delete of a2.
+        const zzz = s.authors.subscribeChanges(() => {}, { includeInitialState: true, where: (row) => eq(row.name, 'zzz') })
+        const plain = await s.nextSub((frame) => frame.collection === AUTHORS && frame.keys === undefined, from)
+        s.socket().receive({ t: 'snapshot', sub: plain.id, rows: [], seq: 3 })
+        await turn()
+        const watch = onChange(
+            s.authors,
+            has('delete', 'a2'),
+            () => {
+                throwAtEnd = true
+                zzz.unsubscribe()
+            },
+            false
+        )
+        // A new sync run of the authors keeps a1 and a2: they wait for the key set's answer.
+        const again = s.socket().sent.length
+        const reloaded = s.authors.reload()
+        const plainAgain = await s.nextSub((frame) => frame.collection === AUTHORS && frame.keys === undefined, again)
+        s.socket().receive({ t: 'snapshot', sub: plainAgain.id, rows: [], seq: 4 })
+        await reloaded
+        const keys = await s.socket().sentFrame((frame) => frame.t === 'keys' && frame.sub === keyed.id, again)
+        // The loads of the new run have settled: the next sweep is the one of the answer's settle.
+        await turn()
+        expect(s.filing.state).toBe('idle')
+        // The answer has a1 only: in the settle of its pass the sweep deletes a2, and in that write the observer ends "zzz".
+        s.socket().receive({ t: 'keyed', sub: keyed.id, n: keys.n, seq: 5, values: [testId('a1'), testId('a2')], rows: [author('a1')], full: true })
+        s.socket().receive({ t: 'commit', seq: 5 })
+        await watch.ran
+        await turn()
+        expect({ owners, uncaught }).toEqual({ owners: [undefined], uncaught: [] })
+        expect(names(s.authors)).toEqual(['a1'])
+        query.unsubscribe()
+        watch.subscription.unsubscribe()
+    })
+
     it('a subscription that ends inside its own change callback during the write of a live change: no handler_failed, no recovery, its rows leave, its unsub goes out', async () => {
         const s = setup()
         const from = s.socket().sent.length
@@ -417,7 +501,7 @@ describe('a load or an unload inside a store write, on a fake socket', () => {
         expect(await watch.ran).toEqual({ inChange: true, inPass: true })
         await turn()
         noErrors(s)
-        expect(s.unsubs()).toEqual([plain.id])
+        expect(s.wire()).toEqual([`sub ${plain.id} ${AUTHORS}`, `sub ${root.id} ${NOTES}`, `sub ${keyed.id} ${AUTHORS} keys a1`, `unsub ${plain.id}`])
         expect(names(s.authors)).toEqual(['a1'])
         expect(s.records().problems).toEqual([])
         expect(s.records().state).toBe('idle')
@@ -469,7 +553,7 @@ describe('a load or an unload inside a store write, on a fake socket', () => {
         expect(await watch.ran).toEqual({ inChange: false, inPass: true })
         await turn()
         noErrors(s)
-        expect(s.unsubs()).toContain(everySub?.id)
+        expect(s.wire()).toEqual([`sub ${first.id} ${NOTES}`, `sub ${everyFirst.id} ${NOTES}`, `unsub ${first.id}`, `unsub ${everyFirst.id}`, `sub ${resent[0]?.id} ${NOTES}`, `sub ${resent[1]?.id} ${NOTES}`, `unsub ${everySub?.id}`])
         expect(names(s.notes)).toEqual(['n1'])
         expect(s.records().state).toBe('idle')
         held.unsubscribe()
@@ -589,7 +673,7 @@ describe('a load or an unload inside a store write, on a fake socket', () => {
         noErrors(s)
         const other = s.subs().find((frame) => frame.id !== sub.id)
         expect(other?.collection).toBe(NOTES)
-        expect(s.unsubs()).toEqual([other?.id])
+        expect(s.wire()).toEqual([`sub ${sub.id} ${NOTES}`, `sub ${other?.id} ${NOTES}`, `unsub ${other?.id}`])
         expect(s.socket().frames().findIndex((frame) => frame.t === 'unsub')).toBeGreaterThan(s.socket().frames().findIndex((frame) => frame.id === other?.id))
         expect(names(s.notes)).toEqual(['n1'])
         watch.subscription.unsubscribe()
@@ -639,7 +723,7 @@ describe('a load or an unload inside a store write, on a fake socket', () => {
         await turn()
         expect({ reported: s.reported.map((error) => error.code), uncaught }).toEqual({ reported: ['handler_failed'], uncaught: [] })
         expect(s.records().state).toBe('idle')
-        expect(s.unsubs()).toContain(asked.id)
+        expect(s.wire()).toEqual([`sub ${first.id} ${NOTES}`, `sub ${otherSub.id} ${NOTES}`, `unsub ${first.id}`, `unsub ${otherSub.id}`, `sub ${asked.id} ${NOTES}`, `unsub ${asked.id}`])
         expect(names(s.notes)).toEqual([])
         watch.subscription.unsubscribe()
         await turn()

@@ -250,13 +250,17 @@ export class Filing {
     private readonly runs = new Set<FilingRun>()
     private current: Pass | null = null
     private readonly recovery: Recovery
-    // RULE: a release that TanStack DB asks for runs neither inside a store write of this client nor inside a pass.
-    // TanStack DB runs the app's change callbacks inside a store write, and a callback can end a subscription: TanStack
-    // DB then calls `unloadSubset` at once, inside the write (whose holder change is still open), and often inside the
-    // pass of a frame (whose later steps would file the ended subset's rows again, or blame the frame's owner for a
-    // throw of the release). Each store write runs in `write`, each pass in `pass`; work that `whenIdle` gets while
-    // either is open waits in `deferred` and runs, in order, right after the outermost of them ends, in the same tick.
+    // RULE: a release that TanStack DB asks for, and a ghost sweep, run neither inside a store write of this client nor
+    // inside a pass (also not in its settle). TanStack DB runs the app's change callbacks inside a store write, and a
+    // callback can end a subscription: TanStack DB then calls `unloadSubset` at once, inside the write (whose holder
+    // change is still open), and often inside the pass of a frame (whose later steps would file the ended subset's rows
+    // again, or blame the frame's owner for a throw of the release). Each store write runs in `write`, each pass in
+    // `pass`; work that `whenIdle` gets while either is open, or while the waiting work runs, waits in `deferred` and
+    // runs, in order, right after the outermost of them ends, in the same tick. A throw of that work is guarded as the
+    // throw of a pass with no owner.
     private writeDepth = 0
+    // True while the settle of the outermost pass runs (its key sends and the sweeps that it asks for).
+    private settling = false
     private draining = false
     private readonly deferred: (() => void)[] = []
 
@@ -313,19 +317,28 @@ export class Filing {
         })
     }
 
-    /** Runs `work` now, or, while a store write or a pass runs, right after the outermost of them ends (see the RULE). */
+    /**
+     * Runs `work` now, or, while a store write or a pass runs, right after the outermost of them ends (see the RULE).
+     * Work that waits already is not added twice (a sweep that many passes ask for runs once).
+     */
     whenIdle(work: () => void): void {
-        if (this.writeDepth > 0 || this.current !== null) {
-            this.deferred.push(work)
+        if (!this.idleNow() || this.draining) {
+            if (!this.deferred.includes(work)) {
+                this.deferred.push(work)
+            }
         } else {
             work()
         }
     }
 
+    private idleNow(): boolean {
+        return this.writeDepth === 0 && this.current === null && !this.settling
+    }
+
     // Runs `run`; when it leaves no store write and no pass open, the work that waits runs, in order, also when `run`
-    // threw. The work runs with nothing open, so a release opens its own pass, whose guard recovers from its throw. A
-    // throw that comes out of the work anyway goes to the caller, as a throw of `run` does; when `run` threw too, its
-    // error is thrown, and the recovery that it starts also covers the work.
+    // threw. A throw of the work is guarded as the throw of a pass with no owner (`recover`); during the end of a
+    // recovery it goes to the caller, as a throw of `run` does. When `run` threw too, its error is thrown, and the
+    // recovery that it starts also covers the work.
     private afterOutermost<T>(run: () => T): T {
         let outcome: { value: T } | { error: unknown }
         try {
@@ -333,7 +346,7 @@ export class Filing {
         } catch (error) {
             outcome = { error }
         }
-        const failure = this.writeDepth === 0 && this.current === null ? this.drain() : null
+        const failure = this.idleNow() ? this.drain() : null
         if ('error' in outcome) {
             throw outcome.error
         }
@@ -355,8 +368,12 @@ export class Filing {
             for (let work = this.deferred.shift(); work !== undefined; work = this.deferred.shift()) {
                 try {
                     work()
-                } catch (error) {
-                    failure ??= { error }
+                } catch (cause) {
+                    try {
+                        this.recover(cause, undefined)
+                    } catch (error) {
+                        failure ??= { error }
+                    }
                 }
             }
         } finally {
@@ -513,29 +530,40 @@ export class Filing {
         try {
             result = body()
             this.runReleases(pass)
-            // The key sends and the ghost sweeps are part of the pass: a throw in them (a store that refuses the
-            // sweep's delete) starts a recovery as a throw in the body does. They run with no open pass, so that a
-            // load or a release that a store write calls opens its own pass.
+            // The key sends are part of the pass: a throw in them starts a recovery as a throw in the body does. The
+            // sweeps that the settle asks for wait until it ends (see the RULE), so a throw of a sweep is not blamed
+            // on the owner of this pass.
             this.current = null
-            this.settle(pass)
+            this.settling = true
+            try {
+                this.settle(pass)
+            } finally {
+                this.settling = false
+            }
         } catch (cause) {
             this.current = null
-            const detail = cause instanceof Error ? cause.message : String(cause)
-            const error = new FerrobaseError('handler_failed', `A frame could not be applied, so the collections sync again: ${detail}`)
-            // A pass of the end of a recovery: the recovery handles the throw, and no new recovery starts from it. The
-            // throw is recorded too, in case the caller of the pass (a store write of a sweep) catches it.
-            if (this.recovery.finishing) {
-                this.recovery.thrown(error)
-                throw cause
-            }
-            this.recovery.start(error, owner)
-            if (owner !== undefined) {
-                throw cause
-            }
-            this.report(error)
+            this.recover(cause, owner)
             return undefined
         }
         return result
+    }
+
+    // The guard of a pass that threw: the filing recovers. With an owner (a frame), the throw goes on to the caller;
+    // with none, it is reported here. A throw in the end of a recovery goes to the recovery, and no new one starts.
+    private recover(cause: unknown, owner: PassOwner | undefined): void {
+        const detail = cause instanceof Error ? cause.message : String(cause)
+        const error = new FerrobaseError('handler_failed', `A frame could not be applied, so the collections sync again: ${detail}`)
+        // A pass of the end of a recovery: the recovery handles the throw, and no new recovery starts from it. The
+        // throw is recorded too, in case the caller of the pass (a store write of a sweep) catches it.
+        if (this.recovery.finishing) {
+            this.recovery.thrown(error)
+            throw cause
+        }
+        this.recovery.start(error, owner)
+        if (owner !== undefined) {
+            throw cause
+        }
+        this.report(error)
     }
 
     // Reports an error with no owner to show it: through the connection, else through the host (React Native has no
