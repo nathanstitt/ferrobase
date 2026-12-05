@@ -27,7 +27,8 @@
 //!
 //! No code of `node_modules` runs on the host: Rolldown bundles uniwind's build code (it parses, never
 //! runs it), and QuickJS runs it with a time limit, the 64 MiB memory limit, no clock and no random
-//! source. `Uniwind::web_css` lists the functions that it gets.
+//! source. [`UniwindRun`] is one such run, for the web or for native; `UniwindRun::start` lists the
+//! functions that the code gets.
 use std::{
     borrow::Cow,
     cell::RefCell,
@@ -51,10 +52,11 @@ use rolldown::plugin::{
 use rquickjs::{Function, Promise};
 
 use crate::{
-    error::BuildError,
+    error::{BuildError, io},
+    native::Platform,
     quickjs::Sandbox,
     sources::{Refusal, check_build_read, display, normalize},
-    tailwind::{self, TAILWIND_VERSION, check_version},
+    tailwind::{self, ScanSources, TAILWIND_VERSION, TailwindSettings, check_version},
 };
 
 /// The uniwind version that this adapter was checked against (`tests/tailwind.rs`).
@@ -66,9 +68,16 @@ const SCRIPT_LIMIT: Duration = Duration::from_secs(30);
 /// The largest total size of the files that build code writes to memory: 16 MiB.
 const MAX_WRITTEN_BYTES: usize = 16 * 1024 * 1024;
 
-/// The modules that uniwind's build code imports and that the bundle gets from these shims.
+/// The name of the entry module of a run's bundle; its code is the run's entry script.
+const ENTRY: &str = "virtual:uniwind-entry";
+
+/// The entry script of the web run: the artifact step, then uniwind's CSS visitor (`__uniwindVisit`).
+const WEB_ENTRY: &str = include_str!("uniwind/entry.js");
+
+/// The modules that uniwind's build code and the entry scripts import and that the bundle gets from these
+/// shims. `virtual:uniwind-artifact` is the artifact step that every entry script imports.
 const SHIMS: &[(&str, &str)] = &[
-    ("virtual:uniwind-web", include_str!("uniwind/entry.js")),
+    ("virtual:uniwind-artifact", include_str!("uniwind/artifact.js")),
     ("fs", include_str!("uniwind/fs.js")),
     ("path", include_str!("uniwind/path.js")),
     ("crypto", include_str!("uniwind/crypto.js")),
@@ -171,16 +180,49 @@ impl Uniwind {
         Some(format!("\n;Uniwind.__reinit(() => ({{}}), [{}])", themes.join(", ")))
     }
 
-    /// The web CSS of the CSS entry `entry` (a canonical file of the app) and uniwind's console lines.
+    /// The Tailwind version of uniwind's native path: the exact `dependencies.tailwindcss` of uniwind's own
+    /// `@tailwindcss/node` (in uniwind's `node_modules`, else beside uniwind), which uniwind's Metro transformer
+    /// compiles with. It can differ from the app's `tailwindcss`, which the web build uses.
     ///
-    /// The host functions that uniwind's build code gets in QuickJS, each a Rust function:
-    /// `__readFile` (a file written in this run, else a read under `crate::sources::check_build_read`:
-    /// the app, not its hidden files, and its `node_modules` packages; a refused read is a build error),
-    /// `__writeFile`, `__renameFile` and `__removeFile` (in memory only, at most 16 MiB in all),
-    /// `__parseCss` (the Lightning CSS crate's AST as JSON), `__tailwindDependencies` (the stylesheets
-    /// that Tailwind's compile of a CSS text loads) and `__log` (console lines, which become warnings).
-    /// `process.cwd()` is the app directory, `process.pid` is 1, `crypto.randomBytes` gives zeros (uniwind
-    /// names a temporary file with them, in memory). There is no network, no clock and no random source.
+    /// # Errors
+    ///
+    /// `BuildError::PackageMissing` when uniwind has no `@tailwindcss/node`, `BuildError::UnsupportedVersion`
+    /// when it depends on a range, or on a version that the Tailwind compiler cannot compile as.
+    pub(crate) fn tailwind_version_for_native(&self) -> Result<tailwind::Version, BuildError> {
+        const NODE: &str = "@tailwindcss/node";
+        let manifest = [Some(self.package.join("node_modules").join(NODE)), self.package.parent().map(|dir| dir.join(NODE))]
+            .into_iter()
+            .flatten()
+            .map(|dir| dir.join("package.json"))
+            .find(|file| file.is_file())
+            .ok_or_else(|| BuildError::PackageMissing { package: NODE.to_string() })?;
+        let text = std::fs::read_to_string(&manifest).map_err(io("read", &manifest))?;
+        let dependency = serde_json::from_str::<serde_json::Value>(&text)
+            .ok()
+            .and_then(|json| json.pointer("/dependencies/tailwindcss").and_then(serde_json::Value::as_str).map(String::from))
+            .unwrap_or_default();
+        let (oldest, newest) = (tailwind::Version::OLDEST, tailwind::Version::NATIVE);
+        match tailwind::Version::parse(&dependency) {
+            Some(version) if (oldest..=newest).contains(&version) => Ok(version),
+            _ => Err(BuildError::UnsupportedVersion {
+                package: "tailwindcss".into(),
+                installed: format!("{dependency:?} (the dependency of uniwind's {NODE})"),
+                supported: format!("{oldest} to {newest}, an exact version,"),
+            }),
+        }
+    }
+
+    /// The Tailwind settings of uniwind's native path: [`Self::tailwind_version_for_native`] and uniwind's
+    /// scan sources ([`ScanSources::EntryDirectory`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::tailwind_version_for_native`].
+    pub(crate) fn native_tailwind_settings(&self) -> Result<TailwindSettings, BuildError> {
+        Ok(TailwindSettings { version: self.tailwind_version_for_native()?, sources: ScanSources::EntryDirectory })
+    }
+
+    /// The web CSS of the CSS entry `entry` (a canonical file of the app) and uniwind's console lines.
     ///
     /// # Errors
     ///
@@ -193,24 +235,9 @@ impl Uniwind {
         minify: bool,
         marks: &crate::css::UrlMarks,
     ) -> Result<UniwindCss, BuildError> {
-        let script = bundle(app, &self.package).await?;
-        let host = Host::new(app);
-        let sandbox = Sandbox::new(SCRIPT_LIMIT).map_err(|source| BuildError::BuildScript { step: "start", source })?;
-        let artifact = self.package.join("uniwind.css");
-        let entry_name = format!("./{}", display(app, entry));
-        let themes = serde_json::to_string(&self.extra_themes).unwrap_or_else(|_| "[]".into());
-        let run = sandbox.with(|ctx| {
-            host.install(ctx)?;
-            ctx.eval::<(), _>(script.as_str())?;
-            let make: Function = ctx.globals().get("__uniwindArtifact")?;
-            let promise: Promise = make.call((entry_name.clone(), themes.clone(), artifact.display().to_string()))?;
-            promise.finish::<()>()
-        });
-        host.check()?;
-        run.map_err(|source| BuildError::BuildScript { step: "uniwind's theme artifact", source })?;
-
-        let overlay = host.written.borrow().clone();
-        let compiled = tailwind::compile_entry(app, entry, &overlay, marks)?;
+        let run = UniwindRun::start(self, app, WEB_ENTRY, TailwindSettings::web()).await?;
+        run.artifact(entry, None)?;
+        let compiled = run.tailwind(entry, marks)?;
         let fail = |reason: String| BuildError::Tailwind { file: display(app, entry), reason };
         let optimized = tailwind::optimize(&compiled, minify).map_err(fail)?;
 
@@ -218,13 +245,7 @@ impl Uniwind {
         let mut stylesheet = StyleSheet::parse(&optimized, ParserOptions { filename: "global.css".into(), ..ParserOptions::default() })
             .map_err(|e| fail(e.to_string()))?;
         let ast = serde_json::to_string(&stylesheet).map_err(|e| fail(e.to_string()))?;
-        let visited: String = sandbox
-            .with(|ctx| {
-                let visit: Function = ctx.globals().get("__uniwindVisit")?;
-                visit.call((ast,))
-            })
-            .map_err(|source| BuildError::BuildScript { step: "uniwind's CSS visitor", source })?;
-        host.check()?;
+        let visited = run.call("uniwind's CSS visitor", "__uniwindVisit", ast)?;
         let visited: Vec<serde_json::Value> = serde_json::from_str(&visited).map_err(|e| fail(format!("the visitor's rules: {e}")))?;
         stylesheet.rules = rebuild(visited, &stylesheet.rules).map_err(fail)?;
         let targets = vite_targets();
@@ -232,8 +253,118 @@ impl Uniwind {
         let css = stylesheet.to_css(PrinterOptions { targets, ..PrinterOptions::default() }).map_err(|e| fail(e.to_string()))?.code;
         // Vite's `minifyCSS` adds a line end to a CSS chunk.
         let css = if minify { tailwind::transform(&css, ParserFlags::empty(), targets, true).map_err(fail)? + "\n" } else { css };
-        let warnings = host.log.borrow().iter().map(|line| format!("uniwind: {line}")).collect();
-        Ok(UniwindCss { css, warnings })
+        Ok(UniwindCss { css, warnings: run.warnings() })
+    }
+}
+
+/// One run of uniwind's build code in the QuickJS sandbox: the bundle of an entry script with uniwind's source
+/// and the shims, the host functions, and the files that the run wrote to memory. The web path and the native
+/// path each start one for a CSS entry.
+pub(crate) struct UniwindRun {
+    host: Host,
+    sandbox: Sandbox,
+    /// `node_modules/uniwind`, canonical.
+    package: PathBuf,
+    /// `extraThemes` of the app's options, in order.
+    extra_themes: Vec<String>,
+    /// How [`Self::tailwind`] compiles, and which version `__tailwindDependencies` compiles as.
+    settings: TailwindSettings,
+}
+
+impl UniwindRun {
+    /// Bundles `entry_script` (the code of the entry module: it imports `virtual:uniwind-artifact`, which
+    /// defines `__uniwindArtifact`, and defines the run's later functions) with uniwind's source, and loads it in
+    /// a new sandbox with the host functions. `settings` is how the run compiles Tailwind.
+    ///
+    /// The host functions that uniwind's build code gets in QuickJS, each a Rust function:
+    /// `__readFile` (a file written in this run, else a read under `crate::sources::check_build_read`:
+    /// the app, not its hidden files, and its `node_modules` packages; a refused read is a build error),
+    /// `__writeFile`, `__renameFile` and `__removeFile` (in memory only, at most 16 MiB in all),
+    /// `__parseCss` (the Lightning CSS crate's AST as JSON), `__tailwindDependencies` (the stylesheets
+    /// that Tailwind's compile of a CSS text loads) and `__log` (console lines, which become warnings).
+    /// `process.cwd()` is the app directory, `process.pid` is 1, `crypto.randomBytes` gives zeros (uniwind
+    /// names a temporary file with them, in memory). There is no network, no clock and no random source.
+    ///
+    /// # Errors
+    ///
+    /// The bundle fails (`BuildError::Uniwind`), or the sandbox or the script cannot start
+    /// (`BuildError::BuildScript`).
+    pub(crate) async fn start(
+        uniwind: &Uniwind,
+        app: &Path,
+        entry_script: &'static str,
+        settings: TailwindSettings,
+    ) -> Result<Self, BuildError> {
+        let script = bundle(app, &uniwind.package, entry_script).await?;
+        let host = Host::new(app, settings.version);
+        let sandbox = Sandbox::new(SCRIPT_LIMIT).map_err(|source| BuildError::BuildScript { step: "start", source })?;
+        let loaded = sandbox.with(|ctx| {
+            host.install(ctx)?;
+            ctx.eval::<(), _>(script.as_str())
+        });
+        host.check()?;
+        loaded.map_err(|source| BuildError::BuildScript { step: "loading uniwind's build code", source })?;
+        Ok(Self { host, sandbox, package: uniwind.package.clone(), extra_themes: uniwind.extra_themes.clone(), settings })
+    }
+
+    /// uniwind's `uniwind.css` artifact (the theme variants of the CSS entry `css_entry`, a canonical file of the
+    /// app), written to the run's memory: with the config of uniwind's Vite plugin when `platform` is `None`, else
+    /// with the config of its Metro transformer for `platform`.
+    ///
+    /// # Errors
+    ///
+    /// A read is refused or a host function failed (`BuildError::Uniwind`), the script fails
+    /// (`BuildError::BuildScript`), or uniwind's config has another platform than asked (`BuildError::Uniwind`).
+    pub(crate) fn artifact(&self, css_entry: &Path, platform: Option<Platform>) -> Result<(), BuildError> {
+        let artifact = self.package.join("uniwind.css");
+        let entry_name = format!("./{}", display(&self.host.app, css_entry));
+        let themes = serde_json::to_string(&self.extra_themes).unwrap_or_else(|_| "[]".into());
+        let made = self.sandbox.with(|ctx| {
+            let make: Function = ctx.globals().get("__uniwindArtifact")?;
+            let promise: Promise = make.call((entry_name, themes, artifact.display().to_string(), platform.map(Platform::as_str)))?;
+            promise.finish::<String>()
+        });
+        self.host.check()?;
+        let chosen = made.map_err(|source| BuildError::BuildScript { step: "uniwind's theme artifact", source })?;
+        let asked = platform.map_or("web", Platform::as_str);
+        if chosen != asked {
+            return Err(BuildError::Uniwind { reason: format!("uniwind's config is for the platform {chosen:?}, not {asked:?}") });
+        }
+        Ok(())
+    }
+
+    /// Tailwind's CSS of `entry` (a canonical file of the app) with the run's settings, before any optimize: the
+    /// files that the run wrote (the artifact) come before the disk.
+    ///
+    /// # Errors
+    ///
+    /// As `tailwind::compile_entry`.
+    pub(crate) fn tailwind(&self, entry: &Path, marks: &crate::css::UrlMarks) -> Result<String, BuildError> {
+        let overlay = self.host.written.borrow().clone();
+        tailwind::compile_entry(&self.host.app, entry, &overlay, marks, &self.settings)
+    }
+
+    /// Calls the global function `function` of the entry script with one string, for its string result.
+    ///
+    /// # Errors
+    ///
+    /// The script fails (`BuildError::BuildScript` with `step`), or a read is refused or a host function failed
+    /// (`BuildError::Uniwind`).
+    pub(crate) fn call(&self, step: &'static str, function: &str, argument: String) -> Result<String, BuildError> {
+        let result = self
+            .sandbox
+            .with(|ctx| {
+                let function: Function = ctx.globals().get(function)?;
+                function.call((argument,))
+            })
+            .map_err(|source| BuildError::BuildScript { step, source })?;
+        self.host.check()?;
+        Ok(result)
+    }
+
+    /// The console lines of the run so far, each as a warning.
+    pub(crate) fn warnings(&self) -> Vec<String> {
+        self.host.log.borrow().iter().map(|line| format!("uniwind: {line}")).collect()
     }
 }
 
@@ -246,9 +377,21 @@ pub(crate) struct UniwindCss {
     pub(crate) warnings: Vec<String>,
 }
 
-/// Serves the shims in place of the Node modules that uniwind's build code imports.
+/// Serves the entry script and the shims in place of the Node modules that uniwind's build code imports.
 #[derive(Debug)]
-struct Shims;
+struct Shims {
+    /// The code of the entry module ([`ENTRY`]).
+    entry: &'static str,
+}
+
+impl Shims {
+    fn code(&self, name: &str) -> Option<&'static str> {
+        if name == ENTRY {
+            return Some(self.entry);
+        }
+        SHIMS.iter().find(|(n, _)| *n == name).map(|(_, code)| *code)
+    }
+}
 
 impl Plugin for Shims {
     fn name(&self) -> Cow<'static, str> {
@@ -257,7 +400,7 @@ impl Plugin for Shims {
 
     async fn resolve_id(&self, _ctx: &PluginContext, args: &HookResolveIdArgs<'_>) -> HookResolveIdReturn {
         let specifier = args.specifier.strip_prefix("node:").unwrap_or(args.specifier);
-        if SHIMS.iter().any(|(name, _)| *name == specifier) {
+        if self.code(specifier).is_some() {
             return Ok(Some(HookResolveIdOutput::from_id(format!("\0shim:{specifier}"))));
         }
         Ok(None)
@@ -265,8 +408,7 @@ impl Plugin for Shims {
 
     async fn load(&self, _ctx: SharedLoadPluginContext, args: &HookLoadArgs<'_>) -> HookLoadReturn {
         let Some(name) = args.id.strip_prefix("\0shim:") else { return Ok(None) };
-        let code = SHIMS.iter().find(|(n, _)| *n == name).map_or("", |(_, code)| *code);
-        Ok(Some(HookLoadOutput { code: code.into(), ..Default::default() }))
+        Ok(Some(HookLoadOutput { code: self.code(name).unwrap_or_default().into(), ..Default::default() }))
     }
 
     fn register_hook_usage(&self) -> HookUsage {
@@ -328,11 +470,11 @@ impl Plugin for ReadRule {
     }
 }
 
-/// One script: uniwind's build code from `<package>/src` and the shims, as an IIFE.
-async fn bundle(app: &Path, package: &Path) -> Result<String, BuildError> {
+/// One script: `entry_script`, uniwind's build code from `<package>/src` and the shims, as an IIFE.
+async fn bundle(app: &Path, package: &Path, entry_script: &'static str) -> Result<String, BuildError> {
     let fail = |reason: String| BuildError::Uniwind { reason: format!("cannot bundle uniwind's build code: {reason}") };
     let options = rolldown::BundlerOptions {
-        input: Some(vec![rolldown::InputItem { name: Some("uniwind".into()), import: "virtual:uniwind-web".into() }]),
+        input: Some(vec![rolldown::InputItem { name: Some("uniwind".into()), import: ENTRY.into() }]),
         cwd: Some(package.to_path_buf()),
         platform: Some(rolldown::Platform::Neutral),
         format: Some(rolldown::OutputFormat::Iife),
@@ -348,7 +490,7 @@ async fn bundle(app: &Path, package: &Path) -> Result<String, BuildError> {
     let mut bundler = rolldown::Bundler::with_plugins(
         options,
         vec![
-            Arc::new(Pluginable::new(Shims)),
+            Arc::new(Pluginable::new(Shims { entry: entry_script })),
             Arc::new(Pluginable::new(ReadRule {
                 app: app.to_path_buf(),
                 package: package.canonicalize().unwrap_or_else(|_| package.to_path_buf()),
@@ -410,6 +552,8 @@ fn push_refusal(refused: &mut Vec<Refusal>, refusal: Refusal) {
 /// The state behind the host functions of one run.
 struct Host {
     app: PathBuf,
+    /// The Tailwind version that `__tailwindDependencies` compiles as.
+    tailwind: tailwind::Version,
     /// Files written in this run (path → text), never on disk.
     written: Rc<RefCell<BTreeMap<PathBuf, String>>>,
     /// Reads that the rule refused.
@@ -432,8 +576,15 @@ const PRELUDE: &str = r"
 ";
 
 impl Host {
-    fn new(app: &Path) -> Self {
-        Self { app: app.to_path_buf(), written: Rc::default(), refused: Rc::default(), failure: Rc::default(), log: Rc::default() }
+    fn new(app: &Path, tailwind: tailwind::Version) -> Self {
+        Self {
+            app: app.to_path_buf(),
+            tailwind,
+            written: Rc::default(),
+            refused: Rc::default(),
+            failure: Rc::default(),
+            log: Rc::default(),
+        }
     }
 
     /// A path from build code, absolute (relative paths are from the app, as `process.cwd()`).
@@ -442,15 +593,21 @@ impl Host {
     }
 
     /// The stylesheets that Tailwind's compile of `css` loads, with `base` (a path from build code) as its
-    /// base directory: the paths of the files that it read.
-    fn dependencies(app: &Path, overlay: &BTreeMap<PathBuf, String>, css: &str, base: &str) -> Result<Vec<String>, String> {
+    /// base directory, as the Tailwind version `version`: the paths of the files that it read.
+    fn dependencies(
+        app: &Path,
+        overlay: &BTreeMap<PathBuf, String>,
+        css: &str,
+        base: &str,
+        version: tailwind::Version,
+    ) -> Result<Vec<String>, String> {
         let base = Self::path(app, base);
         // The base is a path from the script, so it gets the rule of `__readFile` before anything is opened.
         check_build_read(app, &base)
             .map_err(|refusal| format!("uniwind's build code gave a base directory that the build does not grant: {refusal}"))?;
         // Only the names of the files that Tailwind reads are used here: the marks of this table go nowhere.
         let marks = crate::css::UrlMarks::new().map_err(|e| e.to_string())?;
-        let stylesheets = tailwind::Stylesheets::new(app, overlay, &marks);
+        let stylesheets = tailwind::Stylesheets::new(app, overlay, &marks, version);
         stylesheets.compile(css, &base)?;
         Ok(stylesheets.files().iter().map(|f| f.display().to_string()).collect())
     }
@@ -515,12 +672,12 @@ impl Host {
             })?,
         )?;
         globals.set("__parseCss", Function::new(ctx.clone(), |code: String| parse_css(&code))?)?;
-        let (app, written, failure) = (self.app.clone(), self.written.clone(), self.failure.clone());
+        let (app, written, failure, version) = (self.app.clone(), self.written.clone(), self.failure.clone(), self.tailwind);
         globals.set(
             "__tailwindDependencies",
             Function::new(ctx.clone(), move |css: String, base: String| -> String {
                 let overlay = written.borrow().clone();
-                match Self::dependencies(&app, &overlay, &css, &base) {
+                match Self::dependencies(&app, &overlay, &css, &base, version) {
                     Ok(files) => serde_json::to_string(&files).unwrap_or_else(|_| "[]".into()),
                     Err(message) => {
                         failure.borrow_mut().get_or_insert(message);
@@ -682,6 +839,72 @@ mod tests {
         assert!(!valid_theme("a b"));
     }
 
+    const WEB: tailwind::Version = tailwind::WEB_VERSION;
+
+    /// A stand-in uniwind package (canonical) in `<tmp>/node_modules/uniwind`, whose `@tailwindcss/node` (in
+    /// `place`: `own` or `sibling`) depends on `tailwindcss` `dependency`; no `@tailwindcss/node` for `None`.
+    fn uniwind_with_tailwind_node(place: &str, dependency: Option<&str>) -> (tempfile::TempDir, Uniwind) {
+        let dir = tempfile::tempdir().unwrap();
+        let modules = dir.path().canonicalize().unwrap().join("node_modules");
+        let package = modules.join("uniwind");
+        std::fs::create_dir_all(&package).unwrap();
+        if let Some(dependency) = dependency {
+            let node = if place == "own" { package.join("node_modules/@tailwindcss/node") } else { modules.join("@tailwindcss/node") };
+            std::fs::create_dir_all(&node).unwrap();
+            let manifest = format!("{{\"name\": \"@tailwindcss/node\", \"dependencies\": {{\"tailwindcss\": \"{dependency}\"}}}}");
+            std::fs::write(node.join("package.json"), manifest).unwrap();
+        }
+        (dir, Uniwind { package, extra_themes: Vec::new() })
+    }
+
+    #[test]
+    fn the_native_tailwind_version_is_the_exact_dependency_of_uniwinds_own_tailwind_node() {
+        for place in ["own", "sibling"] {
+            let (_dir, uniwind) = uniwind_with_tailwind_node(place, Some("4.3.3"));
+            assert_eq!(uniwind.tailwind_version_for_native().unwrap(), tailwind::Version(4, 3, 3), "{place}");
+            let settings = uniwind.native_tailwind_settings().unwrap();
+            assert_eq!(settings, TailwindSettings { version: tailwind::Version(4, 3, 3), sources: ScanSources::EntryDirectory });
+        }
+        // A range, a version that the compiler cannot compile as, and no version are each refused.
+        for dependency in ["^4.3.3", "4.3.x", "5.0.0", "3.4.1", ""] {
+            let (_dir, uniwind) = uniwind_with_tailwind_node("own", Some(dependency));
+            let error = uniwind.tailwind_version_for_native().unwrap_err();
+            assert!(
+                matches!(&error, BuildError::UnsupportedVersion { package, installed, .. } if package == "tailwindcss" && installed.contains(&format!("{dependency:?}"))),
+                "{dependency}: {error}"
+            );
+        }
+        let (_dir, uniwind) = uniwind_with_tailwind_node("own", None);
+        let error = uniwind.tailwind_version_for_native().unwrap_err();
+        assert!(matches!(&error, BuildError::PackageMissing { package } if package == "@tailwindcss/node"), "{error}");
+    }
+
+    /// The uniwind fixture (canonical) and its uniwind setup.
+    fn fixture() -> (PathBuf, Uniwind) {
+        let app = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture-uniwind");
+        assert!(app.join("node_modules/uniwind").is_dir(), "run `pnpm install --frozen-lockfile` in {}", app.display());
+        let app = app.canonicalize().unwrap();
+        let uniwind = Uniwind::detect(&app).unwrap().expect("the fixture lists uniwind");
+        (app, uniwind)
+    }
+
+    #[tokio::test]
+    async fn the_artifact_step_takes_the_config_of_the_vite_plugin_or_of_the_metro_transformer_for_a_platform() {
+        let (app, uniwind) = fixture();
+        let entry = app.join("global.css");
+        for platform in [None, Some(Platform::Ios), Some(Platform::Android)] {
+            let run = UniwindRun::start(&uniwind, &app, WEB_ENTRY, TailwindSettings::web()).await.unwrap();
+            run.artifact(&entry, platform).unwrap_or_else(|e| panic!("{platform:?}: {e}"));
+            assert!(run.tailwind(&entry, &crate::css::UrlMarks::new().unwrap()).unwrap().contains(".ocean"), "{platform:?}");
+        }
+        // An entry script whose config ignores the platform is caught.
+        let ignores = "globalThis.__uniwindArtifact = async () => 'web'\n";
+        let run = UniwindRun::start(&uniwind, &app, ignores, TailwindSettings::web()).await.unwrap();
+        run.artifact(&entry, None).unwrap();
+        let error = run.artifact(&entry, Some(Platform::Ios)).unwrap_err();
+        assert!(matches!(&error, BuildError::Uniwind { reason } if reason.contains("\"web\", not \"ios\"")), "{error}");
+    }
+
     /// An app in `<tmp>/app` (canonical) with a hidden `.env` and a stylesheet; a file beside the app.
     fn app_with_secrets() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
@@ -698,11 +921,11 @@ mod tests {
         let (_dir, app) = app_with_secrets();
         let none = BTreeMap::new();
         for base in ["..", "../..", "/", "/etc"] {
-            let error = Host::dependencies(&app, &none, "@import './outside.css';", base).unwrap_err();
+            let error = Host::dependencies(&app, &none, "@import './outside.css';", base, WEB).unwrap_err();
             assert!(error.contains("outside the app"), "{base}: {error}");
         }
         // A base inside the app works, and so does an import beside it.
-        let files = Host::dependencies(&app, &none, "@import './ok.css';", "styles").unwrap();
+        let files = Host::dependencies(&app, &none, "@import './ok.css';", "styles", WEB).unwrap();
         assert_eq!(files.len(), 1, "{files:?}");
     }
 
@@ -711,10 +934,10 @@ mod tests {
         let (_dir, app) = app_with_secrets();
         let none = BTreeMap::new();
         for import in ["./.env", "./.env.css", "../.env", "/.env"] {
-            let error = Host::dependencies(&app, &none, &format!("@import '{import}';"), "styles").unwrap_err();
+            let error = Host::dependencies(&app, &none, &format!("@import '{import}';"), "styles", WEB).unwrap_err();
             assert!(error.contains(".env"), "{import}: {error}");
         }
-        let error = Host::dependencies(&app, &none, "@import './.env';", ".").unwrap_err();
+        let error = Host::dependencies(&app, &none, "@import './.env';", ".", WEB).unwrap_err();
         assert!(error.contains(".env") && error.contains("hidden"), "{error}");
     }
 

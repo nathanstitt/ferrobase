@@ -178,6 +178,34 @@ async fn another_uniwind_or_tailwind_version_is_an_error_that_names_both_version
     }
 }
 
+/// The `dependencies.tailwindcss` of the `@tailwindcss/node` that uniwind itself installs: inside its own
+/// `node_modules`, else beside it.
+fn uniwinds_own_tailwind(app: &Path) -> String {
+    let package = app.join("node_modules/uniwind").canonicalize().unwrap();
+    let manifest = [package.join("node_modules/@tailwindcss/node/package.json"), package.join("../@tailwindcss/node/package.json")]
+        .into_iter()
+        .find(|file| file.is_file())
+        .expect("uniwind's @tailwindcss/node is installed");
+    let json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(manifest).unwrap()).unwrap();
+    json["dependencies"]["tailwindcss"].as_str().unwrap().to_string()
+}
+
+/// On native, uniwind's Metro transformer compiles with its own `@tailwindcss/node`, so the Tailwind version is the one
+/// that package depends on (4.3.3 for uniwind 1.14.0), not the app's `tailwindcss` (4.3.5).
+#[test]
+fn native_tailwind_version_is_uniwinds_own() {
+    let app = fixture();
+    let expected = uniwinds_own_tailwind(&app);
+    let version = ferrobase_build::uniwind_native_tailwind_version_for_tests(&app).unwrap();
+    assert_eq!(version.as_deref(), Some(expected.as_str()));
+    let apps: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(app.join("node_modules/tailwindcss/package.json")).unwrap()).unwrap();
+    let apps = apps["version"].as_str().unwrap();
+    if apps != expected {
+        assert_ne!(version.as_deref(), Some(apps), "the app's own Tailwind version was used");
+    }
+}
+
 // Activation.
 
 /// An app with a stand-in `one` package, the given files and links to the fixture's tailwindcss (and

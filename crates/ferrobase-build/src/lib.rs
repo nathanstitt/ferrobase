@@ -38,6 +38,19 @@ pub use native::{
     NativeOutput, Platform, build_native, bytecode_version, read_native_manifest,
 };
 
+/// The Tailwind version that uniwind's native path of `app` compiles as (the dependency of uniwind's own
+/// `@tailwindcss/node`), for the tests of the crate; `None` when the app does not list uniwind.
+///
+/// # Errors
+///
+/// As the uniwind setup of a build: uniwind or tailwindcss is missing or not the supported version, or uniwind's
+/// `@tailwindcss/node` is missing or does not depend on an exact Tailwind version that the compiler supports.
+#[doc(hidden)]
+pub fn uniwind_native_tailwind_version_for_tests(app: &std::path::Path) -> Result<Option<String>, BuildError> {
+    let Some(uniwind) = uniwind::Uniwind::detect(app)? else { return Ok(None) };
+    Ok(Some(uniwind.native_tailwind_settings()?.version.to_string()))
+}
+
 /// One's dependency patches as the build applies them to the module `id` (an absolute path), for the
 /// tests of the crate: of the native build when `native`, else of the web build. `None` when no patch
 /// changes the module.
