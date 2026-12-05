@@ -1,10 +1,7 @@
 //! Idempotent writes over the protocol (spec section 9): the key of a `write` makes a repeat apply once.
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
-    time::Duration,
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
 };
 
 use ferrobase_data::{CollectionName, HookError, Hooks, HooksFactory, Row, User, Value};
@@ -107,7 +104,7 @@ async fn a_repeat_on_a_new_connection_gets_the_original_seq_and_makes_no_commit(
     assert_eq!((repeat["ok"].as_bool(), repeat["seq"].as_u64()), (Some(true), Some(1)), "{repeat}");
     assert_eq!(server.database.seq().unwrap(), 2);
     assert_eq!(calls.load(Ordering::SeqCst), 2, "no hook ran for the repeat");
-    again.expect_none(Duration::from_millis(50)).await;
+    again.expect_nothing_before_pong().await;
 }
 
 #[tokio::test]

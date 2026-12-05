@@ -106,7 +106,7 @@ async fn a_connection_with_no_matching_subscription_still_gets_the_commit() {
     let mut bob = Client::connect(server.port, &test_id("bob")).await;
     alice.write("w1", insert(&test_id("n1"), "a", &test_id("alice"), false)).await;
     assert_eq!(bob.next().await, json!({"t": "commit", "seq": 1}));
-    bob.expect_none(Duration::from_millis(200)).await;
+    bob.expect_nothing_before_pong().await;
 }
 
 #[tokio::test]
@@ -141,7 +141,7 @@ async fn a_filter_limits_a_subscription() {
     assert_eq!((change["event"].clone(), change["row"]["id"].clone()), (json!("insert"), json!(test_id("n1"))), "{change}");
     assert_eq!(bob.next().await, json!({"t": "commit", "seq": 1}));
     assert_eq!(bob.next().await, json!({"t": "commit", "seq": 2}));
-    bob.expect_none(Duration::from_millis(200)).await;
+    bob.expect_nothing_before_pong().await;
 }
 
 #[tokio::test]
@@ -152,7 +152,7 @@ async fn a_rejected_write_gives_a_code_and_sends_no_change() {
     subscribe(&mut bob, "s1", Value::Null).await;
     let result = alice.write("w1", insert(&test_id("n1"), "a", &test_id("bob"), false)).await;
     assert_eq!((result["ok"].clone(), result["error"]["code"].clone()), (json!(false), json!("rule_denied")), "{result}");
-    bob.expect_none(Duration::from_millis(300)).await;
+    bob.expect_nothing_before_pong().await;
 }
 
 #[tokio::test]
@@ -273,7 +273,7 @@ async fn unsubscribe_stops_changes() {
     bob.send(json!({"t": "unsub", "id": "s1"})).await;
     alice.write("w1", insert(&test_id("n1"), "a", &test_id("alice"), false)).await;
     assert_eq!(bob.next().await, json!({"t": "commit", "seq": 1}));
-    bob.expect_none(Duration::from_millis(200)).await;
+    bob.expect_nothing_before_pong().await;
 }
 
 /// The writes run while Bob subscribes. Without the sequence check on a snapshot, a change that
@@ -403,7 +403,7 @@ async fn a_rule_on_the_role_gives_rows_to_an_admin_and_none_to_a_member() {
     );
     assert_eq!(carol.next().await, json!({"t": "commit", "seq": 2}));
     assert_eq!(alice.next().await, json!({"t": "commit", "seq": 2}), "no change for a member");
-    alice.expect_none(Duration::from_millis(200)).await;
+    alice.expect_nothing_before_pong().await;
 }
 
 #[tokio::test]
@@ -726,7 +726,7 @@ async fn a_cascaded_delete_reaches_each_subscriber_of_the_child_for_the_rows_it_
         vec![frame("b", "delete", &test_id("k1"))],
         "nothing for a kid Bob could not read"
     );
-    bob.expect_none(Duration::from_millis(200)).await;
+    bob.expect_nothing_before_pong().await;
 }
 
 #[tokio::test]

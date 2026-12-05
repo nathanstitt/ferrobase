@@ -2,8 +2,6 @@
 //! "Limits of queries"). A window is the range of the first order term's value up to a fixed end value,
 //! ties included: after the snapshot, a row that enters the range is an `insert`, a row that leaves it is
 //! a `delete`, a row that changes inside it is an `update`, and the server never sends a fill row.
-use std::time::Duration;
-
 use ferrobase_data::{Hooks, HooksFactory, MAX_SNAPSHOT_ROWS, NoHooks, User};
 use ferrobase_sync::{
     server::MAX_CONNECTION_ROWS,
@@ -592,7 +590,7 @@ async fn the_subscriptions_of_a_connection_hold_at_most_the_connection_rows_and_
     client.send(json!({"t": "unsub", "id": "s0"})).await;
     let snapshot = sub(&mut client, "big", NOTES, json!({})).await;
     assert_eq!(snapshot["rows"].as_array().map(Vec::len), Some(MAX_SNAPSHOT_ROWS));
-    client.expect_none(Duration::from_millis(100)).await;
+    client.expect_nothing_before_pong().await;
 }
 
 // ---- The property: the client's window equals a fresh window query with the same end ----

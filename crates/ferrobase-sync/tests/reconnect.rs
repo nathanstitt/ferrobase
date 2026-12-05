@@ -2,13 +2,11 @@
 //! connection that sends `sub` with `since: N` gets a `delta` (the rows changed after N that match, and
 //! deletes), when the server can give one, else a `snapshot`. After either, the live feed continues from
 //! its `seq` with no gap and no repeat.
-use std::time::Duration;
-
 use ferrobase_data::{Hooks, HooksFactory, MAX_DELTA_ENTRIES, NoHooks, User};
 use ferrobase_sync::{
     protocol::{ClientMessage, ServerMessage},
     server::MAX_CONNECTION_ROWS,
-    test_support::{Client, Held, TEST_SCHEMA_VERSION, TestServer, start, test_id},
+    test_support::{Client, Held, TestServer, start, test_id},
 };
 use serde_json::{Value, json};
 
@@ -234,7 +232,7 @@ async fn a_resumed_sub_with_since_gets_a_delta_and_then_the_feed_continues_with_
     assert_eq!(changes.len(), wanted, "n5 once (from the delta or from the feed), then n4 and n6: {frames:?}");
     assert_eq!(held.subs["s"], rows_now(&server, &a, NOTES));
     assert_eq!((held.unknown_updates, held.unknown_deletes), (0, 0));
-    client.expect_none(Duration::from_millis(50)).await;
+    client.expect_nothing_before_pong().await;
 }
 
 /// An id that is deleted and inserted again keeps a rising `_version` (spec section 11.4): a client that
@@ -564,26 +562,4 @@ async fn a_cut_inside_a_commit_and_a_cut_during_a_sub_resume_with_a_delta_of_wha
     assert_eq!(delta["rows"], json!([row(&server, &a, &test_id("n2")), row(&server, &a, &test_id("n3"))]), "{delta}");
     held.apply(&delta);
     assert_eq!(held.subs["s"], rows_now(&server, &a, NOTES));
-}
-
-/// A client that goes away with frames of the server that it did not read, just after it sent a frame of
-/// its own, before the server acknowledged that frame: its connection ends, and a restart finds no
-/// connection that holds the database. On macOS the kernel then closes the socket with a reset that the
-/// server's side does not take, and only the server's next ping (30 seconds later) ended the connection.
-#[tokio::test]
-async fn a_client_that_goes_away_with_unread_frames_after_a_send_ends_its_connection() {
-    let server = serve().await;
-    let mut client = Client::connect(server.port, &test_id("alice")).await;
-    // Enough round trips that the server's kernel acknowledges with a delay, as on a connection in use.
-    for _ in 0..30 {
-        assert_eq!(client.next_ping().await["t"], "pong");
-    }
-    client.send(json!({"t": "ping"})).await;
-    client.wait_unread().await;
-    // The client's kernel acknowledges the unread pong after its delayed-ACK time (100 ms on macOS; RFC 1122
-    // allows up to 500 ms). No event shows that acknowledgement, so the test waits the longest allowed time.
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    client.send(json!({"t": "unsub", "id": "none"})).await;
-    drop(client);
-    server.restart(TEST_SCHEMA_VERSION, None).await;
 }

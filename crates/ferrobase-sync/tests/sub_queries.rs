@@ -171,12 +171,12 @@ async fn during_a_permit_wait_a_ping_gets_its_pong_and_other_frames_are_handled_
     client.send(json!({"t": "sub", "id": "b", "collection": "notes/notes", "where": null})).await;
     until("the sub waits", || server.hub.sub_queries().waiting == 1).await;
     client.send(json!({"t": "ping"})).await;
-    assert_eq!(client.next_within(Duration::from_secs(2)).await, Some(json!({"t": "pong"})), "no pong during the wait");
+    assert_eq!(client.next().await, json!({"t": "pong"}), "no pong during the wait");
     let first = server.write_as(&alice(), insert(1)).unwrap();
     client.send(json!({"t": "unsub", "id": "a"})).await;
     client.send(json!({"t": "write", "id": "w1", "key": "0123456789abcdef0", "ops": insert(2)})).await;
     // The client gets nothing else while the query waits.
-    assert_eq!(client.next_within(Duration::from_millis(100)).await, None);
+    client.expect_nothing_before_pong().await;
     drop(permits);
     let mut seen = Vec::new();
     while seen.last() != Some(&("commit".to_string(), first + 1)) {
@@ -234,7 +234,7 @@ async fn a_binary_frame_during_a_permit_wait_is_refused_in_its_order() {
     until("the sub waits", || server.hub.sub_queries().waiting == 1).await;
     client.send(json!({"t": "write", "id": "w1", "key": "0123456789abcdef0", "ops": insert(1)})).await;
     client.send_binary(vec![1, 2, 3]).await;
-    assert_eq!(client.next_within(Duration::from_millis(100)).await, None, "nothing comes while the sub waits");
+    client.expect_nothing_before_pong().await;
     drop(permits);
     let mut kinds = Vec::new();
     for _ in 0..5 {
@@ -266,7 +266,7 @@ async fn keys_item7_a_frame_behind_a_waiting_sub_is_queued_and_handled_after_tha
     client.send(json!({"t": "sub", "id": "c", "collection": "notes/notes", "where": null})).await;
     client.send(json!({"t": "keys", "sub": "c", "n": 1, "add": [test_id("n1")]})).await;
     client.send(json!({"t": "ping"})).await;
-    assert_eq!(client.next_within(Duration::from_secs(2)).await, Some(json!({"t": "pong"})), "the ping is answered at once");
+    assert_eq!(client.next().await, json!({"t": "pong"}), "the ping is answered while the sub waits");
     // Only the first `sub` reached the permit: the second waits in the queue of frames, not for the permit.
     assert_eq!(server.hub.sub_queries().waiting, 1);
     drop(permits);

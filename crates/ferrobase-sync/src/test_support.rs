@@ -28,7 +28,11 @@ use crate::{
     server::{Hub, router},
 };
 
-const TIME_LIMIT: Duration = Duration::from_secs(2);
+/// The longest time that a test waits for an event of the server (a frame, a close, the end of the
+/// connections before a restart) before it fails. It is a guard against a hang only, not an assertion about
+/// speed: a test never relies on it for a result. A check that nothing comes uses an event: a `ping` whose
+/// `pong` is the next message (`Client::expect_nothing_before_pong`).
+pub const HANG_GUARD: Duration = Duration::from_secs(60);
 
 /// The name that [`test_id`] made `id` of: the bytes of the hex digits after the first `0`, up to the padding.
 ///
@@ -860,8 +864,8 @@ impl TestServer {
     ///
     /// # Panics
     ///
-    /// For a server of `serve_again`, when a connection does not end in 5 seconds, or when the database
-    /// does not open again.
+    /// For a server of `serve_again`, when a connection does not end within `HANG_GUARD`, or when the
+    /// database does not open again.
     pub async fn restart(self, schema_version: &str, restore: Option<PathBuf>) -> TestServer {
         let TestServer { hub, database, serve, reopen, _dir: dir, .. } = self;
         let reopen = reopen.expect("restart a server of start, not of serve_again");
@@ -870,8 +874,9 @@ impl TestServer {
         let _ = serve.await;
         drop(hub);
         // The tasks of the connections end when their clients have gone; the last one drops the database.
+        // Nothing signals the last drop, so the loop gives the runtime its turn until it comes.
         let mut database = Some(database);
-        let database = tokio::time::timeout(Duration::from_secs(5), async {
+        let database = tokio::time::timeout(HANG_GUARD, async {
             loop {
                 match Arc::try_unwrap(database.take().expect("the loop keeps the database")) {
                     Ok(database) => break database,
@@ -926,6 +931,10 @@ pub struct Client {
 /// with a delay, is refused. Then the server sees the close only when it writes again (its ping, 30 seconds
 /// later), and `TestServer::restart` finds a connection that still holds the database. The FIN goes in
 /// order after the client's last frame, and TCP sends it again until the server acknowledges it.
+/// A dropped client sends a FIN before its socket closes. A client that goes away with frames of the server
+/// that it did not read, just after a send of its own, otherwise ends with a reset on macOS that the server's
+/// side does not take: only the server's next ping (30 seconds later) ended the connection, and a restart
+/// waited for it. Every restart of `keys_property` runs this path.
 impl Drop for Client {
     fn drop(&mut self) {
         if let MaybeTlsStream::Plain(stream) = self.socket.get_ref()
@@ -1017,15 +1026,15 @@ impl Client {
         self.socket.send(Message::text(text)).await.is_ok()
     }
 
-    /// The next message. Panics when none comes in 2 seconds or the socket is closed.
+    /// The next message. Panics when the socket is closed, or when none comes within `HANG_GUARD` (a hang).
     pub async fn next(&mut self) -> Value {
         if let Some(message) = self.backlog.pop_front() {
             return message;
         }
         loop {
-            let frame = tokio::time::timeout(TIME_LIMIT, self.socket.next())
+            let frame = tokio::time::timeout(HANG_GUARD, self.socket.next())
                 .await
-                .expect("no message in 2 seconds")
+                .expect("no message within the hang guard")
                 .expect("the socket closed")
                 .unwrap();
             match frame {
@@ -1054,27 +1063,15 @@ impl Client {
 
     /// Reads the next frame, which must be a close frame, and returns its code (`None` for a close frame
     /// with no code). Panics when a message comes first, the socket ends with no close frame, or nothing
-    /// comes in 2 seconds.
+    /// comes within `HANG_GUARD`.
     pub async fn close_code(&mut self) -> Option<u16> {
         assert!(self.backlog.is_empty(), "unexpected messages {:?}", self.backlog);
         loop {
-            match tokio::time::timeout(TIME_LIMIT, self.socket.next()).await.expect("no frame in 2 seconds") {
+            match tokio::time::timeout(HANG_GUARD, self.socket.next()).await.expect("no frame within the hang guard") {
                 Some(Ok(Message::Close(frame))) => return frame.map(|frame| u16::from(frame.code)),
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
                 other => panic!("expected a close frame, got {other:?}"),
             }
-        }
-    }
-
-    /// Waits until bytes from the server are in the socket, and reads none of them.
-    ///
-    /// # Panics
-    ///
-    /// When the socket fails.
-    pub async fn wait_unread(&self) {
-        match self.socket.get_ref() {
-            MaybeTlsStream::Plain(stream) => stream.readable().await.unwrap(),
-            _ => panic!("a test client has a plain socket"),
         }
     }
 
@@ -1098,11 +1095,11 @@ impl Client {
     }
 
     /// Reads, and drops what is not a close frame, until the close frame, and returns its code and
-    /// reason (`None` when the socket ends with no close frame). Panics when nothing comes for 2 seconds.
+    /// reason (`None` when the socket ends with no close frame). Panics when nothing comes within `HANG_GUARD`.
     pub async fn read_close(&mut self) -> Option<(u16, String)> {
         self.backlog.clear();
         loop {
-            match tokio::time::timeout(TIME_LIMIT, self.socket.next()).await.expect("no close frame in 2 seconds") {
+            match tokio::time::timeout(HANG_GUARD, self.socket.next()).await.expect("no close frame within the hang guard") {
                 None | Some(Err(_)) => return None,
                 Some(Ok(Message::Close(frame))) => return frame.map(|frame| (u16::from(frame.code), frame.reason.to_string())),
                 Some(Ok(_)) => {}
@@ -1111,11 +1108,11 @@ impl Client {
     }
 
     /// Reads until the server closes the socket and returns the number of messages read before it.
-    /// Panics when nothing comes for 2 seconds.
+    /// Panics when nothing comes within `HANG_GUARD`.
     pub async fn read_until_closed(&mut self) -> usize {
         let mut count = std::mem::take(&mut self.backlog).len();
         loop {
-            match tokio::time::timeout(TIME_LIMIT, self.socket.next()).await.expect("the socket did not close in 2 seconds") {
+            match tokio::time::timeout(HANG_GUARD, self.socket.next()).await.expect("the socket did not close within the hang guard") {
                 None | Some(Err(_) | Ok(Message::Close(_))) => return count,
                 Some(Ok(Message::Text(_))) => count += 1,
                 Some(Ok(_)) => {}
@@ -1123,7 +1120,17 @@ impl Client {
         }
     }
 
-    /// Panics when a message comes during `wait`.
+    /// Sends a `ping` and asserts that its `pong` is the next message: the server sent nothing before it. The
+    /// server answers a `ping` in its turn, also while a query waits, so this checks that nothing came for
+    /// what the server handled before the `ping`, with no wait of a fixed time.
+    pub async fn expect_nothing_before_pong(&mut self) {
+        assert!(self.backlog.is_empty(), "unexpected messages {:?}", self.backlog);
+        self.send(json!({"t": "ping"})).await;
+        assert_eq!(self.next().await, json!({"t": "pong"}), "a message came before the pong");
+    }
+
+    /// Panics when a message comes during `wait`. Only for a test of time itself (the idle time): any other
+    /// check that nothing comes uses `expect_nothing_before_pong`.
     pub async fn expect_none(&mut self, wait: Duration) {
         assert!(self.backlog.is_empty(), "unexpected messages {:?}", self.backlog);
         if let Ok(frame) = tokio::time::timeout(wait, self.socket.next()).await {

@@ -738,8 +738,11 @@ async fn writes_hellos_and_snapshots_go_on_while_the_feed_queries_wait_for_a_per
     let mut bob_held = Held::default();
     let snapshot = subscribe(&mut bob_client, &mut bob_held, "b", NOTES, &Value::Null).await;
     assert_eq!(snapshot["t"], "snapshot", "{snapshot}");
-    // alice's feed query for the first write waits for a permit: no frame reaches her
-    alice_client.expect_none(std::time::Duration::from_millis(300)).await;
+    // alice's feed query for the first write waits for a permit: no frame reaches her. The first ping can
+    // come before her connection takes the commit; the second comes after it.
+    alice_client.expect_nothing_before_pong().await;
+    alice_client.expect_nothing_before_pong().await;
+    assert_eq!(server.hub.feed_counts().waiting, 1, "alice's commit waits for a permit");
 
     drop(permits);
     let last = again["seq"].as_u64().unwrap();
