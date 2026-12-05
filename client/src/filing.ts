@@ -250,6 +250,14 @@ export class Filing {
     private readonly runs = new Set<FilingRun>()
     private current: Pass | null = null
     private readonly recovery: Recovery
+    // RULE: no work of this client that can write to a store runs inside a store write of this client. TanStack DB runs
+    // the app's change callbacks inside a store write, and a callback can end a subscription: TanStack DB then calls
+    // `unloadSubset` at once, inside the write (and the holder change of that write is still open). Each store write
+    // runs in `write`; work that `afterWrites` gets while one is open waits in `afterWrite` and runs, in order, right
+    // after the outermost write ends, in the same tick.
+    private writeDepth = 0
+    private draining = false
+    private readonly afterWrite: (() => void)[] = []
 
     constructor(
         private readonly connection: Connection,
@@ -287,6 +295,63 @@ export class Filing {
     /** A pass is open now. */
     get active(): boolean {
         return this.current !== null
+    }
+
+    /**
+     * Runs `body`, a store write of a collection of this connection (with its holder change). When the outermost write
+     * ends, the work that `afterWrites` got during it runs, in order, also when `body` threw. A throw of that work goes
+     * to the caller of the write, as a throw of the write does: in a pass, the pass recovers. When `body` threw too, its
+     * error is thrown, and the recovery that it starts also covers the work.
+     */
+    write<T>(body: () => T): T {
+        this.writeDepth += 1
+        let outcome: { value: T } | { error: unknown }
+        try {
+            outcome = { value: body() }
+        } catch (error) {
+            outcome = { error }
+        } finally {
+            this.writeDepth -= 1
+        }
+        const failure = this.writeDepth === 0 ? this.drainWrites() : null
+        if ('error' in outcome) {
+            throw outcome.error
+        }
+        if (failure !== null) {
+            throw failure.error
+        }
+        return outcome.value
+    }
+
+    /** Runs `work` now, or, when a store write runs, right after the outermost one ends (see `write`). */
+    afterWrites(work: () => void): void {
+        if (this.writeDepth > 0) {
+            this.afterWrite.push(work)
+        } else {
+            work()
+        }
+    }
+
+    // Runs the work that waits, in order; work that a write in it adds runs in the same loop. Every piece runs; the
+    // first throw comes back.
+    private drainWrites(): { error: unknown } | null {
+        if (this.draining) {
+            return null
+        }
+        this.draining = true
+        let failure: { error: unknown } | null = null
+        try {
+            for (let work = this.afterWrite.shift(); work !== undefined; work = this.afterWrite.shift()) {
+                try {
+                    work()
+                } catch (error) {
+                    failure ??= { error }
+                }
+            }
+        } finally {
+            this.draining = false
+        }
+        return failure
     }
 
     /** A recovery runs (it asks, or it finishes). */

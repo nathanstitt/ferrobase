@@ -3,7 +3,8 @@
 // cards with a board and an assignee, people. Bob writes through his own connection (inserts, updates, link changes,
 // a card that moves to another board, deletes of roots and of related rows with their cascades, an id that is
 // inserted again after its delete, a row that becomes private or public); Alice writes her own cards through the
-// mutations of her collections. Alice's queries mount and unmount at random, as an app does:
+// mutations of her collections. Alice's queries mount and unmount at random, as an app does, some of them inside a change
+// callback of a collection during a store write of a frame (`arm`):
 //
 // - `boards`: the boards of the run through `fetchRelations('lead', 'cards_via_board', 'cards_via_board.assignee')`;
 // - `cards`: the cards of the run, with a left join to their assignee (TanStack DB loads the people lazily);
@@ -115,6 +116,10 @@ function newCoverage() {
         linkChange: 0,
         childMove: 0,
         unmountWhileHeld: 0,
+        // An unmount and a mount that the app makes inside a change callback of a collection during a store write of
+        // a frame: TanStack DB calls `unloadSubset` and `loadSubset` inside that write.
+        unmountInCallback: 0,
+        mountInCallback: 0,
         readdBeforeAnswer: 0,
         resumed: 0,
         // Not resumed: the `ready` after a restart that the gate gives as not resumed, and a `ready` that the server
@@ -509,6 +514,38 @@ describe('key subscriptions: the property against the real server', () => {
                     }
                 }
             )
+        }
+
+        // A step can arm an unmount or a mount instead of making it at once: it runs in the next change callback of the
+        // query's root collection that comes while the step releases frames (a store write of a frame). The choice to
+        // arm comes from its own random stream, so that the other choices of a seed are the same as without it.
+        const armPick = random(seed ^ 0x9e3779b9)
+        const armed = new Set<{ unsubscribe(): void }>()
+        let releasing = false
+        function arm(name: QueryName, action: 'mount' | 'unmount') {
+            const root = name === 'boards' || name === 'boardCards' ? 'boards' : 'cards'
+            steps.push(`arm: ${action} ${name} in the next change of ${root}`)
+            let subscription: { unsubscribe(): void } | null = null
+            const fire = () => {
+                if (!releasing || subscription === null) {
+                    return
+                }
+                subscription.unsubscribe()
+                armed.delete(subscription)
+                if (action === 'unmount' && mounted.has(name)) {
+                    steps.push(`  unmount ${name} inside a change of ${root} (${gate.held().length} frames held)`)
+                    coverage.unmountInCallback += 1
+                    unmount(name)
+                } else if (action === 'mount' && !mounted.has(name)) {
+                    steps.push(`  mount ${name} inside a change of ${root}`)
+                    coverage.mountInCallback += 1
+                    mount(name)
+                }
+            }
+            // No initial state: the subscription loads nothing.
+            const made = root === 'boards' ? boards.subscribeChanges(fire) : cards.subscribeChanges(fire)
+            subscription = made
+            armed.add(made)
         }
 
         function unmount(name: QueryName) {
@@ -1075,7 +1112,9 @@ describe('key subscriptions: the property against the real server', () => {
                 await aliceStep()
             } else if (roll < 0.7) {
                 const name = pickOf(QUERY_NAMES) as QueryName
-                if (mounted.has(name)) {
+                if (armPick() < 0.3) {
+                    arm(name, mounted.has(name) ? 'unmount' : 'mount')
+                } else if (mounted.has(name)) {
                     steps.push(`unmount ${name} (${gate.held().length} frames held)`)
                     unmount(name)
                 } else {
@@ -1092,7 +1131,12 @@ describe('key subscriptions: the property against the real server', () => {
             const count = pick() < 0.4 ? 0 : Math.floor(pick() * (gate.held().length + 1))
             if (count > 0) {
                 steps.push(`  release ${count} of ${gate.held().length}: ${gate.held().slice(0, count).map((held) => String(held.frame.t)).join(' ')}`)
-                release(count)
+                releasing = true
+                try {
+                    release(count)
+                } finally {
+                    releasing = false
+                }
                 // A `writeResult` now with the client, while the `commit` of its commit still waits in the gate.
                 const waiting = new Set(gate.held().filter((held) => held.frame.t === 'commit').map((held) => `${held.socket}|${String(held.frame.seq)}`))
                 const early = gate.delivered.filter((held) => held.frame.t === 'writeResult' && typeof held.frame.seq === 'number' && waiting.has(`${held.socket}|${String(held.frame.seq)}`))
@@ -1105,6 +1149,10 @@ describe('key subscriptions: the property against the real server', () => {
                 await check(`step ${step}`)
             }
         }
+        for (const subscription of armed) {
+            subscription.unsubscribe()
+        }
+        armed.clear()
         await check('the end')
         for (const name of [...mounted.keys()]) {
             unmount(name)
@@ -1243,7 +1291,7 @@ describe('key subscriptions: the property against the real server', () => {
     }
 
     // The cases that each mode must reach in its seeds.
-    const CASES: (keyof Coverage)[] = ['linkChange', 'childMove', 'unmountWhileHeld', 'readdBeforeAnswer', 'resumed', 'notResumed', 'trueNotResumed', 'includeMounts', 'unloads', 'writeResultBeforeChange', 'twoWritesInFlight', 'answerLostByDrop', 'aliceReinsert', 'refusedDeleteWithPendingInsert', 'nestedPath', 'unreadable', 'readableAgain', 'rootDelete', 'relatedDelete', 'reinsert', 'mutations', 'checks']
+    const CASES: (keyof Coverage)[] = ['linkChange', 'childMove', 'unmountWhileHeld', 'unmountInCallback', 'mountInCallback', 'readdBeforeAnswer', 'resumed', 'notResumed', 'trueNotResumed', 'includeMounts', 'unloads', 'writeResultBeforeChange', 'twoWritesInFlight', 'answerLostByDrop', 'aliceReinsert', 'refusedDeleteWithPendingInsert', 'nestedPath', 'unreadable', 'readableAgain', 'rootDelete', 'relatedDelete', 'reinsert', 'mutations', 'checks']
 
     it(
         'normal: the stores equal a fresh read of the mounted queries at every settled point; the prefetch ran, and a prefetched value went with since and got a delta',
