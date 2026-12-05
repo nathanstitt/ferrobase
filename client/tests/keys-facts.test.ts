@@ -19,6 +19,7 @@ import {
     DuplicateKeySyncError,
     eq,
     IR,
+    inArray,
     type LoadSubsetOptions,
     toArray,
 } from '@tanstack/db'
@@ -230,7 +231,10 @@ function recordingCollection<R extends { id: string }>(id: string, rows: readonl
             if (handles === undefined) throw new Error(`the sync of ${id} has not started`)
             return handles
         },
-        /** Waits until no load is in flight (but the held ones) and a macrotask turn starts no new load. */
+        /**
+         * Waits until no load is in flight (but the held ones) and one macrotask turn starts no new load. A claim
+         * that "no load comes" in this file holds for that one turn only: it is not shown by an event.
+         */
         async idle(): Promise<void> {
             for (;;) {
                 const before = options.length
@@ -500,11 +504,12 @@ describe('items 6 and 8: the where of a lazy load (rc.1.6)', () => {
         await view.preload()
         await noteSource.idle()
         await commentSource.idle()
-        const where = commentSource.options.map((load) => load.where && tree(load.where))
-        expect(where.length).toBe(1)
-        expect(Object.keys(where[0] ?? {})).toEqual(['in'])
-        const values = ((where[0] as { in: Tree[] }).in[1] as { val: unknown[] }).val
-        expect(values.length).toBe(150)
+        expect(commentSource.options.length).toBe(1)
+        const where = tree((commentSource.options[0] as LoadSubsetOptions).where as IR.BasicExpression) as { in: [Tree, { val: string[] }] }
+        expect(Object.keys(where)).toEqual(['in'])
+        expect(where.in[0]).toEqual({ ref: 'note' })
+        // The values are exactly the 150 parent ids (given as their names by `tree`), each once.
+        expect([...where.in[1].val].sort()).toEqual(many.map((note) => nameOf(note.id)).sort())
         await view.cleanup()
     })
 
@@ -556,6 +561,60 @@ describe('items 6 and 8: the where of a lazy load (rc.1.6)', () => {
             ],
             "notes": [
               "no where",
+            ],
+          }
+        `)
+        await view.cleanup()
+    })
+
+    it('rc.1.6: an inner join with two empty stores: the joined side loads with no where and the main side is lazy', async () => {
+        const noteSource = recordingCollection<Note>('k8-inner-empty-notes', notes())
+        const authorSource = recordingCollection<Author>('k8-inner-empty-authors', AUTHORS)
+        const view = createLiveQueryCollection((q) =>
+            q
+                .from({ note: noteSource.collection })
+                .join({ author: authorSource.collection }, ({ note, author }) => eq(note.author, author.id), 'inner')
+                .select(({ note, author }) => ({ id: note.id, name: author.name }))
+        )
+        await view.preload()
+        await noteSource.idle()
+        await authorSource.idle()
+        expect(view.toArray.map((row) => nameOf(row.id)).sort()).toEqual(['n1', 'n2', 'n3'])
+        expect({ notes: noteSource.loads(), authors: authorSource.loads() }).toMatchInlineSnapshot(`
+          {
+            "authors": [
+              "no where",
+            ],
+            "notes": [
+              "in(author, [a1,a2,a3])",
+            ],
+          }
+        `)
+        await view.cleanup()
+    })
+
+    it('rc.1.6: an inner join with stores of the same size: the joined side loads with no where and the main side is lazy', async () => {
+        const noteSource = recordingCollection<Note>('k8-inner-same-notes', [])
+        const authorSource = recordingCollection<Author>('k8-inner-same-authors', [])
+        prefill(noteSource, notes().slice(0, 3))
+        prefill(authorSource, AUTHORS)
+        const view = createLiveQueryCollection((q) =>
+            q
+                .from({ note: noteSource.collection })
+                .join({ author: authorSource.collection }, ({ note, author }) => eq(note.author, author.id), 'inner')
+                .select(({ note, author }) => ({ id: note.id, name: author.name }))
+        )
+        await view.preload()
+        await noteSource.idle()
+        await authorSource.idle()
+        expect(view.toArray.map((row) => nameOf(row.id)).sort()).toEqual(['n1', 'n2', 'n3'])
+        expect({ notes: noteSource.loads(), authors: authorSource.loads() }).toMatchInlineSnapshot(`
+          {
+            "authors": [
+              "no where",
+            ],
+            "notes": [
+              "in(author, [a1,a2,a3])",
             ],
           }
         `)
@@ -736,23 +795,41 @@ describe('item 9: the paths on which rc.1.6 ends a load, and if unloadSubset run
         `)
     })
 
-    it('rc.1.6: a changed query is a new live query: the new loads come before the old live query ends, and the old loads are unloaded with it', async () => {
+    it('rc.1.6: a changed query, with the release path of useLiveQuery: the new query loads first, then the old query is collected and its load is aborted and unloaded', async () => {
+        // useLiveQuery of react-db rc.1.6 makes its live queries with a gcTime of 1 ms (from its source,
+        // DEFAULT_GC_TIME_MS); a changed query makes a new live query in the render, and the old one is
+        // collected when its last subscriber is gone. The value a2 is in both queries.
         const noteSource = recordingCollection('k9-requery-notes', notes())
-        const first = createLiveQueryCollection((q) => q.from({ note: noteSource.collection }).where(({ note }) => eq(note.author, testId('a1'))))
+        const first = createLiveQueryCollection({ query: (q) => q.from({ note: noteSource.collection }).where(({ note }) => inArray(note.author, [testId('a1'), testId('a2')])), gcTime: 1 })
+        const firstWatch = watched(first)
         await first.preload()
-        const second = createLiveQueryCollection((q) => q.from({ note: noteSource.collection }).where(({ note }) => eq(note.author, testId('a2'))))
+        await noteSource.idle()
+        firstWatch.subscription.unsubscribe()
+        const second = createLiveQueryCollection({ query: (q) => q.from({ note: noteSource.collection }).where(({ note }) => inArray(note.author, [testId('a2'), testId('a3')])), gcTime: 1 })
+        const secondWatch = watched(second)
         await second.preload()
-        await first.cleanup()
+        await new Promise<void>((resolve) => {
+            if (first.status === 'cleaned-up') resolve()
+            else first.once('status:cleaned-up', () => resolve())
+        })
+        noteSource.events.push(`old query ${first.status}; new query shows ${second.toArray.map((row) => nameOf(row.id)).sort().join(' ')}`)
+        secondWatch.subscription.unsubscribe()
         await second.cleanup()
-        expect(noteSource.events).toMatchInlineSnapshot(`
-          [
-            "run 1 load 0: eq(author, a1)",
-            "run 1 load 1: eq(author, a2)",
-            "run 1 abort 0",
-            "run 1 unload 0",
-            "run 1 abort 1",
-            "run 1 unload 1",
-          ]
+        expect({ loads: noteSource.events, newQuery: secondWatch.log }).toMatchInlineSnapshot(`
+          {
+            "loads": [
+              "run 1 load 0: in(author, [a1,a2])",
+              "run 1 load 1: in(author, [a2,a3])",
+              "run 1 abort 0",
+              "run 1 unload 0",
+              "old query cleaned-up; new query shows n2",
+              "run 1 abort 1",
+              "run 1 unload 1",
+            ],
+            "newQuery": [
+              "insert n2",
+            ],
+          }
         `)
     })
 
@@ -797,12 +874,17 @@ describe('item 9: the paths on which rc.1.6 ends a load, and if unloadSubset run
                 () => 'cleaned',
                 (error: Error) => error.name
             )
+        const errors: string[] = []
+        vi.spyOn(console, 'error').mockImplementation((...parts: unknown[]) => {
+            errors.push(parts.map(String).join(' '))
+        })
         authorSource.events.push(`cleanup with a subscriber: ${await attempt()}`)
         subscription.unsubscribe()
         authorSource.events.push(`cleanup with no subscriber: ${await attempt()}`)
         authorSource.events.push(`authors ${authorSource.collection.status} with ${authorSource.collection.size} rows; query ${view.status}`)
         await view.cleanup()
         authorSource.events.push('query cleaned up')
+        expect(errors).toEqual([expect.stringMatching(/^\[Live Query Error\] Source collection 'k9-gc-authors' was manually cleaned up while live query '[^']+' depends on it\./)])
         expect(authorSource.events).toMatchInlineSnapshot(`
           [
             "run 1 load 0: in(id, [a1,a2])",
@@ -872,6 +954,15 @@ describe('item 9: the paths on which rc.1.6 ends a load, and if unloadSubset run
 })
 
 describe('item 10: a live query after a rejected first load (rc.1.6)', () => {
+    // TanStack DB reports the failed load with console.error; the tests keep each message and assert it.
+    let errors: string[] = []
+    beforeEach(() => {
+        errors = []
+        vi.spyOn(console, 'error').mockImplementation((...parts: unknown[]) => {
+            errors.push(parts.map(String).join(' '))
+        })
+    })
+
     it('rc.1.6: a rejected first load leaves the live query in error; later sync rows reach the store but not the query; reload() of the query recovers', async () => {
         const noteSource = recordingCollection('k10-notes', notes(), { answer: 'reject' })
         const view = createLiveQueryCollection((q) => q.from({ note: noteSource.collection }).where(({ note }) => eq(note.author, testId('a1'))))
@@ -887,6 +978,7 @@ describe('item 10: a live query after a rejected first load (rc.1.6)', () => {
         await view.reload()
         await noteSource.idle()
         steps.push(`after reload(): query ${view.status} with ${view.size} rows`)
+        expect(errors).toEqual(['[Live Query Error] Initial subset load failed: load 0 failed'])
         expect({ steps, loads: noteSource.events, log }).toMatchInlineSnapshot(`
           {
             "loads": [
@@ -923,6 +1015,7 @@ describe('item 10: a live query after a rejected first load (rc.1.6)', () => {
         await noteSource.send({ id: testId('n5'), title: 'five', author: testId('a3') })
         await authorSource.idle()
         steps.push(`after a new parent row: ${noteSource.collection.size} notes in the store; query ${view.status}, shown ${view.toArray.map((row) => `${nameOf(row.id)}:${row.name ?? '-'}`).sort().join(' ')}`)
+        expect(errors).toEqual([expect.stringMatching(/^\[Live Query Error\] Subset demand '[^']+' failed: load 0 failed$/)])
         expect({ steps, loads: authorSource.events, log }).toMatchInlineSnapshot(`
           {
             "loads": [
