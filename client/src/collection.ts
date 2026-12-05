@@ -76,10 +76,9 @@
 
 import { BasicIndex, type CollectionConfig, type IR, type LoadSubsetOptions } from '@tanstack/db'
 import type { Connection, SubscriptionHandlers, SubscriptionQuery, WindowEnd } from './connection.ts'
-import { CoveredLoads } from './cover.ts'
-import { Expansion, expandNodes } from './expand.ts'
+import { Filer, type KeyLoad } from './filing.ts'
 import { compareAsServer, equalAsServer, foldComparison } from './fold.ts'
-import { type ExpandedNode, type Expr, FerrobaseError, type OrderTerm, type Row, type Scalar, type UntilValue, type WriteOp } from './protocol.ts'
+import { type ExpandedNode, type Expr, FerrobaseError, type OrderTerm, type Row, type Scalar, type WriteOp } from './protocol.ts'
 import { registryOf } from './registry.ts'
 import type { CollectionHandle, CompiledCollection, ExpandPath, InferInsert, InferRow } from './schema.ts'
 import { type CollectionWrite, SubsetRows } from './subset-rows.ts'
@@ -155,9 +154,7 @@ function translateIn(args: Expression[]): Expr {
     }
     const values: readonly unknown[] = list
     if (values.length > MAX_IN_VALUES) {
-        throw unsupported(
-            `inArray with ${values.length} values (at most ${MAX_IN_VALUES}); a join or an include over more keys works when an expansion covers it: add the relation to fetchRelations or alwaysFetchRelations of the parent collection`
-        )
+        throw unsupported(`inArray with ${values.length} values (at most ${MAX_IN_VALUES})`)
     }
     const literals = values.map((value): Expr => {
         if (!isScalar(value)) {
@@ -557,11 +554,8 @@ interface Subset {
     // The server ended the subscription after its first snapshot with this error; its rows stay until
     // the demand ends.
     failure: FerrobaseError | null
-    // The expansion of a subset with `expand` (its nodes, their mirror and holders); null without expand.
-    expansion: Expansion | null
-    // A subset with `expand` asked for a fresh snapshot (after a frame that a store refused, or after the
-    // cleanup of a target); cleared when a snapshot applies.
-    refreshing: boolean
+    // The needs of the subset's rows for its expand paths (none without expand).
+    filer: Filer
 }
 
 export interface FerrobaseCollectionOptions<C extends CollectionHandle> {
@@ -581,16 +575,17 @@ export interface FerrobaseCollectionOptions<C extends CollectionHandle> {
 /**
  * What the adapter's sync shares with `createFerrobaseCollection`: the expand paths of the views (by the
  * subscription that a view's `subscribeChanges` returned, and of the view whose `subscribeChanges` runs now),
- * and the holder table and the store of the sync that runs now, so that other collections can file rows here.
+ * and the holder table, the store and the health of the sync that runs now, so that the key sets of the
+ * connection can file rows here.
  */
 export interface AdapterLinks {
     readonly tags: WeakMap<object, readonly string[]>
     subscribing: readonly string[] | undefined
-    running: { held: SubsetRows; apply(compute: () => CollectionWrite[]): Promise<void> } | null
+    running: { held: SubsetRows; apply(compute: () => CollectionWrite[]): Promise<void>; report(error: FerrobaseError, failing: boolean): void } | null
     // True while the sync's cleanup runs: the store and the holder table are being dropped.
     cleaning: boolean
     // Another collection of the address replaced this one in the registry (a module hot reload): its cleanup
-    // tells the registry nothing, because the nodes file into the new collection.
+    // tells the registry nothing, because the key sets file into the new collection.
     retired: boolean
 }
 
@@ -602,6 +597,114 @@ export function normalizePaths(paths: readonly string[]): string[] {
 /** The address of a collection on the wire: `<package>/<name>`, or `<name>` for a core collection. */
 export function addressOf(options: { package?: string; collection: CollectionHandle }): string {
     return options.package === undefined ? options.collection.name : `${options.package}/${options.collection.name}`
+}
+
+/**
+ * A field that a key subscription can use (spec section 9.2): `id`, or a relation field with no field read rule
+ * that is the first column of an index.
+ */
+export function isKeyField(definition: CompiledCollection, field: string): boolean {
+    if (field === 'id') {
+        return true
+    }
+    const spec = definition.fields[field]
+    return spec?.type === 'relation' && spec.read === undefined && definition.indexes.some((index) => index.fields[0] === field)
+}
+
+// `inArray(field, [...])` with text values (a null value matches no row, and is left out); null for any other node.
+function keyTerm(node: Expression | undefined): { field: string; values: string[] } | null {
+    if (node?.type !== 'func' || node.name !== 'in' || node.args.length !== 2) {
+        return null
+    }
+    const [first, second] = node.args
+    const field = first?.type === 'ref' && first.path.length === 1 ? first.path[0] : undefined
+    const list: unknown = second?.type === 'val' ? second.value : undefined
+    if (field === undefined || !Array.isArray(list)) {
+        return null
+    }
+    const items: readonly unknown[] = list
+    if (!items.every((value) => value === null || typeof value === 'string')) {
+        return null
+    }
+    return { field, values: items.filter((value): value is string => typeof value === 'string') }
+}
+
+/**
+ * The key load of a lazy load (spec section 11.2, the shapes that rc.1.6 makes): a bare `inArray(f, values)` on a
+ * key field (`isKeyField`), or `and(w, inArray(f, values))` (the `in` last) with more than 100 values, for which
+ * TanStack DB applies `w` on the client. Null for every other load: a load with an order, a limit, an offset or a
+ * cursor, and `and(w, in)` with at most 100 values, are plain subscriptions.
+ */
+export function keyLoadOf(options: LoadSubsetOptions, definition: CompiledCollection): { field: string; values: string[] } | null {
+    if ((options.orderBy && options.orderBy.length > 0) || options.limit !== undefined || (options.offset ?? 0) !== 0 || options.cursor) {
+        return null
+    }
+    const where = options.where
+    if (where?.type !== 'func') {
+        return null
+    }
+    const bare = keyTerm(where)
+    if (bare !== null) {
+        return isKeyField(definition, bare.field) ? bare : null
+    }
+    if (where.name !== 'and' || where.args.length < 2) {
+        return null
+    }
+    const last = keyTerm(where.args[where.args.length - 1])
+    return last !== null && last.values.length > MAX_IN_VALUES && isKeyField(definition, last.field) ? last : null
+}
+
+/**
+ * The health of a collection, as the sync reports it: each error that fails now. The reports go out in a
+ * microtask, compared by value (code and message), so that a pass never runs TanStack DB's health listeners
+ * and one error that two subsets share is one failure.
+ */
+function healthOf(reportError: (error: FerrobaseError) => void, reportHealthy: (error: FerrobaseError) => void) {
+    const wanted = new Map<string, { error: FerrobaseError; count: number }>()
+    const shown = new Map<string, FerrobaseError>()
+    let queued = false
+    let stopped = false
+    const keyOf = (error: FerrobaseError) => `${error.code}\n${error.message}`
+    function flush() {
+        queued = false
+        if (stopped) {
+            return
+        }
+        for (const [key, error] of [...shown]) {
+            if (!wanted.has(key)) {
+                shown.delete(key)
+                reportHealthy(error)
+            }
+        }
+        for (const [key, { error }] of wanted) {
+            if (!shown.has(key)) {
+                shown.set(key, error)
+                reportError(error)
+            }
+        }
+    }
+    return {
+        report(error: FerrobaseError, failing: boolean) {
+            const key = keyOf(error)
+            const entry = wanted.get(key)
+            if (failing) {
+                wanted.set(key, { error: entry?.error ?? error, count: (entry?.count ?? 0) + 1 })
+            } else if (entry !== undefined) {
+                if (entry.count <= 1) {
+                    wanted.delete(key)
+                } else {
+                    wanted.set(key, { error: entry.error, count: entry.count - 1 })
+                }
+            }
+            if (!queued) {
+                queued = true
+                queueMicrotask(flush)
+            }
+        },
+        stop() {
+            stopped = true
+        },
+    }
 }
 
 /**
@@ -618,7 +721,7 @@ export function ferrobaseCollection<C extends CollectionHandle>(
 
 /**
  * The options of `ferrobaseCollection`; with `links`, also the parts that `createFerrobaseCollection` shares with the
- * sync, so that the collection can be an expand target and can have views.
+ * sync, so that the collection can be the target of key sets and can have views.
  */
 export function adapterConfig<C extends CollectionHandle>(
     options: FerrobaseCollectionOptions<C>,
@@ -628,6 +731,7 @@ export function adapterConfig<C extends CollectionHandle>(
     const address = addressOf(options)
     const definition = handle.compiled
     const registry = registryOf(connection)
+    const filing = registry.filing
     const alwaysFetch: readonly string[] = options.alwaysFetchRelations ?? []
 
     // The expand paths of a load: the collection's `alwaysFetchRelations`, and the paths of the view that the
@@ -637,6 +741,7 @@ export function adapterConfig<C extends CollectionHandle>(
         const tagged = load.subscription === undefined ? undefined : links?.tags.get(load.subscription)
         return normalizePaths([...alwaysFetch, ...(tagged ?? links?.subscribing ?? [])])
     }
+    const schemaOf = (target: string) => registry.target(target)?.definition
     const jsonFields: ReadonlySet<string> = new Set(Object.keys(definition.fields).filter((name) => definition.fields[name]?.type === 'json'))
     type T = FerrobaseRow<C>
 
@@ -670,27 +775,50 @@ export function adapterConfig<C extends CollectionHandle>(
             // An `update` frame carries the whole visible row: `full` makes TanStack DB replace the stored row
             // (its default, `partial`, merges), so a field that becomes hidden leaves the row.
             rowUpdateMode: 'full',
-            sync: ({ begin, write, commit, markReady, reportError, reportHealthy }) => {
+            sync: ({ collection, begin, write, commit, markReady, reportError, reportHealthy }) => {
                 const subsets = new Map<string, Subset>()
-                // The last row that this sync wrote for each id: the stored row of the version rule. It is not
-                // `collection.get`, because TanStack DB holds sync writes back while a mutation persists, and
-                // shows the optimistic row then: a row older than a held write must not replace it.
-                const written = new Map<string, Row>()
-                const held = new SubsetRows((id) => written.get(id))
+                // The last row that this sync wrote for each id (null: a delete): the stored row of the version rule.
+                // It is not `collection.get`, because TanStack DB holds sync writes back while a mutation persists,
+                // and shows the optimistic row then: a row older than a held write must not replace it. An id that
+                // this sync did not write has the row that the store kept from an earlier sync run.
+                const written = new Map<string, Row | null>()
+                const storedRow = (id: string): Row | undefined => {
+                    if (written.has(id)) {
+                        return written.get(id) ?? undefined
+                    }
+                    return collection.base.get(id) as Row | undefined
+                }
+                const held = new SubsetRows(storedRow, filing.log)
+                const health = healthOf(reportError, reportHealthy)
+                let running = true
 
-                // Writes to the store in one transaction. When a write throws, the transaction is dropped (a
-                // commit with an aborted signal) and the error is thrown again: no transaction stays open.
+                // Writes to the store in one transaction. A row that the store holds is written as an update (also a
+                // row that an earlier sync run kept): an insert of it would throw `DuplicateKeySyncError`. When a write
+                // throws, the transaction is dropped (a commit with an aborted signal) and the error is thrown again:
+                // no transaction stays open. In a pass, the inverse writes go to the pass, which writes them when it
+                // throws later.
                 function store(writes: CollectionWrite[]): Promise<void> {
                     if (writes.length === 0) {
                         return Promise.resolve()
                     }
+                    const before = new Map<string, Row | undefined>()
+                    const now = new Map<string, Row | null>()
                     begin()
                     try {
                         for (const change of writes) {
+                            const id = change.type === 'delete' ? change.id : String(change.row.id)
+                            if (!before.has(id)) {
+                                before.set(id, storedRow(id))
+                            }
+                            const present = now.has(id) ? now.get(id) !== null : storedRow(id) !== undefined
                             if (change.type === 'delete') {
-                                write({ type: 'delete', key: change.id })
+                                if (present) {
+                                    write({ type: 'delete', key: change.id })
+                                }
+                                now.set(id, null)
                             } else {
-                                write({ type: change.type, value: change.row as unknown as T })
+                                write({ type: present ? 'update' : 'insert', value: change.row as unknown as T })
+                                now.set(id, change.row)
                             }
                         }
                     } catch (error) {
@@ -700,12 +828,15 @@ export function adapterConfig<C extends CollectionHandle>(
                         throw error
                     }
                     const committed = commit()
-                    for (const change of writes) {
-                        if (change.type === 'delete') {
-                            written.delete(change.id)
-                        } else {
-                            written.set(String(change.row.id), change.row)
-                        }
+                    for (const [id, row] of now) {
+                        written.set(id, row)
+                    }
+                    if (filing.active) {
+                        filing.compensate(() => {
+                            if (running) {
+                                void store([...before].map(([id, row]): CollectionWrite => (row === undefined ? { type: 'delete', id } : { type: 'update', row })))
+                            }
+                        })
                     }
                     return Promise.resolve(committed).then(() => undefined)
                 }
@@ -716,13 +847,52 @@ export function adapterConfig<C extends CollectionHandle>(
                     return held.change(compute, store)
                 }
                 if (links) {
-                    links.running = { held, apply }
+                    links.running = { held, apply, report: health.report }
                     links.cleaning = false
                 }
 
                 // Each load that holds a subset, by the exact options object that core gives back to `unloadSubset`.
                 const acquisitions = new Map<LoadSubsetOptions, Subset>()
+                // Each load that a key set serves.
+                const keyLoads = new Map<LoadSubsetOptions, KeyLoad>()
                 let nextOwner = 1
+
+                // A new sync run (`reload()`, or a start after a cleanup) finds the rows that the store kept. When the
+                // loads of the run and the key sets of this collection have answered, a kept row that no holder took
+                // leaves: it is a row that no query asks for now.
+                let kept: string[] = [...collection.base.keys()].map(String)
+                const pending = new Set<Promise<unknown>>()
+                function track(ready: Promise<void>): Promise<void> {
+                    if (kept.length > 0) {
+                        pending.add(ready)
+                        const done = () => {
+                            pending.delete(ready)
+                            void sweep()
+                        }
+                        ready.then(done, done)
+                    }
+                    return ready
+                }
+                let sweeping = false
+                async function sweep() {
+                    if (sweeping || kept.length === 0 || pending.size > 0) {
+                        return
+                    }
+                    sweeping = true
+                    try {
+                        await filing.settled(address)
+                    } finally {
+                        sweeping = false
+                    }
+                    if (!running || pending.size > 0 || kept.length === 0) {
+                        return
+                    }
+                    const ghosts = kept.filter((id) => !held.holds(id) && storedRow(id) !== undefined)
+                    kept = []
+                    if (ghosts.length > 0) {
+                        void store(ghosts.map((id): CollectionWrite => ({ type: 'delete', id })))
+                    }
+                }
 
                 // A live window of this collection that holds the whole tie: the same `where`, the first
                 // order term on the tie's field, and the value in its range (after its cursor, at or
@@ -747,17 +917,24 @@ export function adapterConfig<C extends CollectionHandle>(
                     return undefined
                 }
 
-                // A load that an expansion of the connection answers from the store (2b spec section 7.4): checked
-                // before `translateLoad`, so that a covered `inArray` of more than 100 values works. A load with its
-                // own expand paths is never covered: the rows it asks for need their own expansion.
+                // A lazy load of a join or an include on a key field goes to the key set of the field and the load's
+                // expand paths (spec section 11.2), with no limit of values; every other load is a subscription.
                 function loadSubset(loadOptions: LoadSubsetOptions): true | Promise<void> {
-                    if (covered !== null && expandOf(loadOptions).length === 0 && covered.cover(loadOptions)) {
-                        return true
+                    const keys = links !== null && !links.retired ? keyLoadOf(loadOptions, definition) : null
+                    if (keys === null) {
+                        return track(subsetLoad(loadOptions))
                     }
-                    return uncoveredLoad(loadOptions)
+                    let load: KeyLoad
+                    try {
+                        load = filing.load({ address, field: keys.field, paths: expandOf(loadOptions) }, keys.values, loadOptions.signal)
+                    } catch (error) {
+                        return Promise.reject(error)
+                    }
+                    keyLoads.set(loadOptions, load)
+                    return load.ready === true ? true : track(load.ready)
                 }
 
-                function uncoveredLoad(loadOptions: LoadSubsetOptions): Promise<void> {
+                function subsetLoad(loadOptions: LoadSubsetOptions): Promise<void> {
                     let query: SubscriptionQuery
                     const expand = expandOf(loadOptions)
                     try {
@@ -787,13 +964,11 @@ export function adapterConfig<C extends CollectionHandle>(
                         return existing.ready
                     }
                     // A load with expand: every node's collection must be registered. It fails before any `sub`.
-                    let nodes: ReturnType<typeof expandNodes> | null = null
-                    if (expand.length > 0) {
-                        try {
-                            nodes = expandNodes(expand, { ...definition, address }, (target) => registry.target(target)?.definition, owner)
-                        } catch (error) {
-                            return Promise.reject(error)
-                        }
+                    let filer: Filer
+                    try {
+                        filer = new Filer(expand, { ...definition, address }, schemaOf)
+                    } catch (error) {
+                        return Promise.reject(error)
                     }
                     let resolveReady: (receipt: Promise<void>) => void = () => {}
                     let rejectReady: (error: FerrobaseError) => void = () => {}
@@ -815,112 +990,81 @@ export function adapterConfig<C extends CollectionHandle>(
                         abandon: () => resolveReady(Promise.resolve()),
                         established: false,
                         failure: null,
-                        expansion: null,
-                        refreshing: false,
+                        filer,
                     }
                     subsets.set(key, subset)
                     acquisitions.set(loadOptions, subset)
-                    if (nodes !== null) {
-                        try {
-                            subset.expansion = new Expansion(
-                                nodes,
-                                registry,
-                                () => refresh(subset, 'cleanup', null),
-                                { address, holder: owner, file: (compute) => apply(() => compute(held)) },
-                                () => lend(subset)
-                            )
-                        } catch (error) {
-                            subsets.delete(key)
-                            acquisitions.delete(loadOptions)
-                            return Promise.reject(error)
-                        }
+
+                    // One frame of the subset in one pass: its expanded rows, then its own rows (`own`).
+                    function frame(upserts: readonly Row[], leaves: readonly string[], expanded: readonly ExpandedNode[] | undefined, seq: number | undefined, own: () => CollectionWrite[]) {
+                        let receipt: Promise<void> = Promise.resolve()
+                        filing.pass(() =>
+                            filing.fileLevel({
+                                filer,
+                                upserts,
+                                leaves,
+                                expanded,
+                                seq,
+                                write: () => {
+                                    receipt = apply(own)
+                                    filing.receipt(receipt)
+                                },
+                            })
+                        )
+                        return receipt
                     }
 
-                    // The root's own frames; for a subset with expand, the mirror follows each one.
-                    function onSnapshot(rows: Row[], until?: UntilValue, expanded?: ExpandedNode[]) {
-                        let receipt: Promise<void>
-                        try {
-                            // With expand: the upserts of each collection, the targets first, then the releases (2b spec
-                            // section 7.2, fact X5): a row that moves between holders never leaves its store.
-                            const receipts = subset.expansion ? subset.expansion.fileSnapshot(rows, expanded, subset.failure === null) : [apply(() => held.applySnapshot(owner, rows))]
-                            receipt = Promise.all(receipts).then(() => undefined)
-                        } catch (cause) {
-                            if (!subset.established) {
-                                // The store refused the first rows: the load fails, as a refused `sub` does.
-                                const detail = cause instanceof Error ? cause.message : String(cause)
-                                rejectReady(
-                                    cause instanceof FerrobaseError ? cause : new FerrobaseError('handler_failed', `The collection did not take the rows of the snapshot: ${detail}`)
-                                )
-                                end(subset)
-                            } else {
-                                afterFailure(subset, cause)
-                            }
-                            subset.expansion?.checkCovers()
-                            throw cause
-                        }
-                        if (!subset.established && query.orderBy) {
-                            subset.end = until ?? 'open'
-                        }
-                        subset.established = true
-                        subset.refreshing = false
-                        resolveReady(receipt)
-                        subset.expansion?.checkCovers()
-                        // A plain subscription whose rows a live node already covers is given back at its first answer.
-                        if (!subset.expansion) {
-                            demote()
-                        }
-                    }
-
-                    // A frame of the root or of a node after the snapshot. For a subset with expand, a frame that a
-                    // store refused asks for a fresh snapshot (the holder tables went back with their stores).
-                    // After the frame, the covered loads of the nodes' targets check their cover.
-                    function guarded(change: () => void) {
-                        try {
-                            change()
-                        } catch (cause) {
-                            afterFailure(subset, cause)
-                            throw cause
-                        } finally {
-                            subset.expansion?.checkCovers()
-                        }
+                    // The ids that the subset's filer holds and that a snapshot of `rows` does not have.
+                    function leavingIds(rows: readonly Row[]): string[] {
+                        const ids = new Set(rows.map((row) => String(row.id)))
+                        return [...filer.filings.keys()].filter((id) => !ids.has(id))
                     }
 
                     const handlers: SubscriptionHandlers = {
                         // Also runs after a reconnect: a diff, so the list does not flash.
-                        onSnapshot,
+                        onSnapshot: (rows, until, expanded, seq) => {
+                            let receipt: Promise<void>
+                            try {
+                                receipt = frame(rows, leavingIds(rows), expanded, seq, () => held.applySnapshot(owner, rows))
+                            } catch (cause) {
+                                if (!subset.established) {
+                                    // The store refused the first rows: the load fails, as a refused `sub` does.
+                                    const detail = cause instanceof Error ? cause.message : String(cause)
+                                    rejectReady(
+                                        cause instanceof FerrobaseError ? cause : new FerrobaseError('handler_failed', `The collection did not take the rows of the snapshot: ${detail}`)
+                                    )
+                                    end(subset)
+                                }
+                                throw cause
+                            }
+                            if (!subset.established && query.orderBy) {
+                                subset.end = until ?? 'open'
+                            }
+                            subset.established = true
+                            resolveReady(receipt)
+                        },
                         // After a reconnect from the last number of the subscription: one commit with the
                         // upserts and the deletes of the ids that this subset holds. A served prefix stays
                         // whole (its window keeps its end), so core needs no `invalidateLoadedSubsets()`.
-                        // A subscription with expand never resumes, so it never gets a delta.
-                        onDelta: (rows, deletes) =>
-                            guarded(() => {
-                                if (subset.expansion) {
-                                    throw new FerrobaseError('invalid_message', 'The server sent a delta for a subscription with expand')
-                                }
-                                void apply(() => held.applyDelta(owner, rows, deletes))
-                            }),
-                        // The mirror first: a join of the row's new link value runs inside the store write (fact X5).
-                        onInsert: (row) =>
-                            guarded(() => {
-                                subset.expansion?.rootUpsert(row)
-                                void apply(() => held.applyInsert(owner, row))
-                            }),
-                        onUpdate: (row) =>
-                            guarded(() => {
-                                subset.expansion?.rootUpsert(row)
-                                void apply(() => held.applyUpdate(owner, row))
-                            }),
-                        onDelete: (id) =>
-                            guarded(() => {
-                                // With expand: protocol 4 has no node frames and the connection no `onCommit`, so the
-                                // release that waited for the commit runs here (the old mirror; Task 9 replaces it).
-                                if (subset.expansion) {
-                                    subset.expansion.rootDelete(id)
-                                    subset.expansion.flushReleases()
-                                } else {
-                                    void apply(() => held.applyDelete(owner, id))
-                                }
-                            }),
+                        onDelta: (rows, deletes, expanded, seq) => {
+                            frame(
+                                rows,
+                                deletes.filter((id) => filer.filings.has(id)),
+                                expanded,
+                                seq,
+                                () => held.applyDelta(owner, rows, deletes)
+                            )
+                        },
+                        onInsert: (row, expanded, seq) => {
+                            frame([row], [], expanded, seq, () => held.applyInsert(owner, row))
+                        },
+                        onUpdate: (row, expanded, seq) => {
+                            frame([row], [], expanded, seq, () => held.applyUpdate(owner, row))
+                        },
+                        // An unknown delete is nothing: the subset does not hold the row.
+                        onDelete: (id) => {
+                            frame([], [id], undefined, undefined, () => held.applyDelete(owner, id))
+                        },
                         onError: (error) => {
                             if (!subset.established) {
                                 // A refusal of the first `sub`: the load rejects, and there are no rows.
@@ -931,63 +1075,15 @@ export function adapterConfig<C extends CollectionHandle>(
                             }
                             // The server ended a subscription whose rows the app shows: nothing updates them
                             // any more. They stay (stale rows that are labelled are better than a false
-                            // empty list), also the rows that its nodes filed into other collections, until
-                            // the demand ends. The collection's health shows the error as a `failureReason`,
-                            // which its live queries share. The status stays `ready`.
+                            // empty list), also the related rows that they need, until the demand ends. The
+                            // collection's health shows the error as a `failureReason`, which its live queries
+                            // share. The status stays `ready`.
                             subset.failure = error
-                            subset.refreshing = false
-                            subset.expansion?.setLive(false)
-                            reportError(error)
-                            subset.expansion?.checkCovers()
+                            health.report(error, true)
                         },
                     }
-                    subsetHandlers.set(subset, handlers)
                     subset.unsubscribe = connection.subscribe(address, query, handlers)
                     return ready
-                }
-
-                // The handlers of each subset, to subscribe again for a fresh snapshot.
-                const subsetHandlers = new WeakMap<Subset, SubscriptionHandlers>()
-
-                // A subset with expand asks the server for a fresh snapshot: its subscription ends and a new one
-                // starts; the snapshot replaces the root's rows and every node's rows as a diff (no flash).
-                // `failure`: a frame that a store refused; `cleanup`: a target collection was cleaned up and its
-                // filed rows left with its store.
-                function refresh(subset: Subset, reason: 'failure' | 'cleanup', cause: unknown) {
-                    const handlers = subsetHandlers.get(subset)
-                    if (subset.ended || subset.failure || !subset.expansion || !handlers) {
-                        return
-                    }
-                    if (subset.refreshing) {
-                        if (reason === 'cleanup') {
-                            return
-                        }
-                        // A second failure before the fresh snapshot applied: the subscription stops. Its rows stay
-                        // (stale) until the demand ends, and the collection's health shows the error. Its loans stop
-                        // waiting: each is promoted.
-                        const detail = cause instanceof Error ? cause.message : String(cause)
-                        subset.unsubscribe()
-                        subset.unsubscribe = () => {}
-                        subset.refreshing = false
-                        subset.failure = new FerrobaseError('handler_failed', `The collections did not take the rows of a subscription with expand again, after a fresh snapshot: ${detail}`)
-                        subset.expansion.setLive(false)
-                        subset.expansion.checkCovers()
-                        reportError(subset.failure)
-                        return
-                    }
-                    // The nodes are not live until the fresh snapshot applies; the loans that they cover wait for it
-                    // (the subscription answers again) and are checked when it applies.
-                    subset.expansion.setLive(false, true)
-                    subset.expansion.checkCovers()
-                    subset.refreshing = true
-                    subset.unsubscribe()
-                    subset.unsubscribe = connection.subscribe(address, subset.query, handlers)
-                }
-
-                function afterFailure(subset: Subset, cause: unknown) {
-                    if (subset.expansion && subset.established) {
-                        refresh(subset, 'failure', cause)
-                    }
                 }
 
                 // The subset's demand is over: its server subscription ends and its rows leave unless
@@ -1007,24 +1103,29 @@ export function adapterConfig<C extends CollectionHandle>(
                     if (!subset.established) {
                         subset.abandon()
                     }
-                    // The root's rows leave first, then the rows that its nodes filed, so that no parent row
-                    // points for a moment to a related row that has left.
-                    try {
-                        void apply(() => held.release(subset.owner))
-                    } finally {
-                        subset.expansion?.release()
-                    }
+                    // The subset's rows leave first, then the related rows that they needed (at the end of the pass),
+                    // so that no row points for a moment to a related row that has left.
+                    filing.pass(() => {
+                        filing.receipt(apply(() => held.release(subset.owner)))
+                        filing.release([...subset.filer.filings.values()].flat())
+                    })
+                    subset.filer.filings.clear()
                     // The demand for an ended subscription is gone: its failure leaves the collection's
                     // health. When no failure is left, the `failureReason` clears.
                     if (subset.failure) {
-                        reportHealthy(subset.failure)
+                        health.report(subset.failure, false)
                     }
                 }
 
                 // Gives back exactly the reference that the load of these options took. A second call,
                 // and the options of a load that failed before it held a subset, do nothing.
                 function unloadSubset(unloadOptions: LoadSubsetOptions) {
-                    covered?.unload(unloadOptions)
+                    const load = keyLoads.get(unloadOptions)
+                    if (load !== undefined) {
+                        keyLoads.delete(unloadOptions)
+                        load.release()
+                        return
+                    }
                     const subset = acquisitions.get(unloadOptions)
                     if (!subset) {
                         return
@@ -1036,80 +1137,45 @@ export function adapterConfig<C extends CollectionHandle>(
                     }
                 }
 
-                // Demotion: a load that holds a plain server subscription of its own because no node covered it when it
-                // came (for example a join's load after an optimistic write that points to a row that no expansion held
-                // yet) becomes a covered loan once a live node covers all its values. The loan takes its reference
-                // first; then the load's own reference goes, so the rows never lose their last holder (the node's
-                // holder holds them already). A window, a subset with expand, and a subset before its first answer
-                // are never demoted.
-                function demote() {
-                    if (covered === null) {
-                        return
-                    }
-                    for (const [loadOptions, subset] of [...acquisitions]) {
-                        if (subset.expansion || subset.query.orderBy || !subset.established || subset.ended) {
-                            continue
-                        }
-                        if (expandOf(loadOptions).length > 0 || !covered.adopt(loadOptions)) {
-                            continue
-                        }
-                        acquisitions.delete(loadOptions)
-                        subset.refs -= 1
-                        if (subset.refs <= 0) {
-                            end(subset)
-                        }
-                    }
-                }
-
-                // A reference on a subset with expand for a covered load of one of its nodes' targets: the subset does
-                // not end while the load holds it, as a window does not end while its tie loads hold it.
-                function lend(subset: Subset): () => void {
-                    subset.refs += 1
-                    let returned = false
-                    return () => {
-                        if (returned) {
-                            return
-                        }
-                        returned = true
-                        subset.refs -= 1
-                        if (subset.refs <= 0) {
-                            end(subset)
-                        }
-                    }
-                }
-
-                // The loads of this collection that expansions cover; only a registered collection can be a target.
-                const covered = links
-                    ? new CoveredLoads({ address, registry, retired: () => links.retired, promote: uncoveredLoad, reportError, reportHealthy, demote })
-                    : null
-
                 markReady()
+                // The loads of a reload come again after this function: the sweep waits for them, and for the key sets.
+                if (kept.length > 0) {
+                    queueMicrotask(() => void sweep())
+                }
                 return {
                     loadSubset,
                     unloadSubset,
+                    // Core calls no `unloadSubset` before a cleanup (also of `reload()`): the needs of every subset and
+                    // every key load of this collection go to 0 here.
                     cleanup: () => {
+                        running = false
+                        health.stop()
                         if (links) {
                             links.cleaning = true
                         }
                         try {
-                            // The references of the covered loads go back first: a load is not promoted in a cleanup.
-                            covered?.clear()
                             for (const subset of subsets.values()) {
                                 subset.ended = true
                                 subset.unsubscribe()
-                                // The rows that its nodes filed into other collections leave there (a node that files
-                                // into this collection finds it cleaning: its rows go with this store).
-                                subset.expansion?.release()
                             }
+                            filing.pass(() => {
+                                for (const load of keyLoads.values()) {
+                                    load.release()
+                                }
+                                filing.release([...subsets.values()].flatMap((subset) => [...subset.filer.filings.values()].flat()))
+                            })
                         } finally {
+                            for (const subset of subsets.values()) {
+                                subset.filer.filings.clear()
+                            }
                             subsets.clear()
                             acquisitions.clear()
+                            keyLoads.clear()
                             held.clear()
                             written.clear()
                             if (links) {
                                 links.running = null
-                                // The nodes of other collections' subscriptions that filed rows here lost them:
-                                // each such subscription asks for a fresh snapshot.
+                                // The key sets that filed rows here lost them: each asks the server again.
                                 if (!links.retired) {
                                     registry.cleanedUp(address)
                                 }

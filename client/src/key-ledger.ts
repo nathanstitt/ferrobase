@@ -29,6 +29,12 @@ function checkValue(value: string) {
  * runs. It sends nothing itself: the caller writes the frames that `flush` and `clear` ask for.
  */
 export class KeyLedger {
+    /**
+     * `outer` gives the undo log of a pass that is open now, or null. While there is one, each change also puts its
+     * inverse in that log, so that the pass can undo it after `journal` returned (see `Filing.pass`).
+     */
+    constructor(private readonly outer: () => (() => void)[] | null = () => null) {}
+
     private readonly entries = new Map<string, Entry>()
     private readonly seqs = new Map<string, number>()
     // The highest number given to `sent`.
@@ -95,7 +101,7 @@ export class KeyLedger {
         }
         const before = this.lastSent
         this.lastSent = n
-        this.log?.push(() => {
+        this.undo(() => {
             this.lastSent = before
         })
     }
@@ -158,6 +164,13 @@ export class KeyLedger {
         }
     }
 
+    /** A `ready` that is not resumed: the prefetched numbers are of another session, and go. */
+    forgetPrefetched(): void {
+        for (const value of [...this.seqs.keys()]) {
+            this.putSeq(value, undefined)
+        }
+    }
+
     /**
      * The sync's cleanup: every count goes to 0 and the prefetched numbers go. The change removes each value that
      * the server has; after it, the ledger is empty.
@@ -198,6 +211,11 @@ export class KeyLedger {
         }
     }
 
+    private undo(inverse: () => void) {
+        this.log?.push(inverse)
+        this.outer()?.push(inverse)
+    }
+
     // Puts the entry; an entry that nothing needs and that the server does not have goes.
     private put(value: string, entry: Entry | undefined) {
         const old = this.entries.get(value)
@@ -206,7 +224,7 @@ export class KeyLedger {
         } else {
             this.entries.set(value, entry)
         }
-        this.log?.push(() => {
+        this.undo(() => {
             if (old === undefined) {
                 this.entries.delete(value)
             } else {
@@ -222,7 +240,7 @@ export class KeyLedger {
         } else {
             this.seqs.set(value, seq)
         }
-        this.log?.push(() => {
+        this.undo(() => {
             if (old === undefined) {
                 this.seqs.delete(value)
             } else {

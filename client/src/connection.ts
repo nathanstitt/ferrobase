@@ -63,20 +63,21 @@ export interface SubscriptionHandlers {
     /**
      * The rows of the subscription, in full. `until` is the end of the window of an ordered
      * subscription (spec section 6), when it has one. `expanded` holds the related rows of `rows` for a
-     * subscription with `expand`, one entry for each node, in breadth-first order.
+     * subscription with `expand`, one entry for each node, in breadth-first order. `seq`: the number that the
+     * related rows include (given with `expanded`).
      */
-    onSnapshot(rows: Row[], until?: UntilValue, expanded?: ExpandedNode[]): void
+    onSnapshot(rows: Row[], until?: UntilValue, expanded?: ExpandedNode[], seq?: number): void
     /**
      * After a reconnect, what changed since the last sequence number that the subscription applied
      * (spec section 8): upsert each row of `rows`, and remove each id of `deletes` that the subscription
      * holds. An id that it does not hold is nothing. The store must take both in one commit. `expanded`:
      * the related rows of `rows`, for a subscription with `expand`.
      */
-    onDelta(rows: Row[], deletes: string[], expanded?: ExpandedNode[]): void
-    /** A row that joined the subscription. `expanded`: its related rows, when the server computed them. */
-    onInsert(row: Row, expanded?: ExpandedNode[]): void
-    /** A row of the subscription that changed. `expanded`: its related rows, when the server computed them. */
-    onUpdate(row: Row, expanded?: ExpandedNode[]): void
+    onDelta(rows: Row[], deletes: string[], expanded?: ExpandedNode[], seq?: number): void
+    /** A row that joined the subscription. `expanded`: its related rows, when the server computed them, as of `seq`. */
+    onInsert(row: Row, expanded?: ExpandedNode[], seq?: number): void
+    /** A row of the subscription that changed. `expanded`: its related rows, when the server computed them, as of `seq`. */
+    onUpdate(row: Row, expanded?: ExpandedNode[], seq?: number): void
     /** A row that left the subscription. */
     onDelete(id: string): void
     /**
@@ -1151,7 +1152,7 @@ export function connect(options: ConnectOptions): Connection {
                     // The rows replace the subscription's rows: the number is the snapshot's.
                     const expanded = message.expanded
                     sub.appliedSeq = callHandler(() =>
-                        expanded === undefined ? sub.handlers.onSnapshot(message.rows, message.until) : sub.handlers.onSnapshot(message.rows, message.until, expanded)
+                        expanded === undefined ? sub.handlers.onSnapshot(message.rows, message.until) : sub.handlers.onSnapshot(message.rows, message.until, expanded, message.seq)
                     )
                         ? message.seq
                         : null
@@ -1169,7 +1170,7 @@ export function connect(options: ConnectOptions): Connection {
                     unanswered.delete(message.sub)
                     const expanded = message.expanded
                     sub.appliedSeq = callHandler(() =>
-                        expanded === undefined ? sub.handlers.onDelta(message.rows, message.deletes) : sub.handlers.onDelta(message.rows, message.deletes, expanded)
+                        expanded === undefined ? sub.handlers.onDelta(message.rows, message.deletes) : sub.handlers.onDelta(message.rows, message.deletes, expanded, message.seq)
                     )
                         ? message.seq
                         : null
@@ -1197,7 +1198,7 @@ export function connect(options: ConnectOptions): Connection {
                 } else {
                     const { row, expanded } = message
                     const handler = message.event === 'insert' ? handlers.onInsert : handlers.onUpdate
-                    call(() => (expanded === undefined ? handler(row) : handler(row, expanded)))
+                    call(() => (expanded === undefined ? handler(row) : handler(row, expanded, message.seq)))
                 }
                 break
             }

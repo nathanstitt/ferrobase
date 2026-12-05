@@ -1,5 +1,5 @@
 // The collections that `createFerrobaseCollection` makes (2b spec sections 7.1 and 7.6): registered on their
-// connection, so that the expansions of other collections can file rows into them, and with the views of
+// connection, so that the key sets of the connection can file related rows into them, and with the views of
 // `fetchRelations`.
 
 import { type Collection, createCollection, type NonSingleResult, type UtilsRecord } from '@tanstack/db'
@@ -142,6 +142,9 @@ export function createFerrobaseCollection<C extends CollectionHandle>(options: F
                     hold = null
                 }
             }
+        },
+        report(error, failing) {
+            links.running?.report(error, failing)
         },
         retire() {
             links.retired = true
