@@ -1,0 +1,26 @@
+diff --git a/crates/ferrobase-sync/src/test_support.rs b/crates/ferrobase-sync/src/test_support.rs
+index 2b6532f..d067805 100644
+--- a/crates/ferrobase-sync/src/test_support.rs
++++ b/crates/ferrobase-sync/src/test_support.rs
+@@ -786,7 +786,7 @@ fn test_schema(schema_json: &str) -> Schema {
+ async fn listen(hub: &Arc<Hub>) -> (u16, tokio::task::JoinHandle<std::io::Result<()>>) {
+     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+     let port = listener.local_addr().unwrap().port();
+-    (port, tokio::spawn(axum::serve(listener, router(hub.clone())).into_future()))
++    (port, tokio::spawn(axum::serve(axum::serve::ListenerExt::tap_io(listener, |tcp| { let _ = tcp.set_nodelay(true); }), router(hub.clone())).into_future()))
+ }
+ 
+ async fn start_with_options(
+diff --git a/crates/ferrobase/src/lib.rs b/crates/ferrobase/src/lib.rs
+index 21faf7b..6eac040 100644
+--- a/crates/ferrobase/src/lib.rs
++++ b/crates/ferrobase/src/lib.rs
+@@ -337,7 +337,7 @@ pub async fn serve(
+     let ready = serde_json::json!({"event": "ready", "url": url, "seq": seq, "buildId": build_id});
+     println!("{ready}");
+     std::io::stdout().flush()?;
+-    axum::serve(listener, http::app_router(hub, site)).await?;
++    axum::serve(axum::serve::ListenerExt::tap_io(listener, |tcp| { let _ = tcp.set_nodelay(true); }), http::app_router(hub, site)).await?;
+     Ok(())
+ }
+ 
