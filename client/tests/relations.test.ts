@@ -163,7 +163,19 @@ describe('relations against the real server', () => {
             await query.preload()
             // A missing person reads as undefined in a select: null here.
             const shown = () => query.toArray.map((row) => [row.title, row.assigneeName ?? null])
-            await until([query], () => shown().every(([title, name]) => title === 'three' || name !== null))
+            // The frames that had reached the client when the names first showed.
+            let atShow = -1
+            await until([query], () => {
+                const done = shown().every(([title, name]) => title === 'three' || name !== null)
+                if (done && atShow < 0) atShow = alice.gate.delivered.length
+                return done
+            })
+            // The names came from the expansion (the `expanded` of the cards' snapshot): no frame of a key subscription
+            // of the people had brought a row yet.
+            const peopleKeySubs = new Set(alice.subs(PEOPLE).filter((frame) => frame.keys !== undefined).map((frame) => frame.id))
+            const keyRows = alice.gate.delivered.slice(0, atShow).filter((held) => peopleKeySubs.has(held.frame.sub) && Array.isArray(held.frame.rows) && held.frame.rows.length > 0)
+            expect(peopleKeySubs.size).toBeGreaterThan(0)
+            expect(keyRows).toEqual([])
             expect(shown()).toEqual([
                 ['one', 'Ann'],
                 ['three', null],
@@ -317,7 +329,11 @@ describe('relations against the real server', () => {
         const fromReady = alice.gate.delivered.indexOf(ready)
         // Each subscription sends its sub again on the new socket; wait for every answer.
         const resent = () => alice.gate.sent.filter((held) => held.socket === ready.socket && held.frame.t === 'sub')
-        await until([query, cardsQuery], () => resent().length >= live.length)
+        let from = 0
+        for (let index = 0; index < live.length; index += 1) {
+            const next = await alice.gate.nextSent((frame, socket) => socket === ready.socket && frame.t === 'sub', from)
+            from = alice.gate.sent.indexOf(next) + 1
+        }
         for (const held of resent()) {
             await alice.frame((frame) => (frame.t === 'delta' || frame.t === 'snapshot' || frame.t === 'keyed' || frame.t === 'error') && frame.sub === held.frame.id, fromReady)
         }
@@ -526,9 +542,7 @@ describe('relations against the real server', () => {
             // the board's cards exists on the server, so its commit has no change of the card.
             const log = watchCard(alice, cardId)
             const transaction = alice.cards.insert({ id: cardId, run, private: false, owner: testId('alice'), title: 'mine', board: boardId, assignee: null })
-            while (!alice.gate.sent.some((held) => held.frame.t === 'write')) {
-                await macrotask()
-            }
+            await alice.gate.nextSent((frame) => frame.t === 'write')
             const mounted = mountBoard(alice, boardId, cardId)
             const result = await alice.gate.next((frame) => frame.t === 'writeResult')
             await alice.gate.next((frame) => frame.t === 'commit' && Number(frame.seq) >= Number(result.frame.seq))
