@@ -276,6 +276,17 @@ pub enum BuildError {
         /// What is wrong, with the line and column when SWC gives them.
         reason: String,
     },
+    /// A file that one of One's dependency patches must change (`depfix.rs`) no longer holds the text
+    /// that the patch replaces: the package changed, so the patch must be reviewed for its new version.
+    #[error(
+        "{file}: One's {patch} patch no longer applies: the file does not hold the text that the patch replaces; check the package version, and review the patch in depfix.rs"
+    )]
+    StalePatch {
+        /// The package of the patch, as One's patch list names it.
+        patch: &'static str,
+        /// The file, from its `node_modules` part.
+        file: String,
+    },
 }
 
 impl BuildError {
@@ -318,6 +329,7 @@ impl BuildError {
             BuildError::SchemaBundle { .. } => "schema_bundle_failed",
             BuildError::Native(_) => "native_build_failed",
             BuildError::NativeTransform { .. } => "native_transform",
+            BuildError::StalePatch { .. } => "stale_patch",
         }
     }
 
@@ -360,7 +372,8 @@ impl BuildError {
             | BuildError::TsconfigOutsideApp { file, .. }
             | BuildError::Tailwind { file, .. }
             | BuildError::SchemaBundle { file, .. }
-            | BuildError::NativeTransform { file, .. } => vec![whole(Some(file))],
+            | BuildError::NativeTransform { file, .. }
+            | BuildError::StalePatch { file, .. } => vec![whole(Some(file))],
             BuildError::ServerCodeImported { importer, .. }
             | BuildError::UnsupportedImport { importer, .. }
             | BuildError::FileRefused { importer, .. } => vec![whole(Some(importer))],
@@ -434,6 +447,7 @@ mod tests {
             BuildError::SchemaBundle { file: text(), reasons: vec![] },
             BuildError::Native(vec![]),
             BuildError::NativeTransform { step: "flow-strip", file: text(), reason: text() },
+            BuildError::StalePatch { patch: "x", file: text() },
         ];
         // Compile-time check that the list is complete: this match names every variant.
         for error in &all {
@@ -469,7 +483,8 @@ mod tests {
                 | BuildError::RouteChunk { .. }
                 | BuildError::SchemaBundle { .. }
                 | BuildError::Native(_)
-                | BuildError::NativeTransform { .. } => {}
+                | BuildError::NativeTransform { .. }
+                | BuildError::StalePatch { .. } => {}
             }
         }
         all

@@ -2,6 +2,7 @@
 //! and the React Native bundle.
 mod assets;
 mod css;
+mod depfix;
 mod diagnostic;
 mod env;
 mod error;
@@ -40,6 +41,28 @@ pub use native::{NativeOptions, Platform};
 #[doc(hidden)]
 pub async fn bundle_native_for_tests(app: &std::path::Path, options: &NativeOptions) -> Result<String, BuildError> {
     native::bundle_native(app, options).await.map(|bundle| bundle.code)
+}
+
+/// One's dependency patches as the build applies them to the module `id` (an absolute path), for the
+/// tests of the crate: of the native build when `native`, else of the web build. `None` when no patch
+/// changes the module.
+///
+/// # Errors
+///
+/// A `BuildError::StalePatch` when a file that a patch must change does not hold the patch's anchor.
+#[doc(hidden)]
+pub fn depfix_for_tests(native: bool, id: &str, code: &str) -> Result<Option<String>, BuildError> {
+    let target = if native { depfix::Target::Native } else { depfix::Target::Web };
+    depfix::apply(target, id, code)
+}
+
+/// Compares One's patch list (the text of `vxrn/src/patches/builtInDepPatches.ts`) with the reviewed
+/// `lock` (`module<TAB>hash<TAB>lines` lines; `#` starts a comment). One line for each entry that One
+/// added, removed or changed; empty when there is no drift.
+#[doc(hidden)]
+#[must_use]
+pub fn one_patch_drift(builtin_dep_patches_ts: &str, lock: &str) -> Vec<String> {
+    depfix::drift(builtin_dep_patches_ts, lock)
 }
 
 /// The view-config codegen of the native build, for the tests of the crate. `id` names the file in an

@@ -28,6 +28,7 @@ use rolldown_common::{Output, TsConfig};
 use rolldown_error::BuildDiagnostic;
 
 use crate::assets::{extension, is_asset_extension};
+use crate::depfix;
 use crate::diagnostic::{Diagnostic, locate_specifier};
 use crate::env::{BuildEnv, ClientTarget, DefinedNames, EnvReport, PublicEnv, client_defines, scan_env_uses};
 use crate::error::BuildError;
@@ -281,25 +282,30 @@ impl Plugin for NativePlugin {
         Ok(None)
     }
 
-    /// The env checks of app code (as on the web), then the view-config codegen of a spec, then the
-    /// Flow strip or else the worklets transform.
+    /// One's dependency patches (`crate::depfix`), then the env checks of app code (as on the web), then
+    /// the view-config codegen of a spec, then the Flow strip or else the worklets transform.
     async fn transform(&self, _ctx: SharedTransformPluginContext, args: &HookTransformArgs<'_>) -> HookTransformReturn {
-        if args.code.contains("env") && is_app_code(&self.app, args.id) {
-            let uses = scan_env_uses(args.id, args.code);
+        let patched = match depfix::apply(depfix::Target::Native, args.id, args.code) {
+            Ok(patched) => patched,
+            Err(error) => return Err(self.fail(display(&self.app, Path::new(args.id)), error)),
+        };
+        let code = patched.as_deref().unwrap_or(args.code);
+        if code.contains("env") && is_app_code(&self.app, args.id) {
+            let uses = scan_env_uses(args.id, code);
             if !uses.is_empty() {
                 let file = crate::resolve::relative(&self.app, Path::new(args.id));
                 self.env_report.lock().unwrap_or_else(PoisonError::into_inner).add(&file, &uses, &self.defined);
             }
         }
-        let is_spec = swc::is_codegen_spec(args.id, args.code);
+        let is_spec = swc::is_codegen_spec(args.id, code);
         // The tests read the source: the codegen's output has no comments, so no `@flow`.
-        let flow = swc::needs_flow_strip(args.id, args.code);
-        let worklets = self.worklets_version.as_deref().filter(|_| !flow && swc::needs_worklets(args.id, args.code));
+        let flow = swc::needs_flow_strip(args.id, code);
+        let worklets = self.worklets_version.as_deref().filter(|_| !flow && swc::needs_worklets(args.id, code));
         if !is_spec && !flow && worklets.is_none() {
-            return Ok(None);
+            return Ok(patched.map(|code| HookTransformOutput { code: Some(code), ..Default::default() }));
         }
         let file = display(&self.app, Path::new(args.id));
-        let transformed = native_transforms(&file, args.code, is_spec, flow, worklets);
+        let transformed = native_transforms(&file, code, is_spec, flow, worklets);
         match transformed {
             Ok(code) => Ok(Some(HookTransformOutput { code: Some(code), ..Default::default() })),
             Err(error) => Err(self.fail(file, error)),

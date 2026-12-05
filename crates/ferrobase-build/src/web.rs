@@ -22,6 +22,7 @@ use tracing::Instrument;
 
 use crate::assets::{AssetSink, CODE_EXTENSIONS, extension, is_asset_extension};
 use crate::css;
+use crate::depfix;
 use crate::diagnostic::{Diagnostic, locate_specifier};
 use crate::env::{ClientTarget, DefinedNames, EnvReport, PublicEnv, client_defines, scan_env_uses};
 use crate::error::{BuildError, io};
@@ -436,25 +437,36 @@ impl Plugin for OneEntryPlugin {
         Ok(Some(HookLoadOutput { code: self.entry_code.clone().into(), ..Default::default() }))
     }
 
-    /// Ports `one:remove-server-from-client`: the client has no AsyncLocalStorage.
+    /// One's dependency patches of the web build (`crate::depfix`) first, then the port of
+    /// `one:remove-server-from-client`: the client has no AsyncLocalStorage.
     ///
     /// Also the env checks of app code (see `crate::env`): it reads the source, changes nothing.
     async fn transform(&self, _ctx: SharedTransformPluginContext, args: &HookTransformArgs<'_>) -> HookTransformReturn {
-        if args.code.contains("env") && is_app_code(&self.app, args.id) {
-            let uses = scan_env_uses(args.id, args.code);
+        let patched = match depfix::apply(depfix::Target::Web, args.id, args.code) {
+            Ok(patched) => patched,
+            Err(error) => {
+                let message = error.to_string();
+                let key = display_name(&self.app, Path::new(args.id));
+                self.unsupported.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((key, error));
+                return Err(anyhow::anyhow!(message));
+            }
+        };
+        let code = patched.as_deref().unwrap_or(args.code);
+        if code.contains("env") && is_app_code(&self.app, args.id) {
+            let uses = scan_env_uses(args.id, code);
             if !uses.is_empty() {
                 let file = relative(&self.app, Path::new(args.id));
                 self.env_report.lock().unwrap_or_else(std::sync::PoisonError::into_inner).add(&file, &uses, &self.defined);
             }
         }
         if let Some(suffix) = self.uniwind.as_ref().and_then(|u| u.config_suffix(args.id)) {
-            return Ok(Some(HookTransformOutput { code: Some(format!("{}{suffix}", args.code)), ..Default::default() }));
+            return Ok(Some(HookTransformOutput { code: Some(format!("{code}{suffix}")), ..Default::default() }));
         }
         const SERVER_IMPORT: &str = "import { AsyncLocalStorage } from \"node:async_hooks\"";
-        if !args.id.contains("one-server-only") || !args.code.contains(SERVER_IMPORT) {
-            return Ok(None);
+        if !args.id.contains("one-server-only") || !code.contains(SERVER_IMPORT) {
+            return Ok(patched.map(|code| HookTransformOutput { code: Some(code), ..Default::default() }));
         }
-        let code = args.code.replace(SERVER_IMPORT, "class AsyncLocalStorage {}");
+        let code = code.replace(SERVER_IMPORT, "class AsyncLocalStorage {}");
         Ok(Some(HookTransformOutput { code: Some(code), ..Default::default() }))
     }
 

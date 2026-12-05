@@ -1,0 +1,15 @@
+# One's builtInDepPatches (vxrn/src/patches/builtInDepPatches.ts, One 2.24.0), reviewed: module, the first 16 hex of the SHA-256 of the entry's text, its lines.
+# A change here follows a review of each changed entry and of the ports in depfix.rs.
+react-native-maps	57154a97a547af1b	17
+react-native-web	120cba6fb65daff3	13
+react-native-gesture-handler	dff3c334e71c233f	49
+@react-native-masked-view/masked-view	0289ace4d744b1f4	7
+react-native-vector-icons	0e5bcbf8609683d1	7
+react-native-webview	7b9eae6a0284a687	7
+@react-native/assets-registry	2c5ed2a751659724	7
+react-native-css-interop	193c49c861d0a860	21
+@sentry/react-native	36f870a1ad0ebdff	8
+qrcode	d4eb2f8e481e5091	15
+whatwg-url-without-unicode	a9652d144ddaae30	17
+@hot-updater/plugin-core	db70e30429ca8b7f	18
+react-native	118fab081afa2014	26
