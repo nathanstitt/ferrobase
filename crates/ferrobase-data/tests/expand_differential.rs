@@ -18,9 +18,8 @@
 //! with 0 to 6 children; random users; root filters (also on the hidden field) and ordered windows; 1 to
 //! 3 paths of depth 1 to 3 (forward, back, self and nested). For each user:
 //!
-//! 1. `query_expanded` equals the model: the root rows, the end of a window, `seq`, and each node's rows
-//!    and capped parents.
-//! 2. For each back node, `query_children` of the parent node's ids equals the model's node.
+//! `query_expanded` equals the model: the root rows, the end of a window, `seq`, and each node's rows and
+//! capped parents.
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::atomic::{AtomicUsize, Ordering as Atomic},
@@ -480,16 +479,6 @@ fn check(db: &Database, case: &Case, coverage: &Coverage) -> Result<(), TestCase
         for (actual, expected) in answer.nodes.iter().zip(&nodes) {
             let node = &plan.nodes()[expected.node];
             prop_assert_eq!(actual, expected, "user {}, node {}", who.id.as_str(), node.path.as_str());
-            if let Link::Back { field } = &node.link {
-                let parent_rows = match node.parent {
-                    None => &root_rows,
-                    Some(parent) => &kept(&nodes, parent).expect("the parent of a kept node is kept").rows,
-                };
-                let parents: Vec<RowId> = parent_rows.iter().filter_map(|row| row_id(row)).map(RowId::from).collect();
-                let children = db.query_children(&who, &node.collection, field, &parents, CAP).unwrap();
-                prop_assert_eq!(&children.rows, &expected.rows, "user {}, children of {}", who.id.as_str(), node.path.as_str());
-                prop_assert_eq!(&children.capped, &expected.capped, "user {}, capped of {}", who.id.as_str(), node.path.as_str());
-            }
         }
         coverage.add(&seen);
         if matches!(end, Some(WindowEnd::Until(_))) {

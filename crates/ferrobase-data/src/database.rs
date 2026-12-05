@@ -16,7 +16,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use crate::{
     aggregate::{AggregateError, AggregateQuery, AggregateSnapshot, MAX_AGGREGATE_BYTES, MAX_GROUPS, group_bytes, json_bytes},
     capture::{Capture, Stored, id_in, load_columns, raw_id, table_names, to_changes},
-    expand::{Children, ExpandError, ExpandLimits, ExpandPlan, ExpandedSnapshot, Link, MAX_EXPANDED_BYTES, NodeRows},
+    expand::{ExpandError, ExpandLimits, ExpandPlan, ExpandedSnapshot, Link, NodeRows},
     expr::{Expr, ExprError, MAX_NODES},
     keys::{KeyError, KeyField},
     names::{CollectionName, RowId},
@@ -346,14 +346,6 @@ pub enum QueryError {
     /// fit the schema.
     #[error("invalid expand: {0}")]
     InvalidExpand(ExpandError),
-    /// The rows of a children query (`Database::query_children`) are larger than `limit` bytes as JSON
-    /// (`MAX_EXPANDED_BYTES`). Its code is `too_many_rows`: the client narrows it as it narrows too many
-    /// rows. An expansion never gives it: a node that would pass the limit is left out (spec section 10.4).
-    #[error("the expanded answer is too large: more than {limit} bytes; a filter, a limit or fewer paths must narrow it")]
-    ExpandTooLarge {
-        /// The most bytes of an expanded answer.
-        limit: usize,
-    },
     /// The key field of a key read does not pass `Schema::key_field` for the database's schema. Its code
     /// is `invalid_keys`.
     #[error("invalid key: {0}")]
@@ -375,7 +367,7 @@ impl QueryError {
         match self {
             QueryError::UnknownCollection(_) => "unknown_collection",
             QueryError::InvalidExpression(_) => "invalid_expression",
-            QueryError::TooManyRows { .. } | QueryError::ExpandTooLarge { .. } => "too_many_rows",
+            QueryError::TooManyRows { .. } => "too_many_rows",
             QueryError::InvalidOrder(_) => "invalid_order",
             QueryError::InvalidAggregate(_) => "invalid_aggregate",
             QueryError::TooManyGroups { .. } | QueryError::AggregateTooLarge { .. } => "too_many_groups",
@@ -1844,25 +1836,19 @@ fn row_id(row: &Row) -> Option<&str> {
     }
 }
 
-/// The bytes of rows as JSON, counted as they are read, against a limit ([`MAX_EXPANDED_BYTES`] by default).
+/// The bytes of rows as JSON, counted as they are read, against a limit.
 struct AnswerBytes {
     used: usize,
     limit: usize,
 }
 
-impl Default for AnswerBytes {
-    fn default() -> Self {
-        AnswerBytes { used: 0, limit: MAX_EXPANDED_BYTES }
-    }
-}
-
 impl AnswerBytes {
-    /// Counts `row` and a comma; `ExpandTooLarge` when the count passes the limit.
-    fn add(&mut self, row: &Row) -> Result<(), QueryError> {
+    /// Counts `row` and a comma; false when the count passes the limit.
+    fn add(&mut self, row: &Row) -> bool {
         let budget = self.limit.saturating_sub(self.used);
-        let size = json_bytes(row, budget).ok_or(QueryError::ExpandTooLarge { limit: self.limit })?;
+        let Some(size) = json_bytes(row, budget) else { return false };
         self.used = self.used.saturating_add(size).saturating_add(1);
-        Ok(())
+        true
     }
 }
 
@@ -1929,7 +1915,7 @@ impl Expander<'_> {
         let (mut count, mut bytes, mut over) = (0_usize, AnswerBytes { used: 0, limit: budget }, false);
         let keep = |row: &Row| {
             count += 1;
-            if count > self.limits.node_rows || bytes.add(row).is_err() {
+            if count > self.limits.node_rows || !bytes.add(row) {
                 over = true;
                 // Only stops the read: `over` makes the node left out.
                 return Err(QueryError::TooManyRows { limit: self.limits.node_rows });
@@ -2829,53 +2815,6 @@ impl Database {
         answer
     }
 
-    /// The readable rows of `child` whose `field` is one of `parents`, at most `cap` for each parent (the first by id); a parent with more is in `capped`. No row limit beyond the cap.
-    ///
-    /// The children query of a back node (spec section 6.4), for the tests of an expansion: the
-    /// rows pass the read rule of `child` (also with `exists`) for `user` and are projected with its
-    /// field read rules; a row that `user` may not read never counts toward the cap. The rows are in id
-    /// order and the capped parents too. A parent given twice counts once; the parents are bound in chunks
-    /// of 500, all in one read transaction, with `seq`.
-    ///
-    /// # Errors
-    ///
-    /// An unknown collection; a `field` that is not a relation field of `child`, that has a read rule, or
-    /// that is the first column of no index of `child` (`QueryError::InvalidExpand`); more than
-    /// [`MAX_SNAPSHOT_ROWS`] kept rows (`QueryError::TooManyRows`) or more than [`MAX_EXPANDED_BYTES`] of
-    /// kept rows as JSON (`QueryError::ExpandTooLarge`), counted while they are read, so that one call
-    /// never builds a larger answer; or a SQLite failure.
-    pub fn query_children(
-        &self,
-        user: &User,
-        child: &CollectionName,
-        field: &str,
-        parents: &[RowId],
-        cap: usize,
-    ) -> Result<Children, QueryError> {
-        let definition = self.definition(child)?;
-        check_link_field(definition, field, None, field)?;
-        check_back_index(definition, child, field, field)?;
-        let condition = self.condition(definition, user, child, None, CheckedOrder::ID)?;
-        let unique: Vec<&RowId> = parents.iter().collect::<BTreeSet<_>>().into_iter().collect();
-        let children = self.with_reader(|conn| {
-            // The first read of the transaction fixes its snapshot; every chunk reads the same one.
-            let seq = read_seq(conn)?;
-            let (mut count, mut bytes) = (0_usize, AnswerBytes::default());
-            let keep = |row: &Row| {
-                count += 1;
-                if count > MAX_SNAPSHOT_ROWS {
-                    return Err(QueryError::TooManyRows { limit: MAX_SNAPSHOT_ROWS });
-                }
-                bytes.add(row)
-            };
-            let (rows, capped) = read_children(conn, child, &condition, user, (field, cap), &unique, keep)?;
-            Ok(Children { rows, capped, seq })
-        })?;
-        let dependent = self.schema.is_dependent(child);
-        tracing::debug!(collection = %child, field, dependent, parents = unique.len(), rows = children.rows.len(), capped = children.capped.len(), seq = children.seq, "children query");
-        Ok(children)
-    }
-
     /// Checks that each node of `plan` fits the schema with `root` as its root: its collection exists,
     /// its parent comes before it, and its link is a relation field with no read rule, of the parent's
     /// collection to the node's (forward) or of the node's collection to the parent's (back), and a back
@@ -3399,7 +3338,7 @@ mod tests {
             "_version" INTEGER NOT NULL DEFAULT 1, "_seq" INTEGER NOT NULL DEFAULT 0) STRICT;"#;
 
     /// The plans of the statements of an expansion (spec section 6.4, fact X7), from the statement texts
-    /// that `query_expanded` and `query_children` run (`ids_statement`, `children_statement`) over the
+    /// that `query_expanded` runs (`ids_statement`, `children_statement`) over the
     /// conditions that they build: a forward node searches the target's primary key for its keys; a back
     /// node searches the index on the child's field for its parents, with the read rule in the window's
     /// source. With no index on the field, the children query scans the table (which `expand_plan` refuses).

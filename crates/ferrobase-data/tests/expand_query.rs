@@ -1,5 +1,4 @@
-//! The rows of an expansion (spec section 6.4): `Database::query_expanded` and `Database::query_children`
-//! on fixed data. Each node's rows pass the read rule of their own collection and lose the fields that
+//! The rows of an expansion (spec section 6.4): `Database::query_expanded` on fixed data. Each node's rows pass the read rule of their own collection and lose the fields that
 //! the user may not read; a back node keeps the first `cap` readable children of each parent by id and
 //! marks a parent with more; everything comes from one read transaction.
 use std::{
@@ -8,9 +7,8 @@ use std::{
 };
 
 use ferrobase_data::{
-    Children, Database, Direction, ExpandError, ExpandLimits, ExpandPlan, ExpandedSnapshot, Expr, Extent, MAX_BACK_RELATION_ROWS,
-    MAX_EXPANDED_BYTES, MAX_SNAPSHOT_ROWS, NodeRows, Nulls, Op, OrderTerm, QueryError, Resume, ResumeRefusal, Row, RowId, Scalar, User,
-    Value, Window, WindowEnd,
+    Database, Direction, ExpandLimits, ExpandPlan, ExpandedSnapshot, Expr, Extent, MAX_BACK_RELATION_ROWS, MAX_EXPANDED_BYTES,
+    MAX_SNAPSHOT_ROWS, NodeRows, Nulls, Op, OrderTerm, Resume, ResumeRefusal, Row, RowId, Scalar, User, Value, Window, WindowEnd,
 };
 
 #[path = "support/expand_fixture.rs"]
@@ -419,23 +417,6 @@ fn a_key_read_and_a_delta_with_a_plan_expand_their_rows() {
 }
 
 #[test]
-fn query_children_reads_the_children_of_given_parents_with_the_cap() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = open(dir.path());
-    fixture(&db);
-    let alice = user("alice");
-    // n5 (bob's private note, hidden from alice) has no children, and "nx" does not exist: neither gives a row.
-    let parents = row_ids(&["n4", "n1", "nx", "n2", "n5", "n1"]);
-    let children = db.query_children(&alice, &name("comments"), "note", &parents, 2).unwrap();
-    let expanded = expand(&db, "alice", &["comments_via_note"], 2);
-    assert_eq!(children, Children { rows: expanded.nodes[0].rows.clone(), capped: row_ids(&["n1"]), seq: expanded.seq });
-    let one = db.query_children(&alice, &name("comments"), "note", &row_ids(&["n2"]), 1).unwrap();
-    assert_eq!((ids(&one.rows), one.capped), (vec!["c4".to_string()], row_ids(&["n2"])));
-    let none = db.query_children(&alice, &name("comments"), "note", &[], 1).unwrap();
-    assert_eq!((none.rows, none.capped), (vec![], vec![]));
-}
-
-#[test]
 fn a_plan_or_a_field_that_does_not_fit_the_schema_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
@@ -445,16 +426,6 @@ fn a_plan_or_a_field_that_does_not_fit_the_schema_is_refused() {
     let other_root = plan(&["parent"]);
     let refused = db.query_expanded(&alice, &name("comments"), None, None, &other_root, capped_at(2)).unwrap_err();
     assert_eq!(refused.code(), "invalid_expand", "{refused:?}");
-    // A back field with a read rule, a field that is not a relation, a field that does not exist.
-    for field in ["secret_author", "title", "nothing"] {
-        let refused = db.query_children(&alice, &name("notes"), field, &row_ids(&["a1"]), 2).unwrap_err();
-        assert_eq!(refused.code(), "invalid_expand", "{field}: {refused:?}");
-    }
-    // A relation field that is the first column of no index: the read would scan the child table.
-    let unindexed = db.query_children(&alice, &name("comments"), "author", &row_ids(&["a1"]), 2).unwrap_err();
-    assert!(matches!(unindexed, QueryError::InvalidExpand(ExpandError::UnindexedLink { .. })), "{unindexed:?}");
-    let unknown = db.query_children(&alice, &name("nothing"), "note", &row_ids(&["n1"]), 2).unwrap_err();
-    assert_eq!(unknown.code(), "unknown_collection");
 }
 
 /// The left-out rule (spec section 10.4): a node of more than `MAX_SNAPSHOT_ROWS` rows is left out with every
@@ -523,56 +494,6 @@ fn at_the_real_cap_1000_children_are_complete_and_1001_are_capped() {
     assert_eq!(kept.len(), 2 * MAX_BACK_RELATION_ROWS);
     assert_eq!(kept.iter().filter(|id| id.starts_with("full")).count(), MAX_BACK_RELATION_ROWS);
     assert!(!kept.contains(&format!("over{MAX_BACK_RELATION_ROWS:04}")), "the 1001st child by id is not kept");
-    let children =
-        db.query_children(&user("alice"), &name("comments"), "note", &row_ids(&["full", "over"]), MAX_BACK_RELATION_ROWS).unwrap();
-    assert_eq!((children.rows, children.capped), (answer.nodes[0].rows.clone(), row_ids(&["over"])));
-}
-
-/// `query_children` is bounded per call as a node of a snapshot is: more than `MAX_SNAPSHOT_ROWS` kept rows
-/// is `TooManyRows`, and more than `MAX_EXPANDED_BYTES` of rows is `ExpandTooLarge`; never a cut answer.
-#[test]
-fn query_children_refuses_more_than_max_snapshot_rows_or_max_expanded_bytes() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = open(dir.path());
-    let notes = 11;
-    let note = |index: usize| {
-        vec![("id", Scalar::Text(test_id(&format!("n{index:02}")))), ("owner", id(Some("alice"))), ("private", Scalar::Bool(false))]
-    };
-    put(&db, "notes", (0..notes).map(note).collect());
-    let comment = |index: usize| {
-        vec![
-            ("id", Scalar::Text(test_id(&format!("c{index:05}")))),
-            ("note", Scalar::Text(test_id(&format!("n{:02}", index % notes)))),
-            ("owner", id(Some("alice"))),
-            ("private", Scalar::Bool(false)),
-        ]
-    };
-    put(&db, "comments", (0..notes * MAX_BACK_RELATION_ROWS).map(comment).collect());
-    let all: Vec<RowId> = (0..notes).map(|index| RowId::from(test_id(&format!("n{index:02}")).as_str())).collect();
-    let refused = db.query_children(&user("alice"), &name("comments"), "note", &all, MAX_BACK_RELATION_ROWS).unwrap_err();
-    assert_eq!(refused, QueryError::TooManyRows { limit: MAX_SNAPSHOT_ROWS });
-    let ten = db.query_children(&user("alice"), &name("comments"), "note", &all[..10], MAX_BACK_RELATION_ROWS).unwrap();
-    assert_eq!(ten.rows.len(), MAX_SNAPSHOT_ROWS);
-
-    let big = tempfile::tempdir().unwrap();
-    let db = open(big.path());
-    put(&db, "notes", vec![note(0)]);
-    let body = "x".repeat(4 * 1_048_576 - 4096);
-    let children = MAX_EXPANDED_BYTES / (4 * 1_048_576) + 1;
-    let large = |index: usize| {
-        vec![
-            ("id", Scalar::Text(test_id(&format!("c{index:02}")))),
-            ("note", id(Some("n00"))),
-            ("owner", id(Some("alice"))),
-            ("private", Scalar::Bool(false)),
-            ("body", Scalar::Text(body.clone())),
-        ]
-    };
-    put(&db, "comments", (0..children).map(large).collect());
-    let refused = db.query_children(&user("alice"), &name("comments"), "note", &row_ids(&["n00"]), 100).unwrap_err();
-    assert_eq!(refused, QueryError::ExpandTooLarge { limit: MAX_EXPANDED_BYTES });
-    let fits = db.query_children(&user("alice"), &name("comments"), "note", &row_ids(&["n00"]), children - 1).unwrap();
-    assert_eq!(fits.rows.len(), children - 1);
 }
 
 /// A root of `MAX_SNAPSHOT_ROWS` notes, each with its own author: the forward node binds 10 000 distinct
@@ -620,9 +541,6 @@ fn a_root_of_max_snapshot_rows_with_distinct_links_reads_its_nodes_in_chunks() {
     assert_eq!(ids(&answer.nodes[1].rows), first);
     let capped: Vec<RowId> = (0..count).step_by(3).map(|index| RowId::from(test_id(&format!("n{index:05}")).as_str())).collect();
     assert_eq!(answer.nodes[1].capped, capped);
-    let parents: Vec<RowId> = (0..count).map(|index| RowId::from(test_id(&format!("n{index:05}")).as_str())).collect();
-    let children = db.query_children(&user("alice"), &name("comments"), "note", &parents, 1).unwrap();
-    assert_eq!((children.rows, children.capped), (answer.nodes[1].rows.clone(), capped));
 }
 
 /// An expanded answer is built in memory and sent as one frame: 16 MiB is the most for one answer.

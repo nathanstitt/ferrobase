@@ -30,8 +30,7 @@ pub const MAX_EXPAND_PATH_BYTES: usize = 256;
 /// The most bytes of the rows of one `expanded` (spec section 10.4): the rows of every node, each counted
 /// as its JSON and a comma, while they are read; the root rows do not count. A node that would pass it is
 /// left out, with every node under it. The answer is built in memory and sent as one frame, so this
-/// bounds the memory of one `expanded`. `Database::query_children` refuses more than this with
-/// `QueryError::ExpandTooLarge`.
+/// bounds the memory of one `expanded`.
 pub const MAX_EXPANDED_BYTES: usize = 16 * 1_048_576;
 
 /// The bounds of one expansion (spec section 10.4). A node above `node_rows` rows, or a node that would make
@@ -82,17 +81,6 @@ pub struct ExpandedSnapshot {
     /// One entry for each node of the plan that is not left out (spec section 10.4), in plan order.
     pub nodes: Vec<NodeRows>,
     /// The sequence number of the last commit that every row includes.
-    pub seq: u64,
-}
-
-/// The children of some parents in a back node (`Database::query_children`).
-#[derive(Debug, Clone, PartialEq)]
-pub struct Children {
-    /// The readable children, at most the cap for each parent, projected for the user, in id order.
-    pub rows: Vec<Row>,
-    /// The parents that have more readable children than the cap, in id order.
-    pub capped: Vec<RowId>,
-    /// The sequence number of the last commit that the rows include.
     pub seq: u64,
 }
 
