@@ -3460,6 +3460,60 @@ mod tests {
         }
     }
 
+    /// The plan of a key read on a dependent collection (its read rule has `_exists`; `tests/key_facts.rs`,
+    /// `keys_item3_an_in_json_each_on_a_dependent_collection_...`): the key still drives the search (the
+    /// primary key for `id`, the relation's index for `note`), and the `exists` is a correlated subquery that
+    /// searches the other table's primary key. No scan of either table.
+    #[test]
+    fn a_key_read_on_a_dependent_collection_searches_by_the_key_and_the_exists_by_primary_key() {
+        const SCHEMA: &str = r#"{"formatVersion":3,"collections":{
+            "notes":{"fields":{"private":{"type":"bool","required":true}},"indexes":[],"rules":{"read":{}}},
+            "tasks":{"fields":{
+                "note":{"type":"relation","target":"notes","onDelete":"cascade","required":true}},
+                "indexes":[{"fields":["note"],"unique":false}],
+                "rules":{"read":{"_exists":{"_collection":"notes","_on":{"id":{"_field":"note"},"private":false}}}}}}}"#;
+        const DDL: &str = r#"CREATE TABLE "dep_notes" ("id" TEXT PRIMARY KEY, "private" INTEGER NOT NULL CHECK ("private" IN (0, 1)),
+                "_version" INTEGER NOT NULL DEFAULT 1, "_seq" INTEGER NOT NULL DEFAULT 0) STRICT;
+            CREATE TABLE "dep_tasks" ("id" TEXT PRIMARY KEY, "note" TEXT NOT NULL REFERENCES "dep_notes"("id") ON DELETE CASCADE,
+                "_version" INTEGER NOT NULL DEFAULT 1, "_seq" INTEGER NOT NULL DEFAULT 0) STRICT;
+            CREATE INDEX "ix_dep_tasks:note" ON "dep_tasks" ("note");"#;
+        let dir = tempfile::tempdir().unwrap();
+        let mut schema = Schema::from_compiled(&crate::PackageName::parse("dep").unwrap(), SCHEMA).unwrap();
+        schema.validate().unwrap();
+        let tasks = CollectionName::parse("dep/tasks").unwrap();
+        assert!(schema.is_dependent(&tasks));
+        let db = Database::open(dir.path(), schema, Options::default()).unwrap();
+        db.with_writer(|conn| conn.execute_batch(DDL)).unwrap().unwrap();
+        let explain = |text: &str, params: &[Scalar]| -> Vec<String> {
+            db.with_reader(|conn| {
+                let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {text}")).map_err(storage)?;
+                let rows = statement.query_map(rusqlite::params_from_iter(params.iter()), |r| r.get::<_, String>(3)).map_err(storage)?;
+                rows.collect::<Result<Vec<_>, _>>().map_err(storage)
+            })
+            .unwrap()
+        };
+        for count in [1, 500, 10_000] {
+            let values: Vec<RowId> = (0..count).map(|index| RowId::from(crate::test_id(&format!("v{index}")))).collect();
+            for (field, search) in [
+                ("id", "SEARCH r USING INDEX sqlite_autoindex_dep_tasks_1 (id=?)"),
+                ("note", "SEARCH r USING INDEX ix_dep_tasks:note (note=?)"),
+            ] {
+                let key = db.schema().key_field(&tasks, field).unwrap();
+                let condition = db.key_condition(&member(), &key, &values).unwrap();
+                let (text, params) = select_statement(&condition, Some(MAX_SNAPSHOT_ROWS + 1)).unwrap();
+                let plan = explain(&text, &params);
+                assert_eq!(plan.first().map(String::as_str), Some(search), "{field}, {count} values: {plan:?}");
+                assert!(plan.iter().any(|step| step == "SCAN json_each VIRTUAL TABLE INDEX 1:"), "{plan:?}");
+                assert!(plan.iter().any(|step| step.starts_with("CORRELATED SCALAR SUBQUERY")), "{field}: {plan:?}");
+                assert!(plan.iter().any(|step| step == "SEARCH o0 USING INDEX sqlite_autoindex_dep_notes_1 (id=?)"), "{field}: {plan:?}");
+                assert!(
+                    !plan.iter().any(|step| step.starts_with("SCAN r") || step.starts_with("SCAN o0")),
+                    "{field}, {count} values: {plan:?}"
+                );
+            }
+        }
+    }
+
     /// The count query of a capped parent (`has_child_after`): its text, its bound values, and its plan, a search
     /// of the index on the child's field (never a scan of the table); and its answer, under the read rule.
     #[test]

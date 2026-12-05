@@ -319,6 +319,36 @@ fn expand_rows_leaves_out_a_node_above_its_limits() {
     assert_eq!(capped[0].capped, row_ids(&["n1"]));
 }
 
+/// The byte budget is shared by the nodes of one expansion: each node gets what the nodes before it left. Two
+/// nodes that each fit alone but not together: the first is kept, the second is left out with the node under
+/// it, and a smaller node after them is read with what remains.
+#[test]
+fn the_byte_budget_is_shared_by_the_nodes_and_a_later_smaller_node_uses_what_remains() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    fixture(&db);
+    let alice = user("alice");
+    let paths = plan(&["comments_via_note", "parent.author", "author"]);
+    let order: Vec<&str> = paths.nodes().iter().map(|node| node.path.as_str()).collect();
+    assert_eq!(order, ["comments_via_note", "parent", "author", "parent.author"]);
+    let roots = db.query(&alice, &name("notes"), None).unwrap().rows;
+    let full = db.expand_rows(&alice, &name("notes"), &roots, &paths, None, ExpandLimits::default()).unwrap();
+    assert_eq!(full.iter().map(|node| node.node).collect::<Vec<_>>(), [0, 1, 2, 3]);
+    // The bytes that a node counts: each row as JSON and a comma. A row passes when its JSON fits in what is
+    // left; its comma is added after the check, so a node of `n` counted bytes needs `n - 1` bytes left.
+    let size = |node: &NodeRows| node.rows.iter().map(|row| serde_json::to_string(row).unwrap().len() + 1).sum::<usize>();
+    let (first, second, third) = (size(&full[0]), size(&full[1]), size(&full[2]));
+    let bytes = first + second - 2;
+    assert!(first <= bytes && second <= bytes, "each of the first two nodes fits alone: {first}, {second}, limit {bytes}");
+    assert!(first + third <= bytes, "the third node fits in what the first leaves: {first} + {third}, limit {bytes}");
+    let limits = ExpandLimits { bytes, ..ExpandLimits::default() };
+    let shared = db.expand_rows(&alice, &name("notes"), &roots, &paths, None, limits).unwrap();
+    let kept: Vec<usize> = shared.iter().map(|node| node.node).collect();
+    assert_eq!(kept, [0, 2], "`parent` passes what `comments_via_note` left, and `parent.author` under it is left out");
+    assert_eq!(shared[0], full[0]);
+    assert_eq!(shared[1], full[2]);
+}
+
 fn comments_plan(paths: &[&str]) -> ExpandPlan {
     let paths: Vec<String> = paths.iter().map(|path| (*path).to_string()).collect();
     expand_fixture::schema().expand_plan(&name("comments"), &paths).unwrap()

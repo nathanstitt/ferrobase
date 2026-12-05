@@ -196,6 +196,21 @@ struct Coverage {
     deltas_with_rows: AtomicUsize,
     deltas_with_deletes: AtomicUsize,
     made_again: AtomicUsize,
+    /// A row of the first answer that is not in the fresh answer, while it still exists with the same key
+    /// value: the read rule's result changed.
+    rule_left: AtomicUsize,
+}
+
+/// The key value of the item `id` as stored now, read on the writer with no rule; `None` when the row is gone.
+fn stored_key(db: &Database, field: &'static str, id: &str) -> Option<Option<String>> {
+    let id = id.to_string();
+    // `field` is the constant `id` or `team`, so it is safe as a quoted identifier.
+    let text = format!("SELECT \"{field}\" FROM \"{}\" WHERE \"id\" = ?1", name("items").table());
+    db.with_writer(move |conn| {
+        use rusqlite::OptionalExtension;
+        conn.query_row(&text, [id], |row| row.get::<_, Option<String>>(0)).optional().unwrap()
+    })
+    .unwrap()
 }
 
 fn id_of(row: &Row) -> String {
@@ -269,6 +284,17 @@ fn run(case: &Case, coverage: &Coverage) -> Result<(), TestCaseError> {
         let upserts: BTreeSet<String> = delta.rows.iter().map(id_of).collect();
         let removed: BTreeSet<String> = delta.deletes.iter().map(|id| id.as_str().to_string()).collect();
         prop_assert!(upserts.is_disjoint(&removed), "an id is a row and a delete");
+        let first_keys: Vec<(String, Option<String>)> = answer
+            .rows
+            .iter()
+            .map(|row| {
+                let key = match row.get(field) {
+                    Some(Value::Text(value)) => Some(value.clone()),
+                    _ => None,
+                };
+                (id_of(row), key)
+            })
+            .collect();
         let mut rows: BTreeMap<String, Row> = answer.rows.into_iter().map(|row| (id_of(&row), row)).collect();
         for row in delta.rows {
             rows.insert(id_of(&row), row);
@@ -280,6 +306,9 @@ fn run(case: &Case, coverage: &Coverage) -> Result<(), TestCaseError> {
         prop_assert_eq!(delta.seq, fresh.seq);
         prop_assert_eq!(&fresh.rows, &model(&db, &who, field, &values), "{}: the key read after the commits", who.id.as_str());
         let expected: BTreeMap<String, Row> = fresh.rows.into_iter().map(|row| (id_of(&row), row)).collect();
+        let rule_left =
+            first_keys.iter().any(|(id, key)| !expected.contains_key(id) && stored_key(&db, field, id).is_some_and(|now| &now == key));
+        count(&coverage.rule_left, rule_left);
         prop_assert_eq!(rows, expected, "{}: the delta applied", who.id.as_str());
     }
     Ok(())
@@ -314,6 +343,7 @@ fn the_strategy_reaches_every_shape_on_a_fixed_seed() {
         ("deltas with rows", load(&coverage.deltas_with_rows)),
         ("deltas with deletes", load(&coverage.deltas_with_deletes)),
         ("ids deleted and made again in a delta", load(&coverage.made_again)),
+        ("rows that left the answer by the read rule with the same key value", load(&coverage.rule_left)),
     ];
     println!("coverage: {counts:?}");
     assert!(counts.iter().all(|(_, count)| *count > 0), "a shape never occurred: {counts:?}");
