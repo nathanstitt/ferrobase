@@ -49,6 +49,15 @@ clap = { version = "4", features = ["derive"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 sha2 = "0.10"
+# The SWC passes of the native build (the Flow strip, block scoping): the versions that
+# `swc_react_native_worklets` 0.4.1 uses, as the spike's Cargo.lock has them.
+swc_common = "=26.0.0"
+swc_ecma_ast = "=29.0.2"
+swc_ecma_parser = { version = "=45.1.6", features = ["flow"] }
+swc_ecma_codegen = "=32.0.5"
+swc_ecma_transforms_base = { version = "=49.0.1", features = ["inline-helpers"] }
+swc_ecma_transforms_typescript = "=55.0.4"
+swc_ecma_transforms_compat = "=57.0.3"
 
 [workspace.lints.rust]
 # The workspace has no unsafe code; a dependency that needs it keeps it there.

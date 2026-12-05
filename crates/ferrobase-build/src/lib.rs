@@ -1,9 +1,11 @@
-//! Builds with Rolldown, with no Node: the server-code bundle, each package's schema bundle and the web SPA.
+//! Builds with Rolldown, with no Node: the server-code bundle, each package's schema bundle, the web SPA
+//! and the React Native bundle.
 mod assets;
 mod css;
 mod diagnostic;
 mod env;
 mod error;
+mod native;
 mod output;
 mod public;
 mod quickjs;
@@ -27,3 +29,35 @@ pub use routes::{Route, RouteKind, RouteScan, route_table_module, scan_routes};
 pub use schema_bundle::{build_schema_bundle, build_schema_bundle_at};
 pub use server_bundle::build_server_bundle;
 pub use web::{EntryCss, WebOutput, build_web, one_artifact_stub, tailwind_entry_css};
+
+pub use native::{NativeOptions, Platform};
+
+/// The code of the native bundle of `app`, for the tests of the crate: the build writes no file yet.
+///
+/// # Errors
+///
+/// As the native build.
+#[doc(hidden)]
+pub async fn bundle_native_for_tests(app: &std::path::Path, options: &NativeOptions) -> Result<String, BuildError> {
+    native::bundle_native(app, options).await.map(|bundle| bundle.code)
+}
+
+/// The Flow strip of the native build, for the tests of the crate. `id` names the file in an error.
+///
+/// # Errors
+///
+/// A `BuildError::NativeTransform` when `code` does not parse.
+#[doc(hidden)]
+pub fn strip_flow_for_tests(id: &str, code: &str) -> Result<String, BuildError> {
+    native::swc::strip_flow(id, code)
+}
+
+/// The block-scoping lowering of the native build, for the tests of the crate.
+///
+/// # Errors
+///
+/// A `BuildError::NativeTransform` when `code` does not parse.
+#[doc(hidden)]
+pub fn lower_block_scoping_for_tests(code: &str, minify: bool) -> Result<String, BuildError> {
+    native::swc::lower_block_scoping(code, minify)
+}

@@ -65,10 +65,11 @@ pub enum BuildError {
         /// Why One refuses it.
         reason: String,
     },
-    /// A `.web` route file has no platform-free file beside it; One's router needs both.
+    /// A route file with a platform suffix (`.web`, `.native`, `.ios`, `.android`) has no platform-free
+    /// file beside it; One's router needs both.
     #[error("the route file {file} needs the file {fallback} beside it: One's router needs a route file without a platform extension")]
     MissingPlatformFallback {
-        /// The `.web` file, relative to the app.
+        /// The file with the platform suffix, relative to the app.
         file: String,
         /// The file that must exist, relative to the app.
         fallback: String,
@@ -259,6 +260,22 @@ pub enum BuildError {
         /// One line for each problem, with the file and the import that it names.
         reasons: Vec<String>,
     },
+    /// Rolldown, or the build's own checks of the imports, reported errors in a native bundle: a syntax
+    /// error, an import that does not resolve, a missing export. Each one has its code, file, line and column.
+    #[error("native build failed: {}", .0.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))]
+    Native(Vec<Diagnostic>),
+    /// An SWC pass of the native build cannot read a file: the Flow strip of a module, or the lowering of
+    /// block scoping in the final chunk.
+    #[error("{file}: the native step {step} failed: {reason}")]
+    NativeTransform {
+        /// The step: `flow-strip` or `block-scoping`.
+        step: &'static str,
+        /// The file as the app shows it (relative to the app, or from its `node_modules` part), or
+        /// `bundle.js` for the final chunk.
+        file: String,
+        /// What is wrong, with the line and column when SWC gives them.
+        reason: String,
+    },
 }
 
 impl BuildError {
@@ -299,6 +316,8 @@ impl BuildError {
             BuildError::Random { .. } => "random_source_failed",
             BuildError::RouteChunk { .. } => "route_chunk_missing",
             BuildError::SchemaBundle { .. } => "schema_bundle_failed",
+            BuildError::Native(_) => "native_build_failed",
+            BuildError::NativeTransform { .. } => "native_transform",
         }
     }
 
@@ -322,7 +341,7 @@ impl BuildError {
         };
         match self {
             // A failed web build always names at least one message; an empty list still gives the error's code.
-            BuildError::Web(all) | BuildError::ServerBundle(all) if !all.is_empty() => all.clone(),
+            BuildError::Web(all) | BuildError::ServerBundle(all) | BuildError::Native(all) if !all.is_empty() => all.clone(),
             BuildError::Css { file, line, column, message } => {
                 vec![Diagnostic::new(self.code(), message.clone()).in_file(file.clone()).at(*line, *column)]
             }
@@ -340,7 +359,8 @@ impl BuildError {
             | BuildError::Tsconfig { file, .. }
             | BuildError::TsconfigOutsideApp { file, .. }
             | BuildError::Tailwind { file, .. }
-            | BuildError::SchemaBundle { file, .. } => vec![whole(Some(file))],
+            | BuildError::SchemaBundle { file, .. }
+            | BuildError::NativeTransform { file, .. } => vec![whole(Some(file))],
             BuildError::ServerCodeImported { importer, .. }
             | BuildError::UnsupportedImport { importer, .. }
             | BuildError::FileRefused { importer, .. } => vec![whole(Some(importer))],
@@ -360,6 +380,7 @@ impl BuildError {
             | BuildError::Random { .. }
             | BuildError::Web(_)
             | BuildError::ServerBundle(_)
+            | BuildError::Native(_)
             | BuildError::RouteChunk { .. } => vec![whole(None)],
         }
     }
@@ -411,6 +432,8 @@ mod tests {
             BuildError::Random { source: getrandom::Error::UNSUPPORTED },
             BuildError::RouteChunk { route: text() },
             BuildError::SchemaBundle { file: text(), reasons: vec![] },
+            BuildError::Native(vec![]),
+            BuildError::NativeTransform { step: "flow-strip", file: text(), reason: text() },
         ];
         // Compile-time check that the list is complete: this match names every variant.
         for error in &all {
@@ -444,7 +467,9 @@ mod tests {
                 | BuildError::SourceMapsDir { .. }
                 | BuildError::Random { .. }
                 | BuildError::RouteChunk { .. }
-                | BuildError::SchemaBundle { .. } => {}
+                | BuildError::SchemaBundle { .. }
+                | BuildError::Native(_)
+                | BuildError::NativeTransform { .. } => {}
             }
         }
         all
@@ -473,7 +498,7 @@ mod tests {
     fn the_diagnostics_of_an_error_carry_its_code_and_a_relative_file() {
         for error in one_of_each() {
             for diagnostic in error.diagnostics() {
-                if !matches!(error, BuildError::Web(_)) {
+                if !matches!(error, BuildError::Web(_) | BuildError::Native(_)) {
                     assert_eq!(diagnostic.code, error.code());
                 }
                 assert!(!diagnostic.file.as_deref().is_some_and(|f| f.starts_with('/')), "{diagnostic:?}");

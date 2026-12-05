@@ -30,6 +30,14 @@ serde.workspace = true
 serde-content.workspace = true
 # 16 random bytes for the nonce of the CSS `url()` marks (version of Cargo.lock).
 getrandom = { version = "=0.3.4", features = ["std"] }
+# The native build's SWC passes: the Flow strip and the block-scoping lowering.
+swc_common.workspace = true
+swc_ecma_ast.workspace = true
+swc_ecma_parser.workspace = true
+swc_ecma_codegen.workspace = true
+swc_ecma_transforms_base.workspace = true
+swc_ecma_transforms_typescript.workspace = true
+swc_ecma_transforms_compat.workspace = true
 
 [dev-dependencies]
 # The in-process incremental build of the rolldown crate (`Bundler::incremental_write`) is behind this feature.

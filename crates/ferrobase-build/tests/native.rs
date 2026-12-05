@@ -1,0 +1,169 @@
+//! The native bundle of the generated proof app, for iOS and Android, built in process.
+#[path = "support/generate_app.rs"]
+mod generate_app;
+
+use std::path::{Path, PathBuf};
+
+use ferrobase_build::{BuildError, Cancel, NativeOptions, Platform, bundle_native_for_tests};
+use generate_app::{KIND_ROUTES, Spec, generate_app as write_app, link_node_modules};
+
+/// The first line of the prelude (`src/native/prelude.js`).
+const PRELUDE_FIRST_LINE: &str = include_str!("../src/native/prelude.js");
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// A generated app with its `node_modules`, in a new temporary directory.
+fn app() -> (tempfile::TempDir, PathBuf) {
+    let work = tempfile::tempdir().unwrap();
+    let app = work.path().join("app");
+    write_app(&app, &Spec { routes: KIND_ROUTES, seed: 1 }).unwrap();
+    link_node_modules(&app, &repo_root()).unwrap_or_else(|e| {
+        panic!("cannot link node_modules ({e}); run `pnpm install --frozen-lockfile` in example/ and in crates/ferrobase-build/tests/fixture-uniwind/")
+    });
+    (work, app)
+}
+
+fn options(platform: Platform) -> NativeOptions {
+    NativeOptions { platform, minify: false, env: ferrobase_build::BuildEnv::new(), cancel: Cancel::new() }
+}
+
+/// A package in the app's `node_modules`, as a real directory: `files` are `(path in the package, text)`.
+fn add_package(app: &Path, name: &str, files: &[(&str, &str)]) {
+    let root = app.join("node_modules").join(name);
+    for (path, text) in files {
+        let file = root.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    }
+}
+
+/// Whether `code` has a `for` loop whose head declares its binding with `let` or `const`
+/// (the regular expression `for\s*\(\s*(let|const)\b`).
+fn has_block_scoped_loop(code: &str) -> bool {
+    let is_ident = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
+    code.match_indices("for").any(|(at, _)| {
+        let rest = code[at + 3..].trim_start();
+        let Some(rest) = rest.strip_prefix('(') else { return false };
+        let rest = rest.trim_start();
+        ["let", "const"].iter().any(|word| rest.strip_prefix(word).is_some_and(|after| !after.starts_with(is_ident)))
+    })
+}
+
+#[test]
+fn the_loop_check_finds_what_the_expression_finds() {
+    assert!(has_block_scoped_loop("for (let i = 0;;) {}"));
+    assert!(has_block_scoped_loop("for(\n const x of y) {}"));
+    assert!(!has_block_scoped_loop("for (var i = 0;;) {}"));
+    assert!(!has_block_scoped_loop("for (letter of y) {}"));
+}
+
+#[tokio::test]
+async fn native_bundle_builds_for_each_platform() {
+    let (_work, app) = app();
+    let first_line = PRELUDE_FIRST_LINE.lines().next().unwrap();
+    for platform in [Platform::Ios, Platform::Android] {
+        let code = bundle_native_for_tests(&app, &options(platform)).await.unwrap();
+        let name = platform.as_str();
+        assert!(code.starts_with(first_line), "{name}: the bundle starts with {:?}", &code[..code.len().min(200)]);
+        // The prelude runs before any module of the app.
+        let prelude = code.find("var __BUNDLE_START_TIME__").expect("the prelude is in the bundle");
+        assert!(prelude < code.find("MARKER_ROOT_LAYOUT").unwrap(), "{name}: the prelude comes after app code");
+        assert!(code.contains(&format!("process.env.ONE_PLATFORM = \"{name}\"")), "{name}: no ONE_PLATFORM");
+        assert!(code.contains("MARKER_PLATFORM_NATIVE"), "{name}: no native platform file");
+        assert!(!code.contains("MARKER_PLATFORM_WEB"), "{name}: the web platform file is in the bundle");
+        assert!(!code.contains("MARKER_PLATFORM_DEFAULT"), "{name}: the plain platform file is in the bundle");
+    }
+}
+
+#[tokio::test]
+async fn native_bundle_has_no_block_scoped_loop() {
+    let (_work, app) = app();
+    let code = bundle_native_for_tests(&app, &options(Platform::Ios)).await.unwrap();
+    // The check ran on a real bundle: React Native and One are in it.
+    assert!(code.len() > 100_000, "the bundle has {} bytes", code.len());
+    assert!(!has_block_scoped_loop(&code));
+}
+
+#[tokio::test]
+async fn native_bundle_is_the_same_twice_and_in_another_directory() {
+    let (_first_work, first) = app();
+    let (_second_work, second) = app();
+    let a = bundle_native_for_tests(&first, &options(Platform::Android)).await.unwrap();
+    let again = bundle_native_for_tests(&first, &options(Platform::Android)).await.unwrap();
+    let b = bundle_native_for_tests(&second, &options(Platform::Android)).await.unwrap();
+    assert!(a == again, "two builds of one app differ");
+    assert!(a == b, "two apps with the same source in two directories differ");
+    for part in [
+        first.to_string_lossy().into_owned(),
+        second.to_string_lossy().into_owned(),
+        repo_root().canonicalize().unwrap().to_string_lossy().into_owned(),
+    ] {
+        assert!(!a.contains(&part), "the bundle has the path {part}");
+    }
+}
+
+#[tokio::test]
+async fn flow_file_outside_react_native_without_flow_comment_fails_with_its_name() {
+    let (_work, app) = app();
+    add_package(
+        &app,
+        "typed",
+        &[
+            ("package.json", "{\"name\": \"typed\", \"version\": \"1.0.0\", \"main\": \"index.js\"}"),
+            ("index.js", "export const a: number = 1\n"),
+        ],
+    );
+    std::fs::write(app.join("app/typed.tsx"), "import { a } from 'typed'\n\nexport default function Typed() { return String(a) }\n")
+        .unwrap();
+    let error = bundle_native_for_tests(&app, &options(Platform::Ios)).await.unwrap_err();
+    let text = error.to_string();
+    assert!(text.contains("node_modules/typed/index.js"), "{text}");
+    assert_eq!(error.code(), "native_build_failed", "{error:?}");
+}
+
+#[tokio::test]
+async fn flow_file_that_does_not_parse_fails_in_the_flow_strip_with_its_name() {
+    let (_work, app) = app();
+    add_package(
+        &app,
+        "broken",
+        &[
+            ("package.json", "{\"name\": \"broken\", \"version\": \"1.0.0\", \"main\": \"index.js\"}"),
+            ("index.js", "// @flow\nexport const a: number = ;\n"),
+        ],
+    );
+    std::fs::write(app.join("app/broken.tsx"), "import { a } from 'broken'\n\nexport default function Broken() { return String(a) }\n")
+        .unwrap();
+    let error = bundle_native_for_tests(&app, &options(Platform::Android)).await.unwrap_err();
+    match &error {
+        BuildError::NativeTransform { step, file, reason } => {
+            assert_eq!(*step, "flow-strip");
+            assert_eq!(file, "node_modules/broken/index.js");
+            assert!(reason.starts_with("line 2, column"), "{reason}");
+        }
+        other => panic!("expected NativeTransform, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn web_only_condition_is_not_used() {
+    let (_work, app) = app();
+    add_package(
+        &app,
+        "cond",
+        &[
+            (
+                "package.json",
+                "{\"name\": \"cond\", \"version\": \"1.0.0\", \"exports\": { \"browser\": \"./web.js\", \"react-native\": \"./native.js\", \"default\": \"./web.js\" }}",
+            ),
+            ("web.js", "export const where = 'MARKER_COND_WEB'\n"),
+            ("native.js", "export const where = 'MARKER_COND_NATIVE'\n"),
+        ],
+    );
+    std::fs::write(app.join("app/cond.tsx"), "import { where } from 'cond'\n\nexport default function Cond() { return where }\n").unwrap();
+    let code = bundle_native_for_tests(&app, &options(Platform::Ios)).await.unwrap();
+    assert!(code.contains("MARKER_COND_NATIVE"));
+    assert!(!code.contains("MARKER_COND_WEB"));
+}

@@ -23,7 +23,7 @@ use tracing::Instrument;
 use crate::assets::{AssetSink, CODE_EXTENSIONS, extension, is_asset_extension};
 use crate::css;
 use crate::diagnostic::{Diagnostic, locate_specifier};
-use crate::env::{DefinedNames, EnvReport, PublicEnv, client_defines, scan_env_uses};
+use crate::env::{ClientTarget, DefinedNames, EnvReport, PublicEnv, client_defines, scan_env_uses};
 use crate::error::{BuildError, io};
 use crate::output::{BuildManifest, BuildOptions, Destination, ManifestParts, SourceMaps, write_manifest};
 use crate::public::copy_public;
@@ -96,7 +96,7 @@ fn json_string(text: &str) -> String {
 
 /// `ONE_APP_NAME` is the `name` of `<app>/package.json`; without it, the fixed name `app`. The name of the app
 /// directory is not used: it differs from machine to machine, and the output must not.
-fn app_name(app: &Path) -> String {
+pub(crate) fn app_name(app: &Path) -> String {
     let from_package = std::fs::read_to_string(app.join("package.json"))
         .ok()
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
@@ -136,7 +136,7 @@ struct OneEntryPlugin {
 }
 
 /// The virtual module that the server build gives to the hook files.
-const SERVER_MODULE: &str = "ferrobase:server";
+pub(crate) const SERVER_MODULE: &str = "ferrobase:server";
 
 impl OneEntryPlugin {
     fn refuse(&self, importer: &str, specifier: &str) -> anyhow::Error {
@@ -273,13 +273,13 @@ impl OneEntryPlugin {
 
 /// Whether the file of `id` is a script that Rolldown bundles as code (or has no extension, as some
 /// package entry files): the read rule of `crate::sources` covers every other file.
-fn is_script(id: &str) -> bool {
+pub(crate) fn is_script(id: &str) -> bool {
     let ext = extension(split_query(id).0);
     ext.is_empty() || matches!(ext.as_str(), "js" | "mjs" | "cjs" | "jsx" | "ts" | "mts" | "cts" | "tsx")
 }
 
 /// An id or specifier split at its first `?`: the path, and the query (empty when there is none).
-fn split_query(id: &str) -> (&str, &str) {
+pub(crate) fn split_query(id: &str) -> (&str, &str) {
     id.split_once('?').unwrap_or((id, ""))
 }
 
@@ -626,7 +626,7 @@ pub(crate) fn is_app_code(app: &Path, id: &str) -> bool {
 
 /// A missing export whose importer is library code: third-party packages import names behind
 /// platform checks that a web build does not take. One in app code is a mistake.
-fn is_dependency_missing_export(diagnostic: &BuildDiagnostic, app: &Path) -> bool {
+pub(crate) fn is_dependency_missing_export(diagnostic: &BuildDiagnostic, app: &Path) -> bool {
     diagnostic.kind().to_string() == "MISSING_EXPORT" && diagnostic.id().is_some_and(|id| !is_app_code(app, &id))
 }
 
@@ -678,7 +678,7 @@ async fn bundle(inputs: &BuildInputs<'_>, shim: bool) -> Result<Result<Bundled, 
     let refused = Arc::new(Mutex::new(Vec::new()));
     let unresolved = Arc::new(Mutex::new(Vec::new()));
     let env_report = Arc::new(Mutex::new(EnvReport::default()));
-    let defines = client_defines(&app_name(app), public);
+    let defines = client_defines(ClientTarget::Web, &app_name(app), public);
     let plugin = Pluginable::new(OneEntryPlugin {
         app: app.to_path_buf(),
         package_roots: crate::server_bundle::package_roots(app)?,
