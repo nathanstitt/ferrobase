@@ -489,8 +489,8 @@ async fn a_sub_with_more_rows_than_the_limit_gets_too_many_rows_and_is_not_creat
     let mut held = Held::default();
     let refused = subscribe(&mut client, &mut held, "all", NOTES, &Value::Null).await;
     assert_eq!(
-        (refused["t"].as_str(), refused["code"].as_str(), refused["id"].as_str()),
-        (Some("error"), Some("too_many_rows"), Some("all"))
+        (refused["t"].as_str(), refused["code"].as_str(), refused["id"].as_str(), refused["limit"].as_str()),
+        (Some("error"), Some("too_many_rows"), Some("all"), Some("answer"))
     );
     let filter = json!({"title": {"_eq": "one"}});
     assert_eq!(ids(&subscribe(&mut client, &mut held, "one", NOTES, &filter).await["rows"]), [test_id("n1")]);
@@ -515,7 +515,11 @@ async fn a_member_change_that_brings_a_subscription_over_the_limit_ends_it_with_
     let joined = commit(&server, &carol(), json!([member(&test_id("b1"), &test_id("p1"), &test_id("bob"))]));
     let frames = client.apply_until_commit(&mut held, joined).await;
     let error = frames.iter().find(|frame| frame["t"] == "error").unwrap_or_else(|| panic!("no error in {frames:?}"));
-    assert_eq!((error["code"].as_str(), error["id"].as_str()), (Some("too_many_rows"), Some("all")), "{error}");
+    assert_eq!(
+        (error["code"].as_str(), error["id"].as_str(), error["limit"].as_str()),
+        (Some("too_many_rows"), Some("all"), Some("subscription")),
+        "{error}"
+    );
     assert_eq!(events(&frames, joined), [event("m", "insert", &test_id("b1")), event("x", "insert", &test_id("x1"))]);
     assert_eq!(held.ended.get("all").map(String::as_str), Some("too_many_rows"));
 
@@ -542,7 +546,11 @@ async fn a_note_insert_that_brings_a_subscription_over_the_limit_ends_it_with_to
     let seq = commit(&server, &carol(), json!([note(&test_id("n4"), &test_id("p1"), "x")]));
     let frames = client.apply_until_commit(&mut held, seq).await;
     let error = frames.iter().find(|frame| frame["t"] == "error").unwrap_or_else(|| panic!("no error in {frames:?}"));
-    assert_eq!((error["code"].as_str(), error["id"].as_str()), (Some("too_many_rows"), Some("all")), "{error}");
+    assert_eq!(
+        (error["code"].as_str(), error["id"].as_str(), error["limit"].as_str()),
+        (Some("too_many_rows"), Some("all"), Some("subscription")),
+        "{error}"
+    );
     assert_eq!(events(&frames, seq), [event("x", "insert", &test_id("n4"))]);
 }
 

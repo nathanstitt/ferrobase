@@ -1,7 +1,7 @@
 //! The protocol version in `hello`, the session in `ready`, and the refusal of an unsupported version.
 use ferrobase_data::{Database, Hooks, HooksFactory, NoHooks, Options, PackageName, Schema, User, UserId};
 use ferrobase_sync::{
-    protocol::{ClientMessage, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, ServerMessage, Supported, WireLimits},
+    protocol::{ClientMessage, Limit, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, ServerMessage, Supported, WireLimits},
     server::{CLOSE_UNSUPPORTED_PROTOCOL, session_fingerprint},
     test_support::{CORE_SCHEMA, Client, TEST_SCHEMA_VERSION, TestServer, start, start_with_schema_version, test_id},
 };
@@ -114,15 +114,45 @@ fn ready_and_the_refusal_serialize_to_the_json_of_the_spec() {
         id: None,
         n: None,
         supported: Some(Supported { min: 4, max: 4 }),
+        limit: None,
     };
     assert_eq!(
         serde_json::to_string(&refusal).unwrap(),
         r#"{"t":"error","code":"unsupported_protocol","message":"this server speaks protocol 4 to 4; the client sent protocol 2","supported":{"min":4,"max":4}}"#
     );
-    let plain = ServerMessage::Error { code: "not_ready".into(), message: "m".into(), id: Some("s1".into()), n: None, supported: None };
+    let plain = ServerMessage::Error {
+        code: "not_ready".into(),
+        message: "m".into(),
+        id: Some("s1".into()),
+        n: None,
+        supported: None,
+        limit: None,
+    };
     assert_eq!(serde_json::to_string(&plain).unwrap(), r#"{"t":"error","code":"not_ready","message":"m","id":"s1"}"#);
-    let keys = ServerMessage::Error { code: "invalid_keys".into(), message: "m".into(), id: Some("k".into()), n: Some(3), supported: None };
+    let keys = ServerMessage::Error {
+        code: "invalid_keys".into(),
+        message: "m".into(),
+        id: Some("k".into()),
+        n: Some(3),
+        supported: None,
+        limit: None,
+    };
     assert_eq!(serde_json::to_string(&keys).unwrap(), r#"{"t":"error","code":"invalid_keys","message":"m","id":"k","n":3}"#);
+    // `limit` names the limit that refused the frame: the client can cure only some of them.
+    for (limit, text) in
+        [(Limit::Answer, "answer"), (Limit::Subscription, "subscription"), (Limit::Connection, "connection"), (Limit::Set, "set")]
+    {
+        let limited = ServerMessage::Error {
+            code: "too_many_rows".into(),
+            message: "m".into(),
+            id: Some("k".into()),
+            n: Some(1),
+            supported: None,
+            limit: Some(limit),
+        };
+        let expected = format!(r#"{{"t":"error","code":"too_many_rows","message":"m","id":"k","n":1,"limit":"{text}"}}"#);
+        assert_eq!(serde_json::to_string(&limited).unwrap(), expected);
+    }
 }
 
 #[tokio::test]

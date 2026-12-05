@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 
 use ferrobase_data::{KeyField, Row, RowId, Value, is_ulid};
 
-use crate::matching::id_of;
+use crate::{matching::id_of, protocol::Limit};
 
 /// The longest key field name, in bytes: the longest name that the data crate takes for a measure
 /// (`ferrobase_data::MAX_MEASURE_NAME_BYTES`). A longer name is refused before the schema is asked, so that
@@ -30,10 +30,26 @@ pub(crate) fn field_name_ok(field: &str) -> bool {
     field.len() <= MAX_KEY_FIELD_BYTES && matches!(chars.next(), Some('a'..='z')) && chars.all(|c| matches!(c, 'a'..='z' | '0'..='9' | '_'))
 }
 
-/// Why a list of values or a change of a set is refused: the text of an `invalid_keys` error. It names the
-/// field or the limit, never a value.
+/// Why a list of values or a change of a set is refused: the content of an `invalid_keys` error. The
+/// message names the field or the limit, never a value.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Refused(pub(crate) String);
+pub(crate) struct Refused {
+    pub(crate) message: String,
+    /// The limit that refused it; none for a bad field or value.
+    pub(crate) limit: Option<Limit>,
+}
+
+impl Refused {
+    /// A refusal of a bad field or value: it names no limit.
+    pub(crate) fn invalid(message: impl Into<String>) -> Self {
+        Refused { message: message.into(), limit: None }
+    }
+
+    /// A refusal by `limit`.
+    pub(crate) fn by(limit: Limit, message: impl Into<String>) -> Self {
+        Refused { message: message.into(), limit: Some(limit) }
+    }
+}
 
 /// The values of a list, each once, in the order of their first place, as row ids.
 ///
@@ -45,7 +61,7 @@ pub(crate) fn parse_values(field: &str, values: &[String]) -> Result<Vec<RowId>,
     let mut parsed = Vec::new();
     for value in values {
         if !is_ulid(value) {
-            return Err(Refused(format!("each value of the key field \"{field}\" must be a ULID")));
+            return Err(Refused::invalid(format!("each value of the key field \"{field}\" must be a ULID")));
         }
         if seen.insert(value.as_str()) {
             parsed.push(RowId::from(value.as_str()));
@@ -76,7 +92,10 @@ pub(crate) struct SetLimits {
 /// The bound, when a list passes it.
 pub(crate) fn check_lists(add: &[String], remove: &[String], limits: SetLimits) -> Result<(), Refused> {
     if add.len() > limits.values || remove.len() > limits.values {
-        return Err(Refused(format!("a keys frame lists at most {} values in add and at most {} in remove", limits.values, limits.values)));
+        return Err(Refused::by(
+            Limit::Set,
+            format!("a keys frame lists at most {} values in add and at most {} in remove", limits.values, limits.values),
+        ));
     }
     Ok(())
 }
@@ -230,16 +249,16 @@ impl KeySet {
 
 fn check(count: usize, bytes: usize, limits: SetLimits) -> Result<(), Refused> {
     if count > limits.values {
-        return Err(Refused(format!("a key subscription holds at most {} values", limits.values)));
+        return Err(Refused::by(Limit::Set, format!("a key subscription holds at most {} values", limits.values)));
     }
     if bytes > limits.bytes {
-        return Err(Refused(format!("a key subscription holds at most {} bytes of values", limits.bytes)));
+        return Err(Refused::by(Limit::Set, format!("a key subscription holds at most {} bytes of values", limits.bytes)));
     }
     if limits.others.saturating_add(count) > limits.connection {
-        return Err(Refused(format!(
-            "the key subscriptions of a connection hold at most {} values; send unsub or remove values first",
-            limits.connection
-        )));
+        return Err(Refused::by(
+            Limit::Connection,
+            format!("the key subscriptions of a connection hold at most {} values; send unsub or remove values first", limits.connection),
+        ));
     }
     Ok(())
 }
@@ -268,7 +287,7 @@ mod tests {
     #[test]
     fn a_plan_counts_the_set_after_the_remove_and_a_value_removed_and_added_is_new() {
         let set = KeySet::new(key(), &ids(&["a", "b", "c"]), 5, &[]);
-        assert_eq!(set.plan(&[], &ids(&["a", "d"]), LIMITS), Err(Refused("a key subscription holds at most 3 values".into())));
+        assert_eq!(set.plan(&[], &ids(&["a", "d"]), LIMITS), Err(Refused::by(Limit::Set, "a key subscription holds at most 3 values")));
         assert_eq!(set.plan(&ids(&["c"]), &ids(&["a", "d"]), LIMITS), Ok(ids(&["d"])));
         assert_eq!(set.plan(&ids(&["a"]), &ids(&["a"]), LIMITS), Ok(ids(&["a"])));
         assert_eq!(set.plan(&ids(&["x"]), &[], LIMITS), Ok(Vec::new()));
@@ -320,6 +339,6 @@ mod tests {
         assert!(field_name_ok("team_2") && field_name_ok(&"a".repeat(64)));
         assert!(!field_name_ok("Team") && !field_name_ok("") && !field_name_ok("2a") && !field_name_ok(&"a".repeat(65)));
         assert_eq!(parse_values("team", &[test_id("a"), test_id("a")]), Ok(ids(&["a"])));
-        assert_eq!(parse_values("team", &["x".into()]), Err(Refused("each value of the key field \"team\" must be a ULID".into())));
+        assert_eq!(parse_values("team", &["x".into()]), Err(Refused::invalid("each value of the key field \"team\" must be a ULID")));
     }
 }

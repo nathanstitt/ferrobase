@@ -78,8 +78,8 @@ use crate::{
     limits::{AllowedOrigin, HubConfig, Limits, TokenBucket},
     matching::{change_id, changed_ids, diff, event_for, event_with, fingerprint, id_of},
     protocol::{
-        ClientMessage, ErrorBody, Event, HelloProtocol, KeySpec, MAX_ID_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, ServerMessage,
-        Supported, UntilValue, WireLimits, collection_name, hello_protocol, parse_failure, rate_limited,
+        ClientMessage, ErrorBody, Event, HelloProtocol, KeySpec, Limit, MAX_ID_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION,
+        ServerMessage, Supported, UntilValue, WireLimits, collection_name, hello_protocol, parse_failure, rate_limited,
     },
 };
 
@@ -974,6 +974,8 @@ enum Requery {
 pub(crate) struct Ended {
     pub(crate) code: &'static str,
     pub(crate) message: String,
+    /// The limit that ended the subscription, if any.
+    pub(crate) limit: Option<Limit>,
 }
 
 /// The state after `hello`.
@@ -1285,12 +1287,27 @@ pub(crate) struct Connection {
 }
 
 pub(crate) fn error(code: &str, message: impl Into<String>, id: Option<String>) -> ServerMessage {
-    ServerMessage::Error { code: code.to_string(), message: message.into(), id, n: None, supported: None }
+    ServerMessage::Error { code: code.to_string(), message: message.into(), id, n: None, supported: None, limit: None }
+}
+
+/// `frame` (an `error`) with the limit that refused it or ended its subscription.
+pub(crate) fn with_limit(mut frame: ServerMessage, limit: Option<Limit>) -> ServerMessage {
+    if let ServerMessage::Error { limit: field, .. } = &mut frame {
+        *field = limit;
+    }
+    frame
+}
+
+/// The limit of a query that failed: `limit` for `too_many_rows`, none for every other failure. The answer
+/// to a frame passes `Limit::Answer`; a query of the change feed passes `Limit::Subscription`, as there the
+/// rows of a live subscription grew past `MAX_SNAPSHOT_ROWS`.
+pub(crate) fn query_limit(failure: &QueryError, limit: Limit) -> Option<Limit> {
+    matches!(failure, QueryError::TooManyRows { .. }).then_some(limit)
 }
 
 /// The error that answers the `keys` frame `n` of the subscription `sub` (spec section 8): it carries both.
 fn keys_error(code: &str, message: impl Into<String>, sub: String, n: u64) -> ServerMessage {
-    ServerMessage::Error { code: code.to_string(), message: message.into(), id: Some(sub), n: Some(n), supported: None }
+    ServerMessage::Error { code: code.to_string(), message: message.into(), id: Some(sub), n: Some(n), supported: None, limit: None }
 }
 
 /// Runs blocking database work on tokio's blocking pool, in the current span, so that its events
@@ -1351,14 +1368,14 @@ fn connection_rows_message() -> String {
 fn too_many_connection_rows(id: String) -> Vec<ServerMessage> {
     let message = connection_rows_message();
     record_failure("too_many_rows", &message);
-    vec![error("too_many_rows", message, Some(id))]
+    vec![with_limit(error("too_many_rows", message, Some(id)), Some(Limit::Connection))]
 }
 
 /// The refusal of a frame with `code` and `message`, which carries `id` (the id of a `sub`, or the subscription
-/// of a `keys`); it is recorded and logged as any failure.
-fn refuse(code: &str, message: String, id: &str) -> Vec<ServerMessage> {
+/// of a `keys`) and the `limit` that refused it, if any; it is recorded and logged as any failure.
+fn refuse(code: &str, message: String, id: &str, limit: Option<Limit>) -> Vec<ServerMessage> {
     record_failure(code, &message);
-    vec![error(code, message, Some(id.to_string()))]
+    vec![with_limit(error(code, message, Some(id.to_string())), limit)]
 }
 
 /// The rows of all nodes of an `expanded`, for the log; 0 for none.
@@ -1367,9 +1384,9 @@ fn node_rows(expanded: Option<&[crate::protocol::ExpandedNode]>) -> usize {
 }
 
 /// The refusal of the `keys` frame `n` of the subscription `sub`, as `refuse` (with the frame's `n`).
-fn refuse_keys(code: &str, message: String, sub: String, n: u64) -> Vec<ServerMessage> {
+fn refuse_keys(code: &str, message: String, sub: String, n: u64, limit: Option<Limit>) -> Vec<ServerMessage> {
     record_failure(code, &message);
-    vec![keys_error(code, message, sub, n)]
+    vec![with_limit(keys_error(code, message, sub, n), limit)]
 }
 
 /// A `keys` as it came.
@@ -1395,13 +1412,15 @@ fn key_request(
     limits: SetLimits,
 ) -> Result<(KeyField, Vec<RowId>), Refused> {
     if !field_name_ok(&spec.field) {
-        return Err(Refused(FIELD_NAME_MESSAGE.to_string()));
+        return Err(Refused::invalid(FIELD_NAME_MESSAGE));
     }
-    let key =
-        database.schema().key_field(collection, &spec.field).map_err(|failure| Refused(QueryError::InvalidKey(failure).to_string()))?;
+    let key = database
+        .schema()
+        .key_field(collection, &spec.field)
+        .map_err(|failure| Refused::invalid(QueryError::InvalidKey(failure).to_string()))?;
     let values = parse_values(&spec.field, &spec.values)?;
     if values.is_empty() {
-        return Err(Refused("a sub with keys needs at least one value".to_string()));
+        return Err(Refused::invalid("a sub with keys needs at least one value"));
     }
     KeySet::check_new(&values, limits)?;
     Ok((key, values))
@@ -1497,6 +1516,7 @@ impl Connection {
                 id,
                 n: keys_n,
                 supported: None,
+                limit: None,
             }];
         }
         match message {
@@ -1689,6 +1709,7 @@ impl Connection {
             id: None,
             n: None,
             supported: Some(Supported { min: MIN_PROTOCOL_VERSION, max: PROTOCOL_VERSION }),
+            limit: None,
         }]
     }
 
@@ -1721,7 +1742,7 @@ impl Connection {
             _ => None,
         };
         if let Some(message) = shape {
-            return refuse("invalid_message", message.to_string(), &id);
+            return refuse("invalid_message", message.to_string(), &id, None);
         }
         let filter = filter.flatten();
         let database = match self.database() {
@@ -1762,7 +1783,7 @@ impl Connection {
         };
         let keys = match keys.map(|spec| key_request(&database, &collection, &spec, limits)).transpose() {
             Ok(keys) => keys,
-            Err(Refused(message)) => return refuse("invalid_keys", message, &id),
+            Err(Refused { message, limit }) => return refuse("invalid_keys", message, &id, limit),
         };
         let filter = match filter.as_ref().map(read_condition).transpose() {
             Ok(filter) => filter,
@@ -1846,21 +1867,21 @@ impl Connection {
         let (last_commit, user, key_values) = (session.last_commit, session.user.clone(), session.key_values);
         let resume_from = session.resume_from(since);
         let Some(subscription) = session.subscriptions.get_mut(&sub) else {
-            return refuse_keys("invalid_message", format!("no key subscription \"{sub}\""), sub, n);
+            return refuse_keys("invalid_message", format!("no key subscription \"{sub}\""), sub, n, None);
         };
         let Some(set) = subscription.keys.as_mut() else {
-            return refuse_keys("invalid_message", format!("no key subscription \"{sub}\""), sub, n);
+            return refuse_keys("invalid_message", format!("no key subscription \"{sub}\""), sub, n, None);
         };
         if let Some(last) = set.last_n()
             && n <= last
         {
-            return refuse_keys("invalid_message", format!("n must be larger than {last}"), sub, n);
+            return refuse_keys("invalid_message", format!("n must be larger than {last}"), sub, n, None);
         }
         if add.is_none() && remove.is_none() {
-            return refuse_keys("invalid_message", "keys needs add or remove".to_string(), sub, n);
+            return refuse_keys("invalid_message", "keys needs add or remove".to_string(), sub, n, None);
         }
         if since.is_some() && add.is_none() {
-            return refuse_keys("invalid_message", "since needs add".to_string(), sub, n);
+            return refuse_keys("invalid_message", "since needs add".to_string(), sub, n, None);
         }
         let limits = SetLimits {
             values: self.hub.limits.key_values,
@@ -1869,8 +1890,10 @@ impl Connection {
             others: key_values - set.len(),
         };
         // The lists are bounded before any other work on them.
-        if let Err(Refused(message)) = check_lists(add.as_deref().unwrap_or_default(), remove.as_deref().unwrap_or_default(), limits) {
-            return refuse_keys("invalid_keys", message, sub, n);
+        if let Err(Refused { message, limit }) =
+            check_lists(add.as_deref().unwrap_or_default(), remove.as_deref().unwrap_or_default(), limits)
+        {
+            return refuse_keys("invalid_keys", message, sub, n, limit);
         }
         let field = set.key().field().to_string();
         let checked = parse_values(&field, remove.as_deref().unwrap_or_default()).and_then(|remove| {
@@ -1880,7 +1903,7 @@ impl Connection {
         });
         let (remove, fresh) = match checked {
             Ok(checked) => checked,
-            Err(Refused(message)) => return refuse_keys("invalid_keys", message, sub, n),
+            Err(Refused { message, limit }) => return refuse_keys("invalid_keys", message, sub, n, limit),
         };
         // The frame is valid: its remove applies now, whatever comes after.
         let before = set.len();
@@ -1921,7 +1944,7 @@ impl Connection {
         }
         // A connection at its row limit (after the remove) is refused before any query runs.
         if session.rows >= MAX_CONNECTION_ROWS {
-            return refuse_keys("too_many_rows", connection_rows_message(), sub, n);
+            return refuse_keys("too_many_rows", connection_rows_message(), sub, n, Some(Limit::Connection));
         }
         // A `since` above the last handled commit gets the full answer: a commit that is still to be handled
         // can have moved a row into a new value at or below `since`, and a delta from `since` does not hold
@@ -1958,8 +1981,8 @@ impl Connection {
         };
         let answer = match answer {
             Ok(Ok(answer)) => answer,
-            Ok(Err(failure)) => return refuse_keys(failure.code(), failure.to_string(), sub, n),
-            Err(failure) => return refuse_keys("storage", failure.to_string(), sub, n),
+            Ok(Err(failure)) => return refuse_keys(failure.code(), failure.to_string(), sub, n, query_limit(&failure, Limit::Answer)),
+            Err(failure) => return refuse_keys("storage", failure.to_string(), sub, n, None),
         };
         let (rows, deletes, seq, full, nodes) = match answer {
             KeysAnswer::Full { rows, seq, nodes } => (rows, None, seq, true, nodes),
@@ -1974,7 +1997,7 @@ impl Connection {
         }
         let (Some(session), Some(database)) = (self.session.as_mut(), database) else { return Vec::new() };
         if session.rows.saturating_add(rows.len()) > MAX_CONNECTION_ROWS {
-            return refuse_keys("too_many_rows", connection_rows_message(), sub, n);
+            return refuse_keys("too_many_rows", connection_rows_message(), sub, n, Some(Limit::Connection));
         }
         let last_commit = session.last_commit;
         // While the query ran, the connection handled no frame and no commit: the subscription is there.
@@ -1987,7 +2010,7 @@ impl Connection {
             let held_after = sent.len() + rows.iter().filter(|row| !sent.contains_key(&id_of(row))).count();
             if held_after > self.hub.limits.queried_rows {
                 let failure = QueryError::TooManyRows { limit: self.hub.limits.queried_rows };
-                return refuse_keys(failure.code(), failure.to_string(), sub, n);
+                return refuse_keys(failure.code(), failure.to_string(), sub, n, Some(Limit::Subscription));
             }
             for row in &rows {
                 sent.insert(id_of(row), fingerprint(definition, row));
@@ -2085,7 +2108,7 @@ impl Connection {
             Ok(Err(failure)) => {
                 let (code, message) = (failure.code(), failure.to_string());
                 record_failure(code, &message);
-                return vec![error(code, message, Some(id))];
+                return vec![with_limit(error(code, message, Some(id)), query_limit(&failure, Limit::Answer))];
             }
             Err(failure) => {
                 record_failure("storage", &failure.to_string());
@@ -2116,7 +2139,7 @@ impl Connection {
             Ok(Err(failure)) => {
                 let (code, message) = (failure.code(), failure.to_string());
                 record_failure(code, &message);
-                return vec![error(code, message, Some(id))];
+                return vec![with_limit(error(code, message, Some(id)), query_limit(&failure, Limit::Answer))];
             }
             Err(failure) => {
                 record_failure("storage", &failure.to_string());
@@ -2140,7 +2163,7 @@ impl Connection {
         // A dependent collection never takes a delta: `sent` holds exactly the rows of the snapshot.
         if dependent && rows.len() > self.hub.limits.queried_rows {
             let failure = QueryError::TooManyRows { limit: self.hub.limits.queried_rows };
-            return refuse(failure.code(), failure.to_string(), &id);
+            return refuse(failure.code(), failure.to_string(), &id, Some(Limit::Subscription));
         }
         let Some(session) = self.session.as_mut() else { return Vec::new() };
         // The server does not know which rows the client holds: a delta counts its rows, as a snapshot does.
@@ -2456,9 +2479,9 @@ impl Connection {
         for set in subscriptions.values_mut().filter_map(|subscription| subscription.keys.as_mut()) {
             set.settle(commit.seq);
         }
-        for (id, Ended { code, message }) in ended {
+        for (id, Ended { code, message, limit }) in ended {
             session.remove(&id);
-            out.push(error(code, message, Some(id)));
+            out.push(with_limit(error(code, message, Some(id)), limit));
         }
         out.push(ServerMessage::Commit { seq: commit.seq });
         session.last_commit = commit.seq;
@@ -2732,7 +2755,7 @@ async fn follow(
             let acquired = query.permits.clone().acquire_owned().await;
             drop(waiting);
             let Ok(permit) = acquired else {
-                return Err(end_with(query.collection, kind, "storage", "the change feed's permits are closed".to_string()));
+                return Err(end_with(query.collection, kind, "storage", "the change feed's permits are closed".to_string(), None));
             };
             permit
         }
@@ -2757,8 +2780,10 @@ async fn follow(
     });
     let mut snapshot = match result {
         Ok(Ok(snapshot)) => snapshot,
-        Ok(Err(failure)) => return Err(end_with(query.collection, kind, failure.code(), failure.to_string())),
-        Err(failure) => return Err(end_with(query.collection, kind, "storage", failure.to_string())),
+        Ok(Err(failure)) => {
+            return Err(end_with(query.collection, kind, failure.code(), failure.to_string(), query_limit(&failure, Limit::Subscription)));
+        }
+        Err(failure) => return Err(end_with(query.collection, kind, "storage", failure.to_string(), None)),
     };
     if let Some(set) = query.keys {
         // Every value of the set is live for this read: it is later than the answer of each value.
@@ -2778,14 +2803,14 @@ async fn follow(
     let rows = snapshot.rows.len();
     let mut frames = Vec::new();
     let Some(definition) = query.database.schema().collections.get(query.collection) else {
-        return Err(end_with(query.collection, kind, "unknown_collection", format!("unknown collection \"{}\"", query.collection)));
+        return Err(end_with(query.collection, kind, "unknown_collection", format!("unknown collection \"{}\"", query.collection), None));
     };
     let counts = diff(definition, sub, seq, sent, snapshot.rows, scope.as_ref(), &mut frames);
     held.retain(|row, _| sent.contains_key(row));
     // An id query has no row limit: rows that enter one by one can take the subscription past it.
     if sent.len() > query.rows_limit {
         let failure = QueryError::TooManyRows { limit: query.rows_limit };
-        return Err(end_with(query.collection, kind, failure.code(), failure.to_string()));
+        return Err(end_with(query.collection, kind, failure.code(), failure.to_string(), Some(Limit::Subscription)));
     }
     out.extend(frames);
     tracing::debug!(
@@ -2803,13 +2828,13 @@ async fn follow(
 }
 
 /// Logs the end of a queried subscription (names and codes only) and gives its `error` frame's content.
-pub(crate) fn end_with(collection: &CollectionName, kind: &str, code: &'static str, message: String) -> Ended {
+pub(crate) fn end_with(collection: &CollectionName, kind: &str, code: &'static str, message: String, limit: Option<Limit>) -> Ended {
     if code == "storage" {
         tracing::error!(collection = %collection, kind, code, "a change-feed query failed; the connection closes");
     } else {
         tracing::debug!(collection = %collection, kind, code, "a subscription ends");
     }
-    Ended { code, message }
+    Ended { code, message, limit }
 }
 
 async fn next_commit(commits: &mut Option<mpsc::Receiver<Arc<Commit>>>) -> Option<Arc<Commit>> {

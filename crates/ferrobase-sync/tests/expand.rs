@@ -1332,7 +1332,7 @@ async fn the_root_rows_count_against_the_connection_rows_and_the_expanded_rows_d
     }
     let message = "the subscriptions of a connection hold at most 100000 snapshot rows; send unsub for one first";
     let refused = sub_of(&mut client, "over", "notes/tasks", tasks.clone()).await;
-    assert_eq!(refused, json!({"t": "error", "code": "too_many_rows", "message": message, "id": "over"}));
+    assert_eq!(refused, json!({"t": "error", "code": "too_many_rows", "message": message, "id": "over", "limit": "connection"}));
     client.send(json!({"t": "unsub", "id": "e0"})).await;
     assert_eq!(sub_of(&mut client, "over", "notes/tasks", tasks.clone()).await["t"], "snapshot");
     // An end frees them too: 5001 more tasks take each task subscription (all queried, as `tasks` is
@@ -1340,8 +1340,11 @@ async fn the_root_rows_count_against_the_connection_rows_and_the_expanded_rows_d
     let more: Vec<Value> = (5000..10_001).map(|index| insert("tasks", json!({"id": format!("t{index:05}"), "project": "p1"}))).collect();
     let seq = write(&server, &alice(), Value::Array(more)).unwrap();
     let frames = frames_until_commit(&mut client, seq).await;
-    let ended: Vec<&str> =
-        frames.iter().filter(|frame| frame["code"] == "too_many_rows").map(|frame| frame["id"].as_str().unwrap()).collect();
+    let ended: Vec<&str> = frames
+        .iter()
+        .filter(|frame| frame["code"] == "too_many_rows" && frame["limit"] == "subscription")
+        .map(|frame| frame["id"].as_str().unwrap())
+        .collect();
     assert_eq!(ended.len(), 20, "{ended:?}");
     // The connection holds no rows now: a sub with expand of the notes gets its snapshot.
     fill(&server);

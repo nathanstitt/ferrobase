@@ -226,7 +226,7 @@ pub fn parse_failure(text: &str, parse_error: &serde_json::Error) -> ServerMessa
         (Some("write"), Some(id)) => {
             ServerMessage::WriteResult { id, ok: false, seq: None, error: Some(ErrorBody { code: "invalid_message".into(), message }) }
         }
-        (_, id) => ServerMessage::Error { code: "invalid_message".into(), message, id, n, supported: None },
+        (_, id) => ServerMessage::Error { code: "invalid_message".into(), message, id, n, supported: None, limit: None },
     }
 }
 
@@ -240,7 +240,7 @@ pub fn rate_limited(text: &str) -> ServerMessage {
         (Some("write"), Some(id)) => {
             ServerMessage::WriteResult { id, ok: false, seq: None, error: Some(ErrorBody { code: "rate_limited".into(), message }) }
         }
-        (_, id) => ServerMessage::Error { code: "rate_limited".into(), message, id, n, supported: None },
+        (_, id) => ServerMessage::Error { code: "rate_limited".into(), message, id, n, supported: None, limit: None },
     }
 }
 
@@ -698,7 +698,28 @@ pub enum ServerMessage {
         /// The versions that the server serves, for `unsupported_protocol` only.
         #[serde(skip_serializing_if = "Option::is_none")]
         supported: Option<Supported>,
+        /// The limit that refused the frame or ended the subscription: for `too_many_rows` always, and for
+        /// `invalid_keys` when a limit (not a bad value) refused it. Other codes have none.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        limit: Option<Limit>,
     },
+}
+
+/// The limit that a `too_many_rows` or an `invalid_keys` names (spec section 8). The client can cure only
+/// some of them by sending fewer values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Limit {
+    /// The rows of one answer (`MAX_SNAPSHOT_ROWS`): fewer values in one frame can cure it.
+    Answer,
+    /// The rows that one subscription of a dependent collection holds (`MAX_SNAPSHOT_ROWS`): only fewer
+    /// values in the whole set can cure it.
+    Subscription,
+    /// A total of the connection: its rows (`MAX_CONNECTION_ROWS`) or the values of its key subscriptions
+    /// (`connectionKeyValues`). Only an `unsub`, or a remove in another subscription, can cure it.
+    Connection,
+    /// A limit of one key set or one `keys` frame: its values (`keyValues`) or their bytes (`keySetBytes`).
+    Set,
 }
 
 /// The limits that `ready` tells the client, so that it can keep within them.

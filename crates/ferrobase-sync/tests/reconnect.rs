@@ -515,12 +515,13 @@ async fn the_rows_of_a_delta_count_against_the_connection_rows_and_unsub_frees_t
     let message = "the subscriptions of a connection hold at most 100000 snapshot rows; send unsub for one first";
     assert_eq!(
         sub(&mut client, "two", NOTES, json!({"since": n})).await,
-        json!({"t": "error", "code": "too_many_rows", "message": message, "id": "two"})
+        json!({"t": "error", "code": "too_many_rows", "message": message, "id": "two", "limit": "connection"})
     );
     let one = sub(&mut client, "one", NOTES, json!({"since": n + 1})).await;
     assert_eq!((one["t"].as_str(), one["rows"].as_array().map(Vec::len)), (Some("delta"), Some(1)));
     // The connection holds 100 000 rows: a sub is refused before its query.
-    assert_eq!(sub(&mut client, "none", NOTES, json!({"since": n + 2})).await["code"], "too_many_rows");
+    let none = sub(&mut client, "none", NOTES, json!({"since": n + 2})).await;
+    assert_eq!((none["code"].as_str(), none["limit"].as_str()), (Some("too_many_rows"), Some("connection")), "{none}");
     client.send(json!({"t": "unsub", "id": "one"})).await;
     let again = sub(&mut client, "again", NOTES, json!({"since": n + 1})).await;
     assert_eq!(again["t"], "delta", "{again}");
