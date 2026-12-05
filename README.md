@@ -76,7 +76,7 @@ By default the build writes no source map, and no file has a `sourceMappingURL` 
 - Tailwind plugins and `@config`. Both are build errors.
 - `vite.config.ts` (or `.js`, `.mjs`) is not read. The build warns once (`vite_config_ignored`).
 - Server-side rendering, static generation, API routes, middleware and a custom `+html`. The output is a single-page app.
-- Native bundles and OTA updates (parts 5b and 5c of sub-project 5), and a dev mode with file watch (part 5d).
+- OTA updates (part 5c of sub-project 5), and a dev mode with file watch (part 5d). For native bundles, see "Build a native bundle".
 - Tailwind scans `app/`, `lib/` and `packages/` of the app for class names, and no other directory. Put shared components in `lib/`. Use `@source` to add a directory inside the app.
 
 ### Numbers
@@ -138,6 +138,47 @@ Warning codes:
 | `style_warning` | A warning from the CSS step (Lightning CSS, Tailwind or uniwind). |
 
 Any other warning code comes from the bundler (Rolldown's kind in lower case). Those codes are not stable.
+
+## Build a native bundle
+
+```bash
+tools/build-hermesc.sh
+cargo build --release -p ferrobase
+./target/release/ferrobase build-native --app example --platform ios --out dist-ios
+```
+
+`build-native` writes the React Native bundle of the app for iOS or Android to `--out`. The bundle is Hermes bytecode (version 99), from the Hermes compiler that the binary embeds. The output directory holds `bundle.hbc` (or `bundle.js` with `--plain-js`), the assets, and `native.json`. No Node runs.
+
+| Flag | Meaning |
+|---|---|
+| `--app <dir>` | The app directory. |
+| `--platform <ios\|android>` | The platform. Another name is a usage error (exit `2`). |
+| `--out <dir>` | The output directory. It must be absent, empty, or an earlier native build. It is replaced only when the build succeeds. |
+| `--no-minify` | Do not minify. |
+| `--plain-js` | Write plain JavaScript (`bundle.js`), not bytecode. This flag does not need the Hermes compiler. |
+| `--fingerprint <text>` | A fingerprint of the native code of the app. The build writes it to `native.json`, and it is part of the bundle id. |
+| `--time-limit <s>` | Stop after this many seconds (a decimal is allowed; `0` is no limit; default 600). The error has the code `time_limit`, the output stays as it was, and a running Hermes compiler is killed. As for `build`. |
+| `--json` | Print the result as one JSON object. |
+
+- Exit `0`: built. Stdout is the output path, or with `--json` one object: `bundleId`, `platform`, `bytecodeVersion` (`null` with `--plain-js`) and `files`.
+- Exit `1`: failed. The errors are as for `build` (stderr, and `{"error": {...}}` with `--json`). A failed Hermes step has the code `hermes`.
+- Exit `2`: a usage error, or bytecode from a binary that has no Hermes compiler. Then the message tells you to run `tools/build-hermesc.sh` or to use `--plain-js`.
+- `native.json` holds `bundleId`, `bytecodeVersion`, `files` (each with its size and SHA-256), `fingerprint`, `formatVersion`, `launch` (`bundle.hbc` or `bundle.js`) and `platform`.
+- The bundle id is a SHA-256 of the build options, the Hermes version, the fingerprint, the assets and the plain JavaScript of the bundle. It is not a hash of the bytecode. Thus the same app gives the same bundle id on each machine, also when two compilers write different bytes.
+
+### The Hermes compiler
+
+`tools/build-hermesc.sh` builds the Hermes compiler from source into `target/hermesc/hermesc`. The next `cargo build` of `ferrobase` embeds it.
+
+- The script needs git, CMake, Ninja and a C++ compiler. It works on macOS and Linux.
+- When the compiler is present and writes bytecode version 99, the script does nothing. Then the next `cargo build` does not build `ferrobase` again.
+- The compiler is in `target/`. Thus `cargo clean` deletes it. After a `cargo clean`, run the script again.
+- Cargo sees a new compiler through the stamp `target/hermesc/hermesc.stamp`, which the script writes. Cargo compares modification times only. If you put a compiler at `target/hermesc/hermesc` by hand (for example with an old modification time, `cp -p`), Cargo does not see it. Run the script after you do this.
+- `FERROBASE_HERMESC=<path>` at build time embeds that file, not `target/hermesc/hermesc`. A relative path is relative to the workspace root. A path that is not a file stops the build.
+
+### What CI proves
+
+CI builds the Hermes compiler with the script on Linux x64, Linux arm64 and macOS (the compiler is cached). On each of the three targets it builds the generated app of 300 routes (see "Numbers") for iOS and Android as bytecode, with `cargo test --release -p ferrobase --test native_numbers -- --ignored --nocapture`. The job `native-id-agree` fails when the bundle id of a platform is not the same on the three targets. It also prints whether `bundle.hbc` has the same SHA-256 on the three targets. It does not fail on that.
 
 ## Serve a prebuilt build
 
@@ -796,7 +837,9 @@ cargo build --release -p ferrobase
 
 Run `pnpm install` in `client`, `example` and `e2e` first. The client tests and the end-to-end tests need the release binary. The Rust tests of the binary need `example/node_modules`.
 
-CI runs all checks on Linux x64, Linux arm64 and macOS. A separate CI job builds the Hermes compiler from source on Linux x64 and Linux arm64.
+The Rust tests of the binary also need the Hermes compiler: run `tools/build-hermesc.sh` first.
+
+CI runs all checks on Linux x64, Linux arm64 and macOS. On macOS it also fails when the linker warns "`__eh_frame` section too large" (see `.cargo/config.toml`).
 
 ## Layout
 
