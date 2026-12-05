@@ -809,8 +809,10 @@ impl Reference {
         if self.sets[set].values.is_empty() && new.is_empty() {
             // Nothing is left: the subscription ends; a later value opens a new one.
             let id = self.sets[set].id.take().expect("an open set");
+            // The answers that are due stay in `unanswered`: the server handles the frames of a socket in order,
+            // so it answers each `sub` and `keys` that came before the `unsub` (and the answer is dropped). A
+            // query that runs late would hold the commit frames of a later step.
             self.outbox.push(json!({"t": "unsub", "id": id}));
-            self.unanswered.retain(|(sub, _)| *sub != id);
             self.sets[set].answered = false;
             self.sets[set].applied = None;
             return;
@@ -883,8 +885,8 @@ impl Reference {
 
     /// Unmounts a root subscription: its rows and their filings end.
     fn unmount(&mut self, id: &str) {
+        // Its due answers stay in `unanswered` (see `send_changes`).
         self.outbox.push(json!({"t": "unsub", "id": id}));
-        self.unanswered.retain(|(sub, _)| sub != id);
         self.roots.remove(id);
         let holder = Holder::Root(id.to_string());
         for entries in self.store.values_mut() {
