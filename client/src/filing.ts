@@ -26,6 +26,7 @@
 // `handler_failed` (its collection shows the error; `reload()` can cure it), and the others recover.
 
 import type { Connection, KeySubscription } from './connection.ts'
+import { TRANSIENT_KEY_CODES } from './key-subscriptions.ts'
 import { expandNodes, type PlanNode, restPaths } from './expand.ts'
 import { KeyLedger } from './key-ledger.ts'
 import { type ExpandedNode, FerrobaseError, type Row } from './protocol.ts'
@@ -129,11 +130,11 @@ export function winnerOf(stored: StoredOf, row: Row): Row {
     return applyVersionRule(current as Row & { _version: number }, row as Row & { _version: number })
 }
 
-/**
- * The causes for which a load of a key set fails: no retry inside the client can cure them (`offline`: the
- * connection is closed for good).
- */
-const FINAL_CODES: ReadonlySet<string> = new Set(['invalid_keys', 'too_many_rows', 'forbidden', 'handler_failed', 'offline'])
+// A cause for which a load of a key set fails: every code that is not transient (`TRANSIENT_KEY_CODES`, the one
+// table that the key subscriptions read too).
+function isFinal(error: FerrobaseError): boolean {
+    return !TRANSIENT_KEY_CODES.has(error.code)
+}
 
 /**
  * A holder of rows with expand paths: the needs of each row that it holds. A filer with no paths needs nothing.
@@ -719,7 +720,7 @@ export class Filing {
     }
 
     private failureOf(set: KeySet, values: readonly string[]): FerrobaseError | null {
-        if (set.failure !== null && FINAL_CODES.has(set.failure.code)) {
+        if (set.failure !== null && isFinal(set.failure)) {
             return set.failure
         }
         for (const value of values) {
@@ -814,8 +815,11 @@ export class Filing {
         return this.connection.subscribeKeys(address, query, {
             onSent: (values, n) => set.ledger.sent(values, n),
             onRows: (frame) => {
-                // The answer is a fact of the wire: it is never undone.
+                // The answer is a fact of the wire: it is never undone. A value that it makes live is no longer refused.
                 const current = new Set(set.ledger.answered(frame.values, frame.n))
+                for (const value of current) {
+                    set.refused.delete(value)
+                }
                 this.pass(() => {
                     const pass = this.open()
                     pass.dirty.add(set)
@@ -908,7 +912,12 @@ export class Filing {
                 if (!resumed) {
                     set.ledger.forgetPrefetched()
                 }
-                return set.ledger.flush().add
+                // Every counted value goes again, also a refused one: it waits for its new answer.
+                const add = set.ledger.flush().add
+                for (const value of add) {
+                    set.refused.delete(value)
+                }
+                return add
             },
             onError: (error) => {
                 set.sub = null
@@ -917,8 +926,8 @@ export class Filing {
         })
     }
 
-    // The key subscription of a set is over: the set waits for the next `ready` or a new sync run of its target. A
-    // final cause fails its loads; another cause lets them wait.
+    // The key subscription of a set is over: the set subscribes again at the next `ready` or a new sync run of its
+    // target. A final cause (every code that is not transient) fails its loads; a transient one lets them wait.
     private endSet(set: KeySet, error: FerrobaseError) {
         set.sub?.end()
         set.sub = null
@@ -926,7 +935,7 @@ export class Filing {
             this.targetOf(set.spec.address)?.report(set.failure, false)
         }
         set.failure = error
-        if (FINAL_CODES.has(error.code)) {
+        if (isFinal(error)) {
             for (const waiter of [...set.waiters]) {
                 waiter.reject(error)
             }

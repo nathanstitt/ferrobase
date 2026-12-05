@@ -219,8 +219,13 @@ interface KeyedSubscription {
 // client no longer holds (it ended, its `sub` was sent again with a new id, or an older socket carried it) is nothing.
 const KEY_ID_PREFIX = 'k'
 
-// The codes of a `keys` error after which the connection sends the same values again.
-const KEYS_RETRY_CODES: ReadonlySet<string> = new Set(['rate_limited', 'storage'])
+/**
+ * The one table of transient codes of a key subscription (2b spec section 11.2): after an error with one of these
+ * codes (on its `sub` or on a `keys` frame), the connection sends the same values again after RATE_RETRY_MS, and no
+ * load fails. Every other code is final for the values, and the loads, that wait on it (the filing reads this table
+ * too). A closed socket is no error: the values go again at the next `ready`.
+ */
+export const TRANSIENT_KEY_CODES: ReadonlySet<string> = new Set(['rate_limited', 'storage'])
 
 // The codes of a `keys` error after which the frame's `remove` is applied (2b spec section 9.4): the server
 // refused the frame after its check. After any other code the server changed nothing.
@@ -715,7 +720,7 @@ export function createKeySubscriptions(context: KeyContext): KeySubscriptions {
     // code ends the key subscription.
     function keyPartError(part: KeyPart, wireId: string, n: number | undefined, error: FerrobaseError) {
         if (n === undefined) {
-            if (!KEYS_RETRY_CODES.has(error.code)) {
+            if (!TRANSIENT_KEY_CODES.has(error.code)) {
                 // The server has ended this server subscription: it needs no `unsub`; the other parts get one.
                 part.subN = null
                 endKeyed(part.owner, error)
@@ -767,7 +772,7 @@ export function createKeySubscriptions(context: KeyContext): KeySubscriptions {
     // any other code refuses them for good.
     function keyFrameRefused(part: KeyPart, frame: KeyFrame, error: FerrobaseError) {
         const applied = REMOVE_APPLIED_CODES.has(error.code)
-        const retry = KEYS_RETRY_CODES.has(error.code)
+        const retry = TRANSIENT_KEY_CODES.has(error.code)
         const waiting: string[] = []
         const pending: string[] = []
         for (const [value, state] of part.removes) {

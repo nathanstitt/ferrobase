@@ -5,7 +5,7 @@
 
 import { createLiveQueryCollection, createTransaction, eq, IR, toArray } from '@tanstack/db'
 import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest'
-import { type Connection, connect, createFerrobaseCollection, type ExpandPath, type FerrobaseCollection, FerrobaseError, type FerrobaseRow, type Row } from '../src/index.ts'
+import { type Connection, connect, createFerrobaseCollection, type ExpandPath, type FerrobaseCollection, FerrobaseError, type FerrobaseRow, RATE_RETRY_MS, type Row } from '../src/index.ts'
 // Internal parts of the client (not exported from the package): the tests read the registry and the key sets.
 import { writtenSizeOf } from '../src/collection.ts'
 import { expandNodes } from '../src/expand.ts'
@@ -1418,8 +1418,144 @@ describe('expand on a fake socket', () => {
         })
     })
 
+    describe('final and transient codes of a key set (final review I1, I2)', () => {
+        // A load of a1 in the authors' key set; `outcome` follows its promise.
+        async function loadA1(s: Setup) {
+            s.authors.startSyncImmediate()
+            const load = registryOf(s.connection).filing.load({ address: AUTHORS, field: 'id', paths: [] }, [testId('a1')])
+            if (load.ready === true) throw new Error('the load is not ready at once')
+            const state = { outcome: 'pending' }
+            void load.ready.then(
+                () => {
+                    state.outcome = 'resolved'
+                },
+                (error: FerrobaseError) => {
+                    state.outcome = error.code
+                }
+            )
+            const sub = await nextSub(s, (frame) => frame.collection === AUTHORS)
+            return { load, sub, state }
+        }
+
+        it.each(['too_many_subscriptions', 'unknown_collection', 'invalid_expand', 'invalid_message', 'not_ready'])(
+            'a code that is not transient (%s) ends the key set and rejects its load',
+            async (code) => {
+                const s = setup()
+                const { load, sub } = await loadA1(s)
+                s.socket().receive({ t: 'error', id: sub.id, code, message: 'refused' })
+                await expect(load.ready).rejects.toMatchObject({ code })
+                load.release()
+            }
+        )
+
+        it.each(['rate_limited', 'storage'])('a transient code (%s) keeps the load waiting: the sub goes again after RATE_RETRY_MS, and its answer resolves the load', async (code) => {
+            const s = setup()
+            const { load, sub, state } = await loadA1(s)
+            vi.useFakeTimers()
+            try {
+                s.socket().receive({ t: 'error', id: sub.id, code, message: 'later' })
+                await tick()
+                expect(state.outcome).toBe('pending')
+                const from = s.socket().sent.length
+                vi.advanceTimersByTime(RATE_RETRY_MS)
+                const again = await nextSub(s, (frame) => frame.collection === AUTHORS, from)
+                s.socket().receive({ t: 'snapshot', sub: again.id, seq: 2, rows: [author(testId('a1'))] })
+                await load.ready
+                expect(state.outcome).toBe('resolved')
+            } finally {
+                vi.useRealTimers()
+            }
+            load.release()
+        })
+
+        it.each(['unsupported_protocol', 'unknown_user'])('a connection that stops for good (%s) rejects the load of a join', async (code) => {
+            const s = setup()
+            const filing = registryOf(s.connection).filing
+            // The loads that TanStack DB gives the filing for the join, with their outcome.
+            const outcomes: Promise<string>[] = []
+            const load = filing.load.bind(filing)
+            filing.load = (spec, values, signal) => {
+                const made = load(spec, values, signal)
+                if (made.ready !== true) {
+                    outcomes.push(made.ready.then(
+                        () => 'resolved',
+                        (error: FerrobaseError) => error.code
+                    ))
+                }
+                return made
+            }
+            const query = createLiveQueryCollection((q) =>
+                q.from({ note: s.notes }).join({ author: s.authors }, ({ note, author }) => eq(note.author, author.id), 'left')
+            )
+            // The preload waits for the join's load too: it settles with it.
+            const loaded = query.preload().then(
+                () => 'resolved',
+                (error: FerrobaseError) => error.code
+            )
+            const sub = await nextSub(s, (frame) => frame.collection === NOTES)
+            s.socket().receive({ t: 'snapshot', sub: sub.id, seq: 3, rows: [note(testId('n1'), testId('a1'))] })
+            await nextSub(s, (frame) => frame.collection === AUTHORS)
+            expect(outcomes.length).toBe(1)
+            s.socket().receive({ t: 'error', code, message: 'no' })
+            expect(await outcomes[0]).toBe(code)
+            expect(await loaded).toBe(code)
+            await query.cleanup()
+        })
+
+        it('a refused value is no longer refused when a later answer makes it live: a new load of it resolves', async () => {
+            vi.useFakeTimers()
+            try {
+                const s = setup()
+                s.authors.startSyncImmediate()
+                const filing = registryOf(s.connection).filing
+                const spec = { address: AUTHORS, field: 'id', paths: [] }
+                const first = filing.load(spec, [testId('a1')])
+                if (first.ready === true) throw new Error('the first load is not ready at once')
+                const firstOutcome = first.ready.then(
+                    () => 'resolved',
+                    (error: FerrobaseError) => error.code
+                )
+                await tick()
+                const sub = keySubs(s, AUTHORS)[0] as SubFrame
+                s.socket().receive({ t: 'snapshot', sub: sub.id, seq: 2, rows: [author(testId('a1'))] })
+                await tick()
+                const second = filing.load(spec, [testId('a2')])
+                if (second.ready === true) throw new Error('the second load is not ready at once')
+                const secondOutcome = second.ready.then(
+                    () => 'resolved',
+                    (error: FerrobaseError) => error.code
+                )
+                await tick()
+                const added = keysFrames(s, sub.id)[0] as { n: number }
+                s.socket().receive({ t: 'error', id: sub.id, n: added.n, code: 'too_many_rows', message: 'too many' })
+                expect(await firstOutcome).toBe('resolved')
+                expect(await secondOutcome).toBe('too_many_rows')
+                // The value stays counted (its load is not released); the next ready sends it again, and it is answered.
+                s.socket().fireClose()
+                vi.advanceTimersByTime(250)
+                s.socket(1).fireOpen()
+                s.socket(1).receive(ready(0, 'a'.repeat(32), false))
+                await tick()
+                const again = keySubs(s, AUTHORS).at(-1) as SubFrame
+                expect(again.keys?.values).toContain(testId('a2'))
+                s.socket(1).receive({ t: 'snapshot', sub: again.id, seq: 3, rows: [author(testId('a1')), author(testId('a2'))] })
+                await tick()
+                const third = filing.load(spec, [testId('a2')])
+                if (third.ready !== true) {
+                    await third.ready
+                }
+                expect(stored(s.authors)).toEqual(byId(author(testId('a1')), author(testId('a2'))))
+                third.release()
+                second.release()
+                first.release()
+            } finally {
+                vi.useRealTimers()
+            }
+        })
+    })
+
     describe('transient failures of a key set', () => {
-        it('a key set that the server ends for a cause that can go away keeps its load waiting, and subscribes again at the next ready with its counted values', async () => {
+        it('a key set that the server ends (too_many_subscriptions) rejects its load, and subscribes again at the next ready with its counted values', async () => {
             const s = setup()
             s.authors.startSyncImmediate()
             const load = registryOf(s.connection).filing.load({ address: AUTHORS, field: 'id', paths: [] }, [testId('a1')])
@@ -1436,8 +1572,8 @@ describe('expand on a fake socket', () => {
             await tick()
             const first = keySubs(s, AUTHORS)[0]
             s.socket().receive({ t: 'error', id: first?.id, code: 'too_many_subscriptions', message: 'too many' })
-            await tick()
-            expect(outcome).toBe('pending')
+            await expect(load.ready).rejects.toMatchObject({ code: 'too_many_subscriptions' })
+            expect(outcome).toBe('too_many_subscriptions')
             vi.useFakeTimers()
             s.socket().fireClose()
             vi.advanceTimersByTime(250)
@@ -1448,8 +1584,13 @@ describe('expand on a fake socket', () => {
             const again = keySubs(s, AUTHORS)
             expect(again).toEqual([{ t: 'sub', id: expect.any(String), collection: AUTHORS, keys: { field: 'id', values: [testId('a1')] } }])
             s.socket(1).receive({ t: 'snapshot', sub: again[0]?.id, seq: 2, rows: [author(testId('a1'))] })
-            await load.ready
-            expect(outcome).toBe('resolved')
+            // The set has no failure now: a new load of the value resolves.
+            const next = registryOf(s.connection).filing.load({ address: AUTHORS, field: 'id', paths: [] }, [testId('a1')])
+            if (next.ready !== true) {
+                await next.ready
+            }
+            expect(stored(s.authors)).toEqual(byId(author(testId('a1'))))
+            next.release()
             load.release()
         })
 
@@ -1461,14 +1602,13 @@ describe('expand on a fake socket', () => {
             await tick()
             const first = keySubs(s, AUTHORS)[0]
             s.socket().receive({ t: 'error', id: first?.id, code: 'too_many_subscriptions', message: 'too many' })
-            await tick()
+            await expect(load.ready).rejects.toMatchObject({ code: 'too_many_subscriptions' })
             const reloaded = s.authors.reload()
             await tick()
             const again = keySubs(s, AUTHORS)
             expect(again.length).toBe(2)
             expect(again[1]?.keys).toEqual({ field: 'id', values: [testId('a1')] })
             s.socket().receive({ t: 'snapshot', sub: again[1]?.id, seq: 2, rows: [author(testId('a1'))] })
-            await load.ready
             await reloaded
             expect(stored(s.authors)).toEqual(byId(author(testId('a1'))))
             load.release()
