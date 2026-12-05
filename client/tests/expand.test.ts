@@ -2336,19 +2336,24 @@ describe('expand against the real server', () => {
         const alice = open('alice', gate)
         const query = createLiveQueryCollection((q) => q.from({ note: alice.notes.fetchRelations('author', 'comments_via_note', 'comments_via_note.author') }))
         await query.preload()
-        await waitFor(() => alice.comments.has(testId('c1')) && alice.authors.has(testId('bo')), 'the related rows')
+        await untilChanged([alice.comments, alice.authors], () => alice.comments.has(testId('c1')) && alice.authors.has(testId('bo')))
         const readies = gate.delivered.filter((frame) => frame === 'ready').length
+        // The close event of the socket: the client's own listener of it ran first.
+        const socket = gate.current
+        if (socket === null) throw new Error('no socket')
+        const closed = new Promise<void>((resolve) => socket.addEventListener('close', () => resolve(), { once: true }))
         gate.offline = true
-        gate.current?.close()
-        await waitFor(() => alice.connection.status() !== 'open', 'the socket to close')
+        socket.close()
+        await closed
+        expect(alice.connection.status()).not.toBe('open')
         // c1 leaves and n2 moves to cy: nothing needs bo any more.
         await writer.connection.write([
             { op: 'delete', collection: COMMENTS, id: testId('c1') },
             { op: 'update', collection: NOTES, id: testId('n2'), set: { author: testId('cy') } },
         ])
         gate.offline = false
-        await waitFor(() => gate.delivered.filter((frame) => frame === 'ready').length > readies, 'the ready of the new socket')
-        await waitFor(() => !alice.comments.has(testId('c1')) && !alice.authors.has(testId('bo')) && alice.authors.has(testId('cy')), 'the changes made while away')
+        await gate.untilDelivered(() => gate.delivered.filter((frame) => frame === 'ready').length > readies)
+        await untilChanged([alice.comments, alice.authors], () => !alice.comments.has(testId('c1')) && !alice.authors.has(testId('bo')) && alice.authors.has(testId('cy')))
         expect(ids(query)).toEqual([testId('n1'), testId('n2')])
         expect(ids(alice.authors)).toEqual([testId('ann'), testId('cy')])
         expect(ids(alice.comments)).toEqual([])

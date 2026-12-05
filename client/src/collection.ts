@@ -872,9 +872,10 @@ export function adapterConfig<C extends CollectionHandle>(
                 }
 
                 // One change of the holder state and its store writes, together: when the store throws, the
-                // holder state goes back, so it never holds a row that the store lacks.
+                // holder state goes back, so it never holds a row that the store lacks. It is a store write of the
+                // filing (`Filing.write`): an unload that a change callback asks for inside it waits (`Filing.whenIdle`).
                 function apply(compute: () => CollectionWrite[]): Promise<void> {
-                    return held.change(compute, store)
+                    return filing.write(() => held.change(compute, store))
                 }
                 if (links) {
                     links.running = { held, apply, stored: storedRow, report: health.report }
@@ -928,15 +929,13 @@ export function adapterConfig<C extends CollectionHandle>(
                         transaction.when('settled').then(again, again)
                     }
                 }
-                // True while the sweep writes. A sweep that a pass asks for inside that write (`again`) runs after it.
-                let sweeping = false
-                let again = false
+                // A sweep asked for inside a store write or a pass (also the sweep's own write: the end of its pass asks
+                // for the sweeps) runs after the outermost of them (`Filing.whenIdle`).
                 function sweep() {
-                    if (sweeping) {
-                        again = true
-                        return
-                    }
-                    if (!running || kept.length === 0 || pending.size > 0 || filing.active || filing.holdsSweeps) {
+                    filing.whenIdle(sweepNow)
+                }
+                function sweepNow() {
+                    if (!running || kept.length === 0 || pending.size > 0 || filing.holdsSweeps) {
                         return
                     }
                     const waiting: string[] = []
@@ -957,31 +956,25 @@ export function adapterConfig<C extends CollectionHandle>(
                             ghosts.push(id)
                         }
                     }
-                    if (ghosts.length > 0) {
-                        // The write is a pass of the filing, from every caller of the sweep (the end of a pass, a load
-                        // that settles, the end of a recovery): when the store refuses it, the filing reports it and
-                        // recovers. `kept` changes only after the write, so the ghosts stay kept, and a later sweep (the
-                        // end of that recovery) deletes them.
-                        sweeping = true
+                    if (ghosts.length === 0) {
+                        kept = waiting
+                        return
+                    }
+                    // The write is a pass of the filing, from every caller of the sweep (the end of a pass, a load that
+                    // settles, the end of a recovery): when the store refuses it, the filing reports it and recovers.
+                    // `kept` changes only after the write, so the ghosts stay kept, and a later sweep (the end of that
+                    // recovery) deletes them. The pass is in the store write, so that the sweeps that its end asks for run
+                    // after `kept` changed.
+                    filing.write(() => {
                         let written = false
-                        try {
-                            filing.pass(() => {
-                                void store(ghosts.map((id): CollectionWrite => ({ type: 'delete', id })))
-                                written = true
-                            })
-                        } finally {
-                            sweeping = false
+                        filing.pass(() => {
+                            void store(ghosts.map((id): CollectionWrite => ({ type: 'delete', id })))
+                            written = true
+                        })
+                        if (written) {
+                            kept = waiting
                         }
-                        if (!written) {
-                            again = false
-                            return
-                        }
-                    }
-                    kept = waiting
-                    if (again) {
-                        again = false
-                        sweep()
-                    }
+                    })
                 }
 
                 // A live window of this collection that holds the whole tie: the same `where`, the first
@@ -1283,11 +1276,16 @@ export function adapterConfig<C extends CollectionHandle>(
 
                 // Gives back exactly the reference that the load of these options took. A second call,
                 // and the options of a load that failed before it held a subset, do nothing.
+                // Inside a store write or a pass (an app's change callback ends a subscription) the release runs after the
+                // outermost of them (`Filing.whenIdle`), so no release runs in the steps of a pass; the reference leaves
+                // the maps at once, so a load of the same options in the same callback takes a new one. A load needs no
+                // such wait: it writes to no store (a key load needs its values in the pass that is open, and a sweep
+                // that its pass asks for waits too).
                 function unloadSubset(unloadOptions: LoadSubsetOptions) {
                     const load = keyLoads.get(unloadOptions)
                     if (load !== undefined) {
                         keyLoads.delete(unloadOptions)
-                        load.release()
+                        filing.whenIdle(() => load.release())
                         return
                     }
                     const subset = acquisitions.get(unloadOptions)
@@ -1295,10 +1293,12 @@ export function adapterConfig<C extends CollectionHandle>(
                         return
                     }
                     acquisitions.delete(unloadOptions)
-                    subset.refs -= 1
-                    if (subset.refs <= 0) {
-                        end(subset)
-                    }
+                    filing.whenIdle(() => {
+                        subset.refs -= 1
+                        if (subset.refs <= 0) {
+                            end(subset)
+                        }
+                    })
                 }
 
                 markReady()
