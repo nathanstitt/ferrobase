@@ -896,8 +896,8 @@ describe('expand on a fake socket', () => {
  * holds, an update or a delete of a key that it lacks) and that throws on demand: the strict store of part 2a.
  */
 function strictTarget(address: string, definition: FiledTarget['definition']) {
-    const held = new SubsetRows()
     const store = new Map<string, Row>()
+    const held = new SubsetRows((id) => store.get(id))
     let failNext = 0
     let holds = 0
     const target: FiledTarget = {
@@ -983,7 +983,8 @@ describe('a store that throws while the frames of a commit are applied', () => {
         let held = false
         try {
             rows.change(
-                () => rows.applyInsert('probe', { id }),
+                // The highest version wins over every stored row, so that a held row always gives an update.
+                () => rows.applyInsert('probe', { id, _version: Number.MAX_SAFE_INTEGER }),
                 (writes) => {
                     held = writes[0]?.type === 'update'
                     throw new Error('probe')

@@ -672,7 +672,11 @@ export function adapterConfig<C extends CollectionHandle>(
             rowUpdateMode: 'full',
             sync: ({ begin, write, commit, markReady, reportError, reportHealthy }) => {
                 const subsets = new Map<string, Subset>()
-                const held = new SubsetRows()
+                // The last row that this sync wrote for each id: the stored row of the version rule. It is not
+                // `collection.get`, because TanStack DB holds sync writes back while a mutation persists, and
+                // shows the optimistic row then: a row older than a held write must not replace it.
+                const written = new Map<string, Row>()
+                const held = new SubsetRows((id) => written.get(id))
 
                 // Writes to the store in one transaction. When a write throws, the transaction is dropped (a
                 // commit with an aborted signal) and the error is thrown again: no transaction stays open.
@@ -695,7 +699,15 @@ export function adapterConfig<C extends CollectionHandle>(
                         void Promise.resolve(commit(abandon.signal)).catch(() => undefined)
                         throw error
                     }
-                    return Promise.resolve(commit()).then(() => undefined)
+                    const committed = commit()
+                    for (const change of writes) {
+                        if (change.type === 'delete') {
+                            written.delete(change.id)
+                        } else {
+                            written.set(String(change.row.id), change.row)
+                        }
+                    }
+                    return Promise.resolve(committed).then(() => undefined)
                 }
 
                 // One change of the holder state and its store writes, together: when the store throws, the
@@ -1096,6 +1108,7 @@ export function adapterConfig<C extends CollectionHandle>(
                             subsets.clear()
                             acquisitions.clear()
                             held.clear()
+                            written.clear()
                             if (links) {
                                 links.running = null
                                 // The nodes of other collections' subscriptions that filed rows here lost them:

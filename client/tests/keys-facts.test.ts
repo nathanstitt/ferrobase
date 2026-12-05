@@ -1211,18 +1211,21 @@ describe('today\'s adapter on a fake socket', () => {
         return { query, sub }
     }
 
-    it('item 4, today: a change whose _version is lower than the stored one replaces the stored row', async () => {
+    it('item 4, the version rule: a change whose _version is lower than the stored one does not replace the stored row', async () => {
         const s = setup()
         const { query, sub } = await allAuthors(s, [authorRow('a1', 3, 'Ann v3')])
         s.socket().receive({ t: 'change', sub: sub.id, seq: 2, event: 'update', row: authorRow('a1', 2, 'Ann v2') })
         s.socket().receive({ t: 'commit', seq: 2 })
-        await waitFor(() => storeOf(s.authors).join() !== 'a1:Ann v3:v3', 'the change applied')
-        expect(storeOf(s.authors)).toEqual(['a1:Ann v2:v2'])
+        // Frames apply in order: when the insert of a2 is in the store, the update of a1 was applied before it.
+        s.socket().receive({ t: 'change', sub: sub.id, seq: 3, event: 'insert', row: authorRow('a2', 1, 'Bob v1') })
+        s.socket().receive({ t: 'commit', seq: 3 })
+        await waitFor(() => storeOf(s.authors).length === 2, 'the insert of a2 applied')
+        expect(storeOf(s.authors)).toEqual(['a1:Ann v3:v3', 'a2:Bob v1:v1'])
         expect(s.reported).toEqual([])
         await query.cleanup()
     })
 
-    it('item 4, today: a second snapshot with a lower _version replaces the stored row too', async () => {
+    it('item 4, the version rule: a second snapshot with a lower _version does not replace the stored row', async () => {
         const s = setup()
         const first = await allAuthors(s, [authorRow('a1', 3, 'Ann v3')])
         const before = s.subs().length
@@ -1231,16 +1234,17 @@ describe('today\'s adapter on a fake socket', () => {
         await waitFor(() => s.subs().length > before, 'the second sub')
         s.socket().receive({ t: 'snapshot', sub: (s.subs().at(-1) as SubFrame).id, rows: [authorRow('a1', 1, 'Ann v1')], seq: 1 })
         await loaded
-        expect(storeOf(s.authors)).toEqual(['a1:Ann v1:v1'])
+        expect(storeOf(s.authors)).toEqual(['a1:Ann v3:v3'])
         await other.cleanup()
         await first.query.cleanup()
     })
 
-    it('item 4, today: SubsetRows writes the incoming row whatever its _version', () => {
-        const rows = new SubsetRows()
-        rows.applySnapshot('a', [authorRow('a1', 3)])
-        expect(rows.applyUpdate('a', authorRow('a1', 2))).toEqual([{ type: 'update', row: authorRow('a1', 2) }])
-        expect(rows.applySnapshot('b', [authorRow('a1', 1)])).toEqual([{ type: 'update', row: authorRow('a1', 1) }])
+    it('item 4, the version rule: SubsetRows writes no row whose _version is lower than the stored one', () => {
+        const stored = authorRow('a1', 3)
+        const rows = new SubsetRows((id) => (id === stored.id ? stored : undefined))
+        rows.applySnapshot('a', [stored])
+        expect(rows.applyUpdate('a', authorRow('a1', 2))).toEqual([])
+        expect(rows.applySnapshot('b', [authorRow('a1', 1)])).toEqual([])
     })
 
     it('item 5, today: unloadSubset has no grace time: at the end of the live query the unsub goes out and the rows leave, with no timer', async () => {
