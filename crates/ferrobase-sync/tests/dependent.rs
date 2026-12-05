@@ -4,7 +4,7 @@
 //! commit, so several commits made one after the other wait in each connection's channel before any
 //! connection task runs: the query of the first commit then reads the state after the last.
 use ferrobase_data::{Hooks, HooksFactory, NoHooks, User};
-use ferrobase_sync::test_support::{Client, Held, PROJECTS_SCHEMA, TestServer, start, start_with_feed_permits, test_id};
+use ferrobase_sync::test_support::{Client, HANG_GUARD, Held, PROJECTS_SCHEMA, TestServer, start, start_with_feed_permits, test_id};
 use serde_json::{Value, json};
 
 fn no_hooks() -> HooksFactory {
@@ -102,6 +102,18 @@ async fn answer(client: &mut Client, held: &mut Held, id: &str) -> Value {
             return message;
         }
     }
+}
+
+/// Waits until `done` is true. The hub has no event for its counts, so this gives the runtime its turn
+/// between two reads; `HANG_GUARD` bounds a hang.
+async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    tokio::time::timeout(HANG_GUARD, async {
+        while !done() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what}"));
 }
 
 /// The `change` frames among `frames`, as (sub, event, id), sorted. Each must carry `seq`.
@@ -696,25 +708,39 @@ async fn a_commit_whose_feed_query_waits_for_a_permit_does_not_stop_the_connecti
     let mut client = Client::connect(server.port, &test_id("alice")).await;
     let mut held = Held::default();
     subscribe(&mut client, &mut held, "a", NOTES, &Value::Null).await;
+    subscribe(&mut client, &mut held, "c", NOTES, &Value::Null).await;
     let permits = server.hub.hold_feed_permits().await;
-    let seq = commit(&server, &alice(), json!([note(&test_id("n4"), &test_id("p1"), "four")]));
-    // The first ping can come before the connection takes the commit; the second comes after it.
-    for _ in 0..2 {
-        client.send(json!({"t": "ping"})).await;
-        assert_eq!(client.next().await, json!({"t": "pong"}));
-    }
-    assert_eq!(server.hub.feed_counts().waiting, 1, "the commit waits for a permit");
-    // A frame of the client waits behind the commit.
+    let first = commit(&server, &alice(), json!([note(&test_id("n4"), &test_id("p1"), "four")]));
+    until("the commit waits for a permit", || server.hub.feed_counts().waiting == 1).await;
+    client.expect_nothing_before_pong().await;
+    // A second commit, then an unsub and a sub, all wait behind the first commit; a ping does not.
+    let second = commit(&server, &alice(), json!([update(&test_id("n4"), json!({"title": "four again"}))]));
+    client.send(json!({"t": "unsub", "id": "c"})).await;
     client.send(json!({"t": "sub", "id": "b", "collection": NOTES, "where": null})).await;
-    client.send(json!({"t": "ping"})).await;
-    assert_eq!(client.next().await, json!({"t": "pong"}));
+    client.expect_nothing_before_pong().await;
+    assert_eq!(server.hub.feed_counts().waiting, 1, "the commit still waits");
     drop(permits);
-    let frames = client.apply_until_commit(&mut held, seq).await;
-    assert_eq!(events(&frames, seq), [event("a", "insert", &test_id("n4"))], "{frames:?}");
+    // The commits come in order, each handled for both subscriptions: the unsub is handled after them. The
+    // query of the first commit runs after the second, so it reads the row as the second left it, and the
+    // second commit then has no change to send.
+    let frames = client.apply_until_commit(&mut held, second).await;
+    let split = frames.iter().position(|frame| *frame == json!({"t": "commit", "seq": first})).expect("the first commit comes first");
+    let (one, two) = frames.split_at(split + 1);
+    assert_eq!(events(one, first), [event("a", "insert", &test_id("n4")), event("c", "insert", &test_id("n4"))], "{frames:?}");
+    assert_eq!(two, [json!({"t": "commit", "seq": second})], "{frames:?}");
+    // The queued sub's snapshot is at or above the waiting commits, and holds their row.
     let answer = answer(&mut client, &mut held, "b").await;
     assert_eq!(answer["t"], "snapshot", "{answer}");
+    assert!(answer["seq"].as_u64().unwrap() >= second, "{answer}");
+    let row = server.rows_of(&alice(), NOTES, &json!({"id": {"_eq": test_id("n4")}})).unwrap().remove(&test_id("n4")).unwrap();
+    assert!(answer["rows"].as_array().unwrap().contains(&row), "{answer}");
     assert_eq!(server.hub.feed_counts().waiting, 0);
+    // After the unsub, a commit gives c no frame.
+    let third = commit(&server, &alice(), json!([update(&test_id("n4"), json!({"title": "four once more"}))]));
+    let frames = client.apply_until_commit(&mut held, third).await;
+    assert_eq!(events(&frames, third), [event("a", "update", &test_id("n4")), event("b", "update", &test_id("n4"))], "{frames:?}");
     assert_holds(&server, &held, "a", &alice(), NOTES, &Value::Null);
+    assert_holds(&server, &held, "b", &alice(), NOTES, &Value::Null);
 }
 
 /// While every permit of the change-feed queries is taken, a feed query waits; a write on another
@@ -738,11 +764,9 @@ async fn writes_hellos_and_snapshots_go_on_while_the_feed_queries_wait_for_a_per
     let mut bob_held = Held::default();
     let snapshot = subscribe(&mut bob_client, &mut bob_held, "b", NOTES, &Value::Null).await;
     assert_eq!(snapshot["t"], "snapshot", "{snapshot}");
-    // alice's feed query for the first write waits for a permit: no frame reaches her. The first ping can
-    // come before her connection takes the commit; the second comes after it.
+    // alice's feed query for the first write waits for a permit: no frame reaches her.
+    until("alice's commit waits for a permit", || server.hub.feed_counts().waiting == 1).await;
     alice_client.expect_nothing_before_pong().await;
-    alice_client.expect_nothing_before_pong().await;
-    assert_eq!(server.hub.feed_counts().waiting, 1, "alice's commit waits for a permit");
 
     drop(permits);
     let last = again["seq"].as_u64().unwrap();

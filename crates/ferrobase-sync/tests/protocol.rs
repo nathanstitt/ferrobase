@@ -152,7 +152,12 @@ async fn a_rejected_write_gives_a_code_and_sends_no_change() {
     subscribe(&mut bob, "s1", Value::Null).await;
     let result = alice.write("w1", insert(&test_id("n1"), "a", &test_id("bob"), false)).await;
     assert_eq!((result["ok"].clone(), result["error"]["code"].clone()), (json!(false), json!("rule_denied")), "{result}");
-    bob.expect_nothing_before_pong().await;
+    // A marker commit after it: the first frames that bob gets are those of the marker.
+    let marker = alice.write("w2", insert(&test_id("n2"), "b", &test_id("alice"), false)).await;
+    assert_eq!(marker["seq"], 1, "the refused write made no commit: {marker}");
+    let change = bob.next().await;
+    assert_eq!((change["t"].clone(), change["row"]["id"].clone()), (json!("change"), json!(test_id("n2"))), "{change}");
+    assert_eq!(bob.next().await, json!({"t": "commit", "seq": 1}));
 }
 
 #[tokio::test]
