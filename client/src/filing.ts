@@ -14,7 +14,7 @@
 //
 // A pass that throws is not undone. What throws in practice: a row with no numeric `_version` (a server defect), a
 // store that refuses a write (TanStack DB), or a defect of this client. The pass reports `handler_failed` and the
-// filing recovers (`recover`), as after a `ready` that is not resumed, with one difference: during a recovery no row
+// filing recovers (recovery.ts), as after a `ready` that is not resumed, with one difference: during a recovery no row
 // leaves a store and no count goes down, except by a server answer or by demand that really ends. Every need (of rows
 // and of loads) and every held row stays. Each live subset of each collection subscribes again with no `since`; each
 // key set sends every counted value again (with a `remove` first for each value that the server may still hold). A
@@ -29,6 +29,7 @@ import type { Connection, KeySubscription } from './connection.ts'
 import { expandNodes, type PlanNode, restPaths } from './expand.ts'
 import { KeyLedger } from './key-ledger.ts'
 import { type ExpandedNode, FerrobaseError, type Row } from './protocol.ts'
+import { Recovery, type RecoveryState } from './recovery.ts'
 import type { CompiledCollection } from './schema.ts'
 import type { CollectionWrite, SubsetRows } from './subset-rows.ts'
 import { applyVersionRule } from './version.ts'
@@ -51,8 +52,7 @@ export interface FilingTarget {
     report(error: FerrobaseError, failing: boolean): void
 }
 
-/** The state of the recovery (see the top of this file). */
-export type RecoveryState = 'idle' | 'asking' | 'finishing' | 'degraded'
+export type { RecoveryState } from './recovery.ts'
 
 /** A sync run of a collection, as the filing recovers it after a pass that threw. */
 export interface FilingRun {
@@ -63,7 +63,10 @@ export interface FilingRun {
     restart(error: FerrobaseError, wait: (owner: object) => void): void
     /** The filer and the held rows of each subset of the run (also a failed one): the recovery files them again. */
     holders(): { filer: Filer; rows: Row[] }[]
-    /** At the end of a recovery: a holder of the run's table that no live subset or key value has lets go of its rows. */
+    /**
+     * At the end of a recovery: a holder of the run's table that is no subset of the run (live or failed) and no key
+     * holder of the filing lets go of its rows.
+     */
     prune(): void
     /** The ghost sweep: runs after each pass and at the end of a recovery. */
     sweep(): void
@@ -238,33 +241,28 @@ export class Filing {
     private readonly sets = new Map<string, KeySet>()
     private readonly runs = new Set<FilingRun>()
     private current: Pass | null = null
-    // While a recovery asks: the subscriptions and key sets that it asked again and that have not answered, each with
-    // the sync run that it belongs to (null for a key set).
-    private readonly waiting = new Map<object, FilingRun | null>()
-    private state_: RecoveryState = 'idle'
-    // The waits of `idle()`.
-    private readonly idleWaiters = new Set<() => void>()
+    private readonly recovery: Recovery
 
     constructor(
         private readonly connection: Connection,
         private readonly targetOf: (address: string) => FilingTarget | undefined
     ) {
+        this.recovery = new Recovery({
+            runs: () => this.runs,
+            ask: (error, owner, wait) => this.ask(error, owner, wait),
+            rederive: () => this.rederive(),
+            report: (error) => this.report(error),
+        })
         // A key set that the server ended subscribes again at the next `ready`. A `ready` also ends the degraded
         // state: the passes of the new socket start clean.
         connection.onReady?.(() => {
-            if (this.state_ === 'degraded') {
-                this.enter('idle')
-            }
+            this.recovery.clean()
             for (const set of [...this.sets.values()]) {
                 this.retry(set)
             }
         })
         // No answer comes after a close: every owner that a recovery waits for is settled.
-        connection.onClose?.(() => {
-            for (const owner of [...this.waiting.keys()]) {
-                this.recovered(owner)
-            }
-        })
+        connection.onClose?.(() => this.recovery.close())
     }
 
     /** A pass is open now. */
@@ -274,60 +272,39 @@ export class Filing {
 
     /** A recovery runs (it asks, or it finishes). */
     get recovering(): boolean {
-        return this.state_ === 'asking' || this.state_ === 'finishing'
+        return this.recovery.recovering
     }
 
-    /** The state of the recovery (see the top of this file). */
+    /** The state of the recovery (recovery.ts). */
     get state(): RecoveryState {
-        return this.state_
+        return this.recovery.state
     }
 
     /** The ghost sweeps wait: a recovery runs, or the end of the last one failed (degraded). */
     get holdsSweeps(): boolean {
-        return this.state_ !== 'idle'
+        return this.recovery.holdsSweeps
     }
 
     /** Resolves when no recovery runs: the state is idle or degraded. */
     idle(): Promise<void> {
-        if (!this.recovering) {
-            return Promise.resolve()
-        }
-        return new Promise((resolve) => this.idleWaiters.add(resolve))
+        return this.recovery.idle()
     }
 
     /**
-     * The one place where an owner that a recovery waits for is settled: it answered, failed, ended, or it can never
-     * answer (its sync run left, or the connection closed). Every exit of an owner comes here.
+     * An owner that a recovery may wait for answered, failed or ended. Every exit of an owner comes here
+     * (`Recovery.settle`).
      */
     recovered(owner: object): void {
-        if (this.waiting.delete(owner) && this.waiting.size === 0 && this.state_ === 'asking') {
-            queueMicrotask(() => this.finish())
-        }
+        this.recovery.settle(owner)
     }
 
     /** Adds a sync run; the result removes it, and settles every owner of the run that a recovery waits for. */
     attach(run: FilingRun): () => void {
         this.runs.add(run)
-        if (this.state_ === 'degraded') {
-            this.enter('idle')
-        }
+        this.recovery.clean()
         return () => {
             this.runs.delete(run)
-            for (const [owner, of] of [...this.waiting]) {
-                if (of === run) {
-                    this.recovered(owner)
-                }
-            }
-        }
-    }
-
-    private enter(state: RecoveryState) {
-        this.state_ = state
-        if (!this.recovering) {
-            for (const resolve of [...this.idleWaiters]) {
-                resolve()
-            }
-            this.idleWaiters.clear()
+            this.recovery.leave(run)
         }
     }
 
@@ -358,15 +335,11 @@ export class Filing {
             this.current = null
             const detail = cause instanceof Error ? cause.message : String(cause)
             const error = new FerrobaseError('handler_failed', `A frame could not be applied, so the collections sync again: ${detail}`)
-            // A pass of the end of a recovery: `finish` handles the throw, and no new recovery starts from it.
-            if (this.state_ === 'finishing') {
+            // A pass of the end of a recovery: the recovery handles the throw, and no new recovery starts from it.
+            if (this.recovery.finishing) {
                 throw cause
             }
-            // The loop guard: the owner's frame threw again before its recovery was complete.
-            if (owner?.recovering) {
-                owner.fail(error)
-            }
-            this.recover(error, owner)
+            this.recovery.start(error, owner)
             if (owner !== undefined) {
                 throw cause
             }
@@ -983,14 +956,11 @@ export class Filing {
         }
     }
 
-    // The recovery after a pass that threw (see the top of this file): every need and every held row stays, and
-    // everything is asked again.
-    private recover(error: FerrobaseError, owner: PassOwner | undefined) {
-        this.enter('asking')
+    // The questions of a recovery (see the top of this file): every need and every held row stays, and everything is
+    // asked again. `wait` gets each owner that must answer.
+    private ask(error: FerrobaseError, owner: PassOwner | undefined, wait: (owner: object, run: FilingRun | null) => void) {
         for (const run of [...this.runs]) {
-            run.restart(error, (asked) => {
-                this.waiting.set(asked, run)
-            })
+            run.restart(error, (asked) => wait(asked, run))
         }
         for (const set of [...this.sets.values()]) {
             // The loop guard of a key set that threw needs its error; a set waits only for values that it asks again.
@@ -998,39 +968,10 @@ export class Filing {
                 set.recoveryError = error
             }
             if (set.failure === null && set.counted.size > 0) {
-                this.waiting.set(set, null)
+                wait(set, null)
             }
             this.resend(set)
             this.reconcile(set)
-        }
-        if (this.waiting.size === 0) {
-            queueMicrotask(() => this.finish())
-        }
-    }
-
-    // The answers of a recovery are all in: the holders that no owner has let go, the filings are computed again
-    // from the held rows, then the sweeps run. When one of these throws, the error is reported once and no new
-    // recovery starts from it (that would repeat without end): the state stays as the answers made it, and the filing
-    // is degraded until the next `ready` or a new sync run.
-    private finish() {
-        if (this.state_ !== 'asking' || this.waiting.size > 0) {
-            return
-        }
-        this.enter('finishing')
-        try {
-            for (const run of [...this.runs]) {
-                run.prune()
-            }
-            this.rederive()
-            this.enter('idle')
-            for (const run of [...this.runs]) {
-                run.sweep()
-            }
-        } catch (cause) {
-            this.current = null
-            const detail = cause instanceof Error ? cause.message : String(cause)
-            this.report(new FerrobaseError('handler_failed', `The end of a recovery failed; the collections keep the rows that they have: ${detail}`))
-            this.enter('degraded')
         }
     }
 
