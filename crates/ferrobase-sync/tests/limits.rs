@@ -144,7 +144,8 @@ async fn ready_tells_the_limits_of_the_server() {
         ready["limits"],
         json!({
             "maxFrameBytes": 4096, "maxLimit": 1000, "maxSnapshotRows": 10_000, "maxSubscriptions": 100,
-            "writeKeyRetentionSeconds": 172_800, "ratePerSecond": 7, "rateBurst": 30
+            "writeKeyRetentionSeconds": 172_800, "ratePerSecond": 7, "rateBurst": 30,
+            "keyValues": 10_000, "keySetBytes": 1_048_576, "connectionKeyValues": 100_000
         }),
     );
 }

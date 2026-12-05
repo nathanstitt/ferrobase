@@ -12,6 +12,7 @@ use ferrobase_sync::{
 };
 use serde_json::{Value, json};
 
+/// `links`: every user reads every row; `hidden` is an indexed relation with a field read rule.
 /// `teams`: every user reads every row. `items`: readable when not private or owned by the user; `team` is an
 /// indexed relation, `loose` a relation with no index. `members`: a user reads the own rows. `tasks` is
 /// dependent: a user reads a task of a team of which the user is a member; `team` is an indexed relation.
@@ -55,6 +56,15 @@ const SCHEMA: &str = r#"{
                 "read": { "_exists": { "_collection": "members", "_on": { "team": { "_field": "team" }, "user": { "_user": "id" } } } },
                 "create": {}, "update": {}, "delete": {}
             }
+        },
+        "links": {
+            "fields": {
+                "owner": { "type": "text", "required": true },
+                "hidden": { "type": "relation", "target": "teams", "onDelete": "setNull", "required": false,
+                            "read": { "owner": { "_eq": { "_user": "id" } } } }
+            },
+            "indexes": [{ "fields": ["hidden"], "unique": false }],
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
         }
     }
 }"#;
@@ -674,6 +684,11 @@ async fn keys_a_refused_sub_with_keys_gets_its_error_with_its_id() {
             "invalid_keys",
             "invalid key: the field \"loose\" cannot be a key: it is not the first column of an index",
         ),
+        (
+            json!({"t": "sub", "id": "s", "collection": "notes/links", "keys": {"field": "hidden", "values": ids(&["t1"])}}),
+            "invalid_keys",
+            "invalid key: the field \"hidden\" cannot be a key: it has a field read rule",
+        ),
     ];
     for (frame, code, message) in cases {
         client.send(frame.clone()).await;
@@ -781,6 +796,14 @@ async fn keys_a_storage_error_of_an_add_is_storage_with_the_subscription_id_and_
     let seq = write(&server, json!([set(ITEMS, "i1", json!({"title": "one"})), set(ITEMS, "i4", json!({"title": "four"}))]));
     assert_eq!(client.next().await, change("k", seq, "update", row(&server, ITEMS, "i1")));
     assert_eq!(client.next().await, commit(seq));
+    // A frame that removes t1 and adds t2: the add fails with `storage`, and the remove stays.
+    client.send(json!({"t": "keys", "sub": "k", "n": 2, "remove": ids(&["t1"]), "add": ids(&["t2"])})).await;
+    assert_eq!(client.next().await, keys_failure("storage", &message, "k", 2));
+    let seq = write(&server, json!([set(ITEMS, "i1", json!({"title": "uno"}))]));
+    assert_eq!(client.next().await, commit(seq), "t1 left the set: i1 gets no change");
+    // The set holds t3 only after an add of t3: the remove of t1 was kept, and t2 joined nothing.
+    client.send(json!({"t": "keys", "sub": "k", "n": 3, "add": ids(&["t3"])})).await;
+    assert_eq!(client.next().await, keyed("k", 3, seq, &["t3"], rows(&server, ITEMS, &["i4"])));
 }
 
 // ---- Limits ----
@@ -818,6 +841,95 @@ fn keys_the_default_limits_are_those_of_the_spec() {
     let limits = Limits::default();
     assert_eq!((limits.key_values, limits.key_set_bytes, limits.queried_rows), (10_000, 1_048_576, MAX_SNAPSHOT_ROWS));
     assert_eq!((ferrobase_sync::limits::MAX_KEY_VALUES, ferrobase_sync::limits::MAX_KEY_SET_BYTES), (10_000, 1_048_576));
+    assert_eq!((limits.connection_key_values, ferrobase_sync::limits::MAX_CONNECTION_KEY_VALUES), (100_000, 100_000));
+}
+
+/// The message of a `keys` frame whose `add` or `remove` lists more values than a set holds.
+const LIST_MESSAGE: &str = "a keys frame lists at most 10000 values in add and at most 10000 in remove";
+
+/// `count` ULIDs that name no row.
+fn other_values(prefix: &str, count: usize) -> Vec<String> {
+    (0..count).map(|index| id(&format!("{prefix}{index}"))).collect()
+}
+
+/// Each list of a `keys` frame is bounded by `Limits::key_values` before any work: a longer list is
+/// `invalid_keys`, and nothing changes (the remove is not applied, and the `n` is not taken). This is the
+/// frame of 10 000 adds that are in the set and 26 000 removes, which fits in one frame.
+#[tokio::test]
+async fn keys_a_keys_frame_with_a_list_longer_than_a_set_is_refused_before_any_work() {
+    let server = serve().await;
+    let seq = fixture(&server);
+    let mut client = Client::connect(server.port, &id("alice")).await;
+    let mut values = vec![id("t1")];
+    values.extend(other_values("v", 9_999));
+    client.send(json!({"t": "sub", "id": "k", "collection": ITEMS, "keys": {"field": "team", "values": values}})).await;
+    assert_eq!(client.next().await, snapshot("k", rows(&server, ITEMS, &["i1"]), seq));
+    let mut remove = vec![id("t1")];
+    remove.extend(other_values("w", 25_999));
+    let frame = json!({"t": "keys", "sub": "k", "n": 1, "add": values, "remove": remove});
+    assert!(frame.to_string().len() <= ferrobase_sync::limits::MAX_FRAME_BYTES, "the frame fits");
+    client.send(frame).await;
+    assert_eq!(client.next().await, keys_failure("invalid_keys", LIST_MESSAGE, "k", 1));
+    let long_add = other_values("x", 10_001);
+    client.send(json!({"t": "keys", "sub": "k", "n": 1, "add": long_add})).await;
+    assert_eq!(client.next().await, keys_failure("invalid_keys", LIST_MESSAGE, "k", 1));
+    // t1 is still in the set, and the n 1 is free.
+    let seq = write(&server, json!([set(ITEMS, "i1", json!({"title": "one"}))]));
+    assert_eq!(client.next().await, change("k", seq, "update", row(&server, ITEMS, "i1")));
+    assert_eq!(client.next().await, commit(seq));
+    client.send(json!({"t": "keys", "sub": "k", "n": 1, "remove": ids(&["t1"])})).await;
+    nothing_before_pong(&mut client).await;
+}
+
+/// A frame at the bound is handled: 10 000 adds that are all in the set, and 10 000 removes of which one
+/// (t1) is in the set. The value that the frame removes and adds again is new, and gets its rows.
+#[tokio::test]
+async fn keys_a_keys_frame_with_lists_at_the_bound_is_handled() {
+    let server = serve().await;
+    let seq = fixture(&server);
+    let mut client = Client::connect(server.port, &id("alice")).await;
+    let mut values = vec![id("t1")];
+    values.extend(other_values("v", 9_999));
+    client.send(json!({"t": "sub", "id": "k", "collection": ITEMS, "keys": {"field": "team", "values": values}})).await;
+    assert_eq!(client.next().await, snapshot("k", rows(&server, ITEMS, &["i1"]), seq));
+    let mut remove = vec![id("t1")];
+    remove.extend(other_values("w", 9_999));
+    client.send(json!({"t": "keys", "sub": "k", "n": 1, "add": values, "remove": remove})).await;
+    assert_eq!(client.next().await, keyed("k", 1, seq, &["t1"], rows(&server, ITEMS, &["i1"])));
+}
+
+/// The key values of all key subscriptions of a connection are at most `Limits::connection_key_values`. A
+/// `sub` or an `add` that would pass it is `invalid_keys` (the `keys` with its `n`), and keeps nothing; a
+/// `remove` and an `unsub` free their values at once. A value with no rows counts too.
+#[tokio::test]
+async fn keys_the_key_values_of_a_connection_are_bounded() {
+    let server = serve_with(Limits { key_values: 4, connection_key_values: 5, ..Limits::default() }).await;
+    let mut client = Client::connect(server.port, &id("alice")).await;
+    let message = "the key subscriptions of a connection hold at most 5 values; send unsub or remove values first";
+    let sub =
+        |sub: &str, values: Vec<String>| json!({"t": "sub", "id": sub, "collection": ITEMS, "keys": {"field": "team", "values": values}});
+    client.send(sub("a", other_values("a", 3))).await;
+    assert_eq!(client.next().await, snapshot("a", json!([]), 0));
+    client.send(sub("b", other_values("b", 3))).await;
+    assert_eq!(client.next().await, failure("invalid_keys", message, "b"));
+    client.send(sub("b", other_values("b", 2))).await;
+    assert_eq!(client.next().await, snapshot("b", json!([]), 0));
+    client.send(json!({"t": "keys", "sub": "a", "n": 1, "add": other_values("c", 1)})).await;
+    assert_eq!(client.next().await, keys_failure("invalid_keys", message, "a", 1));
+    // The count is of the sets after the remove.
+    client.send(json!({"t": "keys", "sub": "a", "n": 2, "remove": other_values("a", 1), "add": other_values("c", 1)})).await;
+    assert_eq!(
+        client.next().await,
+        json!({"t": "keyed", "sub": "a", "n": 2, "seq": 0, "values": other_values("c", 1), "rows": [], "full": true})
+    );
+    client.send(json!({"t": "keys", "sub": "b", "n": 1, "remove": other_values("b", 1)})).await;
+    client.send(sub("e", other_values("e", 1))).await;
+    assert_eq!(client.next().await, snapshot("e", json!([]), 0));
+    client.send(sub("f", other_values("f", 1))).await;
+    assert_eq!(client.next().await, failure("invalid_keys", message, "f"));
+    client.send(json!({"t": "unsub", "id": "b"})).await;
+    client.send(sub("f", other_values("f", 1))).await;
+    assert_eq!(client.next().await, snapshot("f", json!([]), 0));
 }
 
 /// An answer above `MAX_SNAPSHOT_ROWS` is `too_many_rows`: for a `sub` nothing is kept; for an `add` the

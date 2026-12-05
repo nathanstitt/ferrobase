@@ -54,13 +54,31 @@ pub(crate) fn parse_values(field: &str, values: &[String]) -> Result<Vec<RowId>,
     Ok(parsed)
 }
 
-/// The limits of one set.
+/// The limits of one set, and of the key values of its connection.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SetLimits {
-    /// The most values (`Limits::key_values`).
+    /// The most values (`Limits::key_values`). Also the most entries of each list of a `keys` frame.
     pub(crate) values: usize,
     /// The most bytes of value text (`Limits::key_set_bytes`).
     pub(crate) bytes: usize,
+    /// The most values of all key subscriptions of the connection (`Limits::connection_key_values`).
+    pub(crate) connection: usize,
+    /// The values that the other key subscriptions of the connection hold now.
+    pub(crate) others: usize,
+}
+
+/// Checks the length of each list of a `keys` frame before any other work: each has at most
+/// `limits.values` entries (a value given twice counts twice). So the work of one frame is bounded by the
+/// limits, not by the size of the frame.
+///
+/// # Errors
+///
+/// The bound, when a list passes it.
+pub(crate) fn check_lists(add: &[String], remove: &[String], limits: SetLimits) -> Result<(), Refused> {
+    if add.len() > limits.values || remove.len() > limits.values {
+        return Err(Refused(format!("a keys frame lists at most {} values in add and at most {} in remove", limits.values, limits.values)));
+    }
+    Ok(())
 }
 
 /// The set of a key subscription.
@@ -90,6 +108,11 @@ impl KeySet {
     /// The key field.
     pub(crate) fn key(&self) -> &KeyField {
         &self.key
+    }
+
+    /// The count of the values: what the set counts against `Limits::connection_key_values`.
+    pub(crate) fn len(&self) -> usize {
+        self.values.len()
     }
 
     /// The values, in no order.
@@ -124,15 +147,17 @@ impl KeySet {
     }
 
     /// The values of `add` that are not in the set after `remove` (each once, in order), when the set after
-    /// both fits the limits. Changes nothing.
+    /// both fits the limits. Changes nothing. The work is linear in the lengths of `remove` and `add`: each
+    /// value is looked up once in a hash set or map.
     ///
     /// # Errors
     ///
     /// The limit that the set would pass.
     pub(crate) fn plan(&self, remove: &[RowId], add: &[RowId], limits: SetLimits) -> Result<Vec<RowId>, Refused> {
+        let removing: HashSet<&str> = remove.iter().map(RowId::as_str).collect();
         let removed: Vec<&RowId> = remove.iter().filter(|value| self.values.contains_key(value.as_str())).collect();
         let fresh: Vec<RowId> =
-            add.iter().filter(|value| !self.values.contains_key(value.as_str()) || remove.contains(value)).cloned().collect();
+            add.iter().filter(|value| !self.values.contains_key(value.as_str()) || removing.contains(value.as_str())).cloned().collect();
         let count = self.values.len() - removed.len() + fresh.len();
         let bytes = self.bytes - removed.iter().map(|value| value.as_str().len()).sum::<usize>()
             + fresh.iter().map(|value| value.as_str().len()).sum::<usize>();
@@ -210,6 +235,12 @@ fn check(count: usize, bytes: usize, limits: SetLimits) -> Result<(), Refused> {
     if bytes > limits.bytes {
         return Err(Refused(format!("a key subscription holds at most {} bytes of values", limits.bytes)));
     }
+    if limits.others.saturating_add(count) > limits.connection {
+        return Err(Refused(format!(
+            "the key subscriptions of a connection hold at most {} values; send unsub or remove values first",
+            limits.connection
+        )));
+    }
     Ok(())
 }
 
@@ -232,7 +263,7 @@ mod tests {
         names.iter().map(|name| RowId::from(test_id(name).as_str())).collect()
     }
 
-    const LIMITS: SetLimits = SetLimits { values: 3, bytes: 1000 };
+    const LIMITS: SetLimits = SetLimits { values: 3, bytes: 1000, connection: 100, others: 0 };
 
     #[test]
     fn a_plan_counts_the_set_after_the_remove_and_a_value_removed_and_added_is_new() {

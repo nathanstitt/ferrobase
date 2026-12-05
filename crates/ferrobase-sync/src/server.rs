@@ -28,7 +28,7 @@
 //! commits and client frames are handled as they come meanwhile, as if no re-run ran. Its answer is an
 //! `aggChange` when the groups changed, sent between two turns of the loop.
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     sync::{
         Arc, Mutex, MutexGuard, OnceLock,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -70,7 +70,7 @@ use tracing::{Instrument, Span, field::Empty};
 use crate::{
     aggregates::{LiveAggregate, Rerun, rerun_result},
     expand::{changed_links, expanded, split},
-    keys::{FIELD_NAME_MESSAGE, KeySet, Refused, SetLimits, field_name_ok, parse_values},
+    keys::{FIELD_NAME_MESSAGE, KeySet, Refused, SetLimits, check_lists, field_name_ok, parse_values},
     limits::{AllowedOrigin, HubConfig, Limits, TokenBucket},
     matching::{change_id, changed_ids, diff, event_for, event_with, fingerprint, id_of},
     protocol::{
@@ -493,6 +493,9 @@ impl Hub {
             write_key_retention_seconds: self.write_key_retention.as_secs(),
             rate_per_second: self.limits.rate_per_second,
             rate_burst: self.limits.rate_burst,
+            key_values: self.limits.key_values,
+            key_set_bytes: self.limits.key_set_bytes,
+            connection_key_values: self.limits.connection_key_values,
         }
     }
 
@@ -983,6 +986,8 @@ pub(crate) struct Session {
     pub(crate) aggregates: BTreeMap<String, LiveAggregate>,
     /// The sum of `Subscription::rows` over `subscriptions`: at most `MAX_CONNECTION_ROWS`.
     rows: usize,
+    /// The sum of the values of the key subscriptions (`KeySet::len`): at most `Limits::connection_key_values`.
+    key_values: usize,
     /// The number that the next live aggregate takes (`LiveAggregate::generation`): a re-run's answer is for
     /// the aggregate of its id and number only, never for a later aggregate that took the same id.
     next_generation: u64,
@@ -996,9 +1001,18 @@ impl Session {
     pub(crate) fn remove(&mut self, id: &str) {
         if let Some(subscription) = self.subscriptions.remove(id) {
             self.rows = self.rows.saturating_sub(subscription.rows);
+            self.key_values = self.key_values.saturating_sub(subscription.keys.as_ref().map_or(0, KeySet::len));
         }
         self.aggregates.remove(id);
         debug_assert!(self.rows_hold(), "the row counts of the connection");
+        debug_assert!(self.key_values_hold(), "the key value count of the connection");
+    }
+
+    /// The invariant of the key value count: the connection counts the sum of the values of its key
+    /// subscriptions. Checked in debug builds after each change of a set.
+    fn key_values_hold(&self) -> bool {
+        let sum: usize = self.subscriptions.values().filter_map(|subscription| subscription.keys.as_ref()).map(KeySet::len).sum();
+        sum == self.key_values
     }
 
     /// The invariant of the row counts: the connection counts the sum of its subscriptions' rows, and a key
@@ -1623,6 +1637,7 @@ impl Connection {
             aggregates: BTreeMap::new(),
             next_generation: 1,
             rows: 0,
+            key_values: 0,
             _registration: registration,
             _user_slot: user_slot,
         });
@@ -1681,8 +1696,13 @@ impl Connection {
             Ok(database) => database,
             Err(message) => return vec![*message],
         };
-        let limits = SetLimits { values: self.hub.limits.key_values, bytes: self.hub.limits.key_set_bytes };
         let Some(session) = self.session.as_mut() else { return Vec::new() };
+        let limits = SetLimits {
+            values: self.hub.limits.key_values,
+            bytes: self.hub.limits.key_set_bytes,
+            connection: self.hub.limits.connection_key_values,
+            others: session.key_values,
+        };
         if let Some(holder) = session.holder(&id) {
             let message = format!("{holder} \"{id}\" exists already");
             record_failure("invalid_message", &message);
@@ -1789,10 +1809,9 @@ impl Connection {
                 return vec![failure];
             }
         };
-        let limits = SetLimits { values: self.hub.limits.key_values, bytes: self.hub.limits.key_set_bytes };
         let expand = self.hub.limits.expand;
         let Some(session) = self.session.as_mut() else { return Vec::new() };
-        let (last_commit, user) = (session.last_commit, session.user.clone());
+        let (last_commit, user, key_values) = (session.last_commit, session.user.clone(), session.key_values);
         let resume_from = session.resume_from(since);
         let Some(subscription) = session.subscriptions.get_mut(&sub) else {
             return refuse_keys("invalid_message", format!("no key subscription \"{sub}\""), sub, n);
@@ -1811,6 +1830,16 @@ impl Connection {
         if since.is_some() && add.is_none() {
             return refuse_keys("invalid_message", "since needs add".to_string(), sub, n);
         }
+        let limits = SetLimits {
+            values: self.hub.limits.key_values,
+            bytes: self.hub.limits.key_set_bytes,
+            connection: self.hub.limits.connection_key_values,
+            others: key_values - set.len(),
+        };
+        // The lists are bounded before any other work on them.
+        if let Err(Refused(message)) = check_lists(add.as_deref().unwrap_or_default(), remove.as_deref().unwrap_or_default(), limits) {
+            return refuse_keys("invalid_keys", message, sub, n);
+        }
         let field = set.key().field().to_string();
         let checked = parse_values(&field, remove.as_deref().unwrap_or_default()).and_then(|remove| {
             let added = parse_values(&field, add.as_deref().unwrap_or_default())?;
@@ -1822,14 +1851,18 @@ impl Connection {
             Err(Refused(message)) => return refuse_keys("invalid_keys", message, sub, n),
         };
         // The frame is valid: its remove applies now, whatever comes after.
+        let before = set.len();
         let freed = set.take(n, &remove);
         subscription.rows = subscription.rows.saturating_sub(freed);
         session.rows = session.rows.saturating_sub(freed);
+        session.key_values -= before - set.len();
         debug_assert_eq!(set.rows(), subscription.rows, "the row counts of the set after a remove");
         if let Tracking::Queried { sent, held } = &mut subscription.tracking {
-            // The client drops the rows of the removed values itself.
+            // The client drops the rows of the removed values itself. One pass over `held`, with one
+            // lookup in a hash set for each entry: linear.
+            let removing: HashSet<&str> = remove.iter().map(RowId::as_str).collect();
             held.retain(|row, value| {
-                let removed = remove.iter().any(|gone| gone.as_str() == value.as_str());
+                let removed = removing.contains(value.as_str());
                 if removed {
                     sent.remove(row);
                 }
@@ -1931,13 +1964,17 @@ impl Connection {
                 }
             }
         }
+        let before = set.len();
         set.join(&values, seq, &rows);
         // No commit at or below `seq` comes after the commits that the connection has handled.
         set.settle(last_commit);
         subscription.rows += rows.len();
         session.rows += rows.len();
+        // The frame was checked against the count of the connection, and no frame was handled since.
+        session.key_values += set.len() - before;
         let expanded = subscription.plan.as_ref().map(|plan| expanded(plan, nodes));
         debug_assert!(session.rows_hold(), "the row counts after a keyed");
+        debug_assert!(session.key_values_hold(), "the key value count after a keyed");
         vec![ServerMessage::Keyed { sub, n, seq, values, rows, deletes, full, expanded }]
     }
 
@@ -2102,6 +2139,7 @@ impl Connection {
             Tracking::InMemory { masked_filter: live.as_ref().map(|live| definition.masked_filter(live)) }
         };
         session.rows += count;
+        session.key_values += keys.as_ref().map_or(0, KeySet::len);
         // The `expanded` list has one entry for each node that the read did not leave out, in plan order. A
         // `sub` with no plan gets no `expanded`.
         let (frame, window) = match answer {
@@ -2125,6 +2163,7 @@ impl Connection {
         let subscription = Subscription { collection, filter, window, rows: count, tracking, synced_seq: seq, plan, keys };
         session.subscriptions.insert(id, subscription);
         debug_assert!(session.rows_hold(), "the row counts after an answer");
+        debug_assert!(session.key_values_hold(), "the key value count after an answer");
         vec![frame]
     }
 

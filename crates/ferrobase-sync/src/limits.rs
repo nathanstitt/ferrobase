@@ -45,6 +45,10 @@ pub const MAX_KEY_VALUES: usize = 10_000;
 /// The most bytes of value text in the set of one key subscription (spec section 9.2): 1 MiB.
 pub const MAX_KEY_SET_BYTES: usize = 1_048_576;
 
+/// The most key values of all key subscriptions of one connection (spec section 9.5). A value with no rows
+/// counts too.
+pub const MAX_CONNECTION_KEY_VALUES: usize = 100_000;
+
 /// The most rows of one subscription that get an `expanded` in one commit (spec section 10.3); the `change`
 /// frames of the other rows go out without.
 pub const MAX_PREFETCH_ROWS: usize = 100;
@@ -94,6 +98,8 @@ pub struct Limits {
     pub key_values: usize,
     /// The most bytes of value text in the set of one key subscription ([`MAX_KEY_SET_BYTES`]).
     pub key_set_bytes: usize,
+    /// The most key values of all key subscriptions of one connection ([`MAX_CONNECTION_KEY_VALUES`]).
+    pub connection_key_values: usize,
     /// The most rows that one subscription of a dependent collection holds
     /// ([`ferrobase_data::MAX_SNAPSHOT_ROWS`]): the rows of its snapshot, and the rows that its `keyed`
     /// answers and its change feed add. Tests use a small limit.
@@ -121,6 +127,7 @@ impl Default for Limits {
             prefetch_rows: MAX_PREFETCH_ROWS,
             key_values: MAX_KEY_VALUES,
             key_set_bytes: MAX_KEY_SET_BYTES,
+            connection_key_values: MAX_CONNECTION_KEY_VALUES,
             queried_rows: ferrobase_data::MAX_SNAPSHOT_ROWS,
         }
     }

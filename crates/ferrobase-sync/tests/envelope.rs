@@ -98,11 +98,14 @@ fn ready_and_the_refusal_serialize_to_the_json_of_the_spec() {
             write_key_retention_seconds: 604_800,
             rate_per_second: 50,
             rate_burst: 200,
+            key_values: 10_000,
+            key_set_bytes: 1_048_576,
+            connection_key_values: 100_000,
         },
     };
     assert_eq!(
         serde_json::to_string(&ready).unwrap(),
-        r#"{"t":"ready","protocol":4,"seq":57,"schemaVersion":"4be1c0d9a2f37e6b18d5c4a09e7f2b61","session":"9f2c41d07a6be3184c55e0a2d7f1b936","resumed":true,"limits":{"maxFrameBytes":1048576,"maxLimit":1000,"maxSnapshotRows":10000,"maxSubscriptions":100,"writeKeyRetentionSeconds":604800,"ratePerSecond":50,"rateBurst":200}}"#
+        r#"{"t":"ready","protocol":4,"seq":57,"schemaVersion":"4be1c0d9a2f37e6b18d5c4a09e7f2b61","session":"9f2c41d07a6be3184c55e0a2d7f1b936","resumed":true,"limits":{"maxFrameBytes":1048576,"maxLimit":1000,"maxSnapshotRows":10000,"maxSubscriptions":100,"writeKeyRetentionSeconds":604800,"ratePerSecond":50,"rateBurst":200,"keyValues":10000,"keySetBytes":1048576,"connectionKeyValues":100000}}"#
     );
     assert_eq!(serde_json::to_string(&ServerMessage::Pong).unwrap(), r#"{"t":"pong"}"#);
     let refusal = ServerMessage::Error {
@@ -136,7 +139,8 @@ async fn protocol_4_gets_ready_with_every_field() {
         ready["limits"],
         json!({
             "maxFrameBytes": 1_048_576, "maxLimit": 1000, "maxSnapshotRows": 10_000, "maxSubscriptions": 100,
-            "writeKeyRetentionSeconds": 604_800, "ratePerSecond": 50, "rateBurst": 200
+            "writeKeyRetentionSeconds": 604_800, "ratePerSecond": 50, "rateBurst": 200,
+            "keyValues": 10_000, "keySetBytes": 1_048_576, "connectionKeyValues": 100_000
         }),
     );
     let mut keys: Vec<&str> = ready.as_object().unwrap().keys().map(String::as_str).collect();

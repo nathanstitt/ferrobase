@@ -720,6 +720,12 @@ pub struct WireLimits {
     pub rate_per_second: u32,
     /// The messages that the connection may send in a burst; `hello` takes one.
     pub rate_burst: u32,
+    /// The most values in the set of one key subscription; also the most entries of each list of a `keys`.
+    pub key_values: usize,
+    /// The most bytes of value text in the set of one key subscription.
+    pub key_set_bytes: usize,
+    /// The most key values of all key subscriptions of one connection.
+    pub connection_key_values: usize,
 }
 
 /// The range of protocol versions that a server serves, in an `unsupported_protocol` error.
