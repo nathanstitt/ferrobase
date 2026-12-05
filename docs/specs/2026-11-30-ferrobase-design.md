@@ -188,15 +188,15 @@ Part 1b built this section; its spec is `docs/specs/2026-12-01-data-core-1b-rule
 - One WebSocket for each client. It carries queries, changes, writes, RPC, channels, and Yjs updates, multiplexed by channel.
 - File upload and download use plain HTTP.
 - Auth: the client sends its access token in the first message, with its bundle id and schema version.
-- The first message also carries the protocol version. A server serves a range of versions and refuses another version with a stable error code (part 2a).
+- The first message also carries the protocol version. A server serves one version (now 4) and refuses another version with a stable error code (`unsupported_protocol`, part 2a).
 
 ### Queries
 
 - The client sends a structured query: one collection, a `where` expression tree, `orderBy`, `limit`, `offset`, and a cursor. This matches TanStack DB on-demand sync (`loadSubset`).
 - Ordered and limited queries are built (part 2a): `orderBy` on up to 3 fields and `limit` up to 1000. The server serves an ordered query as a window: every matching row from the start of the order up to a fixed end value of the first order field. The adapter folds a cursor and an `offset` into this form.
-- Related rows (`expand`) are built (part 2b-2), with the pbtsdb names `fetchRelations` and `alwaysFetchRelations`: forward relations and back-relations (`x_via_y`), to a depth of 3, at most 1000 children for each parent of a back-relation. The server computes the related rows under each collection's own read rule and field rules, sends them with the snapshot and keeps them live; the adapter files each row into its own TanStack DB collection, and a join or an include on those rows is served from the store. A subscription with `expand` takes a snapshot on each reconnect.
+- Related rows are built (part 2b-2, revised by the keys spec of 2026-12-04, Part B), with the pbtsdb names `fetchRelations` and `alwaysFetchRelations`: forward relations and back-relations (`x_via_y`), to a depth of 3. The client owns the membership: it files the link values of the rows that it holds into key sets and keeps the related rows live through key subscriptions (a `sub` with `keys`, changed by `keys` frames and answered by `keyed`), one for each target collection, field and set of paths. The server keeps no membership. `expand` on a `sub` is only a prefetch: the server sends the related rows of an answer's rows (`expanded`), under each collection's own read rule and field rules, at most 1000 children of one parent, and forgets them. The adapter files each row into its own TanStack DB collection, and the lazy loads of a join or an include go to the same key subscriptions, with no limit of 100 keys. A subscription with `expand` resumes with a delta, as any other.
 - Counts and aggregates are a separate live aggregate query (part 2b-1, built): count, sum, avg, min and max; one collection; a `where`; at most 2 `groupBy` fields. The read rule applies, and a field that has a read rule cannot be aggregated. The result is a small live collection. The server runs a dirty aggregate again at most once every 250 ms, so a count can lag a list for a moment.
-- The protocol version is 3: a `where` and a rule are JSON in the spelling of Hasura (`{"owner": {"_eq": {"_user": "id"}}}`), see the 2b revised spec, section 5.
+- The protocol version is 4: a `where` and a rule are JSON in the spelling of Hasura (`{"owner": {"_eq": {"_user": "id"}}}`), see the 2b revised spec, section 5; version 4 adds key subscriptions (sections 8 and 9 of that spec).
 - The server converts the tree to SQL with bound values and adds the access rules, also for expanded rows.
 
 ### Subscriptions
@@ -237,7 +237,7 @@ A rule can read other tables (for example, "the user is a member of this project
 
 - There is no change log. The client keeps one number for each subscription: the last commit sequence number that it applied. After a reconnect it sends that number (part 2a).
 - Each row has a system column `_seq`: the number of the commit that last changed it. A delete leaves a tombstone (the collection, the id and the number; no field). The trim removes old tombstones and raises the horizon: the number below which a reconnect is not complete.
-- The server answers with a delta (the rows changed after the number, and deletes) when the session is the same (database, schema, user and role), the number is at or above the horizon and not above the current number, the read rule of the collection has no `exists`, the delta has at most 10 000 entries, and the subscription has no `expand`. Else it sends a full snapshot. A subscription with `expand` always takes a snapshot (part 2b-2).
+- The server answers with a delta (the rows changed after the number, and deletes) when the session is the same (database, schema, user and role), the number is at or above the horizon and not above the current number, the read rule of the collection has no `exists`, and the delta has at most 10 000 entries. Else it sends a full snapshot. A subscription with `expand` and a key subscription also resume with a delta (keys spec, section 12).
 - The accepted cost: the server cannot know which rows the client held, so the delta has a delete for each row that changed and does not match now, and for each row that was deleted. A client can learn that a row with such an id exists or existed; no field is sent.
 
 ### Yjs
