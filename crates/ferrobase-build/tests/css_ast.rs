@@ -6,7 +6,8 @@
 //! `tools/regenerate-css-ast-expected.mjs` (Node; a developer runs it, never a test). The corpus is the CSS that the
 //! `tailwind` crate compiles from the Q6 screen's entry for more than 4,000 class names (with variants, `!` and
 //! arbitrary properties), that entry itself, and `shapes.css`: one rule for each shape of Lightning CSS 1.0.0-alpha.72
-//! that 1.30.1 gives in another form. `errors.json` has the shapes that the build refuses, and `versions.json` the
+//! that 1.30.1 gives in another form. `errors.json` has the shapes that the build refuses, `skipped.json` the rules
+//! that uniwind's native processor skips (the build gives them without their content), and `versions.json` the
 //! install that the tool read.
 use std::{
     collections::BTreeSet,
@@ -296,23 +297,63 @@ fn a_stylesheet_that_the_npm_package_rejects_is_an_error() {
     assert!(error.contains("@import"), "{error}");
 }
 
-/// The stylesheets of `errors.json`: the npm package rejects them, or the build cannot give them in the 1.30.1 form.
-/// The build must fail for each, with an error that names the part.
+/// The stylesheets of `errors.json`: the npm package rejects them, so uniwind with Metro fails on them too. The build
+/// must fail for each, with an error that names the rule; a shape that the conversion refuses also says what to do.
 #[test]
 fn the_build_refuses_each_case_of_errors_json() {
     let cases: Vec<Value> = serde_json::from_str(&read("errors.json")).unwrap();
-    assert!(cases.len() >= 7, "{} cases", cases.len());
-    let mut accepted_by_npm = 0;
+    assert!(cases.len() >= 5, "{} cases", cases.len());
+    let mut shapes = 0;
     for case in &cases {
         let (css, names, npm) = (case["css"].as_str().unwrap(), case["names"].as_str().unwrap(), case["npm"].as_str().unwrap());
+        assert_ne!(npm, "accepted", "{css}: the npm package accepts it, so the build must not refuse it");
         let error = ferrobase_build::css_ast_npm_form_for_tests(css).map(|_| ()).expect_err(css);
         assert!(error.contains(names), "{css}: the error does not name {names:?}: {error}");
-        if npm == "accepted" {
-            accepted_by_npm += 1;
+        if error.contains("1.30.1") {
+            shapes += 1;
+            assert!(error.contains("CSS file that only the web build loads"), "{css}: the error gives no advice: {error}");
         }
     }
-    // The refusals of shapes that only the build cannot give are part of the list.
-    assert_eq!(accepted_by_npm, 2);
+    // The shapes of alpha.72 that 1.30.1 rejects: @property <string>, @container without a condition, scroll-state().
+    assert_eq!(shapes, 3);
+}
+
+/// A refused shape inside a style rule names the rule's selector.
+#[test]
+fn a_refused_shape_names_its_rule() {
+    let css = ".card .title { color: red }\n.stuck { @container sidebar { color: red } }";
+    let error = ferrobase_build::css_ast_npm_form_for_tests(css).unwrap_err();
+    assert!(error.contains("@container") && error.contains(".stuck"), "{error}");
+}
+
+/// The rules of `skipped.json`: a kind that uniwind's native processor skips (`@position-try`). The npm package gives
+/// its content as source tokens, which the crate's AST no longer holds; the build gives the rule with its kind, name,
+/// prelude and place, and an empty block. Everything else equals the npm package.
+#[test]
+fn a_rule_kind_that_uniwinds_native_processor_skips_keeps_all_but_its_content() {
+    fn empty_blocks(value: &mut Value) {
+        match value {
+            Value::Object(object) => {
+                if object.get("name").and_then(Value::as_str) == Some("position-try") && object.contains_key("block") {
+                    object.insert("block".into(), Value::Array(Vec::new()));
+                }
+                object.values_mut().for_each(empty_blocks);
+            }
+            Value::Array(items) => items.iter_mut().for_each(empty_blocks),
+            _ => {}
+        }
+    }
+    let cases: Vec<Value> = serde_json::from_str(&read("skipped.json")).unwrap();
+    assert!(cases.len() >= 2, "{} cases", cases.len());
+    for case in &cases {
+        let css = case["css"].as_str().unwrap();
+        let mut expected = case["npm"].clone();
+        assert!(expected.to_string().contains("\"block\":[{"), "{css}: the npm package's rule has no content");
+        empty_blocks(&mut expected);
+        let actual = npm_form(css);
+        let difference = first_difference(Some(&expected), actual.get("rules"), "rules");
+        assert!(difference.is_none(), "{css}: {difference:?}");
+    }
 }
 
 /// The fixture install is the one that the reference was made with.

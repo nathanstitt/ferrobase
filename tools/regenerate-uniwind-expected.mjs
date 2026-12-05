@@ -60,6 +60,8 @@ for (const [name, classes] of Object.entries(cases)) {
     const uniwindDir = join(fixture, 'node_modules/uniwind')
     cpSync(uniwindDir, join(work, 'node_modules/uniwind'), { recursive: true, filter: (path) => path !== join(uniwindDir, 'node_modules') })
     symlinkSync(join(uniwindDir, 'node_modules'), join(work, 'node_modules/uniwind/node_modules'))
+    // The only screen is the case's (the test's `fixture_with_classes` makes the same app).
+    for (const screen of readdirSync(join(work, 'app')).filter((file) => file !== '_layout.tsx')) rmSync(join(work, 'app', screen))
     writeFileSync(join(work, 'app/index.tsx'), `export const classes = '${classes}'\n`)
     process.chdir(work)
     const caseUniwind = (await import(pathToFileURL(join(work, 'node_modules/uniwind/dist/vite/index.mjs')).href)).uniwind

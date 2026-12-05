@@ -22,8 +22,9 @@
 //   expected.json  { "<case>": <AST> } for corpus.css, global.css and shapes.css, one rule on each line;
 //                  `Infinity` is written `1e999` and NaN as the string "\u0000NaN" (the build's mark for it)
 //   errors.json    stylesheets that the build refuses: each with the text that the build's error names and the
-//                  npm package's result (its error, or "accepted" where the build refuses a shape that it cannot
-//                  give in the 1.30.1 form)
+//                  npm package's error (uniwind's native processor, and so Metro, fails on them too)
+//   skipped.json   rules of a kind that uniwind's native processor skips (@position-try), with the npm package's
+//                  rule list; the build gives them without the content that its AST no longer holds as tokens
 //   versions.json  the versions of the packages that made the files, and the SHA-256 of each input
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -185,18 +186,14 @@ const caseNames = ['corpus.css', 'global.css', 'shapes.css']
 const cases = caseNames.map((name) => `${JSON.stringify(name)}:${ast(read(join(out, name)))}`)
 writeFileSync(join(out, 'expected.json'), `{\n${cases.join(',\n')}\n}\n`)
 
-// Stylesheets that the build refuses, with the text that its error names. `npm` is the npm package's result.
+// Stylesheets that the build refuses, with the text that its error names. `npm` is the npm package's result: it
+// rejects each of them too.
 const refused = [
-    // The npm package rejects these too.
     { css: '.a { color: red }\n@import "b.css";', names: '@import' },
     { css: '@media foo(bar) { .a { color: red } }', names: 'foo' },
-    { css: '@property --x { syntax: "<string>"; inherits: false; initial-value: "a" }', names: '@property' },
+    { css: '@property --x { syntax: "<string>"; inherits: false; initial-value: "a" }', names: '@property --x' },
     { css: '@container name { .a { color: red } }', names: '@container' },
     { css: '@container scroll-state(stuck: top) { .a { color: red } }', names: 'scroll-state' },
-    // The npm package accepts these (as an unknown rule, and as an unparsed property); the 1.30.1 form cannot be
-    // made from the crate's AST, which no longer holds the source tokens.
-    { css: '@position-try --p { top: 0 }', names: '@position-try' },
-    { css: '.a { container: x / scroll-state }', names: 'container' },
 ]
 const errors = refused.map((c) => {
     try {
@@ -207,6 +204,13 @@ const errors = refused.map((c) => {
     }
 })
 writeFileSync(join(out, 'errors.json'), `[\n${errors.map((e) => `    ${JSON.stringify(e)}`).join(',\n')}\n]\n`)
+if (errors.some((e) => e.npm === 'accepted')) throw new Error('the npm package accepts a case of errors.json')
+
+// Rules of a kind that uniwind's native processor skips, whose content the 1.30.1 form holds as source tokens that
+// the crate's AST no longer has: `npm` is the npm package's rule list, in full (the test compares all but the
+// skipped content).
+const skipped = ['@position-try --p { top: anchor(bottom); left: 0 }', '.a { color: red; @position-try --q { top: 0 } }']
+writeFileSync(join(out, 'skipped.json'), `[\n${skipped.map((css) => `    ${json({ css, npm: parse(css).rules })}`).join(',\n')}\n]\n`)
 
 const sha256 = (name) => createHash('sha256').update(readFileSync(join(out, name))).digest('hex')
 const tailwindNode = join(uniwind, 'node_modules/@tailwindcss/node')

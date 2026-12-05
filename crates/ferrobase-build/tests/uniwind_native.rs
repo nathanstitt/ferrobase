@@ -1,0 +1,265 @@
+//! uniwind's native style module: for an app that uses uniwind, the CSS entry of a native build is the JavaScript
+//! module that uniwind's Metro transformer gives, byte for byte; any other CSS file is an empty module.
+//!
+//! The reference is the module of uniwind's real Metro transformer for `tests/fixture-uniwind`, checked in under
+//! `tests/fixture-uniwind-expected/native.*` and made by `tools/uniwind-metro-reference/generate.cjs` (Node and Metro;
+//! a developer runs it, never a test). The apps here are copies of the fixture's sources with the example's
+//! `node_modules` and a copy of uniwind (`support/generate_app.rs`, `link_node_modules`), so that the native bundle
+//! has React Native and One.
+#[path = "support/generate_app.rs"]
+#[expect(dead_code, reason = "these tests take only link_node_modules of the proof app's support")]
+mod generate_app;
+
+use std::path::{Path, PathBuf};
+
+use ferrobase_build::{BuildError, Bytecode, Cancel, NativeOptions, Platform, build_native};
+use sha2::Digest as _;
+
+fn manifest_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf()
+}
+
+fn repo_root() -> PathBuf {
+    manifest_dir().join("../..")
+}
+
+fn fixture() -> PathBuf {
+    let dir = manifest_dir().join("tests/fixture-uniwind");
+    assert!(dir.join("node_modules/uniwind").is_dir(), "{} has no node_modules: run `pnpm install --frozen-lockfile` in it", dir.display());
+    dir
+}
+
+fn expected(file: &str) -> String {
+    let path = manifest_dir().join("tests/fixture-uniwind-expected").join(file);
+    std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("{}: {e}; run `node tools/uniwind-metro-reference/generate.cjs`", path.display()))
+}
+
+/// Copies the files of `from` to `to`, without any `node_modules` directory.
+fn copy_sources(from: &Path, to: &Path) {
+    for entry in walkdir::WalkDir::new(from).into_iter().filter_entry(|e| e.file_name() != "node_modules") {
+        let entry = entry.unwrap();
+        let target = to.join(entry.path().strip_prefix(from).unwrap());
+        if entry.file_type().is_dir() {
+            std::fs::create_dir_all(&target).unwrap();
+        } else {
+            std::fs::copy(entry.path(), &target).unwrap();
+        }
+    }
+}
+
+/// A copy of the uniwind fixture's sources that the native build can bundle, in a new temporary directory.
+fn fixture_app() -> (tempfile::TempDir, PathBuf) {
+    let work = tempfile::tempdir().unwrap();
+    let app = work.path().join("app");
+    copy_sources(&fixture(), &app);
+    generate_app::link_node_modules(&app, &repo_root()).unwrap_or_else(|e| {
+        panic!("cannot link node_modules ({e}); run `pnpm install --frozen-lockfile` in example/ and in crates/ferrobase-build/tests/fixture-uniwind/")
+    });
+    (work, app)
+}
+
+fn options(platform: Platform) -> NativeOptions {
+    NativeOptions {
+        platform,
+        minify: false,
+        bytecode: Bytecode::PlainJs,
+        fingerprint: None,
+        env: ferrobase_build::BuildEnv::new(),
+        cancel: Cancel::new(),
+    }
+}
+
+/// The plain JavaScript of the native bundle of `app`.
+async fn bundle(app: &Path, platform: Platform) -> Result<String, BuildError> {
+    let out = tempfile::tempdir().unwrap();
+    let dir = out.path().join("native");
+    build_native(app, &dir, &options(platform)).await?;
+    Ok(std::fs::read_to_string(dir.join("bundle.js")).unwrap())
+}
+
+/// The SHA-256 of a file, as hex.
+fn sha256(path: &Path) -> String {
+    sha2::Sha256::digest(std::fs::read(path).unwrap()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The fingerprint of a module: the last argument of `__reinit`.
+fn fingerprint(module: &str) -> &str {
+    let end = module.rfind("');").expect("the module ends with the fingerprint");
+    &module[module[..end].rfind('\'').unwrap() + 1..end]
+}
+
+/// The two-theme artifact of an older setup of the app: what a stale `uniwind.css` on disk holds.
+fn stale_artifact() -> String {
+    expected("native.uniwind.css").replace("@custom-variant sunset (&:where(.sunset, .sunset *));", "")
+}
+
+#[tokio::test]
+async fn native_module_is_byte_equal_to_metros_for_each_platform() {
+    let (_work, app) = fixture_app();
+    for platform in [Platform::Ios, Platform::Android] {
+        let name = platform.as_str();
+        let module = ferrobase_build::uniwind_native_module_for_tests(&app, platform).await.unwrap();
+        let reference = expected(&format!("native.{name}.js"));
+        std::fs::write(Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("uniwind-native.{name}.js")), &module).unwrap();
+        assert!(
+            module == reference,
+            "{name} differs: diff target/tmp/uniwind-native.{name}.js crates/ferrobase-build/tests/fixture-uniwind-expected/native.{name}.js"
+        );
+        // The module is the CSS entry's in the bundle: the bundle holds its fingerprint and no CSS text.
+        let code = bundle(&app, platform).await.unwrap();
+        assert_eq!(code.matches(fingerprint(&module)).count(), 1, "{name}: the bundle does not hold the style module");
+        assert!(!code.contains("@position-try") && !code.contains("@layer theme"), "{name}: CSS text is in the bundle");
+    }
+}
+
+#[tokio::test]
+async fn two_apps_in_two_directories_give_the_same_module_and_no_path_of_the_machine() {
+    let (_first_work, first) = fixture_app();
+    let (_second_work, second) = fixture_app();
+    let a = ferrobase_build::uniwind_native_module_for_tests(&first, Platform::Ios).await.unwrap();
+    let b = ferrobase_build::uniwind_native_module_for_tests(&second, Platform::Ios).await.unwrap();
+    assert!(a == b, "the modules of one app in two directories differ");
+    for part in [first.to_string_lossy().into_owned(), second.to_string_lossy().into_owned(), "/Users/".into(), "/home/".into()] {
+        assert!(!a.contains(&part), "the module has the path {part}");
+    }
+}
+
+#[tokio::test]
+async fn artifact_on_disk_is_not_changed() {
+    let (_work, app) = fixture_app();
+    let artifact = app.join("node_modules/uniwind/uniwind.css");
+    // Equal to what uniwind makes (uniwind then writes nothing), and stale (uniwind then writes to memory).
+    for text in [expected("native.uniwind.css"), stale_artifact()] {
+        std::fs::write(&artifact, &text).unwrap();
+        let before = sha256(&artifact);
+        ferrobase_build::uniwind_native_module_for_tests(&app, Platform::Android).await.unwrap();
+        assert_eq!(sha256(&artifact), before, "the build changed uniwind.css on disk");
+    }
+}
+
+#[tokio::test]
+async fn stale_artifact_on_disk_is_not_used() {
+    let (_work, app) = fixture_app();
+    let artifact = app.join("node_modules/uniwind/uniwind.css");
+    let stale = stale_artifact();
+    assert_ne!(stale, expected("native.uniwind.css"), "the stale artifact must differ");
+    std::fs::write(&artifact, &stale).unwrap();
+    let module = ferrobase_build::uniwind_native_module_for_tests(&app, Platform::Ios).await.unwrap();
+    assert!(module == expected("native.ios.js"), "a stale artifact on disk changed the module");
+    assert_eq!(std::fs::read_to_string(&artifact).unwrap(), stale);
+}
+
+/// An app with a CSS file that has no uniwind import, imported by a screen.
+fn add_plain_css(app: &Path) {
+    std::fs::write(app.join("app/extra.css"), ".marker-extra-css { color: red }\n").unwrap();
+    std::fs::write(
+        app.join("app/extra.tsx"),
+        "import './extra.css'\nimport { Text } from 'react-native'\n\nexport default function Extra() { return <Text>MARKER_EXTRA_SCREEN</Text> }\n",
+    )
+    .unwrap();
+}
+
+/// Review Focus 2: an app with no uniwind gets an empty module for each CSS file, and no uniwind step runs.
+#[tokio::test]
+async fn app_without_uniwind_gets_empty_css_modules() {
+    let (_work, app) = fixture_app();
+    // No uniwind in package.json, no uniwind import in any CSS file or screen.
+    std::fs::write(app.join("package.json"), "{\"name\": \"plain\", \"private\": true, \"version\": \"0.0.0\"}\n").unwrap();
+    std::fs::write(app.join("global.css"), ".marker-global-css { color: blue }\n").unwrap();
+    std::fs::remove_file(app.join("app/q6.tsx")).unwrap();
+    std::fs::write(
+        app.join("app/index.tsx"),
+        "import { Text } from 'react-native'\n\nexport default function Home() { return <Text>MARKER_HOME</Text> }\n",
+    )
+    .unwrap();
+    add_plain_css(&app);
+    let code = bundle(&app, Platform::Ios).await.unwrap();
+    // The check ran on a real bundle with both screens.
+    assert!(code.contains("MARKER_HOME") && code.contains("MARKER_EXTRA_SCREEN"));
+    for text in ["marker-global-css", "marker-extra-css", "__reinit(rt =>", "Uniwind"] {
+        assert!(!code.contains(text), "the bundle has {text:?}");
+    }
+    let error = ferrobase_build::uniwind_native_module_for_tests(&app, Platform::Ios).await.unwrap_err();
+    assert!(error.to_string().contains("no uniwind style module"), "{error}");
+}
+
+/// In an app with uniwind, a CSS file other than the CSS entry is an empty module.
+#[tokio::test]
+async fn a_css_file_other_than_the_entry_is_an_empty_module() {
+    let (_work, app) = fixture_app();
+    add_plain_css(&app);
+    let code = bundle(&app, Platform::Android).await.unwrap();
+    assert!(code.contains("MARKER_EXTRA_SCREEN"));
+    assert!(!code.contains("marker-extra-css"));
+    // The bundle prints modules again, so the style module is found by its fingerprint: once, for the entry only.
+    let module = ferrobase_build::uniwind_native_module_for_tests(&app, Platform::Android).await.unwrap();
+    assert_eq!(code.matches(fingerprint(&module)).count(), 1);
+}
+
+/// The CSS entry is found by the web build's rule: a native build of an app that lists uniwind with no CSS entry, or
+/// with two, fails as the web build does.
+#[tokio::test]
+async fn the_css_entry_follows_the_rule_of_the_web_build() {
+    let (_work, app) = fixture_app();
+    std::fs::write(app.join("app/second.css"), "@import 'tailwindcss';\n@import 'uniwind';\n").unwrap();
+    std::fs::write(app.join("app/second.tsx"), "import './second.css'\n\nexport default function Second() { return null }\n").unwrap();
+    let error = bundle(&app, Platform::Ios).await.unwrap_err();
+    assert!(error.to_string().contains("two CSS files have @import \"uniwind\""), "{error}");
+
+    let (_work, app) = fixture_app();
+    std::fs::write(app.join("app/_layout.tsx"), "import { Slot } from 'one'\n\nexport default function RootLayout() { return <Slot /> }\n")
+        .unwrap();
+    let error = bundle(&app, Platform::Ios).await.unwrap_err();
+    assert!(error.to_string().contains("no CSS file that the app imports has @import \"uniwind\""), "{error}");
+}
+
+/// A shape of the app's CSS that uniwind's Lightning CSS cannot read fails the native build with the rule's name and
+/// what to do; Metro fails on the same CSS.
+#[tokio::test]
+async fn a_css_shape_that_uniwinds_lightning_css_rejects_names_the_rule() {
+    let (_work, app) = fixture_app();
+    let css = std::fs::read_to_string(app.join("global.css")).unwrap();
+    std::fs::write(app.join("global.css"), format!("{css}\n.stuck-card {{\n    @container sidebar {{\n        color: red;\n    }}\n}}\n"))
+        .unwrap();
+    let error = bundle(&app, Platform::Ios).await.unwrap_err();
+    let text = error.to_string();
+    for part in ["global.css", ".stuck-card", "@container", "only the web build loads"] {
+        assert!(text.contains(part), "{part:?} is not in: {text}");
+    }
+}
+
+/// The Metro reference was made with this install and these sources.
+#[test]
+fn native_versions_json_is_the_fixture_install() {
+    let versions: serde_json::Value = serde_json::from_str(&expected("native.versions.json")).unwrap();
+    let rerun = "run `node tools/uniwind-metro-reference/generate.cjs`";
+    let modules = fixture().join("node_modules");
+    let version = |dir: &Path| -> serde_json::Value {
+        let manifest: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("package.json")).unwrap()).unwrap();
+        manifest["version"].clone()
+    };
+    let uniwind = modules.join("uniwind");
+    assert_eq!(versions["uniwind"], version(&uniwind), "{rerun}");
+    assert_eq!(versions["lightningcss (of uniwind)"], version(&uniwind.join("node_modules/lightningcss")), "{rerun}");
+    let node: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(uniwind.join("node_modules/@tailwindcss/node/package.json")).unwrap()).unwrap();
+    assert_eq!(versions["tailwindcss (of uniwind's @tailwindcss/node)"], node["dependencies"]["tailwindcss"], "{rerun}");
+    for name in ["metro", "@react-native/metro-config", "react-native"] {
+        assert_eq!(versions[name], version(&modules.join(name)), "{name}: {rerun}");
+    }
+    // Every file of the fixture outside node_modules, as the scan of uniwind's native path reads them.
+    let mut files: Vec<String> = walkdir::WalkDir::new(fixture())
+        .into_iter()
+        .filter_entry(|e| e.file_name() != "node_modules")
+        .map(Result::unwrap)
+        .filter(|e| e.file_type().is_file())
+        .map(|e| e.path().strip_prefix(fixture()).unwrap().to_string_lossy().into_owned())
+        .collect();
+    files.sort();
+    let inputs = versions["inputs"].as_object().unwrap();
+    assert_eq!(inputs.keys().cloned().collect::<Vec<_>>(), files, "{rerun}");
+    for (file, sha) in inputs {
+        assert_eq!(sha.as_str(), Some(sha256(&fixture().join(file)).as_str()), "{file} changed: {rerun}");
+    }
+}

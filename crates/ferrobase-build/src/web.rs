@@ -1050,38 +1050,13 @@ async fn tailwind_styles(
     }
     let mut compiled = BTreeMap::new();
     let mut warnings = Vec::new();
-    match (uniwind, uniwind_entries.as_slice()) {
-        (None, [first, ..]) => {
-            return Err(BuildError::Uniwind {
-                reason: format!(
-                    "{} has @import \"uniwind\", but the app's package.json does not list uniwind in its dependencies",
-                    display(app, first)
-                ),
-            });
-        }
-        (Some(_), []) => {
-            return Err(BuildError::Uniwind {
-                reason: "the app's package.json lists uniwind, but no CSS file that the app imports has @import \"uniwind\"; import the CSS entry (with @import \"tailwindcss\" and @import \"uniwind\") from app/_layout.tsx".into(),
-            });
-        }
-        (Some(adapter), [entry]) => {
-            let started = std::time::Instant::now();
-            let css = adapter.web_css(app, entry, minify, marks).await?;
-            let file = display(app, entry);
-            tracing::debug!(file, ms = started.elapsed().as_millis(), "uniwind and Tailwind");
-            warnings.extend(css.warnings);
-            compiled.insert(entry.clone(), css.css);
-        }
-        (Some(_), [first, second, ..]) => {
-            return Err(BuildError::Uniwind {
-                reason: format!(
-                    "two CSS files have @import \"uniwind\" ({} and {}); uniwind has one CSS entry",
-                    display(app, first),
-                    display(app, second)
-                ),
-            });
-        }
-        (None, []) => {}
+    if let (Some(adapter), Some(entry)) = (uniwind, uniwind_entry(app, uniwind.is_some(), &uniwind_entries)?) {
+        let started = std::time::Instant::now();
+        let css = adapter.web_css(app, entry, minify, marks).await?;
+        let file = display(app, entry);
+        tracing::debug!(file, ms = started.elapsed().as_millis(), "uniwind and Tailwind");
+        warnings.extend(css.warnings);
+        compiled.insert(entry.clone(), css.css);
     }
     if !plain_entries.is_empty() {
         check_version(app, "tailwindcss", TAILWIND_VERSION)?;
@@ -1091,6 +1066,40 @@ async fn tailwind_styles(
         compiled.insert(entry, css);
     }
     Ok((compiled, warnings))
+}
+
+/// Whether the CSS file `file` is a uniwind CSS entry: it has `@import "uniwind"`. A file that cannot be read is not.
+pub(crate) fn imports_uniwind(file: &Path) -> bool {
+    std::fs::read_to_string(file).is_ok_and(|text| tailwind::imports_package(&text, "uniwind"))
+}
+
+/// uniwind's CSS entry among `entries` (the CSS files that the app imports and that have `@import "uniwind"`), the
+/// rule of the web and the native build: when the app lists uniwind (`listed`) there is exactly one, else none.
+///
+/// # Errors
+///
+/// `BuildError::Uniwind` for an entry when the app does not list uniwind, for no entry when it does, and for two.
+pub(crate) fn uniwind_entry<'a>(app: &Path, listed: bool, entries: &'a [PathBuf]) -> Result<Option<&'a PathBuf>, BuildError> {
+    match (listed, entries) {
+        (false, [first, ..]) => Err(BuildError::Uniwind {
+            reason: format!(
+                "{} has @import \"uniwind\", but the app's package.json does not list uniwind in its dependencies",
+                display(app, first)
+            ),
+        }),
+        (true, []) => Err(BuildError::Uniwind {
+            reason: "the app's package.json lists uniwind, but no CSS file that the app imports has @import \"uniwind\"; import the CSS entry (with @import \"tailwindcss\" and @import \"uniwind\") from app/_layout.tsx".into(),
+        }),
+        (true, [entry]) => Ok(Some(entry)),
+        (true, [first, second, ..]) => Err(BuildError::Uniwind {
+            reason: format!(
+                "two CSS files have @import \"uniwind\" ({} and {}); uniwind has one CSS entry",
+                display(app, first),
+                display(app, second)
+            ),
+        }),
+        (false, []) => Ok(None),
+    }
 }
 
 /// The canonical form of a path, or the path as it is when it cannot be made canonical.

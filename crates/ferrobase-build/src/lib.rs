@@ -51,6 +51,28 @@ pub fn uniwind_native_tailwind_version_for_tests(app: &std::path::Path) -> Resul
     Ok(Some(uniwind.native_tailwind_settings()?.version.to_string()))
 }
 
+/// uniwind's native style module of the app's CSS entry for `platform`, as the native build of `app` makes it (a
+/// bundle in memory, plain JavaScript, not minified), for the tests of the crate.
+///
+/// # Errors
+///
+/// As the native build; `BuildError::Uniwind` when the app has no uniwind style module (it does not list uniwind).
+#[doc(hidden)]
+pub async fn uniwind_native_module_for_tests(app: &std::path::Path, platform: Platform) -> Result<String, BuildError> {
+    let options = NativeOptions {
+        platform,
+        minify: false,
+        bytecode: Bytecode::PlainJs,
+        fingerprint: None,
+        env: BuildEnv::new(),
+        cancel: Cancel::new(),
+    };
+    native::bundle_native(app, &options)
+        .await?
+        .styles
+        .ok_or_else(|| BuildError::Uniwind { reason: "the app has no uniwind style module: its package.json does not list uniwind".into() })
+}
+
 /// The Lightning CSS AST of `code` as JSON in the form of uniwind's `lightningcss` npm package, as uniwind's native
 /// style compiler gets it from `__parseCss`, for the tests of the crate.
 ///

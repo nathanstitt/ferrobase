@@ -32,6 +32,13 @@
 
 /* container-type: scroll-state: a parsed value in 1.33.0, an unparsed property in 1.30.1. */
 .container-scroll-state { container-type: scroll-state; }
+
+/* The container shorthand with scroll-state: a parsed value in 1.33.0, an unparsed property in 1.30.1. */
+.container-shorthand-scroll { container: card / scroll-state; }
+.container-shorthand-names { container: a  b/scroll-state; }
+.container-shorthand-none { container: none / scroll-state !important; }
+.container-shorthand-size { container: card / size; }
+.container-shorthand-two-types { container: card / size scroll-state; }
 .container-size { container-type: inline-size; }
 
 /* Pseudo-classes and pseudo-elements that 1.33.0 parses and 1.30.1 gives as custom ones. */

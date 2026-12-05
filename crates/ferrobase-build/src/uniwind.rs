@@ -51,9 +51,12 @@ use rolldown::plugin::{
 };
 use rquickjs::{Function, Promise};
 
+mod function;
+mod native;
 mod npm_form;
 mod visited_json;
 
+pub(crate) use native::NativeStyles;
 use npm_form::NpmFormError;
 pub(crate) use npm_form::parse_css_npm_form;
 use visited_json::VisitedJson;
@@ -182,9 +185,7 @@ impl Uniwind {
         if !self.is_own_dist(id) || !id.replace('\\', "/").ends_with("config/config.js") {
             return None;
         }
-        // The plugin's `stringifiedThemes`; the names were checked to be plain identifiers.
-        let themes: Vec<String> = self.themes().iter().map(|t| format!("'{t}'")).collect();
-        Some(format!("\n;Uniwind.__reinit(() => ({{}}), [{}])", themes.join(", ")))
+        Some(format!("\n;Uniwind.__reinit(() => ({{}}), {})", self.stringified_themes()))
     }
 
     /// The Tailwind version of uniwind's native path: the exact `dependencies.tailwindcss` of uniwind's own
@@ -247,7 +248,7 @@ impl Uniwind {
     ) -> Result<UniwindCss, BuildError> {
         let run = UniwindRun::start(self, app, WEB_ENTRY, TailwindSettings::web(), CssAstForm::Crate).await?;
         run.artifact(entry, None)?;
-        let compiled = run.tailwind(entry, marks)?;
+        let compiled = run.tailwind(entry, Some(marks))?;
         let fail = |reason: String| BuildError::Tailwind { file: display(app, entry), reason };
         let optimized = tailwind::optimize(&compiled, minify).map_err(fail)?;
 
@@ -275,7 +276,6 @@ pub(crate) enum CssAstForm {
     /// The Lightning CSS crate's own serde form: the web run, whose output was checked with it.
     Crate,
     /// The form of uniwind's `lightningcss` npm package (`npm_form`), which uniwind's native style compiler reads.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the native style module's run (part 5b, task 11) is the first user"))]
     Npm,
 }
 
@@ -304,7 +304,9 @@ impl UniwindRun {
     /// the app, not its hidden files, and its `node_modules` packages; a refused read is a build error),
     /// `__writeFile`, `__renameFile` and `__removeFile` (in memory only, at most 16 MiB in all),
     /// `__parseCss` (the Lightning CSS AST as JSON, in the form `css_ast`), `__tailwindDependencies` (the stylesheets
-    /// that Tailwind's compile of a CSS text loads) and `__log` (console lines, which become warnings).
+    /// that Tailwind's compile of a CSS text loads), `__log` (console lines, which become warnings) and `__function`
+    /// (the `Function` constructor that the bundle sees: a body is parsed on its own and runs only in a second sandbox,
+    /// see `function.rs`).
     /// `process.cwd()` is the app directory, `process.pid` is 1, `crypto.randomBytes` gives zeros (uniwind
     /// names a temporary file with them, in memory). There is no network, no clock and no random source.
     ///
@@ -324,7 +326,8 @@ impl UniwindRun {
         let sandbox = Sandbox::new(SCRIPT_LIMIT).map_err(|source| BuildError::BuildScript { step: "start", source })?;
         let loaded = sandbox.with(|ctx| {
             host.install(ctx)?;
-            ctx.eval::<(), _>(script.as_str())
+            // The bundle sees `__uniwindFunction` as `Function` (`function.rs`); the global stays without compilation.
+            ctx.eval::<(), _>(format!("((Function) => {{\n{script}\n}})(globalThis.__uniwindFunction)"))
         });
         host.check()?;
         loaded.map_err(|source| BuildError::BuildScript { step: "loading uniwind's build code", source })?;
@@ -358,12 +361,13 @@ impl UniwindRun {
     }
 
     /// Tailwind's CSS of `entry` (a canonical file of the app) with the run's settings, before any optimize: the
-    /// files that the run wrote (the artifact) come before the disk.
+    /// files that the run wrote (the artifact) come before the disk. `marks`: the web build's marks for the `url()`s
+    /// of imported files; the native path gives none, and its `url()`s stay as written.
     ///
     /// # Errors
     ///
     /// As `tailwind::compile_entry`.
-    pub(crate) fn tailwind(&self, entry: &Path, marks: &crate::css::UrlMarks) -> Result<String, BuildError> {
+    pub(crate) fn tailwind(&self, entry: &Path, marks: Option<&crate::css::UrlMarks>) -> Result<String, BuildError> {
         let overlay = self.host.written.borrow().clone();
         tailwind::compile_entry(&self.host.app, entry, &overlay, marks, &self.settings)
     }
@@ -585,6 +589,8 @@ struct Host {
     failure: Rc<RefCell<Option<String>>>,
     /// Console lines.
     log: Rc<RefCell<Vec<String>>>,
+    /// The `Function` constructor of the build code (`function.rs`).
+    functions: Rc<function::Functions>,
 }
 
 /// `console` and the Node globals that uniwind's build code reads. `Buffer.from` keeps a string a
@@ -608,6 +614,7 @@ impl Host {
             refused: Rc::default(),
             failure: Rc::default(),
             log: Rc::default(),
+            functions: Rc::default(),
         }
     }
 
@@ -629,9 +636,8 @@ impl Host {
         // The base is a path from the script, so it gets the rule of `__readFile` before anything is opened.
         check_build_read(app, &base)
             .map_err(|refusal| format!("uniwind's build code gave a base directory that the build does not grant: {refusal}"))?;
-        // Only the names of the files that Tailwind reads are used here: the marks of this table go nowhere.
-        let marks = crate::css::UrlMarks::new().map_err(|e| e.to_string())?;
-        let stylesheets = tailwind::Stylesheets::new(app, overlay, &marks, version);
+        // Only the names of the files that Tailwind reads are used here, so no `url()` needs a mark.
+        let stylesheets = tailwind::Stylesheets::new(app, overlay, None, version);
         stylesheets.compile(css, &base)?;
         Ok(stylesheets.files().iter().map(|f| f.display().to_string()).collect())
     }
@@ -718,7 +724,18 @@ impl Host {
                 push_bounded(&mut log.borrow_mut(), strip_ansi(&text), MAX_LOG_LINES, MAX_LOG_BYTES);
             })?,
         )?;
-        ctx.eval::<(), _>(PRELUDE)
+        let (functions, failure) = (self.functions.clone(), self.failure.clone());
+        globals.set(
+            "__function",
+            Function::new(ctx.clone(), move |body: String, run: bool| -> String {
+                functions.call(&body, run).unwrap_or_else(|message| {
+                    failure.borrow_mut().get_or_insert(message);
+                    r#"{"error":"the build stopped this Function"}"#.into()
+                })
+            })?,
+        )?;
+        ctx.eval::<(), _>(PRELUDE)?;
+        ctx.eval::<(), _>(function::PRELUDE)
     }
 
     /// A refused read or a failed host function, as a build error.
@@ -816,8 +833,15 @@ fn rebuild<'i>(entries: Vec<serde_json::Value>, parsed: &CssRuleList<'i>) -> Res
                 rules.push(rule);
             }
             None => {
-                let rule =
-                    serde::Deserialize::deserialize(VisitedJson(entry)).map_err(|e| format!("a rule from uniwind's visitor: {e}"))?;
+                let label = npm_form::rule_label(&entry);
+                let rule = serde::Deserialize::deserialize(VisitedJson(entry)).map_err(|e| {
+                    // Lightning CSS's own deserializer refuses the rule; its npm package does the same in Vite.
+                    let rule = label.map(|label| format!(" (the rule {label})")).unwrap_or_default();
+                    format!(
+                        "a rule from uniwind's visitor{rule}: {e}; Vite with uniwind fails on the same CSS (Lightning CSS cannot \
+                         read the rule back), so change or remove the class"
+                    )
+                })?;
                 rules.push(rule);
             }
         }
@@ -917,7 +941,7 @@ mod tests {
         for platform in [None, Some(Platform::Ios), Some(Platform::Android)] {
             let run = UniwindRun::start(&uniwind, &app, WEB_ENTRY, TailwindSettings::web(), CssAstForm::Crate).await.unwrap();
             run.artifact(&entry, platform).unwrap_or_else(|e| panic!("{platform:?}: {e}"));
-            assert!(run.tailwind(&entry, &crate::css::UrlMarks::new().unwrap()).unwrap().contains(".ocean"), "{platform:?}");
+            assert!(run.tailwind(&entry, None).unwrap().contains(".ocean"), "{platform:?}");
         }
         // An entry script whose config ignores the platform is caught.
         let ignores = "globalThis.__uniwindArtifact = async () => 'web'\n";

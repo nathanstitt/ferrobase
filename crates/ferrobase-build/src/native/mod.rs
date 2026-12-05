@@ -10,7 +10,7 @@
 //! (`crate::sources`), and the refusal of server code (`ferrobase:server` and a package's `server.*`).
 use std::{
     borrow::Cow,
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
 };
@@ -36,7 +36,10 @@ use crate::output::Cancel;
 use crate::resolve::{Tsconfig, explain_unresolved};
 use crate::routes::scan_routes_for;
 use crate::sources::{Refusal, check_read, check_script, display, is_hidden_without_extension, path_from};
-use crate::web::{SERVER_MODULE, app_name, is_app_code, is_dependency_missing_export, is_script, split_query};
+use crate::uniwind::{NativeStyles, Uniwind};
+use crate::web::{
+    SERVER_MODULE, app_name, imports_uniwind, is_app_code, is_dependency_missing_export, is_script, split_query, uniwind_entry,
+};
 
 pub(crate) mod assets;
 pub(crate) mod entry;
@@ -119,6 +122,8 @@ pub(crate) struct NativeBundle {
     pub warnings: Vec<Diagnostic>,
     /// The assets that code imports, sorted, each once.
     pub assets: Vec<NativeAsset>,
+    /// uniwind's native style module of the app's CSS entry, when the app lists uniwind.
+    pub styles: Option<String>,
 }
 
 /// Takes the value of a lock, also after a panic in another thread.
@@ -151,6 +156,12 @@ struct NativePlugin {
     env_report: Arc<Mutex<EnvReport>>,
     /// The version of the app's `react-native-worklets`; with none, no module gets the worklets transform.
     worklets_version: Option<String>,
+    /// The app's uniwind setup, when it lists uniwind.
+    uniwind: Option<Uniwind>,
+    /// The CSS files with `@import "uniwind"` that the build loaded (canonical).
+    css_entries: Arc<Mutex<BTreeSet<PathBuf>>>,
+    /// uniwind's native style module of each CSS entry, made once for the build.
+    styles: Arc<Mutex<BTreeMap<PathBuf, NativeStyles>>>,
 }
 
 impl NativePlugin {
@@ -179,6 +190,27 @@ impl NativePlugin {
         let (file, _) = split_query(id);
         let canonical = Path::new(file).canonicalize().unwrap_or_else(|_| PathBuf::from(file));
         crate::server_bundle::is_server_code(&self.package_roots, &canonical)
+    }
+
+    /// The module of the CSS file `file`: uniwind's native style module when the file has `@import "uniwind"` and the
+    /// app lists uniwind, else empty. Each file with the import is recorded: the CSS entry rule of the web build
+    /// (`web::uniwind_entry`) is checked after the bundle. One build makes the style module once, also when the bundle
+    /// runs a second time with shimmed exports.
+    async fn css_module(&self, file: &Path) -> Result<String, anyhow::Error> {
+        let file = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
+        if !imports_uniwind(&file) {
+            return Ok(String::new());
+        }
+        self.css_entries.lock().unwrap_or_else(PoisonError::into_inner).insert(file.clone());
+        let Some(uniwind) = &self.uniwind else { return Ok(String::new()) };
+        if let Some(styles) = self.styles.lock().unwrap_or_else(PoisonError::into_inner).get(&file) {
+            return Ok(styles.module.clone());
+        }
+        let styles =
+            uniwind.native_module(&self.app, &file, self.platform).await.map_err(|error| self.fail(display(&self.app, &file), error))?;
+        let module = styles.module.clone();
+        self.styles.lock().unwrap_or_else(PoisonError::into_inner).insert(file, styles);
+        Ok(module)
     }
 
     /// The read rule for a resolved import: a script by `check_script`, any other file by `check_read`.
@@ -293,9 +325,11 @@ impl Plugin for NativePlugin {
             return Err(self.refused_file("(no importer)", args.id, refusal));
         }
         let ext = extension(file);
-        // Native has no stylesheet: a CSS import is an empty module.
+        // Native has no stylesheet: uniwind's CSS entry is its native style module, and any other CSS file is an empty
+        // module (uniwind's Metro transformer, `transformer.ts` 58-76).
         if ext == "css" {
-            return Ok(Some(HookLoadOutput { code: String::new().into(), module_type: Some(ModuleType::Js), ..Default::default() }));
+            let code = self.css_module(Path::new(file)).await?;
+            return Ok(Some(HookLoadOutput { code: code.into(), module_type: Some(ModuleType::Js), ..Default::default() }));
         }
         // An asset registers itself with React Native's asset registry, as Metro's asset module does.
         if is_asset_extension(&ext) {
@@ -385,6 +419,9 @@ struct NativeInputs<'a> {
     tsconfig: Option<&'a Tsconfig>,
     defines: &'a [(String, String)],
     worklets_version: Option<&'a str>,
+    uniwind: Option<&'a Uniwind>,
+    css_entries: &'a Arc<Mutex<BTreeSet<PathBuf>>>,
+    styles: &'a Arc<Mutex<BTreeMap<PathBuf, NativeStyles>>>,
 }
 
 /// The SWC transforms that the native build runs on the module `id` (after One's patches), or `None`
@@ -507,6 +544,9 @@ async fn run(inputs: &NativeInputs<'_>, shim: bool) -> Result<Result<Bundled, Ve
         defined: DefinedNames::of(inputs.defines),
         env_report: env_report.clone(),
         worklets_version: inputs.worklets_version.map(String::from),
+        uniwind: inputs.uniwind.cloned(),
+        css_entries: inputs.css_entries.clone(),
+        styles: inputs.styles.clone(),
     });
     let mut bundler = Bundler::with_plugins(bundler_options(inputs, shim), vec![Arc::new(plugin)]).map_err(BuildError::Bundler)?;
     let result = bundler.generate().await;
@@ -569,6 +609,9 @@ pub(crate) async fn bundle_native(app: &Path, options: &NativeOptions) -> Result
     let defines = client_defines(target, &app_name(app), &public);
     let entry_code = entry_module(&scan.routes);
     let worklets_version = worklets_version(app)?;
+    let uniwind = Uniwind::detect(app)?;
+    let css_entries = Arc::default();
+    let styles = Arc::default();
     let mut warnings: Vec<Diagnostic> = scan.warnings.iter().map(|w| Diagnostic::new("route_warning", w.clone())).collect();
     let inputs = NativeInputs {
         app,
@@ -577,6 +620,9 @@ pub(crate) async fn bundle_native(app: &Path, options: &NativeOptions) -> Result
         tsconfig: tsconfig.as_ref(),
         defines: &defines,
         worklets_version: worklets_version.as_deref(),
+        uniwind: uniwind.as_ref(),
+        css_entries: &css_entries,
+        styles: &styles,
     };
     let bundled = match run(&inputs, false).await? {
         Ok(bundled) => bundled,
@@ -599,6 +645,14 @@ pub(crate) async fn bundle_native(app: &Path, options: &NativeOptions) -> Result
         return Err(failure(&fatal, app));
     }
     warnings.extend(bundled.env_warnings);
+    // uniwind's CSS entry, by the rule of the web build.
+    let entries: Vec<PathBuf> = take(&css_entries).into_iter().collect();
+    let entry = uniwind_entry(app, uniwind.is_some(), &entries)?;
+    let mut styles = take(&styles);
+    let styles = entry.and_then(|entry| styles.remove(entry));
+    if let Some(styles) = &styles {
+        warnings.extend(styles.warnings.iter().map(|w| Diagnostic::new("style_warning", w.clone())));
+    }
     let mut chunks = bundled.output.assets.into_iter().filter_map(|o| match o {
         Output::Chunk(chunk) => Some(chunk),
         Output::Asset(_) => None,
@@ -607,7 +661,7 @@ pub(crate) async fn bundle_native(app: &Path, options: &NativeOptions) -> Result
     if options.cancel.is_cancelled() {
         return Err(BuildError::Cancelled);
     }
-    Ok(NativeBundle { code, warnings, assets: bundled.assets })
+    Ok(NativeBundle { code, warnings, assets: bundled.assets, styles: styles.map(|styles| styles.module) })
 }
 
 #[cfg(test)]

@@ -50,8 +50,9 @@ impl std::fmt::Display for NpmFormError {
             Self::Unknown(node) => write!(f, "the CSS AST has {node}, which the npm form of Lightning CSS's AST does not cover"),
             Self::Unsupported(node) => write!(
                 f,
-                "the CSS has {node}, which uniwind's Lightning CSS (npm 1.30.1) does not read in this form; the native \
-                 styles cannot be made from it"
+                "the CSS has {node}, which uniwind's Lightning CSS (npm 1.30.1) does not read, so uniwind's native styles \
+                 cannot be made from it (uniwind with Metro fails on it too); move the rule into a CSS file that only the \
+                 web build loads"
             ),
         }
     }
@@ -144,6 +145,16 @@ pub(crate) fn npm_form(code: &str) -> Result<String, NpmFormError> {
         serde_json::from_str(&out).map_err(|error| NpmFormError::Unknown(format!("JSON that does not read back ({error})")))?;
     shapes::to_1_30(&mut json)?;
     serde_json::to_string(&json).map_err(|error| NpmFormError::Unknown(format!("JSON that does not write ({error})")))
+}
+
+/// The selectors of the first style rule in `rule` (a rule of the AST as JSON, the rule itself or one nested in it), as
+/// CSS text: the name of a rule in an error.
+pub(crate) fn rule_label(rule: &serde_json::Value) -> Option<String> {
+    match rule {
+        serde_json::Value::Object(object) => shapes::style_rule_label(object).or_else(|| object.values().find_map(rule_label)),
+        serde_json::Value::Array(items) => items.iter().find_map(rule_label),
+        _ => None,
+    }
 }
 
 /// `value` (the crate's AST) as JSON in the crate's form, with the numbers of the npm form: an `f32` widened to the

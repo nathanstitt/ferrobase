@@ -114,7 +114,8 @@ pub(crate) fn imports_package(css: &str, package: &str) -> bool {
 pub(crate) struct Stylesheets<'a> {
     app: &'a Path,
     overlay: &'a BTreeMap<PathBuf, String>,
-    marks: &'a crate::css::UrlMarks,
+    /// The web build's marks for the `url()`s of imported files; with none, a `url()` stays as written.
+    marks: Option<&'a crate::css::UrlMarks>,
     version: tailwind::Version,
     resolver: Resolver,
     /// The files read, in order, and the first refusal or failure.
@@ -123,11 +124,14 @@ pub(crate) struct Stylesheets<'a> {
 }
 
 impl<'a> Stylesheets<'a> {
-    /// A reader for the app, with `overlay` (canonical path → text) before the disk, for a compile as `version`.
+    /// A reader for the app, with `overlay` (canonical path → text) before the disk, for a compile as `version`. With
+    /// `marks`, each relative `url()` of a file read from disk gets a mark of the web build's CSS step
+    /// (`crate::css::rebase_urls`); without, it stays as written, as `@tailwindcss/node`'s `compile` without
+    /// `shouldRewriteUrls` (uniwind's native path) leaves it.
     pub(crate) fn new(
         app: &'a Path,
         overlay: &'a BTreeMap<PathBuf, String>,
-        marks: &'a crate::css::UrlMarks,
+        marks: Option<&'a crate::css::UrlMarks>,
         version: tailwind::Version,
     ) -> Self {
         // `@tailwindcss/node` resolves a stylesheet with the `style` condition and field, and `.css`.
@@ -167,8 +171,12 @@ impl<'a> Stylesheets<'a> {
                 let text =
                     std::fs::read_to_string(&canonical).map_err(|e| format!("cannot read {}: {e}", display(self.app, &canonical)))?;
                 crate::css::check_no_marks(&text).map_err(|reason| format!("{}: {reason}", display(self.app, &canonical)))?;
-                // The compiled entry holds this text: its relative `url()`s keep the file that they belong to.
-                crate::css::rebase_urls(&text, self.marks, &canonical)
+                // The compiled entry holds this text: for the web's CSS step its relative `url()`s keep the file that
+                // they belong to.
+                match self.marks {
+                    Some(marks) => crate::css::rebase_urls(&text, marks, &canonical),
+                    None => text,
+                }
             }
         };
         self.read.borrow_mut().push(path.clone());
@@ -273,7 +281,8 @@ fn check_scanner_environment(debug: Option<&str>, file: &str) -> Result<(), Buil
 
 /// The CSS of the Tailwind entry `entry` (a canonical file of the app) for the class names of the app's
 /// sources, before `optimize`: what `@tailwindcss/node`'s compile and `build` give, as the Tailwind version and
-/// with the scan sources of `settings`. `overlay` holds files that exist only in memory (uniwind's artifact).
+/// with the scan sources of `settings`. `overlay` holds files that exist only in memory (uniwind's artifact); a
+/// stylesheet that it does not hold is read from disk under the read rule. `marks`: see [`Stylesheets::new`].
 ///
 /// # Errors
 ///
@@ -283,7 +292,7 @@ pub(crate) fn compile_entry(
     app: &Path,
     entry: &Path,
     overlay: &BTreeMap<PathBuf, String>,
-    marks: &crate::css::UrlMarks,
+    marks: Option<&crate::css::UrlMarks>,
     settings: &TailwindSettings,
 ) -> Result<String, BuildError> {
     let file = display(app, entry);
@@ -344,7 +353,7 @@ pub(crate) fn optimize(css: &str, minify: bool) -> Result<String, String> {
 ///
 /// As [`compile_entry`]; a Lightning CSS failure is `BuildError::Tailwind` too.
 pub(crate) fn plain_css(app: &Path, entry: &Path, minify: bool, marks: &crate::css::UrlMarks) -> Result<String, BuildError> {
-    let compiled = compile_entry(app, entry, &BTreeMap::new(), marks, &TailwindSettings::web())?;
+    let compiled = compile_entry(app, entry, &BTreeMap::new(), Some(marks), &TailwindSettings::web())?;
     optimize(&compiled, minify).map_err(|reason| BuildError::Tailwind { file: display(app, entry), reason })
 }
 
@@ -398,7 +407,7 @@ mod tests {
 
     fn compiled(app: &Path, sources: ScanSources) -> Result<String, BuildError> {
         let settings = TailwindSettings { version: WEB_VERSION, sources };
-        compile_entry(app, &app.join("styles/global.css"), &BTreeMap::new(), &crate::css::UrlMarks::new()?, &settings)
+        compile_entry(app, &app.join("styles/global.css"), &BTreeMap::new(), Some(&crate::css::UrlMarks::new()?), &settings)
     }
 
     #[test]
@@ -439,7 +448,7 @@ mod tests {
         }
         let settings = TailwindSettings { version: WEB_VERSION, sources: ScanSources::EntryDirectory };
         let native =
-            compile_entry(&app, &app.join("global.css"), &BTreeMap::new(), &crate::css::UrlMarks::new().unwrap(), &settings).unwrap();
+            compile_entry(&app, &app.join("global.css"), &BTreeMap::new(), Some(&crate::css::UrlMarks::new().unwrap()), &settings).unwrap();
         // The scan ran: the app's own files are read, in every directory.
         for class in ["italic", "underline", "font-bold"] {
             assert!(native.contains(&format!(".{class}")), "{class} is missing:\n{native}");
@@ -447,6 +456,24 @@ mod tests {
         for class in ["tracking-widest", "line-through", "font-extralight"] {
             assert!(!native.contains(&format!(".{class}")), "{class} was scanned:\n{native}");
         }
+    }
+
+    #[test]
+    fn without_marks_a_url_of_an_imported_stylesheet_stays_as_written() {
+        // uniwind's native compile (`@tailwindcss/node`'s `compile` without `shouldRewriteUrls`) keeps a `url()` of an
+        // imported file as written; the web build marks it for its CSS step.
+        let (_dir, app) = app_with_entry_in_a_directory("@import './parts.css';\n.x { background: url(./top.png) }\n");
+        std::fs::write(app.join("styles/parts.css"), ".a { background: url(./a.png) }\n.b { background: url( 'b c.png' ) }\n").unwrap();
+        let settings = TailwindSettings { version: WEB_VERSION, sources: ScanSources::EntryDirectory };
+        let entry = app.join("styles/global.css");
+        let native = compile_entry(&app, &entry, &BTreeMap::new(), None, &settings).unwrap();
+        for written in ["url(./a.png)", "url( 'b c.png' )", "url(./top.png)"] {
+            assert!(native.contains(written), "{written} is not in:\n{native}");
+        }
+        assert!(!native.contains("ferrobase-url"), "{native}");
+        let marks = crate::css::UrlMarks::new().unwrap();
+        let web = compile_entry(&app, &entry, &BTreeMap::new(), Some(&marks), &settings).unwrap();
+        assert!(web.contains("ferrobase-url:") && !web.contains("url(./a.png)"), "{web}");
     }
 
     #[test]

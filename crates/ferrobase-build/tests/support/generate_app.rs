@@ -435,7 +435,8 @@ fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
 
 /// Adds `node_modules` to the app at `app`: a link to each package of the example's `node_modules` (react,
 /// react-native-web, one), a copy of uniwind (its real path must be inside the app, so that its `react` and
-/// `react-native-web` resolve from the app), and links to Tailwind and `culori` from the uniwind fixture.
+/// `react-native-web` resolve from the app) with a link to uniwind's own `node_modules` (its `@tailwindcss/node`
+/// gives the Tailwind version of the native styles), and links to Tailwind and `culori` from the uniwind fixture.
 /// Both must be installed (`pnpm install --frozen-lockfile` in `example/` and in
 /// `crates/ferrobase-build/tests/fixture-uniwind/`). The read rule of the build is not changed: the links
 /// are judged on their canonical paths, as for any app.
@@ -452,6 +453,7 @@ pub fn link_node_modules(app: &Path, repo_root: &Path) -> io::Result<()> {
     }
     let fixture: PathBuf = repo_root.join("crates/ferrobase-build/tests/fixture-uniwind/node_modules");
     copy_tree(&fixture.join("uniwind"), &modules.join("uniwind"))?;
+    std::os::unix::fs::symlink(fixture.join("uniwind/node_modules"), modules.join("uniwind/node_modules"))?;
     for name in ["tailwindcss", "culori"] {
         std::os::unix::fs::symlink(fixture.join(name), modules.join(name))?;
     }

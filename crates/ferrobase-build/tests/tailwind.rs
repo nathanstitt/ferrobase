@@ -157,6 +157,13 @@ fn fixture_with_classes(classes: &str) -> tempfile::TempDir {
     }
     copy_tree(&source.join("uniwind"), &app.join("node_modules/uniwind"));
     std::os::unix::fs::symlink(source.join("uniwind/node_modules"), app.join("node_modules/uniwind/node_modules")).unwrap();
+    // The only screen is the case's (as in tools/regenerate-uniwind-expected.mjs).
+    for entry in std::fs::read_dir(app.join("app")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.file_name().is_some_and(|name| name != "_layout.tsx") {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
     write(&app, "app/index.tsx", &format!("export const classes = '{classes}'\n"));
     dir
 }
@@ -189,7 +196,11 @@ async fn uniwinds_web_visitor_gives_the_css_of_vite_for_theme_rules_with_unusual
                     }
                 }
                 // Vite's message ends with the number's type in napi (`i64`), the build's with serde's (`u64`).
-                (Err(error), Some(vite)) if error.to_string().contains(vite.trim().trim_end_matches("i64")) => {}
+                // The error names the class of the rule and says that Vite fails on the same input.
+                (Err(error), Some(vite))
+                    if error.to_string().contains(vite.trim().trim_end_matches("i64"))
+                        && error.to_string().contains(&format!(".{}", classes.as_str().unwrap()))
+                        && error.to_string().contains("Vite with uniwind fails on the same CSS") => {}
                 (result, vite) => {
                     let build = result.map(|css| css.css.len());
                     failures.push(format!("{name}.{suffix}: the build gives {build:?}, Vite {vite:?}"));
@@ -608,12 +619,12 @@ async fn a_one_app_with_uniwind_gets_its_resolver_rule_its_themes_and_its_css() 
     let code: String = files.iter().filter(|(n, _)| n.ends_with(".js")).map(|(_, t)| t.as_str()).collect::<Vec<_>>().join("\n");
     assert!(code.contains("dataSet"), "uniwind's components are not in the bundle");
     assert!(code.contains("@layer rnw {}"), "uniwind's createOrderedCSSStyleSheet is not in the bundle");
-    // `Uniwind.__reinit(() => ({}), ['light', 'dark', 'ocean', 'forest'])`, minified.
+    // `Uniwind.__reinit(() => ({}), ['light', 'dark', 'ocean', 'sunset'])`, minified.
     let call = code.find("__reinit(()=>({}),[").map_or_else(|| panic!("no __reinit call"), |at| &code[at..(at + 80).min(code.len())]);
     let names: Vec<&str> = call.split(['[', ']']).nth(1).unwrap_or_default().split(',').map(|n| n.trim_matches(['`', '"', '\''])).collect();
-    assert_eq!(names, ["light", "dark", "ocean", "forest"], "{call}");
+    assert_eq!(names, ["light", "dark", "ocean", "sunset"], "{call}");
     let css = stylesheet(&output, &files);
-    for needle in [".ocean", ".forest", "prefers-color-scheme:dark", ".md\\:p-8", ".hover\\:bg-red-600", "border-width:1px"] {
+    for needle in [".ocean", ".sunset", "prefers-color-scheme:dark", ".md\\:p-8", ".hover\\:bg-red-600", "border-width:1px"] {
         assert!(css.contains(needle), "{needle} is not in the stylesheet");
     }
     assert!(output.warnings.is_empty(), "{:?}", output.warnings);
@@ -628,6 +639,8 @@ async fn without_uniwind_react_native_is_react_native_web() {
     let dir = one_app();
     let app = app_of(&dir);
     write(&app, "package.json", "{\"name\": \"plain\", \"type\": \"module\"}");
+    // A plain app: no screen of the fixture that imports uniwind.
+    std::fs::remove_file(app.join("app/q6.tsx")).unwrap();
     write(&app, "app/_layout.tsx", "import { Slot } from 'one'\nexport default function L() { return <Slot /> }\n");
     write(&app, "app/index.tsx", "import { View } from 'react-native'\nexport default function P() { return <View /> }\n");
     let (_, files, _out) = build(&app).await.unwrap_or_else(|e| panic!("{e}"));

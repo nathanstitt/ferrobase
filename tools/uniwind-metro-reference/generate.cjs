@@ -1,0 +1,126 @@
+// Writes the reference of uniwind's native style module (`cargo test -p ferrobase-build --test uniwind_native`): the
+// module that uniwind's own Metro transformer gives for the CSS entry of crates/ferrobase-build/tests/fixture-uniwind.
+//
+// A developer tool: it needs Node and the fixture's node_modules (`pnpm install --frozen-lockfile` in the fixture;
+// Metro, @react-native/metro-config, react-native and react are dev dependencies of the fixture for this tool only),
+// and no build or test runs it. Run it from anywhere after a change of the fixture or of the pinned uniwind, Tailwind
+// or Metro version: `node tools/uniwind-metro-reference/generate.cjs`.
+//
+// It runs a real `Metro.runBuild` of the fixture's `native.js` (the CSS entry and the Q6 screen) for iOS and for
+// Android, with `@react-native/metro-config`'s default config wrapped by uniwind's `withUniwindConfig` (the options
+// from the `uniwind` key of the fixture's package.json). The transformer is uniwind's own with one spy
+// (`capture-transformer.cjs`). It writes into crates/ferrobase-build/tests/fixture-uniwind-expected:
+//   native.<platform>.js               the module text that uniwind's transformer gives Metro for global.css
+//   native.<platform>.resolutions.txt  each request of app code or a package that uniwind's resolver sent to its
+//                                      components (`<importer> <request> -> <file>`)
+//   native.uniwind.css                 the theme artifact (`node_modules/uniwind/uniwind.css`) after the run
+//   native.versions.json               the versions of the packages that made the files, and the SHA-256 of each
+//                                      file of the fixture outside node_modules (the scan of uniwind's native path
+//                                      reads the whole directory of the CSS entry)
+// Like uniwind's Vite plugin in tools/regenerate-uniwind-expected.mjs, the transformer rewrites
+// `node_modules/uniwind/uniwind.css` in the fixture when its text differs. Its `.d.ts` file goes to a temporary
+// directory, so that no file of the fixture changes.
+const crypto = require('node:crypto')
+const fs = require('node:fs')
+const os = require('node:os')
+const path = require('node:path')
+
+const repo = path.join(__dirname, '../..')
+const fixture = path.join(repo, 'crates/ferrobase-build/tests/fixture-uniwind')
+const expected = path.join(repo, 'crates/ferrobase-build/tests/fixture-uniwind-expected')
+const from = (name) => require(require.resolve(name, { paths: [fixture] }))
+const version = (dir) => JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')).version
+
+// uniwind's transformer reads its CSS entry relative to the working directory.
+process.chdir(fixture)
+const Metro = from('metro')
+const { getDefaultConfig } = from('@react-native/metro-config')
+const { withUniwindConfig } = from('uniwind/metro')
+
+const work = fs.mkdtempSync(path.join(os.tmpdir(), 'uniwind-metro-'))
+process.env.UNIWIND_CAPTURE_DIR = work
+const { extraThemes = [] } = JSON.parse(fs.readFileSync(path.join(fixture, 'package.json'), 'utf8')).uniwind ?? {}
+const uniwindOptions = { cssEntryFile: './global.css', extraThemes, dtsFile: path.join(work, 'uniwind-types.d.ts') }
+
+async function build(platform) {
+    const base = getDefaultConfig(fixture)
+    const loaded = await Metro.loadConfig({ cwd: fixture, config: undefined }, base)
+    const config = withUniwindConfig(
+        {
+            ...loaded,
+            projectRoot: fixture,
+            watchFolders: [fixture],
+            maxWorkers: 1,
+            resolver: { ...loaded.resolver, useWatchman: false },
+        },
+        uniwindOptions
+    )
+    // uniwind's redirects: a request whose result is one of uniwind's components, from outside uniwind.
+    const resolutions = new Set()
+    const resolveRequest = config.resolver.resolveRequest
+    config.resolver.resolveRequest = (context, moduleName, p) => {
+        const result = resolveRequest(context, moduleName, p)
+        const origin = context.originModulePath
+        if (result.type === 'sourceFile' && result.filePath.includes('/uniwind/src/components/') && !origin.includes('/node_modules/uniwind/')) {
+            resolutions.add(`${path.relative(fixture, origin)} ${moduleName} -> ${path.relative(fixture, result.filePath)}`)
+        }
+        return result
+    }
+    config.transformerPath = path.join(__dirname, 'capture-transformer.cjs')
+    config.cacheStores = []
+    config.resetCache = true
+    await Metro.runBuild(config, {
+        entry: path.join(fixture, 'native.js'),
+        platform,
+        dev: false,
+        minify: false,
+        out: path.join(work, `${platform}.bundle.js`),
+    })
+    const module = path.join(work, `native.${platform}.js`)
+    if (!fs.existsSync(module)) throw new Error(`${platform}: uniwind's transformer gave no module for global.css`)
+    fs.copyFileSync(module, path.join(expected, `native.${platform}.js`))
+    fs.writeFileSync(path.join(expected, `native.${platform}.resolutions.txt`), `${[...resolutions].sort().join('\n')}\n`)
+    console.log(`${platform}: uniwind module ${fs.statSync(module).size} bytes, ${resolutions.size} redirects`)
+}
+
+// The files of the fixture outside node_modules, sorted, with their SHA-256.
+function inputs() {
+    const files = []
+    const walk = (dir) => {
+        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+            if (entry.name === 'node_modules') continue
+            const full = path.join(dir, entry.name)
+            if (entry.isDirectory()) walk(full)
+            else files.push(path.relative(fixture, full))
+        }
+    }
+    walk(fixture)
+    files.sort()
+    return Object.fromEntries(files.map((file) => [file, crypto.createHash('sha256').update(fs.readFileSync(path.join(fixture, file))).digest('hex')]))
+}
+
+async function main() {
+    const before = inputs()
+    for (const platform of ['ios', 'android']) await build(platform)
+    if (JSON.stringify(inputs()) !== JSON.stringify(before)) throw new Error('the Metro run changed a file of the fixture')
+    fs.copyFileSync(path.join(fixture, 'node_modules/uniwind/uniwind.css'), path.join(expected, 'native.uniwind.css'))
+    const uniwind = path.join(fixture, 'node_modules/uniwind')
+    const nested = (name) => path.join(uniwind, 'node_modules', name)
+    const versions = {
+        uniwind: version(uniwind),
+        'lightningcss (of uniwind)': version(nested('lightningcss')),
+        'tailwindcss (of uniwind\'s @tailwindcss/node)': JSON.parse(fs.readFileSync(path.join(nested('@tailwindcss/node'), 'package.json'), 'utf8')).dependencies.tailwindcss,
+        metro: version(path.join(fixture, 'node_modules/metro')),
+        '@react-native/metro-config': version(path.join(fixture, 'node_modules/@react-native/metro-config')),
+        'react-native': version(path.join(fixture, 'node_modules/react-native')),
+        inputs: before,
+    }
+    fs.writeFileSync(path.join(expected, 'native.versions.json'), `${JSON.stringify(versions, null, 4)}\n`)
+    fs.rmSync(work, { recursive: true, force: true })
+    console.log(`wrote ${expected}`)
+}
+
+main().catch((error) => {
+    console.error(error)
+    process.exit(1)
+})
