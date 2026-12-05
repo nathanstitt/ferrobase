@@ -556,6 +556,65 @@ describe('expand on a fake socket', () => {
             expect(Object.keys(stored(s.comments))).toEqual([testId('c1'), testId('c2'), testId('c4')].sort())
         })
 
+        it('a self link files into the root collection itself: a row that the root and a key set hold leaves with its last holder', async () => {
+            const s = setup()
+            const { query, sub } = await liveAll(s, s.notes.fetchRelations('parent'), (frame) => ({
+                t: 'snapshot',
+                sub: frame.id,
+                rows: [note(testId('n1'), null, { parent: testId('n2') }), note(testId('n2'), null)],
+                seq: 3,
+                expanded: [{ path: 'parent', collection: NOTES, rows: [note(testId('n2'), null)] }],
+            }))
+            await tick()
+            expect(keySubs(s, NOTES).map((frame) => frame.keys)).toEqual([{ field: 'id', values: [testId('n2')] }])
+            // n2 leaves the root's rows; n1 still needs it, so it stays.
+            s.socket().receive({ t: 'change', sub: sub.id, seq: 4, event: 'delete', id: testId('n2') })
+            s.socket().receive({ t: 'commit', seq: 4 })
+            expect(Object.keys(stored(s.notes))).toEqual([testId('n1'), testId('n2')].sort())
+            // n1 leaves: nothing needs n2 any more.
+            s.socket().receive({ t: 'change', sub: sub.id, seq: 5, event: 'delete', id: testId('n1') })
+            s.socket().receive({ t: 'commit', seq: 5 })
+            expect(stored(s.notes)).toEqual({})
+            await query.cleanup()
+        })
+
+        it('a cleanup of the root collection lets go of the needs of its rows: the related rows leave and the key subscription ends', async () => {
+            const s = setup()
+            await liveAll(s, s.notes.fetchRelations('author'), (frame) => ({ ...fullSnapshot(frame), expanded: fullSnapshot(frame).expanded.slice(0, 1) }))
+            await tick()
+            const authorsSub = keySubs(s, AUTHORS)[0]
+            await s.notes.cleanup()
+            await tick()
+            expect(s.authors.size).toBe(0)
+            expect(s.unsubs()).toContain(authorsSub?.id)
+        })
+
+        it('a refusal of the first sub with expand rejects the load with the server code; nothing is filed and no key subscription starts', async () => {
+            const s = setup()
+            const query = createLiveQueryCollection((q) => q.from({ note: s.notes.fetchRelations('author') }))
+            const loaded = query.preload()
+            await waitFor(() => s.subs().length === 1, 'the sub')
+            s.socket().receive({ t: 'error', code: 'forbidden', message: 'no', id: s.subs()[0]?.id })
+            await expect(loaded).rejects.toMatchObject({ code: 'forbidden' })
+            await tick()
+            expect(keySubs(s, AUTHORS)).toEqual([])
+            expect(s.notes.size + s.authors.size).toBe(0)
+        })
+
+        it('an error that ends a subscription after its snapshot goes to the root health in a microtask; the related rows stay until the demand ends', async () => {
+            const s = setup()
+            const { query, sub } = await liveAll(s, s.notes.fetchRelations('author'), (frame) => ({ ...fullSnapshot(frame), expanded: fullSnapshot(frame).expanded.slice(0, 1) }))
+            s.socket().receive({ t: 'error', code: 'too_many_rows', message: 'too many', id: sub.id })
+            expect(s.notes.health.failureReason).toBeNull()
+            await Promise.resolve()
+            expect(s.notes.health.failureReason?.cause).toMatchObject({ code: 'too_many_rows' })
+            expect(Object.keys(stored(s.authors))).toEqual([testId('a1'), testId('a2')])
+            await query.cleanup()
+            await tick()
+            expect(s.notes.health.failureReason).toBeNull()
+            expect(s.authors.size).toBe(0)
+        })
+
         it('the end of the demand lets go of every value at once: the key subscriptions end, and the related rows leave after the root rows', async () => {
             const s = setup()
             s.watch()
