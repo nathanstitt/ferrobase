@@ -29,8 +29,10 @@ pub(crate) enum Target {
 /// A [`BuildError::StalePatch`] when a file that a patch must change does not hold the patch's anchor.
 pub(crate) fn apply(target: Target, id: &str, code: &str) -> Result<Option<String>, BuildError> {
     let path = id.split_once('?').map_or(id, |(path, _)| path).replace('\\', "/");
-    if path.contains("/node_modules/react-native-maps/src/") && path.ends_with(".tsx") {
-        // One's glob is `src/*.tsx`; most of these files have no such field, so no match is no error.
+    // One's glob is `src/*.tsx`: the files directly in `src/`, not below it. Most of these files have no
+    // such field, so no match is no error.
+    let maps_file = path.rsplit_once("/node_modules/react-native-maps/src/").map(|(_, rest)| rest);
+    if maps_file.is_some_and(|name| !name.contains('/') && name.ends_with(".tsx")) {
         return Ok(maps_declare_fields(code));
     }
     match target {

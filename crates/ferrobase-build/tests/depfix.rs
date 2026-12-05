@@ -66,6 +66,15 @@ fn maps_file_with_no_field_is_unchanged() {
     assert_eq!(native("/app/src/MapMarker.tsx", "  context!: A;\n").unwrap(), None);
 }
 
+#[test]
+fn maps_file_below_src_is_unchanged() {
+    // One's glob `src/*.tsx` matches only the files directly in `src/`.
+    let code = "  context!: A;\n";
+    assert_eq!(native("/app/node_modules/react-native-maps/src/sub/MapMarker.tsx", code).unwrap(), None);
+    assert_eq!(web("/app/node_modules/react-native-maps/src/sub/MapMarker.tsx", code).unwrap(), None);
+    assert!(native("/app/node_modules/react-native-maps/src/MapMarker.tsx", code).unwrap().is_some());
+}
+
 /// A react-native-gesture-handler package directory with `package_json` as its `package.json` (none
 /// when `None`), and a `lib/module/package.json` with no name, as the real package has. Gives the
 /// directory and the ids of its `src` and `lib` files.
