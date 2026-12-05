@@ -23,15 +23,16 @@ Date: 2026-12-05. Branch `native-spike-2`. Fixture: the One 2.24.0 app of the fi
 - **2026-12-05: development transport.** In development the app talks to the update server on the LAN over plain HTTP (as Expo does with Metro). Dev TLS with a private CA is an opt-in. Production is always public HTTPS. Accepted cost: in development nothing protects the manifest on a hostile network; the asset hashes protect only each asset against its manifest.
 - The decisions of the first spike stay (one Hermes compiler for each Ferrobase version, no plain JS fallback in production, Maestro, uniwind, the Rust `tailwind` crate).
 
-### For the owner to make
-1. **A per-platform fingerprint.** Today one fingerprint covers both platforms, so an Android-only file (the network config) changes the iOS fingerprint. Recommendation: one fingerprint for each platform (Q5, Q7).
-2. **Android network config by build type.** Debug build type: clear text allowed (Android cannot limit it to an address range). Release build type: clear text off. So the Android development binary is not the store binary (Q7). The spike did not build this as a Gradle build-type overlay **[emulator only]**.
-3. **Where the development binary comes from.** Android needs a development binary (above); iOS needs the local network permission text. Decide whether Ferrobase ships a "dev client" binary or each app builds its own.
-4. **Launcher patches.** Carry the patches of One's launchers (run-time URL, server bundle wins, the `stage()` hash fix), or wait for upstream options. Each patch change is a native change: new fingerprint, new store binaries (Q4, Q5).
-5. **The refusal path.** Keep the JS pre-request at each start (one extra manifest request), or ask One for a `check()` that returns the status and the body (Q5).
-6. **View-config codegen crate.** Use `swc_react_native_codegen` (one maintainer) with a Babel snapshot test. The fallback is a port of about 600 to 900 lines (Q1).
-7. **Gesture-handler in the native e2e fixture**, so that its patch is proved on a device (Q2).
-8. **The bundle id of the embedded bundle.** Today it is a random UUID, so a server cannot name the store bundle. Decide whether the embedded manifest gets the bundle id (Q4).
+- **2026-12-05: fingerprint.** One fingerprint for each platform. Before, one fingerprint covered both platforms, so an Android-only file (the network config) changed the iOS fingerprint (Q5, Q7).
+- **2026-12-05: where the development binary comes from.** Each app builds its own binary. Ferrobase does not ship a "dev client" binary.
+- **2026-12-05: launcher patches.** Ferrobase ships patches of One's launchers (run-time URL, server bundle wins, the `stage()` hash fix). A later decision can replace the patches with a fork or an own build. Each patch change is a native change: new fingerprint, new store binaries (Q4, Q5).
+- **2026-12-05: the refusal path.** Ferrobase patches One's native `check()` so that it returns the status and the body. Then the JS pre-request at each start is not necessary. The spike did not build this patch; it built the JS pre-request only. The patch must be in the first store binary (Q5).
+- **2026-12-05: view-config codegen crate.** Use `swc_react_native_codegen` (one maintainer) with a Babel snapshot test. The fallback is a port of about 600 to 900 lines (Q1).
+- **2026-12-05: gesture-handler** goes into the native e2e fixture, so that its patch is proved on a device (Q2).
+- **2026-12-05: the bundle id of the embedded bundle.** The build writes the calculated bundle id into the embedded manifest, so that a server can name the store bundle. Before, the id was a random UUID (Q4).
+
+### Open
+1. **Android network config by build type.** Waits for the run on a real Android phone. Proposal: the debug build type allows clear text (Android cannot limit it to an address range); the release build type has clear text off. So the Android development binary is not the store binary (Q7). The spike did not build this as a Gradle build-type overlay **[emulator only]**.
 
 ## Changes to the design's section 8 (text for the owner to apply)
 
@@ -45,7 +46,7 @@ In "### OTA":
 - In "**Runtime version:**", add: "The fingerprint is computed for each platform. It covers the native modules and their native files, the app's native config (also files that One's config cannot express, such as Android's network security config) and the bytecode version."
 - In "**Bundle id:**", replace "the comparison is not built yet" with "the patched launcher compares it (spike Q4). The id must not depend on the build directory or the machine. The same id on Linux is not proved."
 - In "**Update selection:**", replace "it is not built yet" with "the spike built it as a patch of One's two launchers, about 35 lines each [simulator and emulator]; it also passed on a real iPhone (Q7)."
-- Add: "**Refusal:** a server with no bundle for (bytecode version, fingerprint) answers 426. The app reads the status with a JS request before One's check and shows 'Update the app'. It downloads nothing and keeps its bundle."
+- Add: "**Refusal:** a server with no bundle for (bytecode version, fingerprint) answers 426. A patch of One's native `check()` gives the status and the body to JS, and the app shows 'Update the app'. It downloads nothing and keeps its bundle. (The spike read the status with a JS request before One's check; the `check()` patch is not built.)"
 - Add: "A failed check looks like 'no server' to JS. The client logs the error code and tries again at the next start. iOS stops a request after 30 s, Android after 120 s, so the manifest answer must be fast (static, cached)." (Q3)
 - Add: "An update bundle is built by Ferrobase, not by One. It gets the same transforms as the bundle in the binary (view-config codegen, the in-memory patches). The native e2e flows run on an update bundle before it is published." (Q1, Q2)
 
@@ -89,7 +90,7 @@ Rough. One task is one plan task of about half a day to two days.
 2. Build a bundle on the first request and cache it; the bundle id from the build inputs (Q4).
 3. Carry the launcher patches (run-time URL, server wins, `stage()` fix), and send the fixes upstream (Q4).
 4. The bundle id in the embedded manifest (Q4).
-5. Client: the refusal pre-request and the "Update the app" screen (Q5).
+5. The `check()` patch (status and body to JS) and the "Update the app" screen (Q5).
 6. Client: error codes, logging, and a new try at the next start (Q3).
 7. Channels in the URL path.
 8. Keep the last N updates for rollback.
