@@ -55,7 +55,7 @@
 | 7 | `client/src/key-ledger.ts`, `client/src/version.ts`, `client/tests/key-ledger.test.ts`, `client/tests/version.test.ts` | `client/src/subset-rows.ts`, `client/tests/subset-rows.test.ts` |
 | 8 | `client/tests/keys.test.ts`, `client/tests/frame-gate.ts` | `client/src/protocol.ts`, `connection.ts`; `client/tests/protocol.test.ts`, `connection.test.ts`, `reconnect.test.ts`, `server.ts` |
 | 9 | `client/src/filing.ts`, `client/tests/filing.test.ts` | `client/src/collection.ts`, `expand.ts`, `registry.ts`, `registered.ts`, `index.ts`; `client/tests/expand.test.ts`; deletes `client/src/cover.ts`, `client/tests/expand-cover.test.ts` |
-| 10 | `client/tests/keys-property.test.ts`, `client/tests/relations.test.ts` | `client/tests/server.ts`; `crates/ferrobase/src` (test settings of the binary, if Task 2 finds none) |
+| 10 | `client/tests/keys-property.test.ts`, `client/tests/relations.test.ts` | `client/tests/frame-gate.ts` |
 | 11 | — | `example/`, `e2e/expand.spec.ts`, `README.md`, the three specs |
 
 ## Pre-flight: tasks that share a file or an interface
@@ -216,6 +216,8 @@ Connection.subscribeKeys(collection: string, query: KeyQuery, values: string[], 
 ### Task 9: Filings, loads and the five-step apply
 
 - [ ] `filing.ts`: for a row and the paths of its subset, the values that it needs (spec 11.3: forward `row[f]` when not null; back `row.id`), and the key set that owns each: (target address, field, the rest of the paths). One key set for each such triple and connection, held in the registry in place of the node mirrors.
+- [ ] Shapes (ruling after Task 2): a bare `in(f, values)` always goes to the key set. `and(w, in(f, values))` (rc.1.6 puts the `in` last) goes to the key set only above `MAX_IN_VALUES` (100) values; TanStack DB applies `w` on the client. At or below 100 it is a plain `sub`, as today. One key is `in(f, [v])`, never `eq`.
+- [ ] A new sync run (ruling after Task 2, item 11): `reload()` and a restarted sync call no `unloadSubset`, and today the new snapshot writes a kept row as an insert and fails with `DuplicateKeySyncError`. The write of a row that the store holds is an update, by the store's content, after the version rule. Test: `reload()` of a collection with rows and with filed relations gives no error, no ghost row and the newest version.
 - [ ] `loadSubset` (spec 11.2): a load whose `where` is one of the shapes that Task 2 pinned, with a field that `key_field` would allow (the client reads this from `CompiledCollection`), goes to the key set with no limit of 100. It resolves when all its values are live, at once when they are. It rejects only for `invalid_keys`, `too_many_rows`, `forbidden`; an aborted load resolves with no rows. Every other `where` is a plain `sub`. `MAX_IN_VALUES` stays only for a plain `sub`.
 - [ ] The five steps of spec 11.4 in one function with no `await`, used for `snapshot`, `delta`, `change` and `keyed`: count first (and record prefetched values with the frame's `seq`); the rows of `expanded` under their holders; the frame's own rows; the `keys` frames (a prefetched value with `since`); the releases. A throw undoes the earlier steps (`KeyLedger.journal`, `SubsetRows.change`).
 - [ ] A link change adds the new value before it releases the old one. A row that moves inside a set moves its holder in the same step. A row that leaves ends its filings. A key subscription with paths files its own rows the same way.
@@ -226,9 +228,10 @@ Connection.subscribeKeys(collection: string, query: KeyQuery, values: string[], 
 
 ### Task 10: The client proofs
 
-- [ ] `Limits::prefetch` and the feed permits reach the binary for a test in the way that Task 2 recorded (a test setting; never a public option of the app).
+- [ ] The switches (ruling after Task 2: the binary has no test setting, and gets none): the frame gate of Task 8 removes `expanded` from every frame ("prefetch off") or from `change` frames only ("no feed permit"). The server side of both switches is proved in Task 6.
 - [ ] `keys-property.test.ts`: the real client against the real server. Random commits (through a second connection), link changes, mounts and unmounts of queries with joins, includes and `fetchRelations`, disconnects. After each step, when the client is settled (an event: the `commit` of the last write and no pending load): the stores hold exactly the rows that a fresh read of each query and its relations gives. Three runs: normal, prefetch off, no feed permit. Seeds are printed; a failure is fixed at its cause.
 - [ ] `relations.test.ts` (spec section 16, real server): the two queries of the 2b spec's section 7.6; a join over 300 keys; a link change; a reconnect that sends `since` for every subscription and gets no snapshot (asserted on the frames); a membership added while mounted, in both mount orders (lesson 10); a mutation handler that waits for acceptance and not for visibility (lesson 8).
+- [ ] An optimistic insert of a related row (Task 2, item 12): with the parent's value live, the row never leaves the live query's result between the settle and the `change` (a subscriber records every result). With the value not live yet, it can leave for one round trip: a known limit for spec section 20.
 - [ ] The client suite runs one time more with the React Native polyfills (lesson 14): add the script and the CI step if they do not exist.
 
 ### Task 11: The example, the browser test and the documents
