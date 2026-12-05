@@ -1,6 +1,7 @@
 //! The limits of the sync server: the size of a frame, the number of connections, the rate of messages,
-//! and the time of a silent connection (spec section 10), and the settings that a hub takes
-//! ([`HubConfig`]), with the origins that may open a socket.
+//! and the time of a silent connection (spec 2a, section 10); the bounds of the prefetch and of key
+//! subscriptions (spec 2b, sections 9.5, 10.3 and 14); and the settings that a hub takes ([`HubConfig`]),
+//! with the origins that may open a socket.
 use std::time::Duration;
 
 /// The largest text frame that a client can send: 1 MiB. The WebSocket layer checks it before it reads

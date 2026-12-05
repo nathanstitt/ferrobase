@@ -1,20 +1,24 @@
 //! The WebSocket server: one task for each connection, a hub that fans each commit out to them.
 //!
 //! A connection task handles one thing at a time, in arrival order: a client message or a commit
-//! from its channel. While a `sub` or an `agg` waits for its permit and its query (one pending slot), the task keeps reading: it
-//! answers a `ping` at once, and queues the other client frames and the commits. After the answer it
-//! handles the queued commits one at a time (the sequence number of the answer drops what it has
-//! already read), then the queued frames.
+//! from its channel. While a `sub`, an `agg` or the `add` of a `keys` waits for its permit and its query (one
+//! pending slot), the task keeps reading: it answers a `ping` at once, and queues the other client frames and
+//! the commits. After the answer it handles the queued commits one at a time (the sequence number of the
+//! answer drops what it has already read), then the queued frames. A commit that waits for a permit of the
+//! change feed (`CommitWait`) makes the task busy in the same way.
 //!
 //! A subscription to a dependent collection (a read rule with `exists`) is not decided in memory: after
 //! a commit that can change it, the connection task queries its rows again and sends the difference from
-//! what it sent before. The query can read a state after the commit that it handles; the subscription's
+//! what it sent before. The queries of one commit run one after the other on one permit of the change feed.
+//! The query can read a state after the commit that it handles; the subscription's
 //! `synced_seq` then skips the commits that the query has read already (see `Subscription::synced_seq`).
 //!
 //! A subscription with `expand` keeps no related rows (spec 2b, section 10): its answers (`snapshot`,
 //! `delta`, `keyed`) read them with their rows, and after a commit its `insert` frames, and its `update`
-//! frames that changed a forward link field, get them from one read (`Connection::prefetch`). That read
-//! takes a free permit of the feed queries or none: with no free permit the frames go out without them.
+//! frames that changed a forward link field, get them from the reads of the prefetch (`prefetch`, spec 2b
+//! section 10.3): one read for each set of changed link fields and one for the inserts, in frame order, with
+//! one byte budget for the reads and one for the frames of the commit. The prefetch takes a free permit of the
+//! feed queries or none: with no free permit the frames go out without `expanded`.
 //!
 //! A key subscription (a `sub` with `keys`) is a subscription whose filter is "the key field is one of the
 //! values of its set" (module `keys`). It follows each commit as any subscription does, with one lookup in its
@@ -158,8 +162,9 @@ pub const MAX_CONNECTION_ROWS: usize = 100_000;
 /// over all connections of a hub. They take a permit before their blocking task; writes, `hello`, the
 /// snapshot of a `sub` or an `agg` and the re-runs of live aggregates do not (a re-run takes one of
 /// `AGGREGATE_QUERY_PERMITS`), so a flood of other queries cannot make a feed query wait, and a flood of feed
-/// queries cannot make the others wait for a thread. A connection waits for its feed query in its commit's
-/// step: it reads no frame meanwhile, so these permits must never wait behind a long scan.
+/// queries cannot make the others wait for a thread. A commit that waits for a permit keeps its connection
+/// reading (`CommitWait`); its later commits and the client's frames wait behind it, so these permits must
+/// never wait behind a long scan.
 /// Four is the number of readers that the database opens at start: SQLite runs that many WAL reads side
 /// by side, and the threads that are left serve the writes and the other connections. A connection that
 /// waits for a permit is slower; its commits wait in its channel, which `COMMIT_BUFFER` bounds.
@@ -805,7 +810,7 @@ struct Subscription {
     /// the later state for the changed ids alone (see `follow`).
     synced_seq: u64,
     /// The plan of a `sub` with `expand`, when `Limits::prefetch` is on: the `change` frames of a commit
-    /// get their `expanded` from it (`Connection::prefetch`), and so does each `keyed`.
+    /// get their `expanded` from it (`prefetch`), and so does each `keyed`.
     plan: Option<ExpandPlan>,
     /// The set of a key subscription (whose `filter` and `window` are none).
     keys: Option<KeySet>,
