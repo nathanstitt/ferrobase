@@ -800,7 +800,10 @@ async fn start_with_options(
 ) -> TestServer {
     let dir = tempfile::tempdir().unwrap();
     let tombstone_retention = tombstone_retention.unwrap_or(ferrobase_data::DEFAULT_TOMBSTONE_RETENTION);
-    let options = Options { hooks, on_commit: hub.on_commit(), write_key_retention, tombstone_retention, clock: clock.clone() };
+    // The commits do not wait for the disk: a test that races its writer against the change feed (dependent_stress.rs)
+    // needs the commit rate of the code, not of the machine's disk (an ARM runner's disk gave it about 1 in 20 of it).
+    let options =
+        Options { hooks, on_commit: hub.on_commit(), write_key_retention, tombstone_retention, clock: clock.clone(), wait_for_disk: false };
     let schema = test_schema(schema_json);
     let mut statements = Vec::new();
     for name in schema.collections.keys() {
@@ -902,6 +905,7 @@ impl TestServer {
             on_commit: hub.on_commit(),
             tombstone_retention: reopen.tombstone_retention,
             clock: reopen.clock.clone(),
+            wait_for_disk: false,
             ..Options::default()
         };
         let database = Arc::new(Database::open(&data, test_schema(&reopen.schema_json), options).unwrap());
