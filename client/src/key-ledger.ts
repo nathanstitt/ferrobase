@@ -25,7 +25,7 @@ function checkValue(value: string) {
 /**
  * The ledger of one key set (spec section 11.2): for each value, how many things need it, and whether the server
  * has it and has answered it. It is synchronous: every method gives its result from the counts at the moment it
- * runs. It sends nothing itself: the caller writes the frames that `flush` and `clear` ask for.
+ * runs. It sends nothing itself: the caller writes the frames that `flush` asks for.
  */
 export class KeyLedger {
     private readonly entries = new Map<string, Entry>()
@@ -165,29 +165,17 @@ export class KeyLedger {
         return [...this.entries].filter(([, entry]) => entry.server).map(([value]) => value)
     }
 
+    /** For the tests: the values that something needs, and how many entries the ledger holds (0 when it is empty). */
+    probe(): { counted: Map<string, number>; entries: number } {
+        const counted = new Map([...this.entries].filter(([, entry]) => entry.count > 0).map(([value, entry]) => [value, entry.count]))
+        return { counted, entries: this.entries.size + this.seqs.size }
+    }
+
     /** A `ready` that is not resumed: the prefetched numbers are of another session, and go. */
     forgetPrefetched(): void {
         for (const value of [...this.seqs.keys()]) {
             this.putSeq(value, undefined)
         }
-    }
-
-    /**
-     * The sync's cleanup: every count goes to 0 and the prefetched numbers go. The change removes each value that
-     * the server has; after it, the ledger is empty.
-     */
-    clear(): KeyChange {
-        const remove: string[] = []
-        for (const [value, entry] of [...this.entries]) {
-            if (entry.server) {
-                remove.push(value)
-            }
-            this.put(value, undefined)
-        }
-        for (const value of [...this.seqs.keys()]) {
-            this.putSeq(value, undefined)
-        }
-        return { add: [], remove }
     }
 
     // Puts the entry; an entry that nothing needs and that the server does not have goes.

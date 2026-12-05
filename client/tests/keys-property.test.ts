@@ -68,9 +68,11 @@ import { isDeepStrictEqual } from 'node:util'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { connect, createFerrobaseCollection, type Expr, type Row, type WriteOp } from '../src/index.ts'
 import { sendStateOf } from '../src/connection.ts'
+import { writtenSizeOf } from '../src/collection.ts'
+import { registryOf } from '../src/registry.ts'
 import schema from './fixtures/keyprop/schema.ts'
 import { FrameGate } from './frame-gate.ts'
-import { nameOf, testId } from './helpers.ts'
+import { keyLoadOf, nameOf, testId } from './helpers.ts'
 import { startServer, type TestServer } from './server.ts'
 
 const PEOPLE = 'keyprop/people'
@@ -181,24 +183,6 @@ function strip(mode: Mode, frame: Record<string, unknown>): Record<string, unkno
         return rest
     }
     return frame
-}
-
-/** The field and values of a key load: a `where` that is `in(field, values)` or ends in it (an `and`). */
-function keyLoadOf(where: unknown): { field: string; values: readonly unknown[] } | null {
-    if (typeof where !== 'object' || where === null || !('type' in where) || where.type !== 'func' || !('name' in where) || !('args' in where) || !Array.isArray(where.args)) {
-        return null
-    }
-    if (where.name === 'and') {
-        return keyLoadOf(where.args.at(-1))
-    }
-    const [ref, list] = where.args as unknown[]
-    if (where.name !== 'in' || typeof ref !== 'object' || ref === null || !('path' in ref) || !Array.isArray(ref.path)) {
-        return null
-    }
-    if (typeof list !== 'object' || list === null || !('value' in list) || !Array.isArray(list.value)) {
-        return null
-    }
-    return { field: String(ref.path.at(-1)), values: list.value }
 }
 
 /** One random history and its checks. */
@@ -670,6 +654,11 @@ describe('key subscriptions: the property against the real server', () => {
                 return
             }
             coverage.checks += 1
+            // The records of each key set that hold the same fact agree.
+            const problems = registryOf(alice).filing.consistencyProblems()
+            if (problems.length > 0) {
+                fail(`${label}: the records of the filing disagree:\n  ${problems.join('\n  ')}`)
+            }
             const rows = await truth()
             const P = rows[PEOPLE] as Map<string, Row>
             const B = rows[BOARDS] as Map<string, Row>
@@ -1130,6 +1119,11 @@ describe('key subscriptions: the property against the real server', () => {
             if (open.length > 0) lines.push(`subscriptions with no unsub: ${open.join(', ')}`)
             if (kept.length > 0) lines.push(`key values never removed: ${kept.join('; ')}`)
             if (gate.waiting() > 0) lines.push(`${gate.waiting()} waits on held frames are still registered in the gate`)
+            // No internal record of the client holds anything.
+            const { queued: _queued, timers: _timers, ...sendState } = sendStateOf(alice)
+            const records = { ...registryOf(alice).filing.leftovers(), ...sendState, written: writtenSizeOf(people) + writtenSizeOf(boards) + writtenSizeOf(cards) }
+            const full = Object.entries(records).filter(([, size]) => size > 0)
+            if (full.length > 0) lines.push(`internal records that are not empty: ${full.map(([name, size]) => `${name} ${size}`).join(', ')}`)
             for (const ready of gate.delivered.filter((held) => held.frame.t === 'ready' && held.frame.resumed === false)) {
                 const after = gate.sent.filter((held) => held.socket === ready.socket && (held.frame.t === 'sub' || held.frame.t === 'keys') && typeof held.frame.since === 'number')
                 const low = after.filter((held) => Number(held.frame.since) < Number(ready.frame.seq))

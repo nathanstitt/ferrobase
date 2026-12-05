@@ -32,3 +32,21 @@ export function nameOf(id: string): string {
 export function note(name: string, owner: string, extra: Partial<Row> = {}): Row {
     return { id: testId(name), title: `Note ${name}`, private: false, owner: testId(owner), ...extra }
 }
+
+/** The field and values of a key load: a `where` that is `in(field, values)` or ends in it (an `and`). */
+export function keyLoadOf(where: unknown): { field: string; values: readonly unknown[] } | null {
+    if (typeof where !== 'object' || where === null || !('type' in where) || where.type !== 'func' || !('name' in where) || !('args' in where) || !Array.isArray(where.args)) {
+        return null
+    }
+    if (where.name === 'and') {
+        return keyLoadOf(where.args.at(-1))
+    }
+    const [ref, list] = where.args as unknown[]
+    if (where.name !== 'in' || typeof ref !== 'object' || ref === null || !('path' in ref) || !Array.isArray(ref.path)) {
+        return null
+    }
+    if (typeof list !== 'object' || list === null || !('value' in list) || !Array.isArray(list.value)) {
+        return null
+    }
+    return { field: String(ref.path.at(-1)), values: list.value }
+}

@@ -23,6 +23,7 @@ import {
     type KeyUnanswered,
     MAX_KEY_SET_BYTES,
     MAX_KEY_VALUES,
+    shareKeyProbe,
 } from './key-subscriptions.ts'
 import { type Condition, toWire } from './wire.ts'
 
@@ -363,9 +364,14 @@ export interface SendState {
     queued: number
     /** The armed timers that send a frame later: the send queue's, the waits after `rate_limited`, the reconnect. */
     timers: number
+    /** The handler calls that wait for the end of a call of the caller (see `entered`). */
+    deferred: number
+    /** The parts of the key subscriptions that the connection holds. */
+    keyParts: number
 }
 
 const sendStates = new WeakMap<Connection, () => SendState>()
+
 
 /**
  * The send state of a connection that `connect` made (for the tests: a client is settled only when nothing waits to be
@@ -1590,7 +1596,9 @@ export function connect(options: ConnectOptions): Connection {
                 return { change: () => {}, end }
             }
             const made = keys.subscribe(collection, query, handlers)
-            return { change: entered(made.change), end: entered(made.end) }
+            const wrapper = { change: entered(made.change), end: entered(made.end) }
+            shareKeyProbe(wrapper, made)
+            return wrapper
         }),
 
         aggregate: entered((collection, query, handlers) => {
@@ -1723,6 +1731,8 @@ export function connect(options: ConnectOptions): Connection {
     sendStates.set(made, () => ({
         queued: outbox.length,
         timers: (outboxTimer === null ? 0 : 1) + retryTimers.size + (reconnectTimer === null ? 0 : 1),
+        deferred: deferred.length,
+        keyParts: keys.parts().length,
     }))
     return made
 }

@@ -65,6 +65,11 @@ export class Recovery {
         return this.current
     }
 
+    /** For the tests: how many owners the recovery waits for. */
+    get waitingCount(): number {
+        return this.waiting.size
+    }
+
     /** A recovery runs (it asks, or it finishes). */
     get recovering(): boolean {
         return this.current === 'asking' || this.current === 'finishing'

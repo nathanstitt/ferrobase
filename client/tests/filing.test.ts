@@ -23,8 +23,13 @@
 // exactly the rows that the mounted query reaches through its paths, each at its newest version. One documented
 // exception: the lazy loads of the join. TanStack DB asks for them with the keys of the parent rows that it saw, and
 // keeps a load of old keys until it asks for a new one (spec section 21), so the authors of the join's open loads are
-// needed too. The test records those loads where TanStack DB gives them to the client (`filing.load` and the release
-// of each load): this is the demand that the client gets, not a state that the client computes.
+// needed too. The test records those loads at TanStack DB's boundary (`_sync.loadSubset` without its
+// `_sync.unloadSubset`, in the current sync run of the authors): this is the demand that the client gets, not a state
+// that the client computes.
+//
+// At each idle point the records of each key set that hold the same fact agree (`Filing.consistencyProblems`). After the
+// end of the query every internal record of the client is empty: the key sets, their ledgers and maps, the recovery's
+// owners, the connection's deferred calls and key parts, and the written rows of the version rule.
 
 import { createLiveQueryCollection, eq } from '@tanstack/db'
 import { isDeepStrictEqual } from 'node:util'
@@ -33,8 +38,10 @@ import { type Connection, connect, createFerrobaseCollection, RATE_RETRY_MS, REC
 import type { KeySet } from '../src/filing.ts'
 import { type FakeSocket, fakeSockets, ready } from './fake-socket.ts'
 import schema from './fixtures/expand/schema.ts'
-import { testId } from './helpers.ts'
+import { keyLoadOf, testId } from './helpers.ts'
 import { registryOf } from '../src/registry.ts'
+import { sendStateOf } from '../src/connection.ts'
+import { writtenSizeOf } from '../src/collection.ts'
 
 const NOTES = 'expand/notes'
 const AUTHORS = 'expand/authors'
@@ -148,6 +155,7 @@ class FakeServer {
         syncedSkips: 0,
         keyedSkips: 0,
         rowRefusals: 0,
+        joinLoads: 0,
     }
     // The frames that the connection made and that are not on the socket yet, in groups (one answer, or one commit).
     // `read`: the newest state that the frames of the group read.
@@ -675,19 +683,32 @@ describe('filings against a seeded fake server', () => {
             sets.add(set)
             return set
         }
-        const load = filing.load.bind(filing)
-        const openLoads = new Set<readonly string[]>()
-        filing.load = (spec, values, signal) => {
-            const made = load(spec, values, signal)
-            openLoads.add(values)
-            return {
-                ready: made.ready,
-                release: () => {
-                    openLoads.delete(values)
-                    made.release()
-                },
+        // The open key loads of the join, recorded at TanStack DB's boundary (as in tests/keys-property.test.ts): what
+        // core asked the authors to load (`_sync.loadSubset`) and has not unloaded (`_sync.unloadSubset`) in the
+        // current sync run. The client under test does not write this record.
+        const openLoads = new Map<object, { values: readonly unknown[]; generation: number }>()
+        const authorsSync = authors._sync
+        const loadSubset = authorsSync.loadSubset.bind(authorsSync)
+        const unloadSubset = authorsSync.unloadSubset.bind(authorsSync)
+        authorsSync.loadSubset = (options) => {
+            const key = keyLoadOf(options.where)
+            if (key !== null) {
+                server.seen.joinLoads += 1
+                openLoads.set(options, { values: key.values, generation: authorsSync.getSyncRunGeneration() })
             }
+            return loadSubset(options)
         }
+        authorsSync.unloadSubset = (options) => {
+            openLoads.delete(options)
+            unloadSubset(options)
+        }
+        const joinKeys = () =>
+            new Set(
+                [...openLoads.values()]
+                    .filter((open) => open.generation === authorsSync.getSyncRunGeneration())
+                    .flatMap((open) => open.values)
+                    .filter((value): value is string => typeof value === 'string')
+            )
         // The expansion of the notes, and a join of the notes with their authors (its loads go to the authors' key set).
         const query = createLiveQueryCollection((q) =>
             q
@@ -732,6 +753,7 @@ describe('filings against a seeded fake server', () => {
             await settle()
             server.collect()
             invariant()
+            expect(filing.consistencyProblems(), `seed ${seed}`).toEqual([])
         }
         const drain = async () => {
             for (;;) {
@@ -808,13 +830,21 @@ describe('filings against a seeded fake server', () => {
             authors: plain(authors),
             shown: query.toArray.map((row) => [row.id, row.author === null ? null : (row.name ?? 'no author')]).sort(),
         }
-        const expected = server.truth(new Set([...openLoads].flat()))
+        const expected = server.truth(joinKeys())
         await query.cleanup()
         await drain()
-        // The end of the query lets go of everything: no row and no server subscription stays.
-        const after = { notes: notes.size, comments: comments.size, authors: authors.size, subs: server.subs.size }
+        // The end of the query lets go of everything: no row and no server subscription stays, and no internal record
+        // of the client holds anything.
+        const { queued: _queued, timers: _timers, ...sendState } = sendStateOf(connection)
+        const records = {
+            ...filing.leftovers(),
+            ...sendState,
+            written: writtenSizeOf(notes) + writtenSizeOf(comments) + writtenSizeOf(authors),
+        }
+        const after = { notes: notes.size, comments: comments.size, authors: authors.size, subs: server.subs.size, records }
         const errors = protocolErrors.filter((code) => code !== 'handler_failed')
-        return { expected: { ...expected, after: { notes: 0, comments: 0, authors: 0, subs: 0 }, errors: [] }, actual: { ...actual, after, errors }, seen: server.seen }
+        const emptyRecords = { sets: 0, total: 0, loads: 0, valueOf: 0, rowsOf: 0, waiters: 0, skipped: 0, refused: 0, filedAt: 0, ledger: 0, waiting: 0, deferred: 0, keyParts: 0, written: 0 }
+        return { expected: { ...expected, after: { notes: 0, comments: 0, authors: 0, subs: 0, records: emptyRecords }, errors: [] }, actual: { ...actual, after, errors }, seen: server.seen }
     }
 
     it('the stores hold exactly the rows that the mounted query reaches, at their newest versions', async () => {

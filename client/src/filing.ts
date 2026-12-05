@@ -26,7 +26,7 @@
 // `handler_failed` (its collection shows the error; `reload()` can cure it), and the others recover.
 
 import type { Connection, KeySubscription } from './connection.ts'
-import { TRANSIENT_KEY_CODES } from './key-subscriptions.ts'
+import { keyValuesLive, TRANSIENT_KEY_CODES } from './key-subscriptions.ts'
 import { expandNodes, type PlanNode, restPaths } from './expand.ts'
 import { KeyLedger } from './key-ledger.ts'
 import { type ExpandedNode, FerrobaseError, type Row } from './protocol.ts'
@@ -51,6 +51,8 @@ export interface FilingTarget {
     hold(): () => void
     /** Adds (`failing`) or removes an error of the collection's health. */
     report(error: FerrobaseError, failing: boolean): void
+    /** For the tests: the holder table of the collection's running sync, or undefined. */
+    rows(): SubsetRows | undefined
 }
 
 export type { RecoveryState } from './recovery.ts'
@@ -287,6 +289,85 @@ export class Filing {
         return this.recovery.state
     }
 
+    /**
+     * For the tests, at a point where no pass runs (not exported from the package): the disagreements between the
+     * records of each key set that hold the same fact. An empty list when they all agree.
+     * - `counted` and `total` against the counts of the ledger;
+     * - `valueOf` against `rowsOf`, and both against the `k:` holders of the target's holder table;
+     * - the live values of the ledger against the live values of the key subscription.
+     */
+    consistencyProblems(): string[] {
+        const problems: string[] = []
+        for (const set of this.sets.values()) {
+            if (set.disposed) {
+                problems.push(`${set.key}: a disposed set is still in the filing`)
+                continue
+            }
+            const { counted } = set.ledger.probe()
+            const total = [...counted.values()].reduce((sum, count) => sum + count, 0)
+            if (total !== set.total) {
+                problems.push(`${set.key}: total ${set.total}, ledger ${total}`)
+            }
+            const countedNow = [...set.counted].sort().join(',')
+            const ledgerCounted = [...counted.keys()].sort().join(',')
+            if (countedNow !== ledgerCounted) {
+                problems.push(`${set.key}: counted [${countedNow}], ledger [${ledgerCounted}]`)
+            }
+            for (const [id, value] of set.valueOf) {
+                if (set.rowsOf.get(value)?.has(id) !== true) {
+                    problems.push(`${set.key}: row ${id} has value ${value}, rowsOf does not hold it`)
+                }
+            }
+            for (const [value, ids] of set.rowsOf) {
+                for (const id of ids) {
+                    if (set.valueOf.get(id) !== value) {
+                        problems.push(`${set.key}: rowsOf ${value} holds ${id}, whose value is ${set.valueOf.get(id)}`)
+                    }
+                }
+            }
+            const table = this.targetOf(set.spec.address)?.rows()
+            if (table !== undefined) {
+                const prefix = `k:${set.key}:`
+                const holders = new Set([...table.holders().filter((name) => name.startsWith(prefix)), ...[...set.rowsOf.keys()].map((value) => set.holder(value))])
+                for (const holder of holders) {
+                    const held = table.heldBy(holder).sort().join(',')
+                    const filed = [...(set.rowsOf.get(holder.slice(prefix.length)) ?? [])].sort().join(',')
+                    if (held !== filed) {
+                        problems.push(`${set.key}: holder ${holder} holds [${held}], rowsOf [${filed}]`)
+                    }
+                }
+            }
+            if (set.failure === null) {
+                const live = set.sub === null ? new Map<string, boolean>() : (keyValuesLive(set.sub) ?? new Map<string, boolean>())
+                for (const value of new Set([...counted.keys(), ...live.keys()])) {
+                    const ledgerLive = set.ledger.isLive(value)
+                    if (ledgerLive !== (live.get(value) === true)) {
+                        problems.push(`${set.key}: value ${value} is ${ledgerLive ? '' : 'not '}live in the ledger, ${live.get(value) === true ? '' : 'not '}live in the key subscription`)
+                    }
+                }
+            }
+        }
+        return problems
+    }
+
+    /** For the tests (not exported from the package): the sizes of the records that hold nothing once nothing is mounted. */
+    leftovers(): Record<string, number> {
+        const sum = (size: (set: KeySet) => number) => [...this.sets.values()].reduce((total, set) => total + size(set), 0)
+        return {
+            sets: this.sets.size,
+            total: sum((set) => set.total),
+            loads: sum((set) => set.loads.size),
+            valueOf: sum((set) => set.valueOf.size),
+            rowsOf: sum((set) => set.rowsOf.size),
+            waiters: sum((set) => set.waiters.size),
+            skipped: sum((set) => set.skipped.size),
+            refused: sum((set) => set.refused.size),
+            filedAt: sum((set) => set.filedAt.size),
+            ledger: sum((set) => set.ledger.probe().entries),
+            waiting: this.recovery.waitingCount,
+        }
+    }
+
     /** The ghost sweeps wait: a recovery runs, or the end of the last one failed (degraded). */
     get holdsSweeps(): boolean {
         return this.recovery.holdsSweeps
@@ -406,6 +487,8 @@ export class Filing {
                     continue
                 }
                 const set = this.keySet(spec)
+                // A set that only a prefetch made (no row needs a value of it) must end at the settle too.
+                pass.dirty.add(set)
                 const capped = new Set(entry.capped ?? [])
                 if (seq !== undefined) {
                     for (const row of upserts) {

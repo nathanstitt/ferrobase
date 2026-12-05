@@ -61,7 +61,7 @@ function runSeed(seed: number) {
         return item
     }
     const ledger = new KeyLedger()
-    let model = emptyModel()
+    const model = emptyModel()
     // The values that the server has, as the frames that the ledger asked for tell it. A new socket starts empty.
     let wire = new Set<string>()
     // Every frame that `sent` recorded: its number and values, for answers in any order, also old ones.
@@ -133,18 +133,12 @@ function runSeed(seed: number) {
             trace.push(`takePrefetched ${value}`)
             expect(ledger.takePrefetched(value), `takePrefetched: ${where()}`).toBe(model.seqs.get(value))
             model.seqs.delete(value)
-        } else if (roll < 0.97) {
+        } else {
             trace.push('reset')
             ledger.reset()
             model.server.clear()
             model.nOf.clear()
             model.live.clear()
-            wire = new Set()
-        } else {
-            trace.push('clear')
-            const expected = [...model.server].sort()
-            expect(sortedChange(ledger.clear()), `clear: ${where()}`).toEqual({ add: [], remove: expected })
-            model = emptyModel()
             wire = new Set()
         }
     }

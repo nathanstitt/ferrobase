@@ -321,6 +321,26 @@ export interface KeySubscriptions {
     fail(error: FerrobaseError): void
 }
 
+// The key subscription behind each handle that `subscribe` gave (and each wrapper of one, see `shareKeyProbe`).
+const keyProbes = new WeakMap<KeySubscription, KeyedSubscription>()
+
+/** For the tests (not exported from the package): whether each value of a key subscription is live now. */
+export function keyValuesLive(handle: KeySubscription): Map<string, boolean> | undefined {
+    const owner = keyProbes.get(handle)
+    if (owner === undefined) {
+        return undefined
+    }
+    return new Map(owner.parts.flatMap((part) => [...part.values].map(([value, entry]): [string, boolean] => [value, entry.live])))
+}
+
+/** A wrapper of a handle gives the same probe as the handle. */
+export function shareKeyProbe(wrapper: KeySubscription, handle: KeySubscription): void {
+    const owner = keyProbes.get(handle)
+    if (owner !== undefined) {
+        keyProbes.set(wrapper, owner)
+    }
+}
+
 /** Makes the key subscriptions of a connection. */
 export function createKeySubscriptions(context: KeyContext): KeySubscriptions {
     const keyed = new Set<KeyedSubscription>()
@@ -1137,7 +1157,7 @@ export function createKeySubscriptions(context: KeyContext): KeySubscriptions {
                 oneValueSubs: false,
             }
             keyed.add(owner)
-            return {
+            const handle: KeySubscription = {
                 change(change, since) {
                     if (owner.ended) {
                         return
@@ -1167,6 +1187,8 @@ export function createKeySubscriptions(context: KeyContext): KeySubscriptions {
                     }
                 },
             }
+            keyProbes.set(handle, owner)
+            return handle
         },
 
         part(wireId) {

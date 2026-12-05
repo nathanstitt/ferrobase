@@ -149,6 +149,9 @@ export function createFerrobaseCollection<C extends CollectionHandle>(options: F
         report(error, failing) {
             links.running?.report(error, failing)
         },
+        rows() {
+            return links.running?.held
+        },
         retire() {
             links.retired = true
             hold?.unsubscribe()

@@ -1,8 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { type KeyChange, KeyLedger } from '../src/key-ledger.ts'
 
-const sorted = (change: KeyChange): KeyChange => ({ add: [...change.add].sort(), remove: [...change.remove].sort() })
-
 /** Flushes the ledger and records the added values as sent with the number `n`. */
 function flushAndSend(ledger: KeyLedger, n: number): KeyChange {
     const change = ledger.flush()
@@ -165,20 +163,6 @@ describe('KeyLedger', () => {
         expect(ledger.answered(['a'], 1)).toEqual([])
         ledger.release('a')
         expect(() => ledger.release('a')).toThrow()
-    })
-
-    it('clear: every count goes to 0 and the change removes the values that the server has', () => {
-        const ledger = new KeyLedger()
-        ledger.need('a')
-        ledger.need('b')
-        flushAndSend(ledger, 1)
-        ledger.need('c')
-        ledger.prefetched('a', 9)
-        expect(sorted(ledger.clear())).toEqual({ add: [], remove: ['a', 'b'] })
-        expect(ledger.flush()).toEqual({ add: [], remove: [] })
-        expect(ledger.isLive('a')).toBe(false)
-        expect(ledger.takePrefetched('a')).toBeUndefined()
-        expect(() => ledger.release('c')).toThrow()
     })
 
 })
