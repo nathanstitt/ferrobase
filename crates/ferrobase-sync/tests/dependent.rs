@@ -723,6 +723,9 @@ async fn a_commit_whose_feed_query_waits_for_a_permit_does_not_stop_the_connecti
     client.expect_nothing_before_pong().await;
     // A second commit, then an unsub and a sub, all wait behind the first commit; a ping does not.
     let second = commit(&server, &alice(), json!([update(&test_id("n4"), json!({"title": "four again"}))]));
+    // A commit in the connection's channel and a frame have no promised order (spec section 9.4): the second
+    // commit is in the connection's queue before the frames come, so it goes before them.
+    until("the second commit is queued", || server.hub.sub_queries().queued_commits == 1).await;
     client.send(json!({"t": "unsub", "id": "c"})).await;
     client.send(json!({"t": "sub", "id": "b", "collection": NOTES, "where": null})).await;
     client.expect_nothing_before_pong().await;

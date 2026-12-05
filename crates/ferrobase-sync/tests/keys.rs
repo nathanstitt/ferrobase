@@ -592,6 +592,9 @@ async fn keys_a_keys_frame_waits_for_the_slot_and_the_connection_keeps_reading()
     client.send(json!({"t": "keys", "sub": "k", "n": 2, "remove": ids(&["t1"])})).await;
     nothing_before_pong(&mut client).await;
     let during = write(&server, json!([set(ITEMS, "i1", json!({"title": "one"}))]));
+    // A commit in the connection's channel and a frame have no promised order (spec section 9.4): the
+    // commit is in the connection's queue before the slot frees, so it goes before the queued frames.
+    until("the commit is queued", || server.hub.sub_queries().queued_commits == 1).await;
     nothing_before_pong(&mut client).await;
     assert_eq!(server.hub.sub_queries().waiting, 1, "the keys waits in the queue of frames, not for a permit");
     drop(permits);
@@ -611,6 +614,7 @@ async fn keys_a_keys_frame_waits_for_the_slot_and_the_connection_keeps_reading()
     client.send(json!({"t": "keys", "sub": "k", "n": 4, "remove": ids(&["t2"])})).await;
     nothing_before_pong(&mut client).await;
     let during = write(&server, json!([set(ITEMS, "i3", json!({"title": "tres"})), set(ITEMS, "i4", json!({"title": "four"}))]));
+    until("the commit is queued", || server.hub.sub_queries().queued_commits == 1).await;
     drop(permits);
     assert_eq!(client.next().await, keyed("k", 3, during, &["t3"], rows(&server, ITEMS, &["i4"])));
     assert_eq!(client.next().await, change("k", during, "update", row(&server, ITEMS, "i3")), "t2 was still in the set");

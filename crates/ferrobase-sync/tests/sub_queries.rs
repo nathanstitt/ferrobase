@@ -173,6 +173,9 @@ async fn during_a_permit_wait_a_ping_gets_its_pong_and_other_frames_are_handled_
     client.send(json!({"t": "ping"})).await;
     assert_eq!(client.next().await, json!({"t": "pong"}), "no pong during the wait");
     let first = server.write_as(&alice(), insert(1)).unwrap();
+    // A commit in the connection's channel and a frame have no promised order (spec section 9.4): the commit
+    // is in the connection's queue before the frames come, so it goes before them.
+    until("the connection takes the commit", || server.hub.sub_queries().queued_commits == 1).await;
     client.send(json!({"t": "unsub", "id": "a"})).await;
     client.send(json!({"t": "write", "id": "w1", "key": "0123456789abcdef0", "ops": insert(2)})).await;
     // The client gets nothing else while the query waits.
