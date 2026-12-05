@@ -229,7 +229,7 @@ Server to client:
 | `snapshot`, `delta` | as 2a, and `expanded` when the `sub` has `expand` (section 10) |
 | `change` | as 2a, and `expanded` on an `insert` or `update` when the server computed one (section 10.3). No `path`. |
 | `keyed` | `sub`, `n` (of its `keys`), `seq`, `values` (the added values), `rows`, `full` (boolean), `deletes` (only when `full` is false, so only when the `keys` had `since`), and `expanded` (only when the `sub` has `expand` and the `keyed` has new values) |
-| `error` | as 2a, and `n` for an error that answers a `keys` frame (the rules below) |
+| `error` | as 2a, `n` for an error that answers a `keys` frame, and `limit` for an error that a limit caused (the rules below) |
 
 The rules of `n` on an `error`:
 
@@ -238,6 +238,25 @@ The rules of `n` on an `error`:
 3. An error that refuses a `sub` or ends a subscription has no `n`.
 4. So an error with the subscription's id and no `n` ends the subscription.
 5. The client sends that `sub` again only after `rate_limited` and `storage`.
+
+The rules of `limit` on an `error`:
+
+1. `limit` names the limit that refused the frame or ended the subscription. It is a string with one of the values in the table below. An `error` with a different code has no `limit`.
+2. Every `too_many_rows` has `limit`: `"answer"`, `"subscription"` or `"connection"`. This applies to a `sub` with `keys`, a `sub` with `where`, and a `keys` frame, and also to an error that ends a subscription.
+3. An `invalid_keys` that a limit caused has `limit`: `"set"` or `"connection"`. An `invalid_keys` for a bad field or a bad value (not a ULID, an empty `values` in `sub`) has no `limit`.
+
+| `limit` | Code | The limit | What the client can do |
+|---|---|---|---|
+| `answer` | `too_many_rows` | The rows of one answer (a `snapshot`, a `delta` or a `keyed`) pass `MAX_SNAPSHOT_ROWS` (10 000). | Send fewer values in one frame (section 20). |
+| `subscription` | `too_many_rows` | The rows of one subscription pass `MAX_SNAPSHOT_ROWS`. For a refused frame, this is a subscription of a dependent collection: the answer fits, but the subscription would hold more rows than the limit (section 9.5). For an error with no `n` (the end of a subscription), the rows of a live subscription grew past the limit. | Fewer values in a frame do not help. Only a smaller set helps (`remove`, or a second subscription). |
+| `connection` | `too_many_rows` | The subscriptions of the connection would hold more than `MAX_CONNECTION_ROWS` (100 000) rows. The server checks this before the query (the connection is at the limit) and after the query (the answer does not fit). | Send `unsub`, or `remove` values in a subscription. Fewer values in a frame help only when the connection is below the limit. |
+| `set` | `invalid_keys` | One key set or one frame: more than `MAX_KEY_VALUES` values or `MAX_KEY_SET_BYTES` bytes in the set, or a list of a `keys` frame longer than `MAX_KEY_VALUES` (section 9.4). | Send fewer values, or use a second subscription. |
+| `connection` | `invalid_keys` | The key sets of the connection would hold more than `MAX_CONNECTION_KEY_VALUES` values (section 9.5). | Send `unsub`, or `remove` values in a subscription. |
+
+```json
+{"t":"error","code":"too_many_rows","message":"the result has more than 10000 rows; a filter or a limit must narrow it","id":"k1","n":3,"limit":"answer"}
+{"t":"error","code":"invalid_keys","message":"a key subscription holds at most 10000 values","id":"k1","limit":"set"}
+```
 
 The frames `cap` and `change.path` of pull request 7 do not exist.
 
@@ -279,8 +298,9 @@ It differs from `{"f": {"_in": [...]}}` in three ways:
 ### 9.3 Answers and limits
 
 - A `sub` with `keys` gets a `snapshot`, or a `delta` when it has `since` and the conditions of section 12 hold.
-- An answer (a `snapshot` or a `keyed`) holds at most `MAX_SNAPSHOT_ROWS` (10 000) rows; more is `too_many_rows`. There is NO cap for each value: a parent with many children gets them all, up to that limit. The client keeps answers small by sending values in chunks (section 11.2), and splits a chunk that the server refuses with `too_many_rows` (section 20).
-- The rows of every answer count against `MAX_CONNECTION_ROWS`, as today.
+- An answer (a `snapshot` or a `keyed`) holds at most `MAX_SNAPSHOT_ROWS` (10 000) rows; more is `too_many_rows` with `limit: "answer"`. There is NO cap for each value: a parent with many children gets them all, up to that limit. The client keeps answers small by sending values in chunks (section 11.2), and splits a chunk that the server refuses with `too_many_rows` (section 20).
+- The rows of every answer count against `MAX_CONNECTION_ROWS`, as today. Past it is `too_many_rows` with `limit: "connection"`.
+- A key subscription of a dependent collection holds at most `MAX_SNAPSHOT_ROWS` (10 000) rows in all its values (section 9.5).
 - A key subscription counts as one of the `MAX_SUBSCRIPTIONS` (100) of the connection.
 
 ### 9.4 `keys`
@@ -299,7 +319,8 @@ It differs from `{"f": {"_in": [...]}}` in three ways:
 ### 9.5 State and cost
 
 - State for one key subscription: its set of values (at most 1 MiB), with two numbers for each value: the sequence number after which it is live, and the count of the rows of the answer that added it (a `remove` frees that count from the connection's rows). For a short time it also keeps the ids of the rows of each `keyed`: from the `keyed` until the connection has handled the commit of its `seq`. A subscription of a dependent collection also keeps what its tracking keeps for any subscription: the id and the fingerprint of each row that the client holds, and for a key subscription the key value of each such row.
-- The key values of all key subscriptions of one connection are at most `MAX_CONNECTION_KEY_VALUES` (100 000), also when the values have no rows. A `sub` with `keys` or a `keys` `add` that would pass it is `invalid_keys` (the same code as the limits of one set; the message names the connection limit). The count is of the sets after the frame's `remove`; a `remove`, an `unsub` and a subscription that ends free their values at once. So the key sets of one connection hold at most about 8 MB (about 80 bytes for each value).
+- A key subscription of a dependent collection holds at most `MAX_SNAPSHOT_ROWS` (10 000) rows, in all its values together: the limit of each subscription of a dependent collection (2a). A key subscription of a collection that is not dependent has no such limit; only its answers and the connection have one. A `sub` or an `add` whose rows would take a dependent key subscription past the limit is `too_many_rows` with `limit: "subscription"`, also when its answer has fewer rows than `MAX_SNAPSHOT_ROWS`. A commit that takes the subscription past the limit ends it with `too_many_rows` and `limit: "subscription"` (no `n`).
+- The key values of all key subscriptions of one connection are at most `MAX_CONNECTION_KEY_VALUES` (100 000), also when the values have no rows. A `sub` with `keys` or a `keys` `add` that would pass it is `invalid_keys` with `limit: "connection"` (the limits of one set give `limit: "set"`; the message names the limit). The count is of the sets after the frame's `remove`; a `remove`, an `unsub` and a subscription that ends free their values at once. So the key sets of one connection hold at most about 8 MB (about 80 bytes for each value).
 - A commit costs, for each changed row of the collection and each key subscription on it, one hash lookup and, for a pure read rule, the in-memory rule check of part 1b. A dependent collection costs what it costs today.
 
 ## 10. Expand as a prefetch
@@ -473,11 +494,11 @@ It is closed, not merged. Part B's branch starts from its last commit (`d8d61fa`
 
 | Error | When |
 |---|---|
-| `invalid_keys` | sections 9.2, 9.4 (also a list of a `keys` frame longer than `MAX_KEY_VALUES`) and 9.5 |
+| `invalid_keys` | sections 9.2, 9.4 (also a list of a `keys` frame longer than `MAX_KEY_VALUES`) and 9.5. A limit gives `limit`: `"set"` (one set or one frame) or `"connection"`; a bad field or value gives none (section 8). |
 
 `ready.limits` also carries `keyValues` (`MAX_KEY_VALUES`), `keySetBytes` (`MAX_KEY_SET_BYTES`) and `connectionKeyValues` (`MAX_CONNECTION_KEY_VALUES`), with the values of the server.
 | `invalid_expand` | as today |
-| `too_many_rows` | an answer of a key subscription above `MAX_SNAPSHOT_ROWS` |
+| `too_many_rows` | always with `limit` (section 8): `"answer"` (one answer above `MAX_SNAPSHOT_ROWS`), `"subscription"` (a subscription of a dependent collection above `MAX_SNAPSHOT_ROWS`, or a live subscription that grew past it), or `"connection"` (the connection above `MAX_CONNECTION_ROWS`) |
 
 ## 15. Rules that bind the plans
 
@@ -606,7 +627,7 @@ Each answer names the test that pins it. The client tests are in `client/tests/k
 - The trim forgets the `_version` of a re-created id (above): a `_meta` watermark of the highest trimmed version would close this, and is not built.
 - An expanded answer can pass its byte limit by 1 byte (the comma after a row is counted after the check).
 - The client tests run once with the React Native polyfills, but that run does not cover `WebSocket`, `crypto.getRandomValues` and `TextEncoder`: Node gives them.
-- `too_many_rows` is about the rows of ONE answer (`MAX_SNAPSHOT_ROWS`, 10 000), not about one value: a chunk of 500 parents with more than 20 children each passes it. The client splits: a `keys` frame refused with `too_many_rows` goes again in two halves, down to one value; a key `sub` refused with `too_many_rows` goes again with one value, and from then on each `sub` of that key subscription carries one value and the rest go in `keys` frames (also a resumed `sub` with `since`, whose live values then go in `keys` frames with the same `since`). Only ONE value whose readable rows pass the limit alone is refused: its load rejects with `too_many_rows`, and the page shows the error of the related collection. The other values of the set stay live. (The row limit of the connection, 100 000, also gives `too_many_rows`; the split then ends in single values that are refused.)
+- `too_many_rows` is about the rows of ONE answer (`MAX_SNAPSHOT_ROWS`, 10 000), not about one value: a chunk of 500 parents with more than 20 children each passes it. The client splits: a `keys` frame refused with `too_many_rows` goes again in two halves, down to one value; a key `sub` refused with `too_many_rows` goes again with one value, and from then on each `sub` of that key subscription carries one value and the rest go in `keys` frames (also a resumed `sub` with `since`, whose live values then go in `keys` frames with the same `since`). Only ONE value whose readable rows pass the limit alone is refused: its load rejects with `too_many_rows`, and the page shows the error of the related collection. The other values of the set stay live. The split applies only to `limit: "answer"`. Two other limits also give `too_many_rows`, and a split does not cure them: `limit: "subscription"` (a key subscription of a dependent collection holds at most `MAX_SNAPSHOT_ROWS` rows in all its values, section 9.5) and `limit: "connection"` (the row limit of the connection, 100 000). The `limit` field (section 8) tells the client which limit it is.
 - A related row of a dependent collection shows one round trip after its parent.
 - Under load, and above 100 inserted rows in one commit, a new related row shows one round trip after its parent.
 - A link field with a read rule cannot be expanded, and a back-relation needs an index, as before.
