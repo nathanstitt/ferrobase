@@ -42,6 +42,12 @@ importers:
         specifier: ^0.21.2
         version: 0.21.4(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
     devDependencies:
+      '@babel/plugin-syntax-typescript':
+        specifier: ^7.29.17
+        version: 7.29.17(@babel/core@7.29.16(supports-color@10.2.2))
+      '@react-native/babel-plugin-codegen':
+        specifier: 0.88.0
+        version: 0.88.0(@babel/core@7.29.16(supports-color@10.2.2))(supports-color@10.2.2)
       '@types/react':
         specifier: ^19.0.0
         version: 19.3.3
@@ -96,6 +102,10 @@ packages:
     peerDependencies:
       '@babel/core': ^7.0.0
 
+  '@babel/helper-plugin-utils@7.29.17':
+    resolution: {integrity: sha512-pdztM6tDPJu52CYy07frAD1XpDAvndtxPhPyehcarNv5Pyq5hutWmTVXd0XIPaI749vUIJ+vxG6KYWoVExn+lg==}
+    engines: {node: '>=6.9.0'}
+
   '@babel/helper-plugin-utils@7.29.7':
     resolution: {integrity: sha512-G7sHYigPY17oO5SYWnfD/0MTBwVR781S/JI643e/JhUYgVgWE/61SoW3NH9KWUKyKq5LVh3npif99Wkt6j86Jw==}
     engines: {node: '>=6.9.0'}
@@ -129,6 +139,12 @@ packages:
 
   '@babel/plugin-syntax-jsx@7.29.7':
     resolution: {integrity: sha512-TSu8+mHCoEaaCDEZ0I3+6mvTBYR4PCxQwf2z9/r5Tbztv6NaLR3B9thGTTxX2WGuGHJqRiAbKPeGTJ5XWXVg6A==}
+    engines: {node: '>=6.9.0'}
+    peerDependencies:
+      '@babel/core': ^7.0.0-0
+
+  '@babel/plugin-syntax-typescript@7.29.17':
+    resolution: {integrity: sha512-C1v4jKWUnV9aoCTbc7YSmxKflPzi0Geuh+mc7xuLSpNiRr3mO4i4elL8u97Ij9XKj9Iqy2aFnc1l1AMWL4DhbQ==}
     engines: {node: '>=6.9.0'}
     peerDependencies:
       '@babel/core': ^7.0.0-0
@@ -1295,6 +1311,10 @@ packages:
 
   '@react-native/asset-utils@0.88.0':
     resolution: {integrity: sha512-Bj1DxQt5f4OrjdlgSVkZT37Z3hx5hUIN5AUDSqL/e99vgtTcqj5vnm067epZL1EF/QiqsniZO8Q1GSkItOakDg==}
+    engines: {node: ^22.13.0 || ^24.3.0 || >= 26.0.0}
+
+  '@react-native/babel-plugin-codegen@0.88.0':
+    resolution: {integrity: sha512-leGEnCcS7Q0hTxvzvhNtr8zGQpI1gfWqXjzC4UedsFmNMv6kIo4s70o0XbtM30ZXbpfWe4BcSC8NKWuak5sI4A==}
     engines: {node: ^22.13.0 || ^24.3.0 || >= 26.0.0}
 
   '@react-native/codegen@0.88.0':
@@ -3958,6 +3978,8 @@ snapshots:
     transitivePeerDependencies:
       - supports-color
 
+  '@babel/helper-plugin-utils@7.29.17': {}
+
   '@babel/helper-plugin-utils@7.29.7': {}
 
   '@babel/helper-string-parser@7.29.15': {}
@@ -3984,6 +4006,11 @@ snapshots:
     dependencies:
       '@babel/core': 7.29.16(supports-color@10.2.2)
       '@babel/helper-plugin-utils': 7.29.7
+
+  '@babel/plugin-syntax-typescript@7.29.17(@babel/core@7.29.16(supports-color@10.2.2))':
+    dependencies:
+      '@babel/core': 7.29.16(supports-color@10.2.2)
+      '@babel/helper-plugin-utils': 7.29.17
 
   '@babel/plugin-transform-destructuring@7.29.13(@babel/core@7.29.16(supports-color@10.2.2))(supports-color@10.2.2)':
     dependencies:
@@ -4849,6 +4876,14 @@ snapshots:
       - utf-8-validate
 
   '@react-native/asset-utils@0.88.0': {}
+
+  '@react-native/babel-plugin-codegen@0.88.0(@babel/core@7.29.16(supports-color@10.2.2))(supports-color@10.2.2)':
+    dependencies:
+      '@babel/traverse': 7.29.16(supports-color@10.2.2)
+      '@react-native/codegen': 0.88.0(@babel/core@7.29.16(supports-color@10.2.2))
+    transitivePeerDependencies:
+      - '@babel/core'
+      - supports-color
 
   '@react-native/codegen@0.88.0(@babel/core@7.29.16(supports-color@10.2.2))':
     dependencies:
