@@ -65,6 +65,18 @@ pub fn one_patch_drift(builtin_dep_patches_ts: &str, lock: &str) -> Vec<String> 
     depfix::drift(builtin_dep_patches_ts, lock)
 }
 
+/// The SWC transforms that the native build runs on the module `id` (the codegen of a spec, the Flow
+/// strip, the worklets transform with `worklets_version`), for the tests of the crate. `None` when
+/// none applies. `id` also names the file in an error.
+///
+/// # Errors
+///
+/// A `BuildError::NativeTransform` of the step that failed.
+#[doc(hidden)]
+pub fn native_module_for_tests(id: &str, code: &str, worklets_version: Option<&str>) -> Result<Option<String>, BuildError> {
+    native::module_transforms(id, code, worklets_version, || id.to_string())
+}
+
 /// The view-config codegen of the native build, for the tests of the crate. `id` names the file in an
 /// error, and its extension gives the syntax (TypeScript, else Flow).
 ///

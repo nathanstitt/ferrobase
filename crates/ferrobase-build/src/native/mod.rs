@@ -297,18 +297,11 @@ impl Plugin for NativePlugin {
                 self.env_report.lock().unwrap_or_else(PoisonError::into_inner).add(&file, &uses, &self.defined);
             }
         }
-        let is_spec = swc::is_codegen_spec(args.id, code);
-        // The tests read the source: the codegen's output has no comments, so no `@flow`.
-        let flow = swc::needs_flow_strip(args.id, code);
-        let worklets = self.worklets_version.as_deref().filter(|_| !flow && swc::needs_worklets(args.id, code));
-        if !is_spec && !flow && worklets.is_none() {
-            return Ok(patched.map(|code| HookTransformOutput { code: Some(code), ..Default::default() }));
-        }
-        let file = display(&self.app, Path::new(args.id));
-        let transformed = native_transforms(&file, code, is_spec, flow, worklets);
-        match transformed {
-            Ok(code) => Ok(Some(HookTransformOutput { code: Some(code), ..Default::default() })),
-            Err(error) => Err(self.fail(file, error)),
+        let file = || display(&self.app, Path::new(args.id));
+        match module_transforms(args.id, code, self.worklets_version.as_deref(), file) {
+            Ok(Some(code)) => Ok(Some(HookTransformOutput { code: Some(code), ..Default::default() })),
+            Ok(None) => Ok(patched.map(|code| HookTransformOutput { code: Some(code), ..Default::default() })),
+            Err(error) => Err(self.fail(file(), error)),
         }
     }
 
@@ -333,6 +326,30 @@ struct NativeInputs<'a> {
     tsconfig: Option<&'a Tsconfig>,
     defines: &'a [(String, String)],
     worklets_version: Option<&'a str>,
+}
+
+/// The SWC transforms that the native build runs on the module `id` (after One's patches), or `None`
+/// when none applies: the view-config codegen of a spec, the Flow strip, the worklets transform when
+/// `worklets_version` is given. `file` gives the module's name as the app shows it, for errors.
+///
+/// # Errors
+///
+/// A [`BuildError::NativeTransform`] of the step that failed.
+pub(crate) fn module_transforms(
+    id: &str,
+    code: &str,
+    worklets_version: Option<&str>,
+    file: impl FnOnce() -> String,
+) -> Result<Option<String>, BuildError> {
+    let is_spec = swc::is_codegen_spec(id, code);
+    // The tests read the source: the codegen's output has no comments, so no `@flow`. A Flow spec has
+    // the strip even with no `@flow` comment: the codegen parses it as Flow, and its types would stay.
+    let flow = swc::needs_flow_strip(id, code) || (is_spec && swc::is_flow_spec(id));
+    let worklets = worklets_version.filter(|_| !flow && swc::needs_worklets(id, code));
+    if !is_spec && !flow && worklets.is_none() {
+        return Ok(None);
+    }
+    native_transforms(&file(), code, is_spec, flow, worklets).map(Some)
 }
 
 /// The SWC transforms of one module, in order: the codegen of a spec, then the Flow strip or else the

@@ -2,8 +2,8 @@
 //! worklets transform and the block-scoping lowering. No `node_modules` is needed: the worklets version
 //! is an argument.
 use ferrobase_build::{
-    BuildError, codegen_for_tests, is_codegen_spec_for_tests, lower_block_scoping_for_tests, needs_worklets_for_tests,
-    strip_flow_for_tests, worklets_for_tests,
+    BuildError, codegen_for_tests, is_codegen_spec_for_tests, lower_block_scoping_for_tests, native_module_for_tests,
+    needs_worklets_for_tests, strip_flow_for_tests, worklets_for_tests,
 };
 
 /// A version of `react-native-worklets`, as its `package.json` gives it.
@@ -189,6 +189,85 @@ fn file_outside_ones_file_test_is_not_a_spec() {
     assert!(!is_codegen_spec_for_tests("node_modules/example/src/specs/notes.md", FLOW_SPEC));
     assert!(is_codegen_spec_for_tests("node_modules/example/src/ExampleNativeComponent.ts", "export default codegenNativeComponent('X');"));
     assert!(is_codegen_spec_for_tests("node_modules/example/spec/Example.tsx", FLOW_SPEC));
+}
+
+/// [`FLOW_SPEC`] with no `@flow` comment: Metro builds such a spec of a package (Babel's preset reads a
+/// `.js` spec as Flow).
+fn unmarked_flow_spec() -> String {
+    FLOW_SPEC.lines().skip(1).map(|line| format!("{line}\n")).collect()
+}
+
+#[test]
+fn flow_spec_without_flow_comment_gets_codegen_and_the_flow_strip() {
+    let code = unmarked_flow_spec();
+    assert!(!code.contains("@flow"));
+    let ids = ["/app/node_modules/foo/src/specs/FooNativeComponent.js", "/app/src/specs/FooNativeComponent.js"];
+    for id in ids {
+        for worklets in [None, Some(WORKLETS_VERSION)] {
+            let out = native_module_for_tests(id, &code, worklets).unwrap().expect("the spec is transformed");
+            assert!(out.contains("NativeComponentRegistry.get"), "{id} {worklets:?}: {out}");
+            assert!(!out.contains("codegenNativeComponent("), "{out}");
+            for flow in ["import type", "$ReadOnly", "?: boolean", "HostComponent<"] {
+                assert!(!out.contains(flow), "{id} {worklets:?}: {flow} stays in {out}");
+            }
+        }
+    }
+    // A TypeScript spec gets the codegen only: Rolldown removes its types.
+    let out = native_module_for_tests("/app/node_modules/foo/src/specs/FooNativeComponent.ts", TS_SPEC, None).unwrap().unwrap();
+    assert!(out.contains("NativeComponentRegistry.get"), "{out}");
+    assert!(out.contains("interface NativeProps"), "{out}");
+}
+
+/// A small TypeScript component spec, with a non-null assertion that the Flow parser does not read.
+const TS_SPEC: &str = "import type { ViewProps } from 'react-native';
+import codegenNativeComponent from 'react-native/Libraries/Utilities/codegenNativeComponent';
+
+interface NativeProps extends ViewProps {
+  value?: boolean;
+}
+
+const name = ('ExampleToggle' as string | undefined)!;
+void name;
+
+export default codegenNativeComponent<NativeProps>('ExampleToggle');
+";
+
+#[test]
+fn spec_names_and_calls_follow_ones_test() {
+    // One (`@vxrn/compiler`): `/(?:NativeComponent\.[cm]?[jt]sx?$|[/\\]specs?[/\\])/` on the name and
+    // `/codegenNativeComponent\s*[<(]/` on the code.
+    let call = "export default codegenNativeComponent('X');";
+    for ext in ["js", "jsx", "ts", "tsx", "mjs", "cjs", "mts", "cts"] {
+        assert!(is_codegen_spec_for_tests(&format!("node_modules/a/src/XNativeComponent.{ext}"), call), "{ext}");
+        assert!(is_codegen_spec_for_tests(&format!("node_modules/a/specs/X.{ext}"), call), "{ext}");
+    }
+    assert!(is_codegen_spec_for_tests("node_modules\\a\\spec\\X.ts", call));
+    assert!(!is_codegen_spec_for_tests("node_modules/a/src/XNativeComponent.json", call));
+    assert!(!is_codegen_spec_for_tests("node_modules/a/src/XNativeComponent.d", call));
+    for code in [
+        "export default codegenNativeComponent <P>('X');",
+        "export default codegenNativeComponent\n<P>('X');",
+        "export default codegenNativeComponent\t('X');",
+        "export default codegenNativeComponent\r\n  ('X');",
+    ] {
+        assert!(is_codegen_spec_for_tests("node_modules/a/src/XNativeComponent.ts", code), "{code:?}");
+    }
+    assert!(!is_codegen_spec_for_tests("node_modules/a/src/XNativeComponent.ts", "codegenNativeComponent;\n"));
+    assert!(!is_codegen_spec_for_tests("node_modules/a/src/XNativeComponent.ts", "codegenNativeComponentX('X')"));
+}
+
+#[test]
+fn mts_and_cts_specs_are_typescript_and_mjs_cjs_specs_are_flow() {
+    for ext in ["mts", "cts"] {
+        let id = format!("node_modules/a/src/ExampleToggleNativeComponent.{ext}");
+        let out = codegen_for_tests(&id, TS_SPEC).unwrap_or_else(|e| panic!("{ext}: {e}"));
+        assert!(out.contains("NativeComponentRegistry.get"), "{out}");
+    }
+    for ext in ["mjs", "cjs"] {
+        let id = format!("node_modules/a/src/ExampleSwitchNativeComponent.{ext}");
+        let out = codegen_for_tests(&id, FLOW_SPEC).unwrap_or_else(|e| panic!("{ext}: {e}"));
+        assert!(out.contains("NativeComponentRegistry.get"), "{out}");
+    }
 }
 
 #[test]

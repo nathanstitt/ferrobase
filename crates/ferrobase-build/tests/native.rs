@@ -290,6 +290,45 @@ async fn flow_file_gets_no_worklets_pass() {
     assert_eq!(code.matches("__workletHash").count(), 1, "only the TypeScript worklet is workletized");
 }
 
+/// A stand-in package `foo` whose entry is a typed `.js` spec with no `@flow` comment, and a route
+/// that renders it.
+fn add_unmarked_flow_spec(app: &Path) {
+    add_package(
+        app,
+        "foo",
+        &[
+            ("package.json", "{\"name\": \"foo\", \"version\": \"1.0.0\", \"main\": \"src/specs/FooSwitchNativeComponent.js\"}"),
+            (
+                "src/specs/FooSwitchNativeComponent.js",
+                "import type {ViewProps} from 'react-native/Libraries/Components/View/ViewPropTypes';\nimport type {HostComponent} from 'react-native';\nimport codegenNativeComponent from 'react-native/Libraries/Utilities/codegenNativeComponent';\n\ntype NativeProps = $ReadOnly<{|\n  ...ViewProps,\n  value?: boolean,\n|}>;\n\nexport default (codegenNativeComponent<NativeProps>('FooSwitch'): HostComponent<NativeProps>);\n",
+            ),
+        ],
+    );
+    std::fs::write(app.join("app/foo.tsx"), "import FooSwitch from 'foo'\n\nexport default function Foo() { return <FooSwitch /> }\n")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn typed_js_spec_without_flow_comment_gets_its_view_config() {
+    let (_work, app) = app();
+    add_unmarked_flow_spec(&app);
+    let code = bundle_native_for_tests(&app, &options(Platform::Ios)).await.unwrap();
+    assert!(code.contains("uiViewClassName: \"FooSwitch\""), "no view config for FooSwitch");
+    assert!(!code.contains("(\"FooSwitch\")"), "the spec kept its call");
+}
+
+#[tokio::test]
+async fn typed_js_spec_without_flow_comment_builds_in_an_app_with_worklets() {
+    let (_work, app) = app();
+    add_unmarked_flow_spec(&app);
+    add_worklet_code(&app);
+    add_worklets_package(&app, "0.5.1");
+    let code = bundle_native_for_tests(&app, &options(Platform::Android)).await.unwrap();
+    assert!(code.contains("uiViewClassName: \"FooSwitch\""), "no view config for FooSwitch");
+    // The worklets pass ran in this build.
+    assert_eq!(code.matches("__workletHash").count(), 1);
+}
+
 #[tokio::test]
 async fn web_only_condition_is_not_used() {
     let (_work, app) = app();
