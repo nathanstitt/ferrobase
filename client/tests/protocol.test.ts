@@ -121,6 +121,14 @@ describe('parseServerMessage', () => {
         expect(parseServerMessage(JSON.stringify({ ...fullReady, session: 1 }))).toBeNull()
     })
 
+    it('reads the optional key limits of a ready (keyValues, keySetBytes, connectionKeyValues), and takes a ready with unknown fields', () => {
+        const keyLimits = { keyValues: 10_000, keySetBytes: 1_048_576, connectionKeyValues: 100_000 }
+        expect(parseServerMessage(JSON.stringify({ ...fullReady, limits: { ...limits, ...keyLimits, later: 1 } }))).toEqual({ ...fullReady, limits: { ...limits, ...keyLimits } })
+        expect(parseServerMessage(JSON.stringify({ ...fullReady, limits: { ...limits, keyValues: 5 } }))).toEqual({ ...fullReady, limits: { ...limits, keyValues: 5 } })
+        // An optional limit that is not a number is left out.
+        expect(parseServerMessage(JSON.stringify({ ...fullReady, limits: { ...limits, keyValues: '5' } }))).toEqual(fullReady)
+    })
+
     it('refuses a ready whose limits lack a number or have a wrong one', () => {
         for (const key of Object.keys(limits)) {
             const { [key]: _removed, ...without } = limits as Record<string, unknown>

@@ -550,6 +550,15 @@ describe('key subscriptions on a fake socket', () => {
         expect(reports).toEqual([])
     })
 
+    it('the key limits of ready (keyValues, keySetBytes) are the limits of one key subscription when the app gives none', async () => {
+        const { connection, socket } = openFake({ limits: { ...LIMITS, keyValues: 3, keySetBytes: 1_048_576 } })
+        const caller = keyCaller(connection)
+        caller.need(['a', 'b', 'c', 'd'])
+        await tick()
+        const [first, second] = sent(socket(0))
+        expect([first?.keys?.values, second?.keys?.values]).toEqual([ids('a', 'b', 'c'), ids('d')])
+    })
+
     it('the byte limit of a set opens a second key subscription too', async () => {
         // A test id is 26 bytes: 60 bytes hold two of them.
         const { connection, socket } = openFake({ keyLimits: { bytes: 60 } })

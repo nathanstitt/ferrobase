@@ -226,7 +226,8 @@ export interface ConnectOptions {
     now?: () => number
     /**
      * The limits of one key subscription: `values` ({@link MAX_KEY_VALUES}) and `bytes` ({@link MAX_KEY_SET_BYTES}).
-     * A key set that would pass one gets another key subscription. A test seam.
+     * A key set that would pass one gets another key subscription. A test seam: left out, the client uses
+     * `ready.limits.keyValues` and `keySetBytes` when the server tells them, else the two constants.
      */
     keyLimits?: { values?: number; bytes?: number }
 }
@@ -756,6 +757,9 @@ export function connect(options: ConnectOptions): Connection {
     // Sub ids of the new connection whose first snapshot has not come yet.
     const awaitedSnapshots = new Set<string>()
 
+    // The key limits that the last `ready` told (optional fields).
+    let serverKeyLimits: { values: number | undefined; bytes: number | undefined } = { values: undefined, bytes: undefined }
+
     const keys = createKeySubscriptions({
         sendPaced: (prepare) => sendPaced({ prepare }),
         send,
@@ -783,7 +787,15 @@ export function connect(options: ConnectOptions): Connection {
                 return socketSeq
             },
         },
-        keyLimits: { values: options.keyLimits?.values ?? MAX_KEY_VALUES, bytes: options.keyLimits?.bytes ?? MAX_KEY_SET_BYTES },
+        // The app's limits (a test seam), else those of the last `ready`, else the protocol's.
+        keyLimits: {
+            get values() {
+                return options.keyLimits?.values ?? serverKeyLimits.values ?? MAX_KEY_VALUES
+            },
+            get bytes() {
+                return options.keyLimits?.bytes ?? serverKeyLimits.bytes ?? MAX_KEY_SET_BYTES
+            },
+        },
     })
 
     // The only way out of `awaitedSnapshots`: every exit can empty the set, so each one settles.
@@ -1188,6 +1200,7 @@ export function connect(options: ConnectOptions): Connection {
                 // A restarted server can have a lower number; this is the new base.
                 settledSeq = message.seq
                 maxFrameBytes = message.limits.maxFrameBytes
+                serverKeyLimits = { values: message.limits.keyValues, bytes: message.limits.keySetBytes }
                 {
                     // `hello` took one token of the server's bucket.
                     const capacity = Math.max(1, Math.floor(message.limits.rateBurst * RATE_MARGIN))

@@ -166,6 +166,12 @@ export interface WireLimits {
     ratePerSecond: number
     /** The messages that the connection may send in a burst; `hello` takes one. */
     rateBurst: number
+    /** The most values of one key subscription. Optional: a server that does not tell it has 10 000. */
+    keyValues?: number
+    /** The most bytes of value text of one key subscription. Optional: a server that does not tell it has 1 MiB. */
+    keySetBytes?: number
+    /** The most values of all key subscriptions of one connection. Optional, and only told. */
+    connectionKeyValues?: number
 }
 
 export type ServerMessage =
@@ -493,15 +499,26 @@ function parseLimits(value: unknown): WireLimits | null {
         return null
     }
     const { maxFrameBytes, maxLimit, maxSnapshotRows, maxSubscriptions, writeKeyRetentionSeconds, ratePerSecond, rateBurst } = value
-    return typeof maxFrameBytes === 'number' &&
-        typeof maxLimit === 'number' &&
-        typeof maxSnapshotRows === 'number' &&
-        typeof maxSubscriptions === 'number' &&
-        typeof writeKeyRetentionSeconds === 'number' &&
-        typeof ratePerSecond === 'number' &&
-        typeof rateBurst === 'number'
-        ? { maxFrameBytes, maxLimit, maxSnapshotRows, maxSubscriptions, writeKeyRetentionSeconds, ratePerSecond, rateBurst }
-        : null
+    if (
+        typeof maxFrameBytes !== 'number' ||
+        typeof maxLimit !== 'number' ||
+        typeof maxSnapshotRows !== 'number' ||
+        typeof maxSubscriptions !== 'number' ||
+        typeof writeKeyRetentionSeconds !== 'number' ||
+        typeof ratePerSecond !== 'number' ||
+        typeof rateBurst !== 'number'
+    ) {
+        return null
+    }
+    const limits: WireLimits = { maxFrameBytes, maxLimit, maxSnapshotRows, maxSubscriptions, writeKeyRetentionSeconds, ratePerSecond, rateBurst }
+    // The key limits are optional: a field that is not a number is left out. Unknown fields are left out too.
+    for (const key of ['keyValues', 'keySetBytes', 'connectionKeyValues'] as const) {
+        const limit = value[key]
+        if (typeof limit === 'number') {
+            limits[key] = limit
+        }
+    }
+    return limits
 }
 
 function parseSnapshot(json: Obj): ServerMessage | null {
