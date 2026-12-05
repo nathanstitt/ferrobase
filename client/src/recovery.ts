@@ -16,8 +16,8 @@
 //   A pass that throws in this state does not start a new recovery (that would repeat without end, as the new
 //   recovery would finish the same way): the filing throws it again, and also records it (`thrown`), in case the code
 //   that called the pass catches it. A throw, or a recorded throw, is reported once, the state stays as the answers made
-//   it (the rows held, the counts as they are), and the recovery goes to degraded. If a `start` ran during the end
-//   (the state is no longer finishing), the end leaves the state as that `start` set it.
+//   it (the rows held, the counts as they are), and the recovery goes to degraded. No new recovery starts in this state:
+//   the filing sends every throw of a pass in it to `thrown`, and a `start` in it is taken as such a throw.
 // - degraded: the end of the last recovery failed. The sweeps wait, as no rederive made the counts true.
 //   The next `ready` (`ready`): to asking, for the answers of that `ready`; then finishing runs again, and corrects the
 //   counts. A new sync run of one collection does not end degraded: the counts of the other collections are still
@@ -96,6 +96,10 @@ export class Recovery {
      * ends with the error. Then everything is asked again.
      */
     start(error: FerrobaseError, owner: PassOwner | undefined): void {
+        if (this.current === 'finishing') {
+            this.thrown(error)
+            return
+        }
         if (owner?.recovering) {
             owner.fail(error)
         }
@@ -174,25 +178,15 @@ export class Recovery {
             if (this.finishError !== null) {
                 throw this.finishError
             }
-            if (this.stillFinishing()) {
-                this.enter('idle')
-            }
+            this.enter('idle')
         } catch (cause) {
             const detail = cause instanceof Error ? cause.message : String(cause)
             this.host.report(new FerrobaseError('handler_failed', `The end of a recovery failed; the collections keep the rows that they have: ${detail}`))
-            // A `start` during the end set its own state: it stays.
-            if (this.stillFinishing()) {
-                this.enter('degraded')
-            }
+            this.enter('degraded')
         } finally {
             this.sweeping = false
             this.finishError = null
         }
-    }
-
-    // A `start` in the end of a recovery moves the state on: read it again (not narrowed by the code before).
-    private stillFinishing(): boolean {
-        return this.current === 'finishing'
     }
 
     private enter(state: RecoveryState) {

@@ -97,28 +97,18 @@ describe('the recovery', () => {
         ])
     })
 
-    it('a recovery that starts inside the end of another is not overwritten by a later throw of that end: it stays asking, and finishes when its owner answers', async () => {
+    it('a start inside the end of a recovery starts no new recovery: it fails the end, which goes to degraded (final review M4)', async () => {
         const h = host()
         const recovery = new Recovery(h)
-        const owner = {}
-        // The first sweep starts a new recovery (as a pass would that a store write of the sweep starts); the second
-        // sweep throws.
         h.runList = [
             run('a', h.log, () => {
-                h.askOwners = [owner]
                 recovery.start(ERROR, undefined)
-            }),
-            run('b', h.log, () => {
-                throw new Error('the store refuses the sweep')
             }),
         ]
         recovery.start(ERROR, undefined)
         await tick()
-        expect(recovery.state).toBe('asking')
-        h.runList = []
-        recovery.settle(owner)
-        await tick()
-        expect(recovery.state).toBe('idle')
+        expect(recovery.state).toBe('degraded')
+        expect(h.reported.map((error) => error.code)).toEqual(['handler_failed'])
     })
 
     it('a throw of a pass during the end that the pass does not throw out (a host that swallows it) still makes the end fail: degraded', async () => {
