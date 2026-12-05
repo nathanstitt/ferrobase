@@ -235,9 +235,10 @@ export const TRANSIENT_KEY_CODES: ReadonlySet<string> = new Set(['rate_limited',
 // refused the frame after its check. After any other code the server changed nothing.
 const REMOVE_APPLIED_CODES: ReadonlySet<string> = new Set(['too_many_rows', 'storage'])
 
-// The bytes of a value in UTF-8, as the server counts its set.
+// The bytes of a value in UTF-8, as the server counts its set. Every value of a part is a ULID (`isUlid` checked it
+// before it went in): its UTF-8 bytes are its characters.
 function textBytes(value: string): number {
-    return new TextEncoder().encode(value).length
+    return value.length
 }
 
 /** A frame of a key subscription in the connection's map of frames that wait for an answer. */

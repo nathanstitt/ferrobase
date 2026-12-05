@@ -372,6 +372,8 @@ export interface SendState {
 
 const sendStates = new WeakMap<Connection, () => SendState>()
 
+// One encoder for every connection (it holds no state), made at its first use: an import must not need TextEncoder.
+let utf8: TextEncoder | null = null
 
 /**
  * The send state of a connection that `connect` made (for the tests: a client is settled only when nothing waits to be
@@ -576,7 +578,7 @@ export function connect(options: ConnectOptions): Connection {
         if (text.length > maxFrameBytes) {
             return true
         }
-        return text.length * 3 > maxFrameBytes && new TextEncoder().encode(text).length > maxFrameBytes
+        return text.length * 3 > maxFrameBytes && (utf8 ??= new TextEncoder()).encode(text).length > maxFrameBytes
     }
 
     function frameTooLarge(what: string): FerrobaseError {
