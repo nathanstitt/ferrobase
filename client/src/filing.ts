@@ -337,6 +337,11 @@ export class Filing {
         try {
             result = body()
             this.runReleases(pass)
+            // The key sends and the ghost sweeps are part of the pass: a throw in them (a store that refuses the
+            // sweep's delete) starts a recovery as a throw in the body does. They run with no open pass, so that a
+            // load or a release that a store write calls opens its own pass.
+            this.current = null
+            this.settle(pass)
         } catch (cause) {
             this.current = null
             const detail = cause instanceof Error ? cause.message : String(cause)
@@ -354,8 +359,6 @@ export class Filing {
             this.report(error)
             return undefined
         }
-        this.current = null
-        this.settle(pass)
         return result
     }
 

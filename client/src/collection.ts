@@ -914,8 +914,10 @@ export function adapterConfig<C extends CollectionHandle>(
                 function hasOptimisticChange(id: string): boolean {
                     return collection._state.optimisticUpserts.has(id) || collection._state.optimisticDeletes.has(id)
                 }
+                // True while the sweep writes: a sweep that its own store write calls does nothing.
+                let sweeping = false
                 function sweep() {
-                    if (!running || kept.length === 0 || pending.size > 0 || filing.active || filing.holdsSweeps) {
+                    if (!running || sweeping || kept.length === 0 || pending.size > 0 || filing.active || filing.holdsSweeps) {
                         return
                     }
                     const waiting: string[] = []
@@ -931,10 +933,26 @@ export function adapterConfig<C extends CollectionHandle>(
                             ghosts.push(id)
                         }
                     }
-                    kept = waiting
                     if (ghosts.length > 0) {
-                        void store(ghosts.map((id): CollectionWrite => ({ type: 'delete', id })))
+                        // The write is a pass of the filing, from every caller of the sweep (the end of a pass, a load
+                        // that settles, the end of a recovery): when the store refuses it, the filing reports it and
+                        // recovers. `kept` changes only after the write, so the ghosts stay kept, and a later sweep (the
+                        // end of that recovery) deletes them.
+                        sweeping = true
+                        let written = false
+                        try {
+                            filing.pass(() => {
+                                void store(ghosts.map((id): CollectionWrite => ({ type: 'delete', id })))
+                                written = true
+                            })
+                        } finally {
+                            sweeping = false
+                        }
+                        if (!written) {
+                            return
+                        }
                     }
+                    kept = waiting
                 }
 
                 // A live window of this collection that holds the whole tie: the same `where`, the first

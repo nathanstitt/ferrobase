@@ -1570,6 +1570,88 @@ describe('expand on a fake socket', () => {
         })
     })
 
+    describe('a store write inside the commit of a ghost sweep (final review M2)', () => {
+        // A join of the notes and their authors, with n1 (a1) and n2 (a2) loaded; then a new sync run of the notes
+        // whose snapshot has n2 only: the sweep deletes the ghost n1.
+        async function ghostOfN1(s: Setup) {
+            const query = createLiveQueryCollection((q) =>
+                q.from({ note: s.notes }).join({ author: s.authors }, ({ note, author }) => eq(note.author, author.id), 'left')
+            )
+            const loaded = query.preload()
+            const sub = await nextSub(s, (frame) => frame.collection === NOTES)
+            s.socket().receive({ t: 'snapshot', sub: sub.id, seq: 3, rows: [note(testId('n1'), testId('a1')), note(testId('n2'), testId('a2'))] })
+            const authorsSub = await nextSub(s, (frame) => frame.collection === AUTHORS)
+            s.socket().receive({ t: 'snapshot', sub: authorsSub.id, seq: 3, rows: [author(testId('a1')), author(testId('a2'))] })
+            await loaded
+            const from = s.socket().sent.length
+            const reloaded = s.notes.reload()
+            const again = await nextSub(s, (frame) => frame.collection === NOTES, from)
+            return { query, reloaded, again, authorsSub }
+        }
+
+        it('FACT: TanStack DB does not release the lazy load of a join inside the commit of the ghost delete of its parent row (it keeps the load of an old key)', async () => {
+            const s = setup()
+            const filing = registryOf(s.connection).filing
+            const releases: string[] = []
+            const load = filing.load.bind(filing)
+            filing.load = (spec, values, signal) => {
+                const made = load(spec, values, signal)
+                return {
+                    ready: made.ready,
+                    release: () => {
+                        releases.push(...values.map(nameOf))
+                        made.release()
+                    },
+                }
+            }
+            const { query, reloaded, again } = await ghostOfN1(s)
+            s.socket().receive({ t: 'snapshot', sub: again.id, seq: 4, rows: [note(testId('n2'), testId('a2'))] })
+            await reloaded
+            await until([s.notes], () => !s.notes.has(testId('n1')))
+            // No release ran inside the sweep's commit (nor after it): no store write nests in that commit.
+            expect(releases).toEqual([])
+            await query.cleanup()
+        })
+
+        it('a sweep whose store write throws starts a recovery; the ghost stays kept, and the end of the recovery deletes it', async () => {
+            const s = setup()
+            const { query, reloaded, again, authorsSub } = await ghostOfN1(s)
+            type Transaction = { operations: { type: string; key: unknown }[] }
+            const state = (s.notes as unknown as { _state: { acceptSyncTransaction(transaction: Transaction): void } })._state
+            const accept = state.acceptSyncTransaction.bind(state)
+            let refused = false
+            const spy = vi.spyOn(state, 'acceptSyncTransaction').mockImplementation((transaction) => {
+                // The sweep's delete of n1 (no other write deletes it): the store refuses it once.
+                const deletesN1 = transaction.operations.some((operation) => operation.type === 'delete' && operation.key === testId('n1'))
+                if (!refused && deletesN1) {
+                    refused = true
+                    throw new Error('the store refuses the delete of the sweep')
+                }
+                accept(transaction)
+            })
+            try {
+                const from = s.socket().sent.length
+                s.socket().receive({ t: 'snapshot', sub: again.id, seq: 4, rows: [note(testId('n2'), testId('a2'))] })
+                // The sweep runs when the load of the snapshot settles; its refused write is reported once.
+                await s.reports(1)
+                expect(refused).toBe(true)
+                expect(s.reported.map((error) => error.code)).toEqual(['handler_failed'])
+                // The recovery asks the notes and the authors again.
+                const recovered = await nextSub(s, (frame) => frame.collection === NOTES, from)
+                s.socket().receive({ t: 'snapshot', sub: recovered.id, seq: 5, rows: [note(testId('n2'), testId('a2'))] })
+                const asked = (await nextKeys(s, authorsSub.id, from)) as { n: number; add: string[] }
+                s.socket().receive({ t: 'keyed', sub: authorsSub.id, n: asked.n, seq: 5, values: asked.add, rows: [author(testId('a1')), author(testId('a2'))], full: true })
+                await reloaded
+                await registryOf(s.connection).filing.idle()
+                await until([s.notes], () => !s.notes.has(testId('n1')))
+                expect(s.notes.has(testId('n2'))).toBe(true)
+            } finally {
+                spy.mockRestore()
+            }
+            await query.cleanup()
+        })
+    })
+
     describe('transient failures of a key set', () => {
         it('a key set that the server ends (too_many_subscriptions) rejects its load, and subscribes again at the next ready with its counted values', async () => {
             const s = setup()
