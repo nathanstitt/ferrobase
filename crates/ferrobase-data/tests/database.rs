@@ -150,6 +150,30 @@ fn hand_built(collection: &str, field: &str) -> Schema {
 }
 
 #[test]
+fn open_refuses_a_data_directory_whose_tombstone_table_has_the_old_shape() {
+    // A data directory of an older binary: `_tombstones` has no `version` column. `CREATE TABLE IF NOT EXISTS`
+    // keeps such a table, and every delete would then fail. The open refuses it and names the cure.
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let conn = rusqlite::Connection::open(data.join("data.sqlite")).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE _tombstones (
+             collection TEXT NOT NULL, id TEXT NOT NULL, seq INTEGER NOT NULL, at INTEGER NOT NULL,
+             PRIMARY KEY (collection, id)
+         ) STRICT, WITHOUT ROWID;",
+    )
+    .unwrap();
+    drop(conn);
+    let error = Database::open(&data, schema(), Options::default()).err().expect("the open must fail");
+    assert!(matches!(error, ferrobase_data::OpenError::OldDataDirectory { .. }), "{error:?}");
+    let message = error.to_string();
+    assert!(message.contains("_tombstones"), "{message}");
+    assert!(message.contains("version"), "{message}");
+    assert!(message.contains("new data directory"), "{message}");
+}
+
+#[test]
 fn open_refuses_a_hand_built_schema_with_a_bad_name() {
     let dir = tempfile::tempdir().unwrap();
     let bad_address = "notes\"; DROP TABLE x; --";

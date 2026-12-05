@@ -577,6 +577,20 @@ pub enum OpenError {
         /// The cause.
         source: rusqlite::Error,
     },
+    /// The data directory was made by an older binary: a table of the server has an older shape (for example
+    /// `_tombstones` with no `version` column). There is no upgrade path; the cure is a new data directory.
+    #[error(
+        "{} was made by an older version of ferrobase: the table {table} has no column \"{column}\"; there is no upgrade path, so start with a new data directory",
+        path.display()
+    )]
+    OldDataDirectory {
+        /// The database file.
+        path: PathBuf,
+        /// The table of the server with the old shape.
+        table: &'static str,
+        /// The column that it does not have.
+        column: &'static str,
+    },
     /// The OS gave no random bytes for the database id.
     #[error("cannot make a database id")]
     Random(#[source] getrandom::Error),
@@ -1428,6 +1442,15 @@ fn open_writer_connection(dir: &Path) -> Result<Connection, OpenError> {
          INSERT OR IGNORE INTO _meta (key, value) VALUES ('horizon', (SELECT value FROM _meta WHERE key = 'seq'));",
     )
     .map_err(|source| OpenError::Setup { path: path.clone(), source })?;
+    // `CREATE TABLE IF NOT EXISTS` keeps a table of an older binary as it is. A table of the server whose shape
+    // changed is checked here, so that an old data directory fails at open and not at its first delete.
+    let (table, column) = ("_tombstones", "version");
+    let present: bool = conn
+        .query_row("SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)", [table, column], |r| r.get(0))
+        .map_err(|source| OpenError::Setup { path: path.clone(), source })?;
+    if !present {
+        return Err(OpenError::OldDataDirectory { path, table, column });
+    }
     // The id is made once, at creation: the OS gives random bytes only when the row is missing. The 8
     // random bytes are stored as the bits of an i64, as `_meta.value` is an INTEGER.
     let stored: Option<i64> = conn
