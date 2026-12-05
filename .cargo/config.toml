@@ -1,0 +1,17 @@
+# Apple arm64: synchronous unwind tables instead of rustc's default asynchronous ones.
+#
+# Why: with asynchronous tables, LLVM writes call-frame information for each epilogue too. Apple's
+# compact unwind format cannot hold that, so the linker keeps a DWARF entry in `__eh_frame` for
+# almost every function (314,071 of 352,439 in the test binary that links the web and the native
+# build). Past 16 MB of `__eh_frame`, `ld` cannot point to it from the compact table and warns
+# "__eh_frame section too large (max 16MB) to encode dwarf unwind offsets in compact unwind table".
+# With synchronous tables, a normal function has the compact (frame-pointer) form and no DWARF entry.
+#
+# What it changes: unwind information is exact at each call, not at each instruction. A panic, a
+# backtrace, `catch_unwind`, lldb and sampling profilers (which follow the frame pointers that Apple
+# targets always keep) work as before. Code and build time do not change; `__eh_frame` gets smaller.
+# The standard library keeps its own (prebuilt) tables.
+#
+# A `RUSTFLAGS` environment variable replaces this setting; then add the flag to it.
+[target.aarch64-apple-darwin]
+rustflags = ["-C", "force-unwind-tables=no"]

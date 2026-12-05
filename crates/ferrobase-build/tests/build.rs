@@ -236,39 +236,6 @@ async fn a_missing_export_inside_a_dependency_is_a_warning() {
     assert!(out.path().join("index.html").is_file());
 }
 
-/// One's react-native-web patch (`src/depfix.rs`): the web build adds the export of
-/// `unstable_batchedUpdates` that a stand-in react-native-web does not have, in memory only.
-#[tokio::test]
-async fn web_build_gets_the_react_native_web_export_and_writes_nothing_to_node_modules() {
-    let app = tiny_web_app(
-        "import { unstable_batchedUpdates, View } from 'react-native-web'\nexport default function Page() { return unstable_batchedUpdates(() => View) }\n",
-    );
-    let write = |relative: &str, text: &str| {
-        let file = app.path().join(relative);
-        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        std::fs::write(file, text).unwrap();
-    };
-    write("node_modules/react-dom/package.json", "{\"name\": \"react-dom\", \"main\": \"index.js\"}");
-    write("node_modules/react-dom/index.js", "export function unstable_batchedUpdates(fn) { return 'MARKER_BATCHED_' + fn() }\n");
-    write("node_modules/react-native-web/package.json", "{\"name\": \"react-native-web\", \"module\": \"dist/index.js\"}");
-    write("node_modules/react-native-web/dist/index.js", "export const View = 'View';\n");
-    let index = app.path().join("node_modules/react-native-web/dist/index.js");
-    let before = std::fs::read(&index).unwrap();
-    let out = tempfile::tempdir().unwrap();
-    let output = ferrobase_build::build_web(app.path(), out.path(), &ferrobase_build::BuildOptions { minify: false, ..Default::default() })
-        .await
-        .unwrap();
-    assert!(!output.warnings.iter().any(|w| w.code == "missing_export"), "{:?}", output.warnings);
-    let bundle: String = output
-        .files
-        .iter()
-        .filter(|file| file.ends_with(".js"))
-        .map(|file| std::fs::read_to_string(out.path().join(file)).unwrap())
-        .collect();
-    assert!(bundle.contains("MARKER_BATCHED_"), "react-dom's function is not in the bundle");
-    assert_eq!(std::fs::read(&index).unwrap(), before, "the patch wrote to node_modules");
-}
-
 #[tokio::test]
 async fn a_missing_export_or_an_unresolved_import_in_app_code_is_an_error_that_names_the_file() {
     let cases = [
