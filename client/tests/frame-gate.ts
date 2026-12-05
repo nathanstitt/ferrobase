@@ -3,6 +3,8 @@
 // in the same queue, behind the frames of that socket; the socket's `error` event reaches the client with its close. The frames of the client go to the server at once; the gate
 // records them (`sent`). It works through `connect({ webSocketFactory })`; it uses no timer.
 
+import { TestCloseEvent } from './fake-socket.ts'
+
 type Listener = EventListenerOrEventListenerObject
 
 /**
@@ -73,7 +75,7 @@ export class FrameGate {
     readonly sent: HeldFrame[] = []
     /** The frames of `sent` and of `delivered` in one list, in the order in which they went. */
     readonly log: { direction: 'sent' | 'delivered'; held: HeldFrame }[] = []
-    private readonly queue: { held: HeldFrame; socket: GatedSocket; close?: CloseEvent }[] = []
+    private readonly queue: { held: HeldFrame; socket: GatedSocket; close?: TestCloseEvent }[] = []
     private readonly sockets: GatedSocket[] = []
     private readonly waiters: Waiter[] = []
     // The waits of `nextSent`: each runs after every frame that the client sends.
@@ -372,7 +374,7 @@ export class FrameGate {
         this.changed()
         const held: HeldFrame = { socket: socket.index, frame: { t: 'close', code: 1006, reason: '' } }
         this.give(held)
-        socket.dispatchCloseToClient(new CloseEvent('close', { code: 1006, reason: '', wasClean: false }))
+        socket.dispatchCloseToClient(new TestCloseEvent({ code: 1006 }))
         socket.close()
     }
 
@@ -416,7 +418,7 @@ export class FrameGate {
     }
 
     /** Called by a socket for its close: it waits in the queue as a frame, behind the frames of its socket. */
-    arriveClose(socket: GatedSocket, event: CloseEvent): void {
+    arriveClose(socket: GatedSocket, event: TestCloseEvent): void {
         // One close for each socket: a failed connect gives an error and, on some Node versions, a close after it.
         if (socket.serverClosed) {
             return
@@ -449,7 +451,7 @@ export class FrameGate {
     arriveError(socket: GatedSocket, event: Event): void {
         socket.errorEvent = event
         if (!socket.opened) {
-            this.arriveClose(socket, new CloseEvent('close', { code: 1006, reason: '', wasClean: false }))
+            this.arriveClose(socket, new TestCloseEvent({ code: 1006 }))
         }
     }
 
@@ -466,7 +468,7 @@ export class FrameGate {
         return this.queue.some((entry) => entry.socket === socket)
     }
 
-    private hold(entry: { held: HeldFrame; socket: GatedSocket; close?: CloseEvent }) {
+    private hold(entry: { held: HeldFrame; socket: GatedSocket; close?: TestCloseEvent }) {
         this.queue.push(entry)
         this.changed()
         for (const waiter of [...this.waiters]) {
@@ -478,7 +480,7 @@ export class FrameGate {
         }
     }
 
-    private deliver(socket: GatedSocket, held: HeldFrame, close?: CloseEvent) {
+    private deliver(socket: GatedSocket, held: HeldFrame, close?: TestCloseEvent) {
         if (close !== undefined) {
             this.give(held)
             socket.dispatchCloseToClient(close)
@@ -523,7 +525,7 @@ class GatedSocket extends WebSocket {
         this.gate = gate
         this.index = index
         super.addEventListener('message', (event) => this.gate.arrive(this, event.data))
-        super.addEventListener('close', (event) => this.gate.arriveClose(this, event))
+        super.addEventListener('close', (event) => this.gate.arriveClose(this, TestCloseEvent.from(event)))
         super.addEventListener('open', () => {
             this.opened = true
         })
@@ -559,12 +561,12 @@ class GatedSocket extends WebSocket {
     }
 
     /** Gives the close of the socket to the client's `close` listeners. */
-    dispatchCloseToClient(event: CloseEvent): void {
+    dispatchCloseToClient(event: TestCloseEvent): void {
         this.closedForClient = true
         if (this.errorEvent !== null) {
             this.dispatchToListeners('error', new Event('error'))
         }
-        this.dispatchToListeners('close', new CloseEvent('close', { code: event.code, reason: event.reason, wasClean: event.wasClean }))
+        this.dispatchToListeners('close', new TestCloseEvent(event))
     }
 
     private dispatchToListeners(type: 'message' | 'close' | 'error', event: Event) {

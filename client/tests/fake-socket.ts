@@ -3,6 +3,33 @@
 
 type Listener = (event: Event) => void
 
+/**
+ * The close event that the tests give the client: an `Event` with what the client reads of a close (`code`, `reason`,
+ * `wasClean`). Not the global `CloseEvent`: Node 22 has none (it came in Node 23).
+ */
+export class TestCloseEvent extends Event {
+    readonly code: number
+    readonly reason: string
+    readonly wasClean: boolean
+
+    constructor(init: { code: number; reason?: string; wasClean?: boolean }) {
+        super('close')
+        this.code = init.code
+        this.reason = init.reason ?? ''
+        this.wasClean = init.wasClean ?? false
+    }
+
+    /** The close fields of a close event of a real socket (its `code`, `reason`, `wasClean`). */
+    static from(event: Event): TestCloseEvent {
+        const fields = event as Event & { code?: unknown; reason?: unknown; wasClean?: unknown }
+        return new TestCloseEvent({
+            code: typeof fields.code === 'number' ? fields.code : 1006,
+            reason: typeof fields.reason === 'string' ? fields.reason : '',
+            wasClean: fields.wasClean === true,
+        })
+    }
+}
+
 export class FakeSocket {
     readonly OPEN = 1
     readyState = 0
@@ -67,7 +94,7 @@ export class FakeSocket {
     /** The close event of the socket, with the close code that the server sent (1006 when there was none). */
     fireClose(code = 1006): void {
         this.readyState = 3
-        this.emit('close', Object.assign(new Event('close'), { code }))
+        this.emit('close', new TestCloseEvent({ code }))
     }
 
     receive(message: object): void {
