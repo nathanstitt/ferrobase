@@ -1645,19 +1645,6 @@ fn children_statement(condition: &Condition<'_>, field: &str, parents: &[&RowId]
     Ok((text, params))
 }
 
-/// The statement of `Database::has_child_after`: one readable row of the condition whose `field` is `parent` and
-/// whose id sorts after `after` (by bytes), or none. The index on `field` gives the rows of the parent; the read
-/// rule and the id test run on them, and the read stops at the first row that passes.
-fn child_after_statement(condition: &Condition<'_>, field: &str, parent: &RowId, after: &RowId) -> (String, Vec<Scalar>) {
-    let Condition { source, sql, params, .. } = condition;
-    let mut params = params.clone();
-    params.push(Scalar::Text(parent.to_string()));
-    params.push(Scalar::Text(after.to_string()));
-    let text =
-        format!("SELECT 1 FROM {source} WHERE ({sql}) AND {ROW_ALIAS}.\"{field}\" = ? AND {ROW_ALIAS}.\"id\" COLLATE BINARY > ? LIMIT 1");
-    (text, params)
-}
-
 /// A row as `user` may see it (`Collection::project`); a collection with no field read rule gives the row as it is.
 fn project_row(collection: &Collection, user: &User, row: Row) -> Row {
     if collection.has_field_read_rules() { collection.project(&row, user) } else { row }
@@ -2583,10 +2570,9 @@ impl Database {
     /// is not left out, in one read transaction (spec sections 6.4 and 10.4).
     ///
     /// In the transaction: `seq`, the root rows, then the nodes of the root rows as `expand_rows` reads them,
-    /// with at most `cap` children of one parent in a back node and the other bounds of
-    /// [`ExpandLimits::default`]. A node of a dependent collection, a node of more than
-    /// [`MAX_SNAPSHOT_ROWS`] rows, and a node that would make the node rows pass [`MAX_EXPANDED_BYTES`] are
-    /// left out, with every node under them; that is never an error.
+    /// with the bounds of `limits` ([`ExpandLimits::default`] has those of the spec). A node of a dependent
+    /// collection, a node of more than `limits.node_rows` rows, and a node that would make the node rows pass
+    /// `limits.bytes` are left out, with every node under them; that is never an error.
     ///
     /// # Errors
     ///
@@ -2600,13 +2586,12 @@ impl Database {
         filter: Option<&Expr>,
         order: Option<(&[OrderTerm], &Extent)>,
         plan: &ExpandPlan,
-        cap: usize,
+        limits: ExpandLimits,
     ) -> Result<ExpandedSnapshot, QueryError> {
         let root = match order {
             None => RootRead::Plain(self.checked_condition(user, collection, filter, None)?),
             Some((terms, extent)) => RootRead::Ordered(self.ordered_read(user, collection, filter, terms, extent)?),
         };
-        let limits = ExpandLimits { back_relation_rows: cap, ..ExpandLimits::default() };
         let expander = self.expander(user, collection, plan, None, limits)?;
         let answer = self.with_reader(|conn| {
             // The first read of the transaction fixes its snapshot; the root and every node read the same one.
@@ -2805,37 +2790,6 @@ impl Database {
         let dependent = self.schema.is_dependent(child);
         tracing::debug!(collection = %child, field, dependent, parents = unique.len(), rows = children.rows.len(), capped = children.capped.len(), seq = children.seq, "children query");
         Ok(children)
-    }
-
-    /// True when `child` holds a row that `user` may read whose `field` is `parent` and whose id sorts after
-    /// `after` (by bytes). The count query of a back node: after a delete of a child beyond the last member
-    /// `after` of a capped parent, the parent stays capped exactly when such a row is left. It reads one row at
-    /// most, through the index on `field`.
-    ///
-    /// # Errors
-    ///
-    /// As `query_children`: an unknown collection; a `field` that is not a relation field of `child`, that has a
-    /// read rule, or that is the first column of no index of `child` (`QueryError::InvalidExpand`); or a
-    /// SQLite failure.
-    pub fn has_child_after(
-        &self,
-        user: &User,
-        child: &CollectionName,
-        field: &str,
-        parent: &RowId,
-        after: &RowId,
-    ) -> Result<bool, QueryError> {
-        let definition = self.definition(child)?;
-        check_link_field(definition, field, None, field)?;
-        check_back_index(definition, child, field, field)?;
-        let condition = self.condition(definition, user, child, None, CheckedOrder::ID)?;
-        let (text, params) = child_after_statement(&condition, field, parent, after);
-        let found = self.with_reader(|conn| {
-            let mut statement = conn.prepare_cached(&text).map_err(storage)?;
-            statement.exists(rusqlite::params_from_iter(params.iter())).map_err(storage)
-        })?;
-        tracing::debug!(collection = %child, field, found, "count query of a capped parent");
-        Ok(found)
     }
 
     /// Checks that each node of `plan` fits the schema with `root` as its root: its collection exists,
@@ -3514,55 +3468,6 @@ mod tests {
         }
     }
 
-    /// The count query of a capped parent (`has_child_after`): its text, its bound values, and its plan, a search
-    /// of the index on the child's field (never a scan of the table); and its answer, under the read rule.
-    #[test]
-    fn the_count_query_of_a_capped_parent_searches_the_index_on_the_child_field_and_reads_only_readable_rows() {
-        let dir = tempfile::tempdir().unwrap();
-        let schema = Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), EXPAND_SCHEMA).unwrap();
-        let db = Database::open(dir.path(), schema, Options::default()).unwrap();
-        let id = |name: &str| RowId::from(crate::test_id(name).as_str());
-        db.with_writer(|conn| {
-            conn.execute_batch(EXPAND_DDL)?;
-            let mut note = conn.prepare(r#"INSERT INTO "app_notes" ("id") VALUES (?)"#)?;
-            for name in ["n1", "n2"] {
-                note.execute([crate::test_id(name)])?;
-            }
-            let mut comment = conn.prepare(r#"INSERT INTO "app_comments" ("id", "note", "owner", "private") VALUES (?, ?, ?, ?)"#)?;
-            for (name, parent, private) in [("c1", "n1", false), ("c5", "n1", true), ("c7", "n2", false)] {
-                comment.execute(rusqlite::params![crate::test_id(name), crate::test_id(parent), crate::test_id("bob"), private])?;
-            }
-            Ok::<_, rusqlite::Error>(())
-        })
-        .unwrap()
-        .unwrap();
-        let name = CollectionName::parse("app/comments").unwrap();
-        let definition = db.definition(&name).unwrap();
-        let condition = db.condition(definition, &member(), &name, None, CheckedOrder::ID).unwrap();
-        let (text, params) = child_after_statement(&condition, "note", &id("n1"), &id("c2"));
-        assert!(text.starts_with(r#"SELECT 1 FROM "app_comments" AS r WHERE (("#), "{text}");
-        assert!(text.ends_with(r#")) AND r."note" = ? AND r."id" COLLATE BINARY > ? LIMIT 1"#), "{text}");
-        assert!(params.ends_with(&[Scalar::Text(crate::test_id("n1")), Scalar::Text(crate::test_id("c2"))]), "{params:?}");
-        let plan = db
-            .with_reader(|conn| {
-                let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {text}")).map_err(storage)?;
-                let rows = statement.query_map(rusqlite::params_from_iter(params.iter()), |r| r.get::<_, String>(3)).map_err(storage)?;
-                rows.collect::<Result<Vec<_>, _>>().map_err(storage)
-            })
-            .unwrap();
-        assert_eq!(plan, [r#"SEARCH r USING INDEX ix_app_comments:note (note=?)"#], "{plan:?}");
-        // c5 is after c2 but private and bob's: alice may not read it. c7 is of another parent.
-        let after = |parent: &str, child: &str| db.has_child_after(&member(), &name, "note", &id(parent), &id(child)).unwrap();
-        assert!(!after("n1", "c2"));
-        assert!(after("n1", "c0"));
-        assert!(after("n2", "c6"));
-        assert!(!after("n2", "c7"));
-        let bob = User { id: crate::test_id("bob").into(), role: "member".into() };
-        assert!(db.has_child_after(&bob, &name, "note", &id("n1"), &id("c2")).unwrap());
-        let loose = CollectionName::parse("app/loose").unwrap();
-        assert!(matches!(db.has_child_after(&member(), &loose, "note", &id("n1"), &id("c2")), Err(QueryError::InvalidExpand(_))));
-    }
-
     /// The plans of the statements of a delta (`delta_statement` over the conditions that
     /// `query_delta_with` builds, and `TOMBSTONE_STATEMENT`): the changed rows come from the `_seq` index,
     /// also through the derived table of a masked field and with a window's range; the tombstones come
@@ -3613,10 +3518,10 @@ mod tests {
             link: Link::Back { field: "note".into() },
         };
         let unindexed = ExpandPlan { nodes: vec![node("loose_via_note", None, "app/loose")] };
-        let refused = db.query_expanded(&member(), &notes, None, None, &unindexed, 2).unwrap_err();
+        let refused = db.query_expanded(&member(), &notes, None, None, &unindexed, ExpandLimits::default()).unwrap_err();
         assert!(matches!(refused, QueryError::InvalidExpand(ExpandError::UnindexedLink { .. })), "{refused:?}");
         let backwards = ExpandPlan { nodes: vec![node("comments_via_note", Some(0), "app/comments")] };
-        let refused = db.query_expanded(&member(), &notes, None, None, &backwards, 2).unwrap_err();
+        let refused = db.query_expanded(&member(), &notes, None, None, &backwards, ExpandLimits::default()).unwrap_err();
         assert!(matches!(refused, QueryError::Internal(_)), "{refused:?}");
         assert_eq!(refused.code(), "storage");
     }

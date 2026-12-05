@@ -12,7 +12,7 @@
 //!   `notes.parent`, `comments.note`.
 use std::path::Path;
 
-use ferrobase_data::{CollectionName, Database, Options, PackageName, Scalar, Schema, User, test_id};
+use ferrobase_data::{CollectionName, Database, ExpandLimits, Options, PackageName, Scalar, Schema, User, test_id};
 
 const SCHEMA: &str = r#"{
     "formatVersion": 3,
@@ -151,4 +151,9 @@ pub fn put(db: &Database, short: &str, rows: Vec<Vec<(&'static str, Scalar)>>) {
         tx.commit().unwrap();
     })
     .unwrap();
+}
+
+/// The bounds of the spec with at most `cap` children of one parent in a back node.
+pub fn capped_at(cap: usize) -> ExpandLimits {
+    ExpandLimits { back_relation_rows: cap, ..ExpandLimits::default() }
 }

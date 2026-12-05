@@ -17,7 +17,7 @@ use ferrobase_data::{
 mod expand_fixture;
 mod support;
 
-use expand_fixture::{id, name, name_of, open, put, text, user};
+use expand_fixture::{capped_at, id, name, name_of, open, put, text, user};
 use ferrobase_data::test_id;
 
 /// Teams `t1` and `t2`; alice is a member of `t1`, nobody of `t2`.
@@ -118,7 +118,7 @@ fn readable(db: &Database, who: &User, short: &str, wanted: &[&str]) -> Vec<Row>
 }
 
 fn expand(db: &Database, who: &str, paths: &[&str], cap: usize) -> ExpandedSnapshot {
-    db.query_expanded(&user(who), &name("notes"), None, None, &plan(paths), cap).unwrap()
+    db.query_expanded(&user(who), &name("notes"), None, None, &plan(paths), capped_at(cap)).unwrap()
 }
 
 fn id_filter(id: &str) -> Expr {
@@ -230,7 +230,7 @@ fn a_null_link_gives_no_key_and_two_parents_with_one_target_give_one_row() {
     let db = open(dir.path());
     fixture(&db);
     let alice = user("alice");
-    let only_n4 = db.query_expanded(&alice, &name("notes"), Some(&id_filter("n4")), None, &plan(&["author"]), 2).unwrap();
+    let only_n4 = db.query_expanded(&alice, &name("notes"), Some(&id_filter("n4")), None, &plan(&["author"]), capped_at(2)).unwrap();
     assert_eq!(ids(&only_n4.rows), ["n4"]);
     assert_eq!(only_n4.nodes, vec![NodeRows { node: 0, rows: vec![], capped: vec![] }]);
     let bob = expand(&db, "bob", &["author"], 2);
@@ -247,8 +247,9 @@ fn an_ordered_root_expands_the_rows_of_its_window() {
     let order = [OrderTerm { field: "title".into(), direction: Direction::Asc, nulls: Nulls::Last }];
     let extent = Extent::Limit(2);
     let window = db.query_ordered(&alice, &name("notes"), None, &order, &extent).unwrap();
-    let answer =
-        db.query_expanded(&alice, &name("notes"), None, Some((&order, &extent)), &plan(&["author", "comments_via_note"]), 2).unwrap();
+    let answer = db
+        .query_expanded(&alice, &name("notes"), None, Some((&order, &extent)), &plan(&["author", "comments_via_note"]), capped_at(2))
+        .unwrap();
     assert_eq!(answer.rows, window.rows);
     assert_eq!(ids(&answer.rows), ["n2", "n1"], "the window is ordered by title");
     assert_eq!(answer.end, Some(WindowEnd::Until(Scalar::Text("b".into()))));
@@ -272,7 +273,8 @@ fn expand_rows_reads_the_nodes_of_given_rows_and_only_keeps_the_nodes_under_the_
     assert_eq!(order, ["author", "parent", "comments_via_note", "parent.author"]);
     let n3 = db.query(&alice, &name("notes"), Some(&id_filter("n3"))).unwrap().rows;
     let all = db.expand_rows(&alice, &name("notes"), &n3, &paths, None, ExpandLimits::default()).unwrap();
-    let expanded = db.query_expanded(&alice, &name("notes"), Some(&id_filter("n3")), None, &paths, MAX_BACK_RELATION_ROWS).unwrap();
+    let expanded =
+        db.query_expanded(&alice, &name("notes"), Some(&id_filter("n3")), None, &paths, capped_at(MAX_BACK_RELATION_ROWS)).unwrap();
     assert_eq!(all, expanded.nodes);
     // n3: author a1, parent n2 (whose author a2 alice does not read), no comments.
     assert_eq!(ids(&all[0].rows), ["a1"]);
@@ -441,7 +443,7 @@ fn a_plan_or_a_field_that_does_not_fit_the_schema_is_refused() {
     let alice = user("alice");
     // A plan of another root: `comments` has no field `parent`.
     let other_root = plan(&["parent"]);
-    let refused = db.query_expanded(&alice, &name("comments"), None, None, &other_root, 2).unwrap_err();
+    let refused = db.query_expanded(&alice, &name("comments"), None, None, &other_root, capped_at(2)).unwrap_err();
     assert_eq!(refused.code(), "invalid_expand", "{refused:?}");
     // A back field with a read rule, a field that is not a relation, a field that does not exist.
     for field in ["secret_author", "title", "nothing"] {
@@ -483,13 +485,13 @@ fn a_node_of_more_than_max_snapshot_rows_is_left_out_with_every_node_under_it() 
     // 11 notes of 1000 children each: 11 000 rows with the default cap.
     put(&db, "comments", (0..notes * MAX_BACK_RELATION_ROWS).map(comment).collect());
     let paths = plan(&["comments_via_note.author", "author"]);
-    let answer = db.query_expanded(&user("alice"), &name("notes"), None, None, &paths, MAX_BACK_RELATION_ROWS).unwrap();
+    let answer = db.query_expanded(&user("alice"), &name("notes"), None, None, &paths, capped_at(MAX_BACK_RELATION_ROWS)).unwrap();
     assert_eq!(answer.rows.len(), notes);
     // Node 0 `comments_via_note` and node 2 its `author` are left out; node 1 `author` has no link, so no row.
     assert_eq!(answer.nodes, vec![NodeRows { node: 1, rows: vec![], capped: vec![] }]);
     // The first 10 notes give exactly 10 000 rows: not left out.
     let ten = ferrobase_data::condition_from_str(&serde_json::json!({ "id": { "_neq": test_id("n10") } }).to_string()).unwrap();
-    let answer = db.query_expanded(&user("alice"), &name("notes"), Some(&ten), None, &paths, MAX_BACK_RELATION_ROWS).unwrap();
+    let answer = db.query_expanded(&user("alice"), &name("notes"), Some(&ten), None, &paths, capped_at(MAX_BACK_RELATION_ROWS)).unwrap();
     let kept: Vec<usize> = answer.nodes.iter().map(|node| node.node).collect();
     assert_eq!(kept, [0, 1, 2]);
     assert_eq!(answer.nodes[0].rows.len(), MAX_SNAPSHOT_ROWS);
@@ -609,7 +611,8 @@ fn a_root_of_max_snapshot_rows_with_distinct_links_reads_its_nodes_in_chunks() {
     };
     let comments = (count / 3 + 1) * 2;
     put(&db, "comments", (0..comments).map(comment).collect());
-    let answer = db.query_expanded(&user("alice"), &name("notes"), None, None, &plan(&["author", "comments_via_note"]), 1).unwrap();
+    let answer =
+        db.query_expanded(&user("alice"), &name("notes"), None, None, &plan(&["author", "comments_via_note"]), capped_at(1)).unwrap();
     assert_eq!(answer.rows.len(), count);
     let authors: Vec<String> = (0..count).filter(|index| !index.is_multiple_of(7)).map(|index| format!("a{index:05}")).collect();
     assert_eq!(ids(&answer.nodes[0].rows), authors);
@@ -663,13 +666,13 @@ fn a_node_that_would_pass_max_expanded_bytes_is_left_out_and_the_root_does_not_c
     put(&db, "comments", (0..children).map(comment).collect());
     // Node 0 `comments_via_note` passes the cap, node 1 `author` is small, node 2 `comments_via_note.author` is under node 0.
     let paths = plan(&["comments_via_note.author", "author"]);
-    let left_out = db.query_expanded(&user("alice"), &name("notes"), None, None, &paths, 100).unwrap();
+    let left_out = db.query_expanded(&user("alice"), &name("notes"), None, None, &paths, capped_at(100)).unwrap();
     assert_eq!(ids(&left_out.rows), ["n1"]);
     let kept: Vec<usize> = left_out.nodes.iter().map(|node| node.node).collect();
     assert_eq!(kept, [1], "the large node and the node under it have no entry; the small node is read");
     assert_eq!(ids(&left_out.nodes[0].rows), ["a1"]);
     // One child fewer fits, also with a root row of 4 MiB.
-    let fits = db.query_expanded(&user("alice"), &name("notes"), None, None, &paths, children - 1).unwrap();
+    let fits = db.query_expanded(&user("alice"), &name("notes"), None, None, &paths, capped_at(children - 1)).unwrap();
     let kept: Vec<usize> = fits.nodes.iter().map(|node| node.node).collect();
     assert_eq!(kept, [0, 1, 2]);
     assert_eq!(fits.nodes[0].rows.len(), children - 1);
@@ -733,7 +736,7 @@ fn the_root_and_every_node_are_the_state_at_their_seq_while_a_writer_commits() {
         });
         let mut seen = std::collections::BTreeSet::new();
         for _ in 0..200 {
-            let answer = db.query_expanded(&alice, &name("notes"), None, None, &plan, 10_000).unwrap();
+            let answer = db.query_expanded(&alice, &name("notes"), None, None, &plan, capped_at(10_000)).unwrap();
             let s = answer.seq - base;
             let author = format!("a{s:05}");
             assert_eq!(answer.rows.len(), 1, "seq {}", answer.seq);

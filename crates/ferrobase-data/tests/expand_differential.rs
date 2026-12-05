@@ -39,7 +39,7 @@ use proptest::{
 mod expand_fixture;
 mod support;
 
-use expand_fixture::{id, name, name_of, open, put, text, user};
+use expand_fixture::{capped_at, id, name, name_of, open, put, text, user};
 use ferrobase_data::test_id;
 
 /// The cap of the back nodes: small, so that parents with 0, 1, cap - 1, cap and cap + 1 readable
@@ -471,7 +471,7 @@ fn check(db: &Database, case: &Case, coverage: &Coverage) -> Result<(), TestCase
         };
         let mut seen = Seen::default();
         let nodes = model(db, &who, &root_rows, &plan, CAP, &mut seen);
-        let answer = db.query_expanded(&who, &name("notes"), filter, order, &plan, CAP).unwrap();
+        let answer = db.query_expanded(&who, &name("notes"), filter, order, &plan, capped_at(CAP)).unwrap();
         prop_assert_eq!(&answer.rows, &root_rows, "user {}: the root", who.id.as_str());
         prop_assert_eq!(&answer.end, &end, "user {}: the end", who.id.as_str());
         prop_assert_eq!(answer.seq, seq);
