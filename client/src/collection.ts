@@ -873,7 +873,7 @@ export function adapterConfig<C extends CollectionHandle>(
 
                 // One change of the holder state and its store writes, together: when the store throws, the
                 // holder state goes back, so it never holds a row that the store lacks. It is a store write of the
-                // filing (`Filing.write`): an unload that a change callback asks for inside it runs after it.
+                // filing (`Filing.write`): an unload that a change callback asks for inside it waits (`Filing.whenIdle`).
                 function apply(compute: () => CollectionWrite[]): Promise<void> {
                     return filing.write(() => held.change(compute, store))
                 }
@@ -929,10 +929,10 @@ export function adapterConfig<C extends CollectionHandle>(
                         transaction.when('settled').then(again, again)
                     }
                 }
-                // A sweep asked for inside a store write (also the sweep's own write: the end of its pass asks for the
-                // sweeps) runs after that write (`Filing.afterWrites`).
+                // A sweep asked for inside a store write or a pass (also the sweep's own write: the end of its pass asks
+                // for the sweeps) runs after the outermost of them (`Filing.whenIdle`).
                 function sweep() {
-                    filing.afterWrites(sweepNow)
+                    filing.whenIdle(sweepNow)
                 }
                 function sweepNow() {
                     if (!running || kept.length === 0 || pending.size > 0 || filing.active || filing.holdsSweeps) {
@@ -1276,15 +1276,16 @@ export function adapterConfig<C extends CollectionHandle>(
 
                 // Gives back exactly the reference that the load of these options took. A second call,
                 // and the options of a load that failed before it held a subset, do nothing.
-                // Inside a store write (an app's change callback ends a subscription) the release runs after the write
-                // (`Filing.afterWrites`); the reference leaves the maps at once, so a load of the same options in the
-                // same callback takes a new one. A load needs no such wait: it writes to no store (a key load needs its
-                // values in the pass that is open, and a sweep that its pass asks for waits for the write).
+                // Inside a store write or a pass (an app's change callback ends a subscription) the release runs after the
+                // outermost of them (`Filing.whenIdle`), so no release runs in the steps of a pass; the reference leaves
+                // the maps at once, so a load of the same options in the same callback takes a new one. A load needs no
+                // such wait: it writes to no store (a key load needs its values in the pass that is open, and a sweep
+                // that its pass asks for waits too).
                 function unloadSubset(unloadOptions: LoadSubsetOptions) {
                     const load = keyLoads.get(unloadOptions)
                     if (load !== undefined) {
                         keyLoads.delete(unloadOptions)
-                        filing.afterWrites(() => load.release())
+                        filing.whenIdle(() => load.release())
                         return
                     }
                     const subset = acquisitions.get(unloadOptions)
@@ -1292,7 +1293,7 @@ export function adapterConfig<C extends CollectionHandle>(
                         return
                     }
                     acquisitions.delete(unloadOptions)
-                    filing.afterWrites(() => {
+                    filing.whenIdle(() => {
                         subset.refs -= 1
                         if (subset.refs <= 0) {
                             end(subset)

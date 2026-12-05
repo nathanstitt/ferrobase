@@ -250,14 +250,15 @@ export class Filing {
     private readonly runs = new Set<FilingRun>()
     private current: Pass | null = null
     private readonly recovery: Recovery
-    // RULE: no work of this client that can write to a store runs inside a store write of this client. TanStack DB runs
-    // the app's change callbacks inside a store write, and a callback can end a subscription: TanStack DB then calls
-    // `unloadSubset` at once, inside the write (and the holder change of that write is still open). Each store write
-    // runs in `write`; work that `afterWrites` gets while one is open waits in `afterWrite` and runs, in order, right
-    // after the outermost write ends, in the same tick.
+    // RULE: a release that TanStack DB asks for runs neither inside a store write of this client nor inside a pass.
+    // TanStack DB runs the app's change callbacks inside a store write, and a callback can end a subscription: TanStack
+    // DB then calls `unloadSubset` at once, inside the write (whose holder change is still open), and often inside the
+    // pass of a frame (whose later steps would file the ended subset's rows again, or blame the frame's owner for a
+    // throw of the release). Each store write runs in `write`, each pass in `pass`; work that `whenIdle` gets while
+    // either is open waits in `deferred` and runs, in order, right after the outermost of them ends, in the same tick.
     private writeDepth = 0
     private draining = false
-    private readonly afterWrite: (() => void)[] = []
+    private readonly deferred: (() => void)[] = []
 
     constructor(
         private readonly connection: Connection,
@@ -298,22 +299,41 @@ export class Filing {
     }
 
     /**
-     * Runs `body`, a store write of a collection of this connection (with its holder change). When the outermost write
-     * ends, the work that `afterWrites` got during it runs, in order, also when `body` threw. A throw of that work goes
-     * to the caller of the write, as a throw of the write does: in a pass, the pass recovers. When `body` threw too, its
-     * error is thrown, and the recovery that it starts also covers the work.
+     * Runs `body`, a store write of a collection of this connection (with its holder change). See `afterOutermost` for
+     * the work that waits for it.
      */
     write<T>(body: () => T): T {
-        this.writeDepth += 1
+        return this.afterOutermost(() => {
+            this.writeDepth += 1
+            try {
+                return body()
+            } finally {
+                this.writeDepth -= 1
+            }
+        })
+    }
+
+    /** Runs `work` now, or, while a store write or a pass runs, right after the outermost of them ends (see the RULE). */
+    whenIdle(work: () => void): void {
+        if (this.writeDepth > 0 || this.current !== null) {
+            this.deferred.push(work)
+        } else {
+            work()
+        }
+    }
+
+    // Runs `run`; when it leaves no store write and no pass open, the work that waits runs, in order, also when `run`
+    // threw. The work runs with nothing open, so a release opens its own pass, whose guard recovers from its throw. A
+    // throw that comes out of the work anyway goes to the caller, as a throw of `run` does; when `run` threw too, its
+    // error is thrown, and the recovery that it starts also covers the work.
+    private afterOutermost<T>(run: () => T): T {
         let outcome: { value: T } | { error: unknown }
         try {
-            outcome = { value: body() }
+            outcome = { value: run() }
         } catch (error) {
             outcome = { error }
-        } finally {
-            this.writeDepth -= 1
         }
-        const failure = this.writeDepth === 0 ? this.drainWrites() : null
+        const failure = this.writeDepth === 0 && this.current === null ? this.drain() : null
         if ('error' in outcome) {
             throw outcome.error
         }
@@ -323,25 +343,16 @@ export class Filing {
         return outcome.value
     }
 
-    /** Runs `work` now, or, when a store write runs, right after the outermost one ends (see `write`). */
-    afterWrites(work: () => void): void {
-        if (this.writeDepth > 0) {
-            this.afterWrite.push(work)
-        } else {
-            work()
-        }
-    }
-
-    // Runs the work that waits, in order; work that a write in it adds runs in the same loop. Every piece runs; the
-    // first throw comes back.
-    private drainWrites(): { error: unknown } | null {
+    // Runs the work that waits, in order; work that a write or a pass in it adds runs in the same loop. Every piece runs;
+    // the first throw comes back.
+    private drain(): { error: unknown } | null {
         if (this.draining) {
             return null
         }
         this.draining = true
         let failure: { error: unknown } | null = null
         try {
-            for (let work = this.afterWrite.shift(); work !== undefined; work = this.afterWrite.shift()) {
+            for (let work = this.deferred.shift(); work !== undefined; work = this.deferred.shift()) {
                 try {
                     work()
                 } catch (error) {
@@ -352,6 +363,11 @@ export class Filing {
             this.draining = false
         }
         return failure
+    }
+
+    /** For the tests: a store write of this connection runs now (see `write`). */
+    get writing(): boolean {
+        return this.writeDepth > 0
     }
 
     /** A recovery runs (it asks, or it finishes). */
@@ -481,12 +497,16 @@ export class Filing {
      * its change. When the pass throws, the filing recovers (see the top of this file). The pass of a frame (with its
      * `owner`) then throws the error again, and the connection reports it as `handler_failed`. A pass with no owner
      * (an unload, a release or a cleanup that TanStack DB calls) reports it through the connection and returns
-     * undefined: TanStack DB must not get the throw.
+     * undefined: TanStack DB must not get the throw. The work that `whenIdle` got during the pass runs after it.
      */
     pass<T>(body: () => T, owner?: PassOwner): T | undefined {
         if (this.current !== null) {
             return body()
         }
+        return this.afterOutermost(() => this.outermostPass(body, owner))
+    }
+
+    private outermostPass<T>(body: () => T, owner: PassOwner | undefined): T | undefined {
         const pass: Pass = { releases: [], dirty: new Set(), prefetched: [], receipts: [] }
         this.current = pass
         let result: T

@@ -16,17 +16,26 @@ import { startServer, type TestServer } from './server.ts'
 
 const NOTES = 'expand/notes'
 const AUTHORS = 'expand/authors'
+const COMMENTS = 'expand/comments'
 
 interface SubFrame {
     t: 'sub'
     id: string
     collection: string
     where: unknown
+    since?: number
     keys?: { field: string; values: string[] }
     expand?: string[]
 }
 
 const author = (name: string, version = 1): Row => ({ id: testId(name), name: name.toUpperCase(), user: null, _version: version })
+const comment = (name: string, noteName: string, authorName: string | null, version = 1): Row => ({
+    id: testId(name),
+    note: testId(noteName),
+    author: authorName === null ? null : testId(authorName),
+    body: `body ${name}`,
+    _version: version,
+})
 const note = (name: string, authorName: string | null = null, version = 1): Row => ({
     id: testId(name),
     title: `Note ${name}`,
@@ -132,7 +141,10 @@ describe('a load or an unload inside a store write, on a fake socket', () => {
         socket().receive(ready())
         const authors = createFerrobaseCollection({ connection, package: 'expand', collection: schema.authors })
         const notes = createFerrobaseCollection({ connection, package: 'expand', collection: schema.notes })
+        const comments = createFerrobaseCollection({ connection, package: 'expand', collection: schema.comments })
         const filing = registryOf(connection).filing
+        /** The holders of the rows of a collection's holder table. */
+        const holders = (address: string) => registryOf(connection).target(address)?.rows()?.holders() ?? []
         const subs = () => socket().frames().filter((frame) => frame.t === 'sub') as unknown as SubFrame[]
         const unsubs = () => socket().frames().filter((frame) => frame.t === 'unsub').map((frame) => frame.id)
         /** The next `sub` frame that `match` takes, from index `from` of the frames sent. */
@@ -142,7 +154,19 @@ describe('a load or an unload inside a store write, on a fake socket', () => {
         const where = () => ({ inChange: changeDepth > 0, inPass: filing.active })
         /** The internal records of the filing (no problem, nothing left), and its state. */
         const records = () => ({ problems: filing.consistencyProblems(), leftovers: filing.leftovers(), state: filing.state })
-        return { connection, socket, authors, notes, filing, subs, unsubs, nextSub, where, reported, records }
+        /** The socket drops; the client opens the next one at once (its back-off timer runs on a fake clock). */
+        const reconnect = (seq: number) => {
+            vi.useFakeTimers({ toFake: ['setTimeout'] })
+            try {
+                socket().fireClose()
+                vi.runOnlyPendingTimers()
+            } finally {
+                vi.useRealTimers()
+            }
+            socket().fireOpen()
+            socket().receive(ready(seq, 'a'.repeat(32), true))
+        }
+        return { connection, socket, authors, notes, comments, filing, holders, subs, unsubs, nextSub, where, reported, records, reconnect }
     }
 
     const EMPTY = { problems: [], leftovers: { sets: 0, total: 0, loads: 0, valueOf: 0, rowsOf: 0, waiters: 0, skipped: 0, refused: 0, filedAt: 0, ledger: 0, waiting: 0 }, state: 'idle' }
@@ -188,6 +212,164 @@ describe('a load or an unload inside a store write, on a fake socket', () => {
         await turn()
         expect({ reported: s.reported.map((error) => error.code), uncaught }).toEqual({ reported: ['handler_failed'], uncaught: [] })
         expect(s.unsubs()).toEqual([sub.id])
+        expect(names(s.notes)).toEqual([])
+        expect(s.records()).toEqual(EMPTY)
+    })
+
+    it('the release is done in the same tick: when the frame handler returns, before any microtask, the rows and the holder are gone', async () => {
+        const s = setup()
+        const from = s.socket().sent.length
+        const watch = onChange(s.notes, has('insert', 'n1'), (subscription) => subscription.unsubscribe())
+        const sub = await s.nextSub((frame) => frame.collection === NOTES, from)
+        s.socket().receive({ t: 'snapshot', sub: sub.id, rows: [note('n1')], seq: 3 })
+        const now = { notes: names(s.notes), holders: s.holders(NOTES) }
+        await watch.ran
+        expect(now).toEqual({ notes: [], holders: [] })
+        noErrors(s)
+    })
+
+    /**
+     * A query of the notes with their authors (`fetchRelations('author')`), established with n1 by a1; and an observer of
+     * the authors (it loads nothing) that ends the query in the change callback of the write of a2.
+     */
+    async function endsAtTheAuthorWrite(s: ReturnType<typeof setup>) {
+        const from = s.socket().sent.length
+        const query = s.notes.fetchRelations('author').subscribeChanges(() => {}, { includeInitialState: true })
+        const sub = await s.nextSub((frame) => frame.collection === NOTES, from)
+        s.socket().receive({ t: 'snapshot', sub: sub.id, rows: [note('n1', 'a1')], seq: 3, expanded: [{ path: 'author', collection: AUTHORS, rows: [author('a1')] }] })
+        const keyed = await s.nextSub((frame) => frame.collection === AUTHORS && frame.keys !== undefined, from)
+        s.socket().receive({ t: 'delta', sub: keyed.id, since: 3, seq: 3, rows: [], deletes: [] })
+        s.socket().receive({ t: 'commit', seq: 3 })
+        await turn()
+        const watch = onChange(
+            s.authors,
+            has('insert', 'a2'),
+            () => {
+                const at = s.where()
+                query.unsubscribe()
+                return at
+            },
+            false
+        )
+        return { sub, keyed, watch }
+    }
+
+    it("a query that ends inside the write of an expanded row of its own frame (a change): its own rows are not filed again under it after its end; nothing leaks", async () => {
+        const s = setup()
+        const { sub, keyed, watch } = await endsAtTheAuthorWrite(s)
+        s.socket().receive({ t: 'change', sub: sub.id, seq: 4, event: 'insert', row: note('n2', 'a2'), expanded: [{ path: 'author', collection: AUTHORS, rows: [author('a2')] }] })
+        s.socket().receive({ t: 'commit', seq: 4 })
+        expect(await watch.ran).toEqual({ inChange: true, inPass: true })
+        await turn()
+        noErrors(s)
+        expect(s.unsubs()).toEqual(expect.arrayContaining([sub.id, keyed.id]))
+        expect({ notes: names(s.notes), authors: names(s.authors), holders: [...s.holders(NOTES), ...s.holders(AUTHORS)] }).toEqual({ notes: [], authors: [], holders: [] })
+        expect(s.records()).toEqual(EMPTY)
+    })
+
+    it("a query that ends inside the write of an expanded row of its own frame (a delta after a reconnect): its own rows are not filed again under it after its end; nothing leaks", async () => {
+        const s = setup()
+        const { sub, watch } = await endsAtTheAuthorWrite(s)
+        s.reconnect(3)
+        const again = await s.nextSub((frame) => frame.collection === NOTES)
+        expect(again).toMatchObject({ since: 3, expand: ['author'] })
+        s.socket().receive({ t: 'delta', sub: again.id, since: 3, seq: 4, rows: [note('n2', 'a2')], deletes: [], expanded: [{ path: 'author', collection: AUTHORS, rows: [author('a2')] }] })
+        s.socket().receive({ t: 'commit', seq: 4 })
+        expect(await watch.ran).toEqual({ inChange: true, inPass: true })
+        await turn()
+        noErrors(s)
+        expect(s.unsubs()).toContain(again.id)
+        expect({ notes: names(s.notes), authors: names(s.authors), holders: [...s.holders(NOTES), ...s.holders(AUTHORS)] }).toEqual({ notes: [], authors: [], holders: [] })
+        expect(s.records()).toEqual(EMPTY)
+    })
+
+    it('the last holder of a key set ends inside the write of an expanded row of a keyed answer of that set: the rows of the answer leave with it; nothing leaks', async () => {
+        const s = setup()
+        // Notes with their comments and the comments' authors: the key set (comments, note, [author]).
+        const from = s.socket().sent.length
+        const query = s.notes.fetchRelations('comments_via_note.author').subscribeChanges(() => {}, { includeInitialState: true })
+        const sub = await s.nextSub((frame) => frame.collection === NOTES, from)
+        s.socket().receive({ t: 'snapshot', sub: sub.id, rows: [note('n1')], seq: 3 })
+        const keyed = await s.nextSub((frame) => frame.collection === COMMENTS && frame.keys !== undefined, from)
+        s.socket().receive({ t: 'snapshot', sub: keyed.id, rows: [], seq: 3 })
+        await turn()
+        // n2 comes; its value goes to the key set in a `keys` frame, whose `keyed` answer has c2 by a2.
+        s.socket().receive({ t: 'change', sub: sub.id, seq: 4, event: 'insert', row: note('n2') })
+        s.socket().receive({ t: 'commit', seq: 4 })
+        const keys = await s.socket().sentFrame((frame) => frame.t === 'keys' && frame.sub === keyed.id)
+        const watch = onChange(
+            s.authors,
+            has('insert', 'a2'),
+            () => {
+                const at = s.where()
+                query.unsubscribe()
+                return at
+            },
+            false
+        )
+        s.socket().receive({ t: 'keyed', sub: keyed.id, n: keys.n, seq: 5, values: [testId('n2')], rows: [comment('c2', 'n2', 'a2')], full: true, expanded: [{ path: 'author', collection: AUTHORS, rows: [author('a2')] }] })
+        s.socket().receive({ t: 'commit', seq: 5 })
+        expect(await watch.ran).toEqual({ inChange: true, inPass: true })
+        await turn()
+        noErrors(s)
+        expect(s.unsubs()).toEqual(expect.arrayContaining([sub.id, keyed.id]))
+        expect({ notes: names(s.notes), comments: names(s.comments), authors: names(s.authors) }).toEqual({ notes: [], comments: [], authors: [] })
+        expect([...s.holders(NOTES), ...s.holders(COMMENTS), ...s.holders(AUTHORS)]).toEqual([])
+        expect(s.records()).toEqual(EMPTY)
+    })
+
+    it("a release that throws after a frame's pass is not blamed on that frame's subset: a subset that recovers is not ended by the loop guard", async () => {
+        const s = setup()
+        const answered = new Set<string>()
+        // Answers every notes sub that has no answer yet: the one with no where gets `rows`, the other none.
+        const answerAll = (rows: Row[], seq: number) => {
+            for (const frame of s.subs().filter((sub) => sub.collection === NOTES && !answered.has(sub.id))) {
+                answered.add(frame.id)
+                s.socket().receive({ t: 'snapshot', sub: frame.id, rows: frame.where === null ? rows : [], seq })
+            }
+        }
+        const from = s.socket().sent.length
+        const every = s.notes.subscribeChanges(() => {}, { includeInitialState: true })
+        await s.nextSub((frame) => frame.collection === NOTES && frame.where === null, from)
+        const other = s.notes.subscribeChanges(() => {}, { includeInitialState: true, where: (row) => eq(row.title, 'Note n9') })
+        await s.nextSub((frame) => frame.collection === NOTES && frame.where !== null, from)
+        answerAll([note('n1')], 3)
+        await turn()
+        // A row with no _version: the pass throws, and a recovery asks both subsets again.
+        const live = s.subs().find((frame) => frame.where === null)
+        const { _version: _left, ...broken } = note('n2')
+        s.socket().receive({ t: 'change', sub: live?.id, seq: 4, event: 'insert', row: broken })
+        s.socket().receive({ t: 'commit', seq: 4 })
+        await turn()
+        expect(s.reported.map((error) => error.code)).toEqual(['handler_failed'])
+        // In the write of the recovery's snapshot of every note, a callback ends the other subset, whose release throws.
+        const watch = onChange(
+            s.notes,
+            has('update', 'n1'),
+            () => {
+                vi.spyOn(SubsetRows.prototype, 'release').mockImplementationOnce(() => {
+                    throw new Error('the store refuses once')
+                })
+                other.unsubscribe()
+            },
+            false
+        )
+        answerAll([note('n1', null, 2), note('n2')], 5)
+        await watch.ran
+        await turn()
+        answerAll([note('n1', null, 2), note('n2')], 6)
+        await s.filing.idle()
+        await turn()
+        expect({ reported: s.reported.map((error) => error.code), uncaught }).toEqual({ reported: ['handler_failed', 'handler_failed'], uncaught: [] })
+        // The subset of every note is live: a new row shows.
+        const current = s.subs().filter((frame) => frame.where === null).at(-1)
+        s.socket().receive({ t: 'change', sub: current?.id, seq: 7, event: 'insert', row: note('n3') })
+        s.socket().receive({ t: 'commit', seq: 7 })
+        await turn()
+        expect(names(s.notes)).toEqual(['n1', 'n2', 'n3'])
+        watch.subscription.unsubscribe()
+        every.unsubscribe()
+        await turn()
         expect(names(s.notes)).toEqual([])
         expect(s.records()).toEqual(EMPTY)
     })
