@@ -18,6 +18,7 @@ export {
     RATE_RETRY_MS,
     RECONNECT_DELAYS_MS,
     RECONNECT_JITTER,
+    STORAGE_RETRY_ATTEMPTS,
 } from './connection.ts'
 export type { AggregateHandlers, AggregateQuery, Connection, ConnectionStatus, ConnectOptions, KeyHandlers, KeyQuery, KeyRows, KeySubscription, SubscriptionHandlers, SubscriptionQuery, WindowEnd, WriteOptions } from './connection.ts'
 export { FerrobaseError } from './protocol.ts'

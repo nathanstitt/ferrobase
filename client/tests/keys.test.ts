@@ -2,8 +2,9 @@
 // every server frame itself, so each order is exact. The caller of `subscribeKeys` (tests/key-caller.ts) owns a
 // KeyLedger, as the collection of Task 9 will.
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { type Connection, connect, type FerrobaseError, KEY_ADD_CHUNK, type KeyQuery, RATE_RETRY_MS, type Row } from '../src/index.ts'
+import { type Connection, connect, type FerrobaseError, KEY_ADD_CHUNK, type KeyQuery, RATE_RETRY_MS, type Row, STORAGE_RETRY_ATTEMPTS } from '../src/index.ts'
 import { keyCaller } from './key-caller.ts'
+import { sendStateOf } from '../src/connection.ts'
 import { type FakeSocket, fakeSockets, LIMITS, ready } from './fake-socket.ts'
 import { testId } from './helpers.ts'
 
@@ -336,6 +337,86 @@ describe('key subscriptions on a fake socket', () => {
         expect(caller.seen.keysErrors).toEqual([{ code: 'invalid_keys', values: ids('a') }])
         await tick()
         expect(sent(socket(0), 3)).toEqual([{ t: 'keys', sub: caller.id, n: 4, remove: ids('y') }])
+    })
+
+    describe('storage is retried a bounded number of times (fix pass 2, F2)', () => {
+        it(`a keys frame refused with storage goes again STORAGE_RETRY_ATTEMPTS (${STORAGE_RETRY_ATTEMPTS}) times, each wait twice the one before; then its values are refused for good`, async () => {
+            const { connection, socket, reports } = openFake()
+            const caller = await answered(connection, socket(0), ['x'])
+            caller.need(['a', 'b'])
+            await tick()
+            let delay = RATE_RETRY_MS
+            for (let attempt = 0; attempt < STORAGE_RETRY_ATTEMPTS; attempt += 1) {
+                const frame = sent(socket(0)).at(-1)
+                expect(frame?.add).toEqual(ids('a', 'b'))
+                const count = sent(socket(0)).length
+                socket(0).receive({ t: 'error', code: 'storage', message: 'm', id: caller.id, n: frame?.n })
+                await tick()
+                // Nothing goes before the wait ends.
+                vi.advanceTimersByTime(delay - 1)
+                await tick()
+                expect(sent(socket(0)).length).toBe(count)
+                vi.advanceTimersByTime(1)
+                await tick()
+                expect(sent(socket(0)).length).toBe(count + 1)
+                delay *= 2
+            }
+            const last = sent(socket(0)).at(-1)
+            const count = sent(socket(0)).length
+            socket(0).receive({ t: 'error', code: 'storage', message: 'm', id: caller.id, n: last?.n })
+            await tick()
+            // No retry waits: no timer of the connection is armed, and nothing more was sent.
+            expect(sendStateOf(connection).timers).toBe(0)
+            expect(sent(socket(0)).length).toBe(count)
+            expect(caller.seen.keysErrors).toEqual([{ code: 'storage', values: ids('a', 'b') }])
+            expect([caller.seen.errors, reports]).toEqual([[], []])
+        })
+
+        it('a sub refused with storage goes again STORAGE_RETRY_ATTEMPTS times; then the values that it carried are refused for good, and the key subscription stays', async () => {
+            const { connection, socket, reports } = openFake()
+            const caller = keyCaller(connection)
+            caller.need(['a'])
+            await tick()
+            let delay = RATE_RETRY_MS
+            for (let attempt = 0; attempt < STORAGE_RETRY_ATTEMPTS; attempt += 1) {
+                const sub = sent(socket(0)).at(-1)
+                expect(sub?.keys?.values).toEqual(ids('a'))
+                socket(0).receive({ t: 'error', code: 'storage', message: 'm', id: sub?.id })
+                await tick()
+                vi.advanceTimersByTime(delay)
+                await tick()
+                delay *= 2
+            }
+            const last = sent(socket(0)).at(-1)
+            const count = sent(socket(0)).length
+            socket(0).receive({ t: 'error', code: 'storage', message: 'm', id: last?.id })
+            await tick()
+            // No retry waits: no timer of the connection is armed, and nothing more was sent.
+            expect(sendStateOf(connection).timers).toBe(0)
+            expect(sent(socket(0)).length).toBe(count)
+            expect(caller.seen.keysErrors).toEqual([{ code: 'storage', values: ids('a') }])
+            expect([caller.seen.errors, reports]).toEqual([[], []])
+            // The key subscription stays: a new value goes in a new sub.
+            caller.need(['b'])
+            await tick()
+            expect(sent(socket(0)).at(-1)?.keys?.values).toEqual(ids('b'))
+        })
+
+        it('rate_limited has no bound: it heals', async () => {
+            const { connection, socket } = openFake()
+            const caller = await answered(connection, socket(0), ['x'])
+            caller.need(['a'])
+            await tick()
+            for (let attempt = 0; attempt < STORAGE_RETRY_ATTEMPTS + 3; attempt += 1) {
+                const frame = sent(socket(0)).at(-1)
+                expect(frame?.add).toEqual(ids('a'))
+                socket(0).receive({ t: 'error', code: 'rate_limited', message: 'm', id: caller.id, n: frame?.n })
+                await tick()
+                vi.advanceTimersByTime(RATE_RETRY_MS)
+                await tick()
+            }
+            expect(caller.seen.keysErrors).toEqual([])
+        })
     })
 
     it('rate_limited and storage of a keys frame send its values again after RATE_RETRY_MS with a new n; a value released meanwhile is not sent; the removes go again after rate_limited, not after storage', async () => {

@@ -136,6 +136,8 @@ export interface KeyFrame {
     removes?: string[]
     // The values that it removed, as it was written.
     removed: string[]
+    // How many times the values of this frame went again after `storage` (see STORAGE_RETRY_ATTEMPTS).
+    storageRetries?: number
 }
 
 // Where a value of a key part was last put: the part's `sub`, or a `keys` frame. Null after a close, until the
@@ -191,6 +193,8 @@ export interface KeyPart {
     // The server refused the `sub` with `rate_limited`: the part waits for RATE_RETRY_MS, then sends it again with
     // every value. Until then a change only edits `values`.
     waiting: boolean
+    // How many times the `sub` went again after `storage` since its last answer (see STORAGE_RETRY_ATTEMPTS).
+    subStorageRetries: number
 }
 
 interface KeyedSubscription {
@@ -224,10 +228,18 @@ interface KeyedSubscription {
 const KEY_ID_PREFIX = 'k'
 
 /**
+ * How many times the client sends one `sub` or `keys` frame of a key subscription again after `storage`. The first
+ * wait is RATE_RETRY_MS, and each later wait is twice the one before. After the last attempt the values of the frame
+ * are refused (`onKeysError`) until the next `ready`. `rate_limited` has no bound: it heals.
+ */
+export const STORAGE_RETRY_ATTEMPTS = 5
+
+/**
  * The one table of transient codes of a key subscription (2b spec section 11.2): after an error with one of these
  * codes (on its `sub` or on a `keys` frame), the connection sends the same values again after RATE_RETRY_MS, and no
- * load fails. Every other code is final for the values, and the loads, that wait on it (the filing reads this table
- * too). A closed socket is no error: the values go again at the next `ready`.
+ * load fails (`storage` at most STORAGE_RETRY_ATTEMPTS times for one frame). Every other code is final for the
+ * values, and the loads, that wait on it (the filing reads this table too). A closed socket is no error: the values
+ * go again at the next `ready`.
  */
 export const TRANSIENT_KEY_CODES: ReadonlySet<string> = new Set(['rate_limited', 'storage'])
 
@@ -284,7 +296,7 @@ export interface KeyContext {
     /** A new wire id with the prefix; never used before on the connection. */
     newId(prefix: string): string
     /** Runs `then` after RATE_RETRY_MS, unless the socket closes first. */
-    afterRateRetry(then: () => void): void
+    afterRateRetry(then: () => void, retries?: number): void
     /** The state of the current socket. */
     readonly socket: {
         /** The socket has its `ready`. */
@@ -383,6 +395,7 @@ export function createKeySubscriptions(context: KeyContext): KeySubscriptions {
             answered: false,
             appliedSeq: null,
             waiting: false,
+            subStorageRetries: 0,
         }
         owner.parts.push(part)
         return part
@@ -731,6 +744,7 @@ export function createKeySubscriptions(context: KeyContext): KeySubscriptions {
     // The answer to a part's `sub`: a `snapshot` (full) or a `delta`.
     function answerKeyPart(part: KeyPart, wireId: string, answer: { rows: Row[]; deletes?: string[]; full: boolean; seq: number; expanded?: ExpandedNode[] }) {
         part.answered = true
+        part.subStorageRetries = 0
         part.owner.established = true
         context.unanswered.delete(wireId)
         const n = part.subN ?? 0
@@ -780,6 +794,15 @@ export function createKeySubscriptions(context: KeyContext): KeySubscriptions {
                 endKeyed(part.owner, error)
                 return
             }
+            const retries = error.code === 'storage' ? part.subStorageRetries : 0
+            if (error.code === 'storage') {
+                if (retries >= STORAGE_RETRY_ATTEMPTS) {
+                    part.subStorageRetries = 0
+                    partRefused(part, error)
+                    return
+                }
+                part.subStorageRetries += 1
+            }
             // The server did not take the `sub`, so it holds no value of this wire id, and it answers each `keys`
             // behind it with an error: they are void.
             forgetKeyFrames(part)
@@ -796,7 +819,7 @@ export function createKeySubscriptions(context: KeyContext): KeySubscriptions {
                 } else {
                     context.settleCarriedWrites()
                 }
-            })
+            }, retries)
             return
         }
         let frame: KeyFrame | undefined
@@ -894,9 +917,16 @@ export function createKeySubscriptions(context: KeyContext): KeySubscriptions {
                 pending.push(value)
             }
         }
+        const retries = frame.storageRetries ?? 0
+        if (retry && error.code === 'storage' && retries >= STORAGE_RETRY_ATTEMPTS) {
+            // The storage of the server failed for this frame again and again: its values are refused until the next
+            // `ready`, so that their loads settle.
+            keysFailed(part, frame, error)
+            return
+        }
         if (retry) {
             const wireId = part.wireId
-            context.afterRateRetry(() => retryKeysFrame(part, frame, wireId, waiting))
+            context.afterRateRetry(() => retryKeysFrame(part, frame, wireId, waiting, error.code === 'storage' ? retries + 1 : 0), error.code === 'storage' ? retries : 0)
             return
         }
         if (frame.added.length === 0 && !applied) {
@@ -961,7 +991,7 @@ export function createKeySubscriptions(context: KeyContext): KeySubscriptions {
     }
 
     // Sends again the values of a refused frame that the part still has from it, and its removes that still wait.
-    function retryKeysFrame(part: KeyPart, frame: KeyFrame, wireId: string | null, waiting: readonly string[]) {
+    function retryKeysFrame(part: KeyPart, frame: KeyFrame, wireId: string | null, waiting: readonly string[], storageRetries: number) {
         if (wireId === null || part.wireId !== wireId || part.owner.ended) {
             return
         }
@@ -972,7 +1002,7 @@ export function createKeySubscriptions(context: KeyContext): KeySubscriptions {
         }
         const adds = frame.added.filter((value) => part.values.get(value)?.place === frame)
         if (adds.length > 0) {
-            const again: KeyFrame = { adds, since: frame.since, n: null, added: [], removed: [] }
+            const again: KeyFrame = { adds, since: frame.since, n: null, added: [], removed: [], storageRetries }
             for (const value of adds) {
                 const entry = part.values.get(value)
                 if (entry) {

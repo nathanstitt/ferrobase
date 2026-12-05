@@ -42,7 +42,7 @@ export interface SubscriptionQuery {
     expand?: string[]
 }
 
-export { KEY_ADD_CHUNK, MAX_KEY_SET_BYTES, MAX_KEY_VALUES } from './key-subscriptions.ts'
+export { KEY_ADD_CHUNK, MAX_KEY_SET_BYTES, MAX_KEY_VALUES, STORAGE_RETRY_ATTEMPTS } from './key-subscriptions.ts'
 export type { KeyHandlers, KeyQuery, KeyRows, KeySubscription } from './key-subscriptions.ts'
 
 /**
@@ -565,11 +565,12 @@ export function connect(options: ConnectOptions): Connection {
     }
 
     // Runs `then` after RATE_RETRY_MS, unless the socket closes first.
-    function afterRateRetry(then: () => void) {
+    // `retries`: how many times the frame went again before; each one doubles the wait.
+    function afterRateRetry(then: () => void, retries = 0) {
         const timer = setTimeout(() => {
             retryTimers.delete(timer)
             then()
-        }, RATE_RETRY_MS)
+        }, RATE_RETRY_MS * 2 ** retries)
         retryTimers.add(timer)
     }
 
