@@ -2,11 +2,13 @@ import { type Browser, expect, type Page, test, type WebSocket } from '@playwrig
 import { type Proxy, startProxy } from './proxy'
 import { testId } from './test-id'
 
-// Expand in the browser (docs/specs/2026-12-03-sync-2b-expand-aggregates-design.md, section 9). The notes list reads
-// through `notesCollection.fetchRelations('author')`: the server sends the author row of each note with the notes and
-// keeps it live, and the page's `left` join on the authors collection reads it from the store. Carol's page goes through
-// a proxy that the test cuts. Each wait is on a state of a page or on a frame, never on a time. The names hold a token
-// of the run, so rows that other specs (or an earlier run on the same database) left do not matter.
+// Related rows in the browser (docs/specs/2026-12-04-sync-2b-keys-and-filter-spelling-design.md, sections 8 to 12).
+// The notes list reads through `notesCollection.fetchRelations('author')`, with a `left` join on the authors collection.
+// The `sub` of the list has `expand: ["author"]`: its answers carry the author rows as a prefetch (`expanded`). The
+// client files the `author` value of each note that it holds into one key set of `notes/authors`, and keeps those rows
+// live through one key subscription (a `sub` with `keys`, changed by `keys` frames). The join's loads go to the same key
+// subscription. Each wait is on a state of a page or on a frame, never on a time. The names hold a token of the run, so
+// rows that other specs (or an earlier run on the same database) left do not matter.
 
 const port = Number(process.env.FERROBASE_E2E_PORT ?? '4200')
 const direct = `http://127.0.0.1:${port}`
@@ -17,9 +19,16 @@ interface Frame {
     sub?: string
     collection?: string
     where?: unknown
+    keys?: { field: string; values: string[] }
     expand?: string[]
     since?: number
-    ok?: boolean
+    seq?: number
+    n?: number
+    add?: string[]
+    remove?: string[]
+    resumed?: boolean
+    rows?: { id: string; name?: string }[]
+    deletes?: string[]
     expanded?: { path: string; collection: string; rows: { id: string; name?: string }[] }[]
 }
 
@@ -37,12 +46,11 @@ interface Opened {
     sockets: Socket[]
 }
 
-let proxy: Proxy | undefined
+const proxies: Proxy[] = []
 const opened: Opened[] = []
 
 test.afterEach(async () => {
-    await proxy?.close()
-    proxy = undefined
+    for (const proxy of proxies.splice(0)) await proxy.close()
     for (const { page } of opened.splice(0)) await page.context().close()
 })
 
@@ -72,6 +80,14 @@ async function open(browser: Browser, base: string, user: string): Promise<Opene
     return result
 }
 
+/** Opens a page of `user` through a new proxy that the test can cut. */
+async function openThroughProxy(browser: Browser, user: string): Promise<{ page: Opened; proxy: Proxy }> {
+    const proxy = await startProxy(port)
+    proxies.push(proxy)
+    return { page: await open(browser, `http://127.0.0.1:${proxy.port}`, user), proxy }
+}
+
+const runToken = () => `${Date.now().toString(36)}${Math.floor(Math.random() * 1e6).toString(36)}`
 const rowWithTitle = (page: Page, title: string) => page.locator('[data-testid^="note-row-"]', { hasText: title })
 const authorOf = (page: Page, title: string) => rowWithTitle(page, title).locator('[data-testid^="note-author-"]')
 const signButton = (page: Page, title: string) => rowWithTitle(page, title).locator('[data-testid^="note-toggle-sign-"]')
@@ -82,18 +98,35 @@ async function writesAnswered(page: Opened): Promise<void> {
     await expect.poll(() => count('sent', 'write') === count('received', 'writeResult')).toBe(true)
 }
 
-/** Saves the user's name ("Your name"), and waits until the server answered the write. */
-async function saveName(page: Opened, name: string): Promise<void> {
+/** Types the user's name ("Your name") and saves it. */
+async function typeName(page: Opened, name: string): Promise<void> {
     await page.page.getByTestId('author-name').fill(name)
     await page.page.getByTestId('author-save').click()
+}
+
+/** Saves the user's name, and waits until the server answered the write. */
+async function saveName(page: Opened, name: string): Promise<void> {
+    await typeName(page, name)
     await writesAnswered(page)
+}
+
+/** Adds a public note, and waits until it shows. */
+async function typeNote(page: Opened, title: string): Promise<void> {
+    await page.page.getByTestId('note-title-input').fill(title)
+    await page.page.getByTestId('note-add').click()
+    await expect(rowWithTitle(page.page, title)).toBeVisible()
 }
 
 /** Adds a public note, and waits until the server answered the write. */
 async function add(page: Opened, title: string): Promise<void> {
-    await page.page.getByTestId('note-title-input').fill(title)
-    await page.page.getByTestId('note-add').click()
-    await expect(rowWithTitle(page.page, title)).toBeVisible()
+    await typeNote(page, title)
+    await writesAnswered(page)
+}
+
+/** Signs or unsigns a note of the page's user (`label` is the text of the button now), and waits for the server's answer. */
+async function toggleSign(page: Opened, title: string, label: 'Sign' | 'Unsign'): Promise<void> {
+    await expect(signButton(page.page, title)).toHaveText(label)
+    await signButton(page.page, title).click()
     await writesAnswered(page)
 }
 
@@ -108,33 +141,39 @@ const subs = (socket: Socket) => socket.sent.filter((frame) => frame.t === 'sub'
 /** The `sub` frames of the notes list: the subscriptions of `notes/notes` with `expand`. */
 const listSubs = (socket: Socket) => subs(socket).filter((frame) => frame.collection === 'notes/notes' && frame.expand !== undefined)
 
+/** The key subscriptions of `notes/authors`: its `sub` frames with `keys`. */
+const authorKeySubs = (socket: Socket) => subs(socket).filter((frame) => frame.collection === 'notes/authors' && frame.keys !== undefined)
+
 /**
- * The `sub` frames of the authors collection that the page of the user named `user` did NOT send for its own author row
- * (`id` equal to the user id, `testId(user)`, the "Your name" field's query). A join on authors that the expansion did
- * not cover would send one of these.
+ * The `sub` frames with `where` of the authors collection that the page of `user` did NOT send for its own author row
+ * (`id` equal to the user id, the "Your name" field's query). A join on authors that no key set served would send one.
  */
-function joinSubsOfAuthors(socket: Socket, user: string): Frame[] {
+function whereSubsOfAuthors(socket: Socket, user: string): Frame[] {
     const own = JSON.stringify({ id: { _eq: testId(user) } })
-    return subs(socket).filter((frame) => frame.collection === 'notes/authors' && JSON.stringify(frame.where) !== own)
+    return subs(socket).filter((frame) => frame.collection === 'notes/authors' && frame.keys === undefined && JSON.stringify(frame.where) !== own)
 }
 
 /** The answer (`snapshot`, `delta` or `error`) of a `sub`, on its socket; undefined while it has none. */
 const answerOf = (socket: Socket, sub: Frame) => socket.received.find((frame) => ['snapshot', 'delta', 'error'].includes(frame.t) && (frame.sub ?? frame.id) === sub.id)
 
-/** Every `sub` of the socket has its answer, and the notes list is one of them. */
-const allAnswered = (socket: Socket | undefined) => socket !== undefined && listSubs(socket).length > 0 && subs(socket).every((sub) => answerOf(socket, sub) !== undefined)
+/** Every `sub` of the socket has its answer, and the notes list and a key subscription of the authors are among them. */
+function allAnswered(socket: Socket | undefined): boolean {
+    if (socket === undefined) return false
+    return listSubs(socket).length > 0 && authorKeySubs(socket).length > 0 && subs(socket).every((sub) => answerOf(socket, sub) !== undefined)
+}
 
-test('each note shows its author\'s name, which follows a new note, a rename, a link change and a reconnect, through one sub with expand', async ({ browser }) => {
-    const token = `${Date.now().toString(36)}${Math.floor(Math.random() * 1e6).toString(36)}`
+/** The `keys` frames of the socket whose `add` (or `remove`) holds `value`. */
+const keysWith = (socket: Socket, kind: 'add' | 'remove', value: string) => socket.sent.filter((frame) => frame.t === 'keys' && (frame[kind] ?? []).includes(value))
+
+/** The answer (`keyed` or `error`) of a `keys` frame, on its socket; undefined while it has none. */
+const keyedOf = (socket: Socket, keys: Frame) => socket.received.find((frame) => ['keyed', 'error'].includes(frame.t) && (frame.sub ?? frame.id) === keys.sub && frame.n === keys.n)
+
+test('related rows show with the list and stay live: a new note, a rename by another user, a link change, a delete of the related row', async ({ browser }) => {
+    const token = runToken()
     const [aliceName, bobName, robertName, bobbyName] = ['Alice', 'Bob', 'Robert', 'Bobby'].map((name) => `${name} ${token}`)
-    const [mine, his, hisToo, hisLater] = ['one', 'two', 'three', 'four'].map((name) => `Expand ${name} ${token}`)
+    const [mine, his, hisToo] = ['one', 'two', 'three'].map((name) => `Expand ${name} ${token}`)
 
-    // Carol only reads, through the proxy: her frames show what a reader's page asks of the server. (A page that itself
-    // writes a note that points to an author row which no note of its list holds yet loads that row through its own
-    // subscription: the expansion follows the server's rows, not the optimistic ones. See the README, "Related rows".)
-    proxy = await startProxy(port)
-    const carol = await open(browser, `http://127.0.0.1:${proxy.port}`, 'carol')
-    await carol.page.evaluate(() => ((window as unknown as { marker: number }).marker = 7))
+    const carol = await open(browser, direct, 'carol')
     const alice = await open(browser, direct, 'alice')
 
     // Alice's own note shows her name, on her page and on Carol's.
@@ -143,15 +182,31 @@ test('each note shows its author\'s name, which follows a new note, a rename, a 
     await expect(authorOf(alice.page, mine)).toHaveText(`by ${aliceName}`)
     await expect(authorOf(carol.page, mine)).toHaveText(`by ${aliceName}`)
 
-    // A page that loads now shows the name with its first answer: the list's snapshot holds the author rows.
+    // A page that loads now shows the name with its first answer. Its socket log: one `sub` of the list with `expand`,
+    // whose snapshot holds the author rows; then one key subscription of the authors with the values that the notes
+    // point to and `since` = the snapshot's `seq` (the values are prefetched), whose answer is an empty delta. The join
+    // sends no subscription of its own.
     const bob = await open(browser, direct, 'bob')
     await expect(authorOf(bob.page, mine)).toHaveText(`by ${aliceName}`)
-    const bobsList = bob.sockets[0] ? listSubs(bob.sockets[0])[0] : undefined
-    const bobsSnapshot = bob.sockets[0]?.received.find((frame) => frame.t === 'snapshot' && frame.sub === bobsList?.id)
-    expect(bobsSnapshot?.expanded?.map((node) => [node.path, node.collection])).toEqual([['author', 'notes/authors']])
-    expect(bobsSnapshot?.expanded?.[0]?.rows.find((row) => row.id === testId('alice'))?.name).toBe(aliceName)
+    await expect.poll(() => allAnswered(bob.sockets[0])).toBe(true)
+    const bobs = bob.sockets[0]
+    if (!bobs) throw new Error('no socket of bob')
+    expect(listSubs(bobs).map((frame) => frame.expand)).toEqual([['author']])
+    const [list] = listSubs(bobs)
+    const snapshot = list ? answerOf(bobs, list) : undefined
+    expect(snapshot?.t).toBe('snapshot')
+    expect(snapshot?.expanded?.map((node) => [node.path, node.collection])).toEqual([['author', 'notes/authors']])
+    expect(snapshot?.expanded?.[0]?.rows.find((row) => row.id === testId('alice'))?.name).toBe(aliceName)
+    expect(authorKeySubs(bobs)).toHaveLength(1)
+    const [keySub] = authorKeySubs(bobs)
+    expect(keySub?.keys?.field).toBe('id')
+    expect(keySub?.keys?.values).toContain(testId('alice'))
+    expect(keySub?.since).toBe(snapshot?.seq)
+    expect(keySub?.expand).toBeUndefined()
+    expect(keySub ? answerOf(bobs, keySub) : undefined).toMatchObject({ t: 'delta', since: snapshot?.seq, rows: [], deletes: [] })
+    expect(whereSubsOfAuthors(bobs, 'bob')).toEqual([])
 
-    // Notes of a second user show that user's name on Alice's page.
+    // Notes of a second user show that user's name on every page.
     await saveName(bob, bobName)
     await add(bob, his)
     await add(bob, hisToo)
@@ -159,7 +214,7 @@ test('each note shows its author\'s name, which follows a new note, a rename, a 
         for (const title of [his, hisToo]) await expect(authorOf(page.page, title)).toHaveText(`by ${bobName}`)
     }
 
-    // A rename (a write to the author row) changes every note of that author, on every page, with no reload.
+    // A rename by Bob (an update of a related row) changes every note of that author, on every page, with no reload.
     await saveName(bob, robertName)
     for (const page of [alice, bob, carol]) {
         for (const title of [his, hisToo]) await expect(authorOf(page.page, title)).toHaveText(`by ${robertName}`)
@@ -167,47 +222,114 @@ test('each note shows its author\'s name, which follows a new note, a rename, a 
     }
 
     // A link change: the note loses its author, then gets it again.
-    await expect(signButton(alice.page, mine)).toHaveText('Unsign')
-    await signButton(alice.page, mine).click()
-    await writesAnswered(alice)
+    await toggleSign(alice, mine, 'Unsign')
     for (const page of [alice, bob, carol]) await expect(authorOf(page.page, mine)).toHaveCount(0)
-    await expect(signButton(alice.page, mine)).toHaveText('Sign')
-    await signButton(alice.page, mine).click()
-    await writesAnswered(alice)
+    await toggleSign(alice, mine, 'Sign')
     for (const page of [alice, bob, carol]) await expect(authorOf(page.page, mine)).toHaveText(`by ${aliceName}`)
 
-    // Carol's page: one subscription with `expand` for the list, and no subscription of the authors for the join.
-    const first = carol.sockets[0]
-    if (!first) throw new Error('no first socket')
-    await expect.poll(() => allAnswered(first)).toBe(true)
-    expect(listSubs(first).map((frame) => frame.expand)).toEqual([['author']])
-    expect(joinSubsOfAuthors(first, 'carol')).toEqual([])
+    // A delete of the related row: Bob deletes his author row. The server sets `author` to null on every note that
+    // pointed to it, so no note shows his name, and no page needs his value any more: Carol's page removes it from its
+    // key set.
+    const carols = carol.sockets[0]
+    if (!carols) throw new Error('no socket of carol')
+    await bob.page.getByTestId('author-delete').click()
+    await writesAnswered(bob)
+    for (const page of [alice, bob, carol]) {
+        for (const title of [his, hisToo]) await expect(authorOf(page.page, title)).toHaveCount(0)
+        await expect(authorOf(page.page, mine)).toHaveText(`by ${aliceName}`)
+    }
+    await expect.poll(() => keysWith(carols, 'remove', testId('bob')).length).toBeGreaterThan(0)
 
-    // A real cut. While Carol is away Bob renames himself and adds a note.
-    proxy.hold()
-    proxy.cut()
-    await first.closed
+    // Bob makes his author row again (the same id) and signs one note: the name shows again on every page. Carol's page
+    // adds his value to its key set again, and the server answers that `keys` frame.
+    const addsBefore = keysWith(carols, 'add', testId('bob')).length
     await saveName(bob, bobbyName)
-    await add(bob, hisLater)
-    proxy.release()
-
-    for (const title of [his, hisToo, hisLater]) await expect(authorOf(carol.page, title)).toHaveText(`by ${bobbyName}`)
-    await expect(authorOf(carol.page, mine)).toHaveText(`by ${aliceName}`)
-    await expect.poll(() => carol.sockets.slice(1).some((socket) => allAnswered(socket))).toBe(true)
-    const second = carol.sockets.slice(1).find((socket) => allAnswered(socket))
-    if (!second) throw new Error('no answered second socket')
-    // The list's subscription went out again with `expand` and no number, and got a snapshot with the related rows.
-    expect(listSubs(second)).toHaveLength(1)
-    const [list] = listSubs(second)
-    expect(list?.since).toBeUndefined()
-    const answer = list ? answerOf(second, list) : undefined
-    expect(answer?.t).toBe('snapshot')
-    expect(answer?.expanded?.[0]?.rows.find((row) => row.id === testId('bob'))?.name).toBe(bobbyName)
-    expect(joinSubsOfAuthors(second, 'carol')).toEqual([])
-    expect(await carol.page.evaluate(() => (window as unknown as { marker?: number }).marker)).toBe(7)
+    await toggleSign(bob, his, 'Sign')
+    for (const page of [alice, bob, carol]) {
+        await expect(authorOf(page.page, his)).toHaveText(`by ${bobbyName}`)
+        await expect(authorOf(page.page, hisToo)).toHaveCount(0)
+    }
+    await expect.poll(() => keysWith(carols, 'add', testId('bob')).length).toBeGreaterThan(addsBefore)
+    const readd = keysWith(carols, 'add', testId('bob')).at(-1)
+    await expect.poll(() => (readd ? keyedOf(carols, readd)?.t : undefined)).toBe('keyed')
+    expect(whereSubsOfAuthors(carols, 'carol')).toEqual([])
 
     // Clean up the notes that the test made.
     await remove(alice, mine)
-    for (const title of [his, hisToo, hisLater]) await remove(bob, title)
+    for (const title of [his, hisToo]) await remove(bob, title)
     for (const page of [alice, bob, carol]) expect(page.errors).toEqual([])
+})
+
+test('related rows stay right through a reconnect and through time offline with writes of the page, from deltas', async ({ browser }) => {
+    const token = runToken()
+    const names = ['Alice', 'Alice away', 'Bob', 'Bob away', 'Bob away again'].map((name) => `${name} ${token}`)
+    const [aliceName, aliceAway, bobName, bobAway, bobAwayAgain] = names
+    const [mine, his, hisLater, mineOffline] = ['one', 'two', 'three', 'offline'].map((name) => `Expand reconnect ${name} ${token}`)
+
+    const bob = await open(browser, direct, 'bob')
+    const { page: alice, proxy } = await openThroughProxy(browser, 'alice')
+    await saveName(alice, aliceName)
+    await saveName(bob, bobName)
+    await add(alice, mine)
+    await add(bob, his)
+    for (const page of [alice, bob]) {
+        await expect(authorOf(page.page, mine)).toHaveText(`by ${aliceName}`)
+        await expect(authorOf(page.page, his)).toHaveText(`by ${bobName}`)
+    }
+    const first = alice.sockets[0]
+    if (!first) throw new Error('no first socket')
+    await expect.poll(() => allAnswered(first)).toBe(true)
+    // A value on `window` that a reload of the page would lose.
+    await alice.page.evaluate(() => ((window as unknown as { marker: number }).marker = 7))
+
+    // A real cut. While Alice is away Bob renames himself and adds a note.
+    proxy.hold()
+    proxy.cut()
+    await first.closed
+    await saveName(bob, bobAway)
+    await add(bob, hisLater)
+    proxy.release()
+
+    for (const title of [his, hisLater]) await expect(authorOf(alice.page, title)).toHaveText(`by ${bobAway}`)
+    await expect(authorOf(alice.page, mine)).toHaveText(`by ${aliceName}`)
+    await expect.poll(() => alice.sockets.slice(1).some((socket) => allAnswered(socket))).toBe(true)
+    const second = alice.sockets.slice(1).find((socket) => allAnswered(socket))
+    if (!second) throw new Error('no answered second socket')
+    // The session resumed. The list's subscription went out again with `expand` and its number, and so did the key
+    // subscription of the authors with its values: each got a delta, no snapshot.
+    expect(second.received.find((frame) => frame.t === 'ready')?.resumed).toBe(true)
+    expect(listSubs(second)).toHaveLength(1)
+    for (const sub of [...listSubs(second), ...authorKeySubs(second)]) {
+        expect(sub.since, `the sub ${sub.id} resumes`).toBeDefined()
+        expect(answerOf(second, sub)?.t, `the answer of the sub ${sub.id}`).toBe('delta')
+    }
+    expect(authorKeySubs(second).flatMap((sub) => sub.keys?.values ?? [])).toContain(testId('bob'))
+    expect(whereSubsOfAuthors(second, 'alice')).toEqual([])
+
+    // Offline again. Alice renames herself and adds a signed note: both show at once, from her own store. Bob renames
+    // himself again while she is away.
+    const before = alice.sockets.length
+    proxy.hold()
+    proxy.cut()
+    await second.closed
+    await typeName(alice, aliceAway)
+    await typeNote(alice, mineOffline)
+    for (const title of [mine, mineOffline]) await expect(authorOf(alice.page, title)).toHaveText(`by ${aliceAway}`)
+    await saveName(bob, bobAwayAgain)
+    proxy.release()
+
+    // Back: Alice's writes reach the server, Bob sees them, and Alice sees Bob's new name.
+    await expect.poll(() => alice.sockets.slice(before).some((socket) => allAnswered(socket))).toBe(true)
+    await writesAnswered(alice)
+    for (const page of [alice, bob]) {
+        for (const title of [mine, mineOffline]) await expect(authorOf(page.page, title)).toHaveText(`by ${aliceAway}`)
+        for (const title of [his, hisLater]) await expect(authorOf(page.page, title)).toHaveText(`by ${bobAwayAgain}`)
+    }
+    await expect(rowWithTitle(bob.page, mineOffline)).toHaveCount(1)
+    expect(await alice.page.evaluate(() => (window as unknown as { marker?: number }).marker)).toBe(7)
+
+    // Clean up the notes that the test made.
+    for (const title of [mine, mineOffline]) await remove(alice, title)
+    for (const title of [his, hisLater]) await remove(bob, title)
+    for (const page of [alice, bob]) expect(page.errors).toEqual([])
 })
