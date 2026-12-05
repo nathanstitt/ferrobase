@@ -1,0 +1,6 @@
+{
+    "dark-rounded-full": "dark:rounded-full",
+    "extra-theme-rounded-full": "ocean:rounded-full rounded-full",
+    "neutral": "bg-neutral-500",
+    "theme-neutral": "dark:bg-neutral-500 forest:text-neutral-50 light:text-neutral-950"
+}

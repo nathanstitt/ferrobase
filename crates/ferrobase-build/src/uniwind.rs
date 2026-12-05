@@ -52,9 +52,11 @@ use rolldown::plugin::{
 use rquickjs::{Function, Promise};
 
 mod npm_form;
+mod visited_json;
 
 use npm_form::NpmFormError;
 pub(crate) use npm_form::parse_css_npm_form;
+use visited_json::VisitedJson;
 
 use crate::{
     error::{BuildError, io},
@@ -252,7 +254,9 @@ impl Uniwind {
         // Vite's Lightning CSS step with uniwind's visitor.
         let mut stylesheet = StyleSheet::parse(&optimized, ParserOptions { filename: "global.css".into(), ..ParserOptions::default() })
             .map_err(|e| fail(e.to_string()))?;
-        let ast = serde_json::to_string(&stylesheet).map_err(|e| fail(e.to_string()))?;
+        // NaN and infinite numbers go to the visitor as JavaScript has them, as Vite's Lightning CSS gives them: JSON's
+        // `null` for them is another value, which uniwind's `removeNulls` drops.
+        let ast = npm_form::marked_json(&stylesheet).map_err(|e| fail(e.to_string()))?;
         let visited = run.call("uniwind's CSS visitor", "__uniwindVisit", ast)?;
         let visited: Vec<serde_json::Value> = serde_json::from_str(&visited).map_err(|e| fail(format!("the visitor's rules: {e}")))?;
         stylesheet.rules = rebuild(visited, &stylesheet.rules).map_err(fail)?;
@@ -761,30 +765,11 @@ fn parse_css(form: CssAstForm, code: &str, failure: &RefCell<Option<String>>) ->
         CssAstForm::Npm => match npm_form::npm_form(code) {
             Ok(json) => json,
             Err(e @ NpmFormError::Parse(_)) => error(e.to_string()),
-            Err(e @ NpmFormError::Unknown(_)) => {
+            Err(e @ (NpmFormError::Unknown(_) | NpmFormError::Unsupported(_))) => {
                 failure.borrow_mut().get_or_insert_with(|| e.to_string());
                 error(e.to_string())
             }
         },
-    }
-}
-
-/// `value` as a `serde_content` value. The workspace builds `serde_json` with `arbitrary_precision`,
-/// which gives a number to an untagged enum (Lightning CSS's `CssColor`) as a map, so a JSON AST does
-/// not deserialize straight from `serde_json`.
-fn content(value: serde_json::Value) -> serde_content::Value<'static> {
-    use serde_content::{Number, Value};
-    match value {
-        serde_json::Value::Null => Value::Option(None),
-        serde_json::Value::Bool(b) => Value::Bool(b),
-        serde_json::Value::Number(n) => Value::Number(match (n.as_u64(), n.as_i64(), n.as_f64()) {
-            (Some(u), _, _) => Number::U64(u),
-            (None, Some(i), _) => Number::I64(i),
-            (None, None, f) => Number::F64(f.unwrap_or(f64::NAN)),
-        }),
-        serde_json::Value::String(s) => Value::String(s.into()),
-        serde_json::Value::Array(items) => Value::Seq(items.into_iter().map(content).collect()),
-        serde_json::Value::Object(map) => Value::Map(map.into_iter().map(|(k, v)| (Value::String(k.into()), content(v))).collect()),
     }
 }
 
@@ -830,10 +815,11 @@ fn rebuild<'i>(entries: Vec<serde_json::Value>, parsed: &CssRuleList<'i>) -> Res
                 }
                 rules.push(rule);
             }
-            None => rules.push(
-                serde::Deserialize::deserialize(serde_content::Deserializer::new(content(entry)))
-                    .map_err(|e: serde_content::Error| format!("a rule from uniwind's visitor: {e}"))?,
-            ),
+            None => {
+                let rule =
+                    serde::Deserialize::deserialize(VisitedJson(entry)).map_err(|e| format!("a rule from uniwind's visitor: {e}"))?;
+                rules.push(rule);
+            }
         }
     }
     Ok(CssRuleList(rules))
@@ -974,6 +960,16 @@ globalThis.__probe = (css) => {
         let run = UniwindRun::start(&uniwind, &app, PROBE, TailwindSettings::web(), CssAstForm::Npm).await.unwrap();
         let error = run.call("probe", "__probe", ".a { color: red }\n@import 'b.css';".into()).unwrap_err();
         assert!(matches!(&error, BuildError::BuildScript { step: "probe", source } if source.to_string().contains("@import")), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn a_refused_host_call_is_the_error_even_when_the_script_then_throws_another() {
+        let (app, uniwind) = fixture();
+        let script =
+            "globalThis.__refused = () => {\n    try { __readFile('/etc/hosts') } catch {}\n    throw new Error('another error')\n}\n";
+        let run = UniwindRun::start(&uniwind, &app, script, TailwindSettings::web(), CssAstForm::Crate).await.unwrap();
+        let error = run.call("refused", "__refused", String::new()).unwrap_err();
+        assert!(matches!(&error, BuildError::Uniwind { reason } if reason.contains("does not grant")), "{error:?}");
     }
 
     /// An app in `<tmp>/app` (canonical) with a hidden `.env` and a stylesheet; a file beside the app.

@@ -1,0 +1,9 @@
+[
+    {"css":".a { color: red }\n@import \"b.css\";","names":"@import","npm":"@import rules must precede all rules aside from @charset and @layer statements"},
+    {"css":"@media foo(bar) { .a { color: red } }","names":"foo","npm":"Unexpected token Function(\"foo\")"},
+    {"css":"@property --x { syntax: \"<string>\"; inherits: false; initial-value: \"a\" }","names":"@property","npm":"Invalid value"},
+    {"css":"@container name { .a { color: red } }","names":"@container","npm":"Unexpected end of input"},
+    {"css":"@container scroll-state(stuck: top) { .a { color: red } }","names":"scroll-state","npm":"Unexpected token Function(\"scroll-state\")"},
+    {"css":"@position-try --p { top: 0 }","names":"@position-try","npm":"accepted"},
+    {"css":".a { container: x / scroll-state }","names":"container","npm":"accepted"}
+]

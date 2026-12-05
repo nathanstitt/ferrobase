@@ -12,18 +12,25 @@
 //! 2. **`f32` numbers.** The npm package gives an `f32` to JS as a double (`-0.025` is `-0.02500000037252903`); the
 //!    number is widened to `f64` before it is written.
 //! 3. **Infinity.** `calc(infinity * 1px)` is an infinite number, which the npm package gives as `Infinity` and
-//!    plain JSON cannot hold; it is written `1e999`, which `JSON.parse` reads as `Infinity`.
+//!    plain JSON cannot hold; it is written `1e+999`, which `JSON.parse` reads as `Infinity`.
 //! 4. **NaN.** A colour component `none` (`oklch(55.6% 0 none)` of Tailwind's neutral colours) is a NaN, which the
 //!    npm package gives as `NaN` and JSON writes as `null`. It is written as the string `"\u0000NaN"`, which the
 //!    `lightningcss` shim turns back into NaN.
 //!
-//! The corpus test (`tests/css_ast.rs`) compares the result with the npm package on all of Tailwind's utilities.
-//! A node that the conversion does not know (a token kind, a number type, bytes) is an error that names it, never a
-//! silent copy of the crate's form: a silent difference gives wrong styles on a device.
+//! 5. **Shapes of 1.0.0-alpha.72 that 1.30.1 does not have** (the differences of the two npm packages'
+//!    `node/ast.d.ts`; npm 1.33.0 is the crate 1.0.0-alpha.72): `shapes` converts each to the form that 1.30.1 gives,
+//!    or refuses it with an error that names it.
+//!
+//! The corpus test (`tests/css_ast.rs`) compares the result with the npm package on all of Tailwind's utilities and
+//! on one rule for each shape of correction 5. A node that the conversion does not know (a token kind, a number type,
+//! bytes) is an error that names it, never a silent copy of the crate's form: a silent difference gives wrong styles
+//! on a device.
 use std::borrow::Cow;
 
 use lightningcss::stylesheet::{ParserOptions, StyleSheet};
 use serde_content::{Data, Number, Struct, Value};
+
+mod shapes;
 
 /// Why a stylesheet has no npm form.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +39,8 @@ pub(crate) enum NpmFormError {
     Parse(String),
     /// The AST has a node that the conversion does not know.
     Unknown(String),
+    /// The AST has a shape of 1.0.0-alpha.72 that 1.30.1 rejects or gives in a form that the AST no longer holds.
+    Unsupported(String),
 }
 
 impl std::fmt::Display for NpmFormError {
@@ -39,6 +48,11 @@ impl std::fmt::Display for NpmFormError {
         match self {
             Self::Parse(message) => f.write_str(message),
             Self::Unknown(node) => write!(f, "the CSS AST has {node}, which the npm form of Lightning CSS's AST does not cover"),
+            Self::Unsupported(node) => write!(
+                f,
+                "the CSS has {node}, which uniwind's Lightning CSS (npm 1.30.1) does not read in this form; the native \
+                 styles cannot be made from it"
+            ),
         }
     }
 }
@@ -114,7 +128,7 @@ pub(crate) fn parse_css_npm_form(code: &str) -> Result<String, String> {
 /// # Errors
 ///
 /// `NpmFormError::Parse` when Lightning CSS cannot parse `code`, `NpmFormError::Unknown` for a node that the
-/// conversion does not know.
+/// conversion does not know, `NpmFormError::Unsupported` for a shape that 1.30.1 cannot give.
 pub(crate) fn npm_form(code: &str) -> Result<String, NpmFormError> {
     let options = ParserOptions { filename: "tailwind.css".into(), ..ParserOptions::default() };
     let sheet = StyleSheet::parse(code, options).map_err(|error| NpmFormError::Parse(error.to_string()))?;
@@ -123,6 +137,26 @@ pub(crate) fn npm_form(code: &str) -> Result<String, NpmFormError> {
         .into_owned();
     normalize_token_lists(&mut value, false)?;
     let mut out = String::with_capacity(code.len() * 8);
+    write_json(&value, &mut out)?;
+    // The workspace's serde_json keeps each number's digits (`arbitrary_precision`) and writes an exponent with its
+    // sign: `1e999` becomes `1e+999`, which `JSON.parse` also reads as Infinity.
+    let mut json: serde_json::Value =
+        serde_json::from_str(&out).map_err(|error| NpmFormError::Unknown(format!("JSON that does not read back ({error})")))?;
+    shapes::to_1_30(&mut json)?;
+    serde_json::to_string(&json).map_err(|error| NpmFormError::Unknown(format!("JSON that does not write ({error})")))
+}
+
+/// `value` (the crate's AST) as JSON in the crate's form, with the numbers of the npm form: an `f32` widened to the
+/// double that JavaScript gets, infinity `1e999`, NaN the shim's mark. The web visitor's input
+/// (`uniwind/entry.js` reads the mark).
+///
+/// # Errors
+///
+/// `NpmFormError::Unknown` for a value that the JSON writer does not know.
+pub(crate) fn marked_json(value: &impl serde::Serialize) -> Result<String, NpmFormError> {
+    let value = serde::Serialize::serialize(value, serde_content::Serializer::new())
+        .map_err(|error| NpmFormError::Unknown(format!("a value that serde cannot serialize ({error})")))?;
+    let mut out = String::new();
     write_json(&value, &mut out)?;
     Ok(out)
 }
@@ -506,6 +540,37 @@ mod tests {
         assert_eq!(out, r#"[1e999,-1e999,"\u0000NaN",-0.02500000037252903]"#);
         // The shim's mark is what JSON.stringify writes for the string "\0NaN".
         assert_eq!(serde_json::from_str::<Vec<serde_json::Value>>(&out.replace("1e999", "0")).unwrap()[2], "\0NaN");
+    }
+
+    /// The text of `x` in the npm form: `write_float`, then the read and write of the shapes pass.
+    fn final_text(x: f64) -> String {
+        let mut out = String::new();
+        write_float(x, &mut out).unwrap();
+        serde_json::to_string(&serde_json::from_str::<serde_json::Value>(&out).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn number_texts_read_as_the_doubles_that_the_npm_package_gives() {
+        // (double, the npm form's text, the text of JavaScript's JSON.stringify for the npm package's double).
+        for (x, ours, js) in [
+            (1e-7, "1e-7", "1e-7"),
+            (1e21, "1e+21", "1e+21"),
+            (f64::from(f32::MAX), "3.4028234663852886e+38", "3.4028234663852886e+38"),
+            (f64::from(-0.025_f32), "-0.02500000037252903", "-0.02500000037252903"),
+            (2.0, "2.0", "2"),
+            (f64::INFINITY, "1e+999", "null"),
+        ] {
+            assert_eq!(final_text(x), ours, "{x:?}");
+            // Both texts read back as the same double (JSON.stringify writes Infinity as null: no comparison).
+            if js != "null" {
+                assert_eq!(ours.parse::<f64>().unwrap().to_bits(), js.parse::<f64>().unwrap().to_bits(), "{x:?}");
+            }
+        }
+        // Negative zero: the npm package gives the visitor -0, and JSON.stringify writes it as `0`, which loses the
+        // sign. The npm form writes `-0.0`, which JSON.parse reads as -0: the visitor gets the npm package's value.
+        let text = final_text(-0.0);
+        assert_eq!(text, "-0.0");
+        assert!(text.parse::<f64>().unwrap().is_sign_negative());
     }
 
     #[test]

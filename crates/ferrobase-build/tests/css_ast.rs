@@ -4,7 +4,10 @@
 //! build parses with the Lightning CSS crate, whose serde form differs; `css_ast_npm_form_for_tests` is the build's
 //! conversion. The reference is the npm package's AST of the corpus in `tests/fixture-css-ast/`, made by
 //! `tools/regenerate-css-ast-expected.mjs` (Node; a developer runs it, never a test). The corpus is the CSS that the
-//! `tailwind` crate compiles from the Q6 screen's entry for more than 2,000 class names, and that entry itself.
+//! `tailwind` crate compiles from the Q6 screen's entry for more than 4,000 class names (with variants, `!` and
+//! arbitrary properties), that entry itself, and `shapes.css`: one rule for each shape of Lightning CSS 1.0.0-alpha.72
+//! that 1.30.1 gives in another form. `errors.json` has the shapes that the build refuses, and `versions.json` the
+//! install that the tool read.
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
@@ -190,18 +193,11 @@ fn report(differences: &[Difference]) -> String {
         .join("\n")
 }
 
-/// The AST of the web path of part 5a (the crate's plain serde form), for the report.
-fn crate_form(code: &str) -> Value {
-    let options = lightningcss::stylesheet::ParserOptions { filename: "tailwind.css".into(), ..Default::default() };
-    let sheet = lightningcss::stylesheet::StyleSheet::parse(code, options).unwrap();
-    serde_json::from_str(&serde_json::to_string(&sheet).unwrap()).unwrap()
-}
-
 #[test]
 fn npm_form_equals_the_npm_package_on_the_corpus() {
     let expected: Value = serde_json::from_str(&read("expected.json")).unwrap();
     let cases = expected.as_object().unwrap();
-    assert_eq!(cases.keys().collect::<Vec<_>>(), ["corpus.css", "global.css"]);
+    assert_eq!(cases.keys().collect::<Vec<_>>(), ["corpus.css", "global.css", "shapes.css"]);
     let mut failures = Vec::new();
     for (case, reference) in cases {
         let code = read(case);
@@ -211,12 +207,6 @@ fn npm_form_equals_the_npm_package_on_the_corpus() {
         let (count, differences) = compare(case, &code, reference, &actual);
         if count > 0 {
             failures.push(format!("{case}: {count} rules differ; the first 10:\n{}", report(&differences)));
-        }
-        // Part 5a's web path gives uniwind's web visitor the crate's plain form: a report only.
-        let (web, web_differences) = compare(case, &code, reference, &crate_form(&code));
-        println!("{case}: web path would differ in {web} rules");
-        if web > 0 {
-            println!("{}", report(&web_differences));
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
@@ -243,7 +233,7 @@ fn f32_is_widened() {
 fn infinity_survives() {
     // `rounded-full`: an infinite f32, which `JSON.parse` must read as Infinity (serde_json writes `null`).
     let text = ferrobase_build::css_ast_npm_form_for_tests(".a { border-radius: calc(infinity * 1px) }").unwrap();
-    assert_eq!(text.matches(r#""unit":"px","value":1e999"#).count(), 8, "{text}");
+    assert_eq!(text.matches(r#""unit":"px","value":1e+999"#).count(), 8, "{text}");
     assert!(!text.contains(r#""value":null"#), "{text}");
 }
 
@@ -304,4 +294,55 @@ fn a_stylesheet_that_the_npm_package_rejects_is_an_error() {
     // The npm package throws "@import rules must precede all rules ..." for this text.
     let error = ferrobase_build::css_ast_npm_form_for_tests(".a { color: red }\n@import \"b.css\";").unwrap_err();
     assert!(error.contains("@import"), "{error}");
+}
+
+/// The stylesheets of `errors.json`: the npm package rejects them, or the build cannot give them in the 1.30.1 form.
+/// The build must fail for each, with an error that names the part.
+#[test]
+fn the_build_refuses_each_case_of_errors_json() {
+    let cases: Vec<Value> = serde_json::from_str(&read("errors.json")).unwrap();
+    assert!(cases.len() >= 7, "{} cases", cases.len());
+    let mut accepted_by_npm = 0;
+    for case in &cases {
+        let (css, names, npm) = (case["css"].as_str().unwrap(), case["names"].as_str().unwrap(), case["npm"].as_str().unwrap());
+        let error = ferrobase_build::css_ast_npm_form_for_tests(css).map(|_| ()).expect_err(css);
+        assert!(error.contains(names), "{css}: the error does not name {names:?}: {error}");
+        if npm == "accepted" {
+            accepted_by_npm += 1;
+        }
+    }
+    // The refusals of shapes that only the build cannot give are part of the list.
+    assert_eq!(accepted_by_npm, 2);
+}
+
+/// The fixture install is the one that the reference was made with.
+#[test]
+fn versions_json_is_the_fixture_install() {
+    use sha2::Digest as _;
+    let versions: Value = serde_json::from_str(&read("versions.json")).unwrap();
+    let uniwind = uniwind_fixture().join("node_modules/uniwind");
+    let version = |dir: &Path| -> Value {
+        let manifest: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("package.json")).unwrap()).unwrap();
+        manifest["version"].clone()
+    };
+    let rerun = "run `node tools/regenerate-css-ast-expected.mjs`";
+    assert_eq!(versions["uniwind"], version(&uniwind), "the fixture's uniwind changed: {rerun}");
+    // uniwind's own lightningcss: in its node_modules, else beside it.
+    let lightningcss = [uniwind.join("node_modules/lightningcss"), uniwind.join("../lightningcss")]
+        .into_iter()
+        .find(|dir| dir.join("package.json").is_file())
+        .unwrap();
+    assert_eq!(versions["lightningcss"], version(&lightningcss), "uniwind's lightningcss changed: {rerun}");
+    let node: Value =
+        serde_json::from_str(&std::fs::read_to_string(uniwind.join("node_modules/@tailwindcss/node/package.json")).unwrap()).unwrap();
+    assert_eq!(versions["tailwindcss (of uniwind's @tailwindcss/node)"], node["dependencies"]["tailwindcss"], "{rerun}");
+    let tailwind = uniwind_fixture().join("node_modules/tailwindcss");
+    assert_eq!(versions["tailwindcss (theme.css of the class list)"], version(&tailwind), "{rerun}");
+    assert_eq!(versions["classes"], read("classes.txt").lines().count(), "{rerun}");
+    let inputs = versions["inputs"].as_object().unwrap();
+    assert_eq!(inputs.keys().collect::<Vec<_>>(), ["global.css", "q6.tsx", "shapes.css"]);
+    for (name, sha) in inputs {
+        let actual = sha2::Sha256::digest(std::fs::read(dir().join(name)).unwrap()).iter().map(|b| format!("{b:02x}")).collect::<String>();
+        assert_eq!(sha.as_str(), Some(actual.as_str()), "{name} changed: {rerun}");
+    }
 }

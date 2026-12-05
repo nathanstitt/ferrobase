@@ -141,6 +141,65 @@ async fn two_runs_give_the_same_bytes_and_no_path_of_the_machine() {
     assert!(!first.contains("/Users/") && !first.contains("/home/"), "a path in the CSS");
 }
 
+/// A copy of the uniwind fixture whose screen uses `classes`: a copy of uniwind (build code reads only inside the
+/// app) and links to the fixture's other packages.
+fn fixture_with_classes(classes: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path().join("app");
+    copy_tree(&fixture(), &app);
+    let source = fixture().join("node_modules");
+    std::fs::create_dir_all(app.join("node_modules")).unwrap();
+    for entry in std::fs::read_dir(&source).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_name() != "uniwind" {
+            std::os::unix::fs::symlink(entry.path(), app.join("node_modules").join(entry.file_name())).unwrap();
+        }
+    }
+    copy_tree(&source.join("uniwind"), &app.join("node_modules/uniwind"));
+    std::os::unix::fs::symlink(source.join("uniwind/node_modules"), app.join("node_modules/uniwind/node_modules")).unwrap();
+    write(&app, "app/index.tsx", &format!("export const classes = '{classes}'\n"));
+    dir
+}
+
+/// uniwind's web visitor rewrites the class rules of a theme variant and the theme's `:root` rule, and drops each
+/// key whose value is `null` from them (its `removeNulls`). A colour with a `none` hue (the neutral colours: NaN) was
+/// `null` in the JSON that the visitor read, and `rounded-full` (`2147483647px`, an `f32` that JavaScript has as the
+/// integer 2147483648) comes back as an integer. Each case of `classes/cases.json` gives Vite's CSS, or Vite's error
+/// (`<case>.error`: Lightning CSS 1.33.0 refuses the same rule).
+#[tokio::test]
+async fn uniwinds_web_visitor_gives_the_css_of_vite_for_theme_rules_with_unusual_numbers() {
+    let expected_dir = manifest_dir().join("tests/fixture-uniwind-expected/classes");
+    let cases: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(&std::fs::read_to_string(expected_dir.join("cases.json")).unwrap()).unwrap();
+    let mut failures = Vec::new();
+    for (name, classes) in &cases {
+        let dir = fixture_with_classes(classes.as_str().unwrap());
+        let app = app_of(&dir);
+        let vite_error = std::fs::read_to_string(expected_dir.join(format!("{name}.error"))).ok();
+        for (minify, suffix) in [(true, "css"), (false, "unminified.css")] {
+            let result = ferrobase_build::tailwind_entry_css(&app, &app.join("global.css"), minify).await;
+            match (result, &vite_error) {
+                (Ok(css), None) => {
+                    let file = format!("{name}.{suffix}");
+                    std::fs::write(Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("uniwind-classes-{file}")), &css.css).unwrap();
+                    if css.css != std::fs::read_to_string(expected_dir.join(&file)).unwrap() {
+                        failures.push(format!(
+                            "{file} differs: diff target/tmp/uniwind-classes-{file} crates/ferrobase-build/tests/fixture-uniwind-expected/classes/{file}"
+                        ));
+                    }
+                }
+                // Vite's message ends with the number's type in napi (`i64`), the build's with serde's (`u64`).
+                (Err(error), Some(vite)) if error.to_string().contains(vite.trim().trim_end_matches("i64")) => {}
+                (result, vite) => {
+                    let build = result.map(|css| css.css.len());
+                    failures.push(format!("{name}.{suffix}: the build gives {build:?}, Vite {vite:?}"));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 // Versions.
 
 /// An app whose `node_modules` has a stand-in `package` of `version` beside the real other package.
