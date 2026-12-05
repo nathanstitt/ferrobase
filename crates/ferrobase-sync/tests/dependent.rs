@@ -687,6 +687,36 @@ async fn commits_after_a_full_query_that_read_their_state_are_skipped() {
     assert_holds(&server, &held, "s", &bob(), NOTES, &Value::Null);
 }
 
+/// A commit whose feed query waits for a permit does not stop its connection from reading (spec section 15,
+/// rule 1): a `ping` gets its `pong` while the commit waits, the frames of the client wait behind the commit,
+/// and the commit's frames come once a permit is free.
+#[tokio::test]
+async fn a_commit_whose_feed_query_waits_for_a_permit_does_not_stop_the_connection_from_reading() {
+    let server = serve().await;
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    let mut held = Held::default();
+    subscribe(&mut client, &mut held, "a", NOTES, &Value::Null).await;
+    let permits = server.hub.hold_feed_permits().await;
+    let seq = commit(&server, &alice(), json!([note(&test_id("n4"), &test_id("p1"), "four")]));
+    // The first ping can come before the connection takes the commit; the second comes after it.
+    for _ in 0..2 {
+        client.send(json!({"t": "ping"})).await;
+        assert_eq!(client.next().await, json!({"t": "pong"}));
+    }
+    assert_eq!(server.hub.feed_counts().waiting, 1, "the commit waits for a permit");
+    // A frame of the client waits behind the commit.
+    client.send(json!({"t": "sub", "id": "b", "collection": NOTES, "where": null})).await;
+    client.send(json!({"t": "ping"})).await;
+    assert_eq!(client.next().await, json!({"t": "pong"}));
+    drop(permits);
+    let frames = client.apply_until_commit(&mut held, seq).await;
+    assert_eq!(events(&frames, seq), [event("a", "insert", &test_id("n4"))], "{frames:?}");
+    let answer = answer(&mut client, &mut held, "b").await;
+    assert_eq!(answer["t"], "snapshot", "{answer}");
+    assert_eq!(server.hub.feed_counts().waiting, 0);
+    assert_holds(&server, &held, "a", &alice(), NOTES, &Value::Null);
+}
+
 /// While every permit of the change-feed queries is taken, a feed query waits; a write on another
 /// connection, a `hello` and the snapshot of a `sub` do not.
 #[tokio::test]

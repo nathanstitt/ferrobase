@@ -53,7 +53,7 @@ use hyper_util::rt::TokioIo;
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
 use tokio::sync::{
-    Notify, Semaphore,
+    Notify, OwnedSemaphorePermit, Semaphore,
     mpsc::{self, error::TrySendError},
     oneshot,
 };
@@ -324,6 +324,8 @@ pub(crate) struct Counters {
     latest_commit: AtomicU64,
     /// The reads of the prefetch of `change` frames (`FeedCounts::prefetch_queries`).
     prefetch_queries: AtomicU64,
+    /// The commits that wait for a feed permit (`FeedCounts::waiting`).
+    feed_waiting: AtomicUsize,
     sub_waiting: AtomicUsize,
     sub_running: AtomicUsize,
     sub_peak: AtomicUsize,
@@ -403,6 +405,8 @@ pub struct FeedCounts {
     /// `Database::expand_rows` for each subscription and set of nodes that a commit gave an `expanded` to. A
     /// delete, and an update that changed no forward link field, read none.
     pub prefetch_queries: u64,
+    /// The commits that wait now for a permit of the change-feed queries, one at most for each connection.
+    pub waiting: usize,
 }
 
 impl Hub {
@@ -584,6 +588,7 @@ impl Hub {
             ahead_reads: self.counters.ahead_reads.load(Ordering::Relaxed),
             partly_ahead_reads: self.counters.partly_ahead_reads.load(Ordering::Relaxed),
             prefetch_queries: self.counters.prefetch_queries.load(Ordering::Relaxed),
+            waiting: self.counters.feed_waiting.load(Ordering::Relaxed),
         }
     }
 
@@ -1180,6 +1185,24 @@ enum QueryResult {
     Keys(KeysResult),
 }
 
+/// A commit whose feed queries wait for a permit of the change feed (`Hub::feed_permits`). While it waits,
+/// the connection is busy, as with a pending query: it reads the socket (a `ping` gets its `pong`), and the
+/// later commits and the frames of the client queue behind it. With the permit, `on_commit` runs its
+/// queries one after the other on that permit and never waits for another (spec section 15, rule 1).
+struct CommitWait {
+    commit: Arc<Commit>,
+    /// Ends with the permit; `None` when the hub closed its permits.
+    permit: std::pin::Pin<Box<dyn std::future::Future<Output = Option<OwnedSemaphorePermit>> + Send>>,
+}
+
+/// Ends when the waiting commit has its permit; pending for ever when no commit waits.
+async fn commit_permit(wait: &mut Option<CommitWait>) -> Option<OwnedSemaphorePermit> {
+    match wait {
+        Some(wait) => wait.permit.as_mut().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Ends when the pending query has its result; pending for ever when there is none.
 async fn pending_result(pending: &mut Option<PendingQuery>) -> QueryResult {
     match pending {
@@ -1235,6 +1258,8 @@ pub(crate) struct Connection {
     queued: VecDeque<Arc<Commit>>,
     /// The query (of a `sub`, an `agg` or a `keys`) whose permit or query the connection waits for.
     pub(crate) pending: Option<PendingQuery>,
+    /// The commit whose feed queries wait for a permit; never together with `pending`.
+    commit_wait: Option<CommitWait>,
     /// The re-run of a live aggregate that waits for its permit or runs: at most one for each connection. It
     /// does not make the connection busy: commits and client frames are handled as they come meanwhile.
     pub(crate) rerun: Option<Rerun>,
@@ -2171,7 +2196,7 @@ impl Connection {
     /// work: then a commit and a client frame (other than `ping`) wait in the queues, so that they are handled
     /// in arrival order after the answer.
     fn busy(&self) -> bool {
-        self.pending.is_some() || !self.queued.is_empty() || !self.queued_frames.is_empty()
+        self.pending.is_some() || self.commit_wait.is_some() || !self.queued.is_empty() || !self.queued_frames.is_empty()
     }
 
     /// Puts a commit at the end of `queued`. Past its bound the connection closes with `fell_behind`.
@@ -2186,9 +2211,10 @@ impl Connection {
         self.hub.counters.queued_commits.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// The first queued commit, when no query (of a `sub`, an `agg` or a `keys`) is pending.
+    /// The first queued commit, when no query (of a `sub`, an `agg` or a `keys`) is pending and no commit
+    /// waits for a feed permit.
     fn next_queued_commit(&mut self) -> Option<Arc<Commit>> {
-        if self.pending.is_some() {
+        if self.pending.is_some() || self.commit_wait.is_some() {
             return None;
         }
         let commit = self.queued.pop_front()?;
@@ -2196,10 +2222,10 @@ impl Connection {
         Some(commit)
     }
 
-    /// The first queued client frame, when no query (of a `sub`, an `agg` or a `keys`) is pending and no
-    /// commit is queued.
+    /// The first queued client frame, when no query (of a `sub`, an `agg` or a `keys`) is pending, no commit
+    /// waits for a feed permit and no commit is queued.
     fn next_queued_frame(&mut self) -> Option<QueuedFrame> {
-        if self.pending.is_some() || !self.queued.is_empty() {
+        if self.pending.is_some() || self.commit_wait.is_some() || !self.queued.is_empty() {
             return None;
         }
         self.queued_frames.pop_front()
@@ -2222,6 +2248,7 @@ impl Connection {
         self.hub.counters.queued_commits.fetch_sub(dropped, Ordering::Relaxed);
         self.queued_frames.clear();
         self.pending = None;
+        self.commit_wait = None;
     }
 
     /// Refuses a key that does not fit; else writes under the key, so that a write sent again (after a
@@ -2277,23 +2304,66 @@ impl Connection {
     /// marker. A query that fails with a storage error (or whose task fails) sets `closing` and gives
     /// no frame: a transient failure heals when the client reconnects. The `change` frames of a subscription
     /// with a plan get their `expanded` from `prefetch` before they go out; every frame has the commit's `seq`.
-    async fn on_commit(&mut self, commit: &Commit) -> Vec<ServerMessage> {
+    ///
+    /// A commit that needs a feed query takes a permit of the change feed first. When none is free, the
+    /// commit waits for one as `commit_wait`, and the connection keeps reading meanwhile.
+    async fn handle_commit(&mut self, commit: Arc<Commit>) -> Vec<ServerMessage> {
+        if !self.needs_feed_query(&commit) {
+            return self.on_commit(&commit, None).await;
+        }
+        match self.hub.feed_permits.clone().try_acquire_owned() {
+            Ok(permit) => self.on_commit(&commit, Some(permit)).await,
+            Err(_) => {
+                let (counters, permits) = (self.hub.counters.clone(), self.hub.feed_permits.clone());
+                let permit = Box::pin(async move {
+                    let _waiting = Tally::new(&counters, |counters| &counters.feed_waiting);
+                    permits.acquire_owned().await.ok()
+                });
+                self.commit_wait = Some(CommitWait { commit, permit });
+                Vec::new()
+            }
+        }
+    }
+
+    /// Handles the commit that waited for a feed permit, with the permit.
+    async fn finish_commit_wait(&mut self, wait: CommitWait, permit: Option<OwnedSemaphorePermit>) -> Vec<ServerMessage> {
+        let Some(permit) = permit else {
+            tracing::error!("the change feed's permits are closed; the connection closes");
+            self.closing = true;
+            return Vec::new();
+        };
+        self.on_commit(&wait.commit, Some(permit)).await
+    }
+
+    /// True when `commit` makes a queried subscription of this connection run a feed query.
+    fn needs_feed_query(&self, commit: &Commit) -> bool {
+        let (Some(session), Some(database)) = (self.session.as_ref(), self.hub.database.get()) else { return false };
+        if commit.seq <= session.last_commit {
+            return false;
+        }
+        let queried = |subscription: &&Subscription| {
+            matches!(subscription.tracking, Tracking::Queried { .. }) && commit.seq > subscription.synced_seq
+        };
+        if !session.subscriptions.values().any(|subscription| queried(&subscription)) {
+            return false;
+        }
+        let (touched, affected) = commit_scope(database, commit, true);
+        session.subscriptions.values().filter(queried).any(|subscription| requery_for(subscription, commit, &touched, &affected).is_some())
+    }
+
+    async fn on_commit(&mut self, commit: &Commit, permit: Option<OwnedSemaphorePermit>) -> Vec<ServerMessage> {
+        let mut permit = permit;
         let database = self.hub.database.get().cloned();
         let hub = self.hub.clone();
         let (Some(session), Some(database)) = (self.session.as_mut(), database) else { return Vec::new() };
         if commit.seq <= session.last_commit {
             return Vec::new();
         }
-        let touched: BTreeSet<&CollectionName> = commit.changes.iter().map(|change| &change.collection).collect();
         // The collections whose read rule reads a touched collection: their subscriptions need a full
         // query. Only a connection with a queried subscription needs them.
         // The same set marks the aggregates of those collections dirty.
         let queried = session.subscriptions.values().any(|subscription| matches!(subscription.tracking, Tracking::Queried { .. }));
-        let affected: BTreeSet<CollectionName> = if queried || !session.aggregates.is_empty() {
-            touched.iter().flat_map(|collection| database.schema().dependents_of(collection)).collect()
-        } else {
-            BTreeSet::new()
-        };
+        let (touched, affected) = commit_scope(&database, commit, queried || !session.aggregates.is_empty());
         let Session { user, subscriptions, aggregates, .. } = &mut *session;
         // No query here: an aggregate that the commit can change becomes dirty, and the task loop runs it
         // when its interval has passed. A commit that its last query read already changes nothing.
@@ -2332,16 +2402,13 @@ impl Connection {
                         own.push(ServerMessage::Change { sub: id.clone(), seq: commit.seq, event, row, id: id_for_delete, expanded: None });
                     }
                 }
-                Tracking::Queried { sent, held } => {
-                    let requery = if affected.contains(&subscription.collection) {
-                        Some(Requery::Full)
-                    } else if touched.contains(&subscription.collection) {
-                        Some(Requery::Ids(changed_ids(commit, &subscription.collection).into_iter().collect()))
-                    } else {
+                Tracking::Queried { .. } => {
+                    let requery = requery_for(subscription, commit, &touched, &affected);
+                    if requery.is_none() {
                         // Nothing that the rows read changed: they are those of this commit too.
                         subscription.synced_seq = commit.seq;
-                        None
-                    };
+                    }
+                    let Tracking::Queried { sent, held } = &mut subscription.tracking else { continue };
                     if let Some(requery) = requery {
                         let query = Query {
                             database: &database,
@@ -2353,6 +2420,7 @@ impl Connection {
                             rows_limit: hub.limits.queried_rows,
                             counters: &hub.counters,
                             permits: &hub.feed_permits,
+                            permit: &mut permit,
                         };
                         match follow(query, id, commit.seq, (sent, held), requery, &mut own).await {
                             Ok(seq) => subscription.synced_seq = seq,
@@ -2387,6 +2455,35 @@ impl Connection {
         out.push(ServerMessage::Commit { seq: commit.seq });
         session.last_commit = commit.seq;
         out
+    }
+}
+
+/// The collections that `commit` changed, and, when `dependents` is true, the collections whose read rule
+/// reads one of them (their queried subscriptions need a full query, and their aggregates become dirty).
+fn commit_scope<'c>(database: &Database, commit: &'c Commit, dependents: bool) -> (BTreeSet<&'c CollectionName>, BTreeSet<CollectionName>) {
+    let touched: BTreeSet<&CollectionName> = commit.changes.iter().map(|change| &change.collection).collect();
+    let affected = if dependents {
+        touched.iter().flat_map(|collection| database.schema().dependents_of(collection)).collect()
+    } else {
+        BTreeSet::new()
+    };
+    (touched, affected)
+}
+
+/// The feed query that `commit` needs for a queried subscription: a full query when a dependency of its
+/// rule changed, an id query when only rows of its collection changed, else none.
+fn requery_for(
+    subscription: &Subscription,
+    commit: &Commit,
+    touched: &BTreeSet<&CollectionName>,
+    affected: &BTreeSet<CollectionName>,
+) -> Option<Requery> {
+    if affected.contains(&subscription.collection) {
+        Some(Requery::Full)
+    } else if touched.contains(&subscription.collection) {
+        Some(Requery::Ids(changed_ids(commit, &subscription.collection).into_iter().collect()))
+    } else {
+        None
     }
 }
 
@@ -2569,7 +2666,9 @@ struct Query<'a> {
     keys: Option<&'a KeySet>,
     /// The most rows that the subscription holds (`Limits::queried_rows`).
     rows_limit: usize,
-    counters: &'a Counters,
+    counters: &'a Arc<Counters>,
+    /// The permit of the commit, which each query of the commit uses in turn (`handle_commit`).
+    permit: &'a mut Option<OwnedSemaphorePermit>,
     /// The hub's permits of the change-feed queries.
     permits: &'a Arc<Semaphore>,
 }
@@ -2606,12 +2705,22 @@ async fn follow(
     let ids: Option<Vec<RowId>> = scope.as_ref().map(|ids| ids.iter().cloned().collect());
     // The permit moves into the blocking task, so it is held exactly while the query runs, also when
     // the connection's task ends meanwhile.
-    let Ok(permit) = query.permits.clone().acquire_owned().await else {
-        return Err(end_with(query.collection, kind, "storage", "the change feed's permits are closed".to_string()));
+    // The commit's permit (`handle_commit`). It is gone only after a query of this commit panicked: then
+    // this query waits for a permit.
+    let permit = match query.permit.take() {
+        Some(permit) => permit,
+        None => {
+            let waiting = Tally::new(query.counters, |counters| &counters.feed_waiting);
+            let acquired = query.permits.clone().acquire_owned().await;
+            drop(waiting);
+            let Ok(permit) = acquired else {
+                return Err(end_with(query.collection, kind, "storage", "the change feed's permits are closed".to_string()));
+            };
+            permit
+        }
     };
-    let result: Result<Result<Snapshot, QueryError>, _> = blocking(move || {
-        let _permit = permit;
-        match (ids, window) {
+    let result = blocking(move || {
+        let answer = match (ids, window) {
             (None, _) if let Some((key, values)) = keys => database.query_keys(&user, &key, &values),
             // The key field has no field read rule: the projected rows carry it, and the caller keeps those of the set.
             (Some(ids), _) if keys.is_some() => database.query_ids(&user, &collection, None, &ids),
@@ -2619,9 +2728,15 @@ async fn follow(
             (Some(ids), None) => database.query_ids(&user, &collection, filter.as_ref(), &ids),
             (None, Some(window)) => database.query_window(&user, &collection, filter.as_ref(), &window),
             (Some(ids), Some(window)) => database.query_window_ids(&user, &collection, filter.as_ref(), &window, &ids),
-        }
+        };
+        // The permit goes back to the commit for its next query.
+        (answer, permit)
     })
-    .await;
+    .await
+    .map(|(answer, permit)| {
+        *query.permit = Some(permit);
+        answer
+    });
     let mut snapshot = match result {
         Ok(Ok(snapshot)) => snapshot,
         Ok(Err(failure)) => return Err(end_with(query.collection, kind, failure.code(), failure.to_string())),
@@ -2764,6 +2879,7 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, _slot: SocketSlot) {
         commits: None,
         queued: VecDeque::new(),
         pending: None,
+        commit_wait: None,
         rerun: None,
         queued_frames: VecDeque::new(),
         closing: false,
@@ -2796,7 +2912,7 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, _slot: SocketSlot) {
         // Queued work first, one item at a time, so that the frames of one commit go out before the next is
         // handled: the queued commits, then the queued frames of the client.
         let queued_work = if let Some(commit) = connection.next_queued_commit() {
-            Some(connection.on_commit(&commit).await)
+            Some(connection.handle_commit(commit).await)
         } else if let Some(frame) = connection.next_queued_frame() {
             Some(match frame {
                 QueuedFrame::Text(text) => connection.on_text(&text).await,
@@ -2842,6 +2958,12 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, _slot: SocketSlot) {
                     }
                 }
             }
+            permit = commit_permit(&mut connection.commit_wait), if connection.commit_wait.is_some() => {
+                match connection.commit_wait.take() {
+                    Some(wait) => connection.finish_commit_wait(wait, permit).await,
+                    None => Vec::new(),
+                }
+            }
             // The re-run's answer, then the re-run timer, both before the socket and the commits: a stream of
             // commits or frames that is always ready must not keep a due aggregate from its re-run, nor its answer
             // from the client. Neither starves the socket or the commits: the answer is ready once for each re-run,
@@ -2885,7 +3007,7 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, _slot: SocketSlot) {
                     connection.queue_commit(commit);
                     Vec::new()
                 } else {
-                    connection.on_commit(&commit).await
+                    connection.handle_commit(commit).await
                 }
             }
             _ = pings.tick() => {
