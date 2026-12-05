@@ -478,6 +478,46 @@ async fn keys_a_sub_with_keys_and_an_add_with_since_get_a_delta_when_the_conditi
     );
 }
 
+/// An `add` whose `since` is above the last commit that the connection has handled gets the full answer: a
+/// commit still to be handled can have moved a row into the new value at or below `since`, and a delta from
+/// `since` does not hold that row. Here i1 moves from t1 (live) into t2 at commit c, the `add` of t2 comes
+/// with `since` c before the connection has handled c, and the `keyed` holds i1. An `add` with a `since` at
+/// or below the last handled commit still gets a delta.
+#[tokio::test]
+async fn keys_an_add_with_a_since_above_the_last_handled_commit_gets_the_full_answer() {
+    let server = serve().await;
+    fixture(&server);
+    let seq = write(
+        &server,
+        json!([
+            {"op": "insert", "collection": "notes/members", "row": {"id": id("m1"), "team": id("t1"), "user": id("alice")}},
+            {"op": "insert", "collection": TASKS, "row": {"id": id("a1"), "team": id("t1"), "title": "a1"}}
+        ]),
+    );
+    let mut client = Client::connect(server.port, &id("alice")).await;
+    client.send(keys_sub("k", ITEMS, "team", &["t1"])).await;
+    assert_eq!(client.next().await, snapshot("k", rows(&server, ITEMS, &["i1"]), seq));
+    // A queried subscription: the connection handles a commit of a task only with a feed permit.
+    client.send(json!({"t": "sub", "id": "q", "collection": TASKS, "where": null})).await;
+    assert_eq!(client.next().await, snapshot("q", rows(&server, TASKS, &["a1"]), seq));
+    let permits = server.hub.hold_feed_permits().await;
+    let blocked = write(&server, json!([set(TASKS, "a1", json!({"title": "one"}))]));
+    let moved = write(&server, json!([set(ITEMS, "i1", json!({"team": id("t2")}))]));
+    // The frame is in the socket before the connection is free again; the loop reads the socket before the commits.
+    client.send(json!({"t": "keys", "sub": "k", "n": 1, "add": ids(&["t2"]), "since": moved})).await;
+    drop(permits);
+    assert_eq!(client.next().await, change("q", blocked, "update", row(&server, TASKS, "a1")));
+    assert_eq!(client.next().await, commit(blocked));
+    assert_eq!(client.next().await, keyed("k", 1, moved, &["t2"], rows(&server, ITEMS, &["i1", "i3"])));
+    assert_eq!(client.next().await, commit(moved), "no delete of i1");
+    client.send(json!({"t": "keys", "sub": "k", "n": 2, "add": ids(&["t3"]), "since": moved})).await;
+    assert_eq!(
+        client.next().await,
+        json!({"t": "keyed", "sub": "k", "n": 2, "seq": moved, "values": ids(&["t3"]), "rows": [], "deletes": [], "full": false}),
+        "a since at the last handled commit"
+    );
+}
+
 // ---- A dependent collection ----
 
 #[tokio::test]

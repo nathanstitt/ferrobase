@@ -894,7 +894,8 @@ fn answer_sub(database: &Database, user: &User, query: SubQuery) -> Result<Answe
     let SubQuery { collection, filter, ordered, since, resume_from, dependent, plan, cap, keys } = query;
     let (collection, filter) = (&collection, filter.as_ref());
     if let Some((key, values)) = keys {
-        return Ok(match answer_keys(database, user, KeysQuery { key, values, since, resume_from, dependent })? {
+        let no_delta = if dependent { "dependent" } else { "not_resumed" };
+        return Ok(match answer_keys(database, user, KeysQuery { key, values, since, resume_from, no_delta })? {
             KeysAnswer::Full(snapshot) => Answer::Snapshot { rows: snapshot.rows, seq: snapshot.seq, window: None, nodes: None },
             KeysAnswer::Delta { since, delta } => Answer::Delta { since, delta, window: None },
         });
@@ -1101,13 +1102,14 @@ struct KeysQuery {
     since: Option<u64>,
     /// The number to give a delta from, when the conditions of spec section 12 hold.
     resume_from: Option<u64>,
-    dependent: bool,
+    /// Why there is no `resume_from` for a `since`, for the log.
+    no_delta: &'static str,
 }
 
 /// The query of a `keys`, and of a `sub` with `keys`, on a blocking thread: a delta of the values from
 /// `resume_from` when the server can give one, else all their rows.
 fn answer_keys(database: &Database, user: &User, query: KeysQuery) -> Result<KeysAnswer, QueryError> {
-    let KeysQuery { key, values, since, resume_from, dependent } = query;
+    let KeysQuery { key, values, since, resume_from, no_delta } = query;
     if let Some(since) = resume_from {
         match database.query_keys_delta(user, &key, &values, since)? {
             Resume::Delta(delta) => return Ok(KeysAnswer::Delta { since, delta }),
@@ -1116,7 +1118,7 @@ fn answer_keys(database: &Database, user: &User, query: KeysQuery) -> Result<Key
             }
         }
     } else if since.is_some() {
-        Span::current().record("no_delta", if dependent { "dependent" } else { "not_resumed" });
+        Span::current().record("no_delta", no_delta);
     }
     database.query_keys(user, &key, &values).map(KeysAnswer::Full)
 }
@@ -1721,7 +1723,8 @@ impl Connection {
         Vec::new()
     }
 
-    /// Changes the set of a key subscription (spec section 9.4). The frame is checked whole first: a refusal
+    /// Changes the set of a key subscription (spec section 9.4). An `add` with `since` gets a delta only when
+    /// `since` is also at or below the last commit that the connection has handled (spec section 12). The frame is checked whole first: a refusal
     /// (`invalid_message`, `invalid_keys`, or `too_many_rows` for a connection at its row limit) changes
     /// nothing and carries the subscription's id. Then `remove` leaves the set at once, with no answer. An
     /// `add` with no new value is answered at once with an empty `keyed`; one with new values reads their
@@ -1799,9 +1802,18 @@ impl Connection {
                 expanded: None,
             }];
         }
+        // A `since` above the last handled commit gets the full answer: a commit that is still to be handled
+        // can have moved a row into a new value at or below `since`, and a delta from `since` does not hold
+        // that row; the commit would then judge the row against a set without the value and delete it.
         let dependent = database.schema().is_dependent(&subscription.collection);
-        let query =
-            KeysQuery { key: set.key().clone(), values: fresh.clone(), since, resume_from: resume_from.filter(|_| !dependent), dependent };
+        let ahead = resume_from.is_some_and(|since| since > last_commit);
+        let no_delta = match (dependent, ahead) {
+            (true, _) => "dependent",
+            (false, true) => "ahead",
+            (false, false) => "not_resumed",
+        };
+        let resume_from = resume_from.filter(|_| !dependent && !ahead);
+        let query = KeysQuery { key: set.key().clone(), values: fresh.clone(), since, resume_from, no_delta };
         let work = permitted_query(&self.hub.counters, &self.hub.sub_permits, SUB_COUNTS, span.clone(), move || {
             answer_keys(&database, &user, query)
         });

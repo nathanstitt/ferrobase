@@ -285,7 +285,7 @@ It differs from `{"f": {"_in": [...]}}` in three ways:
 
 ### 9.5 State and cost
 
-- State for one key subscription: its set of values. At most 1 MiB. No row, no fingerprint, no count.
+- State for one key subscription: its set of values (at most 1 MiB), with two numbers for each value: the sequence number after which it is live, and the count of the rows of the answer that added it (a `remove` frees that count from the connection's rows). For a short time it also keeps the ids of the rows of each `keyed`: from the `keyed` until the connection has handled the commit of its `seq`. A subscription of a dependent collection also keeps what its tracking keeps for any subscription: the id and the fingerprint of each row that the client holds, and for a key subscription the key value of each such row.
 - A commit costs, for each changed row of the collection and each key subscription on it, one hash lookup and, for a pure read rule, the in-memory rule check of part 1b. A dependent collection costs what it costs today.
 
 ## 10. Expand as a prefetch
@@ -384,6 +384,8 @@ A `since: N` (on a `sub` or a `keys`) gets a delta when the conditions of 2a sec
 
 1. Condition 1 becomes: the connection is resumed, OR N is at or above the sequence number that the server had at this connection's `ready`. (The client got such an N on this connection: from a frame with `expanded`.)
 2. The condition of pull request 7 "the `sub` has no `expand`" is gone. A `delta` of a `sub` with `expand` carries `expanded` for its `rows`.
+
+A `keys` with `since` above the last commit that the connection has handled gets a full answer (`full: true`): a commit that the connection has still to handle can move a row into a new value, and a delta from that `since` does not hold the row.
 
 After a reconnect with `resumed: true`:
 
