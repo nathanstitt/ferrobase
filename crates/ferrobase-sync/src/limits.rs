@@ -45,6 +45,10 @@ pub const MAX_KEY_VALUES: usize = 10_000;
 /// The most bytes of value text in the set of one key subscription (spec section 9.2): 1 MiB.
 pub const MAX_KEY_SET_BYTES: usize = 1_048_576;
 
+/// The most rows of one subscription that get an `expanded` in one commit (spec section 10.3); the `change`
+/// frames of the other rows go out without.
+pub const MAX_PREFETCH_ROWS: usize = 100;
+
 /// What a hub bounds. `Limits::default()` has the values of the spec; the binary changes the two
 /// connection limits, and with hidden test flags the keepalive times and the aggregate interval; only
 /// tests change the others.
@@ -77,9 +81,15 @@ pub struct Limits {
     /// The least time between two queries of one live aggregate ([`AGGREGATE_INTERVAL`]). Zero runs a
     /// dirty aggregate at the first free turn of its connection's loop.
     pub aggregate_interval: Duration,
-    /// The most children that one parent keeps in a back-relation node of an expansion
-    /// ([`ferrobase_data::MAX_BACK_RELATION_ROWS`]); a parent with more is capped. Tests use a small cap.
-    pub back_relation_rows: usize,
+    /// The bounds of one `expanded` (spec section 10.4): the most children of one parent in a back node
+    /// ([`ferrobase_data::MAX_BACK_RELATION_ROWS`]), the most rows of one node and the most bytes of all nodes
+    /// ([`ferrobase_data::ExpandLimits::default`]). A node above a bound is left out. Tests use small bounds.
+    pub expand: ferrobase_data::ExpandLimits,
+    /// When false, no frame has `expanded`: the server reads no related rows, and the client gets them
+    /// through its key subscriptions. The paths of a `sub` are still checked.
+    pub prefetch: bool,
+    /// The most rows of one subscription that get an `expanded` in one commit ([`MAX_PREFETCH_ROWS`]).
+    pub prefetch_rows: usize,
     /// The most values in the set of one key subscription ([`MAX_KEY_VALUES`]).
     pub key_values: usize,
     /// The most bytes of value text in the set of one key subscription ([`MAX_KEY_SET_BYTES`]).
@@ -106,7 +116,9 @@ impl Default for Limits {
             sub_queries: crate::server::SUB_QUERY_PERMITS,
             aggregate_queries: crate::server::AGGREGATE_QUERY_PERMITS,
             aggregate_interval: AGGREGATE_INTERVAL,
-            back_relation_rows: ferrobase_data::MAX_BACK_RELATION_ROWS,
+            expand: ferrobase_data::ExpandLimits::default(),
+            prefetch: true,
+            prefetch_rows: MAX_PREFETCH_ROWS,
             key_values: MAX_KEY_VALUES,
             key_set_bytes: MAX_KEY_SET_BYTES,
             queried_rows: ferrobase_data::MAX_SNAPSHOT_ROWS,

@@ -112,6 +112,12 @@ impl KeySet {
         check(values.len(), bytes, limits)
     }
 
+    /// The rows of the answers of the values, summed: what the subscription counts against
+    /// `MAX_CONNECTION_ROWS` (`Session::rows_hold`).
+    pub(crate) fn rows(&self) -> usize {
+        self.values.values().map(|(_, rows)| rows).sum()
+    }
+
     /// The `n` of the last `keys` that the server took.
     pub(crate) fn last_n(&self) -> Option<u64> {
         self.last_n

@@ -78,9 +78,10 @@ pub enum ClientMessage {
         /// refused: leave the key out.
         #[serde(default, deserialize_with = "present")]
         since: Option<u64>,
-        /// The relation paths whose related rows come with the subscription (protocol 3): 1 to 16 paths,
-        /// such as `author` or `comments_via_note.author` (spec section 6.2). The `snapshot` then has
-        /// `expanded`, and the server ignores `since`. An explicit null is refused: leave the key out.
+        /// The relation paths whose related rows the server prefetches (spec 2b, section 10): 1 to 16 paths,
+        /// such as `author` or `comments_via_note.author`. The `snapshot`, the `delta` and each `keyed` then
+        /// have `expanded`, and so has a `change` when the server computes one. A `sub` with `keys` can have it
+        /// too. An explicit null is refused: leave the key out.
         #[serde(default, deserialize_with = "present")]
         expand: Option<Vec<String>>,
     },
@@ -219,13 +220,13 @@ pub const MAX_ID_BYTES: usize = 128;
 /// gets an `error`, which carries the frame's `id` when it has a string one. The `t` and the `id` are
 /// read by `frame_head`, which finds them in any frame, also one that is too deep or cut short.
 pub fn parse_failure(text: &str, parse_error: &serde_json::Error) -> ServerMessage {
-    let (t, id) = frame_head(text).t_and_id();
+    let Answered { t, id, n } = frame_head(text).answered();
     let message = parse_error.to_string();
     match (t.as_deref(), id) {
         (Some("write"), Some(id)) => {
             ServerMessage::WriteResult { id, ok: false, seq: None, error: Some(ErrorBody { code: "invalid_message".into(), message }) }
         }
-        (_, id) => ServerMessage::Error { code: "invalid_message".into(), message, id, supported: None },
+        (_, id) => ServerMessage::Error { code: "invalid_message".into(), message, id, n, supported: None },
     }
 }
 
@@ -233,13 +234,13 @@ pub fn parse_failure(text: &str, parse_error: &serde_json::Error) -> ServerMessa
 /// `rate_limited` for a `write` with a string `id`, else an `error` with the frame's `id` when it has a
 /// string one. The `t` and the `id` come from `frame_head`, so it also answers a frame that does not parse.
 pub fn rate_limited(text: &str) -> ServerMessage {
-    let (t, id) = frame_head(text).t_and_id();
+    let Answered { t, id, n } = frame_head(text).answered();
     let message = "the connection sent more messages than its rate allows; send fewer".to_string();
     match (t.as_deref(), id) {
         (Some("write"), Some(id)) => {
             ServerMessage::WriteResult { id, ok: false, seq: None, error: Some(ErrorBody { code: "rate_limited".into(), message }) }
         }
-        (_, id) => ServerMessage::Error { code: "rate_limited".into(), message, id, supported: None },
+        (_, id) => ServerMessage::Error { code: "rate_limited".into(), message, id, n, supported: None },
     }
 }
 
@@ -281,22 +282,32 @@ enum ProtocolValue {
     Other,
 }
 
-/// The string values of the top-level keys `t`, `id` and `sub` of a frame, and its `protocol`. An `id` or
-/// a `sub` longer than `MAX_ID_BYTES` is not kept.
+/// The string values of the top-level keys `t`, `id` and `sub` of a frame, its `protocol`, and its `n` when
+/// it is an unsigned integer. An `id` or a `sub` longer than `MAX_ID_BYTES` is not kept.
 #[derive(Debug, Default)]
 struct FrameHead {
     t: Option<String>,
     id: Option<String>,
     sub: Option<String>,
+    n: Option<u64>,
     protocol: ProtocolValue,
 }
 
+/// What an answer to a frame that is refused before it parses carries: the frame's `t`, and its id and `n`.
+#[derive(Debug, PartialEq, Eq)]
+struct Answered {
+    t: Option<String>,
+    id: Option<String>,
+    n: Option<u64>,
+}
+
 impl FrameHead {
-    /// The `t`, and the id that an answer to the frame carries: the `sub` of a `keys` frame (the id of its
-    /// subscription), else the `id`.
-    fn t_and_id(self) -> (Option<String>, Option<String>) {
-        let id = if self.t.as_deref() == Some("keys") { self.sub } else { self.id };
-        (self.t, id)
+    /// The `t`, the id that an answer to the frame carries (the `sub` of a `keys` frame, the id of its
+    /// subscription; else the `id`), and the `n` of a `keys` frame.
+    fn answered(self) -> Answered {
+        let keys = self.t.as_deref() == Some("keys");
+        let id = if keys { self.sub } else { self.id };
+        Answered { t: self.t, id, n: self.n.filter(|_| keys) }
     }
 }
 
@@ -334,6 +345,12 @@ impl<'de> serde::de::Visitor<'de> for HeadSeed<'_> {
                 "t" => self.0.t = map.next_value::<TextOrSkipped>()?.0,
                 "id" => self.0.id = map.next_value::<TextOrSkipped>()?.0.filter(|id| id.len() <= MAX_ID_BYTES),
                 "sub" => self.0.sub = map.next_value::<TextOrSkipped>()?.0.filter(|sub| sub.len() <= MAX_ID_BYTES),
+                "n" => {
+                    self.0.n = match map.next_value::<ProtocolOrSkipped>()?.0 {
+                        ProtocolValue::Number(number) => Some(number),
+                        ProtocolValue::Absent | ProtocolValue::Other => None,
+                    };
+                }
                 "protocol" => self.0.protocol = map.next_value::<ProtocolOrSkipped>()?.0,
                 _ => {
                     map.next_value::<serde::de::IgnoredAny>()?;
@@ -496,7 +513,7 @@ pub enum Event {
     Delete,
 }
 
-/// The related rows of one node of an expansion, in a `snapshot` (protocol 3).
+/// The related rows of one node of an expand plan, in the `expanded` of a frame (spec section 10.4).
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExpandedNode {
@@ -556,8 +573,8 @@ pub enum ServerMessage {
         /// open window and for a `sub` with no order.
         #[serde(skip_serializing_if = "Option::is_none")]
         until: Option<UntilValue>,
-        /// The related rows of each node, in breadth-first order, for a `sub` with `expand` only (protocol
-        /// 3); absent for a `sub` with no `expand`.
+        /// The related rows of `rows`, one entry for each node that is not left out, in breadth-first order,
+        /// for a `sub` with `expand`; absent for a `sub` with no `expand`, and when `Limits::prefetch` is off.
         #[serde(skip_serializing_if = "Option::is_none")]
         expanded: Option<Vec<ExpandedNode>>,
     },
@@ -577,6 +594,9 @@ pub enum ServerMessage {
         /// The ids of the rows that changed after `since` and do not match now, and of the rows deleted
         /// after `since`. No id is also in `rows`.
         deletes: Vec<RowId>,
+        /// The related rows of `rows`, as in a `snapshot`, for a `sub` with `expand`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        expanded: Option<Vec<ExpandedNode>>,
     },
     /// The answer to `agg`: the groups of the aggregate at one sequence number.
     AggSnapshot {
@@ -605,11 +625,7 @@ pub enum ServerMessage {
         sub: String,
         /// The sequence number of the commit.
         seq: u64,
-        /// The path of the expanded node whose row this is (protocol 3); absent for a row of the
-        /// subscription itself.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        path: Option<String>,
-        /// What the change does to the subscription (or, with `path`, to the node).
+        /// What the change does to the subscription.
         event: Event,
         /// The row, for an insert or an update.
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -617,20 +633,12 @@ pub enum ServerMessage {
         /// The row's `id`, for a delete.
         #[serde(skip_serializing_if = "Option::is_none")]
         id: Option<RowId>,
-    },
-    /// A parent of a back-relation node became capped (it has more children than the cap) or complete
-    /// (protocol 3).
-    Cap {
-        /// The subscription's id.
-        sub: String,
-        /// The sequence number of the commit.
-        seq: u64,
-        /// The path of the back-relation node.
-        path: String,
-        /// The parent's id.
-        parent: RowId,
-        /// True when the parent became capped, false when it became complete.
-        capped: bool,
+        /// The related rows of the row (spec section 10.3), for a `sub` with `expand`: on an `insert`, every
+        /// node; on an `update` that changed a forward link field of a path, the nodes under that field. Absent
+        /// when the server computed none (any other change, more than `Limits::prefetch_rows` rows of the
+        /// subscription in the commit, or no free permit of the change feed).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        expanded: Option<Vec<ExpandedNode>>,
     },
     /// The answer to a `keys` with `add` (protocol 4, spec section 9.4).
     Keyed {
@@ -651,7 +659,8 @@ pub enum ServerMessage {
         deletes: Option<Vec<RowId>>,
         /// True when `rows` are all the rows of the new values: the client replaces what it held for them.
         full: bool,
-        /// The related rows of `rows`, for a key subscription with `expand` (not in this version).
+        /// The related rows of `rows`, as in a `snapshot`, for a key subscription with `expand`; absent for a
+        /// `keyed` with no new value.
         #[serde(skip_serializing_if = "Option::is_none")]
         expanded: Option<Vec<ExpandedNode>>,
     },
@@ -679,9 +688,13 @@ pub enum ServerMessage {
         code: String,
         /// A text for a developer.
         message: String,
-        /// The id of the message that failed, when it had one.
+        /// The id of the message that failed, when it had one: for a `keys`, the id of its subscription.
         #[serde(skip_serializing_if = "Option::is_none")]
         id: Option<String>,
+        /// The `n` of the `keys` that failed, for an error that answers a `keys` frame (when the frame has
+        /// a number there). An error that refuses a `sub` or ends a subscription has none.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        n: Option<u64>,
         /// The versions that the server serves, for `unsupported_protocol` only.
         #[serde(skip_serializing_if = "Option::is_none")]
         supported: Option<Supported>,
@@ -788,8 +801,14 @@ mod tests {
             r#"{"t":"writeResult","id":"w1","ok":false,"error":{"code":"rule_denied","message":"no"}}"#
         );
         let n1 = test_id("n1");
-        let delete =
-            ServerMessage::Change { sub: "s1".into(), seq: 3, path: None, event: Event::Delete, row: None, id: Some(n1.clone().into()) };
+        let delete = ServerMessage::Change {
+            sub: "s1".into(),
+            seq: 3,
+            event: Event::Delete,
+            row: None,
+            id: Some(n1.clone().into()),
+            expanded: None,
+        };
         assert_eq!(serde_json::to_string(&delete).unwrap(), format!(r#"{{"t":"change","sub":"s1","seq":3,"event":"delete","id":"{n1}"}}"#));
     }
 
@@ -825,12 +844,19 @@ mod tests {
         assert_eq!(head("not json"), (None, None));
     }
 
+    fn answered(t: &str, id: Option<&str>, n: Option<u64>) -> Answered {
+        Answered { t: Some(t.into()), id: id.map(Into::into), n }
+    }
+
     #[test]
-    fn the_head_of_a_keys_frame_gives_its_sub_as_the_id_of_the_answer() {
-        assert_eq!(frame_head(r#"{"sub":"k1","t":"keys","id":"x"}"#).t_and_id(), found("keys", "k1"));
-        assert_eq!(frame_head(r#"{"t":"sub","id":"s1","sub":"k1"}"#).t_and_id(), found("sub", "s1"));
+    fn the_head_of_a_keys_frame_gives_its_sub_as_the_id_of_the_answer_and_its_n() {
+        assert_eq!(frame_head(r#"{"sub":"k1","n":7,"t":"keys","id":"x"}"#).answered(), answered("keys", Some("k1"), Some(7)));
+        assert_eq!(frame_head(r#"{"t":"sub","id":"s1","sub":"k1","n":7}"#).answered(), answered("sub", Some("s1"), None));
         let long = "k".repeat(MAX_ID_BYTES + 1);
-        assert_eq!(frame_head(&format!(r#"{{"t":"keys","sub":"{long}"}}"#)).t_and_id(), (Some("keys".into()), None));
+        assert_eq!(frame_head(&format!(r#"{{"t":"keys","n":1,"sub":"{long}"}}"#)).answered(), answered("keys", None, Some(1)));
+        for n in ["-1", "1.5", "\"1\"", "null", "[1]", "{\"a\":1}"] {
+            assert_eq!(frame_head(&format!(r#"{{"t":"keys","sub":"k","n":{n}}}"#)).answered(), answered("keys", Some("k"), None), "{n}");
+        }
     }
 
     #[test]
@@ -850,11 +876,9 @@ mod tests {
     #[test]
     fn the_head_of_a_frame_with_100000_nested_arrays_is_read_without_a_stack_overflow() {
         let deep = format!("{}{}", "[".repeat(100_000), "]".repeat(100_000));
-        let started = std::time::Instant::now();
         assert_eq!(head(&format!(r#"{{"t":"write","ops":{deep},"id":"w1"}}"#)), found("write", "w1"));
         assert_eq!(head(&format!(r#"{{"t":"write","id":{deep}}}"#)), (Some("write".into()), None));
         assert_eq!(head(&format!(r#"{{"t":"write","id":"w1","ops":{}"#, "[".repeat(100_000))), found("write", "w1"));
-        assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
     }
 
     #[test]

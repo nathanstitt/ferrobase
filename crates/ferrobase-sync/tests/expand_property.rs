@@ -1,6 +1,6 @@
-//! The property test of live expansions (spec section 12, "Expand property test", the core proof of expand):
-//! model clients on the real server, random subscriptions with `expand`, random histories of commits, random
-//! disconnects at any frame, reconnects and server restarts.
+//! The property test of expand as a prefetch (spec 2b, section 10): model clients on the real server, random
+//! subscriptions with `expand`, random histories of commits, random disconnects at any frame, reconnects and
+//! server restarts.
 //!
 //! The collections (package `notes`, a back-relation cap of 2):
 //! - `notes`, the root: `author` (required, `cascade`) to `authors`, `parent` (nullable, `setNull`) to `notes`
@@ -11,7 +11,7 @@
 //! - `notes`, `comments` and `authors` hide the private rows of other users (a row rule for each user).
 //! - `labels` (forward) and `tasks` (back, `note` indexed, `cascade`) are dependent: a user reads them for the
 //!   projects that a `members` row of the user names. By the left-out rule (spec section 10.4) a node of them,
-//!   and every node under it, has no entry in a snapshot and is never followed.
+//!   and every node under it, has no entry in an `expanded`.
 //!
 //! A connection holds 1 to 3 subscriptions of `notes`, each with a filter or an ordered window as its root, and
 //! 1 to 4 paths of depth 1 to 3 of any legal shape (also back, forward, back; two paths to one collection).
@@ -19,34 +19,27 @@
 //! The steps: single writes and batches of every kind (inserts, updates of content, of link fields of root and
 //! node rows, deletes with `cascade` and `setNull`, child moves, rule and filter changes, membership changes,
 //! changes of the hidden field, writes by other users); bursts of commits that the connections handle only after
-//! the last one (so that the node queries read a later state than the commit that they serve); sequences that
-//! touch one row twice (a move P to Q to P, a hide and an unhide, a delete and an insert of the same id, a
-//! link A to B to A); crowds of children of one parent around the cap, and deletes of its members and of
-//! the children beyond the cap; membership changes interleaved with the link changes of the rows that they
-//! make visible; cuts after any number of frames (also between the node frames and the root's frames of a
-//! commit, and before its `commit` frame); reconnects (a `sub` with `expand` gets a full snapshot); restarts.
-//! A few cases insert `MAX_SNAPSHOT_ROWS + 1` notes in one commit: the subscriptions whose root grows past it
-//! end with `too_many_rows`.
+//! the last one; sequences that touch one row twice; crowds of children of one parent around the cap;
+//! membership changes interleaved with link changes; cuts after any number of frames (also before the `commit`
+//! frame of a commit); reconnects (a `sub` with `expand` and no `since` gets a full snapshot); restarts. A few
+//! cases insert `MAX_SNAPSHOT_ROWS + 1` notes in one commit: a later snapshot of a root that holds them is refused
+//! with `too_many_rows`.
 //!
-//! What is asserted:
+//! The server keeps no related rows, so the model client holds the root of each subscription live and the nodes
+//! of its last snapshot. What is asserted:
 //! - P1. At each settle point of a connection (after a `commit`, a `snapshot` or an `error` frame, when the
 //!   connection has every answer and the `commit` frame of the last commit of the database), each live
-//!   subscription's model (root rows, and for each node its rows and capped parents) equals a fresh
-//!   `Database::query_expanded` for the connection's user at the current state.
-//! - P2. On every frame: no row of `notes`, `comments` or `authors` (root or node) that the user may not read,
-//!   and no `secret` of another user's author (the rules of these three collections read the row alone, so this
-//!   holds at any state; the dependent rows are covered by P1); in one commit, the frames of a subscription come
-//!   deepest node first (reverse plan order), the `change` frames of a node before its `cap` frames, then the
-//!   root's frames; all `change` and `cap` frames of a commit carry its seq, above the subscription's snapshot;
-//!   no frame for a subscription after its `error`; each `cap` frame names a parent that the model holds in the
-//!   node's parent holder when the commit's frames are applied (the deepest node comes first, so the parent
-//!   itself can come later in the same commit).
+//!   subscription's root rows equal the root of a fresh `Database::query_expanded` for the connection's user at
+//!   the current state.
+//! - P2. On every frame: no row of `notes`, `comments` or `authors` (root, or in an `expanded`) that the user may
+//!   not read, and no `secret` of another user's author; all `change` frames of a commit carry its seq, above
+//!   the subscription's snapshot; no frame for a subscription after its `error`. The `expanded` of an `insert`
+//!   has the nodes of the plan that are not left out, in plan order; that of an `update` has some of them, in
+//!   plan order; a `delete` has none.
 //! - P3. An `error` is legal only as `too_many_rows`, and only when a fresh `query_expanded` refuses with it;
-//!   no frame comes for that subscription after it, and the connection's other subscriptions stay equal to
-//!   fresh queries (P1).
-//! - P4. A reconnect snapshot whose seq is the current one equals a fresh `query_expanded` at once; at a later
-//!   settle point P1 holds too. The model keeps the old socket's rows until the snapshot replaces them, so a
-//!   snapshot that leaves any of them behind fails P1.
+//!   no frame comes for that subscription after it.
+//! - P4. A snapshot whose seq is the current one equals a fresh `query_expanded` (the root and every node, with
+//!   the capped parents) at once.
 //!
 //! Each case runs on a current-thread runtime: `TestServer::write_as` blocks the thread until the commit, so
 //! the connection tasks run only while the test reads frames. Every wait is on a frame, never on a time.
@@ -59,7 +52,7 @@ use ferrobase_data::{CollectionName, Extent, Hooks, HooksFactory, MAX_SNAPSHOT_R
 use ferrobase_sync::test_support::{Client, ExpandModel, TEST_SCHEMA_VERSION, TestServer, name_of, start_with_back_relation_rows};
 use proptest::{
     prelude::*,
-    test_runner::{Config, FileFailurePersistence, TestCaseError, TestError, TestRunner},
+    test_runner::{Config, FileFailurePersistence, TestRunner},
 };
 use serde_json::{Value, json};
 
@@ -841,7 +834,7 @@ enum Step {
     /// The client reads at most `frames` frames, and its socket is cut.
     Cut { conn: usize, frames: usize },
     /// A batch, then the client reads at most `frames` frames and its socket is cut: often inside the batch's
-    /// frames (between node frames and root frames, or before the `commit` frame).
+    /// frames (between its `change` frames, or before the `commit` frame).
     WriteThenCut { user: usize, ops: Vec<Op>, conn: usize, frames: usize },
     /// A client that is away connects again and sends its subscriptions. With `race`, a batch is written after
     /// them and before it reads; with `cut_after`, its socket is cut again after that many frames.
@@ -929,22 +922,18 @@ fn case() -> impl Strategy<Value = Case> {
 struct Counts {
     commits: AtomicUsize,
     frames: AtomicUsize,
-    node_inserts: AtomicUsize,
-    node_updates: AtomicUsize,
-    node_deletes: AtomicUsize,
-    caps_true: AtomicUsize,
-    caps_false: AtomicUsize,
+    /// `change` frames with an `expanded`.
+    prefetched: AtomicUsize,
     reconnect_snapshots: AtomicUsize,
     /// Snapshots at the current seq compared with a fresh query at once (P4).
     snapshot_checks: AtomicUsize,
     /// Subscriptions compared with a fresh query at a settle point (P1).
     settled_checks: AtomicUsize,
-    /// Settle checks of a subscription that held a capped parent.
-    capped_checks: AtomicUsize,
+    /// Settle points where the live root held more rows than a snapshot can (after a flood), so that a fresh
+    /// query refuses; the root's size is checked then.
+    large_roots: AtomicUsize,
     /// Cuts between the first frame of a commit and its `commit` frame.
     cuts_in_a_commit: AtomicUsize,
-    /// Cuts right after a node frame (before the root's frames or the `commit` frame).
-    cuts_after_a_node_frame: AtomicUsize,
     too_many_rows: AtomicUsize,
     restarts: AtomicUsize,
 }
@@ -954,14 +943,6 @@ fn add(counter: &AtomicUsize) {
 }
 
 // ---- The model clients ----
-
-/// A defect of the model client that the meta-test seeds, to show that the property finds it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Defect {
-    None,
-    /// The model client drops every `cap` frame.
-    IgnoreCaps,
-}
 
 /// One connection: its user, its socket, its subscriptions and one model client for each.
 struct Conn {
@@ -982,19 +963,12 @@ struct Conn {
     snapshot_seqs: BTreeMap<String, u64>,
     /// The seq of the frames of the current commit (none before its first frame).
     change_seq: Option<u64>,
-    /// The position of the last frame of each subscription in the current commit (see `Run::position`).
-    positions: BTreeMap<String, usize>,
-    /// The `cap` frames of the current commit: (sub, path, parent).
-    caps: Vec<(String, String, String)>,
-    /// The last frame was a node frame.
-    after_node_frame: bool,
 }
 
 struct Run<'a> {
     server: Option<TestServer>,
     conns: Vec<Conn>,
     counts: &'a Counts,
-    defect: Defect,
 }
 
 /// The `Extent` of a window from the end value of its snapshot.
@@ -1037,6 +1011,29 @@ fn check_visible(user: &str, collection: &str, row: &Value, frame: &Value) {
             assert!(row.get("secret").is_none() || row["user"] == user, "{user} got the secret of another user's author: {frame}");
         }
         _ => {}
+    }
+}
+
+/// P2 for the `expanded` of a `change` frame of `sub`: its nodes come in plan order, and each is a node of the
+/// plan that the left-out rule keeps (an `insert` has all of them); a `delete` has none; every row is one that
+/// the user may read.
+fn check_prefetch(user: &str, sub: &Sub, frame: &Value, expanded: &Value) {
+    assert_ne!(frame["event"], "delete", "{user}: a delete with expanded: {frame}");
+    let kept = left_in(&sub.plan);
+    let nodes = expanded.as_array().unwrap_or_else(|| panic!("{user}: expanded is a list: {frame}"));
+    let paths: Vec<&str> = nodes.iter().map(|node| node["path"].as_str().unwrap_or_default()).collect();
+    let planned: Vec<&str> = kept.iter().map(|(path, _)| path.as_str()).collect();
+    if frame["event"] == "insert" {
+        assert_eq!(paths, planned, "{user}: the nodes of an insert in the plan's order: {frame}");
+    } else {
+        let mut rest = planned.iter();
+        assert!(paths.iter().all(|path| rest.any(|planned| planned == path)), "{user}: the nodes of an update in plan order: {frame}");
+    }
+    for node in nodes {
+        let collection = kept.iter().find(|(path, _)| node["path"] == json!(path)).map(|(_, collection)| collection.as_str());
+        for row in node["rows"].as_array().unwrap_or_else(|| panic!("{user}: a node has rows: {frame}")) {
+            check_visible(user, collection.unwrap_or_default(), row, frame);
+        }
     }
 }
 
@@ -1083,20 +1080,36 @@ impl Run<'_> {
         ExpandModel::try_fresh(&self.server().database, &conn.user, NOTES, &sub.filter, window, &paths, CAP)
     }
 
-    /// P1 for one subscription.
-    fn compare(&self, index: usize, sub: &Sub, when: &str) {
+    /// P1 (the root only) or P4 (`whole`: the root and every node) for one subscription.
+    fn compare(&self, index: usize, sub: &Sub, whole: bool, when: &str) {
         let conn = &self.conns[index];
         let user = conn.user.id.as_str();
         let model = conn.models.get(&sub.id).unwrap_or_else(|| panic!("{user} {}: no model {when}", sub.id));
         let model = &comparable(model, sub);
         match self.fresh(index, sub).map(|fresh| comparable(&fresh, sub)) {
-            Ok(fresh) => assert!(*model == fresh, "{user} {} ({sub:?}) {when}: {DIFFERS}:\nheld  {model:?}\nfresh {fresh:?}", sub.id),
+            Ok(fresh) if whole => {
+                assert!(*model == fresh, "{user} {} ({sub:?}) {when}: {DIFFERS}:\nheld  {model:?}\nfresh {fresh:?}", sub.id);
+            }
+            Ok(fresh) => assert!(
+                model.root == fresh.root,
+                "{user} {} ({sub:?}) {when}: {DIFFERS} (root):\nheld  {:?}\nfresh {:?}",
+                sub.id,
+                model.root,
+                fresh.root
+            ),
+            // A live root follows every commit: a flood can take it past the rows that a snapshot gives.
+            Err(failure) if !whole && failure.code() == "too_many_rows" => {
+                assert!(
+                    model.root.len() > MAX_SNAPSHOT_ROWS,
+                    "{user} {} {when}: a fresh query refuses a root of {} rows",
+                    sub.id,
+                    model.root.len()
+                );
+                add(&self.counts.large_roots);
+            }
             Err(failure) => {
                 panic!("{user} {} ({sub:?}) {when}: {DIFFERS}: the subscription is live, a fresh query refuses with {failure}", sub.id)
             }
-        }
-        if model.nodes.values().any(|node| !node.capped.is_empty()) {
-            add(&self.counts.capped_checks);
         }
     }
 
@@ -1105,7 +1118,7 @@ impl Run<'_> {
         let conn = &self.conns[index];
         for sub in &conn.subs {
             if !conn.ended.contains_key(&sub.id) {
-                self.compare(index, sub, when);
+                self.compare(index, sub, false, when);
                 add(&self.counts.settled_checks);
             }
         }
@@ -1115,20 +1128,6 @@ impl Run<'_> {
     fn settled(&self, index: usize) -> bool {
         let conn = &self.conns[index];
         conn.unanswered.is_empty() && self.latest() <= conn.last_commit.max(conn.ready_seq)
-    }
-
-    /// The order of a frame of `sub` inside one commit: the nodes from the last of the plan to the first, each
-    /// with its `change` frames before its `cap` frames, then the root's frames.
-    fn position(sub: &Sub, frame: &Value) -> usize {
-        let count = sub.plan.len();
-        match frame["path"].as_str() {
-            None => 2 * count,
-            Some(path) => {
-                let node =
-                    sub.plan.iter().position(|(node, _)| node == path).unwrap_or_else(|| panic!("a frame of an unknown path: {frame}"));
-                2 * (count - 1 - node) + usize::from(frame["t"] == "cap")
-            }
-        }
     }
 
     /// Reads one frame of `conn`, checks it (P2, P3), applies it to the model clients, and at a settle point
@@ -1175,12 +1174,11 @@ impl Run<'_> {
                 }
                 if seq == latest {
                     // P4: a snapshot at the current seq equals a fresh evaluation as it is.
-                    self.compare(index, &sub, &format!("at its snapshot of seq {seq}"));
+                    self.compare(index, &sub, true, &format!("at its snapshot of seq {seq}"));
                     add(&self.counts.snapshot_checks);
                 }
             }
-            "change" | "cap" => {
-                let defect = self.defect;
+            "change" => {
                 let conn = &mut self.conns[index];
                 let id = frame["sub"].as_str().expect("a change has a sub").to_string();
                 assert!(!conn.ended.contains_key(&id), "{user}: a frame for {id} after its error: {frame}");
@@ -1193,36 +1191,14 @@ impl Run<'_> {
                 assert!(conn.change_seq.is_none_or(|first| first == seq), "{user}: frames of two seqs in one commit: {frame}");
                 conn.change_seq = Some(seq);
                 let sub = conn.subs.iter().find(|sub| sub.id == id).expect("a sub of the connection");
-                let position = Run::position(sub, &frame);
-                let last = conn.positions.insert(id.clone(), position).unwrap_or(0);
-                assert!(
-                    position >= last,
-                    "{user}: a frame out of order in its commit (deepest node first, change before cap, root last): {frame}"
-                );
-                let path = frame["path"].as_str();
-                conn.after_node_frame = path.is_some();
-                if kind == "change" {
-                    let collection = path.map_or(NOTES, |path| {
-                        sub.plan.iter().find(|(node, _)| node == path).map_or(NOTES, |(_, collection)| collection.as_str())
-                    });
-                    if frame["event"] != "delete" {
-                        check_visible(&user, collection, &frame["row"], &frame);
-                    }
-                    if path.is_some() {
-                        add(match frame["event"].as_str() {
-                            Some("insert") => &self.counts.node_inserts,
-                            Some("update") => &self.counts.node_updates,
-                            _ => &self.counts.node_deletes,
-                        });
-                    }
-                } else {
-                    add(if frame["capped"] == true { &self.counts.caps_true } else { &self.counts.caps_false });
-                    let parent = frame["parent"].as_str().expect("a cap has a parent").to_string();
-                    conn.caps.push((id.clone(), path.expect("a cap has a path").to_string(), parent));
+                if frame["event"] != "delete" {
+                    check_visible(&user, NOTES, &frame["row"], &frame);
                 }
-                if !(kind == "cap" && defect == Defect::IgnoreCaps) {
-                    conn.models.get_mut(&id).expect("a model after the snapshot").apply(&id, &frame);
+                if let Some(expanded) = frame.get("expanded") {
+                    check_prefetch(&user, sub, &frame, expanded);
+                    add(&self.counts.prefetched);
                 }
+                conn.models.get_mut(&id).expect("a model after the snapshot").apply(&id, &frame);
             }
             "commit" => {
                 let conn = &mut self.conns[index];
@@ -1234,20 +1210,6 @@ impl Run<'_> {
                 for (id, model) in &mut conn.models {
                     model.apply(id, &frame);
                 }
-                // A cap names a parent that the parent holder has once the commit's frames are applied.
-                for (id, path, parent) in std::mem::take(&mut conn.caps) {
-                    let Some(model) = conn.models.get(&id) else { continue };
-                    let held = match path.rsplit_once('.') {
-                        None => model.root.contains_key(&parent),
-                        Some((parent_path, _)) => model.nodes.get(parent_path).is_some_and(|node| node.rows.contains_key(&parent)),
-                    };
-                    assert!(
-                        held,
-                        "{user} {id}: a cap of {path} for the parent {parent} that its parent holder does not hold after the commit {seq}"
-                    );
-                }
-                conn.positions.clear();
-                conn.after_node_frame = false;
                 conn.last_commit = seq;
             }
             "error" => {
@@ -1309,13 +1271,8 @@ impl Run<'_> {
 
     fn cut(&mut self, index: usize) {
         let conn = &mut self.conns[index];
-        if conn.client.take().is_some() {
-            if conn.change_seq.is_some() {
-                add(&self.counts.cuts_in_a_commit);
-            }
-            if conn.after_node_frame {
-                add(&self.counts.cuts_after_a_node_frame);
-            }
+        if conn.client.take().is_some() && conn.change_seq.is_some() {
+            add(&self.counts.cuts_in_a_commit);
         }
     }
 
@@ -1332,9 +1289,6 @@ impl Run<'_> {
         conn.unanswered.clear();
         conn.snapshot_seqs.clear();
         conn.change_seq = None;
-        conn.positions.clear();
-        conn.caps.clear();
-        conn.after_node_frame = false;
         for sub in &conn.subs {
             if conn.ended.contains_key(&sub.id) {
                 continue;
@@ -1523,7 +1477,7 @@ fn no_hooks() -> HooksFactory {
     Box::new(|| Box::new(NoHooks) as Box<dyn Hooks>)
 }
 
-async fn run(case: Case, counts: &Counts, defect: Defect) {
+async fn run(case: Case, counts: &Counts) {
     let server = start_with_back_relation_rows(SCHEMA, no_hooks(), CAP).await;
     server.add_users(&[test_id("carol")]);
     let root = CollectionName::parse(NOTES).unwrap();
@@ -1555,13 +1509,10 @@ async fn run(case: Case, counts: &Counts, defect: Defect) {
                 unanswered: BTreeSet::new(),
                 snapshot_seqs: BTreeMap::new(),
                 change_seq: None,
-                positions: BTreeMap::new(),
-                caps: Vec::new(),
-                after_node_frame: false,
             }
         })
         .collect();
-    let mut run = Run { server: Some(server), conns, counts, defect };
+    let mut run = Run { server: Some(server), conns, counts };
     // The authors and labels first, and the flood's author, so that notes can name them.
     let alice = User { id: test_id("alice").into(), role: "member".into() };
     run.server()
@@ -1615,13 +1566,13 @@ async fn run(case: Case, counts: &Counts, defect: Defect) {
 }
 
 /// Runs one case on its own runtime.
-fn run_case(case: Case, counts: &Counts, defect: Defect) {
+fn run_case(case: Case, counts: &Counts) {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-    runtime.block_on(run(case, counts, defect));
+    runtime.block_on(run(case, counts));
 }
 
 #[test]
-fn live_expansions_equal_a_fresh_query_over_random_histories_disconnects_and_restarts() {
+fn the_prefetch_and_the_roots_equal_a_fresh_query_over_random_histories_disconnects_and_restarts() {
     let counts = Counts::default();
     // A failing case is saved beside this file, in `expand_property.proptest-regressions`, and runs first next time.
     let config = Config {
@@ -1633,7 +1584,7 @@ fn live_expansions_equal_a_fresh_query_over_random_histories_disconnects_and_res
     // A random seed: the test asserts the property only. Coverage is asserted on the fixed seed below.
     TestRunner::new(config)
         .run(&case(), |case| {
-            run_case(case, &counts, Defect::None);
+            run_case(case, &counts);
             Ok(())
         })
         .unwrap();
@@ -1821,9 +1772,9 @@ fn expected_shapes() -> Vec<String> {
 
 /// The strategy generates each shape (every kind of write, every path shape, the step kinds of bursts, rows
 /// touched twice, crowds at the cap, memberships with links, cuts, reconnects and restarts, floods). A fixed
-/// seed, and counts of what the strategy GENERATED only: a count of an observed outcome (frames, caps, cuts that
-/// fell inside a commit, errors) depends on the timing of threads and is printed, not asserted. Each such outcome
-/// is proved by a deterministic example (the list is in the task report and in `tests/expand.rs`).
+/// seed, and counts of what the strategy GENERATED only: a count of an observed outcome (frames, prefetches,
+/// cuts that fell inside a commit, errors) depends on the timing of threads and is printed, not asserted. Each
+/// such outcome is proved by a deterministic example in `tests/expand.rs`.
 #[test]
 fn the_strategy_generates_every_shape_of_the_expand_property_on_a_fixed_seed() {
     let started = std::time::Instant::now();
@@ -1835,7 +1786,7 @@ fn the_strategy_generates_every_shape_of_the_expand_property_on_a_fixed_seed() {
     runner
         .run(&case(), |case| {
             plan.lock().unwrap().case(&case);
-            run_case(case, &counts, Defect::None);
+            run_case(case, &counts);
             Ok(())
         })
         .unwrap();
@@ -1843,17 +1794,12 @@ fn the_strategy_generates_every_shape_of_the_expand_property_on_a_fixed_seed() {
     let observed = [
         ("commits", count(&counts.commits)),
         ("frames", count(&counts.frames)),
-        ("node inserts", count(&counts.node_inserts)),
-        ("node updates", count(&counts.node_updates)),
-        ("node deletes", count(&counts.node_deletes)),
-        ("cap true", count(&counts.caps_true)),
-        ("cap false", count(&counts.caps_false)),
+        ("change frames with expanded", count(&counts.prefetched)),
         ("reconnect snapshots", count(&counts.reconnect_snapshots)),
         ("snapshot checks (P4)", count(&counts.snapshot_checks)),
         ("settle checks (P1)", count(&counts.settled_checks)),
-        ("settle checks with a capped parent", count(&counts.capped_checks)),
+        ("settle checks of a root past the snapshot limit", count(&counts.large_roots)),
         ("cuts inside a commit", count(&counts.cuts_in_a_commit)),
-        ("cuts after a node frame", count(&counts.cuts_after_a_node_frame)),
         ("too_many_rows ends", count(&counts.too_many_rows)),
         ("restarts", count(&counts.restarts)),
     ];
@@ -1864,59 +1810,7 @@ fn the_strategy_generates_every_shape_of_the_expand_property_on_a_fixed_seed() {
     }
 }
 
-/// The property finds a defect of the model client: one that drops every `cap` frame keeps a capped set that
-/// differs from a fresh query. A fixed seed, so the result does not change between runs. The failure must be
-/// the property's own (P1): any other panic is not this defect.
-#[test]
-fn the_property_detects_a_client_that_ignores_cap_frames() {
-    let config = Config { cases: CASES, failure_persistence: None, max_shrink_iters: 0, ..Config::default() };
-    let mut runner =
-        TestRunner::new_with_rng(config, proptest::test_runner::TestRng::deterministic_rng(proptest::test_runner::RngAlgorithm::ChaCha));
-    let counts = Counts::default();
-    // The failures that this test expects print nothing; a panic on another thread prints as before.
-    let quiet = std::thread::current().name().map(str::to_string);
-    let previous = std::sync::Arc::new(std::panic::take_hook());
-    let fallback = previous.clone();
-    std::panic::set_hook(Box::new(move |info| {
-        if std::thread::current().name().map(str::to_string) != quiet {
-            fallback(info);
-        }
-    }));
-    let outcome = runner.run(&case(), |case| {
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_case(case, &counts, Defect::IgnoreCaps))) {
-            Ok(()) => Ok(()),
-            Err(payload) => {
-                let message = payload
-                    .downcast_ref::<String>()
-                    .cloned()
-                    .or_else(|| payload.downcast_ref::<&str>().map(|text| (*text).to_string()))
-                    .unwrap_or_default();
-                Err(TestCaseError::fail(message))
-            }
-        }
-    });
-    // Gives the earlier hook back for the tests that run after this one.
-    drop(std::panic::take_hook());
-    std::panic::set_hook(Box::new(move |info| previous(info)));
-    let Err(TestError::Fail(reason, _)) = outcome else { panic!("a client that ignores cap frames went unnoticed: {outcome:?}") };
-    let reason = reason.to_string();
-    assert!(reason.contains(DIFFERS), "another failure: {reason}");
-}
-
 // ---- Deterministic examples of what the counts of the property cannot prove ----
-
-async fn next_until_commit(client: &mut Client, model: &mut ExpandModel, seq: u64) -> Vec<Value> {
-    let mut frames = Vec::new();
-    loop {
-        let frame = client.next().await;
-        model.apply("s", &frame);
-        let done = frame["t"] == "commit" && frame["seq"] == seq;
-        frames.push(frame);
-        if done {
-            return frames;
-        }
-    }
-}
 
 fn note_row(id: &str, author: &str) -> Value {
     json!({"op": "insert", "collection": NOTES, "row": {"id": test_id(id), "title": "a", "owner": test_id("alice"), "private": false, "author": test_id(author)}})
@@ -1926,38 +1820,9 @@ fn author_row(id: &str, name: &str) -> Value {
     json!({"op": "insert", "collection": AUTHORS, "row": {"id": test_id(id), "name": name, "user": test_id("alice"), "private": false}})
 }
 
-/// A1: node queries that read ahead of their commit. The feed permits are held, so the connection handles
-/// C1 only after C3 is made: C1 adds the link of n1 to X (an id query for X, which reads X's state after C3),
-/// C2 changes X's name, C3 removes the link again. Once the stream is settled, the client equals a fresh query.
-#[tokio::test]
-async fn node_queries_that_read_a_later_state_than_their_commit_settle_to_a_fresh_query() {
-    let server = start_with_back_relation_rows(SCHEMA, no_hooks(), CAP).await;
-    let alice = User { id: test_id("alice").into(), role: "member".into() };
-    server.write_as(&alice, json!([author_row("a0", "A"), author_row("ax", "X"), note_row("n1", "a0"), note_row("n2", "a0")])).unwrap();
-    let mut client = Client::connect(server.port, &test_id("alice")).await;
-    client.send(json!({"t": "sub", "id": "s", "collection": NOTES, "where": null, "expand": ["author", "comments_via_note"]})).await;
-    let mut model = ExpandModel::default();
-    let snapshot = client.next().await;
-    model.apply("s", &snapshot);
-    let fresh = |server: &TestServer| {
-        ExpandModel::fresh(&server.database, &alice, NOTES, &Value::Null, None, &["author", "comments_via_note"], CAP)
-    };
-    assert_eq!(model, fresh(&server));
-    let before = server.hub.feed_counts().expand_queries;
-    let permits = server.hub.hold_feed_permits().await;
-    let update = |id: &str, set: Value| json!([{"op": "update", "collection": NOTES, "id": test_id(id), "set": set}]);
-    server.write_as(&alice, update("n1", json!({"author": test_id("ax")}))).unwrap();
-    server.write_as(&alice, json!([{"op": "update", "collection": AUTHORS, "id": test_id("ax"), "set": {"name": "X2"}}])).unwrap();
-    let last = server.write_as(&alice, update("n1", json!({"author": test_id("a0")}))).unwrap();
-    drop(permits);
-    next_until_commit(&mut client, &mut model, last).await;
-    assert_eq!(model, fresh(&server));
-    assert!(server.hub.feed_counts().expand_queries > before, "C1's id query ran");
-}
-
-/// A5 with P4: a cut at every frame of one commit that changes a node and the root (between the node frames
-/// and the root's frames, and before the `commit` frame), then a reconnect: the snapshot alone gives what a
-/// fresh query gives, whatever the old socket held.
+/// A5 with P4: a cut at every frame of one commit that changes the root (after its `change` frame, before the
+/// `commit` frame), then a reconnect: the snapshot alone gives what a fresh query gives, whatever the old
+/// socket held.
 #[tokio::test]
 async fn a_cut_at_any_frame_of_a_commit_then_a_reconnect_snapshot_equals_a_fresh_query() {
     let server = start_with_back_relation_rows(SCHEMA, no_hooks(), CAP).await;
@@ -1973,8 +1838,8 @@ async fn a_cut_at_any_frame_of_a_commit_then_a_reconnect_snapshot_equals_a_fresh
         let mut model = ExpandModel::default();
         model.apply("s", &client.next().await);
         assert_eq!(model, fresh(&server), "round {round}: the reconnect snapshot");
-        // One commit: n1 moves to the other author (node insert and delete), a comment comes (node insert), and
-        // the root's update comes last.
+        // One commit: n1 moves to the other author (an update with the author's node), and a comment of n1 comes
+        // (no frame: the server keeps no node).
         let author = if round % 2 == 0 { "a1" } else { "a0" };
         let comment = json!({"op": "insert", "collection": COMMENTS, "row": {"id": test_id(&format!("c{round}")), "note": test_id("n1"), "owner": test_id("alice"), "private": false}});
         let seq = server
@@ -1986,6 +1851,7 @@ async fn a_cut_at_any_frame_of_a_commit_then_a_reconnect_snapshot_equals_a_fresh
         let mut frames = Vec::new();
         for _ in 0..=round {
             let frame = client.next().await;
+            model.apply("s", &frame);
             let done = frame["t"] == "commit" && frame["seq"] == seq;
             frames.push(frame);
             if done {
@@ -1993,17 +1859,16 @@ async fn a_cut_at_any_frame_of_a_commit_then_a_reconnect_snapshot_equals_a_fresh
             }
         }
         if frames.last().is_some_and(|frame| frame["t"] == "commit") {
-            // Every cut point of this commit was tried.
-            assert!(
-                frames.iter().any(|frame| frame["path"].is_string())
-                    && frames.iter().any(|frame| frame["t"] == "change" && frame["path"].is_null())
-            );
+            // Every cut point of this commit was tried; the root follows it.
+            assert_eq!(frames.len(), 2, "{frames:?}");
+            assert_eq!(frames[0]["expanded"][0]["path"], "author", "{frames:?}");
+            assert_eq!(model.root, fresh(&server).root);
             break;
         }
         cuts += 1;
         drop(client);
     }
-    assert!(cuts >= 3, "cuts after a node frame, between node and root frames, and before the commit frame");
+    assert!(cuts >= 1, "a cut after the change frame, before the commit frame");
     let mut client = Client::connect(server.port, &test_id("alice")).await;
     client.send(sub).await;
     let mut model = ExpandModel::default();

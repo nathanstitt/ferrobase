@@ -147,6 +147,11 @@ fn failure(code: &str, message: &str, sub: &str) -> Value {
     json!({"t": "error", "code": code, "message": message, "id": sub})
 }
 
+/// The error that answers the `keys` frame `n` of `sub`.
+fn keys_failure(code: &str, message: &str, sub: &str, n: u64) -> Value {
+    json!({"t": "error", "code": code, "message": message, "id": sub, "n": n})
+}
+
 /// Waits (for an event, with a generous limit) until `done` is true.
 async fn until(what: &str, mut done: impl FnMut() -> bool) {
     tokio::time::timeout(Duration::from_secs(20), async {
@@ -480,34 +485,25 @@ async fn keys_a_sub_with_keys_and_an_add_with_since_get_a_delta_when_the_conditi
 
 /// An `add` whose `since` is above the last commit that the connection has handled gets the full answer: a
 /// commit still to be handled can have moved a row into the new value at or below `since`, and a delta from
-/// `since` does not hold that row. Here i1 moves from t1 (live) into t2 at commit c, the `add` of t2 comes
-/// with `since` c before the connection has handled c, and the `keyed` holds i1. An `add` with a `since` at
-/// or below the last handled commit still gets a delta.
+/// `since` does not hold that row. Here the `add` of t2 with `since` S + 1 (the next commit) is taken while
+/// the connection has handled S, and its query waits for a permit; then i1 moves from t1 (live) into t2 at
+/// S + 1. The order is fixed by the code, not by timing: `keys` decides its answer when it takes the frame
+/// (the pending query slot then holds it, and `ping` proves that it was taken), and the commit S + 1 comes
+/// after it, so the connection handles it after the `keyed`. The `keyed` holds i1, and no delete of i1
+/// follows. An `add` with a `since` at or below the last handled commit still gets a delta.
 #[tokio::test]
 async fn keys_an_add_with_a_since_above_the_last_handled_commit_gets_the_full_answer() {
     let server = serve().await;
-    fixture(&server);
-    let seq = write(
-        &server,
-        json!([
-            {"op": "insert", "collection": "notes/members", "row": {"id": id("m1"), "team": id("t1"), "user": id("alice")}},
-            {"op": "insert", "collection": TASKS, "row": {"id": id("a1"), "team": id("t1"), "title": "a1"}}
-        ]),
-    );
+    let seq = fixture(&server);
     let mut client = Client::connect(server.port, &id("alice")).await;
     client.send(keys_sub("k", ITEMS, "team", &["t1"])).await;
     assert_eq!(client.next().await, snapshot("k", rows(&server, ITEMS, &["i1"]), seq));
-    // A queried subscription: the connection handles a commit of a task only with a feed permit.
-    client.send(json!({"t": "sub", "id": "q", "collection": TASKS, "where": null})).await;
-    assert_eq!(client.next().await, snapshot("q", rows(&server, TASKS, &["a1"]), seq));
-    let permits = server.hub.hold_feed_permits().await;
-    let blocked = write(&server, json!([set(TASKS, "a1", json!({"title": "one"}))]));
+    let permits = server.hub.hold_sub_permits().await;
+    client.send(json!({"t": "keys", "sub": "k", "n": 1, "add": ids(&["t2"]), "since": seq + 1})).await;
+    nothing_before_pong(&mut client).await;
     let moved = write(&server, json!([set(ITEMS, "i1", json!({"team": id("t2")}))]));
-    // The frame is in the socket before the connection is free again; the loop reads the socket before the commits.
-    client.send(json!({"t": "keys", "sub": "k", "n": 1, "add": ids(&["t2"]), "since": moved})).await;
+    assert_eq!(moved, seq + 1);
     drop(permits);
-    assert_eq!(client.next().await, change("q", blocked, "update", row(&server, TASKS, "a1")));
-    assert_eq!(client.next().await, commit(blocked));
     assert_eq!(client.next().await, keyed("k", 1, moved, &["t2"], rows(&server, ITEMS, &["i1", "i3"])));
     assert_eq!(client.next().await, commit(moved), "no delete of i1");
     client.send(json!({"t": "keys", "sub": "k", "n": 2, "add": ids(&["t3"]), "since": moved})).await;
@@ -654,7 +650,11 @@ async fn keys_a_refused_sub_with_keys_gets_its_error_with_its_id() {
         ),
         (with(json!({"keys": keys, "limit": 3})), "invalid_message", "a sub with keys has no orderBy, limit or until"),
         (with(json!({"keys": keys, "until": {"value": "a"}})), "invalid_message", "a sub with keys has no orderBy, limit or until"),
-        (with(json!({"keys": keys, "expand": ["team"]})), "invalid_message", "a sub with keys has no expand"),
+        (
+            with(json!({"keys": keys, "expand": ["nope"]})),
+            "invalid_expand",
+            "invalid expand: the segment \"nope\" of the path \"nope\" names no relation (a back-relation is \"<collection>_via_<field>\", split at the last \"_via_\")",
+        ),
         (with(json!({"keys": {"field": "team", "values": []}})), "invalid_keys", "a sub with keys needs at least one value"),
         (
             with(json!({"keys": {"field": "team", "values": [id("t1"), "not-a-ulid"]}})),
@@ -697,27 +697,29 @@ async fn keys_a_refused_keys_gets_its_error_with_the_subscription_id_and_the_set
     client.send(json!({"t": "keys", "sub": "k", "n": 4, "add": []})).await;
     assert_eq!(client.next().await, keyed("k", 4, seq, &[], json!([])));
     let cases = [
-        (json!({"t": "keys", "sub": "x", "n": 9, "add": []}), "invalid_message", "no key subscription \"x\"", "x"),
-        (json!({"t": "keys", "sub": "w", "n": 9, "add": []}), "invalid_message", "no key subscription \"w\"", "w"),
-        (json!({"t": "keys", "sub": "k", "n": 4, "add": ids(&["t2"])}), "invalid_message", "n must be larger than 4", "k"),
-        (json!({"t": "keys", "sub": "k", "n": 9}), "invalid_message", "keys needs add or remove", "k"),
-        (json!({"t": "keys", "sub": "k", "n": 10, "remove": ids(&["t1"]), "since": seq}), "invalid_message", "since needs add", "k"),
+        (json!({"t": "keys", "sub": "x", "n": 9, "add": []}), "invalid_message", "no key subscription \"x\"", "x", 9),
+        (json!({"t": "keys", "sub": "w", "n": 9, "add": []}), "invalid_message", "no key subscription \"w\"", "w", 9),
+        (json!({"t": "keys", "sub": "k", "n": 4, "add": ids(&["t2"])}), "invalid_message", "n must be larger than 4", "k", 4),
+        (json!({"t": "keys", "sub": "k", "n": 9}), "invalid_message", "keys needs add or remove", "k", 9),
+        (json!({"t": "keys", "sub": "k", "n": 10, "remove": ids(&["t1"]), "since": seq}), "invalid_message", "since needs add", "k", 10),
         (
             json!({"t": "keys", "sub": "k", "n": 11, "remove": ids(&["t1"]), "add": [id("t2"), "bad"]}),
             "invalid_keys",
             "each value of the key field \"team\" must be a ULID",
             "k",
+            11,
         ),
         (
             json!({"t": "keys", "sub": "k", "n": 12, "remove": ["bad"]}),
             "invalid_keys",
             "each value of the key field \"team\" must be a ULID",
             "k",
+            12,
         ),
     ];
-    for (frame, code, message, sub) in cases {
+    for (frame, code, message, sub, n) in cases {
         client.send(frame.clone()).await;
-        assert_eq!(client.next().await, failure(code, message, sub), "{frame}");
+        assert_eq!(client.next().await, keys_failure(code, message, sub, n), "{frame}");
     }
     // The set is still {t1}: the refused frames removed nothing and added nothing.
     let seq = write(&server, json!([set(ITEMS, "i1", json!({"title": "one"})), set(ITEMS, "i3", json!({"title": "three"}))]));
@@ -731,23 +733,31 @@ async fn keys_a_refused_keys_gets_its_error_with_the_subscription_id_and_the_set
 /// subscription's id; a `keys` whose `sub` is longer than the id limit gets no id.
 #[tokio::test]
 async fn keys_the_frame_level_refusals_of_a_keys_frame_carry_its_sub() {
-    let server = serve_with(Limits { rate_per_second: 0, rate_burst: 4, ..Limits::default() }).await;
+    let server = serve_with(Limits { rate_per_second: 0, rate_burst: 5, ..Limits::default() }).await;
     let mut early = Client::connect_raw(server.port).await;
     early.send(json!({"t": "keys", "sub": "k", "n": 1, "add": []})).await;
-    assert_eq!(early.next().await, failure("not_ready", "send hello first", "k"));
+    assert_eq!(early.next().await, keys_failure("not_ready", "send hello first", "k", 1));
     let mut client = Client::connect(server.port, &id("alice")).await;
     let text = r#"{"t":"keys","sub":"k","n":1,"add":[1]}"#;
     let message = serde_json::from_str::<ClientMessage>(text).unwrap_err().to_string();
     client.send_text(text.to_string()).await;
-    assert_eq!(client.next().await, failure("invalid_message", &message, "k"));
+    assert_eq!(client.next().await, keys_failure("invalid_message", &message, "k", 1));
     let text = r#"{"sub":"k","n":1,"add":[1],"t":"keys"}"#;
     let message = serde_json::from_str::<ClientMessage>(text).unwrap_err().to_string();
     client.send_text(text.to_string()).await;
-    assert_eq!(client.next().await, failure("invalid_message", &message, "k"), "the sub before the t");
+    assert_eq!(client.next().await, keys_failure("invalid_message", &message, "k", 1), "the sub and the n before the t");
+    // An `n` that is not a number of the frame's type is not echoed.
+    let text = r#"{"t":"keys","sub":"k","n":-1,"add":[]}"#;
+    let message = serde_json::from_str::<ClientMessage>(text).unwrap_err().to_string();
+    client.send_text(text.to_string()).await;
+    assert_eq!(client.next().await, failure("invalid_message", &message, "k"));
     client.send(json!({"t": "keys", "sub": "s".repeat(129), "n": 1, "add": []})).await;
-    assert_eq!(client.next().await, json!({"t": "error", "code": "invalid_message", "message": "an id has at most 128 bytes"}));
+    assert_eq!(client.next().await, json!({"t": "error", "code": "invalid_message", "message": "an id has at most 128 bytes", "n": 1}));
     client.send(json!({"t": "keys", "sub": "k", "n": 1, "add": []})).await;
-    assert_eq!(client.next().await, failure("rate_limited", "the connection sent more messages than its rate allows; send fewer", "k"));
+    assert_eq!(
+        client.next().await,
+        keys_failure("rate_limited", "the connection sent more messages than its rate allows; send fewer", "k", 1)
+    );
 }
 
 /// A `keys` whose query fails with a storage error gets `storage` with the subscription's id; the connection
@@ -767,7 +777,7 @@ async fn keys_a_storage_error_of_an_add_is_storage_with_the_subscription_id_and_
         .unwrap();
     let message = server.rows_of(&alice(), ITEMS, &json!({"team": {"_eq": id("t2")}})).unwrap_err().to_string();
     client.send(json!({"t": "keys", "sub": "k", "n": 1, "add": ids(&["t2"])})).await;
-    assert_eq!(client.next().await, failure("storage", &message, "k"));
+    assert_eq!(client.next().await, keys_failure("storage", &message, "k", 1));
     let seq = write(&server, json!([set(ITEMS, "i1", json!({"title": "one"})), set(ITEMS, "i4", json!({"title": "four"}))]));
     assert_eq!(client.next().await, change("k", seq, "update", row(&server, ITEMS, "i1")));
     assert_eq!(client.next().await, commit(seq));
@@ -788,7 +798,7 @@ async fn keys_the_limits_of_a_set_count_each_value_once_and_a_refused_add_change
     client.send(sub("k", vec![value(1), value(2), value(1), value(3)])).await;
     assert_eq!(client.next().await, snapshot("k", json!([]), 0));
     client.send(json!({"t": "keys", "sub": "k", "n": 1, "add": [value(4), value(1)]})).await;
-    assert_eq!(client.next().await, failure("invalid_keys", "a key subscription holds at most 3 values", "k"));
+    assert_eq!(client.next().await, keys_failure("invalid_keys", "a key subscription holds at most 3 values", "k", 1));
     // The limit counts the set after the remove.
     client.send(json!({"t": "keys", "sub": "k", "n": 2, "remove": [value(3)], "add": [value(4), value(4)]})).await;
     assert_eq!(client.next().await, json!({"t": "keyed", "sub": "k", "n": 2, "seq": 0, "values": [value(4)], "rows": [], "full": true}));
@@ -800,7 +810,7 @@ async fn keys_the_limits_of_a_set_count_each_value_once_and_a_refused_add_change
     client.send(sub("k", vec![value(1), value(2), value(2)])).await;
     assert_eq!(client.next().await, snapshot("k", json!([]), 0));
     client.send(json!({"t": "keys", "sub": "k", "n": 1, "add": [value(3)]})).await;
-    assert_eq!(client.next().await, failure("invalid_keys", "a key subscription holds at most 60 bytes of values", "k"));
+    assert_eq!(client.next().await, keys_failure("invalid_keys", "a key subscription holds at most 60 bytes of values", "k", 1));
 }
 
 #[test]
@@ -825,7 +835,7 @@ async fn keys_an_answer_above_the_snapshot_rows_is_too_many_rows_and_the_set_sta
     client.send(keys_sub("k", ITEMS, "team", &["t1"])).await;
     assert_eq!(client.next().await, snapshot("k", rows(&server, ITEMS, &["i1"]), seq + 1));
     client.send(json!({"t": "keys", "sub": "k", "n": 1, "add": ids(&["t3", "t2"])})).await;
-    assert_eq!(client.next().await, failure("too_many_rows", &message, "k"));
+    assert_eq!(client.next().await, keys_failure("too_many_rows", &message, "k", 1));
     let seq = write(
         &server,
         json!([
@@ -862,14 +872,33 @@ async fn keys_the_rows_of_a_keyed_count_against_the_connection_rows() {
     // 99 999 rows are held: an add of 2 rows does not fit, an add of 1 row does.
     let message = "the subscriptions of a connection hold at most 100000 snapshot rows; send unsub for one first";
     client.send(json!({"t": "keys", "sub": "k", "n": 1, "add": ids(&["t3"])})).await;
-    assert_eq!(client.next().await, failure("too_many_rows", message, "k"));
+    assert_eq!(client.next().await, keys_failure("too_many_rows", message, "k", 1));
     client.send(json!({"t": "keys", "sub": "k", "n": 2, "add": ids(&["t4"])})).await;
     assert_eq!(client.next().await, keyed("k", 2, seq, &["t4"], rows(&server, ITEMS, &["t4x00000"])));
     // The connection holds the limit: an add is refused before its query; the set stays.
     client.send(json!({"t": "keys", "sub": "k", "n": 3, "add": ids(&["t5"])})).await;
-    assert_eq!(client.next().await, failure("too_many_rows", message, "k"));
-    let seq = write(&server, json!([set(ITEMS, "t3x00000", json!({"title": "x"})), set(ITEMS, "t4x00000", json!({"title": "y"}))]));
-    assert_eq!(client.next().await, change("k", seq, "update", row(&server, ITEMS, "t4x00000")));
+    assert_eq!(client.next().await, keys_failure("too_many_rows", message, "k", 3));
+    // A valid frame applies its remove first, and the row limit counts the rows after it (spec section 9.4):
+    // the remove of t4 frees 1 row, so the add of t5 (no row) is answered.
+    client.send(json!({"t": "keys", "sub": "k", "n": 4, "remove": ids(&["t4"]), "add": ids(&["t5"])})).await;
+    assert_eq!(client.next().await, keyed("k", 4, seq, &["t5"], json!([])));
+    // 99 999 rows: the add of t3 (2 rows) is refused after its query; its remove of t5 stays applied.
+    client.send(json!({"t": "keys", "sub": "k", "n": 5, "remove": ids(&["t5"]), "add": ids(&["t3"])})).await;
+    assert_eq!(client.next().await, keys_failure("too_many_rows", message, "k", 5));
+    client.send(json!({"t": "keys", "sub": "k", "n": 6, "add": ids(&["t4", "t5"])})).await;
+    assert_eq!(client.next().await, keyed("k", 6, seq, &["t4", "t5"], rows(&server, ITEMS, &["t4x00000"])));
+    // 100 000 rows: the add is refused before its query; its remove of t5 stays applied as well.
+    client.send(json!({"t": "keys", "sub": "k", "n": 7, "remove": ids(&["t5"]), "add": ids(&["t3"])})).await;
+    assert_eq!(client.next().await, keys_failure("too_many_rows", message, "k", 7));
+    let seq = write(
+        &server,
+        json!([
+            set(ITEMS, "t3x00000", json!({"title": "x"})),
+            set(ITEMS, "t4x00000", json!({"title": "y"})),
+            item("t5x00000", "t5", "alice", false)
+        ]),
+    );
+    assert_eq!(client.next().await, change("k", seq, "update", row(&server, ITEMS, "t4x00000")), "t3 joined nothing, t5 left");
     assert_eq!(client.next().await, commit(seq));
 }
 
@@ -925,7 +954,7 @@ async fn keys_a_dependent_key_subscription_above_its_rows_is_too_many_rows_and_t
     client.send(keys_sub("k", TASKS, "team", &["t1"])).await;
     assert_eq!(client.next().await, snapshot("k", rows(&server, TASKS, &["a1"]), seq));
     client.send(json!({"t": "keys", "sub": "k", "n": 1, "add": ids(&["t2"])})).await;
-    assert_eq!(client.next().await, failure("too_many_rows", &message, "k"));
+    assert_eq!(client.next().await, keys_failure("too_many_rows", &message, "k", 1));
     client.send(json!({"t": "keys", "sub": "k", "n": 2, "add": ids(&["t3"])})).await;
     assert_eq!(client.next().await, keyed("k", 2, seq, &["t3"], rows(&server, TASKS, &["a4"])));
     let seq = write(&server, json!([set(TASKS, "a1", json!({"title": "one"})), set(TASKS, "a2", json!({"title": "two"}))]));

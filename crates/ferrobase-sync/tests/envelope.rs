@@ -109,14 +109,17 @@ fn ready_and_the_refusal_serialize_to_the_json_of_the_spec() {
         code: "unsupported_protocol".into(),
         message: "this server speaks protocol 4 to 4; the client sent protocol 2".into(),
         id: None,
+        n: None,
         supported: Some(Supported { min: 4, max: 4 }),
     };
     assert_eq!(
         serde_json::to_string(&refusal).unwrap(),
         r#"{"t":"error","code":"unsupported_protocol","message":"this server speaks protocol 4 to 4; the client sent protocol 2","supported":{"min":4,"max":4}}"#
     );
-    let plain = ServerMessage::Error { code: "not_ready".into(), message: "m".into(), id: Some("s1".into()), supported: None };
+    let plain = ServerMessage::Error { code: "not_ready".into(), message: "m".into(), id: Some("s1".into()), n: None, supported: None };
     assert_eq!(serde_json::to_string(&plain).unwrap(), r#"{"t":"error","code":"not_ready","message":"m","id":"s1"}"#);
+    let keys = ServerMessage::Error { code: "invalid_keys".into(), message: "m".into(), id: Some("k".into()), n: Some(3), supported: None };
+    assert_eq!(serde_json::to_string(&keys).unwrap(), r#"{"t":"error","code":"invalid_keys","message":"m","id":"k","n":3}"#);
 }
 
 #[tokio::test]

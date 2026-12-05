@@ -11,10 +11,10 @@
 //! what it sent before. The query can read a state after the commit that it handles; the subscription's
 //! `synced_seq` then skips the commits that the query has read already (see `Subscription::synced_seq`).
 //!
-//! A subscription with `expand` also follows each commit for its nodes, in the same step: after the
-//! subscription's own frames are known, `Expansion::follow` (module `expand`) decides the node changes in
-//! memory where it can and queries where it must, with the permits of the feed queries; the node frames go
-//! out before the subscription's own frames.
+//! A subscription with `expand` keeps no related rows (spec 2b, section 10): its answers (`snapshot`,
+//! `delta`, `keyed`) read them with their rows, and after a commit its `insert` frames, and its `update`
+//! frames that changed a forward link field, get them from one read (`Connection::prefetch`). That read
+//! takes a free permit of the feed queries or none: with no free permit the frames go out without them.
 //!
 //! A key subscription (a `sub` with `keys`) is a subscription whose filter is "the key field is one of the
 //! values of its set" (module `keys`). It follows each commit as any subscription does, with one lookup in its
@@ -44,7 +44,7 @@ use axum::{
     routing::get,
 };
 use ferrobase_data::{
-    AggregateQuery, AggregateSnapshot, CollectionName, Commit, Database, Delta, ExpandPlan, Expr, Extent, Json, KeyField,
+    AggregateQuery, AggregateSnapshot, CollectionName, Commit, Database, Delta, ExpandLimits, ExpandPlan, Expr, Extent, Json, KeyField,
     MAX_SNAPSHOT_ROWS, NodeRows, Op, OrderTerm, QueryError, Resume, Row, RowId, Snapshot, User, UserId, Value, Window, WindowEnd, WriteKey,
     effective_filter, is_ulid, read_condition,
 };
@@ -69,7 +69,7 @@ use tracing::{Instrument, Span, field::Empty};
 
 use crate::{
     aggregates::{LiveAggregate, Rerun, rerun_result},
-    expand::{ExpandQuery, Expansion},
+    expand::{changed_links, expanded, split},
     keys::{FIELD_NAME_MESSAGE, KeySet, Refused, SetLimits, field_name_ok, parse_values},
     limits::{AllowedOrigin, HubConfig, Limits, TokenBucket},
     matching::{change_id, changed_ids, diff, event_for, event_with, fingerprint, id_of},
@@ -322,10 +322,8 @@ pub(crate) struct Counters {
     partly_ahead_reads: AtomicU64,
     /// The highest commit number that `on_commit` has seen.
     latest_commit: AtomicU64,
-    /// The queries of live expansions that ran (`FeedCounts::expand_queries`).
-    pub(crate) expand_queries: AtomicU64,
-    /// The count queries of live expansions (`FeedCounts::expand_count_queries`).
-    pub(crate) expand_count_queries: AtomicU64,
+    /// The reads of the prefetch of `change` frames (`FeedCounts::prefetch_queries`).
+    prefetch_queries: AtomicU64,
     sub_waiting: AtomicUsize,
     sub_running: AtomicUsize,
     sub_peak: AtomicUsize,
@@ -401,12 +399,10 @@ pub struct FeedCounts {
     /// Of `ahead_reads`, those whose state was not the newest either: a later commit had reached the
     /// hub when the query ended. Such a query read some, not all, of the commits after its own.
     pub partly_ahead_reads: u64,
-    /// The queries that live expansions ran after commits (spec section 6.5): id queries of a node's
-    /// collection and children queries of a back node. A commit that a live expansion decides in memory runs none.
-    pub expand_queries: u64,
-    /// Of `expand_queries`, the count queries of a back node: whether a readable child after the last member of a
-    /// capped parent is left, after a delete beyond the parent's window.
-    pub expand_count_queries: u64,
+    /// The reads of related rows for the `change` frames of a commit (spec section 10.3): one
+    /// `Database::expand_rows` for each subscription and set of nodes that a commit gave an `expanded` to. A
+    /// delete, and an update that changed no forward link field, read none.
+    pub prefetch_queries: u64,
 }
 
 impl Hub {
@@ -584,8 +580,7 @@ impl Hub {
             skipped_commits: self.counters.skipped_commits.load(Ordering::Relaxed),
             ahead_reads: self.counters.ahead_reads.load(Ordering::Relaxed),
             partly_ahead_reads: self.counters.partly_ahead_reads.load(Ordering::Relaxed),
-            expand_queries: self.counters.expand_queries.load(Ordering::Relaxed),
-            expand_count_queries: self.counters.expand_count_queries.load(Ordering::Relaxed),
+            prefetch_queries: self.counters.prefetch_queries.load(Ordering::Relaxed),
         }
     }
 
@@ -792,7 +787,7 @@ struct Subscription {
     /// path passes it to `Database::query_window` and `query_window_ids`, apart from the client's filter.
     window: Option<Window>,
     /// The rows of the snapshot (or of the delta), counted against `MAX_CONNECTION_ROWS` while the subscription
-    /// lives: for a `sub` with `expand`, the root rows and the rows of every node.
+    /// lives. The rows of an `expanded` do not count: the server keeps nothing of them.
     rows: usize,
     tracking: Tracking,
     /// The client's rows for this subscription include every commit up to this sequence number, so a
@@ -801,10 +796,9 @@ struct Subscription {
     /// handled); after an id query it moves to the commit being handled only, because that query read
     /// the later state for the changed ids alone (see `follow`).
     synced_seq: u64,
-    /// The expansion of a `sub` with `expand`: its plan and the members of its root and nodes. After each
-    /// commit that the subscription does not skip, the root follows it as any subscription does, then
-    /// `Expansion::follow` follows it for every node. While it lives, `rows` is the expansion's member count.
-    expansion: Option<Expansion>,
+    /// The plan of a `sub` with `expand`, when `Limits::prefetch` is on: the `change` frames of a commit
+    /// get their `expanded` from it (`Connection::prefetch`), and so does each `keyed`.
+    plan: Option<ExpandPlan>,
     /// The set of a key subscription (whose `filter` and `window` are none).
     keys: Option<KeySet>,
 }
@@ -850,9 +844,10 @@ impl Order {
 /// The answer to a `sub`, before its frame.
 enum Answer {
     /// The rows at `seq`; the window that the snapshot fixed, for an ordered `sub`; the rows of each node of
-    /// the plan, for a `sub` with `expand`.
-    Snapshot { rows: Vec<Row>, seq: u64, window: Option<Window>, nodes: Option<Vec<NodeRows>> },
-    /// What changed after `since`; the window that the `sub` gave, for an ordered `sub`.
+    /// the plan that is not left out, for a `sub` with a plan (else empty).
+    Snapshot { rows: Vec<Row>, seq: u64, window: Option<Window>, nodes: Vec<NodeRows> },
+    /// What changed after `since` (with the nodes of its rows, for a `sub` with a plan); the window that the
+    /// `sub` gave, for an ordered `sub`.
     Delta { since: u64, delta: Delta, window: Option<Window> },
 }
 
@@ -876,36 +871,40 @@ struct SubQuery {
     /// The client's number, for the log.
     since: Option<u64>,
     /// The number to give a delta from: the client's, on a resumed connection, for a collection that is not
-    /// dependent and a `sub` with no `expand`.
+    /// dependent.
     resume_from: Option<u64>,
     dependent: bool,
-    /// The plan of a `sub` with `expand`: the query reads the root and every node in one read transaction.
-    plan: Option<ExpandPlan>,
-    /// The most children of one parent in a back node (`Limits::back_relation_rows`).
-    cap: usize,
+    /// The plan of a `sub` with `expand` (when `Limits::prefetch` is on), and the bounds of its read: the
+    /// query reads the rows and every node in one read transaction.
+    plan: Option<(ExpandPlan, ExpandLimits)>,
     /// The key field and the values of a `sub` with `keys`: the query reads the rows of the values.
     keys: Option<(KeyField, Vec<RowId>)>,
 }
 
 /// The query of a `sub`, on a blocking thread: a delta from `resume_from` when the server can give one,
-/// else a snapshot (an ordered window for an ordered `sub`; the root and every node of the plan for a `sub`
-/// with `expand`).
+/// else a snapshot (an ordered window for an ordered `sub`). With a plan, either one reads the nodes of its
+/// rows in the same read transaction.
 fn answer_sub(database: &Database, user: &User, query: SubQuery) -> Result<Answer, QueryError> {
-    let SubQuery { collection, filter, ordered, since, resume_from, dependent, plan, cap, keys } = query;
+    let SubQuery { collection, filter, ordered, since, resume_from, dependent, plan, keys } = query;
     let (collection, filter) = (&collection, filter.as_ref());
     if let Some((key, values)) = keys {
         let no_delta = if dependent { "dependent" } else { "not_resumed" };
-        return Ok(match answer_keys(database, user, KeysQuery { key, values, since, resume_from, no_delta })? {
-            KeysAnswer::Full(snapshot) => Answer::Snapshot { rows: snapshot.rows, seq: snapshot.seq, window: None, nodes: None },
+        return Ok(match answer_keys(database, user, KeysQuery { key, values, since, resume_from, no_delta, plan })? {
+            KeysAnswer::Full { rows, seq, nodes } => Answer::Snapshot { rows, seq, window: None, nodes },
             KeysAnswer::Delta { since, delta } => Answer::Delta { since, delta, window: None },
         });
     }
     if let Some(since) = resume_from {
         match known_window(ordered.as_ref()) {
             Some(window) => {
-                let resume = match &window {
-                    None => database.query_delta(user, collection, filter, since)?,
-                    Some(window) => database.query_window_delta(user, collection, filter, window, since)?,
+                let resume = match &plan {
+                    Some((plan, limits)) => {
+                        database.query_delta_expanded(user, collection, filter, window.as_ref(), since, (plan, *limits))?
+                    }
+                    None => match &window {
+                        None => database.query_delta(user, collection, filter, since)?,
+                        Some(window) => database.query_window_delta(user, collection, filter, window, since)?,
+                    },
                 };
                 match resume {
                     Resume::Delta(delta) => return Ok(Answer::Delta { since, delta, window }),
@@ -919,23 +918,16 @@ fn answer_sub(database: &Database, user: &User, query: SubQuery) -> Result<Answe
             }
         }
     } else if since.is_some() {
-        let reason = if plan.is_some() {
-            "expand"
-        } else if dependent {
-            "dependent"
-        } else {
-            "not_resumed"
-        };
-        Span::current().record("no_delta", reason);
+        Span::current().record("no_delta", if dependent { "dependent" } else { "not_resumed" });
     }
-    if let Some(plan) = &plan {
+    if let Some((plan, limits)) = &plan {
         let order = ordered.as_ref().map(|(terms, extent)| (terms.as_slice(), extent));
-        let snapshot = database.query_expanded(user, collection, filter, order, plan, cap)?;
+        let snapshot = database.query_expanded(user, collection, filter, order, plan, *limits)?;
         let window = match (ordered, snapshot.end) {
             (Some((terms, _)), Some(end)) => Some(Window { order: terms, end }),
             _ => None,
         };
-        return Ok(Answer::Snapshot { rows: snapshot.rows, seq: snapshot.seq, window, nodes: Some(snapshot.nodes) });
+        return Ok(Answer::Snapshot { rows: snapshot.rows, seq: snapshot.seq, window, nodes: snapshot.nodes });
     }
     // An ordered sub reads its window (the end value, then the rows, in one read transaction); the
     // end value is checked there against the first term's field.
@@ -944,13 +936,13 @@ fn answer_sub(database: &Database, user: &User, query: SubQuery) -> Result<Answe
             rows: snapshot.rows,
             seq: snapshot.seq,
             window: None,
-            nodes: None,
+            nodes: Vec::new(),
         }),
         Some((terms, extent)) => database.query_ordered(user, collection, filter, &terms, &extent).map(|snapshot| Answer::Snapshot {
             rows: snapshot.rows,
             seq: snapshot.seq,
             window: Some(Window { order: terms, end: snapshot.end }),
-            nodes: None,
+            nodes: Vec::new(),
         }),
     }
 }
@@ -1006,6 +998,16 @@ impl Session {
             self.rows = self.rows.saturating_sub(subscription.rows);
         }
         self.aggregates.remove(id);
+        debug_assert!(self.rows_hold(), "the row counts of the connection");
+    }
+
+    /// The invariant of the row counts: the connection counts the sum of its subscriptions' rows, and a key
+    /// subscription counts the sum of the rows of its values (`KeySet::rows`). The rows of an `expanded`
+    /// count nowhere. Checked in debug builds after each change of a count.
+    fn rows_hold(&self) -> bool {
+        let sum: usize = self.subscriptions.values().map(|subscription| subscription.rows).sum();
+        sum == self.rows
+            && self.subscriptions.values().all(|subscription| subscription.keys.as_ref().is_none_or(|set| set.rows() == subscription.rows))
     }
 
     /// What holds `id` (a subscription or an aggregate), or `None` when the id is free.
@@ -1085,9 +1087,9 @@ pub(crate) struct PendingKeys {
 
 /// The answer to the `add` of a `keys`, before its frame.
 enum KeysAnswer {
-    /// Every row of the new values.
-    Full(Snapshot),
-    /// What changed after `since` for the new values.
+    /// Every row of the new values at `seq`, and the nodes of those rows for a subscription with a plan.
+    Full { rows: Vec<Row>, seq: u64, nodes: Vec<NodeRows> },
+    /// What changed after `since` for the new values (with the nodes of its rows, for a plan).
     Delta { since: u64, delta: Delta },
 }
 
@@ -1104,14 +1106,21 @@ struct KeysQuery {
     resume_from: Option<u64>,
     /// Why there is no `resume_from` for a `since`, for the log.
     no_delta: &'static str,
+    /// The plan of the subscription and the bounds of its read, as in `SubQuery`.
+    plan: Option<(ExpandPlan, ExpandLimits)>,
 }
 
 /// The query of a `keys`, and of a `sub` with `keys`, on a blocking thread: a delta of the values from
-/// `resume_from` when the server can give one, else all their rows.
+/// `resume_from` when the server can give one, else all their rows. With a plan, either one reads the nodes
+/// of its rows in the same read transaction.
 fn answer_keys(database: &Database, user: &User, query: KeysQuery) -> Result<KeysAnswer, QueryError> {
-    let KeysQuery { key, values, since, resume_from, no_delta } = query;
+    let KeysQuery { key, values, since, resume_from, no_delta, plan } = query;
     if let Some(since) = resume_from {
-        match database.query_keys_delta(user, &key, &values, since)? {
+        let resume = match &plan {
+            Some((plan, limits)) => database.query_keys_delta_expanded(user, &key, &values, since, plan, *limits)?,
+            None => database.query_keys_delta(user, &key, &values, since)?,
+        };
+        match resume {
             Resume::Delta(delta) => return Ok(KeysAnswer::Delta { since, delta }),
             Resume::Refused(refusal) => {
                 Span::current().record("no_delta", refusal.reason());
@@ -1120,7 +1129,14 @@ fn answer_keys(database: &Database, user: &User, query: KeysQuery) -> Result<Key
     } else if since.is_some() {
         Span::current().record("no_delta", no_delta);
     }
-    database.query_keys(user, &key, &values).map(KeysAnswer::Full)
+    match &plan {
+        Some((plan, limits)) => database.query_keys_expanded(user, &key, &values, plan, *limits).map(|answer| KeysAnswer::Full {
+            rows: answer.rows,
+            seq: answer.seq,
+            nodes: answer.nodes,
+        }),
+        None => database.query_keys(user, &key, &values).map(|Snapshot { rows, seq }| KeysAnswer::Full { rows, seq, nodes: Vec::new() }),
+    }
 }
 
 /// The query of an `agg`, with what `Connection::finish_agg` needs to answer it.
@@ -1223,7 +1239,12 @@ pub(crate) struct Connection {
 }
 
 pub(crate) fn error(code: &str, message: impl Into<String>, id: Option<String>) -> ServerMessage {
-    ServerMessage::Error { code: code.to_string(), message: message.into(), id, supported: None }
+    ServerMessage::Error { code: code.to_string(), message: message.into(), id, n: None, supported: None }
+}
+
+/// The error that answers the `keys` frame `n` of the subscription `sub` (spec section 8): it carries both.
+fn keys_error(code: &str, message: impl Into<String>, sub: String, n: u64) -> ServerMessage {
+    ServerMessage::Error { code: code.to_string(), message: message.into(), id: Some(sub), n: Some(n), supported: None }
 }
 
 /// Runs blocking database work on tokio's blocking pool, in the current span, so that its events
@@ -1292,6 +1313,17 @@ fn too_many_connection_rows(id: String) -> Vec<ServerMessage> {
 fn refuse(code: &str, message: String, id: &str) -> Vec<ServerMessage> {
     record_failure(code, &message);
     vec![error(code, message, Some(id.to_string()))]
+}
+
+/// The rows of all nodes of an `expanded`, for the log; 0 for none.
+fn node_rows(expanded: Option<&[crate::protocol::ExpandedNode]>) -> usize {
+    expanded.unwrap_or_default().iter().map(|node| node.rows.len()).sum()
+}
+
+/// The refusal of the `keys` frame `n` of the subscription `sub`, as `refuse` (with the frame's `n`).
+fn refuse_keys(code: &str, message: String, sub: String, n: u64) -> Vec<ServerMessage> {
+    record_failure(code, &message);
+    vec![keys_error(code, message, sub, n)]
 }
 
 /// A `keys` as it came.
@@ -1388,6 +1420,8 @@ impl Connection {
         if !free && !self.take_token() {
             return vec![self.refuse_rate(text)];
         }
+        // An error that answers a `keys` frame carries its `n` (spec section 8).
+        let keys_n = if let ClientMessage::Keys { n, .. } = &message { Some(*n) } else { None };
         if let ClientMessage::Sub { id, .. }
         | ClientMessage::Agg { id, .. }
         | ClientMessage::Unsub { id }
@@ -1396,7 +1430,11 @@ impl Connection {
             && id.len() > MAX_ID_BYTES
         {
             record_failure("invalid_message", "an id that is too long");
-            return vec![error("invalid_message", format!("an id has at most {MAX_ID_BYTES} bytes"), None)];
+            let mut refusal = error("invalid_message", format!("an id has at most {MAX_ID_BYTES} bytes"), None);
+            if let ServerMessage::Error { n, .. } = &mut refusal {
+                *n = keys_n;
+            }
+            return vec![refusal];
         }
         if self.session.is_none() && !matches!(message, ClientMessage::Hello { .. }) {
             let id = match &message {
@@ -1407,7 +1445,13 @@ impl Connection {
                 | ClientMessage::Keys { sub: id, .. } => Some(id.clone()),
                 ClientMessage::Hello { .. } | ClientMessage::Ping {} => None,
             };
-            return vec![error("not_ready", "send hello first", id)];
+            return vec![ServerMessage::Error {
+                code: "not_ready".into(),
+                message: "send hello first".into(),
+                id,
+                n: keys_n,
+                supported: None,
+            }];
         }
         match message {
             ClientMessage::Hello { protocol, user_id, bundle_id, schema_version, resume } => {
@@ -1596,6 +1640,7 @@ impl Connection {
             code: "unsupported_protocol".into(),
             message: format!("this server speaks protocol {MIN_PROTOCOL_VERSION} to {PROTOCOL_VERSION}; the client sent {sent}"),
             id: None,
+            n: None,
             supported: Some(Supported { min: MIN_PROTOCOL_VERSION, max: PROTOCOL_VERSION }),
         }]
     }
@@ -1609,14 +1654,15 @@ impl Connection {
     /// other case takes the snapshot path, as a `sub` with no `since`. So a dependent subscription always
     /// builds its `sent` map from a snapshot.
     ///
-    /// A `sub` with `expand` always takes the snapshot path: its `since` is ignored (spec section
-    /// 6.6). Its plan is made from the schema before the query (a refused path is `invalid_expand`), and its
-    /// query reads the root and every node for the session's user in one read transaction
-    /// (`Database::query_expanded`), as the same pending query as any `sub`.
+    /// A `sub` with `expand` takes a delta on the same terms. Its plan is made from the schema before the
+    /// query (a refused path is `invalid_expand`, also when `Limits::prefetch` is off); with the prefetch on,
+    /// its query reads the rows and every node for the session's user in one read transaction
+    /// (`Database::query_expanded`, `Database::query_delta_expanded`), and the frame has `expanded`.
     ///
-    /// A `sub` with `keys` (protocol 4) has no `where`, no order and no `expand` (`invalid_message`). Its key
-    /// field and its values are checked before the query (`invalid_keys`), and its answer is the rows of the
-    /// values (`Database::query_keys`), or their delta (`Database::query_keys_delta`).
+    /// A `sub` with `keys` (protocol 4) has no `where` and no order (`invalid_message`); it can have `expand`.
+    /// Its key field and its values are checked before the query (`invalid_keys`), and its answer is the rows
+    /// of the values (`Database::query_keys`), or their delta (`Database::query_keys_delta`), with the nodes
+    /// of the plan for a `sub` with `expand`.
     fn subscribe(&mut self, request: SubRequest, order: Order, span: Span) -> Vec<ServerMessage> {
         let SubRequest { id, address, filter, keys, since, expand } = request;
         let shape = match (&filter, &keys) {
@@ -1625,7 +1671,6 @@ impl Connection {
             (None, Some(_)) if order.terms.is_some() || order.limit.is_some() || order.until.is_some() => {
                 Some("a sub with keys has no orderBy, limit or until")
             }
-            (None, Some(_)) if expand.is_some() => Some("a sub with keys has no expand"),
             _ => None,
         };
         if let Some(message) = shape {
@@ -1692,6 +1737,8 @@ impl Connection {
                 return vec![error(failure.code(), message, Some(id))];
             }
         };
+        // With the prefetch off, the paths are checked and the plan is not kept: no frame has `expanded`.
+        let plan = plan.filter(|_| self.hub.limits.prefetch);
         if let Some(plan) = &plan {
             span.record("nodes", plan.nodes().len());
         }
@@ -1699,9 +1746,8 @@ impl Connection {
         let definition = definition.clone();
         let user = session.user.clone();
         // `since` is a claim of the client: it is used only on a resumed connection or when it is at or above
-        // the `seq` of `ready`, and the delta is computed for this session's user and the rules of now. A
-        // `sub` with `expand` takes a snapshot.
-        let resume_from = session.resume_from(since).filter(|_| !dependent && plan.is_none());
+        // the `seq` of `ready`, and the delta is computed for this session's user and the rules of now.
+        let resume_from = session.resume_from(since).filter(|_| !dependent);
         let query = SubQuery {
             collection: collection.clone(),
             filter: filter.clone(),
@@ -1709,8 +1755,7 @@ impl Connection {
             since,
             resume_from,
             dependent,
-            plan: plan.clone(),
-            cap: self.hub.limits.back_relation_rows,
+            plan: plan.clone().map(|plan| (plan, self.hub.limits.expand)),
             keys: keys.clone(),
         };
         // The query takes a permit first (`SUB_QUERY_PERMITS`); the task loop waits for the permit and the
@@ -1724,39 +1769,47 @@ impl Connection {
     }
 
     /// Changes the set of a key subscription (spec section 9.4). An `add` with `since` gets a delta only when
-    /// `since` is also at or below the last commit that the connection has handled (spec section 12). The frame is checked whole first: a refusal
-    /// (`invalid_message`, `invalid_keys`, or `too_many_rows` for a connection at its row limit) changes
-    /// nothing and carries the subscription's id. Then `remove` leaves the set at once, with no answer. An
-    /// `add` with no new value is answered at once with an empty `keyed`; one with new values reads their
-    /// rows as the one pending query of the connection (a permit of `SUB_QUERY_PERMITS`, as a `sub`), and
+    /// `since` is also at or below the last commit that the connection has handled (spec section 12). The
+    /// frame is checked whole first: a refusal (`invalid_message`, `invalid_keys`) changes nothing. Then
+    /// `remove` leaves the set at once, with no answer, and frees the rows of its values. The rest can be
+    /// refused (`too_many_rows` for a connection at its row limit after the remove, then the errors of the
+    /// query): the remove stays, and no value joins. Each error carries the subscription's id and the `n`. An
+    /// `add` with no new value is answered at once with an empty `keyed`; one with new values reads their rows
+    /// as the one pending query of the connection (a permit of `SUB_QUERY_PERMITS`, as a `sub`), and
     /// `finish_keys` answers.
     fn keys(&mut self, request: KeysRequest, span: Span) -> Vec<ServerMessage> {
         let KeysRequest { sub, n, add, remove, since } = request;
         let database = match self.database() {
             Ok(database) => database,
-            Err(message) => return vec![*message],
+            Err(message) => {
+                let mut failure = *message;
+                if let ServerMessage::Error { n: frame_n, .. } = &mut failure {
+                    *frame_n = Some(n);
+                }
+                return vec![failure];
+            }
         };
         let limits = SetLimits { values: self.hub.limits.key_values, bytes: self.hub.limits.key_set_bytes };
+        let expand = self.hub.limits.expand;
         let Some(session) = self.session.as_mut() else { return Vec::new() };
-        let rows_full = session.rows >= MAX_CONNECTION_ROWS;
         let (last_commit, user) = (session.last_commit, session.user.clone());
         let resume_from = session.resume_from(since);
         let Some(subscription) = session.subscriptions.get_mut(&sub) else {
-            return refuse("invalid_message", format!("no key subscription \"{sub}\""), &sub);
+            return refuse_keys("invalid_message", format!("no key subscription \"{sub}\""), sub, n);
         };
         let Some(set) = subscription.keys.as_mut() else {
-            return refuse("invalid_message", format!("no key subscription \"{sub}\""), &sub);
+            return refuse_keys("invalid_message", format!("no key subscription \"{sub}\""), sub, n);
         };
         if let Some(last) = set.last_n()
             && n <= last
         {
-            return refuse("invalid_message", format!("n must be larger than {last}"), &sub);
+            return refuse_keys("invalid_message", format!("n must be larger than {last}"), sub, n);
         }
         if add.is_none() && remove.is_none() {
-            return refuse("invalid_message", "keys needs add or remove".to_string(), &sub);
+            return refuse_keys("invalid_message", "keys needs add or remove".to_string(), sub, n);
         }
         if since.is_some() && add.is_none() {
-            return refuse("invalid_message", "since needs add".to_string(), &sub);
+            return refuse_keys("invalid_message", "since needs add".to_string(), sub, n);
         }
         let field = set.key().field().to_string();
         let checked = parse_values(&field, remove.as_deref().unwrap_or_default()).and_then(|remove| {
@@ -1766,15 +1819,13 @@ impl Connection {
         });
         let (remove, fresh) = match checked {
             Ok(checked) => checked,
-            Err(Refused(message)) => return refuse("invalid_keys", message, &sub),
+            Err(Refused(message)) => return refuse_keys("invalid_keys", message, sub, n),
         };
-        // A connection at its row limit is refused before any query runs.
-        if !fresh.is_empty() && rows_full {
-            return too_many_connection_rows(sub);
-        }
+        // The frame is valid: its remove applies now, whatever comes after.
         let freed = set.take(n, &remove);
         subscription.rows = subscription.rows.saturating_sub(freed);
         session.rows = session.rows.saturating_sub(freed);
+        debug_assert_eq!(set.rows(), subscription.rows, "the row counts of the set after a remove");
         if let Tracking::Queried { sent, held } = &mut subscription.tracking {
             // The client drops the rows of the removed values itself.
             held.retain(|row, value| {
@@ -1799,8 +1850,13 @@ impl Connection {
                 rows: Vec::new(),
                 deletes: None,
                 full: true,
+                // No rows: nothing to expand.
                 expanded: None,
             }];
+        }
+        // A connection at its row limit (after the remove) is refused before any query runs.
+        if session.rows >= MAX_CONNECTION_ROWS {
+            return refuse_keys("too_many_rows", connection_rows_message(), sub, n);
         }
         // A `since` above the last handled commit gets the full answer: a commit that is still to be handled
         // can have moved a row into a new value at or below `since`, and a delta from `since` does not hold
@@ -1813,7 +1869,8 @@ impl Connection {
             (false, false) => "not_resumed",
         };
         let resume_from = resume_from.filter(|_| !dependent && !ahead);
-        let query = KeysQuery { key: set.key().clone(), values: fresh.clone(), since, resume_from, no_delta };
+        let plan = subscription.plan.clone().map(|plan| (plan, expand));
+        let query = KeysQuery { key: set.key().clone(), values: fresh.clone(), since, resume_from, no_delta, plan };
         let work = permitted_query(&self.hub.counters, &self.hub.sub_permits, SUB_COUNTS, span.clone(), move || {
             answer_keys(&database, &user, query)
         });
@@ -1821,26 +1878,27 @@ impl Connection {
         Vec::new()
     }
 
-    /// Answers the pending `keys` with the result of its query: the `keyed` frame, or the error. The new
-    /// values join the set with the answer's `seq` and its rows (`KeySet::join`). On an error they join
-    /// nothing, and the subscription stays live with its set: also on `too_many_rows`, when the rows would
-    /// take the connection past `MAX_CONNECTION_ROWS`, or a subscription of a dependent collection past
-    /// `Limits::queried_rows`.
+    /// Answers the pending `keys` with the result of its query: the `keyed` frame, or the error with the
+    /// frame's `n`. The new values join the set with the answer's `seq` and its rows (`KeySet::join`). On an
+    /// error they join nothing, and the subscription stays live with its set (the frame's remove stays
+    /// applied): also on `too_many_rows`, when the rows would take the connection past
+    /// `MAX_CONNECTION_ROWS`, or a subscription of a dependent collection past `Limits::queried_rows`. The
+    /// rows of `expanded` do not count.
     fn finish_keys(&mut self, pending: PendingKeys, result: KeysResult) -> Vec<ServerMessage> {
         let PendingKeys { sub, n, values, span, .. } = pending;
         let database = self.hub.database.get().cloned();
         let _entered = span.enter();
         let Some(answer) = result else {
-            return vec![error("storage", "the permits of the sub queries are closed", Some(sub))];
+            return vec![keys_error("storage", "the permits of the sub queries are closed", sub, n)];
         };
         let answer = match answer {
             Ok(Ok(answer)) => answer,
-            Ok(Err(failure)) => return refuse(failure.code(), failure.to_string(), &sub),
-            Err(failure) => return refuse("storage", failure.to_string(), &sub),
+            Ok(Err(failure)) => return refuse_keys(failure.code(), failure.to_string(), sub, n),
+            Err(failure) => return refuse_keys("storage", failure.to_string(), sub, n),
         };
-        let (rows, deletes, seq, full) = match answer {
-            KeysAnswer::Full(snapshot) => (snapshot.rows, None, snapshot.seq, true),
-            KeysAnswer::Delta { delta, .. } => (delta.rows, Some(delta.deletes), delta.seq, false),
+        let (rows, deletes, seq, full, nodes) = match answer {
+            KeysAnswer::Full { rows, seq, nodes } => (rows, None, seq, true, nodes),
+            KeysAnswer::Delta { delta, .. } => (delta.rows, Some(delta.deletes), delta.seq, false, delta.nodes),
         };
         let span = Span::current();
         span.record("answer", if full { "full" } else { "delta" });
@@ -1851,7 +1909,7 @@ impl Connection {
         }
         let (Some(session), Some(database)) = (self.session.as_mut(), database) else { return Vec::new() };
         if session.rows.saturating_add(rows.len()) > MAX_CONNECTION_ROWS {
-            return too_many_connection_rows(sub);
+            return refuse_keys("too_many_rows", connection_rows_message(), sub, n);
         }
         let last_commit = session.last_commit;
         // While the query ran, the connection handled no frame and no commit: the subscription is there.
@@ -1864,7 +1922,7 @@ impl Connection {
             let held_after = sent.len() + rows.iter().filter(|row| !sent.contains_key(&id_of(row))).count();
             if held_after > self.hub.limits.queried_rows {
                 let failure = QueryError::TooManyRows { limit: self.hub.limits.queried_rows };
-                return refuse(failure.code(), failure.to_string(), &sub);
+                return refuse_keys(failure.code(), failure.to_string(), sub, n);
             }
             for row in &rows {
                 sent.insert(id_of(row), fingerprint(definition, row));
@@ -1878,7 +1936,9 @@ impl Connection {
         set.settle(last_commit);
         subscription.rows += rows.len();
         session.rows += rows.len();
-        vec![ServerMessage::Keyed { sub, n, seq, values, rows, deletes, full, expanded: None }]
+        let expanded = subscription.plan.as_ref().map(|plan| expanded(plan, nodes));
+        debug_assert!(session.rows_hold(), "the row counts after a keyed");
+        vec![ServerMessage::Keyed { sub, n, seq, values, rows, deletes, full, expanded }]
     }
 
     /// Validates an `agg` and starts its query: the `aggSnapshot` comes from `finish_agg`. The query is a
@@ -1978,7 +2038,6 @@ impl Connection {
     /// Answers the pending `sub` with the result of its query: the `snapshot` or `delta` frame, or the error.
     fn finish_sub(&mut self, pending: PendingSub, result: SubResult) -> Vec<ServerMessage> {
         let PendingSub { id, collection, filter, definition, dependent, plan, keys, span, .. } = pending;
-        let schema = self.hub.database.get().cloned();
         let _entered = span.enter();
         let Some(answer) = result else {
             return vec![error("storage", "the permits of the sub queries are closed", Some(id))];
@@ -1995,11 +2054,10 @@ impl Connection {
                 return vec![error("storage", failure.to_string(), Some(id))];
             }
         };
-        let (rows, seq, window, nodes) = match &answer {
-            Answer::Snapshot { rows, seq, window, nodes } => (rows, *seq, window, nodes.as_deref()),
-            Answer::Delta { delta, window, .. } => (&delta.rows, delta.seq, window, None),
+        let (rows, seq, window) = match &answer {
+            Answer::Snapshot { rows, seq, window, .. } => (rows, *seq, window),
+            Answer::Delta { delta, window, .. } => (&delta.rows, delta.seq, window),
         };
-        let node_rows: usize = nodes.unwrap_or_default().iter().map(|node| node.rows.len()).sum();
         let span = Span::current();
         span.record("answer", if matches!(answer, Answer::Delta { .. }) { "delta" } else { "snapshot" });
         span.record("rows", rows.len());
@@ -2010,9 +2068,6 @@ impl Connection {
         if let Some(window) = window {
             span.record("open", window.end == WindowEnd::Open);
         }
-        if nodes.is_some() {
-            span.record("node_rows", node_rows);
-        }
         // A dependent collection never takes a delta: `sent` holds exactly the rows of the snapshot.
         if dependent && rows.len() > self.hub.limits.queried_rows {
             let failure = QueryError::TooManyRows { limit: self.hub.limits.queried_rows };
@@ -2020,8 +2075,8 @@ impl Connection {
         }
         let Some(session) = self.session.as_mut() else { return Vec::new() };
         // The server does not know which rows the client holds: a delta counts its rows, as a snapshot does.
-        // The rows of the nodes count with the root's.
-        let count = rows.len().saturating_add(node_rows);
+        // The rows of `expanded` do not count: the server keeps nothing of them.
+        let count = rows.len();
         if session.rows.saturating_add(count) > MAX_CONNECTION_ROWS {
             return too_many_connection_rows(id);
         }
@@ -2047,33 +2102,29 @@ impl Connection {
             Tracking::InMemory { masked_filter: live.as_ref().map(|live| definition.masked_filter(live)) }
         };
         session.rows += count;
-        // The members of the root and of every node come from the rows of the snapshot (spec section 6.5).
-        let expansion = match (plan, &answer, &schema) {
-            (Some(plan), Answer::Snapshot { rows, nodes: Some(nodes), .. }, Some(database)) => {
-                Some(Expansion::from_snapshot(database.schema(), plan, rows, nodes))
-            }
-            _ => None,
-        };
-        let (mut frame, window, nodes) = match answer {
+        // The `expanded` list has one entry for each node that the read did not leave out, in plan order. A
+        // `sub` with no plan gets no `expanded`.
+        let (frame, window) = match answer {
             Answer::Snapshot { rows, seq, window, nodes } => {
                 let until = match &window {
                     Some(Window { end: WindowEnd::Until(value), .. }) => Some(UntilValue { value: value.clone() }),
                     _ => None,
                 };
-                (ServerMessage::Snapshot { sub: id.clone(), rows, seq, until, expanded: None }, window, nodes)
+                let expanded = plan.as_ref().map(|plan| expanded(plan, nodes));
+                span.record("node_rows", node_rows(expanded.as_deref()));
+                (ServerMessage::Snapshot { sub: id.clone(), rows, seq, until, expanded }, window)
             }
             Answer::Delta { since, delta, window } => {
-                (ServerMessage::Delta { sub: id.clone(), since, seq: delta.seq, rows: delta.rows, deletes: delta.deletes }, window, None)
+                let Delta { rows, deletes, seq, nodes } = delta;
+                let expanded = plan.as_ref().map(|plan| expanded(plan, nodes));
+                span.record("node_rows", node_rows(expanded.as_deref()));
+                (ServerMessage::Delta { sub: id.clone(), since, seq, rows, deletes, expanded }, window)
             }
         };
         // After a delta as after a snapshot, the feed continues from its number: commits at or below it are skipped.
-        let subscription = Subscription { collection, filter, window, rows: count, tracking, synced_seq: seq, expansion, keys };
-        // The `expanded` list follows the kept plan: one entry for each node, in its order. A `sub` with no
-        // `expand` gets no `expanded`.
-        if let (ServerMessage::Snapshot { expanded, .. }, Some(expansion), Some(nodes)) = (&mut frame, &subscription.expansion, nodes) {
-            *expanded = Some(expansion.snapshot_nodes(nodes));
-        }
+        let subscription = Subscription { collection, filter, window, rows: count, tracking, synced_seq: seq, plan, keys };
         session.subscriptions.insert(id, subscription);
+        debug_assert!(session.rows_hold(), "the row counts after an answer");
         vec![frame]
     }
 
@@ -2185,7 +2236,8 @@ impl Connection {
     /// The changes of the commit for each subscription, then the `commit` marker. A queried
     /// subscription whose query has too many rows ends: it gets an `error` frame with its id, before the
     /// marker. A query that fails with a storage error (or whose task fails) sets `closing` and gives
-    /// no frame: a transient failure heals when the client reconnects.
+    /// no frame: a transient failure heals when the client reconnects. The `change` frames of a subscription
+    /// with a plan get their `expanded` from `prefetch` before they go out; every frame has the commit's `seq`.
     async fn on_commit(&mut self, commit: &Commit) -> Vec<ServerMessage> {
         let database = self.hub.database.get().cloned();
         let hub = self.hub.clone();
@@ -2203,20 +2255,14 @@ impl Connection {
         } else {
             BTreeSet::new()
         };
-        let Session { user, subscriptions, aggregates, rows: connection_rows, .. } = &mut *session;
+        let Session { user, subscriptions, aggregates, .. } = &mut *session;
         // No query here: an aggregate that the commit can change becomes dirty, and the task loop runs it
         // when its interval has passed. A commit that its last query read already changes nothing.
         for aggregate in aggregates.values_mut() {
             aggregate.follow_commit(commit.seq, &touched, &affected);
         }
-        // The order of the frames of one commit: the node frames of every subscription with `expand`, then the own
-        // frames of those subscriptions, then the own frames of the others. The client files each frame at once into
-        // a store that all its live queries read: when a plain subscription of the same collection sent a new parent
-        // row first, a join or an include on it would ask for related rows that no expansion holds yet, and open a
-        // subscription of its own.
         let mut out = Vec::new();
-        let mut expanded_own = Vec::new();
-        let mut plain_own = Vec::new();
+        let mut reads = Vec::new();
         let mut ended = Vec::new();
         for (id, subscription) in subscriptions.iter_mut() {
             if commit.seq <= subscription.synced_seq {
@@ -2244,7 +2290,7 @@ impl Connection {
                             continue;
                         };
                         let id_for_delete = (event == Event::Delete).then_some(row_id);
-                        own.push(ServerMessage::Change { sub: id.clone(), seq: commit.seq, path: None, event, row, id: id_for_delete });
+                        own.push(ServerMessage::Change { sub: id.clone(), seq: commit.seq, event, row, id: id_for_delete, expanded: None });
                     }
                 }
                 Tracking::Queried { sent, held } => {
@@ -2283,48 +2329,15 @@ impl Connection {
                     }
                 }
             }
-            if let Some(expansion) = &mut subscription.expansion {
-                let query = ExpandQuery {
-                    database: &database,
-                    user,
-                    counters: &hub.counters,
-                    permits: &hub.feed_permits,
-                    cap: hub.limits.back_relation_rows,
-                };
-                // A full read of the root moved `synced_seq` past this commit: the nodes are read in full too.
-                let full = subscription.synced_seq > commit.seq;
-                let mut node_frames = Vec::new();
-                match expansion.follow(query, id, commit, &own, full, &mut node_frames).await {
-                    Ok(()) => {}
-                    Err(Ended { code: "storage", .. }) => {
-                        self.closing = true;
-                        return Vec::new();
-                    }
-                    // Nothing more goes out for it: not its frames of this commit either.
-                    Err(failure) => {
-                        ended.push((id.clone(), failure));
-                        continue;
-                    }
-                }
-                // The rows of a live expansion count against the connection's rows as they grow. A subscription
-                // that takes the connection past the limit ends, and its rows are free at once for the next ones.
-                let held = expansion.rows();
-                *connection_rows = connection_rows.saturating_sub(subscription.rows).saturating_add(held);
-                subscription.rows = held;
-                if *connection_rows > MAX_CONNECTION_ROWS {
-                    *connection_rows -= held;
-                    subscription.rows = 0;
-                    ended.push((id.clone(), Ended { code: "too_many_rows", message: connection_rows_message() }));
-                    continue;
-                }
-                out.extend(node_frames);
-                expanded_own.extend(own);
-            } else {
-                plain_own.extend(own);
+            if let Some(plan) = &subscription.plan {
+                let first = out.len();
+                reads.extend(prefetch_reads(plan, &subscription.collection, commit, &own, hub.limits.prefetch_rows, first));
             }
+            out.extend(own);
         }
-        out.extend(expanded_own);
-        out.extend(plain_own);
+        if !reads.is_empty() {
+            prefetch(&hub, &database, user, reads, &mut out).await;
+        }
         for set in subscriptions.values_mut().filter_map(|subscription| subscription.keys.as_mut()) {
             set.settle(commit.seq);
         }
@@ -2335,6 +2348,112 @@ impl Connection {
         out.push(ServerMessage::Commit { seq: commit.seq });
         session.last_commit = commit.seq;
         out
+    }
+}
+
+/// One read of the prefetch of a commit (spec section 10.3): the rows of some `change` frames of one
+/// subscription, which need the same nodes of its plan.
+struct PrefetchRead {
+    plan: ExpandPlan,
+    collection: CollectionName,
+    /// The depth-1 forward link fields whose nodes the frames need; `None` for every node (an insert).
+    only: Option<BTreeSet<String>>,
+    /// The places of the frames in the commit's frames, in the order of `rows`.
+    frames: Vec<usize>,
+    rows: Vec<Row>,
+}
+
+/// The places of the frames of one read of the prefetch, and their rows, in the same order.
+type PrefetchGroup = (Vec<usize>, Vec<Row>);
+
+/// The reads of the prefetch for the `change` frames `own` of a subscription with `plan` of `collection`,
+/// whose places in the commit's frames start at `first`. An `insert` (also of a row that enters the
+/// subscription by an update) needs every node. An `update` that changed the value of a depth-1 forward link
+/// field needs the nodes under the changed fields; any other `update` and a `delete` need none, nor does an
+/// `update` of a queried subscription whose row has no change in this commit (its query read a later state).
+/// At most `most` frames get an `expanded`, the first ones. The frames that need the same nodes share one
+/// read.
+fn prefetch_reads(
+    plan: &ExpandPlan,
+    collection: &CollectionName,
+    commit: &Commit,
+    own: &[ServerMessage],
+    most: usize,
+    first: usize,
+) -> Vec<PrefetchRead> {
+    let changes: HashMap<RowId, &ferrobase_data::Change> =
+        commit.changes.iter().filter(|change| &change.collection == collection).map(|change| (change_id(change), change)).collect();
+    let mut groups: BTreeMap<Option<BTreeSet<String>>, PrefetchGroup> = BTreeMap::new();
+    let wanted = own.iter().enumerate().filter_map(|(place, frame)| {
+        let ServerMessage::Change { event, row: Some(row), .. } = frame else { return None };
+        let only = match event {
+            Event::Insert => None,
+            Event::Update => {
+                let change = changes.get(&id_of(row))?;
+                let changed = changed_links(plan, change.old.row()?, change.new.as_ref()?);
+                if changed.is_empty() {
+                    return None;
+                }
+                Some(changed)
+            }
+            Event::Delete => return None,
+        };
+        Some((place, row, only))
+    });
+    for (place, row, only) in wanted.take(most) {
+        let (frames, rows) = groups.entry(only).or_default();
+        frames.push(first + place);
+        rows.push(row.clone());
+    }
+    groups
+        .into_iter()
+        .map(|(only, (frames, rows))| PrefetchRead { plan: plan.clone(), collection: collection.clone(), only, frames, rows })
+        .collect()
+}
+
+/// Runs the reads of the prefetch of a commit and puts the nodes of each row into its frame of `out`
+/// (`expand::split`). The reads run on one blocking thread under one permit of the feed queries, which they
+/// take only when one is free: with none free, the frames go out without `expanded` (the prefetch never waits
+/// and never queues). A read that fails leaves its frames without `expanded`: the client gets the related
+/// rows through its key subscriptions.
+async fn prefetch(hub: &Hub, database: &Arc<Database>, user: &User, reads: Vec<PrefetchRead>, out: &mut [ServerMessage]) {
+    let Ok(permit) = hub.feed_permits.clone().try_acquire_owned() else {
+        tracing::debug!(reads = reads.len(), "no free feed permit: the change frames go out without expanded");
+        return;
+    };
+    hub.counters.prefetch_queries.fetch_add(reads.len() as u64, Ordering::Relaxed);
+    let (database, user, limits) = (database.clone(), user.clone(), hub.limits.expand);
+    let done = blocking(move || {
+        let _permit = permit;
+        reads
+            .into_iter()
+            .map(|read| {
+                let nodes = database.expand_rows(&user, &read.collection, &read.rows, &read.plan, read.only.as_ref(), limits);
+                (read, nodes)
+            })
+            .collect::<Vec<_>>()
+    })
+    .await;
+    let done = match done {
+        Ok(done) => done,
+        Err(failure) => {
+            tracing::warn!(error = %failure, "the prefetch task failed: the change frames go out without expanded");
+            return;
+        }
+    };
+    for (read, nodes) in done {
+        let nodes = match nodes {
+            Ok(nodes) => nodes,
+            Err(failure) => {
+                tracing::warn!(error = %failure, code = failure.code(), "a prefetch read failed: its change frames go out without expanded");
+                continue;
+            }
+        };
+        for (place, row_nodes) in read.frames.iter().zip(split(&read.plan, &read.rows, &nodes)) {
+            if let Some(ServerMessage::Change { expanded: slot, .. }) = out.get_mut(*place) {
+                *slot = Some(expanded(&read.plan, row_nodes));
+            }
+        }
     }
 }
 

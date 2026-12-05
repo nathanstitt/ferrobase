@@ -13,8 +13,8 @@ use std::{
 /// A fixed ULID for a short name: the id of a row or a user in a test.
 pub use ferrobase_data::test_id;
 use ferrobase_data::{
-    Clock, CollectionName, Database, Expr, Extent, Group, HooksFactory, Op, Options, OrderTerm, PackageName, QueryError, Scalar, Schema,
-    SystemClock, User, WriteError, condition_from_str,
+    Clock, CollectionName, Database, ExpandLimits, Expr, Extent, Group, HooksFactory, Op, Options, OrderTerm, PackageName, QueryError,
+    Scalar, Schema, SystemClock, User, WriteError, condition_from_str,
 };
 use ferrobase_migrate::{create_statements, run_statements};
 use futures_util::{SinkExt, StreamExt};
@@ -455,18 +455,15 @@ impl Held {
     }
 }
 
-/// The rows that a client holds for ONE subscription with `expand` (spec sections 6.4, 6.5 and 7.2): the root
-/// rows, and for each node (by `path`) its rows and its capped parents. It is built from the server's frames:
-/// a `snapshot` replaces the root and every node; a `change` without `path` changes the root, one with `path`
-/// changes that node; a `cap` sets or clears a capped parent. A parent that leaves its parent holder is not
-/// capped any more (the server sends no `cap` frame for it): the model drops such marks at each `commit`.
+/// The rows that a client gets for ONE subscription with `expand` (spec sections 10.3 and 10.4): the root rows,
+/// and for each node (by `path`) the rows and the capped parents of the last `expanded` of a `snapshot`. It is
+/// built from the server's frames: a `snapshot` replaces the root and every node; a `change` changes the root.
+/// The nodes are a prefetch, not live: the server keeps no node, so after a `change` they are the nodes of the
+/// last snapshot, and only the root follows the commits.
 ///
-/// It checks the rules of the frames: a node `insert` never comes for a row that the node holds, an `update`
-/// and a `delete` only for a row that it holds; a `cap` changes the mark; no frame names a path that the
-/// snapshot did not have.
-///
-/// [`ExpandModel::fresh`] gives what a client must hold: a new evaluation (`Database::query_expanded`) for the
-/// user. Compare the two with `assert_eq!` after each `commit` frame.
+/// [`ExpandModel::fresh`] gives a new evaluation (`Database::query_expanded`) for the user: the root equals the
+/// held root after each `commit` frame, and the whole model equals the model of a snapshot at the current
+/// sequence number.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExpandModel {
     /// The root rows, as JSON by `id`.
@@ -484,22 +481,13 @@ pub struct ModelNode {
     pub capped: BTreeSet<String>,
 }
 
-/// The path of the holder that a node's parent rows are in: the path without its last segment, or `None` for the root.
-fn parent_path(path: &str) -> Option<&str> {
-    path.rsplit_once('.').map(|(parent, _)| parent)
-}
-
 impl ExpandModel {
-    /// Applies one frame of the server, when it is for `sub` (or a `commit`); other frames are ignored.
+    /// Applies one frame of the server, when it is for `sub`; other frames are ignored.
     ///
     /// # Panics
     ///
-    /// When the frame breaks a rule of the type's list.
+    /// When a `snapshot` has no `expanded`, or a `change` has an unknown event.
     pub fn apply(&mut self, sub: &str, frame: &Value) {
-        if frame["t"] == "commit" {
-            self.drop_marks_of_gone_parents();
-            return;
-        }
         // An `error` names its subscription in `id`; every other frame of a subscription in `sub`.
         let named = if frame["t"] == "error" { &frame["id"] } else { &frame["sub"] };
         if named != sub {
@@ -523,43 +511,16 @@ impl ExpandModel {
                     })
                     .collect();
             }
-            Some("change") => {
-                let rows = match frame["path"].as_str() {
-                    None => &mut self.root,
-                    Some(path) => &mut self.nodes.get_mut(path).unwrap_or_else(|| panic!("a change of an unknown path: {frame}")).rows,
-                };
-                match frame["event"].as_str() {
-                    Some("insert") => {
-                        let row = &frame["row"];
-                        let held = rows.insert(id_of(row), row.clone());
-                        assert!(held.is_none() || frame.get("path").is_none(), "a node insert of a row that the node holds: {frame}");
-                    }
-                    Some("update") => {
-                        let row = &frame["row"];
-                        let held = rows.insert(id_of(row), row.clone());
-                        assert!(
-                            held.is_some() || frame.get("path").is_none(),
-                            "a node update of a row that the node does not hold: {frame}"
-                        );
-                    }
-                    Some("delete") => {
-                        let held = rows.remove(frame["id"].as_str().expect("a delete has an id"));
-                        assert!(
-                            held.is_some() || frame.get("path").is_none(),
-                            "a node delete of a row that the node does not hold: {frame}"
-                        );
-                    }
-                    _ => panic!("an unknown event: {frame}"),
+            Some("change") => match frame["event"].as_str() {
+                Some("insert" | "update") => {
+                    let row = &frame["row"];
+                    self.root.insert(id_of(row), row.clone());
                 }
-            }
-            Some("cap") => {
-                let path = frame["path"].as_str().expect("a cap has a path");
-                // The parent can come later in the same commit: the frames of the deepest node come first.
-                let parent = frame["parent"].as_str().expect("a cap has a parent").to_string();
-                let node = self.nodes.get_mut(path).unwrap_or_else(|| panic!("a cap of an unknown path: {frame}"));
-                let changed = if frame["capped"] == true { node.capped.insert(parent) } else { node.capped.remove(&parent) };
-                assert!(changed, "a cap that does not change the mark: {frame}");
-            }
+                Some("delete") => {
+                    self.root.remove(frame["id"].as_str().expect("a delete has an id"));
+                }
+                _ => panic!("an unknown event: {frame}"),
+            },
             Some("error") => {
                 *self = ExpandModel::default();
             }
@@ -567,22 +528,9 @@ impl ExpandModel {
         }
     }
 
-    fn drop_marks_of_gone_parents(&mut self) {
-        let paths: Vec<String> = self.nodes.keys().cloned().collect();
-        for path in paths {
-            let parents: BTreeSet<String> = match parent_path(&path) {
-                None => self.root.keys().cloned().collect(),
-                Some(parent_path) => self.nodes.get(parent_path).map(|node| node.rows.keys().cloned().collect()).unwrap_or_default(),
-            };
-            if let Some(node) = self.nodes.get_mut(&path) {
-                node.capped.retain(|parent| parents.contains(parent));
-            }
-        }
-    }
-
-    /// What a client must hold for a subscription of `address` for `user` with the JSON `filter`, the
-    /// optional ordered window (`orderBy` JSON and the `Extent` that its snapshot fixed), the `expand`
-    /// paths and the cap: a new `Database::query_expanded`, keyed as the model is.
+    /// What a snapshot gives for a subscription of `address` for `user` with the JSON `filter`, the optional
+    /// ordered window (`orderBy` JSON and the `Extent` that its snapshot fixed), the `expand` paths and the
+    /// cap of a back node: a new `Database::query_expanded`, keyed as the model is.
     ///
     /// # Panics
     ///
@@ -625,7 +573,8 @@ impl ExpandModel {
         let order: Option<(Vec<OrderTerm>, Extent)> =
             window.map(|(order, extent)| (serde_json::from_value(order.clone()).unwrap(), extent));
         let order_ref = order.as_ref().map(|(terms, extent)| (terms.as_slice(), extent));
-        let answer = database.query_expanded(user, &collection, filter.as_ref(), order_ref, &plan, cap)?;
+        let limits = ExpandLimits { back_relation_rows: cap, ..ExpandLimits::default() };
+        let answer = database.query_expanded(user, &collection, filter.as_ref(), order_ref, &plan, limits)?;
         let by_id = |rows: &[ferrobase_data::Row]| -> BTreeMap<String, Value> {
             rows.iter().map(|row| (id_of(&row_json(row)), row_json(row))).collect()
         };
@@ -804,9 +753,9 @@ pub async fn start_with_aggregate_interval(schema_json: &str, hooks: HooksFactor
 }
 
 /// Like `start`, with a hub whose back-relation nodes keep at most `cap` children for each parent
-/// (`Limits::back_relation_rows`).
+/// (`Limits::expand`).
 pub async fn start_with_back_relation_rows(schema_json: &str, hooks: HooksFactory, cap: usize) -> TestServer {
-    let limits = Limits { back_relation_rows: cap, ..Limits::default() };
+    let limits = Limits { expand: ExpandLimits { back_relation_rows: cap, ..ExpandLimits::default() }, ..Limits::default() };
     start_with_config(schema_json, hooks, HubConfig { limits, ..HubConfig::default() }).await
 }
 

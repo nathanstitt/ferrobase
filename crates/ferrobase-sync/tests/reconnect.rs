@@ -140,6 +140,7 @@ fn sub_with_since_and_delta_have_the_json_of_the_spec() {
         seq: 63,
         rows: vec![row],
         deletes: vec![test_id("n2").into(), test_id("n8").into()],
+        expanded: None,
     };
     assert_eq!(
         serde_json::to_string(&delta).unwrap(),
