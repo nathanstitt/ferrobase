@@ -276,7 +276,8 @@ export class FerrobaseError extends Error {
      * send: a term that is not one field, a `locale` or `custom` text order, or more than 1000 rows),
      * `unregistered_collection` (an expand path names a collection that is not registered with
      * `createFerrobaseCollection` on the connection), `invalid_expand` also from the client (a
-     * path that the registered collections cannot follow).
+     * path that the registered collections cannot follow), `incomplete_connection` (reported once: a wrapper of a
+     * connection has no `onReady` or no `onClose`, so the related rows lose retry and recovery).
      */
     readonly code: string
 

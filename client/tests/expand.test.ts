@@ -1136,6 +1136,24 @@ describe('expand on a fake socket', () => {
             expect(reported).toEqual([expect.objectContaining({ code: 'handler_failed' })])
         })
 
+        it.each([['onReady'], ['onClose'], ['onReady and onClose']])('a connection with no %s (a wrapper that left them out) is reported once: the key sets lose retry and recovery (final review M6)', (left) => {
+            const s = setup()
+            const reported: FerrobaseError[] = []
+            const wrapper: Connection = { ...s.connection, reportError: (error) => reported.push(error) }
+            if (left.includes('onReady')) wrapper.onReady = undefined
+            if (left.includes('onClose')) wrapper.onClose = undefined
+            const filing = new Filing(wrapper, () => undefined)
+            filing.pass(() => {})
+            expect(reported).toEqual([expect.objectContaining({ code: 'incomplete_connection', message: expect.stringContaining(left.includes('onReady') ? 'onReady' : 'onClose') })])
+        })
+
+        it('a connection with onReady and onClose is not reported', () => {
+            const s = setup()
+            const reported: FerrobaseError[] = []
+            new Filing({ ...s.connection, reportError: (error) => reported.push(error) }, () => undefined)
+            expect(reported).toEqual([])
+        })
+
         it('close() rejects a plain load that waits for its first snapshot with offline (final review I4); a subscription that has its snapshot gets no error', async () => {
             const s = setup()
             const answered = createLiveQueryCollection((q) => q.from({ note: s.notes }))

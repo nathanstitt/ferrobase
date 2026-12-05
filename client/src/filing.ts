@@ -272,6 +272,16 @@ export class Filing {
         })
         // No answer comes after a close: every owner that a recovery waits for is settled.
         connection.onClose?.(() => this.recovery.close())
+        // A wrapper of a connection that leaves them out works, but loses that: say so once, so that it is not silent.
+        const missing = [connection.onReady === undefined ? 'onReady' : null, connection.onClose === undefined ? 'onClose' : null].filter((name) => name !== null)
+        if (missing.length > 0) {
+            this.report(
+                new FerrobaseError(
+                    'incomplete_connection',
+                    `The connection has no ${missing.join(' and ')}: a key set that the server ended does not subscribe again at the next ready, and a recovery of the related rows does not end at a close`
+                )
+            )
+        }
     }
 
     /** A pass is open now. */
