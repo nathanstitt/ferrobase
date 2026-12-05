@@ -62,6 +62,12 @@ fn the_loop_check_finds_what_the_expression_finds() {
 #[tokio::test]
 async fn native_bundle_builds_for_each_platform() {
     let (_work, app) = app();
+    // App code reads the platform names; the define list replaces them with the platform's name.
+    std::fs::write(
+        app.join("app/platform-env.tsx"),
+        "export default function PlatformEnv() { return ['MARKER_ENV', process.env.ONE_PLATFORM, process.env.EXPO_OS].join(':') }\n",
+    )
+    .unwrap();
     let first_line = PRELUDE_FIRST_LINE.lines().next().unwrap();
     for platform in [Platform::Ios, Platform::Android] {
         let code = bundle_native_for_tests(&app, &options(platform)).await.unwrap();
@@ -70,7 +76,9 @@ async fn native_bundle_builds_for_each_platform() {
         // The prelude runs before any module of the app.
         let prelude = code.find("var __BUNDLE_START_TIME__").expect("the prelude is in the bundle");
         assert!(prelude < code.find("MARKER_ROOT_LAYOUT").unwrap(), "{name}: the prelude comes after app code");
-        assert!(code.contains(&format!("process.env.ONE_PLATFORM = \"{name}\"")), "{name}: no ONE_PLATFORM");
+        let at = code.find("\"MARKER_ENV\"").expect("the platform-env route is in the bundle");
+        let array: String = code[at..].split(']').next().unwrap().chars().filter(|c| !c.is_whitespace()).collect();
+        assert_eq!(array, format!("\"MARKER_ENV\",\"{name}\",\"{name}\""), "{name}: the define did not replace the platform names");
         assert!(code.contains("MARKER_PLATFORM_NATIVE"), "{name}: no native platform file");
         assert!(!code.contains("MARKER_PLATFORM_WEB"), "{name}: the web platform file is in the bundle");
         assert!(!code.contains("MARKER_PLATFORM_DEFAULT"), "{name}: the plain platform file is in the bundle");
@@ -142,6 +150,70 @@ async fn flow_file_that_does_not_parse_fails_in_the_flow_strip_with_its_name() {
             assert_eq!(*step, "flow-strip");
             assert_eq!(file, "node_modules/broken/index.js");
             assert!(reason.starts_with("line 2, column"), "{reason}");
+        }
+        other => panic!("expected NativeTransform, got {other:?}"),
+    }
+}
+
+/// A route with a worklet function, and the package `other` with one.
+fn add_worklet_code(app: &Path) {
+    add_package(
+        app,
+        "other",
+        &[
+            ("package.json", "{\"name\": \"other\", \"version\": \"1.0.0\", \"main\": \"index.js\"}"),
+            ("index.js", "export function otherWorklet() { 'worklet'; return 'MARKER_OTHER_WORKLET' }\n"),
+        ],
+    );
+    std::fs::write(
+        app.join("app/worklet.tsx"),
+        "import { otherWorklet } from 'other'\n\nfunction appWorklet(x: number) {\n  'worklet'\n  return x + 1\n}\n\nexport default function Worklet() { return String(appWorklet(1)) + otherWorklet() }\n",
+    )
+    .unwrap();
+}
+
+/// The worklets package with `version` in the app's `node_modules`.
+fn add_worklets_package(app: &Path, version: &str) {
+    let package = format!("{{\"name\": \"react-native-worklets\", \"version\": \"{version}\", \"main\": \"index.js\"}}");
+    add_package(app, "react-native-worklets", &[("package.json", package.as_str()), ("index.js", "export {}\n")]);
+}
+
+#[tokio::test]
+async fn app_without_reanimated_builds_with_no_worklets_pass() {
+    let (_work, app) = app();
+    assert!(
+        !app.join("node_modules/react-native-worklets").exists() && !app.join("node_modules/react-native-reanimated").exists(),
+        "the generated app has no Reanimated"
+    );
+    add_worklet_code(&app);
+    let code = bundle_native_for_tests(&app, &options(Platform::Ios)).await.unwrap();
+    // The worklet is in the bundle, as written.
+    assert!(code.contains("function appWorklet("), "the route with the worklet is not in the bundle");
+    assert!(!code.contains("__workletHash"));
+    assert!(!code.contains("__initData"));
+}
+
+#[tokio::test]
+async fn app_with_worklets_gets_the_worklets_pass_for_app_code_only() {
+    let (_work, app) = app();
+    add_worklet_code(&app);
+    add_worklets_package(&app, "0.5.1");
+    let code = bundle_native_for_tests(&app, &options(Platform::Android)).await.unwrap();
+    assert_eq!(code.matches("__workletHash").count(), 1, "only the app's worklet is workletized");
+    // The worklet's code is in its init data; the package's worklet stays as written.
+    assert!(code.contains("function otherWorklet()"));
+}
+
+#[tokio::test]
+async fn worklets_package_without_a_version_fails_with_its_name() {
+    let (_work, app) = app();
+    add_worklet_code(&app);
+    add_package(&app, "react-native-worklets", &[("package.json", "{\"name\": \"react-native-worklets\"}")]);
+    let error = bundle_native_for_tests(&app, &options(Platform::Ios)).await.unwrap_err();
+    match &error {
+        BuildError::NativeTransform { step, file, .. } => {
+            assert_eq!(*step, "worklets");
+            assert_eq!(file, "node_modules/react-native-worklets/package.json");
         }
         other => panic!("expected NativeTransform, got {other:?}"),
     }

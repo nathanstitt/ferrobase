@@ -1,6 +1,9 @@
-//! The SWC passes of the native build, on source text: the Flow strip and the block-scoping lowering.
-//! No `node_modules` is needed.
-use ferrobase_build::{BuildError, lower_block_scoping_for_tests, strip_flow_for_tests};
+//! The SWC passes of the native build, on source text: the Flow strip, the worklets transform and the
+//! block-scoping lowering. No `node_modules` is needed: the worklets version is an argument.
+use ferrobase_build::{BuildError, lower_block_scoping_for_tests, needs_worklets_for_tests, strip_flow_for_tests, worklets_for_tests};
+
+/// A version of `react-native-worklets`, as its `package.json` gives it.
+const WORKLETS_VERSION: &str = "0.5.1";
 
 #[test]
 fn flow_strip_removes_types_and_keeps_commonjs() {
@@ -8,15 +11,30 @@ fn flow_strip_removes_types_and_keeps_commonjs() {
         strip_flow_for_tests("node_modules/react-native/x.js", "// @flow\nconst a: number = 1; module.exports = (a as any);").unwrap();
     assert!(!out.contains(": number"), "{out}");
     assert!(!out.contains(" as "), "{out}");
-    // An `export {}` would turn the CommonJS file into an ES module.
-    assert!(!out.contains("export {}"), "{out}");
     assert!(out.contains("module.exports"), "{out}");
+    // The type import makes the file a module. With the import removed, an `export {}` would turn the
+    // CommonJS file into an ES module.
+    let out =
+        strip_flow_for_tests("node_modules/react-native/y.js", "// @flow\nimport type {T} from './t';\nmodule.exports = 1;\n").unwrap();
+    assert!(!out.contains("import"), "{out}");
+    assert!(!out.contains("export {"), "{out}");
+    assert!(out.contains("module.exports = 1"), "{out}");
 }
 
 #[test]
 fn flow_strip_reads_match_and_component_syntax() {
     let out = strip_flow_for_tests("node_modules/react-native/c.js", "// @flow\ncomponent Foo(x: number) { return x }\n").unwrap();
     assert!(!out.contains(": number"), "{out}");
+    // The form of `react-native/src/private/renderer/events/ReactNativeResponder.js` (React Native 0.88).
+    let code = "// @flow\nfunction relevant(topLevelType: string): boolean {\n  return match (topLevelType) {\n    | 'topTouchStart'\n    | 'topScroll' => true,\n    _ => false,\n  };\n}\nmodule.exports = relevant;\n";
+    let out = strip_flow_for_tests("node_modules/react-native/m.js", code).unwrap();
+    assert!(!out.contains("match ("), "{out}");
+    assert!(!out.contains(": string"), "{out}");
+    let runtime = rquickjs::Runtime::new().unwrap();
+    let context = rquickjs::Context::full(&runtime).unwrap();
+    let script = format!("var module = {{}};\n{out}\n[module.exports('topScroll'), module.exports('topLayout')].join()");
+    let result: String = context.with(|ctx| ctx.eval(script)).unwrap();
+    assert_eq!(result, "true,false");
 }
 
 #[test]
@@ -47,4 +65,71 @@ fn block_scoping_gives_each_loop_turn_its_own_binding() {
 fn block_scoping_error_is_a_native_transform_error() {
     let error = lower_block_scoping_for_tests("for (let = ;", false).unwrap_err();
     assert!(matches!(error, BuildError::NativeTransform { step: "block-scoping", .. }), "{error:?}");
+}
+
+#[test]
+fn worklet_function_gets_its_workletized_form() {
+    let out = worklets_for_tests("app/w.js", "function f(){'worklet';return 1}\nexport { f }\n", WORKLETS_VERSION).unwrap();
+    assert!(out.contains("__workletHash"), "{out}");
+    assert!(out.contains("__initData"), "{out}");
+}
+
+#[test]
+fn worklets_reads_tsx() {
+    let code =
+        "export function f(x: number): number { 'worklet'; return x + 1 }\nexport const C = () => <View style={{ width: f(1) }} />\n";
+    let out = worklets_for_tests("app/w.tsx", code, WORKLETS_VERSION).unwrap();
+    assert!(out.contains("__workletHash"), "{out}");
+    assert!(!out.contains(": number"), "{out}");
+    // JSX stays: Rolldown transforms it afterwards.
+    assert!(out.contains("<View"), "{out}");
+    // The type strip adds no `export {}` when it removes the last type import of a CommonJS file.
+    let out =
+        worklets_for_tests("app/t.ts", "import type { T } from './t'\nconst a: T = 1\nmodule.exports = a\n", WORKLETS_VERSION).unwrap();
+    assert!(!out.contains("export {"), "{out}");
+    assert!(out.contains("module.exports = a"), "{out}");
+    // An import that only types use goes, as `tsc` and Rolldown remove it.
+    let code = "import { T } from './types'\nimport { v } from './values'\nexport function g(x: T): T { 'worklet'; return v(x) }\n";
+    let out = worklets_for_tests("app/u.ts", code, WORKLETS_VERSION).unwrap();
+    assert!(!out.contains("./types"), "{out}");
+    assert!(out.contains("./values"), "{out}");
+}
+
+#[test]
+fn worklets_error_names_the_file() {
+    let error = worklets_for_tests("app/broken.tsx", "const = ;", WORKLETS_VERSION).unwrap_err();
+    assert!(matches!(&error, BuildError::NativeTransform { step: "worklets", file, .. } if file == "app/broken.tsx"), "{error:?}");
+}
+
+#[test]
+fn worklets_error_of_the_transform_has_its_message_and_place() {
+    let error =
+        worklets_for_tests("app/getter.js", "const a = 1;\nexport const o = { get g() { 'worklet'; return a } };\n", WORKLETS_VERSION)
+            .unwrap_err();
+    match &error {
+        BuildError::NativeTransform { step, file, reason } => {
+            assert_eq!(*step, "worklets");
+            assert_eq!(file, "app/getter.js");
+            assert!(reason.starts_with("line 2, column"), "{reason}");
+            assert!(reason.contains("getter cannot be a worklet"), "{reason}");
+        }
+        other => panic!("expected NativeTransform, got {other:?}"),
+    }
+}
+
+#[test]
+fn needs_worklets_takes_app_code_and_the_worklets_packages() {
+    assert!(needs_worklets_for_tests("/a/app/index.tsx", "function f(){'worklet'}"));
+    assert!(needs_worklets_for_tests("/a/app/index.tsx", "import Animated from 'react-native-reanimated'"));
+    assert!(needs_worklets_for_tests("/a/node_modules/react-native-reanimated/src/x.ts", "'worklet'"));
+    assert!(needs_worklets_for_tests("/a/node_modules/react-native-worklets/src/x.js", "'worklet'"));
+    assert!(!needs_worklets_for_tests("/a/app/index.tsx", "export const a = 1"));
+    assert!(!needs_worklets_for_tests("/a/app/data.json", "\"worklet\""));
+}
+
+#[test]
+fn needs_worklets_is_false_for_a_dependency_other_than_reanimated() {
+    assert!(!needs_worklets_for_tests("/a/node_modules/other/index.js", "function f(){'worklet'}"));
+    assert!(!needs_worklets_for_tests("/a/node_modules/react-native-reanimated-extra/index.js", "'worklet'"));
+    assert!(!needs_worklets_for_tests("/a/node_modules/other/index.js", "require('react-native-reanimated')"));
 }

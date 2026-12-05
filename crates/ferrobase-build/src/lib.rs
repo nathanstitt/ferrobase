@@ -52,6 +52,24 @@ pub fn strip_flow_for_tests(id: &str, code: &str) -> Result<String, BuildError> 
     native::swc::strip_flow(id, code)
 }
 
+/// The worklets transform of the native build, for the tests of the crate. `plugin_version` is the
+/// version of `react-native-worklets`.
+///
+/// # Errors
+///
+/// A `BuildError::NativeTransform` when `code` does not parse or the transform reports an error.
+#[doc(hidden)]
+pub fn worklets_for_tests(id: &str, code: &str, plugin_version: &str) -> Result<String, BuildError> {
+    native::swc::worklets(id, code, plugin_version)
+}
+
+/// Whether the native build runs the worklets transform on a module, for the tests of the crate.
+#[doc(hidden)]
+#[must_use]
+pub fn needs_worklets_for_tests(id: &str, code: &str) -> bool {
+    native::swc::needs_worklets(id, code)
+}
+
 /// The block-scoping lowering of the native build, for the tests of the crate.
 ///
 /// # Errors

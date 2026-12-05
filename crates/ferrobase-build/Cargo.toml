@@ -30,7 +30,9 @@ serde.workspace = true
 serde-content.workspace = true
 # 16 random bytes for the nonce of the CSS `url()` marks (version of Cargo.lock).
 getrandom = { version = "=0.3.4", features = ["std"] }
-# The native build's SWC passes: the Flow strip and the block-scoping lowering.
+# The native build's SWC passes: the Flow strip, the worklets transform (a Rust port of the
+# react-native-worklets plugin) and the block-scoping lowering.
+swc_react_native_worklets.workspace = true
 swc_common.workspace = true
 swc_ecma_ast.workspace = true
 swc_ecma_parser.workspace = true

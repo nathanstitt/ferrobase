@@ -1,8 +1,9 @@
 //! The React Native bundle of a One app for iOS or Android: a second Rolldown build, with Metro's
 //! resolve rules, One's native entry and prelude, one IIFE chunk and no code splitting.
 //!
-//! SWC does what Rolldown does not: it strips Flow types from React Native's source in the
-//! `transform` hook, and it lowers block scoping in the final chunk (`render_chunk`), because Hermes
+//! SWC does what Rolldown does not: in the `transform` hook it strips Flow types from React Native's
+//! source, or else runs the Reanimated worklets transform (only when the app has
+//! `react-native-worklets`), and it lowers block scoping in the final chunk (`render_chunk`), because Hermes
 //! gives a loop one binding for all its turns. The guards of the web build stay: the read rule
 //! (`crate::sources`), and the refusal of server code (`ferrobase:server` and a package's `server.*`).
 use std::{
@@ -137,6 +138,8 @@ struct NativePlugin {
     defined: DefinedNames,
     /// What app code uses of `process.env` and `import.meta.env`.
     env_report: Arc<Mutex<EnvReport>>,
+    /// The version of the app's `react-native-worklets`; with none, no module gets the worklets transform.
+    worklets_version: Option<String>,
 }
 
 impl NativePlugin {
@@ -276,7 +279,7 @@ impl Plugin for NativePlugin {
         Ok(None)
     }
 
-    /// The env checks of app code (as on the web), and the Flow strip.
+    /// The env checks of app code (as on the web), then the Flow strip or else the worklets transform.
     async fn transform(&self, _ctx: SharedTransformPluginContext, args: &HookTransformArgs<'_>) -> HookTransformReturn {
         if args.code.contains("env") && is_app_code(&self.app, args.id) {
             let uses = scan_env_uses(args.id, args.code);
@@ -285,11 +288,19 @@ impl Plugin for NativePlugin {
                 self.env_report.lock().unwrap_or_else(PoisonError::into_inner).add(&file, &uses, &self.defined);
             }
         }
-        if !swc::needs_flow_strip(args.id, args.code) {
+        let file = || display(&self.app, Path::new(args.id));
+        let (file, transformed) = if swc::needs_flow_strip(args.id, args.code) {
+            let file = file();
+            let transformed = swc::strip_flow(&file, args.code);
+            (file, transformed)
+        } else if let Some(version) = self.worklets_version.as_deref().filter(|_| swc::needs_worklets(args.id, args.code)) {
+            let file = file();
+            let transformed = swc::worklets(&file, args.code, version);
+            (file, transformed)
+        } else {
             return Ok(None);
-        }
-        let file = display(&self.app, Path::new(args.id));
-        match swc::strip_flow(&file, args.code) {
+        };
+        match transformed {
             Ok(code) => Ok(Some(HookTransformOutput { code: Some(code), ..Default::default() })),
             Err(error) => Err(self.fail(file, error)),
         }
@@ -315,6 +326,31 @@ struct NativeInputs<'a> {
     entry_code: &'a str,
     tsconfig: Option<&'a Tsconfig>,
     defines: &'a [(String, String)],
+    worklets_version: Option<&'a str>,
+}
+
+/// The package whose version the worklets transform needs.
+const WORKLETS_PACKAGE: &str = "node_modules/react-native-worklets/package.json";
+
+/// The `version` of the app's `react-native-worklets`, or none when the package is not installed.
+///
+/// # Errors
+///
+/// A [`BuildError::NativeTransform`] (step `worklets`) when the package file is not JSON or has no
+/// `version` text, and a [`BuildError::Io`] when it cannot be read.
+fn worklets_version(app: &Path) -> Result<Option<String>, BuildError> {
+    let path = app.join(WORKLETS_PACKAGE);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => return Err(BuildError::Io { action: "read", path, source }),
+    };
+    let failed = |reason: String| BuildError::NativeTransform { step: "worklets", file: WORKLETS_PACKAGE.to_string(), reason };
+    let package: serde_json::Value = serde_json::from_str(&text).map_err(|e| failed(format!("is not JSON: {e}")))?;
+    match package.get("version").and_then(serde_json::Value::as_str) {
+        Some(version) => Ok(Some(version.to_string())),
+        None => Err(failed("has no version; reinstall react-native-worklets".into())),
+    }
 }
 
 /// The Rolldown options of a native build. `shim` turns a missing export into `undefined`.
@@ -370,6 +406,7 @@ async fn run(inputs: &NativeInputs<'_>, shim: bool) -> Result<Result<Bundled, Ve
         unresolved: unresolved.clone(),
         defined: DefinedNames::of(inputs.defines),
         env_report: env_report.clone(),
+        worklets_version: inputs.worklets_version.map(String::from),
     });
     let mut bundler = Bundler::with_plugins(bundler_options(inputs, shim), vec![Arc::new(plugin)]).map_err(BuildError::Bundler)?;
     let result = bundler.generate().await;
@@ -428,8 +465,16 @@ pub(crate) async fn bundle_native(app: &Path, options: &NativeOptions) -> Result
     let public = PublicEnv::load(app, &options.env)?;
     let defines = client_defines(target, &app_name(app), &public);
     let entry_code = entry_module(&scan.routes);
+    let worklets_version = worklets_version(app)?;
     let mut warnings: Vec<Diagnostic> = scan.warnings.iter().map(|w| Diagnostic::new("route_warning", w.clone())).collect();
-    let inputs = NativeInputs { app, options, entry_code: &entry_code, tsconfig: tsconfig.as_ref(), defines: &defines };
+    let inputs = NativeInputs {
+        app,
+        options,
+        entry_code: &entry_code,
+        tsconfig: tsconfig.as_ref(),
+        defines: &defines,
+        worklets_version: worklets_version.as_deref(),
+    };
     let bundled = match run(&inputs, false).await? {
         Ok(bundled) => bundled,
         Err(errors) if errors.iter().all(|d| is_dependency_missing_export(d, app)) => {
