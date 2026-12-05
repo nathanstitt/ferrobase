@@ -381,7 +381,7 @@ In this order, in one step for each collection (the two-phase rule of pull reque
 
 - All five steps of one frame run with no `await` between them, and frames are applied one at a time in the order of arrival. A step that must wait blocks every later frame.
 - **A step that throws.** Nothing is undone. The connection reports `handler_failed`, and the client recovers as after a `ready` that is not resumed, but no row leaves a store and no count goes down except by a server answer or by demand that ends: every live subscription subscribes again with no `since`, and every key set sends each counted value again. When all of those answers are in, the client computes the filings again from the rows that it holds, corrects the counts to them, and removes the rows that no holder takes. When a subscription throws again before its recovery is complete, it ends with `handler_failed`.
-- **The version rule.** A row whose `_version` is lower than the stored one does not replace it; its holder is still added. Filings are computed from the row that the store holds after this rule, not from the incoming row. The rule is in ONE function that every frame type uses. (Today `SubsetRows.upsert` has no such check.)
+- **The version rule.** A row whose `_version` is lower than the stored one does not replace it; its holder is still added. Filings are computed from the row that the store holds after this rule, not from the incoming row. The rule is in ONE function that every frame type uses. (Today `SubsetRows.upsert` has no such check.) The server keeps the rule sound for an id that is deleted and made again: the `_version` of an id never goes down while the server remembers the id. The tombstone keeps the deleted row's `_version`, and an insert of an id that has a tombstone, or that the same commit deleted, starts at that version + 1.
 
 ### 11.5 What is removed
 
@@ -549,6 +549,7 @@ Each answer names the test that pins it. The client tests are in `client/tests/k
 ## 20. Known limits
 
 - A key subscription sends its values at each reconnect (section 12).
+- The trim removes a tombstone after its retention (7 days). After that, an insert of the id starts at `_version` 1 again. A connected client got the delete when it was committed, and a `since` below the horizon gets a snapshot, not a delta. But a client store that kept the old row in memory through a disconnection longer than the retention keeps it against the snapshot's lower `_version`, by the version rule of section 11.4.
 - The delta of a key subscription (a `since`) has the cost of each filtered delta of 2a: it reads every row of the collection that changed after `since`. A changed row whose field value is not in the set comes back as a delete id, and it counts toward `MAX_DELTA_ENTRIES` (10 000). When the entries pass that limit, the delta is refused and the server sends a full answer (`full: true` for a `keyed`, a `snapshot` for a `sub`).
 - A parent with more than 10 000 readable children in one answer ends in `too_many_rows` for those values. The page then shows the error of the related collection.
 - A related row of a dependent collection shows one round trip after its parent.
