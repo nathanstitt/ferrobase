@@ -7,7 +7,7 @@ use ferrobase_data::{Hooks, HooksFactory, MAX_SNAPSHOT_ROWS, NoHooks, QueryError
 use ferrobase_sync::{
     limits::{HubConfig, Limits},
     protocol::{ClientMessage, ServerMessage},
-    server::MAX_CONNECTION_ROWS,
+    server::{MAX_CONNECTION_ROWS, MAX_SUBSCRIPTIONS},
     test_support::{Client, TestServer, start, start_with_config, test_id},
 };
 use serde_json::{Value, json};
@@ -317,31 +317,106 @@ async fn keys_remove_takes_effect_at_once_and_has_no_answer() {
     assert_eq!(client.next().await, keyed("k", 3, seq, &["t2"], rows(&server, ITEMS, &["i1", "i3"])));
 }
 
-/// While the answer to an `add` waits, rows move. A row that moves from a live value into a new value is
-/// in the `keyed` and gets no `delete` after it; one that moves on to a value outside the set gets its `delete`.
-#[tokio::test]
-async fn keys_a_row_that_moves_into_a_new_value_while_the_keyed_waits_stays_and_one_that_moves_on_leaves() {
-    let server = serve_with(Limits { sub_queries: 1, ..Limits::default() }).await;
-    fixture(&server);
-    let seq = write(&server, json!([item("i6", "t1", "alice", false)]));
+// ---- Commits at or below the seq of a keyed ----
+//
+// The commits of the wait come after the `keyed`. For a commit at or below its `seq` S, a row that the `keyed`
+// holds gets no frame (the `keyed` gave the row as it was at S), and the new values are outside the set for
+// every other row. A commit above S finds the new values in the set.
+
+/// A key subscription of t1 and t3 (rows i1, i4, i6), then an `add` of t2 (rows i3) that waits for a permit.
+/// i6 is bob's public item of t1; t4 is outside the set.
+async fn add_waits(server: &TestServer) -> (Client, tokio::sync::OwnedSemaphorePermit) {
+    fixture(server);
+    let seq = write(server, json!([team("t4"), item("i6", "t1", "bob", false)]));
     let mut client = Client::connect(server.port, &id("alice")).await;
-    client.send(keys_sub("k", ITEMS, "team", &["t1"])).await;
-    assert_eq!(client.next().await, snapshot("k", rows(&server, ITEMS, &["i1", "i6"]), seq));
+    client.send(keys_sub("k", ITEMS, "team", &["t1", "t3"])).await;
+    assert_eq!(client.next().await, snapshot("k", rows(server, ITEMS, &["i1", "i4", "i6"]), seq));
     let permits = server.hub.hold_sub_permits().await;
     client.send(json!({"t": "keys", "sub": "k", "n": 1, "add": ids(&["t2"])})).await;
     until("the keys waits", || server.hub.sub_queries().waiting == 1).await;
+    (client, permits)
+}
+
+fn one_sub_query() -> Limits {
+    Limits { sub_queries: 1, ..Limits::default() }
+}
+
+/// A row that moves from a live value into the new value before S: the `keyed` holds it, and no frame follows.
+#[tokio::test]
+async fn keys_a_row_that_moves_into_the_new_value_before_the_keyed_seq_is_in_the_keyed_and_gets_no_frame() {
+    let server = serve_with(one_sub_query()).await;
+    let (mut client, permits) = add_waits(&server).await;
     let moved = write(&server, json!([set(ITEMS, "i1", json!({"team": id("t2")}))]));
-    let into = write(&server, json!([set(ITEMS, "i6", json!({"team": id("t2")}))]));
-    let on = write(&server, json!([set(ITEMS, "i6", json!({"team": id("t3")}))]));
     nothing_before_pong(&mut client).await;
     drop(permits);
-    assert_eq!(client.next().await, keyed("k", 1, on, &["t2"], rows(&server, ITEMS, &["i1", "i3"])));
+    assert_eq!(client.next().await, keyed("k", 1, moved, &["t2"], rows(&server, ITEMS, &["i1", "i3"])));
     assert_eq!(client.next().await, commit(moved));
+}
+
+/// A row of the new value that moves to a live value and back before S: the `keyed` holds it, and no
+/// insert and no delete follow.
+#[tokio::test]
+async fn keys_a_row_that_leaves_the_new_value_and_comes_back_before_the_keyed_seq_gets_no_frame() {
+    let server = serve_with(one_sub_query()).await;
+    let (mut client, permits) = add_waits(&server).await;
+    let away = write(&server, json!([set(ITEMS, "i3", json!({"team": id("t3")}))]));
+    let back = write(&server, json!([set(ITEMS, "i3", json!({"team": id("t2")}))]));
+    nothing_before_pong(&mut client).await;
+    drop(permits);
+    assert_eq!(client.next().await, keyed("k", 1, back, &["t2"], rows(&server, ITEMS, &["i3"])));
+    assert_eq!(client.next().await, commit(away));
+    assert_eq!(client.next().await, commit(back));
+}
+
+/// A row that moves from a live value through the new value to a value outside the set before S: the
+/// `keyed` does not hold it, and it gets its delete.
+#[tokio::test]
+async fn keys_a_row_that_moves_through_the_new_value_and_out_before_the_keyed_seq_gets_its_delete() {
+    let server = serve_with(one_sub_query()).await;
+    let (mut client, permits) = add_waits(&server).await;
+    let into = write(&server, json!([set(ITEMS, "i1", json!({"team": id("t2")}))]));
+    let out = write(&server, json!([set(ITEMS, "i1", json!({"team": id("t4")}))]));
+    nothing_before_pong(&mut client).await;
+    drop(permits);
+    assert_eq!(client.next().await, keyed("k", 1, out, &["t2"], rows(&server, ITEMS, &["i3"])));
+    assert_eq!(client.next().await, gone("k", into, "i1"));
     assert_eq!(client.next().await, commit(into));
-    assert_eq!(client.next().await, gone("k", on, "i6"));
-    assert_eq!(client.next().await, commit(on));
-    let seq = write(&server, json!([set(ITEMS, "i1", json!({"title": "one"}))]));
-    assert_eq!(client.next().await, change("k", seq, "update", row(&server, ITEMS, "i1")), "t2 is live after the keyed");
+    assert_eq!(client.next().await, commit(out));
+}
+
+/// A row of the new value that the user cannot read and then can read again before S, and a row that moves
+/// into the new value as it becomes unreadable and is readable again before S: the `keyed` holds both, and
+/// no delete follows.
+#[tokio::test]
+async fn keys_a_row_of_the_new_value_that_is_unreadable_for_a_time_before_the_keyed_seq_gets_no_delete() {
+    let server = serve_with(one_sub_query()).await;
+    let (mut client, permits) = add_waits(&server).await;
+    let hidden =
+        write(&server, json!([set(ITEMS, "i3", json!({"private": true})), set(ITEMS, "i6", json!({"team": id("t2"), "private": true}))]));
+    let shown = write(&server, json!([set(ITEMS, "i3", json!({"private": false})), set(ITEMS, "i6", json!({"private": false}))]));
+    nothing_before_pong(&mut client).await;
+    drop(permits);
+    assert_eq!(client.next().await, keyed("k", 1, shown, &["t2"], rows(&server, ITEMS, &["i3", "i6"])));
+    assert_eq!(client.next().await, commit(hidden));
+    assert_eq!(client.next().await, commit(shown));
+}
+
+/// A commit above S finds the new value in the set: the rows of the `keyed` get their normal frames again.
+#[tokio::test]
+async fn keys_a_commit_above_the_keyed_seq_gives_the_normal_frames() {
+    let server = serve_with(one_sub_query()).await;
+    let (mut client, permits) = add_waits(&server).await;
+    let moved = write(&server, json!([set(ITEMS, "i1", json!({"team": id("t2")}))]));
+    nothing_before_pong(&mut client).await;
+    drop(permits);
+    assert_eq!(client.next().await, keyed("k", 1, moved, &["t2"], rows(&server, ITEMS, &["i1", "i3"])));
+    assert_eq!(client.next().await, commit(moved));
+    let seq = write(&server, json!([set(ITEMS, "i1", json!({"title": "one"})), set(ITEMS, "i3", json!({"team": id("t4")}))]));
+    assert_eq!(client.next().await, change("k", seq, "update", row(&server, ITEMS, "i1")));
+    assert_eq!(client.next().await, gone("k", seq, "i3"));
+    assert_eq!(client.next().await, commit(seq));
+    let seq = write(&server, json!([set(ITEMS, "i4", json!({"team": id("t2")}))]));
+    assert_eq!(client.next().await, change("k", seq, "update", row(&server, ITEMS, "i4")), "t2 is live");
     assert_eq!(client.next().await, commit(seq));
 }
 
@@ -493,6 +568,24 @@ async fn keys_a_keys_frame_waits_for_the_slot_and_the_connection_keeps_reading()
     assert_eq!(client.next().await, commit(seq));
 }
 
+/// Two `keys` behind one wait add the same value: the second finds it in the set, and its `keyed` has no values.
+#[tokio::test]
+async fn keys_a_second_add_of_the_same_value_behind_the_first_gets_a_keyed_with_no_values() {
+    let server = serve_with(one_sub_query()).await;
+    let seq = fixture(&server);
+    let mut client = Client::connect(server.port, &id("alice")).await;
+    client.send(keys_sub("k", ITEMS, "team", &["t1"])).await;
+    assert_eq!(client.next().await, snapshot("k", rows(&server, ITEMS, &["i1"]), seq));
+    let permits = server.hub.hold_sub_permits().await;
+    client.send(json!({"t": "keys", "sub": "k", "n": 1, "add": ids(&["t2"])})).await;
+    until("the keys waits", || server.hub.sub_queries().waiting == 1).await;
+    client.send(json!({"t": "keys", "sub": "k", "n": 2, "add": ids(&["t2"])})).await;
+    nothing_before_pong(&mut client).await;
+    drop(permits);
+    assert_eq!(client.next().await, keyed("k", 1, seq, &["t2"], rows(&server, ITEMS, &["i3"])));
+    assert_eq!(client.next().await, keyed("k", 2, seq, &[], json!([])));
+}
+
 // ---- Errors ----
 
 /// Each refused `sub` gets its error with its id and keeps nothing.
@@ -617,6 +710,29 @@ async fn keys_the_frame_level_refusals_of_a_keys_frame_carry_its_sub() {
     assert_eq!(client.next().await, failure("rate_limited", "the connection sent more messages than its rate allows; send fewer", "k"));
 }
 
+/// A `keys` whose query fails with a storage error gets `storage` with the subscription's id; the connection
+/// stays open, and the subscription stays live with its set.
+#[tokio::test]
+async fn keys_a_storage_error_of_an_add_is_storage_with_the_subscription_id_and_the_set_stays() {
+    let server = serve().await;
+    let seq = fixture(&server);
+    let mut client = Client::connect(server.port, &id("alice")).await;
+    client.send(keys_sub("k", ITEMS, "team", &["t1"])).await;
+    assert_eq!(client.next().await, snapshot("k", rows(&server, ITEMS, &["i1"]), seq));
+    // Text that is not UTF-8, written outside capture.
+    server
+        .database
+        .with_writer(|conn| conn.execute("UPDATE notes_items SET title = CAST(x'ff' AS TEXT) WHERE id = ?1", [id("i3")]))
+        .unwrap()
+        .unwrap();
+    let message = server.rows_of(&alice(), ITEMS, &json!({"team": {"_eq": id("t2")}})).unwrap_err().to_string();
+    client.send(json!({"t": "keys", "sub": "k", "n": 1, "add": ids(&["t2"])})).await;
+    assert_eq!(client.next().await, failure("storage", &message, "k"));
+    let seq = write(&server, json!([set(ITEMS, "i1", json!({"title": "one"})), set(ITEMS, "i4", json!({"title": "four"}))]));
+    assert_eq!(client.next().await, change("k", seq, "update", row(&server, ITEMS, "i1")));
+    assert_eq!(client.next().await, commit(seq));
+}
+
 // ---- Limits ----
 
 #[tokio::test]
@@ -650,7 +766,7 @@ async fn keys_the_limits_of_a_set_count_each_value_once_and_a_refused_add_change
 #[test]
 fn keys_the_default_limits_are_those_of_the_spec() {
     let limits = Limits::default();
-    assert_eq!((limits.key_values, limits.key_set_bytes), (10_000, 1_048_576));
+    assert_eq!((limits.key_values, limits.key_set_bytes, limits.queried_rows), (10_000, 1_048_576, MAX_SNAPSHOT_ROWS));
     assert_eq!((ferrobase_sync::limits::MAX_KEY_VALUES, ferrobase_sync::limits::MAX_KEY_SET_BYTES), (10_000, 1_048_576));
 }
 
@@ -715,4 +831,103 @@ async fn keys_the_rows_of_a_keyed_count_against_the_connection_rows() {
     let seq = write(&server, json!([set(ITEMS, "t3x00000", json!({"title": "x"})), set(ITEMS, "t4x00000", json!({"title": "y"}))]));
     assert_eq!(client.next().await, change("k", seq, "update", row(&server, ITEMS, "t4x00000")));
     assert_eq!(client.next().await, commit(seq));
+}
+
+/// Key subscriptions count against `MAX_SUBSCRIPTIONS` as any subscription does.
+#[tokio::test]
+async fn keys_key_subscriptions_count_against_the_subscriptions_of_a_connection() {
+    assert_eq!(MAX_SUBSCRIPTIONS, 100);
+    let server = serve().await;
+    let seq = fixture(&server);
+    let mut client = Client::connect(server.port, &id("alice")).await;
+    for index in 0..MAX_SUBSCRIPTIONS {
+        let sub = format!("k{index}");
+        client.send(keys_sub(&sub, ITEMS, "team", &["t1"])).await;
+        assert_eq!(client.next().await, snapshot(&sub, rows(&server, ITEMS, &["i1"]), seq));
+    }
+    client.send(keys_sub("over", ITEMS, "team", &["t1"])).await;
+    let message = "a connection holds at most 100 subscriptions; send unsub for one first";
+    assert_eq!(client.next().await, failure("too_many_subscriptions", message, "over"));
+    client.send(json!({"t": "unsub", "id": "k0"})).await;
+    client.send(keys_sub("over", ITEMS, "team", &["t1"])).await;
+    assert_eq!(client.next().await, snapshot("over", rows(&server, ITEMS, &["i1"]), seq));
+}
+
+/// A key subscription of a dependent collection holds at most `Limits::queried_rows` rows: a `sub` above it
+/// is `too_many_rows` and keeps nothing; an `add` that would take the subscription above it is
+/// `too_many_rows` with the subscription's id, the subscription stays live with its set, and the values
+/// join nothing.
+#[tokio::test]
+async fn keys_a_dependent_key_subscription_above_its_rows_is_too_many_rows_and_the_set_stays() {
+    let server = serve_with(Limits { queried_rows: 2, ..Limits::default() }).await;
+    let member = |name: &str, team: &str| json!({"op": "insert", "collection": "notes/members", "row": {"id": id(name), "team": id(team), "user": id("alice")}});
+    let task =
+        |name: &str, team: &str| json!({"op": "insert", "collection": TASKS, "row": {"id": id(name), "team": id(team), "title": name}});
+    let seq = write(
+        &server,
+        json!([
+            team("t1"),
+            team("t2"),
+            team("t3"),
+            member("m1", "t1"),
+            member("m2", "t2"),
+            member("m3", "t3"),
+            task("a1", "t1"),
+            task("a2", "t2"),
+            task("a3", "t2"),
+            task("a4", "t3")
+        ]),
+    );
+    let message = QueryError::TooManyRows { limit: 2 }.to_string();
+    let mut client = Client::connect(server.port, &id("alice")).await;
+    client.send(keys_sub("big", TASKS, "team", &["t1", "t2"])).await;
+    assert_eq!(client.next().await, failure("too_many_rows", &message, "big"));
+    client.send(keys_sub("k", TASKS, "team", &["t1"])).await;
+    assert_eq!(client.next().await, snapshot("k", rows(&server, TASKS, &["a1"]), seq));
+    client.send(json!({"t": "keys", "sub": "k", "n": 1, "add": ids(&["t2"])})).await;
+    assert_eq!(client.next().await, failure("too_many_rows", &message, "k"));
+    client.send(json!({"t": "keys", "sub": "k", "n": 2, "add": ids(&["t3"])})).await;
+    assert_eq!(client.next().await, keyed("k", 2, seq, &["t3"], rows(&server, TASKS, &["a4"])));
+    let seq = write(&server, json!([set(TASKS, "a1", json!({"title": "one"})), set(TASKS, "a2", json!({"title": "two"}))]));
+    assert_eq!(client.next().await, change("k", seq, "update", row(&server, TASKS, "a1")), "t2 did not join");
+    assert_eq!(client.next().await, commit(seq));
+}
+
+/// A removed value frees the rows of the answer that added it, from the subscription and from the
+/// connection: the same value added and removed again and again never reaches `MAX_CONNECTION_ROWS`, for a
+/// full `keyed` and for a delta `keyed` (`full: false`).
+#[tokio::test]
+async fn keys_a_removed_value_frees_the_rows_of_its_answer() {
+    const ROWS: usize = 2_000;
+    let cycles = MAX_CONNECTION_ROWS / ROWS + 2;
+    let server = serve_with(Limits { rate_burst: 1_000, ..Limits::default() }).await;
+    write(&server, json!([team("t1"), team("t2")]));
+    let (mut client, ready) = Client::connect_resuming(server.port, &id("alice"), None).await;
+    let since = ready["seq"].as_u64().unwrap();
+    // The rows are written after the ready's seq, so that a delta from it holds them all.
+    let seq = write(&server, Value::Array((0..ROWS).map(|i| item(&format!("r{i:05}"), "t1", "alice", false)).collect()));
+    assert_eq!(client.next().await, commit(seq));
+    client.send(keys_sub("k", ITEMS, "team", &["t2"])).await;
+    assert_eq!(client.next().await["t"], "snapshot");
+    let mut n = 0;
+    for full in [true, false] {
+        for _ in 0..cycles {
+            n += 1;
+            let mut add = json!({"t": "keys", "sub": "k", "n": n, "add": ids(&["t1"])});
+            if !full {
+                add["since"] = json!(since);
+            }
+            client.send(add).await;
+            let answer = client.next().await;
+            assert_eq!(
+                (answer["t"].as_str(), answer["full"].as_bool(), answer["rows"].as_array().map(Vec::len)),
+                (Some("keyed"), Some(full), Some(ROWS)),
+                "{}",
+                answer["message"]
+            );
+            n += 1;
+            client.send(json!({"t": "keys", "sub": "k", "n": n, "remove": ids(&["t1"])})).await;
+        }
+    }
+    nothing_before_pong(&mut client).await;
 }

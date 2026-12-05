@@ -84,6 +84,10 @@ pub struct Limits {
     pub key_values: usize,
     /// The most bytes of value text in the set of one key subscription ([`MAX_KEY_SET_BYTES`]).
     pub key_set_bytes: usize,
+    /// The most rows that one subscription of a dependent collection holds
+    /// ([`ferrobase_data::MAX_SNAPSHOT_ROWS`]): the rows of its snapshot, and the rows that its `keyed`
+    /// answers and its change feed add. Tests use a small limit.
+    pub queried_rows: usize,
 }
 
 impl Default for Limits {
@@ -105,6 +109,7 @@ impl Default for Limits {
             back_relation_rows: ferrobase_data::MAX_BACK_RELATION_ROWS,
             key_values: MAX_KEY_VALUES,
             key_set_bytes: MAX_KEY_SET_BYTES,
+            queried_rows: ferrobase_data::MAX_SNAPSHOT_ROWS,
         }
     }
 }

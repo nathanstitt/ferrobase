@@ -38,7 +38,7 @@ use ferrobase_data::{
 use tokio::sync::Semaphore;
 
 use crate::{
-    matching::{fingerprint, id_of, row_as_sent},
+    matching::{change_id, fingerprint, id_of, row_as_sent},
     protocol::{Event, ExpandedNode, ServerMessage},
     server::{Counters, Ended, blocking, end_with},
 };
@@ -149,15 +149,6 @@ fn link_id(row: &Row, field: &str) -> Option<RowId> {
 
 fn links_of(row: &Row, fields: &[String]) -> Links {
     fields.iter().map(|field| link_id(row, field)).collect()
-}
-
-/// The id of the row of a change: of the new row, else of the old one.
-fn change_id(change: &Change) -> RowId {
-    match (&change.new, &change.old) {
-        (Some(row), _) | (None, OldRow::Row(row)) => id_of(row),
-        (None, OldRow::Unreadable { id }) => id.clone(),
-        (None, OldRow::Absent) => RowId::default(),
-    }
 }
 
 /// The row as `user` gets it when the read rule of `collection` (a pure one) lets `user` read it; `None` when

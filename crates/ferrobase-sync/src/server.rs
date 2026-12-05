@@ -72,7 +72,7 @@ use crate::{
     expand::{ExpandQuery, Expansion},
     keys::{FIELD_NAME_MESSAGE, KeySet, Refused, SetLimits, field_name_ok, parse_values},
     limits::{AllowedOrigin, HubConfig, Limits, TokenBucket},
-    matching::{changed_ids, diff, event_for, event_with, fingerprint, id_of},
+    matching::{change_id, changed_ids, diff, event_for, event_with, fingerprint, id_of},
     protocol::{
         ClientMessage, ErrorBody, Event, HelloProtocol, KeySpec, MAX_ID_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, ServerMessage,
         Supported, UntilValue, WireLimits, collection_name, hello_protocol, parse_failure, rate_limited,
@@ -778,7 +778,7 @@ enum Tracking {
     InMemory { masked_filter: Option<Expr> },
     /// A dependent collection: the rows are queried again after each commit that can change them.
     /// `sent` holds the id of each row that the client holds, with the `fingerprint` of the row as
-    /// sent; `MAX_SNAPSHOT_ROWS` bounds it. For a key subscription, `held` gives the key value of each row
+    /// sent; `Limits::queried_rows` bounds it. For a key subscription, `held` gives the key value of each row
     /// of `sent`, so that a `remove` drops the rows of its values from `sent` at once (the client drops
     /// them itself); it is empty for any other subscription.
     Queried { sent: BTreeMap<RowId, u64>, held: BTreeMap<RowId, String> },
@@ -893,19 +893,11 @@ struct SubQuery {
 fn answer_sub(database: &Database, user: &User, query: SubQuery) -> Result<Answer, QueryError> {
     let SubQuery { collection, filter, ordered, since, resume_from, dependent, plan, cap, keys } = query;
     let (collection, filter) = (&collection, filter.as_ref());
-    if let Some((key, values)) = &keys {
-        if let Some(since) = resume_from {
-            match database.query_keys_delta(user, key, values, since)? {
-                Resume::Delta(delta) => return Ok(Answer::Delta { since, delta, window: None }),
-                Resume::Refused(refusal) => {
-                    Span::current().record("no_delta", refusal.reason());
-                }
-            }
-        } else if since.is_some() {
-            Span::current().record("no_delta", if dependent { "dependent" } else { "not_resumed" });
-        }
-        let snapshot = database.query_keys(user, key, values)?;
-        return Ok(Answer::Snapshot { rows: snapshot.rows, seq: snapshot.seq, window: None, nodes: None });
+    if let Some((key, values)) = keys {
+        return Ok(match answer_keys(database, user, KeysQuery { key, values, since, resume_from, dependent })? {
+            KeysAnswer::Full(snapshot) => Answer::Snapshot { rows: snapshot.rows, seq: snapshot.seq, window: None, nodes: None },
+            KeysAnswer::Delta { since, delta } => Answer::Delta { since, delta, window: None },
+        });
     }
     if let Some(since) = resume_from {
         match known_window(ordered.as_ref()) {
@@ -1046,7 +1038,7 @@ enum QueuedFrame {
 }
 
 /// The query that runs (or waits for its permit) while the connection keeps reading: one slot, taken by a
-/// `sub` or by an `agg`. (The re-run of a live aggregate is not in this slot: see `Connection::rerun`.)
+/// `sub`, an `agg` or the `add` of a `keys`. (The re-run of a live aggregate is not in this slot: see `Connection::rerun`.)
 pub(crate) enum PendingQuery {
     // Boxed: one slot of the connection, so the enum stays small.
     Sub(Box<PendingSub>),
@@ -1095,7 +1087,7 @@ enum KeysAnswer {
     /// Every row of the new values.
     Full(Snapshot),
     /// What changed after `since` for the new values.
-    Delta(Delta),
+    Delta { since: u64, delta: Delta },
 }
 
 /// What the query of a `keys` gives.
@@ -1112,13 +1104,13 @@ struct KeysQuery {
     dependent: bool,
 }
 
-/// The query of a `keys`, on a blocking thread: a delta of the new values from `resume_from` when the server
-/// can give one, else all their rows.
+/// The query of a `keys`, and of a `sub` with `keys`, on a blocking thread: a delta of the values from
+/// `resume_from` when the server can give one, else all their rows.
 fn answer_keys(database: &Database, user: &User, query: KeysQuery) -> Result<KeysAnswer, QueryError> {
     let KeysQuery { key, values, since, resume_from, dependent } = query;
     if let Some(since) = resume_from {
         match database.query_keys_delta(user, &key, &values, since)? {
-            Resume::Delta(delta) => return Ok(KeysAnswer::Delta(delta)),
+            Resume::Delta(delta) => return Ok(KeysAnswer::Delta { since, delta }),
             Resume::Refused(refusal) => {
                 Span::current().record("no_delta", refusal.reason());
             }
@@ -1205,11 +1197,11 @@ pub(crate) struct Connection {
     new_commits: Option<FeedReceiver>,
     /// The channel of the hub's commits for this connection, after `hello`.
     commits: Option<mpsc::Receiver<Arc<Commit>>>,
-    /// The commits that came while a pending query (`sub` or `agg`) waited for its permit or its query, and those that came while
-    /// the queue was not empty, in order. They are handled one at a time after the answer, before the
+    /// The commits that came while a pending query (of a `sub`, an `agg` or a `keys`) waited for its permit or
+    /// its query, and those that came while the queue was not empty, in order. They are handled one at a time after the answer, before the
     /// queued frames of the client. At most `commit_buffer * QUEUE_FACTOR`.
     queued: VecDeque<Arc<Commit>>,
-    /// The `sub` or `agg` whose permit or query the connection waits for.
+    /// The query (of a `sub`, an `agg` or a `keys`) whose permit or query the connection waits for.
     pub(crate) pending: Option<PendingQuery>,
     /// The re-run of a live aggregate that waits for its permit or runs: at most one for each connection. It
     /// does not make the connection busy: commits and client frames are handled as they come meanwhile.
@@ -1777,7 +1769,9 @@ impl Connection {
         if !fresh.is_empty() && rows_full {
             return too_many_connection_rows(sub);
         }
-        set.take(n, &remove);
+        let freed = set.take(n, &remove);
+        subscription.rows = subscription.rows.saturating_sub(freed);
+        session.rows = session.rows.saturating_sub(freed);
         if let Tracking::Queried { sent, held } = &mut subscription.tracking {
             // The client drops the rows of the removed values itself.
             held.retain(|row, value| {
@@ -1816,8 +1810,10 @@ impl Connection {
     }
 
     /// Answers the pending `keys` with the result of its query: the `keyed` frame, or the error. The new
-    /// values join the set with the answer's `seq`; on an error they join nothing, and the subscription
-    /// stays live with its set.
+    /// values join the set with the answer's `seq` and its rows (`KeySet::join`). On an error they join
+    /// nothing, and the subscription stays live with its set: also on `too_many_rows`, when the rows would
+    /// take the connection past `MAX_CONNECTION_ROWS`, or a subscription of a dependent collection past
+    /// `Limits::queried_rows`.
     fn finish_keys(&mut self, pending: PendingKeys, result: KeysResult) -> Vec<ServerMessage> {
         let PendingKeys { sub, n, values, span, .. } = pending;
         let database = self.hub.database.get().cloned();
@@ -1832,7 +1828,7 @@ impl Connection {
         };
         let (rows, deletes, seq, full) = match answer {
             KeysAnswer::Full(snapshot) => (snapshot.rows, None, snapshot.seq, true),
-            KeysAnswer::Delta(delta) => (delta.rows, Some(delta.deletes), delta.seq, false),
+            KeysAnswer::Delta { delta, .. } => (delta.rows, Some(delta.deletes), delta.seq, false),
         };
         let span = Span::current();
         span.record("answer", if full { "full" } else { "delta" });
@@ -1845,13 +1841,19 @@ impl Connection {
         if session.rows.saturating_add(rows.len()) > MAX_CONNECTION_ROWS {
             return too_many_connection_rows(sub);
         }
+        let last_commit = session.last_commit;
         // While the query ran, the connection handled no frame and no commit: the subscription is there.
         let Some(subscription) = session.subscriptions.get_mut(&sub) else { return Vec::new() };
         let Some(set) = subscription.keys.as_mut() else { return Vec::new() };
-        set.join(&values, seq);
         if let (Tracking::Queried { sent, held }, Some(definition)) =
             (&mut subscription.tracking, database.schema().collections.get(&subscription.collection))
         {
+            // A row of the answer can be in `sent` already: it moved from a value of the set into a new one.
+            let held_after = sent.len() + rows.iter().filter(|row| !sent.contains_key(&id_of(row))).count();
+            if held_after > self.hub.limits.queried_rows {
+                let failure = QueryError::TooManyRows { limit: self.hub.limits.queried_rows };
+                return refuse(failure.code(), failure.to_string(), &sub);
+            }
             for row in &rows {
                 sent.insert(id_of(row), fingerprint(definition, row));
                 if let Some(value) = set.value_of(row) {
@@ -1859,6 +1861,9 @@ impl Connection {
                 }
             }
         }
+        set.join(&values, seq, &rows);
+        // No commit at or below `seq` comes after the commits that the connection has handled.
+        set.settle(last_commit);
         subscription.rows += rows.len();
         session.rows += rows.len();
         vec![ServerMessage::Keyed { sub, n, seq, values, rows, deletes, full, expanded: None }]
@@ -1996,6 +2001,11 @@ impl Connection {
         if nodes.is_some() {
             span.record("node_rows", node_rows);
         }
+        // A dependent collection never takes a delta: `sent` holds exactly the rows of the snapshot.
+        if dependent && rows.len() > self.hub.limits.queried_rows {
+            let failure = QueryError::TooManyRows { limit: self.hub.limits.queried_rows };
+            return refuse(failure.code(), failure.to_string(), &id);
+        }
         let Some(session) = self.session.as_mut() else { return Vec::new() };
         // The server does not know which rows the client holds: a delta counts its rows, as a snapshot does.
         // The rows of the nodes count with the root's.
@@ -2006,7 +2016,7 @@ impl Connection {
         // The query projected the rows for the user, and refused a filter or an order on a field that the
         // user can read in no row.
         // The values of a key subscription are live after the answer's number.
-        let keys = keys.map(|(key, values)| KeySet::new(key, &values, seq));
+        let keys = keys.map(|(key, values)| KeySet::new(key, &values, seq, rows));
         let tracking = if dependent {
             // A rule with exists is never evaluated in memory: the feed queries the rows again. A
             // dependent collection never takes a delta (`resume_from` is none for it, and `query_delta`
@@ -2055,8 +2065,9 @@ impl Connection {
         vec![frame]
     }
 
-    /// True while the connection waits for a pending query (`sub` or `agg`) or has queued work: then a commit and a client frame
-    /// (other than `ping`) wait in the queues, so that they are handled in arrival order after the answer.
+    /// True while the connection waits for its pending query (of a `sub`, an `agg` or a `keys`) or has queued
+    /// work: then a commit and a client frame (other than `ping`) wait in the queues, so that they are handled
+    /// in arrival order after the answer.
     fn busy(&self) -> bool {
         self.pending.is_some() || !self.queued.is_empty() || !self.queued_frames.is_empty()
     }
@@ -2073,7 +2084,7 @@ impl Connection {
         self.hub.counters.queued_commits.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// The first queued commit, when no `sub` is pending.
+    /// The first queued commit, when no query (of a `sub`, an `agg` or a `keys`) is pending.
     fn next_queued_commit(&mut self) -> Option<Arc<Commit>> {
         if self.pending.is_some() {
             return None;
@@ -2083,7 +2094,8 @@ impl Connection {
         Some(commit)
     }
 
-    /// The first queued client frame, when no `sub` is pending and no commit is queued.
+    /// The first queued client frame, when no query (of a `sub`, an `agg` or a `keys`) is pending and no
+    /// commit is queued.
     fn next_queued_frame(&mut self) -> Option<QueuedFrame> {
         if self.pending.is_some() || !self.queued.is_empty() {
             return None;
@@ -2209,9 +2221,11 @@ impl Connection {
                 Tracking::InMemory { masked_filter } => {
                     for change in commit.changes.iter().filter(|change| change.collection == subscription.collection) {
                         let event = match &subscription.keys {
+                            // A `keyed` at or above this commit gave the row as it was then.
+                            Some(set) if set.skips(change_id(change).as_str(), commit.seq) => None,
                             // One lookup in the set; the key field has no field read rule, so the row's value is
                             // the value that the user reads.
-                            Some(set) => event_with(definition, user, change, |row| set.membership(row, commit.seq)),
+                            Some(set) => event_with(definition, user, change, |row| set.member(row, commit.seq)),
                             None => event_for(definition, masked_filter.as_ref(), user, change),
                         };
                         let Some((event, row, row_id)) = event else {
@@ -2239,6 +2253,7 @@ impl Connection {
                             filter: subscription.filter.as_ref(),
                             window: subscription.window.as_ref(),
                             keys: subscription.keys.as_ref(),
+                            rows_limit: hub.limits.queried_rows,
                             counters: &hub.counters,
                             permits: &hub.feed_permits,
                         };
@@ -2298,6 +2313,9 @@ impl Connection {
         }
         out.extend(expanded_own);
         out.extend(plain_own);
+        for set in subscriptions.values_mut().filter_map(|subscription| subscription.keys.as_mut()) {
+            set.settle(commit.seq);
+        }
         for (id, Ended { code, message }) in ended {
             session.remove(&id);
             out.push(error(code, message, Some(id)));
@@ -2317,8 +2335,11 @@ struct Query<'a> {
     /// The window of an ordered subscription; its range is passed apart from the client's filter.
     window: Option<&'a Window>,
     /// The set of a key subscription: a full query reads the rows of its values, an id query keeps the
-    /// rows whose value is in it.
+    /// rows whose value is in it. The read is at or above the `seq` of every `keyed` that the connection
+    /// sent, so every value of the set is live for it, also for a commit at or below such a `seq`.
     keys: Option<&'a KeySet>,
+    /// The most rows that the subscription holds (`Limits::queried_rows`).
+    rows_limit: usize,
     counters: &'a Counters,
     /// The hub's permits of the change-feed queries.
     permits: &'a Arc<Semaphore>,
@@ -2336,7 +2357,7 @@ struct Query<'a> {
 ///
 /// # Errors
 ///
-/// `Ended` when the query fails, or when the subscription would hold more than `MAX_SNAPSHOT_ROWS`
+/// `Ended` when the query fails, or when the subscription would hold more than `Limits::queried_rows`
 /// rows (`too_many_rows`; no frame of this diff goes out then). A `storage` failure is also logged; the caller then closes the connection.
 async fn follow(
     query: Query<'_>,
@@ -2400,8 +2421,8 @@ async fn follow(
     let counts = diff(definition, sub, seq, sent, snapshot.rows, scope.as_ref(), &mut frames);
     held.retain(|row, _| sent.contains_key(row));
     // An id query has no row limit: rows that enter one by one can take the subscription past it.
-    if sent.len() > MAX_SNAPSHOT_ROWS {
-        let failure = QueryError::TooManyRows { limit: MAX_SNAPSHOT_ROWS };
+    if sent.len() > query.rows_limit {
+        let failure = QueryError::TooManyRows { limit: query.rows_limit };
         return Err(end_with(query.collection, kind, failure.code(), failure.to_string()));
     }
     out.extend(frames);
