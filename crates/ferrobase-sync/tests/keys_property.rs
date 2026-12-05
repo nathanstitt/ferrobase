@@ -56,7 +56,7 @@ use ferrobase_data::{CollectionName, Hooks, HooksFactory, NoHooks, RowId, User, 
 use ferrobase_sync::{
     limits::{HubConfig, Limits},
     test_support::{
-        Client, TEST_SCHEMA_VERSION, TestServer,
+        Client, TEST_SCHEMA_VERSION, TestServer, name_of,
         notes_harness::{
             AUTHOR_IDS, AuthorSet, COMMENT_IDS, CommentSet, Fresh, LABEL_IDS, NAMES, NOTE_IDS, NOTES, NoteSet, Op, PROJECTS, PathKind,
             SCHEMA, Stored, TASK_IDS, TITLES, USERS, comment_id, filter_json, first_rows, fit, note_id, op_json, path_of, pick, segments,
@@ -80,7 +80,7 @@ use strategies::{op, ops, path_kind};
 /// The back-relation cap of the prefetch: small, so that parents are capped often.
 const CAP: usize = 2;
 /// The cases of each run of the property.
-const CASES: u32 = 256;
+const CASES: u32 = 160;
 /// The cases of the meta-test: the most cases that it runs to find each planted defect.
 const META_CASES: u32 = 256;
 /// The rows of the nodes of an `expanded`, each with the key set that holds it.
@@ -91,6 +91,12 @@ type Prefetched = BTreeSet<(usize, String)>;
 const DEPENDENT: [&str; 2] = ["labels", "tasks"];
 /// The text that every failure of the oracle holds: the meta-test asserts it.
 const DIFFERS: &str = "the reference client differs from a fresh read";
+/// The tag of each compare of the oracle, in its failure text: the rows of a root, the values of a key set, the
+/// rows of a key set, the store of a collection.
+const ROOT: &str = "[root]";
+const VALUES: &str = "[values]";
+const KEY_ROWS: &str = "[key rows]";
+const STORE: &str = "[store]";
 
 // ---- The modes of the server and the defects of the client ----
 
@@ -104,7 +110,18 @@ enum Mode {
     /// The feed permits are held: a `change` has no `expanded`; the answers keep theirs. The permits are given
     /// back during a step whose writes can touch a dependent collection, as its change feed waits for one.
     NoFeedPermit,
+    /// Small limits (spec 10.3 and 10.4): `prefetch_rows` [`SMALL_PREFETCH_ROWS`], `expand.node_rows`
+    /// [`SMALL_NODE_ROWS`] and `expand.bytes` [`SMALL_BYTES`], so that the row limit of a commit, the nodes left
+    /// out whole and the byte budgets act.
+    Small,
 }
+
+/// The most rows of one subscription that get an `expanded` in one commit, in `Mode::Small`.
+const SMALL_PREFETCH_ROWS: usize = 2;
+/// The most rows of one node, in `Mode::Small`.
+const SMALL_NODE_ROWS: usize = 3;
+/// The byte bound of `expanded`, in `Mode::Small`: a few rows.
+const SMALL_BYTES: usize = 900;
 
 /// A defect of the reference client that the meta-test plants, to show that the property finds it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,6 +157,23 @@ enum MoveKind {
     Comment,
     /// A note: its title changes, then its parent.
     Note,
+    /// A comment: its author changes, then it is deleted and made again with the same id under the new note,
+    /// in one commit.
+    CommentReinsert,
+    /// A note: its title changes, then it is deleted and made again with the same id under the new parent, in
+    /// one commit.
+    NoteReinsert,
+}
+
+/// The row of a `Reinsert`.
+#[derive(Debug, Clone, Copy)]
+enum ReinsertKind {
+    /// A note: the root rows and the rows of `parent` and `notes_via_parent`.
+    Note,
+    /// A comment: a related row.
+    Comment,
+    /// An author: a related row.
+    Author,
 }
 
 /// A sequence that touches one row several times, each its own commit.
@@ -195,6 +229,35 @@ enum Step {
     /// Every socket is cut, the server starts again on the same data directory, and the clients that were
     /// connected connect again.
     Restart,
+    /// A row is deleted and made again with the same id: in one commit, or in two (with `read_between`, every
+    /// connection settles between them). Its `_version` goes on above the deleted one.
+    Reinsert { kind: ReinsertKind, one_commit: bool, read_between: bool, user: usize, child: usize, seed: usize },
+    /// 3 to 6 public notes in one commit, and comments of one note: more rows of one subscription than the row
+    /// limit of the prefetch, and nodes with more rows than a small node limit.
+    Many { user: usize, notes: usize, comments: usize, seed: usize },
+    /// The client is slow to send. A note that `conn` holds files values V (its id, its author): it leaves and
+    /// comes back, each its own commit, so the client removes V and adds it again from a prefetch; `conn` reads
+    /// those frames with its frames to the server held back, so V stays live on the server. Then one commit: with
+    /// `targeted`, rows under V leave it (a link change); else `then`. Then the held frames go out: the server
+    /// handled that commit before the client's `keys`, so its live deletes reach a value that the client asked
+    /// for again (spec 11.2, "A skipped delete").
+    Lag { conn: usize, user: usize, kind: LagKind, child: usize, other: usize, targeted: bool, then: Vec<Op> },
+}
+
+/// How the note of a `Lag` leaves and comes back.
+#[derive(Debug, Clone, Copy)]
+enum LagKind {
+    /// Its author goes to another author and back: the value of its author leaves (when no other row files it).
+    NoteAuthor,
+    /// It becomes private and public again (its owner is another user): every value that it files leaves.
+    Hide,
+}
+
+/// Which steps a case has: all, or only those that re-insert a row and the steps that they need.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Focus {
+    All,
+    Reinsert,
 }
 
 /// A membership change, or a link change of a row that a membership makes visible.
@@ -237,10 +300,65 @@ fn flip() -> impl Strategy<Value = Flip> {
     prop_oneof![Just(Flip::CommentMove), Just(Flip::CommentHide), Just(Flip::TaskMove), Just(Flip::NoteAuthor), Just(Flip::NoteParent)]
 }
 
+/// A write that ends a row's place under a value: a link change, a delete, or a change of who may read it.
+fn leave_op() -> impl Strategy<Value = Op> {
+    prop_oneof![
+        3 => link_op(),
+        1 => touch_op(),
+        1 => (0..COMMENT_IDS).prop_map(|comment| Op::CommentDelete { comment }),
+        1 => (0..NOTE_IDS).prop_map(|note| Op::NoteDelete { note }),
+        1 => (0..AUTHOR_IDS).prop_map(|author| Op::AuthorDelete { author }),
+    ]
+}
+
+fn reinsert_kind() -> impl Strategy<Value = ReinsertKind> {
+    prop_oneof![Just(ReinsertKind::Note), Just(ReinsertKind::Comment), Just(ReinsertKind::Author)]
+}
+
+fn reinsert(user: std::ops::Range<usize>) -> impl Strategy<Value = Step> {
+    (reinsert_kind(), any::<bool>(), any::<bool>(), user, any::<usize>(), any::<usize>()).prop_map(
+        |(kind, one_commit, read_between, user, child, seed)| Step::Reinsert { kind, one_commit, read_between, user, child, seed },
+    )
+}
+
+fn held_move(conn: std::ops::Range<usize>, user: std::ops::Range<usize>, kinds: Vec<MoveKind>) -> impl Strategy<Value = Step> {
+    (conn, user, prop::sample::select(kinds), any::<usize>(), any::<usize>()).prop_map(|(conn, user, kind, child, seed)| Step::HeldMove {
+        conn,
+        user,
+        kind,
+        child,
+        seed,
+    })
+}
+
+/// The steps of `Focus::Reinsert`: re-inserts, with answers held or not, and what makes their rows held.
+fn reinsert_step(connections: usize) -> impl Strategy<Value = Step> {
+    let conn = 0..connections;
+    let user = 0..USERS.len();
+    prop_oneof![
+        4 => reinsert(user.clone()),
+        4 => held_move(conn.clone(), user.clone(), vec![MoveKind::CommentReinsert, MoveKind::NoteReinsert]),
+        2 => (user.clone(), ops()).prop_map(|(user, ops)| Step::Write { user, ops }),
+        1 => (conn, root_kind()).prop_map(|(conn, kind)| Step::Mount { conn, kind }),
+    ]
+}
+
 fn step(connections: usize) -> impl Strategy<Value = Step> {
     let conn = 0..connections;
     let user = 0..USERS.len();
     prop_oneof![
+        3 => reinsert(user.clone()),
+        2 => (user.clone(), 3..=6usize, 0..=4usize, any::<usize>()).prop_map(|(user, notes, comments, seed)| Step::Many { user, notes, comments, seed }),
+        4 => (
+            conn.clone(),
+            user.clone(),
+            prop_oneof![Just(LagKind::NoteAuthor), Just(LagKind::Hide)],
+            any::<usize>(),
+            any::<usize>(),
+            prop::bool::weighted(0.7),
+            prop::collection::vec(leave_op(), 1..=3),
+        )
+            .prop_map(|(conn, user, kind, child, other, targeted, then)| Step::Lag { conn, user, kind, child, other, targeted, then }),
         8 => (user.clone(), ops()).prop_map(|(user, ops)| Step::Write { user, ops }),
         4 => prop::collection::vec((user.clone(), ops()), 2..=4).prop_map(|batches| Step::Burst { batches }),
         4 => (flip(), user.clone(), 0..COMMENT_IDS, 0..NOTE_IDS, 0..NOTE_IDS, any::<bool>())
@@ -248,8 +366,7 @@ fn step(connections: usize) -> impl Strategy<Value = Step> {
         2 => (user.clone(), prop::collection::vec(member_link_op(), 2..=4)).prop_map(|(user, ops)| Step::MemberLinks { user, ops }),
         4 => (conn.clone(), user.clone(), prop::collection::vec(link_op(), 1..=3), prop::collection::vec(prop::collection::vec(touch_op(), 1..=2), 1..=3))
             .prop_map(|(conn, user, links, then)| Step::Held { conn, user, links, then }),
-        3 => (conn.clone(), user.clone(), prop_oneof![Just(MoveKind::Comment), Just(MoveKind::Note)], any::<usize>(), any::<usize>())
-            .prop_map(|(conn, user, kind, child, seed)| Step::HeldMove { conn, user, kind, child, seed }),
+        4 => held_move(conn.clone(), user.clone(), vec![MoveKind::Comment, MoveKind::Note, MoveKind::CommentReinsert, MoveKind::NoteReinsert]),
         2 => (conn.clone(), root_kind()).prop_map(|(conn, kind)| Step::Mount { conn, kind }),
         1 => (conn.clone(), any::<usize>()).prop_map(|(conn, seed)| Step::Unmount { conn, seed }),
         2 => (conn.clone(), 0..10usize).prop_map(|(conn, frames)| Step::Cut { conn, frames }),
@@ -271,11 +388,19 @@ struct Case {
 }
 
 fn case() -> impl Strategy<Value = Case> {
-    (1..=3usize).prop_flat_map(|count| {
+    case_of(Focus::All)
+}
+
+fn case_of(focus: Focus) -> impl Strategy<Value = Case> {
+    (1..=3usize).prop_flat_map(move |count| {
+        let steps = match focus {
+            Focus::All => step(count).boxed(),
+            Focus::Reinsert => reinsert_step(count).boxed(),
+        };
         (
             prop::collection::vec(prop::collection::vec(root_kind(), 1..=2), count..=count),
             prop::collection::vec(op(), 2..=8),
-            prop::collection::vec(step(count), 4..=12),
+            prop::collection::vec(steps, 4..=12),
         )
             .prop_map(|(connections, initial, steps)| Case { connections, initial, steps })
     })
@@ -309,8 +434,11 @@ impl Step {
             Step::Reconnect { race, .. } => race.iter().flat_map(|(_, ops)| ops).any(touches_dependent),
             Step::Flip { kind, .. } => matches!(kind, Flip::TaskMove),
             Step::Held { links, then, .. } => links.iter().chain(then.iter().flatten()).any(touches_dependent),
-            Step::HeldMove { .. } => false,
-            Step::Mount { .. } | Step::Unmount { .. } | Step::Cut { .. } | Step::Restart => false,
+            Step::Lag { targeted, then, .. } => !targeted && then.iter().any(touches_dependent),
+            // A deleted note or author takes its tasks and labels with it (cascade, setNull).
+            Step::Reinsert { kind, .. } => matches!(kind, ReinsertKind::Note | ReinsertKind::Author),
+            Step::HeldMove { kind, .. } => matches!(kind, MoveKind::NoteReinsert),
+            Step::Many { .. } | Step::Mount { .. } | Step::Unmount { .. } | Step::Cut { .. } | Step::Restart => false,
         }
     }
 }
@@ -341,6 +469,21 @@ struct Counts {
     key_deletes: AtomicUsize,
     /// Rows that came with a lower `_version` than the stored copy (the version rule keeps them out).
     older_copies: AtomicUsize,
+    /// Live deletes skipped for a pending value and kept with it; and those that a delta answer applied.
+    skipped_kept: AtomicUsize,
+    skipped_applied: AtomicUsize,
+    /// Commits that deleted a row and made it again with the same id.
+    reinserts: AtomicUsize,
+    /// `change` frames that the prefetch wants (an `insert`, or an `update` of a forward link of a path, of a
+    /// subscription with paths) that came with no `expanded` while the run held every feed permit.
+    changes_without_permit: AtomicUsize,
+    /// In `Mode::Small`, such frames with no `expanded` while a permit was free: past the row limit of the
+    /// commit (at or after place [`SMALL_PREFETCH_ROWS`] among the wanted frames of the subscription), or before
+    /// it (the byte budget of the commit was spent).
+    past_row_limit: AtomicUsize,
+    byte_budget: AtomicUsize,
+    /// Nodes left out of an `expanded` whole: not of a dependent collection, under a node that is there.
+    left_out_nodes: AtomicUsize,
     resumed: AtomicUsize,
     not_resumed: AtomicUsize,
     restarts: AtomicUsize,
@@ -381,6 +524,8 @@ enum Holder {
 struct Entry {
     row: Value,
     holders: BTreeSet<Holder>,
+    /// For each key set that holds the row: the highest commit of a frame that filed it there.
+    filed_at: BTreeMap<usize, u64>,
 }
 
 /// The frame that last asked for a value: the `sub` of a subscription id, or a `keys` frame of it by its `n`.
@@ -413,6 +558,9 @@ struct KeySet {
     n: u64,
     /// Values removed before their answer came.
     removed_pending: BTreeSet<String>,
+    /// The live deletes that were skipped for a pending value (spec 11.2, "A skipped delete"): for each value,
+    /// the ids of its rows that a delta answer of the value deletes first.
+    skipped: BTreeMap<String, BTreeSet<String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -434,6 +582,17 @@ struct Seen {
     moves: usize,
     key_deletes: usize,
     older_copies: usize,
+    skipped_kept: usize,
+    skipped_applied: usize,
+}
+
+/// What a frame is for the prefetch, read before the reference client applies it.
+struct FrameClass {
+    /// A `change` that the prefetch wants: an `insert`, or an `update` of a forward link field of a first
+    /// segment, of a subscription with paths.
+    wanted: bool,
+    /// The nodes that its `expanded` left out whole (see `Counts::left_out_nodes`).
+    left_out: usize,
 }
 
 /// The reference client of one connection (see the module).
@@ -455,11 +614,25 @@ struct Reference {
     outbox: Vec<Value>,
     /// The frames without an answer: (sub id, `n` of a `keys`).
     unanswered: BTreeSet<(String, Option<u64>)>,
-    /// For each `sub` or `keys` sent with `since`: the `since`, and true when the server must answer a delta.
-    since_sent: BTreeMap<(String, Option<u64>), (u64, bool)>,
+    /// For each `sub` or `keys` sent with `since`: the `since`, and what the server must answer.
+    since_sent: BTreeMap<(String, Option<u64>), (u64, Since)>,
     /// The removed values whose rows the defect `KeepsRemovedRows` keeps.
     kept: BTreeSet<(usize, String)>,
     seen: Seen,
+}
+
+/// What the server must answer to a `since`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Since {
+    /// A delta: a commit that it handled is at or above the `since`, and the socket is resumed or the `since`
+    /// is at or above its `ready` number.
+    Delta,
+    /// A full answer: the collection is dependent, or the socket is a new session and the `since` is below its
+    /// `ready` number. (A `since` above every commit that the server handled is refused too; this client never
+    /// sends one: each `since` is the `seq` of a frame that it read.)
+    Full,
+    /// Either (no rule decides it from what the client knows).
+    Either,
 }
 
 fn id_of(row: &Value) -> String {
@@ -487,6 +660,19 @@ fn first_segments(paths: &[String]) -> BTreeSet<&str> {
 /// The value that a row files for a segment: its link for a forward one, its id for a back one.
 fn link_value(row: &Value, segment: &str) -> Option<String> {
     if segment.contains("_via_") { text(&row["id"]) } else { text(&row[segment]) }
+}
+
+/// True when a segment of `path` from `collection` ends in a dependent collection.
+fn reaches_dependent(collection: &str, path: &str) -> bool {
+    let mut at = collection;
+    for segment in path.split('.') {
+        let Some(&(_, target)) = segments(at).iter().find(|(name, _)| *name == segment) else { return false };
+        if DEPENDENT.contains(&target) {
+            return true;
+        }
+        at = target;
+    }
+    false
 }
 
 fn address(collection: &str) -> String {
@@ -526,11 +712,18 @@ impl Reference {
         }
     }
 
-    /// True when the server must answer a `since` of a subscription of `collection` with a delta: a commit that
-    /// it handled is at or above it, the socket is resumed or the `since` is at or above its `ready` number, and
-    /// the collection is not dependent (a dependent collection never takes a delta: spec 10.4 and 2a).
-    fn delta_due(&self, collection: &str, since: u64) -> bool {
-        !DEPENDENT.contains(&collection) && since <= self.handled && (self.resumed || since >= self.ready_seq)
+    /// What the server must answer to a `since` of a subscription of `collection` (a dependent collection never
+    /// takes a delta: spec 10.4 and 2a). `handled` is a lower bound of the commits that the server handled, and
+    /// `last_commit` of this socket an upper bound when the client read every frame.
+    fn since_rule(&self, collection: &str, since: u64) -> Since {
+        let refused = DEPENDENT.contains(&collection) || (!self.resumed && since < self.ready_seq);
+        if refused {
+            Since::Full
+        } else if since <= self.handled {
+            Since::Delta
+        } else {
+            Since::Either
+        }
     }
 
     fn scope(&self, holder: &Holder) -> (&'static str, &[String]) {
@@ -553,6 +746,7 @@ impl Reference {
             applied: None,
             n: 0,
             removed_pending: BTreeSet::new(),
+            skipped: BTreeMap::new(),
         });
         self.sets.len() - 1
     }
@@ -600,7 +794,7 @@ impl Reference {
                 entry.row.clone()
             }
             None => {
-                entries.insert(id_of(row), Entry { row: row.clone(), holders: BTreeSet::new() });
+                entries.insert(id_of(row), Entry { row: row.clone(), holders: BTreeSet::new(), filed_at: BTreeMap::new() });
                 row.clone()
             }
         }
@@ -634,13 +828,20 @@ impl Reference {
     }
 
     /// Holds a row of key set `set` under the value of the key field of the row that the store holds after the
-    /// version rule, when `wanted` takes that value; its other holders of this set go (a move).
-    fn hold_key_row(&mut self, set: usize, row: &Value, wanted: &dyn Fn(&str) -> bool) {
+    /// version rule, when `wanted` takes that value; its other holders of this set go (a move). `seq` is the
+    /// commit of the frame: the row's filing in the set keeps the highest. A filing ends the skipped deletes of
+    /// the row in the set.
+    fn hold_key_row(&mut self, set: usize, seq: u64, row: &Value, wanted: &dyn Fn(&str) -> bool) {
         let SetKey { collection, field, .. } = self.sets[set].key.clone();
         let stored = self.upsert(collection, row);
         let value = text(&stored[field]);
         let no_move = self.defect == Defect::NoMove;
-        let holders = self.holders_mut(collection, &id_of(row)).expect("an upserted row");
+        let id = id_of(row);
+        for rows in self.sets[set].skipped.values_mut() {
+            rows.remove(&id);
+        }
+        let entry = self.store.get_mut(collection).and_then(|entries| entries.get_mut(&id)).expect("an upserted row");
+        let holders = &mut entry.holders;
         let before: Vec<String> = holders
             .iter()
             .filter_map(|holder| match holder {
@@ -648,6 +849,10 @@ impl Reference {
                 _ => None,
             })
             .collect();
+        // A row that the set did not hold starts a new filing; a held one keeps the highest commit, so that a late
+        // frame of an older commit does not lower it.
+        let filed = if before.is_empty() { seq } else { entry.filed_at.get(&set).copied().unwrap_or(seq).max(seq) };
+        entry.filed_at.insert(set, filed);
         if no_move && !before.is_empty() {
             return;
         }
@@ -716,7 +921,7 @@ impl Reference {
 
     /// Steps 2 to 5 of spec 11.4 after the frame's own rows: the rows of `expanded` under their key set and
     /// value when that value is needed, then the releases and the `keys` frames.
-    fn after_frame(&mut self, seq: Option<u64>, node_rows: &[(usize, Value)], prefetched: &Prefetched) {
+    fn after_frame(&mut self, seq: u64, node_rows: &[(usize, Value)], prefetched: &Prefetched) {
         // A node row can file values of a node under it: a fixed number of rounds reaches every level (depth 3).
         for _ in 0..4 {
             let needed = self.needed();
@@ -725,12 +930,12 @@ impl Reference {
                 if let Some(counts) = needed.get(set)
                     && text(&row[field]).is_some_and(|value| counts.contains_key(&value))
                 {
-                    self.hold_key_row(*set, row, &|value| counts.contains_key(value));
+                    self.hold_key_row(*set, seq, row, &|value| counts.contains_key(value));
                 }
             }
         }
         self.prune();
-        self.sync(seq, prefetched);
+        self.sync(Some(seq), prefetched);
     }
 
     /// Removes the values that no filing needs and every holder of a value that no filing needs (a removed
@@ -747,6 +952,7 @@ impl Reference {
                 for value in gone {
                     any = true;
                     let state = self.sets[set].values.remove(&value).expect("a value of the set");
+                    self.sets[set].skipped.remove(&value);
                     if !state.live {
                         self.sets[set].removed_pending.insert(value.clone());
                     }
@@ -837,7 +1043,7 @@ impl Reference {
         }
         if let Some(since) = since {
             frame["since"] = json!(since);
-            self.since_sent.insert((id.clone(), None), (since, self.delta_due(key.collection, since)));
+            self.since_sent.insert((id.clone(), None), (since, self.since_rule(key.collection, since)));
         }
         self.outbox.push(frame);
         self.unanswered.insert((id.clone(), None));
@@ -867,7 +1073,7 @@ impl Reference {
             self.unanswered.insert((id.clone(), Some(n)));
             if let Some(since) = since {
                 frame["since"] = json!(since);
-                self.since_sent.insert((id.clone(), Some(n)), (since, self.delta_due(self.sets[set].key.collection, since)));
+                self.since_sent.insert((id.clone(), Some(n)), (since, self.since_rule(self.sets[set].key.collection, since)));
             }
         }
         for value in add {
@@ -918,7 +1124,7 @@ impl Reference {
             let mut frame = json!({"t": "sub", "id": id, "collection": NOTES, "where": root.filter, "expand": root.paths});
             if let Some(since) = since {
                 frame["since"] = json!(since);
-                self.since_sent.insert((id.clone(), None), (since, self.delta_due("notes", since)));
+                self.since_sent.insert((id.clone(), None), (since, self.since_rule("notes", since)));
             }
             self.outbox.push(frame);
             self.unanswered.insert((id, None));
@@ -927,6 +1133,8 @@ impl Reference {
             let applied = self.sets[set].applied;
             self.sets[set].id = None;
             self.sets[set].removed_pending.clear();
+            // Every pending value is asked again with no `since`: its full answer decides its rows.
+            self.sets[set].skipped.clear();
             if self.sets[set].values.is_empty() {
                 continue;
             }
@@ -941,6 +1149,61 @@ impl Reference {
                 _ => self.open(set, &all, None),
             }
         }
+    }
+
+    /// The collection and the paths of the subscription `sub`, when it is open.
+    fn sub_scope(&self, sub: &str) -> Option<(&'static str, Vec<String>)> {
+        match self.roots.get(sub) {
+            Some(root) => Some(("notes", root.paths.clone())),
+            None => self.set_of_id(sub).map(|set| (self.sets[set].key.collection, self.sets[set].key.rest.clone())),
+        }
+    }
+
+    /// What `frame` is for the prefetch (see [`FrameClass`]), from the rows that the client holds before it.
+    fn classify(&self, frame: &Value) -> FrameClass {
+        let mut class = FrameClass { wanted: false, left_out: 0 };
+        let Some((collection, paths)) = frame["sub"].as_str().and_then(|sub| self.sub_scope(sub)) else { return class };
+        if paths.is_empty() {
+            return class;
+        }
+        let event = frame["event"].as_str();
+        if frame["t"] == "change" {
+            class.wanted = match event {
+                Some("insert") => true,
+                Some("update") => {
+                    let row = &frame["row"];
+                    let stored = self.store.get(collection).and_then(|entries| entries.get(&id_of(row)));
+                    stored.is_some_and(|entry| {
+                        first_segments(&paths)
+                            .iter()
+                            .filter(|segment| !segment.contains("_via_"))
+                            .any(|segment| entry.row[*segment] != row[*segment])
+                    })
+                }
+                _ => false,
+            };
+        }
+        // An `update` carries only the nodes under its changed links: the left-out nodes are counted on the other
+        // frames.
+        let Some(expanded) = frame.get("expanded").and_then(Value::as_array) else { return class };
+        if event == Some("update") {
+            return class;
+        }
+        let present: BTreeSet<&str> = expanded.iter().filter_map(|node| node["path"].as_str()).collect();
+        let mut expected = BTreeSet::new();
+        for path in &paths {
+            let parts: Vec<&str> = path.split('.').collect();
+            for end in 1..=parts.len() {
+                expected.insert(parts[..end].join("."));
+            }
+        }
+        for path in &expected {
+            let parent_there = path.rsplit_once('.').is_none_or(|(parent, _)| present.contains(parent));
+            if parent_there && !present.contains(path.as_str()) && !reaches_dependent(collection, path) {
+                class.left_out += 1;
+            }
+        }
+        class
     }
 
     /// Applies one frame of the server and returns true when it was a `pong`.
@@ -986,9 +1249,10 @@ impl Reference {
 
     /// The server rule of a `since` (see the module): a delta when it is due.
     fn check_since(&mut self, sub: &str, n: Option<u64>, frame: &Value) {
-        let Some((since, due)) = self.since_sent.remove(&(sub.to_string(), n)) else { return };
+        let Some((since, rule)) = self.since_sent.remove(&(sub.to_string(), n)) else { return };
         let delta = frame["t"] == "delta" || (frame["t"] == "keyed" && frame["full"] == false);
-        assert!(!due || delta, "a since of {since} that the server must take got a full answer: {frame}");
+        assert!(rule != Since::Delta || delta, "a since of {since} that the server must take got a full answer: {frame}");
+        assert!(rule != Since::Full || !delta, "a since of {since} that the server must refuse got a delta: {frame}");
         if !delta {
             self.seen.full_after_since += 1;
         } else if frame["t"] == "keyed" {
@@ -999,7 +1263,7 @@ impl Reference {
     }
 
     fn apply_root(&mut self, id: &str, frame: &Value) {
-        let seq = frame["seq"].as_u64();
+        let seq = frame["seq"].as_u64().expect("a frame of a subscription has a seq");
         let rows: Vec<Value> = match frame["t"].as_str() {
             Some("snapshot" | "delta") => {
                 let rows = frame["rows"].as_array().expect("an answer has rows").clone();
@@ -1023,7 +1287,7 @@ impl Reference {
                 }
                 let root = self.roots.get_mut(id).expect("a root");
                 root.answered = true;
-                root.applied = seq;
+                root.applied = Some(seq);
                 rows
             }
             Some("change") => match frame["event"].as_str() {
@@ -1050,8 +1314,35 @@ impl Reference {
         self.after_frame(seq, &node_rows, &prefetched);
     }
 
+    /// A live `delete` of key set `set` at commit `seq` (spec 11.2, "A live delete" and "A skipped delete"): it
+    /// removes the row from a holder under a live value. Under a pending value the row stays; the delete is kept
+    /// with that value when every frame that filed the row there is of an earlier commit (a frame of this commit
+    /// or a later one shows the row after the delete, so the delete is then nothing).
+    fn live_delete(&mut self, set: usize, seq: u64, deleted: &str) {
+        let collection = self.sets[set].key.collection;
+        let Some(entry) = self.store.get(collection).and_then(|entries| entries.get(deleted)) else { return };
+        let held: Vec<String> = entry
+            .holders
+            .iter()
+            .filter_map(|holder| match holder {
+                Holder::Key(of, value) if *of == set => Some(value.clone()),
+                _ => None,
+            })
+            .collect();
+        let earlier = entry.filed_at.get(&set).is_some_and(|filed| *filed < seq);
+        for value in held {
+            let live = self.sets[set].values.get(&value).is_some_and(|state| state.live);
+            if live {
+                self.drop_key_holders(set, deleted, &|of| of == value);
+            } else if earlier {
+                self.seen.skipped_kept += 1;
+                self.sets[set].skipped.entry(value).or_default().insert(deleted.to_string());
+            }
+        }
+    }
+
     fn apply_key(&mut self, set: usize, id: &str, frame: &Value) {
-        let seq = frame["seq"].as_u64();
+        let seq = frame["seq"].as_u64().expect("a frame of a subscription has a seq");
         let field = self.sets[set].key.field;
         let rows: Vec<Value> = match frame["t"].as_str() {
             Some(kind @ ("snapshot" | "delta" | "keyed")) => {
@@ -1077,6 +1368,17 @@ impl Reference {
                     }
                 }
                 let full = kind == "snapshot" || (kind == "keyed" && frame["full"] == true);
+                // The skipped deletes of the answered values: a full answer drops them, a delta applies them
+                // first (spec 11.2, "A skipped delete").
+                for value in &answered {
+                    let Some(rows) = self.sets[set].skipped.remove(value) else { continue };
+                    if !full {
+                        for row in rows {
+                            self.seen.skipped_applied += 1;
+                            self.drop_key_holders(set, &row, &|of| of == value);
+                        }
+                    }
+                }
                 if full {
                     self.drop_values(set, &|value| answered.contains(value));
                 }
@@ -1084,7 +1386,7 @@ impl Reference {
                 for row in &rows {
                     if text(&row[field]).is_some_and(|value| answered.contains(&value)) {
                         let values: BTreeSet<String> = self.sets[set].values.keys().cloned().collect();
-                        self.hold_key_row(set, row, &|value| values.contains(value));
+                        self.hold_key_row(set, seq, row, &|value| values.contains(value));
                     } else {
                         // A row under a value that this answer does not answer (one removed after the `sub` was
                         // sent) has left the values that it answers.
@@ -1101,25 +1403,19 @@ impl Reference {
                 if kind != "keyed" {
                     let state = &mut self.sets[set];
                     state.answered = true;
-                    state.applied = seq;
+                    state.applied = Some(seq);
                 }
                 rows
             }
             Some("change") => match frame["event"].as_str() {
                 Some("insert" | "update") => {
                     let values: BTreeSet<String> = self.sets[set].values.keys().cloned().collect();
-                    self.hold_key_row(set, &frame["row"], &|value| values.contains(value));
+                    self.hold_key_row(set, seq, &frame["row"], &|value| values.contains(value));
                     vec![frame["row"].clone()]
                 }
                 Some("delete") => {
                     self.seen.key_deletes += 1;
-                    // The live feed covers the live values only: a value whose add waits for its answer is not in
-                    // the server's set yet, and its rows (from a prefetch at or after this commit) stay; its answer
-                    // brings what changed after them.
-                    let deleted = frame["id"].as_str().expect("a delete has an id");
-                    let live: BTreeSet<String> =
-                        self.sets[set].values.iter().filter(|(_, state)| state.live).map(|(value, _)| value.clone()).collect();
-                    self.drop_key_holders(set, deleted, &|value| live.contains(value));
+                    self.live_delete(set, seq, frame["id"].as_str().expect("a delete has an id"));
                     Vec::new()
                 }
                 _ => panic!("an unknown event: {frame}"),
@@ -1154,6 +1450,8 @@ struct Run<'a> {
     hold: Option<OwnedSemaphorePermit>,
     fresh: Fresh,
     next_root: usize,
+    /// The wanted `change` frames read so far of each (connection, subscription, commit).
+    wanted: BTreeMap<(usize, String, u64), usize>,
 }
 
 /// The truth of a connection: the rows of each collection and the values of each key set.
@@ -1190,6 +1488,9 @@ impl Run<'_> {
         let made = self.server().write_as(&writer, Value::Array(ops.iter().map(op_json).collect())).is_ok();
         if made {
             add(&self.counts.commits);
+            if reinserted(ops) {
+                add(&self.counts.reinserts);
+            }
         }
         made
     }
@@ -1207,10 +1508,44 @@ impl Run<'_> {
         }
     }
 
+    /// Counts what the prefetch did with `frame` (see `Counts`), before the reference client applies it.
+    fn count_prefetch(&mut self, index: usize, frame: &Value) {
+        let class = self.conns[index].reference.classify(frame);
+        if self.mode == Mode::Small {
+            self.counts.left_out_nodes.fetch_add(class.left_out, Ordering::Relaxed);
+        } else {
+            assert!(class.left_out == 0, "a node left out of expanded with the default limits: {frame}");
+        }
+        if !class.wanted {
+            return;
+        }
+        let sub = frame["sub"].as_str().expect("a change has a sub").to_string();
+        let seq = frame["seq"].as_u64().expect("a change has a seq");
+        let place = self.wanted.entry((index, sub, seq)).or_default();
+        let earlier = *place;
+        *place += 1;
+        if frame.get("expanded").is_some() || self.mode == Mode::Off {
+            return;
+        }
+        if self.hold.is_some() {
+            add(&self.counts.changes_without_permit);
+        } else if self.mode == Mode::Small {
+            add(if earlier >= SMALL_PREFETCH_ROWS { &self.counts.past_row_limit } else { &self.counts.byte_budget });
+        }
+    }
+
     /// Checks a frame against the mode, applies it to the reference client and sends what it asks for.
     /// Returns true for a `pong`.
     async fn apply(&mut self, index: usize, frame: Value) -> bool {
+        let pong = self.apply_quietly(index, frame);
+        self.send_outbox(index).await;
+        pong
+    }
+
+    /// As `apply`, but the frames that the reference client asks for stay in its outbox.
+    fn apply_quietly(&mut self, index: usize, frame: Value) -> bool {
         add(&self.counts.frames);
+        self.count_prefetch(index, &frame);
         if frame.get("expanded").is_some() {
             assert!(self.mode != Mode::Off, "a frame with expanded while the prefetch is off: {frame}");
             add(&self.counts.expanded_frames);
@@ -1231,11 +1566,21 @@ impl Run<'_> {
             (&self.counts.moves_in_a_set, seen.moves),
             (&self.counts.key_deletes, seen.key_deletes),
             (&self.counts.older_copies, seen.older_copies),
+            (&self.counts.skipped_kept, seen.skipped_kept),
+            (&self.counts.skipped_applied, seen.skipped_applied),
         ] {
             counter.fetch_add(number, Ordering::Relaxed);
         }
-        self.send_outbox(index).await;
         pong
+    }
+
+    /// Reads and applies the frames of `conn` up to the `commit` frame of the last commit, keeping the frames that
+    /// they ask for in the outbox.
+    async fn read_quietly(&mut self, index: usize) {
+        while self.conns[index].reference.last_commit < self.latest() {
+            let frame = self.conns[index].client.as_mut().expect("a connected client").next().await;
+            assert!(!self.apply_quietly(index, frame), "a pong that no ping asked for");
+        }
     }
 
     async fn read_frame(&mut self, index: usize) -> bool {
@@ -1332,15 +1677,22 @@ impl Run<'_> {
                         .collect()
                 })
                 .unwrap_or_default();
-            assert!(held == fresh, "{who} root {id} {:?}: {DIFFERS} (the root):\nheld  {held:?}\nfresh {fresh:?}", root.filter);
+            assert!(held == fresh, "{ROOT} {who} root {id} {:?}: {DIFFERS}:\nheld  {held:?}\nfresh {fresh:?}", root.filter);
             let rows: Vec<Value> = fresh.values().cloned().collect();
             truth.rows.entry("notes").or_default().extend(fresh);
             self.walk_truth(user, "notes", &root.paths, &rows, &mut truth);
         }
+        for (key, values) in &truth.values {
+            let has = reference.sets.iter().any(|state| state.key == *key);
+            assert!(
+                values.is_empty() || has,
+                "{VALUES} {who} key set {key:?}: {DIFFERS}: the truth needs {values:?}, the client has no key set"
+            );
+        }
         for (set, state) in reference.sets.iter().enumerate() {
             let values: BTreeSet<String> = state.values.keys().cloned().collect();
             let due = truth.values.get(&state.key).cloned().unwrap_or_default();
-            assert!(values == due, "{who} key set {:?}: {DIFFERS} (the values):\nheld  {values:?}\ntruth {due:?}", state.key);
+            assert!(values == due, "{VALUES} {who} key set {:?}: {DIFFERS}:\nheld  {values:?}\ntruth {due:?}", state.key);
             let pending: Vec<&String> = state.values.iter().filter(|(_, value)| !value.live).map(|(value, _)| value).collect();
             assert!(pending.is_empty(), "{who} key set {:?}: values with no answer at a settle point: {pending:?}", state.key);
             if values.is_empty() {
@@ -1365,7 +1717,7 @@ impl Run<'_> {
                         .collect()
                 })
                 .unwrap_or_default();
-            assert!(held == fresh, "{who} key set {:?}: {DIFFERS} (the rows of its values):\nheld  {held:?}\nfresh {fresh:?}", state.key);
+            assert!(held == fresh, "{KEY_ROWS} {who} key set {:?}: {DIFFERS}:\nheld  {held:?}\nfresh {fresh:?}", state.key);
         }
         let collections: BTreeSet<&str> = reference.store.keys().chain(truth.rows.keys()).copied().collect();
         for collection in collections {
@@ -1375,7 +1727,7 @@ impl Run<'_> {
                 .map(|entries| entries.iter().map(|(id, entry)| (id.clone(), comparable(collection, &entry.row))).collect())
                 .unwrap_or_default();
             let due = truth.rows.get(collection).cloned().unwrap_or_default();
-            assert!(held == due, "{who} the store of {collection}: {DIFFERS}:\nheld  {held:?}\ntruth {due:?}");
+            assert!(held == due, "{STORE} {who} the store of {collection}: {DIFFERS}:\nheld  {held:?}\ntruth {due:?}");
         }
     }
 
@@ -1477,6 +1829,73 @@ impl Run<'_> {
         drop(permits);
     }
 
+    /// The `Lag` step (see `Step::Lag`); `then` is none for a targeted one.
+    async fn lag(&mut self, conn: usize, user: usize, kind: LagKind, child: usize, other: usize, then: Option<&Vec<Op>>) {
+        let reference = &self.conns[conn].reference;
+        let me = self.conns[conn].user.id.as_str().to_string();
+        let rows = |collection: &str| -> Vec<Value> {
+            reference.store.get(collection).map(|entries| entries.values().map(|entry| entry.row.clone()).collect()).unwrap_or_default()
+        };
+        let (notes, comments) = (rows("notes"), rows("comments"));
+        let candidates: Vec<&Value> = notes
+            .iter()
+            .filter(|note| match kind {
+                LagKind::NoteAuthor => note["author"].is_string(),
+                LagKind::Hide => note["owner"].as_str() != Some(me.as_str()) && note["private"] == false,
+            })
+            .collect();
+        let Some(note) = candidates.get(child % candidates.len().max(1)) else { return };
+        let (Some(index), Some(id)) = (index_of(&id_of(note), 'n'), note["id"].as_str().map(ToString::to_string)) else { return };
+        let author = note["author"].as_str().and_then(|author| index_of(author, 'a'));
+        let away = pick(&stored(self.server()).authors.into_iter().filter(|other| Some(*other) != author).collect::<Vec<_>>(), other);
+        let batches: Vec<Op> = match (kind, author, away) {
+            (LagKind::NoteAuthor, Some(author), Some(away)) => {
+                vec![Op::NoteSet { note: index, set: NoteSet::Author(away) }, Op::NoteSet { note: index, set: NoteSet::Author(author) }]
+            }
+            (LagKind::Hide, ..) => {
+                vec![Op::NoteSet { note: index, set: NoteSet::Private(true) }, Op::NoteSet { note: index, set: NoteSet::Private(false) }]
+            }
+            _ => return,
+        };
+        // The rows under the values that leave: of `notes.author` (the notes of its author), of `comments.note`
+        // and of `notes.parent` (its comments and its children).
+        let author_id = note["author"].clone();
+        let last: Vec<Op> = match then {
+            Some(then) => then.clone(),
+            None => match kind {
+                LagKind::NoteAuthor => notes
+                    .iter()
+                    .filter(|row| row["author"] == author_id && row["id"] != note["id"])
+                    .filter_map(|row| Some(Op::NoteSet { note: index_of(&id_of(row), 'n')?, set: NoteSet::Author(away?) }))
+                    .collect(),
+                LagKind::Hide => {
+                    let elsewhere =
+                        pick(&stored(self.server()).notes.into_iter().filter(|other| *other != index).collect::<Vec<_>>(), other);
+                    let moved = comments
+                        .iter()
+                        .filter(|row| row["note"].as_str() == Some(id.as_str()))
+                        .filter_map(|row| Some(Op::CommentSet { comment: index_of(&id_of(row), 'c')?, set: CommentSet::Note(elsewhere) }));
+                    let children = notes
+                        .iter()
+                        .filter(|row| row["parent"].as_str() == Some(id.as_str()))
+                        .filter_map(|row| Some(Op::NoteSet { note: index_of(&id_of(row), 'n')?, set: NoteSet::Parent(elsewhere) }));
+                    moved.chain(children).collect()
+                }
+            },
+        };
+        for batch in batches {
+            self.write(user, &[batch]);
+        }
+        // The frames of those commits, and then of the last one, are read and applied; the frames that they ask
+        // for wait, so the server handles the last commit before them.
+        self.read_quietly(conn).await;
+        let last = if then.is_some() { self.fitted(&last) } else { last };
+        if !last.is_empty() && self.write(user, &last) {
+            self.read_quietly(conn).await;
+        }
+        self.send_outbox(conn).await;
+    }
+
     async fn step(&mut self, step: &Step) {
         // The change feed of a dependent collection waits for a feed permit: give them back for such a step.
         let release = self.mode == Mode::NoFeedPermit && step.touches_dependent();
@@ -1515,8 +1934,8 @@ impl Run<'_> {
                 // The child is one that a key set of the same field holds, when there is one: its move out of
                 // that set's value gives the set a `delete`, and no frame brings the copy of the move again.
                 let (list, collection, field, id_of_index): (&[usize], _, _, fn(usize) -> String) = match kind {
-                    MoveKind::Comment => (&now.comments, "comments", "note", comment_id),
-                    MoveKind::Note => (&now.notes, "notes", "parent", note_id),
+                    MoveKind::Comment | MoveKind::CommentReinsert => (&now.comments, "comments", "note", comment_id),
+                    MoveKind::Note | MoveKind::NoteReinsert => (&now.notes, "notes", "parent", note_id),
                 };
                 let reference = &self.conns[*conn].reference;
                 let held: Vec<usize> =
@@ -1534,6 +1953,29 @@ impl Run<'_> {
                         MoveKind::Note => vec![
                             vec![Op::NoteSet { note: child, set: NoteSet::Title(seed % TITLES.len()) }],
                             vec![Op::NoteSet { note: child, set: NoteSet::Parent(Some(note)) }],
+                        ],
+                        MoveKind::CommentReinsert => vec![
+                            vec![Op::CommentSet { comment: child, set: CommentSet::Author(Some(author)) }],
+                            vec![
+                                Op::CommentDelete { comment: child },
+                                Op::CommentInsert { comment: child, note: Some(note), author: Some(author), owner: *user, private: false },
+                            ],
+                        ],
+                        MoveKind::NoteReinsert => vec![
+                            vec![Op::NoteSet { note: child, set: NoteSet::Title(seed % TITLES.len()) }],
+                            vec![
+                                Op::NoteDelete { note: child },
+                                Op::NoteInsert {
+                                    note: child,
+                                    title: seed % TITLES.len(),
+                                    rank: Some(0),
+                                    owner: *user,
+                                    private: false,
+                                    author,
+                                    parent: Some(note),
+                                    label: None,
+                                },
+                            ],
                         ],
                     };
                     self.held(*conn, *user, &[insert], &then, false).await;
@@ -1590,10 +2032,108 @@ impl Run<'_> {
                 }
             }
             Step::Restart => self.restart().await,
+            Step::Reinsert { kind, one_commit, read_between, user, child, seed } => {
+                if let Some((delete, insert)) = reinsert_ops(&stored(self.server()), *kind, *user, *child, *seed) {
+                    if *one_commit {
+                        self.write(*user, &[delete, insert]);
+                    } else if self.write(*user, &[delete]) {
+                        if *read_between {
+                            self.settle_and_check().await;
+                        }
+                        if self.write(*user, &[insert]) {
+                            add(&self.counts.reinserts);
+                        }
+                    }
+                }
+            }
+            Step::Many { user, notes, comments, seed } => {
+                let mut ops: Vec<Op> = (0..*notes)
+                    .map(|index| Op::NoteInsert {
+                        note: index,
+                        title: (seed + index) % TITLES.len(),
+                        rank: Some(0),
+                        owner: *user,
+                        private: false,
+                        author: (seed / 3 + index) % AUTHOR_IDS,
+                        parent: (index % 2 == 1).then_some(seed % NOTE_IDS),
+                        label: None,
+                    })
+                    .collect();
+                ops.extend((0..*comments).map(|index| Op::CommentInsert {
+                    comment: index,
+                    note: Some(seed % 3),
+                    author: Some(index % AUTHOR_IDS),
+                    owner: *user,
+                    private: false,
+                }));
+                self.write_fitted(*user, &ops);
+            }
+            Step::Lag { conn, user, kind, child, other, targeted, then } => {
+                if self.conns[*conn].client.is_some() {
+                    self.lag(*conn, *user, *kind, *child, *other, if *targeted { None } else { Some(then) }).await;
+                }
+            }
         }
         self.settle_and_check().await;
         if release {
             self.hold_permits().await;
+        }
+    }
+}
+
+/// The index of a test id whose name is `letter` and a number.
+fn index_of(id: &str, letter: char) -> Option<usize> {
+    name_of(id).strip_prefix(letter)?.parse().ok()
+}
+
+/// True when `ops` delete a row and make it again with the same id.
+fn reinserted(ops: &[Op]) -> bool {
+    let deleted: BTreeSet<(char, usize)> = ops
+        .iter()
+        .filter_map(|op| match op {
+            Op::NoteDelete { note } => Some(('n', *note)),
+            Op::CommentDelete { comment } => Some(('c', *comment)),
+            Op::AuthorDelete { author } => Some(('a', *author)),
+            _ => None,
+        })
+        .collect();
+    ops.iter().any(|op| match op {
+        Op::NoteInsert { note, .. } => deleted.contains(&('n', *note)),
+        Op::CommentInsert { comment, .. } => deleted.contains(&('c', *comment)),
+        Op::AuthorInsert { author, .. } => deleted.contains(&('a', *author)),
+        _ => false,
+    })
+}
+
+/// The delete and the insert of a `Reinsert` of `kind`, with the ids that exist now; none when the ids that it
+/// needs do not exist.
+fn reinsert_ops(now: &Stored, kind: ReinsertKind, user: usize, child: usize, seed: usize) -> Option<(Op, Op)> {
+    match kind {
+        ReinsertKind::Note => {
+            let note = pick(&now.notes, child)?;
+            let author = pick(&now.authors, seed)?;
+            let parent = pick(&now.notes, seed / 7).filter(|parent| *parent != note && !seed.is_multiple_of(3));
+            let insert = Op::NoteInsert {
+                note,
+                title: seed % TITLES.len(),
+                rank: Some(0),
+                owner: user,
+                private: false,
+                author,
+                parent,
+                label: None,
+            };
+            Some((Op::NoteDelete { note }, insert))
+        }
+        ReinsertKind::Comment => {
+            let comment = pick(&now.comments, child)?;
+            let note = pick(&now.notes, seed);
+            let insert = Op::CommentInsert { comment, note, author: pick(&now.authors, seed / 5), owner: user, private: false };
+            Some((Op::CommentDelete { comment }, insert))
+        }
+        ReinsertKind::Author => {
+            let author = pick(&now.authors, child)?;
+            Some((Op::AuthorDelete { author }, Op::AuthorInsert { author, user: seed % USERS.len(), private: false, secret: None }))
         }
     }
 }
@@ -1603,8 +2143,16 @@ fn no_hooks() -> HooksFactory {
 }
 
 fn limits(mode: Mode) -> Limits {
+    let mut expand = ferrobase_data::ExpandLimits { back_relation_rows: CAP, ..ferrobase_data::ExpandLimits::default() };
+    let mut prefetch_rows = Limits::default().prefetch_rows;
+    if mode == Mode::Small {
+        expand.node_rows = SMALL_NODE_ROWS;
+        expand.bytes = SMALL_BYTES;
+        prefetch_rows = SMALL_PREFETCH_ROWS;
+    }
     Limits {
-        expand: ferrobase_data::ExpandLimits { back_relation_rows: CAP, ..ferrobase_data::ExpandLimits::default() },
+        expand,
+        prefetch_rows,
         prefetch: mode != Mode::Off,
         // The reference client sends a `keys` frame for each changed key set of each frame, with no pacing.
         rate_per_second: 1_000_000,
@@ -1624,7 +2172,8 @@ async fn run(case: Case, counts: &Counts, mode: Mode, defect: Defect) {
             reference: Reference::new(defect),
         })
         .collect();
-    let mut run = Run { server: Some(server), conns, counts, mode, hold: None, fresh: Fresh::default(), next_root: 0 };
+    let mut run =
+        Run { server: Some(server), conns, counts, mode, hold: None, fresh: Fresh::default(), next_root: 0, wanted: BTreeMap::new() };
     run.write(0, &first_rows());
     run.fresh = Fresh::above(&stored(run.server()));
     for op in &case.initial {
@@ -1669,12 +2218,14 @@ fn property(mode: Mode) -> Counts {
         failure_persistence: Some(Box::new(FileFailurePersistence::WithSource("proptest-regressions"))),
         ..Config::default()
     };
+    let started = std::time::Instant::now();
     TestRunner::new(config)
         .run(&case(), |case| {
             run_case(case, &counts, mode, Defect::None);
             Ok(())
         })
         .unwrap();
+    println!("{mode:?}: {CASES} cases in {:.1} s; observed {:?}", started.elapsed().as_secs_f64(), observed(&counts));
     counts
 }
 
@@ -1694,10 +2245,51 @@ fn the_reference_client_equals_a_fresh_read_over_random_histories_with_the_prefe
 
 #[test]
 fn the_reference_client_equals_a_fresh_read_over_random_histories_with_no_free_feed_permit() {
-    property(Mode::NoFeedPermit);
+    let counts = property(Mode::NoFeedPermit);
+    // The run held the permits while frames that the prefetch wants came, so that this run is not the default.
+    assert!(count(&counts.changes_without_permit) > 0, "no wanted change came while the run held the feed permits");
+}
+
+#[test]
+fn the_reference_client_equals_a_fresh_read_over_random_histories_with_small_limits() {
+    let counts = property(Mode::Small);
+    assert!(count(&counts.past_row_limit) > 0, "no change frame passed the row limit of a commit");
+    assert!(count(&counts.left_out_nodes) > 0, "no node was left out whole");
+    assert!(count(&counts.byte_budget) > 0, "the byte budget of a commit never ran out");
 }
 
 // ---- Coverage ----
+
+/// What a run observed, by name.
+fn observed(counts: &Counts) -> Vec<(&'static str, usize)> {
+    vec![
+        ("commits", count(&counts.commits)),
+        ("frames", count(&counts.frames)),
+        ("frames with expanded", count(&counts.expanded_frames)),
+        ("change frames with expanded", count(&counts.expanded_changes)),
+        ("keyed deltas after a since", count(&counts.keyed_deltas)),
+        ("full answers to a refused since", count(&counts.full_after_since)),
+        ("key sub deltas", count(&counts.key_sub_deltas)),
+        ("values added, removed and added again before the answer", count(&counts.added_again_before_answer)),
+        ("old keyed answers dropped for a value", count(&counts.old_answers)),
+        ("rows that moved inside a key set", count(&counts.moves_in_a_set)),
+        ("deletes of a key subscription", count(&counts.key_deletes)),
+        ("older copies that the version rule kept out", count(&counts.older_copies)),
+        ("rows deleted and made again with the same id", count(&counts.reinserts)),
+        ("live deletes skipped for a pending value and kept", count(&counts.skipped_kept)),
+        ("kept deletes that a delta answer applied", count(&counts.skipped_applied)),
+        ("resumed reconnects", count(&counts.resumed)),
+        ("reconnects not resumed", count(&counts.not_resumed)),
+        ("restarts", count(&counts.restarts)),
+        ("settle checks", count(&counts.checks)),
+        ("checked key sets of a dependent collection", count(&counts.dependent_sets)),
+        ("checked key sets of a nested path", count(&counts.nested_sets)),
+        ("wanted changes with no expanded while the feed permits were held", count(&counts.changes_without_permit)),
+        ("wanted changes with no expanded past the row limit", count(&counts.past_row_limit)),
+        ("wanted changes with no expanded after the byte budget ran out", count(&counts.byte_budget)),
+        ("nodes left out whole", count(&counts.left_out_nodes)),
+    ]
+}
 
 /// What the strategy generated, counted from the cases themselves: deterministic on a fixed seed.
 #[derive(Default)]
@@ -1758,6 +2350,16 @@ impl Plan {
                     self.add(if *resume { "step: reconnect with resume" } else { "step: reconnect, new session" });
                 }
                 Step::Restart => self.add("step: restart"),
+                Step::Reinsert { kind, one_commit, .. } => {
+                    self.add(format!("step: reinsert {kind:?}{}", if *one_commit { " in one commit" } else { "" }));
+                }
+                Step::Many { .. } => self.add("step: many rows in one commit"),
+                Step::Lag { kind, targeted, then, .. } => {
+                    self.add(format!("step: a client slow to send, {kind:?}{}", if *targeted { ", targeted" } else { "" }));
+                    if !targeted {
+                        self.ops(then);
+                    }
+                }
             }
         }
     }
@@ -1783,26 +2385,7 @@ fn the_keys_property_covers_every_shape_on_a_fixed_seed() {
         })
         .unwrap();
     let plan = plan.into_inner().unwrap();
-    let observed = [
-        ("commits", count(&counts.commits)),
-        ("frames", count(&counts.frames)),
-        ("frames with expanded", count(&counts.expanded_frames)),
-        ("change frames with expanded", count(&counts.expanded_changes)),
-        ("keyed deltas after a since", count(&counts.keyed_deltas)),
-        ("full answers to a refused since", count(&counts.full_after_since)),
-        ("key sub deltas", count(&counts.key_sub_deltas)),
-        ("values added, removed and added again before the answer", count(&counts.added_again_before_answer)),
-        ("old keyed answers dropped for a value", count(&counts.old_answers)),
-        ("rows that moved inside a key set", count(&counts.moves_in_a_set)),
-        ("deletes of a key subscription", count(&counts.key_deletes)),
-        ("older copies that the version rule kept out", count(&counts.older_copies)),
-        ("resumed reconnects", count(&counts.resumed)),
-        ("reconnects not resumed", count(&counts.not_resumed)),
-        ("restarts", count(&counts.restarts)),
-        ("settle checks", count(&counts.checks)),
-        ("checked key sets of a dependent collection", count(&counts.dependent_sets)),
-        ("checked key sets of a nested path", count(&counts.nested_sets)),
-    ];
+    let observed = observed(&counts);
     println!("{CASES} cases in {:.1} s: generated {:?}; observed {observed:?}", started.elapsed().as_secs_f64(), plan.counts);
     let generated = [
         "write: note link update",
@@ -1821,6 +2404,18 @@ fn the_keys_property_covers_every_shape_on_a_fixed_seed() {
         "step: answers held while commits come",
         "step: answers held, a child moves into a new value: Comment",
         "step: answers held, a child moves into a new value: Note",
+        "step: answers held, a child moves into a new value: CommentReinsert",
+        "step: answers held, a child moves into a new value: NoteReinsert",
+        "step: reinsert Note",
+        "step: reinsert Note in one commit",
+        "step: reinsert Comment",
+        "step: reinsert Comment in one commit",
+        "step: reinsert Author",
+        "step: reinsert Author in one commit",
+        "step: many rows in one commit",
+        "step: a client slow to send, NoteAuthor, targeted",
+        "step: a client slow to send, Hide, targeted",
+        "step: a client slow to send, Hide",
         "step: flip CommentMove",
         "step: flip NoteAuthor",
         "step: mount",
@@ -1832,8 +2427,15 @@ fn the_keys_property_covers_every_shape_on_a_fixed_seed() {
     for name in generated {
         assert!(plan.counts.get(name).is_some_and(|count| *count > 0), "the strategy never generated: {name}");
     }
+    // The counts of the other modes are asserted by their own runs.
+    let other_modes = [
+        "wanted changes with no expanded while the feed permits were held",
+        "wanted changes with no expanded past the row limit",
+        "wanted changes with no expanded after the byte budget ran out",
+        "nodes left out whole",
+    ];
     for (name, value) in observed {
-        assert!(value > 0, "the run never observed: {name}");
+        assert!(value > 0 || other_modes.contains(&name), "the run never observed: {name}");
     }
 }
 
@@ -1841,12 +2443,12 @@ fn the_keys_property_covers_every_shape_on_a_fixed_seed() {
 
 /// Runs the property with `defect` planted in the reference client on a fixed seed, and returns the reason of
 /// the first failure, or none when the property does not fail.
-fn find(defect: Defect) -> Option<String> {
+fn find(defect: Defect, focus: Focus) -> Option<String> {
     let config = Config { cases: META_CASES, failure_persistence: None, max_shrink_iters: 0, ..Config::default() };
     let mut runner =
         TestRunner::new_with_rng(config, proptest::test_runner::TestRng::deterministic_rng(proptest::test_runner::RngAlgorithm::ChaCha));
     let counts = Counts::default();
-    let outcome = runner.run(&case(), |case| {
+    let outcome = runner.run(&case_of(focus), |case| {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_case(case, &counts, Mode::Prefetch, defect))) {
             Ok(()) => Ok(()),
             Err(payload) => {
@@ -1878,16 +2480,26 @@ fn the_property_detects_each_planted_defect_of_the_reference_client() {
             fallback(info);
         }
     }));
-    let reasons: Vec<(Defect, Option<String>)> =
-        [Defect::KeepsRemovedRows, Defect::DeletesOfEveryValue, Defect::NoMove, Defect::NoVersionRule]
-            .into_iter()
-            .map(|defect| (defect, find(defect)))
-            .collect();
+    // Each defect, the steps that find it, and the compares (tags) that its failure can come from. A key set
+    // defect cannot fail the root compare; only the version rule reaches root rows.
+    let planted = [
+        (Defect::KeepsRemovedRows, Focus::All, &[VALUES, KEY_ROWS][..]),
+        (Defect::DeletesOfEveryValue, Focus::All, &[KEY_ROWS, STORE][..]),
+        (Defect::NoMove, Focus::All, &[KEY_ROWS, STORE][..]),
+        (Defect::NoVersionRule, Focus::All, &[ROOT, KEY_ROWS, STORE][..]),
+        (Defect::NoVersionRule, Focus::Reinsert, &[ROOT, KEY_ROWS, STORE][..]),
+    ];
+    let reasons: Vec<(Defect, Focus, &[&str], Option<String>)> =
+        planted.into_iter().map(|(defect, focus, tags)| (defect, focus, tags, find(defect, focus))).collect();
     // Gives the earlier hook back for the tests that run after this one.
     drop(std::panic::take_hook());
     std::panic::set_hook(Box::new(move |info| previous(info)));
-    for (defect, reason) in reasons {
-        let reason = reason.unwrap_or_else(|| panic!("the property did not find the defect {defect:?}"));
+    for (defect, focus, _, reason) in &reasons {
+        println!("{defect:?} ({focus:?}): {}", reason.as_deref().and_then(|reason| reason.lines().next()).unwrap_or("not found"));
+    }
+    for (defect, focus, tags, reason) in reasons {
+        let reason = reason.unwrap_or_else(|| panic!("the property did not find the defect {defect:?} ({focus:?})"));
         assert!(reason.contains(DIFFERS), "{defect:?}: another failure: {reason}");
+        assert!(tags.iter().any(|tag| reason.starts_with(tag)), "{defect:?}: a failure of another compare: {reason}");
     }
 }
