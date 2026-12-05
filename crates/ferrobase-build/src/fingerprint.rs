@@ -16,8 +16,10 @@
 //!   `ferrobase.nativeFiles.<platform>` (a listed directory: each file below it);
 //! - `app-package-config op-sqlite <sha256>` of the app's `package.json` key `op-sqlite` as canonical JSON
 //!   (op-sqlite's podspec and Gradle file read it), and, when it sets `tokenizers`, `app-c-source <path in
-//!   the app> <sha256>` for each file below the app's `c_sources/` (both builds compile them), except the
-//!   `c_sources/tokenizers.h` that op-sqlite generates from the tokenizer names;
+//!   the app> <sha256>` for each file below the app's `c_sources/` (both builds compile them). On iOS
+//!   `c_sources/tokenizers.h` is not an input: `pod install` generates it from the tokenizer names. On
+//!   Android it is (Gradle compiles the app's file as it is), so for an equal Android value on all machines
+//!   the app must commit that file;
 //! - `patch <name> <sha256>` for each pnpm patch of `react-native` or of a package with native code for
 //!   the platform: from `pnpm.patchedDependencies` of the app's `package.json` and `patchedDependencies` of
 //!   its `pnpm-workspace.yaml`, and from the same two files of the workspace root above the app (see
@@ -60,15 +62,20 @@ pub struct NativePackage {
     pub native_files: usize,
 }
 
-/// Build output, installs and the state of editors and of the machine: never inputs, at any depth.
-const SKIPPED: [&str; 10] =
-    ["build", ".cxx", ".gradle", "node_modules", ".DS_Store", "xcuserdata", ".build", "Pods", ".idea", "local.properties"];
+/// Build output and installs inside a package's native trees: never inputs of a package, at any depth.
+/// (The app's own trees keep them: op-sqlite compiles every `*.cpp` and `*.h` below `c_sources/`.)
+const BUILD_OUTPUT: [&str; 6] = ["build", ".cxx", ".gradle", "node_modules", ".build", "Pods"];
+
+/// The state of editors and of the machine: never inputs, anywhere.
+const MACHINE: [&str; 4] = [".DS_Store", "xcuserdata", ".idea", "local.properties"];
 
 /// The Vite config files that One reads.
-const VITE_CONFIGS: [&str; 5] = ["vite.config.ts", "vite.config.mts", "vite.config.js", "vite.config.mjs", "vite.config.cjs"];
+const VITE_CONFIGS: [&str; 6] =
+    ["vite.config.ts", "vite.config.mts", "vite.config.cts", "vite.config.js", "vite.config.mjs", "vite.config.cjs"];
 
+/// Whether a name in a package's native tree is skipped.
 fn skipped(name: &str) -> bool {
-    SKIPPED.contains(&name) || name.ends_with(".vxrn.original")
+    BUILD_OUTPUT.contains(&name) || MACHINE.contains(&name) || name.ends_with(".vxrn.original")
 }
 
 /// Computes the fingerprint of the app in `app` for `platform`, with the Hermes bytecode version that the
@@ -103,7 +110,7 @@ pub fn fingerprint(app: &Path, platform: Platform, bytecode_version: u32) -> Res
     inputs.insert(format!("platform {platform}"));
     inputs.insert(format!("hermes-bytecode-version {bytecode_version}"));
 
-    let react_native = package_root(app, "react-native")
+    let react_native = package_root(app, app, "react-native")?
         .ok_or_else(|| fail("react-native is not installed in the app's node_modules; run pnpm install"))?;
     inputs.insert(format!("react-native {}", version(app, &react_native)?));
     inputs.insert(format!("hermes-engine {}", hermes_version(app, &react_native)?));
@@ -122,7 +129,9 @@ pub fn fingerprint(app: &Path, platform: Platform, bytecode_version: u32) -> Res
     }
     if let Some(config) = package.get("op-sqlite") {
         inputs.insert(format!("app-package-config op-sqlite {}", sha(canonical_json(config).as_bytes())));
-        if config.get("tokenizers").is_some_and(truthy) {
+        if let Some(tokenizers) = config.get("tokenizers")
+            && tokenizers_on(tokenizers, platform)?
+        {
             let dir = app.join("c_sources");
             if !metadata(app, &dir)?.is_some_and(|m| m.is_dir()) {
                 return Err(fail(
@@ -130,12 +139,14 @@ pub fn fingerprint(app: &Path, platform: Platform, bytecode_version: u32) -> Res
                 ));
             }
             for (name, bytes) in app_tree(app, "c_sources", &dir)? {
-                // op-sqlite's podspec writes this file on `pod install` (`generate_tokenizers_header_file`), from
-                // the tokenizer names alone, which the `op-sqlite` line already covers. Hashing it would make the
-                // value depend on whether `pod install` ran on this machine.
-                if name != "c_sources/tokenizers.h" {
-                    inputs.insert(format!("app-c-source {name} {}", sha(&bytes)));
+                // On iOS, op-sqlite's podspec writes this file on `pod install` (`generate_tokenizers_header_file`)
+                // from the tokenizer names alone, which the `op-sqlite` line already covers; hashing it would make
+                // the value depend on whether `pod install` ran on this machine. Gradle writes no such file and
+                // compiles the app's own (`android/build.gradle` 198-207), so on Android it is an input.
+                if platform == Platform::Ios && name == "c_sources/tokenizers.h" {
+                    continue;
                 }
+                inputs.insert(format!("app-c-source {name} {}", sha(&bytes)));
             }
         }
     }
@@ -146,7 +157,7 @@ pub fn fingerprint(app: &Path, platform: Platform, bytecode_version: u32) -> Res
             continue;
         }
         let version = version(app, &root)?;
-        let (hash, native_files) = native_hash(app, &root, platform)?;
+        let (hash, native_files) = native_hash(app, &name, &root, platform)?;
         inputs.insert(format!("native {name} {version} {hash}"));
         packages.push(NativePackage { name, version, native_files });
     }
@@ -239,23 +250,63 @@ fn canonical_json(value: &serde_json::Value) -> String {
     }
 }
 
-/// Whether a config value turns a feature on, as the Ruby and Groovy readers of op-sqlite see it (an empty
-/// list is off).
-fn truthy(value: &serde_json::Value) -> bool {
-    match value {
-        serde_json::Value::Null | serde_json::Value::Bool(false) => false,
-        serde_json::Value::Array(items) => !items.is_empty(),
-        _ => true,
+/// Whether the `op-sqlite.tokenizers` value of the app turns tokenizers on for `platform`, as that platform's
+/// build reads it.
+///
+/// - iOS, `op-sqlite.podspec`: `tokenizers = op_sqlite_config["tokenizers"] || []` (63), then
+///   `tokenizers.any?` (123). `null` and `false` give `[]`; a list is on when one item is neither `null` nor
+///   `false` (so `[null]` is off); an object is on when it is not empty; any other value has no `any?`, so
+///   `pod install` fails.
+/// - Android, `android/build.gradle`: `opsqliteConfig["tokenizers"] ? opsqliteConfig["tokenizers"] : []`
+///   (103), then `!tokenizers.isEmpty()` (134, 198). Groovy truth: `null`, `false`, `0`, `""`, `[]`, `{}` are
+///   off; a non-empty string, list (also `[null]`) or object is on; another number or `true` has no
+///   `isEmpty`, so the Gradle build fails.
+///
+/// # Errors
+///
+/// A `BuildError::Fingerprint` for a value that makes the platform's build fail.
+fn tokenizers_on(value: &serde_json::Value, platform: Platform) -> Result<bool, BuildError> {
+    use serde_json::Value;
+    let fails = || {
+        fail(format!(
+            "package.json: op-sqlite.tokenizers is {value}, which the {platform} build of op-sqlite cannot read; give a list of names"
+        ))
+    };
+    match platform {
+        Platform::Ios => match value {
+            Value::Null | Value::Bool(false) => Ok(false),
+            Value::Array(items) => Ok(items.iter().any(|item| !matches!(item, Value::Null | Value::Bool(false)))),
+            Value::Object(map) => Ok(!map.is_empty()),
+            Value::Bool(true) | Value::Number(_) | Value::String(_) => Err(fails()),
+        },
+        Platform::Android => match value {
+            Value::Null | Value::Bool(false) => Ok(false),
+            Value::String(text) => Ok(!text.is_empty()),
+            Value::Array(items) => Ok(!items.is_empty()),
+            Value::Object(map) => Ok(!map.is_empty()),
+            Value::Number(number) if number.as_f64() == Some(0.0) => Ok(false),
+            Value::Bool(true) | Value::Number(_) => Err(fails()),
+        },
     }
 }
 
 /// The canonical root of the package `name` as Node finds it from the directory `from`: the first
-/// `<ancestor>/node_modules/<name>` with a `package.json`.
-fn package_root(from: &Path, name: &str) -> Option<PathBuf> {
-    from.ancestors()
-        .map(|dir| dir.join("node_modules").join(name))
-        .find(|dir| dir.join("package.json").is_file())
-        .and_then(|dir| dir.canonicalize().ok())
+/// `<ancestor>/node_modules/<name>` with a `package.json`. `None` when no ancestor has it.
+///
+/// # Errors
+///
+/// A `BuildError::Fingerprint` when a place cannot be read (an error other than not-found), named as
+/// the app shows it.
+fn package_root(app: &Path, from: &Path, name: &str) -> Result<Option<PathBuf>, BuildError> {
+    for dir in from.ancestors() {
+        let candidate = dir.join("node_modules").join(name);
+        if metadata(app, &candidate.join("package.json"))?.is_some_and(|m| m.is_file()) {
+            let canonical =
+                candidate.canonicalize().map_err(|error| fail(format!("cannot read {}: {error}", sources::display(app, &candidate))))?;
+            return Ok(Some(canonical));
+        }
+    }
+    Ok(None)
 }
 
 fn version(app: &Path, root: &Path) -> Result<String, BuildError> {
@@ -295,12 +346,13 @@ fn read_app_file(app: &Path, import: &str, path: &Path) -> Result<(PathBuf, Vec<
 }
 
 /// Each file below the app directory `dir` (links followed), by its path in the app, sorted, with its
-/// bytes. Skipped: [`SKIPPED`] and hidden names (no native build reads a dot-file of these directories).
-/// Each file is read under the read rule of the web build.
+/// bytes. Skipped: [`MACHINE`] names, hidden names (no native build reads a dot-file of these directories)
+/// and `node_modules` (the read rule refuses it). A `build/` directory is not skipped: here it is the app's
+/// source. Each file is read under the read rule of the web build.
 fn app_tree(app: &Path, import: &str, dir: &Path) -> Result<Vec<(String, Vec<u8>)>, BuildError> {
     let walker = walkdir::WalkDir::new(dir).follow_links(true).into_iter().filter_entry(|entry| {
         let name = entry.file_name().to_string_lossy();
-        entry.depth() == 0 || (!skipped(&name) && !name.starts_with('.'))
+        entry.depth() == 0 || (!MACHINE.contains(&name.as_ref()) && name != "node_modules" && !name.starts_with('.'))
     });
     let mut files = vec![];
     for entry in walker {
@@ -359,12 +411,13 @@ fn patches(app: &Path, package: &serde_json::Value) -> Result<Vec<Patch>, BuildE
     for (key, file) in package_patches(package)? {
         found.push((key, file, None));
     }
-    let workspace = app.join("pnpm-workspace.yaml");
-    if entry_exists(app, &workspace)? {
+    let root = workspace_root(app)?;
+    if root.as_deref() == Some(app) {
+        let workspace = app.join("pnpm-workspace.yaml");
         let (_, bytes) = read_app_file(app, "pnpm-workspace.yaml", &workspace)?;
         let text = String::from_utf8(bytes).map_err(|_| fail("pnpm-workspace.yaml is not UTF-8"))?;
         found.extend(workspace_patches(&text)?.into_iter().map(|(key, file)| (key, file, None)));
-    } else if let Some(root) = workspace_root(app)? {
+    } else if let Some(root) = root {
         // Exactly these two files of the root are read; nothing else outside the app.
         let yaml = root.join("pnpm-workspace.yaml");
         let shown = sources::display(app, &yaml);
@@ -401,21 +454,14 @@ fn package_patches(package: &serde_json::Value) -> Result<Vec<(String, String)>,
     map.as_object().ok_or_else(wrong)?.iter().map(|(key, file)| Ok((key.clone(), file.as_str().ok_or_else(wrong)?.to_string()))).collect()
 }
 
-/// The canonical pnpm workspace root above the app (canonical) whose `pnpm-workspace.yaml` holds the
-/// workspace's `patchedDependencies`: the nearest parent directory with a `pnpm-workspace.yaml`. The search
-/// stops at the file system root, and at the first directory that holds `.git` (the top of the app's
-/// repository; that directory itself is still checked). `None` when there is none, or when the app is its
-/// own root.
+/// The pnpm workspace root of the app (canonical), whose `pnpm-workspace.yaml` holds the workspace's
+/// `patchedDependencies`: as pnpm finds it, the nearest directory with a `pnpm-workspace.yaml`, from the
+/// app directory itself up to the file system root. A `.git` (a nested repository or a submodule) does not
+/// stop the search, so the value does not depend on how the code was checked out. `None` when there is none.
 fn workspace_root(app: &Path) -> Result<Option<PathBuf>, BuildError> {
-    if entry_exists(app, &app.join(".git"))? {
-        return Ok(None);
-    }
-    for dir in app.ancestors().skip(1) {
+    for dir in app.ancestors() {
         if entry_exists(app, &dir.join("pnpm-workspace.yaml"))? {
             return Ok(Some(dir.to_path_buf()));
-        }
-        if entry_exists(app, &dir.join(".git"))? {
-            return Ok(None);
         }
     }
     Ok(None)
@@ -448,7 +494,10 @@ fn workspace_patches(text: &str) -> Result<Vec<(String, String)>, BuildError> {
         }
         if !line.starts_with([' ', '\t']) {
             inside = false;
-            if let Some(rest) = line.strip_prefix("patchedDependencies:") {
+            let key = ["patchedDependencies:", "\"patchedDependencies\":", "'patchedDependencies':"]
+                .iter()
+                .find_map(|key| line.strip_prefix(key));
+            if let Some(rest) = key {
                 let rest = rest.trim();
                 if !(rest.is_empty() || rest.starts_with('#') || rest == "{}") {
                     return Err(wrong(line));
@@ -504,15 +553,15 @@ fn candidates(app: &Path, package: &serde_json::Value) -> Result<BTreeMap<String
     for field in ["dependencies", "peerDependencies", "devDependencies"] {
         if let Some(deps) = package.get(field).and_then(serde_json::Value::as_object) {
             for name in deps.keys() {
-                if let Some(root) = package_root(app, name) {
+                if let Some(root) = package_root(app, app, name)? {
                     found.insert(name.clone(), root);
                 }
             }
         }
     }
-    if let Some(one) = package_root(app, "one") {
+    if let Some(one) = package_root(app, app, "one")? {
         for name in bundled_native_packages(app, &one)? {
-            let root = package_root(&one, &name)
+            let root = package_root(app, &one, &name)?
                 .ok_or_else(|| fail(format!("{name}, a native package of One, is not installed; run pnpm install")))?;
             found.insert(name, root);
         }
@@ -590,7 +639,11 @@ fn has_native_code(app: &Path, root: &Path, platform: Platform) -> Result<bool, 
 
 /// The SHA-256 over the native files of a package for the platform, in the order of their paths in the
 /// package (each: the path, a zero byte, the SHA-256 of the contents), and the number of files.
-fn native_hash(app: &Path, root: &Path, platform: Platform) -> Result<(String, usize), BuildError> {
+fn native_hash(app: &Path, package: &str, root: &Path, platform: Platform) -> Result<(String, usize), BuildError> {
+    // op-sqlite's Gradle build copies the app's `c_sources/` here when tokenizers are on
+    // (`android/build.gradle` 199-205: `destDir = file("$buildscript.sourceFile.parentFile/c_sources")`). The
+    // files are inputs already as the app's `c_sources` lines; the copy exists only after a Gradle build.
+    let gradle_copy = (package == "@op-engineering/op-sqlite").then(|| root.join("android/c_sources"));
     let mut named: Vec<(String, PathBuf)> =
         root_files(app, root)?.into_iter().filter(|(name, _)| !skipped(name) && root_file_for(name, platform)).collect();
     let dirs = match platform {
@@ -602,7 +655,9 @@ fn native_hash(app: &Path, root: &Path, platform: Platform) -> Result<(String, u
         if !metadata(app, &top)?.is_some_and(|m| m.is_dir()) {
             continue;
         }
-        let walker = walkdir::WalkDir::new(&top).into_iter().filter_entry(|entry| !skipped(&entry.file_name().to_string_lossy()));
+        let walker = walkdir::WalkDir::new(&top)
+            .into_iter()
+            .filter_entry(|entry| !skipped(&entry.file_name().to_string_lossy()) && gradle_copy.as_deref() != Some(entry.path()));
         for entry in walker {
             let entry = entry.map_err(|error| walk_error(app, &error))?;
             if entry.file_type().is_file() {

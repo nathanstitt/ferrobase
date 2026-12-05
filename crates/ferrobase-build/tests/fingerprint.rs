@@ -424,7 +424,7 @@ fn op_sqlite_tokenizers_add_the_c_sources_of_the_app() {
 }
 
 #[test]
-fn generated_tokenizers_header_is_not_an_input() {
+fn tokenizers_header_is_generated_on_ios_and_an_input_on_android() {
     let work = tempfile::tempdir().unwrap();
     let app = app(&work.path().join("app"));
     set_key(&app, "op-sqlite", Some(serde_json::json!({ "tokenizers": ["my_tokenizer"] })));
@@ -437,11 +437,168 @@ fn generated_tokenizers_header_is_not_an_input() {
         "#ifndef TOKENIZERS_H\n#define TOKENIZERS_H\n\n#define TOKENIZER_LIST opsqlite_my_tokenizer_init(db,&errMsg,nullptr);\n",
     );
     let after = both(&app);
-    assert_eq!(after, before);
+    // iOS: generated from the names, so not an input.
+    assert_eq!(after.0, before.0);
     assert!(lines(&after.0, "app-c-source c_sources/tokenizers.h").is_empty(), "{:?}", after.0.inputs);
-    // Only that one generated file: a header of the same name deeper down is an input.
+    // Android: Gradle compiles the app's file as it is.
+    assert_ne!(after.1.value, before.1.value);
+    assert_eq!(lines(&after.1, "app-c-source c_sources/tokenizers.h").len(), 1, "{:?}", after.1.inputs);
+    write(&app, "c_sources/tokenizers.h", "// edited by hand\n");
+    let edited = both(&app);
+    assert_eq!(edited.0, before.0);
+    assert_ne!(edited.1.value, after.1.value);
+    // Only that one file on iOS: a header of the same name deeper down is an input.
     write(&app, "c_sources/sub/tokenizers.h", "// own header\n");
     assert_ne!(both(&app).0.value, before.0.value);
+}
+
+#[test]
+fn tokenizers_value_is_read_as_each_build_reads_it() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    write(&app, "c_sources/my_tokenizer.cpp", "// tokenizer\n");
+    // `[null]`: Ruby's `[nil].any?` is false (iOS off); Groovy truth of a non-empty list is true (Android on).
+    set_key(&app, "op-sqlite", Some(serde_json::json!({ "tokenizers": [null] })));
+    let (ios, android) = both(&app);
+    assert!(lines(&ios, "app-c-source ").is_empty(), "{:?}", ios.inputs);
+    assert_eq!(lines(&android, "app-c-source ").len(), 1, "{:?}", android.inputs);
+    // `[]`: off on both.
+    set_key(&app, "op-sqlite", Some(serde_json::json!({ "tokenizers": [] })));
+    let (ios, android) = both(&app);
+    assert!(lines(&ios, "app-c-source ").is_empty() && lines(&android, "app-c-source ").is_empty());
+    // `""`: Ruby raises (String has no `any?`), so the iOS build fails; Groovy truth of "" is false (Android off).
+    set_key(&app, "op-sqlite", Some(serde_json::json!({ "tokenizers": "" })));
+    let error = fingerprint(&app, Platform::Ios, BYTECODE_VERSION).unwrap_err();
+    assert_eq!(error.code(), "fingerprint", "{error}");
+    assert!(error.to_string().contains("tokenizers"), "{error}");
+    let android = fingerprint(&app, Platform::Android, BYTECODE_VERSION).unwrap();
+    assert!(lines(&android, "app-c-source ").is_empty(), "{:?}", android.inputs);
+}
+
+#[test]
+fn tokenizers_on_without_c_sources_is_an_error() {
+    // Both builds fail: the podspec compiles calls to tokenizer functions that no file defines, and Gradle
+    // compiles with a tokenizers.h that is not there.
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    set_key(&app, "op-sqlite", Some(serde_json::json!({ "tokenizers": ["my_tokenizer"] })));
+    for platform in [Platform::Ios, Platform::Android] {
+        let error = fingerprint(&app, platform, BYTECODE_VERSION).unwrap_err();
+        assert_eq!(error.code(), "fingerprint", "{error}");
+        assert!(error.to_string().contains("c_sources"), "{error}");
+    }
+}
+
+#[test]
+fn build_directory_of_the_app_is_an_input_and_machine_files_are_not() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    set_key(&app, "op-sqlite", Some(serde_json::json!({ "tokenizers": ["my_tokenizer"] })));
+    set_key(&app, "ferrobase", Some(serde_json::json!({ "nativeFiles": { "android": ["android-extra"] } })));
+    write(&app, "c_sources/my_tokenizer.cpp", "// tokenizer\n");
+    let before = both(&app);
+    write(&app, "c_sources/build/generated.cpp", "// compiled by both builds\n");
+    let (ios, android) = both(&app);
+    assert_ne!(ios.value, before.0.value);
+    assert_ne!(android.value, before.1.value);
+    write(&app, "android-extra/build/values.xml", "<resources/>\n");
+    let (ios2, android2) = both(&app);
+    assert_eq!(ios2.value, ios.value);
+    assert_ne!(android2.value, android.value);
+    for name in ["c_sources/.DS_Store", "c_sources/xcuserdata/x", "android-extra/local.properties", "android-extra/.idea/x"] {
+        write(&app, name, "machine state\n");
+    }
+    assert_eq!(both(&app), (ios2, android2));
+}
+
+#[test]
+fn gradle_copy_of_c_sources_in_op_sqlite_is_not_an_input() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    let text = std::fs::read_to_string(app.join("package.json")).unwrap();
+    std::fs::write(
+        app.join("package.json"),
+        text.replace("\"js-only\": \"1.0.0\"", "\"js-only\": \"1.0.0\", \"@op-engineering/op-sqlite\": \"18.2.5\""),
+    )
+    .unwrap();
+    package(
+        &app,
+        "@op-engineering/op-sqlite",
+        "18.2.5",
+        &[("op-sqlite.podspec", "Pod::Spec.new\n"), ("android/build.gradle", "// gradle\n"), ("android/cpp-adapter.cpp", "//\n")],
+    );
+    let before = both(&app);
+    // What op-sqlite's Gradle build copies from the app's c_sources/.
+    write(&app, "node_modules/@op-engineering/op-sqlite/android/c_sources/my_tokenizer.cpp", "// tokenizer\n");
+    assert_eq!(both(&app), before);
+    // The same directory of another package is an input.
+    write(&app, "node_modules/pkg-a/android/c_sources/x.cpp", "// x\n");
+    assert_ne!(both(&app).1.value, before.1.value);
+}
+
+#[test]
+fn unreadable_package_directory_is_an_error() {
+    use std::os::unix::fs::PermissionsExt;
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    let dir = app.join("node_modules/pkg-a");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let permissions_apply = std::fs::read_dir(&dir).is_err();
+    let result = fingerprint(&app, Platform::Android, BYTECODE_VERSION);
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if permissions_apply {
+        let error = result.unwrap_err();
+        assert_eq!(error.code(), "fingerprint", "{error}");
+        assert!(error.to_string().contains("node_modules/pkg-a"), "{error}");
+        assert!(!error.to_string().contains(&*work.path().to_string_lossy()), "{error}");
+    } else {
+        // Running as root: the mode does not stop a read, so the package must be found and hashed.
+        let found = result.unwrap();
+        assert!(found.packages.iter().any(|p| p.name == "pkg-a"), "{:?}", found.packages);
+    }
+}
+
+#[test]
+fn scoped_patch_keys_are_read_from_both_files() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    let text = std::fs::read_to_string(app.join("package.json")).unwrap();
+    std::fs::write(
+        app.join("package.json"),
+        text.replace("\"js-only\": \"1.0.0\"", "\"js-only\": \"1.0.0\", \"@scope/native\": \"1.2.3\""),
+    )
+    .unwrap();
+    package(&app, "@scope/native", "1.2.3", &[("native.podspec", "Pod::Spec.new\n"), ("android/build.gradle", "//\n")]);
+    let before = both(&app);
+    write(&app, "patches/a.patch", "--- a/ios/A.m\n");
+    set_key(&app, "pnpm", Some(serde_json::json!({ "patchedDependencies": { "@scope/native@1.2.3": "patches/a.patch" } })));
+    let (ios, android) = both(&app);
+    assert_ne!(ios.value, before.0.value);
+    assert_ne!(android.value, before.1.value);
+    assert_eq!(lines(&ios, "patch @scope/native ").len(), 1, "{:?}", ios.inputs);
+    set_key(&app, "pnpm", None);
+    write(&app, "patches/b.patch", "--- a/android/B.kt\n");
+    write(&app, "pnpm-workspace.yaml", "patchedDependencies:\n  \"@scope/native@1.2.3\": patches/b.patch\n");
+    let (ios2, android2) = both(&app);
+    assert_ne!(ios2.value, before.0.value);
+    assert_ne!(android2.value, before.1.value);
+    assert_eq!(lines(&android2, "patch @scope/native ").len(), 1, "{:?}", android2.inputs);
+}
+
+#[test]
+fn quoted_patched_dependencies_key_is_read() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    let before = both(&app);
+    write(&app, "patches/rn.patch", "--- a/React/y.mm\n");
+    for yaml in
+        ["\"patchedDependencies\":\n  react-native: patches/rn.patch\n", "'patchedDependencies':\n  react-native: patches/rn.patch\n"]
+    {
+        write(&app, "pnpm-workspace.yaml", yaml);
+        let found = fingerprint(&app, Platform::Ios, BYTECODE_VERSION).unwrap();
+        assert_ne!(found.value, before.0.value, "{yaml}");
+        assert_eq!(lines(&found, "patch react-native ").len(), 1, "{yaml}: {:?}", found.inputs);
+    }
 }
 
 /// A workspace root above the app: `pnpm-workspace.yaml` with `yaml`, and the app in `apps/app`.
@@ -481,17 +638,29 @@ fn patch_listed_in_a_workspace_root_above_the_app_changes_both_fingerprints() {
 }
 
 #[test]
-fn workspace_root_is_not_looked_for_above_a_git_repository() {
+fn app_that_is_its_own_repository_gets_the_patches_of_the_workspace_root() {
     let work = tempfile::tempdir().unwrap();
+    let plain = app(&work.path().join("plain/app"));
     let app = app(&work.path().join("outer/repo/app"));
-    let before = both(&app);
     write(work.path(), "outer/pnpm-workspace.yaml", "patchedDependencies:\n  react-native: patches/rn.patch\n");
     write(work.path(), "outer/patches/rn.patch", "--- a/React/y.mm\n");
-    std::fs::create_dir_all(work.path().join("outer/repo/.git")).unwrap();
-    assert_eq!(both(&app), before);
-    // Without the repository boundary the root above is used.
-    std::fs::remove_dir_all(work.path().join("outer/repo/.git")).unwrap();
-    assert_ne!(both(&app).0.value, before.0.value);
+    let patched = both(&app);
+    assert_ne!(patched, both(&plain));
+    assert_eq!(lines(&patched.0, "patch react-native ").len(), 1, "{:?}", patched.0.inputs);
+    // A nested repository (`.git` a directory) and a submodule (`.git` a file), at the app and above it:
+    // pnpm finds the root all the same, and so does the fingerprint.
+    for (place, as_file) in
+        [("outer/repo/app/.git", false), ("outer/repo/.git", false), ("outer/repo/app/.git", true), ("outer/repo/.git", true)]
+    {
+        let git = work.path().join(place);
+        if as_file {
+            write(work.path(), place, "gitdir: ../.git/modules/app\n");
+        } else {
+            std::fs::create_dir_all(&git).unwrap();
+        }
+        assert_eq!(both(&app), patched, "{place} (file: {as_file})");
+        if as_file { std::fs::remove_file(&git).unwrap() } else { std::fs::remove_dir_all(&git).unwrap() }
+    }
 }
 
 #[test]
@@ -682,7 +851,7 @@ fn other_vite_config_names_are_inputs() {
     let work = tempfile::tempdir().unwrap();
     let app = app(&work.path().join("app"));
     let mut last = both(&app);
-    for name in ["vite.config.mts", "vite.config.js", "vite.config.mjs", "vite.config.cjs"] {
+    for name in ["vite.config.mts", "vite.config.cts", "vite.config.js", "vite.config.mjs", "vite.config.cjs"] {
         write(&app, name, "export default {}\n");
         let now = both(&app);
         assert_ne!(now.0.value, last.0.value, "{name}");
