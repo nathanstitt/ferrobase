@@ -1,7 +1,13 @@
 name: ci
+# A push to main, or a pull request: a branch with an open pull request runs once for each commit, not twice.
 on:
     push:
+        branches: [main]
     pull_request:
+# A new commit on a pull request cancels the run of the commit before it; every commit of main runs to its end.
+concurrency:
+    group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+    cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
     rust:
         strategy:

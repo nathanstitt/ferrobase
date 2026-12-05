@@ -1,0 +1,82 @@
+# TEMPORARY: timing probes for the CI time work. Removed before the pull request is ready.
+name: probe
+on:
+    push:
+        branches: [ci-time]
+jobs:
+    client:
+        strategy:
+            fail-fast: false
+            matrix:
+                os: [ubuntu-24.04, macos-15]
+        runs-on: ${{ matrix.os }}
+        steps:
+            - uses: actions/checkout@v4
+            - run: rustup show
+            - uses: Swatinem/rust-cache@v2
+            - run: cargo build --release -p ferrobase
+            - uses: pnpm/action-setup@v4
+              with:
+                  version: 12
+            - uses: actions/setup-node@v4
+              with:
+                  node-version: 22
+            - run: pnpm install --frozen-lockfile
+              working-directory: client
+            - run: pnpm install --frozen-lockfile
+              working-directory: example
+            - name: machine
+              run: |
+                  uname -a; node -e 'console.log("cpus", require("os").cpus().length, "tmpdir", require("os").tmpdir())'
+                  df -h /tmp || true; df -h /dev/shm || true; mount | grep -E ' / | /tmp | /dev/shm ' || true
+            - name: fsync latency (200 synchronous 4 KiB writes)
+              if: runner.os == 'Linux'
+              run: |
+                  dd if=/dev/zero of=/tmp/probe bs=4k count=200 oflag=dsync 2>&1 | tail -1
+                  dd if=/dev/zero of=/dev/shm/probe bs=4k count=200 oflag=dsync 2>&1 | tail -1
+                  sudo apt-get install -y eatmydata >/dev/null
+            - name: A property normal 40 seeds, tmpdir default
+              working-directory: client
+              env: { FERROBASE_KEYS_SEEDS: '40' }
+              run: pnpm exec vitest run tests/keys-property.test.ts -t 'normal' --reporter=verbose 2>&1 | grep -E 'normal|Duration' || true
+            - name: B property normal 40 seeds, TMPDIR=/dev/shm
+              if: runner.os == 'Linux'
+              working-directory: client
+              env: { FERROBASE_KEYS_SEEDS: '40', TMPDIR: /dev/shm }
+              run: pnpm exec vitest run tests/keys-property.test.ts -t 'normal' --reporter=verbose 2>&1 | grep -E 'normal|Duration' || true
+            - name: C property normal 40 seeds, fsync made a no-op (eatmydata)
+              if: runner.os == 'Linux'
+              working-directory: client
+              env: { FERROBASE_KEYS_SEEDS: '40' }
+              run: eatmydata pnpm exec vitest run tests/keys-property.test.ts -t 'normal' --reporter=verbose 2>&1 | grep -E 'normal|Duration' || true
+            - name: D whole suite, default
+              working-directory: client
+              run: pnpm exec vitest run --exclude tests/keys-property.test.ts 2>&1 | grep -E '✓|×|Duration|Tests' || true
+            - name: E whole suite but property, TMPDIR=/dev/shm
+              if: runner.os == 'Linux'
+              working-directory: client
+              env: { TMPDIR: /dev/shm }
+              run: pnpm exec vitest run --exclude tests/keys-property.test.ts 2>&1 | grep -E '✓|×|Duration|Tests' || true
+            - name: F whole suite but property, file parallelism on
+              working-directory: client
+              env: { TMPDIR: /dev/shm }
+              run: pnpm exec vitest run --exclude tests/keys-property.test.ts --file-parallelism 2>&1 | grep -E '✓|×|Duration|Tests' || true
+    rust:
+        runs-on: ubuntu-24.04
+        steps:
+            - uses: actions/checkout@v4
+            - run: rustup show
+            - uses: Swatinem/rust-cache@v2
+            - run: cargo test -p ferrobase-sync --test keys_property --test reconnect_property --no-run
+            - run: cargo test -p ferrobase --test serve --no-run
+            - name: A default tmpdir
+              run: |
+                  /usr/bin/time -f '%e s keys_property' cargo test -q -p ferrobase-sync --test keys_property 2>&1 | tail -3
+                  /usr/bin/time -f '%e s reconnect_property' cargo test -q -p ferrobase-sync --test reconnect_property 2>&1 | tail -3
+                  /usr/bin/time -f '%e s serve' cargo test -q -p ferrobase --test serve 2>&1 | tail -3
+            - name: B TMPDIR=/dev/shm
+              env: { TMPDIR: /dev/shm }
+              run: |
+                  /usr/bin/time -f '%e s keys_property' cargo test -q -p ferrobase-sync --test keys_property 2>&1 | tail -3
+                  /usr/bin/time -f '%e s reconnect_property' cargo test -q -p ferrobase-sync --test reconnect_property 2>&1 | tail -3
+                  /usr/bin/time -f '%e s serve' cargo test -q -p ferrobase --test serve 2>&1 | tail -3
