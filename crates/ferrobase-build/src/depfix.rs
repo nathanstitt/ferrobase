@@ -6,6 +6,7 @@
 //! The drift check compares One's list with the reviewed list in `depfix/one-dep-patches.lock`, so a
 //! One upgrade that adds, removes or changes a patch fails a test until a person reviews it.
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
@@ -89,9 +90,12 @@ const RNGH_GUARD: &str = "
   }
   return internalHandle.stateNode?.node ?? null;";
 
+/// The package of the gesture-handler patch.
+const RNGH: &str = "react-native-gesture-handler";
+
 /// react-native-gesture-handler 3 (native): null checks in `getShadowNodeFromRef`, which crashes on
-/// React Native 0.86 and later when `findHostInstance_DEPRECATED` gives `null`. A file that One has
-/// already patched in `node_modules` is left as it is.
+/// React Native 0.86 and later when `findHostInstance_DEPRECATED` gives `null`. As One, only for
+/// versions `>=3.0.0`. A file that One has already patched in `node_modules` is left as it is.
 fn gesture_handler_guard(path: &str, code: &str) -> Result<Option<String>, BuildError> {
     let anchor = if path.ends_with("/lib/module/getShadowNodeFromRef.js") {
         RNGH_LIB_ANCHOR
@@ -100,6 +104,9 @@ fn gesture_handler_guard(path: &str, code: &str) -> Result<Option<String>, Build
     } else {
         return Ok(None);
     };
+    if !at_least(&package_version(path, RNGH)?, 3) {
+        return Ok(None);
+    }
     let head = anchor.split_once("\n\n").map_or(anchor, |(head, _)| head);
     let patched = format!("{head}{RNGH_GUARD}");
     if code.contains(&patched) {
@@ -107,9 +114,75 @@ fn gesture_handler_guard(path: &str, code: &str) -> Result<Option<String>, Build
     }
     if !code.contains(anchor) {
         let file = path.rfind("node_modules/").map_or(path, |at| &path[at..]).to_string();
-        return Err(BuildError::StalePatch { patch: "react-native-gesture-handler", file });
+        return Err(BuildError::StalePatch { patch: RNGH, file });
     }
     Ok(Some(code.replacen(anchor, &patched, 1)))
+}
+
+/// What a patch's version rule reads of a semver `version`.
+struct Version {
+    major: u64,
+    prerelease: bool,
+}
+
+/// The `version` of the package `name` that owns the module at `path`: the first `package.json` named
+/// `name`, from the module's directory up to the package's root directory (`…/node_modules/<name>`).
+/// A `package.json` inside the package with no name or another name (`lib/module/package.json` only
+/// sets the module type) is passed over.
+///
+/// # Errors
+///
+/// A [`BuildError::PatchPackage`] when the root's `package.json` is missing, not JSON or of another
+/// package, or its version is not semver.
+fn package_version(path: &str, name: &str) -> Result<Version, BuildError> {
+    let marker = format!("/node_modules/{name}");
+    let root = Path::new(path.rfind(&format!("{marker}/")).map_or(path, |at| &path[..at + marker.len()]));
+    let fail = |reason: String| BuildError::PatchPackage { file: format!("{}/package.json", &marker[1..]), reason };
+    for dir in Path::new(path).ancestors().skip(1) {
+        let file = dir.join("package.json");
+        let is_root = dir == root;
+        if is_root || file.is_file() {
+            let json = std::fs::read_to_string(&file).map_err(|error| fail(format!("cannot read it: {error}"))).and_then(|text| {
+                serde_json::from_str::<serde_json::Value>(&text).map_err(|error| fail(format!("it is not JSON: {error}")))
+            });
+            match json {
+                Ok(json) if json.get("name").and_then(serde_json::Value::as_str) == Some(name) => {
+                    let version =
+                        json.get("version").and_then(serde_json::Value::as_str).ok_or_else(|| fail("it has no version text".into()))?;
+                    return parse_version(version).ok_or_else(|| fail(format!("the version {version:?} is not MAJOR.MINOR.PATCH")));
+                }
+                Ok(_) if is_root => return Err(fail(format!("its name is not {name}"))),
+                Err(error) if is_root => return Err(error),
+                _ => {}
+            }
+        }
+        if is_root {
+            break;
+        }
+    }
+    Err(fail("the module is not inside the package's directory".into()))
+}
+
+/// Parses a semver version; `None` when it is not `MAJOR.MINOR.PATCH`, with an optional `-prerelease`
+/// and `+build`.
+fn parse_version(text: &str) -> Option<Version> {
+    let core = text.split_once('+').map_or(text, |(core, _)| core);
+    let (core, prerelease) = match core.split_once('-') {
+        Some((_, "")) => return None,
+        Some((core, _)) => (core, true),
+        None => (core, false),
+    };
+    let parts: Vec<&str> = core.split('.').collect();
+    if parts.len() != 3 || !parts.iter().all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())) {
+        return None;
+    }
+    Some(Version { major: parts[0].parse().ok()?, prerelease })
+}
+
+/// Whether `version` satisfies semver's `>=MAJOR.0.0`. A prerelease never does: a semver range that
+/// names no prerelease leaves them all out, and One checks with `semver.satisfies`.
+fn at_least(version: &Version, major: u64) -> bool {
+    !version.prerelease && version.major >= major
 }
 
 /// react-native-web (web): the export of `unstable_batchedUpdates` that React Native has and

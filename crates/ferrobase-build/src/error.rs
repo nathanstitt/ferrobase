@@ -287,6 +287,15 @@ pub enum BuildError {
         /// The file, from its `node_modules` part.
         file: String,
     },
+    /// The `package.json` of a package that one of One's dependency patches applies to only from a
+    /// version on cannot be found or read, or has no valid `version`.
+    #[error("{file}: cannot read the package version that One's patch needs: {reason}")]
+    PatchPackage {
+        /// The package file, from its `node_modules` part.
+        file: String,
+        /// What is wrong.
+        reason: String,
+    },
 }
 
 impl BuildError {
@@ -330,6 +339,7 @@ impl BuildError {
             BuildError::Native(_) => "native_build_failed",
             BuildError::NativeTransform { .. } => "native_transform",
             BuildError::StalePatch { .. } => "stale_patch",
+            BuildError::PatchPackage { .. } => "patch_package",
         }
     }
 
@@ -373,7 +383,8 @@ impl BuildError {
             | BuildError::Tailwind { file, .. }
             | BuildError::SchemaBundle { file, .. }
             | BuildError::NativeTransform { file, .. }
-            | BuildError::StalePatch { file, .. } => vec![whole(Some(file))],
+            | BuildError::StalePatch { file, .. }
+            | BuildError::PatchPackage { file, .. } => vec![whole(Some(file))],
             BuildError::ServerCodeImported { importer, .. }
             | BuildError::UnsupportedImport { importer, .. }
             | BuildError::FileRefused { importer, .. } => vec![whole(Some(importer))],
@@ -448,6 +459,7 @@ mod tests {
             BuildError::Native(vec![]),
             BuildError::NativeTransform { step: "flow-strip", file: text(), reason: text() },
             BuildError::StalePatch { patch: "x", file: text() },
+            BuildError::PatchPackage { file: text(), reason: text() },
         ];
         // Compile-time check that the list is complete: this match names every variant.
         for error in &all {
@@ -484,7 +496,8 @@ mod tests {
                 | BuildError::SchemaBundle { .. }
                 | BuildError::Native(_)
                 | BuildError::NativeTransform { .. }
-                | BuildError::StalePatch { .. } => {}
+                | BuildError::StalePatch { .. }
+                | BuildError::PatchPackage { .. } => {}
             }
         }
         all
