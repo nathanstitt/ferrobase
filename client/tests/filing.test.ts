@@ -1,18 +1,23 @@
 // A seeded model test of the filings at the collection level (spec section 11): a fake server on a fake socket holds
-// random notes, comments and authors, changes them at random, and answers the client's frames in a random order
-// relative to the changes. The mounted query reads the notes through a forward path (`author`), a back path
-// (`comments_via_note`) and a nested path (`comments_via_note.author`), and joins the notes with their authors.
+// random notes, comments and authors, changes them at random, and answers the client's frames in the order of the
+// real server (see `FakeServer`): one pending query at a time, read from the newest state, then the commits that
+// the connection queued meanwhile, with the rules that skip the commits that an answer has read. The mounted query
+// reads the notes through a forward path (`author`), a back path (`comments_via_note`) and a nested path
+// (`comments_via_note.author`), and joins the notes with their authors.
 // The fake server also deletes related rows, sends a frame with an older version of a row after a newer one on the
 // same subscription (the version rule must keep the newer row, and the filings must follow it), sends a
 // broken frame now and then (a row with no `_version`), and drops the socket (a resumed `ready`, answered with
 // `delta` frames from the `since` of each subscription, or a `ready` of a new session). A `sub` or `keys` frame that
 // carries `since` gets a delta from that number (the rows that changed after it, and the rows that left), as the real
-// server gives. The server lags: its frames go out in order, but some steps later. It refuses some frames for a time
-// (`rate_limited`, and `storage` for a key subscription), and the client sends them again after RATE_RETRY_MS.
+// server gives; the `add` of a `keys` whose `since` is above the last commit that the connection handled gets the
+// full answer. The frames go out in the order that the connection made them, some steps later. It refuses some
+// frames for a time (`rate_limited`, and `storage` for a key subscription), and the client sends them again after
+// RATE_RETRY_MS.
 //
 // At each point where the client is idle, no row of the store points to a related row that the store does not have,
 // when the server had that related row at the last commit that the client got and the client's key set has the answer
-// for its value.
+// for its value. It is checked only when no frame that the client got read a state after that commit (an answer or
+// a prefetch reads the newest state).
 //
 // The oracle is the fake server's data, not the client: after each run, when no frame waits, the stores must hold
 // exactly the rows that the mounted query reaches through its paths, each at its newest version. One documented
@@ -60,20 +65,55 @@ interface Frame {
     remove?: string[]
 }
 
-/** A frame in the server's outbox: `make` gives it when it goes on the socket. */
-interface Queued {
-    sub?: string
-    make: () => object
+/** A subscription that the fake server holds: the notes' query, or a key subscription. */
+type ServerSub =
+    | { kind: 'notes'; synced: number }
+    | {
+          kind: 'keys'
+          synced: number
+          collection: string
+          field: string
+          expand: readonly string[]
+          // Each value, with the number after which it is live (the `seq` of the answer that added it).
+          values: Map<string, number>
+          // The ids of the rows of each `keyed` whose commit the server has not handled yet.
+          unsettled: { seq: number; ids: Set<string> }[]
+      }
+
+/** One change of a commit: the row before and after it. */
+interface CommitChange {
+    collection: string
+    id: string
+    old: Row | undefined
+    row: Row | undefined
 }
 
-/** A subscription that the fake server holds: the notes' query, or a key subscription. */
-type ServerSub = { kind: 'notes' } | { kind: 'keys'; collection: string; field: string; expand: readonly string[]; values: Set<string> }
+/** A commit that the database made and the connection has not handled yet. */
+interface Unhandled {
+    seq: number
+    changes: CommitChange[]
+    broken: boolean
+    // The connection took it while a query was pending: it goes before the client frames that wait.
+    queued: boolean
+}
+
+/** The query of the one pending slot: a `sub`, or the `add` of a `keys`. */
+type Pending = { kind: 'sub'; frame: Frame & { id: string } } | { kind: 'keys'; sub: string; n: number | undefined; values: string[]; since: number | undefined }
 
 const AUTHOR_IDS = ['a0', 'a1', 'a2', 'a3', 'a4', 'a5'].map(testId)
 const NOTE_IDS = ['n0', 'n1', 'n2', 'n3', 'n4', 'n5'].map(testId)
 const COMMENT_IDS = ['c0', 'c1', 'c2', 'c3', 'c4', 'c5'].map(testId)
 
-/** The fake server: the rows and the subscriptions of the socket that is open now. */
+/**
+ * The fake server: the rows, and one connection with the order of the real server (crates/ferrobase-sync, server.rs).
+ * The database commits at once; the connection handles its commits one at a time, later. A `sub` or the `add` of a
+ * `keys` becomes the one pending query: while it is pending, the connection handles no commit and no client frame.
+ * The answer reads the newest state, which can be ahead of the commits that the connection handled. After the
+ * answer, the connection handles the commits that it queued meanwhile, then the client frames: a commit at or
+ * below the answer's number gives the answered subscription no frame (`synced_seq`), a row of a `keyed` gets no
+ * frame of a commit at or below the answer (`skips`), and a value is live only for commits after its answer
+ * (`member`). The frames go on the socket in the order that the connection made them, some steps late.
+ */
 class FakeServer {
     seq = 1
     session = 'a'.repeat(32)
@@ -84,8 +124,6 @@ class FakeServer {
     ])
     // The commit that last changed (or deleted) each row, by `<collection>|<id>`.
     private readonly changedAt = new Map<string, number>()
-    // The version of each row before its last change: a stale frame sends it after the newer one.
-    private readonly previous = new Map<string, Row>()
     readonly subs = new Map<string, ServerSub>()
     readonly inbox: Frame[] = []
     // How often each case of the model ran: the test checks that every case ran in some seed.
@@ -102,17 +140,27 @@ class FakeServer {
         refusals: 0,
         lagged: 0,
         invariantChecks: 0,
+        aheadAnswers: 0,
+        aheadFull: 0,
+        syncedSkips: 0,
+        keyedSkips: 0,
     }
-    // The frames that the server made and did not put on the socket yet, in groups (one answer, or one commit). A live
-    // frame reads its `expanded` when it goes on the socket, as the real server reads the related rows when it
-    // handles a queued commit: they can be of a later state than the frame's commit.
-    private outbox: { seq: number; frames: Queued[]; commit: boolean }[] = []
-    // The tables at each commit, the last commit that the client got, and the highest number of an answer that the
-    // client got. An answer can go out before commits with lower numbers: until they arrive, the client's view mixes
-    // two states of the server.
+    // The frames that the connection made and that are not on the socket yet, in groups (one answer, or one commit).
+    // `read`: the newest state that the frames of the group read.
+    private outbox: { seq: number; read: number; frames: object[]; commit: boolean }[] = []
+    // The commits that the connection did not handle yet, in order.
+    private commits: Unhandled[] = []
+    private pending: Pending | null = null
+    // The last commit that the connection handled, and the `ready` of the socket.
+    private lastHandled = 1
+    private readySeq = 0
+    private resumed = false
+    // The tables at each commit, the last commit that the client got, and the newest state that a frame which the
+    // client got has read. An answer, and the prefetch of a live frame, read the newest state, which can be after
+    // commits that the client did not get yet: until they arrive, the client's view mixes two states of the server.
     readonly history = new Map<number, Map<string, Map<string, Row>>>()
     deliveredSeq = 1
-    answeredSeq = 1
+    readSeq = 1
     // The refusals that the client got since the clock last moved by RATE_RETRY_MS.
     retries = 0
     private read = 0
@@ -139,9 +187,9 @@ class FakeServer {
         this.history.set(this.seq, new Map([...this.tables].map(([name, table]) => [name, new Map(table)])))
     }
 
-    /** The client has every commit up to the highest number of an answer that it got. */
+    /** The client has every commit up to the newest state that a frame which it got has read. */
     get consistent(): boolean {
-        return this.answeredSeq <= this.deliveredSeq
+        return this.readSeq <= this.deliveredSeq
     }
 
     /** The tables at the last commit that the client got. */
@@ -149,24 +197,11 @@ class FakeServer {
         return this.history.get(this.deliveredSeq)?.get(collection) ?? new Map()
     }
 
-    private emit(...frames: object[]) {
-        this.queue(frames.map((frame) => ({ make: () => frame })))
-    }
-
-    private queue(frames: Queued[], commit = false) {
-        this.outbox.push({ seq: this.seq, frames, commit })
-    }
-
-    // The answer of a `sub` goes out before the commits that wait in the outbox after the last answer, as the
-    // real server sends the answer of its pending query before the commits that it queued meanwhile. The waiting
-    // frames of that subscription are dropped: the answer has read their commits. The frames of the other
-    // subscriptions go later, with numbers lower than the answer's.
-    private answer(id: string, frame: object) {
-        for (const group of this.outbox) {
-            group.frames = group.frames.filter((queued) => queued.sub !== id)
+    private emit(frame: object, seq = this.lastHandled) {
+        if (seq > this.lastHandled) {
+            this.seen.aheadAnswers += 1
         }
-        const after = this.outbox.map((group) => !group.commit).lastIndexOf(true) + 1
-        this.outbox.splice(after, 0, { seq: this.seq, frames: [{ make: () => frame }], commit: false })
+        this.outbox.push({ seq, read: seq, frames: [frame], commit: false })
     }
 
     /** Puts the `count` oldest groups of frames on the socket, in order. */
@@ -178,10 +213,9 @@ class FakeServer {
             }
             if (group.commit) {
                 this.deliveredSeq = Math.max(this.deliveredSeq, group.seq)
-            } else {
-                this.answeredSeq = Math.max(this.answeredSeq, group.seq)
             }
-            for (const frame of group.frames.map((queued) => queued.make())) {
+            this.readSeq = Math.max(this.readSeq, group.read)
+            for (const frame of group.frames) {
                 if ('code' in frame) {
                     this.retries += 1
                 }
@@ -192,6 +226,21 @@ class FakeServer {
 
     get lagging(): boolean {
         return this.outbox.length > 0
+    }
+
+    /** A query is pending: the connection waits for its answer. */
+    get asking(): boolean {
+        return this.pending !== null
+    }
+
+    /** The connection has a commit to handle now. */
+    get behind(): boolean {
+        return this.pending === null && this.commits.length > 0
+    }
+
+    /** The connection reads a client frame now: no query is pending, and no commit that it queued waits. */
+    get reading(): boolean {
+        return this.pending === null && !this.commits.some((commit) => commit.queued) && this.inbox.length > 0
     }
 
     table(collection: string): Map<string, Row> {
@@ -205,10 +254,6 @@ class FakeServer {
     // Writes a row at the commit `this.seq`, with a new version.
     private put(collection: string, fields: Row): Row {
         const id = String(fields.id)
-        const old = this.table(collection).get(id)
-        if (old !== undefined) {
-            this.previous.set(`${collection}|${id}`, old)
-        }
         this.versions += 1
         const row = { ...fields, _version: this.versions }
         this.table(collection).set(id, row)
@@ -217,10 +262,6 @@ class FakeServer {
     }
 
     private remove(collection: string, id: string) {
-        const old = this.table(collection).get(id)
-        if (old !== undefined) {
-            this.previous.set(`${collection}|${id}`, old)
-        }
         this.table(collection).delete(id)
         this.changedAt.set(`${collection}|${id}`, this.seq)
     }
@@ -238,7 +279,7 @@ class FakeServer {
         return [...this.table(COMMENTS).values()].filter((row) => ids.has(String(row.note)))
     }
 
-    // The expanded nodes of notes rows, for the notes' paths.
+    // The expanded nodes of notes rows, for the notes' paths, read from the newest state.
     private notesExpanded(rows: readonly Row[]) {
         const comments = this.commentsOf(rows)
         return [
@@ -248,39 +289,51 @@ class FakeServer {
         ]
     }
 
-    private keyExpanded(sub: ServerSub, rows: readonly Row[]) {
-        return sub.kind === 'keys' && sub.expand.includes('author') ? { expanded: [{ path: 'author', collection: AUTHORS, rows: this.authorsOf(rows) }] } : {}
-    }
-
-    private matches(sub: ServerSub, collection: string, row: Row | undefined): boolean {
-        if (row === undefined) {
-            return false
-        }
+    private expandedOf(sub: ServerSub, rows: readonly Row[]) {
         if (sub.kind === 'notes') {
-            return collection === NOTES
+            return { expanded: this.notesExpanded(rows) }
         }
-        return sub.collection === collection && sub.values.has(String(row[sub.field]))
+        return sub.expand.includes('author') ? { expanded: [{ path: 'author', collection: AUTHORS, rows: this.authorsOf(rows) }] } : {}
     }
 
     private collectionOf(sub: ServerSub): string {
         return sub.kind === 'notes' ? NOTES : sub.collection
     }
 
-    // The rows that a subscription has now, and (with `since`) only those that changed after it, with the deletes:
-    // every row that changed after `since` and that the subscription does not have now. The client may hold such a
-    // row from a later frame, so the server cannot leave out a row that came in and left after `since`.
-    private answerRows(sub: ServerSub, since: number | undefined): { rows: Row[]; deletes: string[] } {
-        const collection = this.collectionOf(sub)
+    // The row is in the subscription for the commit `seq`: a value of a key set is live only after its answer.
+    private member(sub: ServerSub, collection: string, row: Row | undefined, seq: number): boolean {
+        if (row === undefined || this.collectionOf(sub) !== collection) {
+            return false
+        }
+        if (sub.kind === 'notes') {
+            return true
+        }
+        const liveAfter = sub.values.get(String(row[sub.field]))
+        return liveAfter !== undefined && seq > liveAfter
+    }
+
+    // The rows of `values` now, and (with `since`) only those that changed after it, with the deletes: every row that
+    // changed after `since` and that is not under `values` now. The client may hold such a row from a later frame,
+    // so the server cannot leave out a row that came in and left after `since`.
+    private answerRows(collection: string, inSet: (row: Row) => boolean, since: number | undefined): { rows: Row[]; deletes: string[] } {
         const changed = (id: string) => since === undefined || (this.changedAt.get(`${collection}|${id}`) ?? 0) > since
-        const rows = [...this.table(collection).values()].filter((row) => this.matches(sub, collection, row) && changed(String(row.id)))
+        const rows = [...this.table(collection).values()].filter((row) => inSet(row) && changed(String(row.id)))
         const deletes =
             since === undefined
                 ? []
                 : [...this.changedAt.keys()]
                       .filter((key) => key.startsWith(`${collection}|`))
                       .map((key) => key.slice(collection.length + 1))
-                      .filter((id) => changed(id) && !this.matches(sub, collection, this.table(collection).get(id)))
+                      .filter((id) => {
+                          const row = this.table(collection).get(id)
+                          return changed(id) && (row === undefined || !inSet(row))
+                      })
         return { rows, deletes }
+    }
+
+    // `since` is used only on a resumed socket, or when it is at or above the `seq` of `ready` (Session::resume_from).
+    private resumeFrom(since: number | undefined): number | undefined {
+        return since !== undefined && (this.resumed || since >= this.readySeq) ? since : undefined
     }
 
     // Now and then the server refuses a frame for a time: `rate_limited`, or `storage` for a key subscription.
@@ -299,8 +352,11 @@ class FakeServer {
         this.read = frames.length
     }
 
-    /** Reads and answers the oldest client frame. */
+    /** Reads the oldest client frame, when the connection reads (see `reading`). */
     answerOne() {
+        if (!this.reading) {
+            return
+        }
         const frame = this.inbox.shift()
         if (frame === undefined) {
             return
@@ -312,94 +368,165 @@ class FakeServer {
                 this.emit({ t: 'error', code: refused, message: 'refused for a time', id: frame.id })
                 return
             }
-            const sub: ServerSub =
-                frame.keys === undefined
-                    ? { kind: 'notes' }
-                    : { kind: 'keys', collection: String(frame.collection), field: frame.keys.field, expand: frame.expand ?? [], values: new Set(frame.keys.values) }
-            this.subs.set(frame.id, sub)
-            const { rows, deletes } = this.answerRows(sub, frame.since)
-            const expanded = sub.kind === 'notes' ? { expanded: this.notesExpanded(rows) } : this.keyExpanded(sub, rows)
-            if (frame.since === undefined) {
-                this.answer(frame.id, { t: 'snapshot', sub: frame.id, rows, seq: this.seq, ...expanded })
-            } else {
-                this.seen.deltas += 1
-                this.answer(frame.id, { t: 'delta', sub: frame.id, since: frame.since, rows, deletes, seq: this.seq, ...expanded })
-            }
+            this.pending = { kind: 'sub', frame: { ...frame, id: frame.id } }
         } else if (frame.t === 'keys' && frame.sub !== undefined) {
             const sub = this.subs.get(frame.sub)
             if (sub === undefined || sub.kind !== 'keys') {
                 return
             }
             const added = frame.add ?? []
+            const removed = frame.remove ?? []
             // `rate_limited` changes nothing; `storage` applies the removes and not the adds.
             const refused = added.length > 0 ? this.refusal(true) : null
-            if (refused !== 'rate_limited') {
-                for (const value of frame.remove ?? []) {
-                    sub.values.delete(value)
-                }
+            if (refused === 'rate_limited') {
+                this.emit({ t: 'error', code: refused, message: 'refused for a time', id: frame.sub, n: frame.n })
+                return
+            }
+            // The values of `add` that are not in the set after the remove (KeySet::plan); the remove applies at once.
+            const fresh = added.filter((value) => !sub.values.has(value) || removed.includes(value))
+            for (const value of removed) {
+                sub.values.delete(value)
             }
             if (refused !== null) {
                 this.emit({ t: 'error', code: refused, message: 'refused for a time', id: frame.sub, n: frame.n })
                 return
             }
-            for (const value of added) {
-                sub.values.add(value)
+            if (added.length === 0) {
+                return
             }
-            if (added.length > 0) {
-                // With `since`, a delta from that number for the added values: the rows that changed after it, and
-                // the rows that left them after it.
-                const { rows, deletes } = this.answerRows({ ...sub, values: new Set(added) }, frame.since)
-                this.seen.keyedAnswers += 1
-                const full = frame.since === undefined
-                if (!full) {
-                    this.seen.keyedDeltas += 1
-                }
-                this.emit({ t: 'keyed', sub: frame.sub, n: frame.n, seq: this.seq, values: added, rows, ...(full ? {} : { deletes }), full, ...this.keyExpanded(sub, rows) })
+            if (fresh.length === 0) {
+                this.emit({ t: 'keyed', sub: frame.sub, n: frame.n, seq: this.lastHandled, values: [], rows: [], full: true })
+                return
             }
+            this.pending = { kind: 'keys', sub: frame.sub, n: frame.n, values: fresh, since: frame.since }
         } else if (frame.t === 'unsub' && frame.id !== undefined) {
             this.subs.delete(frame.id)
         }
     }
 
-    // The live frames of one changed row, for every subscription that had it or has it now.
-    private live(collection: string, id: string, old: Row | undefined, broken: boolean): Queued[] {
-        const frames: Queued[] = []
-        const row = this.table(collection).get(id)
-        for (const [wireId, sub] of this.subs) {
-            const had = this.matches(sub, collection, old)
-            const has = this.matches(sub, collection, row)
-            if (has && row !== undefined) {
-                const sentRow = broken ? Object.fromEntries(Object.entries(row).filter(([field]) => field !== '_version')) : row
-                const seq = this.seq
-                const expanded = () => (sub.kind === 'notes' ? { expanded: this.notesExpanded([row]) } : this.keyExpanded(sub, [row]))
-                frames.push({ sub: wireId, make: () => ({ t: 'change', sub: wireId, seq, event: had ? 'update' : 'insert', row: sentRow, ...expanded() }) })
-                // Now and then the version before it follows on the same subscription: a frame older than one applied.
-                // For a key subscription only when both versions have the same key value: a newer frame that takes
-                // the row out of the client's set leaves no stored version for the rule, and the server never sends
-                // an older version after it on the live stream.
-                const stale = this.previous.get(`${collection}|${id}`)
-                const sameValue = sub.kind === 'notes' || stale?.[sub.field] === row[sub.field]
-                if (stale !== undefined && sameValue && !broken && this.pick() < 0.15) {
-                    this.seen.stale += 1
-                    // With the prefetch of the stale row: its related rows are claimed by no need of the row that wins.
-                    const staleExpanded = () => (sub.kind === 'notes' ? { expanded: this.notesExpanded([stale]) } : this.keyExpanded(sub, [stale]))
-                    frames.push({ sub: wireId, make: () => ({ t: 'change', sub: wireId, seq, event: 'update', row: stale, ...staleExpanded() }) })
-                }
-            } else if (had) {
-                if (sub.kind === 'keys') {
-                    this.seen.keyDeletes += 1
-                }
-                const frame = { t: 'change', sub: wireId, seq: this.seq, event: 'delete', id }
-                frames.push({ sub: wireId, make: () => frame })
-            }
+    /**
+     * The pending query reads the newest state and is answered. Before the read, the connection took some of the
+     * commits that wait (the oldest ones): they are queued, and the client frames wait until they are handled.
+     */
+    finishPending() {
+        const pending = this.pending
+        if (pending === null) {
+            return
         }
-        return frames
+        const taken = Math.floor(this.pick() * (this.commits.length + 1))
+        for (const commit of this.commits.slice(0, taken)) {
+            commit.queued = true
+        }
+        this.pending = null
+        this.seen.keyedAnswers += pending.kind === 'keys' ? 1 : 0
+        if (pending.kind === 'sub') {
+            const { frame } = pending
+            const sub: ServerSub =
+                frame.keys === undefined
+                    ? { kind: 'notes', synced: this.seq }
+                    : {
+                          kind: 'keys',
+                          synced: this.seq,
+                          collection: String(frame.collection),
+                          field: frame.keys.field,
+                          expand: frame.expand ?? [],
+                          values: new Map(frame.keys.values.map((value) => [value, this.seq])),
+                          unsettled: [],
+                      }
+            this.subs.set(frame.id, sub)
+            const collection = this.collectionOf(sub)
+            const since = this.resumeFrom(frame.since)
+            const { rows, deletes } = this.answerRows(collection, (row) => sub.kind === 'notes' || sub.values.has(String(row[sub.field])), since)
+            if (since === undefined) {
+                this.emit({ t: 'snapshot', sub: frame.id, rows, seq: this.seq, ...this.expandedOf(sub, rows) }, this.seq)
+            } else {
+                this.seen.deltas += 1
+                this.emit({ t: 'delta', sub: frame.id, since, rows, deletes, seq: this.seq, ...this.expandedOf(sub, rows) }, this.seq)
+            }
+            return
+        }
+        const sub = this.subs.get(pending.sub)
+        if (sub === undefined || sub.kind !== 'keys') {
+            return
+        }
+        // A `since` above the last handled commit gets the full answer: a commit that is still to be handled can
+        // have moved a row into a new value at or below `since`, and a delta from `since` does not hold that row.
+        const ahead = pending.since !== undefined && pending.since > this.lastHandled
+        if (ahead) {
+            this.seen.aheadFull += 1
+        }
+        const since = ahead ? undefined : this.resumeFrom(pending.since)
+        const values = new Set(pending.values)
+        const { rows, deletes } = this.answerRows(sub.collection, (row) => values.has(String(row[sub.field])), since)
+        for (const value of pending.values) {
+            sub.values.set(value, this.seq)
+        }
+        sub.unsettled.push({ seq: this.seq, ids: new Set(rows.map((row) => String(row.id))) })
+        sub.unsettled = sub.unsettled.filter((answer) => answer.seq > this.lastHandled)
+        const full = since === undefined
+        if (!full) {
+            this.seen.keyedDeltas += 1
+        }
+        this.emit({ t: 'keyed', sub: pending.sub, n: pending.n, seq: this.seq, values: pending.values, rows, ...(full ? {} : { deletes }), full, ...this.expandedOf(sub, rows) }, this.seq)
     }
 
-    /** One random change in one commit; with `down`, the socket is closed and no frame goes out. */
+    /** The connection handles its oldest commit: the frames of each subscription, then the `commit` marker. */
+    handleCommit() {
+        if (!this.behind) {
+            return
+        }
+        const commit = this.commits.shift() as Unhandled
+        const frames: object[] = []
+        let prefetched = false
+        for (const [wireId, sub] of this.subs) {
+            if (commit.seq <= sub.synced) {
+                this.seen.syncedSkips += 1
+                continue
+            }
+            for (const { collection, id, old, row } of commit.changes) {
+                if (sub.kind === 'keys' && sub.unsettled.some((answer) => answer.seq >= commit.seq && answer.ids.has(id))) {
+                    this.seen.keyedSkips += 1
+                    continue
+                }
+                const had = this.member(sub, collection, old, commit.seq)
+                const has = this.member(sub, collection, row, commit.seq)
+                if (has && row !== undefined) {
+                    const broken = commit.broken && collection === NOTES
+                    const sent = broken ? Object.fromEntries(Object.entries(row).filter(([field]) => field !== '_version')) : row
+                    // The prefetch reads the newest state when the connection handles the commit.
+                    const expanded = this.expandedOf(sub, [row])
+                    prefetched ||= 'expanded' in expanded
+                    frames.push({ t: 'change', sub: wireId, seq: commit.seq, event: had ? 'update' : 'insert', row: sent, ...expanded })
+                    // Now and then the version before it follows on the same subscription: a frame older than one
+                    // applied. For a key subscription only when both versions have the same key value: a newer frame
+                    // that takes the row out of the client's set leaves no stored version for the rule.
+                    const sameValue = sub.kind === 'notes' || old?.[sub.field] === row[sub.field]
+                    if (old !== undefined && sameValue && !broken && this.pick() < 0.15) {
+                        this.seen.stale += 1
+                        frames.push({ t: 'change', sub: wireId, seq: commit.seq, event: 'update', row: old, ...this.expandedOf(sub, [old]) })
+                    }
+                } else if (had) {
+                    if (sub.kind === 'keys') {
+                        this.seen.keyDeletes += 1
+                    }
+                    frames.push({ t: 'change', sub: wireId, seq: commit.seq, event: 'delete', id })
+                }
+            }
+        }
+        for (const sub of this.subs.values()) {
+            if (sub.kind === 'keys') {
+                sub.unsettled = sub.unsettled.filter((answer) => answer.seq > commit.seq)
+            }
+        }
+        frames.push({ t: 'commit', seq: commit.seq })
+        this.lastHandled = commit.seq
+        this.outbox.push({ seq: commit.seq, read: prefetched ? this.seq : commit.seq, frames, commit: true })
+    }
+
+    /** One random change in one commit; with `down`, the socket is closed and the connection gets no commit. */
     change(down = false) {
         this.seq += 1
-        const changes: [string, string, Row | undefined][] = []
+        const changes: CommitChange[] = []
         const touch = (collection: string, id: string, next: Row | null) => {
             const old = this.table(collection).get(id)
             if (next === null) {
@@ -410,7 +537,7 @@ class FakeServer {
             } else {
                 this.put(collection, next)
             }
-            changes.push([collection, id, old])
+            changes.push({ collection, id, old, row: this.table(collection).get(id) })
         }
         const roll = this.pick()
         const note = NOTE_IDS[Math.floor(this.pick() * NOTE_IDS.length)] as string
@@ -439,24 +566,27 @@ class FakeServer {
         if (broken) {
             this.seen.broken += 1
         }
-        const frames = changes.flatMap(([collection, id, old]) => this.live(collection, id, old, broken && collection === NOTES))
-        const commit = { t: 'commit', seq: this.seq }
-        this.queue([...frames, { make: () => commit }], true)
+        // The connection takes the commit later: while a query is pending it queues it (see `finishPending`).
+        this.commits.push({ seq: this.seq, changes, broken, queued: false })
     }
 
-    /** The socket is replaced: the server forgets its subscriptions and the frames that it did not read. */
+    /** The socket is replaced: the server forgets its subscriptions and the frames and commits that it did not handle. */
     replace(socket: FakeSocket, resumed: boolean) {
         this.socket = socket
         this.subs.clear()
         this.inbox.length = 0
         this.outbox.length = 0
+        this.commits.length = 0
+        this.pending = null
         this.read = 0
+        this.lastHandled = this.seq
+        this.readySeq = this.seq
+        this.resumed = resumed
         this.seen[resumed ? 'resumed' : 'notResumed'] += 1
         if (!resumed) {
             this.session = this.session === 'a'.repeat(32) ? 'c'.repeat(32) : 'a'.repeat(32)
         }
     }
-
     /** The truth: the rows that the mounted query reaches through its paths, and the authors of the join's open loads. */
     truth(joinKeys: ReadonlySet<string>) {
         const notes = this.table(NOTES)
@@ -583,8 +713,13 @@ describe('filings against a seeded fake server', () => {
                 await idle()
                 if (server.lagging) {
                     server.deliver()
-                } else if (server.inbox.length > 0) {
+                } else if (server.asking) {
+                    server.finishPending()
+                } else if (server.reading && (!server.behind || pick() < 0.5)) {
+                    // A client frame and a commit that the connection did not queue come in either order.
                     server.answerOne()
+                } else if (server.behind) {
+                    server.handleCommit()
                 } else if (server.retries > 0) {
                     // A refused frame goes again after RATE_RETRY_MS.
                     server.retries = 0
@@ -613,16 +748,20 @@ describe('filings against a seeded fake server', () => {
         for (let step = 0; step < 40; step += 1) {
             await idle()
             const roll = pick()
-            // A change can come while frames of the client wait: the server reads them later. The frames of the
-            // server go out some steps late.
+            // A change can come while frames of the client wait, and the connection handles its commits and reads the
+            // client's frames some steps later, in the order of the real server. Its frames go out some steps late.
             if (roll < 0.05) {
                 reconnect(pick() < 0.5)
             } else if (roll < 0.1) {
                 server.retries = 0
                 vi.advanceTimersByTime(RATE_RETRY_MS)
-            } else if (server.lagging && roll < 0.35) {
+            } else if (server.lagging && roll < 0.3) {
                 server.deliver(1 + Math.floor(pick() * 2))
-            } else if (server.inbox.length > 0 && roll < 0.6) {
+            } else if (server.asking && roll < 0.4) {
+                server.finishPending()
+            } else if (server.behind && roll < 0.55) {
+                server.handleCommit()
+            } else if (server.reading && roll < 0.7) {
                 server.answerOne()
             } else {
                 server.change()
