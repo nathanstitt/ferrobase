@@ -51,6 +51,9 @@ export interface FilingTarget {
     report(error: FerrobaseError, failing: boolean): void
 }
 
+/** The state of the recovery (see the top of this file). */
+export type RecoveryState = 'idle' | 'asking' | 'finishing' | 'degraded'
+
 /** A sync run of a collection, as the filing recovers it after a pass that threw. */
 export interface FilingRun {
     /**
@@ -164,7 +167,7 @@ export class KeySet implements PassOwner {
     // The ids of the live deletes that came for rows under a pending value (spec section 11.2): a delta answer of the
     // value applies them first; a full answer, a later filing of the row, or the release of the value drops them.
     readonly skipped = new Map<string, Set<string>>()
-    // The commit number of the frame that last filed each row of the set.
+    // The highest commit number of a frame that filed each row of the set (while the row stays in the set).
     readonly filedAt = new Map<string, number>()
     // Values that the server refused for good, while something needs them.
     readonly refused = new Map<string, FerrobaseError>()
@@ -235,18 +238,31 @@ export class Filing {
     private readonly sets = new Map<string, KeySet>()
     private readonly runs = new Set<FilingRun>()
     private current: Pass | null = null
-    // While a recovery runs: the subscriptions and key sets that it asked again and that have not answered.
-    private readonly waiting = new Set<object>()
-    private recovery = false
+    // While a recovery asks: the subscriptions and key sets that it asked again and that have not answered, each with
+    // the sync run that it belongs to (null for a key set).
+    private readonly waiting = new Map<object, FilingRun | null>()
+    private state_: RecoveryState = 'idle'
+    // The waits of `idle()`.
+    private readonly idleWaiters = new Set<() => void>()
 
     constructor(
         private readonly connection: Connection,
         private readonly targetOf: (address: string) => FilingTarget | undefined
     ) {
-        // A key set that the server ended subscribes again at the next `ready`.
+        // A key set that the server ended subscribes again at the next `ready`. A `ready` also ends the degraded
+        // state: the passes of the new socket start clean.
         connection.onReady?.(() => {
+            if (this.state_ === 'degraded') {
+                this.enter('idle')
+            }
             for (const set of [...this.sets.values()]) {
                 this.retry(set)
+            }
+        })
+        // No answer comes after a close: every owner that a recovery waits for is settled.
+        connection.onClose?.(() => {
+            for (const owner of [...this.waiting.keys()]) {
+                this.recovered(owner)
             }
         })
     }
@@ -256,23 +272,62 @@ export class Filing {
         return this.current !== null
     }
 
-    /** A recovery runs: some subscription or key set that it asked again has not answered. The sweeps wait. */
+    /** A recovery runs (it asks, or it finishes). */
     get recovering(): boolean {
-        return this.recovery
+        return this.state_ === 'asking' || this.state_ === 'finishing'
     }
 
-    /** A subscription or key set that a recovery asked again has answered, failed or ended. */
+    /** The state of the recovery (see the top of this file). */
+    get state(): RecoveryState {
+        return this.state_
+    }
+
+    /** The ghost sweeps wait: a recovery runs, or the end of the last one failed (degraded). */
+    get holdsSweeps(): boolean {
+        return this.state_ !== 'idle'
+    }
+
+    /** Resolves when no recovery runs: the state is idle or degraded. */
+    idle(): Promise<void> {
+        if (!this.recovering) {
+            return Promise.resolve()
+        }
+        return new Promise((resolve) => this.idleWaiters.add(resolve))
+    }
+
+    /**
+     * The one place where an owner that a recovery waits for is settled: it answered, failed, ended, or it can never
+     * answer (its sync run left, or the connection closed). Every exit of an owner comes here.
+     */
     recovered(owner: object): void {
-        if (this.waiting.delete(owner) && this.waiting.size === 0) {
+        if (this.waiting.delete(owner) && this.waiting.size === 0 && this.state_ === 'asking') {
             queueMicrotask(() => this.finish())
         }
     }
 
-    /** Adds a sync run; the result removes it. */
+    /** Adds a sync run; the result removes it, and settles every owner of the run that a recovery waits for. */
     attach(run: FilingRun): () => void {
         this.runs.add(run)
+        if (this.state_ === 'degraded') {
+            this.enter('idle')
+        }
         return () => {
             this.runs.delete(run)
+            for (const [owner, of] of [...this.waiting]) {
+                if (of === run) {
+                    this.recovered(owner)
+                }
+            }
+        }
+    }
+
+    private enter(state: RecoveryState) {
+        this.state_ = state
+        if (!this.recovering) {
+            for (const resolve of [...this.idleWaiters]) {
+                resolve()
+            }
+            this.idleWaiters.clear()
         }
     }
 
@@ -303,6 +358,10 @@ export class Filing {
             this.current = null
             const detail = cause instanceof Error ? cause.message : String(cause)
             const error = new FerrobaseError('handler_failed', `A frame could not be applied, so the collections sync again: ${detail}`)
+            // A pass of the end of a recovery: `finish` handles the throw, and no new recovery starts from it.
+            if (this.state_ === 'finishing') {
+                throw cause
+            }
             // The loop guard: the owner's frame threw again before its recovery was complete.
             if (owner?.recovering) {
                 owner.fail(error)
@@ -311,16 +370,21 @@ export class Filing {
             if (owner !== undefined) {
                 throw cause
             }
-            if (this.connection.reportError !== undefined) {
-                this.connection.reportError(error)
-            } else if (typeof globalThis.reportError === 'function') {
-                globalThis.reportError(error)
-            }
+            this.report(error)
             return undefined
         }
         this.current = null
         this.settle(pass)
         return result
+    }
+
+    // Reports an error with no owner to show it: through the connection, else through the host, so that none is silent.
+    private report(error: FerrobaseError) {
+        if (this.connection.reportError !== undefined) {
+            this.connection.reportError(error)
+        } else if (typeof globalThis.reportError === 'function') {
+            globalThis.reportError(error)
+        }
     }
 
     /** Applies one level of a frame (with its expanded rows) in the pass that runs now. */
@@ -419,7 +483,7 @@ export class Filing {
             this.moveRow(set, id, value)
             set.skipped.get(value)?.delete(id)
             if (seq !== undefined) {
-                set.filedAt.set(id, seq)
+                set.filedAt.set(id, Math.max(seq, set.filedAt.get(id) ?? seq))
             }
             moves.push({ row, value, old })
         }
@@ -824,9 +888,13 @@ export class Filing {
             onInsert: (row, expanded, seq) => this.pass(() => this.changeRow(set, row, expanded, seq), set),
             onUpdate: (row, expanded, seq) => this.pass(() => this.changeRow(set, row, expanded, seq), set),
             // A live delete covers the live values only (spec section 11.2): a row under a value whose add waits for
-            // its answer stays. The delete is kept for that answer when a frame before the delete's commit filed the
-            // row (a live upsert of the server's old set); a frame of the same commit or later (the prefetch that
-            // added the value) shows the row under the value after the delete, and the delete is nothing.
+            // its answer stays. The delete is kept for that answer when every frame that filed the row is of an
+            // earlier commit (a live upsert of the server's old set). When a frame of the delete's commit or later
+            // filed it, the delete is nothing: that frame shows the row under the value after the delete. This holds
+            // because the server reads the rows of a frame, and its prefetch, at or after the frame's commit (a
+            // commit's frames are made when the server handles it, and a pending query reads the newest state). It
+            // does not depend on the order in which frames of different subscriptions arrive: `filedAt` keeps the
+            // highest commit, so a late frame of an older commit cannot lower it.
             onDelete: (id, seq) =>
                 this.pass(() => {
                     this.open().dirty.add(set)
@@ -918,17 +986,19 @@ export class Filing {
     // The recovery after a pass that threw (see the top of this file): every need and every held row stays, and
     // everything is asked again.
     private recover(error: FerrobaseError, owner: PassOwner | undefined) {
-        this.recovery = true
-        const wait = (asked: object) => {
-            this.waiting.add(asked)
-        }
+        this.enter('asking')
         for (const run of [...this.runs]) {
-            run.restart(error, wait)
+            run.restart(error, (asked) => {
+                this.waiting.set(asked, run)
+            })
         }
         for (const set of [...this.sets.values()]) {
+            // The loop guard of a key set that threw needs its error; a set waits only for values that it asks again.
             if (set.failure === null && (set.counted.size > 0 || set === owner)) {
                 set.recoveryError = error
-                wait(set)
+            }
+            if (set.failure === null && set.counted.size > 0) {
+                this.waiting.set(set, null)
             }
             this.resend(set)
             this.reconcile(set)
@@ -938,18 +1008,29 @@ export class Filing {
         }
     }
 
-    // The answers of a recovery are all in: the filings are computed again from the held rows, then the sweeps run.
+    // The answers of a recovery are all in: the holders that no owner has let go, the filings are computed again
+    // from the held rows, then the sweeps run. When one of these throws, the error is reported once and no new
+    // recovery starts from it (that would repeat without end): the state stays as the answers made it, and the filing
+    // is degraded until the next `ready` or a new sync run.
     private finish() {
-        if (!this.recovery || this.waiting.size > 0) {
+        if (this.state_ !== 'asking' || this.waiting.size > 0) {
             return
         }
-        this.recovery = false
-        for (const run of [...this.runs]) {
-            run.prune()
-        }
-        this.rederive()
-        for (const run of [...this.runs]) {
-            run.sweep()
+        this.enter('finishing')
+        try {
+            for (const run of [...this.runs]) {
+                run.prune()
+            }
+            this.rederive()
+            this.enter('idle')
+            for (const run of [...this.runs]) {
+                run.sweep()
+            }
+        } catch (cause) {
+            this.current = null
+            const detail = cause instanceof Error ? cause.message : String(cause)
+            this.report(new FerrobaseError('handler_failed', `The end of a recovery failed; the collections keep the rows that they have: ${detail}`))
+            this.enter('degraded')
         }
     }
 
@@ -959,6 +1040,15 @@ export class Filing {
     private rederive() {
         const holders = [...this.runs].flatMap((run) => run.holders())
         this.pass(() => {
+            // A row under a value that the set does not count (a release that threw before the row moved) leaves the
+            // set first: it files no need.
+            for (const set of [...this.sets.values()]) {
+                for (const [id, value] of [...set.valueOf]) {
+                    if (!set.counted.has(value)) {
+                        this.moveRow(set, id, undefined)
+                    }
+                }
+            }
             for (const set of [...this.sets.values()]) {
                 const target = this.targetOf(set.spec.address)
                 const rows = [...set.valueOf.keys()].flatMap((id) => {

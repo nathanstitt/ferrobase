@@ -58,9 +58,9 @@ export interface KeyHandlers {
     /** An answer for some values: see {@link KeyRows}. The caller calls `ledger.answered(values, n)` here. */
     onRows(frame: KeyRows): void
     /** A row that joined the set's rows. `expanded`: its related rows, when the server computed them, as of `seq`. */
-    onInsert(row: Row, expanded?: ExpandedNode[], seq?: number): void
+    onInsert(row: Row, expanded: ExpandedNode[] | undefined, seq: number): void
     /** A row of the set's rows that changed (also one whose key value moved to another value of the set). */
-    onUpdate(row: Row, expanded?: ExpandedNode[], seq?: number): void
+    onUpdate(row: Row, expanded: ExpandedNode[] | undefined, seq: number): void
     /** A row that left the set's rows; `seq` is the number of its commit. */
     onDelete(id: string, seq: number): void
     /**

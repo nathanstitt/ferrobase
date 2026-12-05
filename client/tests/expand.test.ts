@@ -85,8 +85,22 @@ describe('expand on a fake socket', () => {
     function setup(options: { alwaysFetchRelations?: ExpandPath<typeof schema.notes>[]; userId?: string } = {}) {
         const fakes = fakeSockets()
         const reported: FerrobaseError[] = []
+        // The waits of `reports`: each resolves when `reported` has its count.
+        const reportWaiters = new Set<{ count: number; resolve: () => void }>()
+        const onProtocolError = (error: FerrobaseError) => {
+            reported.push(error)
+            for (const waiter of [...reportWaiters]) {
+                if (reported.length >= waiter.count) {
+                    reportWaiters.delete(waiter)
+                    waiter.resolve()
+                }
+            }
+        }
+        /** Resolves when the connection has reported `count` errors: at once, or at the report. */
+        const reports = (count: number) =>
+            reported.length >= count ? Promise.resolve() : new Promise<void>((resolve) => reportWaiters.add({ count, resolve }))
         // `random` gives the back-off no jitter: a reconnect comes after exactly RECONNECT_DELAYS_MS[0].
-        const connection = connect({ url: 'ws://fake/ws', userId: options.userId ?? testId('alice'), webSocketFactory: fakes.factory, onProtocolError: (error) => reported.push(error), random: () => 0.5 })
+        const connection = connect({ url: 'ws://fake/ws', userId: options.userId ?? testId('alice'), webSocketFactory: fakes.factory, onProtocolError, random: () => 0.5 })
         connections.push(connection)
         const socket = (index = 0): FakeSocket => {
             const found = fakes.sockets[index]
@@ -111,7 +125,7 @@ describe('expand on a fake socket', () => {
             logChanges(log, 'comments', comments)
             logChanges(log, 'notes', notes)
         }
-        return { connection, socket, sockets: fakes.sockets, authors, comments, notes, subs, unsubs, reported, log, watch }
+        return { connection, socket, sockets: fakes.sockets, authors, comments, notes, subs, unsubs, reported, reports, log, watch }
     }
 
     type Setup = ReturnType<typeof setup>
@@ -389,6 +403,58 @@ describe('expand on a fake socket', () => {
             .filter((frame) => frame.t === 'keys' && frame.sub === id)
     }
 
+    /** The next `keys` frame for a wire id, from the index `from` of the frames of the last socket: at once or when it goes. */
+    async function nextKeys(s: Setup, id: string | undefined, from = 0): Promise<Record<string, unknown>> {
+        return s.socket(s.sockets.length - 1).sentFrame((frame) => frame.t === 'keys' && frame.sub === id, from)
+    }
+
+    /** The next `sub` frame that `match` takes, of the last socket, from the index `from`: at once or when it goes. */
+    async function nextSub(s: Setup, match: (frame: SubFrame) => boolean, from = 0): Promise<SubFrame> {
+        const frame = await s.socket(s.sockets.length - 1).sentFrame((candidate) => candidate.t === 'sub' && match(candidate as unknown as SubFrame), from)
+        return frame as unknown as SubFrame
+    }
+
+    /**
+     * Resolves when `check` is true: at once, or at the first change of one of `collections` after which it is. It
+     * waits on the change events of the collections, with no timer. A change subscription gets the delete of a row
+     * only when it got the row before, so it starts with the rows that the store holds.
+     */
+    function until(collections: readonly { subscribeChanges(callback: () => void, options: { includeInitialState: boolean }): { unsubscribe(): void } }[], check: () => boolean): Promise<void> {
+        if (check()) {
+            return Promise.resolve()
+        }
+        return new Promise((resolve) => {
+            const subscriptions: { unsubscribe(): void }[] = []
+            for (const collection of collections) {
+                subscriptions.push(
+                    // With the initial state, so that the subscription has seen each row and gets its delete.
+                    collection.subscribeChanges(
+                        () => {
+                            if (check()) {
+                                for (const subscription of subscriptions) {
+                                    subscription.unsubscribe()
+                                }
+                                resolve()
+                            }
+                        },
+                        { includeInitialState: true }
+                    )
+                )
+            }
+        })
+    }
+
+    /** Preloads `query`, answers its `sub` (of the last socket) with `answer`, and waits for the load. */
+    async function liveOf<Q extends { preload(): Promise<void> }>(s: Setup, query: Q, answer: (sub: SubFrame) => object) {
+        const socket = s.socket(s.sockets.length - 1)
+        const from = socket.sent.length
+        const loaded = query.preload()
+        const sub = await nextSub(s, (frame) => frame.keys === undefined, from)
+        socket.receive(answer(sub))
+        await loaded
+        return { query, sub }
+    }
+
     /** Lets the key frames of this tick go out: the key subscriptions send at the end of a tick. */
     async function tick() {
         await Promise.resolve()
@@ -618,15 +684,20 @@ describe('expand on a fake socket', () => {
 
     /** A live query of the rows of `source` whose title is `title`; its load is the last `sub`. */
     async function liveTitled(s: Setup, source: FerrobaseCollection<typeof schema.notes>, title: string, answer: (sub: SubFrame) => object) {
-        const before = s.subs().length
-        const query = createLiveQueryCollection((q) => q.from({ note: source }).where(({ note }) => eq(note.title, title)))
-        const loaded = query.preload()
-        await waitFor(() => s.subs().length > before, 'the sub of the live query')
-        const sub = s.subs().at(-1)
-        if (!sub) throw new Error('no sub')
-        s.socket(s.sockets.length - 1).receive(answer(sub))
-        await loaded
-        return { query, sub }
+        return liveOf(
+            s,
+            createLiveQueryCollection((q) => q.from({ note: source }).where(({ note }) => eq(note.title, title))),
+            answer
+        )
+    }
+
+    /** A live query of every row of `source`, as `liveAll`, with an event wait for its `sub`. */
+    async function liveEvery(s: Setup, source: FerrobaseCollection<typeof schema.notes>, answer: (sub: SubFrame) => object) {
+        return liveOf(
+            s,
+            createLiveQueryCollection((q) => q.from({ note: source })),
+            answer
+        )
     }
 
     /**
@@ -655,9 +726,8 @@ describe('expand on a fake socket', () => {
 
     /** n1 (author a1) and n2 (author a2) through `author`, and the authors' key subscription answered with since 3. */
     async function authorsLive(s: Setup) {
-        const { query, sub } = await liveAll(s, s.notes.fetchRelations('author'), (frame) => ({ ...fullSnapshot(frame), expanded: fullSnapshot(frame).expanded.slice(0, 1) }))
-        await tick()
-        const authorsSub = keySubs(s, AUTHORS)[0]
+        const { query, sub } = await liveEvery(s, s.notes.fetchRelations('author'), (frame) => ({ ...fullSnapshot(frame), expanded: fullSnapshot(frame).expanded.slice(0, 1) }))
+        const authorsSub = await nextSub(s, (frame) => frame.collection === AUTHORS)
         s.socket().receive({ t: 'delta', sub: authorsSub?.id, since: 3, seq: 3, rows: [], deletes: [] })
         s.socket().receive({ t: 'commit', seq: 3 })
         return { query, sub, authorsSub }
@@ -807,7 +877,7 @@ describe('expand on a fake socket', () => {
             })
             s.socket().receive({ t: 'keyed', sub: authorsSub?.id, n: 2, seq: 5, values: [testId('a1'), testId('a2'), testId('a3')], rows: [author(testId('a1')), author(testId('a2')), author(testId('a3'))], full: true })
             s.socket().receive({ t: 'commit', seq: 5 })
-            await waitFor(() => !registryOf(s.connection).filing.recovering, 'the end of the recovery')
+            await registryOf(s.connection).filing.idle()
             await tick()
             expect(stored(s.notes)).toEqual(byId(note(testId('n1'), testId('a1')), note(testId('n2'), testId('a2')), note(testId('n3'), testId('a3'))))
             expect(stored(s.authors)).toEqual(byId(author(testId('a1')), author(testId('a2')), author(testId('a3'))))
@@ -826,8 +896,7 @@ describe('expand on a fake socket', () => {
             const s = setup()
             const query = createLiveQueryCollection((q) => q.from({ note: s.notes.fetchRelations('comments_via_note') }))
             const loaded = query.preload()
-            await waitFor(() => s.subs().length === 1, 'the sub')
-            const first = s.subs()[0] as SubFrame
+            const first = await nextSub(s, () => true)
             s.socket().receive({
                 t: 'snapshot',
                 sub: first.id,
@@ -887,11 +956,11 @@ describe('expand on a fake socket', () => {
                 (error: FerrobaseError) => error.code
             )
             // The set ended with its last need; a2 makes a new key subscription.
-            await waitFor(() => keySubs(s, AUTHORS).length === 2, 'the sub of a2')
-            const second = keySubs(s, AUTHORS)[1]
+            const second = await nextSub(s, (frame) => frame.collection === AUTHORS && frame.keys?.values.includes(testId('a2')) === true)
+            expect(keySubs(s, AUTHORS).length).toBe(2)
             expect(second?.keys).toEqual({ field: 'id', values: [testId('a2')] })
             s.socket().receive({ t: 'snapshot', sub: second?.id, seq: 4, rows: [noVersion(author(testId('a2')))] })
-            await waitFor(() => keysFrames(s, second?.id).length === 1, 'the keys frame that asks again')
+            await nextKeys(s, second?.id)
             expect(keysFrames(s, second?.id)).toEqual([{ t: 'keys', sub: second?.id, n: 2, add: [testId('a2')], remove: [testId('a2')] }])
             // The answer of the recovery throws again: the loop guard ends the key set, and its load fails.
             s.socket().receive({ t: 'keyed', sub: second?.id, n: 2, seq: 5, values: [testId('a2')], rows: [noVersion(author(testId('a2')))], full: true })
@@ -907,12 +976,14 @@ describe('expand on a fake socket', () => {
             })
             await query.cleanup().catch(() => undefined)
             release.mockRestore()
-            await waitFor(() => keysFrames(s, authorsSub?.id).length === 1, 'the keys frame of the recovery')
+            await nextKeys(s, authorsSub?.id)
             expect(keysFrames(s, authorsSub?.id)).toEqual([{ t: 'keys', sub: authorsSub?.id, n: 2, add: [testId('a1'), testId('a2')], remove: [testId('a1'), testId('a2')] }])
             s.socket().receive({ t: 'keyed', sub: authorsSub?.id, n: 2, seq: 5, values: [testId('a1'), testId('a2')], rows: [author(testId('a1')), author(testId('a2'))], full: true })
-            await waitFor(() => Object.keys(stored(s.authors)).length === 0 && Object.keys(stored(s.notes)).length === 0, 'the rows of the dead owner to leave')
-            expect(s.unsubs()).toContain(authorsSub?.id)
-            const again = await liveAll(s, s.notes.fetchRelations('author'), (frame) => ({ ...fullSnapshot(frame, 6), expanded: fullSnapshot(frame, 6).expanded.slice(0, 1) }))
+            // The end of the recovery lets go of the dead owner's rows and of the authors that they needed: the authors'
+            // key set ends in the same pass.
+            await s.socket().sentFrame((frame) => frame.t === 'unsub' && frame.id === authorsSub?.id)
+            expect([s.authors.size, s.notes.size]).toEqual([0, 0])
+            const again = await liveEvery(s, s.notes.fetchRelations('author'), (frame) => ({ ...fullSnapshot(frame, 6), expanded: fullSnapshot(frame, 6).expanded.slice(0, 1) }))
             expect(stored(s.authors)).toEqual(byId(author(testId('a1')), author(testId('a2'))))
             await again.query.cleanup()
         })
@@ -928,8 +999,7 @@ describe('expand on a fake socket', () => {
                     .select(({ note, author }) => ({ id: note.id, name: author?.name }))
             )
             const loaded = query.preload()
-            await waitFor(() => s.subs().length === 1, 'the sub')
-            const first = s.subs()[0] as SubFrame
+            const first = await nextSub(s, () => true)
             s.socket().receive({ t: 'snapshot', sub: first.id, seq: 3, rows: [note(testId('n1'), null)], expanded: [{ path: 'comments_via_note', collection: COMMENTS, rows: [], capped: [] }] })
             await loaded
             await tick()
@@ -950,10 +1020,9 @@ describe('expand on a fake socket', () => {
             s.socket().receive({ t: 'snapshot', sub: authorsSub[0]?.id, seq: 4, rows: [author(testId('a2'))] })
             const notesAgain = s.subs().filter((frame) => frame.collection === NOTES).at(-1) as SubFrame
             s.socket().receive({ t: 'snapshot', sub: notesAgain.id, seq: 4, rows: [note(testId('n1'), testId('a2'), { _version: 2 })], expanded: [{ path: 'comments_via_note', collection: COMMENTS, rows: [], capped: [] }] })
-            await waitFor(() => keysFrames(s, commentsSub?.id).length === 1, 'the keys frame of the comments')
-            const asked = keysFrames(s, commentsSub?.id)[0]
+            const asked = await nextKeys(s, commentsSub?.id)
             s.socket().receive({ t: 'keyed', sub: commentsSub?.id, n: asked?.n, seq: 5, values: [testId('n1')], rows: [], full: true })
-            await waitFor(() => query.toArray.find((row) => row.id === testId('n1'))?.name === 'A2', 'the author of n1 in the join')
+            await until([query], () => query.toArray.find((row) => row.id === testId('n1'))?.name === 'A2')
             await query.cleanup()
         })
 
@@ -973,10 +1042,9 @@ describe('expand on a fake socket', () => {
             // n3 is gone on the server: the answers do not have it.
             const notesAgain = s.subs().filter((frame) => frame.collection === NOTES && frame.where === null).at(-1) as SubFrame
             s.socket().receive({ t: 'snapshot', sub: notesAgain.id, seq: 5, rows: [note(testId('n1'), testId('a1')), note(testId('n2'), testId('a2'))], expanded: [{ path: 'author', collection: AUTHORS, rows: [author(testId('a1')), author(testId('a2'))] }] })
-            await waitFor(() => keysFrames(s, authorsSub?.id).length > 0, 'the keys frame of the recovery')
-            const asked = keysFrames(s, authorsSub?.id)[0]
+            const asked = await nextKeys(s, authorsSub?.id)
             s.socket().receive({ t: 'keyed', sub: authorsSub?.id, n: asked?.n, seq: 5, values: asked?.add, rows: [author(testId('a1')), author(testId('a2'))], full: true })
-            await waitFor(() => !s.authors.has(testId('a3')), 'a3 to leave')
+            await until([s.authors], () => !s.authors.has(testId('a3')))
             expect(stored(s.authors)).toEqual(byId(author(testId('a1')), author(testId('a2'))))
             expect(stored(s.notes)).toEqual(byId(note(testId('n1'), testId('a1')), note(testId('n2'), testId('a2'))))
         })
@@ -984,9 +1052,8 @@ describe('expand on a fake socket', () => {
         it('the rows of a failed subset keep their related rows through a recovery', async () => {
             const s = setup()
             const view = s.notes.fetchRelations('author')
-            const failed = await liveAll(s, view, (frame) => ({ ...fullSnapshot(frame), expanded: fullSnapshot(frame).expanded.slice(0, 1) }))
-            await tick()
-            const authorsSub = keySubs(s, AUTHORS)[0]
+            const failed = await liveEvery(s, view, (frame) => ({ ...fullSnapshot(frame), expanded: fullSnapshot(frame).expanded.slice(0, 1) }))
+            const authorsSub = await nextSub(s, (frame) => frame.collection === AUTHORS)
             s.socket().receive({ t: 'delta', sub: authorsSub?.id, since: 3, seq: 3, rows: [], deletes: [] })
             s.socket().receive({ t: 'error', code: 'too_many_rows', message: 'too many', id: failed.sub.id })
             const other = await liveTitled(s, view, 'Note n1', (frame) => ({ t: 'snapshot', sub: frame.id, seq: 3, rows: [note(testId('n1'), testId('a1'))], expanded: [{ path: 'author', collection: AUTHORS, rows: [author(testId('a1'))] }] }))
@@ -995,10 +1062,9 @@ describe('expand on a fake socket', () => {
             await tick()
             const otherAgain = s.subs().filter((frame) => frame.collection === NOTES).at(-1) as SubFrame
             s.socket().receive({ t: 'snapshot', sub: otherAgain.id, seq: 5, rows: [note(testId('n1'), testId('a1'))], expanded: [{ path: 'author', collection: AUTHORS, rows: [author(testId('a1'))] }] })
-            await waitFor(() => keysFrames(s, authorsSub?.id).length > 0, 'the keys frame of the recovery')
-            const asked = keysFrames(s, authorsSub?.id)[0]
+            const asked = await nextKeys(s, authorsSub?.id)
             s.socket().receive({ t: 'keyed', sub: authorsSub?.id, n: asked?.n, seq: 5, values: asked?.add, rows: [author(testId('a1')), author(testId('a2'))], full: true })
-            await waitFor(() => !registryOf(s.connection).filing.recovering, 'the end of the recovery')
+            await registryOf(s.connection).filing.idle()
             await tick()
             // n2 is a row of the failed subset only: it and its author a2 stay until the demand ends.
             expect(stored(s.notes)).toEqual(byId(note(testId('n1'), testId('a1')), note(testId('n2'), testId('a2'))))
@@ -1010,15 +1076,14 @@ describe('expand on a fake socket', () => {
         it('a live delete skipped for a pending value is applied when the answer of the value is a delta', async () => {
             const s = setup()
             const { sub, commentsSub } = await (async () => {
-                const made = await liveAll(s, s.notes.fetchRelations('comments_via_note'), (frame) => ({
+                const made = await liveEvery(s, s.notes.fetchRelations('comments_via_note'), (frame) => ({
                     t: 'snapshot',
                     sub: frame.id,
                     seq: 3,
                     rows: [note(testId('n1'), null)],
                     expanded: [{ path: 'comments_via_note', collection: COMMENTS, rows: [], capped: [] }],
                 }))
-                await tick()
-                const keyed = keySubs(s, COMMENTS)[0]
+                const keyed = await nextSub(s, (frame) => frame.collection === COMMENTS)
                 s.socket().receive({ t: 'delta', sub: keyed?.id, since: 3, seq: 3, rows: [], deletes: [] })
                 return { sub: made.sub, commentsSub: keyed }
             })()
@@ -1060,6 +1125,231 @@ describe('expand on a fake socket', () => {
             s.connection.close()
             await expect(load.ready).rejects.toMatchObject({ code: 'offline' })
             load.release()
+        })
+    })
+
+    describe('the end of a recovery (fix round 3)', () => {
+        /**
+         * The notes (with their authors) and a plain live query of the comments; then n3 with a3 throws in step 3,
+         * after step 2 wrote a3. The recovery asks the notes, the comments and the authors again.
+         */
+        async function throwWithComments(s: Setup) {
+            const { sub, authorsSub } = await authorsLive(s)
+            const comments = await liveOf(s, createLiveQueryCollection((q) => q.from({ comment: s.comments })), (frame) => ({
+                t: 'snapshot',
+                sub: frame.id,
+                seq: 3,
+                rows: [comment(testId('c1'), testId('n1'), null)],
+            }))
+            const from = s.socket().sent.length
+            s.socket().receive({ t: 'change', sub: sub.id, seq: 4, event: 'insert', row: noVersion(note(testId('n3'), testId('a3'))), expanded: [{ path: 'author', collection: AUTHORS, rows: [author(testId('a3'))] }] })
+            s.socket().receive({ t: 'commit', seq: 4 })
+            await s.reports(1)
+            const notesAgain = await nextSub(s, (frame) => frame.collection === NOTES, from)
+            const asked = await nextKeys(s, authorsSub?.id, from)
+            expect(s.authors.has(testId('a3'))).toBe(true)
+            return { comments, notesAgain, authorsSub, asked }
+        }
+
+        // The answers of the notes and of the authors: n3 is gone on the server, a3 is not.
+        function answerNotesAndAuthors(s: Setup, notesAgain: SubFrame, authorsSub: SubFrame | undefined, asked: Record<string, unknown>) {
+            s.socket().receive({ t: 'snapshot', sub: notesAgain.id, seq: 5, rows: [note(testId('n1'), testId('a1')), note(testId('n2'), testId('a2'))], expanded: [{ path: 'author', collection: AUTHORS, rows: [author(testId('a1')), author(testId('a2'))] }] })
+            s.socket().receive({ t: 'keyed', sub: authorsSub?.id, n: asked.n, seq: 5, values: asked.add, rows: [author(testId('a1')), author(testId('a2')), author(testId('a3'))], full: true })
+            s.socket().receive({ t: 'commit', seq: 5 })
+        }
+
+        it('a cleanup of a collection during a recovery settles its subsets: the recovery ends, and the sweeps are free again', async () => {
+            const s = setup()
+            const { comments, notesAgain, authorsSub, asked } = await throwWithComments(s)
+            await s.comments.cleanup()
+            await comments.query.cleanup()
+            answerNotesAndAuthors(s, notesAgain, authorsSub, asked)
+            // The last answer settles the recovery; its end runs in a microtask, and the sweeps are free again.
+            await tick()
+            expect(registryOf(s.connection).filing.recovering).toBe(false)
+            expect(stored(s.authors)).toEqual(byId(author(testId('a1')), author(testId('a2'))))
+        })
+
+        it('a reload() of a collection during a recovery settles its old subsets: the recovery ends, and the sweeps are free again', async () => {
+            const s = setup()
+            const { notesAgain, authorsSub, asked } = await throwWithComments(s)
+            const from = s.socket().sent.length
+            const reloaded = s.comments.reload()
+            // The new sync run of the comments asks again; its answer is not part of the recovery.
+            const commentsAgain = await nextSub(s, (frame) => frame.collection === COMMENTS, from)
+            s.socket().receive({ t: 'snapshot', sub: commentsAgain.id, seq: 5, rows: [comment(testId('c1'), testId('n1'), null)] })
+            await reloaded
+            answerNotesAndAuthors(s, notesAgain, authorsSub, asked)
+            // The last answer settles the recovery; its end runs in a microtask, and the sweeps are free again.
+            await tick()
+            expect(registryOf(s.connection).filing.recovering).toBe(false)
+            expect(stored(s.authors)).toEqual(byId(author(testId('a1')), author(testId('a2'))))
+        })
+
+        it('a close() of the connection during a recovery settles every subscription: the recovery ends', async () => {
+            const s = setup()
+            await throwWithComments(s)
+            s.connection.close()
+            // The close settles every owner; the end of the recovery runs in a microtask and lets go of a3, which only
+            // n3 of the pass that threw needed.
+            await tick()
+            expect(registryOf(s.connection).filing.recovering).toBe(false)
+            expect(s.authors.has(testId('a3'))).toBe(false)
+            expect(stored(s.notes)).toEqual(byId(note(testId('n1'), testId('a1')), note(testId('n2'), testId('a2'))))
+        })
+
+        it('a store write that throws at every call in the end of a recovery is reported once: no new recovery, the state stays as the answers made it, and the filing is degraded', async () => {
+            const s = setup()
+            const { query, authorsSub } = await authorsLive(s)
+            // The holder table of the notes refuses every release of a subset: the end of the query throws, and so does
+            // the end of the recovery, which lets go of the rows of that ended subset.
+            const original = SubsetRows.prototype.release
+            const release = vi.spyOn(SubsetRows.prototype, 'release').mockImplementation(function (this: SubsetRows, owner: string) {
+                if (!owner.startsWith('k:')) {
+                    throw new Error('the store refuses every release of a subset')
+                }
+                return original.call(this, owner)
+            })
+            try {
+                const from = s.socket().sent.length
+                await query.cleanup().catch(() => undefined)
+                await s.reports(1)
+                const asked = await nextKeys(s, authorsSub?.id, from)
+                const before = s.socket().sent.length
+                s.socket().receive({ t: 'keyed', sub: authorsSub?.id, n: asked.n, seq: 5, values: asked.add, rows: [author(testId('a1')), author(testId('a2'))], full: true })
+                await s.reports(2)
+                await tick()
+                expect(s.reported.map((error) => error.code)).toEqual(['handler_failed', 'handler_failed'])
+                // No new recovery: no subscription asks again.
+                expect(s.socket().frames().slice(before).filter((frame) => frame.t === 'sub' || frame.t === 'keys')).toEqual([])
+                await registryOf(s.connection).filing.idle()
+                expect(registryOf(s.connection).filing.state).toBe('degraded')
+                // The rows stay as the answers left them.
+                expect(Object.keys(stored(s.notes))).toEqual([testId('n1'), testId('n2')])
+                expect(Object.keys(stored(s.authors))).toEqual([testId('a1'), testId('a2')])
+            } finally {
+                release.mockRestore()
+            }
+        })
+
+        it('the rows of a key set under a value that is no longer counted (a release that threw before they moved) file no needs after the recovery', async () => {
+            const s = setup()
+            const view = s.notes.fetchRelations('comments_via_note', 'comments_via_note.author')
+            const notes = await liveEvery(s, view, (frame) => ({
+                t: 'snapshot',
+                sub: frame.id,
+                seq: 3,
+                rows: [note(testId('n1'), null)],
+                expanded: [
+                    { path: 'comments_via_note', collection: COMMENTS, rows: [comment(testId('c1'), testId('n1'), testId('a2'))], capped: [] },
+                    { path: 'comments_via_note.author', collection: AUTHORS, rows: [author(testId('a2'))] },
+                ],
+            }))
+            const commentsSub = await nextSub(s, (frame) => frame.collection === COMMENTS)
+            const authorsSub = await nextSub(s, (frame) => frame.collection === AUTHORS)
+            s.socket().receive({ t: 'delta', sub: commentsSub.id, since: 3, seq: 3, rows: [], deletes: [] })
+            s.socket().receive({ t: 'delta', sub: authorsSub.id, since: 3, seq: 3, rows: [], deletes: [] })
+            // A plain query of the comments holds c1 too, so c1 stays in its store.
+            const plain = await liveOf(s, createLiveQueryCollection((q) => q.from({ comment: s.comments })), (frame) => ({ t: 'snapshot', sub: frame.id, seq: 3, rows: [comment(testId('c1'), testId('n1'), testId('a2'))] }))
+            const original = SubsetRows.prototype.release
+            let refused = false
+            const release = vi.spyOn(SubsetRows.prototype, 'release').mockImplementation(function (this: SubsetRows, owner: string) {
+                if (!refused && owner.endsWith(testId('n1'))) {
+                    refused = true
+                    throw new Error('the store refuses the release of n1 once')
+                }
+                return original.call(this, owner)
+            })
+            const from = s.socket().sent.length
+            await notes.query.cleanup().catch(() => undefined)
+            release.mockRestore()
+            expect(refused).toBe(true)
+            // The plain query of the comments subscribes again, and the authors' key set asks for a2 again (a2 is still
+            // counted: the needs of c1 were not released). Their answers end the recovery.
+            const plainAgain = await nextSub(s, (frame) => frame.collection === COMMENTS && frame.keys === undefined, from)
+            s.socket().receive({ t: 'snapshot', sub: plainAgain.id, seq: 4, rows: [comment(testId('c1'), testId('n1'), testId('a2'))] })
+            const asked = await nextKeys(s, authorsSub.id, from)
+            s.socket().receive({ t: 'keyed', sub: authorsSub.id, n: asked.n, seq: 4, values: asked.add, rows: [author(testId('a2'))], full: true })
+            // c1 is under n1, which nothing counts: its author a2 is not needed, and the authors' key set ends.
+            await s.socket().sentFrame((frame) => frame.t === 'unsub' && frame.id === authorsSub.id)
+            expect(s.comments.has(testId('c1'))).toBe(true)
+            await plain.query.cleanup()
+        })
+
+        it('a live delete is nothing when any frame of its commit or later filed the row: an older frame that comes late does not lower that number', async () => {
+            const s = setup()
+            const made = await liveEvery(s, s.notes.fetchRelations('comments_via_note', 'comments_via_note.author'), (frame) => ({
+                t: 'snapshot',
+                sub: frame.id,
+                seq: 3,
+                rows: [note(testId('n1'), null)],
+                expanded: [
+                    { path: 'comments_via_note', collection: COMMENTS, rows: [], capped: [] },
+                    { path: 'comments_via_note.author', collection: AUTHORS, rows: [] },
+                ],
+            }))
+            const commentsSub = await nextSub(s, (frame) => frame.collection === COMMENTS)
+            s.socket().receive({ t: 'delta', sub: commentsSub.id, since: 3, seq: 3, rows: [], deletes: [], expanded: [{ path: 'author', collection: AUTHORS, rows: [] }] })
+            // n2 comes in at 6 with c1 (version 2) as a prefetch: c1 is filed under the pending n2 by commit 6.
+            const from = s.socket().sent.length
+            s.socket().receive({
+                t: 'change',
+                sub: made.sub.id,
+                seq: 6,
+                event: 'insert',
+                row: note(testId('n2'), null),
+                expanded: [
+                    { path: 'comments_via_note', collection: COMMENTS, rows: [comment(testId('c1'), testId('n2'), null, 2)], capped: [] },
+                    { path: 'comments_via_note.author', collection: AUTHORS, rows: [] },
+                ],
+            })
+            s.socket().receive({ t: 'commit', seq: 6 })
+            const add = await nextKeys(s, commentsSub.id, from)
+            expect(add).toEqual({ t: 'keys', sub: commentsSub.id, n: 2, add: [testId('n2')], since: 6 })
+            // An older frame (commit 4) files c1 again; a delete of commit 5 comes after it.
+            s.socket().receive({ t: 'change', sub: commentsSub.id, seq: 4, event: 'update', row: comment(testId('c1'), testId('n2'), null, 1), expanded: [{ path: 'author', collection: AUTHORS, rows: [] }] })
+            s.socket().receive({ t: 'change', sub: commentsSub.id, seq: 5, event: 'delete', id: testId('c1') })
+            s.socket().receive({ t: 'keyed', sub: commentsSub.id, n: 2, seq: 7, values: [testId('n2')], rows: [], deletes: [], full: false, expanded: [{ path: 'author', collection: AUTHORS, rows: [] }] })
+            // Commit 6 showed c1 under n2 after the delete of commit 5: c1 stays.
+            expect(stored(s.comments)).toEqual(byId(comment(testId('c1'), testId('n2'), null, 2)))
+        })
+
+        it('the real server order: a resumed answer of the old set that holds a row of a value that the client released and added again (a prefetch) keeps that row', async () => {
+            const s = setup()
+            const made = await liveEvery(s, s.notes.fetchRelations('comments_via_note'), (frame) => ({
+                t: 'snapshot',
+                sub: frame.id,
+                seq: 3,
+                rows: [note(testId('n1'), null), note(testId('n5'), null)],
+                expanded: [{ path: 'comments_via_note', collection: COMMENTS, rows: [], capped: [] }],
+            }))
+            const commentsSub = await nextSub(s, (frame) => frame.collection === COMMENTS)
+            s.socket().receive({ t: 'delta', sub: commentsSub.id, since: 3, seq: 3, rows: [], deletes: [] })
+            s.socket().receive({ t: 'commit', seq: 3 })
+            vi.useFakeTimers()
+            s.socket().fireClose()
+            vi.advanceTimersByTime(250)
+            vi.useRealTimers()
+            s.socket(1).fireOpen()
+            s.socket(1).receive(ready(9, 'a'.repeat(32), true))
+            // The client sends the notes' sub and the comments' sub, both from 3. The server answers the notes first
+            // (read at 11: n5 was deleted), handles commit 12 that it queued meanwhile (n5 again, with c3), and then
+            // reads the comments' sub at 12: the old set still has n5, so c3 is in its answer.
+            const notesAgain = await nextSub(s, (frame) => frame.collection === NOTES)
+            const commentsAgain = await nextSub(s, (frame) => frame.collection === COMMENTS)
+            expect([notesAgain.since, commentsAgain.since, commentsAgain.keys?.values]).toEqual([3, 3, [testId('n1'), testId('n5')]])
+            s.socket(1).receive({ t: 'delta', sub: notesAgain.id, since: 3, seq: 11, rows: [], deletes: [testId('n5')] })
+            s.socket(1).receive({ t: 'commit', seq: 11 })
+            const c3 = comment(testId('c3'), testId('n5'), null, 4)
+            s.socket(1).receive({ t: 'change', sub: notesAgain.id, seq: 12, event: 'insert', row: note(testId('n5'), null, { _version: 3 }), expanded: [{ path: 'comments_via_note', collection: COMMENTS, rows: [c3], capped: [] }] })
+            s.socket(1).receive({ t: 'commit', seq: 12 })
+            s.socket(1).receive({ t: 'delta', sub: commentsAgain.id, since: 3, seq: 12, rows: [c3], deletes: [] })
+            const add = await nextKeys(s, commentsAgain.id)
+            expect(add.add).toEqual([testId('n5')])
+            // The answer of n5 is a delta from 12: c3 did not change after 12, so it is not in it.
+            s.socket(1).receive({ t: 'keyed', sub: commentsAgain.id, n: add.n, seq: 12, values: [testId('n5')], rows: [], deletes: [], full: false })
+            expect(stored(s.comments)).toEqual(byId(c3))
+            await made.query.cleanup()
         })
     })
 
@@ -1211,15 +1501,14 @@ describe('expand on a fake socket', () => {
     describe('the ghost sweep and the written rows', () => {
         /** n1 (a1), n2 (a2) and n3 (a3) through `author`, with the authors' key subscription answered with since 3. */
         async function threeAuthors(s: Setup) {
-            const { sub } = await liveAll(s, s.notes.fetchRelations('author'), (frame) => ({
+            const { sub } = await liveEvery(s, s.notes.fetchRelations('author'), (frame) => ({
                 t: 'snapshot',
                 sub: frame.id,
                 seq: 3,
                 rows: [note(testId('n1'), testId('a1')), note(testId('n2'), testId('a2')), note(testId('n3'), testId('a3'))],
                 expanded: [{ path: 'author', collection: AUTHORS, rows: [author(testId('a1')), author(testId('a2')), author(testId('a3'))] }],
             }))
-            await tick()
-            const authorsSub = keySubs(s, AUTHORS)[0]
+            const authorsSub = await nextSub(s, (frame) => frame.collection === AUTHORS)
             s.socket().receive({ t: 'delta', sub: authorsSub?.id, since: 3, seq: 3, rows: [], deletes: [] })
             s.socket().receive({ t: 'commit', seq: 3 })
             return { sub, authorsSub }
@@ -1241,7 +1530,7 @@ describe('expand on a fake socket', () => {
             const { sub } = await threeAuthors(s)
             await reloadAndDrop(s, sub)
             // The answer for a1 never comes: a2 and a3 leave all the same; a1 waits for its answer.
-            await waitFor(() => !s.authors.has(testId('a2')) && !s.authors.has(testId('a3')), 'a2 and a3 to leave')
+            await until([s.authors], () => !s.authors.has(testId('a2')) && !s.authors.has(testId('a3')))
             expect(stored(s.authors)).toEqual(byId(author(testId('a1'))))
         })
 
@@ -1260,7 +1549,7 @@ describe('expand on a fake socket', () => {
             const asked = keysFrames(s, authorsSub?.id).find((frame) => Array.isArray(frame.remove) && frame.remove.includes(testId('a1')))
             expect(asked?.add).toEqual([testId('a1'), testId('a2'), testId('a3')])
             s.socket().receive({ t: 'keyed', sub: authorsSub?.id, n: asked?.n, seq: 5, values: [testId('a1'), testId('a2'), testId('a3')], rows: [author(testId('a1'))], full: true })
-            await waitFor(() => !s.authors.has(testId('a2')), 'a2 to leave')
+            await until([s.authors], () => !s.authors.has(testId('a2')))
             expect(s.authors.get(testId('a3'))?.name).toBe('Cy')
             // The synced row is still in the store: without the optimistic change it shows again.
             tx.rollback()

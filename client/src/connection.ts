@@ -152,6 +152,11 @@ export interface Connection {
      */
     onReady?(listener: (resumed: boolean) => void): () => void
     /**
+     * Calls `listener` once when the app closes the connection (`close()`): no frame comes after it. The result ends
+     * the listening. Optional, so that a wrapper of a connection can leave it out.
+     */
+    onClose?(listener: () => void): () => void
+    /**
      * Reports an error as the connection reports a protocol error (`onProtocolError`, else `globalThis.reportError`).
      * Optional, so that a wrapper of a connection can leave it out.
      */
@@ -355,6 +360,7 @@ export function connect(options: ConnectOptions): Connection {
     let socket: WebSocket | null = null
     let state: ConnectionStatus = 'connecting'
     const readyListeners = new Set<(resumed: boolean) => void>()
+    const closeListeners = new Set<() => void>()
     let isReady = false
     // The `ready` of the current socket had `resumed: true`: its `sub` frames can carry `since`.
     let resumed = false
@@ -1212,7 +1218,8 @@ export function connect(options: ConnectOptions): Connection {
                 } else {
                     const { row, expanded } = message
                     const handler = message.event === 'insert' ? handlers.onInsert : handlers.onUpdate
-                    call(() => (expanded === undefined ? handler(row) : handler(row, expanded, message.seq)))
+                    // A key part always gets the commit number: its live delete rule reads it (filing.ts).
+                    call(() => (part === undefined && expanded === undefined ? handler(row) : handler(row, expanded, message.seq)))
                 }
                 break
             }
@@ -1447,6 +1454,12 @@ export function connect(options: ConnectOptions): Connection {
                 readyListeners.delete(listener)
             }
         },
+        onClose(listener) {
+            closeListeners.add(listener)
+            return () => {
+                closeListeners.delete(listener)
+            }
+        },
         subscribe(collection, query, handlers) {
             // Closed for good (by the server's refusal, or by the app): no socket will ever carry it. It fails at
             // once, as a write does, so that a load does not wait for ever.
@@ -1588,6 +1601,10 @@ export function connect(options: ConnectOptions): Connection {
             stopKeepalive()
             // A key subscription can never be answered now: it ends, so that its loads do not wait for ever.
             keys.fail(new FerrobaseError('offline', 'The connection is closed'))
+            for (const listener of [...closeListeners]) {
+                callHandler(listener)
+            }
+            closeListeners.clear()
             state = 'closed'
             if (reconnectTimer !== null) {
                 clearTimeout(reconnectTimer)

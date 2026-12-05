@@ -915,7 +915,7 @@ export function adapterConfig<C extends CollectionHandle>(
                     return collection._state.optimisticUpserts.has(id) || collection._state.optimisticDeletes.has(id)
                 }
                 function sweep() {
-                    if (!running || kept.length === 0 || pending.size > 0 || filing.active || filing.recovering) {
+                    if (!running || kept.length === 0 || pending.size > 0 || filing.active || filing.holdsSweeps) {
                         return
                     }
                     const waiting: string[] = []
@@ -1187,25 +1187,32 @@ export function adapterConfig<C extends CollectionHandle>(
                     sweep,
                 })
 
+                // The one exit of a subset (its demand ends, or the sync run ends): it is ended, its server subscription
+                // ends, and a recovery no longer waits for it. `detach()` settles the waits of the run as well.
+                function retire(subset: Subset) {
+                    subset.ended = true
+                    subset.recovering = null
+                    subset.unsubscribe()
+                    subset.unsubscribe = () => {}
+                    filing.recovered(subset)
+                }
+
                 // The subset's demand is over: its server subscription ends and its rows leave unless
                 // another subset holds them. Runs once for each subset.
                 function end(subset: Subset) {
                     if (subset.ended) {
                         return
                     }
-                    subset.ended = true
                     if (subsets.get(subset.key) === subset) {
                         subsets.delete(subset.key)
                     }
-                    subset.unsubscribe()
+                    retire(subset)
                     // A demand that ends before its first snapshot: core has stopped this acquisition and
                     // ignores its result, but its promise must settle, or `isLoadingSubset` stays true.
                     // The connection drops a late snapshot of the ended subscription, so no row is written.
                     if (!subset.established) {
                         subset.abandon()
                     }
-                    subset.recovering = null
-                    filing.recovered(subset)
                     // The subset's rows leave first, then the related rows that they needed (at the end of the pass),
                     // so that no row points for a moment to a related row that has left.
                     filing.pass(() => {
@@ -1259,8 +1266,7 @@ export function adapterConfig<C extends CollectionHandle>(
                         }
                         try {
                             for (const subset of subsets.values()) {
-                                subset.ended = true
-                                subset.unsubscribe()
+                                retire(subset)
                             }
                             filing.pass(() => {
                                 for (const load of keyLoads.values()) {

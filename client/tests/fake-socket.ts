@@ -11,6 +11,7 @@ export class FakeSocket {
     readonly sentAt: number[] = []
     closeCalls = 0
     private readonly listeners = new Map<string, Listener[]>()
+    private readonly sendWaiters = new Set<{ from: number; match: (frame: Record<string, unknown>) => boolean; resolve: (frame: Record<string, unknown>) => void }>()
 
     addEventListener(type: string, listener: Listener): void {
         this.listeners.set(type, [...(this.listeners.get(type) ?? []), listener])
@@ -19,6 +20,30 @@ export class FakeSocket {
     send(data: string): void {
         this.sent.push(data)
         this.sentAt.push(Date.now())
+        const frame = JSON.parse(data) as Record<string, unknown>
+        for (const waiter of [...this.sendWaiters]) {
+            if (this.sent.length - 1 >= waiter.from && waiter.match(frame)) {
+                this.sendWaiters.delete(waiter)
+                waiter.resolve(frame)
+            }
+        }
+    }
+
+    /**
+     * The first frame at index `from` of `sent` or later for which `match` is true: at once when the client sent it
+     * already, else when the client sends it. It waits on the event of the send, with no timer.
+     */
+    sentFrame(match: (frame: Record<string, unknown>) => boolean, from = 0): Promise<Record<string, unknown>> {
+        const found = this.sent
+            .slice(from)
+            .map((text) => JSON.parse(text) as Record<string, unknown>)
+            .find(match)
+        if (found !== undefined) {
+            return Promise.resolve(found)
+        }
+        return new Promise((resolve) => {
+            this.sendWaiters.add({ from, match, resolve })
+        })
     }
 
     close(): void {
