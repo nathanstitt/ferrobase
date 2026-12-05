@@ -903,6 +903,27 @@ async fn a_change_of_a_dependent_root_has_expanded_too() {
     );
 }
 
+/// A commit whose feed query takes the one permit of the change feed gives that permit to its prefetch: with
+/// `feed_queries` 1, the insert of a dependent root still gets its `expanded`. A commit takes one permit, not two.
+#[tokio::test]
+async fn a_commit_with_a_feed_query_gives_its_permit_to_the_prefetch() {
+    let server = serve_with(Limits { feed_queries: 1, ..Limits::default() }).await;
+    fill(&server);
+    write(&server, &alice(), json!([insert("members", json!({"id": "m1", "project": "p1", "user": "alice"}))])).unwrap();
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    assert_eq!(sub_of(&mut client, "t", "notes/tasks", json!({"expand": ["author"]})).await["t"], "snapshot");
+    let seq = write(&server, &alice(), json!([insert("tasks", json!({"id": "t1", "project": "p1", "author": "alice"}))])).unwrap();
+    assert_eq!(
+        frames_until_commit(&mut client, seq).await,
+        [
+            json!({"t": "change", "sub": "t", "seq": seq, "event": "insert", "row": row_as(&server, &alice(), "tasks", "t1"), "expanded": [
+                forward("author", "authors", rows_as(&server, &alice(), "authors", &["alice"]))
+            ]}),
+            commit(seq),
+        ]
+    );
+}
+
 /// At most `Limits::prefetch_rows` rows of one subscription get an `expanded` in one commit; the others go
 /// out without, in their order. Each subscription has its own count.
 #[tokio::test]

@@ -2448,7 +2448,7 @@ impl Connection {
             out.extend(own);
         }
         if !reads.is_empty() {
-            prefetch(&hub, &database, user, reads, &mut out).await;
+            prefetch(&hub, &database, user, reads, permit.take(), &mut out).await;
         }
         for set in subscriptions.values_mut().filter_map(|subscription| subscription.keys.as_mut()) {
             set.settle(commit.seq);
@@ -2560,8 +2560,18 @@ fn prefetch_reads(
 /// in frame order (the rows of their nodes as JSON); a read after the budget is spent does not run. The
 /// `expanded` of all frames of the commit share a second budget of the same size, counted after the split: a
 /// split gives each row the whole subtree that it reaches, so rows that share a related row would each carry it.
-async fn prefetch(hub: &Hub, database: &Arc<Database>, user: &User, reads: Vec<PrefetchRead>, out: &mut [ServerMessage]) {
-    let Ok(permit) = hub.feed_permits.clone().try_acquire_owned() else {
+///
+/// `held` is the permit of the commit's feed queries, when it has one: the prefetch runs on it, so that one
+/// commit takes one permit of the change feed.
+async fn prefetch(
+    hub: &Hub,
+    database: &Arc<Database>,
+    user: &User,
+    reads: Vec<PrefetchRead>,
+    held: Option<OwnedSemaphorePermit>,
+    out: &mut [ServerMessage],
+) {
+    let Some(permit) = held.or_else(|| hub.feed_permits.clone().try_acquire_owned().ok()) else {
         tracing::debug!(reads = reads.len(), "no free feed permit: the change frames go out without expanded");
         return;
     };
