@@ -1155,6 +1155,43 @@ async fn the_reads_of_one_commit_share_the_byte_budget_and_stop_when_it_is_spent
     assert_eq!(server.hub.feed_counts().prefetch_queries, calls + 2, "the read of c does not run");
 }
 
+/// Spec section 10.3, the frames of one commit, rules 2, 3 and 6: a frame of a read that failed is not in the
+/// frame order, so a later frame of an earlier read keeps its `expanded`. Here the commit gives three frames
+/// of one subscription: the update of n1 (read 1: the changed link `author`), the insert of n4 (read 2: the
+/// inserts; its author does not convert, so the read fails), and the update of n2 (read 1 again).
+#[tokio::test]
+async fn a_later_frame_of_an_earlier_read_keeps_expanded_when_a_frame_between_them_has_none() {
+    let server = serve().await;
+    fill(&server);
+    write(&server, &alice(), json!([author("dan", "Dan", "alice", false)])).unwrap();
+    // Text that is not UTF-8, written outside capture.
+    server
+        .database
+        .with_writer(|conn| conn.execute("UPDATE notes_authors SET name = CAST(x'ff' AS TEXT) WHERE id = ?1", [test_id("dan")]))
+        .unwrap()
+        .unwrap();
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    assert_eq!(sub(&mut client, "s", json!(["author"])).await["t"], "snapshot");
+    let calls = server.hub.feed_counts().prefetch_queries;
+    let seq = write(
+        &server,
+        &alice(),
+        json!([
+            update("notes", "n1", json!({"author": "bob"})),
+            note("n4", "d", "alice", false, Some("dan")),
+            update("notes", "n2", json!({"author": "alice"}))
+        ]),
+    )
+    .unwrap();
+    let change = |event: &str, name: &str| json!({"t": "change", "sub": "s", "seq": seq, "event": event, "row": row_as(&server, &alice(), "notes", name)});
+    let mut first = change("update", "n1");
+    first["expanded"] = json!([forward("author", "authors", rows_as(&server, &alice(), "authors", &["bob"]))]);
+    let mut last = change("update", "n2");
+    last["expanded"] = json!([forward("author", "authors", rows_as(&server, &alice(), "authors", &["alice"]))]);
+    assert_eq!(frames_until_commit(&mut client, seq).await, [first, change("insert", "n4"), last, commit(seq)]);
+    assert_eq!(server.hub.feed_counts().prefetch_queries, calls + 2, "both reads ran");
+}
+
 /// A prefetch read that fails (a stored value of a related row does not convert) gives no `expanded`: the
 /// `change` frames of the commit go out without it, and the connection stays open.
 #[tokio::test]
