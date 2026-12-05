@@ -356,6 +356,28 @@ function writeWhere(where: Expr | null): { where: Condition | null; error: Ferro
     }
 }
 
+/** What a connection holds back from the wire: frames that wait for a token, and the timers that send later. */
+export interface SendState {
+    /** The `sub`, `agg` and `write` frames in the send queue (they wait for a token of the message rate). */
+    queued: number
+    /** The armed timers that send a frame later: the send queue's, the waits after `rate_limited`, the reconnect. */
+    timers: number
+}
+
+const sendStates = new WeakMap<Connection, () => SendState>()
+
+/**
+ * The send state of a connection that `connect` made (for the tests: a client is settled only when nothing waits to be
+ * sent). Not exported from the package.
+ */
+export function sendStateOf(connection: Connection): SendState {
+    const state = sendStates.get(connection)
+    if (state === undefined) {
+        throw new Error('sendStateOf: a connection that connect() did not make')
+    }
+    return state()
+}
+
 export function connect(options: ConnectOptions): Connection {
     let socket: WebSocket | null = null
     let state: ConnectionStatus = 'connecting'
@@ -1444,7 +1466,7 @@ export function connect(options: ConnectOptions): Connection {
 
     open()
 
-    return {
+    const made: Connection = {
         reportError(error) {
             report(error)
         },
@@ -1619,4 +1641,9 @@ export function connect(options: ConnectOptions): Connection {
             }
         },
     }
+    sendStates.set(made, () => ({
+        queued: outbox.length,
+        timers: (outboxTimer === null ? 0 : 1) + retryTimers.size + (reconnectTimer === null ? 0 : 1),
+    }))
+    return made
 }
