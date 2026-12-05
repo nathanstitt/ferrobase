@@ -767,10 +767,11 @@ describe('filings against a seeded fake server', () => {
                     server.answerOne()
                 } else if (server.behind) {
                     server.handleCommit()
-                } else if (server.retries > 0) {
-                    // A refused frame goes again after RATE_RETRY_MS.
+                } else if (sendStateOf(connection).timers > 0) {
+                    // A refused frame goes again after its wait: RATE_RETRY_MS, longer after a repeated `storage`
+                    // (STORAGE_RETRY_ATTEMPTS). The next armed timer of the connection runs.
                     server.retries = 0
-                    vi.advanceTimersByTime(RATE_RETRY_MS)
+                    vi.advanceTimersToNextTimer()
                 } else {
                     return
                 }
