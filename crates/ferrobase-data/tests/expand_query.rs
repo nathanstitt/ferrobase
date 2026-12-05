@@ -551,7 +551,7 @@ fn the_byte_cap_of_an_expanded_answer_is_16_mib() {
 
 /// The left-out rule (spec section 10.4): a node that would make the node rows pass `MAX_EXPANDED_BYTES` is left
 /// out with every node under it, and a later node that fits is read; it is not an error. The root's rows do
-/// not count. Before Part B the answer was `ExpandTooLarge`, and the root counted.
+/// not count. No expanded answer is refused for its size.
 #[test]
 fn a_node_that_would_pass_max_expanded_bytes_is_left_out_and_the_root_does_not_count() {
     let dir = tempfile::tempdir().unwrap();

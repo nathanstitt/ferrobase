@@ -178,8 +178,9 @@ pub const FEED_QUERY_PERMITS: usize = 4;
 /// `FEED_QUERY_PERMITS`: with both kinds busy, eight reads run beside the writer.
 pub const AGGREGATE_QUERY_PERMITS: usize = 4;
 
-/// The own queue of a connection whose `sub` waits holds at most this many times `COMMIT_BUFFER` commits
-/// (see `Connection::queued`); one more closes it with `fell_behind`.
+/// The own queue of a busy connection (a pending query of a `sub`, an `agg` or a `keys`, or a `commit_wait`)
+/// holds at most this many times `COMMIT_BUFFER` commits (see `Connection::queued`); one more closes it with
+/// `fell_behind`.
 const QUEUE_FACTOR: usize = 8;
 
 /// The most queries of `sub` (a snapshot, an ordered window or a delta) and of `agg` (an aggregate) that run
@@ -1258,8 +1259,9 @@ pub(crate) struct Connection {
     /// The channel of the hub's commits for this connection, after `hello`.
     commits: Option<mpsc::Receiver<Arc<Commit>>>,
     /// The commits that came while a pending query (of a `sub`, an `agg` or a `keys`) waited for its permit or
-    /// its query, and those that came while the queue was not empty, in order. They are handled one at a time after the answer, before the
-    /// queued frames of the client. At most `commit_buffer * QUEUE_FACTOR`.
+    /// its query, or while a commit waited for a feed permit (`commit_wait`), and those that came while the
+    /// queue was not empty, in order. They are handled one at a time after the answer or the waiting commit,
+    /// before the queued frames of the client. At most `commit_buffer * QUEUE_FACTOR`.
     queued: VecDeque<Arc<Commit>>,
     /// The query (of a `sub`, an `agg` or a `keys`) whose permit or query the connection waits for.
     pub(crate) pending: Option<PendingQuery>,
@@ -2197,9 +2199,10 @@ impl Connection {
         vec![frame]
     }
 
-    /// True while the connection waits for its pending query (of a `sub`, an `agg` or a `keys`) or has queued
-    /// work: then a commit and a client frame (other than `ping`) wait in the queues, so that they are handled
-    /// in arrival order after the answer.
+    /// True while the connection waits for its pending query (of a `sub`, an `agg` or a `keys`), has a commit
+    /// that waits for a feed permit (`commit_wait`), or has queued work: then a commit and a client frame
+    /// (other than `ping`) wait in the queues, so that they are handled in arrival order after the answer or
+    /// the waiting commit.
     fn busy(&self) -> bool {
         self.pending.is_some() || self.commit_wait.is_some() || !self.queued.is_empty() || !self.queued_frames.is_empty()
     }
