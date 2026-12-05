@@ -1,9 +1,11 @@
 //! The React Native bundle of a One app for iOS or Android: a second Rolldown build, with Metro's
 //! resolve rules, One's native entry and prelude, one IIFE chunk and no code splitting.
 //!
-//! SWC does what Rolldown does not: in the `transform` hook it strips Flow types from React Native's
-//! source, or else runs the Reanimated worklets transform (only when the app has
-//! `react-native-worklets`), and it lowers block scoping in the final chunk (`render_chunk`), because Hermes
+//! SWC does what Rolldown does not: in the `transform` hook it replaces the `codegenNativeComponent`
+//! call of a component spec with its static view config (always: React Native 0.88 on iOS has no
+//! run-time path for most core components), then strips Flow types from React Native's source, or
+//! else runs the Reanimated worklets transform (only when the app has `react-native-worklets`), and it
+//! lowers block scoping in the final chunk (`render_chunk`), because Hermes
 //! gives a loop one binding for all its turns. The guards of the web build stay: the read rule
 //! (`crate::sources`), and the refusal of server code (`ferrobase:server` and a package's `server.*`).
 use std::{
@@ -279,7 +281,8 @@ impl Plugin for NativePlugin {
         Ok(None)
     }
 
-    /// The env checks of app code (as on the web), then the Flow strip or else the worklets transform.
+    /// The env checks of app code (as on the web), then the view-config codegen of a spec, then the
+    /// Flow strip or else the worklets transform.
     async fn transform(&self, _ctx: SharedTransformPluginContext, args: &HookTransformArgs<'_>) -> HookTransformReturn {
         if args.code.contains("env") && is_app_code(&self.app, args.id) {
             let uses = scan_env_uses(args.id, args.code);
@@ -288,18 +291,15 @@ impl Plugin for NativePlugin {
                 self.env_report.lock().unwrap_or_else(PoisonError::into_inner).add(&file, &uses, &self.defined);
             }
         }
-        let file = || display(&self.app, Path::new(args.id));
-        let (file, transformed) = if swc::needs_flow_strip(args.id, args.code) {
-            let file = file();
-            let transformed = swc::strip_flow(&file, args.code);
-            (file, transformed)
-        } else if let Some(version) = self.worklets_version.as_deref().filter(|_| swc::needs_worklets(args.id, args.code)) {
-            let file = file();
-            let transformed = swc::worklets(&file, args.code, version);
-            (file, transformed)
-        } else {
+        let is_spec = swc::is_codegen_spec(args.id, args.code);
+        // The tests read the source: the codegen's output has no comments, so no `@flow`.
+        let flow = swc::needs_flow_strip(args.id, args.code);
+        let worklets = self.worklets_version.as_deref().filter(|_| !flow && swc::needs_worklets(args.id, args.code));
+        if !is_spec && !flow && worklets.is_none() {
             return Ok(None);
-        };
+        }
+        let file = display(&self.app, Path::new(args.id));
+        let transformed = native_transforms(&file, args.code, is_spec, flow, worklets);
         match transformed {
             Ok(code) => Ok(Some(HookTransformOutput { code: Some(code), ..Default::default() })),
             Err(error) => Err(self.fail(file, error)),
@@ -327,6 +327,20 @@ struct NativeInputs<'a> {
     tsconfig: Option<&'a Tsconfig>,
     defines: &'a [(String, String)],
     worklets_version: Option<&'a str>,
+}
+
+/// The SWC transforms of one module, in order: the codegen of a spec, then the Flow strip or else the
+/// worklets transform (with the plugin version). A Flow spec gets the codegen and the strip in one
+/// pass (`swc::codegen_and_strip_flow`). `file` is the module as the app shows it.
+fn native_transforms(file: &str, code: &str, is_spec: bool, flow: bool, worklets: Option<&str>) -> Result<String, BuildError> {
+    match (is_spec, flow, worklets) {
+        (true, true, _) => swc::codegen_and_strip_flow(file, code),
+        (true, false, None) => swc::codegen(file, code),
+        (true, false, Some(version)) => swc::worklets(file, &swc::codegen(file, code)?, version),
+        (false, true, _) => swc::strip_flow(file, code),
+        (false, false, Some(version)) => swc::worklets(file, code, version),
+        (false, false, None) => Ok(code.to_string()),
+    }
 }
 
 /// The package whose version the worklets transform needs.

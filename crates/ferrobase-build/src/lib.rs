@@ -42,6 +42,35 @@ pub async fn bundle_native_for_tests(app: &std::path::Path, options: &NativeOpti
     native::bundle_native(app, options).await.map(|bundle| bundle.code)
 }
 
+/// The view-config codegen of the native build, for the tests of the crate. `id` names the file in an
+/// error, and its extension gives the syntax (TypeScript, else Flow).
+///
+/// # Errors
+///
+/// A `BuildError::NativeTransform` when `code` does not parse or has no view config.
+#[doc(hidden)]
+pub fn codegen_for_tests(id: &str, code: &str) -> Result<String, BuildError> {
+    native::swc::codegen(id, code)
+}
+
+/// Parses a spec as the codegen does and prints it with the same printer, with no transform, for the
+/// tests of the crate.
+///
+/// # Errors
+///
+/// A `BuildError::NativeTransform` when `code` does not parse.
+#[doc(hidden)]
+pub fn reprint_for_tests(id: &str, code: &str) -> Result<String, BuildError> {
+    native::swc::reprint(id, code)
+}
+
+/// Whether the native build runs the view-config codegen on a module, for the tests of the crate.
+#[doc(hidden)]
+#[must_use]
+pub fn is_codegen_spec_for_tests(id: &str, code: &str) -> bool {
+    native::swc::is_codegen_spec(id, code)
+}
+
 /// The Flow strip of the native build, for the tests of the crate. `id` names the file in an error.
 ///
 /// # Errors

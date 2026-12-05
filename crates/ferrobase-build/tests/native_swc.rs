@@ -1,6 +1,10 @@
-//! The SWC passes of the native build, on source text: the Flow strip, the worklets transform and the
-//! block-scoping lowering. No `node_modules` is needed: the worklets version is an argument.
-use ferrobase_build::{BuildError, lower_block_scoping_for_tests, needs_worklets_for_tests, strip_flow_for_tests, worklets_for_tests};
+//! The SWC passes of the native build, on source text: the view-config codegen, the Flow strip, the
+//! worklets transform and the block-scoping lowering. No `node_modules` is needed: the worklets version
+//! is an argument.
+use ferrobase_build::{
+    BuildError, codegen_for_tests, is_codegen_spec_for_tests, lower_block_scoping_for_tests, needs_worklets_for_tests,
+    strip_flow_for_tests, worklets_for_tests,
+};
 
 /// A version of `react-native-worklets`, as its `package.json` gives it.
 const WORKLETS_VERSION: &str = "0.5.1";
@@ -132,4 +136,58 @@ fn needs_worklets_is_false_for_a_dependency_other_than_reanimated() {
     assert!(!needs_worklets_for_tests("/a/node_modules/other/index.js", "function f(){'worklet'}"));
     assert!(!needs_worklets_for_tests("/a/node_modules/react-native-reanimated-extra/index.js", "'worklet'"));
     assert!(!needs_worklets_for_tests("/a/node_modules/other/index.js", "require('react-native-reanimated')"));
+}
+
+/// A small Flow component spec, in the form of React Native's own.
+const FLOW_SPEC: &str = "// @flow strict-local
+import type {ViewProps} from 'react-native/Libraries/Components/View/ViewPropTypes';
+import type {HostComponent} from 'react-native';
+import codegenNativeComponent from 'react-native/Libraries/Utilities/codegenNativeComponent';
+
+type NativeProps = $ReadOnly<{|
+  ...ViewProps,
+  value?: boolean,
+|}>;
+
+export default (codegenNativeComponent<NativeProps>('ExampleSwitch'): HostComponent<NativeProps>);
+";
+
+#[test]
+fn codegen_replaces_the_call_with_a_view_config() {
+    let id = "node_modules/example/src/specs/ExampleSwitchNativeComponent.js";
+    assert!(is_codegen_spec_for_tests(id, FLOW_SPEC));
+    let out = codegen_for_tests(id, FLOW_SPEC).unwrap();
+    assert!(out.contains("NativeComponentRegistry.get"), "{out}");
+    assert!(out.contains("'ExampleSwitch'"), "{out}");
+    assert!(!out.contains("codegenNativeComponent("), "{out}");
+    // The output keeps its Flow types, and the Flow strip reads it.
+    strip_flow_for_tests(id, &out).unwrap();
+}
+
+#[test]
+fn file_outside_ones_file_test_is_not_a_spec() {
+    // Another file name, outside a `spec` or `specs` directory: Babel's preset takes it, One's test does not.
+    assert!(!is_codegen_spec_for_tests("node_modules/example/src/ExampleSwitch.js", FLOW_SPEC));
+    // The right name, but no call.
+    assert!(!is_codegen_spec_for_tests("node_modules/example/src/ExampleNativeComponent.js", "export default 1;"));
+    // Not a script.
+    assert!(!is_codegen_spec_for_tests("node_modules/example/src/specs/notes.md", FLOW_SPEC));
+    assert!(is_codegen_spec_for_tests("node_modules/example/src/ExampleNativeComponent.ts", "export default codegenNativeComponent('X');"));
+    assert!(is_codegen_spec_for_tests("node_modules/example/spec/Example.tsx", FLOW_SPEC));
+}
+
+#[test]
+fn codegen_error_names_the_file() {
+    // A spec with no props type, as a package's compiled `lib/` has it: React Native's generator fails
+    // too ("Could not find component config for native component").
+    let id = "node_modules/example/lib/module/ExampleNativeComponent.js";
+    let code = "import codegenNativeComponent from 'react-native/Libraries/Utilities/codegenNativeComponent';\nexport default codegenNativeComponent('X', {});\n";
+    let error = codegen_for_tests(id, code).unwrap_err();
+    match &error {
+        BuildError::NativeTransform { step, file, .. } => {
+            assert_eq!(*step, "codegen");
+            assert_eq!(file, id);
+        }
+        other => panic!("expected NativeTransform, got {other:?}"),
+    }
 }

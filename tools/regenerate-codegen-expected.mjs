@@ -11,7 +11,9 @@
 //   specs.txt          one spec on each line, as a path in example/node_modules (through the package name)
 //   <n>.expected.js    Babel's output for the spec on line n (Flow or TypeScript stays, as in the input)
 //   <n>.expected.err   in its place, Babel's error when React Native's generator rejects the spec
+//   <n>.expected.unchanged  in its place, an empty marker when the codegen plugin changes nothing
 //   versions.json      the versions of the packages that made the files
+//   counts.json        how many specs are in each of the three groups
 // A spec is a file that passes One's file test, the same test as the build's (`is_codegen_spec`): a
 // `*NativeComponent.{js,jsx,ts,tsx}` file, or a script in a `spec` or `specs` directory, with a
 // `codegenNativeComponent` call.
@@ -60,34 +62,42 @@ const specs = process.argv.includes('--scan') ? scan() : readFileSync(specsFile,
 if (process.argv.includes('--scan')) writeFileSync(specsFile, `${specs.join('\n')}\n`)
 
 const babel = require('@babel/core')
-for (const name of readdirSync(expected).filter((n) => /\.expected\.(js|err)$/.test(n))) rmSync(join(expected, name))
-let rejected = 0
+for (const name of readdirSync(expected).filter((n) => /\.expected\.(js|err|unchanged)$/.test(n))) rmSync(join(expected, name))
+const counts = { transformed: 0, unchanged: 0, rejected: 0 }
 specs.forEach((spec, index) => {
     const filename = join(modules, spec)
+    const code = readFileSync(filename, 'utf8')
     const ts = /\.tsx?$/.test(spec)
     // React Native's Flow uses syntax (`as` casts) that only the Hermes parser reads.
     const syntax = ts
         ? [resolve('@babel/plugin-syntax-typescript'), { isTSX: spec.endsWith('x') }]
         : [resolve('babel-plugin-syntax-hermes-parser'), { parseLangTypes: 'flow' }]
-    let out
+    const run = (plugins) => babel.transformSync(code, { filename, babelrc: false, configFile: false, plugins }).code
+    const out = `${index + 1}.expected`
+    let generated
     try {
-        out = babel.transformSync(readFileSync(filename, 'utf8'), {
-            filename,
-            babelrc: false,
-            configFile: false,
-            plugins: [syntax, resolve('@react-native/babel-plugin-codegen')],
-        })
+        generated = run([syntax, resolve('@react-native/babel-plugin-codegen')])
     } catch (error) {
         // A spec that React Native's generator rejects (a package's compiled `lib/`, whose props type is
         // gone): the build's codegen must reject it too. The message, without the absolute path.
         const message = String(error.message).split('\n')[0].replace(`${filename}: `, '')
-        writeFileSync(join(expected, `${index + 1}.expected.err`), `${message}\n`)
-        rejected++
+        writeFileSync(join(expected, `${out}.err`), `${message}\n`)
+        counts.rejected++
         return
     }
-    writeFileSync(join(expected, `${index + 1}.expected.js`), `${out.code}\n`)
+    // The plugin changed nothing (a file that passes the file test but has no view config): the build's
+    // codegen must change nothing either. Babel's own print of the source is no reference for that,
+    // because the Hermes parser rewrites `x as T` as `(x: T)`.
+    if (generated === run([syntax])) {
+        writeFileSync(join(expected, `${out}.unchanged`), '')
+        counts.unchanged++
+        return
+    }
+    writeFileSync(join(expected, `${out}.js`), `${generated}\n`)
+    counts.transformed++
 })
 
 const packages = ['@babel/core', 'babel-plugin-syntax-hermes-parser', '@babel/plugin-syntax-typescript', '@react-native/babel-plugin-codegen', '@react-native/codegen']
 writeFileSync(join(expected, 'versions.json'), `${JSON.stringify(Object.fromEntries(packages.map((p) => [p, version(p)])), null, 4)}\n`)
-console.log(`wrote ${specs.length} specs (${rejected} rejected by Babel) to ${expected}`)
+writeFileSync(join(expected, 'counts.json'), `${JSON.stringify(counts, null, 4)}\n`)
+console.log(`wrote ${specs.length} specs (${JSON.stringify(counts)}) to ${expected}`)

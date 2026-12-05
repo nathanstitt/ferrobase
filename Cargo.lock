@@ -999,6 +999,8 @@ dependencies = [
  "swc_ecma_transforms_base",
  "swc_ecma_transforms_compat",
  "swc_ecma_transforms_typescript",
+ "swc_ecma_visit",
+ "swc_react_native_codegen",
  "swc_react_native_worklets",
  "tailwind",
  "tailwind-scanner",
@@ -4801,6 +4803,23 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "swc_react_native_codegen"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5c3aeeb459e9d97200e8c56928a5e9cb6437c1ea68515e5d62882f18eb26a02f"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "swc_atoms",
+ "swc_common",
+ "swc_ecma_ast",
+ "swc_ecma_codegen",
+ "swc_ecma_parser",
+ "swc_ecma_visit",
 ]
 
 [[package]]

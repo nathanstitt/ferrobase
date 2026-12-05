@@ -95,6 +95,19 @@ async fn native_bundle_has_no_block_scoped_loop() {
 }
 
 #[tokio::test]
+async fn native_bundle_has_the_view_configs_of_react_natives_components() {
+    let (_work, app) = app();
+    let code = bundle_native_for_tests(&app, &options(Platform::Ios)).await.unwrap();
+    // The codegen ran: the specs of `Switch` and `Modal` have their static view configs. Without it,
+    // the call `codegenNativeComponent('RCTSwitch')` stays and the render fails on iOS (`View config not
+    // found for component`).
+    for name in ["\"RCTSwitch\"", "\"ModalHostView\""] {
+        assert!(code.contains(&format!("uiViewClassName: {name}")), "no view config for {name}");
+        assert!(!code.contains(&format!("({name})")), "the spec of {name} kept its call");
+    }
+}
+
+#[tokio::test]
 async fn native_bundle_is_the_same_twice_and_in_another_directory() {
     let (_first_work, first) = app();
     let (_second_work, second) = app();

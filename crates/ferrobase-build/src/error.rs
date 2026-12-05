@@ -264,11 +264,11 @@ pub enum BuildError {
     /// error, an import that does not resolve, a missing export. Each one has its code, file, line and column.
     #[error("native build failed: {}", .0.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))]
     Native(Vec<Diagnostic>),
-    /// An SWC pass of the native build cannot read a file: the Flow strip of a module, or the lowering of
-    /// block scoping in the final chunk.
+    /// An SWC pass of the native build cannot read a file: the view-config codegen, the Flow strip or the
+    /// worklets transform of a module, or the lowering of block scoping in the final chunk.
     #[error("{file}: the native step {step} failed: {reason}")]
     NativeTransform {
-        /// The step: `flow-strip` or `block-scoping`.
+        /// The step: `codegen`, `flow-strip`, `worklets` or `block-scoping`.
         step: &'static str,
         /// The file as the app shows it (relative to the app, or from its `node_modules` part), or
         /// `bundle.js` for the final chunk.
