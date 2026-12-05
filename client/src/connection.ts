@@ -15,7 +15,15 @@ import {
     type UntilValue,
     type WriteOp,
 } from './protocol.ts'
-import type { KeyChange } from './key-ledger.ts'
+import {
+    createKeySubscriptions,
+    type KeyHandlers,
+    type KeyQuery,
+    type KeySubscription,
+    type KeyUnanswered,
+    MAX_KEY_SET_BYTES,
+    MAX_KEY_VALUES,
+} from './key-subscriptions.ts'
 import { type Condition, toWire } from './wire.ts'
 
 /**
@@ -32,110 +40,8 @@ export interface SubscriptionQuery {
     expand?: string[]
 }
 
-/** The most values of one `add` of a key subscription: a `keys` frame, and the first `sub`, carry at most this many (2b spec section 14). */
-export const KEY_ADD_CHUNK = 500
-
-/** The most values of one key subscription on the server. A key set with more values gets a second key subscription (2b spec section 14). */
-export const MAX_KEY_VALUES = 10_000
-
-/** The most bytes of value text of one key subscription on the server. A key set with more gets a second key subscription (2b spec section 14). */
-export const MAX_KEY_SET_BYTES = 1_048_576
-
-/**
- * What a key subscription asks the server for (2b spec section 9): the rows of a collection whose `field` is one
- * of the values of the set. `field` is `id`, or an indexed relation field with no field read rule. `expand` asks
- * for the related rows of each path, as for a {@link SubscriptionQuery}.
- */
-export interface KeyQuery {
-    field: string
-    expand?: readonly string[]
-}
-
-/**
- * An answer for some values of a key subscription: a `snapshot` or a `delta` of its `sub`, or a `keyed`.
- * `values`: the values that the answered frame added (for a `sub`, the values that it carried; for a `keyed`, the
- * values that the server says were new). `n`: the number of that frame, as `onSent` told it; a frame whose `n`
- * is old or unknown is still given with its `n`, and the caller's ledger decides (`KeyLedger.answered`).
- * `full`: `rows` are all the rows of `values`, and they replace what the caller held for them. Else `rows` and
- * `deletes` are what changed after the frame's `since`. `deletes` is there only when `full` is false, and it can
- * name rows of OTHER values of the set: the caller applies a delete only to the holders of this answer's `values`.
- * `seq`: the number that the rows include. `expanded`: the related rows of `rows`, for a key subscription with
- * `expand`.
- */
-export interface KeyRows {
-    values: string[]
-    rows: Row[]
-    deletes?: string[]
-    full: boolean
-    seq: number
-    n: number
-    expanded?: ExpandedNode[]
-}
-
-/**
- * What a key subscription calls. As for {@link SubscriptionHandlers}, a row handler writes to the store before it
- * returns; one that throws is reported (`handler_failed`) and the subscription then has no sequence number (its
- * next `sub` asks for a snapshot).
- *
- * The caller owns the key ledger (`KeyLedger`) and calls its `flush`; the connection tells it when each frame is
- * written (`onSent`) and when each answer arrives (`onRows`).
- */
-export interface KeyHandlers {
-    /** An answer for some values: see {@link KeyRows}. The caller calls `ledger.answered(values, n)` here. */
-    onRows(frame: KeyRows): void
-    /** A row that joined the set's rows. `expanded`: its related rows, when the server computed them. */
-    onInsert(row: Row, expanded?: ExpandedNode[]): void
-    /** A row of the set's rows that changed (also one whose key value moved to another value of the set). */
-    onUpdate(row: Row, expanded?: ExpandedNode[]): void
-    /** A row that left the set's rows. */
-    onDelete(id: string): void
-    /**
-     * A `sub` or `keys` frame that adds `values` was written to the socket with the number `n`. The numbers of one
-     * key subscription rise. The caller calls `ledger.sent(values, n)` here.
-     */
-    onSent(values: string[], n: number): void
-    /**
-     * The server refused the `add` of a `keys` frame for good (`invalid_keys`, `too_many_rows`, `forbidden`, or
-     * `frame_too_large` from the client): `values` are the values of that frame that the subscription still had.
-     * They are not on the server. The subscription stays, with its other values. `rate_limited` and `storage` do
-     * not come here: the connection sends those values again.
-     */
-    onKeysError(error: FerrobaseError, values: string[]): void
-    /**
-     * A new socket is ready (also the first one, when the key subscription was made before it); it runs before the
-     * connection sends the subscription again. `resumed`: the `ready` had `resumed: true`. When it throws, the key
-     * subscription ends (`onError` with `handler_failed`). The caller calls `ledger.reset()`, then returns `ledger.flush().add`: every value that
-     * it needs now. The connection then sends `sub` with the values that were live on the old socket and the
-     * subscription's `since` (resumed), or with every value and no `since` (not resumed), and `keys` for the rest.
-     * The prefetch numbers (`since`) that the caller got before a ready that is not resumed are of another
-     * session: the caller must not give them to `change` again.
-     */
-    onReset(resumed: boolean): string[]
-    /**
-     * The server refused the `sub` or ended the subscription, or the connection stopped for good. The key
-     * subscription is over and is not sent again.
-     */
-    onError(error: FerrobaseError): void
-}
-
-/**
- * A key subscription of the connection: one set of values, on one or more server subscriptions (a second one
- * when the set passes {@link MAX_KEY_VALUES} or {@link MAX_KEY_SET_BYTES}).
- */
-export interface KeySubscription {
-    /**
-     * Changes the set: `change` is the result of the caller's `ledger.flush()`. A removed value leaves the set at
-     * once: no frame that is written after this call adds it. The changes of one tick (one microtask turn) go out
-     * together: one `keys` frame for each chunk of {@link KEY_ADD_CHUNK} added values, and each frame removes up to
-     * {@link KEY_ADD_CHUNK} values. A value that is removed and added again while the server may still hold it goes
-     * in the `remove` and the `add` of one frame, so that it gets a new answer. `since` gives, for an added value,
-     * the `seq` of the frame that prefetched it: values with the same `since` share a frame. The connection sends a
-     * `since` only when the socket is resumed or the number came from a frame of the current socket.
-     */
-    change(change: KeyChange, since?: (value: string) => number | undefined): void
-    /** Ends the key subscription: the server's subscriptions end (`unsub`), and no frame of it is sent any more. */
-    end(): void
-}
+export { KEY_ADD_CHUNK, MAX_KEY_SET_BYTES, MAX_KEY_VALUES } from './key-subscriptions.ts'
+export type { KeyHandlers, KeyQuery, KeyRows, KeySubscription } from './key-subscriptions.ts'
 
 /**
  * The end of a window as the first snapshot gave it: its `until`, or `'open'` when it had none (fewer
@@ -350,91 +256,6 @@ interface LiveAggregate {
     answered: boolean
 }
 
-// A `keys` frame of a key part: made at the end of a tick, written when the queue reaches it. It waits for an
-// answer (a `keyed` or an `error` with its `n`) while it is in `KeyPart.frames`. A frame with no `add` has no
-// answer when the server takes it: it leaves `frames` when a later frame of the part is answered. Its `remove` is
-// chosen at the write (see `writeKeysFrame`).
-interface KeyFrame {
-    // The values put in the frame. At the write, those whose place is still this frame go out.
-    adds: string[]
-    since: number | undefined
-    // The number that the frame got when it was written; null before.
-    n: number | null
-    // The values that it added, as it was written (values that a later change took out are not in it).
-    added: string[]
-}
-
-// Where a value of a key part was last put: the part's `sub`, or a `keys` frame. Null after a close, until the
-// next `ready` sends the part again.
-type KeyPlace = 'sub' | KeyFrame | null
-
-// What the client knows of the remove of a value that the server may hold under the part's current wire id: 'send'
-// (it goes in the next frame of the part), 'wait' (refused with `rate_limited`: it goes again after the wait), 'kept'
-// (refused for good: it is not sent again), or the `n` of the written frame that carried it, until the server's
-// answer to that frame or to a later one shows that it is done. A value that the caller adds again while it has a
-// state goes in the `remove` and the `add` of one frame: the server applies `remove` first, so the value is new
-// again and gets its `keyed` (else the server, which still holds it, would not list it).
-type RemoveState = 'send' | 'wait' | 'kept' | number
-
-// One value of a key part.
-interface KeyValue {
-    place: KeyPlace
-    // The number of the frame that last added the value, once that frame was written.
-    n: number | null
-    // The answer of the frame `n` arrived on the current socket.
-    live: boolean
-    // The `since` that the caller gave with the value, while no frame carried it yet.
-    since: number | undefined
-}
-
-// One server subscription of a key set. INVARIANT: a value is in at most one part of its key set, and a part sends
-// its `keys` frames only after its `sub` with the current wire id (the queue is in order, and a frame checks it).
-interface KeyPart {
-    owner: KeyedSubscription
-    wireId: string | null
-    values: Map<string, KeyValue>
-    // The bytes of value text of `values`.
-    bytes: number
-    // The values that left the part (or that the caller added again) while the server may still hold them.
-    removes: Map<string, RemoveState>
-    // The values put in the next `sub` (made by `startKeyPart`); at the write, those whose place is still `sub` go out.
-    subValues: string[]
-    // The `since` of the next `sub`.
-    subSince: number | undefined
-    // The number and the values of the `sub` once it was written; `subN` is null before.
-    subN: number | null
-    subAdded: string[]
-    // The `keys` frames of the current `sub` that wait to be written or answered, in order.
-    frames: KeyFrame[]
-    answered: boolean
-    // As `Subscription.appliedSeq`, for the rows of the live values of this part.
-    appliedSeq: number | null
-    // The server refused the `sub` with `rate_limited`: the part waits for RATE_RETRY_MS, then sends it again with
-    // every value. Until then a change only edits `values`.
-    waiting: boolean
-}
-
-interface KeyedSubscription {
-    collection: string
-    query: KeyQuery
-    handlers: KeyHandlers
-    parts: KeyPart[]
-    // The part of each value.
-    partOf: Map<string, KeyPart>
-    // The number of the next frame that adds values; one counter for every part, so that the numbers rise for
-    // the caller's ledger.
-    nextN: number
-    // The values that the current tick added, with their `since`, not yet in a part. A removed value leaves its
-    // part at once (`removeKeyValue`).
-    adds: Map<string, number | undefined>
-    // The parts whose values or removes changed in the current tick, and whether the end of the tick is queued.
-    touched: Set<KeyPart>
-    flushQueued: boolean
-    // An answer of a `sub` came (on any socket): an error that ends the key subscription then is also reported.
-    established: boolean
-    ended: boolean
-}
-
 interface PendingWrite {
     // The write key: the same one on every send of this write.
     key: string
@@ -502,22 +323,6 @@ interface QueuedFrame {
 // The wire ids of aggregates start with this letter, those of subscriptions with `s` and those of writes with `w`.
 const AGG_ID_PREFIX = 'a'
 
-// The wire ids of key subscriptions start with this letter. An answer to a frame of a key subscription that the
-// client no longer holds (it ended, its `sub` was sent again with a new id, or an older socket carried it) is nothing.
-const KEY_ID_PREFIX = 'k'
-
-// The codes of a `keys` error after which the connection sends the same values again.
-const KEYS_RETRY_CODES: ReadonlySet<string> = new Set(['rate_limited', 'storage'])
-
-// The codes of a `keys` error after which the frame's `remove` is applied (2b spec section 9.4): the server
-// refused the frame after its check. After any other code the server changed nothing.
-const REMOVE_APPLIED_CODES: ReadonlySet<string> = new Set(['too_many_rows', 'storage'])
-
-// The bytes of a value in UTF-8, as the server counts its set.
-function textBytes(value: string): number {
-    return new TextEncoder().encode(value).length
-}
-
 /**
  * The JSON form of a filter for its frames, or the error of a filter that has none. The adapter and `compileFilter`
  * refuse such a filter before it gets here, so the error is a guard: it fails the one subscription or aggregate,
@@ -566,7 +371,7 @@ export function connect(options: ConnectOptions): Connection {
     // A `keys` frame is there under `<wire id>#<n>` until its answer, or the answer of a later frame of its part.
     const unanswered = new Map<
         string,
-        { sub: Subscription } | { write: PendingWrite } | { agg: LiveAggregate } | { keyPart: KeyPart } | { keyFrame: KeyFrame; part: KeyPart }
+        { sub: Subscription } | { write: PendingWrite } | { agg: LiveAggregate } | KeyUnanswered
     >()
     const random = options.random ?? Math.random
     // Set when the server refused the user or the protocol version for good: retrying cannot help, so the connection never reopens.
@@ -589,10 +394,6 @@ export function connect(options: ConnectOptions): Connection {
     const aggs = new Map<number, LiveAggregate>()
     const aggByWireId = new Map<string, LiveAggregate>()
     const writes = new Map<string, PendingWrite>()
-    const keyed = new Set<KeyedSubscription>()
-    const keyPartByWireId = new Map<string, KeyPart>()
-    const maxKeyValues = options.keyLimits?.values ?? MAX_KEY_VALUES
-    const maxKeyBytes = options.keyLimits?.bytes ?? MAX_KEY_SET_BYTES
     // The `seq` of the `ready` of the current socket, and the highest `seq` of its frames: a `since` in this range
     // came from a frame of this socket (2b spec section 12).
     let readySeq = 0
@@ -915,6 +716,36 @@ export function connect(options: ConnectOptions): Connection {
     // Sub ids of the new connection whose first snapshot has not come yet.
     const awaitedSnapshots = new Set<string>()
 
+    const keys = createKeySubscriptions({
+        sendPaced: (prepare) => sendPaced({ prepare }),
+        send,
+        unanswered,
+        awaitedSnapshots,
+        snapshotNoLongerAwaited,
+        settleCarriedWrites,
+        callHandler,
+        report,
+        tooLarge,
+        frameTooLarge,
+        newId,
+        afterRateRetry,
+        socket: {
+            get isReady() {
+                return isReady
+            },
+            get resumed() {
+                return resumed
+            },
+            get readySeq() {
+                return readySeq
+            },
+            get socketSeq() {
+                return socketSeq
+            },
+        },
+        keyLimits: { values: options.keyLimits?.values ?? MAX_KEY_VALUES, bytes: options.keyLimits?.bytes ?? MAX_KEY_SET_BYTES },
+    })
+
     // The only way out of `awaitedSnapshots`: every exit can empty the set, so each one settles.
     function snapshotNoLongerAwaited(wireId: string) {
         awaitedSnapshots.delete(wireId)
@@ -1066,24 +897,10 @@ export function connect(options: ConnectOptions): Connection {
                     pending.sub,
                     new FerrobaseError('frame_too_large', 'The server closed the connection because this subscription was larger than it takes in one frame')
                 )
-            } else if ('keyPart' in pending) {
-                if (keyPartByWireId.get(wireId) !== pending.keyPart) {
+            } else if ('keyPart' in pending || 'keyFrame' in pending) {
+                if (!keys.refusedFrame(wireId, pending)) {
                     continue
                 }
-                endKeyed(
-                    pending.keyPart.owner,
-                    new FerrobaseError('frame_too_large', 'The server closed the connection because this key subscription was larger than it takes in one frame')
-                )
-            } else if ('keyFrame' in pending) {
-                if (!pending.part.frames.includes(pending.keyFrame)) {
-                    continue
-                }
-                pending.part.frames.splice(pending.part.frames.indexOf(pending.keyFrame), 1)
-                keyFrameRefused(
-                    pending.part,
-                    pending.keyFrame,
-                    new FerrobaseError('frame_too_large', 'The server closed the connection because this keys frame was larger than it takes in one frame')
-                )
             } else {
                 if (aggByWireId.get(wireId) !== pending.agg) {
                     continue
@@ -1122,657 +939,6 @@ export function connect(options: ConnectOptions): Connection {
         }
     }
 
-
-    // ---- Key subscriptions (2b spec sections 9, 11.2 and 12) ----
-
-    // A `since` that the connection may send: on a resumed socket any number; else only one that came from a frame
-    // of the current socket (2b spec section 12).
-    function validSince(since: number | undefined): number | undefined {
-        if (since === undefined) {
-            return undefined
-        }
-        return resumed || (since >= readySeq && since <= socketSeq) ? since : undefined
-    }
-
-    function newKeyPart(owner: KeyedSubscription): KeyPart {
-        const part: KeyPart = {
-            owner,
-            wireId: null,
-            values: new Map(),
-            bytes: 0,
-            removes: new Map(),
-            subValues: [],
-            subSince: undefined,
-            subN: null,
-            subAdded: [],
-            frames: [],
-            answered: false,
-            appliedSeq: null,
-            waiting: false,
-        }
-        owner.parts.push(part)
-        return part
-    }
-
-    // Puts a value into a part of the set: the part whose server subscription may still hold it (so that one frame
-    // removes and adds it), else the first part that has room, else a new part.
-    function placeValue(owner: KeyedSubscription, value: string, since: number | undefined, live = false, into?: KeyPart): KeyPart {
-        const bytes = textBytes(value)
-        const fits = (candidate: KeyPart) => candidate.values.size < maxKeyValues && candidate.bytes + bytes <= maxKeyBytes
-        const part =
-            into ?? owner.parts.find((candidate) => candidate.removes.has(value) && fits(candidate)) ?? owner.parts.find(fits) ?? newKeyPart(owner)
-        part.values.set(value, { place: null, n: null, live, since })
-        part.bytes += bytes
-        owner.partOf.set(value, part)
-        return part
-    }
-
-    function takeValue(part: KeyPart, value: string) {
-        if (part.values.delete(value)) {
-            part.bytes -= textBytes(value)
-            part.owner.partOf.delete(value)
-        }
-    }
-
-    // The changes of a key subscription go into frames at the end of the tick (one microtask turn). `part`: a part
-    // whose values or removes changed.
-    function scheduleKeyFlush(owner: KeyedSubscription, part?: KeyPart) {
-        if (part !== undefined) {
-            owner.touched.add(part)
-        }
-        if (owner.flushQueued) {
-            return
-        }
-        owner.flushQueued = true
-        queueMicrotask(() => {
-            owner.flushQueued = false
-            flushKeyChanges(owner)
-        })
-    }
-
-    // The caller no longer needs the value: it leaves its part at once, so that no frame that is written later
-    // carries it (a frame can be written before the end of the tick: any paced send empties the queue). When a
-    // written frame added it, the server may hold it: its remove goes in the next frame of the part.
-    function removeKeyValue(owner: KeyedSubscription, value: string) {
-        const part = owner.partOf.get(value)
-        const entry = part?.values.get(value)
-        if (part === undefined || entry === undefined) {
-            return
-        }
-        takeValue(part, value)
-        if (entry.n !== null && part.wireId !== null) {
-            part.removes.set(value, 'send')
-        }
-        scheduleKeyFlush(owner, part)
-    }
-
-    // The values in groups of the same `since`, in the order of their first value; values with no `since` are one group.
-    function groupBySince(values: readonly (readonly [string, number | undefined])[]): [number | undefined, string[]][] {
-        const groups = new Map<number | undefined, string[]>()
-        for (const [value, since] of values) {
-            const group = groups.get(since)
-            if (group) {
-                group.push(value)
-            } else {
-                groups.set(since, [value])
-            }
-        }
-        return [...groups]
-    }
-
-    // The `keys` frames of the part's current wire id are void: they leave `frames` and `unanswered`.
-    function forgetKeyFrames(part: KeyPart) {
-        const wireId = part.wireId
-        if (wireId !== null) {
-            for (const frame of part.frames) {
-                if (frame.n !== null) {
-                    unanswered.delete(`${wireId}#${frame.n}`)
-                }
-            }
-        }
-        part.frames = []
-    }
-
-    // Sends the part's `sub` with a new wire id, then `keys` frames for the values that it cannot carry. Every frame
-    // of the old wire id is void. On a resumed socket the values that were live go in the `sub` with the part's
-    // number as `since`; else the `sub` takes the first group of values with one `since`.
-    function startKeyPart(part: KeyPart) {
-        forgetKeyFrames(part)
-        if (part.wireId !== null) {
-            keyPartByWireId.delete(part.wireId)
-            awaitedSnapshots.delete(part.wireId)
-            unanswered.delete(part.wireId)
-        }
-        part.removes.clear()
-        part.answered = false
-        part.waiting = false
-        part.subN = null
-        part.subAdded = []
-        const since = resumed && part.appliedSeq !== null ? part.appliedSeq : undefined
-        const entries = [...part.values]
-        const live = since === undefined ? [] : entries.filter(([, entry]) => entry.live).map(([value]) => value)
-        let groups: [number | undefined, string[]][]
-        if (live.length > 0) {
-            const liveSet = new Set(live)
-            const other = entries.filter(([value]) => !liveSet.has(value)).map(([value, entry]) => [value, entry.since] as const)
-            groups = [[since, live], ...groupBySince(other)]
-        } else {
-            groups = groupBySince(entries.map(([value, entry]) => [value, entry.since] as const))
-        }
-        const [first, ...rest] = groups
-        if (first === undefined) {
-            return
-        }
-        const [subSince, firstValues] = first
-        part.subValues = firstValues.slice(0, KEY_ADD_CHUNK)
-        part.subSince = subSince
-        const remaining: [number | undefined, string[]][] = [[subSince, firstValues.slice(KEY_ADD_CHUNK)], ...rest]
-        for (const entry of part.values.values()) {
-            entry.place = null
-            entry.n = null
-            entry.live = false
-        }
-        for (const value of part.subValues) {
-            const entry = part.values.get(value)
-            if (entry) {
-                entry.place = 'sub'
-                entry.since = undefined
-            }
-        }
-        const wireId = newId(KEY_ID_PREFIX)
-        part.wireId = wireId
-        keyPartByWireId.set(wireId, part)
-        awaitedSnapshots.add(wireId)
-        sendPaced({ prepare: () => writeKeySub(part, wireId) })
-        makeKeysFrames(part, remaining.filter(([, values]) => values.length > 0))
-    }
-
-    // The text of a part's `sub` at its write, or null when the frame is void.
-    function writeKeySub(part: KeyPart, wireId: string): string | null {
-        const owner = part.owner
-        if (part.wireId !== wireId || keyPartByWireId.get(wireId) !== part) {
-            return null
-        }
-        const values = part.subValues.filter((value) => part.values.get(value)?.place === 'sub')
-        const n = owner.nextN
-        owner.nextN += 1
-        const message: ClientMessage & { t: 'sub' } = { t: 'sub', id: wireId, collection: owner.collection, keys: { field: owner.query.field, values } }
-        if (owner.query.expand !== undefined && owner.query.expand.length > 0) {
-            message.expand = [...owner.query.expand]
-        }
-        if (part.subSince !== undefined) {
-            message.since = part.subSince
-        }
-        const text = JSON.stringify(message)
-        if (tooLarge(text)) {
-            endKeyed(owner, frameTooLarge('key subscription'))
-            return null
-        }
-        for (const value of values) {
-            const entry = part.values.get(value)
-            if (entry) {
-                entry.n = n
-            }
-        }
-        part.subN = n
-        part.subAdded = values
-        unanswered.set(wireId, { keyPart: part })
-        callHandler(() => owner.handlers.onSent(values, n))
-        return text
-    }
-
-    // Makes the `keys` frames that add values: each group of one `since` in chunks of KEY_ADD_CHUNK. The removes
-    // are not put in a frame here: each frame takes them when it is written (see `writeKeysFrame`).
-    function makeKeysFrames(part: KeyPart, groups: readonly (readonly [number | undefined, string[]])[]) {
-        for (const [since, values] of groups) {
-            for (let start = 0; start < values.length; start += KEY_ADD_CHUNK) {
-                const frame: KeyFrame = { adds: values.slice(start, start + KEY_ADD_CHUNK), since, n: null, added: [] }
-                for (const value of frame.adds) {
-                    const entry = part.values.get(value)
-                    if (entry) {
-                        entry.place = frame
-                        entry.n = null
-                        entry.live = false
-                        entry.since = undefined
-                    }
-                }
-                queueKeysFrame(part, frame)
-            }
-        }
-    }
-
-    // Queues frames that only remove, so that each remove that waits ('send') has a frame: one for each
-    // KEY_ADD_CHUNK of them, less the frames of that kind that wait already. A frame that finds nothing to send
-    // at its write is void.
-    function queueRemoveFrames(part: KeyPart) {
-        let waiting = 0
-        for (const state of part.removes.values()) {
-            if (state === 'send') {
-                waiting += 1
-            }
-        }
-        const queued = part.frames.filter((frame) => frame.n === null && frame.adds.length === 0).length
-        for (let count = Math.ceil(waiting / KEY_ADD_CHUNK) - queued; count > 0; count -= 1) {
-            queueKeysFrame(part, { adds: [], since: undefined, n: null, added: [] })
-        }
-    }
-
-    function queueKeysFrame(part: KeyPart, frame: KeyFrame) {
-        part.frames.push(frame)
-        const wireId = part.wireId
-        sendPaced({ prepare: () => writeKeysFrame(part, frame, wireId) })
-    }
-
-    // The text of a `keys` frame at its write, or null when the frame is void. It is written only behind the `sub` of
-    // the part's current wire id (the order rule of 2b spec section 17, item 7). It adds the values whose place is
-    // still this frame, and removes: each of those values that the server may still hold (the server applies
-    // `remove` first, so the value is new again and its `keyed` lists it), then the removes that wait, up to
-    // KEY_ADD_CHUNK values in all.
-    function writeKeysFrame(part: KeyPart, frame: KeyFrame, wireId: string | null): string | null {
-        const owner = part.owner
-        const index = part.frames.indexOf(frame)
-        if (wireId === null || part.wireId !== wireId || keyPartByWireId.get(wireId) !== part || index < 0 || part.subN === null) {
-            return null
-        }
-        const added = frame.adds.filter((value) => part.values.get(value)?.place === frame)
-        const remove = added.filter((value) => part.removes.has(value))
-        const removing = new Set(remove)
-        for (const [value, state] of part.removes) {
-            if (remove.length >= KEY_ADD_CHUNK) {
-                break
-            }
-            if (state === 'send' && !removing.has(value)) {
-                remove.push(value)
-            }
-        }
-        if (added.length === 0 && remove.length === 0) {
-            part.frames.splice(index, 1)
-            return null
-        }
-        const n = owner.nextN
-        owner.nextN += 1
-        const message: ClientMessage & { t: 'keys' } = { t: 'keys', sub: wireId, n }
-        if (added.length > 0) {
-            message.add = added
-            if (frame.since !== undefined) {
-                message.since = frame.since
-            }
-        }
-        if (remove.length > 0) {
-            message.remove = remove
-        }
-        const text = JSON.stringify(message)
-        frame.n = n
-        frame.added = added
-        for (const value of remove) {
-            part.removes.set(value, n)
-        }
-        if (tooLarge(text)) {
-            part.frames.splice(index, 1)
-            keyFrameRefused(part, frame, frameTooLarge('keys frame'))
-            return null
-        }
-        for (const value of added) {
-            const entry = part.values.get(value)
-            if (entry) {
-                entry.n = n
-            }
-        }
-        unanswered.set(`${wireId}#${n}`, { keyFrame: frame, part })
-        if (added.length > 0) {
-            callHandler(() => owner.handlers.onSent(added, n))
-        }
-        if ([...part.removes.values()].includes('send')) {
-            scheduleKeyFlush(owner, part)
-        }
-        return text
-    }
-
-    // The values of an answer whose frame `n` added them last are live (as `KeyLedger.answered` decides).
-    function markLive(part: KeyPart, values: readonly string[], n: number) {
-        for (const value of values) {
-            const entry = part.values.get(value)
-            if (entry && entry.n === n) {
-                entry.live = true
-            }
-        }
-    }
-
-    // The answer of the frame `n` came in its turn: the server read the frames up to it (it reads the frames of a
-    // connection in order), so they leave `frames` and `unanswered`. Gives the frame, or undefined.
-    function settleKeyFrames(part: KeyPart, wireId: string, n: number): KeyFrame | undefined {
-        const index = part.frames.findIndex((frame) => frame.n === n)
-        const frame = part.frames[index]
-        if (frame === undefined) {
-            return undefined
-        }
-        for (const read of part.frames.slice(0, index + 1)) {
-            unanswered.delete(`${wireId}#${read.n}`)
-        }
-        part.frames = part.frames.slice(index + 1)
-        return frame
-    }
-
-    function keyRows(values: string[], answer: { rows: Row[]; deletes?: string[]; full: boolean; seq: number; expanded?: ExpandedNode[] }, n: number): KeyRows {
-        const rows: KeyRows = { values, rows: answer.rows, full: answer.full, seq: answer.seq, n }
-        if (answer.deletes !== undefined) {
-            rows.deletes = answer.deletes
-        }
-        if (answer.expanded !== undefined) {
-            rows.expanded = answer.expanded
-        }
-        return rows
-    }
-
-    // The answer to a part's `sub`: a `snapshot` (full) or a `delta`.
-    function answerKeyPart(part: KeyPart, wireId: string, answer: { rows: Row[]; deletes?: string[]; full: boolean; seq: number; expanded?: ExpandedNode[] }) {
-        part.answered = true
-        part.owner.established = true
-        unanswered.delete(wireId)
-        const n = part.subN ?? 0
-        const values = part.subAdded
-        const ok = callHandler(() => part.owner.handlers.onRows(keyRows(values, answer, n)))
-        part.appliedSeq = ok ? answer.seq : null
-        if (ok) {
-            markLive(part, values, n)
-        }
-        snapshotNoLongerAwaited(wireId)
-    }
-
-    // A `keyed` for the frame `n`: the server applied the frames up to it, so each remove that one of them carried
-    // is done (a frame of them that the server refused was answered before, and its removes changed state then).
-    function applyKeyed(part: KeyPart, message: ServerMessage & { t: 'keyed' }) {
-        settleKeyFrames(part, message.sub, message.n)
-        for (const [value, state] of part.removes) {
-            if (typeof state === 'number' && state <= message.n) {
-                part.removes.delete(value)
-            }
-        }
-        if (callHandler(() => part.owner.handlers.onRows(keyRows(message.values, message, message.n)))) {
-            markLive(part, message.values, message.n)
-        } else {
-            part.appliedSeq = null
-        }
-    }
-
-    // An `error` with the wire id of a key part. With `n` it answers that `keys` frame, and the subscription stays.
-    // With no `n` it is about the `sub`: `rate_limited` sends the `sub` again after a wait, any other code ends the
-    // key subscription.
-    function keyPartError(part: KeyPart, wireId: string, n: number | undefined, error: FerrobaseError) {
-        if (n === undefined) {
-            if (error.code !== 'rate_limited') {
-                // The server has ended this server subscription: it needs no `unsub`; the other parts get one.
-                part.subN = null
-                endKeyed(part.owner, error)
-                return
-            }
-            // The server did not take the `sub`, so it holds no value of this wire id, and it answers each `keys`
-            // behind it with an error: they are void.
-            forgetKeyFrames(part)
-            keyPartByWireId.delete(wireId)
-            unanswered.delete(wireId)
-            part.wireId = null
-            part.removes.clear()
-            part.waiting = true
-            // The old id stays awaited until the `sub` goes again, as for a plain subscription (carried writes wait).
-            afterRateRetry(() => {
-                awaitedSnapshots.delete(wireId)
-                if (part.waiting && !part.owner.ended && part.owner.parts.includes(part)) {
-                    startKeyPart(part)
-                } else {
-                    settleCarriedWrites()
-                }
-            })
-            return
-        }
-        let frame: KeyFrame | undefined
-        if (error.code === 'rate_limited') {
-            // The server refuses a frame over the rate when it reads it, also while an earlier frame waits for its
-            // query: only this frame is answered.
-            const index = part.frames.findIndex((candidate) => candidate.n === n)
-            frame = part.frames[index]
-            if (frame !== undefined) {
-                part.frames.splice(index, 1)
-                unanswered.delete(`${wireId}#${n}`)
-            }
-        } else {
-            frame = settleKeyFrames(part, wireId, n)
-        }
-        if (frame !== undefined) {
-            keyFrameRefused(part, frame, error)
-        }
-    }
-
-    // The server refused the written `keys` frame `frame` (or the client did, for a frame too large to send). After
-    // `too_many_rows` and `storage` its removes are done (2b spec section 9.4); after any other code nothing
-    // changed: a removed value goes in the next frame again ('wait' until the retry, for `rate_limited`); a frame
-    // that only removed is not sent again ('kept': a later add of such a value still removes it first).
-    // `rate_limited` and `storage` send its values again after a wait; any other code refuses them for good.
-    function keyFrameRefused(part: KeyPart, frame: KeyFrame, error: FerrobaseError) {
-        const applied = REMOVE_APPLIED_CODES.has(error.code)
-        const retry = KEYS_RETRY_CODES.has(error.code)
-        const waiting: string[] = []
-        for (const [value, state] of part.removes) {
-            if (state !== frame.n) {
-                continue
-            }
-            if (applied) {
-                part.removes.delete(value)
-            } else if (retry) {
-                part.removes.set(value, 'wait')
-                waiting.push(value)
-            } else {
-                part.removes.set(value, frame.added.length > 0 ? 'send' : 'kept')
-            }
-        }
-        if (retry) {
-            const wireId = part.wireId
-            afterRateRetry(() => retryKeysFrame(part, frame, wireId, waiting))
-            return
-        }
-        keysFailed(part, frame, error)
-    }
-
-    // Sends again the values of a refused frame that the part still has from it, and its removes that still wait.
-    function retryKeysFrame(part: KeyPart, frame: KeyFrame, wireId: string | null, waiting: readonly string[]) {
-        if (wireId === null || part.wireId !== wireId || part.owner.ended) {
-            return
-        }
-        for (const value of waiting) {
-            if (part.removes.get(value) === 'wait') {
-                part.removes.set(value, 'send')
-            }
-        }
-        const adds = frame.added.filter((value) => part.values.get(value)?.place === frame)
-        if (adds.length > 0) {
-            const again: KeyFrame = { adds, since: frame.since, n: null, added: [] }
-            for (const value of adds) {
-                const entry = part.values.get(value)
-                if (entry) {
-                    entry.place = again
-                    entry.n = null
-                }
-            }
-            queueKeysFrame(part, again)
-        }
-        scheduleKeyFlush(part.owner, part)
-    }
-
-    // The values of a frame that the server refused for good leave the part, and the caller learns of them. A
-    // frame that only removed is reported.
-    function keysFailed(part: KeyPart, frame: KeyFrame, error: FerrobaseError) {
-        const owner = part.owner
-        scheduleKeyFlush(owner, part)
-        if (frame.added.length === 0) {
-            report(error)
-            return
-        }
-        const values = frame.added.filter((value) => part.values.get(value)?.place === frame)
-        for (const value of values) {
-            takeValue(part, value)
-        }
-        callHandler(() => owner.handlers.onKeysError(error, values))
-    }
-
-    // The part leaves its key set: its server subscription ends (`unsub`, when its `sub` was written).
-    function dropKeyPart(part: KeyPart) {
-        const owner = part.owner
-        const at = owner.parts.indexOf(part)
-        if (at >= 0) {
-            owner.parts.splice(at, 1)
-        }
-        for (const value of part.values.keys()) {
-            if (owner.partOf.get(value) === part) {
-                owner.partOf.delete(value)
-            }
-        }
-        forgetKeyFrames(part)
-        part.removes.clear()
-        const wireId = part.wireId
-        part.wireId = null
-        part.waiting = false
-        if (wireId !== null) {
-            keyPartByWireId.delete(wireId)
-            unanswered.delete(wireId)
-            snapshotNoLongerAwaited(wireId)
-            if (part.subN !== null) {
-                send({ t: 'unsub', id: wireId })
-            }
-        }
-    }
-
-    // The key subscription ends for good: its other server subscriptions end, `onError` gets the error, and an
-    // error that ends an established key subscription is reported too.
-    function endKeyed(owner: KeyedSubscription, error: FerrobaseError) {
-        if (owner.ended) {
-            return
-        }
-        stopKeyed(owner)
-        callHandler(() => owner.handlers.onError(error))
-        if (owner.established) {
-            report(error)
-        }
-    }
-
-    function stopKeyed(owner: KeyedSubscription) {
-        owner.ended = true
-        owner.adds.clear()
-        owner.touched.clear()
-        keyed.delete(owner)
-        for (const part of [...owner.parts]) {
-            dropKeyPart(part)
-        }
-    }
-
-    // At a `ready`: the caller resets its ledger and gives every value that it needs (`onReset`). On a resumed socket
-    // each value that was live stays in its part, whose `sub` carries it with the part's `since`; every other value
-    // goes into a part with room. Not resumed: new parts, and every value takes a snapshot. An `onReset` that throws
-    // ends the key subscription: the connection cannot know which values the caller's ledger expects.
-    function resendKeyed(owner: KeyedSubscription) {
-        if (owner.ended) {
-            return
-        }
-        owner.adds.clear()
-        owner.touched.clear()
-        const wasLive = new Map<string, KeyPart>()
-        if (resumed) {
-            for (const part of owner.parts) {
-                if (part.appliedSeq === null) {
-                    continue
-                }
-                for (const [value, entry] of part.values) {
-                    if (entry.live) {
-                        wasLive.set(value, part)
-                    }
-                }
-            }
-        }
-        let wanted: string[]
-        try {
-            wanted = owner.handlers.onReset(resumed)
-        } catch (cause) {
-            const detail = cause instanceof Error ? cause.message : String(cause)
-            const error = new FerrobaseError('handler_failed', `A handler of a key subscription threw: ${detail}`)
-            report(error)
-            stopKeyed(owner)
-            callHandler(() => owner.handlers.onError(error))
-            return
-        }
-        const old = owner.parts
-        owner.parts = []
-        owner.partOf.clear()
-        for (const part of old) {
-            part.values = new Map()
-            part.bytes = 0
-            part.frames = []
-            part.removes.clear()
-            part.wireId = null
-            part.waiting = false
-            if (!resumed) {
-                part.appliedSeq = null
-            }
-        }
-        const unique = [...new Set(wanted)]
-        for (const value of unique) {
-            const part = wasLive.get(value)
-            if (part === undefined) {
-                continue
-            }
-            if (!owner.parts.includes(part)) {
-                owner.parts.push(part)
-            }
-            placeValue(owner, value, undefined, true, part)
-        }
-        for (const value of unique) {
-            if (!owner.partOf.has(value)) {
-                placeValue(owner, value, undefined)
-            }
-        }
-        for (const part of [...owner.parts]) {
-            startKeyPart(part)
-        }
-    }
-
-    // Makes the frames of the changes of one tick: each added value goes into a part, and each part whose values
-    // or removes changed gets its frames. A part with no value left ends.
-    function flushKeyChanges(owner: KeyedSubscription) {
-        const adds = [...owner.adds]
-        owner.adds.clear()
-        const touched = owner.touched
-        owner.touched = new Set()
-        if (owner.ended) {
-            return
-        }
-        const byPart = new Map<KeyPart, [string, number | undefined][]>()
-        for (const [value, since] of adds) {
-            if (owner.partOf.has(value)) {
-                continue
-            }
-            const valid = validSince(since)
-            const part = placeValue(owner, value, valid)
-            touched.add(part)
-            byPart.set(part, [...(byPart.get(part) ?? []), [value, valid]])
-        }
-        for (const part of touched) {
-            if (!owner.parts.includes(part)) {
-                continue
-            }
-            if (part.values.size === 0) {
-                dropKeyPart(part)
-                continue
-            }
-            if (!isReady || part.waiting) {
-                continue
-            }
-            const subStillCarries = part.subN !== null || [...part.values.values()].some((entry) => entry.place === 'sub')
-            if (part.wireId === null || !subStillCarries) {
-                startKeyPart(part)
-                continue
-            }
-            makeKeysFrames(part, groupBySince(byPart.get(part) ?? []))
-            queueRemoveFrames(part)
-        }
-    }
 
     function open() {
         state = 'connecting'
@@ -1843,15 +1009,7 @@ export function connect(options: ConnectOptions): Connection {
             sub.answered = false
         }
         // A key part keeps its values, which of them were live, and its `appliedSeq`, for the next `ready`.
-        keyPartByWireId.clear()
-        for (const owner of keyed) {
-            for (const part of owner.parts) {
-                part.wireId = null
-                part.answered = false
-                part.frames = []
-                part.removes.clear()
-            }
-        }
+        keys.close()
         awaitedSnapshots.clear()
         // An aggregate keeps its groups for the next socket: its `agg` goes out again at the next `ready`.
         aggByWireId.clear()
@@ -1923,11 +1081,7 @@ export function connect(options: ConnectOptions): Connection {
                         }
                         sendSub(sub)
                     }
-                    for (const owner of [...keyed]) {
-                        if ((owner.query.expand !== undefined && owner.query.expand.length > 0) === expanding) {
-                            resendKeyed(owner)
-                        }
-                    }
+                    keys.ready(expanding)
                 }
                 // An aggregate has no number to resume from, resumed or not: it is asked for again, and the
                 // answer replaces its groups.
@@ -1944,9 +1098,7 @@ export function connect(options: ConnectOptions): Connection {
                 settleCarriedWrites()
                 break
             case 'snapshot': {
-                const part = keyPartByWireId.get(message.sub)
-                if (part) {
-                    answerKeyPart(part, message.sub, { rows: message.rows, full: true, seq: message.seq, expanded: message.expanded })
+                if (keys.answerSub(message.sub, { rows: message.rows, full: true, seq: message.seq, expanded: message.expanded })) {
                     break
                 }
                 const sub = subByWireId.get(message.sub)
@@ -1969,9 +1121,7 @@ export function connect(options: ConnectOptions): Connection {
                 break
             }
             case 'delta': {
-                const part = keyPartByWireId.get(message.sub)
-                if (part) {
-                    answerKeyPart(part, message.sub, { rows: message.rows, deletes: message.deletes, full: false, seq: message.seq, expanded: message.expanded })
+                if (keys.answerSub(message.sub, { rows: message.rows, deletes: message.deletes, full: false, seq: message.seq, expanded: message.expanded })) {
                     break
                 }
                 const sub = subByWireId.get(message.sub)
@@ -1988,15 +1138,11 @@ export function connect(options: ConnectOptions): Connection {
                 }
                 break
             }
-            case 'keyed': {
-                const part = keyPartByWireId.get(message.sub)
-                if (part) {
-                    applyKeyed(part, message)
-                }
+            case 'keyed':
+                keys.keyed(message)
                 break
-            }
             case 'change': {
-                const part = keyPartByWireId.get(message.sub)
+                const part = keys.part(message.sub)
                 const target = part ?? subByWireId.get(message.sub)
                 if (!target) {
                     break
@@ -2019,7 +1165,7 @@ export function connect(options: ConnectOptions): Connection {
             case 'commit':
                 settledSeq = Math.max(settledSeq, message.seq)
                 // Every change of this commit came before this frame (see `Subscription.appliedSeq`).
-                for (const sub of [...subs.values(), ...[...keyed].flatMap((owner) => owner.parts)]) {
+                for (const sub of [...subs.values(), ...keys.parts()]) {
                     if (sub.answered && sub.appliedSeq !== null) {
                         sub.appliedSeq = Math.max(sub.appliedSeq, message.seq)
                     }
@@ -2139,17 +1285,7 @@ export function connect(options: ConnectOptions): Connection {
                 callHandler(() => onError(error))
             }
         }
-        const failedKeyed = [...keyed]
-        keyed.clear()
-        keyPartByWireId.clear()
-        for (const owner of failedKeyed) {
-            owner.ended = true
-            for (const part of owner.parts) {
-                part.wireId = null
-            }
-            const onError = owner.handlers.onError
-            callHandler(() => onError(error))
-        }
+        keys.fail(error)
         const failedAggs = [...aggs.values()]
         aggs.clear()
         aggByWireId.clear()
@@ -2195,13 +1331,7 @@ export function connect(options: ConnectOptions): Connection {
             endAggregate(agg, error)
             return
         }
-        const part = message.id === undefined ? undefined : keyPartByWireId.get(message.id)
-        if (part && message.id !== undefined) {
-            keyPartError(part, message.id, message.n, error)
-            return
-        }
-        // An answer to a frame of a key subscription that the client no longer holds is nothing.
-        if (message.id?.startsWith(KEY_ID_PREFIX)) {
+        if (message.id !== undefined && keys.error(message.id, message.n, error)) {
             return
         }
         const sub = message.id === undefined ? undefined : subByWireId.get(message.id)
@@ -2296,43 +1426,7 @@ export function connect(options: ConnectOptions): Connection {
                 callHandler(() => handlers.onError(failure))
                 return { change: () => {}, end: () => {} }
             }
-            const owner: KeyedSubscription = {
-                collection,
-                query,
-                handlers,
-                parts: [],
-                partOf: new Map(),
-                nextN: 1,
-                adds: new Map(),
-                touched: new Set(),
-                flushQueued: false,
-                established: false,
-                ended: false,
-            }
-            keyed.add(owner)
-            return {
-                change(change, since) {
-                    if (owner.ended) {
-                        return
-                    }
-                    // A remove applies at once; an add waits for the end of the tick. A value that is removed and added
-                    // again is never cancelled out: its remove and its add go in one frame.
-                    for (const value of change.remove) {
-                        if (!owner.adds.delete(value)) {
-                            removeKeyValue(owner, value)
-                        }
-                    }
-                    for (const value of change.add) {
-                        owner.adds.set(value, since?.(value))
-                    }
-                    scheduleKeyFlush(owner)
-                },
-                end() {
-                    if (!owner.ended) {
-                        stopKeyed(owner)
-                    }
-                },
-            }
+            return keys.subscribe(collection, query, handlers)
         },
 
         aggregate(collection, query, handlers) {
