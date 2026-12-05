@@ -291,13 +291,15 @@ It differs from `{"f": {"_in": [...]}}` in three ways:
   - with `since: N` and the conditions hold: `full: false`, and `rows` and `deletes` are the delta after N for the new values (2a's two statements, with the set of new values as the filter).
 - The new values join the set with the `seq` of their `keyed`: a commit at or below it gives nothing for them; every later commit does. The server keeps the ids of the rows of a `keyed` until the connection has handled the commit of its `seq` (S). For a commit at or below S that the connection handles after the `keyed`, a row in that list gets no frame, and every other row is judged as if the new values were outside the set: the `keyed` is the truth at S.
 - A `keys` takes the connection's one pending query slot and one of the `SUB_QUERY_PERMITS`, exactly as a `sub` (2a section 10): the connection keeps reading while it waits. It takes one token of the message bucket. The client paces it as a `sub`.
-- `keys` for an unknown subscription or for one with `where` is `invalid_message`. So is a `keys` whose `n` is not larger than the `n` of the last `keys` of the subscription. An `add` that would pass a limit of 9.2 is `invalid_keys`; the set does not change.
+- `keys` for an unknown subscription or for one with `where` is `invalid_message`. So is a `keys` whose `n` is not larger than the `n` of the last `keys` of the subscription. An `add` that would pass a limit of 9.2 or of 9.5 is `invalid_keys`; the set does not change.
+- Each list of a `keys` frame (`add`, `remove`) has at most `MAX_KEY_VALUES` (10 000) entries; a value given twice counts twice here. A longer list is `invalid_keys`, with the frame's `n`, and nothing changes. The server checks the lengths before it reads the lists, so the work of one frame is bounded by the limits, not by the frame size (1 MiB holds about 36 000 ULIDs). The work of a valid frame is linear in its lists: each value is one hash lookup.
 - The server checks the whole frame first. When the check fails (`invalid_message`, `invalid_keys`), nothing changes. When the frame is valid, its `remove` applies at once and frees the rows of the removed values. The row limit of the connection is then checked with the count after the remove. A refusal after that point (`too_many_rows`, `storage`) keeps the remove, and no new value joins.
 - An error for a `keys` carries the subscription's id and the frame's `n` (section 8). The subscription stays live with its set. (This differs from a refused `sub`: the other values must not lose their feed.)
 
 ### 9.5 State and cost
 
 - State for one key subscription: its set of values (at most 1 MiB), with two numbers for each value: the sequence number after which it is live, and the count of the rows of the answer that added it (a `remove` frees that count from the connection's rows). For a short time it also keeps the ids of the rows of each `keyed`: from the `keyed` until the connection has handled the commit of its `seq`. A subscription of a dependent collection also keeps what its tracking keeps for any subscription: the id and the fingerprint of each row that the client holds, and for a key subscription the key value of each such row.
+- The key values of all key subscriptions of one connection are at most `MAX_CONNECTION_KEY_VALUES` (100 000), also when the values have no rows. A `sub` with `keys` or a `keys` `add` that would pass it is `invalid_keys` (the same code as the limits of one set; the message names the connection limit). The count is of the sets after the frame's `remove`; a `remove`, an `unsub` and a subscription that ends free their values at once. So the key sets of one connection hold at most about 8 MB (about 80 bytes for each value).
 - A commit costs, for each changed row of the collection and each key subscription on it, one hash lookup and, for a pure read rule, the in-memory rule check of part 1b. A dependent collection costs what it costs today.
 
 ## 10. Expand as a prefetch
@@ -463,6 +465,7 @@ It is closed, not merged. Part B's branch starts from its last commit (`d8d61fa`
 |---|---|---|
 | `MAX_KEY_VALUES` | 10 000 | server, for one key subscription |
 | `MAX_KEY_SET_BYTES` | 1 MiB | server, for one key subscription |
+| `MAX_CONNECTION_KEY_VALUES` | 100 000 | server, all key subscriptions of one connection |
 | `KEY_ADD_CHUNK` | 500 | client |
 | `MAX_PREFETCH_ROWS` | 100 | server, rows with `expanded` for one subscription and one commit |
 | `MAX_BACK_RELATION_ROWS` | 1000 | server, the prefetch only |
@@ -470,7 +473,9 @@ It is closed, not merged. Part B's branch starts from its last commit (`d8d61fa`
 
 | Error | When |
 |---|---|
-| `invalid_keys` | section 9.2 and 9.4 |
+| `invalid_keys` | sections 9.2, 9.4 (also a list of a `keys` frame longer than `MAX_KEY_VALUES`) and 9.5 |
+
+`ready.limits` also carries `keyValues` (`MAX_KEY_VALUES`), `keySetBytes` (`MAX_KEY_SET_BYTES`) and `connectionKeyValues` (`MAX_CONNECTION_KEY_VALUES`), with the values of the server.
 | `invalid_expand` | as today |
 | `too_many_rows` | an answer of a key subscription above `MAX_SNAPSHOT_ROWS` |
 
@@ -478,7 +483,7 @@ It is closed, not merged. Part B's branch starts from its last commit (`d8d61fa`
 
 From the earlier parts, unchanged:
 
-- A query that waits for a permit never stops its connection from reading.
+- A query that waits for a permit never stops its connection from reading. This includes the feed query of a dependent subscription: a commit that waits for a permit of the change feed makes the connection busy, as a pending query does (its later commits and the client's frames wait behind it, and a `ping` gets its `pong`); its queries then run one after the other on that permit.
 - Memory for each connection is bounded in bytes.
 - Every read goes through the rules of the session's user.
 - No test asserts an upper bound on elapsed time, or a count of events that depends on timing.
@@ -595,7 +600,10 @@ Each answer names the test that pins it. The client tests are in `client/tests/k
 - A re-created id continues its `_version` from the tombstone (section 11.4). The trim removes a tombstone after its retention (7 days); after that, a re-created id starts at `_version` 1 again. A connected client got the delete when it was committed, and a `since` below the horizon gets a snapshot, not a delta. But a client store that kept the old row in memory through a disconnection longer than the retention keeps it against the snapshot's lower `_version`, by the version rule.
 - The tombstone table has a new column (the `_version` of the deleted row), and there is no upgrade path: an existing data directory must be made again. The server refuses an old data directory at start, with an error that names the table, the column and the cure.
 - The delta of a key subscription (a `since`) has the cost of each filtered delta of 2a: it reads every row of the collection that changed after `since`. A changed row whose field value is not in the set comes back as a delete id, and it counts toward `MAX_DELTA_ENTRIES` (10 000). When the entries pass that limit, the delta is refused and the server sends a full answer (`full: true` for a `keyed`, a `snapshot` for a `sub`).
-- The connection does not read its socket while the prefetch read of a commit runs (as for the feed query of a dependent subscription). The read never waits for a permit, and its byte budget bounds it.
+- The connection does not read its socket while the prefetch read of a commit runs, or while the feed query of a dependent subscription runs (it reads while the query waits for a permit). The prefetch never waits for a permit, and its byte budget bounds it.
+- The key sets of one connection hold at most `MAX_CONNECTION_KEY_VALUES` (100 000) values, about 8 MB; with 32 connections for one user, about 250 MB for one user, at zero rows.
+- The frames of the client that wait while the connection is busy (`queued_frames`) hold at most `rate_burst` × `max_frame_bytes`: 200 × 1 MiB = 200 MiB for one connection. A `keys` frame of 1 MiB is a normal frame now, so a client can reach this bound. It is older than Part B.
+- The trim forgets the `_version` of a re-created id (above): a `_meta` watermark of the highest trimmed version would close this, and is not built.
 - An expanded answer can pass its byte limit by 1 byte (the comma after a row is counted after the check).
 - The client tests run once with the React Native polyfills, but that run does not cover `WebSocket`, `crypto.getRandomValues` and `TextEncoder`: Node gives them.
 - `too_many_rows` is about the rows of ONE answer (`MAX_SNAPSHOT_ROWS`, 10 000), not about one value: a chunk of 500 parents with more than 20 children each passes it. The client splits: a `keys` frame refused with `too_many_rows` goes again in two halves, down to one value; a key `sub` refused with `too_many_rows` goes again with one value, and from then on each `sub` of that key subscription carries one value and the rest go in `keys` frames (also a resumed `sub` with `since`, whose live values then go in `keys` frames with the same `since`). Only ONE value whose readable rows pass the limit alone is refused: its load rejects with `too_many_rows`, and the page shows the error of the related collection. The other values of the set stay live. (The row limit of the connection, 100 000, also gives `too_many_rows`; the split then ends in single values that are refused.)
