@@ -156,4 +156,24 @@ describe('the frame gate', () => {
         expect(gate.delivered.filter((held) => held.frame.t === 'ready').map((held) => held.socket)).toEqual([0, 1])
         expect(gate.held().map((held) => held.socket)).toEqual([1])
     })
+
+    it('holds a close of the server in the same queue as the frames: it reaches the client after the frames before it', async () => {
+        const gate = new FrameGate()
+        const ws = gate.factory(server.wsUrl)
+        const seen: string[] = []
+        ws.addEventListener('message', (event) => seen.push(`message ${String(JSON.parse(String(event.data)).t)}`))
+        ws.addEventListener('close', (event) => seen.push(`close ${event.code}`))
+        ws.addEventListener('open', () => ws.send(JSON.stringify({ t: 'hello', protocol: 999, userId: testId('alice') })))
+        // The server refuses the protocol with an error, then closes with 4001.
+        await gate.next((frame) => frame.t === 'close')
+        expect(gate.held().map((held) => [held.frame.t, held.frame.code])).toEqual([
+            ['error', 'unsupported_protocol'],
+            ['close', 4001],
+        ])
+        expect(seen).toEqual([])
+        gate.releaseNext()
+        expect(seen).toEqual(['message error'])
+        gate.releaseNext()
+        expect(seen).toEqual(['message error', 'close 4001'])
+    })
 })

@@ -1,10 +1,14 @@
 // A test tool in front of the real server (2b spec section 21, lesson 13): every frame of the server waits in the
-// gate until the test releases it, so that each order of frames is a deterministic test. The frames of the client
-// go to the server at once. It works through `connect({ webSocketFactory })`; it uses no timer.
+// gate until the test releases it, so that each order of frames is a deterministic test. The close of a socket waits
+// in the same queue, behind the frames of that socket. The frames of the client go to the server at once. It works
+// through `connect({ webSocketFactory })`; it uses no timer.
 
 type Listener = EventListenerOrEventListenerObject
 
-/** A server frame as the gate holds it: the index of its socket (0 for the first socket of the gate) and the frame. */
+/**
+ * A server frame as the gate holds it: the index of its socket (0 for the first socket of the gate) and the frame.
+ * The close of a socket is held as the frame `{ t: 'close', code, reason }` (the server sends no frame of that type).
+ */
 export interface HeldFrame {
     socket: number
     frame: Record<string, unknown>
@@ -56,7 +60,7 @@ export class FrameGate {
     transform: ((frame: Record<string, unknown>) => Record<string, unknown> | null) | null = null
     /** The frames that reached the client, in order, after `transform`. */
     readonly delivered: HeldFrame[] = []
-    private readonly queue: { held: HeldFrame; socket: GatedSocket }[] = []
+    private readonly queue: { held: HeldFrame; socket: GatedSocket; close?: CloseEvent }[] = []
     private readonly sockets: GatedSocket[] = []
     private readonly waiters: Waiter[] = []
     private readonly options: FrameGateOptions
@@ -91,7 +95,7 @@ export class FrameGate {
         if (entry === undefined) {
             throw new Error('the gate holds no frame')
         }
-        this.deliver(entry.socket, entry.held)
+        this.deliver(entry.socket, entry.held, entry.close)
         return entry.held
     }
 
@@ -132,20 +136,49 @@ export class FrameGate {
         })
     }
 
-    /** Closes the current socket from the client side, as a lost network does: the connection reconnects. */
+    /**
+     * Closes the current socket from the client side, as a lost network does: the frames of that socket that wait
+     * are lost, and the connection reconnects.
+     */
     drop(): void {
-        this.sockets.at(-1)?.close()
+        const socket = this.sockets.at(-1)
+        if (socket === undefined) {
+            return
+        }
+        for (let index = this.queue.length - 1; index >= 0; index -= 1) {
+            if (this.queue[index]?.socket === socket) {
+                this.queue.splice(index, 1)
+            }
+        }
+        socket.close()
     }
 
     /** Called by a socket for each frame of the server. */
     arrive(socket: GatedSocket, data: unknown): void {
         const held: HeldFrame = { socket: socket.index, frame: parse(data) }
-        const waiting = this.queue.some((entry) => entry.socket === socket)
-        if (!waiting && this.options.pass?.(held.frame, held.socket)) {
+        if (!this.waits(socket) && this.options.pass?.(held.frame, held.socket)) {
             this.deliver(socket, held)
             return
         }
-        this.queue.push({ held, socket })
+        this.hold({ held, socket })
+    }
+
+    /** Called by a socket for its close: it reaches the client after the frames of the socket that wait. */
+    arriveClose(socket: GatedSocket, event: CloseEvent): void {
+        const held: HeldFrame = { socket: socket.index, frame: { t: 'close', code: event.code, reason: event.reason } }
+        if (!this.waits(socket)) {
+            this.deliver(socket, held, event)
+            return
+        }
+        this.hold({ held, socket, close: event })
+    }
+
+    private waits(socket: GatedSocket): boolean {
+        return this.queue.some((entry) => entry.socket === socket)
+    }
+
+    private hold(entry: { held: HeldFrame; socket: GatedSocket; close?: CloseEvent }) {
+        this.queue.push(entry)
         for (const waiter of [...this.waiters]) {
             const found = waiter.check()
             if (found) {
@@ -155,7 +188,12 @@ export class FrameGate {
         }
     }
 
-    private deliver(socket: GatedSocket, held: HeldFrame) {
+    private deliver(socket: GatedSocket, held: HeldFrame, close?: CloseEvent) {
+        if (close !== undefined) {
+            this.delivered.push(held)
+            socket.dispatchCloseToClient(close)
+            return
+        }
         const frame = this.transform ? this.transform(structuredClone(held.frame)) : held.frame
         if (frame === null) {
             return
@@ -168,21 +206,23 @@ export class FrameGate {
 class GatedSocket extends WebSocket {
     readonly index: number
     private readonly gate: FrameGate
-    private readonly clientListeners: { listener: Listener; once: boolean }[] = []
+    // The client's listeners of the events that the gate holds.
+    private readonly clientListeners: { type: 'message' | 'close'; listener: Listener; once: boolean }[] = []
 
     constructor(url: string, gate: FrameGate, index: number) {
         super(url)
         this.gate = gate
         this.index = index
         super.addEventListener('message', (event) => this.gate.arrive(this, event.data))
+        super.addEventListener('close', (event) => this.gate.arriveClose(this, event))
     }
 
     override addEventListener(type: string, listener: Listener | null, options?: boolean | AddEventListenerOptions): void {
         if (!listener) {
             return
         }
-        if (type === 'message') {
-            this.clientListeners.push({ listener, once: typeof options === 'object' && options.once === true })
+        if (type === 'message' || type === 'close') {
+            this.clientListeners.push({ type, listener, once: typeof options === 'object' && options.once === true })
             return
         }
         super.addEventListener(type, listener, options)
@@ -190,8 +230,16 @@ class GatedSocket extends WebSocket {
 
     /** Gives one text frame to the client's `message` listeners. */
     dispatchToClient(text: string): void {
-        const event = new MessageEvent('message', { data: text })
-        for (const entry of [...this.clientListeners]) {
+        this.dispatchToListeners('message', new MessageEvent('message', { data: text }))
+    }
+
+    /** Gives the close of the socket to the client's `close` listeners. */
+    dispatchCloseToClient(event: CloseEvent): void {
+        this.dispatchToListeners('close', new CloseEvent('close', { code: event.code, reason: event.reason, wasClean: event.wasClean }))
+    }
+
+    private dispatchToListeners(type: 'message' | 'close', event: Event) {
+        for (const entry of this.clientListeners.filter((candidate) => candidate.type === type)) {
             if (entry.once) {
                 this.clientListeners.splice(this.clientListeners.indexOf(entry), 1)
             }
