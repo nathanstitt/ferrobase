@@ -948,6 +948,8 @@ describe('ordered loads on a fake socket', () => {
         const receipts: Deferred[] = []
         const written: unknown[] = []
         const params = {
+            // The adapter reads the rows that the store kept (`base`): none here.
+            collection: { base: new Map() },
             begin: () => {},
             write: (message: unknown) => written.push(message),
             commit: () => {
@@ -1222,6 +1224,7 @@ describe('ordered loads on a fake socket', () => {
             const log: unknown[] = []
             const errors: { reported: unknown[]; healthy: unknown[] } = { reported: [], healthy: [] }
             const params = {
+                collection: { base: new Map() },
                 begin: () => log.push('begin'),
                 write: (message: { type: string; key?: string; value?: { id: string } }) => log.push(`${message.type} ${message.key ?? message.value?.id}`),
                 commit: () => {
@@ -1345,9 +1348,12 @@ describe('ordered loads on a fake socket', () => {
             const again = a.subsOn(1)[0]
             expect(again?.since).toBe(3)
             second.receive({ t: 'error', code: 'too_many_subscriptions', message: 'a connection holds at most 100 subscriptions', id: again?.id })
+            // The health changes in a microtask after the frame.
+            await Promise.resolve()
             expect(a.errors.reported.map((error) => (error instanceof FerrobaseError ? error.code : error))).toEqual(['too_many_subscriptions'])
             expect(a.log).toEqual([])
             a.unload(plain)
+            await Promise.resolve()
             expect(a.errors.healthy).toEqual(a.errors.reported)
             expect(a.log).toEqual(['begin', `delete ${testId('n1')}`, 'commit'])
         })

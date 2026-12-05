@@ -1323,7 +1323,7 @@ describe('today\'s adapter on a fake socket', () => {
         await second.cleanup()
     })
 
-    it('item 11, today: reload() of an adapter collection: a new sync run sends a new sub; its snapshot fails on the kept row (a duplicate key); the old row stays, also after the query ends', async () => {
+    it('item 11, after Task 9: reload() of an adapter collection: a new sync run sends a new sub; its snapshot writes the kept row as an update with the newest version, no error; the row leaves when the query ends', async () => {
         const s = setup()
         const { query, sub } = await allAuthors(s, [authorRow('a1', 1)])
         const watch = query.subscribeChanges(() => {})
@@ -1344,12 +1344,14 @@ describe('today\'s adapter on a fake socket', () => {
           {
             "steps": [
               "after reload(): sent sub first, unsub first, sub second",
-              "reload resolved; store a1:A1:v1; collection ready; query ready",
-              "reported: handler_failed (a duplicate key)",
-              "after the query ended: store a1:A1:v1; sent 2 unsub",
+              "reload resolved; store a1:Ann v2:v2; collection ready; query ready",
+              "reported: nothing",
+              "after the query ended: store empty; sent 2 unsub",
             ],
             "store": [
               "store insert a1",
+              "store update a1",
+              "store delete a1",
             ],
           }
         `)

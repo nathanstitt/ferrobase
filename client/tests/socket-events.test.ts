@@ -396,6 +396,8 @@ describe('connection events on a fake socket', () => {
         // The resumed sub carries the number of its last snapshot.
         expect(again).toMatchObject({ since: 0 })
         fresh.receive({ t: 'error', code: 'too_many_subscriptions', message: 'a connection holds at most 100 subscriptions', id: again?.id })
+        // The health changes in a microtask after the frame.
+        await Promise.resolve()
         expect(notes.status).toBe('ready')
         const cause = notes.health.failureReason?.cause
         expect(cause instanceof FerrobaseError && cause.code === 'too_many_subscriptions').toBe(true)

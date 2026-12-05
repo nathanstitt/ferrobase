@@ -69,7 +69,8 @@ function strictStore() {
     let next: Map<string, Row> | null = null
     type Message = { type: 'insert' | 'update'; value: Row } | { type: 'delete'; key: string }
     const params = {
-        collection: {},
+        // The adapter reads the rows that the store holds (`base`): a row that it holds is written as an update.
+        collection: { base: rows },
         begin: () => {
             if (next !== null) throw new Error('a transaction is open already')
             next = new Map(rows)
