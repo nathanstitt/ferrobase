@@ -2415,23 +2415,38 @@ fn prefetch_reads(
 /// (`expand::split`). The reads run on one blocking thread under one permit of the feed queries, which they
 /// take only when one is free: with none free, the frames go out without `expanded` (the prefetch never waits
 /// and never queues). A read that fails leaves its frames without `expanded`: the client gets the related
-/// rows through its key subscriptions. The `expanded` of all frames of the commit share one byte budget, the
-/// byte bound of `Limits::expand`, counted after the split: a split gives each row the whole subtree that it
-/// reaches, so rows that share a related row would each carry it.
+/// rows through its key subscriptions. The reads share one byte budget, the byte bound of `Limits::expand`,
+/// in frame order (the rows of their nodes as JSON); a read after the budget is spent does not run. The
+/// `expanded` of all frames of the commit share a second budget of the same size, counted after the split: a
+/// split gives each row the whole subtree that it reaches, so rows that share a related row would each carry it.
 async fn prefetch(hub: &Hub, database: &Arc<Database>, user: &User, reads: Vec<PrefetchRead>, out: &mut [ServerMessage]) {
     let Ok(permit) = hub.feed_permits.clone().try_acquire_owned() else {
         tracing::debug!(reads = reads.len(), "no free feed permit: the change frames go out without expanded");
         return;
     };
-    hub.counters.prefetch_queries.fetch_add(reads.len() as u64, Ordering::Relaxed);
-    let (database, user, limits) = (database.clone(), user.clone(), hub.limits.expand);
+    let (database, user, limits, counters) = (database.clone(), user.clone(), hub.limits.expand, hub.counters.clone());
+    let mut reads = reads;
+    reads.sort_by_key(|read| read.frames.first().copied());
+    // The reads take one byte budget too, in frame order, so that the rows held at once stay bounded: each
+    // read may use what the reads before it left (a node that does not fit is left out whole, spec section
+    // 10.4), and once nothing is left the later reads do not run.
     let done = blocking(move || {
         let _permit = permit;
+        let mut left = limits.bytes;
         reads
             .into_iter()
             .map(|read| {
-                let nodes = database.expand_rows(&user, &read.collection, &read.rows, &read.plan, read.only.as_ref(), limits);
-                (read, nodes)
+                if left == 0 {
+                    return (read, None);
+                }
+                counters.prefetch_queries.fetch_add(1, Ordering::Relaxed);
+                let bounded = ExpandLimits { bytes: left, ..limits };
+                let nodes = database.expand_rows(&user, &read.collection, &read.rows, &read.plan, read.only.as_ref(), bounded);
+                if let Ok(nodes) = &nodes {
+                    let size: usize = nodes.iter().map(|node| json_bytes(&node.rows)).fold(0, usize::saturating_add);
+                    left = left.saturating_sub(size);
+                }
+                (read, Some(nodes))
             })
             .collect::<Vec<_>>()
     })
@@ -2449,12 +2464,16 @@ async fn prefetch(hub: &Hub, database: &Arc<Database>, user: &User, reads: Vec<P
     let mut reads = Vec::with_capacity(done.len());
     for (index, (read, nodes)) in done.into_iter().enumerate() {
         let nodes = match nodes {
-            Ok(nodes) => {
+            Some(Ok(nodes)) => {
                 wanted.extend(read.frames.iter().enumerate().map(|(row, place)| (*place, index, row)));
                 nodes
             }
-            Err(failure) => {
+            Some(Err(failure)) => {
                 tracing::warn!(error = %failure, code = failure.code(), "a prefetch read failed: its change frames go out without expanded");
+                Vec::new()
+            }
+            None => {
+                tracing::debug!(frames = read.frames.len(), "the byte budget of the commit's reads is spent: a read did not run");
                 Vec::new()
             }
         };

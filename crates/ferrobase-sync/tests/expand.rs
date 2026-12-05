@@ -1127,6 +1127,34 @@ async fn the_change_frames_of_one_commit_share_one_byte_budget_on_a_connection()
     assert_eq!((frames[0]["expanded"].is_array(), frames[1].get("expanded")), (true, None), "{frames:?}");
 }
 
+/// The READS of the prefetch of one commit on one connection take the same byte budget too, in frame order:
+/// each read may use what the reads before it left, and once nothing is left the later reads do not run. Here
+/// three subscriptions each need the author of one new note; the budget holds two reads (and one frame's
+/// `expanded`), so the third read never runs.
+#[tokio::test]
+async fn the_reads_of_one_commit_share_the_byte_budget_and_stop_when_it_is_spent() {
+    let probe = serve().await;
+    fill(&probe);
+    let bob_row = probe.rows_of(&alice(), "notes/authors", &json!({"id": {"_eq": test_id("bob")}})).unwrap().into_values().next().unwrap();
+    // The bytes of one read: the rows of its one node as JSON.
+    let read = serde_json::to_string(&json!([bob_row])).unwrap().len();
+    let limits = Limits { expand: ExpandLimits { bytes: 2 * read, ..ExpandLimits::default() }, ..Limits::default() };
+    let server = serve_with(limits).await;
+    fill(&server);
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    for sub_id in ["a", "b", "c"] {
+        assert_eq!(sub(&mut client, sub_id, json!(["author"])).await["t"], "snapshot");
+    }
+    let calls = server.hub.feed_counts().prefetch_queries;
+    let seq = write(&server, &alice(), json!([note("n4", "d", "alice", false, Some("bob"))])).unwrap();
+    let insert =
+        |sub: &str| json!({"t": "change", "sub": sub, "seq": seq, "event": "insert", "row": row_as(&server, &alice(), "notes", "n4")});
+    let mut first = insert("a");
+    first["expanded"] = json!([forward("author", "authors", rows_as(&server, &alice(), "authors", &["bob"]))]);
+    assert_eq!(frames_until_commit(&mut client, seq).await, [first, insert("b"), insert("c"), commit(seq)]);
+    assert_eq!(server.hub.feed_counts().prefetch_queries, calls + 2, "the read of c does not run");
+}
+
 /// A prefetch read that fails (a stored value of a related row does not convert) gives no `expanded`: the
 /// `change` frames of the commit go out without it, and the connection stays open.
 #[tokio::test]

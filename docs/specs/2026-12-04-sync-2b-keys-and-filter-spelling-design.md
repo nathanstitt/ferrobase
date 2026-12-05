@@ -316,6 +316,7 @@ For a `change`:
 - At most `MAX_PREFETCH_ROWS` (100) rows of one subscription get an `expanded` in one commit; the others go out without.
 - An `update` that changes no link, and every `delete`, cost no query.
 - The `expanded` of all `change` frames of one commit on one connection share one budget of `MAX_EXPANDED_BYTES` (the byte bound of the limits), counted on each frame's `expanded` as it goes on the socket: the frames take it in order, and the first frame that does not fit and every later frame of that commit go out with no `expanded`.
+- The reads of one commit on one connection take a budget of the same size, in frame order: each read may use what the reads before it left (a node that does not fit is left out whole, section 10.4), and once nothing is left the later reads do not run.
 
 ### 10.4 The content
 
