@@ -1,0 +1,54 @@
+//! `ferrobase fingerprint`: prints the runtime fingerprint of the app's binary for iOS or Android, for
+//! the bytecode version of the Hermes compiler that this binary embeds (`ferrobase_build::fingerprint`).
+//!
+//! The output contract is that of `ferrobase build-native` (`crate::build_native_command`): stdout holds
+//! only the result, the fingerprint or with `--json` one object `{"fingerprint", "platform",
+//! "bytecodeVersion", "inputs", "packages"}`; a failure is `{"error": {code, message, ...}}` with `--json`
+//! and an `error:` line on stderr. Exit 0: done. Exit 1: failed. Exit 2: a usage error (clap).
+use std::path::PathBuf;
+
+use ferrobase_build::{BYTECODE_VERSION, Fingerprint, Platform};
+
+use crate::build_command::{BuildFailure, render_failure};
+use crate::migrate::Outcome;
+
+/// The arguments of `ferrobase fingerprint`.
+#[derive(Debug, Clone)]
+pub struct FingerprintArgs {
+    /// The app directory.
+    pub app: PathBuf,
+    /// The platform of the binary.
+    pub platform: Platform,
+    /// Print the result as one JSON object.
+    pub json: bool,
+}
+
+/// Computes the fingerprint and gives the text for stdout and stderr and the exit code.
+#[must_use]
+pub fn run(args: &FingerprintArgs) -> Outcome {
+    match ferrobase_build::fingerprint(&args.app, args.platform, BYTECODE_VERSION) {
+        Ok(found) => render(args, &found),
+        Err(error) => render_failure(args.json, &BuildFailure { errors: error.diagnostics() }),
+    }
+}
+
+fn render(args: &FingerprintArgs, found: &Fingerprint) -> Outcome {
+    let stdout = if args.json {
+        let packages: Vec<_> = found
+            .packages
+            .iter()
+            .map(|p| serde_json::json!({"name": p.name, "version": p.version, "nativeFiles": p.native_files}))
+            .collect();
+        let value = serde_json::json!({
+            "fingerprint": found.value,
+            "platform": args.platform.as_str(),
+            "bytecodeVersion": BYTECODE_VERSION,
+            "inputs": found.inputs,
+            "packages": packages,
+        });
+        format!("{value}\n")
+    } else {
+        format!("{}\n", found.value)
+    };
+    Outcome { code: 0, stdout, stderr: String::new() }
+}

@@ -1,11 +1,12 @@
 //! Builds with Rolldown, with no Node: the server-code bundle, each package's schema bundle, the web SPA
-//! and the React Native bundle.
+//! and the React Native bundle; and the runtime fingerprint of an app binary for each platform.
 mod assets;
 mod css;
 mod depfix;
 mod diagnostic;
 mod env;
 mod error;
+mod fingerprint;
 mod native;
 mod output;
 mod public;
@@ -22,6 +23,7 @@ mod web;
 pub use diagnostic::Diagnostic;
 pub use env::{BuildEnv, PUBLIC_PREFIX, process_environment};
 pub use error::BuildError;
+pub use fingerprint::{Fingerprint, NativePackage, fingerprint};
 pub use output::{
     BuildManifest, BuildOptions, Cancel, FORMAT_VERSION, FileEntry, ManifestError, PIPELINE_VERSION, SourceMaps, read_manifest,
 };

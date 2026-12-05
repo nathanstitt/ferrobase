@@ -285,6 +285,25 @@ pub(crate) fn check_not_hidden(app: &Path, canonical: &Path) -> Result<(), Refus
     Ok(())
 }
 
+/// The read rule for a file of the app that the build reads by its own choice (not by an import), as for
+/// app code that imports a file by path: the canonical path must be inside the app, not under
+/// `node_modules`, and not a hidden file or in a hidden directory. Returns the canonical path.
+///
+/// # Errors
+///
+/// A [`Refusal`] when the path does not exist or is elsewhere.
+pub(crate) fn check_app_read(app: &Path, path: &Path) -> Result<PathBuf, Refusal> {
+    let canonical = path.canonicalize().map_err(|_| Refusal { path: display(app, &normalize(path)), reason: "does not exist".into() })?;
+    if !is_app_file(app, &canonical) {
+        return Err(Refusal {
+            path: display(app, &canonical),
+            reason: "is outside the app directory or under node_modules; the build reads only the app's own files here".into(),
+        });
+    }
+    check_not_hidden(app, &canonical)?;
+    Ok(canonical)
+}
+
 /// Checks a read that build code in QuickJS asks for (`crate::uniwind`): the canonical path must be
 /// inside the app directory (not a hidden file or directory, except pnpm's `.pnpm`), or inside the root of a package of the app's `node_modules` (made
 /// canonical, so a linked package's real root counts). Returns the canonical path.

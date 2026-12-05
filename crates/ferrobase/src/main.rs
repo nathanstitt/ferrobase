@@ -1,4 +1,5 @@
-//! The `ferrobase` command: `build` builds an app, `build-native` builds its React Native bundle, `serve`
+//! The `ferrobase` command: `build` builds an app, `build-native` builds its React Native bundle,
+//! `fingerprint` prints the runtime fingerprint of its native binary, `serve`
 //! builds, migrates and serves it; `migrate` writes, checks, lists and reverses migrations; `schema print`
 //! prints a compiled schema.
 //!
@@ -97,6 +98,25 @@ enum Command {
         /// A test setting: run this Hermes compiler, not the embedded one.
         #[arg(long, value_name = "PATH", hide = true, conflicts_with = "plain_js")]
         hermesc: Option<PathBuf>,
+    },
+    /// Print the runtime fingerprint of the app's native binary for iOS or Android.
+    ///
+    /// The fingerprint is a hash of what the binary's native code depends on: the Hermes bytecode version
+    /// of this binary's compiler, React Native and Hermes, each autolinked package with native code for the
+    /// platform, vite.config.ts and the files that package.json lists in `ferrobase.nativeFiles.<platform>`.
+    /// Stdout holds only the result: the fingerprint, or with --json one JSON object `{fingerprint,
+    /// platform, bytecodeVersion, inputs, packages}`. Errors in text go to stderr. Exit 0: done. Exit 1:
+    /// failed; with --json stdout holds `{"error": {code, message, file?}}`. Exit 2: a usage error.
+    Fingerprint {
+        /// The app directory.
+        #[arg(long)]
+        app: PathBuf,
+        /// The platform: ios or android.
+        #[arg(long, value_parser = parse_platform)]
+        platform: ferrobase_build::Platform,
+        /// Print the result, or the error, as one JSON object on stdout.
+        #[arg(long)]
+        json: bool,
     },
     /// Build, migrate and serve the app.
     Serve {
@@ -298,7 +318,7 @@ impl Command {
     fn default_log_filter(&self) -> &'static str {
         match self {
             Command::Build { .. } | Command::BuildNative { .. } | Command::Serve { .. } => "info,rolldown=warn",
-            Command::Migrate { .. } | Command::Schema { .. } | Command::Data { .. } => "warn",
+            Command::Migrate { .. } | Command::Schema { .. } | Command::Data { .. } | Command::Fingerprint { .. } => "warn",
         }
     }
 }
@@ -430,6 +450,9 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
                 hermesc,
             };
             Ok(ferrobase::build_native_command::run(&args).await)
+        }
+        Command::Fingerprint { app, platform, json } => {
+            Ok(ferrobase::fingerprint_command::run(&ferrobase::fingerprint_command::FingerprintArgs { app, platform, json }))
         }
         Command::Serve {
             app,

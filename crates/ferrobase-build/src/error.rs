@@ -304,6 +304,14 @@ pub enum BuildError {
         /// What is wrong.
         reason: String,
     },
+    /// The runtime fingerprint cannot be computed: the app's `package.json` cannot be read or its
+    /// `ferrobase.nativeFiles` has another form, a listed native file does not exist, React Native or One's
+    /// list of native packages cannot be read, or a native file cannot be read.
+    #[error("cannot compute the fingerprint: {reason}")]
+    Fingerprint {
+        /// What is wrong; a file is named relative to the app or from its `node_modules` part.
+        reason: String,
+    },
     /// The `package.json` of a package that one of One's dependency patches applies to only from a
     /// version on cannot be found or read, or has no valid `version`.
     #[error("{file}: cannot read the package version that One's patch needs: {reason}")]
@@ -359,6 +367,7 @@ impl BuildError {
             BuildError::PatchPackage { .. } => "patch_package",
             BuildError::NativeAsset { .. } => "native_asset",
             BuildError::Hermes { .. } => "hermes",
+            BuildError::Fingerprint { .. } => "fingerprint",
         }
     }
 
@@ -418,6 +427,7 @@ impl BuildError {
             | BuildError::UnsupportedVersion { .. }
             | BuildError::Uniwind { .. }
             | BuildError::Hermes { .. }
+            | BuildError::Fingerprint { .. }
             | BuildError::BuildScript { .. }
             | BuildError::OutputNotABuild { .. }
             | BuildError::OutputDir { .. }
@@ -483,6 +493,7 @@ mod tests {
             BuildError::PatchPackage { file: text(), reason: text() },
             BuildError::NativeAsset { file: text(), reason: text() },
             BuildError::Hermes { reason: text() },
+            BuildError::Fingerprint { reason: text() },
         ];
         // Compile-time check that the list is complete: this match names every variant.
         for error in &all {
@@ -522,7 +533,8 @@ mod tests {
                 | BuildError::StalePatch { .. }
                 | BuildError::PatchPackage { .. }
                 | BuildError::NativeAsset { .. }
-                | BuildError::Hermes { .. } => {}
+                | BuildError::Hermes { .. }
+                | BuildError::Fingerprint { .. } => {}
             }
         }
         all

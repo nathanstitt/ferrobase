@@ -179,3 +179,45 @@ fn time_limit_stops_a_compiler_that_never_ends_as_build_does() {
     assert!(started.is_file(), "the limit fired before the compiler started: {value}");
     assert!(!out.exists());
 }
+
+/// `ferrobase fingerprint` with these arguments, an empty environment and an empty `PATH`.
+fn fingerprint(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_ferrobase")).arg("fingerprint").args(args).env_clear().env("PATH", empty_path_dir()).output().unwrap()
+}
+
+#[test]
+fn fingerprint_command_prints_the_value() {
+    let example = repo_root().join("example");
+    let example_text = example.to_str().unwrap();
+    for platform in [ferrobase_build::Platform::Ios, ferrobase_build::Platform::Android] {
+        let expected = ferrobase_build::fingerprint(&example, platform, ferrobase_build::BYTECODE_VERSION)
+            .unwrap_or_else(|e| panic!("{e}; run `pnpm install --frozen-lockfile` in example/"));
+        let output = fingerprint(&["--app", example_text, "--platform", platform.as_str()]);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        assert_eq!(stdout(&output), format!("{}\n", expected.value));
+        assert!(stderr(&output).is_empty(), "{}", stderr(&output));
+
+        let output = fingerprint(&["--app", example_text, "--platform", platform.as_str(), "--json"]);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        let value = json(&output);
+        assert_eq!(value["fingerprint"], expected.value.as_str(), "{value}");
+        assert_eq!(value["platform"], platform.as_str(), "{value}");
+        assert_eq!(value["bytecodeVersion"], ferrobase_build::BYTECODE_VERSION, "{value}");
+        assert_eq!(value["inputs"].as_array().unwrap().len(), expected.inputs.len(), "{value}");
+        let packages = value["packages"].as_array().unwrap();
+        assert_eq!(packages.len(), expected.packages.len(), "{value}");
+        assert!(packages.iter().any(|p| p["name"] == "one" && p["nativeFiles"].as_u64().unwrap() > 0), "{value}");
+        println!("{platform}: {}", expected.value);
+    }
+
+    // A failure: exit 1, the error JSON with the code, and an `error:` line.
+    let work = tempfile::tempdir().unwrap();
+    let missing = work.path().join("no-such-app");
+    let output = fingerprint(&["--app", missing.to_str().unwrap(), "--platform", "ios", "--json"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(json(&output)["error"]["code"], "app_dir_unreadable");
+    assert!(stderr(&output).starts_with("error: "), "{}", stderr(&output));
+    let output = fingerprint(&["--app", example_text, "--platform", "windows"]);
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(stdout(&output).is_empty());
+}
