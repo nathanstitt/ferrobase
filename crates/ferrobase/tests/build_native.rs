@@ -185,19 +185,39 @@ fn fingerprint(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_ferrobase")).arg("fingerprint").args(args).env_clear().env("PATH", empty_path_dir()).output().unwrap()
 }
 
+/// A small stand-in app in `dir`: React Native and one package with native code for both platforms.
+fn fingerprint_app(dir: &Path) {
+    let files = [
+        ("package.json", r#"{"name":"stand-in","dependencies":{"react-native":"0.88.0","native-pkg":"1.0.0"}}"#),
+        ("node_modules/react-native/package.json", r#"{"name":"react-native","version":"0.88.0"}"#),
+        ("node_modules/react-native/React.podspec", "Pod::Spec.new\n"),
+        ("node_modules/react-native/sdks/hermes-engine/version.properties", "HERMES_VERSION_NAME=260318099.0.4\n"),
+        ("node_modules/native-pkg/package.json", r#"{"name":"native-pkg","version":"1.0.0"}"#),
+        ("node_modules/native-pkg/native-pkg.podspec", "Pod::Spec.new\n"),
+        ("node_modules/native-pkg/ios/A.m", "// ios\n"),
+        ("node_modules/native-pkg/android/build.gradle", "// gradle\n"),
+    ];
+    for (name, text) in files {
+        let file = dir.join(name);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    }
+}
+
 #[test]
 fn fingerprint_command_prints_the_value() {
-    let example = repo_root().join("example");
-    let example_text = example.to_str().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let app = work.path().join("app");
+    fingerprint_app(&app);
+    let app_text = app.to_str().unwrap();
     for platform in [ferrobase_build::Platform::Ios, ferrobase_build::Platform::Android] {
-        let expected = ferrobase_build::fingerprint(&example, platform, ferrobase_build::BYTECODE_VERSION)
-            .unwrap_or_else(|e| panic!("{e}; run `pnpm install --frozen-lockfile` in example/"));
-        let output = fingerprint(&["--app", example_text, "--platform", platform.as_str()]);
+        let expected = ferrobase_build::fingerprint(&app, platform, ferrobase_build::BYTECODE_VERSION).unwrap();
+        let output = fingerprint(&["--app", app_text, "--platform", platform.as_str()]);
         assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
         assert_eq!(stdout(&output), format!("{}\n", expected.value));
         assert!(stderr(&output).is_empty(), "{}", stderr(&output));
 
-        let output = fingerprint(&["--app", example_text, "--platform", platform.as_str(), "--json"]);
+        let output = fingerprint(&["--app", app_text, "--platform", platform.as_str(), "--json"]);
         assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
         let value = json(&output);
         assert_eq!(value["fingerprint"], expected.value.as_str(), "{value}");
@@ -206,18 +226,16 @@ fn fingerprint_command_prints_the_value() {
         assert_eq!(value["inputs"].as_array().unwrap().len(), expected.inputs.len(), "{value}");
         let packages = value["packages"].as_array().unwrap();
         assert_eq!(packages.len(), expected.packages.len(), "{value}");
-        assert!(packages.iter().any(|p| p["name"] == "one" && p["nativeFiles"].as_u64().unwrap() > 0), "{value}");
-        println!("{platform}: {}", expected.value);
+        assert!(packages.iter().any(|p| p["name"] == "native-pkg" && p["nativeFiles"].as_u64().unwrap() > 0), "{value}");
     }
 
     // A failure: exit 1, the error JSON with the code, and an `error:` line.
-    let work = tempfile::tempdir().unwrap();
     let missing = work.path().join("no-such-app");
     let output = fingerprint(&["--app", missing.to_str().unwrap(), "--platform", "ios", "--json"]);
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     assert_eq!(json(&output)["error"]["code"], "app_dir_unreadable");
     assert!(stderr(&output).starts_with("error: "), "{}", stderr(&output));
-    let output = fingerprint(&["--app", example_text, "--platform", "windows"]);
+    let output = fingerprint(&["--app", app_text, "--platform", "windows"]);
     assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
     assert!(stdout(&output).is_empty());
 }

@@ -352,3 +352,275 @@ fn example_app_lists_react_native() {
         assert!(!found.inputs.iter().any(|l| l.contains(".pnpm") || l.contains(" /")), "{:?}", found.inputs);
     }
 }
+
+/// Sets the top-level key `key` of the app's `package.json` (`None` removes it).
+fn set_key(app: &Path, key: &str, value: Option<serde_json::Value>) {
+    let file = app.join("package.json");
+    let mut json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    let object = json.as_object_mut().unwrap();
+    match value {
+        Some(value) => object.insert(key.to_string(), value),
+        None => object.remove(key),
+    };
+    std::fs::write(file, serde_json::to_string_pretty(&json).unwrap()).unwrap();
+}
+
+/// The input lines that start with `prefix`.
+fn lines<'a>(found: &'a Fingerprint, prefix: &str) -> Vec<&'a str> {
+    found.inputs.iter().filter(|l| l.starts_with(prefix)).map(String::as_str).collect()
+}
+
+#[test]
+fn op_sqlite_config_of_the_app_is_an_input_for_both_platforms() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    let (ios, android) = both(&app);
+    assert!(lines(&ios, "app-package-config").is_empty(), "{:?}", ios.inputs);
+    set_key(&app, "op-sqlite", Some(serde_json::json!({ "sqlcipher": true, "fts5": false })));
+    let (ios2, android2) = both(&app);
+    assert_ne!(ios.value, ios2.value);
+    assert_ne!(android.value, android2.value);
+    // Canonical JSON: the key order and the whitespace do not matter.
+    let expected = {
+        use sha2::Digest;
+        let digest = sha2::Sha256::digest(br#"{"fts5":false,"sqlcipher":true}"#);
+        format!("app-package-config op-sqlite {}", digest.iter().map(|b| format!("{b:02x}")).collect::<String>())
+    };
+    assert_eq!(lines(&ios2, "app-package-config"), vec![expected.as_str()]);
+    assert_eq!(lines(&android2, "app-package-config"), vec![expected.as_str()]);
+    set_key(&app, "op-sqlite", Some(serde_json::json!({ "fts5": false, "sqlcipher": true })));
+    assert_eq!(both(&app), (ios2.clone(), android2.clone()));
+
+    // c_sources/ is not read without tokenizers.
+    write(&app, "c_sources/my_tokenizer.cpp", "// tokenizer\n");
+    assert_eq!(both(&app), (ios2, android2));
+}
+
+#[test]
+fn op_sqlite_tokenizers_add_the_c_sources_of_the_app() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    set_key(&app, "op-sqlite", Some(serde_json::json!({ "tokenizers": ["my_tokenizer"] })));
+    write(&app, "c_sources/my_tokenizer.cpp", "// tokenizer\n");
+    write(&app, "c_sources/my_tokenizer.h", "// header\n");
+    write(&app, "c_sources/.DS_Store", "finder\n");
+    let (ios, android) = both(&app);
+    for found in [&ios, &android] {
+        let files = lines(found, "app-c-source ");
+        assert_eq!(files.len(), 2, "{:?}", found.inputs);
+        assert!(files[0].starts_with("app-c-source c_sources/my_tokenizer.cpp "), "{files:?}");
+        assert!(files[1].starts_with("app-c-source c_sources/my_tokenizer.h "), "{files:?}");
+    }
+    write(&app, "c_sources/my_tokenizer.cpp", "// tokenizer, changed\n");
+    let (ios2, android2) = both(&app);
+    assert_ne!(ios.value, ios2.value);
+    assert_ne!(android.value, android2.value);
+
+    // A file that links out of the app is refused, as the web build refuses it.
+    write(work.path(), "secret.cpp", "// secret\n");
+    std::os::unix::fs::symlink(work.path().join("secret.cpp"), app.join("c_sources/secret.cpp")).unwrap();
+    let error = fingerprint(&app, Platform::Ios, BYTECODE_VERSION).unwrap_err();
+    assert!(matches!(error, BuildError::FileRefused { .. }), "{error:?}");
+}
+
+#[test]
+fn patch_of_react_native_changes_both_fingerprints() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    let (ios, android) = both(&app);
+    write(&app, "patches/react-native.patch", "--- a/React/Base/RCTBridge.mm\n+++ b/React/Base/RCTBridge.mm\n");
+    set_key(&app, "pnpm", Some(serde_json::json!({ "patchedDependencies": { "react-native@0.88.0": "patches/react-native.patch" } })));
+    let (ios2, android2) = both(&app);
+    assert_ne!(ios.value, ios2.value);
+    assert_ne!(android.value, android2.value);
+    assert_eq!(lines(&android2, "patch ").len(), 1, "{:?}", android2.inputs);
+    assert!(lines(&android2, "patch ")[0].starts_with("patch react-native "), "{:?}", android2.inputs);
+    write(&app, "patches/react-native.patch", "--- a/ReactAndroid/x\n+++ b/ReactAndroid/x\n");
+    let (ios3, android3) = both(&app);
+    assert_ne!(ios2.value, ios3.value);
+    assert_ne!(android2.value, android3.value);
+}
+
+#[test]
+fn patch_of_a_js_only_package_changes_nothing() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    let before = both(&app);
+    write(&app, "patches/js-only.patch", "--- a/index.js\n+++ b/index.js\n");
+    set_key(&app, "pnpm", Some(serde_json::json!({ "patchedDependencies": { "js-only": "patches/js-only.patch" } })));
+    assert_eq!(both(&app), before);
+}
+
+#[test]
+fn patches_of_the_workspace_file_count_and_a_missing_patch_is_an_error() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    let (ios, android) = both(&app);
+    write(&app, "patches/pkg-a@1.0.0.patch", "--- a/android/src/A.kt\n");
+    write(
+        &app,
+        "pnpm-workspace.yaml",
+        "nodeLinker: hoisted\npatchedDependencies:\n  # a comment\n  \"pkg-a@1.0.0\": 'patches/pkg-a@1.0.0.patch'\nallowBuilds:\n  esbuild: false\n",
+    );
+    let (ios2, android2) = both(&app);
+    assert_ne!(ios.value, ios2.value);
+    assert_ne!(android.value, android2.value);
+    assert!(lines(&ios2, "patch pkg-a ").len() == 1, "{:?}", ios2.inputs);
+
+    write(&app, "pnpm-workspace.yaml", "patchedDependencies:\n  pkg-a@1.0.0: patches/missing.patch\n");
+    let error = fingerprint(&app, Platform::Android, BYTECODE_VERSION).unwrap_err();
+    assert_eq!(error.code(), "fingerprint", "{error}");
+    assert!(error.to_string().contains("patches/missing.patch"), "{error}");
+
+    // A form the parser does not know is an error, not an empty list.
+    write(&app, "pnpm-workspace.yaml", "patchedDependencies: { pkg-a: x.patch }\n");
+    assert_eq!(fingerprint(&app, Platform::Ios, BYTECODE_VERSION).unwrap_err().code(), "fingerprint");
+}
+
+#[test]
+fn root_build_files_of_a_package_are_inputs_of_their_platform() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    let pkg = app.join("node_modules/pkg-a");
+    let mut last = both(&app);
+    // (file, changes iOS, changes Android)
+    for (file, ios_changes, android_changes) in [
+        ("helper.rb", true, false),
+        ("settings.gradle", false, true),
+        ("settings.gradle.kts", false, true),
+        ("CMakeLists.txt", true, true),
+        ("flags.cmake", true, true),
+        ("schema.json", true, true),
+        ("tsconfig.json", false, false),
+        ("tsconfig.build.json", false, false),
+        ("README.md", false, false),
+    ] {
+        write(&pkg, file, "x\n");
+        let now = both(&app);
+        assert_eq!(now.0.value != last.0.value, ios_changes, "{file}: iOS");
+        assert_eq!(now.1.value != last.1.value, android_changes, "{file}: Android");
+        last = now;
+    }
+    // package.json is not hashed as a file (its version is an input of its own).
+    let text = std::fs::read_to_string(pkg.join("package.json")).unwrap();
+    std::fs::write(pkg.join("package.json"), text.replace('}', ",\"description\":\"x\"}")).unwrap();
+    assert_eq!(both(&app), last);
+}
+
+#[test]
+fn peer_dependencies_of_the_app_are_candidates() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    package(&app, "peer-native", "1.0.0", &[("peer.podspec", "Pod::Spec.new\n"), ("android/build.gradle", "//\n")]);
+    let before = both(&app);
+    set_key(&app, "peerDependencies", Some(serde_json::json!({ "peer-native": "*" })));
+    let (ios, android) = both(&app);
+    assert_ne!(ios.value, before.0.value);
+    assert_ne!(android.value, before.1.value);
+    assert!(ios.packages.iter().any(|p| p.name == "peer-native"), "{:?}", ios.packages);
+}
+
+#[test]
+fn editor_and_install_files_are_not_inputs() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    let before = both(&app);
+    for name in [
+        "ios/.DS_Store",
+        "ios/A.xcodeproj/xcuserdata/me.xcuserdatad/x.plist",
+        "ios/.build/x",
+        "ios/Pods/x",
+        "android/.idea/x.xml",
+        "android/local.properties",
+    ] {
+        write(&app.join("node_modules/pkg-a"), name, "machine state\n");
+    }
+    assert_eq!(both(&app), before);
+}
+
+#[test]
+fn listed_directory_is_hashed_file_by_file() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    set_key(&app, "ferrobase", Some(serde_json::json!({ "nativeFiles": { "android": ["android-extra"] } })));
+    write(&app, "android-extra/values/strings.xml", "<resources/>\n");
+    write(&app, "android-extra/.DS_Store", "finder\n");
+    let (ios, android) = both(&app);
+    let files = lines(&android, "app-native-file ");
+    assert_eq!(files.len(), 2, "{:?}", android.inputs);
+    assert!(files[0].starts_with("app-native-file android-extra/network.xml "), "{files:?}");
+    assert!(files[1].starts_with("app-native-file android-extra/values/strings.xml "), "{files:?}");
+    write(&app, "android-extra/values/strings.xml", "<resources><string name=\"a\">b</string></resources>\n");
+    let (ios2, android2) = both(&app);
+    assert_eq!(ios.value, ios2.value);
+    assert_ne!(android.value, android2.value);
+}
+
+#[test]
+fn listed_path_out_of_the_app_or_absolute_is_refused() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    write(work.path(), "outside.xml", "<x/>\n");
+    set_key(&app, "ferrobase", Some(serde_json::json!({ "nativeFiles": { "android": ["../outside.xml"] } })));
+    let error = fingerprint(&app, Platform::Android, BYTECODE_VERSION).unwrap_err();
+    assert!(matches!(error, BuildError::FileRefused { .. }), "{error:?}");
+    assert!(!error.to_string().contains(&*work.path().to_string_lossy()), "{error}");
+
+    let absolute = work.path().join("outside.xml").to_string_lossy().into_owned();
+    set_key(&app, "ferrobase", Some(serde_json::json!({ "nativeFiles": { "android": [absolute] } })));
+    let error = fingerprint(&app, Platform::Android, BYTECODE_VERSION).unwrap_err();
+    assert_eq!(error.code(), "fingerprint", "{error}");
+    assert!(error.to_string().contains("is not a path in the app"), "{error}");
+}
+
+#[test]
+fn bundled_package_of_one_that_is_not_installed_is_an_error() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    package(&app, "one", "2.24.0", &[("react-native-config.cjs", "const bundledNativePackages = ['missing-native']\n")]);
+    let error = fingerprint(&app, Platform::Ios, BYTECODE_VERSION).unwrap_err();
+    assert_eq!(error.code(), "fingerprint", "{error}");
+    assert!(error.to_string().contains("missing-native"), "{error}");
+}
+
+#[test]
+fn bundled_list_may_have_line_breaks_around_the_equals_sign() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    package(&app, "one", "2.24.0", &[("react-native-config.cjs", "const bundledNativePackages\n  =\n  [\n 'nitro' ,\n]\n")]);
+    package(&app, "nitro", "0.1.0", &[("nitro.podspec", "Pod::Spec.new\n")]);
+    let found = fingerprint(&app, Platform::Ios, BYTECODE_VERSION).unwrap();
+    assert!(found.packages.iter().any(|p| p.name == "nitro"), "{:?}", found.packages);
+    write(&app.join("node_modules/one"), "react-native-config.cjs", "const bundledNativePackages == ['nitro']\n");
+    assert_eq!(fingerprint(&app, Platform::Ios, BYTECODE_VERSION).unwrap_err().code(), "fingerprint");
+}
+
+#[test]
+fn other_vite_config_names_are_inputs() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    let mut last = both(&app);
+    for name in ["vite.config.mts", "vite.config.js", "vite.config.mjs", "vite.config.cjs"] {
+        write(&app, name, "export default {}\n");
+        let now = both(&app);
+        assert_ne!(now.0.value, last.0.value, "{name}");
+        assert_ne!(now.1.value, last.1.value, "{name}");
+        assert_eq!(lines(&now.0, &format!("app-config {name} ")).len(), 1, "{:?}", now.0.inputs);
+        last = now;
+    }
+}
+
+#[test]
+fn an_unreadable_native_directory_is_an_error() {
+    use std::os::unix::fs::PermissionsExt;
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    let ios = app.join("node_modules/pkg-a/ios");
+    std::fs::set_permissions(&ios, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let result = fingerprint(&app, Platform::Ios, BYTECODE_VERSION);
+    std::fs::set_permissions(&ios, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let error = result.unwrap_err();
+    assert_eq!(error.code(), "fingerprint", "{error}");
+    assert!(error.to_string().contains("node_modules/pkg-a/ios"), "{error}");
+    assert!(!error.to_string().contains(&*work.path().to_string_lossy()), "{error}");
+}

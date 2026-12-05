@@ -1,6 +1,8 @@
 //! The runtime fingerprint of an app binary, one for each platform: a hash of what the binary's native
 //! code depends on. A bundle runs in a binary only when both have the same fingerprint (and bytecode
-//! version), so the value changes on a native change and stays on a JavaScript-only change.
+//! version), so the value changes on a native change and stays on a JavaScript-only change. A native
+//! change that the fingerprint misses is the worse error (a bundle goes to a binary that cannot run it),
+//! so when in doubt a file is an input.
 //!
 //! The inputs are lines of text, sorted, and the value is the first 20 hex characters of the SHA-256 of
 //! the lines (each with a line feed):
@@ -8,12 +10,23 @@
 //! - `platform <ios|android>`, `hermes-bytecode-version <n>`;
 //! - `react-native <version>` and `hermes-engine <HERMES_VERSION_NAME>` (from React Native's
 //!   `sdks/hermes-engine/version.properties`);
-//! - `app-config vite.config.ts <sha256>`: One writes Info.plist and the Android manifest from it;
+//! - `app-config <vite.config.*> <sha256>` for each Vite config file of the app: One writes Info.plist and
+//!   the Android manifest from it;
 //! - `app-native-file <path in the app> <sha256>` for each file that the app's `package.json` lists in
-//!   `ferrobase.nativeFiles.<platform>`;
+//!   `ferrobase.nativeFiles.<platform>` (a listed directory: each file below it);
+//! - `app-package-config op-sqlite <sha256>` of the app's `package.json` key `op-sqlite` as canonical JSON
+//!   (op-sqlite's podspec and Gradle file read it), and, when it sets `tokenizers`, `app-c-source <path in
+//!   the app> <sha256>` for each file below the app's `c_sources/` (both builds compile them);
+//! - `patch <name> <sha256>` for each pnpm patch (`pnpm.patchedDependencies` of `package.json`,
+//!   `patchedDependencies` of `pnpm-workspace.yaml`) of `react-native` or of a package with native code
+//!   for the platform;
 //! - `native <name> <version> <hash>` for each package that React Native autolinks for the platform.
 //!
 //! No line holds an absolute path, a time or a fact of the machine.
+//!
+//! Known gap: a package's own `react-native.config.js` is not read (it is JavaScript, and the build runs
+//! none). Such a file can turn the linking of a platform off, or point it at other source directories;
+//! the fingerprint then still follows the rules above.
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -45,63 +58,105 @@ pub struct NativePackage {
     pub native_files: usize,
 }
 
-/// Directories of build output and installs inside a package's native directories: never inputs.
-const SKIPPED: [&str; 4] = ["build", ".cxx", ".gradle", "node_modules"];
+/// Build output, installs and the state of editors and of the machine: never inputs, at any depth.
+const SKIPPED: [&str; 10] =
+    ["build", ".cxx", ".gradle", "node_modules", ".DS_Store", "xcuserdata", ".build", "Pods", ".idea", "local.properties"];
+
+/// The Vite config files that One reads.
+const VITE_CONFIGS: [&str; 5] = ["vite.config.ts", "vite.config.mts", "vite.config.js", "vite.config.mjs", "vite.config.cjs"];
+
+fn skipped(name: &str) -> bool {
+    SKIPPED.contains(&name) || name.ends_with(".vxrn.original")
+}
 
 /// Computes the fingerprint of the app in `app` for `platform`, with the Hermes bytecode version that the
 /// binary runs.
 ///
-/// The packages are the app's `dependencies` and `devDependencies` and the `bundledNativePackages` of
-/// One's `react-native-config.cjs` (resolved from One, as React Native's autolinking does; such an entry
-/// wins over the app's own), each found as Node finds it. A package has native code for iOS when it has
-/// a root `*.podspec`, for Android when it has `android/build.gradle` or `android/build.gradle.kts`. A
-/// dependency that is not installed is not linked, so it is no input.
+/// The packages are the app's `dependencies`, `peerDependencies` and `devDependencies` (as React Native's
+/// autolinking reads them) and the `bundledNativePackages` of One's `react-native-config.cjs` (resolved
+/// from One; such an entry wins over the app's own), each found as Node finds it. A package has native
+/// code for iOS when it has a root `*.podspec`, for Android when it has `android/build.gradle` or
+/// `android/build.gradle.kts`. A dependency that is not installed is not linked, so it is no input.
+///
+/// A package's hash covers, for iOS, its root `*.podspec` and `*.rb` files and `ios/`; for Android its
+/// root `*.gradle` and `*.kts` files and `android/`; for both its root `*.cmake`, `CMakeLists.txt` and
+/// `*.json` files (not `package.json` or `tsconfig*.json`) and `cpp/`, `common/`, `nitrogen/`.
 ///
 /// # Errors
 ///
 /// - `BuildError::AppDir` when the app directory cannot be read;
-/// - `BuildError::Fingerprint` when `package.json` cannot be read or `ferrobase.nativeFiles` has
-///   another form, a listed file does not exist, React Native or its Hermes version is not installed,
-///   One's config does not have the expected form, a package of One's list is not installed, or a file
-///   cannot be read;
-/// - `BuildError::FileRefused` when `vite.config.ts` or a listed file is outside the app, under
+/// - `BuildError::Fingerprint` when `package.json` cannot be read or `ferrobase.nativeFiles` or
+///   `patchedDependencies` has another form, a listed file or patch does not exist, React Native or its
+///   Hermes version is not installed, One's config does not have the expected form, a package of One's
+///   list is not installed, op-sqlite's tokenizers are set and the app has no `c_sources/`, or a file
+///   or directory cannot be read;
+/// - `BuildError::FileRefused` when a file of the app that is an input is outside the app, under
 ///   `node_modules` or hidden (the read rule of the web build).
 pub fn fingerprint(app: &Path, platform: Platform, bytecode_version: u32) -> Result<Fingerprint, BuildError> {
     let app = app.canonicalize().map_err(|source| BuildError::AppDir { path: app.to_path_buf(), source })?;
-    let package = read_json(&app, &app.join("package.json"))?;
+    let app = app.as_path();
+    let package = read_json(app, &app.join("package.json"))?;
 
     let mut inputs = BTreeSet::new();
     inputs.insert(format!("platform {platform}"));
     inputs.insert(format!("hermes-bytecode-version {bytecode_version}"));
 
-    let react_native = package_root(&app, "react-native")
+    let react_native = package_root(app, "react-native")
         .ok_or_else(|| fail("react-native is not installed in the app's node_modules; run pnpm install"))?;
-    inputs.insert(format!("react-native {}", version(&app, &react_native)?));
-    inputs.insert(format!("hermes-engine {}", hermes_version(&app, &react_native)?));
+    inputs.insert(format!("react-native {}", version(app, &react_native)?));
+    inputs.insert(format!("hermes-engine {}", hermes_version(app, &react_native)?));
 
-    let config = app.join("vite.config.ts");
-    if config.symlink_metadata().is_ok() {
-        let file = read_app_file(&app, "vite.config.ts", &config)?;
-        inputs.insert(format!("app-config vite.config.ts {}", hex(&Sha256::digest(&file))));
+    for name in VITE_CONFIGS {
+        let config = app.join(name);
+        if entry_exists(app, &config)? {
+            let (_, bytes) = read_app_file(app, name, &config)?;
+            inputs.insert(format!("app-config {name} {}", sha(&bytes)));
+        }
     }
     for listed in native_files(&package, platform)? {
-        let (name, bytes) = listed_file(&app, platform, &listed)?;
-        inputs.insert(format!("app-native-file {name} {}", hex(&Sha256::digest(&bytes))));
+        for (name, bytes) in listed_files(app, platform, &listed)? {
+            inputs.insert(format!("app-native-file {name} {}", sha(&bytes)));
+        }
+    }
+    if let Some(config) = package.get("op-sqlite") {
+        inputs.insert(format!("app-package-config op-sqlite {}", sha(canonical_json(config).as_bytes())));
+        if config.get("tokenizers").is_some_and(truthy) {
+            let dir = app.join("c_sources");
+            if !metadata(app, &dir)?.is_some_and(|m| m.is_dir()) {
+                return Err(fail(
+                    "package.json sets op-sqlite.tokenizers, and the app has no directory c_sources/ (op-sqlite builds its files)",
+                ));
+            }
+            for (name, bytes) in app_tree(app, "c_sources", &dir)? {
+                inputs.insert(format!("app-c-source {name} {}", sha(&bytes)));
+            }
+        }
     }
 
     let mut packages = vec![];
-    for (name, root) in candidates(&app, &package)? {
-        if !has_native_code(&root, platform) {
+    for (name, root) in candidates(app, &package)? {
+        if !has_native_code(app, &root, platform)? {
             continue;
         }
-        let version = version(&app, &root)?;
-        let (hash, native_files) = native_hash(&app, &root, platform)?;
+        let version = version(app, &root)?;
+        let (hash, native_files) = native_hash(app, &root, platform)?;
         inputs.insert(format!("native {name} {version} {hash}"));
         packages.push(NativePackage { name, version, native_files });
     }
 
+    for (name, file) in patches(app, &package)? {
+        let path = relative_path(app, &file, "patchedDependencies")?;
+        if !path.exists() {
+            return Err(fail(format!("patchedDependencies lists {file} for {name}, which does not exist")));
+        }
+        if name == "react-native" || packages.iter().any(|p| p.name == name) {
+            let (_, bytes) = read_app_file(app, &file, &path)?;
+            inputs.insert(format!("patch {name} {}", sha(&bytes)));
+        }
+    }
+
     let text: String = inputs.iter().map(|line| format!("{line}\n")).collect();
-    let value = hex(&Sha256::digest(text.as_bytes()))[..20].to_string();
+    let value = sha(text.as_bytes())[..20].to_string();
     Ok(Fingerprint { value, inputs: inputs.into_iter().collect(), packages })
 }
 
@@ -109,17 +164,66 @@ fn fail(reason: impl Into<String>) -> BuildError {
     BuildError::Fingerprint { reason: reason.into() }
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+fn sha(bytes: &[u8]) -> String {
+    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn read(app: &Path, path: &Path) -> Result<Vec<u8>, BuildError> {
     std::fs::read(path).map_err(|error| fail(format!("cannot read {}: {error}", sources::display(app, path))))
 }
 
+/// The metadata of `path` (links followed); `None` when it does not exist. Any other error is an error.
+fn metadata(app: &Path, path: &Path) -> Result<Option<std::fs::Metadata>, BuildError> {
+    match std::fs::metadata(path) {
+        Ok(found) => Ok(Some(found)),
+        Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => Ok(None),
+        Err(error) => Err(fail(format!("cannot read {}: {error}", sources::display(app, path)))),
+    }
+}
+
+/// Whether a directory entry exists at `path`, also a symlink whose target is missing (the read rule
+/// then refuses it). Any other error is an error.
+fn entry_exists(app: &Path, path: &Path) -> Result<bool, BuildError> {
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => Ok(false),
+        Err(error) => Err(fail(format!("cannot read {}: {error}", sources::display(app, path)))),
+    }
+}
+
+fn walk_error(app: &Path, error: &walkdir::Error) -> BuildError {
+    let path = error.path().map(|path| sources::display(app, path)).unwrap_or_default();
+    let cause = error.io_error().map_or_else(|| "a symlink loop".to_string(), ToString::to_string);
+    fail(format!("cannot read {path}: {cause}"))
+}
+
 fn read_json(app: &Path, path: &Path) -> Result<serde_json::Value, BuildError> {
     let bytes = read(app, path)?;
     serde_json::from_slice(&bytes).map_err(|error| fail(format!("{} is not valid JSON: {error}", sources::display(app, path))))
+}
+
+/// A JSON value as text with sorted keys and no whitespace.
+fn canonical_json(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::Object(map) => {
+            let sorted: BTreeMap<&String, &serde_json::Value> = map.iter().collect();
+            let items: Vec<String> =
+                sorted.into_iter().map(|(k, v)| format!("{}:{}", serde_json::Value::from(k.as_str()), canonical_json(v))).collect();
+            format!("{{{}}}", items.join(","))
+        }
+        serde_json::Value::Array(items) => format!("[{}]", items.iter().map(canonical_json).collect::<Vec<_>>().join(",")),
+        scalar => scalar.to_string(),
+    }
+}
+
+/// Whether a config value turns a feature on, as the Ruby and Groovy readers of op-sqlite see it (an empty
+/// list is off).
+fn truthy(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Null | serde_json::Value::Bool(false) => false,
+        serde_json::Value::Array(items) => !items.is_empty(),
+        _ => true,
+    }
 }
 
 /// The canonical root of the package `name` as Node finds it from the directory `from`: the first
@@ -151,8 +255,9 @@ fn hermes_version(app: &Path, react_native: &Path) -> Result<String, BuildError>
         .ok_or_else(|| fail(format!("{} has no HERMES_VERSION_NAME", sources::display(app, &file))))
 }
 
-/// The bytes of a file of the app that the fingerprint reads, under the read rule of the web build.
-fn read_app_file(app: &Path, import: &str, path: &Path) -> Result<Vec<u8>, BuildError> {
+/// A file of the app that the fingerprint reads, under the read rule of the web build: its canonical
+/// path and its bytes. `import` names it as `package.json` (or the config) lists it.
+fn read_app_file(app: &Path, import: &str, path: &Path) -> Result<(PathBuf, Vec<u8>), BuildError> {
     let canonical = sources::check_app_read(app, path).map_err(|refusal| BuildError::FileRefused {
         importer: "package.json".into(),
         import: import.into(),
@@ -162,7 +267,28 @@ fn read_app_file(app: &Path, import: &str, path: &Path) -> Result<Vec<u8>, Build
     if !canonical.is_file() {
         return Err(fail(format!("{} is not a file", sources::display(app, &canonical))));
     }
-    read(app, &canonical)
+    let bytes = read(app, &canonical)?;
+    Ok((canonical, bytes))
+}
+
+/// Each file below the app directory `dir` (links followed), by its path in the app, sorted, with its
+/// bytes. Skipped: [`SKIPPED`] and hidden names (no native build reads a dot-file of these directories).
+/// Each file is read under the read rule of the web build.
+fn app_tree(app: &Path, import: &str, dir: &Path) -> Result<Vec<(String, Vec<u8>)>, BuildError> {
+    let walker = walkdir::WalkDir::new(dir).follow_links(true).into_iter().filter_entry(|entry| {
+        let name = entry.file_name().to_string_lossy();
+        entry.depth() == 0 || (!skipped(&name) && !name.starts_with('.'))
+    });
+    let mut files = vec![];
+    for entry in walker {
+        let entry = entry.map_err(|error| walk_error(app, &error))?;
+        if entry.file_type().is_file() {
+            let (canonical, bytes) = read_app_file(app, import, entry.path())?;
+            files.push((sources::display(app, &canonical), bytes));
+        }
+    }
+    files.sort();
+    Ok(files)
 }
 
 /// The paths of `ferrobase.nativeFiles.<platform>` in the app's `package.json`; none when it is absent.
@@ -174,26 +300,141 @@ fn native_files(package: &serde_json::Value, platform: Platform) -> Result<Vec<S
     list.as_array().ok_or_else(wrong)?.iter().map(|item| item.as_str().map(String::from).ok_or_else(wrong)).collect()
 }
 
-/// The name in the input line and the bytes of one listed native file.
-fn listed_file(app: &Path, platform: Platform, listed: &str) -> Result<(String, Vec<u8>), BuildError> {
-    let field = format!("package.json: ferrobase.nativeFiles.{platform}");
+/// `listed` as a path below the app, or an error when it is no relative path.
+fn relative_path(app: &Path, listed: &str, field: &str) -> Result<PathBuf, BuildError> {
     if listed.is_empty() || Path::new(listed).is_absolute() || listed.chars().any(char::is_control) {
         return Err(fail(format!("{field}: {listed:?} is not a path in the app")));
     }
-    let path = app.join(listed);
+    Ok(app.join(listed))
+}
+
+/// The files of one listed native path (a file, or each file below a directory): the name in the input
+/// line and the bytes.
+fn listed_files(app: &Path, platform: Platform, listed: &str) -> Result<Vec<(String, Vec<u8>)>, BuildError> {
+    let field = format!("package.json: ferrobase.nativeFiles.{platform}");
+    let path = relative_path(app, listed, &field)?;
     if !path.exists() {
         return Err(fail(format!("{field} lists {listed}, which does not exist")));
     }
-    let bytes = read_app_file(app, listed, &path)?;
-    let canonical = path.canonicalize().map_err(|error| fail(format!("cannot read {listed}: {error}")))?;
-    Ok((sources::display(app, &canonical), bytes))
+    let canonical = sources::check_app_read(app, &path).map_err(|refusal| BuildError::FileRefused {
+        importer: "package.json".into(),
+        import: listed.into(),
+        path: refusal.path,
+        reason: refusal.reason,
+    })?;
+    if canonical.is_dir() {
+        return app_tree(app, listed, &canonical);
+    }
+    let (canonical, bytes) = read_app_file(app, listed, &path)?;
+    Ok(vec![(sources::display(app, &canonical), bytes)])
+}
+
+/// The pnpm patches of the app: (patched package name, patch file as listed), from `pnpm.patchedDependencies`
+/// of `package.json` and `patchedDependencies` of `pnpm-workspace.yaml`.
+fn patches(app: &Path, package: &serde_json::Value) -> Result<Vec<(String, String)>, BuildError> {
+    let mut found = vec![];
+    if let Some(map) = package.get("pnpm").and_then(|pnpm| pnpm.get("patchedDependencies")) {
+        let wrong = || fail("package.json: pnpm.patchedDependencies must map package names to patch files");
+        for (key, file) in map.as_object().ok_or_else(wrong)? {
+            found.push((key.clone(), file.as_str().ok_or_else(wrong)?.to_string()));
+        }
+    }
+    let workspace = app.join("pnpm-workspace.yaml");
+    if entry_exists(app, &workspace)? {
+        let (_, bytes) = read_app_file(app, "pnpm-workspace.yaml", &workspace)?;
+        let text = String::from_utf8(bytes).map_err(|_| fail("pnpm-workspace.yaml is not UTF-8"))?;
+        found.extend(workspace_patches(&text)?);
+    }
+    found
+        .into_iter()
+        .map(|(key, file)| {
+            let name = patched_name(&key).ok_or_else(|| fail(format!("patchedDependencies: {key:?} names no package")))?;
+            Ok((name.to_string(), file))
+        })
+        .collect()
+}
+
+/// The package name of a `patchedDependencies` key: `name`, `name@version`, `@scope/name@version`.
+fn patched_name(key: &str) -> Option<&str> {
+    let at = key.char_indices().skip(1).find(|(_, c)| *c == '@').map_or(key.len(), |(i, _)| i);
+    let name = &key[..at];
+    (sources::package_name(name) == Some(name)).then_some(name)
+}
+
+/// The entries of the top-level map `patchedDependencies` of a `pnpm-workspace.yaml`, read with an exact
+/// parser of the one form pnpm writes: the key alone on its line, then one `key: value` line for each
+/// entry, indented, with plain or quoted scalars. Blank lines and comment lines are allowed. Any other
+/// form inside the map is an error.
+fn workspace_patches(text: &str) -> Result<Vec<(String, String)>, BuildError> {
+    let wrong = |line: &str| {
+        fail(format!(
+            "pnpm-workspace.yaml: cannot read the patchedDependencies line {:?}; write one `name@version: path` line for each patch",
+            line.trim()
+        ))
+    };
+    let mut found = vec![];
+    let mut inside = false;
+    for line in text.lines() {
+        let content = line.trim();
+        if content.is_empty() || content.starts_with('#') {
+            continue;
+        }
+        if !line.starts_with([' ', '\t']) {
+            inside = false;
+            if let Some(rest) = line.strip_prefix("patchedDependencies:") {
+                let rest = rest.trim();
+                if !(rest.is_empty() || rest.starts_with('#') || rest == "{}") {
+                    return Err(wrong(line));
+                }
+                inside = rest.is_empty() || rest.starts_with('#');
+            }
+            continue;
+        }
+        if !inside {
+            continue;
+        }
+        if line.starts_with('\t') {
+            return Err(wrong(line));
+        }
+        let (key, rest) = yaml_scalar(content).ok_or_else(|| wrong(line))?;
+        let value = rest.trim_start().strip_prefix(':').ok_or_else(|| wrong(line))?.trim();
+        let (file, tail) = yaml_scalar(value).ok_or_else(|| wrong(line))?;
+        if file.is_empty() || !tail.trim().is_empty() {
+            return Err(wrong(line));
+        }
+        found.push((key, file));
+    }
+    Ok(found)
+}
+
+/// One YAML scalar at the start of `text`: quoted ('…' or "…" with no escape), or plain up to `: ` or the
+/// end. Returns the scalar and the rest.
+fn yaml_scalar(text: &str) -> Option<(String, &str)> {
+    let first = text.chars().next()?;
+    if first == '\'' || first == '"' {
+        let end = text[1..].find(first)? + 1;
+        let inner = &text[1..end];
+        if first == '"' && inner.contains('\\') {
+            return None;
+        }
+        return Some((inner.to_string(), &text[end + 1..]));
+    }
+    if "{[&*!|>%@`".contains(first) {
+        return None;
+    }
+    let end = text.find(": ").or_else(|| text.ends_with(':').then(|| text.len() - 1)).unwrap_or(text.len());
+    let plain = text[..end].trim_end();
+    if plain.contains(" #") {
+        return None;
+    }
+    Some((plain.to_string(), &text[end..]))
 }
 
 /// The candidate packages that are installed, by name, with their canonical roots: the app's
 /// dependencies, then One's bundled native packages (which win).
 fn candidates(app: &Path, package: &serde_json::Value) -> Result<BTreeMap<String, PathBuf>, BuildError> {
     let mut found = BTreeMap::new();
-    for field in ["dependencies", "devDependencies"] {
+    for field in ["dependencies", "peerDependencies", "devDependencies"] {
         if let Some(deps) = package.get(field).and_then(serde_json::Value::as_object) {
             for name in deps.keys() {
                 if let Some(root) = package_root(app, name) {
@@ -213,13 +454,21 @@ fn candidates(app: &Path, package: &serde_json::Value) -> Result<BTreeMap<String
 }
 
 /// The names in `const bundledNativePackages = [ '…', … ]` of One's `react-native-config.cjs`, read as
-/// text (no JavaScript runs). Each item must be a quoted name.
+/// text (no JavaScript runs). Any whitespace may stand around `=` and `[`; each item must be a quoted name.
 fn bundled_native_packages(app: &Path, one: &Path) -> Result<Vec<String>, BuildError> {
+    const NAME: &str = "bundledNativePackages";
     let file = one.join("react-native-config.cjs");
     let shown = sources::display(app, &file);
     let text = String::from_utf8(read(app, &file)?).map_err(|_| fail(format!("{shown} is not UTF-8")))?;
     let wrong = || fail(format!("{shown} has no list `bundledNativePackages = ['…', …]` of quoted package names; check the One version"));
-    let start = text.find("bundledNativePackages = [").ok_or_else(wrong)? + "bundledNativePackages = [".len();
+    // The first place where the name is assigned a list literal.
+    let start = text
+        .match_indices(NAME)
+        .find_map(|(at, _)| {
+            let rest = text[at + NAME.len()..].trim_start().strip_prefix('=')?.trim_start();
+            rest.strip_prefix('[').map(|list| text.len() - list.len())
+        })
+        .ok_or_else(wrong)?;
     let end = text[start..].find(']').ok_or_else(wrong)? + start;
     let mut names = vec![];
     for item in text[start..end].split(',').map(str::trim).filter(|item| !item.is_empty()) {
@@ -233,50 +482,68 @@ fn bundled_native_packages(app: &Path, one: &Path) -> Result<Vec<String>, BuildE
     Ok(names)
 }
 
-fn has_native_code(root: &Path, platform: Platform) -> bool {
-    match platform {
-        Platform::Ios => root_podspecs(root).is_ok_and(|specs| !specs.is_empty()),
-        Platform::Android => root.join("android/build.gradle").is_file() || root.join("android/build.gradle.kts").is_file(),
-    }
+/// Whether a root file of a package is a native input for `platform`.
+fn root_file_for(name: &str, platform: Platform) -> bool {
+    let both = name == "CMakeLists.txt"
+        || Path::new(name).extension().is_some_and(|x| x == "cmake")
+        || (Path::new(name).extension().is_some_and(|x| x == "json") && name != "package.json" && !name.starts_with("tsconfig"));
+    let own = match platform {
+        Platform::Ios => [".podspec", ".rb"].iter().any(|x| name.ends_with(x)),
+        Platform::Android => [".gradle", ".kts"].iter().any(|x| name.ends_with(x)),
+    };
+    both || own
 }
 
-fn root_podspecs(root: &Path) -> std::io::Result<Vec<PathBuf>> {
-    let mut specs = vec![];
-    for entry in std::fs::read_dir(root)? {
-        let entry = entry?;
-        if entry.file_type()?.is_file() && entry.path().extension().is_some_and(|x| x == "podspec") {
-            specs.push(entry.path());
+/// The regular files directly in a package root, by name.
+fn root_files(app: &Path, root: &Path) -> Result<Vec<(String, PathBuf)>, BuildError> {
+    let unreadable = |error: std::io::Error| fail(format!("cannot read {}: {error}", sources::display(app, root)));
+    let mut files = vec![];
+    for entry in std::fs::read_dir(root).map_err(unreadable)? {
+        let entry = entry.map_err(unreadable)?;
+        if entry.file_type().map_err(unreadable)?.is_file() {
+            files.push((entry.file_name().to_string_lossy().into_owned(), entry.path()));
         }
     }
-    Ok(specs)
+    Ok(files)
+}
+
+fn has_native_code(app: &Path, root: &Path, platform: Platform) -> Result<bool, BuildError> {
+    match platform {
+        Platform::Ios => Ok(root_files(app, root)?.iter().any(|(name, _)| name.ends_with(".podspec"))),
+        Platform::Android => {
+            for name in ["android/build.gradle", "android/build.gradle.kts"] {
+                if metadata(app, &root.join(name))?.is_some_and(|m| m.is_file()) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+    }
 }
 
 /// The SHA-256 over the native files of a package for the platform, in the order of their paths in the
 /// package (each: the path, a zero byte, the SHA-256 of the contents), and the number of files.
 fn native_hash(app: &Path, root: &Path, platform: Platform) -> Result<(String, usize), BuildError> {
-    let unreadable = |error: &dyn std::fmt::Display| fail(format!("cannot read {}: {error}", sources::display(app, root)));
-    let (mut files, dirs) = match platform {
-        Platform::Ios => (root_podspecs(root).map_err(|e| unreadable(&e))?, ["ios", "cpp", "common", "nitrogen"]),
-        Platform::Android => (vec![], ["android", "cpp", "common", "nitrogen"]),
+    let mut named: Vec<(String, PathBuf)> =
+        root_files(app, root)?.into_iter().filter(|(name, _)| !skipped(name) && root_file_for(name, platform)).collect();
+    let dirs = match platform {
+        Platform::Ios => ["ios", "cpp", "common", "nitrogen"],
+        Platform::Android => ["android", "cpp", "common", "nitrogen"],
     };
     for dir in dirs {
         let top = root.join(dir);
-        if !top.is_dir() {
+        if !metadata(app, &top)?.is_some_and(|m| m.is_dir()) {
             continue;
         }
-        let walker = walkdir::WalkDir::new(&top).into_iter().filter_entry(|entry| {
-            let name = entry.file_name().to_string_lossy();
-            !SKIPPED.contains(&name.as_ref()) && !name.ends_with(".vxrn.original")
-        });
+        let walker = walkdir::WalkDir::new(&top).into_iter().filter_entry(|entry| !skipped(&entry.file_name().to_string_lossy()));
         for entry in walker {
-            let entry = entry.map_err(|e| unreadable(&e))?;
+            let entry = entry.map_err(|error| walk_error(app, &error))?;
             if entry.file_type().is_file() {
-                files.push(entry.into_path());
+                let name = entry.path().strip_prefix(root).unwrap_or(entry.path()).to_string_lossy().replace('\\', "/");
+                named.push((name, entry.into_path()));
             }
         }
     }
-    let mut named: Vec<(String, PathBuf)> =
-        files.into_iter().map(|path| (path.strip_prefix(root).unwrap_or(&path).to_string_lossy().replace('\\', "/"), path)).collect();
     named.sort();
     let mut hasher = Sha256::new();
     for (name, path) in &named {
@@ -284,5 +551,6 @@ fn native_hash(app: &Path, root: &Path, platform: Platform) -> Result<(String, u
         hasher.update([0]);
         hasher.update(Sha256::digest(read(app, path)?));
     }
-    Ok((hex(&hasher.finalize()), named.len()))
+    let hash: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    Ok((hash, named.len()))
 }
