@@ -414,8 +414,8 @@ In this order, in one step for each collection (the two-phase rule of pull reque
 1. **Count first.** From the frame's own rows (after the version rule below), compute the filings and raise the counts of their values. A value is **prefetched** when its node has an entry and, for a back node, its parent is not in `capped`; the client records this with the frame's `seq`. This step writes no row. It comes first because TanStack DB asks for a join's new key INSIDE the write of the parent row (step 3): the key set must know the value, and that it is prefetched, before that load arrives.
 2. The rows of `expanded`, into their target collections, each under the holder of its key set and value.
 3. The frame's own rows.
-4. The `keys` frames for the new values: a prefetched value with `since` = the frame's `seq` (the answer is a small delta, most often empty), every other value without `since`.
-5. The releases: old link values, rows that left, and every holder of step 2 whose value has a count of 0 (a prefetched row that no filing claimed).
+4. The releases: old link values, rows that left, and every holder of step 2 whose value has a count of 0 (a prefetched row that no filing claimed).
+5. One net flush of each key set that the frame changed, after the releases: the `keys` frames add each new value (a prefetched value with `since` = the frame's `seq`, so that the answer is a small delta, most often empty; every other value without `since`) and remove each value whose count went to 0. A value that the frame released and needed again is in neither list.
 
 - All five steps of one frame run with no `await` between them, and frames are applied one at a time in the order of arrival. A step that must wait blocks every later frame.
 - **A step that throws.** Nothing is undone: wire facts cannot be undone. The connection reports `handler_failed`, and the client recovers as after a `ready` that is not resumed, but no row leaves a store and no count goes down except by a server answer or by demand that ends. Every need and every held row stays. Every live subscription subscribes again with no `since`, and every key set sends each counted value again (with a `remove` first for each value that the server may still hold). When all of those answers are in (or their owners ended), the client computes the filings again from the rows that it holds, corrects the counts to them, and then sweeps: the rows that no holder takes leave. The sweeps wait until every subscription and key set of the connection has answered. When the pass of a subscription throws again before its recovery is complete, that subscription ends with `handler_failed`, and the others recover. The recovery has four states (`client/src/recovery.ts`):
@@ -666,11 +666,7 @@ Each change is also in the section that it concerns.
 
 Open items for the owner. This section is final when Task 10 is complete.
 
-- **Open from the last re-review of the client, being fixed in Task 10:**
-  1. Handler callbacks that run synchronously on the paths of a frame that is too large (`frame_too_large`).
-  2. Two reports from one aggregate on a closed connection.
-  3. The property test's coverage of the client's own writes.
 - **The warning `vite_config_ignored` of the example.** `ferrobase build --app example` warns that `example/vite.config.ts` is not read. The warning is intended code (`crates/ferrobase-build/src/web.rs`, `vite_config_warning`). No test, document or script uses the three `one` scripts of `example/package.json` (`dev`, `build`, `serve`). The cure is to remove `example/vite.config.ts` and those three scripts. The owner decides.
 
 - A regression test of the Rust test harness (a close with a reset and no FIN on macOS) keeps one sleep of 500 ms to provoke the kernel's delayed ACK. No event can show that state without `unsafe` code. It is an exception to the rule "no test waits on a time".
-- **OPEN: seed 494.** One run of the client's property test failed on seed 494 ("no change prefetch"). The cause is not yet proved. The earlier evidence does not hold: the hunts ran a changed test, and the failure was never reproduced on the old binary. The ruling that closed this item is withdrawn. The work to reproduce it is open. [The final sentence comes when that work ends.]
+- **Seed 494.** Open. The failure came once on an uncommitted test version with a server before 1199318. It did not come back in 140 runs of the first committed test on such a server, also under load, nor on the fixed server. The exact history is a named regression and passes on both. The most probable cause is the re-created id defect of the server; this is not proved.
