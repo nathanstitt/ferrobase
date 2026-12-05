@@ -2,11 +2,15 @@
 //! on fixed data. Each node's rows pass the read rule of their own collection and lose the fields that
 //! the user may not read; a back node keeps the first `cap` readable children of each parent by id and
 //! marks a parent with more; everything comes from one read transaction.
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::{
+    collections::BTreeSet,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use ferrobase_data::{
-    Children, Database, Direction, ExpandError, ExpandPlan, ExpandedSnapshot, Expr, Extent, MAX_BACK_RELATION_ROWS, MAX_EXPANDED_BYTES,
-    MAX_SNAPSHOT_ROWS, NodeRows, Nulls, Op, OrderTerm, QueryError, Row, RowId, Scalar, User, Value, WindowEnd,
+    Children, Database, Direction, ExpandError, ExpandLimits, ExpandPlan, ExpandedSnapshot, Expr, Extent, MAX_BACK_RELATION_ROWS,
+    MAX_EXPANDED_BYTES, MAX_SNAPSHOT_ROWS, NodeRows, Nulls, Op, OrderTerm, QueryError, Resume, ResumeRefusal, Row, RowId, Scalar, User,
+    Value, Window, WindowEnd,
 };
 
 #[path = "support/expand_fixture.rs"]
@@ -132,7 +136,7 @@ fn a_forward_node_holds_the_readable_targets_once_and_hides_a_target_that_its_ru
     assert_eq!(answer.seq, root.seq);
     assert_eq!(answer.end, None);
     // Keys: a1 (of n1 and n3, once), a2 (of n2: bob's private author, absent), none of n4 (null).
-    assert_eq!(answer.nodes, vec![NodeRows { rows: readable(&db, &user("alice"), "authors", &["a1"]), capped: vec![] }]);
+    assert_eq!(answer.nodes, vec![NodeRows { node: 0, rows: readable(&db, &user("alice"), "authors", &["a1"]), capped: vec![] }]);
     assert_eq!(ids(&answer.nodes[0].rows), ["a1"]);
     assert!(answer.nodes[0].rows[0].contains_key("secret"), "alice owns a1 and reads its secret");
 }
@@ -151,18 +155,26 @@ fn a_field_that_a_field_rule_hides_is_absent_from_a_node_row() {
     assert_eq!(answer.nodes[0].rows, readable(&db, &user("bob"), "authors", &["a1", "a2", "a3"]));
 }
 
+/// The left-out rule (spec section 10.4): a node of a dependent collection (`teams`, whose read rule has
+/// `exists`) is left out with every node under it; the other nodes are read. Before Part B the node was
+/// read with its `exists` rule.
 #[test]
-fn a_dependent_target_passes_its_exists_rule() {
+fn a_dependent_node_is_left_out_with_every_node_under_it() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
     fixture(&db);
-    let alice = expand(&db, "alice", &["author.team"], 2);
+    let paths = ["author.team.members_via_team", "comments_via_note"];
+    let nested = plan(&paths);
+    let nodes: Vec<&str> = nested.nodes().iter().map(|node| node.path.as_str()).collect();
+    assert_eq!(nodes, ["author", "comments_via_note", "author.team", "author.team.members_via_team"]);
+    let alice = expand(&db, "alice", &paths, 2);
+    let kept: Vec<usize> = alice.nodes.iter().map(|node| node.node).collect();
+    assert_eq!(kept, [0, 1], "author.team and the members under it have no entry");
     assert_eq!(ids(&alice.nodes[0].rows), ["a1"]);
-    assert_eq!(ids(&alice.nodes[1].rows), ["t1"], "alice is a member of t1");
-    // Bob reads a1, a2 and a3, whose teams are t1 and t2; he is a member of neither.
+    assert_eq!(ids(&alice.nodes[1].rows), ["c1", "c2", "c4", "c5", "c6"]);
     let bob = expand(&db, "bob", &["author.team"], 2);
+    assert_eq!(bob.nodes.len(), 1);
     assert_eq!(ids(&bob.nodes[0].rows), ["a1", "a2", "a3"]);
-    assert_eq!(bob.nodes[1], NodeRows { rows: vec![], capped: vec![] });
 }
 
 #[test]
@@ -202,7 +214,7 @@ fn nodes_nest_to_depth_3_and_a_row_can_be_in_two_nodes() {
     assert_eq!(ids(&answer.nodes[4].rows), ["n1"]);
     // The authors of c1, c2, c4, c5 (none) and c6 (a2, hidden from alice): no row.
     assert_eq!(ids(&answer.nodes[1].rows), ["c1", "c2", "c4", "c5", "c6"]);
-    assert_eq!(answer.nodes[3], NodeRows { rows: vec![], capped: vec![] });
+    assert_eq!(answer.nodes[3], NodeRows { node: 3, rows: vec![], capped: vec![] });
     // For bob, a2 is readable through the comment c6.
     let bob = expand(&db, "bob", &["comments_via_note.author"], 2);
     assert_eq!(ids(&bob.nodes[1].rows), ["a2"]);
@@ -220,7 +232,7 @@ fn a_null_link_gives_no_key_and_two_parents_with_one_target_give_one_row() {
     let alice = user("alice");
     let only_n4 = db.query_expanded(&alice, &name("notes"), Some(&id_filter("n4")), None, &plan(&["author"]), 2).unwrap();
     assert_eq!(ids(&only_n4.rows), ["n4"]);
-    assert_eq!(only_n4.nodes, vec![NodeRows { rows: vec![], capped: vec![] }]);
+    assert_eq!(only_n4.nodes, vec![NodeRows { node: 0, rows: vec![], capped: vec![] }]);
     let bob = expand(&db, "bob", &["author"], 2);
     // n1 and n3 both point to a1: one row.
     assert_eq!(ids(&bob.nodes[0].rows), ["a1", "a2", "a3"]);
@@ -245,6 +257,133 @@ fn an_ordered_root_expands_the_rows_of_its_window() {
     assert_eq!(ids(&answer.nodes[0].rows), ["a1"]);
     assert_eq!(ids(&answer.nodes[1].rows), ["c1", "c2", "c4", "c5"]);
     assert_eq!(answer.nodes[1].capped, row_ids(&["n1"]));
+}
+
+/// `expand_rows` (spec section 10.3): the nodes of given rows, as `query_expanded` reads them for the same
+/// root rows; `only` keeps the nodes under the named forward fields of the root (a `change` with `update`).
+#[test]
+fn expand_rows_reads_the_nodes_of_given_rows_and_only_keeps_the_nodes_under_the_named_forward_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    fixture(&db);
+    let alice = user("alice");
+    let paths = plan(&["author", "parent.author", "comments_via_note"]);
+    let order: Vec<&str> = paths.nodes().iter().map(|node| node.path.as_str()).collect();
+    assert_eq!(order, ["author", "parent", "comments_via_note", "parent.author"]);
+    let n3 = db.query(&alice, &name("notes"), Some(&id_filter("n3"))).unwrap().rows;
+    let all = db.expand_rows(&alice, &name("notes"), &n3, &paths, None, ExpandLimits::default()).unwrap();
+    let expanded = db.query_expanded(&alice, &name("notes"), Some(&id_filter("n3")), None, &paths, MAX_BACK_RELATION_ROWS).unwrap();
+    assert_eq!(all, expanded.nodes);
+    // n3: author a1, parent n2 (whose author a2 alice does not read), no comments.
+    assert_eq!(ids(&all[0].rows), ["a1"]);
+    assert_eq!(ids(&all[1].rows), ["n2"]);
+    let kept = |only: &[&str]| -> Vec<usize> {
+        let only: BTreeSet<String> = only.iter().map(|field| (*field).to_string()).collect();
+        let nodes = db.expand_rows(&alice, &name("notes"), &n3, &paths, Some(&only), ExpandLimits::default()).unwrap();
+        nodes.iter().map(|node| node.node).collect()
+    };
+    assert_eq!(kept(&["parent"]), [1, 3]);
+    assert_eq!(kept(&["author"]), [0]);
+    assert_eq!(kept(&["author", "parent"]), [0, 1, 3]);
+    // A back segment is not a forward field: `only` never keeps it.
+    assert_eq!(kept(&["comments_via_note"]), Vec::<usize>::new());
+    assert_eq!(kept(&[]), Vec::<usize>::new());
+    let refused = db.expand_rows(&alice, &name("comments"), &n3, &paths, None, ExpandLimits::default()).unwrap_err();
+    assert_eq!(refused.code(), "invalid_expand");
+}
+
+/// The limits of `expand_rows`: a node above `node_rows` rows or past `bytes` is left out with the nodes under
+/// it, and a back node keeps `back_relation_rows` children of each parent.
+#[test]
+fn expand_rows_leaves_out_a_node_above_its_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    fixture(&db);
+    let alice = user("alice");
+    let paths = plan(&["comments_via_note.author", "author"]);
+    let roots = db.query(&alice, &name("notes"), None).unwrap().rows;
+    let read = |limits: ExpandLimits| -> Vec<(usize, Vec<String>)> {
+        let nodes = db.expand_rows(&alice, &name("notes"), &roots, &paths, None, limits).unwrap();
+        nodes.iter().map(|node| (node.node, ids(&node.rows))).collect()
+    };
+    let comments = vec!["c1".to_string(), "c2".into(), "c3".into(), "c4".into(), "c5".into(), "c6".into()];
+    let defaults = ExpandLimits::default();
+    assert_eq!(read(defaults), [(0, comments.clone()), (1, vec!["a1".to_string()]), (2, vec![])]);
+    // 6 comments: above a node limit of 5 the node and its `author` are left out.
+    assert_eq!(read(ExpandLimits { node_rows: 5, ..defaults }), [(1, vec!["a1".to_string()])]);
+    assert_eq!(read(ExpandLimits { node_rows: 6, ..defaults }).len(), 3);
+    // A budget of a few bytes: no node fits, and no node is an error.
+    assert_eq!(read(ExpandLimits { bytes: 10, ..defaults }), []);
+    let capped = db.expand_rows(&alice, &name("notes"), &roots, &paths, None, ExpandLimits { back_relation_rows: 2, ..defaults }).unwrap();
+    assert_eq!(ids(&capped[0].rows), ["c1", "c2", "c4", "c5", "c6"]);
+    assert_eq!(capped[0].capped, row_ids(&["n1"]));
+}
+
+fn comments_plan(paths: &[&str]) -> ExpandPlan {
+    let paths: Vec<String> = paths.iter().map(|path| (*path).to_string()).collect();
+    expand_fixture::schema().expand_plan(&name("comments"), &paths).unwrap()
+}
+
+/// A key read and a delta with a plan (spec section 10.3): the rows and the nodes of those rows, from one read
+/// transaction, equal to `query_keys` (or the delta) and `expand_rows` of its rows.
+#[test]
+fn a_key_read_and_a_delta_with_a_plan_expand_their_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    fixture(&db);
+    let alice = user("alice");
+    let key = db.schema().key_field(&name("comments"), "note").unwrap();
+    let paths = comments_plan(&["note.author", "author"]);
+    let limits = ExpandLimits::default();
+    let values = row_ids(&["n1", "n4"]);
+    let keyed = db.query_keys_expanded(&alice, &key, &values, &paths, limits).unwrap();
+    let plain = db.query_keys(&alice, &key, &values).unwrap();
+    assert_eq!((&keyed.rows, keyed.seq, &keyed.end), (&plain.rows, plain.seq, &None));
+    assert_eq!(ids(&keyed.rows), ["c1", "c2", "c3", "c6"]);
+    assert_eq!(keyed.nodes, db.expand_rows(&alice, &name("comments"), &keyed.rows, &paths, None, limits).unwrap());
+    // Nodes: `note` (n1, n4), `author` (a2 of c6: hidden from alice), `note.author` (a1 of n1).
+    let nodes: Vec<(usize, Vec<String>)> = keyed.nodes.iter().map(|node| (node.node, ids(&node.rows))).collect();
+    assert_eq!(nodes, [(0, vec!["n1".to_string(), "n4".into()]), (1, vec![]), (2, vec!["a1".to_string()])]);
+
+    let since = db.seq().unwrap();
+    let comment = |key: &str, note: &str| {
+        let cells = [
+            ("id", Value::Text(test_id(key))),
+            ("note", Value::Text(test_id(note))),
+            ("author", Value::Text(test_id("a1"))),
+            ("owner", Value::Text(test_id("alice"))),
+            ("private", Value::Bool(false)),
+        ];
+        Op::Insert { collection: name("comments"), row: cells.into_iter().map(|(field, value)| (field.to_string(), value)).collect() }
+    };
+    db.write(&alice, vec![comment("c8", "n1"), comment("c9", "n2")]).unwrap();
+    let Resume::Delta(delta) = db.query_keys_delta_expanded(&alice, &key, &values, since, &paths, limits).unwrap() else {
+        panic!("refused");
+    };
+    assert_eq!(ids(&delta.rows), ["c8"]);
+    assert_eq!(delta.deletes, row_ids(&["c9"]), "c9 changed outside the set");
+    assert_eq!(delta.nodes, db.expand_rows(&alice, &name("comments"), &delta.rows, &paths, None, limits).unwrap());
+    assert_eq!(ids(&delta.nodes[1].rows), ["a1"]);
+    let Resume::Delta(plain) = db.query_keys_delta(&alice, &key, &values, since).unwrap() else { panic!("refused") };
+    assert_eq!((&plain.rows, &plain.deletes, plain.seq, plain.nodes.len()), (&delta.rows, &delta.deletes, delta.seq, 0));
+
+    let Resume::Delta(delta) = db.query_delta_expanded(&alice, &name("comments"), None, None, since, (&paths, limits)).unwrap() else {
+        panic!("refused");
+    };
+    assert_eq!(ids(&delta.rows), ["c8", "c9"]);
+    assert_eq!(delta.nodes, db.expand_rows(&alice, &name("comments"), &delta.rows, &paths, None, limits).unwrap());
+    let window =
+        Window { order: vec![OrderTerm { field: "body".into(), direction: Direction::Asc, nulls: Nulls::Last }], end: WindowEnd::Open };
+    let Resume::Delta(windowed) = db.query_delta_expanded(&alice, &name("comments"), None, Some(&window), since, (&paths, limits)).unwrap()
+    else {
+        panic!("refused");
+    };
+    assert_eq!(windowed, delta);
+    // A refused delta reads no node; a plan of another root is refused before the read.
+    let refused = db.query_delta_expanded(&alice, &name("comments"), None, None, since + 10, (&paths, limits)).unwrap();
+    assert_eq!(refused, Resume::Refused(ResumeRefusal::AboveSeq));
+    let other = db.query_keys_expanded(&alice, &key, &values, &plan(&["parent"]), limits).unwrap_err();
+    assert_eq!(other.code(), "invalid_expand");
 }
 
 #[test]
@@ -286,8 +425,10 @@ fn a_plan_or_a_field_that_does_not_fit_the_schema_is_refused() {
     assert_eq!(unknown.code(), "unknown_collection");
 }
 
+/// The left-out rule (spec section 10.4): a node of more than `MAX_SNAPSHOT_ROWS` rows is left out with every
+/// node under it; it is not an error. Before Part B it was `TooManyRows`.
 #[test]
-fn a_node_of_more_than_max_snapshot_rows_is_too_many_rows() {
+fn a_node_of_more_than_max_snapshot_rows_is_left_out_with_every_node_under_it() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
     let notes = 11;
@@ -311,12 +452,16 @@ fn a_node_of_more_than_max_snapshot_rows_is_too_many_rows() {
     };
     // 11 notes of 1000 children each: 11 000 rows with the default cap.
     put(&db, "comments", (0..notes * MAX_BACK_RELATION_ROWS).map(comment).collect());
-    let refused = db.query_expanded(&user("alice"), &name("notes"), None, None, &plan(&["comments_via_note"]), MAX_BACK_RELATION_ROWS);
-    assert_eq!(refused.unwrap_err(), QueryError::TooManyRows { limit: MAX_SNAPSHOT_ROWS });
-    // The first 10 notes give exactly 10 000 rows: not refused.
+    let paths = plan(&["comments_via_note.author", "author"]);
+    let answer = db.query_expanded(&user("alice"), &name("notes"), None, None, &paths, MAX_BACK_RELATION_ROWS).unwrap();
+    assert_eq!(answer.rows.len(), notes);
+    // Node 0 `comments_via_note` and node 2 its `author` are left out; node 1 `author` has no link, so no row.
+    assert_eq!(answer.nodes, vec![NodeRows { node: 1, rows: vec![], capped: vec![] }]);
+    // The first 10 notes give exactly 10 000 rows: not left out.
     let ten = ferrobase_data::condition_from_str(&serde_json::json!({ "id": { "_neq": test_id("n10") } }).to_string()).unwrap();
-    let answer =
-        db.query_expanded(&user("alice"), &name("notes"), Some(&ten), None, &plan(&["comments_via_note"]), MAX_BACK_RELATION_ROWS).unwrap();
+    let answer = db.query_expanded(&user("alice"), &name("notes"), Some(&ten), None, &paths, MAX_BACK_RELATION_ROWS).unwrap();
+    let kept: Vec<usize> = answer.nodes.iter().map(|node| node.node).collect();
+    assert_eq!(kept, [0, 1, 2]);
     assert_eq!(answer.nodes[0].rows.len(), MAX_SNAPSHOT_ROWS);
     assert_eq!(answer.nodes[0].capped, Vec::<RowId>::new());
 }
@@ -453,13 +598,28 @@ fn the_byte_cap_of_an_expanded_answer_is_16_mib() {
     assert_eq!(MAX_EXPANDED_BYTES, 16 * 1_048_576);
 }
 
+/// The left-out rule (spec section 10.4): a node that would make the node rows pass `MAX_EXPANDED_BYTES` is left
+/// out with every node under it, and a later node that fits is read; it is not an error. The root's rows do
+/// not count. Before Part B the answer was `ExpandTooLarge`, and the root counted.
 #[test]
-fn an_answer_of_more_than_max_expanded_bytes_is_refused() {
+fn a_node_that_would_pass_max_expanded_bytes_is_left_out_and_the_root_does_not_count() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
-    put(&db, "notes", vec![vec![("id", id(Some("n1"))), ("owner", id(Some("alice"))), ("private", Scalar::Bool(false))]]);
-    // Bodies of 4 KiB less than 4 MiB: `MAX_EXPANDED_BYTES / 4 MiB` children and the root fit in the cap, one more passes it.
+    // Bodies of 4 KiB less than 4 MiB: `MAX_EXPANDED_BYTES / 4 MiB` children fit in the cap, one more passes it.
     let body = "x".repeat(4 * 1_048_576 - 4096);
+    put(&db, "authors", vec![vec![("id", id(Some("a1"))), ("owner", id(Some("alice"))), ("private", Scalar::Bool(false))]]);
+    // The root row is as large as one child: with the root counted, the children that fit would not.
+    put(
+        &db,
+        "notes",
+        vec![vec![
+            ("id", id(Some("n1"))),
+            ("owner", id(Some("alice"))),
+            ("private", Scalar::Bool(false)),
+            ("title", Scalar::Text(body.clone())),
+            ("author", id(Some("a1"))),
+        ]],
+    );
     let children = MAX_EXPANDED_BYTES / (4 * 1_048_576) + 1;
     let comment = |index: usize| {
         vec![
@@ -471,11 +631,17 @@ fn an_answer_of_more_than_max_expanded_bytes_is_refused() {
         ]
     };
     put(&db, "comments", (0..children).map(comment).collect());
-    let refused = db.query_expanded(&user("alice"), &name("notes"), None, None, &plan(&["comments_via_note"]), 100).unwrap_err();
-    assert_eq!(refused, QueryError::ExpandTooLarge { limit: MAX_EXPANDED_BYTES });
-    assert_eq!(refused.code(), "too_many_rows");
-    // One child fewer fits.
-    let fits = db.query_expanded(&user("alice"), &name("notes"), None, None, &plan(&["comments_via_note"]), children - 1).unwrap();
+    // Node 0 `comments_via_note` passes the cap, node 1 `author` is small, node 2 `comments_via_note.author` is under node 0.
+    let paths = plan(&["comments_via_note.author", "author"]);
+    let left_out = db.query_expanded(&user("alice"), &name("notes"), None, None, &paths, 100).unwrap();
+    assert_eq!(ids(&left_out.rows), ["n1"]);
+    let kept: Vec<usize> = left_out.nodes.iter().map(|node| node.node).collect();
+    assert_eq!(kept, [1], "the large node and the node under it have no entry; the small node is read");
+    assert_eq!(ids(&left_out.nodes[0].rows), ["a1"]);
+    // One child fewer fits, also with a root row of 4 MiB.
+    let fits = db.query_expanded(&user("alice"), &name("notes"), None, None, &paths, children - 1).unwrap();
+    let kept: Vec<usize> = fits.nodes.iter().map(|node| node.node).collect();
+    assert_eq!(kept, [0, 1, 2]);
     assert_eq!(fits.nodes[0].rows.len(), children - 1);
     assert_eq!(fits.nodes[0].capped, row_ids(&["n1"]));
 }

@@ -631,13 +631,13 @@ impl ExpandModel {
         };
         Ok(ExpandModel {
             root: by_id(&answer.rows),
-            nodes: plan
-                .nodes()
+            // A node that the answer left out (spec section 10.4) has no entry, as in the snapshot frame.
+            nodes: answer
+                .nodes
                 .iter()
-                .zip(&answer.nodes)
-                .map(|(node, rows)| {
+                .map(|rows| {
                     let capped = rows.capped.iter().map(ToString::to_string).collect();
-                    (node.path.clone(), ModelNode { rows: by_id(&rows.rows), capped })
+                    (plan.nodes()[rows.node].path.clone(), ModelNode { rows: by_id(&rows.rows), capped })
                 })
                 .collect(),
         })

@@ -639,8 +639,10 @@ async fn a_sub_with_expand_waits_for_its_permit_while_the_connection_answers_pin
 
 // ---------------------------------------------------------------------------------------------- limits
 
+/// The left-out rule (spec section 10.4): a node of more than `MAX_SNAPSHOT_ROWS` rows has no entry in the
+/// snapshot, and it is not an error. Before Part B the `sub` was refused with `too_many_rows`.
 #[tokio::test]
-async fn a_node_of_more_than_max_snapshot_rows_is_too_many_rows_with_the_id() {
+async fn a_node_of_more_than_max_snapshot_rows_is_left_out_of_the_snapshot() {
     let cap = 2 * MAX_SNAPSHOT_ROWS;
     let server = start_with_back_relation_rows(SCHEMA, no_hooks(), cap).await;
     let mut ops = vec![note("n1", "a", "alice", false, None)];
@@ -648,20 +650,19 @@ async fn a_node_of_more_than_max_snapshot_rows_is_too_many_rows_with_the_id() {
     write(&server, &alice(), Value::Array(ops)).unwrap();
     let mut client = Client::connect(server.port, &test_id("alice")).await;
     let answer = sub(&mut client, "s", json!(["comments_via_note"])).await;
-    assert_eq!(
-        (answer["t"].as_str(), answer["code"].as_str(), answer["id"].as_str()),
-        (Some("error"), Some("too_many_rows"), Some("s")),
-        "{answer}"
-    );
-    assert_eq!(answer["message"], "the result has more than 10000 rows; a filter or a limit must narrow it");
+    assert_eq!(answer["t"], "snapshot", "{}", answer["t"]);
+    assert_eq!(answer["rows"].as_array().map(Vec::len), Some(1));
+    assert_eq!(answer["expanded"], json!([]), "the node has no entry");
     // One child fewer fits.
     write(&server, &alice(), json!([{"op": "delete", "collection": "notes/comments", "id": "c00000"}])).unwrap();
-    let snapshot = sub(&mut client, "s", json!(["comments_via_note"])).await;
+    let snapshot = sub(&mut client, "s2", json!(["comments_via_note"])).await;
     assert_eq!(snapshot["expanded"][0]["rows"].as_array().map(Vec::len), Some(MAX_SNAPSHOT_ROWS), "{}", snapshot["t"]);
 }
 
+/// The left-out rule (spec section 10.4): a node that would make `expanded` pass 16 MiB has no entry in the
+/// snapshot, and it is not an error. Before Part B the `sub` was refused with `too_many_rows`.
 #[tokio::test]
-async fn an_expanded_snapshot_of_more_than_16_mib_is_too_many_rows_with_the_id() {
+async fn a_node_that_would_pass_16_mib_is_left_out_of_the_snapshot() {
     let server = serve().await;
     // 17 comments of 1 MiB each: more than 16 MiB as JSON.
     let body = "x".repeat(1_048_576);
@@ -672,15 +673,9 @@ async fn an_expanded_snapshot_of_more_than_16_mib_is_too_many_rows_with_the_id()
     write(&server, &alice(), Value::Array(ops)).unwrap();
     let mut client = Client::connect(server.port, &test_id("alice")).await;
     let answer = sub(&mut client, "s", json!(["comments_via_note"])).await;
-    assert_eq!(
-        (answer["t"].as_str(), answer["code"].as_str(), answer["id"].as_str()),
-        (Some("error"), Some("too_many_rows"), Some("s")),
-        "{answer}"
-    );
-    assert_eq!(
-        answer["message"],
-        "the expanded answer is too large: more than 16777216 bytes; a filter, a limit or fewer paths must narrow it"
-    );
+    assert_eq!(answer["t"], "snapshot", "{}", answer["t"]);
+    assert_eq!(answer["rows"].as_array().map(Vec::len), Some(1));
+    assert_eq!(answer["expanded"], json!([]), "the node has no entry");
 }
 
 /// 5000 tasks of project `p1` (which alice is a member of), each by its own author: a `sub` of the tasks
@@ -1136,9 +1131,10 @@ async fn children_enter_leave_and_move_and_the_cap_is_exact() {
 }
 
 /// Source 5: dependent target collections change visibility through their dependency (`members`), with no
-/// change of their own rows; their rows that change are read again by id.
+/// change of their own rows. By the left-out rule (spec section 10.4) their nodes have no entry in the snapshot
+/// and are never followed: no frame of them comes for any commit. Before Part B the nodes were followed.
 #[tokio::test]
-async fn a_dependent_forward_and_back_node_follow_their_dependency() {
+async fn a_dependent_forward_and_back_node_are_left_out_and_never_followed() {
     let mut rows = live_rows();
     rows.as_array_mut().unwrap().extend([
         insert("labels", json!({"id": "l1", "project": "p1", "name": "one"})),
@@ -1151,23 +1147,20 @@ async fn a_dependent_forward_and_back_node_follow_their_dependency() {
     let mut live = Live::start(MAX_BACK_RELATION_ROWS, rows).await;
     live.watch(alice(), &["label", "tasks_via_note"], json!({})).await;
     live.watch(bob(), &["label", "tasks_via_note"], json!({})).await;
-    assert!(live.watchers[0].model.nodes.values().all(|node| node.rows.is_empty()));
+    assert!(live.watchers.iter().all(|watcher| watcher.model.nodes.is_empty()), "no node has an entry");
     let frames = live.commit(json!([insert("members", json!({"id": "m1", "project": "p1", "user": "alice"}))])).await;
-    assert_eq!(summaries(&frames), [vec!["tasks_via_note insert t1", "label insert l1", "commit"], vec!["commit"]]);
+    assert_eq!(summaries(&frames), vec![vec!["commit"]; 2]);
     let frames = live.commit(json!([update("tasks", "t1", json!({"title": "x"})), update("labels", "l1", json!({"name": "uno"}))])).await;
-    assert_eq!(summaries(&frames), [vec!["tasks_via_note update t1", "label update l1", "commit"], vec!["commit"]]);
+    assert_eq!(summaries(&frames), vec![vec!["commit"]; 2]);
     let frames = live.commit(json!([insert("tasks", json!({"id": "t3", "note": "n1", "project": "p1"}))])).await;
-    assert_eq!(summaries(&frames), [vec!["tasks_via_note insert t3", "commit"], vec!["commit"]]);
-    // n2's label moves to l1: bob still reads no label; alice gets nothing new either (l1 is held).
+    assert_eq!(summaries(&frames), vec![vec!["commit"]; 2]);
+    // n2's label moves to l1: a root frame only.
     let frames = live.commit(json!([update("notes", "n2", json!({"label": "l1"}))])).await;
     assert_eq!(summaries(&frames), vec![vec!["root update n2", "commit"]; 2]);
     let frames = live.commit(json!([insert("members", json!({"id": "m2", "project": "p2", "user": "bob"}))])).await;
-    assert_eq!(summaries(&frames), [vec!["commit"], vec!["tasks_via_note insert t2", "commit"]]);
+    assert_eq!(summaries(&frames), vec![vec!["commit"]; 2]);
     let frames = live.commit(json!([delete("members", "m1")])).await;
-    assert_eq!(
-        summaries(&frames),
-        [vec!["tasks_via_note delete t1", "tasks_via_note delete t3", "label delete l1", "commit"], vec!["commit"]]
-    );
+    assert_eq!(summaries(&frames), vec![vec!["commit"]; 2]);
 }
 
 /// Source 6: `setNull` and a cascade inside one commit.

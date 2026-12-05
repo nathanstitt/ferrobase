@@ -70,6 +70,9 @@ pub(crate) struct NodeState {
     pub(crate) children: BTreeMap<RowId, BTreeSet<RowId>>,
     /// A back node: the parents that have more readable children than the cap.
     pub(crate) capped: BTreeSet<RowId>,
+    /// The snapshot left the node out (spec section 10.4; a dependent collection, or a node above a limit):
+    /// the client holds no entry of it, so the node and every node under it are never followed.
+    pub(crate) left_out: bool,
 }
 
 /// The expansion of one subscription: its plan, and the members of the root and of each node.
@@ -591,15 +594,21 @@ async fn follow_back(
 
 impl Expansion {
     /// The expansion of a subscription whose snapshot gave `root_rows` and `nodes` (one entry for each node
-    /// of `plan`, in its order): the members, keys, children and capped parents of spec section 6.5.
+    /// of `plan` that is not left out, in its order): the members, keys, children and capped parents of spec
+    /// section 6.5. A node with no entry is marked `left_out`.
     pub(crate) fn from_snapshot(schema: &Schema, plan: ExpandPlan, root_rows: &[Row], nodes: &[NodeRows]) -> Expansion {
         let fields = |parent: Option<usize>| -> Vec<String> { plan.link_fields(parent).into_iter().map(str::to_string).collect() };
         let root_fields = fields(None);
         let root: BTreeMap<RowId, Member> =
             root_rows.iter().map(|row| (id_of(row), Member { fingerprint: 0, links: links_of(row, &root_fields), parent: None })).collect();
         let mut states: Vec<NodeState> = Vec::with_capacity(plan.nodes().len());
-        for (index, (node, rows)) in plan.nodes().iter().zip(nodes).enumerate() {
+        for (index, node) in plan.nodes().iter().enumerate() {
             let mut state = NodeState::default();
+            let Some(rows) = nodes.iter().find(|rows| rows.node == index) else {
+                state.left_out = true;
+                states.push(state);
+                continue;
+            };
             let parent_members = match node.parent {
                 None => &root,
                 Some(parent) => states.get(parent).map_or(&root, |state| &state.members),
@@ -635,24 +644,23 @@ impl Expansion {
         Expansion { plan, root, nodes: states }
     }
 
-    /// The `expanded` list of the snapshot: one entry for each node, in the plan's (breadth-first) order,
-    /// with the node's rows from `nodes` (one entry for each node, in the same order). A back node has its
-    /// capped parents (an empty list when none); a forward node has no `capped`.
+    /// The `expanded` list of the snapshot: one entry for each node that is not left out, in the plan's
+    /// (breadth-first) order, with the node's rows from `nodes`. A back node has its capped parents (an empty
+    /// list when none); a forward node has no `capped`.
     pub(crate) fn snapshot_nodes(&self, nodes: Vec<NodeRows>) -> Vec<ExpandedNode> {
-        // `query_expanded` gives one answer for each node of the plan, in the plan's order.
-        debug_assert_eq!(self.plan.nodes().len(), nodes.len(), "one answer for each node of the plan");
-        self.plan
-            .nodes()
-            .iter()
-            .zip(nodes)
-            .map(|(node, NodeRows { rows, capped })| ExpandedNode {
-                path: node.path.clone(),
-                collection: node.collection.to_string(),
-                rows,
-                capped: match node.link {
-                    Link::Forward { .. } => None,
-                    Link::Back { .. } => Some(capped),
-                },
+        nodes
+            .into_iter()
+            .filter_map(|NodeRows { node, rows, capped }| {
+                let node = self.plan.nodes().get(node)?;
+                Some(ExpandedNode {
+                    path: node.path.clone(),
+                    collection: node.collection.to_string(),
+                    rows,
+                    capped: match node.link {
+                        Link::Forward { .. } => None,
+                        Link::Back { .. } => Some(capped),
+                    },
+                })
             })
             .collect()
     }
@@ -755,6 +763,12 @@ impl Expansion {
                 },
             };
             let Some(state) = rest.first_mut() else { break };
+            if state.left_out {
+                // The client holds no entry of the node: nothing to follow, and no change reaches the nodes under it.
+                level_changes.push(Changes::new());
+                frames.push(Vec::new());
+                continue;
+            }
             let mut node_frames = Vec::new();
             let changes = match &node.link {
                 Link::Forward { field } => {
@@ -886,12 +900,13 @@ mod tests {
         ];
         let comment = |id: &str, note: &str, author: Option<&str>| row(&[("id", Some(id)), ("note", Some(note)), ("author", author)]);
         let nodes = [
-            NodeRows { rows: vec![row(&[("id", Some("a")), ("name", None)])], capped: vec![] },
+            NodeRows { node: 0, rows: vec![row(&[("id", Some("a")), ("name", None)])], capped: vec![] },
             NodeRows {
+                node: 1,
                 rows: vec![comment("c1", "n1", Some("b")), comment("c2", "n1", Some("b")), comment("c3", "n2", None)],
                 capped: vec![id("n1")],
             },
-            NodeRows { rows: vec![row(&[("id", Some("b")), ("name", None)])], capped: vec![] },
+            NodeRows { node: 2, rows: vec![row(&[("id", Some("b")), ("name", None)])], capped: vec![] },
         ];
         let expansion = Expansion::from_snapshot(&schema, plan, &root, &nodes);
         assert_eq!(expansion.root[&id("n1")].links, vec![Some(id("a"))]);
@@ -912,7 +927,7 @@ mod tests {
             &schema,
             plan(&["author"]),
             &[row(&[("id", Some("n1")), ("author", Some("a"))])],
-            &[NodeRows { rows: vec![], capped: vec![] }],
+            &[NodeRows { node: 0, rows: vec![], capped: vec![] }],
         );
         let change = |event, row: Option<Row>, key: Option<&str>| ServerMessage::Change {
             sub: "s".into(),
@@ -989,16 +1004,18 @@ mod tests {
         let key = |prefix: &str, index: usize| format!("{prefix}{index:05}");
         let root: Vec<Row> = (0..count).map(|index| row(&[("id", Some(&key("n", index))), ("author", Some(&key("a", index)))])).collect();
         let authors = NodeRows {
+            node: 0,
             rows: (0..count).map(|index| row(&[("id", Some(&key("a", index))), ("name", Some("x"))])).collect(),
             capped: vec![],
         };
         let comments = NodeRows {
+            node: 1,
             rows: (0..count)
                 .map(|index| row(&[("id", Some(&key("c", index))), ("note", Some(&key("n", index))), ("author", Some(&key("a", index)))]))
                 .collect(),
             capped: vec![],
         };
-        let expansion = Expansion::from_snapshot(&schema, plan, &root, &[authors.clone(), comments, authors]);
+        let expansion = Expansion::from_snapshot(&schema, plan, &root, &[authors.clone(), comments, NodeRows { node: 2, ..authors }]);
         let entries: usize = expansion.root.len()
             + expansion
                 .nodes

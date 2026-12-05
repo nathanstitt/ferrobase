@@ -7,7 +7,10 @@
 //! - a forward node: the readable rows of the target whose id is a non-null value of the link field
 //!   in the parent node's rows, in id order;
 //! - a back node: for each parent row, the readable rows of the child whose link field is the parent's
-//!   id, in id order, the first `cap` of them; the parent is capped when it has more.
+//!   id, in id order, the first `cap` of them; the parent is capped when it has more;
+//! - the left-out rule (spec section 10.4): a node of a dependent collection (`teams`) has no entry, and
+//!   neither has any node under it. (The rows of a case are far below the row and byte limits; those are
+//!   in `expand_query.rs`.)
 //!
 //! Random rows of `teams` (dependent: `exists` over `members`), `members`, `authors`, `notes` (a tree)
 //! and `comments`, with private rows that the read rule hides from other users, a field read rule on a
@@ -304,6 +307,11 @@ fn link(row: &Row, field: &str) -> Option<String> {
     }
 }
 
+/// The model's node `index`, or `None` when it is left out.
+fn kept(nodes: &[NodeRows], index: usize) -> Option<&NodeRows> {
+    nodes.iter().find(|node| node.node == index)
+}
+
 /// What a node of the model saw, for the coverage counts.
 #[derive(Default)]
 struct Seen {
@@ -317,20 +325,35 @@ struct Seen {
     hidden_over_cap: usize,
     /// Node rows that lack a field of their collection (a field rule hides it).
     hidden_fields: usize,
-    /// Non-empty nodes of `teams` (dependent) and of depth 3.
-    dependent_rows: usize,
+    /// Nodes of `teams` (dependent) that are left out with parent rows that link to a team, and non-empty nodes of depth 3.
+    dependent_left_out: usize,
     deep_rows: usize,
     /// Non-empty nodes of a path back, then forward, then back.
     back_forward_back_rows: usize,
 }
 
-/// The model of spec section 6.4: `Database::query` for the readable rows of each collection, then the
-/// plan walked level by level in plain Rust.
+/// The model of spec sections 6.4 and 10.4: `Database::query` for the readable rows of each collection, then
+/// the plan walked level by level in plain Rust, with no entry for a dependent node and the nodes under it.
 fn model(db: &Database, who: &User, root_rows: &[Row], plan: &ExpandPlan, cap: usize, seen: &mut Seen) -> Vec<NodeRows> {
     let mut readable: BTreeMap<CollectionName, Vec<Row>> = BTreeMap::new();
     let mut all_ids: BTreeMap<CollectionName, Vec<Row>> = BTreeMap::new();
     let mut nodes: Vec<NodeRows> = Vec::new();
-    for node in plan.nodes() {
+    for (index, node) in plan.nodes().iter().enumerate() {
+        let parent_rows: &[Row] = match node.parent {
+            None => root_rows,
+            Some(parent) => match kept(&nodes, parent) {
+                Some(parent) => &parent.rows,
+                None => continue,
+            },
+        };
+        if node.collection == name("teams") {
+            if let Link::Forward { field } = &node.link
+                && parent_rows.iter().any(|row| link(row, field).is_some())
+            {
+                seen.dependent_left_out += 1;
+            }
+            continue;
+        }
         let rows = readable.entry(node.collection.clone()).or_insert_with(|| db.query(who, &node.collection, None).unwrap().rows).clone();
         // Every row of the collection, read as alice and bob together, to tell a hidden row from a missing one.
         let every = all_ids
@@ -345,17 +368,13 @@ fn model(db: &Database, who: &User, root_rows: &[Row], plan: &ExpandPlan, cap: u
                 every.into_values().collect()
             })
             .clone();
-        let parent_rows: &[Row] = match node.parent {
-            None => root_rows,
-            Some(parent) => &nodes[parent].rows,
-        };
         let result = match &node.link {
             Link::Forward { field } => {
                 seen.null_links += parent_rows.iter().filter(|row| link(row, field).is_none()).count();
                 let keys: BTreeSet<String> = parent_rows.iter().filter_map(|row| link(row, field)).collect();
                 let rows: Vec<Row> = rows.into_iter().filter(|row| keys.contains(row_id(row).unwrap())).collect();
                 seen.hidden_targets += keys.len() - rows.len();
-                NodeRows { rows, capped: vec![] }
+                NodeRows { node: index, rows, capped: vec![] }
             }
             Link::Back { field } => {
                 let parents: BTreeSet<String> = parent_rows.iter().filter_map(|row| link(row, "id")).collect();
@@ -386,14 +405,11 @@ fn model(db: &Database, who: &User, root_rows: &[Row], plan: &ExpandPlan, cap: u
                     kept.extend(children.into_iter().take(cap));
                 }
                 kept.sort_by(|a, b| row_id(a).cmp(&row_id(b)));
-                NodeRows { rows: kept, capped }
+                NodeRows { node: index, rows: kept, capped }
             }
         };
         let fields = db.schema().collections[&node.collection].fields.len() + 1;
         seen.hidden_fields += result.rows.iter().filter(|row| row.len() < fields).count();
-        if !result.rows.is_empty() && node.collection == name("teams") {
-            seen.dependent_rows += 1;
-        }
         if !result.rows.is_empty() && node.path.split('.').count() == 3 {
             seen.deep_rows += 1;
         }
@@ -413,7 +429,7 @@ struct Coverage {
     children: [AtomicUsize; 5],
     hidden_over_cap: AtomicUsize,
     hidden_fields: AtomicUsize,
-    dependent_rows: AtomicUsize,
+    dependent_left_out: AtomicUsize,
     deep_rows: AtomicUsize,
     back_forward_back_rows: AtomicUsize,
     windows: AtomicUsize,
@@ -430,7 +446,7 @@ impl Coverage {
         }
         add(&self.hidden_over_cap, seen.hidden_over_cap);
         add(&self.hidden_fields, seen.hidden_fields);
-        add(&self.dependent_rows, seen.dependent_rows);
+        add(&self.dependent_left_out, seen.dependent_left_out);
         add(&self.deep_rows, seen.deep_rows);
         add(&self.back_forward_back_rows, seen.back_forward_back_rows);
     }
@@ -459,13 +475,15 @@ fn check(db: &Database, case: &Case, coverage: &Coverage) -> Result<(), TestCase
         prop_assert_eq!(&answer.rows, &root_rows, "user {}: the root", who.id.as_str());
         prop_assert_eq!(&answer.end, &end, "user {}: the end", who.id.as_str());
         prop_assert_eq!(answer.seq, seq);
-        prop_assert_eq!(answer.nodes.len(), nodes.len());
-        for ((node, actual), expected) in plan.nodes().iter().zip(&answer.nodes).zip(&nodes) {
+        let kept_nodes = |nodes: &[NodeRows]| nodes.iter().map(|node| plan.nodes()[node.node].path.clone()).collect::<Vec<_>>();
+        prop_assert_eq!(kept_nodes(&answer.nodes), kept_nodes(&nodes), "user {}: the nodes that are not left out", who.id.as_str());
+        for (actual, expected) in answer.nodes.iter().zip(&nodes) {
+            let node = &plan.nodes()[expected.node];
             prop_assert_eq!(actual, expected, "user {}, node {}", who.id.as_str(), node.path.as_str());
             if let Link::Back { field } = &node.link {
                 let parent_rows = match node.parent {
                     None => &root_rows,
-                    Some(parent) => &nodes[parent].rows,
+                    Some(parent) => &kept(&nodes, parent).expect("the parent of a kept node is kept").rows,
                 };
                 let parents: Vec<RowId> = parent_rows.iter().filter_map(|row| row_id(row)).map(RowId::from).collect();
                 let children = db.query_children(&who, &node.collection, field, &parents, CAP).unwrap();
@@ -502,7 +520,7 @@ fn the_expanded_snapshot_equals_the_in_memory_model() {
 
 /// Each shape occurs in the generated cases: a target that the user may not read, a null link, parents
 /// with 0, 1, cap - 1, cap and more readable children, a parent at the cap with hidden children beyond
-/// it, a hidden field, a non-empty dependent node, a non-empty node of depth 3, a non-empty node of a path
+/// it, a hidden field, a dependent node left out where its parent rows link to a team, a non-empty node of depth 3, a non-empty node of a path
 /// back, then forward, then back, a window with an end,
 /// users with different nodes. A fixed seed, so that a count of zero is a defect of the strategy and
 /// never a chance of one run.
@@ -523,7 +541,7 @@ fn the_strategy_reaches_every_shape_on_a_fixed_seed() {
         ("parents with more than cap children", load(&coverage.children[4])),
         ("parents at the cap with hidden children beyond it", load(&coverage.hidden_over_cap)),
         ("rows with a hidden field", load(&coverage.hidden_fields)),
-        ("dependent nodes with rows", load(&coverage.dependent_rows)),
+        ("dependent nodes left out with links", load(&coverage.dependent_left_out)),
         ("depth-3 nodes with rows", load(&coverage.deep_rows)),
         ("back-forward-back nodes with rows", load(&coverage.back_forward_back_rows)),
         ("windows with an end", load(&coverage.windows)),
@@ -558,10 +576,11 @@ fn the_model_walks_the_plan_of_section_6_4() {
     let root = db.query(&alice, &name("notes"), None).unwrap().rows;
     let nodes = model(&db, &alice, &root, &plan, CAP, &mut Seen::default());
     let ids = |node: &NodeRows| node.rows.iter().map(|row| name_of(row_id(row).unwrap())).collect::<Vec<_>>();
-    // n0's author "a" is alice's; N1's "B" is bob's and private. "a" is in team t1, where alice is a member.
+    // n0's author "a" is alice's; N1's "B" is bob's and private. "a" is in team t1, but `teams` is
+    // dependent: the node `author.team` (node 2) is left out.
+    assert_eq!(nodes.iter().map(|node| node.node).collect::<Vec<_>>(), [0, 1]);
     assert_eq!(ids(&nodes[0]), ["a"]);
     // n0 has the comments c00 (private, bob's) and c01 to c04: alice reads 4, the cap keeps 3.
     assert_eq!(ids(&nodes[1]), ["c01", "c02", "c03"]);
     assert_eq!(nodes[1].capped, vec![RowId::from(test_id("n0").as_str())]);
-    assert_eq!(ids(&nodes[2]), ["t1"]);
 }

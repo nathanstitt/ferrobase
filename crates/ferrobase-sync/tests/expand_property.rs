@@ -10,7 +10,8 @@
 //! - `authors`: a field read rule on `secret` (a field that is no link).
 //! - `notes`, `comments` and `authors` hide the private rows of other users (a row rule for each user).
 //! - `labels` (forward) and `tasks` (back, `note` indexed, `cascade`) are dependent: a user reads them for the
-//!   projects that a `members` row of the user names.
+//!   projects that a `members` row of the user names. By the left-out rule (spec section 10.4) a node of them,
+//!   and every node under it, has no entry in a snapshot and is never followed.
 //!
 //! A connection holds 1 to 3 subscriptions of `notes`, each with a filter or an ordered window as its root, and
 //! 1 to 4 paths of depth 1 to 3 of any legal shape (also back, forward, back; two paths to one collection).
@@ -779,6 +780,13 @@ struct Sub {
     plan: Vec<(String, String)>,
 }
 
+/// The nodes of `plan` that a snapshot holds: every node that is not of a dependent collection and not under one.
+fn left_in(plan: &[(String, String)]) -> Vec<&(String, String)> {
+    let left_out: Vec<&str> =
+        plan.iter().filter(|(_, collection)| matches!(collection.as_str(), LABELS | TASKS)).map(|(path, _)| path.as_str()).collect();
+    plan.iter().filter(|(path, _)| !left_out.iter().any(|out| path == out || path.starts_with(&format!("{out}.")))).collect()
+}
+
 fn sub_of(index: usize, kind: &SubKind) -> Sub {
     let order = kind.window.as_ref().map(|window| {
         let field = ["rank", "title"][window.field % 2];
@@ -1150,9 +1158,12 @@ impl Run<'_> {
                     .as_array()
                     .unwrap_or_else(|| panic!("{user}: a snapshot of a sub with expand without expanded: {frame}"));
                 let paths: Vec<&str> = expanded.iter().map(|node| node["path"].as_str().unwrap_or_default()).collect();
-                let planned: Vec<&str> = sub.plan.iter().map(|(path, _)| path.as_str()).collect();
+                // The left-out rule (spec section 10.4): a node of a dependent collection (`labels`, `tasks`) has no
+                // entry, and neither has a node under it. The rows of a case are far below the other limits.
+                let kept = left_in(&sub.plan);
+                let planned: Vec<&str> = kept.iter().map(|(path, _)| path.as_str()).collect();
                 assert_eq!(paths, planned, "{user}: the nodes of a snapshot in the plan's order: {frame}");
-                for (node, (_, collection)) in expanded.iter().zip(&sub.plan) {
+                for (node, (_, collection)) in expanded.iter().zip(&kept) {
                     assert_eq!(node["collection"], json!(collection), "{frame}");
                     for row in node["rows"].as_array().expect("a node has rows") {
                         check_visible(&user, collection, row, &frame);

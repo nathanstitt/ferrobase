@@ -300,6 +300,13 @@ impl Collection {
         self.fields.values().any(|field| field.read.is_some())
     }
 
+    /// True when `field` is the first column of an index that the collection declares: a read by its
+    /// value (a back node of an expansion, a key read) then searches the index and never scans the table.
+    #[must_use]
+    pub fn leads_index(&self, field: &str) -> bool {
+        self.indexes.iter().any(|index| index.fields.first().map(String::as_str) == Some(field))
+    }
+
     /// The names of the fields that `user` may read in `row`: `id`, each field without a read rule, and each
     /// field whose read rule is true. A rule sees the whole `row`, also the fields that it hides from `user`.
     /// Give it the full row: a field that the row lacks reads as null, as in `Expr::eval`.

@@ -27,15 +27,42 @@ pub const MAX_BACK_RELATION_ROWS: usize = 1_000;
 /// hold the path, so that an error text never echoes a large input.
 pub const MAX_EXPAND_PATH_BYTES: usize = 256;
 
-/// The most bytes of the rows of one expanded answer (`Database::query_expanded`): the root rows and
-/// the rows of every node, each counted as its JSON and a comma, while they are read. A larger answer is
-/// refused with `QueryError::ExpandTooLarge` (code `too_many_rows`). The answer is built in memory and
-/// sent as one frame, so this bounds the memory of one answer.
+/// The most bytes of the rows of one `expanded` (spec section 10.4): the rows of every node, each counted
+/// as its JSON and a comma, while they are read; the root rows do not count. A node that would pass it is
+/// left out, with every node under it. The answer is built in memory and sent as one frame, so this
+/// bounds the memory of one `expanded`. `Database::query_children` refuses more than this with
+/// `QueryError::ExpandTooLarge`.
 pub const MAX_EXPANDED_BYTES: usize = 16 * 1_048_576;
+
+/// The bounds of one expansion (spec section 10.4). A node above `node_rows` rows, or a node that would make
+/// the rows of all nodes pass `bytes`, is left out with every node under it; it is never an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExpandLimits {
+    /// The most children of one parent in a back node; a parent with more is capped.
+    pub back_relation_rows: usize,
+    /// The most rows of one node.
+    pub node_rows: usize,
+    /// The most bytes of the rows of all nodes as JSON.
+    pub bytes: usize,
+}
+
+impl Default for ExpandLimits {
+    /// The limits of the spec: [`MAX_BACK_RELATION_ROWS`], `MAX_SNAPSHOT_ROWS` and [`MAX_EXPANDED_BYTES`].
+    fn default() -> Self {
+        ExpandLimits {
+            back_relation_rows: MAX_BACK_RELATION_ROWS,
+            node_rows: crate::database::MAX_SNAPSHOT_ROWS,
+            bytes: MAX_EXPANDED_BYTES,
+        }
+    }
+}
 
 /// The rows of one node of an expansion.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NodeRows {
+    /// The index of the node in [`ExpandPlan::nodes`]. A node that is left out has no `NodeRows`, so the
+    /// index tells which node this is.
+    pub node: usize,
     /// The rows of the node that the user may read, projected for the user, in id order (byte by byte).
     pub rows: Vec<Row>,
     /// For a back node: the parents that have more readable children than the cap, in id order. Empty
@@ -52,7 +79,7 @@ pub struct ExpandedSnapshot {
     pub rows: Vec<Row>,
     /// The end of the window for an ordered root; `None` for a root with no order.
     pub end: Option<WindowEnd>,
-    /// One entry for each node of the plan, in plan order.
+    /// One entry for each node of the plan that is not left out (spec section 10.4), in plan order.
     pub nodes: Vec<NodeRows>,
     /// The sequence number of the last commit that every row includes.
     pub seq: u64,
@@ -344,8 +371,7 @@ fn check_link(schema: &Schema, path: &str, current: &CollectionName, resolved: &
     if collection.fields.get(field).is_some_and(|definition| definition.read.is_some()) {
         return Err(ExpandError::HiddenLink { path: path.to_string(), field: field.clone() });
     }
-    let indexed = collection.indexes.iter().any(|index| index.fields.first() == Some(field));
-    if matches!(resolved.link, Link::Back { .. }) && !indexed {
+    if matches!(resolved.link, Link::Back { .. }) && !collection.leads_index(field) {
         return Err(ExpandError::UnindexedLink { path: path.to_string(), collection: owner.clone(), field: field.clone() });
     }
     Ok(())

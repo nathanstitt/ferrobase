@@ -16,8 +16,9 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use crate::{
     aggregate::{AggregateError, AggregateQuery, AggregateSnapshot, MAX_AGGREGATE_BYTES, MAX_GROUPS, group_bytes, json_bytes},
     capture::{Capture, load_columns, raw_id, table_names, to_changes},
-    expand::{Children, ExpandError, ExpandPlan, ExpandedSnapshot, Link, MAX_EXPANDED_BYTES, NodeRows},
+    expand::{Children, ExpandError, ExpandLimits, ExpandPlan, ExpandedSnapshot, Link, MAX_EXPANDED_BYTES, NodeRows},
     expr::{Expr, ExprError, MAX_NODES},
+    keys::{KeyError, KeyField},
     names::{CollectionName, RowId},
     order::{CheckedOrder, Extent, OrderError, OrderTerm, OrderedSnapshot, Window, WindowEnd, effective_filter},
     rule::{ROW_ALIAS, RowRule},
@@ -248,6 +249,10 @@ pub struct Delta {
     pub deletes: Vec<RowId>,
     /// The sequence number of the last commit that the delta includes.
     pub seq: u64,
+    /// The related rows of `rows` (spec section 10.3) for a delta that is read with an expand plan
+    /// (`Database::query_delta_expanded`, `Database::query_keys_delta_expanded`): one entry for each node
+    /// that is not left out, in plan order. Empty for a delta with no plan.
+    pub nodes: Vec<NodeRows>,
 }
 
 /// Why the database gives no delta for a `since`: the client must take a snapshot.
@@ -341,13 +346,18 @@ pub enum QueryError {
     /// fit the schema.
     #[error("invalid expand: {0}")]
     InvalidExpand(ExpandError),
-    /// The rows of an expanded answer are larger than `limit` bytes as JSON (`MAX_EXPANDED_BYTES`). Its
-    /// code is `too_many_rows`: the client narrows it as it narrows too many rows.
+    /// The rows of a children query (`Database::query_children`) are larger than `limit` bytes as JSON
+    /// (`MAX_EXPANDED_BYTES`). Its code is `too_many_rows`: the client narrows it as it narrows too many
+    /// rows. An expansion never gives it: a node that would pass the limit is left out (spec section 10.4).
     #[error("the expanded answer is too large: more than {limit} bytes; a filter, a limit or fewer paths must narrow it")]
     ExpandTooLarge {
         /// The most bytes of an expanded answer.
         limit: usize,
     },
+    /// The key field of a key read does not pass `Schema::key_field` for the database's schema. Its code
+    /// is `invalid_keys`.
+    #[error("invalid key: {0}")]
+    InvalidKey(KeyError),
     /// SQLite failed; the text holds the cause.
     #[error("storage error: {0}")]
     Storage(String),
@@ -371,6 +381,7 @@ impl QueryError {
             QueryError::TooManyGroups { .. } | QueryError::AggregateTooLarge { .. } => "too_many_groups",
             QueryError::AggregateOverflow { .. } => "aggregate_overflow",
             QueryError::InvalidExpand(_) => "invalid_expand",
+            QueryError::InvalidKey(_) => "invalid_keys",
             QueryError::Storage(_) | QueryError::Internal(_) => "storage",
         }
     }
@@ -1736,7 +1747,7 @@ fn check_link_field(owner: &Collection, field: &str, target: Option<&CollectionN
 /// Checks that `field` of the child collection `owner` (named `name`) is the first column of an index, so
 /// that a children query seeks and never scans. `path` names the expand path in the refusal.
 fn check_back_index(owner: &Collection, name: &CollectionName, field: &str, path: &str) -> Result<(), QueryError> {
-    if owner.indexes.iter().any(|index| index.fields.first().map(String::as_str) == Some(field)) {
+    if owner.leads_index(field) {
         return Ok(());
     }
     Err(QueryError::InvalidExpand(ExpandError::UnindexedLink {
@@ -1762,19 +1773,118 @@ fn row_id(row: &Row) -> Option<&str> {
     }
 }
 
-/// The bytes of the rows of an expanded answer as JSON, counted as they are read, against [`MAX_EXPANDED_BYTES`].
-#[derive(Default)]
+/// The bytes of rows as JSON, counted as they are read, against a limit ([`MAX_EXPANDED_BYTES`] by default).
 struct AnswerBytes {
     used: usize,
+    limit: usize,
+}
+
+impl Default for AnswerBytes {
+    fn default() -> Self {
+        AnswerBytes { used: 0, limit: MAX_EXPANDED_BYTES }
+    }
 }
 
 impl AnswerBytes {
-    /// Counts `row` and a comma; `ExpandTooLarge` when the answer passes the cap.
+    /// Counts `row` and a comma; `ExpandTooLarge` when the count passes the limit.
     fn add(&mut self, row: &Row) -> Result<(), QueryError> {
-        let budget = MAX_EXPANDED_BYTES.saturating_sub(self.used);
-        let size = json_bytes(row, budget).ok_or(QueryError::ExpandTooLarge { limit: MAX_EXPANDED_BYTES })?;
+        let budget = self.limit.saturating_sub(self.used);
+        let size = json_bytes(row, budget).ok_or(QueryError::ExpandTooLarge { limit: self.limit })?;
         self.used = self.used.saturating_add(size).saturating_add(1);
         Ok(())
+    }
+}
+
+/// What the expansion of some rows reads with (spec section 10): the plan, the condition of each node (the
+/// read rule of its collection, in id order; none for a node of a dependent collection, which is left
+/// out), the forward fields of the root that limit the nodes (`only`), and the bounds.
+struct Expander<'a> {
+    plan: &'a ExpandPlan,
+    conditions: Vec<Option<Condition<'a>>>,
+    only: Option<&'a BTreeSet<String>>,
+    limits: ExpandLimits,
+}
+
+impl Expander<'_> {
+    /// The nodes of the plan for the parent rows `rows` (the root's), read on `conn` in its transaction, in
+    /// plan order (breadth-first). Each node reads from the rows of its parent node as they are in the
+    /// answer:
+    /// - a forward node on the field `f`: the rows of the target whose id is a value of `f` in the parent
+    ///   rows (each value once, nulls left out), with the id statements of `query_ids`;
+    /// - a back node on the child's field `f`: for each parent row, the children whose `f` is its id, at
+    ///   most `back_relation_rows` of them (the first by id); a parent with more is in the node's `capped`.
+    ///
+    /// The left-out rule (spec section 10.4): a node is left out, with every node under it, when its
+    /// collection is dependent, when it is not under a field of `only`, when it has more than `node_rows`
+    /// rows, or when its rows would make the rows of all nodes pass `bytes`. A node that is left out has
+    /// no entry; it is never an error. `rows` do not count toward `bytes`.
+    fn read(&self, conn: &Connection, user: &User, rows: &[Row]) -> Result<Vec<NodeRows>, QueryError> {
+        let mut read: Vec<Option<NodeRows>> = Vec::with_capacity(self.plan.nodes.len());
+        let mut used = 0_usize;
+        for (index, (node, condition)) in self.plan.nodes.iter().zip(&self.conditions).enumerate() {
+            let parent_rows = match node.parent {
+                None if self.only.is_some_and(|only| !matches!(&node.link, Link::Forward { field } if only.contains(field))) => None,
+                None => Some(rows),
+                Some(parent) => read.get(parent).and_then(Option::as_ref).map(|parent| parent.rows.as_slice()),
+            };
+            let (Some(parent_rows), Some(condition)) = (parent_rows, condition) else {
+                read.push(None);
+                continue;
+            };
+            let budget = self.limits.bytes.saturating_sub(used);
+            match self.read_node(conn, user, index, condition, parent_rows, budget)? {
+                Some((rows, bytes)) => {
+                    used = used.saturating_add(bytes);
+                    read.push(Some(rows));
+                }
+                None => read.push(None),
+            }
+        }
+        Ok(read.into_iter().flatten().collect())
+    }
+
+    /// The rows of the node `index` and their bytes, or `None` when the node has more than `node_rows` rows
+    /// or more than `budget` bytes. The read stops at the first row that passes a bound.
+    fn read_node(
+        &self,
+        conn: &Connection,
+        user: &User,
+        index: usize,
+        condition: &Condition<'_>,
+        parent_rows: &[Row],
+        budget: usize,
+    ) -> Result<Option<(NodeRows, usize)>, QueryError> {
+        let node = &self.plan.nodes[index];
+        let (mut count, mut bytes, mut over) = (0_usize, AnswerBytes { used: 0, limit: budget }, false);
+        let keep = |row: &Row| {
+            count += 1;
+            if count > self.limits.node_rows || bytes.add(row).is_err() {
+                over = true;
+                // Only stops the read: `over` makes the node left out.
+                return Err(QueryError::TooManyRows { limit: self.limits.node_rows });
+            }
+            Ok(())
+        };
+        let result = match &node.link {
+            Link::Forward { field } => {
+                let keys: BTreeSet<RowId> = parent_rows.iter().filter_map(|row| link_value(row, field)).collect();
+                let keys: Vec<&RowId> = keys.iter().collect();
+                rows_by_ids(conn, &node.collection, condition, user, &keys, keep).map(|rows| (rows, Vec::new()))
+            }
+            Link::Back { field } => {
+                let parents: BTreeSet<RowId> = parent_rows.iter().filter_map(|row| link_value(row, "id")).collect();
+                let parents: Vec<&RowId> = parents.iter().collect();
+                read_children(conn, &node.collection, condition, user, (field, self.limits.back_relation_rows), &parents, keep)
+            }
+        };
+        match result {
+            Err(_) if over => {
+                tracing::debug!(path = %node.path, collection = %node.collection, rows = count, "a node of an expansion is left out");
+                Ok(None)
+            }
+            Err(error) => Err(error),
+            Ok((rows, capped)) => Ok(Some((NodeRows { node: index, rows, capped }, bytes.used))),
+        }
     }
 }
 
@@ -1916,6 +2026,32 @@ fn projected(collection: &Collection, user: &User, rows: Vec<Row>) -> Vec<Row> {
         return rows;
     }
     rows.iter().map(|row| collection.project(row, user)).collect()
+}
+
+/// The rows of `condition` projected for `user`, in its order: at most [`MAX_SNAPSHOT_ROWS`], else
+/// `QueryError::TooManyRows`. One row more than the limit is read, to tell a full result from one that is too large.
+fn limited_rows(conn: &Connection, name: &CollectionName, condition: &Condition<'_>, user: &User) -> Result<Vec<Row>, QueryError> {
+    let rows = select_rows(conn, name, condition, Some(MAX_SNAPSHOT_ROWS + 1))?;
+    if rows.len() > MAX_SNAPSHOT_ROWS {
+        return Err(QueryError::TooManyRows { limit: MAX_SNAPSHOT_ROWS });
+    }
+    Ok(projected(condition.definition, user, rows))
+}
+
+/// Logs a key read: the collection, the field, the count of values and of rows, never a value.
+fn log_keys(key: &KeyField, values: &[RowId], answer: Result<(usize, u64), &QueryError>) {
+    let (collection, field) = (key.collection(), key.field());
+    match answer {
+        Ok((rows, seq)) => tracing::debug!(collection = %collection, field, values = values.len(), rows, seq, "key query"),
+        Err(error) => {
+            tracing::debug!(collection = %collection, field, values = values.len(), code = error.code(), "a key query is refused");
+        }
+    }
+}
+
+/// The rows and the capped parents of some nodes, for logs.
+fn node_counts(nodes: &[NodeRows]) -> (usize, usize) {
+    nodes.iter().fold((0, 0), |(rows, capped), node| (rows + node.rows.len(), capped + node.capped.len()))
 }
 
 fn read_seq(conn: &Connection) -> Result<u64, QueryError> {
@@ -2443,28 +2579,20 @@ impl Database {
         Ok(snapshot)
     }
 
-    /// The root rows (as `query`, or `query_ordered` when `order` is given) and every node of `plan`, in one read transaction (spec section 6.4).
+    /// The root rows (as `query`, or `query_ordered` when `order` is given) and every node of `plan` that
+    /// is not left out, in one read transaction (spec sections 6.4 and 10.4).
     ///
-    /// In the transaction: `seq`, the root rows, then each node in plan order (breadth-first), from the
-    /// rows of its parent node (the root rows for a node of depth 1) as they are in the answer:
-    /// - a forward node on the field `f`: the rows of the target whose id is a value of `f` in the parent
-    ///   rows (each value once, nulls left out), with the id statements of `query_ids`;
-    /// - a back node on the child's field `f`: for each parent row, the children whose `f` is its id, at
-    ///   most `cap` of them (the first by id); a parent with more is in the node's `capped`.
-    ///
-    /// Each node's rows pass the read rule of the node's own collection (also with `exists`) for `user`,
-    /// and are projected with its field read rules, by the same condition as `query`: a row that `user`
-    /// may not read is not in the answer, gives no link value to a deeper node, and never counts toward a
-    /// cap. A node's rows are in id order; a row can be in more than one node. The keys and the parents
-    /// are bound in chunks of 500.
+    /// In the transaction: `seq`, the root rows, then the nodes of the root rows as `expand_rows` reads them,
+    /// with at most `cap` children of one parent in a back node and the other bounds of
+    /// [`ExpandLimits::default`]. A node of a dependent collection, a node of more than
+    /// [`MAX_SNAPSHOT_ROWS`] rows, and a node that would make the node rows pass [`MAX_EXPANDED_BYTES`] are
+    /// left out, with every node under them; that is never an error.
     ///
     /// # Errors
     ///
-    /// The checks and errors of `query` (no `order`) or of `query_ordered` (with an `order`) for the root;
-    /// a plan whose nodes do not fit the schema and `collection` (a link that is not a relation of the
-    /// node before it, a link field with a read rule, a parent after its child), `QueryError::InvalidExpand`;
-    /// a node of more than [`MAX_SNAPSHOT_ROWS`] rows (`QueryError::TooManyRows`); root and node rows of
-    /// more than [`MAX_EXPANDED_BYTES`] as JSON (`QueryError::ExpandTooLarge`); or a SQLite failure.
+    /// The checks and errors of `query` (no `order`) or of `query_ordered` (with an `order`) for the root,
+    /// also more than [`MAX_SNAPSHOT_ROWS`] root rows (`QueryError::TooManyRows`); a plan whose nodes do
+    /// not fit the schema and `collection` (`QueryError::InvalidExpand`); or a SQLite failure.
     pub fn query_expanded(
         &self,
         user: &User,
@@ -2478,73 +2606,157 @@ impl Database {
             None => RootRead::Plain(self.checked_condition(user, collection, filter, None)?),
             Some((terms, extent)) => RootRead::Ordered(self.ordered_read(user, collection, filter, terms, extent)?),
         };
-        self.check_plan(collection, plan)?;
-        // The nodes have no filter and the id order: the condition is the read rule over the table.
-        let conditions = plan
-            .nodes
-            .iter()
-            .map(|node| self.condition(self.definition(&node.collection)?, user, &node.collection, None, CheckedOrder::ID))
-            .collect::<Result<Vec<_>, _>>()?;
+        let limits = ExpandLimits { back_relation_rows: cap, ..ExpandLimits::default() };
+        let expander = self.expander(user, collection, plan, None, limits)?;
         let answer = self.with_reader(|conn| {
             // The first read of the transaction fixes its snapshot; the root and every node read the same one.
             let seq = read_seq(conn)?;
             let (rows, end) = match &root {
-                RootRead::Plain(condition) => {
-                    let rows = select_rows(conn, collection, condition, Some(MAX_SNAPSHOT_ROWS + 1))?;
-                    (projected(condition.definition, user, rows), None)
-                }
+                RootRead::Plain(condition) => (limited_rows(conn, collection, condition, user)?, None),
                 RootRead::Ordered(read) => {
                     let (rows, end) = self.read_window(conn, user, collection, read)?;
+                    if rows.len() > MAX_SNAPSHOT_ROWS {
+                        return Err(QueryError::TooManyRows { limit: MAX_SNAPSHOT_ROWS });
+                    }
                     (rows, Some(end))
                 }
             };
-            if rows.len() > MAX_SNAPSHOT_ROWS {
-                return Err(QueryError::TooManyRows { limit: MAX_SNAPSHOT_ROWS });
-            }
-            let mut bytes = AnswerBytes::default();
-            rows.iter().try_for_each(|row| bytes.add(row))?;
-            let mut nodes: Vec<NodeRows> = Vec::with_capacity(plan.nodes.len());
-            for (node, condition) in plan.nodes.iter().zip(&conditions) {
-                let parent_rows = match node.parent {
-                    None => &rows,
-                    Some(parent) => &nodes[parent].rows,
-                };
-                let mut count = 0_usize;
-                let keep = |row: &Row| {
-                    count += 1;
-                    if count > MAX_SNAPSHOT_ROWS {
-                        return Err(QueryError::TooManyRows { limit: MAX_SNAPSHOT_ROWS });
-                    }
-                    bytes.add(row)
-                };
-                let read = match &node.link {
-                    Link::Forward { field } => {
-                        let keys: BTreeSet<RowId> = parent_rows.iter().filter_map(|row| link_value(row, field)).collect();
-                        let keys: Vec<&RowId> = keys.iter().collect();
-                        NodeRows { rows: rows_by_ids(conn, &node.collection, condition, user, &keys, keep)?, capped: Vec::new() }
-                    }
-                    Link::Back { field } => {
-                        let parents: BTreeSet<RowId> = parent_rows.iter().filter_map(|row| link_value(row, "id")).collect();
-                        let parents: Vec<&RowId> = parents.iter().collect();
-                        let (rows, capped) = read_children(conn, &node.collection, condition, user, (field, cap), &parents, keep)?;
-                        NodeRows { rows, capped }
-                    }
-                };
-                nodes.push(read);
-            }
+            let nodes = expander.read(conn, user, &rows)?;
             Ok(ExpandedSnapshot { rows, end, nodes, seq })
         });
         let dependent = self.schema.is_dependent(collection);
         match &answer {
             Ok(answer) => {
-                let node_rows: usize = answer.nodes.iter().map(|node| node.rows.len()).sum();
-                let capped: usize = answer.nodes.iter().map(|node| node.capped.len()).sum();
-                tracing::debug!(collection = %collection, dependent, nodes = plan.nodes.len(), rows = answer.rows.len(), node_rows, capped, seq = answer.seq, "expanded query");
+                let (node_rows, capped) = node_counts(&answer.nodes);
+                let left_out = plan.nodes.len() - answer.nodes.len();
+                tracing::debug!(collection = %collection, dependent, nodes = plan.nodes.len(), left_out, rows = answer.rows.len(), node_rows, capped, seq = answer.seq, "expanded query");
             }
             Err(error) => {
                 tracing::debug!(collection = %collection, dependent, nodes = plan.nodes.len(), code = error.code(), "an expanded query is refused");
             }
         }
+        answer
+    }
+
+    /// The nodes of `plan` for the given rows of `collection` (the plan's root), in their own read
+    /// transaction: the prefetch of a `change` (spec section 10.3). `rows` are rows that `user` may read,
+    /// as a query gave them; they are not read again. `only`, when given, names forward link fields of the
+    /// root: the answer then holds only the nodes under those fields (an `update` that changed them).
+    ///
+    /// Each node's rows pass the read rule of the node's own collection for `user` and are projected with
+    /// its field read rules, by the same condition as `query`: a row that `user` may not read is not in the
+    /// answer, gives no link value to a deeper node, and never counts toward a cap. A node's rows are in id
+    /// order; a row can be in more than one node. The keys and the parents are bound in chunks of 500.
+    ///
+    /// The left-out rule (spec section 10.4): a node of a dependent collection, a node of more than
+    /// `limits.node_rows` rows, and a node that would make the node rows pass `limits.bytes` as JSON are
+    /// left out, with every node under them. A node that is left out has no entry; it is never an error.
+    /// The bytes of `rows` do not count.
+    ///
+    /// # Errors
+    ///
+    /// A plan whose nodes do not fit the schema and `collection` (`QueryError::InvalidExpand`, or
+    /// `QueryError::Internal` for a parent after its node); or a SQLite failure.
+    pub fn expand_rows(
+        &self,
+        user: &User,
+        collection: &CollectionName,
+        rows: &[Row],
+        plan: &ExpandPlan,
+        only: Option<&BTreeSet<String>>,
+        limits: ExpandLimits,
+    ) -> Result<Vec<NodeRows>, QueryError> {
+        let expander = self.expander(user, collection, plan, only, limits)?;
+        let nodes = self.with_reader(|conn| expander.read(conn, user, rows))?;
+        let (node_rows, capped) = node_counts(&nodes);
+        tracing::debug!(collection = %collection, rows = rows.len(), nodes = nodes.len(), left_out = plan.nodes.len() - nodes.len(), node_rows, capped, "expanded rows");
+        Ok(nodes)
+    }
+
+    /// The checked plan and the condition of each node for `user`, for `Expander::read`. A node of a
+    /// dependent collection gets no condition: it is left out.
+    fn expander<'a>(
+        &'a self,
+        user: &User,
+        root: &CollectionName,
+        plan: &'a ExpandPlan,
+        only: Option<&'a BTreeSet<String>>,
+        limits: ExpandLimits,
+    ) -> Result<Expander<'a>, QueryError> {
+        self.check_plan(root, plan)?;
+        // The nodes have no filter and the id order: the condition is the read rule over the table.
+        let conditions = plan
+            .nodes
+            .iter()
+            .map(|node| {
+                if self.schema.is_dependent(&node.collection) {
+                    return Ok(None);
+                }
+                self.condition(self.definition(&node.collection)?, user, &node.collection, None, CheckedOrder::ID).map(Some)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Expander { plan, conditions, only, limits })
+    }
+
+    /// The condition of a key read (spec section 9.1): the read rule of the key's collection AND
+    /// `r."<field>" IN (SELECT value FROM json_each(?))`, with `values` bound as one JSON array, in id
+    /// order. The key is checked again against this database's schema, so the field in the SQL text is
+    /// a name of it.
+    fn key_condition(&self, user: &User, key: &KeyField, values: &[RowId]) -> Result<Condition<'_>, QueryError> {
+        let key = self.schema.key_field(key.collection(), key.field()).map_err(QueryError::InvalidKey)?;
+        let mut condition = self.condition(self.definition(key.collection())?, user, key.collection(), None, CheckedOrder::ID)?;
+        // The field is a name of the schema (`key_field`), so it is safe as a quoted identifier.
+        condition.sql = format!("({}) AND ({ROW_ALIAS}.\"{}\" IN (SELECT value FROM json_each(?)))", condition.sql, key.field());
+        let list = serde_json::to_string(values).map_err(|error| QueryError::Internal(format!("a key list as JSON: {error}")))?;
+        condition.params.push(Scalar::Text(list));
+        Ok(condition)
+    }
+
+    /// The rows of a key subscription (spec section 9): the rows of the key's collection that `user` may
+    /// read and whose key field is one of `values`, projected for `user` as in `query`, in id order, with
+    /// the sequence number that they include. A value given twice counts once; an empty list gives no
+    /// rows. The values are bound as one JSON value, whatever their text. A read rule with `exists` reads
+    /// the other collections in the same read transaction.
+    ///
+    /// # Errors
+    ///
+    /// A key that does not pass `Schema::key_field` for this database's schema (`QueryError::InvalidKey`),
+    /// more than [`MAX_SNAPSHOT_ROWS`] rows (`QueryError::TooManyRows`), or a SQLite failure.
+    pub fn query_keys(&self, user: &User, key: &KeyField, values: &[RowId]) -> Result<Snapshot, QueryError> {
+        let condition = self.key_condition(user, key, values)?;
+        let snapshot = self.with_reader(|conn| {
+            let seq = read_seq(conn)?;
+            Ok(Snapshot { rows: limited_rows(conn, key.collection(), &condition, user)?, seq })
+        });
+        log_keys(key, values, snapshot.as_ref().map(|snapshot| (snapshot.rows.len(), snapshot.seq)));
+        snapshot
+    }
+
+    /// `query_keys` and the nodes of `plan` for its rows, in one read transaction: the answer of a key
+    /// subscription with paths (a `snapshot` or a `keyed`, spec section 10.3). The nodes are read as
+    /// `expand_rows` reads them, with the left-out rule. `end` is `None`.
+    ///
+    /// # Errors
+    ///
+    /// As `query_keys`; also a plan whose nodes do not fit the schema and the key's collection
+    /// (`QueryError::InvalidExpand`).
+    pub fn query_keys_expanded(
+        &self,
+        user: &User,
+        key: &KeyField,
+        values: &[RowId],
+        plan: &ExpandPlan,
+        limits: ExpandLimits,
+    ) -> Result<ExpandedSnapshot, QueryError> {
+        let condition = self.key_condition(user, key, values)?;
+        let expander = self.expander(user, key.collection(), plan, None, limits)?;
+        let answer = self.with_reader(|conn| {
+            let seq = read_seq(conn)?;
+            let rows = limited_rows(conn, key.collection(), &condition, user)?;
+            let nodes = expander.read(conn, user, &rows)?;
+            Ok(ExpandedSnapshot { rows, end: None, nodes, seq })
+        });
+        log_keys(key, values, answer.as_ref().map(|answer| (answer.rows.len(), answer.seq)));
         answer
     }
 
@@ -2699,6 +2911,82 @@ impl Database {
         since: u64,
     ) -> Result<Resume, QueryError> {
         let condition = self.checked_condition(user, collection, filter, window)?;
+        self.delta(user, collection, &condition, since, None)
+    }
+
+    /// `query_delta` (no `window`) or `query_window_delta` (with a `window`), and the nodes of `plan` for
+    /// the delta's `rows`, in the delta's read transaction ([`Delta::nodes`]): a `delta` with `expanded`
+    /// (spec section 10.3). The nodes are read as `expand_rows` reads them, with the left-out rule; the
+    /// `deletes` get none. A refused delta reads no node.
+    ///
+    /// `expand` is the plan and its bounds, as `expand_rows` takes them.
+    ///
+    /// # Errors
+    ///
+    /// As `query_delta` or `query_window_delta`; also a plan whose nodes do not fit the schema and
+    /// `collection` (`QueryError::InvalidExpand`).
+    pub fn query_delta_expanded(
+        &self,
+        user: &User,
+        collection: &CollectionName,
+        filter: Option<&Expr>,
+        window: Option<&Window>,
+        since: u64,
+        (plan, limits): (&ExpandPlan, ExpandLimits),
+    ) -> Result<Resume, QueryError> {
+        let condition = self.checked_condition(user, collection, filter, window)?;
+        let expander = self.expander(user, collection, plan, None, limits)?;
+        self.delta(user, collection, &condition, since, Some(&expander))
+    }
+
+    /// What changed for a key subscription after `since` (spec sections 9.4 and 12): 2a's two statements
+    /// (`query_delta`) with "the key field is one of `values`" as the filter. A row that changed after
+    /// `since` and is in the set now is a row; a row that changed and is not in the set (it left the set,
+    /// the user may not read it, or it was never in the set) and a tombstone of the collection are deletes.
+    /// So a changed row outside the set comes back as a delete id and counts toward
+    /// [`MAX_DELTA_ENTRIES`] (spec section 20).
+    ///
+    /// # Errors
+    ///
+    /// A key that does not pass `Schema::key_field` for this database's schema (`QueryError::InvalidKey`),
+    /// or a SQLite failure. The refusals of `query_delta` (also [`ResumeRefusal::Dependent`]) are a
+    /// [`Resume::Refused`].
+    pub fn query_keys_delta(&self, user: &User, key: &KeyField, values: &[RowId], since: u64) -> Result<Resume, QueryError> {
+        let condition = self.key_condition(user, key, values)?;
+        self.delta(user, key.collection(), &condition, since, None)
+    }
+
+    /// `query_keys_delta` and the nodes of `plan` for the delta's `rows`, in one read transaction
+    /// ([`Delta::nodes`]), as `query_delta_expanded`.
+    ///
+    /// # Errors
+    ///
+    /// As `query_keys_delta`; also a plan whose nodes do not fit the schema and the key's collection
+    /// (`QueryError::InvalidExpand`).
+    pub fn query_keys_delta_expanded(
+        &self,
+        user: &User,
+        key: &KeyField,
+        values: &[RowId],
+        since: u64,
+        plan: &ExpandPlan,
+        limits: ExpandLimits,
+    ) -> Result<Resume, QueryError> {
+        let condition = self.key_condition(user, key, values)?;
+        let expander = self.expander(user, key.collection(), plan, None, limits)?;
+        self.delta(user, key.collection(), &condition, since, Some(&expander))
+    }
+
+    /// The delta of `condition` over `collection` after `since`, and the nodes of its rows when an
+    /// expander is given: the body of every delta read.
+    fn delta(
+        &self,
+        user: &User,
+        collection: &CollectionName,
+        condition: &Condition<'_>,
+        since: u64,
+        expander: Option<&Expander<'_>>,
+    ) -> Result<Resume, QueryError> {
         if self.schema.is_dependent(collection) {
             tracing::debug!(collection = %collection, since, reason = ResumeRefusal::Dependent.reason(), "no delta");
             return Ok(Resume::Refused(ResumeRefusal::Dependent));
@@ -2714,7 +3002,7 @@ impl Database {
                 return Ok(Resume::Refused(ResumeRefusal::AboveSeq));
             }
             // One entry more than the limit tells a full delta from one that is too large.
-            let (rows, other) = changed_rows(conn, collection, &condition, since, MAX_DELTA_ENTRIES + 1)?;
+            let (rows, other) = changed_rows(conn, collection, condition, since, MAX_DELTA_ENTRIES + 1)?;
             let changed = rows.len() + other.len();
             if changed > MAX_DELTA_ENTRIES {
                 return Ok(Resume::Refused(ResumeRefusal::TooLarge));
@@ -2725,19 +3013,17 @@ impl Database {
             }
             let rows = projected(condition.definition, user, rows);
             // The row decides: an id that is sent as a row is not a delete (a row deleted and made again).
-            let kept: BTreeSet<&str> = rows
-                .iter()
-                .filter_map(|row| match row.get("id") {
-                    Some(Value::Text(id)) => Some(id.as_str()),
-                    _ => None,
-                })
-                .collect();
+            let kept: BTreeSet<&str> = rows.iter().filter_map(row_id).collect();
             let deletes: BTreeSet<RowId> = other.into_iter().chain(tombstones).filter(|id| !kept.contains(id.as_str())).collect();
-            Ok(Resume::Delta(Delta { rows, deletes: deletes.into_iter().collect(), seq }))
+            let nodes = match expander {
+                Some(expander) => expander.read(conn, user, &rows)?,
+                None => Vec::new(),
+            };
+            Ok(Resume::Delta(Delta { rows, deletes: deletes.into_iter().collect(), seq, nodes }))
         })?;
         match &resume {
             Resume::Delta(delta) => {
-                tracing::debug!(collection = %collection, since, seq = delta.seq, rows = delta.rows.len(), deletes = delta.deletes.len(), "delta");
+                tracing::debug!(collection = %collection, since, seq = delta.seq, rows = delta.rows.len(), deletes = delta.deletes.len(), nodes = delta.nodes.len(), "delta");
             }
             Resume::Refused(refusal) => tracing::debug!(collection = %collection, since, reason = refusal.reason(), "no delta"),
         }
@@ -3131,6 +3417,47 @@ mod tests {
         let (text, params) = children_statement(&condition("loose"), "note", &keys, 2).unwrap();
         let unindexed = explain(&text, &params);
         assert!(unindexed.iter().any(|step| step == "SCAN r"), "{unindexed:?}");
+    }
+
+    /// The plan of a key read (spec section 17, item 3; `tests/key_facts.rs`) from the statement that
+    /// `query_keys` runs (`key_condition`, `select_statement`): on `id` a search of the primary key, on an
+    /// indexed relation a search of its index, each for the values of the one bound JSON list. No scan of
+    /// the table, whatever the number of values.
+    #[test]
+    fn a_key_read_searches_the_primary_key_or_the_index_of_its_relation_and_never_scans_the_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let schema = Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), EXPAND_SCHEMA).unwrap();
+        let db = Database::open(dir.path(), schema, Options::default()).unwrap();
+        db.with_writer(|conn| conn.execute_batch(EXPAND_DDL)).unwrap().unwrap();
+        let explain = |text: &str, params: &[Scalar]| -> Vec<String> {
+            db.with_reader(|conn| {
+                let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {text}")).map_err(storage)?;
+                let rows = statement.query_map(rusqlite::params_from_iter(params.iter()), |r| r.get::<_, String>(3)).map_err(storage)?;
+                rows.collect::<Result<Vec<_>, _>>().map_err(storage)
+            })
+            .unwrap()
+        };
+        let comments = CollectionName::parse("app/comments").unwrap();
+        for count in [1, 500, 10_000] {
+            let values: Vec<RowId> = (0..count).map(|index| RowId::from(crate::test_id(&format!("v{index}")))).collect();
+            let list = Scalar::Text(serde_json::to_string(&values).unwrap());
+            for (field, search) in [
+                ("id", "SEARCH r USING INDEX sqlite_autoindex_app_comments_1 (id=?)"),
+                ("note", "SEARCH r USING INDEX ix_app_comments:note (note=?)"),
+            ] {
+                let key = db.schema().key_field(&comments, field).unwrap();
+                let condition = db.key_condition(&member(), &key, &values).unwrap();
+                let (text, params) = select_statement(&condition, Some(MAX_SNAPSHOT_ROWS + 1)).unwrap();
+                let suffix =
+                    format!(r#" AND (r."{field}" IN (SELECT value FROM json_each(?))) ORDER BY r."id" COLLATE BINARY ASC LIMIT ?"#);
+                assert!(text.ends_with(&suffix), "{text}");
+                assert!(params.ends_with(&[list.clone(), Scalar::Int(10_001)]), "the list is one bound value before the limit");
+                let plan = explain(&text, &params);
+                assert_eq!(plan.first().map(String::as_str), Some(search), "{field}, {count} values: {plan:?}");
+                assert!(plan.iter().any(|step| step == "SCAN json_each VIRTUAL TABLE INDEX 1:"), "{plan:?}");
+                assert!(!plan.iter().any(|step| step == "SCAN r" || step.starts_with("SCAN r ")), "{field}, {count} values: {plan:?}");
+            }
+        }
     }
 
     /// The count query of a capped parent (`has_child_after`): its text, its bound values, and its plan, a search
