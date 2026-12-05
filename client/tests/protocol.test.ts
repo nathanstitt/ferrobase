@@ -150,6 +150,15 @@ describe('parseServerMessage', () => {
         expect(parseServerMessage(JSON.stringify({ t: 'error', code: 'c', message: 'm', id: 's1' }))).toEqual({ t: 'error', code: 'c', message: 'm', id: 's1' })
     })
 
+    it('reads the limit of an error (answer, subscription, connection, set); an unknown or wrong limit is left out (fix pass 2, F1)', () => {
+        const error = { t: 'error', code: 'too_many_rows', message: 'm', id: 'k1', n: 3 }
+        for (const limit of ['answer', 'subscription', 'connection', 'set']) {
+            expect(parseServerMessage(JSON.stringify({ ...error, limit }))).toEqual({ ...error, limit })
+        }
+        expect(parseServerMessage(JSON.stringify({ ...error, limit: 'later' }))).toEqual(error)
+        expect(parseServerMessage(JSON.stringify({ ...error, limit: 3 }))).toEqual(error)
+    })
+
     it('reads the until of a snapshot (a null end too), and refuses one that is not {value: scalar}', () => {
         const snapshot = { t: 'snapshot', sub: 's1', rows: [{ id: testId('n1') }], seq: 3 }
         expect(parseServerMessage(JSON.stringify(snapshot))).toEqual(snapshot)

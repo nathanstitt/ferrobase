@@ -1561,7 +1561,7 @@ describe('expand on a fake socket', () => {
                 )
                 await tick()
                 const added = keysFrames(s, sub.id)[0] as { n: number }
-                s.socket().receive({ t: 'error', id: sub.id, n: added.n, code: 'too_many_rows', message: 'too many' })
+                s.socket().receive({ t: 'error', id: sub.id, n: added.n, code: 'too_many_rows', message: 'too many', limit: 'answer' })
                 expect(await firstOutcome).toBe('resolved')
                 expect(await secondOutcome).toBe('too_many_rows')
                 // The value stays counted (its load is not released); the next ready sends it again, and it is answered.

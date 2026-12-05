@@ -170,7 +170,11 @@ export interface WireLimits {
     keyValues?: number
     /** The most bytes of value text of one key subscription. Optional: a server that does not tell it has 1 MiB. */
     keySetBytes?: number
-    /** The most values of all key subscriptions of one connection. Optional, and only told. */
+    /**
+     * The most values of all key subscriptions of one connection. Optional and informative: the client does not split
+     * by it (the key sets of one connection have no shared owner); the server refuses a value past it with
+     * `invalid_keys` and `limit: "connection"`, and the client refuses only the values of that frame.
+     */
     connectionKeyValues?: number
 }
 
@@ -211,7 +215,7 @@ export type ServerMessage =
      * `id`: the id of the message that failed. For a `keys` it is the subscription's id, and `n` is the `n` of
      * that `keys`; an error with a key subscription's id and no `n` is about the `sub` (it ended).
      */
-    | { t: 'error'; code: string; message: string; id?: string; n?: number; supported?: { min: number; max: number } }
+    | { t: 'error'; code: string; message: string; id?: string; n?: number; limit?: ErrorLimit; supported?: { min: number; max: number } }
 
 /**
  * The error codes that the server sends, in an `error` frame or in a failed `writeResult`.
@@ -280,12 +284,30 @@ export class FerrobaseError extends Error {
      * connection has no `onReady` or no `onClose`, so the related rows lose retry and recovery).
      */
     readonly code: string
+    /**
+     * The limit that refused the frame, for `too_many_rows` and for an `invalid_keys` that a limit caused (2b spec
+     * section 8): `answer` (fewer values in one frame cure it), `subscription`, `connection` or `set`. Absent
+     * otherwise.
+     */
+    readonly limit?: ErrorLimit
 
-    constructor(code: string, message: string) {
+    constructor(code: string, message: string, limit?: ErrorLimit) {
         super(message)
         this.name = 'FerrobaseError'
         this.code = code
+        if (limit !== undefined) {
+            this.limit = limit
+        }
     }
+}
+
+/** The limits that an `error` can name (2b spec section 8). */
+export type ErrorLimit = 'answer' | 'subscription' | 'connection' | 'set'
+
+const ERROR_LIMITS: ReadonlySet<string> = new Set(['answer', 'subscription', 'connection', 'set'])
+
+function isErrorLimit(value: unknown): value is ErrorLimit {
+    return typeof value === 'string' && ERROR_LIMITS.has(value)
 }
 
 function isScalarValue(value: unknown): value is Scalar {
@@ -587,6 +609,10 @@ function parseError(json: Obj, code: string, message: string): ServerMessage | n
             return null
         }
         error.n = json.n
+    }
+    // A limit that this client does not know is left out: the error is then handled as one with no limit.
+    if (isErrorLimit(json.limit)) {
+        error.limit = json.limit
     }
     if (json.supported !== undefined) {
         const supported = json.supported

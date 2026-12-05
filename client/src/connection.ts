@@ -2,6 +2,7 @@ import {
     type AggregateGroup,
     checkWriteOps,
     type ClientMessage,
+    type ErrorLimit,
     type ExpandedNode,
     type Expr,
     FerrobaseError,
@@ -1468,8 +1469,8 @@ export function connect(options: ConnectOptions): Connection {
         }
     }
 
-    function handleError(message: { code: string; message: string; id?: string; n?: number }) {
-        const error = new FerrobaseError(message.code, message.message)
+    function handleError(message: { code: string; message: string; id?: string; n?: number; limit?: ErrorLimit }) {
+        const error = new FerrobaseError(message.code, message.message, message.limit)
         if (message.code === 'unknown_user' || message.code === 'unsupported_protocol') {
             failPermanently(error)
             return

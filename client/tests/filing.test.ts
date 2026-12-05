@@ -450,7 +450,7 @@ class FakeServer {
             const { rows, deletes } = this.answerRows(collection, (row) => sub.kind === 'notes' || sub.values.has(String(row[sub.field])), since)
             if (sub.kind === 'keys' && this.tooManyRows(sub.values.size, rows.length)) {
                 // The server keeps nothing for the id; the `keys` frames behind it get no answer here.
-                this.emit({ t: 'error', code: 'too_many_rows', message: 'too many rows', id: frame.id })
+                this.emit({ t: 'error', code: 'too_many_rows', message: 'too many rows', id: frame.id, limit: 'answer' })
                 return
             }
             this.subs.set(frame.id, sub)
@@ -477,7 +477,7 @@ class FakeServer {
         const { rows, deletes } = this.answerRows(sub.collection, (row) => values.has(String(row[sub.field])), since)
         if (this.tooManyRows(values.size, rows.length)) {
             // The remove of the frame stays applied; no value joins.
-            this.emit({ t: 'error', code: 'too_many_rows', message: 'too many rows', id: pending.sub, n: pending.n })
+            this.emit({ t: 'error', code: 'too_many_rows', message: 'too many rows', id: pending.sub, n: pending.n, limit: 'answer' })
             return
         }
         for (const value of pending.values) {

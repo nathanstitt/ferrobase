@@ -385,30 +385,30 @@ describe('key subscriptions on a fake socket', () => {
         expect(reports).toEqual([])
     })
 
-    describe('too_many_rows is about the rows of one answer (final review I3)', () => {
+    describe('too_many_rows with limit answer is about the rows of one answer (final review I3)', () => {
         it('a keys frame refused with too_many_rows goes again in halves, down to one value; only a single value that is refused reaches onKeysError', async () => {
             const { connection, socket, reports } = openFake()
             const caller = await answered(connection, socket(0), ['x'])
             caller.need(['a', 'b', 'c', 'd'], () => 10)
             await tick()
             expect(sent(socket(0), 1)).toEqual([{ t: 'keys', sub: caller.id, n: 2, add: ids('a', 'b', 'c', 'd'), since: 10 }])
-            socket(0).receive({ t: 'error', code: 'too_many_rows', message: 'm', id: caller.id, n: 2 })
+            socket(0).receive({ t: 'error', code: 'too_many_rows', message: 'm', limit: 'answer', id: caller.id, n: 2 })
             await tick()
             expect(sent(socket(0), 2)).toEqual([
                 { t: 'keys', sub: caller.id, n: 3, add: ids('a', 'b'), since: 10 },
                 { t: 'keys', sub: caller.id, n: 4, add: ids('c', 'd'), since: 10 },
             ])
             socket(0).receive({ t: 'keyed', sub: caller.id, n: 3, seq: 11, values: ids('a', 'b'), rows: [row('a'), row('b')], deletes: [], full: false })
-            socket(0).receive({ t: 'error', code: 'too_many_rows', message: 'm', id: caller.id, n: 4 })
+            socket(0).receive({ t: 'error', code: 'too_many_rows', message: 'm', limit: 'answer', id: caller.id, n: 4 })
             await tick()
             expect(sent(socket(0), 4)).toEqual([
                 { t: 'keys', sub: caller.id, n: 5, add: ids('c'), since: 10 },
                 { t: 'keys', sub: caller.id, n: 6, add: ids('d'), since: 10 },
             ])
             socket(0).receive({ t: 'keyed', sub: caller.id, n: 5, seq: 12, values: ids('c'), rows: [row('c')], deletes: [], full: false })
-            socket(0).receive({ t: 'error', code: 'too_many_rows', message: 'm', id: caller.id, n: 6 })
+            socket(0).receive({ t: 'error', code: 'too_many_rows', message: 'm', limit: 'answer', id: caller.id, n: 6 })
             await tick()
-            expect(caller.seen.keysErrors).toEqual([{ code: 'too_many_rows', values: ids('d') }])
+            expect(caller.seen.keysErrors).toEqual([{ code: 'too_many_rows', limit: 'answer', values: ids('d') }])
             expect(['a', 'b', 'c', 'd'].map((name) => caller.ledger.isLive(testId(name)))).toEqual([true, true, true, false])
             expect(sent(socket(0), 6)).toEqual([])
             expect([caller.seen.errors, reports]).toEqual([[], []])
@@ -421,17 +421,17 @@ describe('key subscriptions on a fake socket', () => {
             await tick()
             const [first] = sent(socket(0))
             expect(first?.keys?.values).toEqual(ids('a', 'b', 'c'))
-            socket(0).receive({ t: 'error', code: 'too_many_rows', message: 'm', id: first?.id })
+            socket(0).receive({ t: 'error', code: 'too_many_rows', message: 'm', limit: 'answer', id: first?.id })
             await tick()
             const [second, keys, ...rest] = sent(socket(0), 1)
             expect(rest).toEqual([])
             expect(second).toEqual({ t: 'sub', id: second?.id, collection: 'notes/authors', keys: { field: 'id', values: ids('a') } })
             expect(keys).toEqual({ t: 'keys', sub: second?.id, n: 3, add: ids('b', 'c') })
-            socket(0).receive({ t: 'error', code: 'too_many_rows', message: 'm', id: second?.id })
+            socket(0).receive({ t: 'error', code: 'too_many_rows', message: 'm', limit: 'answer', id: second?.id })
             // The keys frame behind the refused sub is void: its error is nothing.
             socket(0).receive({ t: 'error', code: 'invalid_message', message: 'm', id: second?.id, n: 3 })
             await tick()
-            expect(caller.seen.keysErrors).toEqual([{ code: 'too_many_rows', values: ids('a') }])
+            expect(caller.seen.keysErrors).toEqual([{ code: 'too_many_rows', limit: 'answer', values: ids('a') }])
             const [third, thirdKeys, ...more] = sent(socket(0), 3)
             expect(more).toEqual([])
             expect(third).toEqual({ t: 'sub', id: third?.id, collection: 'notes/authors', keys: { field: 'id', values: ids('b') } })
@@ -454,7 +454,7 @@ describe('key subscriptions on a fake socket', () => {
             const second = reconnect(socket, 0, true)
             const [sub] = sent(second)
             expect(sub).toEqual({ t: 'sub', id: sub?.id, collection: 'notes/authors', keys: { field: 'id', values: ids('a', 'b', 'c') }, since: 12 })
-            second.receive({ t: 'error', code: 'too_many_rows', message: 'm', id: sub?.id })
+            second.receive({ t: 'error', code: 'too_many_rows', message: 'm', limit: 'answer', id: sub?.id })
             await tick()
             const [again, keys, ...rest] = sent(second, 1)
             expect(rest).toEqual([])
@@ -464,6 +464,88 @@ describe('key subscriptions on a fake socket', () => {
             second.receive({ t: 'keyed', sub: again?.id, n: 4, seq: 100, values: ids('b', 'c'), rows: [], deletes: [], full: false })
             expect(['a', 'b', 'c'].map((name) => caller.ledger.isLive(testId(name)))).toEqual([true, true, true])
             expect([caller.seen.keysErrors, caller.seen.errors, reports]).toEqual([[], [], []])
+        })
+    })
+
+    describe('too_many_rows for the subscription or the connection, and invalid_keys for the connection, refuse at once (fix pass 2, F1 and F4)', () => {
+        const FINAL_ROWS: [string, Record<string, string>][] = [
+            ['subscription', { code: 'too_many_rows', limit: 'subscription' }],
+            ['connection', { code: 'too_many_rows', limit: 'connection' }],
+            ['no limit', { code: 'too_many_rows' }],
+        ]
+        const expectedError = (error: Record<string, string>) => (error.limit === undefined ? { code: error.code } : { code: error.code, limit: error.limit })
+
+        it.each(FINAL_ROWS)('a keys frame refused with too_many_rows (%s) refuses its values at once: no half and no other frame', async (_name, error) => {
+            const { connection, socket, reports } = openFake()
+            const caller = await answered(connection, socket(0), ['x'])
+            caller.need(['a', 'b', 'c', 'd'])
+            await tick()
+            expect(sent(socket(0), 1)).toEqual([{ t: 'keys', sub: caller.id, n: 2, add: ids('a', 'b', 'c', 'd') }])
+            socket(0).receive({ t: 'error', message: 'm', id: caller.id, n: 2, ...error })
+            await tick()
+            expect(sent(socket(0), 2)).toEqual([])
+            expect(caller.seen.keysErrors).toEqual([{ ...expectedError(error), values: ids('a', 'b', 'c', 'd') }])
+            expect(caller.ledger.isLive(testId('x'))).toBe(true)
+            expect([caller.seen.errors, reports]).toEqual([[], []])
+        })
+
+        const SUB_REFUSALS: [string, Record<string, string>][] = [...FINAL_ROWS, ['invalid_keys connection', { code: 'invalid_keys', limit: 'connection' }]]
+
+        it.each(SUB_REFUSALS)("a part's sub refused (%s) refuses only that sub's values: the other parts and their live values stay; at the next ready the values go again once, in their normal chunk, and a refusal there is final at once", async (_name, error) => {
+            const { connection, socket, reports } = openFake({ keyLimits: { values: 3 } })
+            const caller = keyCaller(connection)
+            caller.need(['a', 'b', 'c', 'd', 'e'])
+            await tick()
+            const [first, second] = sent(socket(0))
+            expect([first?.keys?.values, second?.keys?.values]).toEqual([ids('a', 'b', 'c'), ids('d', 'e')])
+            socket(0).receive({ t: 'snapshot', sub: second?.id, rows: [row('d'), row('e')], seq: 10 })
+            socket(0).receive({ t: 'error', message: 'm', id: first?.id, ...error })
+            await tick()
+            expect(caller.seen.keysErrors).toEqual([{ ...expectedError(error), values: ids('a', 'b', 'c') }])
+            expect(sent(socket(0), 2)).toEqual([])
+            expect(['a', 'b', 'c', 'd', 'e'].map((name) => caller.ledger.isLive(testId(name)))).toEqual([false, false, false, true, true])
+            expect([caller.seen.errors, reports]).toEqual([[], []])
+            // The caller still counts a, b and c: the next ready sends them again, in one sub (not one value).
+            const next = reconnect(socket, 0, false)
+            const subs = sent(next).filter((frame) => frame.t === 'sub')
+            const again = subs.find((frame) => frame.keys?.values.includes(testId('a')))
+            expect(again?.keys?.values).toEqual(ids('a', 'b', 'c'))
+            const before = sent(next).length
+            next.receive({ t: 'error', message: 'm', id: again?.id, ...error })
+            await tick()
+            expect(sent(next, before)).toEqual([])
+            expect(caller.seen.keysErrors).toEqual([
+                { ...expectedError(error), values: ids('a', 'b', 'c') },
+                { ...expectedError(error), values: ids('a', 'b', 'c') },
+            ])
+            expect([caller.seen.errors, reports]).toEqual([[], []])
+        })
+
+        it('an answered part that the server ends with too_many_rows (subscription, no n) refuses its values; the other parts stay', async () => {
+            const { connection, socket, reports } = openFake({ keyLimits: { values: 2 } })
+            const caller = keyCaller(connection)
+            caller.need(['a', 'b', 'c'])
+            await tick()
+            const [first, second] = sent(socket(0))
+            socket(0).receive({ t: 'snapshot', sub: first?.id, rows: [row('a'), row('b')], seq: 10 })
+            socket(0).receive({ t: 'snapshot', sub: second?.id, rows: [row('c')], seq: 10 })
+            socket(0).receive({ t: 'error', code: 'too_many_rows', limit: 'subscription', message: 'm', id: first?.id })
+            await tick()
+            expect(caller.seen.keysErrors).toEqual([{ code: 'too_many_rows', limit: 'subscription', values: ids('a', 'b') }])
+            expect(sent(socket(0), 2)).toEqual([])
+            expect(caller.ledger.isLive(testId('c'))).toBe(true)
+            expect([caller.seen.errors, reports]).toEqual([[], []])
+        })
+
+        it('invalid_keys with limit set on a sub still ends the key subscription (the split of the client is wrong for the server)', async () => {
+            const { connection, socket } = openFake()
+            const caller = keyCaller(connection)
+            caller.need(['a'])
+            await tick()
+            const [first] = sent(socket(0))
+            socket(0).receive({ t: 'error', code: 'invalid_keys', limit: 'set', message: 'm', id: first?.id })
+            await tick()
+            expect(caller.seen.errors).toEqual(['invalid_keys'])
         })
     })
 

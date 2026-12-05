@@ -235,6 +235,17 @@ export const TRANSIENT_KEY_CODES: ReadonlySet<string> = new Set(['rate_limited',
 // refused the frame after its check. After any other code the server changed nothing.
 const REMOVE_APPLIED_CODES: ReadonlySet<string> = new Set(['too_many_rows', 'storage'])
 
+// A `too_many_rows` about the rows of one answer: fewer values in one frame cure it (2b spec section 8).
+function cureByHalves(error: FerrobaseError): boolean {
+    return error.code === 'too_many_rows' && error.limit === 'answer'
+}
+
+// A refusal for a limit that fewer values in a frame do not cure: the values of the frame are refused at once. A
+// `too_many_rows` with no limit (a server that does not name it) is taken as such a limit, so that no split runs.
+function refusesOnlyValues(error: FerrobaseError): boolean {
+    return (error.code === 'too_many_rows' && error.limit !== 'answer') || (error.code === 'invalid_keys' && error.limit === 'connection')
+}
+
 // The bytes of a value in UTF-8, as the server counts its set. Every value of a part is a ULID (`isUlid` checked it
 // before it went in): its UTF-8 bytes are its characters.
 function textBytes(value: string): number {
@@ -749,12 +760,18 @@ export function createKeySubscriptions(context: KeyContext): KeySubscriptions {
     }
 
     // An `error` with the wire id of a key part. With `n` it answers that `keys` frame, and the subscription stays.
-    // With no `n` it is about the `sub`: `rate_limited` and `storage` send the `sub` again after a wait, any other
-    // code ends the key subscription.
+    // With no `n` it is about the `sub`: `rate_limited` and `storage` send the `sub` again after a wait;
+    // `too_many_rows` with `limit: "answer"` sends it again with one value; a limit that fewer values in a frame do
+    // not cure (`too_many_rows` for the subscription, the connection or with no limit, `invalid_keys` for the
+    // connection) refuses the values of the part's server subscription; any other code ends the key subscription.
     function keyPartError(part: KeyPart, wireId: string, n: number | undefined, error: FerrobaseError) {
         if (n === undefined) {
-            if (error.code === 'too_many_rows') {
+            if (cureByHalves(error)) {
                 subRefusedForRows(part, error)
+                return
+            }
+            if (refusesOnlyValues(error)) {
+                partRefused(part, error)
                 return
             }
             if (!TRANSIENT_KEY_CODES.has(error.code)) {
@@ -826,6 +843,31 @@ export function createKeySubscriptions(context: KeyContext): KeySubscriptions {
         startKeyPart(part)
     }
 
+    // The server refused the part's server subscription for a limit that a split does not cure: its `sub`, or the
+    // subscription after its answer (a dependent collection past its row limit). The server holds nothing for the
+    // wire id, and the frames behind it are void. Only the values of that server subscription are refused
+    // (`onKeysError`): of a refused `sub`, the values that it carried; of an answered one, all its values. The values
+    // of the part that the `sub` did not carry go again in a new `sub`. The other parts of the key set stay.
+    function partRefused(part: KeyPart, error: FerrobaseError) {
+        const owner = part.owner
+        part.subN = null
+        const refused = part.answered ? [...part.values.keys()] : part.subAdded.filter((value) => part.values.get(value)?.place === 'sub')
+        for (const value of refused) {
+            takeValue(part, value)
+        }
+        if (refused.length > 0) {
+            context.callHandler(() => owner.handlers.onKeysError(error, refused))
+        }
+        if (owner.ended) {
+            return
+        }
+        if (part.values.size === 0) {
+            dropKeyPart(part)
+            return
+        }
+        startKeyPart(part)
+    }
+
     // The server refused the written `keys` frame `frame` (or the client did, for a frame too large to send). After
     // `too_many_rows` and `storage` its removes are done (2b spec section 9.4); after any other code nothing
     // changed: a removed value goes in a later frame again ('wait' until the retry, for `rate_limited`). A frame that
@@ -861,7 +903,7 @@ export function createKeySubscriptions(context: KeyContext): KeySubscriptions {
             removesRefused(part, frame, pending, error)
             return
         }
-        if (error.code === 'too_many_rows' && addsInHalves(part, frame)) {
+        if (cureByHalves(error) && addsInHalves(part, frame)) {
             return
         }
         keysFailed(part, frame, error)

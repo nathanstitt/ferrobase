@@ -16,7 +16,7 @@ export function keyCaller(connection: Connection, collection = 'notes/authors', 
         answered: [] as string[][],
         changes: [] as string[],
         expanded: [] as (ExpandedNode[] | undefined)[],
-        keysErrors: [] as { code: string; values: string[] }[],
+        keysErrors: [] as { code: string; limit?: string; values: string[] }[],
         errors: [] as string[],
         resets: [] as boolean[],
         sent: [] as { values: string[]; n: number }[],
@@ -39,7 +39,7 @@ export function keyCaller(connection: Connection, collection = 'notes/authors', 
             seen.sent.push({ values, n })
             ledger.sent(values, n)
         },
-        onKeysError: (error, values) => seen.keysErrors.push({ code: error.code, values }),
+        onKeysError: (error, values) => seen.keysErrors.push(error.limit === undefined ? { code: error.code, values } : { code: error.code, limit: error.limit, values }),
         onReset: (resumed) => {
             seen.resets.push(resumed)
             ledger.reset()
