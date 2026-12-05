@@ -70,7 +70,7 @@ pub struct BuildFailure {
 }
 
 impl BuildFailure {
-    fn one(diagnostic: Diagnostic) -> Self {
+    pub(crate) fn one(diagnostic: Diagnostic) -> Self {
         Self { errors: vec![diagnostic] }
     }
 }
@@ -253,7 +253,7 @@ fn render_report(args: &BuildArgs, report: &BuildReport) -> Outcome {
 /// known; after `MAX_ERRORS` the rest is counted. With `--json`, stdout also holds one object:
 /// `{"error": <the first>}` and, when there is more than one, `"errors"` (the reported ones, the first among
 /// them) and, when some were left out, `"omittedErrors"`.
-fn render_failure(json: bool, failure: &BuildFailure) -> Outcome {
+pub(crate) fn render_failure(json: bool, failure: &BuildFailure) -> Outcome {
     // A failure with no diagnostic must still give one, with a code.
     let fallback = [Diagnostic::new("build_failed", "the build failed with no message")];
     let all = if failure.errors.is_empty() { &fallback[..] } else { &failure.errors[..] };

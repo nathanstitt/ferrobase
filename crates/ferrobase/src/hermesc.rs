@@ -1,0 +1,105 @@
+//! The Hermes compiler that the binary embeds (see `build.rs`), and its installation as an executable file
+//! that the native build runs.
+use std::path::Path;
+
+use anyhow::Context;
+use ferrobase_build::HermesCompiler;
+
+#[cfg(hermesc_embedded)]
+const EMBEDDED: Option<&[u8]> = Some(include_bytes!(concat!(env!("OUT_DIR"), "/hermesc")));
+
+#[cfg(not(hermesc_embedded))]
+const EMBEDDED: Option<&[u8]> = None;
+
+/// The text of the refusal of `build-native` by a binary with no compiler.
+pub const NO_COMPILER: &str =
+    "this ferrobase binary has no Hermes compiler; run tools/build-hermesc.sh and build ferrobase again, or use --plain-js";
+
+/// The bytes of the embedded compiler executable; none when the binary was built without one.
+#[must_use]
+pub fn embedded() -> Option<&'static [u8]> {
+    EMBEDDED
+}
+
+/// Writes the embedded compiler to `<data_dir>/hermes/hermesc` with mode 0755, only when the file there
+/// does not hold the same bytes, and gives it. None when the binary has no compiler.
+///
+/// # Errors
+///
+/// A directory or file that cannot be created, read or written.
+pub fn install(data_dir: &Path) -> anyhow::Result<Option<HermesCompiler>> {
+    embedded().map(|bytes| install_bytes(data_dir, bytes)).transpose()
+}
+
+/// [`install`] for the compiler `bytes`.
+fn install_bytes(data_dir: &Path, bytes: &[u8]) -> anyhow::Result<HermesCompiler> {
+    let dir = data_dir.join("hermes");
+    std::fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    let path = dir.join("hermesc");
+    let current = std::fs::read(&path).is_ok_and(|existing| existing == bytes);
+    if !current {
+        // A new name, then a rename: a compiler that runs never sees a half-written file.
+        let partial = dir.join("hermesc.partial");
+        std::fs::write(&partial, bytes).with_context(|| format!("cannot write {}", partial.display()))?;
+        set_executable(&partial)?;
+        std::fs::rename(&partial, &path).with_context(|| format!("cannot write {}", path.display()))?;
+    }
+    set_executable(&path)?;
+    Ok(HermesCompiler { path })
+}
+
+#[cfg(unix)]
+fn set_executable(path: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+        .with_context(|| format!("cannot set the mode of {}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn set_executable(_path: &Path) -> anyhow::Result<()> {
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_writes_the_file_once_and_again_when_the_bytes_differ() {
+        let data = tempfile::tempdir().unwrap();
+        let compiler = install_bytes(data.path(), b"first").unwrap();
+        assert_eq!(compiler.path, data.path().join("hermes/hermesc"));
+        assert_eq!(std::fs::read(&compiler.path).unwrap(), b"first");
+        assert_eq!(mode(&compiler.path), 0o755);
+
+        // The same bytes: the file is not written again (its inode stays).
+        use std::os::unix::fs::MetadataExt;
+        let inode = std::fs::metadata(&compiler.path).unwrap().ino();
+        install_bytes(data.path(), b"first").unwrap();
+        assert_eq!(std::fs::metadata(&compiler.path).unwrap().ino(), inode);
+
+        // Other bytes, or a lost mode: written again with mode 0755.
+        std::fs::set_permissions(&compiler.path, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
+        install_bytes(data.path(), b"second").unwrap();
+        assert_eq!(std::fs::read(&compiler.path).unwrap(), b"second");
+        assert_eq!(mode(&compiler.path), 0o755);
+        assert_eq!(std::fs::read_dir(data.path().join("hermes")).unwrap().count(), 1, "a partial file is left");
+    }
+
+    #[test]
+    fn install_gives_the_embedded_compiler() {
+        let data = tempfile::tempdir().unwrap();
+        let installed = install(data.path()).unwrap();
+        assert_eq!(installed.is_some(), embedded().is_some());
+        if let (Some(compiler), Some(bytes)) = (installed, embedded()) {
+            assert_eq!(std::fs::read(compiler.path).unwrap(), bytes);
+        }
+    }
+}

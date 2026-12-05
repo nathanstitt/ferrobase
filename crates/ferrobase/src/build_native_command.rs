@@ -1,0 +1,143 @@
+//! `ferrobase build-native`: builds the React Native bundle of an app for iOS or Android into a directory:
+//! `bundle.hbc` (Hermes bytecode from the embedded compiler) or, with `--plain-js`, `bundle.js`, the
+//! assets, and `native.json`.
+//!
+//! The output contract is that of `ferrobase build` (`crate::build_command`): stdout holds only the
+//! result, the output path or with `--json` one object `{"bundleId", "platform", "bytecodeVersion",
+//! "files"}`; a failure is `{"error": {code, message, ...}}` with `--json` and an `error:` line on stderr.
+//! Exit 0: built. Exit 1: failed. Exit 2: a usage error, and a binary with no Hermes compiler that is
+//! asked for bytecode.
+use std::path::PathBuf;
+
+use ferrobase_build::{Bytecode, Cancel, Diagnostic, HermesCompiler, NativeOptions, NativeOutput, Platform};
+
+use crate::build_command::{BuildFailure, render_failure};
+use crate::{hermesc, migrate::Outcome};
+
+/// The arguments of `ferrobase build-native`.
+#[derive(Debug, Clone)]
+pub struct BuildNativeArgs {
+    /// The app directory.
+    pub app: PathBuf,
+    /// The output directory.
+    pub out: PathBuf,
+    /// The platform of the bundle.
+    pub platform: Platform,
+    /// Minify the bundle.
+    pub minify: bool,
+    /// Write plain JavaScript (`bundle.js`) and run no compiler.
+    pub plain_js: bool,
+    /// The fingerprint text of the app's native code.
+    pub fingerprint: Option<String>,
+    /// Print the result as one JSON object.
+    pub json: bool,
+}
+
+/// Runs the build and gives the text for stdout and stderr and the exit code.
+///
+/// The embedded compiler is written to a temporary directory that lives for the command (the command
+/// has no data directory), and only when the build needs it.
+pub async fn run(args: &BuildNativeArgs) -> Outcome {
+    if args.plain_js {
+        return run_with(args, None).await;
+    }
+    let dir = match tempfile::tempdir() {
+        Ok(dir) => dir,
+        Err(error) => return install_failure(args.json, &anyhow::Error::from(error)),
+    };
+    match hermesc::install(dir.path()) {
+        Ok(compiler) => run_with(args, compiler).await,
+        Err(error) => install_failure(args.json, &error),
+    }
+}
+
+fn install_failure(json: bool, error: &anyhow::Error) -> Outcome {
+    let message = format!("cannot install the embedded Hermes compiler: {error:#}");
+    render_failure(json, &BuildFailure::one(Diagnostic::new("hermes_install_failed", message)))
+}
+
+/// The build with `compiler` (none: the binary has no compiler).
+async fn run_with(args: &BuildNativeArgs, compiler: Option<HermesCompiler>) -> Outcome {
+    let bytecode = match (args.plain_js, compiler) {
+        (true, _) => Bytecode::PlainJs,
+        (false, Some(compiler)) => Bytecode::Hermes(compiler),
+        (false, None) => {
+            let failure = BuildFailure::one(Diagnostic::new("no_hermes_compiler", hermesc::NO_COMPILER));
+            return Outcome { code: 2, ..render_failure(args.json, &failure) };
+        }
+    };
+    let options = NativeOptions {
+        platform: args.platform,
+        minify: args.minify,
+        bytecode,
+        fingerprint: args.fingerprint.clone(),
+        env: ferrobase_build::process_environment(),
+        cancel: Cancel::new(),
+    };
+    match ferrobase_build::build_native(&args.app, &args.out, &options).await {
+        Ok(output) => render_output(args, &output),
+        Err(error) => render_failure(args.json, &BuildFailure { errors: error.diagnostics() }),
+    }
+}
+
+/// The result as text: the output path, or with `--json` one object. Each warning is a `warning:` line on stderr.
+fn render_output(args: &BuildNativeArgs, output: &NativeOutput) -> Outcome {
+    let stderr: String = output.warnings.iter().map(|w| format!("warning: {w}\n")).collect();
+    let stdout = if args.json {
+        let value = serde_json::json!({
+            "bundleId": output.manifest.bundle_id,
+            "platform": output.manifest.platform,
+            "bytecodeVersion": output.manifest.bytecode_version,
+            "files": output.files,
+        });
+        format!("{value}\n")
+    } else {
+        format!("{}\n", args.out.display())
+    };
+    Outcome { code: 0, stdout, stderr }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(work: &std::path::Path, plain_js: bool, json: bool) -> BuildNativeArgs {
+        BuildNativeArgs {
+            app: work.join("no-such-app"),
+            out: work.join("native"),
+            platform: Platform::Ios,
+            minify: true,
+            plain_js,
+            fingerprint: None,
+            json,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_binary_with_no_compiler_refuses_bytecode_and_names_the_script() {
+        let work = tempfile::tempdir().unwrap();
+        let outcome = run_with(&args(work.path(), false, false), None).await;
+        assert_eq!(outcome.code, 2);
+        assert!(outcome.stdout.is_empty());
+        assert_eq!(
+            outcome.stderr,
+            "error: this ferrobase binary has no Hermes compiler; run tools/build-hermesc.sh and build ferrobase again, or use --plain-js\n"
+        );
+        let outcome = run_with(&args(work.path(), false, true), None).await;
+        assert_eq!(outcome.code, 2);
+        let value: serde_json::Value = serde_json::from_str(&outcome.stdout).unwrap();
+        assert_eq!(value["error"]["code"], "no_hermes_compiler");
+        assert_eq!(value["error"]["message"], hermesc::NO_COMPILER);
+        assert!(!work.path().join("native").exists());
+    }
+
+    #[tokio::test]
+    async fn a_binary_with_no_compiler_builds_plain_js() {
+        // The app does not exist: the build runs and fails with its own error, not with the refusal.
+        let work = tempfile::tempdir().unwrap();
+        let outcome = run_with(&args(work.path(), true, true), None).await;
+        assert_eq!(outcome.code, 1);
+        let value: serde_json::Value = serde_json::from_str(&outcome.stdout).unwrap();
+        assert_eq!(value["error"]["code"], "app_dir_unreadable");
+    }
+}

@@ -1,10 +1,11 @@
-//! The output directory of a native build: the launch file (`bundle.js`), the assets where React Native
-//! and One.Updates look for them (`super::assets`), and the manifest `native.json`, written last. The
-//! directory is replaced as a whole with the safe write of the web build (`crate::output::Destination`):
-//! a failed or cancelled build leaves the last good output as it was.
+//! The output directory of a native build: the launch file (`bundle.js`, or `bundle.hbc` of Hermes
+//! bytecode), the assets where React Native and One.Updates look for them (`super::assets`), and the
+//! manifest `native.json`, written last. The directory is replaced as a whole with the safe write of the
+//! web build (`crate::output::Destination`): a failed or cancelled build, a failed Hermes step too,
+//! leaves the last good output as it was.
 //!
 //! **Bundle id.** SHA-256 over the pipeline version, the version of this crate, the platform, `minify`,
-//! the bytecode tag (`plain-js`), the fingerprint text when there is one, the SHA-256 of the plain
+//! the bytecode tag (`plain-js` or [`HERMES_TAG`]), the fingerprint text when there is one, the SHA-256 of the plain
 //! JavaScript of the bundle, and the path and SHA-256 of each asset file; the first 20 hex characters.
 //! Bytecode is no input, so the id does not depend on the compiler binary of the host. Equal inputs give
 //! equal ids; the id depends on no absolute path, no time and no machine.
@@ -16,6 +17,7 @@ use std::{
 use sha2::{Digest, Sha256};
 use tracing::Instrument;
 
+use super::hermes::{self, BYTECODE_VERSION, HERMES_TAG, HermesCompiler};
 use super::{NativeOptions, Platform, assets::NativeAsset, bundle_native};
 use crate::diagnostic::Diagnostic;
 use crate::error::{BuildError, io};
@@ -35,6 +37,8 @@ pub(crate) const NATIVE_MANIFEST_NAME: &str = "native.json";
 pub enum Bytecode {
     /// Plain JavaScript, `bundle.js`: no bytecode compiler.
     PlainJs,
+    /// Hermes bytecode of [`BYTECODE_VERSION`], `bundle.hbc`, from this compiler of [`HERMES_TAG`].
+    Hermes(HermesCompiler),
 }
 
 impl Bytecode {
@@ -42,6 +46,7 @@ impl Bytecode {
     fn tag(&self) -> &'static str {
         match self {
             Bytecode::PlainJs => "plain-js",
+            Bytecode::Hermes(_) => HERMES_TAG,
         }
     }
 
@@ -49,6 +54,7 @@ impl Bytecode {
     fn launch(&self) -> &'static str {
         match self {
             Bytecode::PlainJs => "bundle.js",
+            Bytecode::Hermes(_) => "bundle.hbc",
         }
     }
 
@@ -56,8 +62,34 @@ impl Bytecode {
     fn version(&self) -> Option<u32> {
         match self {
             Bytecode::PlainJs => None,
+            Bytecode::Hermes(_) => Some(BYTECODE_VERSION),
         }
     }
+}
+
+/// Writes the launch file to `path`: the plain JavaScript, or its bytecode. The compiler reads the plain
+/// JavaScript from `bundle.js` in a new temporary directory outside the output (deleted after the step),
+/// and only the bytecode goes to `path`.
+fn write_launch(bytecode: &Bytecode, code: &str, path: &Path) -> Result<(), BuildError> {
+    match bytecode {
+        Bytecode::PlainJs => std::fs::write(path, code).map_err(io("write", path)),
+        Bytecode::Hermes(compiler) => {
+            let dir = tempfile::tempdir().map_err(io("create", std::env::temp_dir()))?;
+            let js = dir.path().join("bundle.js");
+            std::fs::write(&js, code).map_err(io("write", &js))?;
+            compile_timed(compiler, &js, path)
+        }
+    }
+}
+
+/// The Hermes step, in a span that records its time.
+fn compile_timed(compiler: &HermesCompiler, js: &Path, out: &Path) -> Result<(), BuildError> {
+    let span = tracing::info_span!("hermes_compile", duration_ms = tracing::field::Empty);
+    let _entered = span.enter();
+    let started = std::time::Instant::now();
+    let result = hermes::compile(compiler, js, out);
+    span.record("duration_ms", u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+    result
 }
 
 /// The manifest of a native output directory: `native.json`. The fields are in the order of the file,
@@ -75,7 +107,7 @@ pub struct NativeManifest {
     pub fingerprint: Option<String>,
     /// The version of this format: [`NATIVE_FORMAT_VERSION`].
     pub format_version: u32,
-    /// The file that the app runs, relative to the output: `bundle.js`.
+    /// The file that the app runs, relative to the output: `bundle.js` or `bundle.hbc`.
     pub launch: String,
     /// The platform: `ios` or `android`.
     pub platform: String,
@@ -107,8 +139,8 @@ pub(crate) fn known_native_manifest(dir: &Path) -> Option<NativeManifest> {
 }
 
 /// Builds the React Native bundle of the app at `app` for `options.platform` into the directory `out`:
-/// the launch file (`bundle.js` for [`Bytecode::PlainJs`]), the assets, and `native.json` (see
-/// [`NativeManifest`]).
+/// the launch file (`bundle.js` for [`Bytecode::PlainJs`], `bundle.hbc` for [`Bytecode::Hermes`]), the
+/// assets, and `native.json` (see [`NativeManifest`]).
 ///
 /// The build writes into a new directory beside `out`, `native.json` last, and then replaces `out` as a
 /// whole, so a failed or cancelled build leaves the last good output as it was. `out` must be absent,
@@ -119,7 +151,8 @@ pub(crate) fn known_native_manifest(dir: &Path) -> Option<NativeManifest> {
 ///
 /// The errors of the bundle (see the native module), an asset that cannot be registered or two assets
 /// with one file name (`BuildError::NativeAsset`), an output directory that is refused or cannot be
-/// written (`OutputNotABuild`, `OutputDir`, `Io`), or a cancelled build (`BuildError::Cancelled`).
+/// written (`OutputNotABuild`, `OutputDir`, `Io`), a failed Hermes step (`BuildError::Hermes`), or a
+/// cancelled build (`BuildError::Cancelled`).
 pub async fn build_native(app: &Path, out: &Path, options: &NativeOptions) -> Result<NativeOutput, BuildError> {
     let span = tracing::info_span!(
         "native_build",
@@ -144,11 +177,11 @@ async fn build_native_in_span(app: &Path, out: &Path, options: &NativeOptions) -
     let bundle = bundle_native(&app, options).await?;
     let launch = options.bytecode.launch();
     let copies = asset_copies(&bundle.assets, options.platform)?;
-    // From here on there is no await: the build is not dropped between the staging and the swap.
+    // From here on there is no await: the build is not dropped between the staging and the swap. A failed
+    // step deletes the stage, so the output stays as it was.
     let stage = destination.stage()?;
     let dir = stage.path();
-    let launch_path = dir.join(launch);
-    std::fs::write(&launch_path, &bundle.code).map_err(io("write", &launch_path))?;
+    write_launch(&options.bytecode, &bundle.code, &dir.join(launch))?;
     for (path, source) in &copies {
         let target = dir.join(path);
         if let Some(parent) = target.parent() {

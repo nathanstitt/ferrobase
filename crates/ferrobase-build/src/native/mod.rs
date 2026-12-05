@@ -40,12 +40,14 @@ use crate::web::{SERVER_MODULE, app_name, is_app_code, is_dependency_missing_exp
 
 pub(crate) mod assets;
 pub(crate) mod entry;
+pub(crate) mod hermes;
 pub(crate) mod output;
 pub(crate) mod resolve;
 pub(crate) mod swc;
 
 use assets::NativeAsset;
 use entry::{ENTRY, ENTRY_RESOLVED, entry_module};
+pub use hermes::{BYTECODE_VERSION, HERMES_TAG, HermesCompiler, bytecode_version};
 pub use output::{Bytecode, NATIVE_FORMAT_VERSION, NativeManifest, NativeOutput, build_native, read_native_manifest};
 
 /// One's native prelude (vxrn's `native-prelude.ts`, MIT), with `__PLATFORM__` in place of the platform.
@@ -97,7 +99,7 @@ pub struct NativeOptions {
     pub platform: Platform,
     /// Minify the bundle.
     pub minify: bool,
-    /// The launch file: plain JavaScript (`bundle.js`).
+    /// The launch file: plain JavaScript (`bundle.js`) or Hermes bytecode (`bundle.hbc`).
     pub bytecode: Bytecode,
     /// A fingerprint of the app's native code, written to the manifest and part of the bundle id.
     pub fingerprint: Option<String>,

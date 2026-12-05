@@ -297,6 +297,13 @@ pub enum BuildError {
         /// What is wrong.
         reason: String,
     },
+    /// The Hermes step of the native build failed: the compiler did not start, failed (its stderr is in
+    /// the reason), wrote no file, or wrote another bytecode version.
+    #[error("the Hermes bytecode step failed: {reason}")]
+    Hermes {
+        /// What is wrong.
+        reason: String,
+    },
     /// The `package.json` of a package that one of One's dependency patches applies to only from a
     /// version on cannot be found or read, or has no valid `version`.
     #[error("{file}: cannot read the package version that One's patch needs: {reason}")]
@@ -351,6 +358,7 @@ impl BuildError {
             BuildError::StalePatch { .. } => "stale_patch",
             BuildError::PatchPackage { .. } => "patch_package",
             BuildError::NativeAsset { .. } => "native_asset",
+            BuildError::Hermes { .. } => "hermes",
         }
     }
 
@@ -409,6 +417,7 @@ impl BuildError {
             | BuildError::PackageMissing { .. }
             | BuildError::UnsupportedVersion { .. }
             | BuildError::Uniwind { .. }
+            | BuildError::Hermes { .. }
             | BuildError::BuildScript { .. }
             | BuildError::OutputNotABuild { .. }
             | BuildError::OutputDir { .. }
@@ -473,6 +482,7 @@ mod tests {
             BuildError::StalePatch { patch: "x", file: text() },
             BuildError::PatchPackage { file: text(), reason: text() },
             BuildError::NativeAsset { file: text(), reason: text() },
+            BuildError::Hermes { reason: text() },
         ];
         // Compile-time check that the list is complete: this match names every variant.
         for error in &all {
@@ -511,7 +521,8 @@ mod tests {
                 | BuildError::NativeTransform { .. }
                 | BuildError::StalePatch { .. }
                 | BuildError::PatchPackage { .. }
-                | BuildError::NativeAsset { .. } => {}
+                | BuildError::NativeAsset { .. }
+                | BuildError::Hermes { .. } => {}
             }
         }
         all
